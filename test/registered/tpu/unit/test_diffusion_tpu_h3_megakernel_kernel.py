@@ -1921,6 +1921,20 @@ class TestCompiledForTpu(CustomTestCase):
         _skip_or_fail(self, stdout)
         self.assertIn("COMPILED", stdout)
 
+    def test_compiles_rows_of_704_row_tiles(self):
+        # The generic walk at 5,632 rows a device (1280x704, 6 s, with a
+        # reference image), where 704-row phase A tiles with 24 staging slots
+        # take 65.1 MiB of the 64 MiB of scoped VMEM.
+        code = _SERVED_COMPILE.replace(
+            "devices, rows, levers, bounds = t._CELLS[SERVED_CELL]",
+            "devices, _, levers, bounds = t._CELLS[('g4', 'adopted')]; rows = 5632",
+        ).replace(
+            "op.static_structure(37_749, devices, rows, config, levers, overrides)", "0"
+        )
+        stdout = _in_fresh_process(1, code, timeout=1800)
+        _skip_or_fail(self, stdout)
+        self.assertIn('COMPILED {"structure": 0}', stdout)
+
 
 _LOWER_STRUCTURE = r"""
     import base64, re
