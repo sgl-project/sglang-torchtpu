@@ -104,7 +104,10 @@ class TestMuseSparkExpertQuantConfig(CustomTestCase):
         )
         method = modelopt_fp4.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
         backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
-        with patch.object(modelopt_fp4, "get_moe_runner_backend", return_value=backend):
+        with (
+            patch.object(modelopt_fp4, "get_moe_runner_backend", return_value=backend),
+            patch("sglang_tpu.moe.pallas.fused_moe_op._build_fused_moe_op"),
+        ):
             method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
         self.assertIs(method.get_moe_runner_backend(torch.nn.Module()), backend)
 
@@ -665,7 +668,9 @@ class TestMuseSparkHostFp8ExpertLoad(CustomTestCase):
 
         import sglang_tpu.models.muse_spark as muse_mod
         from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-        from sglang.srt.layers.quantization.fp8 import _scaled_fp8_quant_tpu_weight
+        from sglang_tpu.quantization.moe import (
+            _quantize_fp8_weight as _scaled_fp8_quant_tpu_weight,
+        )
 
         torch.manual_seed(17)
         num_experts, two_inter, hidden = 8, 32, 16
