@@ -6252,7 +6252,7 @@ class TestMuseW24PreShort(unittest.TestCase):
         ):
             # 1. pallas_pack_ulysses_kv_for_rpa TPU7x AOT contracts
             for c_tok, h_kv, tm_arg, exp_name in (
-                (4096, 1, 512, "pallas_pack_ulysses_kv_rpa_c4096_kv128_tm2048"),
+                (4096, 1, 512, "pallas_pack_ulysses_kv_rpa_c4096_kv128_tm4096"),
                 (8192, 1, 512, "pallas_pack_ulysses_kv_rpa_c8192_kv128_tm4096"),
                 (32768, 1, 1024, "pallas_pack_ulysses_kv_rpa_c32768_kv128_tm8192"),
                 (65536, 1, 1024, "pallas_pack_ulysses_kv_rpa_c65536_kv128_tm8192"),
@@ -6816,8 +6816,8 @@ class TestMuseW24PreShort(unittest.TestCase):
                 (16, mesh16, sh16, 8, 1, 5120, "pallas_a1_ulysses_qkvg_async_a2a_c5120_q512_kv128_tb1280_ns8"),
                 (16, mesh16, sh16, 8, 1, 9216, "pallas_a1_ulysses_qkvg_async_a2a_c9216_q512_kv128_tb1536_ns8"),
                 (8, mesh8, sh8, 16, 2, 1920, "pallas_a1_ulysses_qkvg_async_a2a_c1920_q1024_kv256_tb640_ns8"),
-                (8, mesh8, sh8, 16, 2, 6400, "pallas_a1_ulysses_qkvg_async_a2a_c6400_q1024_kv256_tb1280_ns2"),
-                (8, mesh8, sh8, 16, 2, 7680, "pallas_a1_ulysses_qkvg_async_a2a_c7680_q1024_kv256_tb768_ns8"),
+                (8, mesh8, sh8, 16, 2, 6400, "pallas_a1_ulysses_qkvg_async_a2a_c6400_q1024_kv256_tb1280_ns4"),
+                (8, mesh8, sh8, 16, 2, 7680, "pallas_a1_ulysses_qkvg_async_a2a_c7680_q1024_kv256_tb1536_ns4"),
             ):
                 with self.subTest(a2a_aot=(tp, ck)):
                     qkv_c = h_q * 64 + 2 * h_kv * 64
@@ -6848,7 +6848,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                     self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
 
             for tp, mesh, sh, h_q, h_kv, ck, has_rope, exp_tag in (
-                (16, mesh16, sh16, 8, 1, 9216, True, "pallas_a1_l61_kv_only_c9216_kv128_tb2304_ns8"),
+                (16, mesh16, sh16, 8, 1, 9216, True, "pallas_a1_l61_kv_only_c9216_kv128_tb3072_ns4"),
                 (16, mesh16, sh16, 8, 1, 10240, True, "pallas_a1_l61_kv_only_c10240_kv128_tb2560_ns8"),
                 (8, mesh8, sh8, 16, 2, 4096, False, "pallas_a1_l61_kv_only_c4096_kv256_tb1024_ns8_nope"),
                 (8, mesh8, sh8, 16, 2, 4608, True, "pallas_a1_l61_kv_only_c4608_kv256_tb1536_ns16"),
@@ -7049,12 +7049,12 @@ class TestMuseW24PreShort(unittest.TestCase):
             # 1. ulysses_local_gate (Wave-23..26d: 5760/9600/11520/13440/17280/19200)
             for tp, mesh, sh, n_dim, ck, exp_tb, exp_bn in (
                 (16, mesh16, sh16, 4096, 5760, 640, 1024),
-                (16, mesh16, sh16, 4096, 13440, 640, 1024),
-                (16, mesh16, sh16, 4096, 17280, 640, 1024),
-                (16, mesh16, sh16, 4096, 19200, 640, 1024),
+                (16, mesh16, sh16, 4096, 13440, 640, 4096),
+                (16, mesh16, sh16, 4096, 17280, 640, 4096),
+                (16, mesh16, sh16, 4096, 19200, 768, 4096),
                 (8, mesh8, sh8, 8192, 5760, 640, 2048),
                 (8, mesh8, sh8, 8192, 11520, 768, 2048),
-                (8, mesh8, sh8, 8192, 19200, 640, 2048),
+                (8, mesh8, sh8, 8192, 19200, 768, 4096),
             ):
                 with self.subTest(ul_gate=(tp, ck)):
                     low = jax.jit(
