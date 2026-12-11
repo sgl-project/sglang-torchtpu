@@ -16,20 +16,26 @@ import time
 import unittest
 from datetime import timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import torch.distributed as dist
 
+from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=150, suite="base-a-test-cpu")
+register_cpu_ci(est_time=225, suite="base-a-test-cpu")
 
 WORLD_SIZE = 4
 EXIT_COMPLETED = 0
 EXIT_RAISED = 7
 EXIT_POLL_RAISED = 8
+EXIT_WRONG_RESULT = 9
+# Longer than the fused collective's capacity (POLL_REDUCE_CAPACITY).
+LONG_QUEUE = 300
 
 
 class _Poller:
@@ -59,27 +65,46 @@ def _rank_main(
         world_size=WORLD_SIZE,
         timeout=timedelta(seconds=600),
     )
-    pollers = [_Poller() for _ in range(3)]
+    long_queue = scenario in ("long", "long_mismatch", "crossing_mismatch")
+    pollers = [_Poller() for _ in range(LONG_QUEUE if long_queue else 3)]
     odd_rank = WORLD_SIZE - 1
+    expected = None
     if scenario == "blocked" and rank == odd_rank:
         pollers[1] = _Poller(block=True)
     elif scenario == "raise" and rank == odd_rank:
         pollers[1] = _Poller(raise_=True)
-    elif scenario == "mismatch" and rank == 0:
+    elif scenario in ("mismatch", "long_mismatch") and rank == 0:
         pollers.pop()
+    elif scenario == "crossing_mismatch" and rank == 0:
+        # Below the capacity on one rank, above it on the others.
+        del pollers[200:]
+    if scenario in ("none", "long"):
+        # One rank lags on a request inside the fused slots and, on a long
+        # queue, one past them: every rank must see that rank's state there.
+        late = [1] if scenario == "none" else [1, LONG_QUEUE - 20]
+        if rank == odd_rank:
+            for i in late:
+                pollers[i] = _Poller(state=KVPoll.Bootstrapping)
+        expected = [
+            int(KVPoll.Bootstrapping if i in late else KVPoll.WaitingForInput)
+            for i in range(len(pollers))
+        ]
     # One CP rank per TP rank, as in the incident topology; new_group is itself
     # a collective, so every rank creates every singleton.
     singletons = [dist.new_group([r]) for r in range(WORLD_SIZE)]
     dist.barrier()
     ready.set()
     try:
-        poll_and_all_reduce_attn_cp_tp_group(
+        polls = poll_and_all_reduce_attn_cp_tp_group(
             pollers, singletons[rank], dist.group.WORLD
         )
     except RuntimeError as e:
         code = EXIT_POLL_RAISED if "native poll failed" in str(e) else EXIT_RAISED
         print(f"rank {rank}: {e}", file=sys.stderr, flush=True)
         sys.exit(code)
+    if expected is not None and [int(p) for p in polls] != expected:
+        print(f"rank {rank}: reduced {polls}", file=sys.stderr, flush=True)
+        sys.exit(EXIT_WRONG_RESULT)
     done.set()
     if linger:
         # A production rank that completes keeps running its loop, so its gloo
@@ -162,10 +187,79 @@ class TestTransferPollRankDesync(CustomTestCase):
         )
         self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
 
+    def test_agreeing_ranks_with_a_queue_past_the_fused_capacity_complete(self):
+        codes, _ = self._run("long", reduce_timeout_s=5, check_count=True, wait_s=30)
+        self.assertEqual(codes, [EXIT_COMPLETED] * WORLD_SIZE)
+
+    def test_long_queue_count_mismatch_raises_on_every_rank(self):
+        codes, _ = self._run(
+            "long_mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
+        )
+        self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
+
+    def test_count_mismatch_across_the_fused_capacity_raises_on_every_rank(self):
+        codes, _ = self._run(
+            "crossing_mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
+        )
+        self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
+
     def test_raising_poll_makes_peers_raise_within_bound(self):
         codes, _ = self._run("raise", reduce_timeout_s=2, check_count=True, wait_s=30)
         self.assertEqual(codes[:-1], [EXIT_RAISED] * (WORLD_SIZE - 1))
         self.assertEqual(codes[-1], EXIT_POLL_RAISED)
+
+
+class TestPollReduceCollectives(CustomTestCase):
+    """How many collectives one poll costs, with the group's reduction
+    stubbed as an identity (one rank stands for all of them)."""
+
+    def _reduce(self, n, *, check_count=True):
+        shapes = []
+
+        def identity(tensor, group):
+            shapes.append((tuple(tensor.shape), tensor.dtype))
+
+        polls = [KVPoll.Success, KVPoll.Transferring] * (n // 2) + [KVPoll.Failed] * (
+            n % 2
+        )
+        with (
+            patch.object(disagg_utils, "_all_reduce_min_bounded", side_effect=identity),
+            patch.object(disagg_utils.dist, "get_world_size", return_value=4),
+            patch.object(
+                envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT,
+                "get",
+                return_value=check_count,
+            ),
+        ):
+            reduced = disagg_utils._reduce_status_and_gate_group_failure(
+                list(polls), [object()] * n, [object()]
+            )
+        self.assertEqual([int(p) for p in reduced], [int(p) for p in polls])
+        return shapes
+
+    def test_one_fixed_size_collective_up_to_the_capacity(self):
+        capacity = disagg_utils.POLL_REDUCE_CAPACITY
+        for n in (0, 1, 7, capacity):
+            with self.subTest(n=n):
+                self.assertEqual(
+                    self._reduce(n), [((2 + capacity,), disagg_utils.torch.int32)]
+                )
+
+    def test_a_longer_queue_reduces_its_states_in_a_second_collective(self):
+        capacity = disagg_utils.POLL_REDUCE_CAPACITY
+        n = capacity + 1
+        self.assertEqual(
+            self._reduce(n),
+            [
+                ((2 + capacity,), disagg_utils.torch.int32),
+                ((n,), disagg_utils.torch.uint8),
+            ],
+        )
+
+    def test_without_the_count_check_one_collective_of_the_states(self):
+        self.assertEqual(
+            self._reduce(5, check_count=False), [((5,), disagg_utils.torch.uint8)]
+        )
 
 
 if __name__ == "__main__":
