@@ -663,6 +663,14 @@ class Ticket:
         self._slot.upload.needs_consumer = False
         self._finish(self.ABORTED, quarantine=not settled, aborts=1)
 
+    def bucket_exhausted(self) -> bool:
+        """Every slot of this ticket's bucket is quarantined (e.g. this ticket's
+        failure took the last usable one): begin() can never stage it again."""
+        staging = self._staging
+        with staging._lock:
+            slots = staging._slots.get(self.padded_tokens) or []
+            return bool(slots) and all(s.quarantined for s in slots)
+
     def consumer_failed(self) -> None:
         """rows() returned but queuing program B on them raised: release the slot
         quarantined (a partly queued program may still read it). A no-op unless

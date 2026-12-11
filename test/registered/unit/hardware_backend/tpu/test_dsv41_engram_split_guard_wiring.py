@@ -591,3 +591,30 @@ def test_head_done_event_failure_in_the_guarded_step_aborts_the_ticket(monkeypat
     with pytest.raises(RuntimeError):
         _run_step(monkeypatch, staging)
     assert ticket.aborted == 1 and not hasattr(ticket, "consumer_failures")
+
+
+def test_a_rows_failure_that_quarantines_the_last_slot_is_persistent_at_once():
+    """A failed rows() whose quarantine leaves the bucket with no usable slot:
+    the guard is persistent in that same step (not only at the next begin()
+    refusal); a failure that leaves a slot is not."""
+
+    class LastSlotTicket(FakeTicket):
+        def __init__(self, error, exhausted):
+            super().__init__(error=error)
+            self.exhausted = exhausted
+
+        def bucket_exhausted(self):
+            return self.exhausted
+
+    guard = g.SplitStepGuard(null_rows=lambda t: ("NULL", t), persistent_after=3)
+    rows, ok = guard.rows(
+        LastSlotTicket(ess.StagingDeadlineError("late"), False), step=1, padded_tokens=8
+    )
+    assert not ok and not guard.should_shutdown()
+    rows, ok = guard.rows(
+        LastSlotTicket(ess.SlotQuarantinedError("q"), True), step=2, padded_tokens=8
+    )
+    assert rows == ("NULL", 8) and not ok
+    assert guard.should_shutdown() and guard.local_flag() & g.FLAG_PERSISTENT
+    assert "bucket 8 has no usable staging slot" in guard.shutdown_reason()
+    g.take_step_failure()

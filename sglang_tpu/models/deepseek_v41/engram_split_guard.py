@@ -165,6 +165,9 @@ class SplitStepGuard:
             )
         except Exception as error:  # noqa: BLE001 - any staging failure is handled here
             self._abort_quietly(ticket)
+            if self._ticket_bucket_exhausted(ticket):
+                # This failure quarantined the bucket's last usable slot.
+                self._mark_exhausted(step=step, padded_tokens=padded_tokens)
             self._fail(error, step=step, rids=rids, graph=graph)
             return self._null_rows(padded_tokens), False
         except BaseException:
@@ -192,15 +195,31 @@ class SplitStepGuard:
             BucketExhaustedError,
         )
 
-        if isinstance(error, BucketExhaustedError) and self._exhausted is None:
-            self._exhausted = f"bucket {padded_tokens} has no usable staging slot"
-            logger.error(
-                "[tpu] site=engram_split_cut bucket_exhausted step=%d bucket=%d",
-                step,
-                padded_tokens,
-            )
+        if isinstance(error, BucketExhaustedError):
+            self._mark_exhausted(step=step, padded_tokens=padded_tokens)
         self._fail(error, step=step, rids=rids, graph=graph)
         return self._null_rows(padded_tokens)
+
+    def _mark_exhausted(self, *, step: int, padded_tokens: int) -> None:
+        if self._exhausted is not None:
+            return
+        self._exhausted = f"bucket {padded_tokens} has no usable staging slot"
+        logger.error(
+            "[tpu] site=engram_split_cut bucket_exhausted step=%d bucket=%d",
+            step,
+            padded_tokens,
+        )
+
+    @staticmethod
+    def _ticket_bucket_exhausted(ticket) -> bool:
+        check = getattr(ticket, "bucket_exhausted", None)
+        if check is None:
+            return False
+        try:
+            return bool(check())
+        except Exception:  # noqa: BLE001 - a failed check must not break the step
+            logger.exception("Engram split guard: bucket_exhausted() raised")
+            return False
 
     @staticmethod
     def _abort_quietly(ticket) -> None:

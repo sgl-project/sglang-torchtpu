@@ -1645,3 +1645,21 @@ def test_a_bucket_with_every_slot_quarantined_is_exhausted():
     with pytest.raises(ess.BucketExhaustedError, match="0 held, 2 quarantined"):
         staging.begin(ids)
     staging.close()
+
+
+def test_bucket_exhausted_reports_the_last_quarantine():
+    """Ticket.bucket_exhausted(): true once every slot of the ticket's bucket is
+    quarantined, including right after this ticket's own failure took the last
+    usable one (the guard then marks the failure persistent in the same step)."""
+    emb = _embedding()
+    staging = _staging(emb, buckets=(16,), threads=2)
+    ids = _ids(16).reshape(-1)
+    t0 = staging.begin(ids)
+    t0.rows()
+    t0.consumer_failed()
+    assert not t0.bucket_exhausted()  # one healthy slot left
+    t1 = staging.begin(ids)
+    t1.rows()
+    t1.consumer_failed()
+    assert t1.bucket_exhausted() and t0.bucket_exhausted()
+    staging.close()
