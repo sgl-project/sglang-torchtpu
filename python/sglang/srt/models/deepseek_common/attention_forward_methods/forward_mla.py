@@ -211,10 +211,18 @@ class DeepseekMLAForwardMixin:
             # Backend-level DCP (e.g. TPU pallas_tpu_mla_sparse): replicate Q
             # during prefill/extend where skipping Q all-gather saves ICI time,
             # but keep sharded Q during decode/verify where 8x weight reads are
-            # HBM-bandwidth bound.
+            # HBM-bandwidth bound, and never replicate when the active backend
+            # does not run DCP (e.g. MTP/NEXTN draft on non-DCP sparse MLA).
             if get_parallel().attn_dcp_size <= 1:
                 return False
-            return not (mode.is_decode() or mode.is_target_verify())
+            if getattr(get_attn_backend(), "_dcp", get_parallel().attn_dcp_size) <= 1:
+                return False
+            return not (
+                mode.is_decode()
+                or mode.is_target_verify()
+                or mode.is_draft_extend_v2()
+                or mode.is_idle()
+            )
         if self.dcp_size == 1:
             return False
         if mode.is_decode() or mode.is_target_verify():

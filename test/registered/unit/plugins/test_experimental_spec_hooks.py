@@ -645,6 +645,67 @@ class TestExperimentalSpecHooks(CustomTestCase):
         draws = torch.stack([draw(step)[0][1:] for step in range(16)])
         self.assertGreater(len(torch.unique(draws.view(16, -1), dim=0)), 1)
 
+    def test_mixed_window_block_draft_keeps_one_full_pool(self):
+        from sglang_tpu.experimental.speculative.block_draft_worker import (
+            TpuBlockDraftWorker,
+        )
+
+        def config(swa, full):
+            return SimpleNamespace(
+                is_hybrid_swa=True,
+                is_layer_types_hybrid_swa=False,
+                swa_attention_layer_ids=swa,
+                full_attention_layer_ids=full,
+            )
+
+        mixed = TpuBlockDraftWorker._draft_model_config(None, config([0, 1], [2]))
+        self.assertFalse(mixed.is_hybrid_swa or mixed.is_layer_types_hybrid_swa)
+        self.assertIsNone(mixed.swa_attention_layer_ids)
+        self.assertIsNone(mixed.full_attention_layer_ids)
+        window_only = TpuBlockDraftWorker._draft_model_config(None, config([0, 1], []))
+        self.assertTrue(window_only.is_hybrid_swa)
+        self.assertEqual(window_only.swa_attention_layer_ids, [0, 1])
+
+    def test_draft_without_fc_takes_the_raw_target_features(self):
+        from torch import nn
+
+        from sglang.srt.models.dflash import DFlashDraftModel
+        from sglang_tpu.compilation.spec_decode_compile_policy_dflash import (
+            DFlashSpecDecodeCompilePolicyMixin,
+        )
+
+        draft = DFlashDraftModel.__new__(DFlashDraftModel)
+        nn.Module.__init__(draft)
+        draft.fc, draft.num_context_features = None, 3
+        policy = SimpleNamespace(
+            model_runner=SimpleNamespace(model=draft), dflash_hidden_size=16
+        )
+        self.assertEqual(
+            DFlashSpecDecodeCompilePolicyMixin._infer_dflash_target_hidden_size(policy),
+            48,
+        )
+
+    def test_extend_seeds_each_request_from_its_last_prompt_row(self):
+        seeds = []
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker.device = "cpu"
+        worker._bucket_sizes = lambda: (4, 8)
+        worker._block_draft_worker = SimpleNamespace(
+            seed_draft_state=lambda **kwargs: seeds.append(kwargs)
+        )
+        batch = SimpleNamespace(
+            reqs=[None, None],
+            extend_lens=[3, 5],
+            req_pool_indices_cpu=torch.tensor([7, 2, 0]),
+        )
+        hidden = torch.zeros(16, 4)
+        worker._seed_after_extend(batch, hidden)
+        (seed,) = seeds
+        self.assertIs(seed["target_hidden"], hidden)
+        self.assertEqual(seed["stride"], 0)
+        self.assertEqual(seed["last_rows"].tolist(), [2, 7, 0, 0, 0, 0, 0, 0])
+        self.assertEqual(seed["req_pool_indices"].tolist(), [7, 2, 0, 0, 0, 0, 0, 0])
+
     def test_either_flag_enables_the_experimental_worker(self):
         from sglang_tpu.experimental import (
             is_experimental_mtp,
@@ -1262,7 +1323,9 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
         worker._all_drafts = {4: None}
         bucket = SimpleNamespace(
-            state=SimpleNamespace(seq_lens=torch.zeros(4), bonus_tokens=None),
+            state=SimpleNamespace(
+                seq_lens=torch.zeros(4), bonus_tokens=None, req_pool_indices=None
+            ),
             live_mask=None,
             temperatures=torch.ones(4),
             top_ks=torch.ones(4),
@@ -1827,6 +1890,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 calls: list[str] = []
                 worker = object.__new__(TpuBlockSpecWorker)
                 worker._sampled_drafts = True
+                worker._block_draft_worker = SimpleNamespace(seeds_draft_state=False)
                 worker._warmup_draft_block_inputs = lambda c=calls: c.append("block")
                 worker._warmup_draft_sampling = lambda c=calls: c.append("sampling")
                 worker._warmup_extend_draft_inputs = lambda c=calls: c.append("extend")

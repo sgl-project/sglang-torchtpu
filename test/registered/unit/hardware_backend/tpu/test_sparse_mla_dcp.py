@@ -772,6 +772,63 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             torch.tensor([0, 0, 0, 4, 4, 4, 8, 8, 8], dtype=torch.int32),
         )
 
+    def test_dcp_q_replicate_phase_skips_non_dcp_backend_and_draft_extend(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+            DeepseekMLAForwardMixin,
+        )
+
+        parallel = SimpleNamespace(dcp_replicate_q_proj=True, attn_dcp_size=8)
+        dcp_backend = SimpleNamespace(_dcp=8)
+        draft_backend = SimpleNamespace(_dcp=1)
+        attn = SimpleNamespace()
+
+        with (
+            patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.current_platform",
+                SimpleNamespace(runs_mla_dcp_in_model=lambda: False),
+            ),
+        ):
+            fn = DeepseekMLAForwardMixin.is_dcp_q_replicate_phase
+            # Target DCP backend replicates Q on EXTEND / MIXED only.
+            with patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_attn_backend",
+                return_value=dcp_backend,
+            ):
+                self.assertTrue(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+                )
+                self.assertTrue(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.MIXED))
+                )
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DRAFT_EXTEND_V2,
+                    ForwardMode.IDLE,
+                ):
+                    self.assertFalse(
+                        fn(attn, SimpleNamespace(forward_mode=mode)),
+                        msg=f"expected False for target {mode}",
+                    )
+            # Non-DCP draft backend (_dcp=1) never replicates Q, even on EXTEND.
+            with patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_attn_backend",
+                return_value=draft_backend,
+            ):
+                self.assertFalse(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+                )
+                self.assertFalse(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2))
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

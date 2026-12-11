@@ -418,6 +418,11 @@ class TpuEnvs:
     # TpuBlockSpecWorker's candidate acceptance by block verification (Sun et al.
     # 2024, Algorithm 2) instead of token-wise rejection; lossless either way.
     SGLANG_TPU_SPEC_BLOCK_VERIFICATION = EnvBool(False)
+    # TpuChainSpecWorker draft steps by running requests, "R:K,..." (from R running
+    # draft K; e.g. "1:7,5:3"); launch speculative_num_steps = largest K. Unset: fixed.
+    SGLANG_TPU_SPEC_STEPS_BY_RUNNING = EnvStr(None)
+    # SGLANG_SIMULATE_ACC_LEN per draft-step count of that schedule, "K:AL,...".
+    SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS = EnvStr(None)
     # PD on the experimental spec worker: the prefill ships the target's draft-input
     # hidden states (pd_hidden_pool.py) and the decode builds the draft KV and carry,
     # instead of the prefill running the draft over the prompt.
@@ -487,6 +492,9 @@ class TpuEnvs:
     # same set of indices, but their order (and so the sparse-MLA summation order
     # downstream) can differ from the partitioned path.
     SGLANG_TPU_SCTOPK_SHORT_ROWS = EnvBool(True)
+    # SparseCore top-k: rows longer than one slice scan the narrowest long-row
+    # bucket that holds the longest row, not the full padded width. Same selection.
+    SGLANG_TPU_SCTOPK_LONG_ROWS = EnvBool(True)
     # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).

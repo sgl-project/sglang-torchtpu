@@ -9,7 +9,7 @@ and per-token sink) -> attention-output sconv -> Block AttnRes -> RMSNorm -> MoE
 Attention runs on the RPA v3 Pallas kernel with its relative-bias and
 per-token-sink inputs; short convolutions run on the TPU sconv backend; experts
 run through FusedMoE with the checkpoint's per-layer NVFP4 / MXFP8 precision
-(quant.py). Vision and the MTP draft are not served.
+(quant.py). The bundled MTP draft is mtp.py; vision is not served.
 """
 
 from __future__ import annotations
@@ -668,6 +668,9 @@ class Inkling2TextModel(nn.Module):
             pre_affine=config.final_norm_pre_affine,
             out_dtype=torch.bfloat16,
         )
+        # Draft features: the residual partial entering each listed layer, then the
+        # final-norm hidden (the sentinel num_hidden_layers).
+        self.layers_to_capture: list[int] = []
 
     def embed(self, input_ids):
         return self.embed_norm(self.embed_tokens(input_ids))
@@ -675,9 +678,15 @@ class Inkling2TextModel(nn.Module):
     def forward(self, input_ids, positions, forward_batch, input_embeds=None):
         hidden = self.embed(input_ids) if input_embeds is None else input_embeds
         state = _AttnResState(self.attn_res, hidden)
-        for layer in self.layers:
+        captures = []
+        for i, layer in enumerate(self.layers):
+            if i in self.layers_to_capture:
+                captures.append(state.partial.to(torch.bfloat16))
             layer(state, positions, forward_batch)
-        return self.norm(state.output())
+        hidden = self.norm(state.output())
+        if not self.layers_to_capture:
+            return hidden
+        return hidden, [*captures, hidden]
 
 
 class _NormalizedEmbedding(nn.Module):
@@ -757,11 +766,30 @@ class Inkling2ForConditionalGeneration(nn.Module):
     def get_attention_sliding_window_size(self) -> int:
         return self.text_config.sliding_window_size - 1
 
+    def set_dspark_layers_to_capture(self, layer_ids: list[int]) -> None:
+        num_layers = len(self.llm.layers)
+        if (
+            not layer_ids
+            or layer_ids != sorted(set(layer_ids))
+            or layer_ids[0] < 0
+            or layer_ids[-1] != num_layers
+        ):
+            raise ValueError(
+                "Inkling2 draft feature layers must be sorted, unique, and end "
+                f"with {num_layers}, the post-final-norm hidden state"
+            )
+        self.llm.layers_to_capture = list(layer_ids)
+
     def _forward_text(
         self, input_ids, positions, forward_batch: ForwardBatch, input_embeds=None
     ):
         hidden = self.llm(input_ids, positions, forward_batch, input_embeds)
-        return self.logits_processor(input_ids, hidden, self.lm_head, forward_batch)
+        aux = None
+        if self.llm.layers_to_capture:
+            hidden, aux = hidden
+        return self.logits_processor(
+            input_ids, hidden, self.lm_head, forward_batch, aux_hidden_states=aux
+        )
 
     @torch.no_grad()
     def forward(

@@ -44,7 +44,7 @@ For how to launch the image, see [Install → Method 3: Using Docker](../../../d
 
 </Accordion>
 
-Pick your hardware to generate the launch command. Each platform ships a **Balanced** recipe (plain decode) and a **DSpark** recipe (speculative decoding on the bundled MTP draft head). Both serve the full 1M-token context.
+Pick your hardware to generate the launch command. Each GPU platform ships a **Balanced** recipe (plain decode) and a **DSpark** recipe (speculative decoding on the bundled MTP draft head); TPU7x ships the DSpark recipe only. Both serve the full 1M-token context.
 
 Every recipe enables the `inkling` reasoning parser and the `inkling2` tool-call parser.
 
@@ -95,10 +95,10 @@ import { Playground } from "/src/snippets/_playground.jsx";
 Inkling-2-Small runs on a 4-chip TPU7x slice (one host, 8 TensorCores) as one TP8 · EP8 engine through [SGLang-TorchTPU](https://github.com/sgl-project/sglang-torchtpu). Run its recipe from the repository root:
 
 ```bash Command
-python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server.py
+python3 -m benchmark.tpu.launch_server --config recipe/configs/inkling2/server_dspark.py
 ```
 
-Prefix caching is supported for Inkling-2-Small on TPU7x; KV offloading is not supported yet. Tool calls use the `inkling2` parser.
+The recipe serves DSpark on the bundled MTP head (8 verify tokens per step). It runs with the prefix cache off and the grammar backend off: DSpark is not validated with the prefix cache yet, and grammar-constrained requests are not supported with speculative decoding on TPU7x. KV offloading is not supported yet. Tool calls use the `inkling2` parser.
 
 ## 4. Advanced Usage
 
