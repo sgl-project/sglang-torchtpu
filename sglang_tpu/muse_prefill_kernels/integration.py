@@ -2264,7 +2264,7 @@ def _ops(
                         return ("large_mc", mc_u, None)
                 if _supports_xor_a2a_gate_wo_ck(c_k):
                     return "xor1"
-                if c_k <= 2048 and c_k % 128 == 0:
+                if c_k < 3072 and c_k % 128 == 0:
                     return None
                 _, _, mc_u, ck_p = min(
                     (

@@ -5844,8 +5844,11 @@ def test_w50_v10sp_compact_2d_a3_norm_fp8_and_ck3072_wiring():
                 try:
                     with jax._src.config.export_ignore_forward_compatibility(True):
                         m_a3 = fn_a3.exported(*ja3).mlir_module()
-                    assert "pallas_ulysses_norm_fp8" not in m_a3
-                    assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_v}_bn8192" in m_a3
+                    if ck_v == 1024:
+                        assert "pallas_ulysses_wo_p1024_k8192_bn1024" in m_a3
+                    else:
+                        assert "pallas_ulysses_norm_fp8" not in m_a3
+                        assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_v}_bn8192" in m_a3
                 except ValueError as exc:
                     # pre-glue-w50 sits atop cand_w9_61 (bridges-w48 max_ck=2048); bridges-w49+ unlocks TP=16 c_k=3072.
                     if not (tp_sz == 16 and ck_v == 3072 and "got 3072" in str(exc)):
@@ -13157,6 +13160,149 @@ def test_w85_sc_gather_divisors_1pass_pair_and_a3_mid_unfused():
         np.testing.assert_array_equal(
             np.asarray(jax.lax.bitcast_convert_type(cand_o, jnp.uint16)),
             np.asarray(jax.lax.bitcast_convert_type(ref_o, jnp.uint16)),
+        )
+
+    integration._build_entry_op.cache_clear()
+    integration._ops.cache_clear()
+
+
+def test_w86_sc_xla_non_sc_unit_and_a3_unfused_2176_2944():
+    """Verify w86 non-sc_unit XLA gather fallback and A3 2176..2944 128-aligned unfused routing."""
+    from unittest import mock
+    import jax
+    from jax.experimental import topologies
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    for tp_sz, topo_name, sq_h, q_cols in (
+        (8, "tpu7x=2x2x1", 2, 1024),
+        (16, "tpu7x=2x2x2", 1, 512),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        h_col = 8192 // tp_sz
+        integration._build_entry_op.cache_clear()
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            fn_e = integration._build_entry_op(201000, True, async_a2a=True, stream_bf16=True)._init_fn
+            for t_tot, exp_sc in (
+                (4096, True),
+                (4352, False),
+                (4864, False),
+                (8448, False),
+                (8704, True),
+                (12544, False),
+                (16640, False),
+            ):
+                je = _jax_placeholders(
+                    (
+                        torch.empty((t_tot,), dtype=torch.int32),
+                        torch.empty((202048, h_col), dtype=torch.bfloat16),
+                    ),
+                    mesh=fn_e.mesh,
+                    partition_specs=fn_e.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_e = fn_e.exported(*je).mlir_module()
+                assert ("sc_gather_p2_" in m_e) is exp_sc, (tp_sz, t_tot, exp_sc)
+
+            fn_ro = integration._build_rope_own_op(tp_sz)._init_fn
+            for t_pos, exp_ro in (
+                (1024, True),
+                (1280, False),
+                (1536, True),
+                (1792, False),
+                (2304, False),
+                (2816, False),
+                (3072, True),
+            ):
+                jro = _jax_placeholders(
+                    (
+                        torch.empty((t_pos,), dtype=torch.int32),
+                        torch.empty((131072, 128), dtype=torch.float32),
+                    ),
+                    mesh=fn_ro.mesh,
+                    partition_specs=fn_ro.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_ro = fn_ro.exported(*jro).mlir_module()
+                assert ("sc_gather_p1_" in m_ro) is exp_ro, (tp_sz, t_pos, exp_ro)
+
+            ops_u = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                l61_prune=True,
+            )
+            fn_a3 = ops_u.a3_ulysses_full._init_fn
+            f8_t = torch.float8_e4m3fn
+            for ck_v, exp_k in (
+                (2176, "pallas_ulysses_wo_p2176_k8192_bn1024"),
+                (2240, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2240_bn8192"),
+                (2432, "pallas_ulysses_wo_p2432_k8192_bn1024"),
+                (2496, "pallas_ulysses_xor_a2a_gate_wo_mc416_ck2496_bn8192"),
+                (2560, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck2560_bn8192"),
+                (2688, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2688_bn8192"),
+                (2944, "pallas_ulysses_wo_p2944_k8192_bn1024"),
+                (3072, "pallas_ulysses_xor_a2a_gate_wo_ck3072_bn8192"),
+                (3200, "pallas_ulysses_xor_a2a_gate_wo_mc320_ck3200_bn8192"),
+                (3456, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck3456_bn8192"),
+                (3712, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck3840_bn8192"),
+            ):
+                ja3 = _jax_placeholders(
+                    (
+                        torch.empty((tp_sz * ck_v, q_cols), dtype=f8_t),
+                        torch.empty((ck_v, 8192), dtype=torch.bfloat16),
+                        torch.empty((8192, 8192), dtype=f8_t),
+                        torch.empty((1, 8192), dtype=torch.float32),
+                    ),
+                    mesh=fn_a3.mesh,
+                    partition_specs=fn_a3.input_partition_specs,
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    m_a3 = fn_a3.exported(*ja3).mlir_module()
+                assert exp_k in m_a3, (tp_sz, ck_v, exp_k)
+
+    rng = np.random.default_rng(8601)
+    with (
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        tpu_info_for_cpu_export(),
+        jax.default_device(jax.devices("cpu")[0]),
+    ):
+        tbl = jnp.asarray((rng.standard_normal((256, 128)) * 0.25).astype(np.float32), jnp.bfloat16)
+        idx = jnp.asarray(rng.integers(0, 256, size=(1280,), dtype=np.int32))
+        got = jax.block_until_ready(entry_exit._sc_gather_2d(tbl, idx, col_chunk_size=128))
+        ref = jax.block_until_ready(tbl[idx])
+        np.testing.assert_array_equal(
+            np.asarray(jax.lax.bitcast_convert_type(got, jnp.uint16)),
+            np.asarray(jax.lax.bitcast_convert_type(ref, jnp.uint16)),
         )
 
     integration._build_entry_op.cache_clear()

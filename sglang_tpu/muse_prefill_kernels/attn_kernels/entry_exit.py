@@ -1206,17 +1206,15 @@ def _sc_gather_2d(
     num_lanes = sc_info.num_lanes
     num_cores = sc_info.num_cores * sc_info.num_subcores
     sc_unit = num_lanes * num_cores
+    if out_size % sc_unit != 0:
+        return table[indices]
     eff_streams = min(num_streams, max(1, out_size // sc_unit))
     eff_subchunks = num_row_subchunks
     while eff_subchunks > eff_streams and (sc_unit * eff_subchunks > out_size):
         eff_subchunks //= 2
     if eff_subchunks % eff_streams != 0:
         eff_subchunks = eff_streams
-    if (
-        out_size >= sc_unit
-        and out_size % sc_unit == 0
-        and out_size % (sc_unit * eff_subchunks) != 0
-    ):
+    if out_size % (sc_unit * eff_subchunks) != 0:
         exact_r = next(
             (
                 r
