@@ -401,14 +401,43 @@ def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> No
         return
 
     def node_write_horizon(node_ids) -> Optional[float]:
-        """Latest write horizon of the nodes a backup copies; None when unknown."""
-        try:
-            return max(core.node_by_id(node_id).write_horizon for node_id in node_ids)
-        except (KeyError, ValueError, AttributeError):
-            return None
+        return backup_write_horizon(core, tree_cache, node_ids)
 
     controller.node_write_horizon = node_write_horizon
     logger.info("HiCache backups past the write horizon are issued unfenced.")
+
+
+def backup_write_horizon(core, tree_cache, node_ids) -> Optional[float]:
+    """Latest write horizon over every node whose device pages a queued backup of
+    ``node_ids`` reads, or None (defer) when any of them is unknown.
+
+    A backup operation names only the node it acks, but it also copies the
+    device-only window slices of that node's ancestors within one sliding window
+    (``SWAComponent._collect_unbacked_swa_nodes``), and an ancestor can be written
+    by a running forward while the node is not: an insert through the ancestor to
+    a sibling branch adopts the request's fresh pages into it
+    (``_recover_from_incoming``, ``_unevict_node_on_insert``) and stamps the
+    insert's root path, which the old sibling is not on. The nodes read are the
+    ack's publish set, recorded when the backup was queued and kept current
+    across node splits; an ack without one is not understood and defers."""
+    receipts = getattr(tree_cache, "ongoing_write_through", None)
+    if receipts is None:
+        return None
+    horizon: Optional[float] = None
+    for node_id in node_ids:
+        receipt = receipts.get(node_id)
+        if receipt is None:
+            return None
+        for read_id in (node_id, *receipt.publish_node_ids):
+            try:
+                stamp = core.node_by_id(read_id).write_horizon
+            except (KeyError, AttributeError):
+                return None
+            if stamp is None:
+                return None
+            if horizon is None or stamp > horizon:
+                horizon = stamp
+    return horizon
 
 
 def deferred_dma_read(
