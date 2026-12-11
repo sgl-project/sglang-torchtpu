@@ -540,7 +540,7 @@ class TestLingBotVideoMoEOnTpu(CustomTestCase):
         from sglang_tpu.env_override import apply_tpu_env_overrides
 
         apply_tpu_env_overrides()
-        import torch_tpu._internal.compile  # noqa: F401
+        import torch_tpu  # noqa: F401
 
         torch.zeros(1, device="tpu").cpu()
 
