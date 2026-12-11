@@ -104,6 +104,7 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     per_head = []
     full_kinds = list(getattr(groups, "full_kinds", ()))
     full_shards = list(getattr(groups, "full_shards", ()))
+    full_stripes = list(getattr(groups, "full_stripes", ()))
     full_ring = list(getattr(groups, "full_ring", ()))
     for kind, tensors, layer_ids, num_draft, num_hidden, kinds in (
         (
@@ -139,6 +140,10 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
                 pools[-1]["shards"] = int(full_shards[index])
+            if kind == "fa" and full_stripes and full_stripes[index] > 1:
+                # This rank holds whole pages striped by DCP rank; tpu-sync does
+                # not read it.
+                pools[-1]["stripes"] = int(full_stripes[index])
             if kind == "fa" and full_ring and full_ring[index]:
                 # Blocks are ring pages by request slot, not page ids.
                 pools[-1]["ring_pages"] = int(full_ring[index])
@@ -1149,21 +1154,30 @@ class RaidenPoolTransfer:
         """Maximum pages per transfer part so one transfer stays within
         tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks).
         Returns 0 if consumer metadata has not arrived yet."""
-        if self.max_transfer_pages > 0:
-            return self.max_transfer_pages
         replies = self.replies.get(room)
-        if not replies:
-            return 0
-        dst_attn_tp = max(
-            (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
-            default=1,
+        max_stripe = (
+            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
+            if replies
+            else 1
         )
-        pool_count = max(
-            (int(meta.get("pool_count") or 0) for meta in replies.values()),
-            default=0,
-        ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
-        copies_per_page = max(1, pool_count * dst_attn_tp)
-        return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        if self.max_transfer_pages > 0:
+            cap = self.max_transfer_pages
+        else:
+            if not replies:
+                return 0
+            dst_attn_tp = max(
+                (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
+                default=1,
+            )
+            pool_count = max(
+                (int(meta.get("pool_count") or 0) for meta in replies.values()),
+                default=0,
+            ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
+            copies_per_page = max(1, pool_count * dst_attn_tp)
+            cap = max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        if max_stripe > 1:
+            cap = max(max_stripe, (cap // max_stripe) * max_stripe)
+        return cap
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
@@ -1195,10 +1209,16 @@ class RaidenPoolTransfer:
         if not prefix_len:
             return 0
         page_tokens = self.manager.kv_args.page_size
-        if prefix_len % page_tokens:
+        max_stripe = (
+            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
+            if self.replies.get(room)
+            else 1
+        )
+        align_tokens = page_tokens * max_stripe
+        if prefix_len % align_tokens:
             raise ValueError(
                 f"Raiden pipeline room {room}: the decode's prefix of {prefix_len} "
-                f"tokens does not end on a page of {page_tokens}"
+                f"tokens does not end on a page of {align_tokens}"
             )
         if (
             self.early_parts
@@ -1261,6 +1281,15 @@ class RaidenPoolTransfer:
             if pool.get("shards", 1) > 1
         }
 
+    def _page_stripes(self) -> dict:
+        """``{pool kind: dcp_size}`` for this worker's pools whose whole pages
+        are striped across DCP ranks."""
+        return {
+            pool_kind(pool["tag"]): int(pool["stripes"])
+            for pool in self.pools
+            if pool.get("stripes", 1) > 1
+        }
+
     def _dst_ring(self, room) -> bool:
         """Whether the room's consumers keep the last page of the last-page
         pools in a ring, so that it moves as the transfer's ring half
@@ -1291,6 +1320,17 @@ class RaidenPoolTransfer:
             )
         return json.loads(splits.pop())
 
+    def _dst_page_stripes(self, room) -> dict:
+        stripes = {
+            json.dumps(meta.get("page_stripes", {}), sort_keys=True)
+            for meta in self.replies[room].values()
+        }
+        if len(stripes) != 1:
+            raise ValueError(
+                "Raiden pipeline consumers of one request disagree on page stripes"
+            )
+        return json.loads(stripes.pop())
+
     def _register_blocks(
         self,
         room,
@@ -1300,6 +1340,7 @@ class RaidenPoolTransfer:
         full: list[int],
         side: list[int],
         with_side: bool,
+        start: int = 0,
     ) -> bool:
         """Register one transfer's pages, sliced for the consumer's attention
         TP, and with ``with_side`` its twin over the second engine's blocks
@@ -1323,6 +1364,8 @@ class RaidenPoolTransfer:
                     with_swa=with_side,
                     stripe=self.stripe,
                     page_shards=self._dst_page_shards(room),
+                    page_stripes=self._dst_page_stripes(room),
+                    start=start,
                 )
                 if not self._owns_pages(full):
                     # A share without a page registers nothing: the controller
@@ -1445,6 +1488,7 @@ class RaidenPoolTransfer:
                 full=part["full"],
                 side=[],
                 with_side=False,
+                start=part["start"],
             ):
                 return
             part["registered"] = True
@@ -1547,6 +1591,7 @@ class RaidenPoolTransfer:
                 full=full,
                 side=entry["side"],
                 with_side=True,
+                start=entry["start"],
             ):
                 return
             entry["registered"] = True
@@ -1777,6 +1822,7 @@ class RaidenPoolTransfer:
                 full=item["full"],
                 side=item["side"],
                 with_side=True,
+                start=item["start"],
             ):
                 self.retired.add(room)
                 return
@@ -1839,11 +1885,13 @@ class RaidenPoolTransfer:
                 len(full),
             )
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
+        page_stripes = self._page_stripes()
         consumer = json.dumps(
             dict(
                 attn_tp_size=mgr.attn_tp_size,
                 attn_tp_rank=mgr.attn_tp_rank,
                 page_shards=self._page_shards(),
+                **(dict(page_stripes=page_stripes) if page_stripes else {}),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
                 **pool_ring_engine.consumer_fields(self),

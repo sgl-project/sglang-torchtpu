@@ -98,6 +98,9 @@ class RaidenKVCacheGroups:
     # Ranks that split each page of a full tensor (split sparse-MLA pool,
     # TpuSplitMLATokenToKVPool.transfer_page_shards); empty when none does.
     full_shards: List[int] = field(default_factory=list)
+    # DCP ranks that stripe whole pages of a full tensor (split sparse-MLA pool,
+    # TpuSplitMLATokenToKVPool.transfer_page_stripes); empty when none does.
+    full_stripes: List[int] = field(default_factory=list)
     # Ring pages per request slot of each full tensor kept in a per-request
     # ring (TpuSplitMLATokenToKVPool.transfer_ring_entries), else 0; empty
     # when none is.
@@ -306,6 +309,9 @@ def get_raiden_kv_caches(
                 full_shards=[
                     split_pool.transfer_page_shards(kind) for kind, _, _ in entries
                 ],
+                full_stripes=[
+                    split_pool.transfer_page_stripes(kind) for kind, _, _ in entries
+                ],
                 full_ring=[
                     0 if index < len(paged) else split_pool.raw_ring_pages_cnt
                     for index in range(len(entries))
@@ -369,6 +375,7 @@ def get_raiden_kv_caches(
     full_ids, swa_ids = list(groups.full_layer_ids), list(groups.swa_layer_ids)
     full_kinds = list(groups.full_kinds) or [""] * len(full)
     full_shards = list(groups.full_shards) or [1] * len(full)
+    full_stripes = list(groups.full_stripes) or [1] * len(full)
     full_ring = list(groups.full_ring) or [0] * len(full)
     seq_along_lane = _is_seq_along_lane_pool(pool)
     num_draft_full = num_draft_swa = num_hidden_full = 0
@@ -400,6 +407,7 @@ def get_raiden_kv_caches(
             swa_ids.extend(draft_groups.swa_layer_ids)
             full_kinds.extend(draft_groups.full_kinds or [""] * num_draft_full)
             full_shards.extend(draft_groups.full_shards or [1] * num_draft_full)
+            full_stripes.extend(draft_groups.full_stripes or [1] * num_draft_full)
             full_ring.extend(draft_groups.full_ring or [0] * num_draft_full)
         full_draft_pool = getattr(draft_pool, "full_kv_pool", draft_pool)
         swa_draft_pool = getattr(draft_pool, "swa_kv_pool", draft_pool)
@@ -412,6 +420,7 @@ def get_raiden_kv_caches(
         full_ids.append(0)
         full_kinds.append("")
         full_shards.append(1)
+        full_stripes.append(1)
         full_ring.append(0)
         num_hidden_full = 1
 
@@ -480,6 +489,7 @@ def get_raiden_kv_caches(
         swa_layer_ids=swa_ids,
         full_kinds=full_kinds if any(full_kinds) else [],
         full_shards=full_shards if any(n > 1 for n in full_shards) else [],
+        full_stripes=full_stripes if any(n > 1 for n in full_stripes) else [],
         full_ring=full_ring if any(full_ring) else [],
         num_draft_full=num_draft_full,
         num_draft_swa=num_draft_swa,

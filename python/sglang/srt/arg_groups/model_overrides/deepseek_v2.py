@@ -23,13 +23,13 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     platform = get_platform()
     if cfg.enable_hierarchical_cache and not platform.is_hip:
         raise ValueError("DSA DCP supports HiCache only on ROCm.")
-    if cfg.disaggregation_mode != "null" and not platform.is_npu:
+    if cfg.disaggregation_mode != "null" and not (platform.is_npu or platform.is_tpu):
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # NPU and TPU have their own DSA DCP attention paths; these split backends are CUDA/ROCm.
     overrides = {}
-    if not platform.is_npu:
+    if not (platform.is_npu or platform.is_tpu):
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {

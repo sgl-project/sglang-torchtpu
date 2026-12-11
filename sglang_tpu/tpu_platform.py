@@ -1090,11 +1090,27 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--dcp-size == --attn-cp-size)."
         )
     if cfg.disaggregation_mode != "null":
-        raise ValueError(
-            "--disaggregation-mode is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.disaggregation_mode!r})."
+        from sglang_tpu.envs import envs as tpu_envs
+
+        sharded_index_pd = (
+            cfg.disaggregation_mode == "decode"
+            and cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+            and cfg.disaggregation_transfer_backend == "raiden"
+            and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
         )
+        if not sharded_index_pd:
+            raise ValueError(
+                "--disaggregation-mode with --decode-context-parallel-size > 1 "
+                "on TPU requires --disaggregation-mode decode, "
+                f"--attention-backend {_DCP_SPARSE_MLA_BACKEND}, "
+                "--disaggregation-transfer-backend raiden, "
+                "SGLANG_RAIDEN_PIPELINE_TRANSFER=1, and "
+                "SGLANG_TPU_DCP_SHARDED_INDEX=1 "
+                f"(got mode={cfg.disaggregation_mode!r}, "
+                f"backend={cfg.attention_backend!r}, "
+                f"transfer={cfg.disaggregation_transfer_backend!r})."
+            )
     if cfg.enable_hierarchical_cache:
         raise ValueError(
             "--enable-hierarchical-cache is not supported with "

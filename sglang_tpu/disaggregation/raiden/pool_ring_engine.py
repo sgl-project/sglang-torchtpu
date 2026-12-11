@@ -330,7 +330,10 @@ def destination(
     holds none of those pages, as for a last page kept among the pages
     (pool_spans.part_destination_blocks)."""
     link = transfer.ring
-    if link is None or not list(request.full)[start : start + count]:
+    stripes = max((int(p.get("stripes", 1)) for p in transfer.pools), default=1)
+    stripe_start = start // stripes
+    stripe_end = (start + count + stripes - 1) // stripes
+    if link is None or not list(request.full)[stripe_start:stripe_end]:
         return None
     tags = [tag for tag in link.tags if only_tags is None or tag in only_tags]
     if not tags:

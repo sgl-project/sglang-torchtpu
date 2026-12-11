@@ -245,15 +245,71 @@ def fanout_spans(
     swa: list[int],
     dst_attn_tp: int,
     page_shards: dict | None = None,
+    page_stripes: dict | None = None,
+    start: int = 0,
 ) -> list[Any]:
     """Pages of pools without a kv-head axis, for every rank of a
     ``dst_attn_tp``-wide consumer: each rank holds every such page, or for a
-    kind in ``page_shards`` (ranks per split) its share, the byte range
-    ``rank % ranks`` of the page's ``ranks`` equal parts."""
+    kind in ``page_shards`` (ranks per split) its share, or for a kind in
+    ``page_stripes`` (DCP size) whole pages striped round-robin by page index
+    across ranks ``rank % stripes``."""
     result = []
     for pool in pools:
         blocks = swa if is_swa_pool(pool["tag"]) else full
-        shards = (page_shards or {}).get(pool_kind(pool["tag"]), 1)
+        kind = pool_kind(pool["tag"])
+        shards = (page_shards or {}).get(kind, 1)
+        stripes = (page_stripes or {}).get(kind, 1)
+        if stripes > 1:
+            if shards > 1:
+                raise ValueError(
+                    f"Pool {pool['tag']} cannot set both page_shards ({shards}) "
+                    f"and page_stripes ({stripes})"
+                )
+            if dst_attn_tp % stripes:
+                raise ValueError(
+                    f"Raiden page-striped pool {pool['tag']} (stripes={stripes}) "
+                    f"requires dst_attn_tp ({dst_attn_tp}) divisible by stripes"
+                )
+            if start % stripes:
+                raise ValueError(
+                    f"Raiden page-striped transfer of {pool['tag']} requires "
+                    f"stripe-aligned start (start={start}, stripes={stripes})"
+                )
+            stride = pool["block_stride_bytes"]
+            num_stripes = (len(blocks) + stripes - 1) // stripes
+            spans = []
+            for rank in range(dst_attn_tp):
+                dcp_rank = rank % stripes
+                for s in range(num_stripes):
+                    src_index = s * stripes + dcp_rank
+                    if src_index >= len(blocks):
+                        # Partial tail stripe: unused rank slots still need uniform
+                        # coverage for tpu-sync's ValidateSpanCoverage; fill with the
+                        # last real page (never read by decode before being overwritten).
+                        src_index = len(blocks) - 1
+                    spans.append(
+                        SimpleNamespace(
+                            src_block_ordinal=src_index,
+                            src_offset_bytes=0,
+                            dst_block_index=0,
+                            dst_offset_bytes=s * stride,
+                            size_bytes=stride,
+                            src_stride_bytes=0,
+                            dst_stride_bytes=0,
+                            count=1,
+                            dst_unit_ordinal=rank,
+                        )
+                    )
+            result.append(
+                SimpleNamespace(
+                    tag=pool["tag"],
+                    block_ids=list(blocks),
+                    declared_bytes=len(spans) * stride,
+                    dst_space_version=1,
+                    spans=spans,
+                )
+            )
+            continue
         if pool["block_stride_bytes"] % shards:
             raise ValueError(f"A page of {pool['tag']} does not split {shards} ways")
         stride = pool["block_stride_bytes"] // shards
@@ -547,6 +603,8 @@ def part_spans(
     with_swa: bool,
     stripe: tuple[int, int] | None = None,
     page_shards: dict | None = None,
+    page_stripes: dict | None = None,
+    start: int = 0,
 ) -> list[Any]:
     """Spans of one transfer over the full-attention pools and, when with_swa
     (a closing transfer, which holds the request's last page), the
@@ -578,6 +636,8 @@ def part_spans(
             swa,
             dst_attn_tp,
             page_shards,
+            page_stripes,
+            start=start,
         )
         + (
             head_slice_spans(
@@ -618,8 +678,12 @@ def part_destination_blocks(
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
             continue
+        stripes = int(pool.get("stripes", 1))
         if is_last_page_pool(pool["tag"]):
-            local = list(full)[start : start + count]
+            if stripes > 1:
+                local = list(full)[start // stripes : (start + count + stripes - 1) // stripes]
+            else:
+                local = list(full)[start : start + count]
             if last_page and local:
                 tags.append(pool["tag"])
                 blocks.append(int(local[-1]))
@@ -631,6 +695,11 @@ def part_destination_blocks(
             continue
         if is_swa:
             local, remote_count = list(swa)[:source_swa_count], source_swa_count
+        elif stripes > 1:
+            stripe_start = start // stripes
+            stripe_count = (count + stripes - 1) // stripes
+            local = list(full)[stripe_start : stripe_start + stripe_count]
+            remote_count = stripe_count
         else:
             local, remote_count = list(full)[start : start + count], count
         if not local:
