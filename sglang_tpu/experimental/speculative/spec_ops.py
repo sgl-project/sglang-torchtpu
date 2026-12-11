@@ -16,6 +16,7 @@ from sglang.srt.compilation.compiled_op import compiled_op
 from sglang_tpu.dflash_utils_tpu import select_dflash_verify_cache_locs_tpu
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
+    BlockStep,
     DraftBlockInputs,
     VerifyRows,
     map_carry,
@@ -171,16 +172,12 @@ def pad_state_rows(
     )
 
 
-@compiled_op()
-def select_verify_rows(
+def _select_rows(
     verify_cache_candidates: torch.Tensor,
     committed_lens: torch.Tensor,
     seq_lens: torch.Tensor,
-    num_rows: int | None = None,
+    num_rows: int,
 ) -> VerifyRows:
-    """Select active rows; the worker warms its capacity/width combinations."""
-    if num_rows is None:
-        num_rows = verify_cache_candidates.shape[1] // 2
     cache_locs = select_dflash_verify_cache_locs_tpu(
         verify_cache_candidates, seq_lens, committed_lens, num_rows
     )
@@ -191,6 +188,69 @@ def select_verify_rows(
         cache_locs=cache_locs,
         flat_positions=positions.reshape(-1),
         flat_cache_locs=cache_locs.reshape(-1),
+    )
+
+
+@compiled_op()
+def select_verify_rows(
+    verify_cache_candidates: torch.Tensor,
+    committed_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
+    num_rows: int | None = None,
+) -> VerifyRows:
+    """Select active rows; the worker warms its capacity/width combinations."""
+    if num_rows is None:
+        num_rows = verify_cache_candidates.shape[1] // 2
+    return _select_rows(verify_cache_candidates, committed_lens, seq_lens, num_rows)
+
+
+def _window_rows(
+    window: torch.Tensor, window_maps: int, seq_lens: torch.Tensor, num_rows: int
+) -> tuple[VerifyRows, ...]:
+    """Active rows of each slot map packed in TpuSpecVerifyInput.window."""
+    span = (window.shape[1] - 1) // window_maps
+    committed_lens = window[:, -1]
+    return tuple(
+        _select_rows(
+            window[:, i * span : (i + 1) * span], committed_lens, seq_lens, num_rows
+        )
+        for i in range(window_maps)
+    )
+
+
+@compiled_op()
+def select_window_rows(
+    window: torch.Tensor, window_maps: int, seq_lens: torch.Tensor, num_rows: int
+) -> tuple[VerifyRows, ...]:
+    """select_verify_rows over every map of the packed window in one program."""
+    return _window_rows(window, window_maps, seq_lens, num_rows)
+
+
+@compiled_op()
+def select_block_step(
+    window: torch.Tensor,
+    window_maps: int,
+    seq_lens: torch.Tensor,
+    num_rows: int,
+    bonus_tokens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+) -> BlockStep:
+    """A block-draft step's verify rows per map, draft inputs and RPA kv lengths, one program.
+
+    Fuses select_window_rows with build_draft_block_inputs on map 0's rows.
+    """
+    rows = _window_rows(window, window_maps, seq_lens, num_rows)
+    inputs = _draft_block_inputs(
+        bonus_tokens, rows[0], seq_lens, live_mask, mask_token_id, width
+    )
+    return BlockStep(
+        rows=rows,
+        draft_inputs=inputs,
+        # TARGET_VERIFY RPA attends seq_lens + the forward's query width.
+        draft_kv_lens=(inputs.seq_lens + width).to(torch.int32),
+        verify_kv_lens=(seq_lens + num_rows).to(torch.int32),
     )
 
 
@@ -221,6 +281,19 @@ def build_draft_block_inputs(
 
     Model config sets width and mask_token_id, so the owning worker warms this op.
     """
+    return _draft_block_inputs(
+        bonus_tokens, rows, seq_lens, live_mask, mask_token_id, width
+    )
+
+
+def _draft_block_inputs(
+    bonus_tokens: torch.Tensor,
+    rows: VerifyRows,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    mask_token_id: int,
+    width: int,
+) -> DraftBlockInputs:
     pbs = bonus_tokens.shape[0]
     mask_tokens = torch.full(
         (pbs, width - 1),
@@ -692,32 +765,58 @@ def simulated_real_draft_accept_inputs(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token: forced accept length, real tokens.
 
-    Follows the upstream spec_utils rule: the accepted rows commit the draft's own tokens
-    and the bonus is the target's token at the first unaccepted row. Eager on purpose: the
-    outputs feed finalize_accept, whose programs warmup already builds per bucket.
-
-    Args:
-        target_argmax: [bs, N + 1] the target's greedy token id at each verify row.
-        draft_tokens: [bs, N] the draft tokens verified this step; sets the bonus dtype.
-        num_correct_drafts: [bs] forced number of accepted drafts, from the simulated
-            accept-length sampler.
-        num_verify_drafts: [bs] drafts each request can verify this step; caps
-            num_correct_drafts.
-
-    Returns:
-        num_correct_drafts clamped to num_verify_drafts, and the [bs] bonus tokens
-        (target_argmax at that row, in draft_tokens' dtype).
+    Upstream spec_utils rule: accepted rows commit the draft's own tokens and the bonus is
+    the target's token at the first unaccepted row. Traced inside the accept_simulated_real
+    steps, so serving runs no eager op for it.
     """
-    bs = draft_tokens.shape[0]
     num_correct = torch.minimum(
         num_correct_drafts, num_verify_drafts.to(num_correct_drafts.dtype)
     )
-    bonus = torch.gather(
-        target_argmax.to(draft_tokens.dtype),
-        1,
-        num_correct.reshape(bs, 1).to(torch.int64),
-    ).reshape(bs)
-    return num_correct, bonus
+    # int32 one-hot pick: no advanced-index gather, int64 lanes are emulated on TPU.
+    bonus = pick(target_argmax.to(torch.int32), num_correct.to(torch.int32))
+    return num_correct, bonus.to(draft_tokens.dtype)
+
+
+@compiled_op()
+def accept_simulated_real_top_k_step(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """real-draft-token accept on the verify's top-k ids; the worker warms it."""
+    bs, n = draft_tokens.shape
+    target_argmax = top_ids[:, 0].view(bs, n + 1)
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        target_argmax, draft_tokens, num_correct_drafts, num_verify_drafts
+    )
+    # Committed drafts are sampled off rng_step: advance it as the real accept steps do.
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
+
+
+@compiled_op()
+def accept_simulated_real_step(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    num_correct_drafts: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> tuple[AcceptResult, torch.Tensor]:
+    """real-draft-token accept on full-vocab verify logits; the worker warms it."""
+    bs, n = draft_tokens.shape
+    target_argmax = torch.argmax(target_logits, dim=-1).view(bs, n + 1)
+    num_correct, bonus = simulated_real_draft_accept_inputs(
+        target_argmax, draft_tokens, num_correct_drafts, num_verify_drafts
+    )
+    # Committed drafts are sampled off rng_step: advance it as the real accept steps do.
+    accept = _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
+    return accept, rng_step + 1
 
 
 @compiled_op(warmup=lambda ctx: _finalize_warmup_args(ctx))

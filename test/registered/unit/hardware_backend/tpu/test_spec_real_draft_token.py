@@ -1,12 +1,17 @@
 """SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token inputs for TpuSpecWorker's forced accept."""
 
 import unittest
+from types import SimpleNamespace
 
 import torch
 
+from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.experimental.speculative.spec_ops import (
+    TARGET_CANDIDATES,
+    accept_simulated_real_step,
+    accept_simulated_real_top_k_step,
     simulated_real_draft_accept_inputs,
 )
 
@@ -53,6 +58,64 @@ class TestSimulatedRealDraftAcceptInputs(CustomTestCase):
         )
         self.assertEqual(num_correct.tolist(), [0])
         self.assertEqual(bonus.tolist(), [7])
+
+    def test_accept_steps_commit_drafts_then_target_bonus(self):
+        # bs=2, N=3: request 0 accepts 2 drafts, request 1 is capped at 1 verifiable draft.
+        draft = torch.tensor([[5, 6, 7], [8, 9, 4]], dtype=torch.int64)
+        target = torch.tensor([[50, 51, 52, 53], [60, 61, 62, 63]], dtype=torch.int64)
+        forced = torch.tensor([2, 3], dtype=torch.int64)
+        caps = torch.tensor([3, 1], dtype=torch.int32)
+        seq_lens = torch.tensor([100, 200], dtype=torch.int64)
+        live = torch.tensor([True, True])
+        vocab = 64
+        logits = torch.nn.functional.one_hot(target.reshape(-1), vocab).float()
+        top_ids = torch.zeros((8, TARGET_CANDIDATES), dtype=torch.int32)
+        top_ids[:, 0] = target.reshape(-1).to(torch.int32)
+        args = (
+            draft,
+            forced,
+            caps,
+            seq_lens,
+            live,
+            torch.zeros((1,), dtype=torch.int64),
+        )
+        for out, rng in (
+            accept_simulated_real_step(logits, *args),
+            accept_simulated_real_top_k_step(top_ids, *args),
+        ):
+            self.assertEqual(rng.tolist(), [1])
+            self.assertEqual(out.num_correct_drafts.tolist(), [2, 1])
+            self.assertEqual(out.bonus_tokens.tolist(), [52, 61])
+            self.assertEqual(
+                out.accept_tokens.tolist(), [[5, 6, 52, -1], [8, 61, -1, -1]]
+            )
+            self.assertEqual(out.accept_lens.tolist(), [3, 2])
+            self.assertEqual(out.next_seq_lens.tolist(), [103, 202])
+
+    def test_real_draft_token_uses_distributed_top_k_for_sampled_batches(self):
+        from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+
+        worker = SimpleNamespace(
+            _verify_top_k_width=TARGET_CANDIDATES,
+            _simulate_acc_len=3.0,
+            _simulate_real_tokens=True,
+        )
+        sampled_bucket = SimpleNamespace(temperatures=torch.ones(2))
+        draft_result = SimpleNamespace(draft_candidates=None)
+        self.assertIs(
+            TpuSpecWorker._verify_logits_output_mode(
+                worker, sampled_bucket, draft_result
+            ),
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
+        # Fixed-token mode keeps serving's mode (FULL_VOCAB for dense sampled batches).
+        worker._simulate_real_tokens = False
+        self.assertIs(
+            TpuSpecWorker._verify_logits_output_mode(
+                worker, sampled_bucket, draft_result
+            ),
+            LogitsOutputMode.FULL_VOCAB,
+        )
 
 
 if __name__ == "__main__":

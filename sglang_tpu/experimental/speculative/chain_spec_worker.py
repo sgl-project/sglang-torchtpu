@@ -70,7 +70,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     commit_carry,
     seed_pd_carry_and_checkpoints,
     seed_pd_carry_checkpoints_and_dsa,
-    select_verify_rows,
+    select_window_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -749,14 +749,14 @@ class TpuChainSpecWorker(TpuSpecWorker):
                 )
 
     def _warmup_draft_chain(self, pbs: int, width: int) -> None:
-        """draft's eager prelude fuses with select_verify_rows' layout, so replay both."""
+        """draft's eager prelude fuses with select_window_rows' layout, so replay both."""
 
         def upload(*shape: int, dtype: torch.dtype = torch.int64) -> torch.Tensor:
             return torch.zeros(shape, dtype=dtype).to(self.device, non_blocking=True)
 
         seq_lens = upload(pbs)
-        rows = select_verify_rows(
-            upload(pbs, 2 * self.verify_window_rows), upload(pbs), seq_lens, width
+        (rows,) = select_window_rows(
+            self._zero_window(pbs), self._window_maps(), seq_lens, width
         )
         # The fused draft batch takes this slice eagerly. A later blocking H2D
         # can materialize it independently of the compiled draft's consumers.
@@ -830,10 +830,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             for width, padded_bs in itertools.product(
                 self.verify_widths(), self._b_bucketer().buckets
             ):
-                # make_verify_input hands over select_verify_rows' flat positions.
-                rows = select_verify_rows(
-                    upload(padded_bs, 2 * self.verify_window_rows),
-                    upload(padded_bs),
+                # make_verify_input hands over select_window_rows' flat positions.
+                (rows,) = select_window_rows(
+                    self._zero_window(padded_bs),
+                    self._window_maps(),
                     upload(padded_bs),
                     width,
                 )
@@ -993,7 +993,7 @@ def _draft_logits_and_hidden(
 
 
 def _dummy_verify_rows(pbs: int, width: int, device: torch.device) -> VerifyRows:
-    """Distinct tensors, as select_verify_rows returns: Dynamo guards on aliased inputs."""
+    """Distinct tensors, as select_window_rows returns: Dynamo guards on aliased inputs."""
 
     def zeros(*shape: int) -> torch.Tensor:
         return torch.zeros(shape, dtype=torch.int64, device=device)

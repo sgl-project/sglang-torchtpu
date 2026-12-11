@@ -182,6 +182,7 @@ class TestPdFusedBucketOps(CustomTestCase):
         )
         fm = SimpleNamespace(
             tpu_direct_handoff=None,
+            tpu_published_seq_lens=None,
             tpu_handed_off_draft=None,
             spec_algo=SpeculativeAlgorithm.EAGLE3,
             need_topk=False,

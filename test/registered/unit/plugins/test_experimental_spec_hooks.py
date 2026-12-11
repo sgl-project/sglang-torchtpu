@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import pkgutil
 import subprocess
 import sys
@@ -156,9 +157,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         worker._target_has_linear_attn = True
         batch, rows, drafts, logits, accept, committed = [object() for _ in range(6)]
         bucket = SimpleNamespace(state=SimpleNamespace(seq_lens=object()))
-        addressing = SimpleNamespace(
-            verify_cache_candidates=object(), committed_lens=object()
-        )
+        addressing = object()
         grammar_barrier = MagicMock()
         calls = MagicMock()
         calls.select.return_value = rows
@@ -166,7 +165,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         calls.verify.return_value = logits, accept
         calls.commit.return_value = committed
         with (
-            patch.object(base_spec_worker, "select_verify_rows", calls.select),
+            patch.object(worker, "select_step_rows", calls.select),
             patch.object(worker, "draft", calls.draft),
             patch.object(worker, "verify", calls.verify),
             patch.object(worker, "_commit_linear_attn_states", calls.linear),
@@ -180,12 +179,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             [entry[0] for entry in calls.mock_calls],
             ["select", "draft", "verify", "linear", "commit"],
         )
-        calls.select.assert_called_once_with(
-            addressing.verify_cache_candidates,
-            addressing.committed_lens,
-            bucket.state.seq_lens,
-            8,
-        )
+        calls.select.assert_called_once_with(bucket, addressing)
         calls.draft.assert_called_once_with(batch, bucket, rows, addressing)
         calls.verify.assert_called_once_with(
             batch, bucket, rows, drafts, addressing, grammar_barrier=grammar_barrier
@@ -262,6 +256,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 return_value=SimpleNamespace(spec_info=metadata),
             ) as build,
             patch.object(base_spec_worker, "accept_greedy_step", return_value=accepted),
+            # The step's select_step_rows would have built the kv lengths.
+            patch.object(worker, "take_verify_kv_lens", return_value=None),
         ):
             result = worker.verify(batch, bucket, rows, draft, addressing)
         make.assert_called_once_with(
@@ -747,6 +743,196 @@ class TestExperimentalSpecHooks(CustomTestCase):
             torch.tensor([1, 2, 3]), rows, seq_lens, live, 0, 4
         )
         self.assertEqual(block.seq_lens.tolist(), [14, 24, 0])
+
+    def test_draft_context_patches_the_pp_group_only_under_pp(self):
+        from sglang_tpu.experimental.speculative import draft_worker
+
+        entered = []
+
+        @contextlib.contextmanager
+        def pp_context():
+            entered.append("pp")
+            yield
+
+        worker = SimpleNamespace(parallel_layout=None)
+        for pp_size, want in ((1, []), (2, ["pp"])):
+            with self.subTest(pp_size=pp_size):
+                entered.clear()
+                with (
+                    patch.object(draft_worker, "draft_pp_context", pp_context),
+                    patch.object(
+                        draft_worker,
+                        "draft_tp_context",
+                        lambda _layout: contextlib.nullcontext(),
+                    ),
+                    patch.object(
+                        draft_worker,
+                        "get_parallel",
+                        return_value=SimpleNamespace(pp_size=pp_size),
+                    ),
+                    patch.object(
+                        draft_worker,
+                        "speculative_moe_backend_context",
+                        contextlib.nullcontext,
+                    ),
+                    patch.object(
+                        draft_worker,
+                        "speculative_moe_a2a_backend_context",
+                        contextlib.nullcontext,
+                    ),
+                ):
+                    with draft_worker.TpuDraftWorker.draft_context(worker):
+                        pass
+                self.assertEqual(entered, want)
+
+    def test_select_block_step_matches_the_unfused_ops_on_every_window_map(self):
+        from sglang_tpu.experimental.speculative.spec_ops import (
+            build_draft_block_inputs,
+            select_block_step,
+            select_verify_rows,
+            select_window_rows,
+        )
+
+        capacity, num_rows, width = 4, 3, 3
+        committed = torch.tensor([10, 20, 0])
+        # The device length leads the committed base by one commit on live rows.
+        seq_lens = torch.tensor([12, 21, 0])
+        live = torch.tensor([True, True, False])
+        full = committed[:, None] + 100 + torch.arange(2 * capacity)
+        swa = full + 5000
+        full[2] = 0
+        swa[2] = 0
+        for maps, slot_maps in ((1, [full]), (2, [full, swa])):
+            with self.subTest(maps=maps):
+                window = torch.cat([*slot_maps, committed[:, None]], dim=1)
+                step = select_block_step(
+                    window,
+                    maps,
+                    seq_lens,
+                    num_rows,
+                    torch.tensor([7, 8, 0]),
+                    live,
+                    99,
+                    width,
+                )
+                rows, inputs = step.rows, step.draft_inputs
+                # The RPA backend's TARGET_VERIFY lengths: the forward's seq_lens + width.
+                self.assertTrue(
+                    torch.equal(
+                        step.draft_kv_lens, (inputs.seq_lens + width).to(torch.int32)
+                    )
+                )
+                self.assertTrue(
+                    torch.equal(
+                        step.verify_kv_lens, (seq_lens + num_rows).to(torch.int32)
+                    )
+                )
+                self.assertEqual(len(rows), maps)
+                for got, slots in zip(rows, slot_maps):
+                    want = select_verify_rows(slots, committed, seq_lens, num_rows)
+                    for name in want._fields:
+                        self.assertTrue(
+                            torch.equal(getattr(got, name), getattr(want, name)), name
+                        )
+                want_inputs = build_draft_block_inputs(
+                    torch.tensor([7, 8, 0]), rows[0], seq_lens, live, 99, width
+                )
+                for name in want_inputs._fields:
+                    self.assertTrue(
+                        torch.equal(getattr(inputs, name), getattr(want_inputs, name)),
+                        name,
+                    )
+                window_rows = select_window_rows(window, maps, seq_lens, num_rows)
+                for got, want in zip(window_rows, rows):
+                    self.assertTrue(torch.equal(got.cache_locs, want.cache_locs))
+
+    def test_block_step_hands_both_forwards_their_kv_lens(self):
+        """The draft and the verify forward read select_block_step's kv lengths once."""
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+        from sglang_tpu.experimental.speculative import block_spec_worker
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._draft_block_width = 3
+        worker._draft_runner = SimpleNamespace(attn_backend=backend)
+        worker._block_draft_worker = SimpleNamespace(
+            draft_context=contextlib.nullcontext,
+            kv_ring=None,
+        )
+        worker._spec_algorithm = None
+        worker._draft_block_spec_info = None
+        draft_kv_lens = torch.tensor([5, 0], dtype=torch.int32)
+        verify_kv_lens = torch.tensor([6, 0], dtype=torch.int32)
+        worker._step_draft_inputs = object()
+        worker._step_draft_kv_lens = draft_kv_lens
+        worker._step_verify_kv_lens = verify_kv_lens
+        seen = []
+
+        def forward_draft_rows(**kwargs):
+            seen.append(backend._next_verify_kv_lens)
+            return SimpleNamespace(
+                hidden_states=torch.zeros(6, 1),
+                next_draft_tokens=torch.zeros(2, 2),
+                next_draft_lattice=None,
+            )
+
+        with patch.object(block_spec_worker, "forward_draft_rows", forward_draft_rows):
+            worker._forward_draft_block(
+                state=SimpleNamespace(
+                    seq_lens=torch.zeros(2), req_pool_indices=torch.zeros(2)
+                ),
+                live_mask=None,
+                rows=None,
+                verify_input=None,
+            )
+        self.assertEqual(seen, [(3, draft_kv_lens)])
+        self.assertIsNone(worker._step_draft_kv_lens)
+        self.assertIs(worker.take_verify_kv_lens(), verify_kv_lens)
+        with self.assertRaises(RuntimeError):
+            worker.take_verify_kv_lens()
+
+    def test_rpa_backend_uses_handed_verify_kv_lens_once(self):
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        batch = SimpleNamespace(seq_lens=torch.tensor([10, 0]))
+        # Uninitialized stand-ins (subclasses skipping __init__) default to None.
+        initial = backend._target_verify_kv_lens(batch, 4)
+        self.assertEqual(initial.dtype, torch.int32)
+        self.assertEqual(initial.tolist(), [14, 4])
+        handed = torch.tensor([7, 7], dtype=torch.int32)
+        backend.set_next_verify_kv_lens(4, handed)
+        with self.assertRaises(RuntimeError):
+            backend.set_next_verify_kv_lens(4, handed)
+        self.assertIs(backend._target_verify_kv_lens(batch, 4), handed)
+        # Nothing handed: derived from seq_lens, as for every other caller.
+        derived = backend._target_verify_kv_lens(batch, 4)
+        self.assertEqual(derived.dtype, torch.int32)
+        self.assertEqual(derived.tolist(), [14, 4])
+        backend.set_next_verify_kv_lens(3, handed)
+        with self.assertRaises(ValueError):
+            backend._target_verify_kv_lens(batch, 4)
+        with self.assertRaises(TypeError):
+            backend.set_next_verify_kv_lens(4, handed.to(torch.int64))
+
+    def test_verify_kv_lens_context_clears_on_error_and_ignores_other_backends(self):
+        from sglang_tpu.attention_pallas_rpa_base import (
+            BaseTpuPallasRpaAttnBackend,
+            verify_kv_lens_context,
+        )
+
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        handed = torch.tensor([7, 7], dtype=torch.int32)
+        with self.assertRaises(RuntimeError):
+            with verify_kv_lens_context(backend, 4, handed):
+                self.assertEqual(backend._next_verify_kv_lens, (4, handed))
+                raise RuntimeError("boom")
+        self.assertIsNone(backend._next_verify_kv_lens)
+        # Non-RPA backends and None kv_lens are no-ops.
+        with verify_kv_lens_context(object(), 4, handed):
+            pass
+        with verify_kv_lens_context(backend, 4, None):
+            self.assertIsNone(backend._next_verify_kv_lens)
 
     def test_mtp_takes_the_chain_paths_only_when_enabled(self):
         from sglang_tpu.experimental import is_experimental_spec_worker
@@ -1571,7 +1757,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
         with self.assertRaisesRegex(NotImplementedError, "custom logit processors"):
             check(batch=batch(custom=True), pp_proxy_tensors=None)
         worker._bsearch_filtering = True
-        check(batch=batch(top_k=1 << 30, top_p=0.9), pp_proxy_tensors=None)
+        # The per-step host filter reductions only matter without the bsearch path.
+        with patch.object(
+            base_spec_worker, "_sampled_row_filters", side_effect=AssertionError
+        ):
+            check(batch=batch(top_k=1 << 30, top_p=0.9), pp_proxy_tensors=None)
 
         penalized = batch(top_k=1 << 30, top_p=0.9)
         penalized.sampling_info.acc_additive_penalties = torch.full((2, 32), -0.5)
@@ -1729,7 +1919,57 @@ class TestExperimentalSpecHooks(CustomTestCase):
                         plan.verify_cache_candidates_cpu,
                         draft.tpu_verify_cache_candidates,
                     )
-                    self.assertEqual(plan.verify_cache_candidates.shape, (padded_bs, 6))
+                    # One upload: the window's slots, then the committed base.
+                    self.assertEqual(plan.window_maps, 1)
+                    self.assertEqual(plan.window.shape, (padded_bs, 7))
+                    self.assertEqual(
+                        plan.window[:2].tolist(),
+                        [
+                            list(range(32 + 5, 32 + 11)) + [5],
+                            list(range(64 + 10, 64 + 16)) + [10],
+                        ],
+                    )
+                    self.assertEqual(plan.window[2:].count_nonzero().item(), 0)
+                    # A hybrid-SWA draft's slots ride the same upload as map 1.
+                    swa_map = torch.arange(128) + 1000
+                    swa_plan = TpuSpecVerifyInput.from_batch(
+                        batch,
+                        num_verify_rows=2,
+                        padded_bs=padded_bs,
+                        swa_slot_map=swa_map,
+                    )
+                    self.assertEqual(swa_plan.window_maps, 2)
+                    self.assertEqual(
+                        swa_plan.window[:2].tolist(),
+                        [
+                            list(range(32 + 5, 32 + 11))
+                            + list(range(1032 + 5, 1032 + 11))
+                            + [5],
+                            list(range(64 + 10, 64 + 16))
+                            + list(range(1064 + 10, 1064 + 16))
+                            + [10],
+                        ],
+                    )
+                    # Precomputed extra candidates (e.g. SWA ring) also ride as map 1.
+                    extra = torch.arange(12).view(2, 6) + 2000
+                    ring_plan = TpuSpecVerifyInput.from_batch(
+                        batch,
+                        num_verify_rows=2,
+                        padded_bs=padded_bs,
+                        extra_candidates=extra,
+                    )
+                    self.assertEqual(ring_plan.window_maps, 2)
+                    self.assertEqual(
+                        ring_plan.window[:2].tolist(),
+                        [
+                            list(range(32 + 5, 32 + 11))
+                            + list(range(2000, 2006))
+                            + [5],
+                            list(range(64 + 10, 64 + 16))
+                            + list(range(2006, 2012))
+                            + [10],
+                        ],
+                    )
                     self.assertEqual(
                         plan.req_pool_indices.tolist(), [1, 2] + [0] * (padded_bs - 2)
                     )
@@ -1759,8 +1999,15 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 plan = TpuSpecVerifyInput.from_batch(
                     batch, num_verify_rows=2, padded_bs=2
                 )
-                self.assertIsNone(plan.verify_cache_candidates)
-                self.assertIsNone(plan.committed_lens)
+                self.assertIsNone(plan.window)
+                self.assertEqual(plan.window_maps, 0)
+                with self.assertRaisesRegex(ValueError, "token-slot addressing"):
+                    TpuSpecVerifyInput.from_batch(
+                        batch,
+                        num_verify_rows=2,
+                        padded_bs=2,
+                        swa_slot_map=torch.arange(128),
+                    )
                 self.assertIs(plan.req_pool_indices, batch.req_pool_indices)
                 self.assertEqual(plan.host_len_slack, num_draft_tokens)
                 self.assertEqual(plan.seq_lens_cpu.tolist(), [5, 10])
@@ -1801,7 +2048,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
             draft.prepare_for_decode(batch)
             plan = TpuSpecVerifyInput.from_batch(batch, num_verify_rows=2, padded_bs=4)
             self.assertEqual(plan.host_len_slack, num_draft_tokens)
-            self.assertEqual(plan.verify_cache_candidates.shape, (4, 6))
+            self.assertEqual(plan.window.shape, (4, 7))
 
             batch.req_to_token_pool.host_resident = False
             with self.assertRaisesRegex(RuntimeError, "host-resident"):
@@ -1812,7 +2059,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
     ):
         from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
 
-        all_warmups = ["base", "block", "sampling", "extend", "snapshot"]
+        # select_block_step (the draft block inputs) warms with the base's step rows.
+        all_warmups = ["base", "sampling", "extend", "snapshot"]
         cases = (
             (1, "null", all_warmups),
             (1, "prefill", all_warmups),
@@ -1826,7 +2074,6 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 calls: list[str] = []
                 worker = object.__new__(TpuBlockSpecWorker)
                 worker._sampled_drafts = True
-                worker._warmup_draft_block_inputs = lambda c=calls: c.append("block")
                 worker._warmup_draft_sampling = lambda c=calls: c.append("sampling")
                 worker._warmup_extend_draft_inputs = lambda c=calls: c.append("extend")
                 with (

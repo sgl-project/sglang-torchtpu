@@ -335,6 +335,74 @@ class TestDraftKvRingWorker(CustomTestCase):
         verify_input.req_pool_indices_cpu = torch.tensor([1, 1])
         self.assertIs(self.worker._draft_seq_lens(seq_lens, verify_input), seq_lens)
 
+    def test_kv_ring_skips_unfloored_rpa_verify_kv_lens(self):
+        """With a draft KV ring, prefix floors shift the draft lengths, so the worker
+        must not hand unfloored select_block_step kv_lens to the RPA backend."""
+        import contextlib
+
+        from sglang_tpu.attention_pallas_rpa_base import BaseTpuPallasRpaAttnBackend
+        from sglang_tpu.experimental.speculative.spec_types import VerifyRows
+
+        self.generation[[1, 3]] = 1
+        self._extend([1, 3], [0, 3000], [40, 20])
+        backend = object.__new__(BaseTpuPallasRpaAttnBackend)
+        self.worker._draft_block_width = _WIDTH
+        self.worker._mask_token_id = 99
+        self.worker._draft_runner = SimpleNamespace(attn_backend=backend)
+        self.worker._block_draft_worker.draft_context = contextlib.nullcontext
+        self.worker._spec_algorithm = None
+        self.worker._draft_block_spec_info = None
+        self.worker._step_draft_inputs = None
+        self.worker._step_draft_kv_lens = None
+        self.worker._step_verify_kv_lens = None
+        seq_lens = torch.tensor([41, 3021, 0, 0])
+        verify_input = SimpleNamespace(
+            window=torch.cat(
+                [
+                    torch.zeros((4, 2 * _WIDTH), dtype=torch.int64),
+                    torch.tensor([[40], [3020], [0], [0]], dtype=torch.int64),
+                ],
+                dim=1,
+            ),
+            window_maps=1,
+            seq_lens_cpu=torch.tensor([40, 3020]),
+            req_pool_indices_cpu=torch.tensor([1, 3, 0, 0]),
+            verify_cache_candidates_cpu=torch.zeros((2, 2 * _WIDTH), dtype=torch.int64),
+        )
+        bucket = SimpleNamespace(
+            state=SimpleNamespace(
+                bonus_tokens=torch.tensor([5, 6, 0, 0]),
+                seq_lens=seq_lens,
+                req_pool_indices=torch.tensor([1, 3, 0, 0]),
+            ),
+            live_mask=torch.tensor([True, True, False, False]),
+        )
+        rows = self.worker.select_step_rows(bucket, verify_input)
+        self.assertIsInstance(rows, VerifyRows)
+        self.assertIsNone(self.worker.take_verify_kv_lens())
+        seen_inputs = []
+
+        def fake_forward(**kwargs):
+            self.assertIsNone(backend._next_verify_kv_lens)
+            seen_inputs.append(kwargs["inputs"])
+            return SimpleNamespace(
+                hidden_states=torch.zeros((4 * _WIDTH, 2)),
+                next_draft_tokens=torch.zeros((4, _WIDTH - 1), dtype=torch.int64),
+                next_draft_lattice=None,
+            )
+
+        with patch.object(block_spec_worker, "forward_draft_rows", fake_forward):
+            self.worker._forward_draft_block(
+                state=bucket.state,
+                live_mask=bucket.live_mask,
+                rows=rows,
+                verify_input=verify_input,
+            )
+        # Row 1's length dropped by its 3000-token prefix floor; RPA derives from it.
+        self.assertEqual(
+            seen_inputs[0].seq_lens.tolist(), [41 + _WIDTH, 21 + _WIDTH, 0, 0]
+        )
+
     def test_warmup_leaves_ring_table_intact(self):
         """The draft warmups seed req_to_token row 1 like an allocated row; once
         the draft's init_cuda_graphs returns, the table is the ring map again."""
