@@ -186,10 +186,15 @@ def prepare(result, model, target_device):
         return result
     plan = build_plan(model.model.config, current_mode=current_mode)
     from sglang_tpu import twoshot_all_reduce
+    from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
 
     twoshot_all_reduce._mesh_rank(prog.WORLD)
     twoshot_all_reduce._ensure_rank_tensors()
     _register_op()
+    # The slab copies each layer's sink row, which the attention backend binds
+    # only at its init, after load. Binding is idempotent: the backend's later
+    # call keeps these buffers and re-copies the rows in place.
+    bind_local_attn_sinks(model)
     built, stacked_bytes = build_buffers(model.model, plan)
     _PLAN[:] = [plan]
     _MODEL[:] = [weakref.ref(model.model)]

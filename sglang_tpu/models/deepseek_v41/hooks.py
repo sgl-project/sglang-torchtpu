@@ -108,7 +108,9 @@ l2_verify_mk.prepare, l2_verify_mk.forward_layer
        seam to run several layers as one call.
   How: AFTER DefaultModelLoader.postprocess_weights (registered last, after
        the hooks that rewrite weights there) checks the boot gate, registers
-       the op and builds the load-time slab / stacked expert tables;
+       the op, binds the attention-TP sink rows (the backend binds them again,
+       in place, at its init) and builds the load-time slab / stacked expert
+       tables;
        AROUND NonCudaDecoderMixin.forward_hc_pre_from_prev runs the segment at
        its first layer (entering after the boundary's qa epilogue when it
        ran), passes a stand-in state through its later layers and closes it

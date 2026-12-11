@@ -775,6 +775,98 @@ class TestLoadBuffers(_Isolated):
             self.assertEqual(stacked, stacked_layers * per_layer)
             self.assertEqual(table_bytes(model), (off, 4 * stacked_layers))
 
+    def test_prepare_builds_the_buffers_before_the_backend_binds_the_sinks(self):
+        """In serving, postprocess_weights (prepare) runs before the attention
+        backend's init binds the attention-TP sink rows. prepare must still build
+        every segment's buffers with this rank's sinks in the slab, and the
+        backend's later bind must keep those buffers and their values."""
+        from torch import nn
+
+        from sglang.srt.models.deepseek_v4 import MqaAttentionBase
+        from sglang_tpu import attn_tp_runtime
+        from sglang_tpu.models.deepseek_v41.attention_tp import (
+            SINK_ROW,
+            bind_local_attn_sinks,
+        )
+
+        rank, local = 5, 8
+        decoder = _real_model()
+        attns = []
+        for layer in decoder.layers:
+            if layer.layer_id in INDEX_LAYERS:
+                continue
+            # Core's attention module as load leaves it: no sink row yet.
+            attn = object.__new__(MqaAttentionBase)
+            nn.Module.__init__(attn)
+            for name, value in vars(layer.self_attn).items():
+                if name != "attn_mqa":
+                    setattr(attn, name, value)
+            attn.attn_mqa = nn.Module()
+            attn.attn_mqa.scaling = layer.self_attn.attn_mqa.scaling
+            attn.attn_tp_size, attn.attn_tp_rank = 8, rank
+            attn.n_heads, attn.n_local_heads = 64, local
+            attn.attn_sink = nn.Parameter(torch.randn(64))
+            attn._attn_sink_local = None
+            layer.self_attn = attn
+            attns.append(attn)
+
+        class Decoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers, self.attns = decoder.layers, nn.ModuleList(attns)
+                self.config = SimpleNamespace(
+                    num_hidden_layers=40,
+                    kv_source_layer_ids=[2, 8, 14, 20],
+                    index_source_layer_ids=list(INDEX_LAYERS),
+                    num_experts_per_tok=6,
+                )
+
+        class DeepseekV4ForCausalLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Decoder()
+
+        model = DeepseekV4ForCausalLM()
+        self.assertIsNone(getattr(attns[0].attn_mqa, SINK_ROW, None))
+        parallel = SimpleNamespace(tp_size=8, moe_ep_size=4)
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"),
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_ATTN_SINK_ROW.override(True),
+            mock.patch.object(attn_tp_runtime, "dsv41_tp8_layout_enabled", return_value=True),
+            mock.patch.object(l2, "_boot_reason", return_value=None),
+            mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+            mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._loop_max_rows", return_value=64),
+            mock.patch("sglang_tpu.twoshot_all_reduce._mesh_rank"),
+            mock.patch("sglang_tpu.twoshot_all_reduce._ensure_rank_tensors"),
+            self.assertLogs(l2.logger, logging.INFO) as logs,
+        ):  # fmt: skip
+            l2.prepare("r", model, SimpleNamespace(type="tpu"))
+            rows = [a.attn_mqa._buffers.get(SINK_ROW) for a in attns]
+            ptrs = [None if row is None else row.data_ptr() for row in rows]
+            # The attention backend's init, after load.
+            self.assertEqual(bind_local_attn_sinks(model), len(attns))
+        # No "buffers=False why=missing:sink@N" line: only the boot line.
+        self.assertEqual(len(logs.output), 1, logs.output)
+        self.assertIn(
+            "buffers=0-1,3-7,9-13,15-19,21-23,25-27,29-31,33-35,37-39", logs.output[0]
+        )
+        plan = l2._PLAN[0]
+        offset, n = prog.SMALL_LAYOUT["sink"]
+        heads = slice(rank * local, (rank + 1) * local)
+        for segment in plan.segments:
+            self.assertIsNone(l2._buffers_reason(plan, decoder, segment), segment)
+            layers = [decoder.layers[i] for i in segment]
+            slab = getattr(layers[0], l2._SLAB_ATTR)
+            self.assertTrue(torch.equal(slab, l2.slab_rows(layers)), segment)
+            for row, layer in enumerate(layers):
+                want = layer.self_attn.attn_sink.detach()[heads]
+                self.assertTrue(torch.equal(slab[row, offset : offset + n], want))
+        # The backend's bind re-copied the rows into the same buffers.
+        for attn, row, ptr in zip(attns, rows, ptrs, strict=True):
+            self.assertIs(attn.attn_mqa._buffers.get(SINK_ROW), row)
+            self.assertEqual(row.data_ptr(), ptr)
+
     def test_refresh_rewrites_the_slab_in_place(self):
         model = _real_model()
         l2.build_buffers(model, _plan("segment", allowed=frozenset({(21, 23)})))
