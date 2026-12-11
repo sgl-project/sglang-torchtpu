@@ -622,6 +622,7 @@ def fused_ep_moe_push(
     shared_limit=None,
     shared_output_scale=None,
     shared_absmax_reuse=False,
+    weight_offset=None,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -668,6 +669,11 @@ def fused_ep_moe_push(
     - shared_absmax_reuse: the in-op shared expert's x quant (unfused path)
       takes the routed rowquant's bf16 row absmax of the same rows instead of
       reducing x again; its own scale math is kept, so it is bit-exact.
+    - weight_offset (i32 [1], replicated): the weight and scale tables hold
+      more experts per shard than the gating routes (several layers stacked,
+      local_expert_moe.stack_layers); local expert e is read in place at
+      table row weight_offset + e. The routed experts are then gating's
+      columns; no expert_slot, expert_load or biases.
 
     Routing input: the routed top-k ids of a row must be distinct (the local
     sort's count path assumes it). "Nowhere" (id e_total) fills only a whole
@@ -714,6 +720,26 @@ def fused_ep_moe_push(
     e_total = w1.shape[0]
     has_expert_slot = expert_slot is not None
     has_expert_load = expert_load is not None
+    # The weight tables' experts: e_total unless the tables are a stack read
+    # at weight_offset, where the routed experts are the gating's columns.
+    e_weights = e_total
+    has_weight_offset = weight_offset is not None
+    if has_weight_offset:
+        e_total = gating.shape[1]
+        if (
+            has_expert_slot
+            or has_expert_load
+            or w1_bias is not None
+            or w2_bias is not None
+            or e_weights < e_total
+            or weight_offset.size != 1
+            or not jnp.issubdtype(weight_offset.dtype, jnp.integer)
+        ):
+            raise ValueError(
+                f"weight_offset reads {e_total} routed experts out of "
+                f"{e_weights}-expert tables, with one integer offset and no "
+                "expert_slot, expert_load or biases"
+            )
     has_shared = shared_expert is not None
     if has_shared and (len(shared_expert) != 4 or shared_limit is None):
         raise ValueError("shared_expert is (w13, s13, w2, s2) with a shared_limit")
@@ -781,8 +807,8 @@ def fused_ep_moe_push(
         )
         geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
         for name, s, want in (
-            ("w1_scale", w1_scale, (e_total * geo.rows1, geo.cols1)),
-            ("w2_scale", w2_scale, (e_total * geo.rows2, geo.cols2)),
+            ("w1_scale", w1_scale, (e_weights * geo.rows1, geo.cols1)),
+            ("w2_scale", w2_scale, (e_weights * geo.rows2, geo.cols2)),
         ):
             if tuple(s.shape) != want or jnp.dtype(s.dtype) != jnp.dtype(jnp.uint8):
                 raise ValueError(
@@ -794,7 +820,7 @@ def fused_ep_moe_push(
             ("w1_scale", w1_scale, hidden, 2 * inter),
             ("w2_scale", w2_scale, inter, hidden),
         ):
-            want = (e_total * fp4_scale_rows(k, rhs_qb, padded=True), n)
+            want = (e_weights * fp4_scale_rows(k, rhs_qb, padded=True), n)
             if tuple(s.shape) != want:
                 raise ValueError(
                     f"{name} layout {tuple(s.shape)} is not the row-padded "
@@ -806,7 +832,7 @@ def fused_ep_moe_push(
             ("w1_scale", w1_scale, 2 * inter),
             ("w2_scale", w2_scale, hidden),
         ):
-            if s.ndim != ndim or s.shape[0] != e_total or s.shape[-1] != n:
+            if s.ndim != ndim or s.shape[0] != e_weights or s.shape[-1] != n:
                 raise ValueError(
                     f"{name} layout {tuple(s.shape)} is not the "
                     f"{form.scale_layout} form the kernel takes"
@@ -830,6 +856,8 @@ def fused_ep_moe_push(
                 f"{mesh_ep_ranks}"
             )
     g_local = e_total // ep
+    # Experts per shard in the weight tables (g_local unless weight_offset).
+    w_local = e_weights // ep
     if T % ep or gating.shape != (T, e_logical):
         raise ValueError(
             "input and gating rows must agree and partition evenly over EP"
@@ -983,6 +1011,7 @@ def fused_ep_moe_push(
         **large_schedule_options(t_local, large_schedule_min_rows, ep),
         # Only when on, so every default build keeps its memo key and name.
         **({"w1_trim": w1_trim} if w1_trim else {}),
+        **({"weight_offset": True} if has_weight_offset else {}),
         # K32Z's FFN body; passed only for K32Z, so other builds keep their key.
         **(
             {}
@@ -1028,16 +1057,16 @@ def fused_ep_moe_push(
             # [G * rows, N] -> [G, rows, N]: whole sublane tiles per expert,
             # so this is a bitcast of the operand rather than a relayout.
             w1s_l = next(operands).reshape(
-                g_local, fp4_scale_rows(hidden, rhs_qb, padded=True), 2 * inter
+                w_local, fp4_scale_rows(hidden, rhs_qb, padded=True), 2 * inter
             )
             w2s_l = next(operands).reshape(
-                g_local, fp4_scale_rows(inter, rhs_qb, padded=True), hidden
+                w_local, fp4_scale_rows(inter, rhs_qb, padded=True), hidden
             )
         elif k32z_gate_up_bits is not None:
             # The same for the K32Z shift tables: whole u8 sublane tiles.
             geo = k32z_table_geometry(hidden, inter, k32z_gate_up_bits)
-            w1s_l = next(operands).reshape(g_local, geo.rows1, geo.cols1)
-            w2s_l = next(operands).reshape(g_local, geo.rows2, geo.cols2)
+            w1s_l = next(operands).reshape(w_local, geo.rows1, geo.cols1)
+            w2s_l = next(operands).reshape(w_local, geo.rows2, geo.cols2)
         else:
             w1s_l = next(operands) if form.has_scales else None
             w2s_l = next(operands) if form.has_scales else None
@@ -1194,6 +1223,7 @@ def fused_ep_moe_push(
         shared_fn=None,
         exchange_slab=None,
         trims=None,
+        weight_offset_l=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
@@ -1514,6 +1544,7 @@ def fused_ep_moe_push(
             rank=rank_l,
             dispatch=(seg, dmeta),
             slab=slab,
+            weight_offset=weight_offset_l,
         )
 
         # The destination's own table: one arrival row per selection slot.
@@ -1579,6 +1610,9 @@ def fused_ep_moe_push(
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        weight_offset_l = None
+        if has_weight_offset:  # the last operand
+            *scales_gating_biases, weight_offset_l = scales_gating_biases
         (
             w1s_l,
             w2s_l,
@@ -1770,6 +1804,7 @@ def fused_ep_moe_push(
             shared_fn,
             exchange_slab,
             trims,
+            weight_offset_l,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -1787,12 +1822,15 @@ def fused_ep_moe_push(
     expert_load_args = (expert_load,) if has_expert_load else ()
     # Replicated: every shard holds the whole shared expert.
     shared_args = () if shared_expert is None else tuple(shared_expert)
+    # Replicated, last (local_fn takes it off the end).
+    weight_offset_args = (weight_offset,) if has_weight_offset else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         # A per-token score bias rides with the gating rows.
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
         + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
         + (P(ax),) * len(bias_args)
+        + (P(),) * len(weight_offset_args)
     )
     args = (
         (x, rank, w1, w2)
@@ -1804,6 +1842,7 @@ def fused_ep_moe_push(
         + expert_load_args
         + shared_args
         + bias_args
+        + weight_offset_args
     )
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
@@ -1891,6 +1930,8 @@ def fused_ep_moe_push(
         key += (("shared_absmax_reuse", True),)
     if w1_trim:
         key += (("w1_trim", True),)
+    if has_weight_offset:
+        key += (("weight_offset", e_weights),)
     # The large schedule changes the kernel's arguments (early ship, deferred
     # push, run semaphores), so a cached closure must not cross it.
     large = large_schedule_options(t_local, large_schedule_min_rows, ep)

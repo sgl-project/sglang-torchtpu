@@ -100,6 +100,25 @@ tpu_dsv41_shifted_mhc, tpu_dsv41_shifted_draft_forward
   Remove when: the target boundary and draft stage runner dispatch through
        upstream platform interfaces.
 
+l2_verify_mk.prepare, l2_verify_mk.forward_layer
+  (registered only with SGLANG_TPU_DSV41_L2_VERIFY_MK != off, see
+  _l2_verify_mk_hook_specs)
+  Why: the Layout-2 verify megakernel replaces a run of plain decoder layers;
+       core's layer loop calls each layer's forward_hc_pre_from_prev and has no
+       seam to run several layers as one call.
+  How: AFTER DefaultModelLoader.postprocess_weights (registered last, after
+       the hooks that rewrite weights there) checks the boot gate, registers
+       the op and builds the load-time slab / stacked expert tables;
+       AROUND NonCudaDecoderMixin.forward_hc_pre_from_prev runs the segment at
+       its first layer (entering after the boundary's qa epilogue when it
+       ran), passes a stand-in state through its later layers and closes it
+       with core's run_moe_post at the last; AFTER post_load_weights /
+       _model_load_weights_direct / WeightChecker._reset_tensors rewrites the
+       slab. Every other call keeps the original.
+  Upstream PR or issue: not filed (TPU-only kernel integration).
+  Remove when: the decoder loop dispatches layer ranges through a platform
+       interface, or the megakernel ladder is dropped.
+
 tpu_dsv41_engram_gate
   Why: the torch fallback of sglang.srt.layers.engram.engram_gate uses
        torch.copysign, which TorchTPU does not implement (aten::copysign.out).
@@ -1576,6 +1595,12 @@ def _layer_split_hook_specs():
     return hook_specs()
 
 
+def _l2_verify_mk_hook_specs():
+    from sglang_tpu.models.deepseek_v41.l2_verify_mk import hook_specs
+
+    return hook_specs()
+
+
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -2062,4 +2087,8 @@ def hook_specs():
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
+        # Last: AFTER hooks run in registration order, and its prepare copies
+        # weights (router bias, sink rows, scales) that the hooks above rewrite
+        # after postprocess_weights (the expert-layout router permutation).
+        *_l2_verify_mk_hook_specs(),
     ]
