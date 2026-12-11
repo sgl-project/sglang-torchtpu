@@ -36,6 +36,7 @@ from sglang_tpu.attention.pallas.util import (
 
 _LOG2_E = math.log2(math.e)
 _MASK_LOGIT = -1.0e30
+_ENABLE_RG_SKIP0_V4 = True
 
 
 @dataclass(frozen=True)
@@ -6425,9 +6426,23 @@ def _run_rpad_vmem_core(
                     sh_last_loc = jnp.maximum(rel_end - 1, 0) % max_ring_rows
                     enqueue_kv_write(seq, q_r, act, kvl, sh_last_slot, sh_last_loc)
 
-        @pl.loop(0, n_grp)
-        def _build_grp_steps(g_i):
+        # Wave-110 (dec-rpa-w110): Outer 1-bit _batch_has_dead dispatch (STRICT 0-ULP).
+        # Uniform batches (~_batch_has_dead) take the untouched grouped ring pipeline with zero
+        # per-block branching; heterogeneous batches (_batch_has_dead) take the skip-dead pipeline
+        # which skips HBM->VMEM DMAs, semaphore waits, tail sanitization, and QK/softmax/PV compute
+        # for already-finished sequences (cur_pg == 0) via compact @pl.loop(0, grp_sz).
+        _skip0_en = (
+            bool(_ENABLE_RG_SKIP0_V4)
+            and (kv_pack_bd4 or kv_pack_dense2)
+            and (not use_quest_rg)
+            and (short_pg == 0)
+            and (grp_sz >= 2)
+            and (blk_pg >= 16 or (kv_pack_dense2 and blk_pg >= 8))
+        )
+
+        def _build_one_grp(g_i, dead_acc):
             mx_pg = jnp.int32(0)
+            mn_pg = jnp.int32(0x7FFFFFFF)
             mn_tok = jnp.int32(0x7FFFFFFF)
             any_non_q = jnp.bool_(not use_quest_rg)
             for sub in range(grp_sz):
@@ -6442,6 +6457,7 @@ def _run_rpad_vmem_core(
                         (idx_g < n_seqs) & act_raw & (tpg_raw > 0) & (tpg_raw <= cfg.quest_top_k)
                     )
                 mx_pg = jnp.maximum(mx_pg, eff_pg)
+                mn_pg = jnp.minimum(mn_pg, eff_pg)
                 mn_tok = jnp.minimum(mn_tok, eff_tok)
 
             @pl.when(mx_pg > 0)
@@ -6463,6 +6479,12 @@ def _run_rpad_vmem_core(
                             fl = fl | jnp.where((rem_pg > short_pg) & (rem_pg <= mid_pg), jnp.int32(1 << 3), jnp.int32(0))
                     written_cnt_smem_ref[off_m + 0] = (g_i << 16) | b_i
                     written_cnt_smem_ref[off_m + 1] = fl
+            if _skip0_en:
+                n_b_chk = cdiv(mx_pg, blk_pg)
+                return dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
+            return dead_acc
+
+        _batch_has_dead = lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
 
         total_grp_steps = written_cnt_smem_ref[1]
 
@@ -6472,7 +6494,7 @@ def _run_rpad_vmem_core(
             _, _, _, _, _, tpg_lg, pb_lg = seq_info(last_g)
             return pb0_g, jnp.clip(pb_lg + tpg_lg - pb0_g, 1, pg_stride)
 
-        def _start_grp_dmas(g_idx, b_idx, slot, fl_val, st_idx=None):
+        def _start_grp_dmas(g_idx, b_idx, slot, fl_val, st_idx=None, *, _sd_mode: bool = False):
             sem = bkv_sems.at[slot]
             n_phys_pages = kv_cache_hbm_ref.shape[0]
             if pg_hbm_buf is not None:
@@ -6509,6 +6531,35 @@ def _run_rpad_vmem_core(
                     return page_indices_ref[idx_g]
 
             def _issue_dmas(w_pg: int):
+                if _sd_mode:
+                    @pl.loop(0, grp_sz)
+                    def _dma_sub_lp(sub):
+                        idx_g = grp_sz * g_idx + sub
+                        seq = base_seq + idx_g
+                        _, act_raw, _, _, re_raw, tpg_raw, pb = seq_info(seq)
+                        e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
+                        eff_pg = jnp.where((idx_g < n_seqs) & act_raw, e_pg_s, jnp.int32(0))
+                        cur_pg = jnp.clip(eff_pg - b_idx * blk_pg, 0, w_pg)
+
+                        @pl.when(cur_pg > 0)
+                        def _do_sub_dma():
+                            pb_blk = jnp.clip(
+                                pb + shared_pgs + b_idx * blk_pg, 0, num_page_indices - 1
+                            )
+                            pg0 = jnp.clip(_read_pg(pb_blk), 0, n_phys_pages - 1)
+                            for p_i in range(w_pg):
+                                pg_idx = jnp.clip(pb_blk + p_i, 0, num_page_indices - 1)
+                                pg = jnp.where(
+                                    p_i < cur_pg,
+                                    jnp.clip(_read_pg(pg_idx), 0, n_phys_pages - 1),
+                                    pg0,
+                                )
+                                pltpu.make_async_copy(
+                                    kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                                    bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
+                                    sem,
+                                ).start()
+                    return
                 safe_pg = jnp.int32(0)
                 sub_info = []
                 for sub in range(grp_sz):
@@ -6650,13 +6701,6 @@ def _run_rpad_vmem_core(
                         pb0_gn, span_gn = _grp_window(g_nxt)
                         _prefetch_pg_window(g_nxt & 1, pb0_gn, span_gn)
 
-        for st_init in range(ahead_rg):
-            @pl.when(st_init < total_grp_steps)
-            def _(si=st_init):
-                om = meta_base_off + 2 * si
-                gb = written_cnt_smem_ref[om + 0]
-                _start_grp_dmas(gb >> 16, gb & jnp.int32(0xFFFF), si, written_cnt_smem_ref[om + 1], st_idx=si)
-
         if init_from_hoist:
             precompute_hoisted_new_kv()
             @pl.loop(0, n_seqs)
@@ -6677,7 +6721,8 @@ def _run_rpad_vmem_core(
         # Q scaling / BD4 packing runs once per group instead of once per KV block.
         _use_reg_carry = bool(init_from_hoist)
 
-        def _exec_grp_ring(st_i, sl, fut_sl, carry=None):
+        def _make_exec_grp_ring(_sd_mode: bool):
+          def _exec_grp_ring(st_i, sl, fut_sl, carry=None):
             fut_st = st_i + ahead_rg
             @pl.when(fut_st < total_grp_steps)
             def _pf_grp():
@@ -6689,6 +6734,7 @@ def _run_rpad_vmem_core(
                     fut_sl,
                     written_cnt_smem_ref[fom + 1],
                     st_idx=fut_st,
+                    _sd_mode=_sd_mode,
                 )
 
             om = meta_base_off + 2 * st_i
@@ -6735,6 +6781,217 @@ def _run_rpad_vmem_core(
                         else (2 * lax.broadcasted_iota(jnp.int32, (q_grp_out_rows, half_w), 1))
                     )
                     col_sub_o = col_sub_e + 1
+                if _sd_mode and mask_bounds:
+                    r_sub = q_grp_out_rows
+                    st_base = (
+                        jnp.int32(0)
+                        if init_from_hoist
+                        else jnp.int32(grp_sz * g_i * r_sub)
+                    )
+                    lanes_g = (
+                        pl.ds(0, grp_sz * r_sub)
+                        if init_from_hoist
+                        else pl.ds(grp_sz * g_i * r_sub, grp_sz * r_sub)
+                    )
+                    if _use_reg_carry:
+                        state_vmem_ref[0, lanes_g, :] = m_in_c
+                        state_vmem_ref[1, lanes_g, :] = l_in_c
+                        state_vmem_ref[2, lanes_g, :] = a_in_c
+                    elif init_from_hoist:
+                        @pl.when(is_first)
+                        def _init_rg_sd():
+                            s_new_g, acc0_g = _load_init_sv_first()
+                            state_vmem_ref[0, lanes_g, :] = s_new_g
+                            state_vmem_ref[1, lanes_g, :] = l0_g
+                            state_vmem_ref[2, lanes_g, :] = acc0_g
+
+                    @pl.loop(0, grp_sz)
+                    def _wait_sd_lp(sub):
+                        idx_g = grp_sz * g_i + sub
+                        seq = base_seq + idx_g
+                        _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
+                        act = (
+                            ((idx_g < n_seqs) & act_raw & (tpg_raw > 0))
+                            if init_from_hoist
+                            else ((idx_g < n_seqs) & act_raw & (tpg_raw > shared_pgs))
+                        )
+                        e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
+                        eff_pg = jnp.where(act, e_pg_s, jnp.int32(0))
+                        cur_pg = jnp.clip(eff_pg - b_i * blk_pg, 0, w_pg)
+
+                        @pl.when(cur_pg > 0)
+                        def _wait_sub_sd():
+                            dst_s = bkv_vmem_ref.at[sl, pl.ds(sub * w_pg, w_pg)]
+                            pltpu.make_async_copy(dst_s, dst_s, bkv_sems.at[sl]).wait()
+
+                    @pl.loop(0, grp_sz)
+                    def _skip0_sub_lp(sub):
+                        idx_g = grp_sz * g_i + sub
+                        seq = base_seq + idx_g
+                        q_r, act_raw, kvl, _, re_raw, tpg_raw, _ = seq_info(seq)
+                        act = (
+                            ((idx_g < n_seqs) & act_raw & (tpg_raw > 0))
+                            if init_from_hoist
+                            else ((idx_g < n_seqs) & act_raw & (tpg_raw > shared_pgs))
+                        )
+                        e_pg_s, e_re_s = _rg_eff_pg_tok(tpg_raw, re_raw)
+                        eff_pg = jnp.where(act, e_pg_s, jnp.int32(0))
+                        eff_re = jnp.where(act, e_re_s, jnp.int32(0))
+                        loc_end = jnp.clip(eff_re - b_i * (blk_pg * page_size), 0, blk_tok)
+                        cur_pg = jnp.clip(eff_pg - b_i * blk_pg, 0, w_pg)
+
+                        @pl.when(cur_pg > 0)
+                        def _do_active_sub():
+                            if not cfg.no_tail_san:
+                                @pl.when(loc_end < blk_tok)
+                                def _san_tail_sd():
+                                    pbs = sub * w_pg
+                                    lp = cur_pg - 1
+                                    _sanitize_page_u32(
+                                        sl,
+                                        pbs + lp,
+                                        0,
+                                        jnp.clip(loc_end - lp * page_size, 0, page_size),
+                                    )
+                                    @pl.when(cur_pg < w_pg)
+                                    def _zp_sd():
+                                        _zero_pages_u32(sl, pbs + cur_pg, pbs + w_pg)
+
+                            q_raw_s = q_vmem_ref[base_q_row + idx_g]
+                            q_sc_s = (
+                                (q_raw_s.astype(jnp.float32) * jnp.float32(exp2_scale)).astype(
+                                    jnp.bfloat16
+                                )
+                                if _rg_qsc
+                                else q_raw_s
+                            )
+                            q_s = _to_bd4_q(q_sc_s) if kv_pack_bd4 else q_sc_s
+                            st_sub = pl.ds(pl.multiple_of(st_base + sub * r_sub, 8), r_sub)
+                            m_prev_s = state_vmem_ref[0, st_sub, :]
+                            if kv_pack_bd4:
+                                k0_s, k1_s = _load_bkv_bd4_pair_parts(
+                                    bkv_vmem_ref,
+                                    sl,
+                                    sub * blk_tok,
+                                    blk_tok,
+                                    kind="k",
+                                    page_size=page_size,
+                                    interpret_mode=interpret_mode,
+                                )
+                                se_s, so_s = _bd4_logits_split(
+                                    q_s, jnp.concatenate([k0_s, k1_s], axis=0), 1, half_w
+                                )
+                                se_s = jnp.where(col_sub_e < loc_end, se_s, _MASK_LOGIT)
+                                so_s = jnp.where(col_sub_o < loc_end, so_s, _MASK_LOGIT)
+                                m_s, al_s, pe_s, po_s, l_s = _bd4_softmax_reduce(
+                                    se_s,
+                                    so_s,
+                                    m_prev_s,
+                                    exp2_scale,
+                                    half_w,
+                                    r_sub,
+                                    use_page_reduce=True,
+                                    pre_scaled_q=_rg_qsc,
+                                    cast_bf16=cast_pv_bf16,
+                                )
+                                v0_s, v1_s = _load_bkv_bd4_pair_parts(
+                                    bkv_vmem_ref,
+                                    sl,
+                                    sub * blk_tok,
+                                    blk_tok,
+                                    kind="v",
+                                    page_size=page_size,
+                                    interpret_mode=interpret_mode,
+                                )
+                                p_bd_s = jnp.concatenate([pe_s, po_s], axis=0)
+                                if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                                    p_bd_s = p_bd_s.astype(jnp.bfloat16)
+                                o_bd_s = jnp.matmul(
+                                    p_bd_s,
+                                    jnp.concatenate([v0_s, v1_s], axis=0),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                pv_s = o_bd_s[:8] + _roll_lanes_fast(
+                                    o_bd_s[8:], 64, interpret_mode=interpret_mode
+                                )
+                            else:
+                                k_e_s, k_o_s = _load_bkv_fp8_split(
+                                    bkv_vmem_ref,
+                                    sl,
+                                    sub * blk_tok,
+                                    blk_tok,
+                                    kind="k",
+                                    page_size=page_size,
+                                    interpret_mode=interpret_mode,
+                                )
+                                se_s = jnp.matmul(q_s, k_e_s.T, preferred_element_type=jnp.float32)
+                                so_s = jnp.matmul(q_s, k_o_s.T, preferred_element_type=jnp.float32)
+                                se_s = jnp.where(col_sub_e < loc_end, se_s, _MASK_LOGIT)
+                                so_s = jnp.where(col_sub_o < loc_end, so_s, _MASK_LOGIT)
+                                m_s, al_s, pe_s, po_s, l_s = _bd4_softmax_reduce(
+                                    se_s,
+                                    so_s,
+                                    m_prev_s,
+                                    exp2_scale,
+                                    half_w,
+                                    r_sub,
+                                    use_page_reduce=True,
+                                    pre_scaled_q=_rg_qsc,
+                                    cast_bf16=cast_pv_bf16,
+                                )
+                                v_e_s, v_o_s = _load_bkv_fp8_split(
+                                    bkv_vmem_ref,
+                                    sl,
+                                    sub * blk_tok,
+                                    blk_tok,
+                                    kind="v",
+                                    page_size=page_size,
+                                    interpret_mode=interpret_mode,
+                                )
+                                pe_d = (
+                                    pe_s.astype(jnp.bfloat16)
+                                    if (cast_pv_bf16 and pe_s.dtype != jnp.bfloat16)
+                                    else pe_s
+                                )
+                                po_d = (
+                                    po_s.astype(jnp.bfloat16)
+                                    if (cast_pv_bf16 and po_s.dtype != jnp.bfloat16)
+                                    else po_s
+                                )
+                                pv_s = jnp.matmul(
+                                    pe_d, v_e_s, preferred_element_type=jnp.float32
+                                ) + jnp.matmul(po_d, v_o_s, preferred_element_type=jnp.float32)
+                            if v_scale is not None and v_scale_val != 1.0:
+                                pv_s = pv_s * v_scale_val
+                            l_new_s = state_vmem_ref[1, st_sub, :] * al_s + l_s
+                            a_new_s = state_vmem_ref[2, st_sub, :] * al_s + pv_s
+                            state_vmem_ref[0, st_sub, :] = m_s
+                            state_vmem_ref[1, st_sub, :] = l_new_s
+                            state_vmem_ref[2, st_sub, :] = a_new_s
+
+                            sub_last = act & (b_i + 1 == cdiv(eff_pg, blk_pg))
+
+                            @pl.when(sub_last)
+                            def _fin_sd():
+                                o_vmem_ref[q_r] = finalize_out(l_new_s, a_new_s)
+                                enqueue_kv_write(
+                                    seq,
+                                    q_r,
+                                    jnp.bool_(True),
+                                    kvl,
+                                    sl,
+                                    loc_end - 1,
+                                    slot_pg_off=sub * w_pg,
+                                    slot_pg_cap=w_pg,
+                                )
+
+                    if _use_reg_carry:
+                        return (
+                            state_vmem_ref[0, lanes_g, :],
+                            state_vmem_ref[1, lanes_g, :],
+                            state_vmem_ref[2, lanes_g, :],
+                        )
+                    return None
                 dst = bkv_vmem_ref.at[sl, pl.ds(0, grp_sz * w_pg)]
                 pltpu.make_async_copy(dst, dst, bkv_sems.at[sl]).wait()
 
@@ -7112,41 +7369,89 @@ def _run_rpad_vmem_core(
 
             res_mla = _dispatch_rg_blk()
             return (*res_mla, q_in_c) if _use_reg_carry else None
+          return _exec_grp_ring
 
-        if _use_reg_carry:
-            _q_zero_sh = (
-                jnp.zeros((grp_sz, 16, 128), jnp.bfloat16)
-                if kv_pack_bd4
-                else jnp.zeros((grp_sz, q_head_rows, 128), jnp.bfloat16)
-            )
-            _init_carry = (
-                jnp.zeros((grp_sz * q_grp_out_rows, 128), jnp.float32),
-                l0_g,
-                jnp.zeros((grp_sz * q_grp_out_rows, 128), jnp.float32),
-                _q_zero_sh,
-            )
-            if _is_pow2(num_slots):
-                _mask_rc = num_slots - 1
-                lax.fori_loop(
-                    0, total_grp_steps,
-                    lambda st_i, c: _exec_grp_ring(st_i, st_i & _mask_rc, (st_i + ahead_rg) & _mask_rc, c),
-                    _init_carry,
-                )
+        def _run_ring_pipeline(_sd_mode: bool):
+            if _sd_mode:
+                @pl.loop(0, ahead_rg)
+                def _init_sd_dma(si):
+                    @pl.when(si < total_grp_steps)
+                    def _():
+                        om = meta_base_off + 2 * si
+                        gb = written_cnt_smem_ref[om + 0]
+                        _start_grp_dmas(
+                            gb >> 16,
+                            gb & jnp.int32(0xFFFF),
+                            si,
+                            written_cnt_smem_ref[om + 1],
+                            st_idx=si,
+                            _sd_mode=True,
+                        )
             else:
-                def _rc_np2(st_i, st_full):
-                    sl, fut_sl, c = st_full
-                    c_nxt = _exec_grp_ring(st_i, sl, fut_sl, c)
-                    return (
-                        jnp.where(sl == num_slots - 1, jnp.int32(0), sl + 1),
-                        jnp.where(fut_sl == num_slots - 1, jnp.int32(0), fut_sl + 1),
-                        c_nxt,
-                    )
-                lax.fori_loop(
-                    0, total_grp_steps, _rc_np2,
-                    (jnp.int32(0), jnp.int32(ahead_rg % num_slots), _init_carry),
+                for st_init in range(ahead_rg):
+                    @pl.when(st_init < total_grp_steps)
+                    def _(si=st_init):
+                        om = meta_base_off + 2 * si
+                        gb = written_cnt_smem_ref[om + 0]
+                        _start_grp_dmas(
+                            gb >> 16,
+                            gb & jnp.int32(0xFFFF),
+                            si,
+                            written_cnt_smem_ref[om + 1],
+                            st_idx=si,
+                            _sd_mode=False,
+                        )
+            _exec_fn = _make_exec_grp_ring(_sd_mode)
+            if _use_reg_carry:
+                _q_zero_sh = (
+                    jnp.zeros((grp_sz, 16, 128), jnp.bfloat16)
+                    if kv_pack_bd4
+                    else jnp.zeros((grp_sz, q_head_rows, 128), jnp.bfloat16)
                 )
+                _init_carry = (
+                    jnp.zeros((grp_sz * q_grp_out_rows, 128), jnp.float32),
+                    l0_g,
+                    jnp.zeros((grp_sz * q_grp_out_rows, 128), jnp.float32),
+                    _q_zero_sh,
+                )
+                if _is_pow2(num_slots):
+                    _mask_rc = num_slots - 1
+                    lax.fori_loop(
+                        0,
+                        total_grp_steps,
+                        lambda st_i, c: _exec_fn(
+                            st_i, st_i & _mask_rc, (st_i + ahead_rg) & _mask_rc, c
+                        ),
+                        _init_carry,
+                    )
+                else:
+                    def _rc_np2(st_i, st_full):
+                        sl, fut_sl, c = st_full
+                        c_nxt = _exec_fn(st_i, sl, fut_sl, c)
+                        return (
+                            jnp.where(sl == num_slots - 1, jnp.int32(0), sl + 1),
+                            jnp.where(fut_sl == num_slots - 1, jnp.int32(0), fut_sl + 1),
+                            c_nxt,
+                        )
+                    lax.fori_loop(
+                        0,
+                        total_grp_steps,
+                        _rc_np2,
+                        (jnp.int32(0), jnp.int32(ahead_rg % num_slots), _init_carry),
+                    )
+            else:
+                _run_ring_slots(total_grp_steps, num_slots, ahead_rg, _exec_fn)
+
+        if _skip0_en:
+            @pl.when(~_batch_has_dead)
+            def _pipe_uniform():
+                _run_ring_pipeline(False)
+
+            @pl.when(_batch_has_dead)
+            def _pipe_mixed():
+                _run_ring_pipeline(True)
         else:
-            _run_ring_slots(total_grp_steps, num_slots, ahead_rg, _exec_grp_ring)
+            _run_ring_pipeline(False)
 
     if cfg.shared_group_size > 0 or cfg.loop_kind == "shared16":
         group = cfg.shared_group_size or 16
