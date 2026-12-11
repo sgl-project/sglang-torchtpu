@@ -293,6 +293,9 @@ With early close, the decode starts the transfer only once the last stage has
 announced its share, after its forward, which needs every earlier stage's. A
 request returning logprobs or a sampling mask, using a grammar or a KV
 checksum, or still bootstrapping gets its first token at the result point.
+A share over the per-transfer page cap also waits for the result point, where
+it is cut into parts. A stage takes no early part once its last chunk has
+launched, so every stage cuts the same parts.
 
 Each worker owns one Raiden engine, and with hybrid SWA memory a second one for
 its sliding-window layers. Pipeline stages share stage zero's controller for

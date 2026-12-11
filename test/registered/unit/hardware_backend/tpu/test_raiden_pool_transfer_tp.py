@@ -240,6 +240,7 @@ def make(w, mode, rank, name):
     t.pools, state_pools = ps.split_manifest(
         pl.pool_manifest(t.groups, mgr.attn_tp_size)
     )
+    t.pipeline_pool_count = len(t.pools)
     t._check_pools(ps.family_of(state_pools))
     t.tensors = list(t.groups.full)
     t.rank, t.workers = mgr.attn_tp_rank, mgr.attn_tp_size
