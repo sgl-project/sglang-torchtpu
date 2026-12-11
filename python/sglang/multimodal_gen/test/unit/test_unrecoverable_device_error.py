@@ -24,6 +24,9 @@ def worker(monkeypatch):
     device = SimpleNamespace(reset_peak_memory_stats=Mock(), empty_cache=Mock())
     monkeypatch.setattr(gpu_worker_module.torch, "get_device_module", lambda: device)
     monkeypatch.setattr(
+        gpu_worker_module.torch.accelerator, "empty_cache", device.empty_cache
+    )
+    monkeypatch.setattr(
         type(gpu_worker_module.current_platform), "is_cpu", lambda self: False
     )
     monkeypatch.setattr(

@@ -347,6 +347,8 @@ def test_component_offload_warmup_preload_failure_leaves_component_offloaded(
         empty_cache=Mock(),
         mem_get_info=lambda: (free_bytes, 16 * 1024**3),
     )
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.accelerator, "empty_cache", empty_cache)
     monkeypatch.setattr(torch, "get_device_module", lambda: device_module)
     monkeypatch.setattr(
         residency_strategies,
@@ -370,7 +372,7 @@ def test_component_offload_warmup_preload_failure_leaves_component_offloaded(
     assert strategy.prepare_for_use.call_count == (prepare_error is not None)
     strategy.wait_for_use.assert_not_called()
     strategy.finish_use.assert_called_once_with(module, use, state)
-    device_module.empty_cache.assert_called_once_with()
+    empty_cache.assert_called_once_with()
 
 
 def test_component_offload_warmup_preload_sizes_cast_to_target_dtype(monkeypatch):

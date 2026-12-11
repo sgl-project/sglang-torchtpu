@@ -17,7 +17,6 @@ from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 logger = init_logger(__name__)
 
 _DEVICE_MODULE_SHIMS = {
-    "empty_cache": lambda: None,
     "reset_peak_memory_stats": lambda: (
         torch.accelerator.reset_peak_memory_stats()
         if torch.tpu.is_initialized()

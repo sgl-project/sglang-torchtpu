@@ -279,7 +279,6 @@ class TestTorchTpuIntegration(unittest.TestCase):
 
         _install_device_module_shims()
         for name in (
-            "empty_cache",
             "reset_peak_memory_stats",
             "memory_allocated",
             "memory_reserved",
@@ -287,7 +286,6 @@ class TestTorchTpuIntegration(unittest.TestCase):
             "max_memory_reserved",
         ):
             self.assertTrue(hasattr(torch.tpu, name))
-        torch.tpu.empty_cache()
 
 
 if __name__ == "__main__":
