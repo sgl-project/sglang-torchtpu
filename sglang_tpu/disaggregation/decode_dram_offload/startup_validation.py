@@ -8,11 +8,12 @@ transport handles per-request checks between peers.
 
 Speculative decoding: with raiden the offload moves one kind of draft KV, the
 window of a windowed draft (every draft layer a sliding-window layer, its pool
-on the target's SWA ids), which HiCache keeps in a DRAFT_SWA sidecar host pool
-at the SWA host pool's indices; it travels with each window, for the same page
-ids. Every other draft cache is refused: a full-attention DRAFT sidecar, a
-fused or packed draft, a draft without a HiCache copy (a recalled prefix would
-bring no draft KV), and the PD draft hidden pool, which is in no host pool.
+in the sliding-window sub-pool of its runner's hybrid pool, or on the target's
+SWA ids), which HiCache keeps in a DRAFT_SWA sidecar host pool at the SWA host
+pool's indices; it travels with each window, for the same page ids. Every
+other draft cache is refused: a full-attention DRAFT sidecar, a fused or
+packed draft, a draft without a HiCache copy (a recalled prefix would bring no
+draft KV), and the PD draft hidden pool, which is in no host pool.
 ``draft_plan_problem`` is the part of that verdict the draft plan decides,
 shared with the decode's cache build (pd_decode_swa_hicache.py);
 ``_draft_sidecar_problem`` checks the sidecar the cache actually registered.
@@ -73,42 +74,122 @@ class UnsupportedDramOffloadConfig(ValueError):
     """The switch is on with a setting the offload does not support."""
 
 
-def draft_plan_problem(plan: Any) -> Optional[str]:
+def _pool_facts(pool: Any) -> str:
+    """What a refusal says about a draft device pool: its class and every
+    attribute the verdict reads, so a wrong refusal is debugged from the log."""
+    follows = getattr(pool, "follows_target_swa_ids", None)
+    full_indices = getattr(pool, "swa_uses_full_indices", None)
+    try:
+        sub_pools = ", ".join(
+            f"{getattr(sub_pool.name, 'value', sub_pool.name)}:"
+            f"{len(sub_pool.layer_ids)} layers"
+            for sub_pool in pool.layer_router.sub_pools()
+        )
+    except Exception as error:  # noqa: BLE001 - a diagnostic must not raise
+        sub_pools = f"unreadable ({type(error).__name__})"
+    return (
+        f"{type(pool).__name__}(follows_target_swa_ids={follows}; "
+        f"layer_router sub-pools [{sub_pools}]; "
+        f"swa_uses_full_indices={full_indices})"
+    )
+
+
+def _plan_facts(plan: Any, worker: Any) -> str:
+    mode = None if plan is None else plan.mode
+    pools = () if plan is None else tuple(getattr(plan, "device_pools", ()))
+    return (
+        f" [draft worker {'none' if worker is None else type(worker).__name__}; "
+        f"HiCache draft plan mode {getattr(mode, 'value', mode)}; device pools: "
+        + (", ".join(_pool_facts(pool) for pool in pools) or "none")
+        + "]"
+    )
+
+
+def _window_sidecar_pool_problem(pool: Any) -> Optional[str]:
+    """Why the KV of draft device pool ``pool`` does not all move with a
+    branch; None when HiCache keeps all of it in the DRAFT_SWA sidecar.
+
+    The first part is the predicate by which core picks the sidecar of a
+    sidecar plan's pool (hybrid_pool_assembler.build_hicache_draft_sidecars):
+    DRAFT_SWA for a pool with a sliding-window sub-pool, a DeepSeek-V4 pool or
+    a pool on the target's SWA ids, else the full-attention DRAFT sidecar.
+    test_decode_dram_offload_validate.py pins the two against each other.
+    On TPU the windowed DFlash draft is a hybrid-SWA model whose runner gets
+    an SWAKVPool with every layer in its ``swa`` sub-pool;
+    ``follows_target_swa_ids`` is set on ROCm only (pool_configurator
+    .dflash_draft_kv_follows_target_swa) and is one of three ways in."""
+    from sglang.srt.mem_cache.deepseek_v4_memory_pool import DeepSeekV4TokenToKVPool
+    from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+
+    if isinstance(pool, DeepSeekV4TokenToKVPool):
+        return (
+            "a DeepSeek-V4 draft pool keeps its window in paged host rows "
+            "the offload does not address"
+        )
+    if getattr(pool, "follows_target_swa_ids", False):
+        # The whole pool is the window component.
+        return None
+    router = getattr(pool, "layer_router", None)
+    if router is None or router.sub_pool(IdSpaceKind.SLIDING_WINDOW) is None:
+        return (
+            "the draft pool has no sliding-window sub-pool and is not on the "
+            "target's SWA ids, so HiCache registers it as a full-attention "
+            "DRAFT sidecar, which does not move with a branch"
+        )
+    # build_swa_draft_pools backs up the pool's sliding-window sub-pool only.
+    if router.routes_to(IdSpaceKind.FULL):
+        return (
+            "the draft pool also has full-attention layers, whose KV is in "
+            "no HiCache sidecar and does not move with a branch"
+        )
+    return None
+
+
+def draft_plan_problem(plan: Any, worker: Any = None) -> Optional[str]:
     """Why the raiden offload cannot move the KV of a speculative draft with
     HiCache draft plan ``plan`` (None: no plan); None for the one plan it can:
-    a sidecar plan whose only device pool is on the target's SWA ids, without
-    the PD draft hidden pool. Whether the cache registered the matching
-    DRAFT_SWA sidecar is checked on the built cache (_draft_sidecar_problem)."""
+    a sidecar plan whose one device pool HiCache backs up, whole, as the
+    DRAFT_SWA sidecar (_window_sidecar_pool_problem), without the PD draft
+    hidden pool. Whether the cache registered that sidecar, addressed as the
+    workers address it, is checked on the built cache
+    (_draft_sidecar_problem), which is the ground truth for what moves. A
+    refusal ends with the facts it was decided on; ``worker`` (the engine's
+    draft worker, when known) is named there."""
     from sglang.srt.speculative.base_spec_worker import HiCacheDraftMode
 
+    reason = None
+    mode = None if plan is None else plan.mode
+    pools = () if plan is None else tuple(getattr(plan, "device_pools", ()))
     if _PD_DRAFT_PREFILL.get():
-        return (
+        reason = (
             "speculative decoding with the PD draft hidden pool "
             f"({_PD_DRAFT_PREFILL.name}) is not supported: the hidden rows "
             "are in no HiCache host pool and do not move with a branch"
         )
-    mode = None if plan is None else plan.mode
-    if mode != HiCacheDraftMode.SIDECAR:
-        return (
+    elif mode != HiCacheDraftMode.SIDECAR:
+        reason = (
             "speculative decoding is supported only with a windowed draft "
             "whose KV is a HiCache DRAFT_SWA sidecar; this draft's HiCache "
             f"plan is {'missing' if mode is None else getattr(mode, 'value', mode)} "
             "(a fused or packed draft, and a draft without a HiCache copy, "
             "do not move with a branch)"
         )
-    pools = tuple(getattr(plan, "device_pools", ()))
-    windowed = len(pools) == 1 and (
-        getattr(pools[0], "follows_target_swa_ids", False) is True
-    )
-    if not windowed:
-        return (
+    elif len(pools) != 1:
+        reason = (
             "speculative decoding is supported only with a windowed draft "
-            "whose KV pool follows the target's SWA ids (every draft layer a "
-            "sliding-window layer); this draft's HiCache sidecar plan has "
-            f"{len(pools)} device pool(s) not of that kind, and a "
-            "full-attention DRAFT sidecar does not move with a branch"
+            "whose KV is a HiCache DRAFT_SWA sidecar; this draft's sidecar "
+            f"plan has {len(pools)} device pools, and HiCache registers the "
+            "sidecar of exactly one"
         )
-    return None
+    else:
+        pool_problem = _window_sidecar_pool_problem(pools[0])
+        if pool_problem is not None:
+            reason = (
+                "speculative decoding is supported only with a windowed "
+                "draft (every draft layer a sliding-window layer) whose KV "
+                f"is a HiCache DRAFT_SWA sidecar: {pool_problem}"
+            )
+    return None if reason is None else reason + _plan_facts(plan, worker)
 
 
 def offload_draft_plan_problem(
@@ -211,7 +292,7 @@ def _speculation_problem(
         )
     worker = scheduler.draft_worker
     problem = draft_plan_problem(
-        None if worker is None else worker.hicache_draft_plan
+        None if worker is None else worker.hicache_draft_plan, worker
     )
     # Read the registered sidecars off the Python tree only; another tree is
     # refused on its own.

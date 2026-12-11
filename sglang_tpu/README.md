@@ -165,8 +165,9 @@ keeps upstream's window of every evicted node. Under `write_through` a growing
 branch is offloaded at successive lengths and they recall from decode DRAM too.
 
 Speculative decoding is supported with one kind of draft: a windowed draft
-(DFlash family, every draft layer a sliding-window layer, its KV pool on the
-target's SWA ids) on a hybrid sliding-window target. HiCache keeps that
+(DFlash family, every draft layer a sliding-window layer, so that its whole
+KV is in the sliding-window sub-pool of its pool) on a hybrid sliding-window
+target. HiCache keeps that
 draft's KV in a `draft_swa` sidecar host pool at the SWA host pool's indices,
 so the offload moves the draft's window with each window, for the same host
 pages, and uses a branch only when all three page sets arrived. Any other

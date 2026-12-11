@@ -23,7 +23,11 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.testing.decode_dram_offload import (
     SWITCH,
     FakeHostPool,
+    draft_plan,
+    draft_swa_kv_pool,
+    full_attention_draft_kv_pool,
     supported_engine,
+    tpu_draft_worker,
     validate_engine_as,
     windowed_draft_engine,
 )
@@ -382,13 +386,90 @@ class TestWindowedDraft(CustomTestCase):
                 self.assertIn(SWITCH.name, message)
 
     @staticmethod
-    def _plan(mode, *pools):
-        from sglang.srt.speculative.base_spec_worker import (
-            HiCacheDraftMode,
-            HiCacheDraftPlan,
+    def _with_plan(mode, *pools):
+        engine = windowed_draft_engine()
+        engine.scheduler.draft_worker = tpu_draft_worker(draft_plan(mode, *pools))
+        return engine
+
+    def test_tpu_windowed_draft_pool_is_judged_by_its_sub_pools(self):
+        """Seen live: the TPU draft's pool is an SWAKVPool with every layer in
+        its sliding-window sub-pool and follows_target_swa_ids False (that
+        flag is set on ROCm only). A verdict by the flag refused the layout."""
+        pool = draft_swa_kv_pool()
+        self.assertFalse(pool.follows_target_swa_ids)
+        self.assertEqual(
+            [(s.name, len(s.layer_ids)) for s in pool.layer_router.sub_pools()],
+            [("full", 0), ("swa", 2)],
+        )
+        self.assertIsNone(startup_validation._window_sidecar_pool_problem(pool))
+        self.assertIsNone(
+            startup_validation.draft_plan_problem(draft_plan("sidecar", pool))
+        )
+        # The other way in: a plain pool on the target's SWA ids.
+        on_swa_ids = full_attention_draft_kv_pool()
+        on_swa_ids.follows_target_swa_ids = True
+        self.assertIsNone(
+            startup_validation.draft_plan_problem(draft_plan("sidecar", on_swa_ids))
         )
 
-        return HiCacheDraftPlan(mode=HiCacheDraftMode(mode), device_pools=pools)
+    def test_pool_verdict_follows_the_sidecar_core_registers_for_the_pool(self):
+        """The validation must pick DRAFT_SWA for exactly the pools core's
+        build_hicache_draft_sidecars picks it for, or the two disagree."""
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
+
+        on_swa_ids = full_attention_draft_kv_pool()
+        on_swa_ids.follows_target_swa_ids = True
+        for name, pool, window_sidecar, problem in (
+            ("all SWA", draft_swa_kv_pool(), True, None),
+            ("on SWA ids", on_swa_ids, True, None),
+            (
+                "full + SWA",
+                draft_swa_kv_pool(swa_layers=(1,), full_layers=(0,)),
+                True,
+                "also has full-attention layers",
+            ),
+            (
+                "full only",
+                full_attention_draft_kv_pool(),
+                False,
+                "full-attention DRAFT sidecar",
+            ),
+        ):
+            with (
+                self.subTest(pool=name),
+                patch.object(hybrid_pool_assembler, "build_swa_draft_pools") as swa,
+                patch.object(hybrid_pool_assembler, "build_full_draft_pools") as full,
+                patch.object(hybrid_pool_assembler, "target_window_host_pool"),
+            ):
+                hybrid_pool_assembler.build_hicache_draft_sidecars(
+                    draft_device_pools=(pool,), tree_cache=None
+                )
+                self.assertEqual(
+                    (swa.called, full.called), (window_sidecar, not window_sidecar)
+                )
+                verdict = startup_validation._window_sidecar_pool_problem(pool)
+                if problem is None:
+                    self.assertIsNone(verdict)
+                else:
+                    self.assertIn(problem, verdict)
+                # Never accepted where core registers the DRAFT sidecar.
+                self.assertTrue(window_sidecar or verdict is not None)
+
+    def test_refusal_names_the_worker_the_plan_and_what_was_tested(self):
+        engine = self._with_plan("sidecar", full_attention_draft_kv_pool())
+        self._refused(
+            engine,
+            "[draft worker TpuBlockSpecWorker; HiCache draft plan mode sidecar; "
+            "device pools: MHATokenToKVPool(follows_target_swa_ids=False; "
+            "layer_router sub-pools [full:2 layers]; swa_uses_full_indices=None)]",
+        )
+        hybrid = draft_swa_kv_pool(swa_layers=(1,), full_layers=(0,))
+        self._refused(
+            self._with_plan("sidecar", hybrid),
+            "SWAKVPool(follows_target_swa_ids=False; layer_router sub-pools "
+            "[full:1 layers, swa:1 layers]; swa_uses_full_indices=False)",
+        )
+        self._refused(self._with_plan("packed"), "plan mode packed; device pools: none")
 
     def test_windowed_draft_with_its_window_sidecar_starts_on_both_roles(self):
         for role in self.ROLES:
@@ -408,34 +489,35 @@ class TestWindowedDraft(CustomTestCase):
 
     @parameterized.expand(["none", "fused", "packed"])
     def test_other_draft_plans_are_refused(self, mode):
-        engine = windowed_draft_engine()
-        windowed = SimpleNamespace(follows_target_swa_ids=True)
-        engine.scheduler.draft_worker.hicache_draft_plan = self._plan(mode, windowed)
-        self._refused(engine, f"plan is {mode}")
+        # "none" is also the plan of the draft KV ring.
+        self._refused(self._with_plan(mode, draft_swa_kv_pool()), f"plan is {mode}")
 
     def test_speculation_without_a_draft_worker_is_refused(self):
         engine = windowed_draft_engine()
         engine.scheduler.draft_worker = None
         self._refused(engine, "plan is missing")
 
-    def test_full_attention_draft_sidecar_is_refused(self):
-        # A sidecar plan whose pool has its own row per target token is the
-        # DRAFT sidecar, indexed by the full pool: the offload does not move it.
-        for pools in (
-            (SimpleNamespace(follows_target_swa_ids=False),),
-            (SimpleNamespace(),),
-            (),
+    def test_draft_kv_outside_the_window_sidecar_is_refused(self):
+        for name, pools, reason in (
+            # A plain pool is the DRAFT sidecar, indexed by the full pool.
             (
-                SimpleNamespace(follows_target_swa_ids=True),
-                SimpleNamespace(follows_target_swa_ids=True),
+                "full only",
+                (full_attention_draft_kv_pool(),),
+                "full-attention DRAFT sidecar",
             ),
+            # Core backs up the SWA sub-pool only: the full layers stay behind.
+            (
+                "full + SWA",
+                (draft_swa_kv_pool(swa_layers=(1,), full_layers=(0,)),),
+                "also has full-attention layers",
+            ),
+            ("no pool", (), "0 device pools"),
+            ("two pools", (draft_swa_kv_pool(), draft_swa_kv_pool()), "2 device pools"),
+            # A double without a layer router is not taken for a window pool.
+            ("no router", (SimpleNamespace(),), "full-attention DRAFT sidecar"),
         ):
-            with self.subTest(pools=len(pools)):
-                engine = windowed_draft_engine()
-                engine.scheduler.draft_worker.hicache_draft_plan = self._plan(
-                    "sidecar", *pools
-                )
-                self._refused(engine, "full-attention DRAFT sidecar")
+            with self.subTest(pools=name):
+                self._refused(self._with_plan("sidecar", *pools), reason)
 
     def test_pd_draft_hidden_pool_is_refused(self):
         with tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL.override(True):
@@ -497,17 +579,17 @@ class TestWindowedDraft(CustomTestCase):
     def test_plan_verdict_is_shared_with_the_decode_cache_build(self):
         """The decode's cache build asks the same plan question before the
         cache exists; for raiden it must agree with the engine check."""
-        windowed = SimpleNamespace(follows_target_swa_ids=True)
+        windowed = draft_swa_kv_pool()
         raiden = SimpleNamespace(disaggregation_transfer_backend="raiden")
         for mode, pools, accepted in (
             ("sidecar", (windowed,), True),
-            ("sidecar", (SimpleNamespace(follows_target_swa_ids=False),), False),
+            ("sidecar", (full_attention_draft_kv_pool(),), False),
             ("none", (), False),
             ("fused", (windowed,), False),
             ("packed", (windowed,), False),
         ):
             with self.subTest(mode=mode, pools=len(pools)):
-                plan = self._plan(mode, *pools)
+                plan = draft_plan(mode, *pools)
                 problem = startup_validation.offload_draft_plan_problem(
                     disagg=raiden, io_backend="raiden", algorithm="DFLASH", plan=plan
                 )

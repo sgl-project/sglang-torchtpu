@@ -428,10 +428,17 @@ class TestCacheConstruction(CustomTestCase):
         # (startup_validation.draft_plan_problem gives the one verdict).
         from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
 
+        from sglang_tpu.testing.decode_dram_offload import (
+            draft_swa_kv_pool,
+            full_attention_draft_kv_pool,
+        )
+
         config = disagg()
         config.disaggregation_transfer_backend = "raiden"
-        windowed = SimpleNamespace(follows_target_swa_ids=True)
-        full = SimpleNamespace(follows_target_swa_ids=False)
+        # The pools as they are on TPU: the windowed draft's all-SWA
+        # SWAKVPool (follows_target_swa_ids is False there), a plain pool.
+        windowed = draft_swa_kv_pool()
+        full = full_attention_draft_kv_pool()
 
         def plan(*pools, mode=HiCacheDraftMode.SIDECAR):
             return SimpleNamespace(mode=mode, device_pools=pools)
@@ -452,10 +459,14 @@ class TestCacheConstruction(CustomTestCase):
             ):
                 check(plan(windowed))
                 self.assertIsNone(startup_validation.draft_plan_problem(plan(windowed)))
-                for refused in (plan(full), plan(), plan(windowed, windowed)):
+                for refused, reason in (
+                    (plan(full), "full-attention DRAFT sidecar"),
+                    (plan(), "0 device pools"),
+                    (plan(windowed, windowed), "2 device pools"),
+                ):
                     self.assertIsNotNone(startup_validation.draft_plan_problem(refused))
                     with self.assertRaisesRegex(
-                        ValueError, "draft sidecars.*full-attention DRAFT sidecar"
+                        ValueError, "draft sidecars.*" + reason
                     ):
                         check(refused)
                 # The PD draft hidden pool is in no host pool.

@@ -34,6 +34,7 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.unified_tree_core import UnifiedTreeCore
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
@@ -692,19 +693,72 @@ def supported_engine():
     )
 
 
+def draft_swa_kv_pool(*, swa_layers=(0, 1), full_layers=()):
+    """The KV pool of a draft runner whose model is a hybrid sliding-window
+    model, as KVCacheConfigurator builds it on TPU (_build_tpu_swa_kv_pool):
+    an SWAKVPool over fused MHA sub-pools. The windowed DFlash draft declares
+    every layer SWA, so its ``full`` sub-pool has no layer; its
+    ``follows_target_swa_ids`` stays False (set on ROCm only)."""
+    from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+
+    return SWAKVPool(
+        size=64,
+        size_swa=32,
+        page_size=4,
+        dtype=torch.bfloat16,
+        head_num=4,
+        head_dim=64,
+        swa_attention_layer_ids=list(swa_layers),
+        full_attention_layer_ids=list(full_layers),
+        device="cpu",
+        enable_memory_saver=False,
+        token_to_kv_pool_class=TpuFusedMHATokenToKVPool,
+    )
+
+
+def full_attention_draft_kv_pool():
+    """The KV pool of a draft runner with full-attention layers only: a plain
+    pool, which HiCache registers as the DRAFT sidecar of the full pool."""
+    return MHATokenToKVPool(
+        size=64,
+        page_size=1,
+        dtype=torch.bfloat16,
+        head_num=2,
+        head_dim=64,
+        layer_num=2,
+        device="cpu",
+        enable_memory_saver=False,
+    )
+
+
+def draft_plan(mode="sidecar", *pools):
+    return HiCacheDraftPlan(mode=HiCacheDraftMode(mode), device_pools=pools)
+
+
+def tpu_draft_worker(plan):
+    """``scheduler.draft_worker`` of a DFlash engine on the experimental TPU
+    spec worker: a TpuBlockSpecWorker, whose plan BaseSpecWorker builds from
+    its draft runner's pool. Bare: only its HiCache draft plan is set."""
+    from sglang_tpu.experimental.speculative.block_spec_worker import (
+        TpuBlockSpecWorker,
+    )
+
+    worker = object.__new__(TpuBlockSpecWorker)
+    worker._hicache_draft_plan = plan
+    return worker
+
+
 def windowed_draft_engine():
-    """A supported hybrid sliding-window engine with a windowed DFlash draft:
-    the draft's HiCache plan is a sidecar of one pool on the target's SWA ids,
-    and the cache registered it as DRAFT_SWA, indexed by the SWA host pool."""
+    """A supported hybrid sliding-window engine with a windowed DFlash draft
+    as it is on TPU: the draft's HiCache plan is a sidecar of its runner's
+    all-SWA SWAKVPool, and the cache registered it as DRAFT_SWA, indexed by
+    the SWA host pool."""
     engine = supported_engine()
     scheduler = engine.scheduler
     scheduler.model_config.is_hybrid_swa = True
     scheduler.spec_algorithm = SimpleNamespace(name="DFLASH", is_none=lambda: False)
-    scheduler.draft_worker = SimpleNamespace(
-        hicache_draft_plan=HiCacheDraftPlan(
-            mode=HiCacheDraftMode.SIDECAR,
-            device_pools=(SimpleNamespace(follows_target_swa_ids=True),),
-        )
+    scheduler.draft_worker = tpu_draft_worker(
+        draft_plan("sidecar", draft_swa_kv_pool())
     )
     cache = scheduler.tree_cache
     cache.tree_core.has_swa_host_pool = True
