@@ -747,6 +747,7 @@ class TestRingMetadata(CustomTestCase):
             req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
             token_to_kv_pool=SimpleNamespace(),
             spec_algorithm=SpeculativeAlgorithm.NONE,
+            is_draft_worker=False,
         )
         with (
             get_parallel().override(attn_cp_rank=rank, attn_cp_group="attn-cp-group"),
