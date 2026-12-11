@@ -4055,6 +4055,32 @@ def pallas_ulysses_norm_fp8_range(
         and row_count % t == 0
         and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
     )
+    rc_orig = row_count
+    if row_count % 8 == 0 and row_count >= 960 and tm_eff <= 128:
+        pad_to = (
+            512
+            if (row_count % 512) in (128, 384)
+            else (
+                256
+                if row_count <= 2048 and tm_eff <= 64 and (row_count % 256) != 0
+                else 0
+            )
+        )
+        pad_len = (pad_to - (row_count % pad_to)) % pad_to if pad_to else 0
+        if pad_len > 0:
+            raw_3d = jnp.pad(
+                raw_3d[:, row_start : row_start + row_count, :],
+                ((0, 0), (0, pad_len), (0, 0)),
+            )
+            row_start = 0
+            row_count = rc_orig + pad_len
+            tm_eff = next(
+                t
+                for t in (2048, 1024, 512, 256, 128, 64, 32, 16, 8)
+                if t <= tm
+                and row_count % t == 0
+                and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
+            )
     blk_off = row_start // tm_eff
 
     def _norm_quant_tile(attn_ref, out_ref):
@@ -4069,7 +4095,7 @@ def pallas_ulysses_norm_fp8_range(
         )
 
     out_dtype = jnp.float8_e4m3fn if quantize_fp8 else jnp.bfloat16
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _norm_quant_tile,
         grid=(tp_deg, row_count // tm_eff),
         in_specs=[pl.BlockSpec((1, tm_eff, q_local), lambda tp_i, r_i: (tp_i, blk_off + r_i, 0))],
@@ -4086,6 +4112,7 @@ def pallas_ulysses_norm_fp8_range(
             else f"pallas_ulysses_norm_bf16_range_tp{tp_deg}_r{row_count}_tm{tm_eff}"
         ),
     )(raw_3d)
+    return out[:, :rc_orig, :] if row_count != rc_orig else out
 
 
 def pallas_ulysses_gate_fuse(
@@ -4189,11 +4216,27 @@ def pallas_ulysses_wo_local(
 
     if len(parts) <= 2 and t_total <= 3072 and (t_total <= 1536 or k_dim <= 8192):
         t_orig = t_total
+        c_origs: list[int] | None = None
+        c_pads: list[int] | None = None
         if bm is None and bn is None and len(parts) == 1 and 1024 < t_total <= 3072 and t_total % 64 != 0:
             pad_len = (128 - (t_total % 128)) % 128
             if pad_len > 0:
                 parts = (jnp.pad(parts[0], ((0, pad_len), (0, 0))),)
                 t_total = t_orig + pad_len
+        elif (
+            bm is None
+            and bn is None
+            and len(parts) == 2
+            and any(p.shape[0] == 2496 for p in parts)
+            and sum(2560 if p.shape[0] == 2496 else p.shape[0] for p in parts) <= 3072
+        ):
+            c_origs = [p.shape[0] for p in parts]
+            c_pads = [2560 if p.shape[0] == 2496 else p.shape[0] for p in parts]
+            parts = tuple(
+                jnp.pad(p, ((0, 64), (0, 0))) if p.shape[0] == 2496 else p
+                for p in parts
+            )
+            t_total = sum(c_pads)
         bm_req = 512 if bm is None else bm
         bn_req = 1024 if bn is None else bn
         vmem_req = 48 if vmem_limit_mb is None else vmem_limit_mb
@@ -4240,6 +4283,10 @@ def pallas_ulysses_wo_local(
             ),
             name=f"pallas_ulysses_wo_p{'_'.join(str(p.shape[0]) for p in parts)}_k{k_dim}_bn{eff_bn}",
         )(*parts, wo_fp8, wo_scale_2d)
+        if c_origs is not None and c_pads is not None:
+            return jnp.concatenate(
+                [out[: c_origs[0]], out[c_pads[0] : c_pads[0] + c_origs[1]]], axis=0
+            )
         return out[:t_orig] if t_total != t_orig else out
 
     t_orig = t_total
@@ -4252,7 +4299,10 @@ def pallas_ulysses_wo_local(
         (t for t in range(1024, 0, -64) if t_total % t == 0),
         next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
     )
-    if bm is None and bn is None and t_total > 3072 and t_blk < 512:
+    if bm is None and bn is None and (
+        (t_total > 3072 and t_blk < 512)
+        or (5120 < t_total < 8192 and t_total % 1024 == 512)
+    ):
         pad_len = (1024 - (t_total % 1024)) % 1024
         if pad_len > 0:
             q_cat = jnp.pad(q_cat, ((0, pad_len), (0, 0)))

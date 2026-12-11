@@ -2047,6 +2047,17 @@ def _ops(
         ):
             c_k = attn_in_k.shape[0]
             use_ck64_fp8_pad = c_k == 64 and q_out_dtype == jnp.float8_e4m3fn
+            a1_pad_len = 0
+            if (
+                q_out_dtype == jnp.float8_e4m3fn
+                and 11000 <= c_k <= 26500
+                and c_k % 128 == 0
+            ):
+                align256 = ((c_k + 255) // 256) * 256
+                align512 = ((c_k + 511) // 512) * 512
+                if align256 % 768 != 0 and align512 != align256:
+                    a1_pad_len = align512 - c_k
+            pad_tail = 64 if use_ck64_fp8_pad else a1_pad_len
             if (
                 ulysses_async_a2a
                 and tp_d_ul >= 8
@@ -2058,10 +2069,10 @@ def _ops(
                 cos_own, sin_own = _resolve_own_rope(
                     cos_k, sin_k, c_k, has_rope=has_rope
                 )
-                if use_ck64_fp8_pad:
-                    x_in = jnp.pad(x_fp8_k, ((0, 64), (0, 0)))
-                    cos_in = jnp.pad(cos_own, ((0, 64), (0, 0))) if has_rope else cos_own
-                    sin_in = jnp.pad(sin_own, ((0, 64), (0, 0))) if has_rope else sin_own
+                if pad_tail > 0:
+                    x_in = jnp.pad(x_fp8_k, ((0, pad_tail), (0, 0)))
+                    cos_in = jnp.pad(cos_own, ((0, pad_tail), (0, 0))) if has_rope else cos_own
+                    sin_in = jnp.pad(sin_own, ((0, pad_tail), (0, 0))) if has_rope else sin_own
                 else:
                     x_in, cos_in, sin_in = x_fp8_k, cos_own, sin_own
                 a1_kw = {"has_rope": False} if not has_rope else {}
@@ -2079,7 +2090,7 @@ def _ops(
                     tp_axis=_AXIS,
                     **a1_kw,
                 )
-                if use_ck64_fp8_pad:
+                if pad_tail > 0:
                     q_3d = q_3d[:, :c_k, :]
                     kv_3d = kv_3d[:, :c_k, :]
                     gate_k = gate_k[:c_k]
@@ -2210,9 +2221,13 @@ def _ops(
             return c_k % 512 == 0
 
         def _pick_unaligned_a3_large_mc(c_k: int) -> int | None:
-            if c_k <= 1024 or c_k > 8192:
+            if c_k <= 1024 or c_k > 12288:
                 return None
-            cands = (480, 448) if c_k > 2560 else (480, 448, 320)
+            cands = (
+                (512, 480, 448, 416, 384, 352, 320, 288)
+                if c_k >= 2048
+                else (480, 448, 320)
+            )
             return next((mc for mc in cands if c_k % mc == 0), None)
 
         def _resolve_xor_a2a_gate_wo_mode(c_k: int):
@@ -2262,6 +2277,10 @@ def _ops(
                 return ("large_pad", mc_u, ck_p, None)
             if c_k % 512 == 0:
                 return ("large_mc", 512, None)
+            if c_k <= 12288:
+                mc_u = _pick_unaligned_a3_large_mc(c_k)
+                if mc_u is not None:
+                    return ("large_mc", mc_u, None)
             if 12288 <= c_k <= 20480 and (512 - (c_k % 512)) <= 256:
                 return "large_pad512"
             if c_k <= 20480 or c_k % 128 != 0:
