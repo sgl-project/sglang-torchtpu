@@ -172,7 +172,7 @@ def scatter_whole_rows(
 
 
 def store_index_keys(
-    cache_k: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]
+    cache_k: jax.Array,  # record pages or packed FP8 index-key pages
     key: jax.Array,  # float[max_num_tokens, index_head_dim]
     kv_lens: jax.Array,  # i32[max_num_seqs]; already counts this step's tokens
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
@@ -181,18 +181,102 @@ def store_index_keys(
     *,
     key_store: str = "xla",
 ) -> jax.Array:
-    """Quantize this step's index keys to FP8 and store them; return the cache.
-
-    ``key_store`` picks the writer as in ``dsa_indexer_step``. This is the
-    indexer step's store: any other writer of this cache must call it.
-    """
-    if key_store == "xla":
-        k_fp8, _, k_scale_byte = quantize_fp8_ue8m0(key)
-        return _store_keys(
-            cache_k, k_fp8, k_scale_byte, kv_lens, page_indices, cu_q_lens, distribution
+    """Quantize this step's index keys to FP8 and store them; return the cache."""
+    if key_store == "pallas":
+        return store_keys_pallas(
+            cache_k, key, kv_lens, page_indices, cu_q_lens, distribution
         )
-    return store_keys_pallas(
-        cache_k, key, kv_lens, page_indices, cu_q_lens, distribution
+    if key_store == "packed":
+        from sglang_tpu.kernels.index_selection.fp8.cache import (
+            pack_index_key_words,
+            write_packed_pages,
+        )
+
+        offsets = jnp.minimum(cu_q_lens, cu_q_lens[distribution[2]])
+        pages, slots = kv_cache_utils.get_page_and_slot(
+            key.shape[0], kv_lens, page_indices, offsets, cache_k.shape[-1]
+        )
+        keys, scales, _ = quantize_fp8_ue8m0(key)
+        # Page 0 is reserved for padding; write_packed_pages skips -1.
+        pages = jnp.where(pages == 0, -1, pages)
+        return write_packed_pages(
+            cache_k, pages, slots, pack_index_key_words(keys, scales)
+        )
+    k_fp8, _, k_scale_byte = quantize_fp8_ue8m0(key)
+    return _store_keys(
+        cache_k, k_fp8, k_scale_byte, kv_lens, page_indices, cu_q_lens, distribution
+    )
+
+
+def _quantize_queries(query, head_weights, weight_scale):
+    q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
+    return q_fp8, head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
+
+
+def _packed_topk(
+    query,
+    head_weights,
+    cache,
+    metadata,
+    *,
+    row_start,
+    row_count,
+    topk,
+    weight_scale,
+    single_token_decode,
+):
+    from sglang_tpu.kernels.index_selection.selection import select_topk_indices
+
+    kv_lens, page_indices, cu_q_lens, distribution = metadata
+    offsets = jnp.minimum(cu_q_lens, cu_q_lens[distribution[2]])
+    if row_count:
+        start = row_start.reshape(())
+        offsets = offsets - start
+        rows = jnp.minimum(
+            start + jnp.arange(row_count, dtype=jnp.int32), query.shape[0] - 1
+        )
+        query, head_weights = query[rows], head_weights[rows]
+    count = query.shape[0]
+    _, owners, positions, valid = kv_cache_utils._row_positions(count, kv_lens, offsets)
+    lengths = jnp.where(valid, positions + 1, 0)
+    table = page_indices.reshape(kv_lens.size, -1)
+    width = table.shape[1] * cache.shape[-1]
+    if width <= topk:
+        ids = jnp.arange(topk, dtype=jnp.int32)
+        return jnp.where(ids < lengths[:, None], ids, -1)
+    q_fp8, weights = _quantize_queries(query, head_weights, weight_scale)
+    table = jnp.where(table == 0, -1, table)
+    offsets = jnp.clip(offsets, 0, count)
+    if single_token_decode and count <= 4 and topk == 2048:
+        from sglang_tpu.dsv4.sparsecore_topk import sparsecore_topk
+        from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
+            fp8_paged_mqa_logits,
+        )
+
+        scores = fp8_paged_mqa_logits(
+            q_fp8,
+            cache,
+            weights,
+            lengths,
+            table,
+            query_start_loc=offsets.at[-1].set(count),
+            max_model_len=width,
+            q_scale=jnp.ones_like(weights),
+            query_size=1,
+        )
+        return sparsecore_topk(scores, topk, lengths, branch_max_len=kv_lens.max())
+    return select_topk_indices(
+        q_fp8,
+        cache,
+        table,
+        weights,
+        lengths,
+        jnp.where(valid, owners, -1),
+        kv_lens,
+        topk,
+        unordered=True,
+        score_width=width,
+        query_start_loc=offsets,
     )
 
 
@@ -248,20 +332,23 @@ def dsa_indexer_step(
       the row is ``-1``. A token with at most ``topk`` keys gets all of them.
     * ``cache_k``: the cache with this step's keys stored.
     """
-    q_fp8, q_scale, _ = quantize_fp8_ue8m0(query)
-    cache_k = store_index_keys(
-        cache_k,
-        key,
-        kv_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
-        key_store=key_store,
-    )
+    metadata = (kv_lens, page_indices, cu_q_lens, distribution)
+    cache_k = store_index_keys(cache_k, key, *metadata, key_store=key_store)
 
-    # The kernel reads each key's scale from the cache. It has no input for the
-    # query's scale, so multiply that into the head weight instead.
-    weights = head_weights.astype(jnp.float32) * q_scale[..., 0] * weight_scale
+    if key_store == "packed":
+        return _packed_topk(
+            query,
+            head_weights,
+            cache_k,
+            metadata,
+            row_start=row_start,
+            row_count=row_count,
+            topk=topk,
+            weight_scale=weight_scale,
+            single_token_decode=segments == "decode" and decode_query_size == 1,
+        ), cache_k
+
+    q_fp8, weights = _quantize_queries(query, head_weights, weight_scale)
 
     # Keep enable_early_exit off. It is a shortcut for batches where every
     # sequence is shorter than top-k. With it on, the server returned wrong
@@ -272,10 +359,7 @@ def dsa_indexer_step(
         q_fp8,
         weights,
         cache_k,
-        kv_lens,
-        page_indices,
-        cu_q_lens,
-        distribution,
+        *metadata,
         k=topk,
         compression_ratio=1,
         num_kv_pages_per_block=_NUM_KV_PAGES_PER_BLOCK,
