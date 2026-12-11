@@ -1555,6 +1555,10 @@ class TestDistributedArgmax(CustomTestCase):
                 self.assertFalse(distributed_argmax_layout(shard, 7, world_size))
                 group = SimpleNamespace(world_size=world_size, rank_in_group=7)
                 with self.assertRaisesRegex(RuntimeError, "unpadded canonical"):
+                    distributed_argmax(torch.ones(2, width), shard, group=group)
+                # distributed_tpu_top_k falls through to the Pallas path instead of
+                # taking the distributed_argmax shortcut.
+                with self.assertRaisesRegex(ValueError, "requires a TPU tensor"):
                     distributed_tpu_top_k(torch.ones(2, width), shard, 1, group=group)
 
     def _model(self, rank: int = 0, world_size: int = 8):
