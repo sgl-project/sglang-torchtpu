@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import msgspec
+import torch
 
 import sglang.srt.platforms as platforms_module
 from sglang.srt.compilation import helper_compile
@@ -148,12 +149,26 @@ def _classes_deriving_from(names, root, package):
 
 # The registrations TpuSRTPlatform.init_backend() runs.
 _TPU_REPLACEMENT_REGISTRATIONS = (
+    "sglang_tpu.quantization.dense_fp8:register_dense_fp8_methods",
     "sglang_tpu.quantization.moe:register_moe_quantization_methods",
 )
 
-# Core subclasses of a TPU-replaced base that TPU never builds, so they need no
-# replacement of their own.
+# Core classes the scan finds that need no replacement of their own: TPU never
+# builds them, no TPU branch of the base applied to them, or their base only
+# shares a replaced base's name (the scan matches names).
 _CORE_SUBCLASSES_NOT_BUILT_ON_TPU = {
+    "sglang.multimodal_gen.runtime.layers.quantization.flux3_prims_ts.Flux3Fp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.fp8.BlockActivationFp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8.ComfyMXFP8LinearMethod": (
+        "MXFP8 only; every TPU branch Fp8LinearMethod had skipped MXFP8"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online.MXFP8OnlineLinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
     "sglang.srt.hardware_backend.npu.quantization.block_fp8_moe.NPUBlockFp8MoEMethod": (
         "built only by the NPU quantization configs"
     ),
@@ -706,6 +721,26 @@ class TestExactClassChecks(CustomTestCase):
             if not names <= _EXACT_CLASS_CHECK_ALLOWLIST.get(path, set())
         ]
         self.assertEqual(unexpected, [])
+
+
+class TestFp8BlockScaleShapeHook(CustomTestCase):
+    def test_a_subclass_sets_the_block_scale_shape(self):
+        class _FixedScaleShape(Fp8LinearMethod):
+            @staticmethod
+            def _block_scale_shape(layer, **shape):
+                return (5, 3)
+
+        def scale_shape(method_cls):
+            layer = torch.nn.Module()
+            layer.tp_group = None
+            method_cls(_fp8_block_config()).create_weights(
+                layer, 256, [256], 256, 256, torch.bfloat16, weight_loader=None
+            )
+            return tuple(layer.weight_scale_inv.shape)
+
+        # The default keeps the ceil-division geometry: one scale per 128x128 block.
+        self.assertEqual(scale_shape(Fp8LinearMethod), (2, 2))
+        self.assertEqual(scale_shape(_FixedScaleShape), (5, 3))
 
 
 class TestPluginSubclassesFollowReplacements(CustomTestCase):

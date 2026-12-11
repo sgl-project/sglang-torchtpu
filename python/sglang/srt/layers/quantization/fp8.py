@@ -647,8 +647,9 @@ class Fp8LinearMethod(LinearMethodBase):
                             f"weight quantization block_n = {block_n}."
                         )
 
-    @staticmethod
+    @classmethod
     def create_fp8_weight_(
+        cls,
         layer: torch.nn.Module,
         block_quant: bool,
         quant_config,
@@ -665,7 +666,8 @@ class Fp8LinearMethod(LinearMethodBase):
         **extra_weight_attrs,
     ):
         """
-        Registers weights into `layer`. This static method can be reused by other quantization methods that require loading FP8 checkpoints first (e.g. requantization to other formats as MXFP4).
+        Registers weights into `layer`. Other quantization methods that load FP8 checkpoints first (e.g. requantization to other formats as MXFP4) can reuse it.
+        Called on a subclass, it takes that subclass's `_block_scale_shape`; called on `Fp8LinearMethod`, it keeps the default block-scale geometry.
         """
         # Copy the layer attributes
         layer.logical_widths = output_partition_sizes
@@ -683,7 +685,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 output_size,
                 output_size_per_partition,
                 output_partition_sizes,
-                skip_block_quant_check or (_is_tpu and not use_mxfp8),
+                skip_block_quant_check,
             )
         else:
             block_n, block_k = None, None
@@ -711,24 +713,17 @@ class Fp8LinearMethod(LinearMethodBase):
 
                 scale_dtype = torch.uint8 if use_mxfp8 else torch.float32
                 scale_init = torch.zeros if scale_dtype == torch.uint8 else torch.empty
-                if _is_tpu and not use_mxfp8:
-                    from sglang_tpu.fp8_linear import (
-                        compute_tpu_fp8_linear_scale_shape,
-                    )
-
-                    scale_rows, scale_cols = compute_tpu_fp8_linear_scale_shape(
-                        layer,
-                        input_size=input_size,
-                        input_size_per_partition=input_size_per_partition,
-                        output_size=output_size,
-                        output_size_per_partition=output_size_per_partition,
-                        output_partition_sizes=output_partition_sizes,
-                        block_n=block_n,
-                        block_k=block_k,
-                    )
-                else:
-                    scale_rows = (output_size_per_partition + block_n - 1) // block_n
-                    scale_cols = (input_size_per_partition + block_k - 1) // block_k
+                scale_rows, scale_cols = cls._block_scale_shape(
+                    layer,
+                    input_size=input_size,
+                    input_size_per_partition=input_size_per_partition,
+                    output_size=output_size,
+                    output_size_per_partition=output_size_per_partition,
+                    output_partition_sizes=output_partition_sizes,
+                    block_n=block_n,
+                    block_k=block_k,
+                    use_mxfp8=use_mxfp8,
+                )
                 scale = BlockQuantScaleParameter(
                     data=scale_init(
                         scale_rows,
@@ -769,6 +764,25 @@ class Fp8LinearMethod(LinearMethodBase):
             else:
                 layer.register_parameter("input_scale", None)
 
+    @staticmethod
+    def _block_scale_shape(
+        layer,
+        *,
+        input_size,
+        input_size_per_partition,
+        output_size,
+        output_size_per_partition,
+        output_partition_sizes,
+        block_n,
+        block_k,
+        use_mxfp8,
+    ):
+        """(rows, cols) of the block-quant weight scale for this partition."""
+        return (
+            (output_size_per_partition + block_n - 1) // block_n,
+            (input_size_per_partition + block_k - 1) // block_k,
+        )
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -780,7 +794,7 @@ class Fp8LinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
-        Fp8LinearMethod.create_fp8_weight_(
+        self.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
             quant_config=self.quant_config,
@@ -1244,23 +1258,6 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.input_scale = None
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        if _is_tpu and not self.use_mxfp8:
-            from sglang_tpu.fp8_linear import (
-                prepare_tpu_fp8_linear_weights,
-                prepare_tpu_online_fp8_linear_weights,
-            )
-
-            if self.block_quant:
-                self.process_weights_after_loading_block_quant(layer)
-                prepare_tpu_fp8_linear_weights(
-                    layer,
-                    weight_block_size=self.quant_config.weight_block_size,
-                )
-                return
-            if not self.is_checkpoint_fp8_serialized:
-                prepare_tpu_online_fp8_linear_weights(layer)
-                return
-
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1516,20 +1513,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 **extra_kwargs,
             )
             return out
-
-        if (
-            _is_tpu
-            and not self.use_mxfp8
-            and (not self.block_quant or layer.weight_block_size is None)
-        ):
-            from sglang_tpu.fp8_linear import apply_tpu_fp8_linear
-
-            return apply_tpu_fp8_linear(
-                x=x,
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                bias=bias,
-            )
 
         if self.block_quant:
             if self.use_npu_block_fp8:

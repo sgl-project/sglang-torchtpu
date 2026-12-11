@@ -20,6 +20,7 @@ from sglang.srt.plugins.hook_registry import HookRegistry
 from sglang_tpu.fp8_linear import (
     prepare_tpu_online_fp8_linear_weights,
 )
+from sglang_tpu.quantization.dense_fp8 import TpuDenseFp8LinearMethod
 from sglang_tpu.quantization.moe import TpuFp8MoEMethod
 from sglang_tpu.rl.fp8_reload import (
     check_reload_complete_around_postprocess,
@@ -40,7 +41,7 @@ class TestTpuFp8Reload(unittest.TestCase):
         saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
         saved_patched = set(HookRegistry._patched)
         saved_attrs: list[tuple[type, str, bool, object]] = []
-        for cls in (Fp8LinearMethod, Fp8MoEMethod):
+        for cls in (Fp8LinearMethod, TpuDenseFp8LinearMethod, Fp8MoEMethod):
             for attr in (
                 "process_weights_after_loading",
                 "restore_weights_before_loading",
@@ -113,7 +114,6 @@ class TestTpuFp8Reload(unittest.TestCase):
             weight_block_size=[128, 128],
         )
         with (
-            patch.object(fp8_mod, "_is_tpu", True),
             patch.object(fp8_mod, "_is_cpu", False),
             patch.object(fp8_mod, "_is_fp8_fnuz", False),
             patch.object(fp8_mod, "dispatch_w8a8_block_fp8_linear", return_value=None),
@@ -122,7 +122,7 @@ class TestTpuFp8Reload(unittest.TestCase):
                 "sglang_tpu.fp8_linear._get_tpu_fp8_runtime", return_value="channelwise"
             ),
         ):
-            method = Fp8LinearMethod(cfg)
+            method = TpuDenseFp8LinearMethod(cfg)
             layer = nn.Module()
             layer.quant_method = method
             method.create_weights(
