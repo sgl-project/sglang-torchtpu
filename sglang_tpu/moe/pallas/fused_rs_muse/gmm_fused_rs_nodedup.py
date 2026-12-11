@@ -3361,7 +3361,6 @@ def kernel_main_fused_rs(
     _split2_gather_g1g2 = (
         _gather_during_gmm1
         and inter32_enabled
-        and not packed_u16_lhs
         and tile_m in (128, 256)
         and ep_size % 2 == 0
         and (tile_m // ep_size) in (16, 32)
@@ -4326,6 +4325,7 @@ def kernel_main_fused_rs(
                                 metadata_ref,
                                 half=0,
                                 divisor=_gather_divisor,
+                                packed_u16=packed_u16_lhs,
                                 **_inter32_gather_kw,
                             )
                         else:
@@ -4538,6 +4538,7 @@ def kernel_main_fused_rs(
                         metadata_ref,
                         half=1,
                         divisor=_gather_divisor,
+                        packed_u16=packed_u16_lhs,
                         **_inter32_gather_kw,
                     )
 
@@ -6235,8 +6236,8 @@ def gmm_v2_fused_rs(
         and group_start_raw.shape[0] >= 2 + ep_size + size_group * ep_size
         and flatten_bs_meta
         and not pack_indices
-        and not pack_u16_lhs
-        and not (u16_lhs_env < 0 and size_m >= 262_144)
+        and not (has_ext_lhs_scales and pack_u16_lhs)
+        and not (u16_lhs_env < 0 and not pack_u16_lhs and size_m >= 262_144)
         and tile_m in (128, 256)
         and tile_m % ep_size == 0
         and (tile_m // ep_size) in (16, 32)
@@ -6302,11 +6303,9 @@ def gmm_v2_fused_rs(
         window_tk = topk_indices
 
     if pack_u16_lhs:
-        _u_pairs = window_lhs.astype(jnp.uint32).reshape(smem_rows // 2, 2)
-        _packed_u16 = (
-            (_u_pairs[:, 0] & jnp.uint32(0xFFFF)) | (_u_pairs[:, 1] << jnp.uint32(16))
-        ).astype(jnp.int32)
-        primary_idx_ref = jnp.pad(_packed_u16, (0, 1))
+        from .prefill_gmm_opts import pack_u16_lhs_pallas
+
+        primary_idx_ref = pack_u16_lhs_pallas(window_lhs)
     elif pack_indices:
         # combined = lhs_idx * top_k + topk_slot
         primary_idx_ref = window_lhs.astype(jnp.int32) * top_k + window_tk.astype(
