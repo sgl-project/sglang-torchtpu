@@ -7,10 +7,10 @@ request's memory limit, PrefillAdder.add_chunked_req) when
 SGLANG_TPU_SPF_HOLDBACK_FIX=1.
 
 Core's hold-back lowers the resumed chunked request to ``budget - reserved``,
-reserving ``ceil_page(uncached)`` for each shorter waiting request. Nothing
-checks that the reserved requests are then admitted, and admission can keep
-refusing or never reach one: encoder-SWA bounded replay adds 128 rows to its
-chunk, ``prefill_max_requests`` counts the chunked request,
+reserving ``ceil_page(uncached)`` plus any encoder-SWA replay rows
+(sglang#46063) for each shorter waiting request. Nothing checks that the
+reserved requests are then admitted, and admission can keep refusing or never
+reach one: ``prefill_max_requests`` counts the chunked request,
 SGLANG_DP_ATTN_WORK_CAP admits a later request only whole and only if its work
 fits beside the chunk's, memory or request slots may be short. The reserved
 room then stays empty every pass and the long prompt advances at
@@ -219,7 +219,7 @@ def core_held(
 ) -> list:
     """The requests core's hold-back reserves for: the loop of
     SchedulePolicy.shortest_prefill_chunk_limit, line for line."""
-    from sglang.srt.managers.schedule_policy import _ceil_div
+    from sglang.srt.managers.schedule_policy import PrefillAdder, _ceil_div
 
     remaining = len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len
     chunked_waited = max(0, processed_tokens - chunked_req.arrival_processed_tokens)
@@ -229,6 +229,9 @@ def core_held(
     for req in waiting_queue:
         work = policy._shortest_prefill_work(req)
         charge = _ceil_div(work, page_size) * page_size
+        # Core also charges a hit's encoder replay rows (sglang#46063).
+        cached = len(req.origin_input_ids) + len(req.output_ids) - work
+        charge += PrefillAdder._replay_len(req, cached)
         if (
             policy._shortest_prefill_rank(req, processed_tokens) >= chunked_rank
             or reserved + charge > budget - page_size

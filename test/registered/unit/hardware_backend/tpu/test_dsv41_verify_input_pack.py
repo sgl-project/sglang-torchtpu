@@ -91,7 +91,8 @@ class _Ops:
 
 
 class _Uploads:
-    """Every host -> device copy (Tensor.to(device, non_blocking=True))."""
+    """Every host -> device copy (Tensor.to(device, non_blocking=...)). padded_h2d
+    passes non_blocking=padded.is_pinned() (#2438), False off TPU: match the key."""
 
     def __init__(self):
         self.shapes = []
@@ -102,7 +103,7 @@ class _Uploads:
         shapes, tensors = self.shapes, self.tensors
 
         def to(t, *args, **kwargs):
-            if kwargs.get("non_blocking"):
+            if "non_blocking" in kwargs:
                 shapes.append(tuple(t.shape))
                 tensors.append(t.clone())
             return real(t, *args, **kwargs)

@@ -531,7 +531,12 @@ def test_packed_fallback_copies_the_tail_with_the_sync_policy(
     fence the tail is not copied."""
     _fake_tpu_device(monkeypatch)
     result = _packed_result()
-    result.logits_output = SimpleNamespace(next_token_logprobs=torch.zeros(1))
+    result.logits_output = SimpleNamespace(
+        next_token_logprobs=torch.zeros(1),
+        next_token_top_logprobs_val=None,
+        next_token_top_logprobs_idx=None,
+        next_token_token_ids_logprobs_val=None,
+    )
     tensor = result._tpu_packed_result.tensor
     tensor.to.return_value = host = object()
     with tpu_envs.SGLANG_TPU_SYNC_DRAFT_TAIL_D2H.override(sync):

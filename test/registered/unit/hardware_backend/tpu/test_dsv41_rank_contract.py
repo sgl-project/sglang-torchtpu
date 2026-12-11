@@ -895,6 +895,10 @@ ALLOW = {
     ("sglang_tpu/compilation/compiled_forward_shim.py", "*", "is_first_rank"): Entry(
         "invariant", 1, "pp_size 1: every rank is first and last", enforced_by=PP_RULE
     ),
+    # main #2729: prompt logprobs served from the last PP stage.
+    ("sglang_tpu/compilation/compiled_forward_shim.py", "*", "is_last_rank"): Entry(
+        "invariant", 1, "pp_size 1: every rank is first and last", enforced_by=PP_RULE
+    ),
     (
         "sglang_tpu/experimental/speculative/base_spec_worker.py",
         "*",

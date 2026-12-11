@@ -68,9 +68,10 @@ class TestDsv41PoolSlotCache(unittest.TestCase):
         t = lambda: torch.zeros(2)  # noqa: E731
         f = Fake()
         f.request_window = None
-        f.swa_kv_pool = N(kv_buffer=[t() for _ in range(3)])
-        f.kv_pools = {4: N(kv_buffer=[t()], scale_buffer=[t()]), 128: None}
-        f.index_pools = {4: N(index_k_with_scale_buffer=[t()])}
+        # The state is the pools' base roots (#2342): k_pages / scale_pages.
+        f.swa_kv_pool = N(k_pages=[t() for _ in range(3)])
+        f.kv_pools = {4: N(k_pages=[t()], scale_pages=[t()]), 128: None}
+        f.index_pools = {4: N(k_pages=[t()])}
         f.compress_state_pools = [N(kv_score_buffer=N(kv_score=t())), None]
         f.indexer_compress_state_pools = []
         for name in (
@@ -97,10 +98,10 @@ class TestDsv41PoolSlotCache(unittest.TestCase):
             pool.set_state(fresh)
             self.assertEqual([id(t) for t in pool.get_state()], [id(t) for t in fresh])
             # Encoder replay swaps the SWA storage: the slots follow it.
-            window = N(kv_buffer=[torch.ones(2) for _ in range(3)])
+            window = N(k_pages=[torch.ones(2) for _ in range(3)])
             pool.request_window = N(state=window)
             state = pool.get_state()
-            self.assertIs(state[0], window.kv_buffer[0])
+            self.assertIs(state[0], window.k_pages[0])
         with flag.override(False):
             self.assertEqual([id(t) for t in pool.get_state()], [id(t) for t in state])
 
@@ -119,7 +120,7 @@ class TestDsv41PoolSlotCache(unittest.TestCase):
             builds.append(pool._swa_storage())
             return P._state_slots(pool)
 
-        window = N(kv_buffer=[torch.ones(2) for _ in range(3)])
+        window = N(k_pages=[torch.ones(2) for _ in range(3)])
         with (
             tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.override(True),
             mock.patch.object(pool, "_state_slots", counted),
@@ -133,7 +134,7 @@ class TestDsv41PoolSlotCache(unittest.TestCase):
             state = pool.get_state()
         self.assertEqual(len(builds), 3)
         self.assertIs(builds[1], window)
-        self.assertIs(state[0], pool.swa_kv_pool.kv_buffer[0])
+        self.assertIs(state[0], pool.swa_kv_pool.k_pages[0])
         with self.assertRaises(ValueError):
             with tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.override(True):
                 pool.set_state(state[:-1])

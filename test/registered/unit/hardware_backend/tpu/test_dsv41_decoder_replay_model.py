@@ -125,6 +125,8 @@ class RefCsa2:
 
     @staticmethod
     def publish_main(words, scales, records, latent):
+        # The pool passes its 3D roots (int32 [P, 256 // r, 128], fp32 [P, 8, 128]):
+        # record r's words are flat row r, its scale flat element r * step.
         q, scale = _fp8_rows(latent)
         # Byte g of lane l is feature 128 g + l.
         packed = (
@@ -134,8 +136,10 @@ class RefCsa2:
         )
         ok = records >= 0
         words, scales = words.clone(), scales.clone()
-        words[records[ok].long()] = packed[ok]
-        scales[records[ok].long()] = scale[ok]
+        flat_words, flat_scales = words.view(-1, 128), scales.view(-1)
+        step = flat_scales.shape[0] // flat_words.shape[0]
+        flat_words[records[ok].long()] = packed[ok]
+        flat_scales[records[ok].long() * step] = scale[ok]
         return words, scales
 
     @staticmethod
@@ -146,9 +150,11 @@ class RefCsa2:
 
     @staticmethod
     def write_rows(rows, slots, values, after):
+        # TPUPairStatePool rows are a 3D root [slots + 1, 8, feat_stride].
         out = rows.clone()
+        flat = out.view(-1, out.shape[-1])
         ok = slots >= 0
-        out[slots[ok].long()] = values[ok].to(out.dtype)
+        flat[slots[ok].long(), : values.shape[-1]] = values[ok].to(out.dtype)
         return out
 
     @classmethod
@@ -183,7 +189,8 @@ class RefCsa2:
                 words, scales, selected, main_pages, per_page = main
                 ids = selected[t][selected[t] >= 0].long()
                 rec = main_pages.long()[b, ids // per_page] * per_page + ids % per_page
-                keys.append(cls.decode_main(words[rec], scales[rec]))
+                step = scales.numel() // words.shape[0]
+                keys.append(cls.decode_main(words[rec], scales.view(-1)[rec * step]))
             if low <= p:
                 pos = torch.arange(low, p + 1)
                 keys.append(flat[table[b, pos // 64] * 64 + pos % 64])
@@ -201,15 +208,16 @@ class RefCsa2:
 
 class RefIndexer:
     @staticmethod
-    def _blocks(index_k):
-        b = index_k.view(-1, 33, 128)
+    def _blocks(index_k, layout):
+        # 33 live word rows per 128-record page at the pool's padded stride.
+        b = index_k.reshape(-1, 128).view(-1, layout[1], 128)[:, :33]
         data = b[:, :32].contiguous().view(torch.uint8).view(b.shape[0], 128, 128)
         return data, b[:, 32]
 
     @classmethod
     def write_index_k(cls, index_k, records, keys, layout):
         out = index_k.clone()
-        data, scales = cls._blocks(out)
+        data, scales = cls._blocks(out, layout)
         q, scale = _fp8_rows(keys.reshape(-1, 128))
         ok = records >= 0
         r = records[ok].long()
@@ -218,8 +226,8 @@ class RefIndexer:
         return out
 
     @classmethod
-    def _keys(cls, index_k, pages_row, ids):
-        data, scales = cls._blocks(index_k)
+    def _keys(cls, index_k, pages_row, ids, layout):
+        data, scales = cls._blocks(index_k, layout)
         page = pages_row.long()[ids // 128]
         q = data[page, ids % 128].contiguous().view(torch.float8_e4m3fn).float()
         return q * scales.view(torch.float32)[page, ids % 128][:, None]
@@ -249,7 +257,7 @@ class RefIndexer:
             if row < 0 or length <= 0:
                 continue
             ids = torch.arange(length)
-            keys = cls._keys(index_k, index_pages[row], ids)
+            keys = cls._keys(index_k, index_pages[row], ids, layout)
             s = (q[t].float().unsqueeze(1) * keys.unsqueeze(0)).sum(-1).relu()
             s = (s * weights[t].float()[:, None]).sum(0)
             if publish:
@@ -898,8 +906,8 @@ class TestDecoderReplayModel(CustomTestCase):
                     replay.pool.get_index_k(source), full.pool.get_index_k(source)
                 )
             )
-        state_r = replay.pool.get_attention_compress_states(1).kv_score_buffer.kv_score
-        state_u = full.pool.get_attention_compress_states(1).kv_score_buffer.kv_score
+        state_r = replay.pool.get_attention_compress_states(1).state_buffer
+        state_u = full.pool.get_attention_compress_states(1).state_buffer
         self.assertTrue(torch.equal(state_r, state_u))
 
     def test_no_kept_rows_skip_the_decoder_layers(self):

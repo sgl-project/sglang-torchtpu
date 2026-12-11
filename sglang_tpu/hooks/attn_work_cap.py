@@ -21,9 +21,14 @@ How: pass-through unless SGLANG_DP_ATTN_WORK_CAP > 0 (cap) or
     inside that limit backs off from a request it kept reserving for without
     admitting it (sglang_tpu/spf_holdback.py; other policies and priority
     scheduling keep core's hold-back). SGLANG_TPU_SPF_ADMISSION_RESERVE=1
-    prices that hold-back as admission spends it (replay rows, at most
-    prefill_max_requests - 1 reservers; sglang_tpu/spf_admission_reserve.py);
-    with both set, the back-off wraps the admission pricing.
+    prices that hold-back as admission spends it (a replay hit's raw extend
+    plus replay rows, at most prefill_max_requests - 1 reservers;
+    sglang_tpu/spf_admission_reserve.py); with both set, the back-off wraps
+    the admission pricing.
+  * AROUND SchedulePolicy.continuing_chunk_limit lowers the resumed chunk to
+    the cap when core's prefill chunk sharer
+    (--prefill-chunk-share-min-tokens, never with shortest-prefill-first) sets
+    the limit instead of shortest_prefill_chunk_limit.
   * AROUND PrefillAdder.add_one_req lowers chunk_tokens_cap to the cap (core
     ends the pass after a capped request is cut), or refuses a request that
     gets no cut unit (page and truncation alignment) of room after the pass's
@@ -161,6 +166,21 @@ def cap_resumed_chunk(
         limit = original(
             policy, chunked_req, waiting_queue, budget, page_size, **kwargs
         )
+    return _clip_resumed_chunk(chunked_req, page_size, limit)
+
+
+def cap_shared_chunk(
+    original, policy, chunked_req, waiting_queue, budget, page_size, **kwargs
+):
+    limit = original(policy, chunked_req, waiting_queue, budget, page_size, **kwargs)
+    if getattr(policy, "_chunk_sharer", None) is None:
+        # Set by shortest_prefill_chunk_limit, which cap_resumed_chunk capped.
+        return limit
+    return _clip_resumed_chunk(chunked_req, page_size, limit)
+
+
+def _clip_resumed_chunk(chunked_req, page_size, limit):
+    """``limit`` lowered to the pass's cap, if any."""
     if not _Pass.cap:
         return limit
     # The resumed request is the pass's first prefill: at least one page.
@@ -301,6 +321,11 @@ def hook_specs() -> list[tuple]:
         (
             f"{policy}.SchedulePolicy.shortest_prefill_chunk_limit",
             cap_resumed_chunk,
+            HookType.AROUND,
+        ),
+        (
+            f"{policy}.SchedulePolicy.continuing_chunk_limit",
+            cap_shared_chunk,
             HookType.AROUND,
         ),
         (f"{policy}.PrefillAdder.add_one_req", cap_new_request, HookType.AROUND),

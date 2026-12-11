@@ -133,6 +133,10 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
     # layers). Under expert location metadata each layer then reads the experts
     # its own slots hold; without it, or without metadata, the contiguous range.
     _expert_layer_id: Callable[[str], int | None] | None = None
+    # Set per load by _get_all_weights (layer id -> experts this rank stores);
+    # a class default too, so _plan_expert_fetch also works on an instance
+    # whose __init__ never ran (subclass tests build one with object.__new__).
+    _layer_experts: dict[int, frozenset[int]] | None = None
 
     def __init__(self, load_config):
         super().__init__(load_config)

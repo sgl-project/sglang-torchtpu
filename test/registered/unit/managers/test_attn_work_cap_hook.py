@@ -11,7 +11,11 @@ import torch
 from test_prefill_adder import TestPrefillAdder
 
 from sglang.srt.managers.schedule_batch import NextBatchPlan, Req
-from sglang.srt.managers.schedule_policy import AddReqResult, SchedulePolicy
+from sglang.srt.managers.schedule_policy import (
+    AddReqResult,
+    PrefillAdder,
+    SchedulePolicy,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.plugins.hook_registry import HookRegistry, _propagate_patch
@@ -379,6 +383,31 @@ class TestCappedAdder(TestPrefillAdder):
             self._resume(adder, cont)
         self.assertEqual(cont.extend_len, PAGE)
 
+    def test_shared_chunk_limit_is_capped(self):
+        """Core's prefill chunk sharer sets the continuing chunk's limit
+        without shortest_prefill_chunk_limit: the cap still clips it, and
+        without the sharer the limit is capped once, as before."""
+        cont = self._req("continuation", 20_000, prefix_len=DEEP)
+        shared = SchedulePolicy(
+            policy="fcfs",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+            prefill_chunk_share_min_tokens=1024,
+        )
+        for policy in (shared, self._policy()):
+            with self.subTest(sharer=policy is shared):
+
+                def limit():
+                    return policy.continuing_chunk_limit(
+                        cont, [], 8192, PAGE, processed_tokens=0
+                    )
+
+                self.assertIsNone(limit())
+                with hooks.capped_pass(W):
+                    self.assertEqual(limit(), 3840)
+
     def test_resumed_chunk_that_fits_is_untouched(self):
         with hooks.capped_pass(W):
             adder = self._adder()
@@ -575,9 +604,11 @@ class TestSpfHoldback(TestCappedAdder):
     def _one_pass(
         self, policy, cont, queue, budget, cap, processed=0, refuse=None, core=None
     ):
-        """One scheduler-shaped pass. ``refuse``: a rid the scheduler stops at
-        before trying it (an outside refusal, e.g. no request slot). ``core``: a list that gets core's
+        """One scheduler-shaped pass. ``refuse``: a rid (or a set of rids) the
+        scheduler stops at before trying it (an outside refusal, e.g. no
+        request slot). ``core``: a list that gets core's
         limit for this pass (the hook with the fix off)."""
+        refused = {refuse} if isinstance(refuse, str) else set(refuse or ())
         queue[:] = policy.calc_priority(queue, processed_tokens=processed)
         with hooks.capped_pass(cap):
             adder = self._pass_adder(budget)
@@ -597,7 +628,7 @@ class TestSpfHoldback(TestCappedAdder):
             )
             adder.add_chunked_req(cont)
             for req in list(queue):
-                if req.rid == refuse:
+                if req.rid in refused:
                     break
                 req.init_next_round_input(policy.tree_cache)
                 result = self._add(adder, req, has_chunked_req=True)
@@ -627,19 +658,23 @@ class TestSpfHoldback(TestCappedAdder):
     def _cont(self, prefix=10_240, remaining=200_000, rid="long"):
         return self._req(rid, remaining, prefix_len=prefix)
 
-    def test_replay_rows_starve_the_chunk_when_off(self):
-        """M1: core reserves ceil_page(uncached) but admission bills the raw
-        extend plus 128 replay rows; when that exceeds the room the held
-        request never fits and the chunk runs at budget - reserved every
-        pass."""
+    def test_core_reserves_replay_rows(self):
+        """M1 (a replay hit held every pass and never admitted) is gone from
+        core: since sglang#46063 core reserves ceil_page(uncached) plus the 128
+        replay rows. 1730 behind 40,192 cached (1792 + 128 > 2048 - 256) is
+        not held, so the chunk keeps the budget; 1000 (1024 + 128) is held,
+        the chunk keeps 768 and the hit is admitted in the room."""
         self._server_args(enable_encoder_swa_bounded_replay=True)
-        # lr2b DP0: 1730 uncached behind 40,192 cached -> 1792 held, 256 left.
-        for uncached, limit in ((1730, 256), (1000, 1024)):
+        cases = (
+            (1730, [(None, self.BUDGET, [])] * 6, 1),
+            (1000, [(768, 768, ["hit"])] + [(None, self.BUDGET, [])] * 5, 0),
+        )
+        for uncached, expected, left in cases:
             with self.subTest(uncached=uncached):
                 queue = [self._waiting("hit", uncached, cached=40_192)]
                 passes = self._passes(self._cont(), queue, 6)
-                self.assertEqual(passes, [(limit, limit, [])] * 6)
-                self.assertEqual(len(queue), 1)
+                self.assertEqual(passes, expected)
+                self.assertEqual(len(queue), left)
 
     def test_backoff_windows(self):
         self.assertEqual(
@@ -648,13 +683,12 @@ class TestSpfHoldback(TestCappedAdder):
         )
 
     def test_unused_hold_backs_off_and_is_held_again(self):
-        """On: the M1 request is held 4 shortening passes without being
-        admitted, left out 16 passes (full budget), held again 4, then left
-        out 32."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
-        queue = [self._waiting("hit", 1730, cached=40_192)]
+        """On: a request the scheduler never reaches (1730 tokens, 1792 held,
+        256 left) is held 4 shortening passes without being admitted, left
+        out 16 passes (full budget), held again 4, then left out 32."""
+        queue = [self._waiting("hit", 1730)]
         with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-            passes = self._passes(self._cont(), queue, 26)
+            passes = self._passes(self._cont(), queue, 26, refuse="hit")
         self.assertEqual(
             [p[:2] for p in passes],
             [(256, 256)] * 4
@@ -666,19 +700,18 @@ class TestSpfHoldback(TestCappedAdder):
         self.assertEqual(spf._Stats.unused_holds, 8)
 
     def test_waste_over_one_long_chunk_stays_bounded(self):
-        """The held request stays infeasible for the whole chunk (550 passes):
+        """The held request is refused for the whole chunk (550 passes):
         backoff and re-hold waste 4 passes per window, and the doubling
-        windows (capped at 256) bound the windows, so M1 (every pass wasted)
-        does not come back."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
+        windows (capped at 256) bound the windows, so a hold wasted every
+        pass does not come back."""
         n = 550
         cont = self._cont()
         cont.full_untruncated_fill_ids = array(
             "q", range(cont.prefix_len + n * self.BUDGET + 1)
         )
-        queue = [self._waiting("hit", 1730, cached=40_192)]
+        queue = [self._waiting("hit", 1730)]
         with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-            passes = self._passes(cont, queue, n)
+            passes = self._passes(cont, queue, n, refuse="hit")
         wasted = sum(p[0] is not None for p in passes)
         # Windows 16+32+64+128+256 after holds of 4: re-held 5 times.
         self.assertEqual(wasted, 6 * 4)
@@ -703,26 +736,28 @@ class TestSpfHoldback(TestCappedAdder):
         cont.full_untruncated_fill_ids = array(
             "q", range(cont.prefix_len + n * self.BUDGET + 1)
         )
-        queue = [self._waiting(f"hit-{i}", 1730, cached=4 * PAGE) for i in range(k)]
+        queue = [self._waiting(f"hit-{i}", 1730) for i in range(k)]
         with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-            passes = self._passes(cont, queue, n)
+            passes = self._passes(cont, queue, n, refuse={r.rid for r in queue})
         return sum(p[0] is not None for p in passes)
 
     def test_many_requests_that_never_fit_stay_bounded(self):
-        """K requests that never fit (replay rows), held one at a time: after
-        2N wasted passes in a row the episode cools down, so the waste per
-        window is about 2N whatever K (core: every one of 550 passes)."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
+        """K requests that are never admitted (no request slot), held one at
+        a time: after 2N wasted passes in a row the episode cools down, so the
+        waste per window is about 2N whatever K (core: every one of 550
+        passes)."""
         n = 550
         wasted = {k: self._waste_over(k, n) for k in (1, 10, 31, 65)}
         self.assertEqual(wasted[1], 24)
         for k in (10, 31, 65):
             self.assertLessEqual(wasted[k], self._waste_bound(n), msg=f"K={k}")
 
-    def _pass_with_memory(self, cont, queue, available, core=None):
+    def _pass_with_memory(self, cont, queue, available, core=None, refuse=None):
         self.mock_token_allocator.available_size.return_value = available
         self.mock_token_allocator.full_available_size.return_value = available
-        adder = self._one_pass(self.policy, cont, queue, self.BUDGET, 0, core=core)
+        adder = self._one_pass(
+            self.policy, cont, queue, self.BUDGET, 0, refuse=refuse, core=core
+        )
         ran = cont in adder.can_run_list
         if ran:
             cont.prefix_len += cont.extend_len
@@ -893,19 +928,16 @@ class TestSpfHoldback(TestCappedAdder):
         """Seven wasted passes, a parked pass, one more wasted pass: no run of
         8, so no cooldown; a healthy newcomer is held and admitted as core
         does (1792)."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
         cont = self._cont(remaining=500_000)
-        queue = [
-            self._waiting("bad-a", 1730, cached=1024),
-            self._waiting("bad-b", 1730, cached=1024),
-        ]
+        queue = [self._waiting("bad-a", 1730), self._waiting("bad-b", 1730)]
+        bad = {"bad-a", "bad-b"}
         with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-            self._passes(cont, queue, 7)
-            _, ran = self._pass_with_memory(cont, queue, 0)
+            self._passes(cont, queue, 7, refuse=bad)
+            _, ran = self._pass_with_memory(cont, queue, 0, refuse=bad)
             self.assertFalse(ran)
-            self._pass_with_memory(cont, queue, 1 << 20)
+            self._pass_with_memory(cont, queue, 1 << 20, refuse=bad)
             queue.append(self._waiting("healthy", 256))
-            after = self._passes(cont, queue, 1)
+            after = self._passes(cont, queue, 1, refuse=bad)
         self.assertEqual(after, [(1792, 1792, ["healthy"])])
         self.assertEqual(spf._Stats.cooldowns, 0)
 
@@ -947,11 +979,10 @@ class TestSpfHoldback(TestCappedAdder):
             self.assertEqual(limits, [1536] * 2)
 
     def test_zero_idle_passes_is_core(self):
-        self._server_args(enable_encoder_swa_bounded_replay=True)
-        queue = [self._waiting("hit", 1730, cached=40_192)]
+        queue = [self._waiting("hit", 1730)]
         with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
             with envs.SGLANG_TPU_SPF_HOLDBACK_MAX_IDLE_PASSES.override(0):
-                passes = self._passes(self._cont(), queue, 8)
+                passes = self._passes(self._cont(), queue, 8, refuse="hit")
         self.assertEqual([p[0] for p in passes], [256] * 8)
         self.assertFalse(hasattr(self.policy, spf._STATE))
         self.assertFalse(spf._Stats.engaged)
@@ -1011,24 +1042,27 @@ class TestSpfHoldback(TestCappedAdder):
         self.assertEqual(admitted_at, 4 + spf.BACKOFF_PASSES + 1)
 
     def test_parked_passes_do_not_run_the_window_and_the_deadline_ends_it(self):
-        """M1 request left out: passes where the chunk is parked (no memory)
-        do not count down its window; however many there are, the window ends
-        4x its length (64 passes) after it started."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
+        """A never-admitted request left out: passes where the chunk is parked
+        (no memory) do not count down its window; however many there are, the
+        window ends 4x its length (64 passes) after it started."""
         for parked in (3, 70):
             with self.subTest(parked=parked):
                 self.policy = self._spf_policy()
                 cont = self._cont()
-                queue = [self._waiting("hit", 1730, cached=40_192)]
+                queue = [self._waiting("hit", 1730)]
                 with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-                    limits = [p[0] for p in self._passes(cont, queue, 5)]
+                    limits = [p[0] for p in self._passes(cont, queue, 5, refuse="hit")]
                     self.assertEqual(limits, [256] * 4 + [None])
                     for _ in range(parked):
-                        adder, ran = self._pass_with_memory(cont, queue, 0)
+                        adder, ran = self._pass_with_memory(
+                            cont, queue, 0, refuse="hit"
+                        )
                         self.assertFalse(ran)
                         limits.append(adder.chunked_req_limit)
                     for _ in range(20):
-                        adder, _ = self._pass_with_memory(cont, queue, 1 << 20)
+                        adder, _ = self._pass_with_memory(
+                            cont, queue, 1 << 20, refuse="hit"
+                        )
                         limits.append(adder.chunked_req_limit)
                 first_hold = limits.index(256, 4)
                 if parked == 3:
@@ -1135,15 +1169,21 @@ class TestSpfHoldback(TestCappedAdder):
             self.assertEqual(limits(cont, 1), [None])
 
     def test_priority_scheduling_and_other_policies_keep_core(self):
-        self._server_args(enable_encoder_swa_bounded_replay=True)
         for policy in (self._spf_policy(priority=True), self._spf_policy(policy="lpm")):
             with self.subTest(policy=policy.policy):
                 self.policy = policy
-                queue = [self._waiting("hit", 1730, cached=40_192)]
+                queue = [self._waiting("hit", 1730)]
                 with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(False):
-                    off = [p[0] for p in self._passes(self._cont(), queue, 6)]
+                    off = [
+                        p[0] for p in self._passes(self._cont(), queue, 6, refuse="hit")
+                    ]
                 with envs.SGLANG_TPU_SPF_HOLDBACK_FIX.override(True):
-                    on = [p[0] for p in self._passes(self._cont(rid="b"), queue, 6)]
+                    on = [
+                        p[0]
+                        for p in self._passes(
+                            self._cont(rid="b"), queue, 6, refuse="hit"
+                        )
+                    ]
                 self.assertEqual(on, off)
                 self.assertFalse(hasattr(policy, spf._STATE))
         self.assertFalse(spf._Stats.engaged)
@@ -1214,8 +1254,16 @@ class TestSpfHoldback(TestCappedAdder):
                             held = spf.core_held(
                                 policy, cont, queue, budget, PAGE, processed
                             )
+                            # Core charges a hit's encoder replay rows too
+                            # (sglang#46063).
                             reserved = sum(
                                 -(-policy._shortest_prefill_work(r) // PAGE) * PAGE
+                                + PrefillAdder._replay_len(
+                                    r,
+                                    len(r.origin_input_ids)
+                                    + len(r.output_ids)
+                                    - policy._shortest_prefill_work(r),
+                                )
                                 for r in held
                             )
                             self.assertEqual(
@@ -1329,7 +1377,8 @@ class TestSpfAdmissionReserve(TestSpfHoldback):
     def test_replay_hit_is_charged_its_raw_extend(self):
         """A replay hit is admitted whole and billed raw extend + replay rows
         (replay_chunk_fit), so 1,600 + 128 = 1,728 <= 2,048 - 256 is reserved
-        for, as core does, although ceil_page(1,600) + 128 would not fit."""
+        for. Core charges ceil_page(1,600) + 128 = 1,920 (sglang#46063), which
+        does not fit, so it reserves nothing."""
         self._server_args(enable_encoder_swa_bounded_replay=True)
         core = []
         queue = [self._waiting("hit", 1600, cached=40_192)]
@@ -1339,7 +1388,7 @@ class TestSpfAdmissionReserve(TestSpfHoldback):
             self.assertEqual(
                 self._passes(self._cont(), queue, 1), [(256, 256, ["hit"])]
             )
-        self.assertEqual(core, [256])
+        self.assertEqual(core, [None])
 
     def test_reserve_bounded_by_prefill_max_requests(self):
         """With prefill_max_requests 4 the chunk takes one request slot, so at
@@ -1374,7 +1423,7 @@ class TestSpfAdmissionReserve(TestSpfHoldback):
                     ):
                         self.assertEqual(
                             reserve.admission_replay_rows(req, prefix),
-                            PrefillAdder._replay_len(None, req, prefix),
+                            PrefillAdder._replay_len(req, prefix),
                         )
 
     def test_composes_with_the_holdback_backoff(self):
@@ -1441,9 +1490,11 @@ class TestSpfAdmissionReserve(TestSpfHoldback):
         self.assertEqual([p[:2] for p in passes], [(768, 768)] * 6)
 
     def test_bypass_and_gate_off(self):
-        """A non-SPF policy keeps core's limit; off, the hook returns core's."""
-        self._server_args(enable_encoder_swa_bounded_replay=True)
-        queue = [self._waiting("hit", 1730, cached=40_192, init=True)]
+        """A non-SPF policy keeps core's limit; off, the hook returns core's.
+        With prefill_max_requests 1 the chunk takes the only request slot:
+        core holds 1792 for the waiter, the admission reserve nothing."""
+        self._server_args(prefill_max_requests=1)
+        queue = [self._waiting("w", 1730, init=True)]
         queue[:] = self.policy.calc_priority(queue, processed_tokens=0)
         cont = self._cont()
 

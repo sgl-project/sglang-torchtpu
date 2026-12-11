@@ -314,6 +314,13 @@ class TpuSpecWorker(BaseSpecWorker):
     supports_additive_penalties = False
     # SGLANG_TPU_DSV41_RELAY_PAD, read once in __init__ (relay_pad.py).
     _relay_pad = False
+
+    @functools.cached_property
+    def _host_metadata_cache(self) -> HostMetadataCache:
+        """Device copies of host metadata (live mask, sampling params). __init__
+        sets it; a worker built without __init__ gets its own on first use."""
+        return HostMetadataCache()
+
     # SGLANG_TPU_SPEC_FRESH_RELAY_ROWS without the relay pad, read once in __init__.
     _fresh_relay_rows = False
     # SGLANG_TPU_DSV41_VERIFY_INPUT_PACK: worker classes whose serving path takes

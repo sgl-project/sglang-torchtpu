@@ -3,12 +3,14 @@
 
 Core's SchedulePolicy.shortest_prefill_chunk_limit shortens a resumed chunked
 request to reserve room for shorter waiting requests, charging each one
-ceil_page(uncached tokens). Admission then charges more than that: a request
-admitted on a cached prefix also replays the encoder-SWA tail
-(PrefillAdder._replay_len), and prefill_max_requests counts the chunked request,
-so a reserve for more than prefill_max_requests - 1 requests can never be
-used. The reserved room is then wasted every pass. This prices the reserve the
-way admission will spend it, so it only holds room that can be taken.
+ceil_page(uncached tokens) plus the encoder-SWA replay rows of a cached prefix
+(PrefillAdder._replay_len, sglang#46063). Admission spends it differently: a
+replay hit is billed its raw extend plus the replay rows
+(sglang_tpu/hooks/replay_chunk_fit.py), less than core's page-ceiled charge,
+and prefill_max_requests counts the chunked request, so a reserve for more
+than prefill_max_requests - 1 requests can never be used (that room is wasted
+every pass). This prices the reserve the way admission will spend it, so it
+only holds room that can be taken.
 
 With SGLANG_TPU_SPF_HOLDBACK_FIX=1 as well,
 this is the pricing sglang_tpu/spf_holdback.py backs off from: refusals the

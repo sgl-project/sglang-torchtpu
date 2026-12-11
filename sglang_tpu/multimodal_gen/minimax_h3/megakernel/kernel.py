@@ -67,8 +67,8 @@ _F32 = jnp.float32
 _BF16 = jnp.bfloat16
 TABLE_LANES = ref.TABLE_LANES
 # Barrier namespace, distinct from every other sglang_tpu Pallas collective's
-# (diffusion_ring_attention takes 8).
-_COLLECTIVE_ID = 13
+# (diffusion_ring_attention takes 8; DSv4.1's output-projection pair takes 13).
+_COLLECTIVE_ID = 16
 _MASK_VALUE = -0.7 * float(np.finfo(np.dtype("float32")).max)
 # A layer whose q and k norms bound every score, in log2 units, by at most
 # ``_FIXED_BOUND`` takes ``exp2(s - _FIXED_M)`` without a running max: every

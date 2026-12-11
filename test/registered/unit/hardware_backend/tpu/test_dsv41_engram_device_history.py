@@ -736,6 +736,8 @@ def _commit_worker(hasher):
             model_runner=SimpleNamespace(ngram_embedding_manager=manager)
         ),
         _draft_swa_candidates=lambda verify_input: None,
+        # No draft KV ring (kv_ring=None below): the verify rows as they are.
+        _draft_kv_rows=lambda rows, verify_input, seq_lens: rows,
         _block_draft_worker=SimpleNamespace(
             draft_context=contextlib.nullcontext,
             write_draft_kv=lambda **kw: None,
