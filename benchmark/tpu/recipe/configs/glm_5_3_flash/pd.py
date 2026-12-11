@@ -16,7 +16,9 @@ both engines), the draft's DSA top-k at the last prompt row.
 roles() also builds either engine with attention DP: eight workers of
 attention TP 1 on the same host.
 
-Neither engine keeps a prefix cache.
+PREFILL_CONFIG keeps a prefix cache whose KDA states live only in the HiCache
+host pool, so a later turn of a conversation prefills only its new tokens; the
+decode keeps none, and roles() builds both engines without one.
 """
 
 from copy import deepcopy
@@ -32,9 +34,9 @@ _SERVER = deepcopy(MTP_CONFIG)
 _args = _SERVER["server_args"]
 for _key in HICACHE_ARGS:
     _args.pop(_key, None)
-# No prefix cache either: the P/D decode never keeps one, and on the prefill the
-# KDA snapshot slots (extra_buffer) would cap running requests at a fifth of
-# max_mamba_cache_size.
+# No prefix cache in roles(): the P/D decode never keeps one, and with KDA
+# snapshot slots on the device (extra_buffer) a prefill's running requests are
+# capped at a fifth of max_mamba_cache_size. PREFILL_CONFIG adds a host-only one.
 _args["disable_radix_cache"] = True
 _args.pop("mamba_radix_cache_strategy", None)
 _args.update(
@@ -82,4 +84,34 @@ def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
     return prefill, decode
 
 
+# Prefix cache on the TP8 prefill. With host-only checkpoints a running request
+# holds its live state slot and the two ping-pong snapshot slots, not five.
+# HiCache sizes the host state pool at hicache_ratio (2) x these slots, so the
+# 64 beyond 3 per running request bound the cached states (2 x 67) and cover
+# the slots a request keeps until its Raiden send ends. Arbitrary, as
+# server.py's 64.
+PREFILL_MAMBA_SLOTS = 3 * _args["max_running_requests"] + 64
+# The KV pool the GLM-5.3-Flash host-only layout was run with on tpu7x under the
+# direct tracer; the bring-up default of two contexts would cache nothing.
+PREFILL_MAX_TOTAL_TOKENS = 2_977_152
+
+
+def _with_prefix_cache(prefill):
+    prefill["server_args"].update(HICACHE_ARGS)
+    prefill["server_args"].update(
+        {
+            "disable_radix_cache": False,
+            "mamba_radix_cache_strategy": "extra_buffer",
+            # A P/D prefill publishes the state at the end of the prompt, where
+            # the next turn branches off.
+            "hybrid_cache_checkpoints_level": 2,
+            "max_mamba_cache_size": PREFILL_MAMBA_SLOTS,
+            "max_total_tokens": PREFILL_MAX_TOTAL_TOKENS,
+        }
+    )
+    prefill["runtime_env"]["SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"] = "1"
+    return prefill
+
+
 PREFILL_CONFIG, DECODE_CONFIG = roles()
+PREFILL_CONFIG = _with_prefix_cache(PREFILL_CONFIG)
