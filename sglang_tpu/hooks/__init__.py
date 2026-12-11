@@ -78,6 +78,7 @@ from sglang_tpu.hooks.kimi_k3_vision import (
     encode_with_k3_vision_runner,
     pass_through_projected_features,
 )
+from sglang_tpu.hooks.llada2 import hook_specs as llada2_hooks
 from sglang_tpu.hooks.logprob_grid import hook_specs as logprob_grid_hooks
 from sglang_tpu.hooks.mhc import (
     hc_ffn_post_pre,
@@ -544,6 +545,8 @@ HOOKS.extend(dsv41_hooks())
 HOOKS.extend(moe_fused_ep_hooks())
 
 HOOKS.extend(expert_location_hooks())
+
+HOOKS.extend(llada2_hooks())
 
 _registered = False
 
