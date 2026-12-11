@@ -18,6 +18,7 @@ from datetime import timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import torch
 import torch.distributed as dist
 
 from sglang.srt.disaggregation import utils as disagg_utils
@@ -34,7 +35,8 @@ EXIT_COMPLETED = 0
 EXIT_RAISED = 7
 EXIT_POLL_RAISED = 8
 EXIT_WRONG_RESULT = 9
-# Longer than the fused collective's capacity (POLL_REDUCE_CAPACITY).
+EXIT_COUNT_MISMATCH = 10
+# Longer than the fused collective's capacity (_POLL_REDUCE_CAPACITY).
 LONG_QUEUE = 300
 
 
@@ -99,7 +101,12 @@ def _rank_main(
             pollers, singletons[rank], dist.group.WORLD
         )
     except RuntimeError as e:
-        code = EXIT_POLL_RAISED if "native poll failed" in str(e) else EXIT_RAISED
+        if "native poll failed" in str(e):
+            code = EXIT_POLL_RAISED
+        elif "poll count differs" in str(e):
+            code = EXIT_COUNT_MISMATCH
+        else:
+            code = EXIT_RAISED
         print(f"rank {rank}: {e}", file=sys.stderr, flush=True)
         sys.exit(code)
     if expected is not None and [int(p) for p in polls] != expected:
@@ -185,7 +192,7 @@ class TestTransferPollRankDesync(CustomTestCase):
         codes, _ = self._run(
             "mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
         )
-        self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
+        self.assertEqual(codes, [EXIT_COUNT_MISMATCH] * WORLD_SIZE)
 
     def test_agreeing_ranks_with_a_queue_past_the_fused_capacity_complete(self):
         codes, _ = self._run("long", reduce_timeout_s=5, check_count=True, wait_s=30)
@@ -195,13 +202,13 @@ class TestTransferPollRankDesync(CustomTestCase):
         codes, _ = self._run(
             "long_mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
         )
-        self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
+        self.assertEqual(codes, [EXIT_COUNT_MISMATCH] * WORLD_SIZE)
 
     def test_count_mismatch_across_the_fused_capacity_raises_on_every_rank(self):
         codes, _ = self._run(
             "crossing_mismatch", reduce_timeout_s=5, check_count=True, wait_s=30
         )
-        self.assertEqual(codes, [EXIT_RAISED] * WORLD_SIZE)
+        self.assertEqual(codes, [EXIT_COUNT_MISMATCH] * WORLD_SIZE)
 
     def test_raising_poll_makes_peers_raise_within_bound(self):
         codes, _ = self._run("raise", reduce_timeout_s=2, check_count=True, wait_s=30)
@@ -210,57 +217,64 @@ class TestTransferPollRankDesync(CustomTestCase):
 
 
 class TestPollReduceCollectives(CustomTestCase):
-    """How many collectives one poll costs, with the group's reduction
-    stubbed as an identity (one rank stands for all of them)."""
+    """How many collectives one poll costs, with each group's reduction
+    stubbed (one rank stands for all of them)."""
 
-    def _reduce(self, n, *, check_count=True):
-        shapes = []
+    def _reduce(self, n, *, check_count=True, groups=1, peer_count=None, calls=None):
+        calls = [] if calls is None else calls
 
-        def identity(tensor, group):
-            shapes.append((tuple(tensor.shape), tensor.dtype))
+        def stub(tensor, group):
+            calls.append((group, tuple(tensor.shape), tensor.dtype))
+            if peer_count is not None and group == 0 and tensor.dtype == torch.int32:
+                # A peer in the first group polls peer_count requests.
+                tensor[0] = min(int(tensor[0]), peer_count)
+                tensor[1] = min(int(tensor[1]), -peer_count)
 
         polls = [KVPoll.Success, KVPoll.Transferring] * (n // 2) + [KVPoll.Failed] * (
             n % 2
         )
-        with (
-            patch.object(disagg_utils, "_all_reduce_min_bounded", side_effect=identity),
-            patch.object(disagg_utils.dist, "get_world_size", return_value=4),
-            patch.object(
-                envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT,
-                "get",
-                return_value=check_count,
-            ),
+        with patch.object(
+            disagg_utils, "_all_reduce_min_bounded", side_effect=stub
+        ), patch.object(disagg_utils.dist, "get_world_size", return_value=4), patch.object(
+            envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT,
+            "get",
+            return_value=check_count,
         ):
             reduced = disagg_utils._reduce_status_and_gate_group_failure(
-                list(polls), [object()] * n, [object()]
+                list(polls), [object()] * n, list(range(groups))
             )
-        self.assertEqual([int(p) for p in reduced], [int(p) for p in polls])
-        return shapes
+            self.assertEqual([int(p) for p in reduced], [int(p) for p in polls])
+        return calls
 
-    def test_one_fixed_size_collective_up_to_the_capacity(self):
-        capacity = disagg_utils.POLL_REDUCE_CAPACITY
+    def test_one_collective_of_one_length_up_to_the_capacity(self):
+        capacity = disagg_utils._POLL_REDUCE_CAPACITY
+        shapes = set()
         for n in (0, 1, 7, capacity):
             with self.subTest(n=n):
-                self.assertEqual(
-                    self._reduce(n), [((2 + capacity,), disagg_utils.torch.int32)]
-                )
+                calls = self._reduce(n)
+                self.assertEqual(len(calls), 1)
+                shapes.add(calls[0][1])
+        # The length must not follow the queue, or drifted ranks hang.
+        self.assertEqual(len(shapes), 1)
 
-    def test_a_longer_queue_reduces_its_states_in_a_second_collective(self):
-        capacity = disagg_utils.POLL_REDUCE_CAPACITY
-        n = capacity + 1
-        self.assertEqual(
-            self._reduce(n),
-            [
-                ((2 + capacity,), disagg_utils.torch.int32),
-                ((n,), disagg_utils.torch.uint8),
-            ],
-        )
+    def test_a_longer_queue_reduces_only_its_tail_in_a_second_collective(self):
+        capacity = disagg_utils._POLL_REDUCE_CAPACITY
+        calls = self._reduce(capacity + 3)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1][1:], ((3,), torch.uint8))
+
+    def test_a_mismatch_in_one_group_still_joins_the_next_groups_collective(self):
+        """A rank raising before a later group's collective strands that
+        group's peers in it."""
+        calls = []
+        with self.assertRaisesRegex(RuntimeError, "poll count differs"):
+            self._reduce(4, groups=2, peer_count=3, calls=calls)
+        self.assertEqual([group for group, _, _ in calls], [0, 1])
 
     def test_without_the_count_check_one_collective_of_the_states(self):
         self.assertEqual(
-            self._reduce(5, check_count=False), [((5,), disagg_utils.torch.uint8)]
+            self._reduce(5, check_count=False), [(0, (5,), torch.uint8)]
         )
-
 
 if __name__ == "__main__":
     unittest.main()

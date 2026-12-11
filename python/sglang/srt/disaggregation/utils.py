@@ -428,7 +428,7 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
 
 # Poll states carried in the fixed-size collective that also checks the poll
 # count; a longer queue takes a second collective.
-POLL_REDUCE_CAPACITY = 256
+_POLL_REDUCE_CAPACITY = 256
 # Pads the unused slots: larger than any KVPoll, so the MIN leaves it alone.
 _POLL_PAD = torch.iinfo(torch.int32).max
 
@@ -451,16 +451,20 @@ def _reduce_status_and_gate_group_failure(polls, pollers, groups):
 def _reduce_polls_checking_count(
     polls: List[int], groups: List[dist.ProcessGroup]
 ) -> List[int]:
-    """MIN-reduce the poll states, raising on every rank if ranks poll different counts.
+    """MIN-reduce the poll states, raising if ranks poll different counts.
 
     Gloo completes a MIN all_reduce on the rank with the shortest tensor and
     leaves longer peers waiting, so the count rides a tensor of fixed length.
     """
     count = len(polls)
-    head = polls[:POLL_REDUCE_CAPACITY]
-    fused = torch.full((2 + POLL_REDUCE_CAPACITY,), _POLL_PAD, dtype=torch.int32)
+    head = polls[:_POLL_REDUCE_CAPACITY]
+    fused = torch.full(
+        (2 + _POLL_REDUCE_CAPACITY,), _POLL_PAD, dtype=torch.int32, device="cpu"
+    )
     fused[0], fused[1] = count, -count
-    fused[2 : 2 + len(head)] = torch.tensor(head, dtype=torch.int32)
+    fused[2 : 2 + len(head)] = torch.tensor(head, dtype=torch.int32, device="cpu")
+    # Every group, before raising: a rank that left early would strand its
+    # peers in a later group's collective.
     for group in groups:
         _all_reduce_min_bounded(fused, group)
     low, high = int(fused[0]), -int(fused[1])
@@ -469,13 +473,14 @@ def _reduce_polls_checking_count(
             f"Transfer-status poll count differs across ranks: this rank polls "
             f"{count} requests, peers poll between {low} and {high}"
         )
-    if count <= POLL_REDUCE_CAPACITY:
-        return fused[2 : 2 + count].tolist()
-    # The count agreed, so every rank reduces a full tensor of the same length.
-    tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
+    reduced = fused[2 : 2 + len(head)].tolist()
+    if count <= _POLL_REDUCE_CAPACITY:
+        return reduced
+    # The count agreed, so every rank reduces a tail of the same length.
+    tail = torch.tensor(polls[_POLL_REDUCE_CAPACITY:], dtype=torch.uint8, device="cpu")
     for group in groups:
-        _all_reduce_min_bounded(tensor_to_reduce, group)
-    return tensor_to_reduce.tolist()
+        _all_reduce_min_bounded(tail, group)
+    return reduced + tail.tolist()
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:
