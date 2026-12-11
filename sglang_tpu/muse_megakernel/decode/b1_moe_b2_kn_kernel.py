@@ -2998,14 +2998,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_120,
                     scope2_shapes=tuple(_s2_120),
                 )
-    # Wave-121 / Wave-122 (mk-decode-w121/w122, approved #22839 under #22526: online-softmax
-    # chunk-size associativity + g=2 ring4k super-scaling, 0 KV-skip, 0 expert-drop, K=1 cos>=0.9999996):
-    # - TP=16 BD4 B=256 pps_ful>=200 & B=512 200<=pps_ful<=272: c16384 s=4 g=2 (-7.29%..-9.57% on w110; B=128/384/512-256K stay c16k g=4).
-    # - TP=16 BD4 B=384 64<=pps_ful<=272 (32K..128K): c16384 s=3 g=4 (-2.78%..-4.73%).
-    # - TP=8 D2 B in (256, 384) pps_ful>=200 (128K..256K): c16384 s=3 g=2 (-6.26%..-7.61% on w110).
-    # - TP=8 D2 B=384 64<=pps_ful<200 (32K..64K): c8192 s=3 g=4 (-2.04%..-2.59%).
-    # - TP=8 D2 B=512 pps_ful>=100 (64K..256K): c8192 s=4 g=2 (-8.02% 64K, -10.55% 128K, -94.16% / 17.1x 256K, -567KB IMEM on w110).
-    # - TP=8 D2 B=128 pps_ful>=200 (128K..256K): c16384 s=2 g=2 (-4.78%..-8.21%).
+    # Wave-121 / Wave-122 / Wave-123 (mk-decode-w121/w122/w123, approved #22839 under #22526:
+    # online-softmax chunk-size associativity + g=2 ring4k super-scaling + c32768 s=3 g=2,
+    # 0 KV-skip, 0 expert-drop, K=1 cos>=0.9999995):
+    # - TP=16 BD4 B in (128, 384) pps_ful>=100 (64K..256K) & B=512 BF16 pps_ful>=200 (128K..256K):
+    #   c32768 s=3 g=2 (-1.70%..-7.12% on B=128/384; -3.01%..-4.65% / -6.08ms on B=512 BF16 w/ alias_b3_s3_moe_in_ffn).
+    # - TP=16 BD4 B=256 pps_ful>=64 (32K..256K), B=512 64<=pps_ful<=272 (W4A8 32K..128K / BF16 32K..64K),
+    #   & B=64 pps_ful>=64 (32K..256K): c16384 s=4 g=2 (-2.27%..-11.40% Wave-103 blk_pg>=32 unlock).
+    # - TP=16 BD4 B=384 64<=pps_ful<100 (32K): c16384 s=3 g=4.
+    # - TP=8 D2 B in (256, 384) pps_ful>=200 (128K..256K): c16384 s=3 g=2.
+    # - TP=8 D2 B=384 64<=pps_ful<200 (32K..64K): c8192 s=3 g=4.
+    # - TP=8 D2 B=512 pps_ful>=200 (128K..256K): c16384 s=2 g=2 (-1.95%..-4.46% / -5.88ms post-w110);
+    #   100<=pps_ful<200 (64K): c8192 s=4 g=2.
+    # - TP=8 D2 B=128 pps_ful>=200 (128K..256K): c16384 s=2 g=2;
+    #   B=128 64<=pps_ful<200 (32K..64K) & B in (32, 64) pps_ful>=64 (32K..256K): c8192 s=4 g=2 (-1.20%..-6.51%).
     _ful_toks_121 = set(
         (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
     )
@@ -3013,7 +3019,22 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         sh_grp_ful == 0
         and (not plan_ful["has_quest"])
         and (not _has_slot_override(rpa_mode_str_ful))
-        and not (_ful_toks_121 & {"c4096", "c4k", "c8192", "c8k", "c16384", "c16k", "ring4k", "ring8k", "nobatch2"})
+        and not (
+            _ful_toks_121
+            & {
+                "c4096",
+                "c4k",
+                "c8192",
+                "c8k",
+                "c16384",
+                "c16k",
+                "c32768",
+                "c32k",
+                "ring4k",
+                "ring8k",
+                "nobatch2",
+            }
+        )
         and plan_ful["cfg"].loop_kind == "ring4k"
         and plan_ful["cfg"].ring_group_size == 4
     ):
@@ -3023,7 +3044,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             use_3scope
             and world_size == 16
             and kv_pack_bd4
-            and ((rows == 256 and pps_ful >= 200) or (rows == 512 and 200 <= pps_ful <= 272))
+            and (
+                (rows in (128, 384) and pps_ful >= 100)
+                or (rows == 512 and (not _is_w4a8_swa) and pps_ful >= 200)
+            )
+            and _cf_121.chunk_sz in (8192, 16384)
+        ):
+            _c_121, _s_121, _g_121 = 32768, 3, 2
+        elif (
+            world_size == 16
+            and kv_pack_bd4
+            and (
+                (use_3scope and ((rows == 256 and pps_ful >= 64) or (rows == 512 and 64 <= pps_ful <= 272)))
+                or (rows == 64 and pps_ful >= 64)
+            )
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 16384, 4, 2
@@ -3032,7 +3066,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 384
-            and 64 <= pps_ful <= 272
+            and 64 <= pps_ful < 100
             and _cf_121.chunk_sz == 8192
         ):
             _c_121, _s_121, _g_121 = 16384, 3, 4
@@ -3059,7 +3093,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 8
             and kv_pack_dense2
             and rows == 512
-            and pps_ful >= 100
+            and pps_ful >= 200
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 16384, 2, 2
+        elif (
+            use_3scope
+            and world_size == 8
+            and kv_pack_dense2
+            and rows == 512
+            and 100 <= pps_ful < 200
             and _cf_121.chunk_sz == 4096
         ):
             _c_121, _s_121, _g_121 = 8192, 4, 2
@@ -3071,6 +3114,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and _cf_121.chunk_sz == 4096
         ):
             _c_121, _s_121, _g_121 = 16384, 2, 2
+        elif (
+            world_size == 8
+            and kv_pack_dense2
+            and ((rows == 128 and 64 <= pps_ful < 200) or (rows in (32, 64) and pps_ful >= 64))
+            and _cf_121.chunk_sz == 4096
+        ):
+            _c_121, _s_121, _g_121 = 8192, 4, 2
         if _c_121 > 0:
             _ps_f_121 = phys_ful * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
             _mp_121 = max(1, _c_121 // max(_ps_f_121, 1))
@@ -3527,7 +3577,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         b3_s3_outer_ici = ()
         alias_b3_s3_moe_in_ffn = bool(
-            (world_size == 8)
+            (
+                (world_size == 8)
+                or (
+                    world_size == 16
+                    and rows == 512
+                    and (not _is_w4a8_swa)
+                    and plan_ful["cfg"].num_slots == 3
+                    and plan_ful["slot_pg"] >= 128
+                )
+            )
             and (not st["interpret_mode"])
             and st["sharded_moe_in"]
             and (st["hidden"] == 8192)

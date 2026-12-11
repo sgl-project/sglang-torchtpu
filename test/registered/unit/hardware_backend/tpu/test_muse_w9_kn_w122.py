@@ -167,24 +167,26 @@ def test_w122_kn_g2_ring4k_b512_shared_and_0ulp_contracts_and_aot():
     kw_opt, _ = _run_kn(16, 512, 68, 258, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=True)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots, kw_opt["rpa_cfg_ful"].ring_group_size) == (8192, 4, 4)
     kw_64, _ = _run_kn(16, 512, 68, 130, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-    assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (8192, 4, 4)
-    # Guards: TP=16 B=512 256K & B=384 256K & B=128 256K stay c16384 g=4 (faster on w110 skip0_v4!).
+    assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
+    # Guards: TP=16 B=512 256K W4A8 stays c16384 s=2 g=4; B=384/128 256K promoted to c32768 s=3 g=2 in w123.
     kw_512_256, _ = _run_kn(16, 512, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
     assert (kw_512_256["rpa_cfg_ful"].chunk_sz, kw_512_256["rpa_cfg_ful"].num_slots, kw_512_256["rpa_cfg_ful"].ring_group_size) == (16384, 2, 4)
     kw_384_256, _ = _run_kn(16, 384, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-    assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots, kw_384_256["rpa_cfg_ful"].ring_group_size) == (16384, 3, 4)
+    assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots, kw_384_256["rpa_cfg_ful"].ring_group_size) == (32768, 3, 2)
     kw_128_256, _ = _run_kn(16, 128, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False)
-    assert (kw_128_256["rpa_cfg_ful"].chunk_sz, kw_128_256["rpa_cfg_ful"].num_slots, kw_128_256["rpa_cfg_ful"].ring_group_size) == (16384, 3, 4)
+    assert (kw_128_256["rpa_cfg_ful"].chunk_sz, kw_128_256["rpa_cfg_ful"].num_slots, kw_128_256["rpa_cfg_ful"].ring_group_size) == (32768, 3, 2)
 
-    # 2. TP=8 D2 g=2 ring4k: B=256/384 pps>=200 -> c16384 s=3 g=2; B=512 pps>=100 -> c8192 s=4 g=2; guards preserved.
+    # 2. TP=8 D2 g=2 ring4k: B=256/384 pps>=200 -> c16384 s=3 g=2; B=512 64K -> c8192 s=4 g=2 & 128K/256K -> w123 c16384 s=2 g=2.
     for B_i in (256, 384):
         kw, _ = _run_kn(8, B_i, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
         assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
         kw_64, _ = _run_kn(8, B_i, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
         assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (8192, 3, 4)
-    for pps_i, do_aot in ((130, False), (258, False), (514, True)):
+    kw_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True, compile_aot=False)
+    assert (kw_512_64["rpa_cfg_ful"].chunk_sz, kw_512_64["rpa_cfg_ful"].num_slots, kw_512_64["rpa_cfg_ful"].ring_group_size) == (8192, 4, 2)
+    for pps_i, do_aot in ((258, False), (514, True)):
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=True, compile_aot=do_aot)
-        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (8192, 4, 2)
+        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 2, 2)
     kw_32, _ = _run_kn(8, 512, 68, 68, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
     assert (kw_32["rpa_cfg_ful"].chunk_sz, kw_32["rpa_cfg_ful"].num_slots, kw_32["rpa_cfg_ful"].ring_group_size) == (4096, 4, 4)
 

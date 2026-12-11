@@ -153,8 +153,8 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
     rm8 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
     rm16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
 
-    # 1. TP=16 B=128 LC (pps>=64) c16384 s=2->3 + TPU7x AOT + s2 opt-out.
-    kw, im = _run_kn(16, 128, 68, 130, rm_s=rm16, rm_f=rm16, lhs_fp8=True, compile_aot=True)
+    # 1. TP=16 B=128 LC (pps>=64) c16384 s=2->3 (under nobatch2 opt-out since w123 promotes pps>=100 to c32768 s=3 g=2) + TPU7x AOT + s2 opt-out.
+    kw, im = _run_kn(16, 128, 68, 130, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=True, compile_aot=True)
     assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 4)
     assert kw["rpa_short_cfg_ful"] is None or kw["rpa_short_cfg_ful"].num_slots == 3
     kw_opt, _ = _run_kn(16, 128, 68, 130, rm_s=rm16, rm_f=f"{rm16},s2", lhs_fp8=True)
@@ -169,16 +169,16 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
     assert (kw_384_48["rpa_cfg_ful"].chunk_sz, kw_384_48["rpa_cfg_ful"].num_slots) == (8192, 3)
     kw_384_128, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=f"{rm16},c8192", lhs_fp8=True, compile_aot=True)
     assert (kw_384_128["rpa_cfg_ful"].chunk_sz, kw_384_128["rpa_cfg_ful"].num_slots) == (8192, 4)
-    kw_384_256, _ = _run_kn(16, 384, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True, compile_aot=True)
+    kw_384_256, _ = _run_kn(16, 384, 68, 514, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=True, compile_aot=True)
     assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots) == (16384, 3)
     kw_384_s3, _ = _run_kn(16, 384, 68, 258, rm_s=rm16, rm_f=f"{rm16},c8192,s3", lhs_fp8=True)
     assert (kw_384_s3["rpa_cfg_ful"].chunk_sz, kw_384_s3["rpa_cfg_ful"].num_slots) == (8192, 3)
 
-    # 4. TP=16 B=512: pps=68 stays c8k s=3; pps=130 -> c8k s=4 (both W4A8 & BF16 AOT checked!).
-    kw_512_32, _ = _run_kn(16, 512, 68, 68, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
+    # 4. TP=16 B=512 (under nobatch2 opt-out since w123 promotes 64<=pps<=272 to c16384 s=4 g=2): pps=68 stays c8k s=3; pps=130 -> c8k s=4.
+    kw_512_32, _ = _run_kn(16, 512, 68, 68, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=True)
     assert (kw_512_32["rpa_cfg_ful"].chunk_sz, kw_512_32["rpa_cfg_ful"].num_slots) == (8192, 3)
     for fp8_v in (True, False):
-        kw_512_64, _ = _run_kn(16, 512, 68, 130, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=True)
+        kw_512_64, _ = _run_kn(16, 512, 68, 130, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=fp8_v, compile_aot=True)
         assert (kw_512_64["rpa_cfg_ful"].chunk_sz, kw_512_64["rpa_cfg_ful"].num_slots) == (8192, 4)
 
     # 5. TP=8 B=384/512: pps=36 stays c4k s=3; pps>=64 -> c4k s=4 (under c4096 opt-out on B=384; B=512 default); s3 opt-out intact.
