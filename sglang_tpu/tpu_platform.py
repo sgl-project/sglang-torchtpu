@@ -1381,6 +1381,25 @@ class TpuSRTPlatform(SRTPlatform):
                 server_args, "tpu.apply_server_args_defaults", dtype="bfloat16"
             )
 
+        if getattr(cfg, "dllm_algorithm", None) is not None:
+            if cfg.dcp_size > 1 or cfg.attn_cp_size > 1:
+                raise ValueError(
+                    "TPU context parallelism (dcp_size / attn_cp_size > 1) assumes "
+                    "causal attention and is not supported for diffusion LLM inference."
+                )
+            if cfg.attn_dp_size > 1:
+                raise ValueError(
+                    "TPU diffusion LLM inference does not support DP attention"
+                )
+            if cfg.kv_cache_dtype == "auto":
+                # The fp8 KV default below is unvalidated for non-causal
+                # block-diffusion attention whose confidences drive unmasking.
+                declare_resolution(
+                    server_args,
+                    "tpu.apply_server_args_defaults",
+                    kv_cache_dtype="bfloat16",
+                )
+
         _validate_prefill_context_parallel(server_args)
         apply_prefill_cp_sparse_core_override(attn_cp_size=cfg.attn_cp_size)
         # Before the default backend below, so the error names what was passed.

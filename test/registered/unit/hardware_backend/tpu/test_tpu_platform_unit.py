@@ -613,6 +613,7 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             enable_unified_memory=False,
             tpu_compile_tracer="dynamo",
             json_model_override_args=None,
+            dllm_algorithm=None,
         )
         defaults.update(overrides)
         return SimpleNamespace(**defaults)
@@ -902,6 +903,41 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
         args = self._args(sampling_backend="pytorch")
         self._apply(args)
         self.assertEqual(self._resolved(args, "sampling_backend"), "pytorch")
+
+    def test_dllm_rejects_cp_and_dp_attention(self):
+        for cp_override in ({"dcp_size": 2}, {"attn_cp_size": 2}):
+            with self.subTest(**cp_override):
+                bad_cp = self._args(
+                    dllm_algorithm="JointThreshold",
+                    attention_backend="pallas_tpu_rpa_v3",
+                    **cp_override,
+                )
+                with self.assertRaisesRegex(ValueError, "context parallelism"):
+                    self._apply(bad_cp)
+
+        dp_attention = self._args(
+            dllm_algorithm="JointThreshold",
+            attention_backend="pallas_tpu_rpa_v3",
+            tp_size=2,
+            attn_dp_size=2,
+        )
+        with self.assertRaisesRegex(ValueError, "DP attention"):
+            self._apply(dp_attention)
+
+    def test_dllm_defaults_kv_cache_to_bf16_unless_set(self):
+        args = self._args(
+            dllm_algorithm="JointThreshold", attention_backend="pallas_tpu_rpa_v3"
+        )
+        self._apply(args)
+        self.assertEqual(self._resolved(args, "kv_cache_dtype"), "bfloat16")
+
+        explicit = self._args(
+            dllm_algorithm="JointThreshold",
+            attention_backend="pallas_tpu_rpa_v3",
+            kv_cache_dtype="fp8_e4m3",
+        )
+        self._apply(explicit)
+        self.assertEqual(self._resolved(explicit, "kv_cache_dtype"), "fp8_e4m3")
 
 
 class TestPrefillContextParallelValidation(CustomTestCase):

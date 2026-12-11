@@ -1185,6 +1185,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         if batch.dllm_config is not None and ret.forward_mode.is_dllm_extend():
             block_size = batch.dllm_config.block_size
             positions_dtype = torch.int64 if is_hip() or _is_npu else torch.int32
+            meta_device = _extend_metadata_device(batch, device)
             positions = [
                 i
                 for block_offset in (req.dllm_block_offset for req in batch.reqs)
@@ -1201,8 +1202,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 position_info = torch.tensor(
                     positions + committed_lens,
                     dtype=positions_dtype,
-                    pin_memory=is_pin_memory_available(device),
-                ).to(device, non_blocking=True)
+                    pin_memory=is_pin_memory_available(meta_device),
+                ).to(meta_device, non_blocking=True)
                 ret.positions = position_info[: len(positions)]
                 prompt_lens = position_info[len(positions) :]
                 ret.dllm_prompt_mask = (
@@ -1212,7 +1213,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                 # Without literal mask IDs among committed tokens, every mask
                 # ID in the block is still to be denoised.
                 ret.positions = torch.tensor(positions, dtype=positions_dtype).to(
-                    device, non_blocking=True
+                    meta_device, non_blocking=True
                 )
         elif (
             ret.spec_info is not None

@@ -629,6 +629,15 @@ def forward_pad_shape(
             f"DRAFT_EXTEND_V2 requires num_tokens_per_req > 0, got {num_tokens_per_req}"
         )
         return pad_b * num_tokens_per_req, pad_b
+    if forward_mode.is_dllm_extend():
+        # Every request denoises one block, so bucket requests like decode.
+        if real_b <= 0 or real_q <= 0 or real_q % real_b != 0:
+            raise ValueError(
+                "DLLM_EXTEND requires a positive uniform block width per request, "
+                f"got real_q={real_q}, real_b={real_b}"
+            )
+        pad_b = b_bucketer.next_bucket(real_b)
+        return pad_b * (real_q // real_b), pad_b
     # Prefill/extend is precompiled at a fixed batch cap to avoid compiling
     # the full token_bucket x batch_bucket cross product.
     pad_b = _extend_batch_cap(t_bucketer, b_bucketer, extend_bs)
@@ -675,6 +684,18 @@ def _pad_forward_batch_inputs(
             extend_bs,
         )
         real_q_out, real_b_out = real_q, real_b
+
+    if forward_batch.forward_mode.is_dllm_extend():
+        # The sync dLLM loop reuses these CPU tensors across steps; restoring
+        # them avoids slicing the uploaded copies (a TPU compile per batch size).
+        host_originals = {}
+        for field in (*_TOKEN_FIELDS, *_BS_FIELDS):
+            if field in _MAMBA_TRACK_FIELDS:
+                continue
+            val = getattr(forward_batch, field, None)
+            if isinstance(val, torch.Tensor) and val.device.type == "cpu":
+                host_originals[field] = val
+        forward_batch._tpu_host_inputs_cpu = host_originals or None
 
     _pad_batch_fields(
         forward_batch,
@@ -811,6 +832,12 @@ def _restore_forward_batch_inputs(forward_batch: Any, real_q: int, real_b: int) 
     Restore real token and batch shapes so downstream logits and sampling do
     not observe the compiled inner decoder's padded ghost slots.
     """
+    host_originals = getattr(forward_batch, "_tpu_host_inputs_cpu", None)
+    if host_originals:
+        for field, original in host_originals.items():
+            setattr(forward_batch, field, original)
+    forward_batch._tpu_host_inputs_cpu = None
+
     for field in _TOKEN_FIELDS:
         value = getattr(forward_batch, field, None)
         if (
