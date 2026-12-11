@@ -305,7 +305,9 @@ class TestPrefillRecallsIntoItsHostPages(
 
     def test_ask_sends_prefix_pull_to_the_decode(self):
         mgr = self._armed()
-        self.assertTrue(mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2))
+        self.assertEqual(
+            mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2), DECODE_ADDR
+        )
         ((endpoint, frames),) = sent_frames(mgr)
         self.assertEqual(endpoint, DECODE_ADDR)
         self.assertEqual(

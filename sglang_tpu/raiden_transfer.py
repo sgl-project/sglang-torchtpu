@@ -326,6 +326,12 @@ class RaidenKVTransfer:
                 for transfer in transfers:
                     if transfer.req_id in self._withdrawn:
                         self._withdrawn.discard(transfer.req_id)
+                        if status != "failed":
+                            logger.warning(
+                                "Raiden host transfer %s was read by the peer "
+                                "after it was withdrawn",
+                                transfer.req_id,
+                            )
                         continue
                     self._host_transfers[transfer.req_id] = status
                     if status == "failed":

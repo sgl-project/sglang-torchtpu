@@ -48,6 +48,18 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertNotIn("7#px", self.transfer._host_transfers)
         self.assertEqual(self.transfer._withdrawn, set())
 
+    def test_withdrawn_read_the_peer_did_pull_is_logged(self) -> None:
+        """A peer that reads pages it had given up may have read pages that
+        were handed out again; the report is the only trace of it."""
+        self.transfer.register_read("7#px", 11, [1])
+        self.transfer.register_read("8#px", 12, [2])
+        self.transfer.withdraw_read("7#px")
+        self.native.reports.append(native_report(sent=["7#px"]))
+        with self.assertLogs(raiden_transfer.logger, level="WARNING") as logs:
+            self.assertIsNone(self.transfer.poll_transfer("8#px"))
+        self.assertIn("7#px", logs.output[0])
+        self.assertNotIn("7#px", self.transfer._host_transfers)
+
     def test_victim_listener_uses_existing_pool_and_positive_port(self) -> None:
         """Zero disables host pull-serve in the native Python constructor."""
         calls = []

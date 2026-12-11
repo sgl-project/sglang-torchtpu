@@ -518,7 +518,7 @@ def recall_channel(*, offer_pages: int, refused: bool = False, window_pages: int
 
     channel.prefix_ready.side_effect = lambda room: channel.ready
     channel.take_prefix_offer.side_effect = take
-    channel.ask_prefix_pull.return_value = True
+    channel.ask_prefix_pull.return_value = DECODE_ADDR
     channel.prefix_req_id.side_effect = lambda room, swa=False: (
         f"{room}#pxs" if swa else f"{room}#px"
     )
@@ -747,6 +747,8 @@ def _bare_decode_manager():
     mgr._aborted = {}
     mgr._failed = set()
     mgr._native_failed = set()
+    mgr._completed_send = set()
+    mgr._send_done_at = {}
     mgr._completed_recv = set()
     mgr.chunked_transfer = False
     mgr.waiting_timeout = 300
