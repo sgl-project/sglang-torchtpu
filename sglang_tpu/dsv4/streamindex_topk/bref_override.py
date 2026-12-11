@@ -227,7 +227,9 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
                         )
                         safe_page_offset = jnp.minimum(
                             page * self.page_size_per_kv_packing,
-                            jnp.maximum(0, max_hbm_pages - self.page_size_per_kv_packing),
+                            jnp.maximum(
+                                0, max_hbm_pages - self.page_size_per_kv_packing
+                            ),
                         )
                         self._copy_pages(
                             reshaped_cache_hbm_ref, vmem_dst, sem, safe_page_offset,

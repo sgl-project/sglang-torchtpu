@@ -573,7 +573,6 @@ class ChunkedMetadataTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.array(row_lens), [0, 0, 0, 1, 1, 1, 1, 2])
 
 
-
 class PageGroupStartsTest(parameterized.TestCase):
     """A group's single DMA must read exactly the pages the per-page DMAs would:
     only a run of consecutive ids inside the cache gets its first id; an
