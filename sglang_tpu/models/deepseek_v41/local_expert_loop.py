@@ -266,10 +266,9 @@ def build_expert_loop(
         )(
             *prefetch,
             x,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
+            # The kernel DMAs the tables as HBM: unpinned, XLA may prefetch one
+            # into VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417).
+            *(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in (w1, w2, w1_scale, w2_scale)),
         )
         return out.astype(x.dtype)
 

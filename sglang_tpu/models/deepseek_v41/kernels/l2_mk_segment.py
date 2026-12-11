@@ -1414,6 +1414,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth)
     limit = budget["limit"] if cfg.get("mk_vmem_mib") is None else int(cfg["mk_vmem_mib"]) << 20
     extra = {"interpret": True} if interpret else {}
+    # The kernel DMAs its HBM outputs as HBM: pin them, or XLA may place one in VMEM (as segment_call pins inputs).
+    pinned = pltpu.HBM if not interpret else jax.ShapeDtypeStruct
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -1423,7 +1425,7 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
             out_specs=[hbm_spec if n in hbm else vmem_spec for n in outs],
             scratch_shapes=[s for _, s in _scratch(d)],
         ),
-        out_shape=[jax.ShapeDtypeStruct(*out_shapes[n]) for n in outs],
+        out_shape=[(pinned if n in hbm else jax.ShapeDtypeStruct)(*out_shapes[n]) for n in outs],
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID, vmem_limit_bytes=limit),
         name=f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{'_res' if enter == 'residual' else ''}",
         **extra,
