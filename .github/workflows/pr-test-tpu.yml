@@ -297,6 +297,9 @@ jobs:
       execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
       platform: tpu_oot
       weights_pvc: model-weights
+      # Single-chip (tp=1) servers run four at a time, one per chip, before the
+      # whole-node files.
+      tpu_chip_workers: 4
     permissions:
       contents: read
       id-token: write

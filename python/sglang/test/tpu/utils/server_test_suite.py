@@ -24,6 +24,20 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 
+def chip_url_for_test() -> str:
+    """DEFAULT_URL_FOR_TEST, moved to one port block per pinned chip.
+
+    chip_parallel.py runs chips=1 files side by side under TPU_VISIBLE_CHIPS,
+    which the shared default does not read; unpinned runs get the default.
+    """
+    from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER
+
+    visible = os.environ.get("TPU_VISIBLE_CHIPS", "")
+    chip = int(visible) if visible.isdigit() else 0
+    # A server's derived ports stay within --port +/- 500 (server_args.py).
+    return f"http://127.0.0.1:{DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000 * (1 + chip)}"
+
+
 def resolve_tpu_model_path(model_id: str) -> str:
     """Prefer an explicit root or the standard CI mount, then Hugging Face."""
 

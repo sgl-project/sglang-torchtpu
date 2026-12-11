@@ -12,10 +12,10 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
 )
+from sglang.test.tpu.utils.server_test_suite import chip_url_for_test
 from sglang_tpu.envs import envs
 
 # Every file under test/registered carries a registration.
@@ -64,7 +64,7 @@ class TrueOnPolicyTestCase(CustomTestCase):
             mode_args = []
         for flag in flags:
             cls._env_stack.enter_context(flag.override(True))
-        cls.base_url = DEFAULT_URL_FOR_TEST
+        cls.base_url = chip_url_for_test()
         cls.process = popen_launch_server(
             cls.model_path,
             cls.base_url,
