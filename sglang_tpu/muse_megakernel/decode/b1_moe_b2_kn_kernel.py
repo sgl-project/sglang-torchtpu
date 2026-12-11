@@ -2462,11 +2462,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 rows == 128
                 and scale_block_kn >= 256
                 and (
-                    (
-                        (not is_w4a8_nc)
+                    ((not is_w4a8_nc) and (world_size in (8, 16)))
+                    or (
+                        is_w4a8_nc
                         and (world_size == 8 or (world_size == 16 and pps_chk_nc <= 5))
                     )
-                    or (is_w4a8_nc and world_size == 8)
                 )
             )
             kn_kw["nc1024_small_m"] = not b128_nc_off
@@ -2491,11 +2491,22 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         ):
             kn_kw["unroll_m16_gmm2"] = True
         if hasattr(base_cfg, "unroll_strips"):
+            is_w4a8_us = bool(getattr(base_cfg, "lhs_fp8", False))
             kn_kw["unroll_strips"] = bool(
-                world_size == 8
-                and rows == 128
-                and (not bool(getattr(base_cfg, "lhs_fp8", False)))
-                and pps_chk_nc > 5
+                rows == 128
+                and (
+                    (
+                        world_size == 8
+                        and ((24 < pps_chk_nc < 60) or pps_chk_nc >= 200)
+                    )
+                    or (
+                        world_size == 16
+                        and (
+                            ((not is_w4a8_us) and (5 < pps_chk_nc < 200))
+                            or (is_w4a8_us and pps_chk_nc <= 5)
+                        )
+                    )
+                )
             )
         if hasattr(base_cfg, "strip_unroll_2x"):
             # Enable strip_unroll_2x=True ONLY on:
@@ -2510,12 +2521,30 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and int(getattr(base_cfg, "tile_m", 0)) == 64
                 and (
                     (
-                        rows in (128, 256, 384)
+                        rows in (256, 384)
                         and world_size in (8, 16)
                         and (not is_w4a8_su2)
                         and len(getattr(base_cfg, "m_buckets", ())) <= 2
                     )
-                    or (rows == 128 and world_size == 8 and is_w4a8_su2)
+                    or (
+                        rows == 128
+                        and (
+                            (
+                                world_size == 8
+                                and (
+                                    pps_chk_nc <= 24
+                                    or (60 <= pps_chk_nc < 200)
+                                )
+                            )
+                            or (
+                                world_size == 16
+                                and (
+                                    is_w4a8_su2
+                                    or len(getattr(base_cfg, "m_buckets", ())) <= 2
+                                )
+                            )
+                        )
+                    )
                 )
             )
         if (
@@ -2529,14 +2558,34 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             # with 3-bucket (16, 64, 128) + u4g2; pps<=5 (1K) keeps 4 buckets & u4g2=False (VMEM fit).
             kn_kw["m_buckets"] = (16, 64, 128)
         elif (
-            world_size == 8
+            world_size in (8, 16)
             and rows == 128
             and bool(getattr(base_cfg, "lhs_fp8", False))
             and int(getattr(base_cfg, "tile_m", 0)) == 64
         ):
-            # Wave-114: TP=8 B=128 W4A8 2-bucket (16, 64) saves -1062us 1K, -349us 8K, -845us 128K,
-            # -718us 256K (15/15 0-ULP) and -228 KB IMEM vs 3-bucket (16, 32, 64).
+            # Wave-114/115: B=128 W4A8 2-bucket (16, 64) saves IMEM & latency across TP=8/16.
             kn_kw["m_buckets"] = (16, 64)
+        if hasattr(base_cfg, "fast_plan"):
+            is_w4a8_fp = bool(getattr(base_cfg, "lhs_fp8", False))
+            use_fp1 = (
+                (
+                    world_size == 8
+                    and (
+                        (rows == 128 and ((not is_w4a8_fp) or pps_chk_nc <= 24 or (24 < pps_chk_nc < 200)))
+                        or (rows == 512 and pps_chk_nc > 5)
+                    )
+                )
+                or (
+                    world_size == 16
+                    and (
+                        (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
+                        or (rows == 384 and is_w4a8_fp and (5 < pps_chk_nc < 60))
+                        or (rows == 512 and (5 < pps_chk_nc <= 24))
+                    )
+                )
+            )
+            if use_fp1:
+                kn_kw["fast_plan"] = 1
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
@@ -2639,7 +2688,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and rows == 128
                 and eff_sw_swa is not None
                 and pps_swa <= 5
-                and (not bool(getattr(st["config"], "lhs_fp8", False)))
                 and not (swa_raw_toks & {"batch8", "b8", "nobatch8", "s4", "s2"})
             )
             else rpa_mode_str_swa
@@ -2772,6 +2820,26 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 return True
         return False
 
+    _is_w4a8_swa = bool(getattr(st["config"], "lhs_fp8", False))
+    _w115_swas3 = (
+        _is_w4a8_swa
+        and (
+            (world_size == 8 and rows == 256 and pps_swa > 5)
+            or (world_size == 16 and rows == 128 and pps_swa > 5)
+            or (world_size == 16 and rows == 384 and (5 < pps_swa < 60))
+        )
+    )
+    if (
+        _w115_swas3
+        and eff_sw_swa is not None
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and plan_swa["cfg"].num_slots == 4
+    ):
+        plan_swa = _resolve_swa_plan(
+            bool(pg_swa_stride > 0 and not use_swa_compact),
+            mode_override=(f"{eff_mode_swa},s3" if eff_mode_swa else "s3"),
+        )
     # TP=16 BD4 B in [32, 64]:
     # - 1K (pps<=5): both SWA & Full run g>=8 swabatch; s3 trims 4->3 slots (-288.5 KB, -337 us).
     # - Live 16K/8K/256K (pps>5): SWA g=4 s=3 (nobatch8,s3) + Full 8K/16K (16<=pps<64) ring4k s=3
@@ -3271,7 +3339,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and (bkv_bytes_max <= 12 * 1024**2)
             )
         )
-        eff_defer_b2 = (not st["interpret_mode"]) and (
+        eff_defer_b2 = False if (world_size == 16 and rows == 128 and bool(getattr(st["config"], "lhs_fp8", False))) else (not st["interpret_mode"]) and (
             auto_defer_b2 if defer_b2_weights is None else bool(defer_b2_weights)
         )
         split_2s = (
@@ -3419,7 +3487,23 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     )
     is_w4a8_cim = bool(getattr(st["config"], "lhs_fp8", False))
     is_lc_cim = max(pps_swa, pps_ful) >= 128
-    compact_imem_kn = bool(
+    _max_pps_cim = max(pps_swa, pps_ful)
+    _w115_cim0 = (
+        (
+            world_size == 8
+            and rows == 128
+            and (
+                (5 < _max_pps_cim <= 24)
+                or (60 <= _max_pps_cim < 200)
+                or (is_w4a8_cim and (24 < _max_pps_cim < 60))
+            )
+        )
+        or (world_size == 8 and rows == 256 and is_w4a8_cim and _max_pps_cim > 5)
+        or (world_size == 16 and rows == 128 and is_w4a8_cim and _max_pps_cim > 5)
+        or (world_size == 16 and rows == 256 and is_w4a8_cim and (5 < _max_pps_cim <= 24))
+        or (world_size == 16 and rows == 384 and is_w4a8_cim and (5 < _max_pps_cim < 60))
+    )
+    compact_imem_kn = False if _w115_cim0 else bool(
         (not interpret)
         and use_3scope
         and (rows > 128)

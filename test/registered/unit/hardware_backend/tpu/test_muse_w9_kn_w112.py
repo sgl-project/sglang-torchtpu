@@ -163,10 +163,10 @@ def test_w112_kn_tp8_b128_nodb2_unr_and_tp16_compact_imem_aot_and_guards():
     rm16_8k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
     rm16_lc = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,c8192,swanoz,noquest"
 
-    # 1. TP=8 B=128 BF16 8K -> defer_b2_weights=False, unroll_strips=True; 1K & W4A8 -> True/False
+    # 1. TP=8 B=128 BF16 8K -> defer_b2_weights=False, unroll_strips=False; 1K & W4A8 -> False/False
     kw8_8k, im8_8k = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=True)
     assert kw8_8k["defer_b2_weights"] is False
-    assert kw8_8k["cfg"].unroll_strips is True
+    assert kw8_8k["cfg"].unroll_strips is False
     assert 0.0 < im8_8k < 5100.0, im8_8k
 
     kw8_1k, _ = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=False, compile_aot=False)
@@ -186,9 +186,9 @@ def test_w112_kn_tp8_b128_nodb2_unr_and_tp16_compact_imem_aot_and_guards():
     kw16_256_lc_w4, _ = _run_kn(16, 256, 20, 272, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=True, compile_aot=False)
     assert kw16_256_lc_w4["compact_imem"] is False
 
-    # 3. TP=16 B=384: W4A8 LC compact_imem=False; W4A8 8K & BF16 LC stay True
+    # 3. TP=16 B=384: W4A8 LC & 8K compact_imem=False; BF16 LC stays True
     kw16_384_8k_w4, _ = _run_kn(16, 384, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=True, compile_aot=False)
-    assert kw16_384_8k_w4["compact_imem"] is True
+    assert kw16_384_8k_w4["compact_imem"] is False
     kw16_384_lc_w4, _ = _run_kn(16, 384, 20, 272, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=True, compile_aot=False)
     assert kw16_384_lc_w4["compact_imem"] is False
     kw16_384_lc_bf, _ = _run_kn(16, 384, 20, 272, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=False, compile_aot=False)

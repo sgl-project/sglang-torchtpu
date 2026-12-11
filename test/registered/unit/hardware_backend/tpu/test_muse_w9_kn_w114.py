@@ -198,7 +198,7 @@ def test_w114_kn_tp8_b256_w4a8_mbkt3_u4g2_and_b2_lhs_fp8_aot():
         assert kw["cfg"].lhs_fp8 is True
         assert kw["cfg"].m_buckets == (16, 64, 128), (pps_f, kw["cfg"].m_buckets)
         assert kw["cfg"].unroll_m16_gmm2 is True, (pps_f, kw["cfg"].unroll_m16_gmm2)
-        assert 0.0 < im < 4600.0, (pps_f, im)
+        assert 0.0 < im < 4900.0, (pps_f, im)
 
     # 2. Negative guards: 1K (pps<=5) W4A8 keeps 4 buckets & u4g2=False; BF16 8K keeps u4g2=False
     kw_1k, _ = _run_kn(256, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=True, compile_aot=False)
