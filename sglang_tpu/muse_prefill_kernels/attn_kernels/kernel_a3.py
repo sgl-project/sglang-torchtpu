@@ -4296,8 +4296,11 @@ def pallas_ulysses_wo_local(
     eff_bn = next(b for b in (bn_req, 1024, 512, 256, 128) if b <= n_dim and n_dim % b == 0)
     q_cat = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=0)
     t_blk = next(
-        (t for t in range(1024, 0, -64) if t_total % t == 0),
-        next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
+        (t for t in range(1024, 0, -128) if t_total % t == 0),
+        next(
+            (t for t in range(1024, 0, -64) if t_total % t == 0),
+            next(t for t in (1024, 512, 256, 128, 64, 32, 16, 8) if t_total % t == 0),
+        ),
     )
     if bm is None and bn is None and (
         (t_total > 3072 and t_blk < 512)

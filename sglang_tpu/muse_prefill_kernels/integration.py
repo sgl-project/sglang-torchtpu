@@ -2221,13 +2221,14 @@ def _ops(
             return c_k % 512 == 0
 
         def _pick_unaligned_a3_large_mc(c_k: int) -> int | None:
-            if c_k <= 1024 or c_k > 12288:
+            if c_k <= 1024 or c_k > 32768:
                 return None
-            cands = (
-                (512, 480, 448, 416, 384, 352, 320, 288)
-                if c_k >= 2048
-                else (480, 448, 320)
-            )
+            if c_k > 12288:
+                cands = (512, 480, 448, 416, 384)
+            elif c_k >= 2048:
+                cands = (512, 480, 448, 416, 384, 352, 320, 288)
+            else:
+                cands = (480, 448, 320)
             return next((mc for mc in cands if c_k % mc == 0), None)
 
         def _resolve_xor_a2a_gate_wo_mode(c_k: int):
@@ -2255,8 +2256,8 @@ def _ops(
                     return ("large_pad", 480, 960, 2048)
                 return ("large_pad", 512, 1024, None)
             if c_k <= 8192:
-                if c_k == 1152:
-                    return ("large_mc", 384, None)
+                if c_k in (1152, 2816):
+                    return None
                 if c_k == 2688 or not _supports_xor_a2a_gate_wo_ck(c_k):
                     mc_u = _pick_unaligned_a3_large_mc(c_k)
                     if mc_u is not None:
@@ -2277,7 +2278,7 @@ def _ops(
                 return ("large_pad", mc_u, ck_p, None)
             if c_k % 512 == 0:
                 return ("large_mc", 512, None)
-            if c_k <= 12288:
+            if c_k <= 32768:
                 mc_u = _pick_unaligned_a3_large_mc(c_k)
                 if mc_u is not None:
                     return ("large_mc", mc_u, None)

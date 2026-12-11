@@ -12396,8 +12396,8 @@ def test_w81_unaligned_a3_lmh_and_rope_own_8k() -> None:
                 (2688, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2688_bn8192"),
                 (3840, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck3840_bn8192"),
                 (14080, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck14336_bn8192"),
-                (28416, "pallas_ulysses_wo_tiled_t28416_tb768_k8192_bn2048"),
-                (2816, "pallas_ulysses_xor_a2a_gate_wo_mc352_ck2816_bn8192"),
+                (28416, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck28416_bn8192"),
+                (2816, "pallas_ulysses_wo_p"),
             ]
             if tp_sz == 16:
                 ck_checks.append((768, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck768_bn8192"))
@@ -12742,7 +12742,7 @@ def test_w82_a3_unaligned_lmh_tn2048_and_enorm_sub32():
                 (520, "pallas_ulysses_xor_a2a_gate_wo_ck528_bn8192"),
                 (648, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck768_bn8192"),
                 (1000, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck1024_bn8192"),
-                (1152, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck1152_bn8192"),
+                (1152, "pallas_ulysses_gate_wo_c1152"),
                 (1280, "pallas_ulysses_xor_a2a_gate_wo_ck1280_bn8192"),
                 (2200, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck2240_bn8192"),
                 (4000, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck4032_bn8192"),
@@ -12750,7 +12750,7 @@ def test_w82_a3_unaligned_lmh_tn2048_and_enorm_sub32():
                 (11000, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck11040_bn8192"),
                 (17000, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck17024_bn8192"),
                 (25000, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck25088_bn8192"),
-                (28416, "pallas_ulysses_wo_tiled_t28416_tb768_k8192_bn2048"),
+                (28416, "pallas_ulysses_xor_a2a_gate_wo_mc384_ck28416_bn8192"),
             ]
             if tp_sz == 8:
                 ck_checks.append((96, "pallas_ulysses_xor_a2a_gate_wo_ck96_bn8192"))
@@ -12861,6 +12861,84 @@ def test_w83_a3_divisors_normrange_a1_woloc():
             (8512, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck8512_bn8192"),
             (8640, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck8640_bn8192"),
             (9152, "pallas_ulysses_xor_a2a_gate_wo_mc416_ck9152_bn8192"),
+        ):
+            ja3 = _jax_placeholders(
+                (
+                    torch.empty((8 * ck_v, 1024), dtype=f8_t),
+                    torch.empty((ck_v, 8192), dtype=torch.bfloat16),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                ),
+                mesh=fn_a3.mesh,
+                partition_specs=fn_a3.input_partition_specs,
+            )
+            with jax._src.config.export_ignore_forward_compatibility(True):
+                m_a3 = fn_a3.exported(*ja3).mlir_module()
+            assert exp_k in m_a3, (ck_v, exp_k)
+
+    integration._build_entry_op.cache_clear()
+    integration._ops.cache_clear()
+
+
+def test_w84_a3_hi_div_and_wo_tblk128():
+    """Verify w84 A3 exact divisors (12288..32768), CK=1152/2816 fixes, and wo_local 128-aligned t_blk."""
+    from unittest import mock
+    import jax
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    mesh_t = Mesh(np.array(jax.devices()[:8]), ("model",))
+    with (
+        mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+        mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+        mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+        tpu_info_for_cpu_export(),
+    ):
+        # 1. wo_local prefers 128-aligned t_blk (avoiding 704/960 -> bm_eff=64 cliff).
+        for t_tot, exp_name in (
+            (21120, "pallas_ulysses_wo_tiled_t21120_tb640_k8192_bn2048"),
+            (26752, "pallas_ulysses_wo_tiled_t27648_tb1024_k8192_bn2048"),
+        ):
+            hlo_w = (
+                jax.jit(lambda q, w, s: kernel_a3.pallas_ulysses_wo_local(q, w, s))
+                .trace(
+                    jax.ShapeDtypeStruct((t_tot, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((8192, 8192), jnp.float8_e4m3fn),
+                    jax.ShapeDtypeStruct((1, 8192), jnp.float32),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .as_text()
+            )
+            assert exp_name in hlo_w, (t_tot, exp_name)
+
+        # 2. A3 exact divisors (PL=0) in 12288..32768 (mc in 512, 480, 448, 416, 384).
+        ops_u = integration._ops(
+            8 * 1024,
+            1024,
+            "v10_sp",
+            "v16",
+            True,
+            1e-5,
+            a1_rpa_layout=True,
+            causal_chunk_stream=True,
+            l61_prune=True,
+        )
+        fn_a3 = ops_u.a3_ulysses_full._init_fn
+        f8_t = torch.float8_e4m3fn
+        for ck_v, exp_k in (
+            (12480, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck12480_bn8192"),
+            (14400, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck14400_bn8192"),
+            (16128, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck16128_bn8192"),
+            (19200, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck19200_bn8192"),
+            (24640, "pallas_ulysses_xor_a2a_gate_wo_mc448_ck24640_bn8192"),
+            (26624, "pallas_ulysses_xor_a2a_gate_wo_mc512_ck26624_bn8192"),
+            (28800, "pallas_ulysses_xor_a2a_gate_wo_mc480_ck28800_bn8192"),
         ):
             ja3 = _jax_placeholders(
                 (
