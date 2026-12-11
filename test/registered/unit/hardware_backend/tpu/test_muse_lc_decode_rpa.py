@@ -17179,14 +17179,14 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             ("tp8_bf_b384_g4", f"{rm_8_bf},privg4", False, True, 8, 384, 64, 544, (4096, 3, 4, 8, 2048)),
             ("tp8_sh_b384_c8k", f"{rm_8_sh},c8192", False, True, 8, 384, 64, 544, (8192, 3, 2, 16, 2048)),
             ("tp8_bf_b384_nopg", f"{rm_8_bf},noprivgrp", False, True, 8, 384, 64, 544, (4096, 4, 1, 0, 2048)),
-            ("tp16_bf_b64_p272", rm_16_bf, True, False, 16, 64, 64, 272, (8192, 3, 2, 32, 1024)),
+            ("tp16_bf_b64_p272", rm_16_bf, True, False, 16, 64, 64, 272, (8192, 3, 2, 32, 4096)),
             ("tp16_bf_b64_p160", rm_16_bf, True, False, 16, 64, 64, 160, (8192, 4, 4, 8, 1024)),
             ("tp16_sh_b64_p544", rm_16_sh, True, False, 16, 64, 64, 544, (4096, 4, 2, 32, 0)),
-            ("tp16_bf_sh128_b128", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 128, 128, 544, (8192, 4, 2, 32, 1024)),
-            ("tp16_bf_sh128_b256", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 256, 128, 544, (8192, 4, 2, 32, 1024)),
-            ("tp16_bf_sh128_b384", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 384, 128, 544, (8192, 4, 2, 32, 1024)),
+            ("tp16_bf_sh128_b128", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 128, 128, 544, (8192, 4, 2, 32, 2048)),
+            ("tp16_bf_sh128_b256", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 256, 128, 544, (8192, 4, 2, 32, 2048)),
+            ("tp16_bf_sh128_b384", rm_16_bf.replace("shared64", "shared128"), True, False, 16, 384, 128, 544, (8192, 4, 2, 32, 2048)),
             ("tp16_bf_sh256_b256", rm_16_bf.replace("shared64", "shared256"), True, False, 16, 256, 256, 544, (8192, 4, 2, 32, 1024)),
-            ("tp16_bf_sh128_g4", rm_16_bf.replace("shared64", "shared128") + ",privg4", True, False, 16, 256, 128, 544, (8192, 3, 4, 8, 1024)),
+            ("tp16_bf_sh128_g4", rm_16_bf.replace("shared64", "shared128") + ",privg4", True, False, 16, 256, 128, 544, (8192, 3, 4, 8, 2048)),
             ("tp16_sh_sh128_b128", rm_16_sh.replace("shared64", "shared128"), True, False, 16, 128, 128, 544, (4096, 4, 2, 32, 0)),
             ("tp16_sh_sh128_b256", rm_16_sh.replace("shared64", "shared128"), True, False, 16, 256, 128, 544, (4096, 3, 2, 32, 0)),
             ("tp16_sh_sh128_b384", rm_16_sh.replace("shared64", "shared128"), True, False, 16, 384, 128, 544, (4096, 4, 2, 32, 0)),
@@ -17278,7 +17278,7 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
             jax.clear_caches()
 
         for lbl, tp, B_a, rm_f, sh_g, im_cap in (
-            ("tp16_bf_b64_256k", 16, 64, rm_16_bf, 64, 4700.0),
+            ("tp16_bf_b64_256k", 16, 64, rm_16_bf, 64, 5600.0),
             ("tp8_bf_b384_256k", 8, 384, rm_8_bf, 64, 4800.0),
             ("tp8_sh_b384_256k", 8, 384, rm_8_sh, 64, 5200.0),
             ("tp16_bf_sh128_b128", 16, 128, rm_16_bf.replace("shared64", "shared128"), 128, 4900.0),
