@@ -30,9 +30,9 @@ from sglang.srt.layers.cp.interleave import (
 )
 from sglang.srt.layers.dp_attention import (
     attn_rank0_scale,
+    attn_tp_all_gather_into_tensor,
     attn_tp_rows,
     attn_tp_rows_add_,
-    attn_tp_all_gather_into_tensor,
     dp_scatter,
     get_moe_cp_size,
     is_allocation_symmetric,

@@ -36,6 +36,7 @@ from sglang.srt.layers.dp_attention import (
     attn_cp_reduce_scatter_tensor,
     attn_tp_all_gather_into_tensor,
     attn_tp_reduce_scatter_tensor,
+    attn_tp_rows,
     dp_gather_partial,
     dp_gather_replicate,
     dp_reduce_scatter_tensor,
@@ -61,7 +62,6 @@ from sglang.srt.layers.layer_boundary.layout import (
 )
 from sglang.srt.layers.layer_boundary.residual import ResidualUpdate
 from sglang.srt.layers.layer_boundary.residual.add_norm import PLAIN_ADD
-from sglang.srt.layers.dp_attention import attn_tp_rows
 from sglang.srt.layers.moe.utils import sum_post_experts_output
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.runtime_context import get_exec, get_parallel
