@@ -175,7 +175,8 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help="The IO backend for KV cache transfer between CPU and GPU "
-            "('raiden' offloads TPU<->host via the raiden DMA engine)",
+            "('tpu-sync' offloads TPU<->host via the Raiden DMA engine; "
+            "'raiden' is a deprecated alias for 'tpu-sync')",
             choices=HICACHE_IO_BACKEND_CHOICES,
         ),
     ] = "kernel"

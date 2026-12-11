@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import torch
 import torch.compiler.config as compiler_config
 
+from sglang.srt.arg_groups.hicache_hook import handle_hicache
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
@@ -760,6 +761,205 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             get_kv_class(TransferBackend.TPU_SYNC, KVClassType.BOOTSTRAP_SERVER),
             RaidenKVBootstrapServer,
         )
+
+    def test_tpu_sync_hicache_io_backend_is_silent_and_pins_req_to_token(self):
+        for enable_hicache in (True, False):
+            with (
+                self.subTest(enable_hicache=enable_hicache),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(
+                    enable_hierarchical_cache=enable_hicache,
+                    hicache_io_backend="tpu-sync",
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+                self.assertIn("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", os.environ)
+                self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
+
+    def test_hicache_io_backend_aliases_and_defaults_warn_and_resolve_to_tpu_sync(self):
+        cases = (
+            ("raiden", dict(enable_hierarchical_cache=True), "deprecated"),
+            ("raiden", dict(enable_hierarchical_cache=False), "deprecated"),
+            (
+                "kernel",
+                dict(enable_hierarchical_cache=True),
+                "defaulting to 'tpu-sync'",
+            ),
+            (
+                "kernel",
+                dict(disaggregation_decode_enable_offload_kvcache=True),
+                "defaulting to 'tpu-sync'",
+            ),
+            (
+                "kernel",
+                dict(disaggregation_decode_retraction_backup="host_pool"),
+                "defaulting to 'tpu-sync'",
+            ),
+        )
+        for backend, extra, expected_warning in cases:
+            with (
+                self.subTest(backend=backend, extra=extra),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(hicache_io_backend=backend, **extra)
+                with self.assertLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ) as logs:
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+                self.assertIn("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", os.environ)
+                self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
+                joined = "\n".join(logs.output)
+                self.assertIn(expected_warning, joined)
+                self.assertIn("tpu-sync", joined)
+
+    def test_hicache_tpu_io_backend_raises(self):
+        for enable_hicache in (True, False):
+            with self.subTest(enable_hicache=enable_hicache):
+                args = self._args(
+                    enable_hierarchical_cache=enable_hicache,
+                    hicache_io_backend="tpu",
+                )
+                with self.assertRaisesRegex(
+                    ValueError, "--hicache-io-backend 'tpu' is not supported on TPU"
+                ):
+                    self._apply(args)
+
+    def test_hicache_torch_tpu_custom_and_inactive_backends_are_preserved_silently(
+        self,
+    ):
+        cases = (
+            ("torch_tpu", dict(enable_hierarchical_cache=True)),
+            ("torch_tpu", dict(enable_hierarchical_cache=False)),
+            ("custom_hicache_backend", dict(enable_hierarchical_cache=True)),
+            ("direct", dict(enable_hierarchical_cache=True)),
+            ("kernel", dict(enable_hierarchical_cache=False)),
+            (
+                "kernel",
+                dict(
+                    enable_hierarchical_cache=False,
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend="tpu-sync",
+                    disaggregation_decode_retraction_backup=None,
+                ),
+            ),
+        )
+        for backend, extra in cases:
+            with (
+                self.subTest(backend=backend, extra=extra),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST", None)
+                args = self._args(hicache_io_backend=backend, **extra)
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), backend)
+                self.assertIsNone(os.environ.get("SGLANG_TPU_REQ_TO_TOKEN_ON_HOST"))
+
+    def test_oot_platform_matches_tpu_sync_hicache_io_backend_resolution(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+
+        platform = TpuOOTPlatform()
+        for backend in ("tpu-sync", "raiden", "kernel"):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                args = self._args(
+                    enable_hierarchical_cache=True,
+                    hicache_io_backend=backend,
+                )
+                with patch("sglang_tpu.patches._prepare_tpu_env"):
+                    platform.apply_server_args_defaults(args)
+                self.assertEqual(self._resolved(args, "hicache_io_backend"), "tpu-sync")
+
+        with patch("sglang_tpu.patches._prepare_tpu_env"):
+            with self.assertRaisesRegex(
+                ValueError, "--hicache-io-backend 'tpu' is not supported on TPU"
+            ):
+                platform.apply_server_args_defaults(
+                    self._args(
+                        enable_hierarchical_cache=True,
+                        hicache_io_backend="tpu",
+                    )
+                )
+
+    def test_hicache_hook_resolves_tpu_backend_once_and_ignores_non_tpu(self):
+        from sglang.srt.configs.model_config import AttentionArch
+
+        for backend, expect_warning in (
+            ("tpu-sync", False),
+            ("raiden", True),
+            ("kernel", True),
+        ):
+            with (
+                self.subTest(backend=backend),
+                patch.dict(os.environ, {}, clear=False),
+            ):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    enable_hierarchical_cache=True,
+                    hicache_ratio=2.0,
+                    hicache_io_backend=backend,
+                    hicache_mem_layout="page_first_fused",
+                    attention_backend="pallas_tpu_rpa_v3",
+                    cuda_graph_config=default_cuda_graph_config(),
+                )
+                sa._model_config = MagicMock()
+                sa._model_config.attention_arch = AttentionArch.MHA
+                sa._model_config.is_hybrid_swa = False
+                if expect_warning:
+                    with self.assertLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ) as logs:
+                        self._apply(sa)
+                        run_hook(handle_hicache, sa)
+                    hicache_warnings = [
+                        m for m in logs.output if "--hicache-io-backend" in m
+                    ]
+                    self.assertEqual(len(hicache_warnings), 1)
+                else:
+                    with self.assertNoLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ):
+                        self._apply(sa)
+                        run_hook(handle_hicache, sa)
+                self.assertEqual(
+                    resolution_result(sa, "hicache_io_backend"), "tpu-sync"
+                )
+
+        cuda_sa = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            enable_hierarchical_cache=True,
+            hicache_ratio=2.0,
+            hicache_io_backend="kernel",
+            hicache_mem_layout="page_first",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_hicache, cuda_sa)
+        self.assertEqual(resolution_result(cuda_sa, "hicache_io_backend"), "kernel")
+
+    def test_cli_accepts_tpu_sync_hicache_io_backend_and_rejects_tpu(self):
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for backend in ("tpu-sync", "raiden", "torch_tpu"):
+            with self.subTest(backend=backend):
+                parsed = parser.parse_args(
+                    ["--model-path", "dummy", "--hicache-io-backend", backend]
+                )
+                self.assertEqual(parsed.hicache_io_backend, backend)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(["--model-path", "dummy", "--hicache-io-backend", "tpu"])
 
     def test_rejects_kv_checksum(self):
         """The KV checksum is CUDA-only. On TPU the prefill passed its health

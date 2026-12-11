@@ -17,6 +17,18 @@ from __future__ import annotations
 
 from typing import Any, Callable, Protocol
 
+# Canonical ``--hicache-io-backend`` for the built-in TPU DMA (Raiden) path.
+# ``raiden`` is accepted as a deprecated alias that resolves here.
+TPU_HICACHE_IO_BACKEND = "tpu-sync"
+TPU_HICACHE_IO_BACKEND_ALIASES = frozenset({TPU_HICACHE_IO_BACKEND, "raiden"})
+
+
+def canonical_tpu_dma_hicache_backend(io_backend: str | None) -> str | None:
+    """Map the built-in TPU DMA alias (``raiden``) to ``tpu-sync``."""
+    if io_backend in TPU_HICACHE_IO_BACKEND_ALIASES:
+        return TPU_HICACHE_IO_BACKEND
+    return io_backend
+
 
 class TransferEvent(Protocol):
     def query(self) -> bool:
@@ -93,13 +105,14 @@ def register_tpu_dma_hicache_backend(
 
     Raises ``ValueError`` if ``name`` is already registered.
     """
-    if name in _ENGINES:
+    canonical = canonical_tpu_dma_hicache_backend(name)
+    if canonical in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
-    _ENGINES[name] = factory
+    _ENGINES[canonical] = factory
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
-    return io_backend in _ENGINES
+    return canonical_tpu_dma_hicache_backend(io_backend) in _ENGINES
 
 
 def tpu_dma_hicache_backends() -> list[str]:
@@ -115,16 +128,15 @@ def create_tpu_dma_kv_transfer(
     ``draft_pools`` are packed MTP draft pools on the target's page ids; an
     engine that copies them takes them as ``factory(..., draft_pools=...)``.
     """
-    if io_backend not in _ENGINES:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical not in _ENGINES:
         raise ValueError(
             f"--hicache-io-backend {io_backend!r} is not one of "
             f"{', '.join(sorted(_ENGINES))}"
         )
     if draft_pools:
-        return _ENGINES[io_backend](
-            device_pool, num_host_pages, draft_pools=draft_pools
-        )
-    return _ENGINES[io_backend](device_pool, num_host_pages)
+        return _ENGINES[canonical](device_pool, num_host_pages, draft_pools=draft_pools)
+    return _ENGINES[canonical](device_pool, num_host_pages)
 
 
 # An already-complete event, for an empty copy and the unused ack start slot.
@@ -173,4 +185,4 @@ def _raiden(
     )
 
 
-register_tpu_dma_hicache_backend("raiden", _raiden)
+register_tpu_dma_hicache_backend(TPU_HICACHE_IO_BACKEND, _raiden)

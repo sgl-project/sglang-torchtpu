@@ -64,7 +64,9 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
+    TPU_HICACHE_IO_BACKEND,
     TransferEvent,
+    canonical_tpu_dma_hicache_backend,
     create_tpu_dma_kv_transfer,
     is_tpu_dma_hicache_backend,
     page_major_tensors,
@@ -391,7 +393,7 @@ class TpuDMAHostKVPool(HostKVCache):
     """
 
     # The --hicache-io-backend engine; tpu_dma_host_kv_pool_cls binds another.
-    io_backend = "raiden"
+    io_backend = TPU_HICACHE_IO_BACKEND
 
     device_pool: TpuFusedMHATokenToKVPool
     # The hybrid HostPoolGroup reads this directly off every entry; the JIT
@@ -672,12 +674,13 @@ class TpuDMAHostKVPool(HostKVCache):
 @functools.cache
 def tpu_dma_host_kv_pool_cls(io_backend: str) -> type[TpuDMAHostKVPool]:
     """The ``TpuDMAHostKVPool`` class whose instances copy with ``io_backend``."""
-    if io_backend == TpuDMAHostKVPool.io_backend:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical == TpuDMAHostKVPool.io_backend:
         return TpuDMAHostKVPool
     return type(
-        f"TpuDMAHostKVPool[{io_backend}]",
+        f"TpuDMAHostKVPool[{canonical}]",
         (TpuDMAHostKVPool,),
-        {"io_backend": io_backend},
+        {"io_backend": canonical},
     )
 
 
@@ -715,12 +718,13 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
 
 def tpu_dma_mamba_pool_host_cls(io_backend: str) -> type[TpuDMAMambaPoolHost]:
     """The ``TpuDMAMambaPoolHost`` class whose instances copy with ``io_backend``."""
-    if io_backend == TpuDMAMambaPoolHost.io_backend:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical == TpuDMAMambaPoolHost.io_backend:
         return TpuDMAMambaPoolHost
     return type(
-        f"TpuDMAMambaPoolHost[{io_backend}]",
+        f"TpuDMAMambaPoolHost[{canonical}]",
         (TpuDMAMambaPoolHost,),
-        {"io_backend": io_backend},
+        {"io_backend": canonical},
     )
 
 
@@ -1203,7 +1207,7 @@ class _TpuUnifiedSwaStrategy(StackStrategy):
         if not is_tpu_dma_hicache_backend(memory.hicache_io_backend):
             raise ValueError(
                 "TpuUnifiedSWAKVPool with --enable-hierarchical-cache requires "
-                "a TPU DMA --hicache-io-backend (e.g. 'raiden'), got "
+                "a TPU DMA --hicache-io-backend (e.g. 'tpu-sync'), got "
                 f"{memory.hicache_io_backend!r}."
             )
         full_layer_mapping, swa_layer_mapping = _unified_swa_layer_mappings(kvcache)

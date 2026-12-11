@@ -483,7 +483,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
                 getattr(memory, "hicache_io_backend", None)
             ),
             "with --enable-hierarchical-cache requires a TPU DMA "
-            f"--hicache-io-backend (e.g. 'raiden'), got "
+            f"--hicache-io-backend (e.g. 'tpu-sync'), got "
             f"{getattr(memory, 'hicache_io_backend', None)!r}.",
         ),
         (

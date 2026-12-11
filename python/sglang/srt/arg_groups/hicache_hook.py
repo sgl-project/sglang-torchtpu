@@ -289,7 +289,7 @@ def resolve_layout_io_compatibility(server_args: Any):
     cfg = resolving_view(server_args)
     tpu_dma = is_tpu_dma_hicache_backend(cfg.hicache_io_backend)
     if cfg.hicache_io_backend == "torch_tpu" or tpu_dma:
-        # The TPU fused host pool (torch_tpu) and raiden both mirror the fused
+        # The TPU fused host pool (torch_tpu) and tpu-sync (Raiden) both mirror the fused
         # device pool, which only supports the "page_first_fused" layout.
         if cfg.hicache_mem_layout != "page_first_fused":
             raise ValueError(
@@ -321,7 +321,7 @@ def resolve_layout_io_compatibility(server_args: Any):
                 "sliding-window models: its host pool mirrors only the "
                 "full-attention pool, and the SWA sub-pool has its own "
                 "page-id space with no host storage. Re-run with "
-                "--hicache-io-backend raiden (one host pool per sub-pool), "
+                "--hicache-io-backend tpu-sync (one host pool per sub-pool), "
                 "with --disable-hybrid-swa-memory (sliding layers then "
                 "share the full-size pool), or without "
                 "--enable-hierarchical-cache."

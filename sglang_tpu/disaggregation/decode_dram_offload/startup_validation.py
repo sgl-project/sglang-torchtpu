@@ -17,6 +17,10 @@ from sglang_tpu.disaggregation import (
     is_tpu_sync_transfer_backend,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.tpu_dma_hicache import (
+    TPU_HICACHE_IO_BACKEND,
+    canonical_tpu_dma_hicache_backend,
+)
 
 _SWITCH = tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM
 
@@ -29,7 +33,7 @@ class HostTransport(NamedTuple):
     shared_target_algorithms: tuple[str, ...] = ()
 
 
-_host_transports = {TPU_DISAGG_TRANSFER_BACKEND: HostTransport("raiden")}
+_host_transports = {TPU_DISAGG_TRANSFER_BACKEND: HostTransport(TPU_HICACHE_IO_BACKEND)}
 
 
 def register_host_transport(name: str, transport: HostTransport) -> None:
@@ -47,7 +51,8 @@ def supports_host_speculation(backend: str, io_backend: str, algorithm: str) -> 
     transport = _host_transports.get(canonical)
     return (
         transport is not None
-        and io_backend == transport.io_backend
+        and canonical_tpu_dma_hicache_backend(io_backend)
+        == canonical_tpu_dma_hicache_backend(transport.io_backend)
         and algorithm in transport.shared_target_algorithms
     )
 
@@ -144,7 +149,8 @@ def _problems(*, role: str, scheduler: Any) -> List[str]:
             "--enable-hierarchical-cache is required on both roles",
         ),
         (
-            memory.hicache_io_backend == transport.io_backend,
+            canonical_tpu_dma_hicache_backend(memory.hicache_io_backend)
+            == canonical_tpu_dma_hicache_backend(transport.io_backend),
             f"--hicache-io-backend must be {transport.io_backend}",
         ),
         (

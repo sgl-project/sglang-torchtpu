@@ -619,7 +619,7 @@ def supported_engine():
             ),
         ),
         memory=SimpleNamespace(
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             hicache_storage_backend=None,
             enable_unified_memory=False,
             hicache_write_policy="write_back",
