@@ -1051,6 +1051,12 @@ _DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 _UNSET_CHUNKED_PREFILL_SIZE = 4096
 
 
+def _dcp_hicache_supported(cfg) -> bool:
+    """HiCache under DCP: TpuDMAHostKVPool pages the sparse MLA target per
+    widened page and an unsharded MTP draft per dcp_size token pages."""
+    return getattr(cfg, "attention_backend", None) == _DCP_SPARSE_MLA_BACKEND
+
+
 def _validate_decode_context_parallel(server_args) -> None:
     """Refuse the server-arg combinations TPU decode context parallelism does
     not implement.
@@ -1121,10 +1127,11 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--decode-context-parallel-size > 1 on TPU (got "
             f"{cfg.disaggregation_mode!r})."
         )
-    if cfg.enable_hierarchical_cache:
+    if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
-            "--enable-hierarchical-cache is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
+            f"on TPU needs --attention-backend {_DCP_SPARSE_MLA_BACKEND}, got "
+            f"{getattr(cfg, 'attention_backend', None)!r}."
         )
     if cfg.dcp_comm_backend != "ag_rs":
         raise ValueError(
@@ -1222,15 +1229,15 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
 
 
 def _validate_speculative_decode_context_parallel(cfg) -> None:
-    """Speculative decoding under DCP: only DFLASH on the experimental spec
-    worker over the sparse MLA backend, behind SGLANG_TPU_DCP_SPEC_VERIFY. Its
-    target verify runs on the sparse MLA DCP forward; the draft runs without
-    DCP (BaseTpuPallasRpaAttnBackend), which batched RPA verify does not do."""
+    """Speculative decoding under DCP: DFLASH and NEXTN/EAGLE (MTP) on the
+    experimental spec worker over the sparse MLA backend, behind
+    SGLANG_TPU_DCP_SPEC_VERIFY. Target verify runs on the sparse MLA DCP
+    forward; the draft runs without DCP."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if (
         cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
-        and cfg.speculative_algorithm == "DFLASH"
+        and cfg.speculative_algorithm in ("DFLASH", "NEXTN", "EAGLE")
         and _experimental_spec_enabled()
         and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
     ):
@@ -1238,7 +1245,7 @@ def _validate_speculative_decode_context_parallel(cfg) -> None:
     raise ValueError(
         "--speculative-algorithm is not supported with "
         "--decode-context-parallel-size > 1 on TPU (got "
-        f"{cfg.speculative_algorithm!r}), except DFLASH on "
+        f"{cfg.speculative_algorithm!r}), except DFLASH / NEXTN / EAGLE on "
         f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
         "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
     )
