@@ -795,11 +795,18 @@ def test_w36_o256_ep8_8k_bitonic_stagea_and_xor1_u8_c16k() -> None:
         ep_size=8, t_tok=1024, topk=8, quantum=128, eff_hoist_routing=True,
         allow_t1024=True, allow_ep8_t1024=True,
     )
-    assert not pipeline._allow_fused_qblock_sortfree_route(
+    assert pipeline._allow_fused_qblock_sortfree_route(
         1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
         needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
         eplb_mode="q_block", num_local_experts=36, num_base_local=32,
         ep_size=8, t_tok=2048, topk=8, quantum=128, eff_hoist_routing=True,
+        allow_t1024=True, allow_ep8_t1024=True,
+    )
+    assert not pipeline._allow_fused_qblock_sortfree_route(
+        1, sortfree_prefill=True, compact_local_sort=1, has_topk_prune=False,
+        needs_moe_micro_chunk=False, eff_cm_pipe=False, ccs_ok=True,
+        eplb_mode="q_block", num_local_experts=36, num_base_local=32,
+        ep_size=8, t_tok=3072, topk=8, quantum=128, eff_hoist_routing=True,
         allow_t1024=True, allow_ep8_t1024=True,
     )
 
@@ -1374,7 +1381,8 @@ def test_w38_sc1d_lazy_rt_ep8_qbsf_bita32_and_ag_flat() -> None:
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=True, **allow_kw) is True
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=True, allow_ep8_t1024=True, **allow_kw) is True
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=1024, allow_t1024=False, allow_ep8_t1024=True, **allow_kw) is False
-    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=2048, allow_ep8_t1024=True, **allow_kw) is False
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=2048, allow_ep8_t1024=True, **allow_kw) is True
+    assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=3072, allow_ep8_t1024=True, **allow_kw) is False
     assert pipeline._allow_fused_qblock_sortfree_route(1, t_tok=4096, allow_ep8_t1024=False, **allow_kw) is False
 
     try:
