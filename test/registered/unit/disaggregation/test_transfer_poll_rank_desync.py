@@ -84,7 +84,7 @@ def _rank_main(
         pollers.pop()
     elif scenario == "crossing_mismatch" and rank == 0:
         # Below the capacity on one rank, above it on the others.
-        del pollers[CAPACITY - 56 :]
+        del pollers[CAPACITY // 2 :]
     elif scenario == "grid_mismatch":
         # At the capacity everywhere but rank 0, one past it there.
         del pollers[CAPACITY + (1 if rank == 0 else 0) :]
@@ -271,7 +271,7 @@ class TestPollReduceCollectives(CustomTestCase):
 
     def test_one_collective_of_one_length_up_to_the_capacity(self):
         # The length must not follow the queue, or drifted ranks hang.
-        (shape,) = {call[1] for call in self._reduce(0)}
+        (shape,) = [call[1] for call in self._reduce(0)]
         for n in (1, 7, CAPACITY):
             with self.subTest(n=n):
                 calls = self._reduce(n)
