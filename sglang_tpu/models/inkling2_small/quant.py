@@ -42,7 +42,7 @@ class TpuInkling2QuantConfig(Inkling2QuantConfig):
         self._block_fp8_config = Fp8Config(
             is_checkpoint_fp8_serialized=True, weight_block_size=list(FP8_BLOCK)
         )
-        from sglang.srt.layers.quantization.modelopt_quant import (
+        from sglang_tpu.quantization.modelopt_fp4 import (
             TpuModelOptCompatibleFp4Config,
         )
 
@@ -68,7 +68,7 @@ class TpuInkling2QuantConfig(Inkling2QuantConfig):
             return None
         precision = self.expert_precision(prefix)
         if precision == "nvfp4_packed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptNvFp4FusedMoEMethod,
             )
 
