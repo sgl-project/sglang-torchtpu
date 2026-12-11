@@ -168,12 +168,15 @@ class TpuEnvs:
     # split them 16 ways, so there a refused kernel fails startup. The launch
     # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
-    # H3 megakernel: rows a device the packed sequence pads to when a request
-    # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
-    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices runs
-    # the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
+    # H3 megakernel: rows a device the packed sequence pads to, one count or
+    # several separated by commas (multiples of 128), e.g. "4224,4864": a
+    # request pads to the fewest listed rows it fits, one program each, so a
+    # smaller canvas does not run a larger one's padding. A request no count
+    # holds pads by the kernel's padded_rows rule; unset: that rule for all.
+    # With SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices
+    # runs the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
     # (minimax_h3/megakernel/op.py STRUCTURED_TILINGS).
-    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvInt(None)
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvTuple(())
     # H3 megakernel: shape the kernel's loops from each request's live length
     # on the host (kernel.stack static_structure): the narrowed last query tile
     # and cut key tile, and with no query tile of padding the dense walk. One

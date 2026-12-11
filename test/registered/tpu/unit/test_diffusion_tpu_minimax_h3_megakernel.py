@@ -1045,7 +1045,7 @@ class TestMegakernelRefusals(CustomTestCase):
                 hook.unsupported_reason(self.model, options),
             )
             self.assertIsNone(
-                hook.unsupported_reason(self.model, hook.Options(rows=4096))
+                hook.unsupported_reason(self.model, hook.Options(rows=(4096,)))
             )
 
     @_needs(_HAS_JAX, "JAX (op.parse_tiling)")
@@ -1992,14 +1992,14 @@ class TestStaticStructureOption(CustomTestCase):
         # length as a tensor; each structure logs once.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
-        for name, (devices, rows, _, _) in _SERVED.items():
+        for name, (devices, _, _, _) in _SERVED.items():
             options = _served_options(name)
             local = (
                 hook.padded_seq_len(
                     37_761,
                     devices=devices,
                     config=self.config,
-                    rows=rows,
+                    rows=options.rows,
                     structured=True,
                 )
                 // devices
@@ -2127,7 +2127,7 @@ class TestMegakernelOptions(CustomTestCase):
                         tiling_overrides=bounds_,
                         vouch_margin=hook.VOUCH_MARGIN,
                         shard_adaln=True,
-                        rows=rows,
+                        rows=(rows,) if rows else (),
                     ),
                 )
                 built = hook._op_for(config, devices, options)
@@ -2144,7 +2144,7 @@ class TestMegakernelOptions(CustomTestCase):
                         ),
                     ),
                 )
-                host_only = dataclasses.replace(options, rows=None, shard_adaln=False)
+                host_only = dataclasses.replace(options, rows=(), shard_adaln=False)
                 self.assertIs(hook._op_for(config, devices, host_only), built)
                 traced = dataclasses.replace(options, trace=2)
                 self.assertEqual(hook._op_for(config, devices, traced)[1]["trace"], 2)
@@ -2181,7 +2181,9 @@ class TestMegakernelOptions(CustomTestCase):
             self.assertEqual(options.levers, flags)
             self.assertEqual(
                 padding.keywords,
-                dict(devices=devices, config=stack.config, rows=rows, structured=True),
+                dict(
+                    devices=devices, config=stack.config, rows=(rows,), structured=True
+                ),
             )
             (on,) = [line for line in logs if "megakernel on" in line]
             self.assertIn(f"Ulysses {devices}", on)
@@ -2196,9 +2198,11 @@ class TestMegakernelOptions(CustomTestCase):
             else:
                 self.assertIn("by margin 1.1, checked on each step's own peaks", on)
             (line,) = [line for line in logs if "static loop structure" in line]
-            self.assertIn("(at 4864, 4992 rows a device", line)
+            self.assertIn("(at 2048, 4352, 4864, 4992 rows a device", line)
             for lever in flags:
-                self.assertIn(f"kernel lever {lever} at 4864 rows a device", line)
+                self.assertIn(
+                    f"kernel lever {lever} at 2048, 4352, 4864 rows a device", line
+                )
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
                 "block_q=4864",
@@ -2966,7 +2970,11 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
             (name, served[0], _served_options(name)) for name, served in _SERVED.items()
         ]
         cases += [
-            (f"{devices} x {rows}", devices, hook.Options(structured=True, rows=pad))
+            (
+                f"{devices} x {rows}",
+                devices,
+                hook.Options(structured=True, rows=(pad,) if pad else ()),
+            )
             for devices, rows, pad in _STRUCTURED
         ]
         for name, devices, options in cases:
