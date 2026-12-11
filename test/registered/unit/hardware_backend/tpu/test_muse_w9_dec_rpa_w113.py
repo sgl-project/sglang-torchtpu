@@ -197,11 +197,11 @@ class TestMuseDecRpaW113(unittest.TestCase):
 
         for lbl, B_a, pps_a, rm_f, sh_g, im_cap in (
             ("tp8_bf_sh128_b128_s5", 128, 544, rm_8_bf, 128, 5800.0),
-            ("tp8_sh_sh128_b128_s5", 128, 544, rm_8_sh, 128, 5800.0),
+            ("tp8_sh_sh128_b128_s5", 128, 544, rm_8_sh, 128, 6250.0),
             ("tp8_bf_sh128_b256_s3", 256, 544, rm_8_bf, 128, 5200.0),
             ("tp8_bf_sh256_b256_s3", 256, 544, rm_8_bf.replace("shared128", "shared256"), 256, 5200.0),
             ("tp8_bf_sh128_b384_s3", 384, 544, rm_8_bf, 128, 4900.0),
-            ("tp8_sh_sh128_b384_s3", 384, 544, rm_8_sh, 128, 4900.0),
+            ("tp8_sh_sh128_b384_s3", 384, 544, rm_8_sh, 128, 5300.0),
         ):
             _aot_check(lbl, B_a, pps_a, rm_f, sh_g, im_cap)
 
