@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import pallas_export
+from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
@@ -376,21 +377,15 @@ class TestPallasExportEnvironment(CustomTestCase):
             return value + offset
 
         def make_op(name):
-            wrapped = pallas_jax_op._CpuExportJaxCallable(
-                name=name,
-                jit_fn=jax.jit(add_offset, static_argnums=(1,)),
-                trace_key=name,
-                static_argnums=(1,),
-            )
-            wrapped.sglang_output_shardings = ()
-            wrapped.sglang_param_names = ("value", "offset")
-            return wrapped
+            # Built by cpu_export_jax_op, so the static arg's name reaches the
+            # stats from the function's signature.
+            with patch.object(pallas_jax_op.torch.library, "custom_op") as custom_op:
+                pallas_jax_op.cpu_export_jax_op(name, add_offset)
+            return custom_op.call_args.args[1]
 
-        env = patch.dict(
-            os.environ, {"SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD": "4"}
+        enter_scope(
+            self, tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.override(4)
         )
-        env.start()
-        self.addCleanup(env.stop)
         pallas_export_stats.reset_export_stats()
         self.addCleanup(pallas_export_stats.reset_export_stats)
         logger_name = pallas_export_stats.logger.name

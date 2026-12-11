@@ -2,15 +2,15 @@
 
 """Unit tests for cpu_export_jax_op export stats."""
 
-import os
 import unittest
 from unittest.mock import patch
 
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import pallas_export_stats
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pallas_export_stats import (
     ExportStats,
     get_export_stats,
@@ -22,7 +22,7 @@ from sglang_tpu.pallas_export_stats import (
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 _LOGGER = pallas_export_stats.logger.name
-_THRESHOLD_ENV = "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD"
+_THRESHOLD = tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD
 
 
 def _tensor(*shape, dtype=torch.float32):
@@ -60,10 +60,7 @@ class _Op:
 
 class TestPallasExportStats(CustomTestCase):
     def setUp(self):
-        env_patcher = patch.dict(os.environ, {}, clear=False)
-        env_patcher.start()
-        self.addCleanup(env_patcher.stop)
-        os.environ.pop(_THRESHOLD_ENV, None)
+        enter_scope(self, _THRESHOLD.override(16))  # the default
         reset_export_stats()
         self.addCleanup(reset_export_stats)
 
@@ -143,14 +140,14 @@ class TestPallasExportStats(CustomTestCase):
         self.assertNotIn("private", logs.output[0])
 
     def test_threshold_env(self):
-        os.environ[_THRESHOLD_ENV] = "0"  # turns off the warning, not counting
+        enter_scope(self, _THRESHOLD.override(0))  # turns off the warning, not counting
         disabled = _Op("test::disabled", ("x", "layer_index"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for layer_index in range(64):
                 disabled(_tensor(8), layer_index)
         self.assertEqual(get_export_stats(disabled.name).misses, 64)
 
-        os.environ[_THRESHOLD_ENV] = "4"
+        enter_scope(self, _THRESHOLD.override(4))
         low = _Op("test::low_threshold", ("x", "layer_index"), (1,))
         with self.assertNoLogs(_LOGGER, level="WARNING"):
             for layer_index in range(4):
@@ -199,7 +196,7 @@ class TestPallasExportStats(CustomTestCase):
         self.assertEqual(get_export_stats(op.name).hits, 100)
 
     def test_reset(self):
-        os.environ[_THRESHOLD_ENV] = "1"
+        enter_scope(self, _THRESHOLD.override(1))
         op = _Op("test::reset", ("x", "layer_index"), (1,))
         with self.assertLogs(_LOGGER, level="WARNING"):
             op(_tensor(8), 0)
