@@ -199,6 +199,11 @@ def _kn_chip_sharded_impl(
         if (compact_imem and ("compact_imem" in inspect.signature(b2_core_fn).parameters))
         else {}
     )
+    b2_lhs_fp8_kw = (
+        {"lhs_fp8_w4a8": bool(getattr(cfg, "lhs_fp8", False))}
+        if ("lhs_fp8_w4a8" in inspect.signature(b2_core_fn).parameters)
+        else {}
+    )
     b2_supports_rope_active = "rope_active" in inspect.signature(b2_core_fn).parameters
     alloc_eff_cs = bool(need_dyn_cs and (not b2_supports_rope_active))
 
@@ -854,6 +859,7 @@ def _kn_chip_sharded_impl(
                             if (need_dyn_cs and (not alloc_eff_cs) and branch_has_rope)
                             else {}
                         ),
+                        **b2_lhs_fp8_kw,
                     )
                     pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
 
@@ -1793,6 +1799,7 @@ def _kn_chip_sharded_impl(
                             ),
                             **b2_compact_kw,
                             **b2_tp8_ie0_kw,
+                            **b2_lhs_fp8_kw,
                         )
                         pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
                         return pre_h[0]
@@ -2009,6 +2016,7 @@ def _kn_chip_sharded_impl(
                     ),
                     **b2_compact_kw,
                     **b2_tp8_ie0_kw,
+                    **b2_lhs_fp8_kw,
                 )
                 pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
 
@@ -2465,7 +2473,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if (
             (
                 rows == 128
-                or (rows == 256 and world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)))
+                or (
+                    rows == 256
+                    and bool(getattr(base_cfg, "lhs_fp8", False))
+                    and (world_size == 16 or pps_chk_nc > 5)
+                )
                 or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                 or (
                     rows == 512
@@ -2506,6 +2518,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     or (rows == 128 and world_size == 8 and is_w4a8_su2)
                 )
             )
+        if (
+            world_size == 8
+            and rows == 256
+            and bool(getattr(base_cfg, "lhs_fp8", False))
+            and pps_chk_nc > 5
+            and int(getattr(base_cfg, "tile_m", 0)) == 128
+        ):
+            # Wave-114: TP=8 B=256 W4A8 pps>5 (8K/128K/256K) saves -1.24..-1.26 ms & -54 KB IMEM
+            # with 3-bucket (16, 64, 128) + u4g2; pps<=5 (1K) keeps 4 buckets & u4g2=False (VMEM fit).
+            kn_kw["m_buckets"] = (16, 64, 128)
+        elif (
+            world_size == 8
+            and rows == 128
+            and bool(getattr(base_cfg, "lhs_fp8", False))
+            and int(getattr(base_cfg, "tile_m", 0)) == 64
+        ):
+            # Wave-114: TP=8 B=128 W4A8 2-bucket (16, 64) saves -1062us 1K, -349us 8K, -845us 128K,
+            # -718us 256K (15/15 0-ULP) and -228 KB IMEM vs 3-bucket (16, 32, 64).
+            kn_kw["m_buckets"] = (16, 64)
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
