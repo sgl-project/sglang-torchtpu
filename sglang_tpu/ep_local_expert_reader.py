@@ -23,6 +23,26 @@ _READ_CHUNK_BYTES = 64 * 1024 * 1024
 # extra read for fewer seeks on network filesystems (not tuned).
 _SPAN_MERGE_GAP_BYTES = 16 * 1024 * 1024
 _EXPERT_ID_KEY_RE = re.compile(r"^(.*)\.experts\.(\d+)\.")
+_UNUSED_TARGET_PREFIXES = ("mtp.", "model.mtp.")
+
+
+def is_unused_target_key(name: str) -> bool:
+    """True for MTP draft-only checkpoint keys that opted-in target CausalLM loads drop."""
+    return name.startswith(_UNUSED_TARGET_PREFIXES)
+
+
+class _LocalExpertRange(tuple):
+    """``(start, end)`` range carrying opt-in MTP target-key skipping."""
+
+    skip_unused_target_keys: bool
+
+    def __new__(
+        cls, start: int, end: int, *, skip_unused_target_keys: bool = False
+    ) -> "_LocalExpertRange":
+        obj = super().__new__(cls, (start, end))
+        obj.skip_unused_target_keys = skip_unused_target_keys
+        return obj
+
 
 _SAFETENSORS_DTYPES = {
     "BOOL": torch.bool,
@@ -67,7 +87,23 @@ def _log_whole_shards(reason: str) -> None:
 # Core model classes opted in from the plugin, so core carries no TPU-only flag.
 # Every `.experts.<id>.` checkpoint key of these loads into FusedMoE expert <id>.
 _PLUGIN_EP_LOCAL_EXPERT_READ_MODELS = frozenset(
-    {"sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM"}
+    {
+        "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM",
+        "sglang.srt.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+        "sglang.srt.models.qwen3_5.Qwen3_5TextForCausalLM",
+        "sglang.srt.models.qwen3_5_text.Qwen3_5MoeForCausalLM",
+    }
+)
+
+# Opt-in target model classes whose load_weights() drops MTP draft-only keys
+# (`mtp.*`, `model.mtp.*`). Kept explicit so models that load MTP weights
+# inside their target or draft class never lose MTP keys.
+_PLUGIN_SKIP_UNUSED_MTP_TARGET_MODELS = frozenset(
+    {
+        "sglang.srt.models.qwen3_5.Qwen3_5MoeForConditionalGeneration",
+        "sglang.srt.models.qwen3_5.Qwen3_5TextForCausalLM",
+        "sglang.srt.models.qwen3_5_text.Qwen3_5MoeForCausalLM",
+    }
 )
 
 
@@ -76,6 +112,14 @@ def _supports_ep_local_expert_reads(model: torch.nn.Module) -> bool:
     return (
         getattr(model, "supports_tpu_ep_local_expert_reads", False)
         or f"{cls.__module__}.{cls.__qualname__}" in _PLUGIN_EP_LOCAL_EXPERT_READ_MODELS
+    )
+
+
+def tpu_skips_unused_mtp_target_keys(model: torch.nn.Module) -> bool:
+    """True only for explicitly opted-in target models that drop ``mtp.*`` / ``model.mtp.*``."""
+    cls = type(model)
+    return (
+        f"{cls.__module__}.{cls.__qualname__}" in _PLUGIN_SKIP_UNUSED_MTP_TARGET_MODELS
     )
 
 
@@ -143,7 +187,10 @@ def tpu_local_routed_expert_range(model: torch.nn.Module) -> tuple[int, int] | N
     from sglang.srt.layers.moe.utils import local_routed_expert_range
 
     _, storage_rank, num_local_routed = layers
-    return local_routed_expert_range(storage_rank, num_local_routed)
+    start, end = local_routed_expert_range(storage_rank, num_local_routed)
+    if tpu_skips_unused_mtp_target_keys(model):
+        return _LocalExpertRange(start, end, skip_unused_target_keys=True)
+    return (start, end)
 
 
 def tpu_local_routed_experts_by_layer(
@@ -191,8 +238,19 @@ class EpLocalExpertReader:
     local expert the index lists was read.
     """
 
-    def __init__(self, hf_weights_files: list[str], expert_range: tuple[int, int]):
+    def __init__(
+        self,
+        hf_weights_files: list[str],
+        expert_range: tuple[int, int],
+        *,
+        skip_unused_target_keys: bool | None = None,
+    ):
         self.expert_range = expert_range
+        if skip_unused_target_keys is None:
+            skip_unused_target_keys = bool(
+                getattr(expert_range, "skip_unused_target_keys", False)
+            )
+        self.skip_unused_target_keys = skip_unused_target_keys
         index_path = os.path.join(
             os.path.dirname(hf_weights_files[0]), "model.safetensors.index.json"
         )
@@ -200,12 +258,14 @@ class EpLocalExpertReader:
             weight_map = json.load(f)["weight_map"]
         self.indexed_files = set(weight_map.values())
         # Index entries for this rank's routed experts in the shards this load
-        # reads: all must be read.
+        # reads: all must be read (excluding unused MTP keys when opted in).
         loaded = {os.path.basename(path) for path in hf_weights_files}
         self.expected: set[str] = {
             name
             for name, shard in weight_map.items()
-            if shard in loaded and self._local_expert_id(name) not in (None, -1)
+            if shard in loaded
+            and not (self.skip_unused_target_keys and is_unused_target_key(name))
+            and self._local_expert_id(name) not in (None, -1)
         }
         self.seen: set[str] = set()
         self._seen_lock = threading.Lock()
@@ -217,6 +277,7 @@ class EpLocalExpertReader:
         expert_range: tuple[int, int],
         *,
         disable_mmap: bool,
+        skip_unused_target_keys: bool | None = None,
     ) -> "EpLocalExpertReader | None":
         if not hf_weights_files:
             return None
@@ -234,7 +295,11 @@ class EpLocalExpertReader:
             f"Reading only this EP rank's routed experts: ids [{expert_range[0]}, "
             f"{expert_range[1]}) on rank 0.",
         )
-        return cls(hf_weights_files, expert_range)
+        return cls(
+            hf_weights_files,
+            expert_range,
+            skip_unused_target_keys=skip_unused_target_keys,
+        )
 
     def _local_expert_id(self, name: str) -> int | None:
         return local_expert_id(name, self.expert_range)
@@ -257,7 +322,9 @@ class EpLocalExpertReader:
                 )
             kept, unviewable = [], []
             for name, meta in header.items():
-                if self._local_expert_id(name) == -1:
+                if self._local_expert_id(name) == -1 or (
+                    self.skip_unused_target_keys and is_unused_target_key(name)
+                ):
                     continue
                 if meta["dtype"] not in _SAFETENSORS_DTYPES:
                     unviewable.append(name)

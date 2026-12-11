@@ -174,6 +174,64 @@ class TestEpLocalExpertReads(CustomTestCase):
             loaded = _read(files + [mtp_file], "single", (2, 4))
             self.assertTrue(set(mtp) <= set(loaded))
 
+    def test_indexed_mtp_tensors_kept_by_default_and_skipped_only_when_opted_in(self):
+        # Checkpoints like Qwen3.8-2.4T-A95B-FP8 index mtp.* (including
+        # mtp.layers.0.mlp.experts.<id>.*) alongside target weights.
+        # Non-opted-in models (plain expert_range tuple) must keep MTP keys so
+        # models that load MTP weights are never broken; opted-in target ranges
+        # (_LocalExpertRange(..., skip_unused_target_keys=True)) skip them.
+        for iterator in _ITERATORS:
+            with self.subTest(iterator=iterator), tempfile.TemporaryDirectory() as d:
+                files, tensors = _write_checkpoint(
+                    d,
+                    extra={
+                        "mtp.fc.weight": torch.ones(4, 4),
+                        "mtp.layers.0.mlp.experts.2.down_proj.weight": torch.ones(4, 4),
+                        "model.mtp.layers.0.mlp.experts.3.down_proj.weight": torch.ones(
+                            4, 4
+                        ),
+                    },
+                )
+                pure_mtp_shard = os.path.join(d, "model-00003-of-00003.safetensors")
+                safetensors.torch.save_file(
+                    {"mtp.norm.weight": torch.ones(4)}, pure_mtp_shard
+                )
+                index_path = os.path.join(d, "model.safetensors.index.json")
+                with open(index_path) as f:
+                    meta = json.load(f)
+                meta["weight_map"]["mtp.norm.weight"] = os.path.basename(pure_mtp_shard)
+                with open(index_path, "w") as f:
+                    json.dump(meta, f)
+
+                all_files = files + [pure_mtp_shard]
+                # Default plain tuple preserves all non-remote MTP keys.
+                default_loaded = _read(all_files, iterator, (2, 4))
+                self.assertIn("mtp.fc.weight", default_loaded)
+                self.assertIn("mtp.norm.weight", default_loaded)
+                self.assertIn(
+                    "mtp.layers.0.mlp.experts.2.down_proj.weight", default_loaded
+                )
+                self.assertIn(
+                    "model.mtp.layers.0.mlp.experts.3.down_proj.weight", default_loaded
+                )
+
+                # Opt-in range skips indexed mtp.* / model.mtp.* keys.
+                opt_in_range = ep_local_expert_reader._LocalExpertRange(
+                    2, 4, skip_unused_target_keys=True
+                )
+                loaded = _read(all_files, iterator, opt_in_range)
+                self.assertFalse(
+                    any(n.startswith(("mtp.", "model.mtp.")) for n in loaded),
+                    loaded.keys(),
+                )
+                expected = {
+                    n
+                    for n in tensors
+                    if not n.startswith(("mtp.", "model.mtp."))
+                    and _expert_id(n) in (None, 2, 3)
+                }
+                self.assertEqual(set(loaded), expected)
+
     def test_missing_local_expert_raises(self):
         for iterator in _ITERATORS:
             with self.subTest(iterator=iterator), tempfile.TemporaryDirectory() as d:
@@ -515,6 +573,128 @@ class TestLoaderPassesTheRange(CustomTestCase):
                 else:
                     expert_range.assert_not_called()
                     self.assertIsNone(source.local_expert_range)
+
+
+class TestQwen35PluginOptInAndRunaiFetchPlan(CustomTestCase):
+    def test_qwen3_5_moe_models_opt_into_ep_local_reads_and_mtp_skip(self):
+        from sglang.srt.models import qwen3_5, qwen3_5_text
+
+        for cls in (
+            qwen3_5_text.Qwen3_5MoeForCausalLM,
+            qwen3_5.Qwen3_5MoeForConditionalGeneration,
+            qwen3_5.Qwen3_5TextForCausalLM,
+        ):
+            with self.subTest(cls=f"{cls.__module__}.{cls.__qualname__}"):
+                inst = cls.__new__(cls)
+                torch.nn.Module.__init__(inst)
+                inst.layers = torch.nn.ModuleList([_fused_moe(32, 5, 16, 512)])
+                with TestTpuLocalRoutedExpertRange._env():
+                    rng = ep_local_expert_reader.tpu_local_routed_expert_range(inst)
+                self.assertEqual(rng, (80, 96))
+                self.assertTrue(getattr(rng, "skip_unused_target_keys", False))
+
+        # Other EP-local models (e.g. generic supports_tpu_ep_local_expert_reads
+        # or draft subclasses) must NOT opt into MTP key skipping.
+        class _ModelWithMtp(torch.nn.Module):
+            supports_tpu_ep_local_expert_reads = True
+
+        other = _ModelWithMtp()
+        other.layers = torch.nn.ModuleList([_fused_moe(32, 5, 16, 512)])
+        with TestTpuLocalRoutedExpertRange._env():
+            other_rng = ep_local_expert_reader.tpu_local_routed_expert_range(other)
+        self.assertEqual(other_rng, (80, 96))
+        self.assertFalse(getattr(other_rng, "skip_unused_target_keys", False))
+        self.assertFalse(ep_local_expert_reader.tpu_skips_unused_mtp_target_keys(other))
+
+    def test_runai_plan_expert_fetch_preserves_mtp_by_default_and_skips_when_enabled(
+        self,
+    ):
+        from sglang_tpu.ep_weight_shard import plan_expert_fetch
+
+        names = [
+            "lm_head.weight",
+            "model.embed_tokens.weight",
+            "model.layers.0.mlp.shared_expert.down_proj.weight",
+            "model.layers.0.mlp.experts.0.gate_proj.weight",
+            "model.layers.0.mlp.experts.16.gate_proj.weight",
+            "model.layers.0.mlp.experts.16.gate_proj.weight_scale_inv",
+            "mtp.fc.weight",
+            "mtp.layers.0.mlp.experts.16.gate_proj.weight",
+            "model.mtp.norm.weight",
+        ]
+        default_plan = plan_expert_fetch(names, (16, 32))
+        self.assertIn("mtp.fc.weight", default_plan.kept)
+        self.assertIn("mtp.layers.0.mlp.experts.16.gate_proj.weight", default_plan.kept)
+        self.assertIn("model.mtp.norm.weight", default_plan.kept)
+
+        plan = plan_expert_fetch(names, (16, 32), skip_unused_target_keys=True)
+        self.assertEqual(
+            plan.kept,
+            frozenset(
+                {
+                    "lm_head.weight",
+                    "model.embed_tokens.weight",
+                    "model.layers.0.mlp.shared_expert.down_proj.weight",
+                    "model.layers.0.mlp.experts.16.gate_proj.weight",
+                    "model.layers.0.mlp.experts.16.gate_proj.weight_scale_inv",
+                }
+            ),
+        )
+        self.assertEqual(
+            plan.local_experts,
+            frozenset(
+                {
+                    "model.layers.0.mlp.experts.16.gate_proj.weight",
+                    "model.layers.0.mlp.experts.16.gate_proj.weight_scale_inv",
+                }
+            ),
+        )
+        self.assertEqual(
+            plan.skipped,
+            frozenset(
+                {
+                    "model.layers.0.mlp.experts.0.gate_proj.weight",
+                    "mtp.fc.weight",
+                    "mtp.layers.0.mlp.experts.16.gate_proj.weight",
+                    "model.mtp.norm.weight",
+                }
+            ),
+        )
+
+    def test_runai_loader_gates_mtp_skip_on_opt_in_target_models_only(self):
+        from sglang.srt.models import qwen3_5_text
+        from sglang_tpu.ep_weight_shard import EPLocalRunaiModelStreamerLoader
+
+        load_config = LoadConfig(load_format=LoadFormat.RUNAI_STREAMER)
+        loader = EPLocalRunaiModelStreamerLoader(load_config)
+
+        qwen = qwen3_5_text.Qwen3_5MoeForCausalLM.__new__(
+            qwen3_5_text.Qwen3_5MoeForCausalLM
+        )
+        torch.nn.Module.__init__(qwen)
+        qwen.layers = torch.nn.ModuleList([_fused_moe(32, 5, 16, 512)])
+
+        class _OtherModel(torch.nn.Module):
+            supports_tpu_ep_local_expert_reads = True
+
+        other = _OtherModel()
+        other.layers = torch.nn.ModuleList([_fused_moe(32, 5, 16, 512)])
+
+        with (
+            TestTpuLocalRoutedExpertRange._env(),
+            patch(
+                "sglang.srt.model_loader.loader.RunaiModelStreamerLoader._get_all_weights",
+                return_value=iter(()),
+            ),
+        ):
+            list(loader._get_all_weights(SimpleNamespace(is_draft_model=False), qwen))
+            self.assertTrue(loader._skip_unused_target_keys)
+
+            list(loader._get_all_weights(SimpleNamespace(is_draft_model=True), qwen))
+            self.assertFalse(loader._skip_unused_target_keys)
+
+            list(loader._get_all_weights(SimpleNamespace(is_draft_model=False), other))
+            self.assertFalse(loader._skip_unused_target_keys)
 
 
 if __name__ == "__main__":

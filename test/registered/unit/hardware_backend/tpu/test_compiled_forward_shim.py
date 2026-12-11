@@ -1194,6 +1194,76 @@ class TestCompiledForwardShim(CustomTestCase):
         shim("ids", "pos", fb, input_embeds=stale_unpadded_embeds)
         compiled.assert_called_once_with("ids", "pos", fb, input_embeds=padded_embeds)
 
+    def test_drops_trailing_default_positional_args_before_compiled_call(self):
+        def forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=None,
+            pp_proxy_tensors=None,
+        ):
+            pass
+
+        compiled = MagicMock(return_value=SimpleNamespace())
+        compiled.__signature__ = inspect.signature(forward)
+        shim = CompiledForwardShim(compiled, policy=DecoderTpuCompilePolicy())
+        fb = self._forward_batch(_tpu_real_q=4, _tpu_real_b=2)
+
+        shim("ids", "pos", fb, None)
+        compiled.assert_called_once_with("ids", "pos", fb)
+
+        compiled.reset_mock()
+        shim("ids", "pos", fb, None, None)
+        compiled.assert_called_once_with("ids", "pos", fb)
+
+        compiled.reset_mock()
+        proxy = SimpleNamespace(tensors={})
+        shim("ids", "pos", fb, None, proxy)
+        compiled.assert_called_once_with("ids", "pos", fb, None, proxy)
+
+    def test_syncs_positional_input_embeds_with_padded_forward_batch(self):
+        def forward(input_ids, positions, forward_batch, input_embeds=None):
+            pass
+
+        compiled = MagicMock(return_value=SimpleNamespace())
+        compiled.__signature__ = inspect.signature(forward)
+        shim = CompiledForwardShim(compiled, policy=DecoderTpuCompilePolicy())
+        fb = self._forward_batch(_tpu_real_q=4, _tpu_real_b=2)
+        padded_embeds = torch.zeros((8, 16), dtype=torch.bfloat16)
+        fb.input_embeds = padded_embeds
+        stale_unpadded_embeds = torch.zeros((4, 16), dtype=torch.bfloat16)
+
+        shim("ids", "pos", fb, stale_unpadded_embeds)
+        compiled.assert_called_once_with("ids", "pos", fb, padded_embeds)
+
+    def test_dynamo_fail_on_recompile_reuses_3arg_precompile_across_wrapper_calls(self):
+        def inner_backbone(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=None,
+            pp_proxy_tensors=None,
+        ):
+            return input_ids.to(torch.bfloat16).unsqueeze(-1) + positions.to(
+                torch.bfloat16
+            ).unsqueeze(-1)
+
+        compiled = torch.compile(inner_backbone, backend="eager", fullgraph=False)
+        compiled.__signature__ = inspect.signature(inner_backbone)
+        shim = CompiledForwardShim(compiled, policy=DecoderTpuCompilePolicy())
+        fb = self._forward_batch()
+        ids = torch.tensor([3, 5], dtype=torch.int64)
+        pos = torch.tensor([1, 2], dtype=torch.int64)
+
+        ref = shim(ids, pos, fb)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            out_kw = shim(ids, pos, fb, input_embeds=None, pp_proxy_tensors=None)
+            out_pos = shim(ids, pos, fb, None)
+            out_pos2 = shim(ids, pos, fb, None, None)
+        torch.testing.assert_close(ref, out_kw)
+        torch.testing.assert_close(ref, out_pos)
+        torch.testing.assert_close(ref, out_pos2)
+
     def test_no_op_when_real_size_keys_missing(self):
         # Padding hook didn't run (e.g. forward_idle): output passes through.
         out_obj = SimpleNamespace(
@@ -1263,11 +1333,16 @@ class TestContextParallelInputs(CustomTestCase):
     and one extend_seq_lens_cpu per program family."""
 
     @staticmethod
-    def _call(cp_layout=False, input_embeds=None):
+    def _call(cp_layout=False, input_embeds=None, positional_args=()):
         seen = {}
 
         def compiled(input_ids, positions, forward_batch, *args, **kwargs):
-            seen.update(ids=input_ids, kwargs=kwargs, batch_ids=forward_batch.input_ids)
+            seen.update(
+                ids=input_ids,
+                args=args,
+                kwargs=kwargs,
+                batch_ids=forward_batch.input_ids,
+            )
             seen["lens"] = list(forward_batch.extend_seq_lens_cpu)
             return SimpleNamespace()
 
@@ -1285,7 +1360,7 @@ class TestContextParallelInputs(CustomTestCase):
             )
         shim = CompiledForwardShim(compiled, policy=_policy(SimpleNamespace()))
         shim._attn_cp_size = 2
-        shim(fb.input_ids, fb.positions, fb)
+        shim(fb.input_ids, fb.positions, fb, *positional_args)
         return fb, seen
 
     def test_cp_batch_embeds_the_global_ids_and_keeps_the_rows(self):
@@ -1312,6 +1387,23 @@ class TestContextParallelInputs(CustomTestCase):
         self.assertEqual(seen["ids"].shape[0], 32)
         self.assertNotIn("cp_local_rows", seen["kwargs"])
         self.assertEqual(seen["kwargs"]["input_embeds"].shape, (32, 3))
+
+    def test_positional_supplied_embeddings_skip_the_lookup(self):
+        """Positional ``input_embeds`` in ``args[0]`` must also be recognized
+        as supplied embeddings under CP (local ids, no ``cp_local_rows``)."""
+        batch_embeds = torch.arange(48 * 3, dtype=torch.float32).reshape(48, 3)
+        caller_embeds = torch.zeros(48, 3)
+        _, seen = self._call(
+            cp_layout=True,
+            input_embeds=batch_embeds,
+            positional_args=(caller_embeds,),
+        )
+        self.assertEqual(seen["ids"].shape[0], 32)
+        self.assertNotIn("cp_local_rows", seen["kwargs"])
+        self.assertNotIn("input_embeds", seen["kwargs"])
+        self.assertEqual(len(seen["args"]), 1)
+        self.assertEqual(seen["args"][0].shape, (32, 3))
+        torch.testing.assert_close(seen["args"][0], batch_embeds[:32])
 
 
 class TestBuildBucketers(CustomTestCase):

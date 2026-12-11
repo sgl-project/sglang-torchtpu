@@ -106,6 +106,7 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -544,6 +545,8 @@ HOOKS.extend(dsv41_hooks())
 HOOKS.extend(moe_fused_ep_hooks())
 
 HOOKS.extend(expert_location_hooks())
+
+HOOKS.extend(qwen3_5_hooks())
 
 _registered = False
 
