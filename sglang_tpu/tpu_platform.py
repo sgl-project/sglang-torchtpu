@@ -2089,6 +2089,10 @@ class TpuSRTPlatform(SRTPlatform):
                 from sglang_tpu.fp8_linear import register_fp8_linear_small_m_op
 
                 register_fp8_linear_small_m_op()
+            if tpu_envs.SGLANG_TPU_FUSED_ADD_RMSNORM_MIN_TOKENS.get() > 0:
+                from sglang_tpu.fused_add_rmsnorm import register_fused_add_rmsnorm
+
+                register_fused_add_rmsnorm()
             if shared is not None:
                 shared_slice.join(shared, job)
             # Set before registering: importing the model registry imports model_runner,

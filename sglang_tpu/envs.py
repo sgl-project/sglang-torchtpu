@@ -103,6 +103,10 @@ class TpuEnvs:
     # FP8 linear: one W8A8 kernel for decode-sized batches (kernels/fp8_linear_small_m.py);
     # False keeps the XLA path.
     SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL = EnvBool(False)
+    # RMSNorm: one-pass Pallas (fused add +) RMSNorm for prefill/mixed residual-stream
+    # norms with hidden >= 4096 (kernels/fused_add_rmsnorm.py) at or above this token
+    # count; 0 keeps RMSNorm.forward_native. Ignored under SGLANG_TPU_ENABLE_TRUE_ON_POLICY.
+    SGLANG_TPU_FUSED_ADD_RMSNORM_MIN_TOKENS = EnvInt(0)
     # Sparse MLA: DSA extend batches of 512+ tokens (prefill, no speculative
     # decoding) through a query-blocked kernel, which fetches a block of queries'
     # pages once and masks each query's selection, instead of gathering every
