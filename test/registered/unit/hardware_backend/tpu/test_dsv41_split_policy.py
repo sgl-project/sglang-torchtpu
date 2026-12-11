@@ -476,6 +476,7 @@ def test_async_warmup_initialises_the_guard_before_serving(monkeypatch):
 
     class _Parallel:
         attn_dp_size = 1
+        pp_size = 1
 
         @property
         def attn_tp_size(self):

@@ -492,9 +492,8 @@ def test_one_ranks_guard_shutdown_stops_every_dp_rank_at_one_boundary(monkeypatc
     iteration); that iteration's MLP-sync gather carries the vote
     (DPShutdownVote via the real SchedulerDPAttnAdapter.prepare_mlp_sync_batch) and every
     other DP rank runs Scheduler.handle_peer_shutdown in the same gather, so all
-    8 leave the event loop at the same step boundary. This is the path the A6
-    v1 TPU fault-injection runs showed on all 8 ranks ("Scheduler exiting with
-    its DP peers"); the v13 guard and shutdown wiring is unchanged from them."""
+    8 leave the event loop at the same step boundary ("Scheduler exiting with
+    its DP peers" on every rank)."""
     from sglang.srt.managers import scheduler as core_scheduler
     from sglang.srt.managers.scheduler_components import dp_attn
 
