@@ -49,7 +49,7 @@ def test_w75_ov_contracts_qepi_bf16_roll_and_bridges_interpret_parity():
     assert _sel(8, 128, jnp.float8_e4m3fn, pre=True) == (1024, 128, 512)
     assert _sel(8, 128, jnp.float8_e4m3fn, pre=False) == (1024, 64, 512)
     assert _sel(8, 256, jnp.bfloat16) == (1024, 128, 256)
-    assert _sel(8, 384, jnp.bfloat16) == (1024, 192, 256)
+    assert _sel(8, 384, jnp.bfloat16) == (1024, 192, 512)
     assert _sel(8, 512, jnp.bfloat16) == (1024, 256, 256)
     assert _sel(16, 128, jnp.bfloat16) == (512, 64, 256)
     assert _sel(16, 256, jnp.bfloat16) == (512, 128, 512)

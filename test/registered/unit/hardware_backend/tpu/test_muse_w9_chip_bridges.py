@@ -6044,7 +6044,7 @@ def test_w21_chip_b2_qkv_d2d2_overlap_on_wait_and_aot():
         (8, 128, False, (1024, 128, 512)),
         (8, 256, False, (1024, 128, 256)),
         (8, 256, True, (0, 0, 0)),
-        (8, 384, False, (1024, 192, 256)),
+        (8, 384, False, (1024, 192, 512)),
         (8, 384, True, (0, 0, 0)),
         (16, 64, False, (0, 0, 0)),
         (16, 128, False, (512, 64, 256)),
@@ -9747,7 +9747,7 @@ def test_w59_b384_bridge_d2d2_overlap_and_aot():
 
     # 1. Verify _select_b2_qkv_d2d2_overlap accepts TP=8 B=384 (r_pair=96) and TP=16 B=384 (r_pair=48)
     for ws, r_p, qkv_c, exp in (
-        (8, 96, 1280, (1024, 192, 256)),
+        (8, 96, 1280, (1024, 192, 512)),
         (16, 48, 640, (512, 96, 512)),
     ):
         rows, h = 384, 8192
