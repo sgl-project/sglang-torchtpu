@@ -2927,6 +2927,71 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             False,
             mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3"),
         )
+    # Wave-120 (mk-decode-w120): strict 0-ULP ring4k full-attn slot promotion in K=N 3-scope:
+    # - TP=16 BD4 B in (128, 384) pps_ful>=64 c16384 g=4 s=2->3 (-2.34%..-6.34%, up to -6.20ms, 11/11).
+    # - TP=16 BD4 B in (384, 512) pps_ful>=100 c8192 g=4 s=3->4 (-2.55%..-2.72%, -1.10..-2.23ms, 11/11).
+    # - TP=8 D2 B in (384, 512) pps_ful>=64 c4096 g=4 s=3->4 (-1.87%..-8.01%, -1.24..-208.6ms, 11/11).
+    # Explicit sN/slotsN opt-outs, Quest, shared-prefix, B=256 (c16k s=3 OOMs VMEM), and short-ctx stay untouched.
+    if (
+        use_3scope
+        and sh_grp_ful == 0
+        and (not plan_ful["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and plan_ful["cfg"].loop_kind == "ring4k"
+        and plan_ful["cfg"].ring_group_size == 4
+    ):
+        _cf_120 = plan_ful["cfg"]
+        _ns_120 = 0
+        if (
+            world_size == 16
+            and kv_pack_bd4
+            and rows in (128, 384)
+            and pps_ful >= 64
+            and _cf_120.chunk_sz == 16384
+            and _cf_120.num_slots == 2
+        ):
+            _ns_120 = 3
+        elif (
+            world_size == 16
+            and kv_pack_bd4
+            and rows in (384, 512)
+            and pps_ful >= 100
+            and _cf_120.chunk_sz == 8192
+            and _cf_120.num_slots == 3
+        ):
+            _ns_120 = 4
+        elif (
+            world_size == 8
+            and kv_pack_dense2
+            and rows in (384, 512)
+            and pps_ful >= 64
+            and _cf_120.chunk_sz == 4096
+            and _cf_120.num_slots == 3
+        ):
+            _ns_120 = 4
+        if _ns_120 > _cf_120.num_slots:
+            _pg_smem_120 = 0 if pg_ful_stride > 0 else max_num_seqs * pps_ful
+            _smem_120 = int(plan_ful["smem_words"]) + (_ns_120 - _cf_120.num_slots)
+            _s2_120 = list(plan_ful["scope2_shapes"])
+            _bkv_120 = _s2_120[2]
+            if (
+                (_pg_smem_120 + _smem_120) * 4 <= 960 * 1024
+                and len(_bkv_120.shape) == 6
+                and int(_bkv_120.shape[0]) == _cf_120.num_slots
+            ):
+                _sc_120 = plan_ful["short_cfg"]
+                _s2_120[2] = pltpu.VMEM((_ns_120, *_bkv_120.shape[1:]), _bkv_120.dtype)
+                plan_ful = dict(
+                    plan_ful,
+                    cfg=dataclasses.replace(_cf_120, num_slots=_ns_120),
+                    short_cfg=(
+                        dataclasses.replace(_sc_120, num_slots=_ns_120)
+                        if _sc_120 is not None
+                        else None
+                    ),
+                    smem_words=_smem_120,
+                    scope2_shapes=tuple(_s2_120),
+                )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
