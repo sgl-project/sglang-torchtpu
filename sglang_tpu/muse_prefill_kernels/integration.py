@@ -2236,18 +2236,18 @@ def _ops(
                 return "ck64_pad" if c_k == 48 else "ck64"
             if (
                 c_k in (160, 224, 288, 320, 352, 416, 448, 480)
-                or (tp_d_ul == 8 and c_k in (96, 128, 192, 256, 384, 640))
+                or (tp_d_ul == 8 and c_k in (96, 128, 192, 256, 384))
             ):
                 return "one_pass"
             if 488 <= c_k <= 632 and c_k != 512 and c_k % 8 == 0:
                 if c_k % 16 == 0:
                     return "one_pass"
                 return ("one_pass_pad16", ((c_k + 15) // 16) * 16)
-            if c_k == 640 and tp_d_ul == 16:
-                return ("large_mc", 320, None)
+            if c_k == 640:
+                return None
             if 640 < c_k < 1024:
-                if c_k == 768 and tp_d_ul == 8:
-                    return "xor1"
+                if c_k in (768, 896):
+                    return None
                 if c_k <= 768:
                     return ("large_pad", 384, 768, 2048)
                 if c_k <= 896:
@@ -2256,7 +2256,7 @@ def _ops(
                     return ("large_pad", 480, 960, 2048)
                 return ("large_pad", 512, 1024, None)
             if c_k <= 8192:
-                if c_k in (1152, 2816):
+                if (1024 <= c_k < 1920 and c_k % 128 == 0) or c_k == 2816:
                     return None
                 if c_k == 2688 or not _supports_xor_a2a_gate_wo_ck(c_k):
                     mc_u = _pick_unaligned_a3_large_mc(c_k)
@@ -2348,7 +2348,7 @@ def _ops(
                         wo_in,
                         wo_sc,
                         tp_axis=_AXIS,
-                        sub_n=2048,
+                        sub_n=4096 if (tp_d_ul == 16 and c_k >= 224) else 2048,
                     )
                 if xor_mode[0] == "one_pass_pad16":
                     pad_len = xor_mode[1] - c_k
@@ -2358,7 +2358,7 @@ def _ops(
                         wo_in,
                         wo_sc,
                         tp_axis=_AXIS,
-                        sub_n=2048,
+                        sub_n=4096 if (tp_d_ul == 16 and xor_mode[1] >= 224) else 2048,
                     )[:c_k]
                 if xor_mode == "xor1":
                     return pallas_ulysses_xor_a2a_gate_wo(
@@ -2403,8 +2403,7 @@ def _ops(
                 )
             use_gate_fuse_wo = (
                 not ulysses_rev_bf16
-                and 1024 <= c_k <= 2048
-                and c_k % 128 == 0
+                and c_k == 2048
                 and tp_d_ul * q_loc == wo_in.shape[0]
                 and q_loc % 128 == 0
                 and wo_in.shape[1] % 1024 == 0
@@ -2415,6 +2414,7 @@ def _ops(
                 and not ulysses_rev_bf16
                 and tp_d_ul >= 8
                 and c_k == 1024
+                and wo_in.shape != (8192, 8192)
             ):
                 h = c_k // 2
                 ar_3d = raw_attn_k.reshape(tp_d_ul, c_k, q_loc)
