@@ -2473,7 +2473,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
     )
     assert (ok_swa_d2, one_swa_d2, grp_swa_d2) == (True, True, True)
     assert (cfg_swa_d2.loop_kind, cfg_swa_d2.num_slots, cfg_swa_d2.swabatch_group_size, cfg_swa_d2.fold_col, slot_swa_d2) == (
-        "swabatch", 4, 4, True, 20
+        "swabatch", 3, 4, True, 20
     )
 
     cfg_swa_bd4, _, _, grp_swa_bd4, ok_swa_bd4 = resolve_step_c_rpa_plan(
@@ -2501,7 +2501,7 @@ def test_wave18_step_c_d2_swa_g4_and_shared64_shsub_aot():
         has_shared_prefix=True,
     )
     assert (ok_sh_d2, cfg_sh_d2.chunk_sz, cfg_sh_d2.shared_q_tile, cfg_sh_d2.sh_sub_chunk, cfg_sh_d2.fold_col, cfg_sh_d2.priv_group_size, cfg_sh_d2.hoist_new_kv) == (
-        True, 8192, 1024, 2048, True, 2, True
+        True, 8192, 512, 2048, True, 4, True
     )
 
     cfg_sh_bd4, _, slot_sh_bd4, _, ok_sh_bd4 = resolve_step_c_rpa_plan(
@@ -2606,7 +2606,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (2, 8, 16)
+    assert ok_sh_bd4 is True and (cfg_sh_bd4.priv_group_size, cfg_sh_bd4.priv_blk_pages, slot_sh_bd4) == (4, 8, 32)
 
     cfg_sh_d2, _, slot_sh_d2, _, ok_sh_d2 = resolve_step_c_rpa_plan(
         "w8,c4096,shared64,coal,noz,pbf16,q1024,shfp8,batchfull,foldcol",
@@ -2619,7 +2619,7 @@ def test_wave17_step_c_ring_grp_and_priv_grp_aot_and_interpret():
         shared_group_size=64,
         has_shared_prefix=True,
     )
-    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (2, 8, 16)
+    assert ok_sh_d2 is True and (cfg_sh_d2.priv_group_size, cfg_sh_d2.priv_blk_pages, slot_sh_d2) == (4, 8, 32)
 
     for tp_a, b_a, pps_a, d2_a, bd4_a, dist_a, mode_a in (
         (8, 64, 20, True, False, 3, "w8,c1024,batchfull,dyn4k"),
@@ -5785,7 +5785,7 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
     rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
     rm_d2 = "w8,c1024,batchfull,dyn4k"
 
-    # 1a. BD4 LC (pps>=128, B=64): KN60 routes to c=8192 s=3 g=4 (64 spg, w85); K=2 / c16384 opt-out keeps s=2 g=4 c=16384.
+    # 1a. BD4 LC (pps>=128, B=64): KN60 routes to c=8192 s=4 g=4 (64 spg, w96); K=2 / c16384 opt-out keeps s=2 g=4 c=16384.
     for pps_lc in (160, 288):
         cfg, one_b, spg, grp, ok = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
@@ -5793,14 +5793,14 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
         )
         assert ok and (not one_b) and grp
         assert (cfg.loop_kind, cfg.num_slots, cfg.chunk_sz, cfg.ring_group_size, spg) == (
-            "ring4k", 3, 8192, 4, 64,
+            "ring4k", 4, 8192, 4, 64,
         )
         sc, scap = mkb.resolve_step_c_short_full_plan(
             rm_bd4, rpa_cfg=cfg, one_block_per_seq=one_b, bkv_slot_pages=spg,
             sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64,
         )
-        assert sc is not None and scap == 2048 and sc.num_slots == 3 and sc.swabatch_group_size == 8
+        assert sc is not None and scap == 2048 and sc.num_slots == 4 and sc.swabatch_group_size == 8
         cfg_k2, one_k2, spg_k2, grp_k2, ok_k2 = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=pps_lc, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, allow_large_b=True, k2_fused=True,
@@ -5810,27 +5810,27 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
             "ring4k", 2, 16384, 4, 128,
         )
 
-    for opt_mode in (f"{rm_bd4},c8192", f"{rm_bd4},s3"):
+    for opt_mode, want_s_o in ((f"{rm_bd4},c8192", 4), (f"{rm_bd4},s3", 3)):
         cfg_o, _, spg_o, grp_o, ok_o = mkb.resolve_step_c_rpa_plan(
             opt_mode, sliding_window=None, pages_per_seq=288, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, allow_large_b=True,
         )
-        assert ok_o and grp_o and (cfg_o.num_slots, cfg_o.chunk_sz, cfg_o.ring_group_size, spg_o) == (3, 8192, 4, 64)
+        assert ok_o and grp_o and (cfg_o.num_slots, cfg_o.chunk_sz, cfg_o.ring_group_size, spg_o) == (want_s_o, 8192, 4, 64)
 
-    # 1b. D2 LC (pps>=64, B=64) upgrades to s=2 g=4 c=8192 (16 MiB); s3 opt-out keeps s=3 g=2 c=8192; 8K keeps s=4 g=4 c=4096.
+    # 1b. D2 LC (pps>=64, B=64): KN60 promotes s=4 g=4 c=4096 (w96); s3 opt-out keeps s=3 g=4 c=4096 (w89); 8K keeps s=4 g=4 c=4096.
     cfg_d2_lc, one_d2_lc, spg_d2_lc, grp_d2_lc, ok_d2_lc = mkb.resolve_step_c_rpa_plan(
         rm_d2, sliding_window=None, pages_per_seq=288, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, allow_large_b=True,
     )
     assert ok_d2_lc and (not one_d2_lc) and grp_d2_lc
     assert (cfg_d2_lc.loop_kind, cfg_d2_lc.num_slots, cfg_d2_lc.chunk_sz, cfg_d2_lc.ring_group_size, spg_d2_lc) == (
-        "ring4k", 2, 8192, 4, 64,
+        "ring4k", 4, 4096, 4, 32,
     )
     cfg_d2_s3, _, spg_d2_s3, grp_d2_s3, ok_d2_s3 = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2},s3", sliding_window=None, pages_per_seq=288, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, allow_large_b=True,
     )
-    assert ok_d2_s3 and grp_d2_s3 and (cfg_d2_s3.num_slots, cfg_d2_s3.chunk_sz, cfg_d2_s3.ring_group_size, spg_d2_s3) == (3, 8192, 2, 32)
+    assert ok_d2_s3 and grp_d2_s3 and (cfg_d2_s3.num_slots, cfg_d2_s3.chunk_sz, cfg_d2_s3.ring_group_size, spg_d2_s3) == (3, 4096, 4, 32)
 
     # 1c. D2 B=128 -> s=3 g=4 c=4096 (12 MiB); D2 B=256 -> s=3 g=4 c=8192 (24 MiB, c4096/pps<16 keep c=4096).
     cfg_128, _, spg_128, grp_128, ok_128 = mkb.resolve_step_c_rpa_plan(
@@ -5856,7 +5856,7 @@ def test_wave26_w42_lc_c16k_d2_large_b_swa_g4_w7auto_and_kv_ch48():
             rm_d2, sliding_window=2049, pages_per_seq=32, phys_page_rows=256,
             kv_pack_dense2=True, b_tokens=B_swa, max_num_seqs=B_swa, allow_large_b=True,
         )
-        assert ok_s and grp_s and (cfg_s.num_slots, cfg_s.swabatch_group_size, spg_s) == (4, 4, 20)
+        assert ok_s and grp_s and (cfg_s.num_slots, cfg_s.swabatch_group_size, spg_s) == (3 if B_swa == 64 else 4, 4, 20)
     cfg_b8, _, spg_b8, grp_b8, ok_b8 = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2},batch8", sliding_window=2049, pages_per_seq=32, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, allow_large_b=True,
@@ -6108,7 +6108,7 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
     # 2. BD4 LC c16k s=2 g=4 preserved on B in (16, 128) (and K=2 B=64), while KN60 B=64 (w85)
     #    & B>=256 at 64K/128K promote to c8k s=3 g=4 (12 MiB); 8K/1K pps=32 unaffected.
     rm_bd4 = "tp16,w8,c1024,batchfull,dyn4k"
-    for B_lc, want_lc in ((16, ("ring4k", 2, 16384, 4, 128)), (64, ("ring4k", 3, 8192, 4, 64)), (128, ("ring4k", 2, 16384, 4, 128))):
+    for B_lc, want_lc in ((16, ("ring4k", 2, 16384, 4, 128)), (64, ("ring4k", 4, 8192, 4, 64)), (128, ("ring4k", 2, 16384, 4, 128))):
         cfg_lc, one_lc, spg_lc, grp_lc, ok_lc = mkb.resolve_step_c_rpa_plan(
             rm_bd4, sliding_window=None, pages_per_seq=160, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=B_lc, max_num_seqs=B_lc, allow_large_b=True,
@@ -6129,7 +6129,7 @@ def test_wave27_w43_rs_w1_alias_512b_cap1k_bd4_lc_d2_sh64_and_kv_v64():
     )
     assert ok_lc_256 and (not one_lc_256) and grp_lc_256
     assert (cfg_lc_256.loop_kind, cfg_lc_256.num_slots, cfg_lc_256.chunk_sz, cfg_lc_256.ring_group_size, spg_lc_256) == (
-        "ring4k", 3, 8192, 4, 64,
+        "ring4k", 4, 8192, 4, 64,
     )
     cfg_b16_8k, _, spg_b16_8k, grp_b16_8k, ok_b16_8k = mkb.resolve_step_c_rpa_plan(
         rm_bd4, sliding_window=None, pages_per_seq=32, phys_page_rows=128,
@@ -6774,7 +6774,7 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
         rm_bd4, sliding_window=None, pages_per_seq=130, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
     )
-    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (3, 8192, 4, 64)
+    assert ok_lc and (cf_lc.num_slots, cf_lc.chunk_sz, cf_lc.ring_group_size, spg_lc) == (4, 8192, 4, 64)
     cf_lc_256k, _, spg_lc_256k, _, ok_lc_256k = mkb.resolve_step_c_rpa_plan(
         rm_bd4, sliding_window=None, pages_per_seq=544, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=256, max_num_seqs=256, allow_large_b=True,
@@ -6788,7 +6788,7 @@ def test_wave30_w46_deferred_rpad_tail_planner_and_5d_seqblk():
         csh, obsh, spg_sh, gv_sh, ok_sh = mkb.resolve_step_c_rpa_plan(
             rm_sh64, sliding_window=None, pages_per_seq=pps_sh, phys_page_rows=128,
             kv_pack_bd4=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
-            has_shared_prefix=True, allow_large_b=True,
+            has_shared_prefix=True, allow_large_b=True, k2_fused=True,
         )
         assert ok_sh and (not obsh) and (not gv_sh)
         assert (csh.loop_kind, csh.num_slots, csh.chunk_sz, csh.sh_sub_chunk, spg_sh) == (
@@ -6968,7 +6968,7 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
     rm_d2 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4"
     rm_sh64 = "w8,batchfull,shared64,g4k,foldcol,batch2,batch4"
 
-    # 1. BD4 shared64 non-shfp8 promotes to c8k_s3_sub1k across 64K/128K/256K; opt-outs & D2 preserved.
+    # 1. BD4 shared64 non-shfp8 promotes to c8k_s4_sub1k (K>2) / c8k_s3_sub1k (K=2) across 64K/128K/256K; opt-outs & D2 preserved.
     for pps_sh in (136, 264, 520):
         c_sh, _, spg_sh, _, ok_sh = mkb.resolve_step_c_rpa_plan(
             rm_sh64, sliding_window=None, pages_per_seq=pps_sh, phys_page_rows=128,
@@ -6976,7 +6976,7 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
             has_shared_prefix=True, allow_large_b=True, world_size=16,
         )
         assert ok_sh and (c_sh.loop_kind, c_sh.num_slots, c_sh.chunk_sz, c_sh.sh_sub_chunk, spg_sh) == (
-            "shared64", 3, 8192, 1024, 32,
+            "shared64", 4, 8192, 1024, 32,
         )
     c_opt2k, _, _, _, ok_opt2k = mkb.resolve_step_c_rpa_plan(
         f"{rm_sh64},shsub2k", sliding_window=None, pages_per_seq=264, phys_page_rows=128,
@@ -6995,7 +6995,7 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
         kv_pack_dense2=True, b_tokens=64, max_num_seqs=64, shared_group_size=64,
         has_shared_prefix=True, allow_large_b=True, world_size=8,
     )
-    assert ok_d2sh and (c_d2sh.chunk_sz, c_d2sh.sh_sub_chunk, c_d2sh.shared_q_tile) == (8192, 2048, 1024)
+    assert ok_d2sh and (c_d2sh.chunk_sz, c_d2sh.sh_sub_chunk, c_d2sh.shared_q_tile) == (8192, 2048, 512)
 
     # 2. TP=8 D2 B=8/B=16 LC (pps>=64) upgrades to c8k s=3 g=4 (B=8, 24M) & c8k s=2 g=4 (B=16, 16M);
     # 8K1K (pps=33) and explicit c4k/s2/s3 opt-outs stay preserved.
@@ -7024,7 +7024,7 @@ def test_wave31_w47_bd4_sh64_sub1k_d2_b8_b16_lc_and_5d_kv():
     )
     assert ok_b16_swa and (not gv_b16_swa) and (
         c_b16_swa.loop_kind, c_b16_swa.num_slots, c_b16_swa.chunk_sz, c_b16_swa.swabatch_group_size, spg_b16_swa
-    ) == ("swabatch", 4, 2048, 1, 5)
+    ) == ("swabatch", 3, 2048, 4, 5)
     c_b16_s3, _, spg_b16_s3, gv_b16_s3, ok_b16_s3 = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2},s3", sliding_window=None, pages_per_seq=264, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=16, max_num_seqs=16, world_size=8,
@@ -7477,7 +7477,7 @@ def test_wave33_w49_bd4_b16_b8_c16k_s3_and_d2_sh64_pg4_aot():
         has_shared_prefix=True, allow_large_b=True, world_size=8,
     )
     assert ok_s3 and (cd2_s3.chunk_sz, cd2_s3.num_slots, cd2_s3.priv_group_size, cd2_s3.priv_blk_pages, spg_s3) == (
-        8192, 3, 2, 8, 16,
+        8192, 3, 4, 8, 32,
     )
     cd2_np, _, spg_np, _, ok_np = mkb.resolve_step_c_rpa_plan(
         f"{rm_d2_s4_fp8},noprivgrp", sliding_window=None, pages_per_seq=520, phys_page_rows=256,
@@ -8207,7 +8207,7 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
     )
 
     # 3. TP=8 D2 B=128 non-sh LC K=2 (pps>=64) promotes to c=8192 s=2 g=4 (16 MiB);
-    #    8K/1K (pps<64), K=1, and c4096/s3 opt-outs stay c=4096 s=3 g=4 (12 MiB).
+    #    K>2 LC (pps>=64) promotes to c=4096 s=4 g=4 (8 MiB); 8K/1K (pps<64) and c4096/s3 opt-outs stay c=4096 s=3 g=4.
     c128_lc, _, spg128_lc, gv128, ok128 = mkb.resolve_step_c_rpa_plan(
         rm_std, sliding_window=None, pages_per_seq=264, phys_page_rows=256,
         kv_pack_dense2=True, b_tokens=128, max_num_seqs=128,
@@ -8216,11 +8216,20 @@ def test_wave37_w53_defer_b2_weights_512b_sh16_sh64_d2_b128_aot():
     assert ok128 and gv128 and (c128_lc.loop_kind, c128_lc.chunk_sz, c128_lc.num_slots, c128_lc.ring_group_size, spg128_lc) == (
         "ring4k", 8192, 2, 4, 64,
     )
+    c128_kn_lc, _, spg128_kn_lc, gv128_kn, ok128_kn = mkb.resolve_step_c_rpa_plan(
+        rm_std, sliding_window=None, pages_per_seq=264, phys_page_rows=256,
+        kv_pack_dense2=True, b_tokens=128, max_num_seqs=128,
+        allow_large_b=True, world_size=8, k2_fused=False,
+    )
+    assert ok128_kn and gv128_kn and (c128_kn_lc.loop_kind, c128_kn_lc.chunk_sz, c128_kn_lc.num_slots, c128_kn_lc.ring_group_size, spg128_kn_lc) == (
+        "ring4k", 4096, 4, 4, 32,
+    )
     for rm_k, pps_k, k2_k in (
         (rm_std, 20, True),
-        (rm_std, 264, False),
+        (rm_std, 20, False),
         (f"{rm_std},c4096", 264, True),
         (f"{rm_std},s3", 264, True),
+        (f"{rm_std},s3", 264, False),
     ):
         ck128, _, spgk128, gvk128, okk128 = mkb.resolve_step_c_rpa_plan(
             rm_k, sliding_window=None, pages_per_seq=pps_k, phys_page_rows=256,
