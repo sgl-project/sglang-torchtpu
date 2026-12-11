@@ -35,6 +35,7 @@ BASELINE_PATH = os.path.join("tools", "plugin", "torchtpu_internal_api_baseline.
 
 EXCLUDED_PATHS = frozenset(
     {
+        ".pre-commit-config.yaml",
         "tools/plugin/check_torchtpu_internal_apis.py",
         "tools/plugin/torchtpu_internal_api_baseline.json",
         "test/registered/unit/plugins/test_check_torchtpu_internal_apis.py",
@@ -60,7 +61,9 @@ DEPRECATED_TORCH_TPU_ATTRS = frozenset(
 _INTERNAL_PREFIX = "torch_tpu._internal"
 _INTERNAL_ENV_RE = re.compile(r"\bTORCH_TPU_INTERNAL_[A-Z0-9_]+\b")
 _INTERNAL_MOD_RE = re.compile(r"\btorch_tpu\._internal(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
-_TORCH_TPU_ATTR_RE = re.compile(r"\btorch\.tpu\.([A-Za-z_][A-Za-z0-9_]*)")
+_TORCH_TPU_CHAIN_RE = re.compile(
+    r"\btorch\.tpu\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)"
+)
 _TPU_WORD_RE = re.compile(r"\btpu\b")
 
 
@@ -69,7 +72,11 @@ def _rel(path: str, repo_root: str) -> str:
 
 
 def _is_private_attr(name: str) -> bool:
-    return name.startswith("_") and not (name.startswith("__") and name.endswith("__"))
+    return (
+        len(name) > 1
+        and name.startswith("_")
+        and not (name.startswith("__") and name.endswith("__"))
+    )
 
 
 def _is_disallowed_torch_tpu_attr(name: str) -> bool:
@@ -109,6 +116,8 @@ def _may_contain_torchtpu_ref(source: str) -> bool:
         "torch_tpu" in source
         or ".tpu" in source
         or "TORCH_TPU_INTERNAL_" in source
+        or '"tpu"' in source
+        or "'tpu'" in source
         or ("from torch import" in source and _TPU_WORD_RE.search(source) is not None)
     )
 
@@ -122,6 +131,31 @@ def _attr_path(node: ast.AST) -> tuple[str, ...]:
         return ()
     parts.append(node.id)
     return tuple(reversed(parts))
+
+
+def _disallowed_tpu_symbol(parts: tuple[str, ...]) -> Optional[str]:
+    """Return ``torch.tpu.<...>`` if ``parts`` (segments after ``tpu``) hits a
+    deprecated top-level attr or any private non-dunder segment."""
+    if not parts:
+        return None
+    if _is_disallowed_torch_tpu_attr(parts[0]):
+        return f"torch.tpu.{parts[0]}"
+    for idx in range(1, len(parts)):
+        if _is_private_attr(parts[idx]):
+            return "torch.tpu." + ".".join(parts[: idx + 1])
+    return None
+
+
+def _is_getattr_of(node: ast.AST, attr_name: str, obj_check) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "getattr"
+        and len(node.args) >= 2
+        and obj_check(node.args[0])
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == attr_name
+    )
 
 
 def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
@@ -174,24 +208,49 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
                     if _is_private_attr(sub) or _is_private_attr(alias.name):
                         found.add(f"{mod}.{alias.name}")
 
+    def _is_torch_expr(n: ast.AST) -> bool:
+        return isinstance(n, ast.Name) and n.id in torch_aliases
+
+    def _is_tpu_expr(n: ast.AST) -> bool:
+        if isinstance(n, ast.Name) and n.id in tpu_aliases:
+            return True
+        if isinstance(n, ast.Attribute) and n.attr == "tpu" and _is_torch_expr(n.value):
+            return True
+        return _is_getattr_of(n, "tpu", _is_torch_expr)
+
+    # Track `tpu = getattr(torch, "tpu", None)` aliases.
+    if torch_aliases:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and _is_getattr_of(
+                node.value, "tpu", _is_torch_expr
+            ):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        tpu_aliases.add(target.id)
+
     if torch_aliases or tpu_aliases:
         for node in ast.walk(tree):
-            if not isinstance(node, ast.Attribute):
-                continue
-            path = _attr_path(node)
-            if (
-                len(path) == 3
-                and path[0] in torch_aliases
-                and path[1] == "tpu"
-                and _is_disallowed_torch_tpu_attr(path[2])
-            ):
-                found.add(f"torch.tpu.{path[2]}")
+            if isinstance(node, ast.Attribute):
+                path = _attr_path(node)
+                parts: tuple[str, ...] = ()
+                if len(path) >= 3 and path[0] in torch_aliases and path[1] == "tpu":
+                    parts = path[2:]
+                elif len(path) >= 2 and path[0] in tpu_aliases:
+                    parts = path[1:]
+                sym = _disallowed_tpu_symbol(parts)
+                if sym is not None:
+                    found.add(sym)
             elif (
-                len(path) == 2
-                and path[0] in tpu_aliases
-                and _is_disallowed_torch_tpu_attr(path[1])
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "getattr"
+                and len(node.args) >= 2
+                and _is_tpu_expr(node.args[0])
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, str)
+                and _is_disallowed_torch_tpu_attr(node.args[1].value)
             ):
-                found.add(f"torch.tpu.{path[1]}")
+                found.add(f"torch.tpu.{node.args[1].value}")
 
     return found
 
@@ -199,11 +258,12 @@ def _scan_python_ast(source: str, filename: str = "<string>") -> set[str]:
 def _scan_text(source: str, existing: set[str]) -> set[str]:
     """Scan raw text (including strings, comments, docstrings) for internal symbols."""
     found: set[str] = set(_INTERNAL_ENV_RE.findall(source))
-    for attr in _TORCH_TPU_ATTR_RE.findall(source):
-        if _is_disallowed_torch_tpu_attr(attr):
-            sym = f"torch.tpu.{attr}"
-            if not any(s == sym or s.startswith(f"{sym}.") for s in existing):
-                found.add(sym)
+    for chain in _TORCH_TPU_CHAIN_RE.findall(source):
+        sym = _disallowed_tpu_symbol(tuple(chain.split(".")))
+        if sym is not None and not any(
+            s == sym or s.startswith(f"{sym}.") for s in existing
+        ):
+            found.add(sym)
     for mod in _INTERNAL_MOD_RE.findall(source):
         # Avoid duplicating a prefix already captured more specifically by AST
         # (e.g. `from torch_tpu._internal.pallas import jax_op`).
