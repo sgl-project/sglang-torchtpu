@@ -37,13 +37,15 @@ class TpuDraftWorker(ABC):
         self.parallel_layout = resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=self._draft_tp_execution())
         )
-        model_config = ModelConfig.from_server_args(
-            target_runner.server_args,
-            model_path=get_spec().speculative_draft_model_path,
-            model_revision=get_spec().speculative_draft_model_revision,
-            is_draft_model=True,
-            # The draft runs at absolute target positions.
-            context_length=target_runner.model_config.context_len,
+        model_config = self._draft_model_config(
+            ModelConfig.from_server_args(
+                target_runner.server_args,
+                model_path=get_spec().speculative_draft_model_path,
+                model_revision=get_spec().speculative_draft_model_revision,
+                is_draft_model=True,
+                # The draft runs at absolute target positions.
+                context_length=target_runner.model_config.context_len,
+            )
         )
         # FIXME(junyanxu): ModelRunner requires gpu_id / nccl_port, which TPU never reads;
         # drop the placeholders once core makes them optional.
@@ -56,6 +58,10 @@ class TpuDraftWorker(ABC):
                 server_args=target_runner.server_args,
                 is_draft_worker=True,
             )
+
+    def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
+        """The draft runner's model config; a drafter adapts it to the pools it writes."""
+        return model_config
 
     def _draft_tp_execution(self) -> DraftTPExecution:
         """Runs before the draft ModelRunner exists, so it reads only config."""
