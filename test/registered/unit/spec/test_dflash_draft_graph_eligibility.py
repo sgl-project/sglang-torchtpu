@@ -1,4 +1,4 @@
-"""The scheduler's graph admission must reach the DFLASH draft runner."""
+"""DFLASH draft block: graph admission reaches the runner; padding follows policy."""
 
 import unittest
 from contextlib import nullcontext
@@ -7,6 +7,7 @@ from unittest.mock import Mock, patch
 
 import torch
 
+from sglang.srt.compilation.support_torch_compile import NoopCompilePolicy
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.speculative import dflash_worker_v2
 from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
@@ -33,6 +34,7 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
         worker.model_runner = SimpleNamespace(
             runner_ids=target_translator,
             model=target_model,
+            compile_policy=NoopCompilePolicy(),
             req_to_token_pool=SimpleNamespace(
                 req_to_token=torch.arange(16).view(1, 16)
             ),
@@ -96,6 +98,44 @@ class TestDFlashDraftGraphEligibility(unittest.TestCase):
             self.assertIs(forward_batch.can_run_decode_cuda_graph, allowed)
             self.assertEqual(forward_batch.forward_mode, ForwardMode.TARGET_VERIFY)
             torch.testing.assert_close(forward_batch.input_ids, torch.tensor([1, 2]))
+
+
+class TestDFlashBatchBucketPadding(unittest.TestCase):
+    """Draft-block padding follows the target's compile policy, not the platform."""
+
+    def _worker(self, policy):
+        worker = object.__new__(DFlashWorkerV2)
+        worker.model_runner = SimpleNamespace(compile_policy=policy)
+        worker._draft_block_ids_buf = None
+        worker.device = "cpu"
+        worker.block_size = 2
+        worker._mask_token_id = 0
+        return worker
+
+    def test_a_batch_bucketer_pads_to_its_bucket_and_sizes_buffers_to_one(self):
+        """Capacity must itself be a bucket, or buf[:pad_bs] overruns for a later
+        batch that pads past a doubled capacity."""
+        buckets = (4, 12, 16)
+        bucketer = SimpleNamespace(
+            next_bucket=lambda n: next(b for b in buckets if b >= n)
+        )
+        worker = self._worker(SimpleNamespace(b_bucketer=bucketer))
+        self.assertTrue(worker._pads_to_batch_buckets)
+        self.assertEqual(worker._maybe_pad_draft_bs(3), 4)
+        worker._ensure_draft_block_buffers(3)
+        self.assertEqual(worker._draft_block_ids_buf.shape[0], 4)
+        # Doubling would give 8, which a later batch of 9 (padded to 12) overruns.
+        worker._ensure_draft_block_buffers(5)
+        self.assertEqual(worker._draft_block_ids_buf.shape[0], 12)
+
+    def test_the_default_policy_keeps_logical_sizes_and_doubles_capacity(self):
+        worker = self._worker(NoopCompilePolicy())
+        self.assertFalse(worker._pads_to_batch_buckets)
+        self.assertEqual(worker._maybe_pad_draft_bs(3), 3)
+        worker._ensure_draft_block_buffers(3)
+        self.assertEqual(worker._draft_block_ids_buf.shape[0], 3)
+        worker._ensure_draft_block_buffers(5)
+        self.assertEqual(worker._draft_block_ids_buf.shape[0], 6)
 
 
 if __name__ == "__main__":

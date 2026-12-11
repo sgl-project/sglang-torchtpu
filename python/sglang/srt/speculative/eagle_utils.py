@@ -979,6 +979,48 @@ def _sharded_sampling_applies(
     )
 
 
+def adjust_verify_logits(
+    *,
+    next_token_logits: torch.Tensor,
+    sampling_info: SamplingBatchInfo,
+    draft_token_num: int,
+) -> None:
+    """Apply accumulated penalties and logit_bias to verify logits in place.
+
+    A relaxed version of penalties for speculative decoding: each request's
+    row is repeated over its ``draft_token_num`` verify rows. Rows past
+    ``len(sampling_info) * draft_token_num`` (padding) are left untouched.
+    The rows span the full vocabulary; vocab-sharded verify admits none of
+    these terms (``sampling_allows_vocab_shards``).
+    """
+    from sglang.srt.sampling.penaltylib.repetition_penalty import (
+        apply_scaling_penalties,
+    )
+
+    if sampling_info.acc_additive_penalties is not None:
+        additive_penalties = torch.repeat_interleave(
+            sampling_info.acc_additive_penalties,
+            draft_token_num,
+            dim=0,
+        )
+        next_token_logits[: additive_penalties.shape[0]].add_(additive_penalties)
+    if sampling_info.acc_scaling_penalties is not None:
+        scaling_penalties = torch.repeat_interleave(
+            sampling_info.acc_scaling_penalties,
+            draft_token_num,
+            dim=0,
+        )
+        apply_scaling_penalties(
+            next_token_logits[: scaling_penalties.shape[0]],
+            scaling_penalties,
+        )
+    if sampling_info.logit_bias is not None:
+        logit_bias = torch.repeat_interleave(
+            sampling_info.logit_bias, draft_token_num, dim=0
+        )
+        next_token_logits[: logit_bias.shape[0]].add_(logit_bias)
+
+
 def eagle_sample(
     verify_input: EagleVerifyInput,
     batch: ScheduleBatch,
@@ -1006,9 +1048,6 @@ def eagle_sample(
         is_dp_attention_enabled,
     )
     from sglang.srt.runtime_context import get_parallel
-    from sglang.srt.sampling.penaltylib.repetition_penalty import (
-        apply_scaling_penalties,
-    )
     from sglang.srt.speculative.spec_utils import (
         SIMULATE_ACC_LEN,
         SIMULATE_ACC_TOKEN_MODE,
@@ -1047,30 +1086,11 @@ def eagle_sample(
 
     sanitize_nan_logits(next_token_logits, "verify: target model logits")
 
-    # Apply penalty
-    # This is a relaxed version of penalties for speculative decoding.
-    if sampling_info.acc_additive_penalties is not None:
-        additive_penalties = torch.repeat_interleave(
-            sampling_info.acc_additive_penalties,
-            verify_input.draft_token_num,
-            dim=0,
-        )
-        next_token_logits[: additive_penalties.shape[0]].add_(additive_penalties)
-    if sampling_info.acc_scaling_penalties is not None:
-        scaling_penalties = torch.repeat_interleave(
-            sampling_info.acc_scaling_penalties,
-            verify_input.draft_token_num,
-            dim=0,
-        )
-        apply_scaling_penalties(
-            next_token_logits[: scaling_penalties.shape[0]],
-            scaling_penalties,
-        )
-    if sampling_info.logit_bias is not None:
-        logit_bias = torch.repeat_interleave(
-            sampling_info.logit_bias, verify_input.draft_token_num, dim=0
-        )
-        next_token_logits[: logit_bias.shape[0]].add_(logit_bias)
+    adjust_verify_logits(
+        next_token_logits=next_token_logits,
+        sampling_info=sampling_info,
+        draft_token_num=verify_input.draft_token_num,
+    )
 
     # Apply grammar mask if provided
     if grammar_mask is not None:
@@ -1616,9 +1636,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     # page>1 topk>1 row-width assert has nothing to guard: nothing is written.
     # Eviction, penalties, per-request iteration counters and the device-accept
     # routing prepared at the end of this function all still run.
-    skip_allocation = (
-        num_needed_tokens == 0 and _is_tpu and batch.req_to_token_pool.host_resident
-    )
+    skip_allocation = num_needed_tokens == 0 and batch.req_to_token_pool.host_resident
 
     if not skip_allocation:
         cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32, device="cpu")
@@ -1645,7 +1663,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
                 f"row to hold committed + get_alloc_reserve_per_decode (PR #26972)."
             )
 
-        if _is_tpu and batch.req_to_token_pool.host_resident:
+        if batch.req_to_token_pool.host_resident:
             # TPU: req_to_token lives on the host, so allocate and write the page
             # table through the host mirrors instead of the device alloc path.
             allocate_and_assign_decode_cache(
