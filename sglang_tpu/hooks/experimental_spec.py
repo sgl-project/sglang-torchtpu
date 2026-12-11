@@ -7,8 +7,9 @@ ModelRunner.sample, after the target has chosen its physical output extent.
 kimi_spec_defaults: core refuses speculation for Kimi hybrid (KDA) targets on
 TPU and otherwise pins GPU verify/draft backends; the experimental worker
 serves DSPARK and DFLASH on the TPU KDA checkpoint verify, so it skips both.
-materialize_future_map: the live FutureMap's lazy torch.empty buffers would fuse
-into their first store, compiling at whatever shape the first batch has.
+materialize_future_map (applied by TpuSchedulerExtension.create_future_map): the
+live FutureMap's lazy torch.empty buffers would fuse into their first store,
+compiling at whatever shape the first batch has.
 budget_pd_hidden_pool: the KV budget does not know the PD hidden pool built after
 it (SGLANG_TPU_PD_DECODE_DRAFT_PREFILL); add its bytes per token to the default
 configurator's cell size and reject the configurators it does not size.
@@ -615,12 +616,6 @@ def hook_specs():
                 "sglang.srt.speculative.spec_utils.spec_prepare_for_decode",
                 prepare_spec_decode,
                 HookType.AROUND,
-            ),
-            (
-                "sglang.srt.speculative.spec_info.SpeculativeAlgorithm."
-                "create_future_map",
-                materialize_future_map,
-                HookType.AFTER,
             ),
             (
                 "sglang.srt.speculative.eagle_disaggregation."

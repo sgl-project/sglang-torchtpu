@@ -1564,6 +1564,11 @@ class TpuSRTPlatform(SRTPlatform):
         # Registered by _register_attention_backends().
         return "tpu"
 
+    def get_scheduler_extension_cls(self) -> type:
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        return TpuSchedulerExtension
+
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
 

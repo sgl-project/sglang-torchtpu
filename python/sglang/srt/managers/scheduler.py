@@ -74,7 +74,6 @@ if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
     from sglang.srt.model_executor.model_runner import ModelRunner
-    from sglang_tpu.kv_free_fence import KVFreeFence
 
 try:
     from sglang.kernels.ops.mamba.triton_ops import (
@@ -540,7 +539,8 @@ class Scheduler(
     # overrides init_load_publisher (which would otherwise not set it).
     _last_stall_publish_ts: float = float("-inf")
     kv_checksum_computer: Optional[KvChecksumComputer] = None
-    kv_free_fence: Optional["KVFreeFence"] = None
+    # The platform's KV free fence; maybe_init_kv_free_fence sets it.
+    kv_free_fence = None
     # Draft KV pools cpu_tensor retraction backs up with the target KV.
     retraction_draft_kv_pools: tuple = ()
     # Unlimited-OCR collaborators; None for every other model.
@@ -1892,21 +1892,12 @@ class Scheduler(
 
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
-        self.tpu_async_copy_worker = None
-        if (
-            self.device == "tpu"
-            and self.enable_overlap
-            and envs.SGLANG_TPU_ASYNC_COPY_WORKER.get()
-        ):
-            from sglang_tpu.result_copy_worker import (
-                TPUAsyncCopyWorker,
-            )
-
-            self.tpu_async_copy_worker = TPUAsyncCopyWorker(
-                # The KV free fence releases pages once copy_done completes.
-                copy_draft_tail=self._needs_kv_free_fence()
-            )
-            logger.info("TPU async result-copy worker enabled")
+        self.scheduler_extension.init_result_copier(
+            enable_overlap=self.enable_overlap,
+            forward_may_outlive_scheduling=self._forward_may_outlive_scheduling(),
+            disaggregation_mode=self.disaggregation_mode,
+            enable_hierarchical_cache=self.enable_hierarchical_cache,
+        )
 
         # CUDA-style forward/copy/schedule streams only buy overlap on backends
         # with real multi-stream execution. Single-queue backends (see
@@ -1935,7 +1926,8 @@ class Scheduler(
             attn_backends = (self.tp_worker.model_runner.attn_backend,)
         needs_cpu_seq_lens = decide_needs_cpu_seq_lens(attn_backends)
         needs_confidence_relay = decide_needs_confidence_relay()
-        self.future_map = self.spec_algorithm.create_future_map(
+        self.future_map = self.scheduler_extension.create_future_map(
+            self.spec_algorithm,
             self.device,
             self.req_to_token_pool,
             needs_cpu_seq_lens=needs_cpu_seq_lens,
@@ -2008,13 +2000,6 @@ class Scheduler(
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
 
-    def _uses_tpu_dma_hicache(self) -> bool:
-        from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
-
-        return self.enable_hierarchical_cache and is_tpu_dma_hicache_backend(
-            get_memory().hicache_io_backend
-        )
-
     def _forward_may_outlive_scheduling(self) -> bool:
         """Whether a launched forward can still run while the scheduler frees
         pages and forms the next batch: under overlap, and in the PP stage loops."""
@@ -2023,77 +2008,26 @@ class Scheduler(
         # retracted result skip, mamba ping-pong buffers, PD early-send clip and event).
         return self.enable_overlap or get_parallel().pp_size > 1
 
-    def _needs_kv_free_fence(self) -> bool:
-        """Whether unordered DMAs can touch pages an in-flight forward uses:
-        TPU DMA HiCache loads and backups, or KV arriving on a PD decode server."""
-        if self.device != "tpu" or not self._forward_may_outlive_scheduling():
-            return False
-        if self.disaggregation_mode == DisaggregationMode.DECODE:
-            # The PP decode loop drives no fence hooks.
-            # TODO(norx1991): add the fence hooks there,
-            # or reject PP PD decode at startup.
-            return get_parallel().pp_size == 1
-        return self._uses_tpu_dma_hicache()
-
     def maybe_init_kv_free_fence(self):
         """Hold KV pages freed under overlap or PP back from DMA write targets,
-        and defer HiCache backups behind in-flight forwards. Raises if the fence
-        cannot cover every KV write of this server."""
-        if not self._needs_kv_free_fence():
+        when the platform's extension provides a fence."""
+        fence = self.scheduler_extension.create_kv_free_fence(
+            allocator=self.token_to_kv_pool_allocator,
+            device_module=self.device_module,
+            spec_algorithm=self.spec_algorithm,
+            forward_may_outlive_scheduling=self._forward_may_outlive_scheduling(),
+            disaggregation_mode=self.disaggregation_mode,
+            enable_hierarchical_cache=self.enable_hierarchical_cache,
+            tree_cache=self.tree_cache,
+        )
+        if fence is None:
             return
-        pp = get_parallel().pp_size > 1
-        from sglang_tpu.kv_free_fence import (
-            fence_hicache_backups,
-            install_kv_free_fence,
-            kv_free_fence_unsupported_reason,
-        )
-
-        fence_kwargs = dict(
-            # A PP stage retires a forward on an event recorded after its whole
-            # run_batch, draft writes included, not on a copied result tensor.
-            spec_algorithm=SpeculativeAlgorithm.NONE if pp else self.spec_algorithm,
-            copies_draft_tail=self.tpu_async_copy_worker is not None
-            and self.tpu_async_copy_worker.copy_draft_tail,
-        )
-        reason = kv_free_fence_unsupported_reason(
-            self.token_to_kv_pool_allocator, **fence_kwargs
-        )
-        if (
-            pp
-            and self.disaggregation_mode == DisaggregationMode.NULL
-            and not self.spec_algorithm.is_none()
-        ):
-            reason = (
-                "the unified PP loop commits speculative KV while processing "
-                "results, after the launch event the fence retires on."
-            )
-        if reason is not None:
-            # Unfenced, a DMA into a freed page can land before an in-flight
-            # forward's write to it and be overwritten without any error.
-            needed_by = (
-                f"--hicache-io-backend {get_memory().hicache_io_backend}"
-                if self._uses_tpu_dma_hicache()
-                else "A PD decode server under overlap scheduling"
-            )
-            fix = (
-                "Disable hierarchical cache to run pipeline parallelism without it."
-                if pp
-                else "Pass --disable-overlap-schedule to run without it."
-            )
-            raise ValueError(f"{needed_by} needs the KV free fence: {reason} {fix}")
-        fence = install_kv_free_fence(
-            self.token_to_kv_pool_allocator,
-            synchronize_device=self.device_module.synchronize,
-            **fence_kwargs,
-        )
         # PP forces overlap off, so at most one of the two is set. The PP loops
         # retire forwards by polling launch events, not through on_forward_done.
-        if pp:
+        if get_parallel().pp_size > 1:
             self.pp_kv_free_fence = fence
         else:
             self.kv_free_fence = fence
-        if self._uses_tpu_dma_hicache():
-            fence_hicache_backups(self.tree_cache.cache_controller, fence)
 
     def precompile_tpu_spec_ops(self) -> None:
         from sglang_tpu.compilation.spec_decode_compile_policy import (
@@ -2372,8 +2306,7 @@ class Scheduler(
             self.uocr_runtime.close()
         # Release pinned host buffers in userspace on graceful shutdown; see
         # HostKVCache.destroy. Called from run_scheduler_process's finally.
-        if self.tpu_async_copy_worker is not None:
-            self.tpu_async_copy_worker.close()
+        self.scheduler_extension.close()
         if self.hisparse_coordinator is not None:
             self.hisparse_coordinator.destroy()
         self.tree_cache.release_host_resources()
@@ -2514,10 +2447,9 @@ class Scheduler(
                 self._record_scheduler_state_for_paused_engine()
                 continue
 
-            if current_platform.is_tpu() and self.spec_algorithm.is_dflash():
-                # The verify window spans a single commit, so a second
-                # unprocessed forward would silently address the wrong KV slots.
-                assert len(self.result_queue) <= 1
+            self.scheduler_extension.validate_pending_results(
+                self.spec_algorithm, len(self.result_queue)
+            )
             process_last_batch_early = self.should_process_last_batch_early(
                 self.last_batch
             )
@@ -5893,21 +5825,7 @@ class Scheduler(
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result
                             )
-                            if _is_hip:
-                                # Cross-stream sync costs more than the tiny D2H it
-                                # overlaps.
-                                batch_result.copy_to_cpu(
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            elif self.tpu_async_copy_worker is not None:
-                                self.tpu_async_copy_worker.submit(
-                                    batch_result,
-                                    return_logprob=batch.return_logprob,
-                                    return_hidden_states=batch.return_hidden_states,
-                                )
-                            else:
-                                self._copy_result_to_cpu(batch_result, batch)
+                            self._read_back_result(batch_result, batch)
                         else:
                             batch_result.future_indices = future_indices
 
@@ -6218,6 +6136,23 @@ class Scheduler(
             return_logprob=batch.return_logprob,
             return_hidden_states=batch.return_hidden_states,
         )
+
+    def _read_back_result(
+        self, batch_result: GenerationBatchResult, batch: ScheduleBatch
+    ) -> None:
+        """Issue the readback of a forward whose sampling ran in the forward."""
+        if _is_hip:
+            # Cross-stream sync costs more than the tiny D2H it overlaps.
+            batch_result.copy_to_cpu(
+                return_logprob=batch.return_logprob,
+                return_hidden_states=batch.return_hidden_states,
+            )
+        elif not self.scheduler_extension.copy_result_to_cpu(
+            batch_result,
+            return_logprob=batch.return_logprob,
+            return_hidden_states=batch.return_hidden_states,
+        ):
+            self._copy_result_to_cpu(batch_result, batch)
 
     def _copy_result_to_cpu(
         self, batch_result: GenerationBatchResult, batch: ScheduleBatch

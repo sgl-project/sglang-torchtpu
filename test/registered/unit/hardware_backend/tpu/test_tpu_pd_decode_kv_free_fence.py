@@ -12,6 +12,9 @@ from sglang.srt.disaggregation.decode import alloc_for_decode_prealloc
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.managers.schedule_batch import ReqKvInfo
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
+)
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.static_kv_storage import kv_storage_of
@@ -24,6 +27,7 @@ from sglang_tpu.allocator_tpu import (
     TpuPagedTokenToKVPoolAllocator,
 )
 from sglang_tpu.kv_free_fence import install_kv_free_fence
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -110,9 +114,19 @@ class TestPreallocUnderFence(CustomTestCase):
         self.assertLessEqual(_pages(after_wait), _pages(busy))
 
 
-def _scheduler(**overrides):
+_COPIES_DRAFT_TAIL = SimpleNamespace(copy_draft_tail=True)
+
+
+def _scheduler(
+    *, result_copier=_COPIES_DRAFT_TAIL, scheduler_extension=None, **overrides
+):
+    """A TPU scheduler whose extension holds ``result_copier``, unless the
+    caller passes another platform's ``scheduler_extension``."""
+    if scheduler_extension is None:
+        scheduler_extension = TpuSchedulerExtension()
+        scheduler_extension.result_copier = result_copier
     attrs = dict(
-        device="tpu",
+        scheduler_extension=scheduler_extension,
         enable_overlap=True,
         enable_hierarchical_cache=False,
         disaggregation_mode=DisaggregationMode.DECODE,
@@ -120,18 +134,22 @@ def _scheduler(**overrides):
         device_module=SimpleNamespace(synchronize=lambda: None),
         token_to_kv_pool_allocator=_tpu_allocator(),
         spec_algorithm=SpeculativeAlgorithm.NONE,
-        tpu_async_copy_worker=SimpleNamespace(copy_draft_tail=True),
+        tree_cache=None,
     )
     attrs.update(overrides)
     scheduler = SimpleNamespace(**attrs)
     for name in (
-        "_uses_tpu_dma_hicache",
         "_forward_may_outlive_scheduling",
-        "_needs_kv_free_fence",
         "maybe_init_kv_free_fence",
     ):
         setattr(scheduler, name, MethodType(getattr(Scheduler, name), scheduler))
     return scheduler
+
+
+def _uses_dma_hicache():
+    return patch(
+        "sglang_tpu.scheduler_extension._uses_tpu_dma_hicache", return_value=True
+    )
 
 
 def _unfenceable_overrides():
@@ -143,9 +161,7 @@ def _unfenceable_overrides():
         ),
         (dict(spec_algorithm=SpeculativeAlgorithm.DFLASH), "DFLASH"),
         (
-            dict(
-                spec_algorithm=SpeculativeAlgorithm.EAGLE3, tpu_async_copy_worker=None
-            ),
+            dict(spec_algorithm=SpeculativeAlgorithm.EAGLE3, result_copier=None),
             "SGLANG_TPU_ASYNC_COPY_WORKER",
         ),
         (
@@ -174,7 +190,7 @@ class TestPdDecodeFenceInstall(CustomTestCase):
     ):
         scheduler = _scheduler(
             spec_algorithm=SpeculativeAlgorithm.EAGLE,
-            tpu_async_copy_worker=SimpleNamespace(copy_draft_tail=True),
+            result_copier=SimpleNamespace(copy_draft_tail=True),
         )
         scheduler.maybe_init_kv_free_fence()
         self.assertIsNotNone(scheduler.kv_free_fence)
@@ -182,7 +198,7 @@ class TestPdDecodeFenceInstall(CustomTestCase):
     def test_no_fence_without_overlap_or_off_decode(self):
         for overrides in (
             dict(enable_overlap=False),
-            dict(device="cuda"),
+            dict(scheduler_extension=SchedulerExtension()),
             dict(disaggregation_mode=DisaggregationMode.PREFILL),
             dict(disaggregation_mode=DisaggregationMode.NULL),
         ):
@@ -221,10 +237,7 @@ class TestPdDecodeFenceInstall(CustomTestCase):
             (dict(spec_algorithm=SpeculativeAlgorithm.DFLASH), DisaggregationMode.NULL),
             (dict(token_to_kv_pool_allocator=generic), DisaggregationMode.DECODE),
             (
-                dict(
-                    spec_algorithm=SpeculativeAlgorithm.EAGLE,
-                    tpu_async_copy_worker=None,
-                ),
+                dict(spec_algorithm=SpeculativeAlgorithm.EAGLE, result_copier=None),
                 DisaggregationMode.DECODE,
             ),
         ):
@@ -232,7 +245,7 @@ class TestPdDecodeFenceInstall(CustomTestCase):
                 mode=str(mode), **{k: str(v) for k, v in overrides.items()}
             ):
                 scheduler = _scheduler(disaggregation_mode=mode, **overrides)
-                scheduler._uses_tpu_dma_hicache = lambda: True
+                enter_scope(self, _uses_dma_hicache())
                 with (
                     get_context().override_server_args(hicache_io_backend="raiden"),
                     self.assertRaisesRegex(ValueError, "--hicache-io-backend raiden"),
@@ -259,7 +272,7 @@ class TestHicacheBackupFence(CustomTestCase):
                     disaggregation_mode=mode,
                     tree_cache=SimpleNamespace(cache_controller=controller),
                 )
-                scheduler._uses_tpu_dma_hicache = lambda: True
+                enter_scope(self, _uses_dma_hicache())
                 with patch(
                     "sglang_tpu.kv_free_fence.fence_hicache_backups"
                 ) as fence_backups:
