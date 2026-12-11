@@ -341,7 +341,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
     QK-norm + RoPE into the exchange buffers; on when the worker set the async
     all-to-all libtpu flags, which it does only for an H3 or Qwen-Image 2.1
     pipeline with Ulysses > 1 and no ring (Qwen-Image 2.1 runs its serial
-    exchanges asynchronously with them).
+    exchanges asynchronously with them). To turn them off, put
+    `--xla_tpu_enable_async_all_to_all=false` in `LIBTPU_INIT_ARGS`: the
+    worker appends neither flag when the launcher set either.
 
   Worker init also registers srt's ATen fallbacks
   (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).

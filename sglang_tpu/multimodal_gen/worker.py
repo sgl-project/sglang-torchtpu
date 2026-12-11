@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker-side steps of the diffusion TPU platform (``TpuOOTPlatform``)."""
 
+import os
+
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -96,20 +98,23 @@ def apply_libtpu_flags() -> None:
 
     libtpu reads LIBTPU_INIT_ARGS once, when torch_tpu creates its PJRT client
     on the worker's first device initialization; ``import torch_tpu``, which
-    every worker has already run by then, defers that. Flags the launcher
-    already set keep their values. The async all-to-all flags apply only to a
+    every worker has already run by then, defers that. A launcher that set
+    either async all-to-all flag gets neither appended, so enable=false is
+    not left next to an appended force=true. The flags apply only to a
     worker that serves a MiniMax-H3 or Qwen-Image 2.1 pipeline with Ulysses
     (they apply to every XLA program of that worker: the DiT, and the text
     encoder and VAEs when they run on TPU).
     """
-    from sglang_tpu.env_override import _override_libtpu_flags
+    from sglang_tpu.env_override import _flag_name, _override_libtpu_flags
     from sglang_tpu.multimodal_gen.minimax_h3.ulysses_overlap import LIBTPU_FLAGS
 
     if not _wants_async_all_to_all_flags():
         return
+    launcher_flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    if {_flag_name(f) for f in launcher_flags} & {_flag_name(f) for f in LIBTPU_FLAGS}:
+        return
     appended = _override_libtpu_flags(LIBTPU_FLAGS)
-    if appended:
-        logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
+    logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
 
 
 def configure_compile_cache() -> None:
