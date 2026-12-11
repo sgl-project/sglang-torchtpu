@@ -1608,7 +1608,7 @@ def pallas_bitonic_sort_decode_compact_keys(
     assert out_elems % (128 * 128) == 0
     out_rows = out_elems // 128
     n_rows = n // 128
-    use_hbm_stream = hbm_stream and (out_rows > n_rows) and (n >= 32768) and ((out_elems <= 262144) or (ep_size == 8))
+    use_hbm_stream = hbm_stream and (out_rows > n_rows) and (n >= 32768) and ((out_elems <= 393216) or (ep_size == 8))
     x_2d = x_1d.reshape(n_rows, 128)
     me_sp = my_id.reshape(-1)[0:1].astype(jnp.int32)
     _, _decode_tile = _make_bitonic_pack_decode_fns(

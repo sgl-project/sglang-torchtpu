@@ -1819,7 +1819,7 @@ def _resolve_b2_pipe_chunks(
         if t_local == 1536:
             return (256, 512, 512, 256) if ep_size >= 16 else (512, 512, 512)
         if t_local == 2048:
-            return (512, 512, 512, 512) if ep_size <= 8 else (512, 1024, 512)
+            return (512, 1024, 512) if (clean_l == "pow2" or ep_size >= 16) else (512, 512, 512, 512)
         if t_local == 4096 and clean_l == "pow2":
             return (512, 1024, 2048, 512)
         if t_local == 4096 and clean_l == "auto":
@@ -2938,11 +2938,21 @@ def fused_moe_full_bridge_and_ffn(
             )
             and len(resolve_b2_ag_wave_schedule(t_local // 128, ep_size)) > 0
         )
+        _eff_pipe_spec = (
+            "pow2"
+            if (
+                _use_b2_pow2
+                and ep_size <= 8
+                and _pipe_chunks_spec == "auto"
+                and t_local in (2048, 4096)
+            )
+            else _pipe_chunks_raw
+        )
         _pipe_chunks = (
             None
             if _use_fused_b2_ag
             else (
-                _resolve_b2_pipe_chunks(_pipe_chunks_raw, t_local, ep_size=ep_size)
+                _resolve_b2_pipe_chunks(_eff_pipe_spec, t_local, ep_size=ep_size)
                 if (
                     (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
                     and fused_b1_b2_mode in (3, 4)
@@ -5544,6 +5554,7 @@ def fused_moe_full_bridge_and_ffn(
                                     allow_hbm_stream=(
                                         c_tok_k >= 8192
                                         or (ep_size == 8 and t_local >= 8192)
+                                        or (ep_size >= 16 and c_tok_k >= 3072)
                                     ),
                                     allow_ovz_ep8=(ep_size != 8 or c_tok_k >= 8192 or t_local >= 8192),
                                 )
