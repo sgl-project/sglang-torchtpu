@@ -305,6 +305,11 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   LTX-2's two-stage refinement runs on every CFG rank. The built-in platform
   (`SGLANG_DIFFUSION_PLATFORM_OVERRIDE=tpu`) keeps the default and still hangs
   with CFG-parallel and Ulysses on the two-stage pipeline.
+- `qwen_image21_vae.py`, installed on the loaded Qwen-Image 2.1 VAE by
+  `TpuOOTPlatform.optimize_vae`: the up blocks' DupUp3D shortcut for one latent
+  frame as a strided channel slice plus a nearest 2x upsample, bit-identical,
+  instead of an 8-D permute whose layout conversion is slow at unaligned latent
+  sizes.
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
