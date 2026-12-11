@@ -105,15 +105,19 @@ def apply_libtpu_flags() -> None:
     (they apply to every XLA program of that worker: the DiT, and the text
     encoder and VAEs when they run on TPU).
     """
-    from sglang_tpu.env_override import _flag_name, _override_libtpu_flags
-    from sglang_tpu.multimodal_gen.minimax_h3.ulysses_overlap import LIBTPU_FLAGS
+    from sglang_tpu.env_override import (
+        ASYNC_ALL_TO_ALL_FLAGS,
+        _flag_name,
+        _override_libtpu_flags,
+    )
 
     if not _wants_async_all_to_all_flags():
         return
     launcher_flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
-    if {_flag_name(f) for f in launcher_flags} & {_flag_name(f) for f in LIBTPU_FLAGS}:
+    set_by_launcher = {_flag_name(flag) for flag in launcher_flags}
+    if any(_flag_name(flag) in set_by_launcher for flag in ASYNC_ALL_TO_ALL_FLAGS):
         return
-    appended = _override_libtpu_flags(LIBTPU_FLAGS)
+    appended = _override_libtpu_flags(ASYNC_ALL_TO_ALL_FLAGS)
     logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
 
 

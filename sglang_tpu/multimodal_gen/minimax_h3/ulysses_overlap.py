@@ -26,9 +26,9 @@ Runtime patch, tracked debt:
   per part) and the kernel runs exactly as in the full call. Heads are
   independent and the kernel runs each head with the full call's block sizes,
   so the result is bit-identical; only the schedule and data movement change.
-  Async all-to-alls need ``--xla_tpu_enable_async_all_to_all`` (see
-  :data:`LIBTPU_FLAGS`, set by the worker before libtpu loads, only for an H3
-  pipeline with Ulysses > 1 and no ring); without them the layers keep the
+  Async all-to-alls need ``env_override.ASYNC_ALL_TO_ALL_FLAGS``, which
+  ``worker.apply_libtpu_flags`` sets before libtpu loads for the pipelines it
+  lists, with Ulysses > 1 and no ring; without them the layers keep the
   serial path and the first layer built logs a warning.
 - Upstream PR or issue: none.
 - Remove when: torch_tpu schedules the Ulysses exchange asynchronously by
@@ -40,6 +40,7 @@ from __future__ import annotations
 import torch
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang_tpu.env_override import ASYNC_ALL_TO_ALL_FLAGS
 
 logger = init_logger(__name__)
 
@@ -56,24 +57,18 @@ LEAD = 2
 # (kernels/qk_norm_rope.py) plus XLA's strided head gathers.
 FUSED_PACK = True
 
-# libtpu flags the pipeline needs: without them every all-to-all is
-# synchronous and the per-group split only adds launches.
-LIBTPU_FLAGS = (
-    "--xla_tpu_enable_async_all_to_all=true",
-    "--xla_tpu_force_async_all_to_all=true",
-)
-
 _INSTALLED = False
-# Whether LIBTPU_INIT_ARGS enables LIBTPU_FLAGS (read once at install, after
-# the worker set them and libtpu loaded). Without async all-to-alls the
-# per-group exchanges run one after another next to the attention calls, so
-# the pipeline would only add collectives: the layers keep the original path.
+# Whether LIBTPU_INIT_ARGS enables ASYNC_ALL_TO_ALL_FLAGS (read once at
+# install, after the worker set them and libtpu loaded). Without them every
+# all-to-all is synchronous: the per-group exchanges run one after another
+# next to the attention calls, so the pipeline would only add collectives, and
+# the layers keep the original path.
 _ASYNC_ALL_TO_ALL = False
 _warned_no_async = False
 
 
 def async_all_to_all_enabled() -> bool:
-    """Whether LIBTPU_INIT_ARGS sets every flag of :data:`LIBTPU_FLAGS` true
+    """Whether LIBTPU_INIT_ARGS sets every flag of ASYNC_ALL_TO_ALL_FLAGS true
     (the last occurrence of a flag wins, as libtpu parses them)."""
     import os
 
@@ -84,7 +79,7 @@ def async_all_to_all_enabled() -> bool:
     return all(
         values.get(flag.partition("=")[0]) in ("", "true", "1")
         and flag.partition("=")[0] in values
-        for flag in LIBTPU_FLAGS
+        for flag in ASYNC_ALL_TO_ALL_FLAGS
     )
 
 
@@ -298,11 +293,11 @@ def _register_pack_ops(attention) -> None:
             _warned_no_async = True
             logger.warning(
                 "MiniMax-H3 Ulysses head-group pipeline is off: LIBTPU_INIT_ARGS "
-                "does not enable %s (the worker appends them only when the "
-                "server arguments name an H3 pipeline with Ulysses > 1 and no "
-                "ring). Without async all-to-alls the pipeline only adds "
+                "does not enable %s (the worker appends them for this model "
+                "under Ulysses > 1 and no ring, unless the launcher set either "
+                "flag). Without async all-to-alls the pipeline only adds "
                 "collectives, so attention keeps the serial exchange.",
-                " ".join(LIBTPU_FLAGS),
+                " ".join(ASYNC_ALL_TO_ALL_FLAGS),
             )
         return
     if not FUSED_PACK:

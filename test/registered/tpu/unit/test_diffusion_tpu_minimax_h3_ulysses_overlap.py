@@ -34,6 +34,7 @@ from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.env_override import ASYNC_ALL_TO_ALL_FLAGS
 from sglang_tpu.multimodal_gen import tpu_splash_attn, worker
 from sglang_tpu.multimodal_gen.minimax_h3 import ulysses_overlap as overlap
 from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
@@ -43,7 +44,7 @@ register_tpu_ci(est_time=90, suite="stage-a-test-tpu-unit", chips=1)
 
 EPS = 1e-5  # MiniMaxH3DiTArchConfig.qk_norm_eps
 HEADS = 56  # MiniMax-H3 attention heads
-FLAGS_ON = " ".join(overlap.LIBTPU_FLAGS)
+FLAGS_ON = " ".join(ASYNC_ALL_TO_ALL_FLAGS)
 
 
 def _skip_unless_tpu7x(test):
@@ -519,7 +520,7 @@ class TestPipelineGating(CustomTestCase):
     def test_async_flag_parsing(self):
         cases = {
             "": False,
-            overlap.LIBTPU_FLAGS[0]: False,
+            ASYNC_ALL_TO_ALL_FLAGS[0]: False,
             FLAGS_ON: True,
             f"--xla_foo=1 {FLAGS_ON}": True,
             # The last occurrence wins, as libtpu parses them.
@@ -570,7 +571,7 @@ class TestWorkerLibtpuFlags(CustomTestCase):
         # Either flag set by the launcher, to either value, keeps the worker
         # from appending the other: enable=false must not meet force=true.
         for config in (MiniMaxH3PipelineConfig, QwenImage21PipelineConfig):
-            for flag in overlap.LIBTPU_FLAGS:
+            for flag in ASYNC_ALL_TO_ALL_FLAGS:
                 for value in ("false", "true"):
                     user = f"--xla_foo=1 {flag.partition('=')[0]}={value}"
                     with (
