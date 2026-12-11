@@ -3278,7 +3278,7 @@ def fused_moe_full_bridge_and_ffn(
                     and (ep_size * t_local) > (4096 // max(1, topk))
                 )
                 _ep8_8k_rt = (
-                    (ep_size == 8 and t_local in (1024, 2048))
+                    (ep_size == 8 and t_local in (1024, 2048, 4096))
                     or (ep_size == 16 and t_local == 2048)
                 )
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
@@ -5502,7 +5502,7 @@ def fused_moe_full_bridge_and_ffn(
                                         return_rank_cnts=False,
                                         bitonic_stage_a=(
                                             (ep_size == 8 and c_tok_k == 4096)
-                                            or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048))
+                                            or (ep_size == 16 and c_tok_k in (512, 1024, 1536, 2048, 3072))
                                         ),
                                         fast_stage_b=(
                                             ep_size == 16
@@ -5528,8 +5528,8 @@ def fused_moe_full_bridge_and_ffn(
                                     rotate_rs=_rot_ck,
                                     compact_mode=1,
                                     precomputed_compact_keys=ck_k,
-                                    allow_hbm_stream=True,
-                                    allow_ovz_ep8=(ep_size != 8),
+                                    allow_hbm_stream=(c_tok_k >= 8192 or t_local >= 8192),
+                                    allow_ovz_ep8=(ep_size != 8 or c_tok_k >= 8192 or t_local >= 8192),
                                 )
                                 if _has_sentinel and l_act_k is not None:
                                     safe_mc = min(1024, c_tok_k * topk)
