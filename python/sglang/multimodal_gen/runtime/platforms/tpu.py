@@ -176,9 +176,6 @@ class TpuPlatform(Platform):
         _prepare_tpu_env(world_size=_world_size(), resolve_single_host_topology=True)
         import torch_tpu  # noqa: F401
 
-        # Registers the "tpu" dynamo backend that simple_compile_backend names.
-        import torch_tpu._internal.compile  # noqa: F401
-
         # PJRT owns the chiplet binding; local_rank is only a label.
         _patch_set_device_tolerate_mismatch()
 

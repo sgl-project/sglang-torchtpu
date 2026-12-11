@@ -1051,6 +1051,12 @@ _DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 _UNSET_CHUNKED_PREFILL_SIZE = 4096
 
 
+def _dcp_hicache_supported(cfg) -> bool:
+    """HiCache under DCP: TpuDMAHostKVPool pages the sparse MLA target per
+    widened page and an unsharded MTP draft per dcp_size token pages."""
+    return getattr(cfg, "attention_backend", None) == _DCP_SPARSE_MLA_BACKEND
+
+
 def _validate_decode_context_parallel(server_args) -> None:
     """Refuse the server-arg combinations TPU decode context parallelism does
     not implement.
@@ -1121,10 +1127,11 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--decode-context-parallel-size > 1 on TPU (got "
             f"{cfg.disaggregation_mode!r})."
         )
-    if cfg.enable_hierarchical_cache:
+    if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
-            "--enable-hierarchical-cache is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
+            f"on TPU needs --attention-backend {_DCP_SPARSE_MLA_BACKEND}, got "
+            f"{getattr(cfg, 'attention_backend', None)!r}."
         )
     if cfg.dcp_comm_backend != "ag_rs":
         raise ValueError(
@@ -1222,15 +1229,15 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
 
 
 def _validate_speculative_decode_context_parallel(cfg) -> None:
-    """Speculative decoding under DCP: only DFLASH on the experimental spec
-    worker over the sparse MLA backend, behind SGLANG_TPU_DCP_SPEC_VERIFY. Its
-    target verify runs on the sparse MLA DCP forward; the draft runs without
-    DCP (BaseTpuPallasRpaAttnBackend), which batched RPA verify does not do."""
+    """Speculative decoding under DCP: DFLASH and NEXTN/EAGLE (MTP) on the
+    experimental spec worker over the sparse MLA backend, behind
+    SGLANG_TPU_DCP_SPEC_VERIFY. Target verify runs on the sparse MLA DCP
+    forward; the draft runs without DCP."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if (
         cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
-        and cfg.speculative_algorithm == "DFLASH"
+        and cfg.speculative_algorithm in ("DFLASH", "NEXTN", "EAGLE")
         and _experimental_spec_enabled()
         and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
     ):
@@ -1238,7 +1245,7 @@ def _validate_speculative_decode_context_parallel(cfg) -> None:
     raise ValueError(
         "--speculative-algorithm is not supported with "
         "--decode-context-parallel-size > 1 on TPU (got "
-        f"{cfg.speculative_algorithm!r}), except DFLASH on "
+        f"{cfg.speculative_algorithm!r}), except DFLASH / NEXTN / EAGLE on "
         f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
         "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
     )
@@ -1284,6 +1291,14 @@ class TpuSRTPlatform(SRTPlatform):
     # ------------------------------------------------------------------
     # Configuration lifecycle
     # ------------------------------------------------------------------
+
+    def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
+        if server_args.nnodes <= 1:
+            return False
+        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang_tpu.node_normalization import rewrites_host_order
+
+        return rewrites_host_order(resolving_view(server_args))
 
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
@@ -1557,14 +1572,18 @@ class TpuSRTPlatform(SRTPlatform):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
+        if quantization == "compressed-tensors":
+            from sglang_tpu.quantization.moe import TpuCompressedTensorsConfig
+
+            return TpuCompressedTensorsConfig
         if quantization == "modelopt_fp4":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptCompatibleFp4Config,
             )
 
             return TpuModelOptCompatibleFp4Config
         if quantization == "modelopt_mixed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptMixedPrecisionConfig,
             )
 
@@ -2083,6 +2102,9 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
+
+            register_dense_fp8_methods()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():
@@ -2095,6 +2117,11 @@ class TpuSRTPlatform(SRTPlatform):
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
             _register_models()
+            # After the model registry has imported the core models: their own
+            # subclasses of the replaced MoE methods get replacements too.
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:

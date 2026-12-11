@@ -3134,7 +3134,7 @@ def select_experts(
         fold_scale_after_routing = scoring_func not in ("sqrtsoftplus", "sigmoid")
 
         # The JIT route depends on GPU-only topk_sigmoid/topk_softmax imports
-        _can_use_jit_kernel = not (_is_cpu or _is_tpu)
+        _can_use_jit_kernel = not _is_cpu
 
         if _can_use_jit_kernel and (
             scoring_func == "sqrtsoftplus" or scoring_func == "sigmoid"

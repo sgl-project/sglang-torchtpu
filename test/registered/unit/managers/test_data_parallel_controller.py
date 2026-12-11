@@ -494,6 +494,19 @@ class TestHealthCheckScheduler(CustomTestCase):
         ctl.workers[3].send_pyobj.assert_called_once()
         self.assertEqual(ctl.health_round_robin_counter, 0)
 
+    def test_pinned_health_probe_overrides_follow_bootstrap_room(self):
+        # A P/D prefill engine's per-rank probe: routed_dp_rank wins over the
+        # room, which alone would send every probe to DP0.
+        ctl = _make_controller(num_dp_ranks=2)
+        ctl.load_balance_method = LoadBalanceMethod.FOLLOW_BOOTSTRAP_ROOM
+
+        ctl.dispatch_health_check(
+            _req(rid="HEALTH_CHECK_dp1", routed_dp_rank=1, bootstrap_room=0)
+        )
+
+        ctl.workers[1].send_pyobj.assert_called_once()
+        ctl.workers[0].send_pyobj.assert_not_called()
+
 
 class TestFollowBootstrapRoomScheduler(CustomTestCase):
     def test_dispatches_by_bootstrap_room_modulo(self):

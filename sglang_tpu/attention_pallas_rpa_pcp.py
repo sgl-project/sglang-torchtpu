@@ -586,10 +586,8 @@ def build_pcp_ring_op(cp_size: int, *, attn_tp_size: int = 1, mesh=None, kernel=
 
     mesh_axes = pcp_ring_mesh_axes(attn_tp_size)
     if mesh is None:
-        from torch_tpu._internal.pallas import get_pallas_mesh
-
         shape = (cp_size,) if attn_tp_size == 1 else (cp_size, attn_tp_size)
-        mesh = get_pallas_mesh(mesh_axes, shape)
+        mesh = torch.tpu.pallas.get_pallas_mesh(mesh_axes, shape)
     if kernel is None:
         from sglang_tpu.attention.pallas.batched_rpa_pcp.wrapper import (
             ragged_paged_attention_pcp_fused as kernel,

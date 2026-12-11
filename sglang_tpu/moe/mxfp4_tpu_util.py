@@ -419,9 +419,9 @@ def _gmm_padded_intermediate(
     gpt-oss's 2880 pads to 3072 on tpu7x (64 MiB) and to 2944, the next
     multiple of 128, where 2944 fits one tile (128 MiB).
     """
-    from sglang.srt.hardware_backend.tpu.pallas_export import tpu_info_for_cpu_export
-    from sglang.srt.layers.moe.pallas.fused_moe_op import _fuse_act_name
-    from sglang.srt.layers.moe.pallas.gmm_v2 import pad_size_n_to_fewest_tiles
+    from sglang_tpu.moe.pallas.fused_moe_op import _fuse_act_name
+    from sglang_tpu.moe.pallas.gmm_v2 import pad_size_n_to_fewest_tiles
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
     fuse_act = "situ:0:none" if activation == "situ" else _fuse_act_name(activation)
     # JAX runs CPU-only next to TorchTPU; this swaps in the physical TPU's

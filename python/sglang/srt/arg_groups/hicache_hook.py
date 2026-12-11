@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Any
 
 from sglang.srt.arg_groups.model_override_base import (
@@ -82,6 +83,7 @@ def handle_hicache(server_args: Any):
 
     validate_hicache_host_memory_mode(server_args)
     validate_hicache_swa_fraction(server_args)
+    validate_hicache_state_ratio(server_args)
 
     if cfg.disaggregation_decode_host_receive_threshold < 1:
         # The shared host pool must match KV transfer's per-layer buffers.
@@ -155,7 +157,7 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
     draft_supported = supports_hicache_dcp(cfg.speculative_algorithm, cfg)
     if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
-            "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "
+            "HiCache with --dcp-size > 1 only supports DSPARK, DFLASH and NEXTN "
             "speculative decoding, or DSA MTP on ROCm; other draft-model host "
             "pools have no DCP index translation."
         )
@@ -430,6 +432,22 @@ def validate_hicache_swa_fraction(server_args: Any):
         # --hicache-ratio sizes each host pool from its own device pool.
         raise ValueError(
             "--hicache-swa-fraction splits --hicache-size; pass --hicache-size."
+        )
+
+
+def validate_hicache_state_ratio(server_args: Any):
+    cfg = resolving_view(server_args)
+    ratio = cfg.hicache_state_ratio
+    if ratio is None:
+        return
+    if not (math.isfinite(ratio) and ratio > 0):
+        raise ValueError(
+            f"--hicache-state-ratio must be a finite number > 0, got {ratio}."
+        )
+    if cfg.hicache_size > 0:
+        raise ValueError(
+            "--hicache-state-ratio cannot be combined with --hicache-size "
+            "(which splits host memory by device bytes)."
         )
 
 

@@ -19,6 +19,7 @@ thread and returns poll-only future-events, which serve as the acks and feed a
 
 from __future__ import annotations
 
+import functools
 import logging
 from typing import Any, Callable, List, Optional
 
@@ -31,12 +32,14 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
+from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     assert_not_forward_write_target,
     deferred_dma_read,
 )
 from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, CombinedFutureEvent, TransferEvent
+from sglang_tpu.unified_kv_pool import _SharedPagesAllocator
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +88,22 @@ class TpuDMAHybridCacheController(HybridCacheController):
         super().__init__(*args, **kwargs)
         for entry in self.mem_pool_host.entries:
             _check_kv_page_pool(entry.name)
+            if entry.name != PoolName.SWA:
+                continue
+            swa_allocator = getattr(
+                self.mem_pool_device_allocator, "swa_attn_allocator", None
+            )
+            # Both split and unified SWA stacks supply these callbacks. They
+            # only allocate reload destinations, whose DMA metadata stays on CPU.
+            if (
+                type(swa_allocator)
+                in (TpuPagedTokenToKVPoolAllocator, _SharedPagesAllocator)
+                and entry.device_alloc_fn == swa_allocator.alloc
+                and entry.device_free_fn == swa_allocator.free
+            ):
+                entry.device_alloc_fn = functools.partial(
+                    swa_allocator.alloc, return_host=True
+                )
         # The engine gates the whole forward at once (no per-layer device streams).
         # Swap the per-layer LayerDoneCounter for a BatchDoneCounter and
         # re-register it on the device pool wrapper (SWAKVPool holds the
@@ -152,15 +171,51 @@ class TpuDMAHybridCacheController(HybridCacheController):
         priority: Optional[int] = None,
         node_id: int = -1,
         extra_pools: Optional[list[PoolTransfer]] = None,
+        *,
+        device_indices: Optional[torch.Tensor] = None,
+        anchor_indices: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         assert_not_forward_write_target(self.mem_pool_device_allocator)
-        device_indices = super().load(
-            host_indices=host_indices,
-            priority=priority,
-            node_id=node_id,
-            extra_pools=extra_pools,
+        full_allocator = getattr(
+            self.mem_pool_device_allocator,
+            "full_attn_allocator",
+            self.mem_pool_device_allocator,
         )
-        if device_indices is None:
+        allocated_indices = None
+        if (
+            device_indices is None
+            and type(full_allocator)
+            in (TpuPagedTokenToKVPoolAllocator, _SharedPagesAllocator)
+            and (host_indices.numel() == 0 or self.kv_storage is None)
+        ):
+            # Use core's preallocated-destination interface. DMA and derived
+            # sidecars consume these CPU indices without an upload/readback.
+            if host_indices.numel() == 0:
+                device_indices = torch.empty((0,), dtype=torch.int64, device="cpu")
+            else:
+                allocated_indices = full_allocator.alloc(
+                    len(host_indices), return_host=True
+                )
+                if allocated_indices is None:
+                    return None
+                device_indices = allocated_indices
+
+        loaded_indices = None
+        try:
+            loaded_indices = super().load(
+                host_indices=host_indices,
+                priority=priority,
+                node_id=node_id,
+                extra_pools=extra_pools,
+                device_indices=device_indices,
+                anchor_indices=anchor_indices,
+            )
+        finally:
+            # Core treats supplied destinations as caller-owned, so it leaves
+            # their rollback to us. Never free indices supplied by our caller.
+            if loaded_indices is None and allocated_indices is not None:
+                full_allocator.free(allocated_indices)
+        if loaded_indices is None:
             return None
         # Keep every index tensor host-resident (node.value / prefix_indices
         # stay on CPU under the host-resident req_to_token). The tree-owned
@@ -168,7 +223,7 @@ class TpuDMAHybridCacheController(HybridCacheController):
         # _resolve_pool_transfers_allocation, so their device indices are
         # rewritten in place too — the SWA component's commit slices these
         # same tensors.
-        device_indices = device_indices.cpu()
+        device_indices = loaded_indices.cpu()
         queued = self.load_queue[-1]
         queued.device_indices = device_indices
         for transfer in queued.pool_transfers or []:

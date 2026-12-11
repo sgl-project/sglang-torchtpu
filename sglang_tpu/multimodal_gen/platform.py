@@ -108,6 +108,15 @@ class TpuOOTPlatform(TpuPlatform):
             return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
+    def init_backend(self) -> None:
+        super().init_backend()
+        # Diffusion models build srt's MoE layers too (HunyuanImage-3's AR
+        # backbone), and a diffusion worker never runs the srt platform's
+        # init_backend: register the TPU MoE methods here as well.
+        from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+        register_moe_quantization_methods()
+
     @classmethod
     def _init_worker_process(cls) -> None:
         # Before the base class initializes the device, when libtpu reads
@@ -215,6 +224,13 @@ class TpuOOTPlatform(TpuPlatform):
 
             minimax_h3_decode.install(vae)
             minimax_h3_vae_opt.install(vae)
+        # The Wan VAE's full-frame mid-block attention and opt-in decode options
+        # (wan_vae.py), as the CUDA platform's maybe_optimize_wan_vae selects it.
+        wan = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.wanvae")
+        if wan is not None and isinstance(vae, wan.AutoencoderKLWan):
+            from sglang_tpu.multimodal_gen import wan_vae
+
+            wan_vae.install(vae)
         return vae
 
     @classmethod

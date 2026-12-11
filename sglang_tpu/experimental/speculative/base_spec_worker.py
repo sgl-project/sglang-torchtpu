@@ -1681,8 +1681,9 @@ class TpuSpecWorker(BaseSpecWorker):
         mamba_pool = self.target_worker.model_runner.req_to_token_pool.mamba_pool
         assert isinstance(mamba_pool, TpuMambaPool), type(mamba_pool)
         # Radix tracking snapshots boundary checkpoints after each verify.
+        # Under TPU DCP the radix tree's page_size is widened by attn_dcp_size.
         track_grid = (
-            mamba_track_grid(get_schedule().page_size)
+            mamba_track_grid(get_schedule().page_size * get_parallel().attn_dcp_size)
             if get_exec().mamba.enable_mamba_extra_buffer
             and not get_memory().disable_radix_cache
             else None

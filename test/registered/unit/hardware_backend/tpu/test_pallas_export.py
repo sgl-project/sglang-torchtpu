@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import pallas_export
+from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
@@ -48,7 +49,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
             patch("torch_tpu._internal.pallas.jax_op") as register,
         ):
             pp_wave.build_pp_wave(
@@ -97,7 +98,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
             patch("torch_tpu._internal.pallas.jax_op") as register,
         ):
             wave = pp_wave.build_pp_wave(
@@ -123,6 +124,9 @@ class TestPallasExportEnvironment(CustomTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch_tpu"), "requires TorchTPU")
     def test_mesh_builders_use_native_mesh_unchanged(self):
+        import torch
+        import torch_tpu  # noqa: F401
+
         from sglang_tpu import distributed_topk_pallas
         from sglang_tpu.moe.pallas import fused_moe_rs_op
 
@@ -135,14 +139,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             with (
                 self.subTest(axes=axes),
                 patch.dict(os.environ, {"WORLD_SIZE": "8"}),
-                patch.dict(
-                    sys.modules,
-                    {
-                        "torch_tpu._internal.pallas": SimpleNamespace(
-                            get_pallas_mesh=get_mesh
-                        )
-                    },
-                ),
+                patch.object(torch.tpu.pallas, "get_pallas_mesh", get_mesh),
             ):
                 builder.cache_clear()
                 try:
@@ -361,6 +358,80 @@ class TestPallasExportEnvironment(CustomTestCase):
         self.assertEqual(native_keys[2], native_keys[3])
         self.assertNotEqual(native_keys[3], native_keys[4])
         self.assertEqual(len(registered), 3)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("jax") and importlib.util.find_spec("torch_tpu"),
+        "requires JAX and TorchTPU",
+    )
+    def test_export_stats_match_real_exports(self):
+        import jax
+        import torch
+
+        from sglang_tpu import pallas_export_stats, pallas_jax_op
+
+        def add_offset(value: jax.Array, offset: int) -> jax.Array:
+            return value + offset
+
+        def make_op(name):
+            # Built by cpu_export_jax_op, so the static arg's name reaches the
+            # stats from the function's signature.
+            with patch.object(pallas_jax_op.torch.library, "custom_op") as custom_op:
+                pallas_jax_op.cpu_export_jax_op(name, add_offset)
+            return custom_op.call_args.args[1]
+
+        enter_scope(
+            self, tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.override(4)
+        )
+        pallas_export_stats.reset_export_stats()
+        self.addCleanup(pallas_export_stats.reset_export_stats)
+        logger_name = pallas_export_stats.logger.name
+        registered = set()
+        value = torch.ones((8, 128), dtype=torch.float32)
+        native = pallas_jax_op.pallas_impl.tpu_torch_pallas
+        per_layer = make_op("sglang_tpu_test::per_layer_offset")
+        bounded = make_op("sglang_tpu_test::bounded_offset")
+        with (
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+            patch.object(pallas_jax_op, "_torch_placeholder", return_value=value),
+            patch.object(
+                native,
+                "lookup_custom_kernel",
+                side_effect=lambda name, key: (name, key) in registered,
+            ),
+            patch.object(
+                native,
+                "register_custom_kernel",
+                side_effect=lambda name, key, **_: registered.add((name, key)),
+            ),
+            patch.object(native, "call_custom_kernel", return_value=[value]),
+            patch.object(
+                per_layer, "exported", wraps=per_layer.exported
+            ) as per_layer_export,
+            patch.object(bounded, "exported", wraps=bounded.exported) as bounded_export,
+        ):
+            # A layer-derived static: one export per layer, then hits.
+            with self.assertLogs(logger_name, level="WARNING") as logs:
+                for _ in range(2):
+                    for layer_index in range(6):
+                        per_layer(value, layer_index)
+            # A bounded schedule ID: the true variant count, then hits.
+            with self.assertNoLogs(logger_name, level="WARNING"):
+                for layer_index in range(6):
+                    bounded(value, layer_index % 2)
+
+        per_layer_stats = pallas_export_stats.get_export_stats(per_layer.name)
+        self.assertEqual((per_layer_stats.misses, per_layer_stats.hits), (6, 6))
+        self.assertEqual(per_layer_export.call_count, per_layer_stats.misses)
+        self.assertEqual(per_layer_stats.varying_static_args, {"offset": 6})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("offset=5", logs.output[0])
+
+        bounded_stats = pallas_export_stats.get_export_stats(bounded.name)
+        self.assertEqual((bounded_stats.misses, bounded_stats.hits), (2, 4))
+        self.assertEqual(bounded_export.call_count, bounded_stats.misses)
+        self.assertEqual(bounded_stats.varying_static_args, {"offset": 2})
 
     @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
     def test_cpu_export_context_reports_and_restores_tpu_target(self):

@@ -5,16 +5,20 @@ maybe_compile with PlatformCapabilities.eager_helpers. Runs without TPU hardware
 
 import ast
 import copy
+import importlib
 import os
 import pickle
 import re
 import sys
+import tempfile
 import textwrap
 import types
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import msgspec
+import torch
 
 import sglang.srt.platforms as platforms_module
 from sglang.srt.compilation import helper_compile
@@ -98,6 +102,89 @@ def _subclasses_bypassing_replacements(package):
             if in_package and not issubclass(cls, replacement):
                 found.append(f"{cls.__module__}.{cls.__qualname__}")
     return found
+
+
+def _classes_deriving_from(names, root, package):
+    """``{module.Class: module}`` for classes in ``package`` under ``root`` whose bases
+    name one of ``names``, directly or through another such class (static, no imports).
+
+    A base imported under another name (``import ... as Alias``) counts as the
+    imported name.
+    """
+    sources = {}
+    for path in Path(root, *package.split(".")).rglob("*.py"):
+        parts = path.relative_to(root).with_suffix("").parts
+        module = ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
+        sources[module] = path.read_text(encoding="utf-8")
+    names, found = set(names), {}
+    grew = True
+    while grew:
+        grew = False
+        for module, text in sources.items():
+            if not any(name in text for name in names):
+                continue
+            tree = ast.parse(text)
+            aliases = {
+                alias.asname: alias.name.rpartition(".")[2]
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.Import, ast.ImportFrom))
+                for alias in node.names
+                if alias.asname
+            }
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ClassDef):
+                    continue
+                bases = set()
+                for base in node.bases:
+                    name = base.id if isinstance(base, ast.Name) else None
+                    name = getattr(base, "attr", name)
+                    bases.add(aliases.get(name, name))
+                qualname = f"{module}.{node.name}"
+                if bases & names and qualname not in found:
+                    found[qualname] = module
+                    grew |= node.name not in names
+                    names.add(node.name)
+    return found
+
+
+# The registrations TpuSRTPlatform.init_backend() runs.
+_TPU_REPLACEMENT_REGISTRATIONS = (
+    "sglang_tpu.quantization.dense_fp8:register_dense_fp8_methods",
+    "sglang_tpu.quantization.moe:register_moe_quantization_methods",
+)
+
+# Core classes the scan finds that need no replacement of their own: TPU never
+# builds them, no TPU branch of the base applied to them, or their base only
+# shares a replaced base's name (the scan matches names).
+_CORE_SUBCLASSES_NOT_BUILT_ON_TPU = {
+    "sglang.multimodal_gen.runtime.layers.quantization.flux3_prims_ts.Flux3Fp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.fp8.BlockActivationFp8LinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8.ComfyMXFP8LinearMethod": (
+        "MXFP8 only; every TPU branch Fp8LinearMethod had skipped MXFP8"
+    ),
+    "sglang.multimodal_gen.runtime.layers.quantization.mxfp8_online.MXFP8OnlineLinearMethod": (
+        "derives from the diffusion runtime's own Fp8LinearMethod, not the replaced one"
+    ),
+    "sglang.srt.hardware_backend.npu.quantization.block_fp8_moe.NPUBlockFp8MoEMethod": (
+        "built only by the NPU quantization configs"
+    ),
+    "sglang.srt.hardware_backend.npu.quantization.online_moe_methods.NPUMXFP8OnlineMoEMethod": (
+        "built only by the NPU quantization configs"
+    ),
+    "sglang.srt.hardware_backend.npu.quantization.online_moe_methods.NPUW4A8MXFP4OnlineMoEMethod": (
+        "built only by the NPU quantization configs"
+    ),
+    "sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_wNa16_moe.CompressedTensorsWNA16TritonMoE": (
+        "TpuCompressedTensorsConfig selects only the Pallas W4A16 scheme"
+    ),
+    "sglang.srt.models.inkling_common.dense_mlp._InklingUnquantizedFusedMoEMethod": (
+        "Inkling's shared-expert MLP runs only Triton kernels"
+    ),
+}
 
 
 def _fp8_block_config():
@@ -636,12 +723,31 @@ class TestExactClassChecks(CustomTestCase):
         self.assertEqual(unexpected, [])
 
 
+class TestFp8BlockScaleShapeHook(CustomTestCase):
+    def test_a_subclass_sets_the_block_scale_shape(self):
+        class _FixedScaleShape(Fp8LinearMethod):
+            @staticmethod
+            def _block_scale_shape(layer, **shape):
+                return (5, 3)
+
+        def scale_shape(method_cls):
+            layer = torch.nn.Module()
+            layer.tp_group = None
+            method_cls(_fp8_block_config()).create_weights(
+                layer, 256, [256], 256, 256, torch.bfloat16, weight_loader=None
+            )
+            return tuple(layer.weight_scale_inv.shape)
+
+        # The default keeps the ceil-division geometry: one scale per 128x128 block.
+        self.assertEqual(scale_shape(Fp8LinearMethod), (2, 2))
+        self.assertEqual(scale_shape(_FixedScaleShape), (5, 3))
+
+
 class TestPluginSubclassesFollowReplacements(CustomTestCase):
     """A plugin subclass of a replaced base must derive from the replacement.
 
-    A layer that registers replacements adds a case here that runs its
-    registration, imports its subclasses of the replaced bases and expects
-    ``_subclasses_bypassing_replacements("sglang_tpu")`` to be empty.
+    A layer that registers replacements adds its registration to
+    ``_TPU_REPLACEMENT_REGISTRATIONS``; the live case below then covers it.
     """
 
     def setUp(self):
@@ -656,6 +762,65 @@ class TestPluginSubclassesFollowReplacements(CustomTestCase):
             ["fake_plugin.models.Stray"],
         )
         self.assertTrue(issubclass(followed, _Oot) and not issubclass(stray, _Oot))
+
+    def test_scan_follows_aliases_and_derived_classes(self):
+        """The static scan finds a subclass declared through an import alias."""
+        with tempfile.TemporaryDirectory() as root:
+            package = Path(root, "fakecore", "models")
+            package.mkdir(parents=True)
+            (package / "aliased.py").write_text(
+                "import sglang.srt.layers.quantization.fp8 as fp8_mod\n"
+                "from sglang.srt.layers.quantization.unquant import (\n"
+                "    UnquantizedFusedMoEMethod as _Base,\n"
+                ")\n\n\n"
+                "class Hidden(_Base):\n    pass\n\n\n"
+                "class Derived(Hidden):\n    pass\n\n\n"
+                "class ViaModule(fp8_mod.Fp8MoEMethod):\n    pass\n"
+            )
+            found = _classes_deriving_from(
+                {"UnquantizedFusedMoEMethod", "Fp8MoEMethod"}, root, "fakecore"
+            )
+        self.assertEqual(
+            sorted(found),
+            [
+                "fakecore.models.aliased.Derived",
+                "fakecore.models.aliased.Hidden",
+                "fakecore.models.aliased.ViaModule",
+            ],
+        )
+
+    def test_tpu_registrations_reach_every_subclass_of_a_replaced_base(self):
+        for registration in _TPU_REPLACEMENT_REGISTRATIONS:
+            module, name = registration.split(":")
+            getattr(importlib.import_module(module), name)()
+        replaced = oot_classes._OOT_REPLACEMENTS
+        names = {base.__name__ for base in replaced}
+
+        # Import every plugin module that subclasses a replaced base, so the
+        # runtime walk sees it, then require each to derive from the replacement.
+        plugin = _classes_deriving_from(names, _REPO_ROOT, "sglang_tpu")
+        for module in sorted(set(plugin.values())):
+            importlib.import_module(module)
+        self.assertEqual(_subclasses_bypassing_replacements("sglang_tpu"), [])
+
+        # A core subclass cannot derive from a plugin class: it needs a
+        # replacement of its own, which must extend its base's replacement.
+        core = _classes_deriving_from(
+            names, os.path.join(_REPO_ROOT, "python"), "sglang"
+        )
+        registered = {f"{base.__module__}.{base.__qualname__}" for base in replaced}
+        self.assertEqual(
+            sorted(set(core) - registered - set(_CORE_SUBCLASSES_NOT_BUILT_ON_TPU)),
+            [],
+        )
+        self.assertEqual(sorted(set(_CORE_SUBCLASSES_NOT_BUILT_ON_TPU) - set(core)), [])
+        for base, replacement in replaced.items():
+            for parent in base.__mro__[1:]:
+                if parent in replaced:
+                    self.assertTrue(
+                        issubclass(replacement, replaced[parent]),
+                        f"{replacement.__name__} must extend {replaced[parent].__name__}",
+                    )
 
 
 class _EagerHelperPlatform(SRTPlatform):

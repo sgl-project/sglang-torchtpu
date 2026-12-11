@@ -3320,6 +3320,28 @@ class TestHiCacheArgs(CustomTestCase):
                     with self.assertRaisesRegex(ValueError, error):
                         handle_hicache(args)
 
+    def test_hicache_state_ratio_validation(self):
+        """--hicache-state-ratio must be finite > 0 and cannot combine with --hicache-size."""
+        for ratio, size, error in (
+            (3.5, 0, None),
+            (0.0, 0, "finite number > 0"),
+            (-1.0, 0, "finite number > 0"),
+            (float("nan"), 0, "finite number > 0"),
+            (float("inf"), 0, "finite number > 0"),
+            (3.5, 56, "cannot be combined with --hicache-size"),
+        ):
+            with self.subTest(ratio=ratio, size=size):
+                args = self._make_args(
+                    enable_hierarchical_cache=True,
+                    hicache_size=size,
+                    hicache_state_ratio=ratio,
+                )
+                if error is None:
+                    handle_hicache(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_hicache(args)
+
     def _make_args(self, **overrides) -> ServerArgs:
         # Not resolved: a dummy model path takes the pipeline's early return,
         # so `_handle_hicache` would never run. Its one prerequisite (the
