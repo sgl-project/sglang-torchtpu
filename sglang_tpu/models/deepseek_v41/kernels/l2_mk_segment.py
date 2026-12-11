@@ -27,14 +27,17 @@ Inside the call:
     all-gathers depend on every rank's partials), so no pad is overwritten early.
   * Layers run in a traced loop (`mk_layer_loop`, default on): the code is one layer body whatever L is (F-0008 IMEM
     overlay). Per-layer weights stay separate HBM operands; DMA sources are picked per layer by pl.when.
-  * Every large weight but the mix weights overlays the 3-slot expert ring (u32 views, no dedicated VMEM) by phase:
+  * Every large weight but the mix weights overlays the 3-slot expert ring (u32 views) by phase:
         slot 0: wqkv_a K-half 0 -> wo_a              -> experts      B-part: router weight
         slot 1: wqkv_a K-half 1 -> wo_b              -> experts      B-part: router weight (rest)
         slot 2: wq_b            -> shared w13        -> experts      B-part: shared w2
-    and the K-9 / K-10 mix weights share one 5 MiB buffer. The first column (K-9 / qb / router / shared w2 weights) of
-    layer l+1 is issued right after layer l's expert loop, under its y all-gather (`mk_prefetch`, rung 2's cross-layer
-    prefetch; layer 0 and mk_prefetch=0 issue it at layer start, in the order it is consumed); the second column as
-    soon as the first is consumed, so it lands under K-9 / qb / attention.
+    and the K-9 / K-10 mix weights share one 5 MiB buffer. The shared w13 rows are 576 u32 lanes: lanes 0-511 go to
+    slot 2 and the last 64 to a 0.6 MiB buffer, as Mosaic refuses a DMA slice of a ring slot not 128-lane aligned. The
+    first column
+    (K-9 / qb / router / shared w2 weights) of layer l+1 is issued right after layer l's expert loop, under its y
+    all-gather (`mk_prefetch`, rung 2's cross-layer prefetch; layer 0 and mk_prefetch=0 issue it at layer start, in
+    the order it is consumed); the second column as soon as the first is consumed, so it lands under K-9 / qb /
+    attention.
   * Attention is csa2's math on the high-level MXU API: one Mosaic kernel cannot mix csa2's low-level MXU ops with the
     jnp.dot the rest of the layer uses (F-0183). Per request: the 4-page SWA window (masked to the causal window, this
     step's kv rows overlaid from VMEM with `swa_overlay`), one [48, 512] x [256, 512]^T QK; per row the packed FP8 records
@@ -89,6 +92,7 @@ RENORM_EPS = 1e-20
 SWIGLU_LIMIT = 10.0
 HC_POST_MULT = 2.0
 LANE = 128
+SH13_MAIN = 2 * SHARED_LOCAL // LANE * LANE  # 512: the 128-lane-aligned part of a shared w13 row in ring slot 2
 CH = HIDDEN // LANE  # 40 lane chunks per hidden row: a y owner block is [Rc * 40, 128] f32 (row-packed)
 NORM_COLS = 256  # the production seam's collapse_columns
 QA_CHUNK = 256  # qa_chain.CHUNK_N
@@ -232,7 +236,9 @@ def _scratch(d):
         ("qy", V((g, QA_N), bf16)),
         ("qlr", V((g, Q_RANK), bf16)),
         ("kvr", V((g, KV_DIM), bf16)),
-        ("q3", V((g * HEADS_LOCAL, HEAD_DIM), f32)),  # RoPE'd q, then in place the attention output: row 8t + h
+        # RoPE'd q, then in place the attention output: row 8t + h, as HEAD_DIM / 128 lane blocks (Mosaic's strided
+        # sublane stores / loads need a 128-lane base memref)
+        ("q3", V((HEAD_DIM // LANE, g * HEADS_LOCAL, LANE), f32)),
         ("swin", V((2, SWA_PAGES, SWA_PAGE, HEAD_DIM), bf16)),  # SWA window per tile, 2 banks
         ("rec", V((REC_BUFS, MAX_SELECTED, LANE), i32)),  # one row's gathered records
         ("dec", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # the row's records unpacked (keys x dims)
@@ -266,6 +272,9 @@ def _scratch(d):
         ("s1r", V((d["slots"], rd["s1_rows"], 2 * rd["ring_half"]), f32)),
         ("s2r", V((d["slots"], rd["s2_rows"], HIDDEN), f32)),
         ("mixb", V((WIDTH // 2 // MIX_CHUNKS, MIX_CHUNKS * LANE), u32)),  # K-9 then K-10 mix weight, 16 x [640, 128]
+        # TP8 shared-expert w13 K halves (u32 [640, 576] each): lanes 0-511 go to ring slot 2, the last 64 here, because
+        # a 576-lane DMA slice of the 128-lane-tiled ring is not tile-aligned (Mosaic refuses it)
+        ("shw13t", V((2, HIDDEN // 2 // 4, 2 * SHARED_LOCAL - SH13_MAIN), u32)),
         ("acc", V((tp, HIDDEN), f32)),
         ("sh_o", V((tp, HIDDEN), f32)),
         ("stA", V((4, blk, LANE), f32)),
@@ -444,9 +453,34 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 for li in range(n_layers):
                     pl.when(lx == li)(functools.partial(fn, li))
 
+        def slab_row(lx, cols):
+            """[1, n] f32: slab row slab_offset + lx at lanes `cols`. A traced lx (the layer loop) reads the rows' 8-row
+            tile and picks the row in registers (exact): Mosaic has no dynamic load at an unaligned sublane."""
+            if isinstance(lx, int):
+                return slab[pl.ds(slab_offset + lx, 1), cols]
+            rows = slab.shape[0]
+            if rows <= 8:
+                block, row = slab[:, cols], slab_offset + lx
+            else:
+                assert rows % 8 == 0, f"traced layer loop: slab rows {rows} must be <= 8 or a multiple of 8"
+                base = pl.multiple_of((slab_offset + lx) // 8 * 8, 8)
+                block, row = slab[pl.ds(base, 8), cols], slab_offset + lx - base
+            pick = jax.lax.broadcasted_iota(i32, block.shape, 0) == row
+            return jnp.max(jnp.where(pick, block, -jnp.inf), axis=0, keepdims=True)
+
+        class _Row:
+            """A slab row value read as ref[...] (qa_chain._finish reads its norm weights that way)."""
+
+            def __init__(self, v):
+                self.v = v
+
+            def __getitem__(self, idx):
+                assert idx is Ellipsis
+                return self.v
+
         def small(lx, name, lanes=None):
             off, n = SMALL_LAYOUT[name]
-            return slab.at[pl.ds(slab_offset + lx, 1), pl.ds(off, n if lanes is None else lanes)]
+            return _Row(slab_row(lx, pl.ds(off, n if lanes is None else lanes)))
 
         def small_col(lx, name, n):
             """[n, 1] column of a short slab entry ([1, 128] row, transposed)."""
@@ -483,8 +517,14 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                                          R["sem_sh"].at[0])  # fmt: skip
 
         def cp_shw13(li, h):
-            src = u32v(big("sh_w13", li)).at[pl.ds(h * 640, 640), :]
-            return pltpu.make_async_copy(src, w1r.at[2, :, pl.ds(h * 640, 2 * SHARED_LOCAL)], R["sem_sh"].at[1 + h])
+            """K half h: its first SH13_MAIN lanes into ring slot 2 at lane h * 640, the tail into shw13t[h]."""
+            src = u32v(big("sh_w13", li)).at[pl.ds(h * 640, 640)]
+            tail = 2 * SHARED_LOCAL - SH13_MAIN
+            return [
+                pltpu.make_async_copy(src.at[:, pl.ds(0, SH13_MAIN)], w1r.at[2, :, pl.ds(h * 640, SH13_MAIN)],
+                                      R["sem_sh"].at[1 + h]),
+                pltpu.make_async_copy(src.at[:, pl.ds(SH13_MAIN, tail)], R["shw13t"].at[h], R["sem_sh"].at[1 + h]),
+            ]  # fmt: skip
 
         def cp_woa(li, k):
             src = u32v(big("wo_a", li)).at[pl.ds(k * LANE, LANE), :]
@@ -616,7 +656,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             off, _ = SMALL_LAYOUT[norm_name]
             for cb in range(HIDDEN // NORM_COLS):
                 cs = pl.ds(cb * NORM_COLS, NORM_COLS)
-                w = slab[pl.ds(slab_offset + lx, 1), pl.ds(off + cb * NORM_COLS, NORM_COLS)]
+                w = slab_row(lx, pl.ds(off + cb * NORM_COLS, NORM_COLS))
                 val[:, cs] = (val[:, cs].astype(f32) * inv * w).astype(bf16)
 
         def fp8_rows(x):
@@ -624,18 +664,26 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             xsc = jnp.maximum(jnp.max(jnp.abs(x), axis=1, keepdims=True) / FP8_MAX, 1e-12)
             return (x / xsc).astype(fp8).astype(bf16), xsc
 
+        def blocks_load(src, rows):
+            """[n, 512] value of rows `rows` of a lane-blocked [4, n_rows, 128] ref."""
+            return jnp.concatenate([src[j, rows, :] for j in range(src.shape[0])], axis=1)
+
+        def blocks_store(dst, rows, v):
+            for j in range(dst.shape[0]):
+                dst[j, rows, :] = v[:, j * LANE : (j + 1) * LANE]
+
         def heads_store(dst, h, v):
-            """dst[8t + h] = v[t] for t < g (token-major [g * 8, 512] ref)."""
+            """dst[8t + h] = v[t] for t < g (token-major [g * 8, 512] rows of a lane-blocked ref)."""
             if strided:
-                dst[pl.ds(h, g, stride=HEADS_LOCAL), :] = v
+                blocks_store(dst, pl.ds(h, g, stride=HEADS_LOCAL), v)
             else:
                 for r in range(g):
-                    dst[pl.ds(r * HEADS_LOCAL + h, 1), :] = v[r : r + 1]
+                    blocks_store(dst, pl.ds(r * HEADS_LOCAL + h, 1), v[r : r + 1])
 
         def heads_load(src, h):
             if strided:
-                return src[pl.ds(h, g, stride=HEADS_LOCAL), :]
-            return jnp.concatenate([src[pl.ds(r * HEADS_LOCAL + h, 1), :] for r in range(g)], axis=0)
+                return blocks_load(src, pl.ds(h, g, stride=HEADS_LOCAL))
+            return jnp.concatenate([blocks_load(src, pl.ds(r * HEADS_LOCAL + h, 1)) for r in range(g)], axis=0)
 
         # ================================================================ entry
         for k in range(1, WORLD):
@@ -657,7 +705,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         gl[:, pl.ds(0, R["gin"].shape[-1])] = R["gin"][...]  # [24, t], or a previous call's raw [24, 128]
         if g > t:  # padding tokens: no tile writes them, the o-proj reads them
             for name in ("q3",):
-                R[name][pl.ds(t * HEADS_LOCAL, (g - t) * HEADS_LOCAL), :] = jnp.zeros(((g - t) * HEADS_LOCAL, HEAD_DIM), f32)
+                blocks_store(R[name], pl.ds(t * HEADS_LOCAL, (g - t) * HEADS_LOCAL),
+                             jnp.zeros(((g - t) * HEADS_LOCAL, HEAD_DIM), f32))  # fmt: skip
         for i, cp in enumerate(stage_in):
             cp.wait()
             if i < n_first:
@@ -712,7 +761,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     part = jax.lax.dot_general(x_q[:, s * half : (s + 1) * half], w, (((1,), (0,)), ((), ())),
                                                preferred_element_type=f32)  # fmt: skip
                     acc = part if acc is None else acc + part
-                qs = slab[pl.ds(slab_offset + lx, 1), pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK)]
+                qs = slab_row(lx, pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK))
                 R["qy"][:, cols] = (acc * x_scale * qs).astype(bf16)
             issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
             _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
@@ -737,12 +786,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             off, _ = SMALL_LAYOUT["wq_b_s"]
             for h in range(HEADS_LOCAL):
                 w = pltpu.bitcast(w1r[2, pl.ds((h // 4) * 320, 320), pl.ds((h % 4) * HEAD_DIM, HEAD_DIM)], fp8)
-                qs = slab[pl.ds(slab_offset + lx, 1), pl.ds(off + h * HEAD_DIM, HEAD_DIM)]
+                qs = slab_row(lx, pl.ds(off + h * HEAD_DIM, HEAD_DIM))
                 qh = _bf16r(jnp.dot(xq, w, preferred_element_type=f32) * xsc * qs)
                 tail = qh[:, HEAD_DIM - LANE :]
                 rot = _bf16r(tail * cos + _rotate_gptj(tail) * sin)
                 heads_store(R["q3"], h, jnp.concatenate([qh[:, : HEAD_DIM - LANE], rot], axis=1))
-            issue(lx, lambda li: [cp_shw13(li, h) for h in range(2)])
+            issue(lx, lambda li: [cp for h in range(2) for cp in cp_shw13(li, h)])
 
         def unpack_records(buf):
             """csa2 main_unpack of one row: byte g of word w at record k -> dec[k, g * 128 + w] (FP8)."""
@@ -784,7 +833,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     over = jnp.dot(hit.astype(bf16), R["kvr"][...], preferred_element_type=f32).astype(bf16)
                     win = jnp.where(jnp.any(hit, axis=1, keepdims=True), over, win)
                 rows8 = ROWS_PER_REQUEST * HEADS_LOCAL
-                qblk = R["q3"][pl.ds(pl.multiple_of(k * rows8, 8), rows8), :].astype(bf16)
+                qblk = blocks_load(R["q3"], pl.ds(pl.multiple_of(k * rows8, 8), rows8)).astype(bf16)
                 s_swa = jax.lax.dot_general(qblk, win, (((1,), (1,)), ((), ())), preferred_element_type=f32)
                 key_lane = anchor + jax.lax.broadcasted_iota(i32, (1, SWA_KEYS), 1)
                 key512 = jax.lax.broadcasted_iota(i32, (1, MAX_SELECTED), 1)
@@ -804,7 +853,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     hi = jnp.minimum(right, pos_i + 1)
                     s_i = s_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]
                     s_i = jnp.where((key_lane >= lo) & (key_lane < hi), s_i * scale2, -jnp.inf)
-                    q_i = R["q3"][pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL), :]
+                    q_i = blocks_load(R["q3"], pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL))
                     q_i = jnp.concatenate([q_i, jnp.zeros_like(q_i)], axis=0).astype(bf16)  # 16 rows, csa2's mxu_heads
                     dec = R["dec"][...]
                     s_m = jax.lax.dot_general(q_i, dec, (((1,), (1,)), ((), ())), preferred_element_type=f32)
@@ -842,7 +891,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     out = jnp.concatenate([out[:, : HEAD_DIM - LANE], rotated], axis=1)
                     valid = uniform & (row < sc("st", nt))
                     out = jnp.where(valid, _bf16r(out), 0.0)
-                    R["q3"][pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL), :] = out  # in place: tile k's q is read
+                    blocks_store(R["q3"], pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL), out)  # in place: tile k's q is read
                 return carry
 
             jax.lax.fori_loop(0, nt, tile, 0)
@@ -884,7 +933,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 cp_wob(0, j).wait()
                 w = pltpu.bitcast(w1r[1, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)], fp8)
                 p = jnp.dot(oaq, w, preferred_element_type=f32)
-                ws = slab[pl.ds(slab_offset + lx, 1), pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK)]
+                ws = slab_row(lx, pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK))
                 part_g[...] = (p * xs2 * ws).astype(bf16)
                 if k == 0:
                     rs_pad[0] = part_g[pl.ds(0, t), :]
@@ -962,13 +1011,14 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             has_next = next_layer < n_layers
             xs = R["xs"]
             xs[...] = val[pl.ds(0, tp), :]
-            # ---- shared expert (before the slabs: its weights sit in ring slot 2)
-            wait([cp_shw13(0, h) for h in range(2)] + [cp_shw2(0)])
+            # ---- shared expert (before the slabs: its w2 sits in ring slot 2, w13 in shw13)
+            wait([cp for h in range(2) for cp in cp_shw13(0, h)] + [cp_shw2(0)])
             xf = xs[...].astype(f32)
             xq, xsc = fp8_rows(xf)
             gu = None
             for h in range(2):
-                w = pltpu.bitcast(w1r[2, :, pl.ds(h * 640, 2 * SHARED_LOCAL)], fp8)
+                w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], R["shw13t"][h]], axis=1)  # [640, 576]
+                w = pltpu.bitcast(w, fp8)
                 part = jnp.dot(xq[:, h * 2560 : (h + 1) * 2560], w, preferred_element_type=f32)
                 gu = part if gu is None else gu + part
             gu = _bf16r(gu * xsc * small(lx, "sh_s13")[...])
@@ -1279,7 +1329,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
             def tap(name, src):
                 if name in taps:
-                    R[f"tap_{name}"][...] = src[...]
+                    if len(src.shape) == 3:  # lane-blocked q3
+                        R[f"tap_{name}"][...] = blocks_load(src, pl.ds(0, src.shape[1]))
+                    else:
+                        R[f"tap_{name}"][...] = src[...]
 
             start_attention_dmas(lx)
             if enter_residual:
