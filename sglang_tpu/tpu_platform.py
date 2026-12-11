@@ -1569,6 +1569,12 @@ class TpuSRTPlatform(SRTPlatform):
 
         return TpuGraphRunner
 
+    def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
+        # Lazy: the selection imports spec_info, which loads after the platform.
+        from sglang_tpu.experimental.speculative import worker_selection
+
+        return worker_selection.select_spec_worker_cls(algorithm)
+
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
