@@ -307,7 +307,8 @@ def supports_pd_decode_radix_cache(name: str | None, config) -> bool:
 
 
 def supports_hicache_dcp(name: str | None, config) -> bool:
-    if name in (None, "DSPARK", "DFLASH"):
+    # NEXTN: TpuDMAHostKVPool pages an unsharded MTP draft per token page.
+    if name in (None, "DSPARK", "DFLASH", "NEXTN"):
         return True
     plugin = get_spec(name)
     return plugin is not None and plugin.supports_hicache_dcp(config)

@@ -35,6 +35,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.multimodal_gen import hunyuan_image3, worker
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+from sglang_tpu.quantization.moe import TpuUnquantizedFusedMoEMethod
 
 register_tpu_ci(est_time=120, suite="nightly-tpu-4-v7", nightly=True)
 
@@ -167,10 +168,13 @@ def _load(block, w):
 
 def _block(device, dtype, w):
     """A loaded sparse MoE block, built as the pipeline builds the backbone."""
+    platform = TpuOOTPlatform()
+    # What the diffusion worker runs first: it makes srt build the TPU MoE method.
+    platform.init_backend()
     with set_default_torch_dtype(dtype), torch.device(device):
         block = dit.HunYuanSparseMoeBlock(_moe_config(), layer_id=0)
     _load(block, w)
-    with patch.object(dit, "current_platform", TpuOOTPlatform()):
+    with patch.object(dit, "current_platform", platform):
         dit.HunyuanImage3ForCausalMM.post_load_weights(_Holder(block))
     return block
 
@@ -416,11 +420,12 @@ class TestPostLoad(CustomTestCase):
 
 class TestExpertLayout(CustomTestCase):
     def test_post_load_moves_experts_to_the_fused_moe_layout(self):
-        # On a TPU build srt's unquantized MoE method keeps the experts in the
+        # On TPU the plugin's unquantized MoE method keeps the experts in the
         # Pallas kernel's (experts, in, out) layout after its post-load step.
         _init_parallel_state()
         w = _weights()
         experts = _block("cpu", torch.float32, w).experts
+        self.assertIsInstance(experts.quant_method, TpuUnquantizedFusedMoEMethod)
         self.assertEqual(experts.w13_weight.shape, (EXPERTS, HIDDEN, 2 * MOE_WIDTH))
         self.assertEqual(experts.w2_weight.shape, (EXPERTS, MOE_WIDTH, HIDDEN))
         for e in range(EXPERTS):

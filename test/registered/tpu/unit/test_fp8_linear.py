@@ -4,11 +4,12 @@ from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
 
+import importlib.util
 import unittest
 
 import torch
+from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.fp8_utils import block_quant_dequant
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
@@ -24,6 +25,10 @@ from sglang_tpu.fp8_linear import (
 )
 from sglang_tpu.fp8_moe import (
     _requantize_tpu_fp8_moe_block_to_channelwise,
+)
+from sglang_tpu.quantization.dense_fp8 import (
+    TpuCompressedTensorsW8A8Fp8,
+    TpuDenseFp8LinearMethod,
 )
 
 _SMALL_M_KERNEL = tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL
@@ -186,7 +191,7 @@ class TestTpuFp8Linear(CustomTestCase):
         )
         layer.input_scale = None
 
-        method = Fp8LinearMethod(_FakeBlockFp8Config())
+        method = TpuDenseFp8LinearMethod(_FakeBlockFp8Config())
         method.process_weights_after_loading(layer)
 
         self.assertEqual(layer.weight.shape, (out_size, in_size))
@@ -467,6 +472,82 @@ class TestTpuFp8Linear(CustomTestCase):
             .to(torch.float8_e4m3fn)
         )
         return weight_q, scale
+
+
+_FP8_MAX = torch.finfo(torch.float8_e4m3fn).max
+
+
+def _act_quant_reference(x, weight, act_group):
+    """``x @ weight.T`` with ``x`` FP8-quantized per row in groups of ``act_group`` columns."""
+    groups = x.float().reshape(x.shape[0], -1, act_group)
+    scale = (groups.abs().amax(dim=-1, keepdim=True) / _FP8_MAX).clamp(min=1e-12)
+    x_q = (groups / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+    return (x_q.float() * scale).reshape(x.shape) @ weight.t()
+
+
+@unittest.skipUnless(importlib.util.find_spec("torch_tpu"), "requires torch_tpu")
+class TestTpuCompressedTensorsW8A8Fp8(CustomTestCase):
+    """The plugin CT W8A8-FP8 scheme on synthetic checkpoints, against a dequantized reference."""
+
+    N = K = 256
+    BLOCK = 128
+
+    def _load(self, strategy, weight_fp8, scale, runtime):
+        block = [self.BLOCK] * 2 if strategy == QuantizationStrategy.BLOCK else None
+        scheme = TpuCompressedTensorsW8A8Fp8(
+            QuantizationArgs(strategy=strategy, block_structure=block), False
+        )
+        layer = torch.nn.Module()
+        layer.tp_group = None
+        scheme.create_weights(
+            layer, self.K, [self.N], self.K, self.N, torch.bfloat16, None
+        )
+        layer.weight.data.copy_(weight_fp8)
+        layer.weight_scale.data.copy_(scale)
+        layer.to("tpu")
+        with get_context().override_server_args(tpu_fp8_runtime=runtime):
+            scheme.process_weights_after_loading(layer)
+        return scheme, layer
+
+    def _check_apply(self, scheme, layer, dequant, act_group):
+        x = torch.randn(3, self.K, dtype=torch.bfloat16)
+        out = scheme.apply_weights(layer, x.to("tpu"))
+        into = torch.empty(3, self.N, dtype=torch.bfloat16, device="tpu")
+        self.assertIs(scheme.apply_weights_into(layer, x.to("tpu"), into), into)
+
+        self.assertEqual(out.shape, (3, self.N))
+        ref = _act_quant_reference(x, dequant, act_group)
+        torch.testing.assert_close(out.cpu().float(), ref, rtol=0.25, atol=0.25)
+        torch.testing.assert_close(into.cpu(), out.cpu())
+
+    def test_channel_checkpoint_runs_the_tpu_gemm(self):
+        weight = torch.randn(self.N, self.K) * 0.1
+        scale = weight.abs().amax(dim=1, keepdim=True).clamp(min=1e-12) / _FP8_MAX
+        weight_fp8 = (weight / scale).clamp(-_FP8_MAX, _FP8_MAX).to(torch.float8_e4m3fn)
+
+        scheme, layer = self._load(
+            QuantizationStrategy.CHANNEL, weight_fp8, scale, "channelwise"
+        )
+        self.assertEqual(tuple(layer.weight.shape), (self.K, self.N))
+        self._check_apply(scheme, layer, weight_fp8.float() * scale, act_group=self.K)
+
+    def test_block_checkpoint_follows_the_runtime_scale_choice(self):
+        block = [self.BLOCK] * 2
+        weight_fp8, scale = TestTpuFp8Linear._make_block_fp8_weight(
+            (self.N, self.K), block
+        )
+        dequant = block_quant_dequant(weight_fp8, scale, block, torch.float32)
+        # runtime -> (layer.weight_block_size after loading, activation quant group)
+        for runtime, block_size, act_group in (
+            ("channelwise", None, self.K),
+            ("blockwise", block, self.BLOCK),
+        ):
+            with self.subTest(runtime=runtime):
+                scheme, layer = self._load(
+                    QuantizationStrategy.BLOCK, weight_fp8, scale, runtime
+                )
+                self.assertEqual(layer.weight_block_size, block_size)
+                self._check_apply(scheme, layer, dequant, act_group)
 
 
 if __name__ == "__main__":

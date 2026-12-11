@@ -33,7 +33,7 @@ def get_cpu_export_mesh(axis_names, mesh_shape, device_ids=None):
             pallas.device_mesh, "get_device_assignment", return_value=device_ids
         ),
     ):
-        return pallas.get_pallas_mesh(axis_names, mesh_shape)
+        return torch.tpu.pallas.get_pallas_mesh(axis_names, mesh_shape)
 
 
 BLOCK_N, BLOCK_K = 64, 128
