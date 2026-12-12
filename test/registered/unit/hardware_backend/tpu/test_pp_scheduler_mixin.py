@@ -19,6 +19,7 @@ from types import SimpleNamespace  # noqa: E402
 from unittest.mock import MagicMock, patch  # noqa: E402
 
 import torch  # noqa: E402
+from parameterized import parameterized  # noqa: E402
 
 from sglang.srt.environ import envs  # noqa: E402
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin  # noqa: E402
@@ -580,12 +581,8 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
         self.assertEqual(self._iteration(scheduler, 2, in_loop=False), 0)
         self._assert_sent_once(scheduler)
 
-    def test_hooks_wrap_the_loop_the_exchange_and_the_send_after_launch(self):
-        from sglang.srt.managers.scheduler import Scheduler
-        from sglang_tpu.hooks import HOOKS
-
-        hooks = {target: (fn, hook_type) for target, fn, hook_type in HOOKS}
-        for method, fn in (
+    @parameterized.expand(
+        [
             ("event_loop_pp", pp_output_send_before_launch.mark_event_loop_pp),
             (
                 "_pp_commit_send_output_work_and_preprocess_output_tensors",
@@ -595,13 +592,18 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
                 "_pp_send_deferred_output",
                 pp_output_send_before_launch.skip_send_sent_before_launch,
             ),
-        ):
-            with self.subTest(method=method):
-                self.assertIn(method, dir(Scheduler))
-                self.assertEqual(
-                    hooks[f"sglang.srt.managers.scheduler.Scheduler.{method}"],
-                    (fn, HookType.AROUND),
-                )
+        ]
+    )
+    def test_hook_wraps_the_scheduler_method(self, method, fn):
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang_tpu.hooks import HOOKS
+
+        hooks = {target: (hook_fn, kind) for target, hook_fn, kind in HOOKS}
+        self.assertIn(method, dir(Scheduler))
+        self.assertEqual(
+            hooks[f"sglang.srt.managers.scheduler.Scheduler.{method}"],
+            (fn, HookType.AROUND),
+        )
 
     def test_leaving_event_loop_pp_unmarks_the_scheduler(self):
         scheduler = self._scheduler()
