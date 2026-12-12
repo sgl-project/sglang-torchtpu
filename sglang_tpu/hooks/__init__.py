@@ -137,6 +137,9 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 from sglang_tpu.hooks.twolevel_allreduce import (
     row_parallel_linear_forward as twolevel_row_parallel_linear_forward,
 )
+from sglang_tpu.hooks.verify_scalar_cache import (
+    hook_specs as verify_scalar_cache_hooks,
+)
 from sglang_tpu.inbatch_prefix_trim import hook_specs as inbatch_prefix_trim_hooks
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
@@ -562,6 +565,9 @@ HOOKS.extend(fused_ep_live_rows_hooks())
 # Spec verify MLP-sync prep without redundant uploads (only with
 # SGLANG_TPU_NATIVE_MLP_SYNC_CACHE).
 HOOKS.extend(mlp_sync_cache_hooks())
+# The same verify count scalar without attention DP (only with
+# SGLANG_TPU_DSV41_VERIFY_SCALAR_CACHE).
+HOOKS.extend(verify_scalar_cache_hooks())
 # DSV4.1 spec forwards: skip the same-value DP-count uploads of prepare_mlp_sync_batch
 # (only with SGLANG_TPU_DSV41_SKIP_DEAD_DP_UPLOADS).
 HOOKS.extend(skip_dead_dp_uploads_hooks())

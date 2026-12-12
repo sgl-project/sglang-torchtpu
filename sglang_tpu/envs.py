@@ -958,6 +958,14 @@ class TpuEnvs:
     # With the above: one device copy per verify bucket's global
     # num_token_non_padded instead of an upload per verify (hooks/mlp_sync_cache.py).
     SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE = EnvBool(False)
+    # The same per-bucket device copy of the verify's global num_token_non_padded
+    # without attention DP (TP8 layout), where the scalar cache above never engages
+    # (hooks/verify_scalar_cache.py). Same values.
+    SGLANG_TPU_DSV41_VERIFY_SCALAR_CACHE = EnvBool(False)
+    # The packed verify window's pinned staging filled through NumPy (range check,
+    # int32 cast and padding) instead of torch.aminmax / .to / slice assigns per
+    # step (spec_utils.padded_h2d_with_column). Same bytes, same upload.
+    SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill

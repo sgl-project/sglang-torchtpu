@@ -7,6 +7,7 @@ import logging
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
@@ -96,6 +97,35 @@ def padded_h2d(
     return padded.to(device, non_blocking=True)
 
 
+_NUMPY_DTYPES = (torch.int32, torch.int64)
+_WINDOW_NUMPY_STAGE: list[bool] = []
+
+
+def _window_numpy_stage() -> bool:
+    """SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE, read and logged once."""
+    if not _WINDOW_NUMPY_STAGE:
+        used = bool(tpu_envs.SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE.get())
+        _WINDOW_NUMPY_STAGE.append(used)
+        logger.info("[dsv41] site=verify_window_numpy_stage used=%s", used)
+    return _WINDOW_NUMPY_STAGE[0]
+
+
+def _stage_window_numpy(out: np.ndarray, rows: np.ndarray, column: np.ndarray) -> None:
+    """padded_h2d_with_column's fill of the staging ``out`` [rows, C + 1]: ``rows``
+    [bs, C] then ``column`` [bs] as the last column, cast to out's dtype, and zero
+    padding rows. An int32 ``out`` raises as to_int32_checked would, first."""
+    if out.dtype == np.int32:
+        for part in (rows, column):
+            if part.dtype != np.int32 and part.size:
+                low, high = int(part.min()), int(part.max())
+                if low < INT32_MIN or high > INT32_MAX:
+                    raise ValueError(f"int32 upload out of range: [{low}, {high}]")
+    bs = rows.shape[0]
+    out[:bs, :-1] = rows
+    out[:bs, -1] = column
+    out[bs:] = 0
+
+
 def padded_h2d_with_column(
     rows_cpu: torch.Tensor,
     column_cpu: torch.Tensor,
@@ -114,6 +144,14 @@ def padded_h2d_with_column(
     )
     assert bs <= rows, (bs, rows)
     assert not rows_cpu.is_floating_point() and not column_cpu.is_floating_point()
+    if _window_numpy_stage() and dtype in _NUMPY_DTYPES:
+        padded = torch.empty(
+            (rows, rows_cpu.shape[1] + 1),
+            dtype=dtype,
+            pin_memory=is_pin_memory_available(device),
+        )
+        _stage_window_numpy(padded.numpy(), rows_cpu.numpy(), column_cpu.numpy())
+        return padded.to(device, non_blocking=True)
     if dtype == torch.int32:
         # The committed-base column too: every value of the upload must fit.
         rows_cpu = to_int32_checked(rows_cpu)
