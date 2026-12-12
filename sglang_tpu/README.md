@@ -158,7 +158,10 @@ branch is offloaded at successive lengths and they recall from decode DRAM too.
 A decode whose DRAM is full declines a push; that is back-pressure, counted in
 the `[victim-push]` log line. A prefill starts pushes only while it has a
 request queued or running, so an engine left alone settles its transfers (a
-declined or unanswered push within 60 s) and goes idle. A cache flush is
+declined or unanswered push within 60 s) and goes idle. A tail push the decode
+declines because it no longer holds the prefix is retired as soon as every
+rank has the answer, without waiting for its native registrations to expire.
+A cache flush is
 refused while transfers are in flight and can be retried. The Raiden socket I/O
 timeouts default to disabled and the native session deadline does not interrupt
 a blocked TCP operation: without them, a peer host that vanishes mid-transfer
