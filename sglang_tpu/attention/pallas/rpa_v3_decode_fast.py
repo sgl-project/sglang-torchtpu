@@ -40,6 +40,7 @@ _ENABLE_RG_SKIP0_V4 = True
 _ENABLE_RG_PG1_REPACK = True
 _ENABLE_RG_PG1_FAST_W118 = True
 _ENABLE_SH_C16K_W119 = True
+_ENABLE_PG1_LEAN_W120 = True
 
 
 @dataclass(frozen=True)
@@ -1848,6 +1849,7 @@ def _start_fetch_bkv_pages(
     quest_smem_base=0,
     use_quest_smem: bool | jax.Array = False,
     use_quest_sub: bool = False,
+    allow_sh_u8_u16: bool = False,
 ):
     if probe == "nodma":
         return
@@ -1960,11 +1962,16 @@ def _start_fetch_bkv_pages(
         cfg.loop_kind == "ring4k" or cfg.loop_kind.startswith("shared")
     ) and not interpret_mode:
         if (
-            bool(_ENABLE_SH_C16K_W119)
-            and cfg.loop_kind.startswith("shared")
-            and (cfg.chunk_sz == 16384)
-            and (cfg.max_ring_pages == 32)
-            and (cfg.sh_sub_chunk == 2048)
+            (
+                (
+                    bool(_ENABLE_SH_C16K_W119)
+                    and cfg.loop_kind.startswith("shared")
+                    and (cfg.chunk_sz == 16384)
+                    and (cfg.max_ring_pages == 32)
+                    and (cfg.sh_sub_chunk == 2048)
+                )
+                or allow_sh_u8_u16
+            )
             and (quest_smem_ref is None)
         ):
             _mrp_d = cfg.max_ring_pages
@@ -3158,6 +3165,16 @@ def _run_rpad_vmem_core(
         def _pf_pg_win():
             _prefetch_pg_window(pg_slot, seq_pg_base, n_pages, check_alt=False)
 
+    _w120_sh_u8_u16 = (
+        bool(_ENABLE_PG1_LEAN_W120)
+        and cfg.loop_kind.startswith("shared")
+        and (max_num_tokens <= 384)
+        and (
+            (cfg.max_ring_pages == 8)
+            or (cfg.max_ring_pages == 16 and max_num_tokens >= 128)
+        )
+    )
+
     def start_fetch_pages(seq_pg_base, n_pages, slot, *, use_quest_smem: bool | jax.Array = False, quest_off: int = 0, pg_slot=0):
         pg_ref_use = page_indices_ref
         n_pg_use = num_page_indices
@@ -3189,6 +3206,7 @@ def _run_rpad_vmem_core(
             quest_smem_base=(quest_smem_base + quest_off * q_sub_mult if has_quest else 0),
             use_quest_smem=use_quest_smem,
             use_quest_sub=use_quest_sub,
+            allow_sh_u8_u16=_w120_sh_u8_u16,
         )
 
     def wait_fetch_pages(n_pages, slot):
@@ -7541,6 +7559,9 @@ def _run_rpad_vmem_core(
                 _run_ring_slots(total_grp_steps, num_slots, ahead_rg, _exec_fn)
 
         def _run_repacked_pg1(pg1_blk_pg: int, sub_pg: int):
+            _pg1_lean_sh = bool(
+                _ENABLE_PG1_LEAN_W120 and (not init_from_hoist) and _use_pg1_always
+            )
             n_sub_1 = pg1_blk_pg // sub_pg
             sub_tok_1 = sub_pg * page_size
             sub_hw_1 = sub_tok_1 // 2
@@ -7577,6 +7598,10 @@ def _run_rpad_vmem_core(
                         fl = fl | jnp.where(
                             eff_tok >= (b_i + 1) * blk_tok_1, jnp.int32(1 << 1), jnp.int32(0)
                         )
+                        if _pg1_lean_sh:
+                            fl = fl | jnp.where(
+                                b_i + 1 == n_b1, jnp.int32(1 << 2), jnp.int32(0)
+                            )
                         written_cnt_smem_ref[om + 0] = (s_i << 16) | b_i
                         written_cnt_smem_ref[om + 1] = fl
 
@@ -7801,13 +7826,17 @@ def _run_rpad_vmem_core(
                 fl_val = written_cnt_smem_ref[om + 1]
                 is_first = (fl_val & jnp.int32(1 << 0)) != 0
                 is_full = (fl_val & jnp.int32(1 << 1)) != 0
+                is_last_f = (fl_val & jnp.int32(1 << 2)) != 0
                 seq = base_seq + s_i
-                q_r, act_r, kvl, _, re_r, tpg_r, _ = seq_info(seq)
-                e_pg_s, e_re_s = _rg_eff_pg_tok(tpg_r, re_r)
-                eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
-                eff_re = jnp.where((s_i < n_seqs) & act_r, e_re_s, jnp.int32(0))
-                cur_pg = jnp.clip(eff_pg - b_i * pg1_blk_pg, 0, pg1_blk_pg)
-                loc_end = jnp.clip(eff_re - b_i * blk_tok_1, 0, blk_tok_1)
+                if not _pg1_lean_sh:
+                    q_r, act_r, kvl, _, re_r, tpg_r, _ = seq_info(seq)
+                    e_pg_s, e_re_s = _rg_eff_pg_tok(tpg_r, re_r)
+                    eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
+                    eff_re = jnp.where((s_i < n_seqs) & act_r, e_re_s, jnp.int32(0))
+                    cur_pg = jnp.clip(eff_pg - b_i * pg1_blk_pg, 0, pg1_blk_pg)
+                    loc_end = jnp.clip(eff_re - b_i * blk_tok_1, 0, blk_tok_1)
+                else:
+                    q_r = act_r = kvl = eff_pg = cur_pg = loc_end = None
 
                 def _load_first(_):
                     qr = q_vmem_ref[base_q_row + s_i]
@@ -7928,18 +7957,28 @@ def _run_rpad_vmem_core(
                     return m_w, cl_w * al_w + l_w, ca_w * al_w + pv_w
 
                 def _do_tail(_):
-                    wait_fetch_pages(cur_pg, sl)
+                    if _pg1_lean_sh:
+                        _, act_t, _, _, re_t, tpg_t, _ = seq_info(seq)
+                        e_pg_t, e_re_t = _rg_eff_pg_tok(tpg_t, re_t)
+                        eff_pg_t = jnp.where((s_i < n_seqs) & act_t, e_pg_t, jnp.int32(0))
+                        eff_re_t = jnp.where((s_i < n_seqs) & act_t, e_re_t, jnp.int32(0))
+                        cur_pg_u = jnp.clip(eff_pg_t - b_i * pg1_blk_pg, 0, pg1_blk_pg)
+                        loc_end_u = jnp.clip(eff_re_t - b_i * blk_tok_1, 0, blk_tok_1)
+                    else:
+                        cur_pg_u = cur_pg
+                        loc_end_u = loc_end
+                    wait_fetch_pages(cur_pg_u, sl)
                     if _use_pg1_w118 and (sub_pg >= 16) and (page_size >= 512):
-                        n_f_sub = loc_end // sub_tok_1
-                        rem_tok = loc_end - n_f_sub * sub_tok_1
-                        rem_pg = cur_pg - n_f_sub * sub_pg
+                        n_f_sub = loc_end_u // sub_tok_1
+                        rem_tok = loc_end_u - n_f_sub * sub_tok_1
+                        rem_pg = cur_pg_u - n_f_sub * sub_pg
                         if not cfg.no_tail_san:
 
-                            @pl.when(cur_pg > 0)
+                            @pl.when(cur_pg_u > 0)
                             def _san_lp1():
-                                lp = cur_pg - 1
+                                lp = cur_pg_u - 1
                                 _sanitize_page_u32(
-                                    sl, lp, 0, jnp.clip(loc_end - lp * page_size, 0, page_size)
+                                    sl, lp, 0, jnp.clip(loc_end_u - lp * page_size, 0, page_size)
                                 )
 
                         def _full_sub_t(si_t, st_u):
@@ -7962,9 +8001,9 @@ def _run_rpad_vmem_core(
                             def _do_b(w_b: int, st_b):
                                 if w_b > 1:
 
-                                    @pl.when(cur_pg < base_p_r + w_b)
+                                    @pl.when(cur_pg_u < base_p_r + w_b)
                                     def _zp_b():
-                                        _zero_pages_u32(sl, cur_pg, base_p_r + w_b)
+                                        _zero_pages_u32(sl, cur_pg_u, base_p_r + w_b)
 
                                 if w_b == sub_pg:
                                     cm, cl, ca = st_b
@@ -7994,25 +8033,25 @@ def _run_rpad_vmem_core(
 
                         return lax.cond(rem_tok > 0, _run_rem_bucket, lambda s_: s_, st_t)
 
-                    n_act_sub = cdiv(cur_pg, sub_pg)
+                    n_act_sub = cdiv(cur_pg_u, sub_pg)
                     end_pg = n_act_sub * sub_pg
                     if not cfg.no_tail_san:
 
-                        @pl.when(cur_pg > 0)
+                        @pl.when(cur_pg_u > 0)
                         def _san_lp1():
-                            lp = cur_pg - 1
+                            lp = cur_pg_u - 1
                             _sanitize_page_u32(
-                                sl, lp, 0, jnp.clip(loc_end - lp * page_size, 0, page_size)
+                                sl, lp, 0, jnp.clip(loc_end_u - lp * page_size, 0, page_size)
                             )
 
-                    @pl.when(cur_pg < end_pg)
+                    @pl.when(cur_pg_u < end_pg)
                     def _zp_p1():
-                        _zero_pages_u32(sl, cur_pg, end_pg)
+                        _zero_pages_u32(sl, cur_pg_u, end_pg)
 
                     def _tail_sub(si_t, st_u):
                         cm, cl, ca = st_u
                         off_t = si_t * sub_tok_1
-                        le_t = jnp.clip(loc_end - off_t, 0, sub_tok_1)
+                        le_t = jnp.clip(loc_end_u - off_t, 0, sub_tok_1)
                         se_t, so_t = _pg1_qk(sl, q_c, off_t, le_t, True)
                         m_t, al_t, pe_t, po_t, l_t = _bd4_softmax_reduce(
                             se_t, so_t, cm, exp2_scale, sub_hw_1, q_grp_out_rows,
@@ -8024,15 +8063,29 @@ def _run_rpad_vmem_core(
                     return lax.fori_loop(0, n_act_sub, _tail_sub, (m_c, l_c, a_c))
 
                 m_n, l_n, a_n = lax.cond(is_full, _do_full, _do_tail, None)
-                is_last = act_r & (b_i + 1 == cdiv(eff_pg, pg1_blk_pg))
+                if _pg1_lean_sh:
 
-                @pl.when(is_last)
-                def _fin_p1():
-                    o_vmem_ref[q_r] = finalize_out(l_n, a_n)
-                    enqueue_kv_write(
-                        seq, q_r, jnp.bool_(True), kvl, sl, loc_end - 1,
-                        slot_pg_off=0, slot_pg_cap=pg1_blk_pg,
-                    )
+                    @pl.when(is_last_f)
+                    def _fin_p1():
+                        q_rf, act_rf, kvl_f, _, re_rf, tpg_rf, _ = seq_info(seq)
+                        _, e_re_f = _rg_eff_pg_tok(tpg_rf, re_rf)
+                        eff_re_f = jnp.where((s_i < n_seqs) & act_rf, e_re_f, jnp.int32(0))
+                        loc_end_f = jnp.clip(eff_re_f - b_i * blk_tok_1, 0, blk_tok_1)
+                        o_vmem_ref[q_rf] = finalize_out(l_n, a_n)
+                        enqueue_kv_write(
+                            seq, q_rf, jnp.bool_(True), kvl_f, sl, loc_end_f - 1,
+                            slot_pg_off=0, slot_pg_cap=pg1_blk_pg,
+                        )
+                else:
+                    is_last = act_r & (b_i + 1 == cdiv(eff_pg, pg1_blk_pg))
+
+                    @pl.when(is_last)
+                    def _fin_p1():
+                        o_vmem_ref[q_r] = finalize_out(l_n, a_n)
+                        enqueue_kv_write(
+                            seq, q_r, jnp.bool_(True), kvl, sl, loc_end - 1,
+                            slot_pg_off=0, slot_pg_cap=pg1_blk_pg,
+                        )
 
                 if _is_pow2(num_slots):
                     nxt_sl = (sl + 1) & (num_slots - 1)
@@ -8798,7 +8851,7 @@ def _run_rpad_vmem_core(
                 and (cfg.max_ring_pages == 32)
                 and (cfg.sh_sub_chunk == 4 * page_size)
             )
-            if _w119_sh_c16k_c:
+            if _w119_sh_c16k_c or _w120_sh_u8_u16:
 
                 @pl.loop(0, ahead_sh)
                 def _init_cons_lp(_bi):
@@ -9946,7 +9999,7 @@ def _run_rpad_vmem_core(
                         and (cfg.max_ring_pages == 32)
                         and (cfg.sh_sub_chunk == 4 * page_size)
                     )
-                    if _w119_sh_c16k_h1:
+                    if _w119_sh_c16k_h1 or _w120_sh_u8_u16:
 
                         @pl.loop(0, ahead_sh)
                         def _init_h1_lp(_bi):
