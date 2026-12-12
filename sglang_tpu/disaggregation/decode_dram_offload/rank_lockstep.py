@@ -99,6 +99,9 @@ class DramOffloadWorkerContext(msgspec.Struct, frozen=True):
     # window in tokens, rounded up to whole pages. None and 0 on other models.
     swa_host_pool: Any = None
     window_tokens: int = 0
+    # The verification log (verify_log.py); None unless it is switched on and
+    # this is rank 0. Nothing a decision depends on reads it.
+    verify: Any = None
 
 
 def push_manifest(tokens, extra_key, cache_salt, *geometry):

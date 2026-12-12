@@ -170,6 +170,14 @@ export TPU_RAIDEN_PREFILL_{HANDSHAKE_ACK_READ,FINAL_ACK_READ,PAYLOAD_READ,HANDSH
 export TPU_RAIDEN_DECODE_{HANDSHAKE_READ,PAYLOAD_READ,ACK_WRITE,PAYLOAD_WRITE}_TIMEOUT_S=60
 ```
 
+`SGLANG_DRAM_OFFLOAD_VERIFY_LOG=1` (either role, rank 0 only, log only) adds
+`[dram-offload]` lines that tell whether what the prefill's host tier dropped
+was held by a decode, and where each transfer spent its time: cumulative
+`evict-verify`, `push-skip`, `push-copy-life`, `recall-exit` and
+`landing-evict` counters, a `gauge` per role, and one `push-start`,
+`push-done` and `recall-done` line per transfer. Fields:
+`disaggregation/decode_dram_offload/verify_log.py`.
+
 ## Muse Spark multimodal
 
 `models/muse_spark.py` is the text decoder; `models/muse_spark_omni.py` adds the

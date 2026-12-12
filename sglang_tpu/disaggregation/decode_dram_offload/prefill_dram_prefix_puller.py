@@ -26,6 +26,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher im
     log_offload_stats,
 )
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
+    device_resident_tokens,
     host_backed_prefix,
     host_page_ids,
     insert_host_prefix,
@@ -39,6 +40,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     alloc_host_pages_agreed,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.verify_log import CAUSE_LANDING
 from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     PrefixRegistration,
 )
@@ -121,6 +123,8 @@ class PrefillDramPrefixPuller:
         self._swa_host_pool = ctx.swa_host_pool
         self._window_pages = ctx.window_tokens // ctx.page_size
         self._lockstep = ctx.lockstep
+        # Log only (verify_log.py); None unless switched on, on rank 0.
+        self._verify = ctx.verify
         # Landing pages of in-flight recalls sit outside the tree until
         # commit, so they are capped to leave host room for the prefill's own
         # backups.
@@ -181,6 +185,10 @@ class PrefillDramPrefixPuller:
             # Dropped as they arrived; this engine's own drops are added there.
             self.stats["filtered_offers"] = filtered + self._filtered_here
         log_offload_stats(self.stats, "recall", self._last_log)
+        if self._verify is not None:
+            log_offload_stats(
+                self._verify.recalls, "recall-exit", self._verify.last_log["recall"]
+            )
         if not reqs and push_under_pressure is None:
             return False
         rooms = [req.bootstrap_room for req in reqs]
@@ -211,9 +219,11 @@ class PrefillDramPrefixPuller:
                 # A refused READY: given up before any landing page is
                 # reserved, so a refusal evicts nothing from host RAM.
                 self.stats["failed"] += 1
-                self._abandon_pull(room)
+                self._abandon_pull(room, outcome="refused")
             elif settled:
                 plan.agreed_done = bool(done)
+                if self._verify is not None:
+                    self._verify.recall_settled(room)
                 self._channel.resolve_prefix_pull(room)
             elif ready_in:
                 ready.append(room)
@@ -231,6 +241,8 @@ class PrefillDramPrefixPuller:
                 offer = self._channel.take_prefix_offer(room)
                 if offer is not None:
                     self._offered[room] = offer
+                    if self._verify is not None:
+                        self._verify.recall_offer_seen(room)
             # An offer taken before the ranks agreed on the room's coverage.
             # Coverage and offer length are the same on every rank, so a rank
             # still waiting for the offer drops it as it arrives.
@@ -238,6 +250,8 @@ class PrefillDramPrefixPuller:
             return [int(room in self._offered), 0, 0, 0]
         if not plan.started:
             ready = self._channel.prefix_ready(room)
+            if ready is not None and self._verify is not None:
+                self._verify.recall_ready(room)
             if ready is not None and ready.refused:
                 # A refused pull is settled without a read.
                 return [0, 1, 0, 0]
@@ -270,19 +284,30 @@ class PrefillDramPrefixPuller:
         self._filtered_here += 1
         self.stats["filtered_offers"] += 1
         self._channel.resolve_prefix_pull(room)
+        self._log_recall_done(room, "filtered")
         return True
+
+    def _log_recall_done(self, room: int, outcome: str, adopted: int = 0) -> None:
+        """Verification log: the room's offer ended this way on this rank."""
+        if self._verify is not None:
+            self._verify.recall_done(room, outcome=outcome, adopted_tokens=adopted)
 
     def _propose_pull(self, req: Any) -> Optional[_PullProposal]:
         """What this rank could pull of the offer every rank holds; None when
         it needs nothing. Matching can split a node, so every rank matches."""
-        blocks, swa_blocks = self._offered.pop(req.bootstrap_room)
+        room = req.bootstrap_room
+        blocks, swa_blocks = self._offered.pop(room)
         self.stats["offers"] += 1
         page = self._page_size
         tokens = len(blocks) * page
+        if self._verify is not None:
+            self._verify.recall_proposed(room, offered_tokens=tokens)
         # The prefill computes at least the last prompt token.
         if not 0 < tokens <= offer_limit(req=req, page_size=page):
+            self._log_recall_done(room, "offer_too_long")
             return None
         if not self._window_fits_offer(blocks, swa_blocks):
+            self._log_recall_done(room, "window_mismatch")
             return None
         key = prefix_radix_key(req=req, num_tokens=tokens)
         match = self._cache.match_prefix(MatchPrefixParams(key=key))
@@ -291,11 +316,21 @@ class PrefillDramPrefixPuller:
         covered = match.device_prefix_len + match.host_hit_length >= tokens
         if covered or (have >= tokens and not swa_blocks):
             self.stats["skipped_local_host"] += 1
+            self._log_recall_done(room, "held_locally")
             return None
         if have >= tokens:
             # The full KV is here and only the window is missing: read the
             # full pages again with it, and the insert frees the duplicates.
             node, have, have_indices = self._cache.tree_core.root_node, 0, []
+        if self._verify is not None:
+            self._verify.recall_proposed(
+                room,
+                offered_tokens=tokens,
+                have_tokens=have,
+                device_resident_tokens=device_resident_tokens(
+                    self._cache, key, have, tokens, page
+                ),
+            )
         return _PullProposal(
             blocks=blocks,
             swa_blocks=swa_blocks,
@@ -341,6 +376,15 @@ class PrefillDramPrefixPuller:
             if not ok or want != -neg_want or count > budget or window > swa_budget:
                 self.stats["over_budget"] += int(bool(ok) and want == -neg_want)
                 self._channel.resolve_prefix_pull(room)
+                # A rank that proposed nothing has logged its own reason.
+                self._log_recall_done(
+                    room,
+                    "other_rank_needs_nothing"
+                    if not ok
+                    else "ranks_disagree"
+                    if want != -neg_want
+                    else "over_budget",
+                )
                 continue
             budget -= count
             swa_budget -= window
@@ -358,6 +402,10 @@ class PrefillDramPrefixPuller:
                 locks=lock_host_path(self._cache, proposal.node),
             )
             asked.append(room)
+            if self._verify is not None:
+                self._verify.recall_asked(
+                    room, pulled_tokens=count * page, swa_tokens=window * page
+                )
         sent = self._lockstep.reduce(
             [
                 [
@@ -374,7 +422,7 @@ class PrefillDramPrefixPuller:
         )
         for room, (ok,) in zip(asked, sent):
             if not ok:
-                self._abandon_pull(room)
+                self._abandon_pull(room, outcome="ask_not_sent")
 
     def _start_agreed_reads(self, rooms: List[int]) -> None:
         """Reserve landing pages and start the reads of rooms whose READY every
@@ -386,16 +434,22 @@ class PrefillDramPrefixPuller:
         for room, (ok,) in zip(rooms, started):
             if not ok:
                 self.stats["failed"] += 1
-                self._abandon_pull(room)
+                self._abandon_pull(room, outcome="read_not_started")
+            elif self._verify is not None:
+                self._verify.recall_read_started(room)
 
     def insert_recalled_host_prefix(self, req: Any) -> bool:
         """Insert the request's recalled pages; whether a recall was inserted."""
-        plan = self._plans.pop(req.bootstrap_room, None)
+        room = req.bootstrap_room
+        plan = self._plans.pop(room, None)
         if plan is None:
             return False
         if not plan.agreed_done:
             self.stats["failed"] += 1
             self._discard_plan(plan)
+            self._log_recall_done(
+                room, "read_failed" if plan.agreed_done is False else "unsettled"
+            )
             return False
         restored = False
         try:
@@ -416,7 +470,9 @@ class PrefillDramPrefixPuller:
         if not self._lockstep.all(restored):
             self.stats["failed"] += 1
             self._discard_plan(plan)
+            self._log_recall_done(room, "metadata_not_restored")
             return False
+        adopted_before = self.stats["adopted_backup_tokens"]
         node, _ = insert_host_prefix(
             self._cache,
             prefix_radix_key(
@@ -443,6 +499,11 @@ class PrefillDramPrefixPuller:
             self.stats["pulled_tokens"] += len(plan.new_indices)
             self.stats["pulled_swa_tokens"] += swa_tokens
         unlock_host_path(self._cache, plan.locks)
+        self._log_recall_done(
+            room,
+            "inserted" if inserted else "not_inserted",
+            self.stats["adopted_backup_tokens"] - adopted_before,
+        )
         return inserted
 
     def drop_departed(self, queued_reqs: Sequence[Any]) -> None:
@@ -452,8 +513,10 @@ class PrefillDramPrefixPuller:
         queued = {req.bootstrap_room for req in queued_reqs}
         for room in [room for room in self._plans if room not in queued]:
             self._discard_plan(self._plans.pop(room))
+            self._log_recall_done(room, "request_gone")
         for room in [room for room in self._offered if room not in queued]:
             del self._offered[room]
+            self._log_recall_done(room, "request_gone_before_agreement")
         for room in [room for room in self._covered_pages if room not in queued]:
             del self._covered_pages[room]
             self._channel.forget_covered_prefix(room)
@@ -528,7 +591,7 @@ class PrefillDramPrefixPuller:
         )
         if landings is None:
             self.stats["no_memory"] += 1
-            self._abandon_pull(room)
+            self._abandon_pull(room, outcome="no_memory")
             return False
         plan.new_indices, plan.swa_indices = landings
         return True
@@ -541,6 +604,13 @@ class PrefillDramPrefixPuller:
         short = self._lockstep.max(max(0, tokens - pool.available_size()))
         if not short:
             return
+        if self._verify is None:
+            self._evict_host_for_landing(short, component)
+            return
+        with self._verify.evicting_for(CAUSE_LANDING):
+            self._evict_host_for_landing(short, component)
+
+    def _evict_host_for_landing(self, short: int, component: ComponentType) -> None:
         freed = self._cache.evict_host(short, component)
         if freed < short and component == ComponentType.FULL:
             reclaim_full_host_duplicates(self._cache, short - freed)
@@ -611,9 +681,10 @@ class PrefillDramPrefixPuller:
             if id(pin.req) not in queued:
                 self._unpin(room)
 
-    def _abandon_pull(self, room: int) -> None:
+    def _abandon_pull(self, room: int, *, outcome: str = "abandoned") -> None:
         self._discard_plan(self._plans.pop(room))
         self._channel.resolve_prefix_pull(room)
+        self._log_recall_done(room, outcome)
 
     def _discard_plan(self, plan: DramPrefixPullPlan) -> None:
         unlock_host_path(self._cache, plan.locks)
