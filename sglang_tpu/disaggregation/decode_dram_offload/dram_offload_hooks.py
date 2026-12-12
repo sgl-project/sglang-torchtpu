@@ -28,6 +28,7 @@ import msgspec
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeTransferQueue
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang_tpu.disaggregation.decode_dram_offload import verify_log
 from sglang_tpu.disaggregation.decode_dram_offload.decode_dram_prefix_offerer import (
     DecodeDramPrefixOfferer,
 )
@@ -87,6 +88,7 @@ def attach_dram_offload_extension(
         host_pool, swa_pool, retain_metadata=decode_queue is not None
     )
     page_size = int(scheduler.token_to_kv_pool_allocator.page_size)
+    verify = verify_log.create(rank=_attn_tp_rank)
     ctx = DramOffloadWorkerContext(
         cache=cache,
         host_pool=host_pool,
@@ -95,6 +97,7 @@ def attach_dram_offload_extension(
         lockstep=RankLockstep.of(scheduler),
         swa_host_pool=swa_pool,
         window_tokens=window_tokens(cache, page_size),
+        verify=verify,
     )
     extension = (
         PrefillDramOffloadExtension(
@@ -107,7 +110,44 @@ def attach_dram_offload_extension(
         )
     )
     cache.cache_controller.decode_dram_extension = extension
+    if verify is not None:
+        _watch_evictions(cache, extension, verify)
     return extension
+
+
+def _attn_tp_rank() -> int:
+    from sglang.srt.runtime_context import get_parallel
+
+    return get_parallel().attn_tp_rank
+
+
+def _watch_evictions(cache: Any, extension: DramOffloadExtension, verify: Any) -> None:
+    """Verification log: count what this engine's tree drops. The watchers
+    sit on this cache's tree core and only read it."""
+    core = cache.tree_core
+    if isinstance(extension, PrefillDramOffloadExtension):
+        pusher = extension.push
+        watched = verify_log.watch_host_drops(
+            core,
+            lambda node, device_stays: verify.note_prefill_host_drop(
+                node, device_stays=device_stays, pusher=pusher
+            ),
+        ) + verify_log.watch_device_evictions(
+            core,
+            lambda node, deleted: verify.note_prefill_device_evict(
+                node, deleted=deleted, pusher=pusher
+            ),
+        )
+    else:
+        watched = verify_log.watch_host_drops(
+            core,
+            lambda node, device_stays: verify.note_decode_host_drop(
+                node, device_stays=device_stays
+            ),
+        )
+    verify_log.logger.info(
+        "[dram-offload] verify-log on: watching %s", " ".join(watched) or "nothing"
+    )
 
 
 def _extension(cache: Any) -> Optional[DramOffloadExtension]:

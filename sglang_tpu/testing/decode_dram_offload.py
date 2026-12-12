@@ -344,8 +344,11 @@ def host_hit(cache, tokens) -> int:
 # ---------------------------------------------------------------------------
 
 
-def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerContext:
-    """One engine's worker context on a fixture cache, as a single rank."""
+def offload_context(
+    *, cache, channel, page_size: int = 1, verify=None
+) -> DramOffloadWorkerContext:
+    """One engine's worker context on a fixture cache, as a single rank; with
+    ``verify``, its verification log."""
     return DramOffloadWorkerContext(
         cache=cache,
         host_pool=radix_host_ops.anchor_host_pool(cache),
@@ -354,6 +357,7 @@ def offload_context(*, cache, channel, page_size: int = 1) -> DramOffloadWorkerC
         lockstep=RankLockstep(),
         swa_host_pool=radix_host_ops.swa_host_pool(cache),
         window_tokens=radix_host_ops.window_tokens(cache, page_size),
+        verify=verify,
     )
 
 
