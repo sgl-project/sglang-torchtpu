@@ -12,11 +12,12 @@ use tokio::sync::{SetOnce, mpsc, watch};
 use crate::message::config::{DisaggregationMode, ServerArgs};
 use crate::message::finish_reason::{AbortReason, FinishKind};
 use crate::message::ids::Rid;
-use crate::message::request::{Request, RequestKind};
+use crate::message::request::{GenerateRequest, Request, RequestKind};
 use crate::message::response::{
     CachedTokensDetails, ChunkEvent, ChunkExtras, ResponseItem, ResponseSink,
 };
 use crate::multi_modality::worker::MmProcessor;
+use crate::tokenizer_manager::channel::PushedCounters;
 use crate::tokenizer_manager::from_scheduler::ActivityCounter;
 use crate::tokenizer_manager::wiring::{AbortSource, RequestAdmission, TmEvent};
 use crate::utils::error::Error;
@@ -188,6 +189,9 @@ pub(super) struct CoreInner {
     /// Requests this listener relayed to another DP rank's listener and has
     /// not finished answering (see [`CoreHandle::track_relayed`]).
     pub(super) relayed: AtomicUsize,
+    /// The generation requests this listener accepted and intake pushed to
+    /// the local scheduler (see [`CoreHandle::set_pushed_counters`]).
+    pub(super) pushed: OnceLock<Arc<PushedCounters>>,
 }
 
 /// A request relayed to another DP rank's listener, counted until dropped
@@ -235,6 +239,7 @@ impl CoreHandle {
                 graceful_close_timeout: OnceLock::new(),
                 peer_abort_permits: tokio::sync::Semaphore::new(PEER_ABORT_MAX_IN_FLIGHT),
                 relayed: AtomicUsize::new(0),
+                pushed: OnceLock::new(),
             }),
         }
     }
@@ -299,6 +304,38 @@ impl CoreHandle {
     /// resolves once none is left in flight. `force` skips that wait.
     pub(crate) fn begin_drain(&self, force: bool) {
         self.inner.drain.begin(force);
+    }
+
+    /// Report `pushed`, intake's count of the generation requests it pushed
+    /// to the local scheduler, in `/v1/loads`, and count there the ones this
+    /// listener accepted and has not pushed yet; set once, at boot.
+    pub(crate) fn set_pushed_counters(&self, pushed: Arc<PushedCounters>) {
+        let _ = self.inner.pushed.set(pushed);
+    }
+
+    /// Count `request`, a generation this listener accepted, with the input
+    /// ids it carries now, until intake pushes it to the local scheduler or
+    /// it is dropped before that (see
+    /// [`Unpushed`](crate::tokenizer_manager::channel::Unpushed)); nothing
+    /// when no count is wired. A token-in request's ids already hold its
+    /// media placeholders; a text request has none until it is tokenized, so
+    /// its tokens count from its push.
+    pub(super) fn count_unpushed(&self, request: &mut GenerateRequest) {
+        let input_tokens = request.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+        request.unpushed = self
+            .inner
+            .pushed
+            .get()
+            .map(|pushed| pushed.accept(input_tokens));
+    }
+
+    /// `(requests, input tokens)` intake pushed to the local scheduler so far
+    /// plus those accepted and not pushed yet; zeros when no count is wired.
+    pub(crate) fn pushed(&self) -> (u64, u64) {
+        self.inner
+            .pushed
+            .get()
+            .map_or((0, 0), |pushed| pushed.get())
     }
 
     /// Set the graceful-close timeout once, at boot; the first value wins.

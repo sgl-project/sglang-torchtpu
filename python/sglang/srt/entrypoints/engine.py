@@ -104,6 +104,7 @@ from sglang.srt.managers.io_struct import (
     sock_recv,
     sock_send,
 )
+from sglang.srt.managers.load_snapshot import unlink_pushed_counts
 from sglang.srt.managers.multi_tokenizer_mixin import (
     MultiTokenizerRouter,
     get_main_process_id,
@@ -1570,6 +1571,7 @@ class Engine(EngineScoreMixin, EngineBase):
             except FileNotFoundError:
                 pass
             self._multi_tokenizer_shm = None
+            unlink_pushed_counts(self.port_args.instance_id)
         try:
             scheduler_init_result = getattr(self, "_scheduler_init_result", None)
             if scheduler_init_result is not None:

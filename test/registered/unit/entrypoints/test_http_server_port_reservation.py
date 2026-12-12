@@ -346,7 +346,8 @@ def test_each_server_serves_on_the_reservation_or_binds_after_its_release(
             ServerArgs(model_path="dummy", host=HOST, port=port),
             tokenizer_manager,
             None,
-            None,
+            # Several workers unlink this instance's pushed-counts files.
+            SimpleNamespace(instance_id=f"port-reservation-{port}"),
             [{}],
             None,
             reserved_socket=reserved_socket,

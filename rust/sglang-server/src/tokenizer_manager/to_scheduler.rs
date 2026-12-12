@@ -561,15 +561,24 @@ impl Intake {
         // buffers out; the resulting values own their data, so no borrow
         // outlives a `fail(&mut req)`.
         let serialized = match &mut req.kind {
-            RequestKind::Generate(g) if g.already_tokenized() => g
-                .encode_header()
-                .map(|header| (header, g.take_buffers(), g.dispatch_finish_time.clone())),
+            RequestKind::Generate(g) if g.already_tokenized() => {
+                let input_tokens = g.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+                g.encode_header().map(|header| {
+                    (
+                        header,
+                        g.take_buffers(),
+                        input_tokens,
+                        g.unpushed.take(),
+                        g.dispatch_finish_time.clone(),
+                    )
+                })
+            }
             RequestKind::Generate(_) => Err(Error::Tokenize("empty input_ids".into())),
             _ => Err(Error::Internal(
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, unpushed, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -580,10 +589,11 @@ impl Intake {
         // Stamped before the push: once the scheduler has the request, its
         // response can reach the hook that reads the stamp.
         dispatch_finish_time.set_now();
-        if !self
-            .to_scheduler_tx
-            .try_push(SchedulerRequest { header, buffers })
-        {
+        if !self.to_scheduler_tx.try_push_generation(
+            SchedulerRequest { header, buffers },
+            input_tokens,
+            unpushed,
+        ) {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull, true); // registered
         }
