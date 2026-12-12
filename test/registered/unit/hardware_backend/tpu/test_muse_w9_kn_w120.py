@@ -191,8 +191,8 @@ def test_w120_kn_ring4k_slot_promotion_contracts_and_aot():
     for fp8_v in (True, False):
         kw8_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096", lhs_fp8=fp8_v, compile_aot=True)
         assert (kw8_512_64["rpa_cfg_ful"].chunk_sz, kw8_512_64["rpa_cfg_ful"].num_slots) == (4096, 4)
-    # TP=8 B=256 stays c8k s=3 (s=4 OOMs VMEM).
-    kw8_256_64, _ = _run_kn(8, 256, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    # TP=8 B=256 stays c8k s=3 under c8192 opt-out (s=4 OOMs VMEM; default pps>=64 promoted to c16k s=3 g=2 in w125).
+    kw8_256_64, _ = _run_kn(8, 256, 68, 130, rm_s=rm8, rm_f=f"{rm8},c8192", lhs_fp8=True)
     assert (kw8_256_64["rpa_cfg_ful"].chunk_sz, kw8_256_64["rpa_cfg_ful"].num_slots) == (8192, 3)
 
 
