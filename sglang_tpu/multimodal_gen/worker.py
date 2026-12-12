@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Worker-side steps of the diffusion TPU platform (``TpuOOTPlatform``)."""
 
+import os
+
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
 logger = init_logger(__name__)
@@ -66,11 +68,18 @@ def install_runtime_patches() -> None:
         hooks.require_wan_megakernel_hooks()
 
 
-def _wants_ulysses_overlap_flags() -> bool:
-    """Whether this worker serves the MiniMax-H3 head-group pipeline: an H3
-    pipeline (MiniMaxH3PipelineConfig or a subclass) with Ulysses > 1 and no
-    ring, as the server arguments the scheduler set before the worker
-    initializes its device say."""
+# Pipeline configs (by class name, subclasses included) whose workers get the
+# async all-to-all libtpu flags under Ulysses > 1 and no ring. MiniMax-H3's
+# head-group pipeline needs them (minimax_h3/ulysses_overlap.py). Qwen-Image
+# 2.1's block exchanges q, k, v and the attention output with four all-to-alls;
+# async, they made each 2K image 5-6% faster on tpu7x with identical bytes.
+_ASYNC_ALL_TO_ALL_CONFIGS = ("MiniMaxH3PipelineConfig", "QwenImage21PipelineConfig")
+
+
+def _wants_async_all_to_all_flags() -> bool:
+    """Whether this worker serves a pipeline of _ASYNC_ALL_TO_ALL_CONFIGS with
+    Ulysses > 1 and no ring, as the server arguments the scheduler set before
+    the worker initializes its device say."""
     from sglang.multimodal_gen.runtime.server_args import get_global_server_args
 
     try:
@@ -81,7 +90,7 @@ def _wants_ulysses_overlap_flags() -> bool:
     # server arguments); importing it here could pull more in before libtpu.
     config_classes = type(args.pipeline_config).__mro__
     return (
-        any(cls.__name__ == "MiniMaxH3PipelineConfig" for cls in config_classes)
+        any(cls.__name__ in _ASYNC_ALL_TO_ALL_CONFIGS for cls in config_classes)
         and (args.ulysses_degree or 1) > 1
         and (args.ring_degree or 1) == 1
     )
@@ -93,18 +102,29 @@ def apply_libtpu_flags() -> None:
 
     libtpu reads LIBTPU_INIT_ARGS once, when torch_tpu creates its PJRT client
     on the worker's first device initialization; ``import torch_tpu``, which
-    every worker has already run by then, defers that. Flags the launcher
-    already set keep their values. The async all-to-all flags apply only to a
-    worker that serves the MiniMax-H3 Ulysses pipeline (they apply to every
-    XLA program of that worker: the DiT, and the text encoder and VAEs when
-    they run on TPU).
+    every worker has already run by then, defers that. A launcher that turned
+    either async all-to-all flag off gets neither appended, so enable=false is
+    not left next to an appended force=true. The flags apply only to a
+    worker that serves a MiniMax-H3 or Qwen-Image 2.1 pipeline with Ulysses
+    (they apply to every XLA program of that worker: the DiT, and the text
+    encoder and VAEs when they run on TPU).
     """
-    from sglang_tpu.env_override import _override_libtpu_flags
-    from sglang_tpu.multimodal_gen.minimax_h3.ulysses_overlap import LIBTPU_FLAGS
+    from sglang_tpu.env_override import (
+        ASYNC_ALL_TO_ALL_FLAGS,
+        _flag_name,
+        _override_libtpu_flags,
+    )
 
-    if not _wants_ulysses_overlap_flags():
+    if not _wants_async_all_to_all_flags():
         return
-    appended = _override_libtpu_flags(LIBTPU_FLAGS)
+    launcher_flags = os.environ.get("LIBTPU_INIT_ARGS", "").split()
+    values = dict(flag.partition("=")[::2] for flag in launcher_flags)
+    if any(
+        values.get(_flag_name(flag), "true").lower() not in ("", "true", "1")
+        for flag in ASYNC_ALL_TO_ALL_FLAGS
+    ):
+        return
+    appended = _override_libtpu_flags(ASYNC_ALL_TO_ALL_FLAGS)
     if appended:
         logger.info("diffusion worker appended libtpu flags: %s", " ".join(appended))
 
