@@ -5032,6 +5032,7 @@ class Scheduler(
         if self._tpu_pp_chunk_cost is not None:
             from sglang_tpu.pp_chunk_scheduler import (
                 TpuPipelinePrefillAdder,
+                inflight_max_step_ms,
                 pending_step_limit,
             )
 
@@ -5039,6 +5040,7 @@ class Scheduler(
             adder_kwargs = {
                 "cost": self._tpu_pp_chunk_cost,
                 "step_limit": pending_step_limit(self),
+                "inflight_ms": inflight_max_step_ms(self),
             }
 
         adder = adder_cls(
@@ -5369,6 +5371,8 @@ class Scheduler(
                 )
 
         new_batch.prepare_for_extend()
+        if self._tpu_pp_chunk_cost is not None:
+            adder.log_step()
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:

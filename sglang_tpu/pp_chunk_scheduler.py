@@ -99,6 +99,25 @@ def pending_step_limit(scheduler: Scheduler) -> int:
     return min(top, max(granule, granules * granule))
 
 
+def inflight_max_step_ms(scheduler: Scheduler) -> float:
+    """The slowest modeled prefill step among the micro-batches launched into
+    the pipeline whose results have not come back (the in-flight set of
+    ``pending_step_limit``); 0 with none in flight."""
+    cost = scheduler._tpu_pp_chunk_cost
+    worst = 0.0
+    for batch, done in zip(scheduler.mbs, scheduler.last_mbs):
+        if batch is None or batch is done or not batch.forward_mode.is_extend():
+            continue
+        tokens = sum(batch.extend_lens)
+        if tokens <= 0:
+            continue
+        bucket = next((b for b in cost.buckets if b >= tokens), cost.buckets[-1])
+        pairs = sum(e * p for e, p in zip(batch.extend_lens, batch.prefix_lens))
+        squares = sum(e * e for e in batch.extend_lens)
+        worst = max(worst, cost.step_ms(bucket, pairs, squares))
+    return worst
+
+
 def _prefill_tokens(batch: ScheduleBatch) -> int:
     """Prefill tokens of a launched batch. A decode batch keeps the token
     count of the prefill it was built from, and a mixed batch counts one
@@ -111,12 +130,24 @@ def _prefill_tokens(batch: ScheduleBatch) -> int:
 class TpuPipelinePrefillAdder(PrefillAdder):
     """Apply time and attention limits alongside the allocator's KV budgets."""
 
+    # The slowest modeled step in flight; a chunk may grow up to it (StepCostModel.fill).
+    inflight_ms: float = 0.0
+    # Tokens the fill added to this step's chunks.
+    filled: int = 0
+
     def __init__(
-        self, *args: Any, cost: StepCostModel, step_limit: int, **kwargs: Any
+        self,
+        *args: Any,
+        cost: StepCostModel,
+        step_limit: int,
+        inflight_ms: float = 0.0,
+        **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.cost = cost
         self.step_limit = step_limit
+        self.inflight_ms = inflight_ms
+        self.filled = 0
         self.step_tokens = 0
         self.step_pairs = 0.0
         self.step_squares = 0.0
@@ -151,6 +182,26 @@ class TpuPipelinePrefillAdder(PrefillAdder):
             self.step_limit,
             self.step_schedule,
         )
+        planned = cap
+        cap = self.cost.fill(
+            prefix,
+            remaining,
+            self.step_tokens,
+            self.step_pairs,
+            self.step_squares,
+            cap,
+            self.inflight_ms,
+            self.step_limit,
+            self.step_schedule,
+        )
+        grown = cap - planned
+        if (
+            grown
+            and cap < min(remaining, self.cost.granularity)
+            and not self.can_run_list
+        ):
+            # The fill never replaces the minimum-progress granule below with less.
+            cap, grown = planned, 0
         # A cap under one page admits nothing once page-aligned below.
         if (
             cap < min(remaining, self.page_size)
@@ -187,6 +238,31 @@ class TpuPipelinePrefillAdder(PrefillAdder):
             self.rem_chunk_tokens = original - used_budget
             if len(self.can_run_list) > before:
                 self._account(req.extend_len, req.prefix_len)
+                self.filled += max(min(grown, req.extend_len - planned), 0)
+
+    def log_step(self) -> None:
+        """One line per admitted step on the first rank, as the adder priced it:
+        INFO when the fill grew a chunk, DEBUG otherwise. Each fill keeps the
+        step at or below the in-flight maximum when it is decided; a later
+        admission in the step can still add to it."""
+        if self.step_tokens <= 0:
+            return
+        if get_parallel().pp_rank != 0 or get_parallel().tp_rank != 0:
+            return
+        bucket = next(
+            (b for b in self.cost.buckets if b >= self.step_tokens),
+            self.cost.buckets[-1],
+        )
+        logger.log(
+            logging.INFO if self.filled else logging.DEBUG,
+            "TPU pipeline step: %d tokens, modeled %.2f ms, target %.2f ms, "
+            "in-flight max %.2f ms, filled %d tokens",
+            self.step_tokens,
+            self.cost.step_ms(bucket, self.step_pairs, self.step_squares),
+            self.cost.target_ms,
+            self.inflight_ms,
+            self.filled,
+        )
 
     def add_chunked_req(self, req: Req) -> Optional[Req]:
         with self._request_budget(req, include_pending_host_load=False) as cap:

@@ -30,6 +30,7 @@ from sglang_tpu import pp_chunk_scheduler, pp_profile
 from sglang_tpu.envs import envs
 from sglang_tpu.pp_chunk_scheduler import (
     TpuPipelinePrefillAdder,
+    inflight_max_step_ms,
     pending_step_limit,
     profile_and_install_cost_model,
 )
@@ -914,6 +915,100 @@ def test_dynamic_chunks_off_leaves_the_step_target_unchecked(monkeypatch):
     )
     with pytest.raises(ValueError, match="TARGET_MS differs"):
         pp_chunk_scheduler._check_chunk_env([(True, 0.1, 2.0)] * 2, differing)
+
+
+def cliff_cost():
+    # A 64K prompt with 58,880 tokens cached: at a 100 ms target its first chunk is
+    # 5,120 tokens (86.9 ms modeled); 6,144 tokens would take 102.3 ms.
+    buckets = [512] + list(range(1024, 8193, 1024))
+    ladder = [15.6, 19.4, 28.8, 38.5, 48.6, 59.4, 69.0, 82.0, 91.8]
+    return StepCostModel(buckets, dict(zip(buckets, ladder)), 8.755e-8, 100.0, 1024)
+
+
+def extend_batch(extend_lens, prefix_lens, mode=ForwardMode.EXTEND):
+    return NS(forward_mode=mode, extend_lens=extend_lens, prefix_lens=prefix_lens)
+
+
+def test_inflight_maximum_is_the_slowest_unreturned_prefill_step():
+    model = cliff_cost()
+    slow = extend_batch([6144], [58880])
+    fast = extend_batch([1024, 1024], [0, 0])
+    done = extend_batch([7168], [58880])
+    decode = extend_batch([1], [90000], mode=ForwardMode.DECODE)
+    sched = scheduler(
+        [],
+        mbs=[fast, slow, done, decode, None],
+        last_mbs=[None, None, done, None, None],
+    )
+    sched._tpu_pp_chunk_cost = model
+    assert inflight_max_step_ms(sched) == pytest.approx(
+        model.step_ms(6144, 6144 * 58880.0, 6144.0**2)
+    )
+    # The processed slot and the decode batch do not count; nothing in flight is 0.
+    sched.mbs = [done, decode]
+    sched.last_mbs = [done, None]
+    assert inflight_max_step_ms(sched) == 0.0
+
+
+def _admit_up_to_budget(self, *, req, **_):
+    tokens = min(
+        len(req.full_untruncated_fill_ids) - req.prefix_len, self.rem_chunk_tokens
+    )
+    req.extend_end, req.extend_len = req.prefix_len + tokens, tokens
+    self.can_run_list.append(req)
+    self.rem_chunk_tokens -= tokens
+    if tokens < len(req.full_untruncated_fill_ids) - req.prefix_len:
+        self.new_chunked_req = req
+    return self.budget_state()
+
+
+@pytest.mark.parametrize(
+    "inflight_ms, chunk, filled",
+    [(0.0, 5120, 0), (100.0, 5120, 0), (102.4, 6144, 1024)],
+)
+def test_admission_fills_a_chunk_up_to_the_slowest_step_in_flight(
+    monkeypatch, caplog, inflight_ms, chunk, filled
+):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    obj = adder(cliff_cost())
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    obj.inflight_ms, obj.filled = inflight_ms, 0
+    request = req(65536, prefix=58880)
+    obj.add_one_req(request, False, None)
+    assert request.extend_len == chunk
+    assert obj.step_tokens == chunk
+    assert obj.filled == filled
+    with caplog.at_level(logging.DEBUG, logger=pp_chunk_scheduler.logger.name):
+        obj.log_step()
+    (record,) = caplog.records
+    # Only a filled step logs at INFO.
+    assert record.levelno == (logging.INFO if filled else logging.DEBUG)
+    assert f"{chunk} tokens" in caplog.text
+    assert f"in-flight max {inflight_ms:.2f} ms, filled {filled} tokens" in caplog.text
+
+
+@pytest.mark.parametrize("decode_tokens, inflight_ms", [(960, 125.0), (896, 118.0)])
+def test_fill_never_replaces_the_minimum_progress_granule(
+    monkeypatch, decode_tokens, inflight_ms
+):
+    monkeypatch.setattr(PrefillAdder, "add_one_req", _admit_up_to_budget)
+    model = cliff_cost()
+    obj = adder(model)
+    obj.step_limit = obj.rem_chunk_tokens = 8192
+    # Decode tokens already over the target: the planner gives nothing, and the
+    # fill could add only 64 or 128 (one page) tokens to reach the next granule.
+    obj.step_tokens = decode_tokens
+    obj.step_pairs, obj.step_squares = decode_tokens * 1.2e6, float(decode_tokens)
+    assert model.step_ms(1024, obj.step_pairs, obj.step_squares) > model.target_ms
+    obj.inflight_ms, obj.filled = inflight_ms, 0
+    grown = model.fill(
+        0, 65536, decode_tokens, obj.step_pairs, obj.step_squares, 0, inflight_ms
+    )
+    assert grown == 1024 - decode_tokens
+    request = req(65536, prefix=0)
+    obj.add_one_req(request, False, None)
+    assert request.extend_len == 1024
+    assert obj.filled == 0
 
 
 if __name__ == "__main__":

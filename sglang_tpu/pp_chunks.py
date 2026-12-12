@@ -292,6 +292,57 @@ class StepCostModel:
             best = max(best, fit)
         return best
 
+    def fill(
+        self,
+        prefix: int,
+        remaining: int,
+        step_tokens: int,
+        step_pairs: float,
+        step_squares: float,
+        chunk: int,
+        ceiling_ms: float,
+        step_limit: int | None = None,
+        step_schedule: int = 0,
+    ) -> int:
+        """Grow ``chunk`` (the planner's choice) by whole granules while the
+        step's modeled time stays at or below ``ceiling_ms``, the slowest
+        modeled step still in flight. The pipeline's cycle is set by its
+        slowest step, so filling a step up to that step's time costs no cycle
+        time. Only a ceiling above the target grows a chunk; the chunk never
+        shrinks. A grown chunk keeps the step total on a granule multiple
+        unless it finishes the request, and stays within the step limit and
+        the attention schedule capacity."""
+        if chunk >= remaining or ceiling_ms <= self.target_ms:
+            return chunk
+        top = self.buckets[-1]
+        if step_limit is not None:
+            top = min(top, step_limit)
+        best = chunk
+        while True:
+            total = step_tokens + best + self.granularity
+            grown = min(
+                total - total % self.granularity - step_tokens,
+                remaining,
+                top - step_tokens,
+            )
+            if grown < remaining:
+                # A clamp to the step limit can leave the total off a granule.
+                end = step_tokens + grown
+                grown = end - end % self.granularity - step_tokens
+            if grown <= best:
+                return best
+            if self.schedule is not None and (
+                step_schedule + self.pairs(grown, prefix) > self.schedule[0]
+            ):
+                return best
+            bucket = next(b for b in self.buckets if b >= step_tokens + grown)
+            ms = self.step_ms(
+                bucket, step_pairs + grown * prefix, step_squares + grown * grown
+            )
+            if ms > ceiling_ms:
+                return best
+            best = grown
+
     def describe(self) -> str:
         ladder = ", ".join(f"{b}: {self.linear_ms[b]:.1f}" for b in self.buckets)
         text = (

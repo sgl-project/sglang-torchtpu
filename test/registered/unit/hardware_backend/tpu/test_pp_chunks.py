@@ -394,5 +394,77 @@ def test_dynamic_chunks_use_resolved_defaults_and_exclude_decode(monkeypatch):
         assert not uses_dynamic_chunks()
 
 
+def _cliff_model(target_ms=100.0, schedule=None):
+    # One stage's fit; a 64K prompt with 58,880 tokens cached brings 6,656 new tokens.
+    # At 100 ms its first chunk is 5,120 tokens (86.9 ms); 6,144 tokens would take 102.3 ms.
+    buckets = [512] + list(range(1024, 8193, 1024))
+    ladder = [15.6, 19.4, 28.8, 38.5, 48.6, 59.4, 69.0, 82.0, 91.8]
+    return StepCostModel(
+        buckets, dict(zip(buckets, ladder)), 8.755e-8, target_ms, 1024, schedule
+    )
+
+
+def test_fill_grows_a_chunk_up_to_the_slowest_step_in_flight():
+    model = _cliff_model()
+    chunk = model.chunk(58880, 6656, 0, 0.0, 0.0)
+    assert chunk == 5120
+    six = model.step_ms(6144, 6144 * 58880.0, 6144.0**2)
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, chunk, six) == 6144
+    # Just under that step's time the chunk stays as the planner chose it.
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, chunk, six - 0.01) == 5120
+    # A slow enough step in flight lets the request finish in this step.
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, chunk, 200.0) == 6656
+
+
+def test_fill_needs_a_step_in_flight_slower_than_the_target():
+    model = _cliff_model()
+    for ceiling in (0.0, 50.0, model.target_ms):
+        assert model.fill(58880, 6656, 0, 0.0, 0.0, 5120, ceiling) == 5120
+    # Even a chunk smaller than the target allows does not grow without one.
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, 2048, model.target_ms) == 2048
+    # A chunk that already finishes the request is left alone.
+    assert model.fill(58880, 4000, 0, 0.0, 0.0, 4000, 200.0) == 4000
+
+
+def test_fill_keeps_the_step_aligned_and_within_the_limit():
+    model = _cliff_model()
+    # 37 decode tokens in the step: grown chunks keep the total on a granule.
+    grown = model.fill(0, 65536, 37, 0.0, 37.0, 4096 - 37, 200.0)
+    assert grown == 8192 - 37
+    # An unaligned planner choice grows to the next granule-aligned total.
+    low = _cliff_model(target_ms=40.0)
+    four = low.step_ms(4096, 0.0, 4096.0**2)
+    assert low.fill(0, 65536, 0, 0.0, 0.0, 3000, four + 0.01) == 4096
+    # The step limit caps the growth.
+    assert model.fill(0, 65536, 0, 0.0, 0.0, 2048, 200.0, step_limit=4096) == 4096
+    # A planner choice of nothing can grow only when the step has room.
+    assert model.fill(0, 65536, 8192, 0.0, 8192.0**2, 0, 200.0) == 0
+
+
+def test_fill_stays_within_the_attention_schedule_capacity():
+    loose = _cliff_model()
+    tight = _cliff_model(schedule=(chunk_pairs((1, 128, 128), 5120, 58880), 128, 128))
+    assert loose.fill(58880, 6656, 0, 0.0, 0.0, 5120, 200.0) == 6656
+    assert tight.fill(58880, 6656, 0, 0.0, 0.0, 5120, 200.0) == 5120
+
+
+def test_fill_grows_a_chunk_the_planner_left_empty_in_a_step_over_the_target():
+    model = _cliff_model()
+    # A 4,096-token step deep in a prompt is already over the target.
+    step = (4096, 4096 * 200000.0, 4096.0**2)
+    assert model.step_ms(4096, step[1], step[2]) > model.target_ms
+    assert model.chunk(0, 65536, *step) == 0
+    ceiling = model.step_ms(5120, step[1], step[2] + 1024.0**2)
+    assert model.fill(0, 65536, *step, 0, ceiling) == 1024
+
+
+def test_fill_realigns_a_step_clamped_by_an_unaligned_limit():
+    model = _cliff_model(target_ms=10.0)
+    # Limit 4,500: the grown chunk stops at 4,096, not 4,500.
+    assert model.fill(0, 65536, 0, 0.0, 0.0, 2048, 1000.0, step_limit=4500) == 4096
+    # A request that fits the limit still finishes unaligned.
+    assert model.fill(0, 4500, 0, 0.0, 0.0, 2048, 1000.0, step_limit=4500) == 4500
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
