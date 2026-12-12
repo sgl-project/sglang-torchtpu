@@ -189,6 +189,15 @@ def attention(k: KernelCtx, l, qkvg_fn, use_rope, is_global, nxt, sm):
         return allreduce(o)
 
 
+def swa_prefetch_slots(window: int, q: int, chunk_tokens: int, kr: int) -> int:
+    """Ring slots per request of the SWA window prefetch, 0 if the ring cannot hold two windows.
+
+    0 keeps the base schedule (next request's prologue after the chunk loop), which needs one.
+    """
+    w = (window + q + chunk_tokens - 3) // chunk_tokens + 1
+    return w if 2 * w <= kr else 0
+
+
 def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     """Both local KV heads in one MXU op per step: the query rows of all heads are
 
@@ -225,6 +234,16 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     wait_chunk = k.wait_chunk
     yw = k.yw
     is_global, KR_g, cpt_g = geo.is_global, geo.kr, geo.cp * ps
+    # SWA window prefetch: request j's chunks take ring slots from (j * W) % KR, W slots apart,
+    # so request j + 1's window can be in flight during request j's chunk loop. SWA layers
+    # (is_global is False) only run the basic chunk loop below, which reads via ring_slot.
+    W = swa_prefetch_slots(c.window, q, cpt_g, KR_g) if is_global is False else 0
+    swa_pre = W > 0
+    sbase = (j * W) % KR_g if swa_pre else 0
+
+    def ring_slot(i):
+        return (i + sbase) % KR_g if swa_pre else i % KR_g
+
     r0 = pl.multiple_of(j * q, q)
     qg = q * g
     p_lo, first_ch, n_ch = req_geom(geo, j)
@@ -379,7 +398,7 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
 
         every row and skip the position and window masks.
         """
-        slot = i % KR_g
+        slot = ring_slot(i)
         ci = first_ch + i
         kk, vk = chunk_kv(slot)
         live = None if c.packed_attn else colhead == rowhead
@@ -425,11 +444,11 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
         i0, i1 = 2 * k, 2 * k + 1
         valid_b = i1 < n_ch
         with _scope("kv_wait"):
-            wait_chunk(geo, i0 % KR_g)
+            wait_chunk(geo, ring_slot(i0))
 
             @pl.when(valid_b)  # an odd tail re-reads chunk i0, already waited for
             def _():
-                wait_chunk(geo, i1 % KR_g)
+                wait_chunk(geo, ring_slot(i1))
 
         s_a, v_a = chunk_scores(i0, True, clean)
         if c.attn_skip_idle_streams and not clean and ref is None:
@@ -451,6 +470,13 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
             refill(ref, i0 + KR_g)
             refill(ref, i1 + KR_g)
         return out
+
+    if swa_pre:
+
+        @pl.when(j + 1 < n_req_live)
+        def _():
+            with _scope("kv_prologue"):
+                kv_prologue(geo, l, j + 1, ((j + 1) * W) % KR_g)
 
     # Global-layer chunks before a request's last one lie wholly in the past of every
     # verify row: chunks [0, n_clean) need only the cross-head mask.
@@ -1500,10 +1526,12 @@ def request_attention_body(k: KernelCtx, geo, l, j, n_req_live):
     # every ring slot is read and every copy waited for: the next request's first
     # chunks fly during this request's own-row attention (request 0's were requested
     # before the qkv matvec)
-    @pl.when(j + 1 < n_req_live)
-    def _():
-        with _scope("kv_prologue"):
-            kv_prologue(geo, l, j + 1)
+    if not swa_pre:
+
+        @pl.when(j + 1 < n_req_live)
+        def _():
+            with _scope("kv_prologue"):
+                kv_prologue(geo, l, j + 1)
 
     # the request's own new rows (causal within a verify block), padded to a sublane
     # tile (a 1-row operand does not lower), filler keys masked. Padded pools: key rows
