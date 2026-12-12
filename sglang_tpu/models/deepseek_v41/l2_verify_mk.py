@@ -293,7 +293,8 @@ def build_buffers(model, plan: Plan) -> tuple:
             setattr(first, _SLAB_ATTR, _upload(slab_rows(layers), device))
             for layer in layers:
                 w13 = layer.mlp.shared_experts.gate_up_proj.weight
-                setattr(layer, _SH13_ATTR, _upload(sh13_padded(w13), device))
+                to = w13.device if w13.device.type == "meta" else device
+                setattr(layer, _SH13_ATTR, _upload(sh13_padded(w13), to))
             if len(unit) > 1:
                 tables = lem.stack_layers([layer.mlp.experts for layer in layers])
                 stacked += sum(t.numel() * t.element_size() for t in tables)
@@ -632,8 +633,9 @@ def big_weights(layer) -> list:
 
 def sh13_padded(w13: torch.Tensor) -> torch.Tensor:
     """Host copy of the shared w13 [K, N] with zero columns up to SH13_COLS."""
-    host = w13.detach().cpu()
-    out = torch.zeros((host.shape[0], SH13_COLS), dtype=host.dtype)
+    w13 = w13.detach()
+    host = w13 if w13.device.type == "meta" else w13.cpu()
+    out = host.new_zeros((host.shape[0], SH13_COLS))
     out[:, : host.shape[1]] = host
     return out
 

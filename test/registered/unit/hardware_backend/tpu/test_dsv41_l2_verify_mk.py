@@ -711,6 +711,14 @@ class TestLoadBuffers(_Isolated):
         self.assertEqual(tuple(slab.shape), (5, prog.SMALL_LANES))
         self.assertTrue(torch.equal(slab, l2.slab_rows(model.layers[3:8])))
         self.assertFalse(hasattr(model.layers[4], l2._SLAB_ATTR))
+        # Every fused layer: the shared w13 padded to 640 columns, zeros past 576.
+        for i in (3, 4, 5, 6, 7, 21, 22, 23):
+            layer = model.layers[i]
+            w13 = layer.mlp.shared_experts.gate_up_proj.weight
+            padded = getattr(layer, l2._SH13_ATTR)
+            self.assertEqual(tuple(padded.shape), (w13.shape[0], l2.SH13_COLS))
+            self.assertIs(l2.big_weights(layer)[prog.BIG_WEIGHTS.index("sh_w13")], padded)
+        self.assertFalse(hasattr(model.layers[25], l2._SH13_ATTR))
         buffers = l2.call_buffers(model, (21, 22, 23))
         self.assertIs(buffers[0], getattr(model.layers[21], l2._SLAB_ATTR))
         self.assertIs(buffers[1], model.layers[23].mlp.experts._local_expert_w1)
@@ -750,7 +758,10 @@ class TestLoadBuffers(_Isolated):
                     continue  # meta tensors, never stacked
                 tensors = [*vars(layer).items(), *vars(layer.mlp.experts).items()]
                 for name, t in tensors:
-                    if not isinstance(t, torch.Tensor) or name == l2._SLAB_ATTR:
+                    if not isinstance(t, torch.Tensor) or name in (
+                        l2._SLAB_ATTR,
+                        l2._SH13_ATTR,
+                    ):
                         continue
                     if name == lem.STACK_BASE:
                         bases += t.numel() * t.element_size()
