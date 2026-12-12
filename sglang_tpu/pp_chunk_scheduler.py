@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
+from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Iterable, Optional
 
 import torch
 
@@ -18,6 +20,9 @@ from sglang.srt.managers.schedule_policy import (
     AddReqResult,
     PrefillAdder,
     matched_prefix_len,
+)
+from sglang.srt.managers.scheduler_components.backend_extension import (
+    SchedulerExtension,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.runtime_context import get_exec, get_parallel
@@ -108,14 +113,96 @@ def inflight_max_step_ms(scheduler: Scheduler) -> float:
     for batch, done in zip(scheduler.mbs, scheduler.last_mbs):
         if batch is None or batch is done or not batch.forward_mode.is_extend():
             continue
-        tokens = sum(batch.extend_lens)
-        if tokens <= 0:
-            continue
-        bucket = next((b for b in cost.buckets if b >= tokens), cost.buckets[-1])
-        pairs = sum(e * p for e, p in zip(batch.extend_lens, batch.prefix_lens))
-        squares = sum(e * e for e in batch.extend_lens)
-        worst = max(worst, cost.step_ms(bucket, pairs, squares))
+        worst = max(worst, modeled_ms(cost, step_shape(batch)))
     return worst
+
+
+# Step shape: (tokens, sum of tokens x prefix, sum of tokens squared), the
+# inputs of StepCostModel.step_ms.
+StepShape = tuple[int, float, float]
+IDLE_STEP: StepShape = (0, 0.0, 0.0)
+# The modes a prefill admission batch carries (prepare_for_extend, mix_with_running).
+_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED, ForwardMode.DLLM_EXTEND)
+
+
+def step_shape(batch: ScheduleBatch) -> StepShape:
+    """The shape of a batch's forward from its own lengths. A mixed batch
+    carries each decode row as one token at prefix seq_len - 1, as the adder
+    reserves it."""
+    pairs = sum(e * p for e, p in zip(batch.extend_lens, batch.prefix_lens))
+    squares = sum(e * e for e in batch.extend_lens)
+    return sum(batch.extend_lens), float(pairs), float(squares)
+
+
+def launch_shape(batch: Optional[ScheduleBatch]) -> StepShape:
+    """The shape a launch adds to the lap: a prefill batch's step, or idle for
+    a pass that launches nothing or another kind of batch."""
+    if batch is None or batch.forward_mode not in _PREFILL_MODES:
+        return IDLE_STEP
+    return step_shape(batch)
+
+
+def modeled_ms(cost: StepCostModel, shape: StepShape) -> float:
+    """Modeled ms of a step shape at its compile bucket; 0 for an empty step."""
+    tokens, pairs, squares = shape
+    if tokens <= 0:
+        return 0.0
+    bucket = next((b for b in cost.buckets if b >= tokens), cost.buckets[-1])
+    return cost.step_ms(bucket, pairs, squares)
+
+
+class TpuPipelineLapExtension(SchedulerExtension):
+    """The TPU scheduler extension: keeps the shapes of the pipeline's last
+    pp_loop_size - 1 launches, the lap of TpuPipelinePrefillAdder.
+
+    Every stage writes the same batch into the same slot at the same pass, so
+    every stage holds the same record."""
+
+    launch_record: deque[StepShape] = deque(maxlen=0)
+
+    def on_pp_slots_reset(self, *, loop_size: int) -> None:
+        size = loop_size - 1
+        self.launch_record = deque([IDLE_STEP] * size, maxlen=size)
+
+    def on_pp_launch(self, *, mb_id: int, batch: Optional[ScheduleBatch]) -> None:
+        self.launch_record.append(launch_shape(batch))
+
+
+@functools.cache
+def _warn_no_launch_record(extension_name: str) -> None:
+    logger.warning(
+        "The TPU pipeline lap fill is off: the scheduler extension %s keeps no "
+        "launch record (TpuPipelineLapExtension).",
+        extension_name,
+    )
+
+
+def planner_kwargs(scheduler: Scheduler) -> dict[str, Any]:
+    """The TPU pipeline adder's planner inputs for this pass: the cost model,
+    the step limit, the slowest step in flight and the lap of earlier launches."""
+    extension = scheduler.scheduler_extension
+    if isinstance(extension, TpuPipelineLapExtension):
+        record = extension.launch_record
+    else:
+        _warn_no_launch_record(type(extension).__name__)
+        record = ()
+    lap_tokens, lap_ms = lap_totals(record, scheduler._tpu_pp_chunk_cost)
+    return {
+        "cost": scheduler._tpu_pp_chunk_cost,
+        "step_limit": pending_step_limit(scheduler),
+        "inflight_ms": inflight_max_step_ms(scheduler),
+        "lap_tokens": lap_tokens,
+        "lap_ms": lap_ms,
+    }
+
+
+def lap_totals(record: Iterable[StepShape], cost: StepCostModel) -> tuple[int, float]:
+    """Tokens and slowest modeled step time of the recorded launches."""
+    tokens, worst = 0, 0.0
+    for shape in record:
+        tokens += shape[0]
+        worst = max(worst, modeled_ms(cost, shape))
+    return tokens, worst
 
 
 def _prefill_tokens(batch: ScheduleBatch) -> int:
@@ -134,6 +221,9 @@ class TpuPipelinePrefillAdder(PrefillAdder):
     inflight_ms: float = 0.0
     # Tokens the fill added to this step's chunks.
     filled: int = 0
+    # Prefill tokens and slowest modeled time of the lap's other launches (StepCostModel.lap_fill).
+    lap_tokens: int = 0
+    lap_ms: float = 0.0
 
     def __init__(
         self,
@@ -141,12 +231,16 @@ class TpuPipelinePrefillAdder(PrefillAdder):
         cost: StepCostModel,
         step_limit: int,
         inflight_ms: float = 0.0,
+        lap_tokens: int = 0,
+        lap_ms: float = 0.0,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.cost = cost
         self.step_limit = step_limit
         self.inflight_ms = inflight_ms
+        self.lap_tokens = lap_tokens
+        self.lap_ms = lap_ms
         self.filled = 0
         self.step_tokens = 0
         self.step_pairs = 0.0
@@ -166,7 +260,11 @@ class TpuPipelinePrefillAdder(PrefillAdder):
 
     @contextmanager
     def _request_budget(
-        self, req: Req, *, include_pending_host_load: bool = True
+        self,
+        req: Req,
+        *,
+        include_pending_host_load: bool = True,
+        continuation_limit: Optional[int] = None,
     ) -> Iterator[int]:
         original = self.rem_chunk_tokens
         prefix = req.prefix_len
@@ -194,13 +292,26 @@ class TpuPipelinePrefillAdder(PrefillAdder):
             self.step_limit,
             self.step_schedule,
         )
+        cap = self.cost.lap_fill(
+            prefix,
+            remaining,
+            self.step_tokens,
+            self.step_pairs,
+            self.step_squares,
+            cap,
+            self.inflight_ms,
+            self.lap_tokens,
+            self.lap_ms,
+            self._lap_step_limit(original, continuation_limit),
+            self.step_schedule,
+        )
         grown = cap - planned
         if (
             grown
             and cap < min(remaining, self.cost.granularity)
             and not self.can_run_list
         ):
-            # The fill never replaces the minimum-progress granule below with less.
+            # The fills never replace the minimum-progress granule below with less.
             cap, grown = planned, 0
         # A cap under one page admits nothing once page-aligned below.
         if (
@@ -240,32 +351,53 @@ class TpuPipelinePrefillAdder(PrefillAdder):
                 self._account(req.extend_len, req.prefix_len)
                 self.filled += max(min(grown, req.extend_len - planned), 0)
 
-    def log_step(self) -> None:
-        """One line per admitted step on the first rank, as the adder priced it:
-        INFO when the fill grew a chunk, DEBUG otherwise. Each fill keeps the
-        step at or below the in-flight maximum when it is decided; a later
-        admission in the step can still add to it."""
-        if self.step_tokens <= 0:
-            return
+    def _lap_step_limit(self, budget: int, continuation_limit: Optional[int]) -> int:
+        """The step limit for lap growth: also within this request's page-aligned
+        chunk budget, a continuation's cap for waiting requests and the KV
+        headroom. Admission clamps the chunk to these afterwards, and a clamped
+        lap growth can be slower per token than the fill's choice. Budgets that
+        size a chunk only in their own admission checks (per-request
+        reservations, window pools, shard alignment) still clamp after this.
+        Every stage grows the same chunk only because admission sees equal pools
+        and identical allocations on every stage, the invariant it already
+        relies on to admit the same requests."""
+        room = max(budget, 0) // self.page_size * self.page_size
+        if continuation_limit is not None:
+            room = min(room, continuation_limit)
+        room = self.memory_budget.available_chunk_tokens(room) or 0
+        return min(self.step_limit, self.step_tokens + room)
+
+    def log_step(self, batch: ScheduleBatch) -> None:
+        """One line per launched prefill step on the first rank, priced from the
+        batch as the lap records it: INFO when a fill grew a chunk, DEBUG
+        otherwise. A grown step is at or below the in-flight maximum, or past it
+        only where that raised (lap tokens + tokens) / max(lap max, modeled)
+        when decided; a later admission in the step can still add to it."""
         if get_parallel().pp_rank != 0 or get_parallel().tp_rank != 0:
             return
-        bucket = next(
-            (b for b in self.cost.buckets if b >= self.step_tokens),
-            self.cost.buckets[-1],
-        )
+        shape = launch_shape(batch)
+        tokens, modeled = shape[0], modeled_ms(self.cost, shape)
+        if tokens <= 0:
+            return
         logger.log(
             logging.INFO if self.filled else logging.DEBUG,
             "TPU pipeline step: %d tokens, modeled %.2f ms, target %.2f ms, "
-            "in-flight max %.2f ms, filled %d tokens",
-            self.step_tokens,
-            self.cost.step_ms(bucket, self.step_pairs, self.step_squares),
+            "in-flight max %.2f ms, filled %d tokens, lap %d tokens, lap max %.2f ms",
+            tokens,
+            modeled,
             self.cost.target_ms,
             self.inflight_ms,
             self.filled,
+            self.lap_tokens,
+            self.lap_ms,
         )
 
     def add_chunked_req(self, req: Req) -> Optional[Req]:
-        with self._request_budget(req, include_pending_host_load=False) as cap:
+        with self._request_budget(
+            req,
+            include_pending_host_load=False,
+            continuation_limit=self.chunked_req_limit,
+        ) as cap:
             if cap <= 0:
                 return req
             return super().add_chunked_req(req)

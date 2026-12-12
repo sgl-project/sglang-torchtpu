@@ -8,7 +8,10 @@ reproduce what the scheduler does without a platform extension.
 
 from collections.abc import Iterator
 from contextlib import nullcontext
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, Optional
+
+if TYPE_CHECKING:
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
 
 
 class PipelineTransferStatus(NamedTuple):
@@ -135,6 +138,17 @@ class SchedulerExtension:
         comm_stream, the stream PP output copies run on (None keeps the
         scheduler's)."""
         return None
+
+    def on_pp_launch(self, *, mb_id: int, batch: Optional["ScheduleBatch"]) -> None:
+        """A pipeline loop wrote ``batch`` (None for a pass that launches
+        nothing) into micro-batch slot ``mb_id``, before its forward. Every
+        stage calls it at the same point of the same pass."""
+        pass
+
+    def on_pp_slots_reset(self, *, loop_size: int) -> None:
+        """Every one of the ``loop_size`` micro-batch slots is empty: the loop
+        state was built, or every micro-batch was retracted."""
+        pass
 
     # ------------------------------------------------------------------
     # Lifetime

@@ -5032,16 +5032,11 @@ class Scheduler(
         if self._tpu_pp_chunk_cost is not None:
             from sglang_tpu.pp_chunk_scheduler import (
                 TpuPipelinePrefillAdder,
-                inflight_max_step_ms,
-                pending_step_limit,
+                planner_kwargs,
             )
 
             adder_cls = TpuPipelinePrefillAdder
-            adder_kwargs = {
-                "cost": self._tpu_pp_chunk_cost,
-                "step_limit": pending_step_limit(self),
-                "inflight_ms": inflight_max_step_ms(self),
-            }
+            adder_kwargs = planner_kwargs(self)
 
         adder = adder_cls(
             # TPU DCP cuts prefill chunks at whole widened pages.
@@ -5371,8 +5366,6 @@ class Scheduler(
                 )
 
         new_batch.prepare_for_extend()
-        if self._tpu_pp_chunk_cost is not None:
-            adder.log_step()
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -5429,6 +5422,8 @@ class Scheduler(
         else:
             new_batch.decoding_reqs = None
 
+        if self._tpu_pp_chunk_cost is not None:
+            adder.log_step(new_batch)
         return new_batch, running_batch
 
     def can_schedule_lora_req(

@@ -455,6 +455,53 @@ def test_fill_stays_within_the_attention_schedule_capacity():
     assert tight.fill(58880, 6656, 0, 0.0, 0.0, 5120, 200.0) == 5120
 
 
+def test_lap_fill_grows_past_the_in_flight_step_only_when_the_lap_gains():
+    model = _cliff_model()
+    # 6,144 tokens take 102.3 ms, over a 101 ms step in flight, so the fill keeps 5,120.
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, 5120, 101.0) == 5120
+    # Eight 5,120-token launches at 101 ms: 47,104 tokens per 102.3 ms beats 46,080 per 101.
+    assert model.lap_fill(58880, 6656, 0, 0.0, 0.0, 5120, 101.0, 40960, 101.0) == 6144
+    # A lap holding 100,000 tokens gains less from 1,024 more than the slower step costs.
+    assert model.lap_fill(58880, 6656, 0, 0.0, 0.0, 5120, 101.0, 100000, 101.0) == 5120
+    # A lap already slower than the finishing step lets the request finish.
+    assert model.lap_fill(58880, 6656, 0, 0.0, 0.0, 5120, 101.0, 40960, 130.0) == 6656
+
+
+@pytest.mark.parametrize(
+    "ceiling, lap_tokens, lap_ms", [(100.0, 40960, 101.0), (101.0, 0, 0.0)]
+)
+def test_lap_fill_needs_a_step_in_flight_over_the_target_and_a_lap(
+    ceiling, lap_tokens, lap_ms
+):
+    model = _cliff_model()
+    assert (
+        model.lap_fill(58880, 6656, 0, 0.0, 0.0, 5120, ceiling, lap_tokens, lap_ms)
+        == 5120
+    )
+
+
+def test_lap_fill_keeps_the_step_aligned_and_within_its_limits():
+    model = _cliff_model()
+    # 37 decode tokens in the step: the grown total stays on a granule.
+    assert (
+        model.lap_fill(0, 65536, 37, 0.0, 37.0, 4096 - 37, 200.0, 40960, 200.0)
+        == 8192 - 37
+    )
+    # An unaligned step limit is realigned below it.
+    assert (
+        model.lap_fill(
+            0, 65536, 0, 0.0, 0.0, 2048, 200.0, 40960, 200.0, step_limit=4500
+        )
+        == 4096
+    )
+    # A planner choice of nothing grows a whole granule when the lap gains from it.
+    grown = model.lap_fill(0, 65536, 0, 0.0, 0.0, 0, 101.0, 40960, 101.0)
+    assert grown > 0 and grown % model.granularity == 0
+    # The attention schedule capacity stops the growth.
+    tight = _cliff_model(schedule=(chunk_pairs((1, 128, 128), 5120, 58880), 128, 128))
+    assert tight.lap_fill(58880, 6656, 0, 0.0, 0.0, 5120, 101.0, 40960, 130.0) == 5120
+
+
 def test_fill_grows_a_chunk_the_planner_left_empty_in_a_step_over_the_target():
     model = _cliff_model()
     # A 4,096-token step deep in a prompt is already over the target.
