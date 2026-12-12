@@ -214,9 +214,9 @@ def test_w122_kn_g2_ring4k_b512_shared_and_0ulp_contracts_and_aot():
     for rm_f, shg, want, do_aot in (
         (rm_sh8, 64, (4096, 2048, 2, 16, 3), True),
         (rm_bf8, 64, (4096, 2048, 2, 16, 3), True),
-        (rm_sh8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 3), True),
-        (rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 3), False),
-        (rm_sh8.replace("shared64", "shared256"), 256, (16384, 2048, 2, 16, 3), False),
+        (rm_sh8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), True),
+        (rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), False),
+        (rm_sh8.replace("shared64", "shared256"), 256, (16384, 2048, 2, 16, 4), False),
     ):
         kw, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_f, sh_grp=shg, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]

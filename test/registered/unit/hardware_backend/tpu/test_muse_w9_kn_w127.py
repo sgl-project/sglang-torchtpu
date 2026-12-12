@@ -165,19 +165,22 @@ def test_w127_kn_oom_rescue_scqkv_shared_and_c32s4_contracts_and_aot():
     rm_swa16 = "tp16,w8,c2048,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
     rm_sh16 = "tp16,w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
 
-    # 1. Part 1 (STRICT 0-ULP OOM rescue): TP=8 D2 B=512 1K (pps=4) & 4K (pps=8) SWA g=4,s=3 -> spl=(0,0) + K=60 AOT!
-    for pps_s, pps_f, fp8_v, do_aot in (
-        (4,  4, True,  True),
-        (4,  4, False, True),
-        (8,  8, True,  True),
-        (8,  8, False, False),
-        (68, 8, True,  False),  # Large pps_swa with small bkv_ful <= 9M must still pick g=4,s=3 (never OOM!)
+    # 1. Part 1 (STRICT 0-ULP OOM rescue): TP=8 D2 B=512 1K (pps=4) SWA g=4,s=3 -> spl=(0,0) & 4K (pps=8) batchfull swabatch -> spl=(1,1) (w7auto opt-out keeps spl=(0,0)) + K=60 AOT!
+    for pps_s, pps_f, fp8_v, want_swa, want_spl, do_aot in (
+        (4,  4, True,  (4, 3), (False, False), True),
+        (4,  4, False, (4, 3), (False, False), True),
+        (8,  8, True,  (4, 4), (True,  True),  True),
+        (8,  8, False, (4, 4), (True,  True),  False),
+        (68, 8, True,  (4, 4), (True,  True),  False),
     ):
         kw, im = _run_kn(8, 512, pps_s, pps_f, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
-        assert (kw["rpa_cfg_swa"].swabatch_group_size, kw["rpa_cfg_swa"].num_slots) == (4, 3), (pps_s, pps_f, kw["rpa_cfg_swa"])
-        assert kw["split_b2_rpad_swa"] is False and kw["split_b2_rpad_ful"] is False
+        assert (kw["rpa_cfg_swa"].swabatch_group_size, kw["rpa_cfg_swa"].num_slots) == want_swa, (pps_s, pps_f, kw["rpa_cfg_swa"])
+        assert (kw["split_b2_rpad_swa"], kw["split_b2_rpad_ful"]) == want_spl, (pps_s, pps_f, kw["split_b2_rpad_swa"], kw["split_b2_rpad_ful"])
         if do_aot:
-            assert im <= 4200.0, (pps_f, fp8_v, im)
+            assert im <= 4400.0, (pps_f, fp8_v, im)
+    kw_w7_8, _ = _run_kn(8, 512, 8, 8, rm_s=rm8, rm_f=f"{rm8},w7auto", lhs_fp8=True)
+    assert (kw_w7_8["rpa_cfg_swa"].swabatch_group_size, kw_w7_8["rpa_cfg_swa"].num_slots) == (4, 3)
+    assert kw_w7_8["split_b2_rpad_swa"] is False and kw_w7_8["split_b2_rpad_ful"] is False
     # Guards: explicit s4 opt-out preserved; 8K (pps=18) keeps w126 g=8,s=3.
     kw_s4, _ = _run_kn(8, 512, 4, 4, rm_s=f"{rm8},s4", rm_f=rm8, lhs_fp8=True)
     assert kw_s4["rpa_cfg_swa"].num_slots == 4
@@ -222,11 +225,11 @@ def test_w127_kn_oom_rescue_scqkv_shared_and_c32s4_contracts_and_aot():
         (256, 544, rm_sh8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, True, True),
         (256, 544, rm_bf8.replace("shared64", "shared256"), 256, True, (16384, 2048, 2, 16, 4), 3, True, True),
         (256, 544, rm_sh8.replace("shared64", "shared256"), 256, True, (16384, 2048, 2, 16, 3), 3, True, False),
-        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 3), 3, True,  True),
-        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, False, (16384, 2048, 2, 16, 3), 3, True,  False),
+        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 4), 4, False, True),
+        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, False, (16384, 2048, 2, 16, 4), 4, False, False),
         (384, 544, rm_sh8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 3), 4, False, True),
-        (384, 544, rm_sh8, 64, True,  (4096, 2048, 2, 16, 3), 3, True,  True),
-        (384, 544, rm_bf8, 64, True,  (4096, 2048, 2, 16, 3), 4, False, False),
+        (384, 544, rm_sh8, 64, True,  (4096, 2048, 2, 16, 4), 4, False, True),
+        (384, 544, rm_bf8, 64, True,  (4096, 2048, 2, 16, 4), 4, False, False),
         (128, 544, rm_bf8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, False, True),
         (128, 544, rm_sh8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, False, True),
     ):
