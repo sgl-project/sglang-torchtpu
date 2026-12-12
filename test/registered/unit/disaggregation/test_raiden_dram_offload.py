@@ -405,6 +405,53 @@ class TestVictimMessages(CustomTestCase):
         self.assertEqual(prefill.dram_offload_channel._replies, {})
 
 
+class TestAbandonedSourceRegistrations(CustomTestCase):
+    """A registration no peer will read: the worker lets go of it, and the
+    channel keeps polling it until the transport reports it."""
+
+    READ = "victim:ab:1"
+
+    def test_abandoned_registration_is_dropped_once_the_transport_reports_it(self):
+        mgr = prefill_manager()
+        channel, transfer = mgr.dram_offload_channel, host_transfer_of(mgr)
+        self.assertTrue(channel.register_host_read(self.READ, 5, [1, 2]))
+        self.assertFalse(channel.has_abandoned_host_reads())
+        channel.abandon_host_reads([self.READ])
+        self.assertTrue(channel.has_abandoned_host_reads())
+        # Still registered natively: polled, never forgotten while pending.
+        channel.drain_host_reads()
+        transfer.forget_transfer.assert_not_called()
+        self.assertTrue(channel.has_abandoned_host_reads())
+        transfer.poll_transfer.return_value = "failed"
+        channel.drain_host_reads()
+        transfer.forget_transfer.assert_called_once_with(self.READ)
+        self.assertFalse(channel.has_abandoned_host_reads())
+        self.assertEqual(channel._reads, {})
+        self.assertEqual(channel._read_transfers, {})
+
+    def test_abandoning_a_settled_or_unknown_registration_leaves_no_record(self):
+        mgr = prefill_manager()
+        channel, transfer = mgr.dram_offload_channel, host_transfer_of(mgr)
+        self.assertTrue(channel.register_host_read(self.READ, 5, [1, 2]))
+        transfer.poll_transfer.return_value = "sent"
+        channel.drain_host_reads()
+        self.assertIs(channel.poll_host_reads([self.READ]), True)
+        channel.abandon_host_reads([self.READ, "victim:ab:2"])
+        self.assertEqual(channel._reads, {})
+        self.assertFalse(channel.has_abandoned_host_reads())
+
+    def test_other_reads_are_reported_as_before(self):
+        mgr = prefill_manager()
+        channel, transfer = mgr.dram_offload_channel, host_transfer_of(mgr)
+        for read in (self.READ, "victim:ab:2"):
+            self.assertTrue(channel.register_host_read(read, 5, [1, 2]))
+        channel.abandon_host_reads([self.READ])
+        transfer.poll_transfer.return_value = "sent"
+        channel.drain_host_reads()
+        self.assertIs(channel.poll_host_reads(["victim:ab:2"]), True)
+        self.assertEqual(list(channel._reads), ["victim:ab:2"])
+
+
 class TestPairRefusals(CustomTestCase):
     """A pair that cannot offload must fail its requests with the reason, not
     serve them as if the switch were off."""

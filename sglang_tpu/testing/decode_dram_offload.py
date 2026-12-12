@@ -396,6 +396,10 @@ def push_channel(host, swa_host=None):
     channel.start_host_read.side_effect = start
     channel.poll_host_reads.side_effect = poll
     channel.forget_host_reads.side_effect = forget
+    # Registrations the worker let go of before the transfer reported them.
+    channel.abandoned = []
+    channel.abandon_host_reads.side_effect = channel.abandoned.extend
+    channel.has_abandoned_host_reads.side_effect = lambda: bool(channel.abandoned)
     return channel
 
 

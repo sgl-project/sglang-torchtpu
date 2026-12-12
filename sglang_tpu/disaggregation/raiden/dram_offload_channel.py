@@ -186,6 +186,9 @@ class DramOffloadChannel:
         # until they settle. ``_read_transfers`` has the pending ones' pools.
         self._reads: Dict[str, Optional[bool]] = {}
         self._read_transfers: Dict[str, Any] = {}
+        # Pending source registrations whose outcome nobody asks for any more
+        # (abandon_host_reads): forgotten once the transport reports them.
+        self._abandoned: set = set()
         self._recalls: Dict[int, _RecallState] = {}
         # Recall, prefill: the prompt pages each room resumes from without a
         # recall, as the ranks agreed; an offer no longer than that opens none.
@@ -333,9 +336,35 @@ class DramOffloadChannel:
             return True
 
     def cancel_unposted_sources(self, req_ids: Sequence[str]) -> None:
-        """An optional fast path for a declined push. Raiden registrations drain
-        through their native completion or transfer deadline."""
+        """An optional fast path for a declined push. Raiden has no call that
+        withdraws a host registration (cancel_request_blocks_if_unclaimed
+        exists on the P/D engines' client only, not on the HiCache
+        KVCacheManager that serves host reads), so registrations drain
+        through their native completion or transfer deadline. A caller that
+        knows no peer will read them lets go with ``abandon_host_reads``."""
         return
+
+    def abandon_host_reads(self, req_ids: Sequence[str]) -> None:
+        """Let go of source registrations no peer will ever read: the caller
+        stops asking for their outcome and may release their pages. Each
+        stays registered with the transport until its transfer deadline; the
+        channel keeps polling it and drops its record then, so the transfer's
+        bookkeeping is released as for any settled read. Only for
+        registrations whose UUID was given to one peer that has answered it
+        will not read them."""
+        with self._lock:
+            for req_id in req_ids:
+                if req_id not in self._reads:
+                    continue
+                if self._reads[req_id] is None:
+                    self._abandoned.add(req_id)
+                else:
+                    del self._reads[req_id]
+
+    def has_abandoned_host_reads(self) -> bool:
+        """Whether an abandoned registration still waits for its report."""
+        with self._lock:
+            return bool(self._abandoned)
 
     def poll_host_reads(self, req_ids: Sequence[str]) -> Optional[bool]:
         """None while the transport may still read or write any of the reads' pages,
@@ -382,6 +411,10 @@ class DramOffloadChannel:
                     continue
                 transfer.forget_transfer(req_id)
                 del self._read_transfers[req_id]
+                if req_id in self._abandoned:
+                    self._abandoned.discard(req_id)
+                    del self._reads[req_id]
+                    continue
                 room = self._mgr._room_of(req_id)
                 if room is not None and (status == "sent" or room not in live_rooms):
                     # Nobody asks for the outcome of a recall's source or of a
