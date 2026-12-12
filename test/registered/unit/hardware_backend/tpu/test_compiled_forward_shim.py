@@ -28,6 +28,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu import patches
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.compilation import compiled_forward_shim as shim_module
 from sglang_tpu.compilation.bucketer import (
     Bucketer,
     PowerBucketer,
@@ -1689,6 +1690,106 @@ class TestDpAttnApplyBucketMetadata(CustomTestCase):
         _dp_attn_apply_bucket_metadata(fb, pad_t=16, pad_b=4)
         self.assertEqual(fb.global_num_tokens_for_logprob_cpu, [16, 16])
         self.assertEqual(fb.global_num_tokens_for_logprob_gpu.tolist(), [16, 16])
+
+
+class TestFusedDpCounts(CustomTestCase):
+    """SGLANG_TPU_FUSED_DP_COUNTS builds the DP device counts in the padding program."""
+
+    def _pad(self, mode, *, enabled, real_b=2, width=4, defers=True):
+        from sglang.srt.layers.dp_attention import DpPaddingMode
+
+        fb = _forward_batch(real_b * width, real_b, mode=mode)
+        fb.spec_info = SimpleNamespace(num_tokens_per_req=width, hidden_states=None)
+        fb.dp_padding_mode = DpPaddingMode.MAX_LEN
+        fb.global_num_tokens_cpu = [real_b * width] * 2
+        fb.global_num_tokens_gpu = None
+        fb.global_num_tokens_for_logprob_cpu = [real_b * width] * 2
+        fb.global_num_tokens_for_logprob_gpu = None
+        fb.is_prefill_only = False
+        events = []
+
+        class Region:
+            def __init__(self, enabled=True):
+                self.enabled = enabled
+
+            def __enter__(self):
+                # Counts already on the batch here were built as programs of their own.
+                events.append(("enter", self.enabled, fb.global_num_tokens_gpu is None))
+                return self.enabled and defers
+
+            def __exit__(self, *exc):
+                return False
+
+        pad = (16, 4, real_b * width, real_b)  # pad_t, pad_b, real_q, real_b
+        with (
+            envs.SGLANG_TPU_FUSED_DP_COUNTS.override(enabled),
+            # The device-fill path (the cached uploads: test_dsv41_c4_merges).
+            envs.SGLANG_TPU_DP_DEVICE_COUNTS_CACHE.override(False),
+            patch(
+                "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+                return_value=True,
+            ),
+            patch.object(shim_module, "_dp_attn_compute_padding", return_value=pad),
+            patch.object(shim_module, "fused_eager_ops", Region),
+            patch.object(
+                shim_module, "submit", lambda t: events.append(("submit", tuple(t)))
+            ),
+        ):
+            _pad_forward_batch_inputs(
+                fb, _bucketer("Token", [16]), _bucketer("Bs", [4])
+            )
+        return fb, events
+
+    def test_fixed_token_modes_build_counts_in_the_padding_program(self):
+        for mode in ("target_verify", "decode", "draft_extend_v2"):
+            with self.subTest(mode=mode):
+                off, off_events = self._pad(mode, enabled=False)
+                on, on_events = self._pad(mode, enabled=True)
+                rows = 16 if mode == "target_verify" else 4
+                for fb in (off, on):
+                    self.assertEqual(fb.global_num_tokens_gpu.tolist(), [16, 16])
+                    self.assertEqual(fb.global_num_tokens_gpu.dtype, torch.int64)
+                    self.assertEqual(
+                        fb.global_num_tokens_for_logprob_gpu.tolist(), [rows, rows]
+                    )
+                    # Two graph inputs, never one shared tensor (tracer alias guard).
+                    self.assertIsNot(
+                        fb.global_num_tokens_gpu, fb.global_num_tokens_for_logprob_gpu
+                    )
+                self.assertEqual(off_events[0], ("enter", True, False))
+                self.assertEqual(on_events[0], ("enter", True, True))
+                submitted = on_events[-1][1]
+                self.assertTrue(
+                    any(t is on.global_num_tokens_gpu for t in submitted)
+                    and any(
+                        t is on.global_num_tokens_for_logprob_gpu for t in submitted
+                    )
+                )
+
+    def test_engagement_line_names_a_region_that_did_not_defer(self):
+        # A recipe whose global eager mode already defers gets no fused program:
+        # the line must say so, not report the env alone.
+        shim_module._DP_COUNTS_LOGGED.clear()
+        with self.assertLogs(shim_module.logger, level="INFO") as logs:
+            self._pad("target_verify", enabled=True)
+            self._pad("target_verify", enabled=True, defers=False)
+            self._pad("extend", enabled=True)
+            self._pad("target_verify", enabled=False)
+        lines = [
+            m.split(":", 2)[-1] for m in logs.output if "site=fused_dp_counts" in m
+        ]
+        self.assertEqual(
+            lines,
+            [
+                "[TPU] site=fused_dp_counts rows=4 used=True",
+                "[TPU] site=fused_dp_counts rows=4 used=False why=no_defer",
+            ],
+        )
+
+    def test_extend_builds_counts_before_its_unfused_padding(self):
+        fb, events = self._pad("extend", enabled=True)
+        self.assertEqual(events, [("enter", False, False)])
+        self.assertEqual(fb.global_num_tokens_gpu.tolist(), [16, 16])
 
 
 class TestHiCacheReloadGate(CustomTestCase):

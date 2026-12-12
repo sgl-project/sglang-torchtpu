@@ -47,6 +47,8 @@ class _Adder(PrefillAdder):
         self.preempt_list = []
         self.new_chunked_req = None
         self.rem_chunk_tokens = 0
+        self.chunked_req_policy_parked = False
+        self.skip_on_misfit_rids = set()
 
     def add_chunked_req(self, req):
         self.can_run_list.append(req)
@@ -325,6 +327,166 @@ class TestBoundedV2SkippedAdmission(TestHeldRowAdmission):
                 self.assertTrue(
                     all(req not in blocked for req in built.exception.args[0])
                 )
+
+
+class _PolicyParkingAdder(_Adder):
+    """A caller's policy holds the chunked request out (PrefillAdder.park_chunked_req)."""
+
+    def add_chunked_req(self, req):
+        self.chunked_req_policy_parked = True
+        return req
+
+
+class _SkippingAdder(_PolicyParkingAdder):
+    """Refuses (OTHER) the requests in ``refuse``; passes over the ones a policy listed."""
+
+    refuse = ()
+
+    def add_one_req(
+        self, req, has_chunked_req, truncation_align_size, chunk_tokens_cap=None
+    ):
+        if req in self.refuse:
+            return AddReqResult.OTHER
+        self.can_run_list.append(req)
+        return AddReqResult.CONTINUE
+
+
+class TestPolicyParkedChunk(TestHeldRowAdmission):
+    """The dormant seams SRPT-style policies drive (SGLANG_TPU_SRPT_PREFILL):
+    a chunked request a policy parks lets the waiting requests in and is not the
+    built batch's chunked request; a policy's skip list passes over misfits."""
+
+    def _built(self, adder_class, waiting, *, parked=None, running=None):
+        running = running or [_Req(holds_row=True)]
+        parked = parked or _Req(holds_row=True)
+        for i, req in enumerate(waiting):
+            req.rid = f"w{i}"
+            # A refused request drops its unadmitted match.
+            req.kv.holds_mamba = False
+            req.session = None
+        s = self._scheduler(
+            DisaggregationMode.NULL, running, parked, waiting, adder_class
+        )
+        seen = {}
+
+        def capture(can_run_list, *args, **kwargs):
+            seen["chunked_req"] = kwargs.get("chunked_req", "missing")
+            raise _BatchBuilt(list(can_run_list))
+
+        with (
+            get_context().override_server_args(pp_max_micro_batch_size=8),
+            patch.object(ScheduleBatch, "init_new", side_effect=capture),
+            patch("sglang.srt.managers.scheduler.set_time_batch"),
+        ):
+            s.req_to_token_pool = SimpleNamespace(available_size=lambda: 8)
+            s.max_running_requests = 16
+            with self.assertRaises(_BatchBuilt) as built:
+                s._get_new_batch_prefill_raw(
+                    prefill_delayer_single_pass=None,
+                    running_batch=ScheduleBatch(reqs=running),
+                )
+        return s, parked, built.exception.args[0], seen["chunked_req"]
+
+    def test_policy_parked_chunk_admits_waiting_requests(self):
+        waiting = [_Req(holds_row=False), _Req(holds_row=False)]
+        s, parked, can_run, chunked = self._built(_PolicyParkingAdder, waiting)
+        self.assertEqual(can_run, waiting)
+        # It runs no chunk: the batch does not carry it, and it stays the
+        # scheduler's chunked request for the next pass.
+        self.assertIsNone(chunked)
+        self.assertIs(s.chunked_req, parked)
+
+    def test_skip_list_passes_over_a_misfit(self):
+        waiting = [_Req(holds_row=False) for _ in range(3)]
+        _SkippingAdder.refuse = (waiting[0],)
+        self.addCleanup(setattr, _SkippingAdder, "refuse", ())
+
+        class Listed(_SkippingAdder):
+            def add_chunked_req(self, req):
+                self.skip_on_misfit_rids = {waiting[0].rid}
+                return super().add_chunked_req(req)
+
+        _, _, can_run, _ = self._built(Listed, waiting)
+        self.assertEqual(can_run, waiting[1:])
+
+    def test_misfit_not_listed_ends_the_pass(self):
+        waiting = [_Req(holds_row=False) for _ in range(3)]
+        _SkippingAdder.refuse = (waiting[1],)
+        self.addCleanup(setattr, _SkippingAdder, "refuse", ())
+        _, _, can_run, _ = self._built(_SkippingAdder, waiting)
+        self.assertEqual(can_run, waiting[:1])
+
+    def test_running_chunk_stays_the_batch_chunked_request(self):
+        # Flag-off shape: a chunk that runs is the batch's chunked request.
+        class Running(_Adder):
+            def add_chunked_req(self, req):
+                self.can_run_list.append(req)
+                return req
+
+        waiting = [_Req(holds_row=False)]
+        s, chunk, can_run, chunked = self._built(Running, waiting)
+        self.assertEqual(can_run, [chunk] + waiting)
+        self.assertIs(chunked, chunk)
+
+
+class TestRequeuePartialPrefill(CustomTestCase):
+    """Scheduler.requeue_partial_prefill: the chunked request goes back to the
+    waiting queue as the same request, not an out-of-memory retraction."""
+
+    def test_requeue_keeps_identity_and_shows_the_retained_prefix(self):
+        from array import array
+
+        from sglang.srt.managers.schedule_batch import Req
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        req = Req("p", "", array("q", range(4096)), SamplingParams(max_new_tokens=8))
+        req.prefix_len = 2048
+        req.retracted_stain = False
+        req.retraction_count = 0
+        req.already_computed = 2048
+        req.kv.cache_protected_len = 1792  # the tree keys whole pages only
+        req.time_stats.wait_queue_entry_time = 12.5
+        req.arrival_processed_tokens = 77
+        s = Scheduler.__new__(Scheduler)
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        s.waiting_queue = IndexedReqList(ListKind.WAITING)
+        move([req], s.chunked_reqs)
+        s.tree_cache = Mock()
+        s.request_retirer = Mock()
+        s.request_retirer.retract.return_value = True
+
+        def retain(r, tree):
+            r.retained_prefix_lock = "lock"
+            r.retained_prefix_depth = r.prefix_len
+
+        with patch(
+            "sglang.srt.managers.scheduler.retain_prefix_lock", side_effect=retain
+        ):
+            s.requeue_partial_prefill(req)
+        s.request_retirer.retract.assert_called_once_with(req, offload_kv=False)
+        self.assertIsNone(s.chunked_req)
+        self.assertEqual(list(s.waiting_queue), [req])
+        # Not an OOM retraction: not stained or counted; its watermark kept, and
+        # the prefix it computed is recorded so re-admission logs no hit for it.
+        self.assertFalse(req.retracted_stain)
+        self.assertEqual(req.retraction_count, 0)
+        # The cached-token watermark is kept (monotonic; increments clamp at 0).
+        self.assertEqual(req.already_computed, 2048)
+        self.assertEqual(req.requeued_computed_len, 2048)
+        self.assertEqual(req.num_matched_prefix_tokens, 2048)
+        self.assertEqual(req.time_stats.wait_queue_entry_time, 12.5)
+        self.assertEqual(req.arrival_processed_tokens, 77)
+        self.assertEqual(req.prefix_len, 0)
+
+    def test_requeue_refuses_a_step_in_flight(self):
+        s = Scheduler.__new__(Scheduler)
+        req = _Req(holds_row=True)
+        req.rid = "p"
+        req.inflight_steps = 1
+        s.chunked_reqs = IndexedReqList(ListKind.CHUNKED)
+        move([req], s.chunked_reqs)
+        with self.assertRaises(AssertionError):
+            s.requeue_partial_prefill(req)
 
 
 if __name__ == "__main__":

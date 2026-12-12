@@ -430,6 +430,17 @@ class Req(ReqDllmMixin):
 
     # The scheduler list holding the request; `ReqList` keeps it.
     owner_list: Optional[ReqList] = None
+    # A mid-prefill request returned to the waiting queue
+    # (Scheduler.requeue_partial_prefill) keeps its computed prefix locked in
+    # the tree until it is admitted again or ends: the lock, its computed
+    # prefix_len when locked (which can include a sub-page tail the tree does
+    # not key), and by how much the re-admission match fell short of that.
+    retained_prefix_lock: Optional[Any] = None
+    retained_prefix_depth: int = 0
+    retained_prefix_shortfall: int = 0
+    # The prompt it computed before it was requeued: the first re-admission
+    # does not log it as a prefix-cache hit.
+    requeued_computed_len: int = 0
 
     def __init__(
         self,
@@ -2145,6 +2156,11 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
     # Full-DP metadata from the existing scheduler gather.
     dp_spec_prefill_coordination_metadata: Optional[tuple] = None
+    # Mixed prefill + verify DP step (sglang.srt.speculative.mixed_verify): this
+    # rank's plan, and, on a prompt batch, the running batch whose requests verify
+    # in the same forward (prepared for decode). None on every other step.
+    mixed_verify: Optional[Any] = None
+    mixed_verify_batch: Optional[ScheduleBatch] = None
     dp_spec_prefill_coordination_applied: bool = False
 
     # For DP attention
@@ -2552,12 +2568,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
             # flag will always True
             if not req.retracted_stain:
-                new_cached = pre_len - req.already_computed
-                if req.is_dllm():
-                    # Denoising revisits the current block while only earlier
-                    # blocks are a reusable prefix. Recomputing that block must
-                    # not subtract its size from cross-request cache hits.
-                    new_cached = max(0, new_cached)
+                # Recomputing tokens below req.already_computed records no
+                # negative cache hit: dLLM denoising revisits the current block
+                # while only earlier blocks are cached, and a request requeued
+                # mid-prefill (Scheduler.requeue_partial_prefill) can rematch
+                # fewer tokens than it computed.
+                new_cached = max(0, pre_len - req.already_computed)
                 req.cached_tokens += new_cached
 
                 # Calculate detailed breakdown of cached tokens by source (for HiCache)
@@ -2579,7 +2595,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                     )
                     req._cache_breakdown_computed = True
 
-                req.already_computed = seq_len
+                req.already_computed = max(req.already_computed, seq_len)
             req.is_retracted = False
 
             if get_exec().mamba.enable_mamba_extra_buffer:
@@ -3782,6 +3798,12 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             spec_info=self.spec_info,
             dp_spec_prefill_coordination_metadata=self.dp_spec_prefill_coordination_metadata,
             dp_spec_prefill_coordination_applied=self.dp_spec_prefill_coordination_applied,
+            mixed_verify=self.mixed_verify,
+            mixed_verify_batch=(
+                None
+                if self.mixed_verify_batch is None
+                else self.mixed_verify_batch.copy()
+            ),
             global_num_tokens=self.global_num_tokens,
             global_num_tokens_for_logprob=self.global_num_tokens_for_logprob,
             can_run_decode_cuda_graph=self.can_run_decode_cuda_graph,

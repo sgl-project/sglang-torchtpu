@@ -301,7 +301,15 @@ def apply_tpu_fp8_linear(
         out = _get_fp8_linear_small_m_op()(x_2d, weight, weight_scale)
         return out.reshape(out_shape)
     x_2d, pad = _pad_rows_to_scaled_mm_alignment(x_2d)
-    x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
+    x_q = None
+    # Import behind the env: rowquant_op pulls in jax, which a jax-less CPU env lacks.
+    if tpu_envs.SGLANG_TPU_DSV41_ROWQUANT_PALLAS.get():
+        from sglang_tpu import rowquant_op
+
+        if rowquant_op.applies(x_2d, weight.dtype):
+            x_q, x_scale = rowquant_op.quantize(x_2d)
+    if x_q is None:
+        x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
 
     # TODO(torch_tpu#1820): pass rowwise x_scale and channelwise weight_scale
     # directly to torch._scaled_mm once torch_tpu supports those scale shapes.
