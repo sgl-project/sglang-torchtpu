@@ -157,8 +157,8 @@ STEP_OPERANDS = (
 ENTRY_OPERANDS = {"residual": ("q_lora", "kv"), "pending_y": ("y",)}
 OUTPUTS = ("y", "residual", "post", "comb", "pre")
 # With SegmentStatic.captures, the op returns one more output after OUTPUTS:
-# capture [len(captures), T, 5120] bf16, the DSpark stream mean of each listed
-# call-local layer's attention-input residual.
+# capture [T, len(captures) * 5120] bf16, the DSpark stream mean of the k-th
+# listed call-local layer's attention-input residual at lanes k * 5120.
 CAPTURE = "capture"
 
 

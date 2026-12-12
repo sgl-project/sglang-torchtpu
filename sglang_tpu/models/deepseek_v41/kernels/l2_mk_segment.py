@@ -188,7 +188,7 @@ class SegmentOut(NamedTuple):
     comb: jax.Array  # [T, 4, 4] f32
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16  each layer's new SWA row (kv_norm + RoPE), for the local pool writer
-    capture: jax.Array | None = None  # [n, T, 5120] bf16  DSpark stream mean of each capture_layers layer, else None
+    capture: jax.Array | None = None  # [T, n * 5120] bf16  DSpark stream mean of capture_layers[k] at lanes k * 5120
 
 
 def rows_supported(rows: int) -> bool:
@@ -920,9 +920,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         # DSpark capture (capture_layers): the stream mean of a listed layer's attention-input residual (after its
         # K-9, or the entered residual when K-9 ran outside), what serving's hook takes before the layer runs
         # (mhc_stream_mean(state.residual): +0 + s0 + s1 + s2 + s3 in f32, times 1/4, bf16). Staged in rstage[0] (idle
-        # between the stage-in and the exit) and written to capture[k] under the rest of the layer.
+        # between the stage-in and the exit) and written to capture lanes k * 5120 (rows first, as every output) under
+        # the rest of the layer.
         def cap_index(lx):
-            """(captured?, row k of `capture`): static for an unrolled layer, traced in the layer loop."""
+            """(captured?, block k of `capture`): static for an unrolled layer, traced in the layer loop."""
             if isinstance(lx, int):
                 return lx in capture_layers, (capture_layers.index(lx) if lx in capture_layers else 0)
             hit, k = None, jnp.int32(0)
@@ -932,7 +933,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             return (False if hit is None else hit), k
 
         def cap_copy(k):
-            return pltpu.make_async_copy(rstage.at[0], R["capture"].at[k], sem_st.at[0])
+            cols = pl.ds(k * HIDDEN if isinstance(k, int) else pl.multiple_of(k * HIDDEN, LANE), HIDDEN)
+            return pltpu.make_async_copy(rstage.at[0], R["capture"].at[:, cols], sem_st.at[0])
 
         def capture_start(lx):
             hit, k = cap_index(lx)
@@ -1826,7 +1828,7 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
                sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = ()):  # fmt: skip
     """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order).
     capture_layers: call-local layer indices whose DSpark capture (attention-input stream mean) the call returns as
-    one more output, capture [len(capture_layers), rows, 5120] bf16 in HBM."""
+    one more output, capture [rows, len(capture_layers) * 5120] bf16 in HBM."""
     if not rows_supported(rows):
         raise ValueError(f"segment megakernel takes whole 6-row requests up to {MAX_ROWS} rows, got {rows}")
     if sh13_cols not in SH13_FORMS:
@@ -1864,7 +1866,7 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "gl_out": ((MIXES, LANE), jnp.float32),
         "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
-        "capture": ((len(capture_layers), t, HIDDEN), jnp.bfloat16),
+        "capture": ((t, len(capture_layers) * HIDDEN), jnp.bfloat16),
     }
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols)
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
@@ -2076,7 +2078,8 @@ def segment_call(
                    (0 default; 1: every router chunk is waited first, then the dots back to back), mk_dedup_vec (0 default;
                    1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic.
       capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
-                   [n, T, 5120] bf16): the 4-stream mean of the layer's attention-input residual (after its K-9),
+                   [T, n * 5120] bf16, capture_layers[k] at lanes k * 5120): the 4-stream mean of the layer's
+                   attention-input residual (after its K-9),
                    as serving's mhc_stream_mean(state.residual) before the layer. () (default): no extra output.
 
     Returns SegmentOut(y, residual, post, comb, pre, kv), kv [L, T, 512] bf16: the SWA row of every layer of the

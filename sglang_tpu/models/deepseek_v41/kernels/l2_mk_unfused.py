@@ -54,7 +54,7 @@ class SegmentOut(NamedTuple):
     comb: jax.Array  # [T, 4, 4] f32
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16, each layer's new SWA row
-    capture: jax.Array | None = None  # [n, T, 5120] bf16 with capture_layers
+    capture: jax.Array | None = None  # [T, n * 5120] bf16 with capture_layers
 
 
 def _fp8_linear(x, w, s):
@@ -331,5 +331,5 @@ def segment_call(
         )
         shared = _shared(x, w["sh_w13"], w["sh_s13"], w["sh_w2"], w["sh_s2"])
         y = all_reduce(routed + shared)
-    capture = jnp.stack(captures) if captures else None
+    capture = jnp.concatenate(captures, axis=1) if captures else None
     return SegmentOut(y, residual, post, comb, pre, jnp.stack(kvs), capture)

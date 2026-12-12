@@ -819,8 +819,8 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
             call_captures,
         )
         carried = dict(y=y, residual=flat, post=post, comb=comb, pre=pre)
-        for row, local in enumerate(call_captures):
-            captures[layer_ids[local]] = capture[row]
+        for k, local in enumerate(call_captures):
+            captures[layer_ids[local]] = capture[:, k * prog.HIDDEN : (k + 1) * prog.HIDDEN]
     pending = _Pending(
         next_layer=segment[0] + 1,
         last_layer=segment[-1],
@@ -847,7 +847,7 @@ def _call(
     captures: tuple = (),
 ):
     """One op call over ``layer_ids``; writes the new SWA pages back. Returns the
-    shifted state (``prog.OUTPUTS``) and the capture [len(captures), T, H] (None
+    shifted state (``prog.OUTPUTS``) and the capture [T, len(captures) * H] (None
     without captures)."""
     static = _static(plan, model, layer_ids, enter, captures)
     by_name = dict(shared, **state)
@@ -932,7 +932,7 @@ def _fake_outputs(step: list, pools: list, enter: str, captures: list) -> list:
         by_name[n] for n in ("residual", "post", "comb", "pre")
     )
     rows = residual.shape[0]
-    capture = [residual.new_empty((len(captures), rows, prog.HIDDEN))] if captures else []
+    capture = [residual.new_empty((rows, len(captures) * prog.HIDDEN))] if captures else []
     return [
         residual.new_empty((rows, prog.HIDDEN)),
         torch.empty_like(residual),

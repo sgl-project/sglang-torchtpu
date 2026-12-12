@@ -933,8 +933,8 @@ class _FakeOp:
         extra = []
         if captures:
             rows = by_name["residual"].shape[0]
-            capture = (torch.randn(len(captures), rows, 5120) * 64).bfloat16()
-            capture[:, :, :8] = 0.0
+            capture = (torch.randn(rows, len(captures) * 5120) * 64).bfloat16()
+            capture[:, :8] = 0.0
             self.captures.append((list(layers), list(captures), capture))
             extra = [capture]
         return seam + extra + [p + 7 for p in pools]
@@ -1158,11 +1158,11 @@ class TestHookFlow(_Isolated):
                 self.assertTrue(torch.equal(read[37], residual.mean(dim=1)))
                 got = {}
                 for layers, captures, capture in run.op.captures:
-                    for row, local in enumerate(captures):
-                        got[layers[local]] = capture[row]
+                    for k, local in enumerate(captures):
+                        got[layers[local]] = capture[:, k * 5120 : (k + 1) * 5120]
                 for layer in (38, 39):
                     self.assertTrue(
-                        torch.equal(read[layer].view(torch.int16), got[layer].view(torch.int16)),
+                        torch.equal(read[layer].view(torch.int16), got[layer].contiguous().view(torch.int16)),
                         (mode, layer),
                     )  # fmt: skip
                 run.closed.assert_called_once()
@@ -1381,7 +1381,7 @@ class TestOpAndCacheKey(CustomTestCase):
                 )
             self.assertEqual([(tuple(o.shape), o.dtype) for o in outs], expected, enter)
             # The capture output sits between the shifted state and the pools.
-            with_capture = expected[:5] + [((2, t, 5120), torch.bfloat16)] + expected[5:]
+            with_capture = expected[:5] + [((t, 2 * 5120), torch.bfloat16)] + expected[5:]
             self.assertEqual(
                 [(tuple(o.shape), o.dtype) for o in captured], with_capture, enter
             )
@@ -1827,7 +1827,7 @@ class TestExport(CustomTestCase):
         """Segments 21-23 (ratio 1) and 37-39 with DSpark capture layers 38 and
         39, at the 3-layer knob set (V-280's: rec_bufs 6, entry prefetch, K-9
         de-replication, 1-level combine, the v11 trio): one Mosaic call each,
-        37-39's capture [2, T, 5120] bf16 after the shifted state, no lane
+        37-39's capture [T, 2 * 5120] bf16 after the shifted state, no lane
         slice Mosaic refuses, and the scoped VMEM limit under the 62 MiB cap."""
         knobs = (
             "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,mk_router_dots=1,"
@@ -1846,7 +1846,7 @@ class TestExport(CustomTestCase):
             captures = extra.get("captures", [])
             expected = _expected_outs(t, 3)
             if captures:
-                expected = expected[:5] + [[2, t, 5120, "bfloat16"]] + expected[5:]
+                expected = expected[:5] + [[t, 2 * 5120, "bfloat16"]] + expected[5:]
             self.assertEqual(result["outs"], expected, result["case"])
             self.assertEqual(result["donated"], 3)
             name = f"dsv41_l2_mk_segment_L3_t{t}_res" + "".join(f"_cap{i}" for i in captures)
