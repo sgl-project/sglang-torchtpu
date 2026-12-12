@@ -918,7 +918,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         this forward: the forward's own, or target verify's rows as one-token
         sequences (dcp_verify_rows)."""
         md = self.forward_metadata
-        raw_base = md.raw_page_base if getattr(self, "raw_ring_pages_cnt", 0) else None
+        raw_base = self._raw_ring_args()[0] if getattr(self, "raw_ring_pages_cnt", 0) else None
         if not forward_batch.forward_mode.is_target_verify():
             return DcpIndexRows(
                 seq_lens=md.dcp_kv_lens_global,
