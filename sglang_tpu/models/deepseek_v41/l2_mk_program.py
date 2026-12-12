@@ -246,8 +246,9 @@ def parse_writer(value: Optional[str]) -> str:
 # kernel's declared VMEM + 12 MiB). The K-25 ones (Perf Lab OPT-50), each off
 # by default: mk_rec_bufs gathered-record rows in flight (default 3; V-264
 # runs 12), mk_shared_after_dedup / mk_router_dots / mk_dedup_vec (v11 cuts),
-# mk_combine1 (1-level MoE combine, v10). Each moves DMA issue points or the
-# dedup's vector form only: bit-identical outputs to the knob off.
+# mk_combine1 (1-level MoE combine, v10), mk_ar_prefetch (v6), mk_k9_derep
+# (v7), mk_entry_prefetch (v9). Each moves DMA issue points or the dedup's
+# vector form only: bit-identical outputs to the knob off.
 KNOBS = (
     "expert_loop_depth",
     "mk_prefetch",
@@ -259,6 +260,9 @@ KNOBS = (
     "mk_router_dots",
     "mk_dedup_vec",
     "mk_combine1",
+    "mk_ar_prefetch",
+    "mk_k9_derep",
+    "mk_entry_prefetch",
 )
 
 
