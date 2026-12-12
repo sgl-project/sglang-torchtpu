@@ -749,8 +749,9 @@ def _alloc_extend_loc_with_kv_reuse(
                 ],
                 dtype=torch.int64,
             )
+            last_loc_device = req_to_token.device
             last_loc = [
-                (t[-1:] if len(t) > 0 else torch.tensor([-1], device=device))
+                (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=last_loc_device))
                 for t in prefix_tensors
             ]
             fresh_slots = alloc_paged_token_slots_extend(
@@ -765,7 +766,27 @@ def _alloc_extend_loc_with_kv_reuse(
                 batch=batch,
             )
 
-    reuse_dtype = fresh_slots.dtype if fresh_slots is not None else torch.int64
+    # Reused slots must match what a fresh allocation would return.
+    if fresh_slots is not None:
+        out_device = fresh_slots.device
+        reuse_dtype = fresh_slots.dtype
+    else:
+        out_device = torch.device(
+            "cpu" if batch.input_tensor_device == "cpu" else device
+        )
+        reuse_dtype = batch.tree_cache.token_to_kv_pool_allocator.index_dtype
+        reused_parts = [
+            req_to_token[
+                int(req_pool_indices_cpu[i]),
+                int(prefix_lens_cpu[i]) : int(prefix_lens_cpu[i])
+                + int(extend_lens_cpu[i]),
+            ]
+            for i in range(len(reuse_kv))
+        ]
+        return torch.cat(reused_parts).to(
+            device=out_device, dtype=reuse_dtype, non_blocking=True
+        )
+
     parts: list[torch.Tensor] = []
     fresh_ptr = 0
     for i in range(len(reuse_kv)):
@@ -775,7 +796,7 @@ def _alloc_extend_loc_with_kv_reuse(
             req_idx = int(req_pool_indices_cpu[i])
             parts.append(
                 req_to_token[req_idx, prefix_len : prefix_len + extend_len].to(
-                    reuse_dtype
+                    device=out_device, dtype=reuse_dtype, non_blocking=True
                 )
             )
         else:
