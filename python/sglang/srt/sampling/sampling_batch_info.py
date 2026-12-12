@@ -305,15 +305,23 @@ class SamplingBatchInfo:
         # While we can choose not to even create the class instances if they are not required, this
         # could add additional complexity to the {ScheduleBatch} class, especially we need to
         # handle {filter_batch()} and {merge_batch()} cases as well.
-        penalizer_orchestrator = penaltylib.BatchedPenalizerOrchestrator(
-            vocab_size=vocab_size,
-            batch=batch,
-            penalizers={
+        # Diffusion algorithms decode blocks in DllmAlgorithm.run instead of
+        # Sampler, so device penalizer buffers are never applied. Keep the
+        # empty orchestrator so algorithms can still reach ScheduleBatch.reqs.
+        penalizers = (
+            set()
+            if get_exec().dllm.dllm_algorithm is not None
+            else {
                 penaltylib.BatchedFrequencyPenalizer,
                 penaltylib.BatchedMinNewTokensPenalizer,
                 penaltylib.BatchedPresencePenalizer,
                 penaltylib.BatchedRepetitionPenalizer,
-            },
+            }
+        )
+        penalizer_orchestrator = penaltylib.BatchedPenalizerOrchestrator(
+            vocab_size=vocab_size,
+            batch=batch,
+            penalizers=penalizers,
         )
 
         ret = cls(

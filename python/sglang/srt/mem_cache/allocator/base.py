@@ -94,6 +94,11 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
         return self.size
 
     @property
+    def index_dtype(self) -> torch.dtype:
+        """Dtype of the KV slot indices that alloc/alloc_extend return."""
+        return torch.int64
+
+    @property
     def has_window_pool(self) -> bool:
         """Whether a sliding-window pool sits beside the full-attention one,
         with the window allocation surface (`free_swa`, `swa_available_size`, ...)."""

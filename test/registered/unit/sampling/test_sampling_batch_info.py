@@ -722,6 +722,7 @@ class TestFromScheduleBatch(CustomTestCase):
         # (or leaked) process context.
         self._exec_ns = SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False),
+            dllm=SimpleNamespace(dllm_algorithm=None),
             features=SimpleNamespace(enable_custom_logit_processor=False),
         )
         exec_patch = patch(
@@ -1019,6 +1020,21 @@ class TestFromScheduleBatch(CustomTestCase):
         self.assertEqual(entry.indices.dtype, torch.long)
         # custom_params should be collected for all reqs
         self.assertEqual(len(info.custom_params), 2)
+
+    def test_dllm_skips_device_penalizers_but_keeps_reqs(self):
+        """dLLM decodes blocks outside Sampler so device penalizers stay unallocated."""
+        self._exec_ns.dllm.dllm_algorithm = "CloverLowConfidence"
+
+        reqs = [self._make_req(presence=0.9, freq=0.5, min_tokens=4)]
+        batch = MagicMock()
+        batch.reqs = reqs
+        batch.device = DEVICE
+
+        info = SamplingBatchInfo.from_schedule_batch(batch, VOCAB_SIZE)
+
+        self.assertFalse(info.penalizer_orchestrator.is_required)
+        self.assertEqual(info.penalizer_orchestrator.penalizers, {})
+        self.assertIs(info.penalizer_orchestrator.reqs(), reqs)
 
 
 class TestHostSamplingMode(CustomTestCase):
