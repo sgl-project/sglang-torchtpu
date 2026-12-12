@@ -439,6 +439,41 @@ def _run(*, stale_at=None):
     return records
 
 
-def test_verify_chain_runs_the_script():
-    recs = _run()
-    assert len(recs) == 24
+def _verify_rows():
+    return [len(item[1]) * WIDTH for item in _script() if item[0] == "verify"]
+
+
+def _first_difference(a, b):
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            keys = sorted(k for k in x.keys() | y.keys() if x.get(k) != y.get(k))
+            return i, keys
+    return None if len(a) == len(b) else (min(len(a), len(b)), ["length"])
+
+
+def test_verify_chain_records_are_deterministic():
+    """Two runs of the real verify chain record identical program inputs at every
+    verify: the baseline a verify ForwardBatch / prepare / metadata memo must
+    reproduce bitwise. The script reaches the 6- and 12-row buckets, and every
+    verify's inputs differ from the previous one's (per-step values move)."""
+    a, b = _run(), _run()
+    assert _first_difference(a, b) is None
+    assert len(a) == len(_verify_rows()) == 24
+    assert set(_verify_rows()) == {WIDTH, 2 * WIDTH}
+    rows = [r["arg.input_ids"][2] for r in a]
+    assert rows == [(n,) for n in _verify_rows()]
+    assert all(x != y for x, y in zip(a, a[1:]))
+    # The forward metadata is part of the record, not only the batch.
+    assert sum(k.startswith("meta.") for k in a[0]) > 10
+
+
+def test_verify_chain_detects_a_stale_seq_lens():
+    """A verify that reuses the previous verify's seq_lens (a memo hit that forgot
+    to refresh it) is caught at that verify and nowhere else."""
+    plain = _run()
+    for stale_at in (3, 12):
+        stale = _run(stale_at=stale_at)
+        diff = _first_difference(plain, stale)
+        assert diff is not None and diff[0] == stale_at, diff
+        assert "batch['seq_lens']" in diff[1], diff
+        assert _first_difference(plain[stale_at + 1 :], stale[stale_at + 1 :]) is None
