@@ -108,6 +108,11 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.pp_output_send_before_launch import (
+    mark_event_loop_pp,
+    send_older_outputs_before_launch,
+    skip_send_sent_before_launch,
+)
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
@@ -226,6 +231,21 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.managers.scheduler.Scheduler._pp_pd_send_deferred_output",
         send_copied_prefill_outputs,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler.event_loop_pp",
+        mark_event_loop_pp,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_commit_send_output_work_and_preprocess_output_tensors",
+        send_older_outputs_before_launch,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler.Scheduler._pp_send_deferred_output",
+        skip_send_sent_before_launch,
         HookType.AROUND,
     ),
     (

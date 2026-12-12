@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Send the last pipeline stage's older outputs before the launch at depth >= 2.
+
+Why: Over the wave the last stage sends a forward's outputs after it has
+     launched the next forward (Scheduler._pp_output_send_deferred). At
+     ``--pp-async-batch-depth`` d >= 2 the outputs sent in an iteration come
+     from the micro-batch launched d iterations ago, and this iteration's
+     launch first waits for the forward before it. Sending after the launch
+     then holds outputs that were ready a forward earlier, and the first stage
+     waits on them once per lap of the ring.
+How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
+     AROUND Scheduler._pp_commit_send_output_work_and_preprocess_output_tensors
+     issues the deferred send right after the pre-forward exchange, before the
+     launch, when an older forward than the newest launch produced the queued
+     outputs. AROUND Scheduler._pp_send_deferred_output then skips the send
+     after the launch. Depth 1, the disaggregated PP loops, and outputs of the
+     newest forward keep the send after the launch. pp_output_copy's
+     launch-time host copies supply the send either way.
+Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
+Remove when: the deferred send moves into sglang_tpu with the wave.
+"""
+
+from __future__ import annotations
+
+import weakref
+
+from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.runtime_context import get_parallel
+
+# Schedulers inside event_loop_pp.
+_in_event_loop_pp: weakref.WeakSet[Scheduler] = weakref.WeakSet()
+# Schedulers whose current iteration already sent its outputs before the launch.
+_sent_before_launch: weakref.WeakSet[Scheduler] = weakref.WeakSet()
+
+
+def mark_event_loop_pp(original, scheduler: Scheduler, *args, **kwargs):
+    _in_event_loop_pp.add(scheduler)
+    try:
+        return original(scheduler, *args, **kwargs)
+    finally:
+        _in_event_loop_pp.discard(scheduler)
+        _sent_before_launch.discard(scheduler)
+
+
+def _sends_before_launch(scheduler: Scheduler, next_first_rank_mb_id: int) -> bool:
+    """Whether the outputs this iteration sends came from an older forward than
+    the newest launch. On TPU a launch's dispatch waits for the forward before
+    it (about one forward of the last stage's launch time in profiles), so
+    these are usually complete. The send waits for their host copy either way;
+    a copy still running delays this launch while the forward launched last
+    iteration keeps the device busy."""
+    if (
+        scheduler not in _in_event_loop_pp
+        or get_parallel().pp_async_batch_depth < 2
+        or not scheduler._pp_output_send_deferred()
+        or scheduler.mbs[next_first_rank_mb_id] is None
+    ):
+        return False
+    ready_event = scheduler.last_rank_comm_queue[0][0]
+    if ready_event is not scheduler.mb_metadata[next_first_rank_mb_id].forward_done:
+        raise RuntimeError(
+            "PP last stage: the queued outputs belong to another micro-batch"
+        )
+    # When the micro-batches launched since were all empty, these outputs come
+    # from the newest forward: send after the launch.
+    return ready_event is not scheduler.launch_event
+
+
+def send_older_outputs_before_launch(
+    original,
+    scheduler: Scheduler,
+    next_first_rank_mb_id: int,
+    next_mb_id: int,
+    *,
+    before_forward: bool = False,
+):
+    # At depth >= 1 event_loop_pp exchanges only before the forward.
+    early = _sends_before_launch(scheduler, next_first_rank_mb_id)
+    received = original(
+        scheduler, next_first_rank_mb_id, next_mb_id, before_forward=before_forward
+    )
+    if early:
+        scheduler._pp_send_deferred_output(next_first_rank_mb_id)
+        _sent_before_launch.add(scheduler)
+    return received
+
+
+def skip_send_sent_before_launch(
+    original, scheduler: Scheduler, next_first_rank_mb_id: int
+):
+    if scheduler in _sent_before_launch:
+        _sent_before_launch.discard(scheduler)
+        return None
+    return original(scheduler, next_first_rank_mb_id)
