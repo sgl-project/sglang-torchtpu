@@ -584,6 +584,8 @@ class RustServer:
             disaggregation_mode=get_disagg().disaggregation_mode,
             warmup_names=warmup_names,
             api_key=get_serving().api_key,
+            admin_api_key=get_serving().admin_api_key,
+            context_len=scheduler.model_config.context_len,
             scheduler_loop_started=instance._scheduler_loop_started,
             # A listener another rank's shutdown closed has not begun draining.
             is_draining=lambda: bool(
