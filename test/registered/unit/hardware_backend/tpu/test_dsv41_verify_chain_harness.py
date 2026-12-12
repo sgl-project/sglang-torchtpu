@@ -43,6 +43,9 @@ from sglang.srt.model_executor.runner.eager_runner import EagerRunner  # noqa: E
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 from sglang_tpu.compilation import slot_metadata  # noqa: E402
+from sglang_tpu.experimental.sampling.sampling_batch_info import (  # noqa: E402
+    HostPaddedSamplingInfo,
+)
 from sglang_tpu.experimental.speculative.base_spec_worker import (  # noqa: E402
     TpuSpecWorker,
 )
@@ -278,6 +281,23 @@ def _chain(stack):
         tracer="direct",
     )
     policy.extend_bs = BS_BUCKETS[-1]
+    # SGLANG_TPU_DSV41_LAUNCH_PREP_CUT as __init__ reads it: the env refusals need
+    # the served DP8 / TP8 deployment, which this CPU chain only stands in for.
+    policy._launch_prep_cut = True
+    uploads, cuts = [], []
+    upload_field = policy._upload_field
+    cut_launch_prep = policy.cut_launch_prep
+
+    def spy_upload(forward_batch, name, value):
+        uploads.append(name)
+        return upload_field(forward_batch, name, value)
+
+    def spy_cut(forward_batch):
+        cuts.append(forward_batch)
+        return cut_launch_prep(forward_batch)
+
+    policy._upload_field = spy_upload
+    policy.cut_launch_prep = spy_cut
     model.prepare_forward_batch = policy.prepare_forward_batch
     runner.compile_policy = policy
     worker = SimpleNamespace(
@@ -293,6 +313,8 @@ def _chain(stack):
         worker=worker,
         page_base={slot: slot * MAX_CONTEXT for slot in range(POOL)},
         allocated={},
+        uploads=uploads,
+        cuts=cuts,
     )
 
 
@@ -357,6 +379,9 @@ def _verify_view(chain, live, *, stale_seq_lens=None):
         global_num_tokens=None,
         global_num_tokens_for_logprob=None,
     )
+    # Every batch the TPU spec worker serves is HOST_PADDED: the prep uploads the
+    # host fields at the bucket (_upload_host_padded_inputs).
+    batch.sampling_info = object.__new__(HostPaddedSamplingInfo)
     spec = DFlashVerifyInput(
         draft_token=tokens,
         positions=positions,
@@ -419,9 +444,10 @@ def _layout2_env():
         yield stack
 
 
-def _run(*, stale_at=None):
+def _run(*, stale_at=None, stats=None):
     """Per-verify records of the script; ``stale_at``: the verify index that
-    reuses the previous verify's seq_lens (a deliberately stale field)."""
+    reuses the previous verify's seq_lens (a deliberately stale field);
+    ``stats`` receives the prep's uploads and launch-prep cuts per verify."""
     records, prev_seq_lens, i = [], None, 0
     with _layout2_env() as stack:
         chain = _chain(stack)
@@ -435,6 +461,11 @@ def _run(*, stale_at=None):
             batch = _verify(chain, live, stale_seq_lens=stale)
             prev_seq_lens = batch.seq_lens
             records.append(_record(chain.model.calls[-1]))
+            if stats is not None:
+                stats.setdefault("uploads", []).append(sorted(chain.uploads))
+                stats.setdefault("cuts", []).append(len(chain.cuts))
+            chain.uploads.clear()
+            chain.cuts.clear()
             i += 1
     return records
 
@@ -456,8 +487,15 @@ def test_verify_chain_records_are_deterministic():
     verify: the baseline a verify ForwardBatch / prepare / metadata memo must
     reproduce bitwise. The script reaches the 6- and 12-row buckets, and every
     verify's inputs differ from the previous one's (per-step values move)."""
-    a, b = _run(), _run()
+    stats = {}
+    a, b = _run(stats=stats), _run()
     assert _first_difference(a, b) is None
+    # HOST_PADDED: the prep uploads the verify's host fields, and the launch-prep
+    # cut runs, at every verify.
+    assert stats["uploads"] == [
+        ["input_ids", "out_cache_loc", "positions", "req_pool_indices", "seq_lens"]
+    ] * len(a)
+    assert stats["cuts"] == [1] * len(a)
     assert len(a) == len(_verify_rows()) == 24
     assert set(_verify_rows()) == {WIDTH, 2 * WIDTH}
     rows = [r["arg.input_ids"][2] for r in a]
