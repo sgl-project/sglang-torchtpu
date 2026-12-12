@@ -208,12 +208,6 @@ def _unpad(out, ep, width):
 _HBM = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
 
 
-def _pin(a):
-    """`a` pinned to HBM for an _HBM operand: unpinned, XLA may move it into VMEM
-    while the kernel DMAs it as HBM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417)."""
-    return pltpu.with_memory_space_constraint(a, pltpu.HBM)
-
-
 def _build_plain(*, ep, width, single_barrier=False):
     def kernel(rank_sm, x_hbm, out_hbm, send_sem, recv_sem, lsem):
         _exchange(
@@ -237,15 +231,14 @@ def _build_plain(*, ep, width, single_barrier=False):
             scratch_shapes=(pltpu.SemaphoreType.DMA,) * 3,
             grid=(),
         ),
-        out_shape=pltpu.HBM((ep, _slab_rows(width), LANES), jnp.int32),
+        out_shape=jax.ShapeDtypeStruct((ep, _slab_rows(width), LANES), jnp.int32),
         compiler_params=_compiler_params(),
         name=f"moe_tc_routing_exchange_ep{ep}_w{width}"
         + ("_1b" if single_barrier else ""),
     )
 
     def fn(packed, rank):
-        r, slab = _payload(packed, rank, width)
-        return _unpad(call(r, _pin(slab)), ep, width)
+        return _unpad(call(*_payload(packed, rank, width)), ep, width)
 
     return fn
 
@@ -293,13 +286,13 @@ def _build_rows(*, ep, width, n_rows, single_barrier=False):
                 grid=(),
             ),
             out_shape=(
-                pltpu.HBM((ep, _slab_rows(width), LANES), jnp.int32),
-                pltpu.HBM((n_rows, *rows.shape[1:]), rows.dtype),
+                jax.ShapeDtypeStruct((ep, _slab_rows(width), LANES), jnp.int32),
+                jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             ),
             compiler_params=_compiler_params(),
             name=f"moe_tc_routing_exchange_ep{ep}_w{width}_rows{n_rows}"
             + ("_1b" if single_barrier else ""),
-        )(r, idx, _pin(slab), _pin(rows))
+        )(r, idx, slab, rows)
         return _unpad(out, ep, width), gathered
 
     return fn

@@ -592,8 +592,8 @@ def _build_exchange_rows_tables(
                 grid=(),
             ),
             out_shape=(
-                pltpu.HBM((ep, slab_rows, LANES), jnp.int32),
-                pltpu.HBM((n_rows, *rows.shape[1:]), rows.dtype),
+                jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
+                jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             )
             + _table_out_shapes(ep, g, flat_seg),
             compiler_params=tx._compiler_params(),
@@ -605,7 +605,7 @@ def _build_exchange_rows_tables(
                 single_barrier,
                 scatter_rows=scatter_rows,
             ),
-        )(r, idx, tx._pin(slab), tx._pin(rows), _seg3(seg_start_local, ep, g))
+        )(r, idx, slab, rows, _seg3(seg_start_local, ep, g))
         # The raw [ep, rows, 128] payload last, for build_pair_tables.
         return (
             (tx._unpad(out, ep, width), gathered)
@@ -740,8 +740,8 @@ def _build_exchange_rows_tables_split(
                 grid=(),
             ),
             out_shape=(
-                pltpu.HBM((ep, slab_rows, LANES), jnp.int32),
-                pltpu.HBM((n_rows, *rows.shape[1:]), rows.dtype),
+                jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
+                jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
                 pltpu.SemaphoreType.DMA((_N_SPLIT_SEMS,)),
             ),
             compiler_params=tx._compiler_params(),
@@ -754,7 +754,7 @@ def _build_exchange_rows_tables_split(
                 "_start",
                 scatter_rows,
             ),
-        )(r, idx, tx._pin(slab), tx._pin(rows))
+        )(r, idx, slab, rows)
         return r, slab, out, gathered, sems
 
     def done(handle, rows, seg_start_local):
@@ -771,8 +771,8 @@ def _build_exchange_rows_tables_split(
                 grid=(),
             ),
             out_shape=(
-                pltpu.HBM(out.shape, out.dtype),
-                pltpu.HBM(gathered.shape, gathered.dtype),
+                jax.ShapeDtypeStruct(out.shape, out.dtype),
+                jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
             )
             + _table_out_shapes(ep, g, flat_seg)
             + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ()),
@@ -787,12 +787,7 @@ def _build_exchange_rows_tables_split(
                 "_done_pairrows" if pair_rows else "_done",
                 scatter_rows,
             ),
-        )(
-            r,
-            *(tx._pin(a) for a in (slab, rows, out, gathered)),
-            sems,
-            _seg3(seg_start_local, ep, g),
-        )
+        )(r, slab, rows, out, gathered, sems, _seg3(seg_start_local, ep, g))
         # The payload last: build_pair_tables' [ep, 2, 128] rows with
         # `pair_rows`, else the raw [ep, rows, 128].
         pay = tables.pop() if pair_rows else out
