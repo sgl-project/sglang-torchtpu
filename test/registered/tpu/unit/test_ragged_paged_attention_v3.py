@@ -1223,5 +1223,148 @@ class TestRaggedPagedAttentionV3RelBias(unittest.TestCase):
         )
 
 
+@unittest.skipIf(not _has_jax_tpu(), _SKIP_REASON)
+class TestRaggedPagedAttentionV3PadLaneRowsum(unittest.TestCase):
+    """Verify pad_lane_rowsum=True (MXU row-sum in V's last padding lane).
+
+    Uses actual_head_dim=64 (< 128) so the padding lane is active, exercising
+    bf16 and fp8 (v_scale) KV caches, attention_sink, and token_sink.
+    """
+
+    NUM_Q_HEADS = 8
+    NUM_KV_HEADS = 2
+    HEAD_DIM = 64
+    PAGE_SIZE = 16
+    PAGES_PER_SEQ = 8
+    TOTAL_NUM_PAGES = 24
+    TOLERANCE = 0.05
+
+    _build_inputs = TestRaggedPagedAttentionV3._build_inputs
+
+    def _compare(
+        self,
+        inputs,
+        *,
+        distribution,
+        attention_sink=None,
+        token_sink=None,
+        tolerance=None,
+        **kernel_kwargs,
+    ):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
+            ragged_paged_attention,
+            ref_ragged_paged_attention,
+        )
+
+        total = inputs["total_q_tokens"]
+        sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
+        scale_kwargs = {
+            k: inputs[k] for k in ("k_scale", "v_scale") if inputs.get(k) is not None
+        }
+        ref_out = ref_ragged_paged_attention(
+            inputs["q"][:total],
+            inputs["ref_kpages"],
+            inputs["ref_vpages"],
+            inputs["kv_lens"],
+            inputs["ref_page_indices"],
+            inputs["cu_q_lens"],
+            jnp.array([inputs["num_seqs"]], dtype=jnp.int32),
+            sm_scale=sm_scale,
+            attention_sink=attention_sink,
+            token_sink=token_sink[:total] if token_sink is not None else None,
+            **scale_kwargs,
+        )
+        outs = {}
+        for pad_lane_rowsum in (False, True):
+            out, _ = ragged_paged_attention(
+                inputs["q"].copy(),
+                inputs["new_k"].copy(),
+                inputs["new_v"].copy(),
+                inputs["kv_fused"].copy(),
+                inputs["kv_lens"],
+                inputs["page_indices_flat"],
+                inputs["cu_q_lens"],
+                inputs["cu_kv_lens"],
+                jnp.asarray(distribution, dtype=jnp.int32),
+                None,  # custom_mask
+                attention_sink,
+                None,  # rel_r
+                None,  # rel_proj
+                token_sink,
+                sm_scale=sm_scale,
+                pad_lane_rowsum=pad_lane_rowsum,
+                **scale_kwargs,
+                **kernel_kwargs,
+            )
+            outs[pad_lane_rowsum] = np.asarray(out[:total]).astype(np.float32)
+
+        tol = tolerance if tolerance is not None else self.TOLERANCE
+        ref_np = np.asarray(ref_out).astype(np.float32)
+        for label, actual in (
+            ("rowsum vs ref", outs[True] - ref_np),
+            ("rowsum vs default", outs[True] - outs[False]),
+        ):
+            diff = float(np.abs(actual).max())
+            self.assertLess(diff, tol, f"{label}: max abs diff {diff} >= {tol}")
+
+    def test_bf16_mixed_and_sinks(self):
+        import jax
+        import jax.numpy as jnp
+
+        inputs = self._build_inputs(
+            [(96, 64), (50, 1)],
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            noncontiguous_pages=True,
+        )
+        attn_sink = jnp.linspace(-2.0, 2.0, self.NUM_Q_HEADS, dtype=jnp.float32)
+        tok_sink = (
+            jax.random.normal(
+                jax.random.PRNGKey(7),
+                (inputs["max_num_tokens"], self.NUM_Q_HEADS),
+                jnp.float32,
+            )
+            * 2.0
+        ).astype(jnp.bfloat16)
+
+        for name, extra in (
+            ("no_sink", {}),
+            ("attention_sink", {"attention_sink": attn_sink}),
+            ("token_sink", {"token_sink": tok_sink}),
+        ):
+            with self.subTest(name):
+                self._compare(
+                    inputs,
+                    distribution=(0, 0, 2),
+                    m_block_sizes=(16, 32, 16, 16),
+                    **extra,
+                )
+
+    def test_fp8_v_scale_and_attention_sink(self):
+        import jax.numpy as jnp
+
+        inputs = self._build_inputs(
+            [(96, 64), (50, 1)],
+            num_q_heads=self.NUM_Q_HEADS,
+            num_kv_heads=self.NUM_KV_HEADS,
+            noncontiguous_pages=True,
+            kv_dtype=jnp.float8_e4m3fn,
+            k_scale=0.5,
+            v_scale=0.25,
+        )
+        attn_sink = jnp.linspace(-1.5, 1.5, self.NUM_Q_HEADS, dtype=jnp.float32)
+        for name, sink in (("no_sink", None), ("attention_sink", attn_sink)):
+            with self.subTest(name):
+                self._compare(
+                    inputs,
+                    distribution=(0, 0, 2),
+                    attention_sink=sink,
+                    m_block_sizes=(16, 32, 16, 16),
+                    tolerance=0.1,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()
