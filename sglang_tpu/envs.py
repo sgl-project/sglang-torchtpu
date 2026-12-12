@@ -966,6 +966,10 @@ class TpuEnvs:
     # int32 cast and padding) instead of torch.aminmax / .to / slice assigns per
     # step (spec_utils.padded_h2d_with_column). Same bytes, same upload.
     SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE = EnvBool(False)
+    # The draft scope's pp override (pp_size, pp_rank, pp_group only) skips the full
+    # topology check while the rest of the topology is unchanged since it last
+    # passed (runtime_context.set_pp_override_fast_path). Same parallel state.
+    SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
