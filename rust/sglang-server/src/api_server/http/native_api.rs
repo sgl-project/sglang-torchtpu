@@ -613,6 +613,12 @@ async fn generate(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
+    // A copy for the body hook, taken now because reading the body consumes
+    // the request and needs its extensions (the body limit is one).
+    let mut extensions = match state.generate_body_hook {
+        Some(_) => request.extensions().clone(),
+        None => http::Extensions::new(),
+    };
     let (mut body, raw_body) = match json_body(&state, request).await {
         Ok(body) => body,
         // A body that fails to parse has no readable `stream` flag, so this one
@@ -631,20 +637,37 @@ async fn generate(
         None
     };
     // What the client sent as `sampling_params` (an object, or one per batch
-    // item), for a package's hook, before anything fills in beneath it.
+    // item), for a package's generate hook: before the body hook's edits and
+    // anything filled in beneath it.
     let client_sampling_params = state
         .generate_hook
         .as_ref()
         .and_then(|_| body.get("sampling_params").cloned());
-    // The request log and crash dump show the body as the client sent it:
-    // the defaults merged below go into a copy, as Python does.
-    let raw_body = RawBody {
+    // The request's extensions as the body hook left them, when one ran.
+    let hook_extensions = match &state.generate_body_hook {
+        Some(hook) => {
+            if let Err(response) = hook.prepare(&mut body, &headers, &mut extensions) {
+                return response;
+            }
+            Some(extensions)
+        }
+        None => None,
+    };
+    // The request log and crash dump show the body without the defaults
+    // merged below (those go into a copy, as Python does): the log with the
+    // body hook's edits, the dump as received unless the hook asked for the
+    // body as served (`None` has the dump serialize `body`, which already
+    // holds the overrides).
+    let record_served = hook_extensions
+        .as_ref()
+        .is_some_and(|extensions| extensions.get::<crate::RecordServedBody>().is_some());
+    let raw_body = (!record_served).then(|| RawBody {
         bytes: raw_body,
         overrides,
-    };
+    });
     let snapshot = state
         .core
-        .snapshot_body(&body, Some(raw_body), &headers)
+        .snapshot_body(&body, raw_body, &headers)
         .map(|snapshot| {
             snapshot.started_at(start.as_ref().map(|Extension(crate::RequestStart(at))| *at))
         });
@@ -652,10 +675,16 @@ async fn generate(
         Ok(requests) => requests,
         Err((code, message, stream)) => return native_error(code, &message, stream),
     };
+    // With a body hook, its copy holds the outer layers' GenerateExt unless
+    // the hook replaced or removed it.
+    let ext = match hook_extensions {
+        Some(mut extensions) => extensions.remove::<crate::GenerateExt>(),
+        None => ext.map(|Extension(ext)| ext),
+    };
     let stream = payloads.first().is_some_and(|request| request.stream);
     if is_batch && ext.is_some() {
-        // A layer's per-request data names no item; inserting it on a batch
-        // is the layer's bug, not the client's.
+        // Per-request data names no item; setting it on a batch is the
+        // layer's (or body hook's) bug, not the client's.
         let message = "a batch /generate body cannot carry a GenerateExt";
         tracing::error!(error = %message, "rejected request");
         return native_error(StatusCode::INTERNAL_SERVER_ERROR, message, stream);
@@ -677,7 +706,7 @@ async fn generate(
             .into_iter()
             .next()
             .expect("into_requests yields >=1 payload");
-        payload.ext = ext.map(|Extension(ext)| ext);
+        payload.ext = ext;
         let held = held
             .and_then(|Extension(held)| held.take())
             .map(|held| held.claim(&mut payload));
@@ -1201,6 +1230,7 @@ mod tests {
             generation_policy: GenerationPolicy::default(),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
 
@@ -1251,6 +1281,7 @@ mod tests {
             generation_policy: GenerationPolicy::default(),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
 
@@ -1289,6 +1320,7 @@ mod tests {
             generation_policy: GenerationPolicy::default(),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         state.core.hold_for_custom_warmups();
@@ -1339,6 +1371,7 @@ mod tests {
             server_args: Arc::new(server_args),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         // Each probe that reaches intake counts as scheduler output.
@@ -1392,6 +1425,7 @@ mod tests {
             generation_policy: GenerationPolicy::default(),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
 
@@ -1559,6 +1593,7 @@ mod tests {
             server_args: Arc::new(server_args),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         let responder = tokio::spawn(async move {
@@ -1622,6 +1657,7 @@ mod tests {
             server_args: Arc::new(server_args),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         let app = routes().with_state(state.clone());
@@ -1774,6 +1810,7 @@ mod tests {
             server_args: Arc::new(crate::message::config::ServerArgs::default()),
             chat_formatter: None,
             generate_hook: None,
+            generate_body_hook: None,
             openai_chat: None,
         });
         let (body, rank) = (r#"{"input_ids": [1], "routed_dp_rank": 3}"#, 3);
@@ -2124,6 +2161,7 @@ mod tests {
                 generation_policy: GenerationPolicy::default(),
                 chat_formatter: None,
                 generate_hook: None,
+                generate_body_hook: None,
                 openai_chat: None,
             });
             let case = format!("{uri} {body}");
@@ -2156,6 +2194,222 @@ mod tests {
                 "{case}: an item reached the scheduler"
             );
         }
+    }
+
+    /// A model package's body hook: it notes what it saw of each body and
+    /// answers with its own response when the `x-verdict` header asks,
+    /// lowering `top_p` to 0.5 when it lets the body through, with
+    /// `x-hook-ext` also setting [`HOOK_EXT`], with `x-hook-drop-ext`
+    /// removing the outer layer's [`crate::GenerateExt`] and with
+    /// `x-record-served` [`crate::RecordServedBody`].
+    #[derive(Clone, Debug, Default)]
+    struct VerdictHook {
+        seen: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+    }
+
+    /// Inserted by an HTTP layer outside `/generate`.
+    #[derive(Clone)]
+    struct OuterMark(&'static str);
+
+    /// [`VerdictHook`]'s [`crate::GenerateExt`]: the msgpack map `{"k": false}`.
+    const HOOK_EXT: &[u8] = b"\x81\xa1k\xc2";
+
+    impl crate::GenerateBodyHook for VerdictHook {
+        fn prepare(
+            &self,
+            body: &mut serde_json::Value,
+            headers: &HeaderMap,
+            extensions: &mut http::Extensions,
+        ) -> Result<(), Response> {
+            self.seen.lock().unwrap().push(serde_json::json!({
+                "rid": body["rid"],
+                "outer": extensions.get::<OuterMark>().map(|mark| mark.0),
+            }));
+            if headers.contains_key("x-verdict") {
+                return Err(
+                    (StatusCode::IM_A_TEAPOT, [("x-hook", "respond")], "as is").into_response()
+                );
+            }
+            if headers.contains_key("x-hook-ext") {
+                extensions.insert(crate::GenerateExt(HOOK_EXT.to_vec()));
+            }
+            if headers.contains_key("x-hook-drop-ext") {
+                extensions.remove::<crate::GenerateExt>();
+            }
+            if headers.contains_key("x-record-served") {
+                extensions.insert(crate::RecordServedBody);
+            }
+            body["sampling_params"]["top_p"] = serde_json::json!(0.5);
+            Ok(())
+        }
+    }
+
+    /// A body hook runs on `/generate`'s own parse, after the header
+    /// overrides, with the extensions an outer layer inserted, and the body
+    /// limit still holds. Its edit reaches the submitted
+    /// request, while a generate hook still sees the client's
+    /// `sampling_params`; so does the request's [`crate::GenerateExt`] as the
+    /// hook leaves it, an outer layer's, the hook's in its place or none, and
+    /// a batch body the hook gives one is refused as the server's error. The
+    /// crash dump keeps the body as received, or as served when the hook sets
+    /// [`crate::RecordServedBody`]. Its response, even to a streamed body, is
+    /// answered as it is, with nothing submitted.
+    #[tokio::test]
+    async fn generate_body_hook_checks_and_edits_the_parsed_body() {
+        let body_hook = VerdictHook::default();
+        let top_p_hook = TopPHook::default();
+        let (intake_tx, intake_rx) = flume::unbounded();
+        let core = crate::api_server::handlers::CoreHandle::new(
+            intake_tx,
+            flume::unbounded().0,
+            crate::api_server::handlers::CoreConfig {
+                response_capacity: 8,
+                response_activity: Default::default(),
+                startup_ready: true,
+                is_disaggregation: false,
+                mm_limits: Default::default(),
+                multimodal: false,
+                metadata: crate::api_server::handlers::CoreMetadata::default(),
+                metrics: None,
+                request_log: Some(crate::api_server::core::RequestLog::for_test(None, true)),
+                peer_endpoints: Vec::new(),
+                generate_validator: None,
+                abort_hook: None,
+            },
+        );
+        let state = Arc::new(AppState {
+            core,
+            server_args: Arc::new(crate::message::config::ServerArgs {
+                enable_request_header_overrides: true,
+                ..Default::default()
+            }),
+            generation_policy: GenerationPolicy::default(),
+            chat_formatter: None,
+            generate_hook: Some(Arc::new(top_p_hook.clone())),
+            generate_body_hook: Some(Arc::new(body_hook.clone())),
+            openai_chat: None,
+        });
+        let app = routes()
+            .layer(Extension(OuterMark("outer")))
+            .layer(Extension(crate::GenerateExt(TEST_EXT.to_vec())))
+            .layer(axum::extract::DefaultBodyLimit::max(256 << 10))
+            .with_state(state.clone());
+        // `asks` name the headers that ask the hook for something.
+        let send = |asks: &'static [&'static str], body: String| {
+            let mut request = Request::builder()
+                .method("POST")
+                .uri("/generate")
+                .header("content-type", "application/json")
+                .header("x-override-rid", "from-header");
+            for ask in asks {
+                request = request.header(*ask, "1");
+            }
+            let request = request.body(Body::from(body)).unwrap();
+            let app = app.clone();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let status = response.status();
+                let hook_header = response.headers().get("x-hook").cloned();
+                let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                    .await
+                    .unwrap();
+                (
+                    status,
+                    hook_header,
+                    String::from_utf8(bytes.to_vec()).unwrap(),
+                )
+            }
+        };
+        let answer = || async {
+            let TmEvent::Intake {
+                mut request,
+                admission,
+            } = intake_rx.recv_async().await.unwrap()
+            else {
+                panic!("expected an intake");
+            };
+            assert!(admission.try_accept());
+            let RequestKind::Generate(generate) = &mut request.kind else {
+                panic!("/generate must submit a generation request");
+            };
+            let ext = generate.ext.take().map(|crate::GenerateExt(ext)| ext);
+            request.sink.try_send(done(0, "ok")).unwrap();
+            ext
+        };
+        let ids = |count: usize| serde_json::Value::from(vec![7; count]);
+
+        // Let through: a body keeping the outer layer's ext and dumped as
+        // received; one with the hook's ext and dumped as served; and one
+        // whose hook removes the outer layer's ext.
+        let client_sampling_params = serde_json::json!({"top_p": 0.9, "max_new_tokens": 1});
+        for (item, (asks, ext, dumped_top_p)) in [
+            (&[][..], Some(TEST_EXT), 0.9),
+            (&["x-hook-ext", "x-record-served"][..], Some(HOOK_EXT), 0.5),
+            (&["x-hook-drop-ext"][..], None, 0.9),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let body = serde_json::json!({
+                "input_ids": ids(2),
+                "sampling_params": client_sampling_params,
+            })
+            .to_string();
+            let ((status, _, text), submitted_ext) = tokio::join!(send(asks, body), answer());
+            assert_eq!(status, StatusCode::OK, "{asks:?}: {text}");
+            assert_eq!(submitted_ext.as_deref(), ext, "{asks:?}");
+            assert_eq!(parse(&text)["meta_info"]["top_p"], 0.5, "{asks:?}");
+            let started = top_p_hook.log.lock().unwrap().pop().unwrap()["started"].clone();
+            assert_eq!(started["rid"], "from-header", "{asks:?}");
+            assert_eq!(started["client"], client_sampling_params, "{asks:?}");
+            let seen = body_hook.seen.lock().unwrap().pop().unwrap();
+            assert_eq!(seen["rid"], "from-header", "{asks:?}");
+            assert_eq!(seen["outer"], "outer", "{asks:?}");
+            let dump: serde_json::Value =
+                serde_json::from_slice(&state.core.crash_dump_snapshot().unwrap()).unwrap();
+            let body = &dump["bodies"][dump["finished"][item]["body"].to_string()];
+            assert_eq!(body["rid"], "from-header", "{asks:?}");
+            assert_eq!(body["sampling_params"]["top_p"], dumped_top_p, "{asks:?}");
+        }
+
+        // The hook's own response, to a streamed body too, as it is.
+        let streamed = serde_json::json!({"input_ids": [1], "stream": true}).to_string();
+        let (status, hook_header, text) = send(&["x-verdict"], streamed).await;
+        assert_eq!(status, StatusCode::IM_A_TEAPOT);
+        assert_eq!(hook_header.unwrap(), "respond");
+        assert_eq!(text, "as is");
+        assert_eq!(body_hook.seen.lock().unwrap().drain(..).count(), 1);
+        // A batch body the hook gives an ext, with no outer layer's: the
+        // server's error, as for an outer layer's.
+        let request = Request::builder()
+            .method("POST")
+            .uri("/generate")
+            .header("content-type", "application/json")
+            .header("x-hook-ext", "1")
+            .body(Body::from(r#"{"input_ids": [[1], [2]]}"#))
+            .unwrap();
+        let response = tokio::select! {
+            response = routes().with_state(state.clone()).oneshot(request) => response.unwrap(),
+            _ = intake_rx.recv_async() => panic!("a batch with a GenerateExt was submitted"),
+        };
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            parse(std::str::from_utf8(&bytes).unwrap())["error"]["message"],
+            "a batch /generate body cannot carry a GenerateExt"
+        );
+        assert_eq!(body_hook.seen.lock().unwrap().drain(..).count(), 1);
+        // Over the body limit: refused before the hook runs (which would
+        // answer it otherwise).
+        let over_limit = serde_json::json!({"input_ids": ids(150 << 10)}).to_string();
+        let (status, _, text) = send(&["x-verdict"], over_limit).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("length limit exceeded"), "{text}");
+        assert!(body_hook.seen.lock().unwrap().is_empty());
+        assert!(intake_rx.is_empty(), "a request was submitted");
+        assert!(top_p_hook.log.lock().unwrap().is_empty());
     }
 
     /// A hook's keys reach every native frame of every request — unary,
@@ -2233,6 +2487,7 @@ mod tests {
                 chat_formatter: None,
                 generate_hook: hook
                     .then(|| Arc::new(top_p_hook.clone()) as Arc<dyn crate::GenerateHook>),
+                generate_body_hook: None,
                 openai_chat: None,
             });
             let items = if batch { 2 } else { 1 };
