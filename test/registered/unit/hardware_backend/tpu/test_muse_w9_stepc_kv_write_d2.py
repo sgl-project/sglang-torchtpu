@@ -14625,17 +14625,19 @@ def test_wave60_w75_kn_pl_loop(capsys):
         )
     from sglang_tpu.fp8_moe import resolve_kn_weight
 
-    assert kn_st is not None and kn_st["k_layers"] == 6 and len(kn_pw) == 2
+    assert kn_st is not None and kn_st["k_layers"] == 8 and kn_st["final_norm_only_last"] is True and len(kn_pw) == 2
+    assert kn_st["w_qkv_stack"].shape[0] == 7 and kn_st["w_gate_stack"].shape[0] == 7
+    assert kn_st["layer_meta_i32"].shape == (7, 4) and kn_st["vecs_stack"].shape[0] == 8
     assert m_kn.layers[0].mlp._buffers["_decode_fp4_w1"] is None
     assert m_kn._buffers["_w76_kn_w1_stack"].storage_offset() == 0
     assert resolve_kn_weight(m_kn.layers[0].mlp, "_decode_fp4_w1").untyped_storage().data_ptr() == kn_st["w1_stack"].untyped_storage().data_ptr()
     assert old_w1_0.untyped_storage().size() == 0
 
     # Include Layer 0 (SWA -> sub_lid=0) in SWAKVPool mapping so Layer 1 maps to sub_lid=1 (#13323)
-    swa_lm = TpuLayerMajorMHATokenToKVPool(size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128, layer_num=5, device="cpu", enable_memory_saver=False)
+    swa_lm = TpuLayerMajorMHATokenToKVPool(size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128, layer_num=6, device="cpu", enable_memory_saver=False)
     ful_lm = TpuLayerMajorMHATokenToKVPool(size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128, layer_num=2, device="cpu", enable_memory_saver=False)
-    swa_ids = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is not None]
-    ful_ids = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is None]
+    swa_ids = [i for i in range(8) if m_kn.layers[i].self_attn.attn.sliding_window_size is not None]
+    ful_ids = [i for i in range(8) if m_kn.layers[i].self_attn.attn.sliding_window_size is None]
     layers_map = {lid: (idx, True) for idx, lid in enumerate(swa_ids)}
     layers_map.update({lid: (idx, False) for idx, lid in enumerate(ful_ids)})
     assert layers_map[0] == (0, True) and layers_map[1] == (1, True)
@@ -14652,7 +14654,7 @@ def test_wave60_w75_kn_pl_loop(capsys):
     dist_s, dist_f = torch.tensor([64, 64, 64], dtype=torch.int32), torch.tensor([64, 64, 64], dtype=torch.int32)
     kvl_m = torch.full((64,), 64, dtype=torch.int32)
     cuq_m, cukv_m = torch.arange(65, dtype=torch.int32), torch.arange(65, dtype=torch.int32) * 64
-    for i in range(6):
+    for i in range(7):
         na_i = m_kn.layers[i + 1].self_attn
         is_s = na_i.attn.sliding_window_size is not None
         sub_l, _ = layers_map[na_i.attn.layer_id]
@@ -14679,9 +14681,8 @@ def test_wave60_w75_kn_pl_loop(capsys):
             b1_moe_ops,
             "get_b1_moe_b2_rpad_kn_chip_sharded_op",
             side_effect=lambda *_a, **kw: kn_calls.append(kw) or (lambda *_args: (
-                torch.zeros((16, H_m), dtype=torch.float32),
-                torch.zeros((64, o_in_m), dtype=torch.bfloat16),
-                torch.zeros((6, 64, 1, 4, 128), dtype=torch.int8),
+                torch.zeros((64, H_m), dtype=torch.bfloat16),
+                torch.zeros((7, 64, 1, 4, 128), dtype=torch.int8),
             )),
         ),
     ):
@@ -14694,8 +14695,8 @@ def test_wave60_w75_kn_pl_loop(capsys):
             n_tok=64,
             pending_step_c_kv_writes=pending_w,
         )
-    assert kn_res is not None and kn_res[2] == 6 and len(pending_w) == 6 and len(kn_calls) == 1
-    assert kn_calls[0]["swa_has_rope"] is False and kn_calls[0]["ful_has_rope"] is False
+    assert kn_res is not None and kn_res[1] is None and kn_res[2] == 8 and len(pending_w) == 7 and len(kn_calls) == 1
+    assert kn_calls[0]["swa_has_rope"] is False and kn_calls[0]["ful_has_rope"] is False and kn_calls[0]["final_norm_only_last"] is True
     # Gate: 1P1D disagg forces fallback (returns None)
     with (
         mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True),
@@ -14968,8 +14969,8 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
     gen_kn.model = m_kn
     gen_kn.pp_group = m_kn.pp_group
 
-    old_w1_refs = [m_kn.layers[i].mlp.experts.w13_weight.data for i in range(6)]
-    old_wo_refs = [m_kn.layers[i].self_attn._buffers["_o_proj_w8k"] for i in range(6)]
+    old_w1_refs = [m_kn.layers[i].mlp.experts.w13_weight.data for i in range(8)]
+    old_wo_refs = [m_kn.layers[i].self_attn._buffers["_o_proj_w8k"] for i in range(8)]
     with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True):
         kn_st, kn_pw = gen_kn._prepare_step_c_kn_state(
             warm_tp=8,
@@ -14981,7 +14982,7 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
             quest_pw_ok=False,
             q_top_k_pw=0,
         )
-    assert kn_st is not None and kn_st["k_layers"] == 6 and len(kn_pw) == 2
+    assert kn_st is not None and kn_st["k_layers"] == 8 and kn_st["final_norm_only_last"] is True and len(kn_pw) == 2
 
     # Assert ZERO storage_offset != 0 / _base / oversized storage across ALL params & buffers!
     for nm, t in (*gen_kn.named_parameters(), *gen_kn.named_buffers()):
@@ -14994,7 +14995,7 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
     # All old storages freed (0 extra HBM) while parameter dtypes remain intact!
     assert all(t.untyped_storage().size() == 0 for t in old_w1_refs)
     assert all(t.untyped_storage().size() == 0 for t in old_wo_refs)
-    for i in range(6):
+    for i in range(8):
         ex_i = m_kn.layers[i].mlp.experts
         assert ex_i.w13_weight.dtype == fp4_dt and ex_i.w13_weight.numel() == 0
         assert has_kn_weight(ex_i, "w13_weight")
@@ -15071,9 +15072,9 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
         ) == (None, [])
     assert all(m_hb.layers[i].mlp.experts.w13_weight.numel() > 0 for i in range(6))
     pk_mod.eplb_calib_active = False
-    old_hb_w1 = [m_hb.layers[i].mlp.experts.w13_weight.data for i in range(6)]
-    old_hb_wp = [pk_mod.weights[i]._buffers["wpool"] for i in range(6)]
-    old_hb_wu = [pk_mod.weights[i]._buffers["wunpool"] for i in range(6)]
+    old_hb_w1 = [m_hb.layers[i].mlp.experts.w13_weight.data for i in range(7)]
+    old_hb_wp = [pk_mod.weights[i]._buffers["wpool"] for i in range(7)]
+    old_hb_wu = [pk_mod.weights[i]._buffers["wunpool"] for i in range(7)]
     with mock.patch.object(tpu_envs.SGLANG_TPU_MUSE_DECODE_STEP_C_KN, "get", return_value=True):
         hb_st, _ = gen_hb._prepare_step_c_kn_state(
             warm_tp=8,
@@ -15081,19 +15082,19 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
             step_c_cfgs=((False, True, "tp8,d2", False, False),),
             eff_b1_moe_b2_super=True,
             all_chip_sh_ready=True,
-            fuse_l61_pw=SimpleNamespace(get=lambda: True),
+            fuse_l61_pw=SimpleNamespace(get=lambda: False),
             quest_pw_ok=False,
             q_top_k_pw=0,
             _force_host_bounce=True,
         )
-    assert hb_st is not None
+    assert hb_st is not None and hb_st["k_layers"] == 7 and hb_st["final_norm_only_last"] is False
     assert all(t.untyped_storage().size() == 0 for t in old_hb_w1)
     assert all(t.untyped_storage().size() == 0 for t in old_hb_wp)
     assert all(t.untyped_storage().size() == 0 for t in old_hb_wu)
     for nm, t in (*gen_hb.named_parameters(), *gen_hb.named_buffers()):
         assert t.storage_offset() == 0 and t._base is None and t.is_contiguous(), nm
         assert t.untyped_storage().nbytes() == t.numel() * t.element_size(), nm
-    for idx_hb in range(6):
+    for idx_hb in range(7):
         assert torch.equal(
             resolve_kn_weight(m_hb.layers[idx_hb].mlp.experts, "w13_weight").view(torch.uint8),
             orig_vals[(idx_hb, "w1")],
@@ -15102,8 +15103,8 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
         assert pk_mod.weights[idx_hb]._buffers["wunpool"] is None
         assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_hb], "wpool"), orig_wpool_vals[idx_hb])
         assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_hb], "wunpool"), orig_wunpool_vals[idx_hb])
-    # Untouched layers 6..7 keep original buffers intact and resolve identically!
-    for idx_u in (6, 7):
+    # Untouched layer 7 (fuse_l61_pw=False) keeps original buffers intact and resolves identically!
+    for idx_u in (7,):
         assert pk_mod.weights[idx_u]._buffers["wpool"] is not None
         assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_u], "wpool"), orig_wpool_vals[idx_u])
         assert torch.equal(resolve_kn_weight(pk_mod.weights[idx_u], "wunpool"), orig_wunpool_vals[idx_u])
@@ -15134,7 +15135,7 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
 
     swa_lm_r = TpuLayerMajorMHATokenToKVPool(
         size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128,
-        layer_num=5, device="cpu", enable_memory_saver=False,
+        layer_num=6, device="cpu", enable_memory_saver=False,
     )
     ful_lm_r = TpuLayerMajorMHATokenToKVPool(
         size=16, page_size=8, dtype=torch.bfloat16, head_num=2, head_dim=128,
@@ -15148,8 +15149,8 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
     swa_lm_r.kv_layer_bundle = swa_flat.view(swa_lm_r.kv_layer_bundle.shape)
     ful_lm_r.kv_layer_bundle = ful_flat.view(ful_lm_r.kv_layer_bundle.shape)
 
-    swa_ids_r = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is not None]
-    ful_ids_r = [i for i in range(7) if m_kn.layers[i].self_attn.attn.sliding_window_size is None]
+    swa_ids_r = [i for i in range(8) if m_kn.layers[i].self_attn.attn.sliding_window_size is not None]
+    ful_ids_r = [i for i in range(8) if m_kn.layers[i].self_attn.attn.sliding_window_size is None]
     lmap_r = {lid: (idx, True) for idx, lid in enumerate(swa_ids_r)}
     lmap_r.update({lid: (idx, False) for idx, lid in enumerate(ful_ids_r)})
 
@@ -15164,7 +15165,7 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
     dist_r = torch.tensor([64, 64, 64], dtype=torch.int32)
     kvl_r = torch.full((64,), 64, dtype=torch.int32)
     cuq_r, cukv_r = torch.arange(65, dtype=torch.int32), torch.arange(65, dtype=torch.int32) * 64
-    for i in range(6):
+    for i in range(7):
         na_i = m_kn.layers[i + 1].self_attn
         is_s = na_i.attn.sliding_window_size is not None
         m_kn.layers[i]._w8_bridge_qkv_epi = True
@@ -15175,6 +15176,8 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
             kv_layer_idx=None, kv_lens=kvl_r, page_indices=pg_r, cu_q_lens=cuq_r, cu_kv_lens=cukv_r,
             distribution=dist_r, dense2=True, bd4=False,
         ))(is_s)
+    m_kn.layers[7]._w8_bridge_qkv_epi = True
+    m_kn.layers[7]._can_run_b1_moe_superkernel = lambda *_a, **_k: True
     m_kn._w75_step_c_kn_state = kn_st
     m_kn._w75_step_c_kn_ready = True
     m_kn.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True, world_size=1)
@@ -15195,9 +15198,8 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
                 lambda *args: (
                     seen_kv_ptrs.append((args[22].untyped_storage().data_ptr(), args[23].untyped_storage().data_ptr())),
                     (
-                        torch.zeros((16, H_m), dtype=torch.float32),
-                        torch.zeros((64, o_in_m), dtype=torch.bfloat16),
-                        torch.zeros((6, 64, 1, 4, 128), dtype=torch.int8),
+                        torch.zeros((64, H_m), dtype=torch.bfloat16),
+                        torch.zeros((7, 64, 1, 4, 128), dtype=torch.int8),
                     ),
                 )[1]
             ),
@@ -15212,7 +15214,7 @@ def test_wave61_w76_zero_hbm_root_stack_host_bounce_and_chip_pair_moe():
                 layer_idx=0, stream=torch.zeros((16, H_m)), carried_gated=torch.zeros((64, o_in_m), dtype=torch.bfloat16),
                 forward_batch=fb_r, cos_sin_step=None, n_tok=64, pending_step_c_kv_writes=[],
             )
-            assert r_ok is not None and r_ok[2] == 6
+            assert r_ok is not None and r_ok[1] is None and r_ok[2] == 8
             assert seen_kv_ptrs == [(swa_flat.untyped_storage().data_ptr(), ful_flat.untyped_storage().data_ptr())]
         # PP=2 Raiden decode -> rejected cleanly (returns None)
         m_kn.pp_group.world_size = 2

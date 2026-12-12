@@ -1328,6 +1328,9 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
     rpa_sliding_window_swa: int | None = 2047,
     scalar_cfg: tuple = _K2_DEFAULT_SCALARS,
     pre_exp_fp4_act_scale: float | None = None,
+    final_norm_only_last: bool = False,
+    final_eps: float = 1e-5,
+    final_scale_input: bool = False,
 ) -> Callable:
     """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 35 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -1360,6 +1363,9 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         or (eff_ful_rope is None or eff_ful_rope)
     )
     eff_allow_large_b = None if allow_large_b is None else bool(allow_large_b)
+    eff_fn_last = bool(final_norm_only_last)
+    eff_feps = float(final_eps) if eff_fn_last else 1e-5
+    eff_fsc = bool(final_scale_input) if eff_fn_last else False
     if len(scalar_cfg) != len(_K2_DEFAULT_SCALARS):
         raise ValueError(
             f"scalar_cfg must have {len(_K2_DEFAULT_SCALARS)} entries, got {len(scalar_cfg)}"
@@ -1400,6 +1406,9 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         eff_sw_swa,
         sc_norm,
         eff_fp4,
+        eff_fn_last,
+        eff_feps,
+        eff_fsc,
     )
     op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
     if op is not None:
@@ -1512,6 +1521,15 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                         if eff_fp4 > 0.0
                         else {}
                     ),
+                    **(
+                        {
+                            "final_norm_only_last": True,
+                            "final_eps": eff_feps,
+                            "final_scale_input": eff_fsc,
+                        }
+                        if eff_fn_last
+                        else {}
+                    ),
                 )
 
             rtag = "r16" if bf16_router else "r32"
@@ -1524,21 +1542,24 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 f"_r{int(eff_swa_rope) if eff_swa_rope is not None else 'd'}"
                 f"{int(eff_ful_rope) if eff_ful_rope is not None else 'd'}"
             )
+            fntag = "_fn" if eff_fn_last else ""
             swtag = f"_{f'sw{eff_sw_swa}' if eff_sw_swa > 0 else 'full'}"
             kn_sig_items: tuple = (eff_rmode_swa, eff_rmode_ful, sc_norm)
             if eff_fp4 > 0.0:
                 kn_sig_items = (*kn_sig_items, eff_fp4)
+            if eff_fn_last:
+                kn_sig_items = (*kn_sig_items, eff_fn_last, eff_feps, eff_fsc)
             cfg_sig = hashlib.sha1(repr(kn_sig_items).encode("utf-8")).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::muse_w75_kn_rpad_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{fntag}{swtag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,
                 world_size,
                 tensor_names,
                 _KN_STATIC_SPECS,
-                3,
+                2 if eff_fn_last else 3,
                 _local_step_c_kn,
             )
             _B1_MOE_B2_KN_RPAD_OPS[key] = op
@@ -3435,18 +3456,25 @@ def prewarm_b1_moe_superkernel_ops(
                             )
         if step_c_kn_list and bridge_qkv_epi:
             fp_kn_variants = (False, True) if has_free_params else (False,)
-            for (
-                rm_swa,
-                rm_ful,
-                ra_kn,
-                rf_kn,
-                sw_swa,
-                has_q_kn,
-                d2_kn,
-                bd4_kn,
-                lb_kn,
-                sc_kn,
-            ) in step_c_kn_list:
+            for kn_item in step_c_kn_list:
+                (
+                    rm_swa,
+                    rm_ful,
+                    ra_kn,
+                    rf_kn,
+                    sw_swa,
+                    has_q_kn,
+                    d2_kn,
+                    bd4_kn,
+                    lb_kn,
+                    sc_kn,
+                ) = kn_item[:10]
+                if len(kn_item) >= 13:
+                    fn_last_kn = bool(kn_item[10])
+                    feps_kn = float(kn_item[11]) if fn_last_kn else 1e-5
+                    fsc_kn = bool(kn_item[12]) if fn_last_kn else False
+                else:
+                    fn_last_kn, feps_kn, fsc_kn = False, 1e-5, False
                 for fp_kn in fp_kn_variants:
                     kn_key = (
                         *b1_key,
@@ -3461,6 +3489,9 @@ def prewarm_b1_moe_superkernel_ops(
                         bool(bd4_kn),
                         lb_kn,
                         sc_kn,
+                        fn_last_kn,
+                        feps_kn,
+                        fsc_kn,
                     )
                     if kn_key in seen_stepc_kn:
                         continue
@@ -3483,6 +3514,15 @@ def prewarm_b1_moe_superkernel_ops(
                         rpa_sliding_window_swa=sw_swa,
                         scalar_cfg=sc_kn,
                         **({"pre_exp_fp4_act_scale": eff_fp4} if eff_fp4 > 0.0 else {}),
+                        **(
+                            {
+                                "final_norm_only_last": True,
+                                "final_eps": feps_kn,
+                                "final_scale_input": fsc_kn,
+                            }
+                            if fn_last_kn
+                            else {}
+                        ),
                     )
     if include_fuse_l0 and step_c_list and bridge_qkv_epi:
         seen_l0: set[tuple] = set()

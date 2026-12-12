@@ -7315,15 +7315,20 @@ class MuseSparkTextModel(nn.Module):
         layers: list[MuseSparkDecoderLayer],
         next_lns: list[MuseSparkRMSNorm],
         next_attns: list[MuseSparkAttention],
+        *,
+        final_norm_only_last: bool = False,
     ) -> Optional[tuple]:
         """Return uniform 16-tuple of Step (c) K=N static scalars or None if layers diverge."""
-        if not layers:
+        if not layers or not next_lns or not next_attns:
             return None
-        shared0 = MuseSparkTextModel._layer_step_c_scalars(layers[0], next_lns[0], next_attns[0])
+        check_layers = layers[:-1] if final_norm_only_last else layers
+        if len(check_layers) != len(next_lns) or len(check_layers) != len(next_attns):
+            return None
+        shared0 = MuseSparkTextModel._layer_step_c_scalars(check_layers[0], next_lns[0], next_attns[0])
         swa_pair = None
         ful_pair = None
         k_v_scale = None
-        for lyr, nln, na in zip(layers, next_lns, next_attns):
+        for lyr, nln, na in zip(check_layers, next_lns, next_attns):
             if MuseSparkTextModel._layer_step_c_scalars(lyr, nln, na) != shared0:
                 return None
             kv_sc = (
@@ -7347,6 +7352,10 @@ class MuseSparkTextModel(nn.Module):
                     ful_pair = pair
                 elif pair != ful_pair:
                     return None
+        if final_norm_only_last:
+            shared_last = MuseSparkTextModel._layer_step_c_scalars(layers[-1], next_lns[0], next_attns[0])
+            if shared_last[:8] != shared0[:8]:
+                return None
         if swa_pair is None:
             swa_pair = ful_pair
         if ful_pair is None:
@@ -7825,6 +7834,8 @@ class MuseSparkTextModel(nn.Module):
 
         kn_k = kn_state["k_layers"]
         kn_start = kn_state["start_layer"]
+        is_fn_last = bool(kn_state.get("final_norm_only_last", False))
+        n_kv = (kn_k - 1) if is_fn_last else kn_k
         allow_lb = n_tok >= 128
         ctxs: list[dict] = []
         next_attns: list[MuseSparkAttention] = []
@@ -7834,7 +7845,7 @@ class MuseSparkTextModel(nn.Module):
         has_rope_any = bool(kn_state["has_rope_any"])
         if has_rope_any and cos_sin_step is None:
             return None
-        for i in range(kn_k):
+        for i in range(n_kv):
             lyr_i = self.layers[kn_start + i]
             na_i = self.layers[kn_start + i + 1].self_attn
             if not (
@@ -7891,6 +7902,15 @@ class MuseSparkTextModel(nn.Module):
             ctxs.append(ctx_i)
             next_attns.append(na_i)
 
+        if is_fn_last:
+            lyr_last = self.layers[kn_start + kn_k - 1]
+            if not (
+                bool(lyr_last.__dict__.get("_w8_bridge_qkv_epi", False))
+                and lyr_last._can_run_b1_moe_superkernel(
+                    n_tok, tp=tp, is_dec_step=True, replicated=False
+                )
+            ):
+                return None
         if tuple(actual_meta_rows) != kn_state["expected_meta_rows"]:
             return None
 
@@ -7955,6 +7975,15 @@ class MuseSparkTextModel(nn.Module):
             rpa_sliding_window_swa=kn_state["sw_swa"],
             scalar_cfg=kn_state["scalar_cfg"],
             **({"pre_exp_fp4_act_scale": fp4_scale} if fp4_scale > 0.0 else {}),
+            **(
+                {
+                    "final_norm_only_last": True,
+                    "final_eps": kn_state["final_eps"],
+                    "final_scale_input": kn_state["final_scale_input"],
+                }
+                if is_fn_last
+                else {}
+            ),
         )
 
         cs_tail = (cos_sin_step,) if has_rope_any else ()
@@ -7962,7 +7991,7 @@ class MuseSparkTextModel(nn.Module):
         spec_tail = (kn_state["spec_slot_stack"],) if kn_state["has_spec_slot"] else ()
         fp_tail = (fp_stack,) if fp_stack is not None else ()
         ksum_tail = (k_sum_bundle,) if k_sum_bundle is not None else ()
-        next_stream, next_gated, kv_merged_stack = op_kn(
+        op_out = op_kn(
             kn_state["rank"],
             stream,
             carried_gated,
@@ -7995,7 +8024,12 @@ class MuseSparkTextModel(nn.Module):
             kn_state["k_scale"],
             kn_state["v_scale"],
         )
-        for i in range(kn_k):
+        if is_fn_last:
+            next_stream, kv_merged_stack = op_out
+            next_gated = None
+        else:
+            next_stream, next_gated, kv_merged_stack = op_out
+        for i in range(n_kv):
             MuseSparkDecoderLayer._enqueue_or_write_step_c_kv(
                 ctxs[i],
                 kv_merged_stack,
@@ -8464,6 +8498,9 @@ class MuseSparkTextModel(nn.Module):
                     )
                     if kn_out is not None:
                         stream, carried_gated, kn_step = kn_out
+                        if layer_idx + kn_step == self.end_layer and self.pp_group.is_last_rank:
+                            final_hidden = stream
+                            carried_gated = None
                         carried_prepared_qkvg = None
                         carried_qkv_gate = None
                         carried_attn_input = None
@@ -9809,7 +9846,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                         "_w9_step_c_vecs_f32_rep", vc_rep, persistent=False
                                     )
                         if (
-                            step_c_k2_on
+                            (step_c_k2_on or step_c_kn_on)
                             and self.pp_group.is_last_rank
                             and self.end_layer > self.start_layer
                         ):
@@ -9825,7 +9862,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                     lyr_last.register_buffer(
                                         "_w9_step_c_vecs_f32_chip", vc_last, persistent=False
                                     )
-                            if all_rep_ready:
+                            if step_c_k2_on and all_rep_ready:
                                 vc_last_rep = self.model._pack_step_c_vecs_f32_torch(
                                     lyr_last,
                                     self.model.norm,
@@ -9973,13 +10010,14 @@ class MuseSparkForConditionalGeneration(nn.Module):
                             u_swa += 1
                         else:
                             u_ful += 1
-                        if fnorm_k2_cfg is not None:
+                        kn_has_fnorm = bool(kn_state_obj.get("final_norm_only_last", False))
+                        if (not kn_has_fnorm) and fnorm_k2_cfg is not None:
                             if fnorm_k2_cfg[2] is not None:
                                 u_swa += 1
                             else:
                                 u_ful += 1
                         if u_swa >= 1 and u_ful >= 1:
-                            n_ext = 1 + (1 if fnorm_k2_cfg is not None else 0)
+                            n_ext = 1 + (1 if ((not kn_has_fnorm) and fnorm_k2_cfg is not None) else 0)
                             step_c_uni_cfgs.append((u_swa, u_ful, n_ext))
                             if n_ext != 1:
                                 step_c_uni_cfgs.append((u_swa, u_ful, 1))
@@ -10293,16 +10331,20 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and fuse_l61_pw is not None
             and bool(fuse_l61_pw.get())
         )
+        use_fnorm_last = bool(use_l61 and getattr(self.model, "norm", None) is not None)
         kn_start = self.start_layer
-        kn_end = self.end_layer - (2 if use_l61 else 1)
+        kn_end = self.end_layer if use_fnorm_last else (self.end_layer - (2 if use_l61 else 1))
         kn_k = kn_end - kn_start
+        n_kv = (kn_k - 1) if use_fnorm_last else kn_k
         if kn_k < 4:
             return _kn_unarmed(f"only {kn_k} layers in [start, end)")
         kn_layers = [self.model.layers[kn_start + i] for i in range(kn_k)]
-        next_attns = [self.model.layers[kn_start + i + 1].self_attn for i in range(kn_k)]
-        next_lns = [self.model.layers[kn_start + i + 1].input_layernorm for i in range(kn_k)]
+        next_attns = [self.model.layers[kn_start + i + 1].self_attn for i in range(n_kv)]
+        next_lns = [self.model.layers[kn_start + i + 1].input_layernorm for i in range(n_kv)]
 
-        scalar_cfg = self.model._step_c_kn_scalar_cfg(kn_layers, next_lns, next_attns)
+        scalar_cfg = self.model._step_c_kn_scalar_cfg(
+            kn_layers, next_lns, next_attns, final_norm_only_last=use_fnorm_last
+        )
         if scalar_cfg is None:
             return _kn_unarmed("per-layer norm/attention scalars differ")
 
@@ -10631,25 +10673,28 @@ class MuseSparkForConditionalGeneration(nn.Module):
             eff_d2 = bool(sc_item[1]) and not eff_bd4
             has_q = len(sc_item) >= 5 and bool(sc_item[4])
             seen_pack_pw.add((eff_d2, eff_bd4, has_q))
+        final_eps_kn = float(self.model.norm.eps) if use_fnorm_last else 1e-5
+        final_scale_in_kn = bool(self.model.norm.scale_input) if use_fnorm_last else False
         for eff_d2, eff_bd4, has_q in sorted(seen_pack_pw):
             for rm_f_v in rm_ful_opts:
                 if has_q and ("quest" not in rm_f_v.lower() or "noquest" in rm_f_v.lower()):
                     continue
                 for lb_kn in (False, True):
-                    kn_pw_cfgs.append(
-                        (
-                            rm_swa,
-                            rm_f_v,
-                            swa_rope,
-                            ful_rope,
-                            sw_swa,
-                            has_q,
-                            eff_d2,
-                            eff_bd4,
-                            lb_kn,
-                            scalar_cfg,
-                        )
+                    cfg_row_kn = (
+                        rm_swa,
+                        rm_f_v,
+                        swa_rope,
+                        ful_rope,
+                        sw_swa,
+                        has_q,
+                        eff_d2,
+                        eff_bd4,
+                        lb_kn,
+                        scalar_cfg,
                     )
+                    if use_fnorm_last:
+                        cfg_row_kn = (*cfg_row_kn, True, final_eps_kn, final_scale_in_kn)
+                    kn_pw_cfgs.append(cfg_row_kn)
 
         fp_stacks_by_b: dict[int, torch.Tensor] = {}
         if has_fp:
@@ -10705,12 +10750,16 @@ class MuseSparkForConditionalGeneration(nn.Module):
             scalar_cfg=scalar_cfg,
             k_scale=float(getattr(na0, "k_scale_float", None) or 1.0),
             v_scale=float(getattr(na0, "v_scale_float", None) or 1.0),
+            final_norm_only_last=use_fnorm_last,
+            final_eps=final_eps_kn,
+            final_scale_input=final_scale_in_kn,
         )
         logger.info(
-            "[STEP_C_KN] armed: K=%d layers=[%d..%d] shadow_fp4_layers=%d prewarm_cfgs=%d",
+            "[STEP_C_KN] armed: K=%d layers=[%d..%d] fnorm=%s shadow_fp4_layers=%d prewarm_cfgs=%d",
             kn_k,
             kn_start,
             kn_end - 1,
+            use_fnorm_last,
             sum(has_shadow),
             len(kn_pw_cfgs),
         )
