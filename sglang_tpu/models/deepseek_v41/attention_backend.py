@@ -62,6 +62,7 @@ from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.models.deepseek_v41 import draft_fb_memo
 from sglang_tpu.models.deepseek_v41.attention_tp import check_local_heads
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
@@ -3358,12 +3359,48 @@ class DSV41TPUAttnBackend(AttentionBackend):
         these slots (identity, _version, values) and the KV-length bound (checked
         here per forward against the tables' bound and the ring gate); the plan's
         uploads are only read (their _version is checked). Positions and cache
-        slots go through the same row op call with the same layout inputs."""
+        slots go through the same row op call with the same layout inputs.
+
+        A draft batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO hands its recorded key
+        (a hit) or has the key recorded (draft_fb_memo.planned)."""
+        fb_memo = forward_batch.__dict__.pop(draft_fb_memo.MARK, None)
+        hit = None if fb_memo is None else draft_fb_memo.row_plan_key(fb_memo)
+        if hit is None:
+            key, slots, why = _row_plan_key(forward_batch, slot_tables, decoder_replay)
+        else:
+            key, slots, why = hit
+        metadata = self._row_plan_metadata(
+            forward_batch,
+            key=key,
+            slots=slots,
+            why=why,
+            slot_tables=slot_tables,
+            decoder_replay=decoder_replay,
+        )
+        if fb_memo is not None:
+            draft_fb_memo.planned(
+                fb_memo,
+                plans=self._row_plan_memo,
+                key=key,
+                slots=slots,
+                slot_tables=slot_tables,
+            )
+        return metadata
+
+    def _row_plan_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        key: Optional[tuple],
+        slots: Optional[tuple],
+        why: str,
+        slot_tables: Optional[SlotTables],
+        decoder_replay: bool,
+    ) -> DSV41TPUForwardMetadata:
         memo = self.__dict__.get("_row_plan_memo")
         if memo is None:
             memo = self._row_plan_memo = collections.OrderedDict()
         stats = _ROW_PLAN_MEMO_STATS
-        key, slots, why = _row_plan_key(forward_batch, slot_tables, decoder_replay)
         if key is None:
             stats["bypass"] += 1
             return self._full_forward_metadata(

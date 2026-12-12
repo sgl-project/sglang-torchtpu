@@ -970,6 +970,12 @@ class TpuEnvs:
     # topology check while the rest of the topology is unchanged since it last
     # passed (runtime_context.set_pp_override_fast_path). Same parallel state.
     SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST = EnvBool(False)
+    # With SGLANG_TPU_DSV41_STEP_START_IN_DRAFT, the draft forward's ForwardBatch,
+    # its loaded copy and its row-plan key are reused while the bucket, live count,
+    # slots and slot tables repeat (models/deepseek_v41/draft_fb_memo.py): only the
+    # host lengths, slot tensors and step-start carry are set per step, and the
+    # compile policy's prepare is skipped. Same batches and metadata.
+    SGLANG_TPU_DSV41_DRAFT_FB_MEMO = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill

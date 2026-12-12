@@ -66,7 +66,11 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
 from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
-from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
+from sglang_tpu.models.deepseek_v41 import (
+    draft_fb_memo,
+    embed_rows_in_graph,
+    engram_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1172,6 +1176,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return (*key, getattr(attention_metadata, "tail_rows", None))
 
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        fb_memo = forward_batch.__dict__.get(draft_fb_memo.MARK)
+        if fb_memo is not None and draft_fb_memo.prepared(self, forward_batch):
+            return
         if self._host_pad_prep:
             self._host_extend_rows(forward_batch)
         super().prepare_forward_batch(forward_batch)
@@ -1182,6 +1189,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         self._embed_outside_graph(forward_batch)
         if self._launch_prep_cut:
             self.cut_launch_prep(forward_batch)
+        if fb_memo is not None:
+            draft_fb_memo.after_prepare(forward_batch)
 
     def cut_launch_prep(self, forward_batch: Any) -> None:
         """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: launch the forward's prep (the local

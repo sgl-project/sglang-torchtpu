@@ -1403,10 +1403,12 @@ def tpu_dsv41_carry_mirrored_padding(original, forward_batch, *args, **kwargs):
 def tpu_dsv41_carry_mirror_to_loaded_batch(
     original, runner, forward_batch, *args, **kwargs
 ):
-    """AROUND EagerRunner.load_batch: keep host_input_mirror records on the copy."""
+    """AROUND EagerRunner.load_batch: keep host_input_mirror records on the copy.
+    A draft batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO gets its copy from the memo."""
     from sglang_tpu.compilation import host_input_mirror
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
 
-    loaded = original(runner, forward_batch, *args, **kwargs)
+    loaded = draft_fb_memo.load_batch(original, runner, forward_batch, *args, **kwargs)
     host_input_mirror.carry_batch(forward_batch, loaded)
     return loaded
 

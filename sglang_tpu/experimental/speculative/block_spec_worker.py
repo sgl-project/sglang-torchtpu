@@ -416,6 +416,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._relay_step_frozen = False
         # STEP_START_IN_DRAFT: the carry forms (step-start part) compiled at startup.
         self._step_start_in_draft_warm: set = set()
+        # SGLANG_TPU_DSV41_DRAFT_FB_MEMO: the carried draft forward's batch memo
+        # (process configuration; used only when a step carries its start).
+        self._draft_fb_memo = _new_draft_fb_memo()
         self._step_start_in_draft_frozen = False
         # SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS, fixed per process, and its
         # merged op's warm set (frozen with the above).
@@ -1696,7 +1699,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 spec_info=self._draft_block_spec_info,
                 capture_hidden_mode=CaptureHiddenMode.NULL,
                 host_rows=host_rows,
-                **({"step_start_carry": start.carry} if carried else {}),
+                **(
+                    {"step_start_carry": start.carry, "fb_memo": self._draft_fb_memo}
+                    if carried
+                    else {}
+                ),
             )
         if carried:
             self._land_draft_step_start(logits_output)
@@ -1951,6 +1958,17 @@ def _step_start_rows_decision(worker) -> bool:
         return True
     _log_step_start_rows(used, why)
     return used
+
+
+def _new_draft_fb_memo():
+    """SGLANG_TPU_DSV41_DRAFT_FB_MEMO's memo, or None (flag off: no import)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_DRAFT_FB_MEMO.get():
+        return None
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+
+    return draft_fb_memo.new_memo()
 
 
 _RELAY_AT_STEP_START_LOGGED: set = set()
