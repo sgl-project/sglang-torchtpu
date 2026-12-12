@@ -59,7 +59,8 @@ Q_RANK = 1280
 # The DSpark c4 verify buckets (5 drafts + 1 per request, up to 4 requests).
 VERIFY_ROWS = (6, 12, 18, 24)
 MODES = ("off", "layer", "segment")
-WRITERS = ("xla", "sparsecore")
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER: kernels/l2_mk_writer.write_segment_rows's impl.
+WRITERS = ("xla", "sparsecore", "pallas_rmw")
 # SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX: "post" an index layer's attention onward
 # runs as the first layer of the next segment's call; "split" also ends the
 # call before an index layer with that layer's K-9 seam and qa epilogue.

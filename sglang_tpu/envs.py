@@ -1456,7 +1456,9 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB = EnvBool(False)
     # The local writer of the segment's new SWA rows (after the call, same program):
     # "xla" (an XLA scatter into the donated pools) or "sparsecore" (the unfused
-    # path's write_swa_pages with one publish plan for the segment).
+    # path's write_swa_pages with one publish plan for the segment) or
+    # "pallas_rmw" (one local Pallas call per segment that reads, merges and
+    # writes back each touched 16-slot tile of every layer's pool).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER = EnvStr("xla")
     # The segment kernel's knobs (kernels/l2_mk_segment.DEFAULT_CFG) as
     # "name=int,...", e.g. "mk_strided=0,mk_vmem_mib=62": the Mosaic-compile

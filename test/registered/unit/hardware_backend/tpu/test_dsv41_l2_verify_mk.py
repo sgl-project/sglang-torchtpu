@@ -2145,6 +2145,106 @@ class TestLocalWriter(CustomTestCase):
             l2_mk_writer.write_segment_rows(pools, records, values, impl="dma")
 
 
+def _verify_records(rng, rows, num_pages, *, pad_requests=0, pad_rows=0, starts=None):
+    """csa2.swa_metadata's records for a verify of rows // 6 requests, 6 rows
+    each: token p of a request at slot table[(p // 64) % C] * 64 + p % 64 of its
+    distinct pages; ``pad_requests`` trailing requests on the null page (records
+    < 64), ``pad_rows`` trailing rows of the last live one -1 (not valid).
+    ``starts``: each request's first position (else random)."""
+    b, cols = rows // 6, 3
+    pages = rng.choice(np.arange(1, num_pages), size=(b, cols), replace=False)
+    pages[b - pad_requests :] = 0
+    if starts is None:
+        starts = rng.integers(0, 4096, size=b)
+    out = []
+    for req in range(b):
+        pos = int(starts[req]) + np.arange(6)
+        out.append(pages[req, (pos // PAGE) % cols] * PAGE + pos % PAGE)
+    out = np.concatenate(out).astype(np.int32)
+    live = rows - 6 * pad_requests
+    out[live - pad_rows : live] = -1
+    return jnp.asarray(out)
+
+
+class TestPallasRmwWriter(CustomTestCase):
+    """SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER=pallas_rmw (Perf Lab A-738's tile
+    read-modify-write kernel, interpreted on CPU) writes the same pools as the
+    xla writer, bit for bit, call after call."""
+
+    def _chain(self, layers, rows, num_pages, calls):
+        rng = np.random.default_rng(layers * 100 + rows)
+        pools = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(layers)]
+
+        def step(impl):
+            return jax.jit(
+                lambda p, r, v: l2_mk_writer.write_segment_rows(
+                    p, r, v, impl=impl, interpret=impl == "pallas_rmw"
+                )
+            )
+
+        rmw, xla = step("pallas_rmw"), step("xla")
+        got, want = pools, pools
+        for i, records in enumerate(calls):
+            values = _random_bf16(rng, (layers, rows, 512))
+            got, want = rmw(got, records, values), xla(want, records, values)
+            for layer in range(layers):
+                np.testing.assert_array_equal(
+                    _bits(got[layer]), _bits(want[layer]),
+                    err_msg=f"L{layers} rows={rows} call={i} layer={layer} {records}",
+                )  # fmt: skip
+
+    def test_verify_records_match_xla_at_every_bucket(self):
+        """Serving's record layout at rows 6/12/18/24 for the split forms'
+        writers: 6 layers (2-7 > 8, 8-13 with its exit refused) and 4 (20-23 >
+        24, 36-39): page crossings 61-63 -> 0-2, tile crossings 14-15 -> 16,
+        null-page padding requests, -1 padding rows, then a call that wraps a
+        request onto the slots the previous one wrote."""
+        num_pages = 20
+        for layers in (6, 4):
+            for rows in prog.VERIFY_ROWS:
+                b = rows // 6
+                rng = np.random.default_rng(rows)
+                calls = [
+                    _verify_records(rng, rows, num_pages, starts=[61 + 64 * i for i in range(b)]),
+                    _verify_records(rng, rows, num_pages, starts=[11 + 16 * i for i in range(b)],
+                                    pad_rows=2),
+                    _verify_records(rng, rows, num_pages, pad_requests=b - 1, pad_rows=3),
+                    _verify_records(rng, rows, num_pages),
+                ]  # fmt: skip
+                self._chain(layers, rows, num_pages, calls)
+
+    def test_edge_records_match_xla(self):
+        """A-738's edge records: tile boundaries 79|80 and 127|128, the last
+        page's last tiles, every row in one tile, two interleaved rows per tile,
+        unsorted rows, null-page (< 64), negative and past-the-pool rows, and a
+        call that drops every row."""
+        num_pages = 12
+        cap = num_pages * PAGE
+        calls = [
+            [79, 80, 127, 128, cap - 17, cap - 16, cap - 1, 64, -1, 5, cap, cap + 3],
+            list(range(96, 108)),
+            [200, 210, 201, 211, 202, 212, 203, 213, 204, 214, 205, 215],
+            [-1, 0, 63, cap, cap + 1, -7, -1, 1, 2, 3, cap + 64, 10**6],
+            [400, 66, 655, 130, 129, 300, 640, 703, 641, 77, 78, 76],
+        ]
+        records = [jnp.asarray(np.array(c, np.int32)) for c in calls]
+        self._chain(6, 12, num_pages, records)
+        self._chain(4, 6, num_pages, [r[:6] for r in records])
+
+    def test_flag_value_and_errors(self):
+        self.assertEqual(prog.parse_writer(" Pallas_RMW "), "pallas_rmw")
+        self.assertIn("pallas_rmw", prog.WRITERS)
+        self.assertEqual(prog.parse_writer(None), "xla")
+        with self.assertRaisesRegex(ValueError, "pallas_rmw writes"):
+            l2_mk_writer.write_segment_rows(
+                [jnp.zeros((4, PAGE, 512), jnp.float32)],
+                jnp.zeros((6,), jnp.int32),
+                jnp.zeros((1, 6, 512), jnp.float32),
+                impl="pallas_rmw",
+                interpret=True,
+            )
+
+
 # --------------------------------------------------------------------------- #
 # Export for TPU on 8 CPU devices: the stub and the segment kernel.
 # --------------------------------------------------------------------------- #
@@ -2524,6 +2624,36 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["mosaic"], [[name, 21, result["limit_mib"]]])
             self.assertEqual(result["misaligned"], [], result["case"])
             self.assertLessEqual(result["limit_mib"], 62)
+
+    def test_pallas_rmw_writer_exports_with_the_split_forms(self):
+        """WRITER=pallas_rmw: the split calls 2-7 > 8 (6 rows) and 8-13 with its
+        exit refused (12 rows), and 20-23 > 24 at 12 rows, lower for TPU with
+        two Mosaic calls (the segment kernel, then one local writer that aliases
+        only the pools and needs no collective) and the pools donated."""
+        knobs5 = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1"
+        )
+        cases = [
+            [6, [2, 3, 4, 5, 6, 7], "pallas_rmw", "l2_mk_segment", "attention",
+             {"knobs": knobs5, "exit_layer": 8}],
+            [12, [8, 9, 10, 11, 12, 13], "pallas_rmw", "l2_mk_segment", "attention",
+             {"knobs": knobs5}],
+            [12, [20, 21, 22, 23], "pallas_rmw", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": _KNOBS_3, "exit_layer": 24}],
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t, layers, _, _, _, extra = result["case"]
+            n = len(layers)
+            self.assertEqual(result["donated"], n, result["case"])
+            exit_pre = extra.get("exit_layer") is not None
+            name = f"dsv41_l2_mk_segment_L{n}_t{t}_att" + ("_xpre" if exit_pre else "")
+            self.assertEqual(
+                [m[:2] for m in result["mosaic"]],
+                [[name, 21], [f"dsv41_l2_mk_swa_rmw_writer_L{n}_t{t}", None]],
+                result["case"],
+            )
+            self.assertEqual(result["misaligned"], [], result["case"])
 
     def test_unfused_moe_reads_the_stack_in_place_for_tpu(self):
         """A stacked layer's unfused MoE (prefill, non-engaged verifies) exports
