@@ -323,6 +323,12 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
     50 DiT blocks compiled, the breakable-CUDA-graph break point skipped,
     regionally compiled blocks marked spmd-safe, the embedding built with
     shapes that do not move with the prompt length;
+  - `image.py`: MiniMax-H3-Image takes the splash backend as its dense
+    attention (default and accepted; the server process installs this part
+    too), and its packed sequence pads through the same 512-row buckets, or
+    to the DiT megakernel's rows when `SGLANG_TPU_ENABLE_H3_MEGAKERNEL` packs
+    its blocks (the video blocks; at Ulysses 8 set
+    `SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=640` for images, not the video recipe's rows);
   - `kernels/qk_norm_rope.py`: QK RMSNorm + partial RoPE as one Pallas kernel
     on eligible TPU calls;
   - `decode.py` and `vae_opt.py`, installed on the video VAE by
@@ -336,6 +342,12 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
     `SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE` (each ViT block torch.compiled)
     and `SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=N` (in the flat decode, a rank's
     units of a wave in decoder calls of up to N);
+  - `image_vae.py`, installed on the MiniMax-H3-Image VAE by
+    `TpuOOTPlatform.optimize_vae`: on requests at quality "lossless", each
+    decode rank decodes its round-robin share of the 256-pixel tiles and the
+    tiles are all-gathered once (the CUDA path's split), then assembled a tile
+    row at a time with the stock blend (bit-identical to the per-tile loop);
+    "exact" requests keep the stock decode;
   - `ulysses_overlap.py`: the two Ulysses all-to-alls per block pipelined per
     head group behind attention, with `kernels/ulysses_pack.py` writing
     QK-norm + RoPE into the exchange buffers; on when the worker set the async
