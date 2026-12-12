@@ -46,6 +46,14 @@ class _Poller:
         return self._state
 
 
+def _exit(code):
+    # Skip teardown: ProcessGroupGloo's destructor waits for the in-flight
+    # all_reduce, which the blocked rank never joins.
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def _rank_main(
     rank, rendezvous, ready, done, scenario, reduce_timeout_s, check_count, linger
 ):
@@ -79,14 +87,14 @@ def _rank_main(
     except RuntimeError as e:
         code = EXIT_POLL_RAISED if "native poll failed" in str(e) else EXIT_RAISED
         print(f"rank {rank}: {e}", file=sys.stderr, flush=True)
-        sys.exit(code)
+        _exit(code)
     done.set()
     if linger:
         # A production rank that completes keeps running its loop, so its gloo
         # connections stay open; exiting here would instead make the peers'
         # collective fail with "connection closed by peer".
         time.sleep(1e9)
-    sys.exit(EXIT_COMPLETED)
+    _exit(EXIT_COMPLETED)
 
 
 @unittest.skipUnless(dist.is_gloo_available(), "requires Gloo")
