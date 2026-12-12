@@ -137,12 +137,56 @@ def _new_batch(d: dict) -> ForwardBatch:
     return batch
 
 
-class DraftFbMemo:
+class FbMemo:
+    """Entries of one memo (LRU) and what the shared chain hooks below ask of it:
+    its stats, the fields a hit sets from the step's batch, and the prepare work a
+    hit redoes."""
+
+    per_step_fields: tuple = ()
+
+    def __init__(self, *, stats: dict) -> None:
+        self.stats = stats
+        self._entries: collections.OrderedDict = collections.OrderedDict()
+
+    def refresh_prep(self, policy, batch) -> None:
+        """What a hit's prepare_forward_batch still does after the padding record."""
+        raise NotImplementedError
+
+    def _keep(self, rec: _Recording, *, row_key: tuple, row_slots: tuple) -> None:
+        entry = _Entry(
+            memo=self,
+            key=rec.key,
+            inputs=rec.inputs,
+            spec_info=rec.spec_info,
+            tables=rec.tables,
+            batch=rec.batch,
+            loaded=rec.loaded,
+            from_batch=rec.from_batch,
+            batch_copied=_containers(rec.batch),
+            loaded_copied=_containers(rec.loaded),
+            padding=rec.padding,
+            row_key=row_key,
+            row_slots=row_slots,
+        )
+        self._entries[rec.key] = entry
+        self._entries.move_to_end(rec.key)
+        if len(self._entries) > _CAPACITY:
+            self._entries.popitem(last=False)
+        self.stats["kept"] += 1
+
+    def _drop(self, entry: _Entry) -> None:
+        if self._entries.get(entry.key) is entry:
+            del self._entries[entry.key]
+
+
+class DraftFbMemo(FbMemo):
     """One draft worker's entries, keyed by (bucket, live count, width, offset,
     switches, host slots)."""
 
+    per_step_fields = PER_STEP_FIELDS
+
     def __init__(self) -> None:
-        self._entries: collections.OrderedDict = collections.OrderedDict()
+        super().__init__(stats=STATS)
 
     def reuse(
         self,
@@ -196,7 +240,7 @@ class DraftFbMemo:
         """Mark a miss's freshly built draft batch to be recorded along the chain."""
         tables = backend._slot_tables
         if tables is None or in_idle_step() or is_dp_attention_enabled():
-            STATS["bypass"] += 1
+            self.stats["bypass"] += 1
             return
         key = (*key, tuple(batch.req_pool_indices_cpu.tolist()))
         template = dict(batch.__dict__)
@@ -211,31 +255,15 @@ class DraftFbMemo:
             batch=template,
         )
 
-    def _keep(self, rec: _Recording, *, row_key: tuple, row_slots: tuple) -> None:
-        entry = _Entry(
-            memo=self,
-            key=rec.key,
-            inputs=rec.inputs,
-            spec_info=rec.spec_info,
-            tables=rec.tables,
-            batch=rec.batch,
-            loaded=rec.loaded,
-            from_batch=rec.from_batch,
-            batch_copied=_containers(rec.batch),
-            loaded_copied=_containers(rec.loaded),
-            padding=rec.padding,
-            row_key=row_key,
-            row_slots=row_slots,
+    def refresh_prep(self, policy, batch) -> None:
+        # _pad_batch_fields submits its fields where it defers (_defers_now) and
+        # LAUNCH_PREP_CUT its outputs; of those only the slot tensor and spec_info's
+        # hidden states can still be deferred.
+        deferred = pending(
+            (batch.req_pool_indices, getattr(batch.spec_info, "hidden_states", None))
         )
-        self._entries[rec.key] = entry
-        self._entries.move_to_end(rec.key)
-        if len(self._entries) > _CAPACITY:
-            self._entries.popitem(last=False)
-        STATS["kept"] += 1
-
-    def _drop(self, entry: _Entry) -> None:
-        if self._entries.get(entry.key) is entry:
-            del self._entries[entry.key]
+        if deferred and (policy._launch_prep_cut or _defers_now()):
+            submit(deferred)
 
 
 def load_batch(original, runner, batch, *args, **kwargs):
@@ -252,7 +280,7 @@ def load_batch(original, runner, batch, *args, **kwargs):
     if runner._eager_registry is None and loaded is not batch:
         loaded.__dict__[MARK] = mark
     else:
-        STATS["bypass"] += 1
+        mark.memo.stats["bypass"] += 1
     return loaded
 
 
@@ -273,20 +301,14 @@ def _loaded_from(entry: _Entry, runner, batch) -> ForwardBatch:
 def prepared(policy, batch) -> bool:
     """Whether the compile policy's prepare_forward_batch may return at once: a
     hit, whose loaded copy is already prepared. What prepare does outside the
-    batch is redone: spec_info's padding record, and the submit of a deferred slot
-    tensor (the placeholders and the cached count scalar are buffers by then)."""
+    batch is redone: spec_info's padding record and the memo's refresh_prep (for
+    the draft, the submit of a deferred slot tensor: the placeholders and the
+    cached count scalar are buffers by then)."""
     entry = batch.__dict__.get(MARK)
     if not isinstance(entry, _Entry):
         return False
     batch.spec_info.record_padding(**entry.padding)
-    # _pad_batch_fields submits its fields where it defers (_defers_now) and
-    # LAUNCH_PREP_CUT its outputs; of those only the slot tensor and spec_info's
-    # hidden states can still be deferred.
-    deferred = pending(
-        (batch.req_pool_indices, getattr(batch.spec_info, "hidden_states", None))
-    )
-    if deferred and (policy._launch_prep_cut or _defers_now()):
-        submit(deferred)
+    entry.memo.refresh_prep(policy, batch)
     return True
 
 
@@ -304,9 +326,9 @@ def after_prepare(batch) -> None:
         for name in _init_fields()
         if name in d and name in at_load and d[name] is at_load[name]
     )
-    if not set(PER_STEP_FIELDS) <= set(from_batch):
+    if not set(rec.memo.per_step_fields) <= set(from_batch):
         del batch.__dict__[MARK]
-        STATS["bypass"] += 1
+        rec.memo.stats["bypass"] += 1
         return
     for name in (*from_batch, *CARRIED_ATTRS):
         d.pop(name, None)
@@ -343,7 +365,7 @@ def planned(mark, *, plans: dict, key, slots, slot_tables) -> None:
         or mark.tables is not slot_tables
         or mark.loaded is None
     ):
-        STATS["bypass"] += 1
+        mark.memo.stats["bypass"] += 1
         return
     mark.memo._keep(mark, row_key=key, row_slots=slots)
 

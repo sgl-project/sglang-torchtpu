@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU harness for the target verify's host chain (layout 2 c4, no DP attention).
 
-Drives the real TpuSpecWorker._prepare_verify_forward_batch (ForwardBatch.init_new,
-set_bucket_dp_metadata) -> ModelRunner.forward -> EagerRunner._execute_extend
+Drives the real TpuSpecWorker._verify_forward_batch (ForwardBatch.init_new,
+set_bucket_dp_metadata, set_live_verify_rows; SGLANG_TPU_DSV41_VERIFY_FB_MEMO)
+-> ModelRunner.forward -> EagerRunner._execute_extend
 (load_batch with the serving hooks) -> DeepseekV4DecoderTpuCompilePolicy
 .prepare_forward_batch (the shim's padding, _upload_host_padded_inputs,
 cut_launch_prep) -> DSV41TPUAttnBackend.init_forward_metadata over scripted spec
@@ -48,9 +49,6 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import (  # noqa: E402
 )
 from sglang_tpu.experimental.speculative.base_spec_worker import (  # noqa: E402
     TpuSpecWorker,
-)
-from sglang_tpu.models.deepseek_v41.fused_ep_op import (  # noqa: E402
-    set_live_verify_rows,
 )
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
@@ -305,6 +303,11 @@ def _chain(stack):
         num_verify_rows=WIDTH,
         _b_bucketer=lambda: SimpleNamespace(buckets=list(BS_BUCKETS)),
     )
+    worker._prepare_verify_forward_batch = (
+        lambda batch, spec: TpuSpecWorker._prepare_verify_forward_batch(
+            worker, batch, spec
+        )
+    )
     return SimpleNamespace(
         runner=runner,
         model=model,
@@ -315,6 +318,7 @@ def _chain(stack):
         allocated={},
         uploads=uploads,
         cuts=cuts,
+        memo=None,
     )
 
 
@@ -379,6 +383,8 @@ def _verify_view(chain, live, *, stale_seq_lens=None):
         global_num_tokens=None,
         global_num_tokens_for_logprob=None,
     )
+    # _bucket_view's host slots.
+    batch.req_pool_indices_cpu = torch.tensor(slots, dtype=torch.int64)
     # Every batch the TPU spec worker serves is HOST_PADDED: the prep uploads the
     # host fields at the bucket (_upload_host_padded_inputs).
     batch.sampling_info = object.__new__(HostPaddedSamplingInfo)
@@ -398,8 +404,14 @@ def _verify(chain, live, *, stale_seq_lens=None):
     slot_metadata.prepare(
         chain.backend, slots, kv_len_bound=max(seq) + KV_LEN_BOUND_PAD
     )
-    fb = TpuSpecWorker._prepare_verify_forward_batch(chain.worker, batch, spec)
-    set_live_verify_rows(fb, len(live) * WIDTH)
+    fb = TpuSpecWorker._verify_forward_batch(
+        chain.worker,
+        batch,
+        spec,
+        live_bs=len(live),
+        rows_in_trace=False,
+        memo=chain.memo,
+    )
     chain.runner.forward(fb)
     return batch
 
@@ -425,6 +437,7 @@ def _layout2_env():
             "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
             "sglang_tpu.compilation.decoder_compile_policy.is_dp_attention_enabled",
             "sglang_tpu.experimental.speculative.draft_forward.is_dp_attention_enabled",
+            "sglang_tpu.models.deepseek_v41.verify_fb_memo.is_dp_attention_enabled",
         ):
             stack.enter_context(patch(target, return_value=False))
         fbi = "sglang.srt.model_executor.forward_batch_info."
@@ -444,13 +457,21 @@ def _layout2_env():
         yield stack
 
 
-def _run(*, stale_at=None, stats=None):
+def _run(*, stale_at=None, stats=None, memo=False, serving=False):
     """Per-verify records of the script; ``stale_at``: the verify index that
     reuses the previous verify's seq_lens (a deliberately stale field);
-    ``stats`` receives the prep's uploads and launch-prep cuts per verify."""
+    ``stats`` receives the prep's uploads and launch-prep cuts per verify;
+    ``memo``: SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo; ``serving``: _serving_path."""
+    from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
     records, prev_seq_lens, i = [], None, 0
     with _layout2_env() as stack:
         chain = _chain(stack)
+        if serving:
+            _serving_path(chain, stack)
+        if memo:
+            verify_fb_memo.STATS.update(hit=0, miss=0, bypass=0, kept=0, last_miss="")
+            chain.memo = verify_fb_memo.new_memo(log_interval=8)
         for item in _script():
             if item[0] == "prefill":
                 _prefill(chain, item[1], item[2])
@@ -468,6 +489,33 @@ def _run(*, stale_at=None, stats=None):
             chain.cuts.clear()
             i += 1
     return records
+
+
+_SERVING_ENV = {
+    "SGLANG_TPU_DSV41_STEP_START_ROWS": "1",
+    "SGLANG_TPU_DSV41_STEP_START_ROW_FIELDS": "1",
+    "SGLANG_TPU_DSV41_PACKED_METADATA": "1",
+    "SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS": "1",
+    "SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES": "1",
+}
+
+
+def _serving_path(chain, stack):
+    """The c4 verify's serving path on this CPU chain (A-748): the compiled row
+    path, as on TPU with the direct tracer, and the per-step inputs already on the
+    device (the draft and step-start programs made them), so the prep uploads
+    none of them and keeps no host copy."""
+    from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+
+    stack.enter_context(
+        patch.object(ab, "_compiled_rows_device", new=lambda forward_batch: True)
+    )
+    stack.enter_context(patch.dict(os.environ, _SERVING_ENV))
+
+    def on_device(forward_batch, name, value):
+        chain.uploads.append(name)
+
+    chain.policy._upload_field = on_device
 
 
 def _verify_rows():
@@ -515,3 +563,60 @@ def test_verify_chain_detects_a_stale_seq_lens():
         assert diff is not None and diff[0] == stale_at, diff
         assert "batch['seq_lens']" in diff[1], diff
         assert _first_difference(plain[stale_at + 1 :], stale[stale_at + 1 :]) is None
+
+
+def _memo_check(*, serving):
+    """Plain and SGLANG_TPU_DSV41_VERIFY_FB_MEMO records of the script, the memo
+    run's prep stats and its hit / miss counts."""
+    from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
+    plain_stats, memo_stats = {}, {}
+    plain = _run(stats=plain_stats, serving=serving)
+    memo = _run(stats=memo_stats, memo=True, serving=serving)
+    return plain, memo, plain_stats, memo_stats, dict(verify_fb_memo.STATS)
+
+
+def test_verify_fb_memo_matches_plain_chain():
+    """SGLANG_TPU_DSV41_VERIFY_FB_MEMO=1 on the serving path's device rows gives
+    every verify the plain path's program inputs bit for bit, through a join
+    (6 -> 12 rows), a finish (12 -> 6) and a slot-table change as lengths grow; a
+    hit still runs the launch-prep cut once. With host fields (positions keep a
+    host copy, so the row-plan memo bypasses) nothing is kept and the memo is
+    inert."""
+    plain, memo, plain_stats, memo_stats, stats = _memo_check(serving=True)
+    assert len(plain) == 24
+    assert _first_difference(plain, memo) is None, stats
+    assert memo_stats == plain_stats
+    assert memo_stats["cuts"] == [1] * 24
+    # One miss per slot set (3) and one slot-table change, each kept.
+    counts = tuple(stats[k] for k in ("hit", "miss", "kept", "bypass"))
+    assert counts == (20, 4, 4, 0), stats
+
+    plain, memo, plain_stats, memo_stats, stats = _memo_check(serving=False)
+    assert _first_difference(plain, memo) is None, stats
+    assert memo_stats == plain_stats
+    assert (stats["hit"], stats["kept"]) == (0, 0), stats
+
+
+def test_verify_fb_memo_stale_field_is_caught():
+    """With the memo on, a stale seq_lens in the view is still caught at exactly
+    that verify; and a memo that took seq_lens from its record instead of the
+    verify (dropped from the per-step fields) differs from the plain path at its
+    first hit, in seq_lens only: the bitwise check has teeth."""
+    from sglang_tpu.models.deepseek_v41 import verify_fb_memo as vm
+
+    plain = _run(serving=True)
+    stale = _run(stale_at=3, memo=True, serving=True)
+    diff = _first_difference(plain, stale)
+    assert diff is not None and diff[0] == 3 and diff[1] == ["batch['seq_lens']"], diff
+    assert _first_difference(plain[4:], stale[4:]) is None
+
+    from_view = tuple(n for n in vm._FROM_VIEW if n != "seq_lens")
+    per_step = tuple(n for n in vm.PER_STEP_FIELDS if n != "seq_lens")
+    with patch.object(vm, "_FROM_VIEW", from_view), patch.object(
+        vm, "PER_STEP_FIELDS", per_step
+    ), patch.object(vm.VerifyFbMemo, "per_step_fields", per_step):
+        forgot = _run(memo=True, serving=True)
+    diff = _first_difference(plain, forgot)
+    # The first hit: verify 0 is the slot set's first, verify 1 has new slot tables.
+    assert diff is not None and diff[0] == 2 and diff[1] == ["batch['seq_lens']"], diff

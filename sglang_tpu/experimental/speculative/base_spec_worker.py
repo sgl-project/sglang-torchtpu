@@ -196,6 +196,24 @@ _SAMPLING_WARMUP_VARIANTS = [{"greedy": True}] + [
 _VERIFY_INPUT_PACK_LOGGED: set[tuple[bool, str]] = set()
 
 
+def _new_verify_fb_memo(*, dp_attention: bool, linear_attn: bool, lora: bool):
+    """SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo, or None (flag off: no import)."""
+    if not tpu_envs.SGLANG_TPU_DSV41_VERIFY_FB_MEMO.get():
+        return None
+    if dp_attention or linear_attn or lora:
+        why = (
+            "dp_attention" if dp_attention else "linear_attn" if linear_attn else "lora"
+        )
+        logger.info("[dsv41] site=verify_fb_memo enabled=False why=%s", why)
+        return None
+    from sglang.srt.runtime_context import get_observability
+    from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
+    return verify_fb_memo.new_memo(
+        log_interval=get_observability().decode_log_interval
+    )
+
+
 def _verify_input_pack_decision(worker: TpuSpecWorker) -> bool:
     """SGLANG_TPU_DSV41_VERIFY_INPUT_PACK for this worker, fixed per process:
     only a worker class that declares support itself packs (a subclass does not
@@ -340,6 +358,8 @@ class TpuSpecWorker(BaseSpecWorker):
     _supports_eager_int32 = False
     # spec_int_dtype() read once in __init__: the decode cycle's device ints.
     _spec_int_dtype = torch.int64
+    # SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo (__init__), None: off.
+    _verify_fb_memo = None
 
     def __init__(
         self,
@@ -412,6 +432,12 @@ class TpuSpecWorker(BaseSpecWorker):
         self._bucket: BucketState | None = None
         # The running step's host rows, shared by its draft and verify forwards.
         self._step_host_rows: StepHostRows | None = None
+        # SGLANG_TPU_DSV41_VERIFY_FB_MEMO (process configuration).
+        self._verify_fb_memo = _new_verify_fb_memo(
+            dp_attention=self._dp_attention,
+            linear_attn=self._target_has_linear_attn,
+            lora=runner.lora_manager is not None,
+        )
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
         # SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC (the DSV4.1 TP8 layout): extend
@@ -2944,7 +2970,48 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=verify_input,
             host_kv_rows=self.num_verify_rows,
         ) as view:
-            forward_batch = self._prepare_verify_forward_batch(view, spec_info)
+            return self._verify_forward_batch(
+                view,
+                spec_info,
+                live_bs=verify_input.seq_lens_cpu.shape[0],
+                rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                # Host rows go to the metadata as host copies per verify.
+                memo=self._verify_fb_memo if self._step_host_rows is None else None,
+            )
+
+    def _verify_forward_batch(
+        self,
+        view: ScheduleBatch,
+        spec_info: SpecInput,
+        *,
+        live_bs: int,
+        rows_in_trace: bool,
+        memo: Any,
+    ) -> ForwardBatch:
+        """The verify's ForwardBatch from the bucket view: built, or a
+        SGLANG_TPU_DSV41_VERIFY_FB_MEMO hit (``memo``, None: off)."""
+        key = None
+        if memo is not None and not view.forward_mode.is_idle():
+            from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
+            key = verify_fb_memo.memo_key(
+                view,
+                live_bs=live_bs,
+                width=self.num_verify_rows,
+                rows_in_trace=rows_in_trace,
+            )
+        if key is not None:
+            TpuSpecWorker._set_verify_view_fields(view, spec_info)
+            forward_batch = memo.reuse(
+                backend=self.target_worker.model_runner.attn_backend,
+                view=view,
+                key=key,
+            )
+            if forward_batch is not None:
+                if rows_in_trace:
+                    forward_batch.tpu_rows_in_trace = True
+                return forward_batch
+        forward_batch = self._prepare_verify_forward_batch(view, spec_info)
         mode = forward_batch.forward_mode
         if mode.is_target_verify() or mode.is_idle():
             from sglang_tpu.models.deepseek_v41.fused_ep_op import (
@@ -2953,21 +3020,20 @@ class TpuSpecWorker(BaseSpecWorker):
 
             # Fused EP routes only the live requests' verify rows; an idle DP
             # rank still runs the bucket in lockstep but routes none.
-            set_live_verify_rows(
+            set_live_verify_rows(forward_batch, live_bs * self.num_verify_rows)
+        if key is not None:
+            memo.record(
                 forward_batch,
-                verify_input.seq_lens_cpu.shape[0] * self.num_verify_rows,
+                backend=self.target_worker.model_runner.attn_backend,
+                key=key,
             )
-        if mode.is_target_verify() and getattr(self, "_rows_in_trace_step", False):
+        if mode.is_target_verify() and rows_in_trace:
             # STEP_START_IN_DRAFT: the verify's rows in its own program.
             forward_batch.tpu_rows_in_trace = True
         return forward_batch
 
-    def _prepare_verify_forward_batch(
-        self, batch: ScheduleBatch, spec_info: SpecInput
-    ) -> ForwardBatch:
-        # The window already owns the verify slots (batch.out_cache_loc), so this
-        # never calls a verify input's prepare_for_verify, which may allocate.
-        # Attention metadata is left to the runner, which pads to buckets first.
+    @staticmethod
+    def _set_verify_view_fields(batch: ScheduleBatch, spec_info: SpecInput) -> None:
         batch.input_ids = spec_info.draft_token
         batch.spec_info = spec_info
         batch.forward_mode = (
@@ -2975,6 +3041,14 @@ class TpuSpecWorker(BaseSpecWorker):
             if batch.forward_mode.is_idle()
             else ForwardMode.TARGET_VERIFY
         )
+
+    def _prepare_verify_forward_batch(
+        self, batch: ScheduleBatch, spec_info: SpecInput
+    ) -> ForwardBatch:
+        # The window already owns the verify slots (batch.out_cache_loc), so this
+        # never calls a verify input's prepare_for_verify, which may allocate.
+        # Attention metadata is left to the runner, which pads to buckets first.
+        TpuSpecWorker._set_verify_view_fields(batch, spec_info)
         if not batch.forward_mode.is_idle():
             prepare_mamba_track_for_verify(batch)
         forward_batch = ForwardBatch.init_new(

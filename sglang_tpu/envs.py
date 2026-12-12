@@ -981,6 +981,12 @@ class TpuEnvs:
     # host lengths, slot tensors and step-start carry are set per step, and the
     # compile policy's prepare is skipped. Same batches and metadata.
     SGLANG_TPU_DSV41_DRAFT_FB_MEMO = EnvBool(False)
+    # The target verify's ForwardBatch, its loaded copy and its row-plan key, reused
+    # while the bucket, live count, slots, requests and slot tables repeat
+    # (models/deepseek_v41/verify_fb_memo.py): the draft tokens, positions, cache
+    # slots, lengths and spec_info are set per verify, prepare is skipped except
+    # the per-step uploads and the launch-prep cut. Same batches and metadata.
+    SGLANG_TPU_DSV41_VERIFY_FB_MEMO = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill

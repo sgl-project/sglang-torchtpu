@@ -3363,8 +3363,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         uploads are only read (their _version is checked). Positions and cache
         slots go through the same row op call with the same layout inputs.
 
-        A draft batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO hands its recorded key
-        (a hit) or has the key recorded (draft_fb_memo.planned)."""
+        A batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO or _VERIFY_FB_MEMO hands its
+        recorded key (a hit) or has the key recorded (draft_fb_memo.planned)."""
         fb_memo = forward_batch.__dict__.pop(draft_fb_memo.MARK, None)
         hit = None if fb_memo is None else draft_fb_memo.row_plan_key(fb_memo)
         if hit is None:
