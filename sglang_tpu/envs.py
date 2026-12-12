@@ -755,6 +755,45 @@ class TpuEnvs:
     # offload does not support are refused at startup
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
+    # Extend each prefill's HiCache L2 (host) tier into decode host RAM, one
+    # switch on both roles: the prefill spills its coldest host pages into a
+    # slab on the decodes and refills from it on a miss
+    # (disaggregation/l2_extension/). Settings it does not support are
+    # refused at startup (l2_extension/startup_validation.py).
+    SGLANG_ENABLE_PREFILL_L2_EXTENSION = EnvBool(False)
+    # Decode: host RAM of the slab, in decimal GB per rank; split between the
+    # full-attention and sliding-window pages as their device pools are.
+    SGLANG_L2_EXT_DECODE_SIZE_GB = EnvFloat(0.0)
+    # Decode: equal shares the slab is split into, one per prefill that may
+    # use it; set it to the number of prefill instances.
+    SGLANG_L2_EXT_DECODE_SHARES = EnvInt(1)
+    # Decode, hybrid sliding-window models: full pages of the slab per window
+    # page. Arbitrary: a stored segment of two windows' length (window 4 pages)
+    # carries one window; a smaller value holds more resume points.
+    SGLANG_L2_EXT_DECODE_FULL_PAGES_PER_WINDOW_PAGE = EnvInt(8)
+    # Decode: cap on spill reads into the slab, in MB/s per host. A higher
+    # cap spills more of the host evictions at some cost to P/D latency.
+    SGLANG_L2_EXT_SPILL_RX_LIMIT_MBPS = EnvFloat(2000.0)
+    # Both roles: spills start only while this rank has at most this many P/D
+    # KV transfers in flight.
+    SGLANG_L2_EXT_SPILL_PD_QUEUE_MAX = EnvInt(4)
+    # Prefill: tokens at the cold end of the host tier kept already copied to
+    # the decodes, so eviction never waits for a spill. Arbitrary: minutes
+    # of host evictions on a busy prefill.
+    SGLANG_L2_EXT_SPILL_AHEAD_TOKENS = EnvInt(2_000_000)
+    # Prefill: host pages spills may hold locked at once; unset is 5% of the
+    # host pool.
+    SGLANG_L2_EXT_SPILL_MAX_INFLIGHT_PAGES = EnvInt(None)
+    # Prefill: which cold runs to spill, all | static | adaptive
+    # (l2_extension/spill_policy.py).
+    SGLANG_L2_EXT_SPILL_POLICY = EnvStr("adaptive")
+    # Prefill: fill only when decode DRAM resumes a prompt at least this many
+    # pages past its local cache; below it, recomputing beats the round trip.
+    SGLANG_L2_EXT_FILL_MIN_PAGES = EnvInt(4)
+    # Prefill: how long a request may wait in bootstrap for its fill; unset
+    # is half the bootstrap timeout. Keep it below the decode's
+    # SGLANG_DISAGGREGATION_WAITING_TIMEOUT.
+    SGLANG_L2_EXT_FILL_TIMEOUT_S = EnvFloat(None)
     # Muse expert layout for the megakernel: tp | ep | auto
     # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")

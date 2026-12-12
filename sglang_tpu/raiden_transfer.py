@@ -13,10 +13,11 @@ the running model), and a DMA that completes with an error raises at the poll.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Any, List, Literal
+from typing import TYPE_CHECKING, Any, List, Literal, Optional
 
 from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
@@ -106,8 +107,9 @@ class RaidenFutureEvent:
 # Above every rank's Raiden KV port block on the node (PORTS_PER_RANK ports
 # per worker, well under 64 workers).
 HOST_POOL_CONTROL_PORT_OFFSET = PORTS_PER_RANK * 64
-# A rank's full KV pool, and the sliding-window pool of a hybrid model.
-HOST_POOLS_PER_RANK = 2
+# A rank's full KV pool and the sliding-window pool of a hybrid model, for
+# HiCache and for the decode slab of the L2 extension.
+HOST_POOLS_PER_RANK = 4
 _host_pools_built = 0
 
 
@@ -137,6 +139,25 @@ def host_control_port_candidates():
         yield get_free_port()
 
 
+@contextlib.contextmanager
+def _static_host_staging():
+    """Build a manager whose host pages a peer can read. Raiden refuses host
+    transfers under dynamic host staging, which it reads from the environment
+    in its constructor; the P/D transfer manager turns that on for the whole
+    process, and a pool built after it (the L2 extension's decode slab) would
+    inherit it."""
+    key = "TPU_RAIDEN_DYNAMIC_HOST_STAGING"
+    previous = os.environ.get(key)
+    os.environ[key] = "0"
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = previous
+
+
 class RaidenKVTransfer:
     """Owns a raiden ``KVCacheManager`` over a TPU pool's page-major tensors and
     issues page-granular D2H / H2D transfers.
@@ -151,6 +172,8 @@ class RaidenKVTransfer:
         device_pool: TpuFusedMHATokenToKVPool,
         num_host_pages: int,
         draft_pools: tuple = (),
+        *,
+        serve_host_reads: Optional[bool] = None,
     ) -> None:
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
@@ -198,17 +221,23 @@ class RaidenKVTransfer:
                 unsafe_skip_buffer_lock=True,
             )
 
-        # The Python host-pool constructor treats zero as cache-only. Victim
-        # transfers need a positive control port on the existing HiCache pool;
-        # allocating another manager would serve different host memory.
+        # The Python host-pool constructor treats zero as cache-only. Host
+        # reads by a peer (the decode DRAM offload, the L2 extension) need a
+        # positive control port on the pool whose memory they read.
+        if serve_host_reads is None:
+            serve_host_reads = (
+                envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get()
+                or envs.SGLANG_ENABLE_PREFILL_L2_EXTENSION.get()
+            )
         self._host_control_port = 0
-        if not envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get():
+        if not serve_host_reads:
             self._mgr = build(0)
         else:
             tried: List[int] = []
             for port in host_control_port_candidates():
                 try:
-                    self._mgr = build(port)
+                    with _static_host_staging():
+                        self._mgr = build(port)
                 except RuntimeError as error:
                     # The native constructor binds the port; another socket may
                     # have taken it since it was picked.

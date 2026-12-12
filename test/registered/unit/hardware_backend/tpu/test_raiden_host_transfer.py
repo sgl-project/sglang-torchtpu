@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from types import ModuleType, SimpleNamespace
@@ -68,6 +69,34 @@ class TestRaidenHostTransfer(RaidenHostTransferFixture, CustomTestCase):
         self.assertEqual(calls[0][1]["parallelism"], 4)
         self.assertGreater(calls[0][1]["timeout_s"], 0)
         self.assertEqual(transfer.host_control_address("10.0.0.2"), "10.0.0.2:12345")
+
+    def test_host_serving_pool_is_built_with_static_host_staging(self) -> None:
+        """Raiden refuses host-to-host transfers under dynamic host staging,
+        which the P/D manager turns on for the process; a pool built after it
+        (the L2 extension's decode slab) failed every spill read on TPU."""
+        seen = []
+
+        def manager_factory(caches, **kwargs):
+            seen.append(os.environ.get("TPU_RAIDEN_DYNAMIC_HOST_STAGING"))
+            return self.native
+
+        native_module = ModuleType("tpu_sync.api.torch.kv_cache_manager")
+        native_module.KVCacheManager = manager_factory
+        buffer = SimpleNamespace(shape=(8, 4), nbytes=64)
+        pool = SimpleNamespace(
+            layer_num=1, start_layer=0, page_size=64, page_buffers=lambda: [buffer]
+        )
+        with (
+            patch.dict(sys.modules, {native_module.__name__: native_module}),
+            patch.dict("os.environ", {"TPU_RAIDEN_DYNAMIC_HOST_STAGING": "1"}),
+            patch(
+                "sglang_tpu.raiden_transfer.host_control_port_candidates",
+                lambda: iter([12345]),
+            ),
+        ):
+            RaidenKVTransfer(pool, num_host_pages=8, serve_host_reads=True)
+            self.assertEqual(os.environ["TPU_RAIDEN_DYNAMIC_HOST_STAGING"], "1")
+        self.assertEqual(seen, ["0"])
 
 
 class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
@@ -136,13 +165,15 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
         ):
             ports = list(raiden_transfer.host_control_port_candidates())
         base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(ports, [base + 3 * 2, 50001, 50002])
+        per_rank = raiden_transfer.HOST_POOLS_PER_RANK
+        self.assertEqual(ports, [base + 3 * per_rank, 50001, 50002])
         self.assertGreater(ports[0], 31000 + 8 * 6)
-        self.assertLess(base + 7 * 2 + 1, 32768)
+        self.assertLess(base + 8 * per_rank - 1, 32768)
 
     def test_each_host_pool_of_a_rank_gets_its_own_port(self) -> None:
         """The native server binds a port another manager of the process already
-        serves; a hybrid model's full and window pools must not share one."""
+        serves; a hybrid model's full and window pools, of HiCache and of the
+        L2 extension slab, must not share one."""
         with (
             patch("sglang_tpu.raiden_transfer.get_free_port", return_value=50001),
             patch(
@@ -152,10 +183,10 @@ class TestHostControlPortRace(RaidenHostTransferFixture, CustomTestCase):
             patch.object(raiden_transfer, "_host_pools_built", 0),
         ):
             firsts = [
-                next(raiden_transfer.host_control_port_candidates()) for _ in range(3)
+                next(raiden_transfer.host_control_port_candidates()) for _ in range(5)
             ]
-        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET
-        self.assertEqual(firsts, [base + 2, base + 3, 50001])
+        base = 31000 + raiden_transfer.HOST_POOL_CONTROL_PORT_OFFSET + 4
+        self.assertEqual(firsts, [base, base + 1, base + 2, base + 3, 50001])
 
 
 # ---- Lower-priority cases: less common paths, wire round trips, wording ----

@@ -345,6 +345,7 @@ class RaidenReceiverMixin:
             prefix_blocks=prefix_blocks,
             prefix_swa_blocks=prefix_swa_blocks,
             kv_offload=self.dram_offload_channel is not None,
+            l2_extension=self.l2_extension_channel is not None,
         ).to_frames()
         for info in bootstrap_infos:
             endpoint = _tcp_endpoint(ip=info["rank_ip"], port=info["rank_port"])
@@ -1084,6 +1085,7 @@ class RaidenReceiverMixin:
             decode_swa_blocks=list(local_swa_blocks or []),
             swa_push_endpoint=swa_push_endpoint,
             kv_offload=self.dram_offload_channel is not None,
+            l2_extension=self.l2_extension_channel is not None,
         ).to_frames()
         for info in bootstrap_infos:
             endpoint = _tcp_endpoint(ip=info["rank_ip"], port=info["rank_port"])

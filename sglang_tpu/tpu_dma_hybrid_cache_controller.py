@@ -83,6 +83,9 @@ class TpuDMAHybridCacheController(HybridCacheController):
     # DRAM, set once the P/D manager exists; None without it. See
     # disaggregation/decode_dram_offload/dram_offload_hooks.py.
     decode_dram_extension: Optional[Any] = None
+    # This prefill's L2 extension into decode DRAM, set once the P/D manager
+    # exists; None without it. See disaggregation/l2_extension/hooks.py.
+    l2_extension: Optional[Any] = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

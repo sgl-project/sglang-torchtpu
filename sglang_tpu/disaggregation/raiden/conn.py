@@ -79,6 +79,7 @@ from sglang_tpu.disaggregation.raiden.host_pool import (
     slots_within_budget,
     split_staging_layers,
 )
+from sglang_tpu.disaggregation.raiden.l2_extension_channel import L2ExtensionChannel
 from sglang_tpu.disaggregation.raiden.pool_spans import (
     _BLOCK_MAJOR_KV_RANK,
     _FUSED_KV_RANK,
@@ -179,6 +180,9 @@ class RaidenKVManager(
     # Channel of the KV offload to decode DRAM (dram_offload_channel.py);
     # None unless __init__ finds the switch on.
     dram_offload_channel: Optional[DramOffloadChannel] = None
+    # Channel of the L2 extension into decode DRAM (l2_extension_channel.py);
+    # None unless __init__ finds its switch on.
+    l2_extension_channel: Optional[L2ExtensionChannel] = None
     _pipeline_enabled = False
     # Host layer buffers per transfer, from SGLANG_TPU_RAIDEN_STAGING_LAYERS.
     _staging_layers_total = 0
@@ -238,6 +242,9 @@ class RaidenKVManager(
         if tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.get():
             self.dram_offload_channel = DramOffloadChannel(self)
             self._message_handlers.update(self.dram_offload_channel.message_handlers())
+        if tpu_envs.SGLANG_ENABLE_PREFILL_L2_EXTENSION.get():
+            self.l2_extension_channel = L2ExtensionChannel(self)
+            self._message_handlers.update(self.l2_extension_channel.message_handlers())
 
         self._engine: Optional[Any] = None  # raiden KVCacheManager
         self._swa_engine: Optional[Any] = None
@@ -1023,6 +1030,8 @@ class RaidenKVManager(
         """
         if self.dram_offload_channel is not None:
             self.dram_offload_channel.drain_host_reads()
+        if self.l2_extension_channel is not None:
+            self.l2_extension_channel.drain_host_reads()
         self._last_scheduler_drain = time.monotonic()
         with self._drain_lock:
             self._drain_engine_serialized()
@@ -1657,11 +1666,9 @@ class RaidenKVManager(
         if self._pipeline is not None:
             return self._pipeline.active(room)
         with self._state_lock:
-            if (
-                self.dram_offload_channel is not None
-                and self.dram_offload_channel.host_read_pending_locked(room)
-            ):
-                return True
+            for channel in (self.dram_offload_channel, self.l2_extension_channel):
+                if channel is not None and channel.host_read_pending_locked(room):
+                    return True
             if self._pulling is not None:
                 for key in self._pulling.rooms():
                     if self._is_room_transfer(
@@ -1675,6 +1682,23 @@ class RaidenKVManager(
                 ):
                     return True
         return False
+
+    def pd_transfers_in_flight(self) -> int:
+        """P/D KV transfers of this rank in flight: rooms a decode is still
+        receiving, or a prefill's rooms whose registered reads are unsettled.
+        Spills of the L2 extension yield to them; any thread."""
+        with self._state_lock:
+            if self._decode is not None:
+                rooms = set(self._decode.remote_endpoint) | set(
+                    self._decode.chunk_reads
+                )
+                return sum(
+                    1
+                    for room in rooms
+                    if str(room) not in self._completed_recv
+                    and not self._is_failed_locked(room)
+                )
+            return sum(1 for reads in self._send_reads.values() if reads)
 
     def clear_room(self, room: int) -> None:
         """Forget the room's transfer state.
@@ -1699,12 +1723,11 @@ class RaidenKVManager(
             # still delivering keeps its receiver plan, each with the
             # completion that will settle it, until the engine reports it.
             held: Set[str] = set()
-            if self.dram_offload_channel is not None:
-                held.update(
-                    k
-                    for k in self.dram_offload_channel.pending_host_reads_locked()
-                    if belongs(k)
-                )
+            for channel in (self.dram_offload_channel, self.l2_extension_channel):
+                if channel is not None:
+                    held.update(
+                        k for k in channel.pending_host_reads_locked() if belongs(k)
+                    )
             if self._pulling is not None:
                 for key in self._pulling.rooms():
                     if not belongs(key):
@@ -1804,8 +1827,9 @@ class RaidenKVManager(
                     self._decode.reshard_registered,
                 ):
                     table.discard(room)
-            if self.dram_offload_channel is not None:
-                self.dram_offload_channel.forget_room_locked(room)
+            for channel in (self.dram_offload_channel, self.l2_extension_channel):
+                if channel is not None:
+                    channel.forget_room_locked(room)
             if clear_failure_record:
                 # Failure publication takes _state_lock before failure_lock as
                 # well, so clear and publication have one total order.
