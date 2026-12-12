@@ -166,15 +166,15 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     for B_i, pps_i, fp8_v, want_s, want_spl, want_ob2, want_scw, want_al, do_aot in (
         (512, 514, True,  5, True,  True,  False, False, True),
         (512, 514, False, 5, True,  True,  False, False, True),
-        (512, 258, True,  3, True,  True,  False, False, True),
-        (512, 130, True,  3, True,  True,  False, False, False),
+        (512, 258, True,  4, True,  True,  False, False, True),
+        (512, 130, True,  4, True,  True,  False, False, False),
         (512, 130, False, 3, False, True,  False, True,  True),
         (384, 514, True,  4, True,  True,  False, False, True),
         (384, 514, False, 4, True,  True,  False, False, False),
         (256, 514, True,  4, True,  True,  True,  False, True),
         (256, 514, False, 4, True,  True,  True,  False, False),
-        (256, 258, False, 3, True,  True,  True,  False, True),
-        (256, 130, True,  3, True,  True,  True,  False, False),
+        (256, 258, False, 4, True,  True,  True,  False, True),
+        (256, 130, True,  4, True,  True,  True,  False, False),
         (128, 514, True,  3, False, True,  False, False, False),
     ):
         kw, _ = _run_kn(16, B_i, 68, pps_i, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=do_aot)

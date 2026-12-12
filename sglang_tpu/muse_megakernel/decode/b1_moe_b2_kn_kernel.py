@@ -3170,8 +3170,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             use_3scope
             and world_size == 16
             and kv_pack_bd4
-            and rows in (256, 384)
-            and pps_ful >= 400
+            and (
+                (rows == 256 and pps_ful >= 100)
+                or (rows == 384 and pps_ful >= 400)
+                or (rows == 512 and _is_w4a8_swa and 100 <= pps_ful < 400)
+            )
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 32768, 4, 2
@@ -3310,14 +3313,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_121,
                     scope2_shapes=tuple(_s2_121),
                 )
-    # Wave-122 (mk-decode-w122, approved #22526 online-softmax reduction tile): B=512 shared64/128/256
-    # promotion in K=N 3-scope (disjoint from b1_moe_b2_kernel.py B<=384):
-    # - TP=16 BD4 B=512: SH64 -> c4k sub=0 pg=2 pbp=32 s=4 (-12.7%..-14.9% MIX, -0.85%..-1.45% pure, -244..-255KB);
-    #   SH128/256 -> pg=2 pbp=32 s=3 (-20.4% MIX); BF64/128/256 -> pg=2 pbp=32 (s=4 sh64, s=3 sh128/256; -31.2%..-39.9% MIX).
-    # - TP=8 D2 B=512: SH64/BF64 & SH128 -> c4k pg=2 pbp=16 s=3 (-2.7%..-9.0%, -949..-996KB IMEM on sh64, -5.4%/-376KB sh128).
+    # Wave-122/125/127 (mk-decode-w122/w125/w127): shared64/128/256 promotions in K=N
+    # (100% STRICT 0-ULP for w127 B in (128, 256, 384), preserving private-tail (pg, pbp) and all opt-outs):
+    # - B=512 (w122/w125): TP=16 SH64/128/256 & BF64/128/256; TP=8 SH64/BF64 c4k s=3, SH128/256 & BF128/256 c16k s=3.
+    # - B=256 (w127, 0-ULP): TP=16 SH256 -> c=8192 sub=4096 s=3 (-852..-908us P544/MIX544, -238us 64K);
+    #   TP=8 SH64/BF64 -> s=4 (spl=(0,1) hoist_split_b2: -434..-535us), BF128/SH128/BF256 -> c=16384 s=4 (-376..-637us),
+    #   SH256 -> c=16384 s=3 (-193us, 0 extra VMEM).
+    # - B=384 (w127, 0-ULP): TP=8 BF128/SH128 -> c=16384 s=3 (-181..-307us, 0 extra VMEM, idempotent w/ w119).
+    # - B=128 (w127, 0-ULP, 2-scope): TP=8 BF128/SH128 -> c=16384 s=4 (20M->16M unlocks outer_2s_l2: -104..-262us, -77KB).
     if (
-        use_3scope
-        and rows == 512
+        ((use_3scope and rows in (256, 384, 512)) or ((not use_3scope) and rows == 128))
         and sh_grp_ful in (64, 128, 256)
         and ("batchfull" in _ful_toks_121)
         and (not plan_ful["has_quest"])
@@ -3350,42 +3355,110 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             _ful_toks_121 & {"shc4096", "shc8192", "shc1024", "c2048"}
         )
         _sh_upd_122 = None
-        if world_size == 16 and kv_pack_bd4:
-            if _is_shfp8_122 and sh_grp_ful == 64:
-                _sh_upd_122 = (4096, 0, 2, 32, 4)
-            elif _is_shfp8_122 and sh_grp_ful in (128, 256):
-                _sh_upd_122 = (_cf_sh122.chunk_sz, _cf_sh122.sh_sub_chunk, 2, 32, 3)
-            elif _is_bf16_122:
-                if sh_grp_ful in (128, 256) and _cf_sh122.pv_bf16 and _allow_sh_c16k_125:
-                    # Wave-125: TP=16 BD4 B=512 BF128/BF256 (pv_bf16, slot_pg=64 unchanged -> 0 extra VMEM):
-                    # w114-aligned sub=2048 + 0-ULP c=16384 fills half of the 64-page slot (-3.95..-3.97ms / -6.7%).
-                    _sh_upd_122 = (16384, 2048, 2, 32, 3)
-                else:
+        if rows == 512:
+            if world_size == 16 and kv_pack_bd4:
+                if _is_shfp8_122 and sh_grp_ful == 64:
+                    _sh_upd_122 = (4096, 0, 2, 32, 4)
+                elif _is_shfp8_122 and sh_grp_ful in (128, 256):
+                    _sh_upd_122 = (_cf_sh122.chunk_sz, _cf_sh122.sh_sub_chunk, 2, 32, 3)
+                elif _is_bf16_122:
+                    if sh_grp_ful in (128, 256) and _cf_sh122.pv_bf16 and _allow_sh_c16k_125:
+                        # Wave-125: TP=16 BD4 B=512 BF128/BF256 (pv_bf16, slot_pg=64 unchanged -> 0 extra VMEM):
+                        # w114-aligned sub=2048 + 0-ULP c=16384 fills half of the 64-page slot (-3.95..-3.97ms / -6.7%).
+                        _sh_upd_122 = (16384, 2048, 2, 32, 3)
+                    else:
+                        _sh_upd_122 = (
+                            _cf_sh122.chunk_sz,
+                            _cf_sh122.sh_sub_chunk,
+                            2,
+                            32,
+                            (4 if sh_grp_ful == 64 else 3),
+                        )
+            elif world_size == 8 and kv_pack_dense2:
+                if sh_grp_ful == 64 and (_is_shfp8_122 or _is_bf16_122):
+                    _sh_upd_122 = (4096, _cf_sh122.sh_sub_chunk, 2, 16, 3)
+                elif (
+                    sh_grp_ful in (128, 256)
+                    and (_is_shfp8_122 or _is_bf16_122)
+                    and (sh_grp_ful == 128 or (not eff_tp2_wo_fp8_a2a))
+                    and not (_ful_toks_121 & {"shc4096", "shc1024", "c2048"})
+                ):
+                    # Wave-124/125: STRICT 0-ULP c=16384 sub=2048 fills full slot_pg=32 (+0.0KB IMEM, 0 extra VMEM:
+                    # BF256 -7.13ms/-4.58%..-5.05%, BF128 -0.96..-1.24ms, SH128/256 -0.38..-0.74ms; shc8192 keeps 8192).
                     _sh_upd_122 = (
-                        _cf_sh122.chunk_sz,
+                        (16384 if _allow_sh_c16k_125 else 8192),
                         _cf_sh122.sh_sub_chunk,
                         2,
-                        32,
-                        (4 if sh_grp_ful == 64 else 3),
+                        16,
+                        3,
                     )
-        elif world_size == 8 and kv_pack_dense2:
-            if sh_grp_ful == 64 and (_is_shfp8_122 or _is_bf16_122):
-                _sh_upd_122 = (4096, _cf_sh122.sh_sub_chunk, 2, 16, 3)
-            elif (
-                sh_grp_ful in (128, 256)
-                and (_is_shfp8_122 or _is_bf16_122)
-                and (sh_grp_ful == 128 or (not eff_tp2_wo_fp8_a2a))
-                and not (_ful_toks_121 & {"shc4096", "shc1024", "c2048"})
+        elif (
+            world_size == 16
+            and kv_pack_bd4
+            and rows == 256
+            and sh_grp_ful == 256
+            and _is_shfp8_122
+            and _allow_sh_c16k_125
+            and pps_ful >= 200
+            and _cf_sh122.chunk_sz == 4096
+            and _cf_sh122.sh_sub_chunk == 0
+            and _cf_sh122.num_slots == 3
+            and (_cf_sh122.priv_group_size * _cf_sh122.priv_blk_pages >= 16)
+        ):
+            _sh_upd_122 = (
+                8192,
+                4096,
+                _cf_sh122.priv_group_size,
+                _cf_sh122.priv_blk_pages,
+                3,
+            )
+        elif world_size == 8 and kv_pack_dense2 and (_is_shfp8_122 or _is_bf16_122):
+            _pg_cur_127 = _cf_sh122.priv_group_size
+            _pbp_cur_127 = _cf_sh122.priv_blk_pages
+            if (
+                rows == 256
+                and sh_grp_ful == 64
+                and _cf_sh122.chunk_sz == 4096
+                and _cf_sh122.sh_sub_chunk == 2048
+                and _pg_cur_127 == 2
+                and _pbp_cur_127 == 16
+                and _cf_sh122.num_slots == 3
             ):
-                # Wave-124/125: STRICT 0-ULP c=16384 sub=2048 fills full slot_pg=32 (+0.0KB IMEM, 0 extra VMEM:
-                # BF256 -7.13ms/-4.58%..-5.05%, BF128 -0.96..-1.24ms, SH128/256 -0.38..-0.74ms; shc8192 keeps 8192).
-                _sh_upd_122 = (
-                    (16384 if _allow_sh_c16k_125 else 8192),
-                    _cf_sh122.sh_sub_chunk,
-                    2,
-                    16,
-                    3,
-                )
+                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 4)
+            elif (
+                rows == 256
+                and sh_grp_ful in (128, 256)
+                and _allow_sh_c16k_125
+                and _cf_sh122.chunk_sz in (8192, 16384)
+                and _cf_sh122.sh_sub_chunk == 2048
+                and _cf_sh122.num_slots == 3
+                and (_pg_cur_127 * _pbp_cur_127 == 32)
+                and (sh_grp_ful == 128 or (not eff_tp2_wo_fp8_a2a))
+            ):
+                _s_256_127 = 3 if (sh_grp_ful == 256 and _is_shfp8_122) else 4
+                if (_cf_sh122.chunk_sz, _cf_sh122.num_slots) != (16384, _s_256_127):
+                    _sh_upd_122 = (16384, 2048, _pg_cur_127, _pbp_cur_127, _s_256_127)
+            elif (
+                rows == 384
+                and sh_grp_ful == 128
+                and _allow_sh_c16k_125
+                and _cf_sh122.chunk_sz == 8192
+                and _cf_sh122.sh_sub_chunk == 2048
+                and _cf_sh122.num_slots == 3
+                and (_pg_cur_127 * _pbp_cur_127 == 32)
+            ):
+                _sh_upd_122 = (16384, 2048, _pg_cur_127, _pbp_cur_127, 3)
+            elif (
+                rows == 128
+                and sh_grp_ful == 128
+                and _allow_sh_c16k_125
+                and _cf_sh122.chunk_sz in (8192, 16384)
+                and _cf_sh122.sh_sub_chunk == 2048
+                and _pg_cur_127 == 2
+                and _pbp_cur_127 == 16
+                and _cf_sh122.num_slots >= 5
+            ):
+                _sh_upd_122 = (16384, 2048, _pg_cur_127, _pbp_cur_127, 4)
         if _sh_upd_122 is not None:
             _c_sh, _sub_sh, _pg_sh, _pbp_sh, _s_sh = _sh_upd_122
             _ps_sh = phys_ful * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
@@ -3451,7 +3524,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not _swa_b4_only_126)
         and not (swa_raw_toks & {"nobatch8", "nobatch4", "b1", "batch8", "b8", "batch16", "b16"})
         and (
-            (rows == 512 and pps_swa >= 16)
+            (rows == 512 and pps_swa >= 16 and _bkv_ful_b_126 > 9 * 1024**2)
             or (rows == 384 and pps_ful >= 32 and _bkv_ful_b_126 > 15 * 1024**2)
         )
         and plan_swa["one_blk"]
@@ -3479,6 +3552,54 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 slot_pg=_sp_s126,
                 smem_words=5,
                 scope2_shapes=tuple(_s2_s126),
+            )
+    # Wave-127 (mk-decode-w127, STRICT 0-ULP): TP=8 D2 SWA g=4,s=4 -> g=4,s=3 (7.5 MiB) for:
+    # (1) B=512 non-shared short-ctx (bkv_ful <= 9 MiB, e.g. 1K/4K): rescues 63.60M > 63.00M baseline OOM
+    #     by keeping spl=(0,0) (can_hoist_b2_y1; -708..-1064us & -660KB IMEM vs b1w2 rescue);
+    # (2) B=384 shared BF128/SH64 (plan_ful s<=3): unlocks outer_b2_nobar=True (-54.5KB IMEM, -177..-205us).
+    elif (
+        use_3scope
+        and world_size == 8
+        and kv_pack_dense2
+        and eff_sw_swa is not None
+        and (not pg_swa_in_hbm)
+        and (not plan_swa["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and plan_swa["one_blk"]
+        and plan_swa["grp_vec"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and plan_swa["cfg"].swabatch_group_size == 4
+        and plan_swa["cfg"].num_slots == 4
+        and (
+            (
+                rows == 512
+                and sh_grp_ful == 0
+                and (not plan_swa["cfg"].pv_bf16)
+                and (_bkv_ful_b_126 <= 9 * 1024**2)
+            )
+            or (
+                rows == 384
+                and plan_ful["cfg"].num_slots <= 3
+                and (
+                    (
+                        sh_grp_ful == 128
+                        and not (plan_ful["cfg"].shared_fp8_qkpv or plan_ful["cfg"].shared_fp8_pv_only)
+                    )
+                    or (sh_grp_ful == 64 and bool(plan_ful["cfg"].shared_fp8_qkpv))
+                )
+            )
+        )
+    ):
+        _cs_127 = plan_swa["cfg"]
+        _s2_s127 = list(plan_swa["scope2_shapes"])
+        _bkv_s127 = _s2_s127[2]
+        if len(_bkv_s127.shape) == 6 and int(_bkv_s127.shape[0]) == 4:
+            _s2_s127[2] = pltpu.VMEM((3, *_bkv_s127.shape[1:]), _bkv_s127.dtype)
+            plan_swa = dict(
+                plan_swa,
+                cfg=dataclasses.replace(_cs_127, num_slots=3),
+                smem_words=5,
+                scope2_shapes=tuple(_s2_s127),
             )
     any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact
     max_pg_stride = max(pg_swa_stride, pg_ful_stride)
@@ -3574,6 +3695,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         split_b2_rpad_swa = _need_b3_split(plan_swa, phys_swa, kv_swa_bundle.dtype)
         split_b2_rpad_ful = _need_b3_split(plan_ful, phys_ful, kv_full_bundle.dtype)
         if (
+            world_size == 16
+            and kv_pack_bd4
+            and rows == 256
+            and sh_grp_ful == 256
+            and pps_ful >= 200
+            and plan_ful["cfg"].shared_fp8_qkpv
+            and plan_ful["cfg"].chunk_sz == 8192
+            and plan_ful["cfg"].sh_sub_chunk == 4096
+        ):
+            split_b2_rpad_ful = True
+        if (
             world_size == 8
             and kv_pack_dense2
             and rows == 384
@@ -3594,7 +3726,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (
                     world_size == 8
                     and rows == 256
-                    and max(pps_swa, pps_ful) <= 5
+                    and (
+                        max(pps_swa, pps_ful) <= 5
+                        or ((not _is_w4a8_swa) and max(pps_swa, pps_ful) <= 10)
+                    )
                     and sh_grp_swa == 0
                     and sh_grp_ful == 0
                 )
@@ -3608,6 +3743,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (split_b2_rpad_swa or split_b2_rpad_ful)
             and (st["config"].tile_m < 128)
             and (w_pre_stack.dtype == w_qkv_stack.dtype == w_gate_stack.dtype)
+        )
+        promote_tp8_b3_scoped_qkv = (
+            (not st["step_b3_hoist_w_pre"])
+            and (not promote_tp8_b3_hoist)
+            and (not promote_tp8_b3_scoped)
+            and (world_size == 8)
+            and kv_pack_dense2
+            and (rows == 256)
+            and _is_w4a8_swa
+            and (sh_grp_ful == 0)
+            and split_b2_rpad_ful
+            and (not split_b2_rpad_swa)
+            and (pps_ful < 64)
+            and (w_pre_stack.dtype == w_qkv_stack.dtype)
         )
         if promote_tp8_b3_hoist:
             n_mo_b3 = st["step_b3_n_moe_outer"]
@@ -3629,6 +3778,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             eff_b3_scope3_shapes = st["step_b3_scope3_shapes"][:-2]
             eff_b3_hoist_w_pre = True
             eff_b3_hoist_w_gate = True
+        elif promote_tp8_b3_scoped_qkv:
+            # Wave-127 (0-ULP): hoist 16 MiB w_pre+w_qkv into scoped_b3_wpre_shape on TP=8 D2 B=256
+            # 8K/16K W4A8 (keeping w_gate in Scope-3) to overlap w_qkv DMA with MoE RS (-261..-283us, -2KB).
+            w_pre_cols_b3 = max(pre_cols, qkv_cols)
+            scoped_b3_wpre_shape = vmem((st["hidden"], w_pre_cols_b3), w_pre_stack.dtype)
+            b3_outer_base = tuple(st["step_b3_outer_scratch"])
+            eff_b3_scope1_shapes = st["step_b3_scope1_shapes"][1:]
+            eff_b3_scope3_shapes = (
+                st["step_b3_scope3_shapes"][:-2] + (st["step_b3_scope3_shapes"][-1],)
+            )
+            eff_b3_hoist_w_pre = True
+            eff_b3_hoist_w_gate = False
         elif (
             st["step_b3_hoist_w_pre"]
             and (split_b2_rpad_swa or split_b2_rpad_ful)
