@@ -1923,6 +1923,58 @@ def test_dcp_raw_ring_page_and_platform_validation():
         with pytest.raises(ValueError, match="SGLANG_TPU_DCP_SHARDED_INDEX=1"):
             _validate_decode_context_parallel(cfg("decode"))
 
+def test_dcp_draft_engine_split_destination_and_twin_book():
+    """DCP decode splits unsharded draft KV pools into pool_draft_engine,
+    expands widened page IDs to token-page IDs, and holds TwinBook settlement
+    until the draft half lands."""
+    from sglang_tpu.disaggregation.raiden import pool_draft_engine, pool_side_engine
+
+    pools = [
+        dict(tag="mla.nope.l0", storage_index=0, block_stride_bytes=1024, stripes=8),
+        dict(tag="dsa.idx.l0", storage_index=1, block_stride_bytes=256, stripes=8),
+        dict(tag="draft.mla.nope.l0", storage_index=2, block_stride_bytes=1024, stripes=1),
+        dict(tag="draft.dsa.idx.l0", storage_index=3, block_stride_bytes=256, stripes=1),
+    ]
+    tensors = ["t0", "t1", "d0", "d1"]
+    main_pools, main_tensors, draft_pools, draft_tensors = pool_draft_engine.split(
+        pools, tensors
+    )
+    assert [p["tag"] for p in main_pools] == ["mla.nope.l0", "dsa.idx.l0"]
+    assert [p["storage_index"] for p in main_pools] == [0, 1]
+    assert main_tensors == ["t0", "t1"]
+    assert [p["tag"] for p in draft_pools] == ["draft.mla.nope.l0", "draft.dsa.idx.l0"]
+    assert [p["storage_index"] for p in draft_pools] == [0, 1]
+    assert draft_tensors == ["d0", "d1"]
+
+    fake_link = SimpleNamespace(
+        pools=draft_pools, tags=[p["tag"] for p in draft_pools]
+    )
+    fake_transfer = SimpleNamespace(pools=main_pools, draft=fake_link)
+    fake_req = SimpleNamespace(full=[5, 9])
+
+    # 10 producer pages -> expanded [40..47, 72..73]
+    dst = pool_draft_engine.destination(fake_transfer, fake_req, start=0, count=10)
+    assert dst["transfer_pool_tags"] == ["draft.mla.nope.l0", "draft.dsa.idx.l0"]
+    assert dst["dst_block_counts"] == [10, 10]
+    assert dst["dst_skip_bytes"] == [0, 0]
+    assert dst["dst_device_block_ids"][:10] == [40, 41, 42, 43, 44, 45, 46, 47, 72, 73]
+    assert dst["dst_device_block_ids"][10:] == [40, 41, 42, 43, 44, 45, 46, 47, 72, 73]
+
+    # Capped part starting at producer page 8
+    dst_p1 = pool_draft_engine.destination(fake_transfer, fake_req, start=8, count=2)
+    assert dst_p1["dst_block_counts"] == [2, 2]
+    assert dst_p1["dst_device_block_ids"] == [72, 73, 72, 73]
+
+    # TwinBook waits for draft half on both closing and capped parts
+    book = pool_side_engine.TwinBook(hold_undeclared=True, hold_parts=True)
+    book.expect("42.p0", False, draft=True)
+    book.feed("42.p0", "fa", "received")
+    assert book.drain() == ([], [], [])
+    book.feed("42.p0", "draft", "received")
+    _, recvd, failed = book.drain()
+    assert [x.req_id for x in recvd] == ["42.p0"] and not failed
+
+
 if __name__ == "__main__":
     import sys
 

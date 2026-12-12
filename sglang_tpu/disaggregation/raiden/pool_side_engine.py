@@ -55,7 +55,11 @@ from typing import Any, Optional
 
 from sglang_tpu.disaggregation.raiden.host_pool import slot_host_bytes
 from sglang_tpu.disaggregation.raiden.pool_spans import (
+    DRAFT_HALF,
     RING_HALF,
+    draft_req_id,
+    draft_uuid,
+    part_req_id,
     _derived_uuid,
     _new_transfer_state,
     is_state_pool,
@@ -78,9 +82,13 @@ DISABLE_HYBRID_SWA = "run prefill and decode with --disable-hybrid-swa-memory"
 
 
 def _key_req_id(room: int, key: tuple) -> str:
-    """The id of the transfer a twin belongs to: key () is the closing
-    transfer, ("g", group) a stage group."""
-    return stage_req_id(room, key[1]) if key else str(room)
+    """The id of the transfer a twin/ring/draft half belongs to: key () is the
+    closing transfer, ("g", group) a stage group, ("p", index) an early part."""
+    if not key:
+        return str(room)
+    if key[0] == "p":
+        return part_req_id(room, key[1])
+    return stage_req_id(room, key[1])
 
 
 class Family:
@@ -328,29 +336,44 @@ class TwinBook:
     stage-group half until expect() says which halves follow.
     """
 
-    def __init__(self, *, hold_undeclared: bool):
+    def __init__(self, *, hold_undeclared: bool, hold_parts: bool = False):
         self._hold_undeclared = hold_undeclared
-        # req_id -> dict(twin=bool | None, ring=bool, fa=kind | None,
-        # side=kind | None, ring_kind=kind | None)
+        self._hold_parts = hold_parts
+        # req_id -> dict(twin=bool | None, ring=bool, draft=bool, fa=kind | None,
+        # side=kind | None, ring_kind=kind | None, draft_kind=kind | None)
         self._halves: dict[str, dict] = {}
         self._ready: list[tuple[str, str]] = []
 
-    def expect(self, req_id: str, twin: bool, ring: bool | None = None) -> None:
-        """Whether ``req_id`` has a twin and, unless ``ring`` is None, which
-        leaves that as it is (no ring half), whether it has a ring half."""
+    def expect(
+        self,
+        req_id: str,
+        twin: bool,
+        ring: bool | None = None,
+        draft: bool | None = None,
+    ) -> None:
+        """Whether ``req_id`` has a twin, ring half, and/or draft half."""
         entry = self._entry(req_id)
         entry["twin"] = twin
         if ring is not None:
             entry["ring"] = ring
+        if draft is not None:
+            entry["draft"] = draft
         self._settle(req_id, entry)
 
     def feed(self, req_id: str, half: str, kind: str) -> None:
         if half == "fa" and req_id not in self._halves:
-            if not (self._hold_undeclared and _may_have_twin(req_id)):
+            if not (
+                self._hold_undeclared
+                and (_may_have_twin(req_id) or self._hold_parts)
+            ):
                 self._ready.append((req_id, kind))
                 return
         entry = self._entry(req_id)
-        half = {"fa": "fa", RING_HALF: "ring_kind"}.get(half, "side")
+        half = {
+            "fa": "fa",
+            RING_HALF: "ring_kind",
+            DRAFT_HALF: "draft_kind",
+        }.get(half, "side")
         if entry[half] is None:
             entry[half] = kind
         self._settle(req_id, entry)
@@ -369,7 +392,16 @@ class TwinBook:
 
     def _entry(self, req_id: str) -> dict:
         return self._halves.setdefault(
-            req_id, dict(twin=None, ring=False, fa=None, side=None, ring_kind=None)
+            req_id,
+            dict(
+                twin=None,
+                ring=False,
+                draft=False,
+                fa=None,
+                side=None,
+                ring_kind=None,
+                draft_kind=None,
+            ),
         )
 
     def _settle(self, req_id: str, entry: dict) -> None:
@@ -379,8 +411,15 @@ class TwinBook:
             return
         if entry["ring"] and entry["ring_kind"] is None:
             return
+        if entry["draft"] and entry["draft_kind"] is None:
+            return
         del self._halves[req_id]
-        failed = "failed" in (entry["fa"], entry["side"], entry["ring_kind"])
+        failed = "failed" in (
+            entry["fa"],
+            entry["side"],
+            entry["ring_kind"],
+            entry["draft_kind"],
+        )
         self._ready.append((req_id, "failed" if failed else entry["fa"]))
 
 
@@ -420,6 +459,8 @@ class SideLink:
         # Producer: those of them registered with no block
         # (pool_ring_engine.register), which are not completed.
         self.ring_empty: set[str] = set()
+        self.draft_registered: set[str] = set()
+        self.draft_empty: set[str] = set()
         # Decode: req ids whose twin settled natively on this rank, landed or
         # failed, until the room is forgotten; a twin can settle here before
         # this rank registers the room or reaches the transfer.
@@ -667,6 +708,15 @@ def cancel_unclaimed(transfer, req_id: str, uuid: int, *, registered: bool) -> b
         elif req_id not in link.ring_empty:
             # A claimed half settles natively; an empty one has settled.
             claimed = True
+    if link is not None and req_id in link.draft_registered:
+        if transfer.client.cancel_request_blocks_if_unclaimed(
+            draft_req_id(req_id), draft_uuid(req_id)
+        ):
+            link.draft_registered.discard(req_id)
+            link.draft_empty.discard(req_id)
+            link.book.feed(req_id, DRAFT_HALF, "failed")
+        elif req_id not in link.draft_empty:
+            claimed = True
     cancelled = (
         not registered
         or transfer.engine is None
@@ -766,18 +816,15 @@ def start_twin(
     metas: list[dict],
     ranks: list[int],
     ring: bool = False,
+    draft: bool = False,
 ) -> None:
-    """Declare whether the transfer ``key`` of the room has a twin, and with
-    ``ring`` a ring half (pool_ring_engine starts that one), and start the
-    twin: rank 0 coordinates it on the link's threads; another attention-TP
-    rank waits for its engine to report the landing. ``metas`` are the READY
-    metadata of the transfer's stages by rank, ``ranks`` the source transfer
-    ranks it names, as for its full-attention transfer."""
+    """Declare whether the transfer ``key`` of the room has a twin, ring half,
+    and/or draft half, and start the twin."""
     link = transfer.side
     if link is None:
         return
     family = link.family
-    link.book.expect(_key_req_id(room, key), twin is not None, ring)
+    link.book.expect(_key_req_id(room, key), twin is not None, ring, draft)
     if twin is None:
         return
     state = request.twins.get(key)

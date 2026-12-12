@@ -572,6 +572,18 @@ def ring_uuid(req_id: str) -> int:
     return _derived_uuid(ring_req_id(req_id))
 
 
+DRAFT_PREFIX = "draft:"
+DRAFT_HALF = "draft"
+
+
+def draft_req_id(req_id: str) -> str:
+    return DRAFT_PREFIX + req_id
+
+
+def draft_uuid(req_id: str) -> int:
+    return _derived_uuid(draft_req_id(req_id))
+
+
 def parse_req_id(rid: str) -> tuple[int, Any]:
     """(room, key) of a native transfer id: None for the closing transfer, an
     int for an early part, ("s", group) for a stage group."""
