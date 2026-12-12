@@ -22,7 +22,8 @@ F-0134). Collective id 21 (19 = rung 1a, 20 = rung 1b; none in use elsewhere at 
 
 Inside the call:
   * One entry barrier: signal the 7 peers at entry, wait just before the first remote write (layer 0's first wo_b
-    partial, after K-9, qb and attention), so arrival skew hides under a whole layer's local work. Later layers need no
+    partial, after K-9, qb and attention), so arrival skew hides under a whole layer's local work. With mk_k9_derep
+    the first remote write is layer 0's K-9 qy gather, and the wait moves there. Later layers need no
     barrier: a rank reaches layer l+1's first send only after every rank finished layer l's last receive (each layer's
     all-gathers depend on every rank's partials), so no pad is overwritten early.
   * Layers run in a traced loop (`mk_layer_loop`, default on): the code is one layer body whatever L is (F-0008 IMEM
@@ -114,7 +115,8 @@ SWA_PAGES = 4  # csa2 window: 4 pages = 256 keys from the window's aligned start
 SWA_KEYS = SWA_PAGE * SWA_PAGES
 SWA_WINDOW = 128
 MIN_SLOTS = 3  # expert ring slots (production's d3); max(3, expert_loop_depth)
-REC_BUFS = 3  # gathered-record rows in flight (256 KiB each)
+REC_BUFS = 3  # gathered-record rows in flight (256 KiB each); v8: the mk_rec_bufs default
+VMEM_CAP = 62 << 20  # the scoped limit the kernel asks for at most
 LOG2E = math.log2(math.e)
 
 # Per-layer weights `segment_call` reads from each entry of `layers` (the Perf Lab pack's names, local shards).
@@ -155,7 +157,16 @@ _SMALL = (
 )  # fmt: skip
 # Routed-expert tables (local_expert_loop / fused_moe_v2 MXFP4 layout), this device's EP shard.
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
-DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None)
+DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
+                   mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
+                   mk_router_dots=0, mk_dedup_vec=0)  # fmt: skip
+SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
+DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
+WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
+# mk_k9_derep 1: wqkv_a column chunk c (QA_CHUNK lanes, c < N_QA = 7) is streamed and multiplied by rank c only, into
+# lanes 0..QA_CHUNK of ring slots 0 / 1 (its two K halves, QA_PIECES row pieces each); rank 7 owns no chunk
+QA_PIECES = 4
+QA_PIECE_ROWS = 640 // QA_PIECES  # u32 rows of a K-half piece (4 FP8 rows per u32 row)
 
 
 def _small_layout():
@@ -184,13 +195,16 @@ def rows_supported(rows: int) -> bool:
     return 0 < rows <= MAX_ROWS and rows % ROWS_PER_REQUEST == 0
 
 
-def dims(rows: int, n_layers: int, swa_cols: int, depth: int = 3, sh13_cols: int = SH13_FORMS[0]) -> dict:
+def dims(rows: int, n_layers: int, swa_cols: int, depth: int = 3, sh13_cols: int = SH13_FORMS[0],
+         rec_bufs: int = REC_BUFS) -> dict:  # fmt: skip
     """t rows; tp expert-loop rows (8-aligned, LOOP_ROW_ALIGN); g seam / attention rows (16-aligned: bf16 tiles);
-    rc rows per y owner block; nt CSA2 tiles (= requests); sh13 the shared w13 operand's columns (SH13_FORMS)."""
+    rc rows per y owner block; nt CSA2 tiles (= requests); sh13 the shared w13 operand's columns (SH13_FORMS); rec
+    record-row buffers (mk_rec_bufs, at most t: rows beyond the step's never use one)."""
     tp = -(-rows // 8) * 8
     g = -(-rows // 16) * 16
     return dict(t=rows, tp=tp, g=g, rc=tp // WORLD, blk=(tp // WORLD) * CH, nt=rows // ROWS_PER_REQUEST,
-                L=n_layers, C=swa_cols, slots=max(MIN_SLOTS, depth), sh13=sh13_cols)  # fmt: skip
+                L=n_layers, C=swa_cols, slots=max(MIN_SLOTS, depth), sh13=sh13_cols,
+                rec=min(int(rec_bufs), rows))  # fmt: skip
 
 
 def _scalar_layout(d) -> dict:
@@ -244,7 +258,7 @@ def _scratch(d):
         # sublane stores / loads need a 128-lane base memref)
         ("q3", V((HEAD_DIM // LANE, g * HEADS_LOCAL, LANE), f32)),
         ("swin", V((2, SWA_PAGES, SWA_PAGE, HEAD_DIM), bf16)),  # SWA window per tile, 2 banks
-        ("rec", V((REC_BUFS, MAX_SELECTED, LANE), i32)),  # one row's gathered records
+        ("rec", V((d["rec"], MAX_SELECTED, LANE), i32)),  # one row's gathered records per buffer (mk_rec_bufs)
         ("dec", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # the row's records unpacked (keys x dims)
         # ---- 1a (o-proj reduce-scatter / all-gather + K-10)
         ("part_g", V((g, CHUNK), bf16)),
@@ -281,11 +295,16 @@ def _scratch(d):
         ("shw13t", V((2, HIDDEN // 2 // 4, d["sh13"] - SH13_MAIN), u32)),
         ("acc", V((tp, HIDDEN), f32)),
         ("sh_o", V((tp, HIDDEN), f32)),
+    ] + ([  # mk_combine1: the 1-level combine's buffers instead of the 2-level route's (stA .. cown)
+        ("c1_st", V((WORLD - 1, blk, LANE), f32)),  # this rank's partial of close-order block j, in flight to its owner
+        ("c1_rx", V((WORLD, blk, LANE), f32)),  # the owner's block from every rank (slot me: its own partial)
+    ] if d.get("combine1") else [
         ("stA", V((4, blk, LANE), f32)),
         ("rxA", V((CHIPS, blk, LANE), f32)),
         ("stB", V((3, blk, LANE), f32)),
         ("rxB", V((CHIPS, blk, LANE), f32)),
         ("cown", V((blk, LANE), f32)),
+    ]) + [
         ("agb", V((WORLD, blk, LANE), bf16)),
         ("yst", V((tp * CH, LANE), f32)),
         # ---- DMA semaphores: one per (kind, chunk); every one is waited before its buffer is reused
@@ -298,13 +317,19 @@ def _scratch(d):
         ("sem_woa", D((KA // QB,))),
         ("sem_wob", D((WORLD,))),
         ("sem_pg", D((2, SWA_PAGES))),
-        ("sem_rec", D((REC_BUFS,))),
+        ("sem_rec", D((d["rec"],))),
         ("rsem", D((d["slots"], 4))),  # expert slabs
         ("lsem", D((2,))),  # router ids / weights VMEM -> SMEM
         ("rs_send", D((WORLD,))),
         ("rs_recv", D((WORLD,))),
         ("ag_send", D((WORLD,))),
         ("ag_recv", D((WORLD,))),
+    ] + ([  # mk_combine1
+        ("c1_ss", D((WORLD - 1,))),  # reduce-scatter sends by close position j
+        ("c1_rs", D((WORLD,))),  # reduce-scatter arrivals by sender rank
+        ("c1_sg", D((WORLD,))),  # all-gather sends by peer offset k (0 unused)
+        ("c1_rg", D((WORLD,))),  # all-gather arrivals by owner rank
+    ] if d.get("combine1") else [
         ("sA", D((4,))),
         ("rA", D((CHIPS,))),
         ("sB", D((3,))),
@@ -312,7 +337,14 @@ def _scratch(d):
         ("sC", D((4,))),
         ("rC", D((WORLD,))),
         ("sF", D((3,))),
-    ]
+    ]) + ([  # mk_k9_derep: the qy chunk all-gather (only then, so the knob off keeps v6's program)
+        ("qa_send", D((WORLD,))),  # by peer offset k (0 unused)
+        ("qa_recv", D((N_QA,))),  # by chunk (= owner rank)
+    ] if d.get("derep") else []) + ([  # mk_dedup_vec (only then, so the knob off keeps v10's program)
+        ("dv_meta", V((8, LANE), i32)),  # row 0: unique local experts in close order; row 1: blk_end; row 2: n_u
+        ("dv_meta_s", S((8, LANE), i32)),
+        ("dv_w", V((tp, LANE), f32)),  # routed weight of (row, local expert on lanes)
+    ] if d.get("dedup_vec") else [])
 
 
 def _padded_bytes(shape, itemsize) -> int:
@@ -337,9 +369,15 @@ def _io_vmem(d, enter="pending_y") -> dict:
     }  # fmt: skip
 
 
-def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3) -> dict:
+def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
+                rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
+                sh13_cols: int = SH13_FORMS[0]) -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
-    d = dims(rows, n_layers, swa_cols, depth)
+    d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
+    if combine1:
+        d["combine1"] = 1
+    if dedup_vec:
+        d["dedup_vec"] = 1
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -351,7 +389,7 @@ def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "p
     declared = sum(scratch.values()) + sum(io.values())
     smem += (_scalar_layout(d)["size"] + d["L"] + 1) * 4
     ring = sum(v for k, v in scratch.items() if k in ("w1r", "w2r", "s1r", "s2r", "mixb"))
-    limit = min(declared + (12 << 20), 62 << 20)
+    limit = min(declared + (12 << 20), VMEM_CAP)
     return dict(declared=declared, ring=ring, scratch=scratch, io=io, smem=smem, limit=limit)
 
 
@@ -378,6 +416,53 @@ def _owner(me, j):
     if j < 7:
         return 2 * ((chip + j - 3) % CHIPS) + core
     return me
+
+
+def dedup_vectors(local, ok, wsel, own_v, rc):
+    """mk_dedup_vec: the rung-1b dedup scan's result, computed on vectors. local / ok / wsel [tp, TOPK]: each row's picks
+    as local expert ids, whether they route here, their weights; own_v: the 8 owner ranks in close order (_owner);
+    rc: rows per y block. The scan visits blocks in close order, rows, then picks, and numbers each local expert at its
+    first pick. Returns (w [tp, 128] f32: row r's weight of local expert e on lane e, 0 + the pick's weight as the scan's
+    wmat; meta [8, 128] i32: row 0 lane n = the n-th expert numbered (lid), row 1 lane j = experts numbered after block
+    j (blk_end), row 2 = how many (n_u)). Integer-valued f32 throughout (positions < 8 * 3 * 6 + 6): exact."""
+    f32, i32 = jnp.float32, jnp.int32
+    tp = local.shape[0]
+    # a pick's position in the scan: (close position j of its row's y block, row in the block, k)
+    rows_c = jax.lax.broadcasted_iota(i32, (tp, 1), 0)
+    base = jnp.zeros((tp, 1), i32)
+    for o in range(WORLD):
+        jo = jnp.int32(0)
+        for j in range(WORLD):
+            jo = jnp.where(own_v[j] == o, jnp.int32(j), jo)
+        in_blk = (rows_c >= o * rc) & (rows_c < (o + 1) * rc)
+        base = jnp.where(in_blk, jo * (rc * TOPK) + (rows_c - o * rc) * TOPK, base)
+    base = base.astype(f32)
+    k6 = jax.lax.broadcasted_iota(i32, (tp, TOPK), 1)
+    idf = jnp.where(ok, local, -1).astype(f32)
+    wf = jnp.where(ok, wsel, 0.0)
+    lane_e = jax.lax.broadcasted_iota(i32, (tp, LANE), 1).astype(f32)
+    first = jnp.full((tp, LANE), DEDUP_BIG, f32)
+    w = jnp.zeros((tp, LANE), f32)
+    for k in range(TOPK):
+        idk = jnp.sum(jnp.where(k6 == k, idf, 0.0), axis=1, keepdims=True)  # [tp, 1]: pick k's expert or -1
+        wk = jnp.sum(jnp.where(k6 == k, wf, 0.0), axis=1, keepdims=True)
+        hit = lane_e == idk
+        first = jnp.minimum(first, jnp.where(hit, base + float(k), DEDUP_BIG))
+        w = w + jnp.where(hit, wk, 0.0)  # the scan's wmat: 0 + the pick's weight, in k order
+    first_row = jnp.min(first, axis=0, keepdims=True)  # [1, 128] each expert's first pick (BIG: none)
+    first_col = first_row.T  # [128, 1]
+    # the scan numbers experts by first pick: rank = picked experts first picked earlier
+    rank_col = jnp.sum(jnp.where(first_row < first_col, 1.0, 0.0), axis=1, keepdims=True)
+    rank_col = jnp.where(first_col < DEDUP_BIG, rank_col, -1.0)
+    sq_e = jax.lax.broadcasted_iota(i32, (LANE, LANE), 0).astype(f32)
+    sq_n = jax.lax.broadcasted_iota(i32, (LANE, LANE), 1).astype(f32)
+    lid_row = jnp.sum(jnp.where(rank_col == sq_n, sq_e, 0.0), axis=0, keepdims=True)  # [1, 128] lid[n]
+    ends = (jax.lax.broadcasted_iota(i32, (1, LANE), 1).astype(f32) + 1.0) * float(rc * TOPK)
+    be_row = jnp.sum(jnp.where(first_col < ends, 1.0, 0.0), axis=0, keepdims=True)  # blk_end[j], lane j
+    n_u_row = jnp.sum(jnp.where(first_row < DEDUP_BIG, 1.0, 0.0), axis=1, keepdims=True)  # [1, 1]
+    sub8 = jax.lax.broadcasted_iota(i32, (8, LANE), 0)
+    meta = jnp.where(sub8 == 0, lid_row, jnp.where(sub8 == 1, be_row, n_u_row)).astype(i32)
+    return w, meta
 
 
 _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: name -> (shape fn of dims, dtype)
@@ -415,7 +500,76 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     depth = int(cfg["expert_loop_depth"])
     prefetch_mode = int(cfg["mk_prefetch"])
     prefetch = prefetch_mode > 0
-    layer_loop = bool(int(cfg["mk_layer_loop"])) and n_layers > 1
+    # mk_ar_prefetch (v6): 1 the next layer's attention DMAs (SWA pages of its first two tiles, the first REC_BUFS record
+    # rows) are issued with its first weight column after the expert loop, before the MoE all-reduce waits, instead of at
+    # the layer's start; 2 also its wo_b, into ring slot WOB_AR_SLOT (wo_a + wo_b do not fit one ring slot: 9 MiB vs
+    # 6.25 + 2.8 MiB in two shapes). Only the DMA issue points move: the numerics are those of mk_ar_prefetch 0.
+    ar_prefetch = int(cfg.get("mk_ar_prefetch", 0) or 0)
+    if ar_prefetch not in (0, 1, 2):
+        raise ValueError(f"mk_ar_prefetch {ar_prefetch}: one of 0, 1, 2")
+    if ar_prefetch and prefetch_mode != 2:
+        raise ValueError("mk_ar_prefetch needs mk_prefetch 2 (the issue point after the expert loop)")
+    if ar_prefetch == 2 and d["slots"] <= WOB_AR_SLOT:
+        raise ValueError("mk_ar_prefetch 2 needs expert_loop_depth 4 (a 4th ring slot for the next layer's wo_b)")
+    # mk_k9_derep (v7): 1 rank c < N_QA streams and multiplies only wqkv_a's column chunk c (1/7 of the 9.18 MB) and
+    # all-gathers its bf16 qy chunk to the 7 peers in K-9 (in-kernel remote DMA, collective id 21); the gather is waited
+    # after the K-9 mix projection and gates. Each chunk is the same dot on the same per-row FP8 input as with the knob
+    # off (val is bit-identical on every rank), so qy, and every output, should be bit-identical to mk_k9_derep 0.
+    derep = int(cfg.get("mk_k9_derep", 0) or 0)
+    if derep not in (0, 1):
+        raise ValueError(f"mk_k9_derep {derep}: 0 or 1")
+    if bool(derep) != bool(d.get("derep")):
+        raise ValueError("mk_k9_derep: dims() must carry derep (build_call sets it) for the gather's semaphores")
+    barrier_in_k9 = bool(derep) and enter != "residual"  # the gather is then the call's first remote write
+    # mk_rec_bufs (v8): gathered-record rows in flight (256 KiB VMEM each, at most t). Attention issues the first
+    # rec_bufs rows at its start (or, mk_ar_prefetch, after the previous expert loop) and each later row when its
+    # buffer frees, mid-attention behind the next column's weights; rec_bufs >= t puts every row in flight at once.
+    # Only the DMA buffers and issue points change: the numerics are those of mk_rec_bufs 3.
+    rec_bufs = d["rec"]
+    if rec_bufs != min(int(cfg.get("mk_rec_bufs", REC_BUFS)), t):
+        raise ValueError("mk_rec_bufs: dims() must carry it (build_call sets it) for the record buffers")
+    # mk_entry_prefetch (v9): 1 layer 0's first ring column (its K-9 / qb / router / shared-w2 weights, or with a residual
+    # entry the entered order) is issued at kernel entry, right after the barrier signals, instead of at layer 0's start
+    # behind the residual stage-in and layer 0's rmix. Only the issue point moves: the numerics are those of 0.
+    entry_prefetch = int(cfg.get("mk_entry_prefetch", 0) or 0)
+    if entry_prefetch not in (0, 1):
+        raise ValueError(f"mk_entry_prefetch {entry_prefetch}: 0 or 1")
+    # mk_combine1 (v10): 1 the MoE combine is 1-level: each rank sends its partial of y block o straight to owner o
+    # (7 sends, as each block closes in the expert loop), the owner sums the 8 partials and sends its y block straight
+    # to the 7 peers: 2 dependent hops instead of the 2-level route's 4 (A d2d -> B ICI -> C ICI -> F d2d). The owner
+    # adds each chip's pair first and the chips in a fixed order, as the 2-level route does (pair sums commute), and the
+    # dedup / close order is unchanged, so y should be bit-identical to 0. The sends' completions are waited where their
+    # buffers are next written (the next layer's first close; the last layer's at exit), not at the layer end.
+    combine1 = int(cfg.get("mk_combine1", 0) or 0)
+    if combine1 not in (0, 1):
+        raise ValueError(f"mk_combine1 {combine1}: 0 or 1")
+    if bool(combine1) != bool(d.get("combine1")):
+        raise ValueError("mk_combine1: dims() must carry combine1 (build_call sets it) for the combine's buffers")
+    # mk_shared_after_dedup (v11): 1 the TP8 shared expert runs after the dedup scan, under the first slabs' DMAs (A-552's
+    # shlate probe: -1.17 / -0.76 us per layer at r6 / r12), instead of before the router. Its w13 / w2 sit in ring slot
+    # SHARED_SLOT, so the scan issues slabs 0 .. SHARED_SLOT-1 on pick and slabs SHARED_SLOT .. depth-1 wait for the
+    # shared expert. Same dots on the same xs: outputs should be bit-identical to 0.
+    shared_late = int(cfg.get("mk_shared_after_dedup", 0) or 0)
+    if shared_late not in (0, 1):
+        raise ValueError(f"mk_shared_after_dedup {shared_late}: 0 or 1")
+    early_slabs = min(depth, SHARED_SLOT) if shared_late else depth  # slabs issued as soon as their expert is known
+    # mk_router_dots (v11): 1 every router weight chunk is waited first and the router's dots then run back to back
+    # (independent MXU pushes the scheduler can overlap, no DMA-wait barrier between two dots), instead of one wait per
+    # dot. Same dots, same f32 sum order: logits, and every output, should be bit-identical to 0.
+    router_dots = int(cfg.get("mk_router_dots", 0) or 0)
+    if router_dots not in (0, 1):
+        raise ValueError(f"mk_router_dots {router_dots}: 0 or 1")
+    # mk_dedup_vec (v11): 1 the expert dedup runs on the VPU (each local expert's first pick position in close order,
+    # its rank among the picked experts, blk_end and the routed weights as [rows, experts] vectors), one VMEM -> SMEM copy
+    # of the result, then slabs 0 .. depth-1 are issued at once, instead of the scalar scan over every pick that issues a
+    # slab at its expert's first pick. The unique-expert order, blk_end and the weights are those of the scan: outputs
+    # should be bit-identical to 0.
+    dedup_vec = int(cfg.get("mk_dedup_vec", 0) or 0)
+    if dedup_vec not in (0, 1):
+        raise ValueError(f"mk_dedup_vec {dedup_vec}: 0 or 1")
+    if bool(dedup_vec) != bool(d.get("dedup_vec")):
+        raise ValueError("mk_dedup_vec: dims() must carry dedup_vec (build_call sets it) for its buffers")
+    layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
     ins, outs, _ = _names(n_layers, taps, enter)
     names = ins + outs + [n for n, _ in _scratch(d)]
@@ -495,6 +649,34 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             src = u32v(big("qa_w", li)).at[pl.ds(s * 640, 640), pl.ds(c * QA_CHUNK, QA_CHUNK)]
             return pltpu.make_async_copy(src, w1r.at[s, :, pl.ds(c * QA_CHUNK, QA_CHUNK)], R["sem_qa"].at[s, c])
 
+        # mk_k9_derep: the wqkv_a chunk this rank owns (ranks >= N_QA own none; the clamp only keeps addresses in range)
+        qa_own, has_qa = (jnp.minimum(me, N_QA - 1), me < N_QA) if derep else (None, None)
+
+        class _OwnerCopy:
+            """A copy only the chunk-owning ranks run (start and wait under the same condition)."""
+
+            def __init__(self, cp):
+                self.cp = cp
+
+            def start(self):
+                pl.when(has_qa)(self.cp.start)
+
+            def wait(self):
+                pl.when(has_qa)(self.cp.wait)
+
+        def cp_qa_own(li, s, p):
+            """mk_k9_derep: row piece p of K half s of this rank's wqkv_a chunk -> ring slot s, lanes 0..QA_CHUNK."""
+            rows = pl.ds(s * 640 + p * QA_PIECE_ROWS, QA_PIECE_ROWS)
+            src = u32v(big("qa_w", li)).at[rows, pl.ds(pl.multiple_of(qa_own * QA_CHUNK, QA_CHUNK), QA_CHUNK)]
+            dst = w1r.at[s, pl.ds(p * QA_PIECE_ROWS, QA_PIECE_ROWS), pl.ds(0, QA_CHUNK)]
+            return _OwnerCopy(pltpu.make_async_copy(src, dst, R["sem_qa"].at[s, p]))
+
+        def qa_copies(li, s):
+            """K half s of layer li's wqkv_a as it is streamed: every chunk, or this rank's own (mk_k9_derep)."""
+            if derep:
+                return [cp_qa_own(li, s, p) for p in range(QA_PIECES)]
+            return [cp_qa(li, s, c) for c in range(N_QA)]
+
         def cp_mix(li, name, k):
             mrows = 640
             src = u32v(big(name, li)).at[pl.ds(k * mrows, mrows), :]
@@ -539,20 +721,20 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         wob_order = list(range(1, WORLD)) + [0]  # owner me + k: peers first, own chunk last
 
-        def cp_wob(li, j):
+        def cp_wob(li, j, slot=1):
             k = wob_order[j]
             src = u32v(big("wo_b", li)).at[:, pl.ds(pl.multiple_of(peer(k) * CHUNK, LANE), CHUNK)]
-            dst = w1r.at[1, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)]
+            dst = w1r.at[slot, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)]
             return pltpu.make_async_copy(src, dst, R["sem_wob"].at[j])
 
         def slot_copies(li, s, with_k9=True):
             """The weights layer li needs first, by the ring slot they occupy (prefetched as the slot frees).
             with_k9=False: a layer entered after its K-9 (enter="residual") needs no wqkv_a / K-9 mix weight."""
             if s == 0:
-                qa = [cp_qa(li, 0, c) for c in range(N_QA)] if with_k9 else []
+                qa = qa_copies(li, 0) if with_k9 else []
                 return qa + [cp_gate(li, c) for c in range(gate_split)]
             if s == 1:
-                qa = [cp_qa(li, 1, c) for c in range(N_QA)] if with_k9 else []
+                qa = qa_copies(li, 1) if with_k9 else []
                 return qa + [cp_gate(li, c) for c in range(gate_split, n_gate)]
             if s == 2:
                 return [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)]
@@ -582,7 +764,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def need_order(li, with_k9):
             """A layer's first ring column in the order it is consumed (not the slot order)."""
-            k9w = [cp_qa(li, s, c) for s in range(2) for c in range(N_QA)] + [
+            k9w = [cp for s in range(2) for cp in qa_copies(li, s)] + [
                 cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)] if with_k9 else []  # fmt: skip
             return k9w + [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)] + [cp_gate(li, c) for c in range(n_gate)]
 
@@ -694,6 +876,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         # ================================================================ entry
         for k in range(1, WORLD):
             pl.semaphore_signal(barrier, 1, device_id=(peer(k),), device_id_type=mesh_id)
+        if entry_prefetch:  # layer 0's first column now, under the stage-in and rmix (layer(0) then issues nothing)
+            if enter_residual:
+                issue(0, lambda li: (need_order(li, False)[:3] + [cp_woa(li, k) for k in range(KA // QB)]
+                                     + [cp_wob(li, j) for j in range(WORLD)]
+                                     + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)] + need_order(li, False)[3:]))
+            else:
+                issue(0, lambda li: need_order(li, True))
         rstage, sem_st = R["rstage"], R["sem_st"]
 
         def cp_stage(src, buf):
@@ -757,22 +946,67 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             # wqkv_a: two K halves from ring slots 0 / 1
             x_q, x_scale = _quantize(val, fp8)
             half = HIDDEN // 2
-            wait([cp_qa(0, s, c) for s in range(2) for c in range(N_QA)])
             qa_off, _ = SMALL_LAYOUT["qa_s"]
-            for c in range(N_QA):
-                cols = pl.ds(c * QA_CHUNK, QA_CHUNK)
+
+            def qa_cols(c, off=0):
+                return pl.ds(off + c * QA_CHUNK if isinstance(c, int) else pl.multiple_of(off + c * QA_CHUNK, LANE),
+                             QA_CHUNK)  # fmt: skip
+
+            def qa_chunk(c, wcols):
+                """qy chunk c (lanes c * QA_CHUNK..) from the ring slots' lanes `wcols`."""
+                cols = qa_cols(c)
                 acc = None
                 for s in range(2):
-                    w = pltpu.bitcast(w1r[s, :, cols], fp8)
+                    w = pltpu.bitcast(w1r[s, :, wcols], fp8)
                     part = jax.lax.dot_general(x_q[:, s * half : (s + 1) * half], w, (((1,), (0,)), ((), ())),
                                                preferred_element_type=f32)  # fmt: skip
                     acc = part if acc is None else acc + part
-                qs = slab_row(lx, pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK))
+                qs = slab_row(lx, qa_cols(c, qa_off))
                 R["qy"][:, cols] = (acc * x_scale * qs).astype(bf16)
-            issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
-            _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
-                    q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
-            R["kv_out"][lx] = R["kvr"][...]
+
+            def qa_gather(c, k):
+                """mk_k9_derep: qy chunk c (all g rows) to the rank k places after this one (its chunk-c semaphore)."""
+                cols = qa_cols(c)
+                return pltpu.make_async_remote_copy(R["qy"].at[:, cols], R["qy"].at[:, cols], R["qa_send"].at[k],
+                                                    R["qa_recv"].at[c], device_id=(peer(k),), device_id_type=mesh_id)  # fmt: skip
+
+            if derep:
+                wait([cp for s in range(2) for cp in qa_copies(0, s)])
+
+                pl.when(has_qa)(lambda: qa_chunk(qa_own, pl.ds(0, QA_CHUNK)))
+                if barrier_in_k9:  # the call's first remote write: every peer has entered the call
+                    _when(lx == 0, lambda: pl.semaphore_wait(barrier, WORLD - 1))
+
+                def send_own():
+                    for k in range(1, WORLD):
+                        qa_gather(qa_own, k).start()
+
+                pl.when(has_qa)(send_own)
+            else:
+                wait([cp_qa(0, s, c) for s in range(2) for c in range(N_QA)])
+                for c in range(N_QA):
+                    cols = pl.ds(c * QA_CHUNK, QA_CHUNK)
+                    acc = None
+                    for s in range(2):
+                        w = pltpu.bitcast(w1r[s, :, cols], fp8)
+                        part = jax.lax.dot_general(x_q[:, s * half : (s + 1) * half], w, (((1,), (0,)), ((), ())),
+                                                   preferred_element_type=f32)  # fmt: skip
+                        acc = part if acc is None else acc + part
+                    qs = slab_row(lx, pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK))
+                    R["qy"][:, cols] = (acc * x_scale * qs).astype(bf16)
+            if ar_prefetch == 2:  # a later layer's wo_b was issued into WOB_AR_SLOT at the previous layer's MoE AR
+                issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)])
+                _when(lx == 0, lambda: issue(lx, lambda li: [cp_wob(li, j) for j in range(WORLD)]))
+            else:
+                issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
+
+            def qa_epilogue():
+                _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
+                        q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
+                R["kv_out"][lx] = R["kvr"][...]
+
+            if not derep:
+                qa_epilogue()
             # mix projection (3-part bf16 weight, mixb) + gates
             wait([cp_mix(0, "attn_mix", k) for k in range(MIX_CHUNKS)])
             krows = WIDTH // MIX_CHUNKS
@@ -783,6 +1017,16 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 proj = part if proj is None else proj + part
             issue(lx, lambda li: [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])
             write_gates(proj, sq_res, lx, "attn_scale", "attn_base")
+            if derep:  # the qy gather landed under the mix projection: the peers' chunks, then the norms and RoPE
+                for c in range(N_QA):
+                    pl.when(me != c)(lambda c=c: qa_gather(c, 1).wait_recv())
+
+                def sent_own():  # before the next layer reuses qa_send
+                    for k in range(1, WORLD):
+                        qa_gather(qa_own, k).wait_send()
+
+                pl.when(has_qa)(sent_own)
+                qa_epilogue()
 
         def qb(lx):
             """TP8 wq_b (fp8_linear's per-row FP8 activations) + V4 RoPE on each head's last 64 lanes -> q3."""
@@ -846,13 +1090,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 pv_main, inv, swa_p = [], [], []
                 for i in range(ROWS_PER_REQUEST):
                     row = k * ROWS_PER_REQUEST + i
-                    buf = jax.lax.rem(row, REC_BUFS)
+                    buf = jax.lax.rem(row, rec_bufs)
                     cp_rec(row, buf).wait()
                     unpack_records(buf)
 
-                    @pl.when(row + REC_BUFS < t)
+                    @pl.when(row + rec_bufs < t)
                     def _():
-                        cp_rec(row + REC_BUFS, buf).start()
+                        cp_rec(row + rec_bufs, buf).start()
 
                     pos_i = pos0 + i
                     lo = jnp.maximum(left, pos_i - (SWA_WINDOW - 1))
@@ -904,7 +1148,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def start_attention_dmas(lx):
             issue(lx, lambda li: [cp for k in range(min(2, nt)) for cp in cp_pages(li, k, k)])
-            for r in range(min(REC_BUFS, t)):
+            for r in range(rec_bufs):
                 cp_rec(r, r).start()
 
         def oproj(lx, first_layer):
@@ -935,9 +1179,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                                                     R["rs_recv"].at[k], device_id=(peer(k),), device_id_type=mesh_id)  # fmt: skip
 
             wob_off, _ = SMALL_LAYOUT["wo_b_s"]
+            wob_slot = 1
+            if ar_prefetch == 2:
+                wob_slot = (1 if first_layer else WOB_AR_SLOT) if isinstance(first_layer, bool) else jnp.where(
+                    first_layer, 1, WOB_AR_SLOT).astype(i32)  # fmt: skip
             for j, k in enumerate(wob_order):
                 cp_wob(0, j).wait()
-                w = pltpu.bitcast(w1r[1, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)], fp8)
+                w = pltpu.bitcast(w1r[wob_slot, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)], fp8)
                 p = jnp.dot(oaq, w, preferred_element_type=f32)
                 ws = slab_row(lx, pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK))
                 part_g[...] = (p * xs2 * ws).astype(bf16)
@@ -946,7 +1194,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 else:
                     send_t[k] = part_g[pl.ds(0, t), :]
                     if k == 1:
-                        _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
+                        if not barrier_in_k9:  # mk_k9_derep took the entry barrier at layer 0's qy gather
+                            _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
                     rs_copy(k).start()
             # under the reduce-scatter round: K-10's rmix from this layer's residual and K-9's gates
             post_c, _, pre_c = gate_cols()
@@ -1011,41 +1260,83 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 rs_copy(k).wait_send()
                 ag_copy(me, k).wait_send()
 
+        if combine1:  # the 1-level combine's copies (kernel scope: the last layer's sends are waited at exit)
+            c1_st, c1_rx, c1_ss, c1_rs, c1_sg, c1_rg = (R[k] for k in ("c1_st", "c1_rx", "c1_ss", "c1_rs", "c1_sg", "c1_rg"))
+
+            def c1_live(o):
+                return o * rc < t
+
+            def c1_send(j):  # this rank's partial of block own[j] -> slot me of the owner
+                return pltpu.make_async_remote_copy(c1_st.at[j], c1_rx.at[me], c1_ss.at[j], c1_rs.at[me],
+                                                    device_id=(R["own"][j],), device_id_type=mesh_id)  # fmt: skip
+
+            def c1_recv(s):  # rank s's partial of this rank's block (receive side)
+                return pltpu.make_async_remote_copy(c1_st.at[0], c1_rx.at[s], c1_ss.at[0], c1_rs.at[s],
+                                                    device_id=(mate,), device_id_type=mesh_id)  # fmt: skip
+
+            def c1_gather(k):  # this rank's summed y block -> peer me + k
+                return pltpu.make_async_remote_copy(R["agb"].at[me], R["agb"].at[me], c1_sg.at[k], c1_rg.at[me],
+                                                    device_id=(peer(k),), device_id_type=mesh_id)  # fmt: skip
+
+            def c1_gathered(o):  # owner o's y block (receive side)
+                return pltpu.make_async_remote_copy(R["agb"].at[o], R["agb"].at[o], c1_sg.at[0], c1_rg.at[o],
+                                                    device_id=(mate,), device_id_type=mesh_id)  # fmt: skip
+
+            def c1_wait_sends():
+                """One layer's combine sends: its partials (c1_st) and, as an owner, its y block (agb[me])."""
+                for j in range(WORLD - 1):
+                    pl.when(c1_live(R["own"][j]))(lambda j=j: c1_send(j).wait_send())
+
+                @pl.when(c1_live(me))
+                def _():
+                    for k in range(1, WORLD):
+                        c1_gather(k).wait_send()
+
         def moe(lx, next_layer):
             """Rung 1b without its seam: router, shared expert, expert loop with owner-block sends, tail flush,
-            pair-route all-gather -> ynat. Frees ring slots to layer next_layer's first weights as the loop ends."""
+            pair-route all-gather -> ynat. Frees ring slots to layer next_layer's first weights as the loop ends.
+            mk_combine1: 1-level owner sends and a direct all-gather instead (c1_combine)."""
             has_next = next_layer < n_layers
             xs = R["xs"]
             xs[...] = val[pl.ds(0, tp), :]
-            # ---- shared expert (before the slabs: its w2 sits in ring slot 2, w13 in shw13)
-            wait([cp for h in range(2) for cp in cp_shw13(0, h)] + [cp_shw2(0)])
-            xf = xs[...].astype(f32)
-            xq, xsc = fp8_rows(xf)
-            gu = None
-            for h in range(2):
-                w13t = R["shw13t"][h, :, pl.ds(0, 2 * SHARED_LOCAL - SH13_MAIN)]  # zero columns 576-639 dropped
-                w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], w13t], axis=1)  # [640, 576]
-                w = pltpu.bitcast(w, fp8)
-                part = jnp.dot(xq[:, h * 2560 : (h + 1) * 2560], w, preferred_element_type=f32)
-                gu = part if gu is None else gu + part
-            gu = _bf16r(gu * xsc * small(lx, "sh_s13")[...])
-            gate = jnp.minimum(jax.nn.silu(gu[:, :SHARED_LOCAL]), SWIGLU_LIMIT)
-            up = jnp.clip(gu[:, SHARED_LOCAL:], -SWIGLU_LIMIT, SWIGLU_LIMIT)
-            hq, hsc = fp8_rows(_bf16r(gate * up))
-            w2 = pltpu.bitcast(w2r[2, pl.ds(0, SHARED_LOCAL // 4), :], fp8)
-            R["sh_o"][...] = _bf16r(jnp.dot(hq, w2, preferred_element_type=f32) * hsc * small(lx, "sh_s2")[...])
+            def shared_expert():
+                # ---- shared expert (before slab SHARED_SLOT: its w2 sits in ring slot 2, w13 in slot 2 + shw13)
+                wait([cp for h in range(2) for cp in cp_shw13(0, h)] + [cp_shw2(0)])
+                xf = xs[...].astype(f32)
+                xq, xsc = fp8_rows(xf)
+                gu = None
+                for h in range(2):
+                    w13t = R["shw13t"][h, :, pl.ds(0, 2 * SHARED_LOCAL - SH13_MAIN)]  # zero columns 576-639 dropped
+                    w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], w13t], axis=1)  # [640, 576]
+                    w = pltpu.bitcast(w, fp8)
+                    part = jnp.dot(xq[:, h * 2560 : (h + 1) * 2560], w, preferred_element_type=f32)
+                    gu = part if gu is None else gu + part
+                gu = _bf16r(gu * xsc * small(lx, "sh_s13")[...])
+                gate = jnp.minimum(jax.nn.silu(gu[:, :SHARED_LOCAL]), SWIGLU_LIMIT)
+                up = jnp.clip(gu[:, SHARED_LOCAL:], -SWIGLU_LIMIT, SWIGLU_LIMIT)
+                hq, hsc = fp8_rows(_bf16r(gate * up))
+                w2 = pltpu.bitcast(w2r[2, pl.ds(0, SHARED_LOCAL // 4), :], fp8)
+                R["sh_o"][...] = _bf16r(jnp.dot(hq, w2, preferred_element_type=f32) * hsc * small(lx, "sh_s2")[...])
+
+            if not shared_late:
+                shared_expert()
             # ---- router (weight chunks in the B-parts of slots 0 / 1)
+            if router_dots:  # every chunk landed under the attention: wait them all, then the dots back to back
+                for c in range(n_gate):
+                    cp_gate(0, c).wait()
             if gate_t:  # serving's [384, 5120]: one x . W^T per 128 experts, lane-aligned pieces
                 pieces = []
                 for c in range(GATE_T_PIECES):
-                    cp_gate(0, c).wait()
+                    if not router_dots:
+                        cp_gate(0, c).wait()
                     wk = pltpu.bitcast(w2r[c // 2, pl.ds((c % 2) * 64, 64), :], bf16)  # [128, 5120]
                     pieces.append(jax.lax.dot_general(xs[...], wk, (((1,), (1,)), ((), ())), preferred_element_type=f32))
                 logits = jnp.concatenate(pieces, axis=1)
             else:
                 logits = None
                 for c in range(GATE_CHUNKS):
-                    cp_gate(0, c).wait()
+                    if not router_dots:
+                        cp_gate(0, c).wait()
                     wk = pltpu.bitcast(w2r[c // GATE_PER_B, pl.ds(0, LANE), pl.ds((c % GATE_PER_B) * EXPERTS, EXPERTS)],
                                        bf16)  # fmt: skip
                     part = jnp.dot(xs[:, pl.ds(c * 2 * LANE, 2 * LANE)], wk, preferred_element_type=f32)
@@ -1061,27 +1352,39 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             local = R["ik_v"][...] - chip * N_LOCAL
             rowi = jax.lax.broadcasted_iota(i32, (tp, TOPK), 0)
             ok = (local >= 0) & (local < N_LOCAL) & (rowi < jnp.minimum(sc("live", 0), t))  # padding rows route nothing
-            R["ids_v"][...] = jnp.full((tp, LANE), -1, i32)
-            R["ids_v"][:, pl.ds(0, TOPK)] = jnp.where(ok, local, -1)
-            R["wts_v"][...] = jnp.zeros((tp, LANE), f32)
-            R["wts_v"][:, pl.ds(0, TOPK)] = jnp.where(ok, wsel, 0.0)
-            c_ids = pltpu.make_async_copy(R["ids_v"], R["ids_s"], R["lsem"].at[0])
-            c_wts = pltpu.make_async_copy(R["wts_v"], R["wts_s"], R["lsem"].at[1])
-            c_ids.start()
-            c_wts.start()
             own, blk_end = R["own"], R["blk_end"]
-            for j in range(WORLD):
-                own[j] = _owner(me, j)
-            c_ids.wait()
-            c_wts.wait()
+            if not dedup_vec:
+                R["ids_v"][...] = jnp.full((tp, LANE), -1, i32)
+                R["ids_v"][:, pl.ds(0, TOPK)] = jnp.where(ok, local, -1)
+                R["wts_v"][...] = jnp.zeros((tp, LANE), f32)
+                R["wts_v"][:, pl.ds(0, TOPK)] = jnp.where(ok, wsel, 0.0)
+                c_ids = pltpu.make_async_copy(R["ids_v"], R["ids_s"], R["lsem"].at[0])
+                c_wts = pltpu.make_async_copy(R["wts_v"], R["wts_s"], R["lsem"].at[1])
+                c_ids.start()
+                c_wts.start()
+                for j in range(WORLD):
+                    own[j] = _owner(me, j)
+                c_ids.wait()
+                c_wts.wait()
+            else:  # ---- mk_dedup_vec: the scan's result as vectors, local experts on lanes
+                own_v = [_owner(me, j) for j in range(WORLD)]
+                wv, meta = dedup_vectors(local, ok, wsel, own_v, rc)
+                R["dv_w"][...] = wv
+                R["dv_meta"][...] = meta
+                c_meta = pltpu.make_async_copy(R["dv_meta"], R["dv_meta_s"], R["lsem"].at[0])
+                c_meta.start()
+                for j in range(WORLD):
+                    own[j] = own_v[j]
+                c_meta.wait()
             # ---- dedup in owner-block order; the first `depth` slabs start on pick
             w1u, w2u, s1h, s2h = u32v(R["w1"]), u32v(R["w2"]), R["s1"], R["s2"]
             ids_s, wts_s, seen, lid, wmat, cnt, rsem = (R[k] for k in ("ids_s", "wts_s", "seen", "lid", "wmat", "cnt", "rsem"))  # fmt: skip
             ebase = lx * expert_stride
             ring_half, w2_rows, s1_rows, s2_rows = (rd[k] for k in ("ring_half", "w2_rows", "s1_rows", "s2_rows"))
+            lid_of = (lambda j: R["dv_meta_s"][0, j]) if dedup_vec else (lambda j: lid[j])
 
             def copies(j, slot):
-                e = lid[j] + ebase
+                e = lid_of(j) + ebase
                 return (
                     pltpu.make_async_copy(w1u.at[e, :, pl.ds(0, INTER_HALF)], w1r.at[slot, :, pl.ds(0, INTER_HALF)],
                                           rsem.at[slot, 0]),
@@ -1095,51 +1398,70 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     pltpu.make_async_copy(s2h.at[pl.ds(e * s2_rows, s2_rows), :], s2r.at[slot], rsem.at[slot, 3]),
                 )  # fmt: skip
 
-            def clear_seen(e, cc):
-                seen[e] = jnp.int32(-1)
-                return cc
+            def issue_slab(s):
+                def go():
+                    for c3 in copies(s, s):
+                        c3.start()
 
-            jax.lax.fori_loop(0, N_LOCAL, clear_seen, 0)
-            cnt[0] = jnp.int32(0)
+                pl.when(s < n_u)(go)
 
-            def pick(p, cc):
-                r, kk = p // TOPK, p % TOPK
-                e = ids_s[r, kk]
+            if not dedup_vec:
 
-                @pl.when((e >= 0) & (e < N_LOCAL))
-                def _():
-                    @pl.when(seen[e] < 0)
+                def clear_seen(e, cc):
+                    seen[e] = jnp.int32(-1)
+                    return cc
+
+                jax.lax.fori_loop(0, N_LOCAL, clear_seen, 0)
+                cnt[0] = jnp.int32(0)
+
+                def pick(p, cc):
+                    r, kk = p // TOPK, p % TOPK
+                    e = ids_s[r, kk]
+
+                    @pl.when((e >= 0) & (e < N_LOCAL))
                     def _():
-                        n = cnt[0]
-                        seen[e] = n
-                        lid[n] = e
-                        cnt[0] = n + 1
-
-                        def clear_row(r2, c2):
-                            wmat[n * tp + r2] = jnp.float32(0)
-                            return c2
-
-                        jax.lax.fori_loop(0, tp, clear_row, 0)
-
-                        @pl.when(n < depth)
+                        @pl.when(seen[e] < 0)
                         def _():
-                            for c3 in copies(n, n):
-                                c3.start()
+                            n = cnt[0]
+                            seen[e] = n
+                            lid[n] = e
+                            cnt[0] = n + 1
 
-                    jj = seen[e]
-                    wmat[jj * tp + r] = wmat[jj * tp + r] + wts_s[r, kk]
+                            def clear_row(r2, c2):
+                                wmat[n * tp + r2] = jnp.float32(0)
+                                return c2
 
-                return cc
+                            jax.lax.fori_loop(0, tp, clear_row, 0)
 
-            def scan_block(j, cc):
-                r0 = own[j] * rc
-                nrow = jnp.clip(t - r0, 0, rc)
-                jax.lax.fori_loop(r0 * TOPK, (r0 + nrow) * TOPK, pick, 0)
-                blk_end[j] = cnt[0]
-                return cc
+                            @pl.when(n < early_slabs)
+                            def _():
+                                for c3 in copies(n, n):
+                                    c3.start()
 
-            jax.lax.fori_loop(0, WORLD, scan_block, 0)
-            n_u = cnt[0]
+                        jj = seen[e]
+                        wmat[jj * tp + r] = wmat[jj * tp + r] + wts_s[r, kk]
+
+                    return cc
+
+                def scan_block(j, cc):
+                    r0 = own[j] * rc
+                    nrow = jnp.clip(t - r0, 0, rc)
+                    jax.lax.fori_loop(r0 * TOPK, (r0 + nrow) * TOPK, pick, 0)
+                    blk_end[j] = cnt[0]
+                    return cc
+
+                jax.lax.fori_loop(0, WORLD, scan_block, 0)
+                n_u = cnt[0]
+            else:  # every expert is known: the first slabs start now, then the block ends go to blk_end
+                n_u = R["dv_meta_s"][2, 0]
+                for s in range(early_slabs):
+                    issue_slab(s)
+                for j in range(WORLD):
+                    blk_end[j] = R["dv_meta_s"][1, j]
+            if shared_late:  # under the first slabs' DMAs; then the slabs whose ring slots held its weights
+                shared_expert()
+                for s in range(early_slabs, depth):
+                    issue_slab(s)
             if prefetch_mode == 1:
                 for s in range(slots):  # slots no expert of this layer uses: the next layer's weights now
                     _when(has_next, lambda s=s: pl.when(n_u <= s)(lambda: issue_slot(next_layer, s)))
@@ -1147,8 +1469,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             # the next layer's K-9 rmix (needs only the residual and K-10's gates) under the first slab DMAs
             _when(has_next, compute_rmix)
             # ---- block closes (y-block sends)
-            stA, rxA, stB, rxB, acc, sh_o = (R[k] for k in ("stA", "rxA", "stB", "rxB", "acc", "sh_o"))
-            sA, rA, sB, rB = R["sA"], R["rA"], R["sB"], R["rB"]
+            acc, sh_o = R["acc"], R["sh_o"]
+            if not combine1:
+                stA, rxA, stB, rxB = (R[k] for k in ("stA", "rxA", "stB", "rxB"))
+                sA, rA, sB, rB = R["sA"], R["rA"], R["sB"], R["rB"]
 
             def live(o):
                 return o * rc < t
@@ -1191,6 +1515,52 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
                 return nb + 1
 
+            if combine1:
+
+                def close(nb):  # this rank's partial of block nb straight to its owner
+                    o = own[nb]
+
+                    @pl.when(live(o))
+                    def _():
+                        pack(o, c1_st.at[nb])
+                        c1_send(nb).start()
+
+                    return nb + 1
+
+                def c1_combine():
+                    """Owner sum of the 8 partials, then this rank's y block straight to the 7 peers -> ynat. Each
+                    chip's pair is added first and the chips in a fixed order, as the 2-level route sums (cown or a
+                    hop-B pair sum per chip): identical rounding, and identical on every owner."""
+                    agb, yst = R["agb"], R["yst"]
+
+                    @pl.when(live(me))
+                    def _():
+                        pack(me, c1_rx.at[me])
+                        total = jnp.zeros((blk, LANE), f32)
+                        for ch in range(CHIPS):
+                            for s in (2 * ch, 2 * ch + 1):
+                                pl.when(s != me)(lambda s=s: c1_recv(s).wait_recv())
+                            total = total + (c1_rx[2 * ch] + c1_rx[2 * ch + 1])
+                        agb[me] = total.astype(bf16)
+                        for k in range(1, WORLD):
+                            c1_gather(k).start()
+
+                    # ---- unpack each owner's y block as it arrives (rows >= t stay zero)
+                    for o in range(WORLD):
+                        if live(o):
+                            pl.when(o != me)(lambda o=o: c1_gathered(o).wait_recv())
+                            yst[pl.ds(o * blk, blk), :] = agb[o].astype(f32)
+                    if strided:
+                        for c in range(CH):
+                            ynat[pl.ds(0, t), pl.ds(c * LANE, LANE)] = yst[pl.ds(c, t, stride=CH), :]
+                    else:
+                        for r in range(t):
+                            for c in range(CH):
+                                ynat[pl.ds(r, 1), pl.ds(c * LANE, LANE)] = yst[pl.ds(r * CH + c, 1), :]
+
+                # the previous layer's combine sends complete here, where their buffers are next written (c1_st by the
+                # closes from now on, agb[me] by the owner sum); a call's first layer has none
+                _when(lx > 0, c1_wait_sends)
             nb0 = jax.lax.while_loop(lambda nb: (nb < WORLD - 1) & (blk_end[nb] <= 0), close, jnp.int32(0))
             # ---- the expert loop (production body)
             act_q, act_scale = rowquant_fp8(xs[...])
@@ -1223,9 +1593,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
                 if prefetch_mode == 1:  # no later expert lands in this slot: the next layer's first weights may
                     _when(has_next, lambda: pl.when(i + slots >= n_u)(lambda: issue_slot_traced(next_layer, slot)))
-                col = jnp.zeros((tp, 1), f32)
-                for r in range(tp):
-                    col = jnp.where(row_id == r, wmat[i * tp + r], col)
+                if dedup_vec:  # expert i's weights per row: its lane of dv_w (one nonzero term per row: exact)
+                    pick_e = jax.lax.broadcasted_iota(i32, (tp, LANE), 1) == lid_of(i)
+                    col = jnp.sum(jnp.where(pick_e, R["dv_w"][...], 0.0), axis=1, keepdims=True)
+                else:
+                    col = jnp.zeros((tp, 1), f32)
+                    for r in range(tp):
+                        col = jnp.where(row_id == r, wmat[i * tp + r], col)
                 acc[...] += jnp.where(col != 0, acc2 * mid_scale * col, 0.0)
                 return jax.lax.while_loop(lambda nb: (nb < WORLD - 1) & (blk_end[nb] <= i + 1), close, nb)
 
@@ -1233,8 +1607,15 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             if prefetch_mode == 1:  # the K-9 mix weight has its own buffer, free since this layer's K-10
                 _when(has_next, lambda: issue(next_layer, lambda li: [cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)]))
             if prefetch_mode == 2:  # every slot is free: the next layer's first column, in need order, no loop code
+                if ar_prefetch:  # its attention data first (small; its banks and record buffers are free since attention)
+                    _when(has_next, lambda: start_attention_dmas(next_layer))
                 _when(has_next, lambda: issue(next_layer, lambda li: need_order(li, True)))
+                if ar_prefetch == 2:  # then its wo_b, into the 4th ring slot (every expert slab of this layer is waited)
+                    _when(has_next, lambda: issue(next_layer, lambda li: [cp_wob(li, j, WOB_AR_SLOT) for j in range(WORLD)]))
             jax.lax.while_loop(lambda nb: nb < WORLD - 1, close, nb_end)  # tail flush (F-0236)
+            if combine1:
+                c1_combine()
+                return
             # ---- own block: chip sum + 3 chip sums -> y block; all-gather on the pair route
             agb, cown, sC, rC, sF = R["agb"], R["cown"], R["sC"], R["rC"], R["sF"]
             others = [(chip + 1 + jj) % CHIPS for jj in range(3)]
@@ -1315,6 +1696,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             first = lx == 0
             cold = first if prefetch else True  # weights of the first ring column not prefetched by layer lx-1
             skip_k9 = first if enter_residual else False  # entered after the first layer's K-9
+            if entry_prefetch:  # layer 0's first column was issued at kernel entry
+                cold = False if prefetch else (not first if isinstance(first, bool) else jnp.logical_not(first))
 
             def issue_cold():
                 issue(lx, lambda li: need_order(li, True))
@@ -1328,7 +1711,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 issue(lx, entered_order)
 
             if enter_residual:
-                _when(skip_k9, issue_entered)
+                if not entry_prefetch:
+                    _when(skip_k9, issue_entered)
                 _when(jnp.logical_not(skip_k9) & cold if not isinstance(skip_k9, bool) else (not skip_k9 and cold),
                       issue_cold)  # fmt: skip
             else:
@@ -1341,7 +1725,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     else:
                         R[f"tap_{name}"][...] = src[...]
 
-            start_attention_dmas(lx)
+            if ar_prefetch:  # later layers' attention DMAs were issued at the previous layer's MoE AR
+                _when(first, lambda: start_attention_dmas(lx))
+            else:
+                start_attention_dmas(lx)
             if enter_residual:
                 _when(jnp.logical_not(skip_k9) if not isinstance(skip_k9, bool) else not skip_k9, lambda: k9(lx))
 
@@ -1371,6 +1758,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         else:
             for li in range(n_layers):
                 layer(li)
+        if combine1:  # the last layer's combine sends (each earlier layer's were waited in the next layer's MoE)
+            c1_wait_sends()
 
         # ================================================================ exit
         R["gl_out"][...] = gl[...]
@@ -1404,7 +1793,18 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     cfg = dict(cfg_items)
     eps = dict(eps_items)
     depth = int(cfg["expert_loop_depth"])
-    d = dims(rows, n_layers, swa_cols, depth, sh13_cols)
+    rec_bufs = int(cfg.get("mk_rec_bufs", REC_BUFS))
+    if not 1 <= rec_bufs <= MAX_ROWS:
+        raise ValueError(f"mk_rec_bufs {rec_bufs}: 1..{MAX_ROWS} record-row buffers")
+    d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
+    if int(cfg.get("mk_k9_derep", 0) or 0):
+        d["derep"] = 1  # _scratch adds the qy gather's semaphores
+    combine1 = int(cfg.get("mk_combine1", 0) or 0)
+    if combine1:
+        d["combine1"] = 1  # _scratch swaps the 2-level route's buffers and semaphores for the 1-level combine's
+    dedup_vec = int(cfg.get("mk_dedup_vec", 0) or 0)
+    if dedup_vec:
+        d["dedup_vec"] = 1  # _scratch adds the vector dedup's result buffers
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     ins, outs, hbm = _names(n_layers, taps, enter)
@@ -1421,7 +1821,13 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
     }
-    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth)
+    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols)
+    if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
+        base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
+                           sh13_cols=sh13_cols)  # fmt: skip
+        if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
+            raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
+                             f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
     limit = budget["limit"] if cfg.get("mk_vmem_mib") is None else int(cfg["mk_vmem_mib"]) << 20
     extra = {"interpret": True} if interpret else {}
     # The kernel DMAs its HBM outputs as HBM: pin them, or XLA may place one in VMEM (as segment_call pins inputs).
@@ -1608,12 +2014,20 @@ def segment_call(
                    pack, whose unfused chain publishes nothing).
       sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps: the model constants (layer.scaling, config.rms_norm_eps,
                    hc eps, sinkhorn rounds, norm eps, q/kv norm eps).
-      cfg          knobs (DEFAULT_CFG): expert_loop_depth (1-4, default 3), mk_prefetch (2, default: layer l+1's
+      cfg          knobs (DEFAULT_CFG): mk_ar_prefetch (0 default; 1: layer l+1's SWA pages / record rows are issued
+                   with its first weight column after layer l's expert loop, before the MoE all-reduce waits; 2: also
+                   its wo_b into ring slot 3, needs expert_loop_depth 4), mk_k9_derep (0 default; 1: rank c < 7 streams
+                   only wqkv_a's 256-column chunk c and all-gathers its bf16 qy chunk in K-9), mk_rec_bufs (3 default:
+                   gathered-record rows in flight, 256 KiB VMEM each, at most T; refused when it eats the 12 MiB VMEM
+                   headroom under the 62 MiB cap), expert_loop_depth (1-4, default 3), mk_prefetch (2, default: layer l+1's
                    K-9 / qb / router / shared-w2 weights are issued right after layer l's expert loop, in the order
                    they are consumed; 1: each slot's share as soon as the loop frees it (DMA code in the loop body);
                    0: every layer loads them at its own start), mk_layer_loop (1: traced loop over layers, code size
                    independent of L; 0: unrolled), mk_strided (1: strided head (de)interleave and y unpack; 0: row
-                   copies), mk_vmem_mib (scoped VMEM limit; default declared + 12 MiB, cap 62).
+                   copies), mk_vmem_mib (scoped VMEM limit; default declared + 12 MiB, cap 62), mk_shared_after_dedup
+                   (0 default; 1: the shared expert runs after the dedup, under the first slabs' DMAs), mk_router_dots
+                   (0 default; 1: every router chunk is waited first, then the dots back to back), mk_dedup_vec (0 default;
+                   1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic.
 
     Returns SegmentOut(y, residual, post, comb, pre, kv), kv [L, T, 512] bf16: the SWA row of every layer of the
     segment (kv_norm + RoPE, what ops/csa2.publish_swa writes), for a local writer that aliases the pools AFTER the

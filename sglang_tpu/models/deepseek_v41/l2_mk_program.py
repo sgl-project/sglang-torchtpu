@@ -243,13 +243,22 @@ def parse_writer(value: Optional[str]) -> str:
 
 
 # kernels/l2_mk_segment.DEFAULT_CFG's keys (mk_vmem_mib: MiB, default the
-# kernel's declared VMEM + 12 MiB).
+# kernel's declared VMEM + 12 MiB). The K-25 ones (Perf Lab OPT-50), each off
+# by default: mk_rec_bufs gathered-record rows in flight (default 3; V-264
+# runs 12), mk_shared_after_dedup / mk_router_dots / mk_dedup_vec (v11 cuts),
+# mk_combine1 (1-level MoE combine, v10). Each moves DMA issue points or the
+# dedup's vector form only: bit-identical outputs to the knob off.
 KNOBS = (
     "expert_loop_depth",
     "mk_prefetch",
     "mk_layer_loop",
     "mk_strided",
     "mk_vmem_mib",
+    "mk_rec_bufs",
+    "mk_shared_after_dedup",
+    "mk_router_dots",
+    "mk_dedup_vec",
+    "mk_combine1",
 )
 
 
