@@ -346,6 +346,10 @@ class TpuEnvs:
     # MoE router: one Pallas kernel for the biased sigmoid top-k at every batch
     # size (kernels/router_topk.py); False keeps the generic top-k.
     SGLANG_TPU_ENABLE_ROUTER_TOPK_KERNEL = EnvBool(True)
+    # MoE router: return fp32-accumulated logits from bf16 MoEGate weights, as
+    # cuBLAS does on CUDA (hooks/moe_router_fp32_accum.py). Off: bf16 logits.
+    # Off by default because it can change top-k expert picks.
+    SGLANG_TPU_ENABLE_MOE_ROUTER_FP32_ACCUM = EnvBool(False)
     # GLM-5.3-Flash: target steps (the MTP verify, or decode without speculation)
     # as one Pallas call per device (glm_flash_megakernel/); other steps run the
     # model as usual. ..._MAX_LEN caps the request length the kernel takes

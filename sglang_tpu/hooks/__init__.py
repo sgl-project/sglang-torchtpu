@@ -89,6 +89,9 @@ from sglang_tpu.hooks.mhc import (
     wire_hc_ffn_post_pre,
 )
 from sglang_tpu.hooks.moe_fused_ep import hook_specs as moe_fused_ep_hooks
+from sglang_tpu.hooks.moe_router_fp32_accum import (
+    hook_specs as moe_router_fp32_accum_hooks,
+)
 from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
@@ -547,6 +550,8 @@ HOOKS.extend(hook_specs())
 HOOKS.extend(padded_logits_sampling_hooks())
 
 HOOKS.extend(logprob_grid_hooks())
+
+HOOKS.extend(moe_router_fp32_accum_hooks())
 
 HOOKS.extend(fp8_reload_hooks())
 
