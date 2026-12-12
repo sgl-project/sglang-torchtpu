@@ -30,6 +30,7 @@ from sglang_tpu.models.deepseek_v41.kernels.index_candidates.candidates import (
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.publication import (
     publish_candidate_blocks,
+    publish_candidate_blocks_from_maxima,
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.sparse import (
     candidate_windows,
@@ -202,6 +203,7 @@ def select_indices_and_blocks(
     *,
     query_start_loc: jax.Array | None = None,
     page_stride: int | None = None,
+    compact: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Score the paged cache densely and optionally publish candidate blocks."""
     dense = functools.partial(
@@ -218,6 +220,7 @@ def select_indices_and_blocks(
         score_width,
         query_start_loc=query_start_loc,
         page_stride=page_stride,
+        compact=compact,
     )
     if not candidate_write or candidates.shape[1] * block_size >= score_width:
         return dense(), candidates
@@ -227,6 +230,12 @@ def select_indices_and_blocks(
         True,
         functools.partial(
             publish_candidate_blocks,
+            count=candidates.shape[1],
+            block_size=block_size,
+            unordered=unordered,
+        ),
+        rows_from_maxima=functools.partial(
+            publish_candidate_blocks_from_maxima,
             count=candidates.shape[1],
             block_size=block_size,
             unordered=unordered,
@@ -260,6 +269,16 @@ def prepare_candidate_keys(
     )
 
 
+def _branch_free_consumers(rows: int) -> bool:
+    """Whether consumer layers' prepared-candidate select runs with no
+    conditional (read at trace time): decode / verify programs only (at most
+    IDX_MAXIMA_MAX_ROWS rows), since a short extend batch would otherwise pay a
+    whole discarded scoring pass."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return 0 < rows <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+
+
 def select_from_prepared_candidates(
     q: jax.Array,
     weights: jax.Array,
@@ -279,6 +298,26 @@ def select_from_prepared_candidates(
             (q.shape[0], min(topk, context_width)),
         )
         return jnp.where(ids < lengths[:, None], ids, -1)
+
+    if _branch_free_consumers(q.shape[0]):
+        # No conditional: a short batch scores an empty view (zero lengths and
+        # zero block spans, so no candidate window opens; its result is
+        # discarded), a long one gets the normal inputs.
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        scored = _score_and_select_candidates(
+            q,
+            weights,
+            jnp.where(is_short, 0, lengths),
+            view,
+            topk,
+            candidate_block_size,
+            unordered,
+            context_width,
+        )
+        return jnp.where(is_short, short(), scored)
 
     return jax.lax.cond(
         jnp.max(lengths) <= topk,

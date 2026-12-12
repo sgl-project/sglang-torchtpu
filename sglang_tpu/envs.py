@@ -873,6 +873,35 @@ class TpuEnvs:
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
 
+    # DeepSeek-V4.1 packed FP8 indexer optimizations (all default-off).
+    # Candidate publication: verify tiles always clamp score reads at each row
+    # tile's longest row (bitwise); this also clamps prefill publishing tiles.
+    SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL = EnvBool(False)
+    # Compact selected ids inside select_topk_indices, skipping the redundant
+    # sort when block top-k already returns ascending -1-padded ids (bitwise).
+    SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT = EnvBool(False)
+    # With IDX_BLOCK_COMPACT: pipelined streaming top-k (prefill) also skips
+    # compact_ids (valid prefix in scan order; same set, different order).
+    SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
+    # Decode / verify indexer: dense scorer emits block maxima consumed by
+    # block_topk_maxima (and folded to 16-key blocks on 1M publishing layers).
+    SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)
+    # Which IDX_MAXIMA sites engage: "all", "block_topk", or "folded_1m".
+    SGLANG_TPU_DSV41_IDX_MAXIMA_SITES = EnvStr("all")
+    # Row cap for decode / verify indexer optimizations (default 384 = 64 x 6).
+    SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # Decode / verify programs above the untiled score cap split rows by the
+    # largest divisor fitting the cap and divisible by the query chunk so they
+    # stay on the pipelined path instead of falling back to serial selection.
+    SGLANG_TPU_DSV41_IDX_EVEN_ROWS = EnvBool(False)
+    # Plain and publishing decode / verify indexer layers run without the
+    # short-context lax.cond so SparseCore top-k waits can overlap TensorCore
+    # work. Bitwise identical for grouped rows.
+    SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE = EnvBool(False)
+    # Score chunked (prefill-sized) steps with 8-query tiles instead of 6 to
+    # fill all 256 MXU rows (head-sum grouping follows the tile).
+    SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8 = EnvBool(False)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

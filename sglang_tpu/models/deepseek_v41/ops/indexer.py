@@ -25,21 +25,26 @@ the Q scale is folded into the FP32 head weights once, inside ``select``.
 
 # PEP 563 must stay off so cpu_export_jax_op sees real jax.Array annotations.
 
+import functools
 from threading import Lock
 
 import jax
 import jax.numpy as jnp
 import torch
 
+from sglang_tpu._logging import get_logger
 from sglang_tpu.kernels.index_selection.fp8.cache import (
     quantize_index_rows,
     write_index_keys,
 )
+from sglang_tpu.kernels.index_selection.selection import _query_start_loc
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.selection import (
     prepare_candidate_keys,
     select_from_prepared_candidates,
     select_indices_and_blocks,
 )
+
+logger = get_logger(__name__)
 
 INDEX_TOPK = 512
 CANDIDATE_BLOCK_SIZE = 8
@@ -66,6 +71,22 @@ def _write_index_k(
         keys.astype(jnp.bfloat16),
         page_stride=page_stride or None,
     )
+
+
+def _block_compact() -> bool:
+    """SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT: compact selected ids inside the
+    selection, skipping the redundant sort on the block top-k path."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    on = bool(tpu_envs.SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT.get())
+    if on:
+        _log_block_compact()
+    return on
+
+
+@functools.cache
+def _log_block_compact() -> None:
+    logger.info("[dsv41][idx_block_compact] on: block top-k ids skip the _compact sort")
 
 
 def _compact(ids: jax.Array) -> jax.Array:
@@ -152,16 +173,148 @@ def _select(
             True,
             width,
             page_stride=page_stride or None,
+            compact=_block_compact(),
         )
+        if _block_compact():
+            # Compacted inside the selection; the block top-k path skips the sort.
+            return selected[:, :k], published
         return _compact(selected[:, :k]), published
 
     # A source whose buffer cannot hold every block of a top-k-long context
     # must rank its blocks even when the selection itself is short.
     if publish_blocks and count * block_size < topk:
         return scored()
+    if _sc_outside_cond(tokens=tokens, width=width):
+        return _select_sc_outside_cond(
+            q,
+            weights,
+            index_k,
+            index_pages,
+            requests,
+            lengths,
+            candidates,
+            batch_max,
+            topk=topk,
+            block_size=block_size,
+            publish=publish,
+            page_stride=page_stride,
+            every_visible_id=every_visible_id,
+        )
     # Batch-wide short-context rule of the epic (`_all_indices_fit` statically,
     # `batch_max <= topk` at run time): every visible id, no scoring.
     return jax.lax.cond(batch_max[0] <= topk, every_visible_id, scored)
+
+
+def _sc_outside_cond(*, tokens: int, width: int, consume: bool = False) -> bool:
+    """SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE, for plain and publishing layers of
+    decode / verify programs: candidate consumers keep the cond, and so do
+    programs above IDX_MAXIMA_MAX_ROWS rows (extend), where a short batch would
+    pay a whole discarded scoring pass to save one conditional."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_INDEXER_BRANCH_FREE.get():
+        return False
+    reason = ""
+    if consume:
+        reason = "candidate consumer"
+    elif tokens > tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get():
+        reason = "extend program (rows above IDX_MAXIMA_MAX_ROWS)"
+    _log_sc_outside_cond(not reason, tokens, width, reason)
+    return not reason
+
+
+@functools.cache
+def _log_sc_outside_cond(used: bool, tokens: int, width: int, reason: str) -> None:
+    logger.info(
+        "[indexer] site=dsv41_indexer_sc_outside_cond used=%s tokens=%d width=%d%s",
+        used,
+        tokens,
+        width,
+        f" reason={reason}" if reason else "",
+    )
+
+
+@functools.cache
+def _log_branch_free(used: bool) -> None:
+    logger.info("[indexer] site=dsv41_indexer_branch_free used=%s", used)
+
+
+def _select_sc_outside_cond(
+    q: jax.Array,
+    weights: jax.Array,
+    index_k: jax.Array,
+    index_pages: jax.Array,
+    requests: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    batch_max: jax.Array,
+    *,
+    topk: int,
+    block_size: int,
+    publish: bool,
+    page_stride: int,
+    every_visible_id,
+) -> tuple[jax.Array, jax.Array]:
+    """``_select``'s result with no conditional: the scored path's SparseCore
+    top-k runs outside any lax.cond, so XLA may overlap its waits with
+    independent TensorCore work."""
+    rows = index_pages.shape[0]
+    page_size = index_k.shape[-1]
+    width = index_pages.shape[1] * page_size
+    short = batch_max[0] <= topk
+    _log_branch_free(True)
+    # Rows come request-contiguous in ascending order, but an invalid row
+    # (e.g. cache slot 0) is -1 in place. Such rows take the previous row's
+    # request (request 0 before the first one); their lengths are already 0,
+    # so they select nothing and the rows stay grouped.
+    live = (requests >= 0) & (requests < rows)
+    requests = jnp.maximum(
+        jax.lax.cummax(jnp.where(live, requests, -1), axis=0), 0
+    ).astype(requests.dtype)
+    # An invalid row can now share a query tile with live rows: zero its
+    # query and weights so no non-finite padding activation reaches the
+    # tile's shared head reduction.
+    q = jnp.where(live[:, None, None], q, 0).astype(q.dtype)
+    weights = jnp.where(live[:, None], weights, 0).astype(weights.dtype)
+    long = jnp.logical_not(short)
+    # A short batch scores an all-padding view (every row request -1, length
+    # 0): its inputs keep the scorer's contracts (grouped rows, batch_max equal
+    # to the longest length) and the result is discarded.
+    score_requests = jnp.where(long, requests, -1)
+    score_lengths = jnp.where(long, lengths, 0)
+    score_batch_max = jnp.where(long, batch_max, 0)
+    q8, q_scales, _ = quantize_index_rows(q)
+    masked_pages = _mask_pages_past_rows(
+        index_pages, score_requests, score_lengths, page_size
+    )
+    k = min(topk, width)
+    selected, published = select_indices_and_blocks(
+        q8,
+        index_k,
+        masked_pages,
+        weights.astype(jnp.float32) * q_scales,
+        score_lengths,
+        candidates,
+        score_requests,
+        score_batch_max,
+        topk,
+        block_size,
+        publish,
+        True,
+        width,
+        query_start_loc=_query_start_loc(score_requests, rows),
+        page_stride=page_stride or None,
+        compact=_block_compact(),
+    )
+    selected = selected[:, :k] if _block_compact() else _compact(selected[:, :k])
+    visible = every_visible_id()
+    # Invalid rows select and publish nothing (their lengths are 0 on every path).
+    selected = jnp.where(live[:, None], jnp.where(short, visible[0], selected), -1)
+    if publish and candidates.shape[1] * block_size < width:
+        published = jnp.where(
+            live[:, None], jnp.where(short, visible[1], published), -1
+        )
+    return selected, published
 
 
 def _prepare_candidates(
