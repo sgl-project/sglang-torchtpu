@@ -207,16 +207,16 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     assert (kw_8["rpa_cfg_ful"].chunk_sz, kw_8["rpa_cfg_ful"].num_slots, kw_8["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
     assert kw_8["alias_b1_tp8_in_w2"] is False
 
-    # 3. TP=8 D2 B=512 shared128/256 c=16384 sub=2048 pg=2 pbp=16 s=3 (w125 0-ULP; SH256/BF256 via alias_b1_tp8_in_w2) + K=60 AOT.
+    # 3. TP=8 D2 B=512 shared128/256 c=16384 sub=2048 pg=2 pbp=16 s=4 (w128 0-ULP via alias_b1_tp8_in_w2 + scoped_b3_w1) + K=60 AOT.
     for rm_f, shg, want_b1w2, do_aot in (
-        (rm_sh8.replace("shared64", "shared128"), 128, False, True),
-        (rm_bf8.replace("shared64", "shared128"), 128, False, True),
-        (rm_sh8.replace("shared64", "shared256"), 256, True,  True),
-        (rm_bf8.replace("shared64", "shared256"), 256, True,  True),
+        (rm_sh8.replace("shared64", "shared128"), 128, True, True),
+        (rm_bf8.replace("shared64", "shared128"), 128, True, True),
+        (rm_sh8.replace("shared64", "shared256"), 256, True, True),
+        (rm_bf8.replace("shared64", "shared256"), 256, True, True),
     ):
         kw, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_f, sh_grp=shg, lhs_fp8=True, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
-        assert (c.chunk_sz, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, c.num_slots) == (16384, 2048, 2, 16, 3), (shg, c)
+        assert (c.chunk_sz, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, c.num_slots) == (16384, 2048, 2, 16, 4), (shg, c)
         assert kw["alias_b1_tp8_in_w2"] is want_b1w2
 
     # 4. TP=8 D2 B in (32, 64) 2-scope split_2s -> c16384 s=4 g=2 on pps>=200 (128K..256K); 32K..64K preserved.
