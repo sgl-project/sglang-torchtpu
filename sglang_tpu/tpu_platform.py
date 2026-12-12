@@ -793,6 +793,7 @@ def _resolve_unified_kv_pool(server_args) -> None:
 def _load_hf_config(cfg):
     """The model's HF config, or None when it cannot be loaded here."""
     from sglang.srt.hf_transformers.config import get_config
+    from sglang_tpu.envs import envs as tpu_envs
 
     try:
         return get_config(
@@ -833,6 +834,24 @@ def _validate_dsa(server_args, hf_config) -> None:
         raise ValueError(
             "DSA on TPU does not support index_init_tokens or index_local_tokens "
             f"yet; the checkpoint sets them to {init_tokens} and {local_tokens}."
+        )
+    if (
+        tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.get()
+        and cfg.page_size in (128, 256)
+        and getattr(hf_config, "index_head_dim", None) == 128
+        and getattr(hf_config, "index_kpool", 1) == 1
+        and (
+            getattr(hf_config, "index_n_heads", None) != 32
+            or tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.get()
+            or (
+                (getattr(cfg, "decode_context_parallel_size", 1) or 1) > 1
+                and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
+            )
+        )
+    ):
+        raise ValueError(
+            "SGLANG_TPU_DSA_PACKED_INDEX_CACHE requires 32 index heads and "
+            "the unsharded Pallas DSA indexer."
         )
     _validate_kpool_raw_ring(cfg)
 

@@ -461,5 +461,96 @@ class TestSparseIndexerKvLens(CustomTestCase):
                 )
 
 
+class TestPackedIndexCache(CustomTestCase):
+    def test_packed_pool_shape_and_bytes_per_token(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        kwargs = dict(
+            index_head_dim=128,
+            index_key_layers=[True, False, True],
+            index_kpool=1,
+        )
+        with tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.override(True):
+            pool = TpuSplitMLATokenToKVPool(
+                size=256,
+                page_size=128,
+                dtype=FP8,
+                kv_lora_rank=512,
+                qk_rope_head_dim=64,
+                layer_num=3,
+                device="cpu",
+                enable_memory_saver=False,
+                **kwargs,
+            )
+            self.assertEqual(pool.index_key_layout, "packed")
+            self.assertEqual(
+                tuple(pool.get_index_key_cache(0).shape), (pool.num_pages, 33, 4, 128)
+            )
+            bpt = TpuSplitMLATokenToKVPool.bytes_per_token(page_size=128, **kwargs)
+            self.assertEqual(
+                pool.get_kv_size_bytes(), bpt * pool.num_pages * pool.page_size
+            )
+            self.assertEqual(bpt, 3 * 640 + 2 * 132)
+
+    def test_index_key_writer_follows_pool_layout(self):
+        from sglang_tpu.attention_pallas_mla_sparse import _index_key_writer
+        from sglang_tpu.envs import envs as tpu_envs
+
+        keys = torch.zeros(4, 128)
+        packed = SimpleNamespace(index_key_layout="packed")
+        record = SimpleNamespace(index_key_layout="record")
+        self.assertEqual(_index_key_writer(packed, keys, "xla"), "packed")
+        self.assertEqual(_index_key_writer(record, keys, "xla"), "xla")
+        with tpu_envs.SGLANG_TPU_DSA_PALLAS_KEY_STORE.override(True):
+            self.assertEqual(_index_key_writer(record, keys, None), "pallas")
+            self.assertEqual(
+                _index_key_writer(record, torch.zeros(32, 128), None), "xla"
+            )
+
+    def test_validate_dsa_rejects_incompatible_packed_setups(self):
+        from unittest.mock import patch
+
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.tpu_platform import _validate_dsa
+
+        def run(hf_config, *, dcp_size=1, k3_mega=False, sharded=True):
+            cfg = SimpleNamespace(
+                model_path="m",
+                trust_remote_code=False,
+                revision=None,
+                json_model_override_args=None,
+                attention_backend="pallas_tpu_mla_sparse",
+                page_size=128,
+                speculative_algorithm=None,
+                decode_context_parallel_size=dcp_size,
+            )
+            with (
+                patch(
+                    "sglang.srt.arg_groups.overrides.resolving_view", return_value=cfg
+                ),
+                patch(
+                    "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
+                ),
+                patch(
+                    "sglang.srt.hf_transformers.config.get_config",
+                    return_value=hf_config,
+                ),
+                tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.override(True),
+                tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(k3_mega),
+                tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(sharded),
+            ):
+                _validate_dsa(cfg)
+
+        ok_cfg = SimpleNamespace(index_head_dim=128, index_kpool=1, index_n_heads=32)
+        run(ok_cfg)
+        run(ok_cfg, dcp_size=4, sharded=False)
+        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DSA_PACKED_INDEX_CACHE"):
+            run(SimpleNamespace(index_head_dim=128, index_kpool=1, index_n_heads=64))
+        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DSA_PACKED_INDEX_CACHE"):
+            run(ok_cfg, k3_mega=True)
+        with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DSA_PACKED_INDEX_CACHE"):
+            run(ok_cfg, dcp_size=4, sharded=True)
+
+
 if __name__ == "__main__":
     unittest.main()
