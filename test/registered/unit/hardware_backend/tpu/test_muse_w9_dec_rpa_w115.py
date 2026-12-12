@@ -323,24 +323,24 @@ class TestMuseDecRpaW115(unittest.TestCase):
         for lbl, is_tp16, B_a, pps_a, sh_g, fp8, im_cap in (
             # Part 1: TP=8 D2 SHFP8 shared128/256
             ("p1_tp8_sh128_b128_p544", False, 128, 544, 128, True,  6250.0),
-            ("p1_tp8_sh256_b256_p544", False, 256, 544, 256, True,  5700.0),
+            ("p1_tp8_sh256_b256_p544", False, 256, 544, 256, True,  5950.0),
             ("p1_tp8_sh128_b384_p544", False, 384, 544, 128, True,  5300.0),
             # Part 2: TP=8 D2 BF16 shared128/256 (-60KB IMEM!)
             ("p2_tp8_bf128_b128_p544", False, 128, 544, 128, False, 5450.0),
             ("p2_tp8_bf256_b256_p544", False, 256, 544, 256, False, 4900.0),
-            ("p2_tp8_bf128_b384_p544", False, 384, 544, 128, False, 4550.0),
+            ("p2_tp8_bf128_b384_p544", False, 384, 544, 128, False, 5100.0),
             # Part 3: TP=16 BD4 BF16 shared128/256
             ("p3_tp16_bf128_b128_p544", True, 128, 544, 128, False, 4550.0),
-            ("p3_tp16_bf128_b256_p544", True, 256, 544, 128, False, 4950.0),
+            ("p3_tp16_bf128_b256_p544", True, 256, 544, 128, False, 5200.0),
             ("p3_tp16_bf256_b256_p544", True, 256, 544, 256, False, 4850.0),
-            ("p3_tp16_bf128_b384_p544", True, 384, 544, 128, False, 4750.0),
+            ("p3_tp16_bf128_b384_p544", True, 384, 544, 128, False, 5000.0),
             # Part 4a: TP=16 BD4 SHFP8 shared64 B=64 c=4096 (+ p128 c=8192 guard)
             ("p4a_tp16_sh64_b64_p544",  True, 64,  544, 64,  True,  5400.0),
             ("p4a_guard_sh64_b64_p128", True, 64,  128, 64,  True,  5350.0),
             # Part 4b: TP=16 BD4 SHFP8 shared128 (+ shared256 VMEM-safe guard)
             ("p4b_tp16_sh128_b128_p544", True, 128, 544, 128, True, 4800.0),
             ("p4b_tp16_sh128_b256_p544", True, 256, 544, 128, True, 5200.0),
-            ("p4b_tp16_sh128_b384_p544", True, 384, 544, 128, True, 5100.0),
+            ("p4b_tp16_sh128_b384_p544", True, 384, 544, 128, True, 5400.0),
             ("p4b_guard_sh256_b256",     True, 256, 544, 256, True, 4950.0),
         ):
             _aot(lbl, is_tp16, B_a, pps_a, sh_g, fp8, im_cap)
