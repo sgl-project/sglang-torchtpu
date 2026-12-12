@@ -165,23 +165,23 @@ def test_w121_kn_ring4k_chunk_promotion_contracts_and_aot():
     kw_opt, _ = _run_kn(16, 256, 68, 514, rm_s=rm16, rm_f=f"{rm16},c16384", lhs_fp8=False)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots) == (16384, 2)
 
-    # 3. TP=8 B=384 pps>=64 -> w125 c16384 s=3 g=2; pps=36 stays c4096 s=3.
+    # 3. TP=8 B=384 pps>=32 -> w125/w126 c16384 s=3 g=2; pps=18 (8K) stays c4096 s=3.
     kw, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
     assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
     kw_256, _ = _run_kn(8, 384, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
     assert (kw_256["rpa_cfg_ful"].chunk_sz, kw_256["rpa_cfg_ful"].num_slots, kw_256["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
-    kw_16, _ = _run_kn(8, 384, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-    assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].num_slots) == (4096, 3)
+    kw_8, _ = _run_kn(8, 384, 18, 18, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    assert (kw_8["rpa_cfg_ful"].chunk_sz, kw_8["rpa_cfg_ful"].num_slots) == (4096, 3)
     kw_c4, _ = _run_kn(8, 384, 68, 130, rm_s=rm8, rm_f=f"{rm8},c4096", lhs_fp8=False)
     assert (kw_c4["rpa_cfg_ful"].chunk_sz, kw_c4["rpa_cfg_ful"].num_slots) == (4096, 4)
 
-    # 4. TP=8 B=128 pps>=64 -> w125 c16384 s=4 g=2 (2-scope split_2s); pps=36 stays c4096 s=4 g=4.
+    # 4. TP=8 B=128 pps>=32 -> w125/w126 c16384 s=4 g=2 (2-scope split_2s); pps=18 (8K) stays c4096 s=4 g=4.
     kw, _ = _run_kn(8, 128, 68, 258, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
     assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
     kw_64, _ = _run_kn(8, 128, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
     assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
-    kw_16, _ = _run_kn(8, 128, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-    assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].ring_group_size) == (4096, 4)
+    kw_8, _ = _run_kn(8, 128, 18, 18, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    assert (kw_8["rpa_cfg_ful"].chunk_sz, kw_8["rpa_cfg_ful"].ring_group_size) == (4096, 4)
 
 
 def test_w121_ring4k_chunk_promotion_interpret_parity():

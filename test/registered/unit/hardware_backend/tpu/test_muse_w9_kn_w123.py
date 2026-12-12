@@ -219,10 +219,10 @@ def test_w123_kn_c32k_w103_tp8_and_alias_contracts_and_aot():
     ):
         kw, _ = _run_kn(8, B_i, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
         assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == want_cfg, (B_i, pps_i, kw["rpa_cfg_ful"])
-    # 16K guards on TP=8 B=32/64/128 stay c4096 g=4.
-    for B_i in (32, 64, 128):
-        kw_16, _ = _run_kn(8, B_i, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=(B_i == 128))
-        assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].ring_group_size) == (4096, 4)
+    # 16K guards on TP=8 B=32/64 (and 8K on B=128) stay c4096 g=4.
+    for B_i, pps_g in ((32, 36), (64, 36), (128, 18)):
+        kw_g, _ = _run_kn(8, B_i, pps_g, pps_g, rm_s=rm8, rm_f=rm8, lhs_fp8=(B_i == 128))
+        assert (kw_g["rpa_cfg_ful"].chunk_sz, kw_g["rpa_cfg_ful"].ring_group_size) == (4096, 4)
 
 
 def test_w123_c32k_and_d2_interpret_parity():

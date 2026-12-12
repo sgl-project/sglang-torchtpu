@@ -203,9 +203,9 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     kw_fb, _ = _run_kn(8, 512, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=True, tp2_wo_fp8_a2a=True)
     assert (kw_fb["rpa_cfg_ful"].chunk_sz, kw_fb["rpa_cfg_ful"].num_slots, kw_fb["rpa_cfg_ful"].ring_group_size) == (16384, 2, 2)
     assert kw_fb["alias_b1_tp8_in_w2"] is False
-    kw_16, _ = _run_kn(8, 512, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-    assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].num_slots, kw_16["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
-    assert kw_16["alias_b1_tp8_in_w2"] is False
+    kw_8, _ = _run_kn(8, 512, 18, 18, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    assert (kw_8["rpa_cfg_ful"].chunk_sz, kw_8["rpa_cfg_ful"].num_slots, kw_8["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
+    assert kw_8["alias_b1_tp8_in_w2"] is False
 
     # 3. TP=8 D2 B=512 shared128/256 c=16384 sub=2048 pg=2 pbp=16 s=3 (w125 0-ULP; SH256/BF256 via alias_b1_tp8_in_w2) + K=60 AOT.
     for rm_f, shg, want_b1w2, do_aot in (

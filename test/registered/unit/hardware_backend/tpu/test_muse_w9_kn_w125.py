@@ -211,10 +211,10 @@ def test_w125_kn_scoped_w1_tp8_c16s34_and_sh_c16k_contracts_and_aot():
         assert kw["scoped_b3_w1_shape"] is None
         if B_i == 128:
             assert kw["defer_b2_weights"] is False
-    # TP=8 guards: 16K (pps=36) stays untouched; B=512 tp2_wo_fp8_a2a=True fallback preserved on 32K/64K/256K.
-    for B_g in (128, 256, 384, 512):
-        kw16, _ = _run_kn(8, B_g, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-        assert kw16["rpa_cfg_ful"].ring_group_size == 4 and kw16["alias_b1_tp8_in_w2"] is False
+    # TP=8 guards: 8K (pps=18) stays untouched; B=256 16K stays g=4; B=512 tp2_wo_fp8_a2a=True fallback preserved.
+    for B_g, pps_g in ((128, 18), (256, 36), (384, 18), (512, 18)):
+        kw_g, _ = _run_kn(8, B_g, pps_g, pps_g, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+        assert kw_g["rpa_cfg_ful"].ring_group_size == 4 and kw_g["alias_b1_tp8_in_w2"] is False
     kw_fb32, _ = _run_kn(8, 512, 68, 68, rm_s=rm8, rm_f=rm8, lhs_fp8=True, tp2_wo_fp8_a2a=True)
     assert (kw_fb32["rpa_cfg_ful"].chunk_sz, kw_fb32["rpa_cfg_ful"].num_slots, kw_fb32["rpa_cfg_ful"].ring_group_size) == (4096, 4, 4)
     kw_fb64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True, tp2_wo_fp8_a2a=True)
