@@ -966,6 +966,12 @@ class SchedulerDisaggregationPrefillMixin:
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
         poll_free_ahead_while_waiting = self._is_free_ahead_wait_polling_enabled()
+        if _is_tpu:
+            from sglang_tpu.prefill_defer_host_loads import attach_host_load_deferral
+
+            # None unless SGLANG_TPU_PREFILL_DEFER_HOST_LOADS is on: batch
+            # formation then passes over a host load-back that must make room.
+            self.host_load_deferral = attach_host_load_deferral(self)
         self.result_queue = deque()
         if _is_tpu:
             # KV page ids the in-flight forward may write, None when nothing is
