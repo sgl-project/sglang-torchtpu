@@ -4157,6 +4157,7 @@ def resolve_step_c_rpa_plan(
     pg_in_hbm: bool = False,
 ):
     """Resolve Step (c) RPAd config, ``one_block_per_seq``, ``bkv_slot_pages``, and ``use_grp_vec``."""
+    from sglang_tpu.attention.pallas import rpa_v3_decode_fast as _rpa_mod
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
         _priv_group_plan,
         _uses_swabatch_group,
@@ -5668,6 +5669,69 @@ def resolve_step_c_rpa_plan(
         # IMEM and winning -103..-1,659 us (-0.47%..-2.58%, 9/9 across 64K..256K x B=64..256),
         # preserving K=2, shfp8, BD4, and explicit q1024/q128/shq256/forceq256 opt-outs.
         cfg_rpa = dataclasses.replace(cfg_rpa, shared_q_tile=512)
+    _is_shfp8_w119 = bool(cfg_rpa.shared_fp8_qkpv and (not cfg_rpa.shared_fp8_pv_only))
+    _is_bf_w119 = bool(not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
+    _w119_c16k_d2 = (
+        kv_pack_dense2
+        and (world_size is None or int(world_size) == 8)
+        and (
+            (
+                _is_shfp8_w119
+                and (
+                    (sh_grp == 128 and eff_b in (128, 256, 384))
+                    or (sh_grp == 256 and eff_b == 256)
+                )
+            )
+            or (_is_bf_w119 and sh_grp == 128 and eff_b in (256, 384))
+        )
+        and not (
+            raw_toks
+            & {"c8192", "c8k", "shc4096", "shc1024", "c2048", "noprivgrp", "s2", "s3"}
+        )
+    )
+    _w119_c16k_bd4 = (
+        kv_pack_bd4
+        and (world_size is None or int(world_size) == 16)
+        and _is_bf_w119
+        and sh_grp == 128
+        and eff_b in (256, 384)
+        and cfg_rpa.priv_group_size == 2
+        and cfg_rpa.priv_blk_pages == 32
+        and not (
+            raw_toks
+            & {
+                "c8192",
+                "c8k",
+                "shc4096",
+                "shc1024",
+                "c2048",
+                "noprivgrp",
+                "privg4",
+                "s2",
+                "s3",
+            }
+        )
+    )
+    if (
+        bool(getattr(_rpa_mod, "_ENABLE_SH_C16K_W119", True))
+        and (not shared_bad)
+        and (not k2_fused)
+        and (page_size == 512)
+        and cfg_rpa.chunk_sz == 8192
+        and cfg_rpa.max_ring_pages == 16
+        and cfg_rpa.sh_sub_chunk == 2048
+        and bkv_slot_pages >= 32
+        and (_w119_c16k_d2 or _w119_c16k_bd4)
+    ):
+        # Wave-119 (dec-rpa-w119): promote c=8192 -> c=16384 (max_ring_pages=32, 0 extra
+        # bkv VMEM since bkv_slot_pages>=32, preserving sh_sub_chunk=2048 for STRICT 0-ULP)
+        # paired with u32 hoisted-offset full-block shared DMA and unified 4-QT sub-chunked
+        # tails (-65..-290KB IMEM across TP=8 D2 SH128/SH256/BF128 & TP=16 BD4 BF128).
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            chunk_sz=16384,
+            max_ring_pages=32,
+        )
     return cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec, True
 
 
