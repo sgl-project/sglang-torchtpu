@@ -256,6 +256,118 @@ class TestKVFreeFence(CustomTestCase):
         self.fence.after_in_flight(lambda: ran.append("c"))
         self.assertEqual(ran, ["a", "b", "c"])
 
+    def test_backup_of_values_past_the_write_horizon_is_issued_at_once(self):
+        """A backup whose nodes were last inserted or unlocked before the running
+        forward's batch formed runs under that forward; a later stamp, or none,
+        waits for it as before."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+        from sglang_tpu.kv_free_fence import deferred_dma_read
+
+        self._setup()
+        ran = []
+        old_stamp = get_and_increase_time_counter()
+        running = self._launch()
+        new_stamp = get_and_increase_time_counter()
+        self.assertTrue(self.fence.no_running_forward_writes(old_stamp))
+        self.assertFalse(self.fence.no_running_forward_writes(new_stamp))
+        self.assertFalse(self.fence.no_running_forward_writes(None))
+
+        event = deferred_dma_read(
+            self.fence, lambda: ran.append("old") or "issued", old_stamp
+        )
+        self.assertEqual(ran, ["old"])
+        self.assertEqual(event, "issued")
+        self.assertNotIn("device", self.log)
+
+        deferred_dma_read(self.fence, lambda: ran.append("new"), new_stamp)
+        deferred_dma_read(self.fence, lambda: ran.append("unknown"))
+        self.assertEqual(ran, ["old"])
+        self.fence.on_forward_done(running)
+        self.assertEqual(ran, ["old", "new", "unknown"])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
+
+    def _backup_of_leaf_under_ancestor(self):
+        """A queued backup acked under leaf 2 that also copies the window slice of
+        its ancestor 1, both stamped before any forward formed."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+
+        nodes = {
+            1: SimpleNamespace(write_horizon=get_and_increase_time_counter()),
+            2: SimpleNamespace(write_horizon=get_and_increase_time_counter()),
+        }
+        core = SimpleNamespace(node_by_id=nodes.__getitem__)
+        cache = SimpleNamespace(
+            ongoing_write_through={2: SimpleNamespace(publish_node_ids=[1, 2])}
+        )
+        return nodes, core, cache
+
+    def test_backup_of_an_old_leaf_with_a_fresh_ancestor_slice_waits(self):
+        """The backup names only the leaf, but it reads the ancestor's window slice
+        too; an insert to a sibling branch after the batch formed stamps the
+        ancestor alone, and the copy must wait for that forward."""
+        from sglang.srt.mem_cache.unified_cache.components.base import (
+            get_and_increase_time_counter,
+        )
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        running = self._launch()
+        nodes[1].write_horizon = get_and_increase_time_counter()
+        self.assertTrue(self.fence.no_running_forward_writes(nodes[2].write_horizon))
+
+        horizon = backup_write_horizon(core, cache, [2])
+        self.assertEqual(horizon, nodes[1].write_horizon)
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("leaf"), horizon)
+        self.assertEqual(ran, [])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 0)
+        self.fence.on_forward_done(running)
+        self.assertEqual(ran, ["leaf"])
+
+    def test_backup_of_an_old_leaf_with_old_ancestor_slices_is_issued_at_once(self):
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        self._launch()
+
+        horizon = backup_write_horizon(core, cache, [2])
+        self.assertEqual(horizon, nodes[2].write_horizon)
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("leaf"), horizon)
+        self.assertEqual(ran, ["leaf"])
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
+
+    def test_backup_with_an_unknown_node_or_stamp_has_no_write_horizon(self):
+        """No publish set, a node that left the tree, or a missing stamp: the
+        backup waits for the in-flight forwards."""
+        from sglang_tpu.kv_free_fence import backup_write_horizon
+
+        self._setup()
+        nodes, core, cache = self._backup_of_leaf_under_ancestor()
+        self.assertIsNone(backup_write_horizon(core, cache, []))
+        self.assertIsNone(backup_write_horizon(core, cache, [1]))
+        self.assertIsNone(backup_write_horizon(core, SimpleNamespace(), [2]))
+        cache.ongoing_write_through[2].publish_node_ids.append(3)
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+        nodes[3] = SimpleNamespace(write_horizon=None)
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+        nodes[3] = SimpleNamespace()
+        self.assertIsNone(backup_write_horizon(core, cache, [2]))
+
+    def test_backup_with_no_forward_running_is_issued_at_once(self):
+        from sglang_tpu.kv_free_fence import deferred_dma_read
+
+        self._setup()
+        ran = []
+        deferred_dma_read(self.fence, lambda: ran.append("idle"), 0.0)
+        self.assertEqual(ran, ["idle"])
+
     def test_after_in_flight_waits_for_a_formed_batch_not_yet_launched(self):
         """With overlap off for a batch, the previous result is processed after
         the batch forms; a read registered then must wait for that batch."""
@@ -531,6 +643,89 @@ class TestRadixEvictionUnderFence(CustomTestCase):
 
         self.fence.on_forward_done(first)
         self.assertEqual(self.allocator.held_pages.num_pages, 0)
+
+    # -- backups past the write horizon: the copied KV ---------------------- #
+    # The model of the hazard: a forward writes its batch's slots when it
+    # finishes, and a DMA is not ordered against it, so a backup reads the pool
+    # the moment it is issued.
+
+    def _insert_written(self, token_ids, fill):
+        """Insert a node whose KV is already on device; returns (node id, slots)."""
+        slots = self.allocator.alloc(len(token_ids)).to(torch.int64)
+        self._kv()[slots] = fill
+        self.cache.insert(
+            InsertParams(key=RadixKey(array("q", token_ids)), value=slots)
+        )
+        node = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", token_ids)))
+        ).last_device_node
+        return node, slots
+
+    def _kv(self):
+        return self.allocator.get_kvcache().k_buffer[0]
+
+    def _backup(self, node, slots, host):
+        """A device-to-host backup of ``slots`` as the controller issues it."""
+        from sglang_tpu.kv_free_fence import deferred_dma_read, latest_write_horizon
+
+        return deferred_dma_read(
+            self.fence,
+            lambda: host.append(self._kv()[slots].clone()),
+            latest_write_horizon(self.cache.tree_core, [node]),
+        )
+
+    def test_backup_past_the_write_horizon_copies_the_final_kv(self):
+        """A node inserted before the running forward's batch formed is copied
+        under that forward, and the copy is the KV the device holds once the
+        forward has finished."""
+        node, slots = self._insert_written(list(range(2 * PAGE)), fill=3.0)
+        running = self._launch()
+        # The running forward writes other slots, when it finishes.
+        batch_slots = self.allocator.alloc(PAGE).to(torch.int64)
+
+        host = []
+        self._backup(node, slots, host)
+        self.assertEqual(len(host), 1, "issued under the running forward")
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 1)
+
+        self._kv()[batch_slots] = 7.0
+        self.fence.on_forward_done(running)
+        self.assertTrue(torch.equal(host[0], self._kv()[slots]))
+
+    def test_backup_of_a_running_forwards_node_waits_and_copies_its_write(self):
+        """A node inserted after the running forward's batch formed can hold a
+        slot that forward has not written yet: its backup stays behind the
+        forward, where an unfenced copy would have read the slot too early."""
+        running = self._launch()
+        # A request of the running batch finishes: its node enters the tree while
+        # the forward still owes its last slots their KV.
+        token_ids = [50 + i for i in range(PAGE)]
+        slots = self.allocator.alloc(PAGE).to(torch.int64)
+        self._kv()[slots] = 0.0
+        self.cache.insert(
+            InsertParams(key=RadixKey(array("q", token_ids)), value=slots)
+        )
+        node = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", token_ids)))
+        ).last_device_node
+        too_early = self._kv()[slots].clone()
+
+        host = []
+        self._backup(node, slots, host)
+        self.assertEqual(host, [], "held back: the running forward may write it")
+        self.assertEqual(self.fence.stats.dma_reads_past_write_horizon, 0)
+
+        self._kv()[slots] = 5.0  # the forward's write lands
+        self.fence.on_forward_done(running)
+        self.assertEqual(len(host), 1)
+        self.assertTrue(torch.equal(host[0], self._kv()[slots]))
+        self.assertFalse(torch.equal(too_early, self._kv()[slots]))
+
+    def test_backup_of_an_unknown_node_waits_for_the_forward(self):
+        from sglang_tpu.kv_free_fence import latest_write_horizon
+
+        self.assertIsNone(latest_write_horizon(self.cache.tree_core, [10**9]))
+        self.assertIsNone(latest_write_horizon(self.cache.tree_core, []))
 
     def test_every_tree_device_free_records_its_node_stamp(self):
         """A device value freed without recording its node's stamp is released

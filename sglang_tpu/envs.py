@@ -583,6 +583,29 @@ class TpuEnvs:
     # (independent of the Full leaf window when set). Unset: 131072 on the unified
     # KV pool, else 1/4 of SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.
     SGLANG_TPU_HICACHE_WRITE_BACK_SWA_COPY_AHEAD_TOKENS = EnvInt(None)
+    # A device-to-host backup is issued at once, not after the in-flight forwards, when
+    # every node it copies was last inserted or unlocked before the oldest running
+    # forward's batch formed (the test the KV free fence applies to frees): no running
+    # forward writes those pages, so the copy can run under the forward.
+    SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
+    # Free-ahead reserve under write_back copy-ahead, in Full-KV tokens: while fewer
+    # device tokens than this are free (pages held behind a running forward do not
+    # count), the next eviction victims whose host copy is acknowledged on every rank
+    # are demoted at the HiCache poll, in eviction order, and the P/D prefill also
+    # polls (ack reap, demote, window refill) while it waits for a forward's result.
+    # Unset or 0: victims are demoted only when an allocation is short.
+    SGLANG_TPU_HICACHE_FREE_AHEAD = EnvInt(None)
+    # P/D prefill batch formation passes over a queued request whose host load-back
+    # would first have to make room on device (evict, which waits for a victim's
+    # backup to be acknowledged, or wait for a running forward to release held
+    # pages), admits the requests behind it, and has the copy-ahead window and the
+    # free-ahead walk make that room without waiting; the request is admitted by the
+    # unmodified path in a later pass, once the room is free. Needs write_back
+    # copy-ahead. See ``prefill_defer_host_loads``. Off: admission is unchanged.
+    SGLANG_TPU_PREFILL_DEFER_HOST_LOADS = EnvBool(False)
+    # Formation passes one request may be passed over before it takes the
+    # unmodified (waiting) path; each pass forms at most one batch.
+    SGLANG_TPU_PREFILL_DEFER_HOST_LOADS_MAX_PASSES = EnvInt(4)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.
