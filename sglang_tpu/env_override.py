@@ -164,16 +164,28 @@ def apply_prefill_cp_sparse_core_override(*, attn_cp_size: int) -> None:
         )
 
 
-def apply_decode_cp_sparse_core_override(*, dcp_size: int) -> None:
+def apply_decode_cp_sparse_core_override(
+    *, dcp_size: int, use_spmd_compile: bool = False
+) -> None:
     """Turn off the SparseCore offloads that break decode context parallelism.
 
     Called with the resolved ``--dcp-size`` before workers spawn, so they
     inherit the flags; without decode context parallelism the offloads keep
-    the libtpu defaults.
+    the libtpu defaults. Under ``--use-spmd-compile``, all TP ranks share one
+    program so the SparseCore all-gather offload stays enabled.
     """
     if dcp_size <= 1:
         return
-    appended = _override_libtpu_flags(_DECODE_CP_SPARSE_CORE_OVERRIDES)
+    flags = (
+        tuple(
+            f
+            for f in _DECODE_CP_SPARSE_CORE_OVERRIDES
+            if "collective_offload_all_gather" not in f
+        )
+        if use_spmd_compile
+        else _DECODE_CP_SPARSE_CORE_OVERRIDES
+    )
+    appended = _override_libtpu_flags(flags)
     if appended:
         logger.info(
             "TPU env_override: decode context parallelism (--dcp-size %d); "
