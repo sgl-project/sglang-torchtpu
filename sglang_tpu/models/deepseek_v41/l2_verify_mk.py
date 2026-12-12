@@ -69,6 +69,12 @@ _STATICS: dict = {}  # layer ids of one call -> SegmentStatic
 _SEGMENT_REASON: dict = {}  # segment -> structural reason or None (cached)
 # Load-time buffers (plain tensor attributes of a call's first layer).
 _SLAB_ATTR = "_tpu_dsv41_l2_mk_slab"
+# Per fused layer: the TP8 shared w13 [5120, 576] FP8 zero-padded to 640 columns
+# at load. 576 is not a multiple of 128 and the serving program copied the
+# stored weight into the segment call's operand layout every call (A-473: 15 x
+# 7.27 us per verify); the kernel reads columns 0-575 only (cp_shw13).
+_SH13_ATTR = "_tpu_dsv41_l2_mk_sh13"
+SH13_COLS = 640
 _BUILT: list = []  # layer ids of every call whose buffers were built
 # id(stand-in HcState) -> (the stand-in, _Pending). HcState takes no weak
 # reference; a new segment drops what an aborted forward left behind.
@@ -285,6 +291,9 @@ def build_buffers(model, plan: Plan) -> tuple:
             first = layers[0]
             device = first.input_layernorm.weight.device
             setattr(first, _SLAB_ATTR, _upload(slab_rows(layers), device))
+            for layer in layers:
+                w13 = layer.mlp.shared_experts.gate_up_proj.weight
+                setattr(layer, _SH13_ATTR, _upload(sh13_padded(w13), device))
             if len(unit) > 1:
                 tables = lem.stack_layers([layer.mlp.experts for layer in layers])
                 stacked += sum(t.numel() * t.element_size() for t in tables)
@@ -304,6 +313,11 @@ def refresh_buffers(*_args, **_kwargs) -> None:
     for unit in _BUILT:
         slab = getattr(model.layers[unit[0]], _SLAB_ATTR)
         slab.copy_(slab_rows([model.layers[i] for i in unit]).to(slab.device))
+        for i in unit:
+            layer = model.layers[i]
+            padded = getattr(layer, _SH13_ATTR)
+            w13 = layer.mlp.shared_experts.gate_up_proj.weight
+            padded.copy_(sh13_padded(w13).to(padded.device))
 
 
 def call_buffers(model, layer_ids: tuple) -> list:
@@ -607,9 +621,21 @@ def layer_weights(layer) -> list:
 
 def big_weights(layer) -> list:
     """The layer's live large weights in l2_mk_program.BIG_WEIGHTS order, as
-    stored (the router weight as nn.Linear's [384, 5120])."""
+    stored (the router weight as nn.Linear's [384, 5120]); the shared w13 as its
+    padded load copy when build_buffers made one."""
     named = dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, layer_weights(layer)))
+    padded = getattr(layer, _SH13_ATTR, None)
+    if padded is not None:
+        named["sh_w13"] = padded
     return [named[name] for name in prog.BIG_WEIGHTS]
+
+
+def sh13_padded(w13: torch.Tensor) -> torch.Tensor:
+    """Host copy of the shared w13 [K, N] with zero columns up to SH13_COLS."""
+    host = w13.detach().cpu()
+    out = torch.zeros((host.shape[0], SH13_COLS), dtype=host.dtype)
+    out[:, : host.shape[1]] = host
+    return out
 
 
 def _constants(layer) -> tuple:
