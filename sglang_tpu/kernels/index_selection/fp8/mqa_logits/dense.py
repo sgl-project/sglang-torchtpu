@@ -45,6 +45,16 @@ def _encode_page_table(page_ids, pages, rows):
     return ((safe * rows) << 1) | valid.astype(jnp.int32)
 
 
+def _block_maxima(values, block):
+    """Maxima of each `block` consecutive lanes of [rows, lanes] `values`."""
+    # After the rolls, the lane ending each block holds the block's maximum.
+    for bit in range(block.bit_length() - 1):
+        values = jnp.maximum(values, pltpu.roll(values, 1 << bit, axis=1))
+    ends = jnp.arange(values.shape[1] // block) * block + block - 1
+    ends = jnp.broadcast_to(ends, (values.shape[0], ends.size))
+    return jnp.take_along_axis(values, ends, axis=1)
+
+
 def _pick(future, ends, values):
     """values[g] belongs to the tile group ending at ends[g]; the last is open."""
     picked = values[-1]
@@ -65,9 +75,13 @@ class _DenseKernel:
         info,
         reuse_keys,
         skip_tail_padding,
+        block=0,
         page_stride=None,
     ):
-        self.out, scratch = refs
+        *outputs, scratch = refs
+        self.out = outputs[0]
+        # Optional per-row maxima of each `block` keys, written beside scores.
+        self.block, self.maxima_out = block, outputs[1] if block else None
         self.offsets, self.lengths, query_start = smem
         self.config, self.reuse_keys = config, reuse_keys
         self.skip_tail_padding = skip_tail_padding
@@ -84,12 +98,20 @@ class _DenseKernel:
         raw = cache if cache.dtype == jnp.int32 else cache.bitcast(jnp.int32)
         self.pool = raw.reshape(pages * row_stride, TOKENS_PER_ROW)
         buffers, semaphores = scratch
-        self.queries, keys, self.scores, self.counts, self.pages, self.padding = (
-            buffers[:6]
-        )
-        self.read_sem, self.write_sem, self.q_sem, self.page_sem, self.pad_sem = (
-            semaphores[:5]
-        )
+        self.queries, keys, self.scores, self.counts, self.pages = buffers[:5]
+        self.read_sem, self.write_sem, self.q_sem, self.page_sem = semaphores[:4]
+        buf_idx, sem_idx = 5, 4
+        if not skip_tail_padding:
+            self.padding = buffers[buf_idx]
+            buf_idx += 1
+            self.pad_sem = semaphores[sem_idx]
+            sem_idx += 1
+            if block:
+                self.maxima_pad_sem = semaphores[sem_idx]
+                sem_idx += 1
+        if block:
+            self.maxima = buffers[buf_idx]
+            self.maxima_sem = semaphores[sem_idx]
         self.weights = pltpu.annotate(weights, no_store=True)
         self.keys = pltpu.annotate(keys, no_store=True)
         self.tokens, self.heads, self.dim = self.q.shape
@@ -131,10 +153,20 @@ class _DenseKernel:
         for slot in (2 * pair, 2 * pair + 1)[: self.tiles]:
             src = self.scores.at[slot]
             dma_rows(src, src, self.write_sem.at[slot], self.counts[slot], wait=True)
-        src = self.padding.at[pl.ds(0, 1)]
-        dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
-        row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
-        lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
+            if self.block:
+                src, sem = self.maxima.at[slot], self.maxima_sem.at[slot]
+                dma_rows(src, src, sem, self.counts[slot], wait=True)
+        if not self.skip_tail_padding:
+            src = self.padding.at[pl.ds(0, 1)]
+            dst = self.out.at[pl.ds(0, 1), pl.ds(0, self.key_tile)]
+            row = pltpu.make_async_copy(src, dst, self.pad_sem.at[pair])
+            lax.fori_loop(0, self.counts[6 + pair], lambda i, _: row.wait(), None)
+            if self.block:
+                blocks = self.key_tile // self.block
+                msrc = self.padding.at[pl.ds(0, 1), pl.ds(0, blocks)]
+                mdst = self.maxima_out.at[pl.ds(0, 1), pl.ds(0, blocks)]
+                mrow = pltpu.make_async_copy(msrc, mdst, self.maxima_pad_sem.at[pair])
+                lax.fori_loop(0, self.counts[6 + pair], lambda i, _: mrow.wait(), None)
 
     def load_page(self, i, page_slot, slot):
         address = lax.shift_right_logical(self.page_record(i, page_slot), jnp.int32(1))
@@ -189,7 +221,8 @@ class _DenseKernel:
             initial.append(self.next_query(initial[-1]))
         for slot in range(8):
             self.counts[slot] = zero
-        self.padding[...] = jnp.full(self.padding.shape, -jnp.inf, jnp.float32)
+        if not self.skip_tail_padding:
+            self.padding[...] = jnp.full(self.padding.shape, -jnp.inf, jnp.float32)
         self.copy_queries(initial[0], 0, zero=True)
         tiles = tuple(self.live_tiles(q) for q in initial)
         ready = jnp.int32(-1) if self.reuse_keys else zero
@@ -232,6 +265,11 @@ class _QueryBlock:
         src, sem = k.scores.at[slot], k.write_sem.at[slot]
         dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
         dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
+        if k.block:
+            blocks = k.key_tile // k.block
+            src, sem = k.maxima.at[slot], k.maxima_sem.at[slot]
+            dst = k.maxima_out.at[:, pl.ds(tile * blocks, blocks)]
+            dma_rows(src, dst, sem, self.query.count, wait, dst_start=self.first_row)
 
     def owner(self, future):
         """Request row and local tile of a future tile."""
@@ -294,6 +332,10 @@ class _QueryBlock:
             bound = jnp.where(valid, column, jnp.iinfo(jnp.int32).max)
             scaled = jnp.where(remaining > bound, scaled, -jnp.inf)
             k.scores[self.output_slot(tile), :, pl.ds(column, TOKENS_PER_ROW)] = scaled
+            if k.block:
+                window = pl.ds(column // k.block, TOKENS_PER_ROW // k.block)
+                maxima = _block_maxima(scaled, k.block)
+                k.maxima[self.output_slot(tile), :, window] = maxima
 
     def emit_tile(self, tile, prefetch, count):
         """Score the first `count` fragments of `tile`; the rest are -inf."""
@@ -335,6 +377,10 @@ class _QueryBlock:
             start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
             fill = jnp.full((k.q_tile, width), -jnp.inf, jnp.float32)
             k.scores[self.output_slot(tile), :, pl.ds(start, width)] = fill
+            if k.block:
+                blocks = width // k.block
+                window = pl.ds(start // k.block, blocks)
+                k.maxima[self.output_slot(tile), :, window] = fill[:, :blocks]
             if prefetch:
                 k.load_rest(metadata, following)
 
@@ -373,6 +419,17 @@ class _QueryBlock:
         dst = k.out.at[:, pl.ds(tile * k.key_tile, k.key_tile)]
         sem = k.pad_sem.at[self.q_slot]
         dma_rows(k.padding, dst, sem, self.query.count, dst_start=self.first_row)
+        if k.block:
+            blocks = k.key_tile // k.block
+            mdst = k.maxima_out.at[:, pl.ds(tile * blocks, blocks)]
+            msem = k.maxima_pad_sem.at[self.q_slot]
+            dma_rows(
+                k.padding.at[:, pl.ds(0, blocks)],
+                mdst,
+                msem,
+                self.query.count,
+                dst_start=self.first_row,
+            )
 
     def run(self):
         k, query, q_slot = self.k, self.query, self.q_slot
@@ -436,6 +493,7 @@ def _kernel(static, offsets, lengths, query_start, inputs, *refs):
         "query_count",
         "reuse_keys",
         "skip_tail_padding",
+        "block_maxima",
         "page_stride",
     )
 )
@@ -454,13 +512,15 @@ def fp8_paged_mqa_logits(
     query_count: int | None = None,
     reuse_keys: bool = False,
     skip_tail_padding: bool = False,
+    block_maxima: int = 0,
     page_stride: int | None = None,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Return FP32 scores for the query window (invalid positions default to -inf).
 
     Args:
         q: FP8 E4M3FN [T,32,128], in request order.
-        kv_cache: Uint8 [pages,33,4,page_size] cache in fp8.pages format.
+        kv_cache: Uint8 [pages,33,4,page_size] or word-row-padded int32 cache
+            in fp8.pages format.
         weights: FP32 [T,32]; weighted BF16 products must be finite.
         context_lens: Int32 [T] visible index-key counts, zero for padding.
         block_table: Int32 [G,P] page IDs covering the requested output width.
@@ -474,6 +534,9 @@ def fp8_paged_mqa_logits(
             belonging to the same request. Multi-tile outputs retain prefetching.
         skip_tail_padding: Leave fully out-of-range key tiles unwritten when
             the consumer masks scores using the same context lengths.
+        block_maxima: Also return FP32 [query rows, cdiv(max_model_len, b)]
+            maxima of each row's `b`-key blocks of the scores, for a
+            power-of-two `b` dividing 128; 0 returns the scores alone.
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
@@ -486,8 +549,17 @@ def fp8_paged_mqa_logits(
         config, query_tile=tile, key_tile=key_tile, issue_depth=_ISSUE_DEPTH
     )
     width = pl.cdiv(max_model_len, key_tile) * key_tile
+    block = block_maxima
+    if block and (block & (block - 1) or TOKENS_PER_ROW % block or block < 2):
+        raise ValueError(
+            f"Block maxima need a power-of-two block size dividing {TOKENS_PER_ROW}"
+        )
     if tokens == 0 or width == 0:
-        return jnp.empty((tokens, max_model_len), jnp.float32)
+        scores = jnp.empty((tokens, max_model_len), jnp.float32)
+        if block:
+            maxima = jnp.empty((tokens, pl.cdiv(max_model_len, block)), jnp.float32)
+            return scores, maxima
+        return scores
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
     page_count = width // page_size
     tile_pages = config.key_tile // page_size
@@ -499,22 +571,42 @@ def fp8_paged_mqa_logits(
     table = table.reshape(page_ids.shape[0], -1, tile_pages)
     table = jnp.pad(table, ((0, 0), (0, 0), (0, page_count - tile_pages)))
     dma, key_rows = pltpu.SemaphoreType.DMA, tile_pages * rows_per_page
-    scratch = (
-        (
-            pltpu.VMEM((2 * tile, heads, dim), q.dtype),
-            pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
-            pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
-            pltpu.SMEM((8,), jnp.int32),
-            pltpu.SMEM((4 * page_count,), jnp.int32),
-            pltpu.VMEM((tile, config.key_tile), jnp.float32),
-        ),
-        tuple(dma(s) for s in ((config.key_buffers,), (4, tile), (2,), (4,), (2,))),
+    buffers = (
+        pltpu.VMEM((2 * tile, heads, dim), q.dtype),
+        pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
+        pltpu.VMEM((4, tile, config.key_tile), jnp.float32),
+        pltpu.SMEM((8,), jnp.int32),
+        pltpu.SMEM((4 * page_count,), jnp.int32),
     )
+    sem_shapes: tuple[tuple[int, ...], ...] = (
+        (config.key_buffers,),
+        (4, tile),
+        (2,),
+        (4,),
+    )
+    if not skip_tail_padding:
+        buffers += (pltpu.VMEM((tile, config.key_tile), jnp.float32),)
+        sem_shapes += ((2,),)
+        if block:
+            sem_shapes += ((2,),)
+    if block:
+        buffers += (pltpu.VMEM((4, tile, config.key_tile // block), jnp.float32),)
+        sem_shapes += ((4, tile),)
+    scratch = (buffers, tuple(dma(s) for s in sem_shapes))
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, kv_cache, table)
     reuse_keys = reuse_keys and width == config.key_tile
-    kernel = partial(_kernel, (config, info, reuse_keys, skip_tail_padding, row_stride))
-    out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
+    kernel = partial(
+        _kernel, (config, info, reuse_keys, skip_tail_padding, block, row_stride)
+    )
+    out_shape: jax.ShapeDtypeStruct | tuple[jax.ShapeDtypeStruct, ...] = (
+        jax.ShapeDtypeStruct((tokens, width), jnp.float32)
+    )
+    if block:
+        out_shape = (
+            out_shape,
+            jax.ShapeDtypeStruct((tokens, width // block), jnp.float32),
+        )
     result = pl.pallas_call(
         kernel,
         out_shape=out_shape,
@@ -522,7 +614,7 @@ def fp8_paged_mqa_logits(
             num_scalar_prefetch=3,
             grid=(1,),
             in_specs=((hbm, vmem, hbm, hbm),),
-            out_specs=hbm,
+            out_specs=(hbm, hbm) if block else hbm,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -532,4 +624,7 @@ def fp8_paged_mqa_logits(
         ),
         name="fp8_paged_mqa_logits_dense",
     )(query_start_loc, context_lens, jnp.asarray(query_start, jnp.int32), inputs)
+    if block:
+        scores, maxima = result
+        return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
     return result[:, :max_model_len]

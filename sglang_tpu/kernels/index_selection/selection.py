@@ -10,6 +10,7 @@ candidate selection builds on. Torch op registration stays with the model layer.
 """
 
 import functools
+import logging
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -18,11 +19,11 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 from jax import lax
-from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels import scheduling_group
 from sglang_tpu.kernels.index_selection import (
     block_topk,
+    block_topk_maxima,
     streaming_topk,
 )
 from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
@@ -30,15 +31,38 @@ from sglang_tpu.kernels.index_selection.fp8.mqa_logits.dense import (
 )
 from sglang_tpu.kernels.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
+    PACKED_FP8_PREFILL_QUERY_TILE,
     paged_mqa_key_tile,
 )
+from sglang_tpu.pallas_export import get_tpu_info_or_none
+
+
+@functools.cache
+def _log_prefill_query_tile(rows: int, chunk_rows: int, width: int) -> None:
+    logging.getLogger(__name__).info(
+        "[dsv41] site=idx_prefill_query_tile8 used=True rows=%d chunk_rows=%d width=%d",
+        rows,
+        chunk_rows,
+        width,
+    )
+
+
+def _prefill_query_tile() -> int:
+    """Dense-scorer query tile when the indexer scores in chunks (prefill-sized
+    steps). SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8: 8 queries x 32 heads fill
+    the MXU's 256 rows where the decode tile of 6 fills 192. Read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_PREFILL_QUERY_TILE8.get():
+        return PACKED_FP8_PREFILL_QUERY_TILE
+    return PACKED_FP8_MQA_CONFIG.query_tile
 
 
 def pipeline_score_topk(
     num_tiles: int | jax.Array,
     prepare: Callable[[jax.Array], Any],
-    score: Callable[[Any, int | None], jax.Array],
-    select: Callable[[jax.Array, jax.Array, int | None], Any],
+    score: Callable[[Any, int | None], Any],
+    select: Callable[[jax.Array, Any, int | None], Any],
     write: Callable[[jax.Array, Any, Any], Any],
     output: Any,
     *,
@@ -145,22 +169,122 @@ _INDEX_UNTILED_SCORE_ELEMENTS = 1 << 27
 # asks for no top blocks: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
 
+# The smallest extend token bucket; decode / verify programs stay below it.
+STREAM_NO_COMPACT_MIN_ROWS = 512
+
+_LOGGED_MAXIMA: set[tuple[str, int, int, bool]] = set()
+_LOGGED_STREAM_NO_COMPACT: set[tuple[int, int, bool]] = set()
+
+
+def stream_skips_compact(
+    compact: bool,
+    stream_select: bool,
+    block_compact: bool,
+    enabled: bool,
+    prefill: bool,
+) -> bool:
+    """SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT: the pipelined path's ids skip
+    compact_ids when they come from streaming top-k (a valid prefix: winners,
+    then -1). Only with ``compact`` (IDX_BLOCK_COMPACT), where the caller does
+    not sort again; only for extend-sized programs (``prefill``: at least
+    STREAM_NO_COMPACT_MIN_ROWS rows); never on the block top-k paths (already
+    ascending)."""
+    return bool(enabled and compact and prefill and stream_select and not block_compact)
+
+
+def _log_stream_no_compact(tokens: int, width: int, used: bool) -> None:
+    key = (int(tokens), int(width), bool(used))
+    if key not in _LOGGED_STREAM_NO_COMPACT:
+        _LOGGED_STREAM_NO_COMPACT.add(key)
+        logging.getLogger(__name__).info(
+            "[dsv41] site=idx_stream_no_compact tokens=%d width=%d used=%s", *key
+        )
+
+
+def _log_maxima(site: str, rows: int, width: int, used: bool) -> None:
+    key = (site, int(rows), int(width), bool(used))
+    if key not in _LOGGED_MAXIMA:
+        _LOGGED_MAXIMA.add(key)
+        logging.getLogger(__name__).info(
+            "[idx_maxima] site=%s rows=%d width=%d used=%s", *key
+        )
+
+
+def maxima_rows_allowed(tokens: int) -> bool:
+    """SGLANG_TPU_DSV41_IDX_MAXIMA engages only for verify-sized programs: rows
+    at most SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS (default 384 = 64 x 6). Extend
+    programs (>= 512 rows) keep today's selection."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA.get():
+        return False
+    return 0 < tokens <= tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+
+
+def compact_ids(ids: jax.Array) -> jax.Array:
+    """Valid (>= 0) ids ascending, then -1."""
+    limit = jnp.iinfo(jnp.int32).max
+    ids = jnp.sort(jnp.where(ids >= 0, ids, limit), axis=-1)
+    return jnp.where(ids == limit, -1, ids)
+
+
+def even_untiled_rows(tokens: int, limit: int, chunk: int) -> int | None:
+    """Largest divisor of ``tokens`` at most ``limit`` and a multiple of
+    ``chunk`` (the decode query chunk), or None. With it the rows split evenly,
+    so a decode program above the untiled score cap keeps the pipelined path."""
+    if chunk <= 0 or chunk >= tokens or tokens % chunk:
+        return None
+    fits = [d for d in range(chunk, min(limit, tokens) + 1, chunk) if tokens % d == 0]
+    return fits[-1] if fits else None
+
+
+def _even_untiled_rows(tokens: int, limit: int) -> int | None:
+    """SGLANG_TPU_DSV41_IDX_EVEN_ROWS, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_EVEN_ROWS.get():
+        return None
+    if tokens > tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get():
+        _log_even_rows(tokens, limit, 0, None, "extend program")
+        return None
+    chunk = indexer_query_rows(tokens, PACKED_FP8_MQA_CONFIG.query_tile)
+    rows = even_untiled_rows(tokens, limit, chunk)
+    _log_even_rows(tokens, limit, chunk, rows, "")
+    return rows
+
+
+@functools.cache
+def _log_even_rows(tokens: int, limit: int, chunk: int, rows, reason: str) -> None:
+    logging.getLogger(__name__).info(
+        "[indexer] site=dsv41_idx_even_rows tokens=%d limit=%d chunk=%d used=%s rows=%s%s",
+        tokens,
+        limit,
+        chunk,
+        rows is not None,
+        rows,
+        f" reason={reason}" if reason else "",
+    )
+
 
 @dataclass(frozen=True)
 class TileBlocks:
     """Also return each query row's highest-scoring key blocks with its top-k.
 
     ``rows(scores, lengths, scheduling_group_id=None)`` returns one score tile's
-    int32 [rows, count] block IDs. Decode instead takes them from
+    int32 [rows, count] block IDs and must ignore score positions at or past
+    ``lengths``. Optional ``rows_from_maxima(scores, maxima, lengths,
+    scheduling_group_id=None)`` publishes directly from scorer-emitted block
+    maxima (used by folded 1M selection). Decode instead takes blocks from
     ``block_topk``'s single SparseCore pass over the same block maxima, where
     ``force_last_block`` ranks each row's last visible block first; ``rows``
-    must apply the same rule.
+    and ``rows_from_maxima`` must apply the same rule.
     """
 
     count: int
     block_size: int
     force_last_block: bool
     rows: Callable[..., jax.Array]
+    rows_from_maxima: Callable[..., jax.Array] | None = None
 
 
 def _topk_from_scores(
@@ -188,7 +312,8 @@ def _topk_from_scores(
 
 def indexer_query_rows(tokens: int, query_tile: int) -> int:
     """Derive query chunks from query tiles and the SparseCore wave size."""
-    sc = pltpu.get_tpu_info().sparse_core
+    info = get_tpu_info_or_none()
+    sc = info.sparse_core if info is not None else None
     if sc is None:
         return tokens
     wave = math.lcm(query_tile, sc.num_cores * sc.num_subcores)
@@ -197,9 +322,17 @@ def indexer_query_rows(tokens: int, query_tile: int) -> int:
 
 
 def _query_start_loc(requests: jax.Array, num_requests: int) -> jax.Array:
-    """[num_requests + 1] row boundaries; padding (-1) rows join the last request."""
+    """[num_requests + 1] row boundaries; padding (-1) rows stay grouped.
+
+    Trailing padding rows join the last request; in-place invalid (-1) rows
+    inside a live batch inherit the preceding live request (or 0 before the
+    first) so every live request stays contiguous without sorting.
+    """
     last = num_requests - 1
-    owners = jnp.where(requests >= 0, jnp.minimum(requests, last), last)
+    live = (requests >= 0) & (requests < num_requests)
+    in_live_span = lax.cummax(live.astype(jnp.int32), axis=0, reverse=True) != 0
+    repaired = jnp.maximum(lax.cummax(jnp.where(live, requests, -1), axis=0), 0)
+    owners = jnp.where(in_live_span, repaired, last)
     bounds = jnp.arange(num_requests + 1, dtype=owners.dtype)
     return jnp.sum(owners[:, None] < bounds, axis=0, dtype=jnp.int32)
 
@@ -220,7 +353,17 @@ def _select_topk_indices(
     query_start_loc: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
     page_stride: int | None = None,
+    compact: bool = False,
 ):
+    with_blocks = blocks is not None
+
+    def done(result, already_compact=False):
+        if not compact or already_compact:
+            return result
+        if with_blocks:
+            return compact_ids(result[0]), result[1]
+        return compact_ids(result)
+
     page_size = cache.shape[-1]
     tokens, width = q.shape[0], score_width
     if tokens == 0:
@@ -246,9 +389,22 @@ def _select_topk_indices(
         max(tokens, query_tile),
         max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
     )
+    evened = None
+    if prefill_chunk_rows is None and rows < tokens:
+        evened = _even_untiled_rows(tokens, rows)
+        if evened is not None:
+            rows = evened
+    # Steps scored in row chunks (prefill-sized) may take the prefill tile.
+    # An evened decode program keeps the decode tile of 6.
+    if prefill_chunk_rows is not None or (rows < tokens and evened is None):
+        query_tile = _prefill_query_tile()
+        if query_tile != PACKED_FP8_MQA_CONFIG.query_tile:
+            _log_prefill_query_tile(int(tokens), int(rows), int(width))
+
     padded = (tokens + rows - 1) // rows * rows
     valid_requests = (requests >= 0) & (requests < page_table.shape[0])
     lengths = jnp.where(valid_requests, jnp.clip(lengths, 0, width), 0)
+    weights = jnp.where(valid_requests[:, None], weights, 0)
     inputs = tuple(
         jnp.pad(x, ((0, padded - tokens),) + ((0, 0),) * (x.ndim - 1))
         for x in (q, weights, lengths)
@@ -265,7 +421,6 @@ def _select_topk_indices(
         topk,
         reconstruct_threshold=streaming_topk.topk_reconstruction_threshold(topk),
     )
-    with_blocks = blocks is not None
     select_topk = functools.partial(
         streaming_topk.streaming_topk,
         k=topk,
@@ -274,17 +429,57 @@ def _select_topk_indices(
         # Attention re-sorts the records; skip ID tie-breaks and output sorting.
         unordered=unordered,
     )
-    chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
+    chunk_rows = prefill_chunk_rows or indexer_query_rows(
+        tokens, PACKED_FP8_MQA_CONFIG.query_tile
+    )
     # Decode top-k scans only the blocks that can hold a winner. Callers asking
     # for top blocks rank the same SparseCore block maxima for them.
     select_block = blocks.block_size if with_blocks else _BLOCK_TOPK_BLOCK
+    decode_tiles = stream_select and prefill_chunk_rows is None
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # SGLANG_TPU_DSV41_IDX_MAXIMA: the dense scorer also reduces block maxima,
+    # which block_topk_maxima reads instead of a SparseCore pass over the whole
+    # visible row. Publishing layers whose 8-key maxima overflow SparseCore VMEM
+    # (1M contexts) fold to 16-key blocks and publish directly from the maxima.
+    maxima_env = decode_tiles and maxima_rows_allowed(tokens)
+    sites = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_SITES.get()
+    if sites not in ("all", "block_topk", "folded_1m"):
+        raise ValueError(f"SGLANG_TPU_DSV41_IDX_MAXIMA_SITES={sites!r}")
+    given_select = (
+        maxima_env
+        and sites != "folded_1m"
+        and block_topk_maxima.is_supported(
+            chunk_rows, capacity, topk, select_block, given_maxima=True
+        )
+    )
+    folded_select = (
+        maxima_env
+        and sites != "block_topk"
+        and with_blocks
+        and blocks.rows_from_maxima is not None
+        and not given_select
+        and block_topk_maxima.is_supported(
+            chunk_rows,
+            capacity,
+            topk,
+            2 * select_block,
+            given_maxima=True,
+            maxima_block=select_block,
+        )
+    )
+    if maxima_env:
+        _log_maxima("block_topk", chunk_rows, capacity, given_select)
+        if with_blocks:
+            _log_maxima("folded_1m", chunk_rows, capacity, folded_select)
     block_select = (
         stream_select
         and prefill_chunk_rows is None
+        and not (given_select or folded_select)
         and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
     )
 
-    def score(start, rows, inputs, *, pipelined, group=None):
+    def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
         """Scores of `rows` queries from `start`; decode tiles share the inputs."""
         shared = pipelined and prefill_chunk_rows is None
         queries, row_weights, row_lengths = (
@@ -295,8 +490,8 @@ def _select_topk_indices(
         # Pipelined tiles inline inside the outer model jit so scheduling
         # metadata reaches the Pallas call instead of the inner jit boundary.
         scorer = fp8_paged_mqa_logits.__wrapped__ if pipelined else fp8_paged_mqa_logits
-        # Block top-k and block publication callbacks may read the full score row.
-        full_row_consumer = with_blocks or (pipelined and block_select)
+        # Every score reader below bounds reads by `row_lengths`, so tiles past
+        # each query tile's longest row need no -inf DMA fill.
         scores = scorer(
             queries,
             cache,
@@ -312,8 +507,9 @@ def _select_topk_indices(
             query_start=start if shared else 0,
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
-            skip_tail_padding=stream_select and not full_row_consumer,
+            skip_tail_padding=True,
             page_stride=page_stride,
+            **({"block_maxima": select_block} if maxima else {}),
         )
         return scheduling_group.tag(scores, group)
 
@@ -350,12 +546,40 @@ def _select_topk_indices(
         return jax.tree.map(lambda x: x[:tokens], output)
 
     if not stream_select or chunk_rows > rows or padded != tokens:
-        return select_serial()
+        return done(select_serial())
 
     def select(tile, scores, group):
         row_lengths = jax.lax.dynamic_slice_in_dim(
             inputs[2], tile * chunk_rows, chunk_rows
         )
+        if folded_select:
+            scores, maxima = scores
+            selected = block_topk_maxima.block_topk(
+                scores,
+                row_lengths,
+                k=topk,
+                block_size=2 * select_block,
+                maxima=maxima,
+                maxima_block=select_block,
+                scheduling_group_id=group,
+            )
+            assert blocks is not None and blocks.rows_from_maxima is not None
+            return selected, blocks.rows_from_maxima(
+                scores, maxima, row_lengths, scheduling_group_id=group
+            )
+        if given_select:
+            scores, maxima = scores
+            # One SparseCore pass ranks the scorer's maxima for both outputs.
+            return block_topk_maxima.block_topk(
+                scores,
+                row_lengths,
+                k=topk,
+                block_size=select_block,
+                top_blocks=blocks.count if with_blocks else 0,
+                force_last_block=with_blocks and blocks.force_last_block,
+                maxima=maxima,
+                scheduling_group_id=group,
+            )
         if block_select:
             # One SparseCore pass ranks the block maxima for both outputs.
             return block_topk.block_topk(
@@ -389,7 +613,12 @@ def _select_topk_indices(
             padded // chunk_rows,
             lambda tile: tile * chunk_rows,
             lambda start, group: score(
-                start, chunk_rows, inputs, pipelined=True, group=group
+                start,
+                chunk_rows,
+                inputs,
+                pipelined=True,
+                group=group,
+                maxima=given_select or folded_select,
             ),
             select,
             write,
@@ -407,7 +636,18 @@ def _select_topk_indices(
         selected = jnp.where(short, visible, selected)
         return (selected, top_blocks) if with_blocks else selected
 
-    return select_pipelined()
+    ascending = block_select or given_select or folded_select
+    skip_stream = stream_skips_compact(
+        compact,
+        stream_select,
+        ascending,
+        tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get(),
+        tokens >= STREAM_NO_COMPACT_MIN_ROWS,
+    )
+    if tpu_envs.SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT.get() and compact:
+        _log_stream_no_compact(tokens, capacity, skip_stream)
+    pipelined_compact = ascending or skip_stream
+    return done(select_pipelined(), pipelined_compact)
 
 
 def select_topk_indices(
@@ -425,11 +665,16 @@ def select_topk_indices(
     *,
     query_start_loc: jax.Array | None = None,
     page_stride: int | None = None,
+    compact: bool = False,
 ):
     """Select exact FP8 scores with a bounded, overlapped prefill working set.
 
     Rows must group each request's queries contiguously in ascending request
-    order, with padding rows (``requests == -1``) trailing.
+    order, with padding rows (``requests == -1``) trailing (or in-place holes
+    whose lengths are 0).
+
+    ``compact``: return selected ids valid-ascending then -1 (``compact_ids``).
+    The pipelined block top-k paths already return that order and skip the sort.
 
     Returns int32 [tokens, min(topk, score_width)] key IDs, -1 padded; with
     ``blocks``, also each row's int32 [tokens, blocks.count] top block IDs.
@@ -449,7 +694,7 @@ def select_topk_indices(
     width = paged_mqa_key_tile(score_width, page_size, PACKED_FP8_MQA_CONFIG.key_tile)
     capacity = (score_width + width - 1) // width * width
     chunk = max(
-        PACKED_FP8_MQA_CONFIG.query_tile,
+        _prefill_query_tile(),
         _INDEX_UNTILED_SCORE_ELEMENTS // max(capacity, 1),
     )
     if (
@@ -459,6 +704,7 @@ def select_topk_indices(
         or blocks is not None
         or not unordered
         or topk > width
+        or get_tpu_info_or_none() is None
     ):
         return _select_topk_indices(
             *arguments,
@@ -466,6 +712,7 @@ def select_topk_indices(
             blocks,
             query_start_loc=query_start_loc,
             page_stride=page_stride,
+            compact=compact,
         )
 
     # Preserve score-buffer row boundaries for both widths. Only contexts
@@ -480,6 +727,7 @@ def select_topk_indices(
             query_start_loc=query_start_loc,
             prefill_chunk_rows=chunk,
             page_stride=page_stride,
+            compact=compact,
         ),
         lambda: _select_topk_indices(
             *arguments,
@@ -487,5 +735,6 @@ def select_topk_indices(
             query_start_loc=query_start_loc,
             prefill_chunk_rows=chunk,
             page_stride=page_stride,
+            compact=compact,
         ),
     )

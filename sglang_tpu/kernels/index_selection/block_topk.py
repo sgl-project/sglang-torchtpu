@@ -32,6 +32,7 @@ from sglang_tpu.kernels.index_selection.streaming_topk import (
     RADIX_MASK,
     ordered_bits,
 )
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 class Radix:
@@ -196,7 +197,9 @@ def _plan(rows, width, block_width, k, blocks, block_size):
 
 def is_supported(rows: int, width: int, k: int, block_size: int) -> bool:
     """Lane-aligned shapes whose block maxima fit SparseCore VMEM."""
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return False
     sc = info.sparse_core
     if sc is None or rows < 1 or block_size < 1 or sc.num_lanes % block_size:
         return False
@@ -244,7 +247,9 @@ def block_topk(
         or top_blocks % lanes
     ):
         raise ValueError("Unsupported block top-k shapes or dtypes")
-    blocks = default_blocks(k, lanes, forced=force_last_block)
+    # Always one lane group past k blocks: with exactly k blocks, rows can lose
+    # one key equal to the k-th value (iid scores, no ties needed).
+    blocks = default_blocks(k, lanes)
     candidates = blocks * block_size
     block_width = pl.cdiv(pl.cdiv(width, block_size), alignment) * alignment
     lengths = jnp.clip(lengths.astype(jnp.int32), 0, width)

@@ -23,6 +23,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels import scheduling_group
+from sglang_tpu.pallas_export import get_tpu_info_or_none
 
 
 @dataclass(frozen=True)
@@ -33,9 +34,12 @@ class StreamingTopKConfig:
 
 
 # (generation, score width, topk): measured scan, bootstrap and output sorting.
+# 512K / 1M (v7x microbenchmark): 1.36-1.40x over the default at 48/96/128 x 1M
+# and 256 x 512K; 65536: 1.18-1.32x at 48..256 rows. Ids set-equal (unordered
+# consumers re-sort).
 STREAMING_TOPK_CONFIG = {
     (7, width, 512): StreamingTopKConfig(4, 8, True)
-    for width in (16384, 32768, 49408, 98816)
+    for width in (16384, 32768, 49408, 65536, 98816, 1 << 19, 1 << 20)
 }
 
 
@@ -137,7 +141,9 @@ def is_supported(
     """Check lane alignment and the minimum per-subcore scratch footprint."""
     if not 0 < k <= width:
         return False
-    info = pltpu.get_tpu_info()
+    info = get_tpu_info_or_none()
+    if info is None:
+        return False
     sc = info.sparse_core
     if sc is None or any(
         value <= 0 or value % sc.num_lanes
