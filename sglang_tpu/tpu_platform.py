@@ -1376,7 +1376,7 @@ class TpuSRTPlatform(SRTPlatform):
         )
         apply_decode_cp_sparse_core_override(
             dcp_size=cfg.dcp_size,
-            use_spmd_compile=bool(cfg.use_spmd_compile),
+            use_spmd_compile=bool(getattr(cfg, "use_spmd_compile", False)),
         )
 
         if cfg.dtype is None or cfg.dtype == "auto":
