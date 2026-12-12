@@ -734,10 +734,10 @@ class GroupCoordinator:
                 torch.distributed.all_reduce(input_, group=self.device_group)
             return input_
 
-        if not platforms.current_platform.capabilities.traces_raw_collectives:
-            # Raw torch.distributed.all_reduce lowers to
-            # _c10d_functional.all_reduce, which Dynamo cannot trace under
-            # torch.compile at tp>1; the registered custom op is traceable.
+        if platforms.current_platform.capabilities.all_reduce_via_registered_op:
+            # On such a device (e.g. TPU) a raw torch.distributed.all_reduce
+            # lowers to _c10d_functional.all_reduce, which Dynamo cannot trace
+            # under torch.compile at tp>1; the registered custom op is traceable.
             inplace_all_reduce(input_, group_name=self.unique_name)
             return input_
 

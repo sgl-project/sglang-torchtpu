@@ -247,7 +247,7 @@ class TestCollectiveCapabilities(CustomTestCase):
         coordinator.world_size = 2
         coordinator.unique_name = "test-group"
         value = SimpleNamespace(is_cpu=False)
-        platform = _platform(traces_raw_collectives=False)
+        platform = _platform(all_reduce_via_registered_op=True)
         with (
             patch.object(platforms, "_current_platform", platform),
             patch.object(parallel_state, "inplace_all_reduce") as reduce,

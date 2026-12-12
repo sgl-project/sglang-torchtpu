@@ -84,8 +84,10 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     rank_uniform_graphs: bool = False
     # Device tensors can be sent point-to-point without a host copy.
     device_p2p: bool = True
-    # Dynamo can trace raw torch.distributed (c10d functional) collectives.
-    traces_raw_collectives: bool = True
+    # all_reduce goes straight to the registered in-place custom op, ahead of
+    # every device communicator and fast path: Dynamo cannot trace a raw
+    # torch.distributed (c10d functional) all-reduce on the device (e.g. TPU).
+    all_reduce_via_registered_op: bool = False
     # maybe_compile leaves free-standing tensor helpers eager instead of
     # torch.compile-ing them.
     eager_helpers: bool = False

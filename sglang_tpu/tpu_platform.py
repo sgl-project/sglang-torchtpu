@@ -1264,7 +1264,7 @@ class TpuSRTPlatform(SRTPlatform):
         uniform_dp_padding=True,
         rank_uniform_graphs=True,
         device_p2p=False,
-        traces_raw_collectives=False,
+        all_reduce_via_registered_op=True,
         # Every maybe_compile site was @torch.compile(dynamic=True,
         # disable=... _is_tpu): torch_tpu has no dynamic-shape compile, and
         # inside a compiled model graph a helper is traced inline anyway.
