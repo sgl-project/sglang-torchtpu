@@ -10,6 +10,7 @@ local position resolves through it exactly as an unsharded position would.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -310,8 +311,8 @@ def sparse_mla_attention_dcp(
 
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
-    chunk = min(gather_chunk_tokens, max(64, num_tokens))
-    use_trimmed = 0 < owned_width < width and num_tokens % chunk == 0
+    chunk = math.gcd(gather_chunk_tokens, num_tokens)
+    use_trimmed = 0 < owned_width < width and chunk > 0 and num_tokens % chunk == 0
     out_width = -(-width // owned_width) * owned_width if use_trimmed else width
     if dcp_topk_compact_tc_supported(
         (num_tokens, width),
