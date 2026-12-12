@@ -1353,6 +1353,134 @@ def test_xor1_nan_poisoned_scratch_interpret_parity():
             np.testing.assert_array_equal(out_u16[r], ref_u16)
 
 
+def test_xor1_eager_pipe_and_dst_hbm_race_0ulp():
+    """Verify eager None-owner + per-slab pipelined xy/xyz xor1 AG & dst_hbm alias are race-free 0-ULP."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import (
+        emit_xor1_ag_phases,
+        xor1_bridge_all_gather,
+    )
+
+    devs = jax.devices()
+    assert len(devs) >= 16, f"Requires >=16 JAX devices, got {len(devs)}"
+
+    orig_pc = pl.pallas_call
+
+    def _nan_interp(*args, **kwargs):
+        kwargs["interpret"] = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        return orig_pc(*args, **kwargs)
+
+    rng = np.random.default_rng(7077)
+    for tp_d, rows, cols in ((8, 64, 128), (16, 48, 128)):
+        mesh = Mesh(np.array(devs[:tp_d]), ("model",))
+        x_np = rng.integers(0, 255, size=(tp_d, rows, cols), dtype=np.uint8)
+        x_j = jax.device_put(
+            jnp.asarray(x_np, dtype=jnp.uint8),
+            NamedSharding(mesh, P("model", None, None)),
+        )
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+            mock.patch.object(pl, "pallas_call", _nan_interp),
+        ):
+            # 1) dst_hbm alias (row offset != 0) with xy_torus (tp=8) / xyz_torus pipe_xyz=True (tp=16)
+            def _aliased(s):
+                dst = jnp.zeros((tp_d, rows * 2, cols), dtype=jnp.uint8)
+                dst = xor1_bridge_all_gather(
+                    s[0],
+                    axis_name="model",
+                    tiled=False,
+                    xy_torus=True,
+                    dst_hbm=dst,
+                    dst_row_offset=rows,
+                )
+                return dst[None, :, rows : rows * 2, :]
+
+            out_a = np.asarray(
+                jax.jit(
+                    jax.shard_map(
+                        _aliased,
+                        mesh=mesh,
+                        in_specs=(P("model", None, None),),
+                        out_specs=P("model", None, None, None),
+                        check_vma=False,
+                    )
+                )(x_j)
+            )
+            for r in range(tp_d):
+                np.testing.assert_array_equal(out_a[r], x_np)
+
+            # 2) Direct phased emit_xor1_ag_phases call (mimics kernel_a1 next_ag_in step phasing)
+            def _phased(s):
+                if tp_d == 8:
+                    kind, part_rows, n_inter, n_d2d = "xy", (rows // 2,), 6, 7
+                else:
+                    r0 = rows // 3
+                    kind, part_rows, n_inter, n_d2d = "xyz", (r0, r0, rows - 2 * r0), 21, 10
+
+                def _k(x_ref, o_ref, lsem, issem, irsem, dssem, drsem):
+                    for ph in emit_xor1_ag_phases(
+                        x_ref,
+                        o_ref,
+                        lsem,
+                        issem,
+                        irsem,
+                        dssem,
+                        drsem,
+                        axis_name="model",
+                        tp_size=tp_d,
+                        kind=kind,
+                        part_rows=part_rows,
+                    ):
+                        ph()
+
+                hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+                return pl.pallas_call(
+                    _k,
+                    out_shape=jax.ShapeDtypeStruct((tp_d, rows, cols), jnp.uint8),
+                    grid_spec=pltpu.PrefetchScalarGridSpec(
+                        num_scalar_prefetch=0,
+                        grid=(1,),
+                        in_specs=(hbm,),
+                        out_specs=hbm,
+                        scratch_shapes=(
+                            pltpu.SemaphoreType.DMA((1,)),
+                            pltpu.SemaphoreType.DMA((n_inter,)),
+                            pltpu.SemaphoreType.DMA((n_inter,)),
+                            pltpu.SemaphoreType.DMA((n_d2d,)),
+                            pltpu.SemaphoreType.DMA((n_d2d,)),
+                        ),
+                    ),
+                    compiler_params=pltpu.CompilerParams(
+                        collective_id=17, disable_bounds_checks=True
+                    ),
+                )(s)[None]
+
+            out_p = np.asarray(
+                jax.jit(
+                    jax.shard_map(
+                        _phased,
+                        mesh=mesh,
+                        in_specs=(P("model", None, None),),
+                        out_specs=P("model", None, None, None),
+                        check_vma=False,
+                    )
+                )(x_j)
+            )
+            for r in range(tp_d):
+                np.testing.assert_array_equal(out_p[r], x_np)
+
+
 def test_muse_nan_trap_optin_stage_and_pad_isolation():
     """Verify SGLANG_TPU_MUSE_NAN_TRAP is default-OFF (0-cost), ignores pad NaNs, and traps real-token NaNs."""
     import types
