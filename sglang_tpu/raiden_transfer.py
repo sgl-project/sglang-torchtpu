@@ -163,6 +163,9 @@ class RaidenKVTransfer:
         self.layer_num = len(tensors)
         self._device_tensors = [[t] for t in tensors]
         self._host_transfers: dict[str, HostTransferStatus | None] = {}
+        # Registered reads the caller stopped waiting for (withdraw_read),
+        # until raiden reports them settled.
+        self._withdrawn: set[str] = set()
         self._host_control_port = 0
         if not tensors:
             # A pipeline stage with zero full-attention (and draft) layers has
@@ -273,7 +276,7 @@ class RaidenKVTransfer:
             raise RuntimeError(
                 "Raiden host transfer requires at least one registered tensor"
             )
-        if req_id in self._host_transfers:
+        if req_id in self._host_transfers or req_id in self._withdrawn:
             raise ValueError(f"Raiden transfer request already tracked: {req_id}")
         self._mgr.register_read(req_id, uuid, list(block_ids), source="host")
         # Another request's poll may have cached this registration's report
@@ -321,6 +324,15 @@ class RaidenKVTransfer:
                 statuses, (reports.sent, reports.received, reports.failed)
             ):
                 for transfer in transfers:
+                    if transfer.req_id in self._withdrawn:
+                        self._withdrawn.discard(transfer.req_id)
+                        if status != "failed":
+                            logger.warning(
+                                "Raiden host transfer %s was read by the peer "
+                                "after it was withdrawn",
+                                transfer.req_id,
+                            )
+                        continue
                     self._host_transfers[transfer.req_id] = status
                     if status == "failed":
                         logger.warning(
@@ -331,6 +343,13 @@ class RaidenKVTransfer:
                             transfer.reason,
                         )
         return self._host_transfers[req_id]
+
+    def withdraw_read(self, req_id: str) -> None:
+        """Stop tracking a registered read the peer will never start. Raiden
+        cannot cancel the registration, so it expires at its deadline; that
+        report is dropped then instead of logged as a failed transfer."""
+        if self._host_transfers.pop(req_id) is None:
+            self._withdrawn.add(req_id)
 
     def forget_transfer(self, req_id: str) -> None:
         """Drop bookkeeping only after the native session has drained."""

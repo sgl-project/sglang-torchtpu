@@ -1172,6 +1172,7 @@ class TestRaidenChunkedTransfer(CustomTestCase):
         mgr._timeout_s = 120.0
         mgr._aborted = {}
         mgr._send_reads = {}
+        mgr._superseded_sender_reads = set()
         mgr.failure_records = {}
         mgr.failure_lock = threading.Lock()
         mgr.request_status = {}
@@ -2820,6 +2821,7 @@ class TestDecodeRadixPullRegistration(CustomTestCase):
         mgr._announce_lock = threading.Lock()
         mgr._aborted = {}
         mgr._send_reads = {}
+        mgr._superseded_sender_reads = set()
         mgr._prefill.send_blocks = {self.ROOM: list(self.BLOCKS)}
         mgr._prefill.send_aux = {self.ROOM: b"aux"}
         mgr._prefill.decode_addr = {self.ROOM: ("127.0.0.1", 31002)}

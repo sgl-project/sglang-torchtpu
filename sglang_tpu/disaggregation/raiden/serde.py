@@ -49,6 +49,9 @@ class MessageTag(bytes, enum.Enum):
     # in RAM. PULL_REQ names the pages the decode offers.
     PREFIX_PULL = b"RAIDEN_PREFIX_PULL"  # prefill -> decode: register this page range
     PREFIX_READY = b"RAIDEN_PREFIX_READY"  # decode -> prefill: registered, pull now
+    # prefill -> decode: no read will start, release the registration. A decode
+    # from before it drops the unknown tag; its registration then expires.
+    PREFIX_DROP = b"RAIDEN_PREFIX_DROP"
 
     # Victim push: the prefill hands a session it is about to evict to the decode
     # that served it (decode_dram_offload/prefill_dram_victim_pusher.py).
@@ -141,6 +144,19 @@ class PrefixReady(WireMessage, omit_defaults=True):
         require_non_negative(self.room, "room")
         require_non_negative(self.uuid, "uuid")
         require_non_negative(self.swa_uuid, "swa_uuid")
+
+
+class PrefixDrop(WireMessage):
+    """The prefill gave up a recall after the decode registered its pages:
+    it starts no read of the window pages, nor of the full pages with
+    ``full`` (False when that read already started)."""
+
+    TAG: ClassVar[bytes] = MessageTag.PREFIX_DROP
+    room: int
+    full: bool
+
+    def __post_init__(self) -> None:
+        require_non_negative(self.room, "room")
 
 
 class VictimPush(WireMessage, omit_defaults=True):

@@ -67,6 +67,7 @@ def _bare_manager(mode):
     mgr._engine = Mock()
     mgr._swa_engine = None
     mgr._send_reads = {}
+    mgr._superseded_sender_reads = set()
     mgr.chunked_transfer = False
     mgr._transfer_parallelism = 4
     return mgr

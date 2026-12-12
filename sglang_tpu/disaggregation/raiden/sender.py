@@ -155,6 +155,9 @@ class RaidenSenderMixin:
         untouched; a room this rank does not know yet is tombstoned, so an
         abort that outruns the pull request (they travel on different
         sockets) or the sender's creation still wins.
+
+        The room's registered reads stop holding its pages here rather than
+        at raiden's deadline (see _supersede_sender_reads_locked).
         """
         try:
             _, room_frame, *_ = msg
@@ -176,6 +179,7 @@ class RaidenSenderMixin:
             if status == KVPoll.Success:
                 return
             self._mark_aborted_locked(room)
+            self._supersede_sender_reads_locked(room)
             if status is None:
                 return
             self._fail_room_unless_failed_locked(
@@ -381,6 +385,10 @@ class RaidenSenderMixin:
                     window.chunk_offset : window.chunk_offset + window.length
                 ]
                 index = self._prefill.chunk_seq.get(room, 0)
+                # Raiden reports a read by its id alone, and still owes one for
+                # each unread chunk of an earlier use of this room.
+                while f"{room}#{index}" in self._superseded_sender_reads:
+                    index += 1
                 self._prefill.chunk_seq[room] = index + 1
                 # Independent prefills share a decoder's native UUID map.
                 # Zero means no transfer; reshard RPCs require signed int64.
@@ -391,9 +399,9 @@ class RaidenSenderMixin:
                 room, self._ensure_engine(), req_id, uuid, block_ids
             )
             with self._state_lock:
-                # Registration may block while an abort seals the room. Keep
-                # the native lease, but never publish a fresh pull after the
-                # tombstone is visible.
+                # Registration may block while an abort seals the room: never
+                # publish a pull for it then. A decode ABORT leaves this read no
+                # lease; a local abort keeps it until raiden settles the read.
                 if room in self._aborted:
                     return
             payload = Chunk(
@@ -586,9 +594,10 @@ class RaidenSenderMixin:
         consumer may not pull them until later, so the lease starts before
         the potentially blocking registration and ends when poll_stats
         reports the request id settled: raiden expires a read nobody pulls at
-        its own deadline and reports it, so no second timer runs here. The
-        one exception is an unread chunk lease of a room whose closing read
-        has settled, which ends early (see _settle_sender_reads_locked). A
+        its own deadline and reports it, so no second timer runs here. Two
+        cases end early: an unread chunk lease of a room whose closing read
+        has settled (see _settle_sender_reads_locked), and every lease of a
+        room the decode aborted (see _supersede_sender_reads_locked). A
         false return means raiden accepted no work, so no lease is left
         behind; a registration failure fails the room.
         """
@@ -623,12 +632,29 @@ class RaidenSenderMixin:
         )
 
     def _discard_sender_read_locked(self, room: int, req_id: str) -> None:
+        # Raiden took no work for it, so it will never report the id.
+        self._superseded_sender_reads.discard(req_id)
         reads = self._send_reads.get(room)
         if reads is None:
             return
         reads.discard(req_id)
         if not reads:
             self._send_reads.pop(room, None)
+
+    def _supersede_sender_reads_locked(self, room: int) -> None:
+        """Drop the room's unsettled read leases after the decode aborted it.
+
+        The decode sends ABORT only once it will not use the room's KV (it
+        has failed the room for good, or already received all of it), so it
+        never uses what a read of these pages returns, even one already in
+        flight; and a read leaves the pages unchanged.
+        Raiden cannot cancel the reads: _drain_engine absorbs each expiry or
+        late completion it reports instead of failing or finishing the room.
+        """
+        reads = self._send_reads.pop(room, set())
+        self._superseded_sender_reads.update(
+            reads - self._completed_send - self._native_failed
+        )
 
     def _settle_sender_reads_locked(self) -> None:
         settled = self._completed_send | self._native_failed
@@ -660,9 +686,10 @@ class RaidenSenderMixin:
         While any holds, the pages must not be handed back -- the transfer
         would read them under their next owner. A read the decode never
         comes for is expired by raiden at its own deadline and settles
-        through poll_stats like any other, except an unread chunk read of a
-        room whose closing read has settled: the decode will never pull it,
-        so it stops counting then (see _settle_sender_reads_locked).
+        through poll_stats like any other, except where the decode will
+        never pull the read: an unread chunk read of a room whose closing
+        read has settled (see _settle_sender_reads_locked), and any read of
+        a room the decode aborted (see _supersede_sender_reads_locked).
         """
         if self._pipeline is not None:
             return self._pipeline.active(room)
