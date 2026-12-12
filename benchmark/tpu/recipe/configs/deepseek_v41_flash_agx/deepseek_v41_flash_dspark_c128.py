@@ -126,13 +126,12 @@ for _key in (
 ):
     CONFIG["runtime_env"][_key] = "1"
 # c128 additions, step 3: FP8 vocab + Markov heads (BF16 head dropped, which frees HBM for the KV pool; lossy),
-# Markov live rows, and in-batch prefix trim.
+# and Markov live rows. (Core trims the in-batch prefix check itself.)
 for _key in (
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8",
     "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS",
 ):
     CONFIG["runtime_env"][_key] = "1"
-CONFIG["runtime_env"]["SGLANG_TPU_INBATCH_PREFIX_TRIM"] = "2"
 # c128 additions, step 4: held priority-pass matches (SPF passes reuse the held match instead of re-walking the
 # waiting prompts in the Rust tree core) and fused qb_rope at the 48-row bucket (not bitwise).
 # (Held priority-pass matches: in the universal SPF-coupled set.)

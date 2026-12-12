@@ -159,13 +159,13 @@ CONFIG["runtime_env"].update(
     }
 )
 
-# c256 additions, step 6: QB_ROPE_MID_ROWS_EXACT, FP8 vocab head, Markov live rows and in-batch prefix trim.
+# c256 additions, step 6: QB_ROPE_MID_ROWS_EXACT, FP8 vocab head and Markov live rows
+# (core trims the in-batch prefix check itself).
 # The draft's Markov head keeps scoring against the BF16 vocab slice.
 CONFIG["runtime_env"].update(
     {
         "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8": "1",
         "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS": "1",
-        "SGLANG_TPU_INBATCH_PREFIX_TRIM": "2",
     }
 )
 # Synchronous KV-fence draft-tail D2H (SGLANG_TPU_SYNC_DRAFT_TAIL_D2H): a failed non_blocking

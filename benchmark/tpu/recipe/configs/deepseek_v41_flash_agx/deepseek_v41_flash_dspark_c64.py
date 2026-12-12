@@ -131,15 +131,14 @@ for _key in (
 ):
     CONFIG["runtime_env"][_key] = "1"
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS"] = "96"
-# c64 additions, step 3: held priority-pass matches, FP8 vocab + Markov heads (BF16 head dropped), in-batch prefix
-# trim, and fused qb_rope at the 48-row bucket (not bitwise).
+# c64 additions, step 3: held priority-pass matches, FP8 vocab + Markov heads (BF16 head dropped), and fused
+# qb_rope at the 48-row bucket (not bitwise). (Core trims the in-batch prefix check itself.)
 # (Held priority-pass matches: in the universal SPF-coupled set.)
 for _key in (
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8",
     "SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48",
 ):
     CONFIG["runtime_env"][_key] = "1"
-CONFIG["runtime_env"]["SGLANG_TPU_INBATCH_PREFIX_TRIM"] = "2"
 # c64 additions, step 4: c128's exact device keys and its scheduling route. Device keys are bitwise or
 # same-selection; mixed chunk and raw chunk billing stay off, so RELAY_PAD and EAGER_INT32_INPUTS stay on.
 for _key in (

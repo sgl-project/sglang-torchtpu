@@ -147,7 +147,6 @@ from sglang_tpu.hooks.twolevel_allreduce import (
 from sglang_tpu.hooks.twolevel_allreduce import (
     row_parallel_linear_forward as twolevel_row_parallel_linear_forward,
 )
-from sglang_tpu.inbatch_prefix_trim import hook_specs as inbatch_prefix_trim_hooks
 from sglang_tpu.kv_pool_host import register_unified_hicache_strategy
 from sglang_tpu.models.deepseek_v41.hooks import hook_specs as dsv41_hooks
 from sglang_tpu.models.deepseek_v41.parallel_prompt_encode import (
@@ -576,7 +575,6 @@ HOOKS.extend(padded_logits_sampling_hooks())
 HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(replay_chunk_fit_hooks())
-HOOKS.extend(inbatch_prefix_trim_hooks())
 # DP routing by pending uncached prompt tokens (pass-through unless
 # SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN > 0).
 HOOKS.extend(dp_prompt_backlog_hooks())

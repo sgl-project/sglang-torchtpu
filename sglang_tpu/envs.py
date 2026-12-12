@@ -73,11 +73,6 @@ class TpuEnvs:
     # draft model but reads only the KV projections; released weight
     # placeholders (0-size) otherwise cost an eager view per launch.
     SGLANG_TPU_DFLASH_KV_APPENDER_PRUNE_INPUTS = EnvBool(False)
-    # SchedulePolicy's in-batch prefix check (inbatch_prefix_trim.py): 1 times it
-    # (a per-scheduler log line), 2 also cuts its keys to the deprioritize
-    # threshold (same deprioritized set, O(threshold) instead of O(prompt)).
-    # 0 is off.
-    SGLANG_TPU_INBATCH_PREFIX_TRIM = EnvInt(0)
     # Host heap (see host_heap_trim.py)
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
