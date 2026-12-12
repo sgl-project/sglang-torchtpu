@@ -930,14 +930,97 @@ def fp8_lm_head_xla_jax(
 # =============================================================================
 # 2. Single-Kernel Fused `FP8 LM_HEAD + 128-Lane Online Argmax + 1-Hop VMEM AG`
 # =============================================================================
-def _fp8_lm_head_argmax_kernel(
+def fp8_lm_head_argmax_pack_rows(b_pad: int) -> int:
+    """Return packed output row count ``(pack_rows, 128)`` for ``b_pad`` tokens."""
+    return (b_pad // 128) * 8 if b_pad >= 128 else 8
+
+
+def fp8_lm_head_argmax_scratch_shapes(
+    *,
+    b_pad: int,
+    h: int,
+    vp: int,
+    world_size: int,
+    tn: int = 1024,
+    include_scale_vmem: bool = False,
+):
+    """Return ``(eff_tn, bm_mxu, use_vreg_carry, vmem_shapes, sem_shapes)`` for fused callers."""
+    from jax import numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+
+    if vp % 512 != 0:
+        raise ValueError(f"Expected vp divisible by 512, got {vp}")
+    if world_size not in SUPPORTED_WORLD_SIZES:
+        raise ValueError(f"Unsupported world_size={world_size}")
+    bm_mxu = 256 if b_pad == 512 else (b_pad if b_pad in (256, 384) else min(b_pad, 128))
+    eff_tn = _choose_eff_tn_with_tail512(
+        vp, tn, allow_tail512=True, allow_any_tail512_mult=(tn >= 2048)
+    )
+    use_vreg_carry = (bm_mxu <= 64 and b_pad == bm_mxu)
+    pack_rows = fp8_lm_head_argmax_pack_rows(b_pad)
+    vmem = pltpu.VMEM
+    sem = pltpu.SemaphoreType.DMA
+    vmem_shapes = [
+        vmem((2, h, eff_tn), jnp.float8_e4m3fn),
+        vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.float32),
+        vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.int32),
+        vmem((128, 8), jnp.float32),
+        vmem((128, 8), jnp.int32),
+        vmem((pack_rows, 128), jnp.float32),
+        vmem((pack_rows, 128), jnp.int32),
+        vmem((world_size, pack_rows, 128), jnp.float32),
+        vmem((world_size, pack_rows, 128), jnp.int32),
+    ]
+    if include_scale_vmem:
+        vmem_shapes.append(vmem((1, vp), jnp.float32))
+    sem_shapes = [
+        sem((2,)),
+        sem((2 * (world_size - 1),)),
+        sem,
+        sem,
+    ]
+    if include_scale_vmem:
+        sem_shapes.append(sem)
+    return eff_tn, bm_mxu, use_vreg_carry, vmem_shapes, sem_shapes
+
+
+def prestart_fp8_lm_head_w_dma(
+    w8k_hbm,
+    w_buf,
+    w_sem,
+    *,
+    tn: int,
+    vp: int,
+    scale_hbm_ref=None,
+    scale_vmem_ref=None,
+    scale_sem=None,
+) -> None:
+    """Kick off initial FP8 ``lm_head`` weight tile (+ optional scale) DMAs for overlap."""
+    n_full_tiles = vp // tn
+    tail_cols = vp % tn
+    _, _prefetch_initial, _ = _make_fp8_w_dma(
+        w8k_hbm,
+        w_buf,
+        w_sem,
+        tn=tn,
+        n_full_tiles=n_full_tiles,
+        has_tail_512=(tail_cols == 512),
+        tail_cols=tail_cols,
+    )
+    _prefetch_initial()
+    if scale_hbm_ref is not None and scale_vmem_ref is not None and scale_sem is not None:
+        from jax.experimental.pallas import tpu as pltpu
+
+        pltpu.make_async_copy(scale_hbm_ref, scale_vmem_ref, scale_sem).start()
+
+
+def run_fp8_lm_head_argmax_vmem_core(
     x_ref,
     w8k_hbm,
     scale_ref,
     out_val_ref,
     out_id_ref,
     w_buf,
-    tile_buf,
     best_val_buf,
     best_idx_buf,
     pack_tmp_v,
@@ -960,17 +1043,24 @@ def _fp8_lm_head_argmax_kernel(
     tn: int,
     bm_mxu: int,
     use_vreg_carry: bool = False,
+    prestarted_w_initial: bool = False,
+    scale_hbm_ref=None,
+    scale_sem=None,
+    prestarted_scale_dma: bool = False,
+    compact_imem: bool = False,
 ) -> None:
-    """Zero-spill fused FP8 LM head + 128-lane online exact argmax + 1-hop VMEM AG.
+    """In-kernel FP8 LM head + 128-lane online exact argmax + 1-hop VMEM AG.
 
-    Supports ``tn=1024`` + ``has_tail_512`` across all batches, computes ``1024``-col subtiles
-    directly without ``tile_buf`` staging, skips interior valid masks when
-    ``c_tile + cols_w <= org_count``, keeps ``(best_val, best_idx)`` in VREGs for ``B <= 64``,
-    and saturates TPU7x's ``256x256`` MXU at ``B=256`` (``bm_mxu=256, bm_v=64``).
+    Consumes a VMEM-resident replicated ``x_ref`` of shape ``(b_pad, H)`` (``bfloat16``),
+    eliminating the inter-kernel ``[B, H]`` HBM round-trip and launch prologue when fused
+    into ``kn_k62_fnorm``. When ``prestarted_w_initial=True``, assumes the caller already
+    invoked ``prestart_fp8_lm_head_w_dma`` (e.g. under layer 61's ``b1+MoE+b2`` or layer
+    60's ``RPAd``). Strictly 0-ULP identical to ``_fp8_lm_head_argmax_kernel``.
     """
     import jax.numpy as jnp
     from jax import lax
     from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
 
     b_pad, _ = x_ref.shape
     vp = w8k_hbm.shape[1]
@@ -1001,7 +1091,14 @@ def _fp8_lm_head_argmax_kernel(
         has_tail_512=has_tail_512,
         tail_cols=tail_cols,
     )
-    _prefetch_initial()
+    if not prestarted_w_initial:
+        _prefetch_initial()
+    if scale_hbm_ref is not None:
+        if scale_sem is None:
+            raise ValueError("scale_sem is required when scale_hbm_ref is provided")
+        if not prestarted_scale_dma:
+            pltpu.make_async_copy(scale_hbm_ref, scale_ref, scale_sem).start()
+        pltpu.make_async_copy(scale_ref, scale_ref, scale_sem).wait()
 
     vreg_bv_bi = None
     lane_iota = lax.broadcasted_iota(jnp.int32, (1, 128), 1)
@@ -1133,7 +1230,7 @@ def _fp8_lm_head_argmax_kernel(
                         best_idx_buf[rs_glob, :] = cur_i
                     return jnp.int32(0)
 
-                if n_m <= 4:
+                if (not compact_imem) and n_m <= 4:
                     for im in range(n_m):
                         _m_step(jnp.int32(im), jnp.int32(0))
                 else:
@@ -1189,6 +1286,67 @@ def _fp8_lm_head_argmax_kernel(
         vreg_bv_bi=vreg_bv_bi,
     )
 
+
+def _fp8_lm_head_argmax_kernel(
+    x_ref,
+    w8k_hbm,
+    scale_ref,
+    out_val_ref,
+    out_id_ref,
+    w_buf,
+    best_val_buf,
+    best_idx_buf,
+    pack_tmp_v,
+    pack_tmp_i,
+    send_val_buf,
+    send_id_buf,
+    recv_val_buf,
+    recv_id_buf,
+    w_sem,
+    ag_send_sem,
+    ag_val_recv_sem,
+    ag_id_recv_sem,
+    *,
+    world_size: int,
+    local_width: int,
+    org_vocab_size: int,
+    global_vocab_size: int,
+    org_vocab_padded_count: int,
+    logit_scale: float,
+    tn: int,
+    bm_mxu: int,
+    use_vreg_carry: bool = False,
+) -> None:
+    """Zero-spill fused FP8 LM head + 128-lane online exact argmax + 1-hop VMEM AG."""
+    run_fp8_lm_head_argmax_vmem_core(
+        x_ref,
+        w8k_hbm,
+        scale_ref,
+        out_val_ref,
+        out_id_ref,
+        w_buf,
+        best_val_buf,
+        best_idx_buf,
+        pack_tmp_v,
+        pack_tmp_i,
+        send_val_buf,
+        send_id_buf,
+        recv_val_buf,
+        recv_id_buf,
+        w_sem,
+        ag_send_sem,
+        ag_val_recv_sem,
+        ag_id_recv_sem,
+        world_size=world_size,
+        local_width=local_width,
+        org_vocab_size=org_vocab_size,
+        global_vocab_size=global_vocab_size,
+        org_vocab_padded_count=org_vocab_padded_count,
+        logit_scale=logit_scale,
+        tn=tn,
+        bm_mxu=bm_mxu,
+        use_vreg_carry=use_vreg_carry,
+    )
 
 def fp8_lm_head_argmax_jax(
     x,
@@ -1264,7 +1422,6 @@ def fp8_lm_head_argmax_jax(
         out_specs=(v_spec, v_spec),
         scratch_shapes=[
             vmem((2, h, eff_tn), w8k.dtype),
-            vmem((8, 128), jnp.float32),
             vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.float32),
             vmem((8, 128) if use_vreg_carry else (b_pad, 128), jnp.int32),
             vmem((128, 8), jnp.float32),

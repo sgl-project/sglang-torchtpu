@@ -3077,5 +3077,128 @@ class TestMuseFp8LmHead(unittest.TestCase):
                     self.assertEqual(int(getattr(comp_gm.memory_analysis(), "temp_size_in_bytes", -1)), 0, (ws, b_t, fa_t))
             jax.clear_caches()
 
+    def test_fp8_lm_head_argmax_vmem_core_helpers_and_parity(self):
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        from sglang_tpu.kernels import fp8_lm_head_fused as lmh
+
+        self.assertEqual(lmh.fp8_lm_head_argmax_pack_rows(64), 8)
+        self.assertEqual(lmh.fp8_lm_head_argmax_pack_rows(128), 8)
+        self.assertEqual(lmh.fp8_lm_head_argmax_pack_rows(384), 24)
+        self.assertEqual(lmh.fp8_lm_head_argmax_pack_rows(512), 32)
+
+        for b_pad, exp_vreg in ((64, True), (128, False), (384, False)):
+            eff_tn, bm_mxu, use_vreg, v0, s0 = lmh.fp8_lm_head_argmax_scratch_shapes(
+                b_pad=b_pad, h=128, vp=1024, world_size=8, tn=1024, include_scale_vmem=False
+            )
+            self.assertEqual(eff_tn, 1024)
+            self.assertEqual(use_vreg, exp_vreg)
+            self.assertEqual(len(v0), 9)
+            self.assertEqual(len(s0), 4)
+            _, _, _, v1, s1 = lmh.fp8_lm_head_argmax_scratch_shapes(
+                b_pad=b_pad, h=128, vp=1024, world_size=8, tn=1024, include_scale_vmem=True
+            )
+            self.assertEqual(len(v1), 10)
+            self.assertEqual(len(s1), 5)
+
+        devs = jax.devices()
+        self.assertGreaterEqual(len(devs), 8)
+        ws = 8
+        h = 128
+        lw = 1024
+        vp = 1024
+        mesh = Mesh(np.array(devs[:ws]), ("model",))
+        rng = np.random.default_rng(19)
+        w8 = jax.device_put(
+            jnp.asarray((rng.standard_normal((h, vp * ws)) * 0.1).astype(np.float32)).astype(jnp.float8_e4m3fn),
+            NamedSharding(mesh, P(None, "model")),
+        )
+        sc = jax.device_put(
+            jnp.asarray(rng.uniform(0.05, 0.2, size=(1, vp * ws)).astype(np.float32)),
+            NamedSharding(mesh, P(None, "model")),
+        )
+        interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
+
+        for b_pad, prefetch, compact in ((64, False, False), (64, True, True), (128, True, True)):
+            x = jax.device_put(
+                jnp.asarray(rng.standard_normal((b_pad, h)).astype(np.float32)).astype(jnp.bfloat16),
+                NamedSharding(mesh, P()),
+            )
+            eff_tn, bm_mxu, use_vreg, v_shapes, s_shapes = lmh.fp8_lm_head_argmax_scratch_shapes(
+                b_pad=b_pad, h=h, vp=vp, world_size=ws, tn=1024, include_scale_vmem=True
+            )
+            pack_rows = lmh.fp8_lm_head_argmax_pack_rows(b_pad)
+            v_sp = pl.BlockSpec(memory_space=pltpu.VMEM)
+            h_sp = pl.BlockSpec(memory_space=pltpu.HBM)
+
+            def _ref(xi, wi, si):
+                return lmh.fp8_lm_head_argmax_jax(
+                    xi, wi, si,
+                    world_size=ws, local_width=lw,
+                    org_vocab_size=lw * ws, global_vocab_size=lw * ws,
+                    org_vocab_padded_count=lw, logit_scale=0.5, tn=1024, fp8_act=False,
+                )
+
+            def _cand(xi, wi, si):
+                def _k(x_ref, w_hbm, sc_hbm, out_v, out_i, *sc_refs):
+                    vr = sc_refs[: len(v_shapes)]
+                    sr = sc_refs[len(v_shapes) :]
+                    w_buf, bv, bi, ptv, pti, sv, si_b, rv, ri_b, sc_vmem = vr
+                    w_sem, ag_s, ag_vr, ag_ir, sc_sem = sr
+                    if prefetch:
+                        lmh.prestart_fp8_lm_head_w_dma(
+                            w_hbm, w_buf, w_sem, tn=eff_tn, vp=vp,
+                            scale_hbm_ref=sc_hbm, scale_vmem_ref=sc_vmem, scale_sem=sc_sem,
+                        )
+                    lmh.run_fp8_lm_head_argmax_vmem_core(
+                        x_ref, w_hbm, sc_vmem, out_v, out_i,
+                        w_buf, bv, bi, ptv, pti, sv, si_b, rv, ri_b,
+                        w_sem, ag_s, ag_vr, ag_ir,
+                        world_size=ws, local_width=lw,
+                        org_vocab_size=lw * ws, global_vocab_size=lw * ws,
+                        org_vocab_padded_count=lw, logit_scale=0.5,
+                        tn=eff_tn, bm_mxu=bm_mxu, use_vreg_carry=use_vreg,
+                        prestarted_w_initial=prefetch,
+                        scale_hbm_ref=sc_hbm, scale_sem=sc_sem,
+                        prestarted_scale_dma=prefetch, compact_imem=compact,
+                    )
+
+                pv, pi = pl.pallas_call(
+                    _k,
+                    out_shape=(
+                        jax.ShapeDtypeStruct((pack_rows, 128), jnp.float32),
+                        jax.ShapeDtypeStruct((pack_rows, 128), jnp.int32),
+                    ),
+                    in_specs=[v_sp, h_sp, h_sp],
+                    out_specs=(v_sp, v_sp),
+                    scratch_shapes=[*v_shapes, *s_shapes],
+                    compiler_params=pltpu.CompilerParams(
+                        collective_id=701,
+                        disable_bounds_checks=True,
+                    ),
+                    interpret=interp,
+                )(xi, wi, si.reshape(1, vp).astype(jnp.float32))
+                return pv[0, :b_pad].reshape(b_pad, 1), pi[0, :b_pad].reshape(b_pad, 1)
+
+            _orig_pallas_call = pl.pallas_call
+
+            def _interp_pallas_call(*args, **kwargs):
+                kwargs.setdefault("interpret", interp)
+                return _orig_pallas_call(*args, **kwargs)
+
+            with mock.patch.object(pl, "pallas_call", _interp_pallas_call):
+                rv, ri = jax.jit(
+                    jax.shard_map(_ref, mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")), out_specs=(P(), P()), check_vma=False)
+                )(x, w8, sc)
+            cv, ci = jax.jit(
+                jax.shard_map(_cand, mesh=mesh, in_specs=(P(), P(None, "model"), P(None, "model")), out_specs=(P(), P()), check_vma=False)
+            )(x, w8, sc)
+            np.testing.assert_array_equal(np.asarray(rv.addressable_data(0)), np.asarray(cv.addressable_data(0)))
+            np.testing.assert_array_equal(np.asarray(ri.addressable_data(0)), np.asarray(ci.addressable_data(0)))
+
+
 if __name__ == "__main__":
     unittest.main()
