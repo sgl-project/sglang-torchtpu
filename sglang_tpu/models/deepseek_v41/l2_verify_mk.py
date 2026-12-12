@@ -446,10 +446,11 @@ def _forward_reason(model, segment, forward_batch, rows: int) -> Optional[str]:
     backend = get_attn_backend()
     if backend.decoder_stop_layer is not None and backend.decoder_stop_layer in inner:
         return "decoder_stop"
-    groups = {backend.gather_groups.get(i, (i, i))[0] for i in segment}
+    md = backend.get_or_create_metadata(forward_batch)
+    group_map = backend.gather_groups_for(md)
+    groups = {group_map.get(i, (i, i))[0] for i in segment}
     if len(groups) != 1 or min(groups) >= first:
         return f"gather_groups={sorted(groups)}"
-    md = backend.get_or_create_metadata(forward_batch)
     if md.swa_window_plan is not None:
         return "swa_window_plan"
     if md.positions.shape[0] != rows:
@@ -749,7 +750,7 @@ def _step_inputs(model, segment: tuple, forward_batch):
     backend = get_attn_backend()
     md = backend.get_or_create_metadata(forward_batch)
     backend._swa_metadata(md)
-    first, last = backend.gather_groups[segment[0]]
+    first, last = backend.gather_groups_for(md)[segment[0]]
     words, scales, counts = md.gathered_main[first]
     if segment[-1] >= last:
         md.gathered_main.pop(first)

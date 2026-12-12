@@ -519,7 +519,7 @@ class _Run:
         be.selection_width = RefCsa2.MAX_SELECTED
         be.decoder_replay = mode != "full"
         be.decoder_low_ratios = (1,)
-        be.gather_groups = {}
+        be.gather_groups = be.replay_gather_groups = {}
         self.backend = be
 
         model = object.__new__(DeepseekV4Model)

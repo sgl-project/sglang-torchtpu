@@ -3022,7 +3022,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         self.last_candidate_consumer = (
             {} if self.is_dspark_draft else self._last_candidate_consumers(config)
         )
-        # layer_id -> (group's first layer, group's last layer) of main-KV gathers.
+        # layer_id -> (group's first layer, group's last layer) of main-KV gathers,
+        # for every forward but a decoder-replay extend (gather_groups_for).
         self.gather_groups = (
             {}
             if self.is_dspark_draft
@@ -3046,8 +3047,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
         )
         from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
 
-        # First decoder-tail layer, as the model's late_layer_start.
-        self.decoder_low_ratios, self.gather_groups = _decoder_tail_sets(
+        # First decoder-tail layer, as the model's late_layer_start. The split
+        # groups serve decoder-replay extends only (gather_groups_for).
+        self.decoder_low_ratios, self.replay_gather_groups = _decoder_tail_sets(
             low_ratios=self.low_ratios,
             compress_ratios=config.compress_ratios,
             num_hidden_layers=config.num_hidden_layers,
@@ -3451,6 +3453,18 @@ class DSV41TPUAttnBackend(AttentionBackend):
         )
 
         return scheduled_decoder_rows(batch, folds=folds)
+
+    def gather_groups_for(
+        self, metadata: DSV41TPUForwardMetadata
+    ) -> Dict[int, Tuple[int, int]]:
+        """The main-KV gather groups of ``metadata``'s forward: the split groups for
+        a decoder-replay extend, the full groups for every other forward (verify,
+        decode), whose layers past the tail start run on the same rows."""
+        # Only a decoder-replay build sets tail_rows (0 for bucket 0); it is static
+        # pytree aux data, so a traced forward picks the same map as its build.
+        if metadata.tail_rows is not None:
+            return self.replay_gather_groups
+        return self.gather_groups
 
     def _uses_decoder_replay(self, forward_batch: ForwardBatch) -> bool:
         # MIXED (prefill + decode rows) is not served (validated at startup).
@@ -4160,7 +4174,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
         """Main-KV attention; a gather group's first layer gathers the selected
         records and keeps them for the group's later layers."""
         layer_id = layer.layer_id
-        first, last = self.gather_groups.get(layer_id, (layer_id, layer_id))
+        first, last = self.gather_groups_for(metadata).get(
+            layer_id, (layer_id, layer_id)
+        )
         # Decoder-replay tails take the extend tiling (ops.csa2.attention), which
         # keeps no gathered KV, so each tail layer gathers its own records.
         extend_tiling = metadata is self._decoder_tail
