@@ -18,7 +18,7 @@
 The fused EP MoE v2 kernel with the activation all-gather replaced by
 point-to-point pushes of each shard's routed rows: a SparseCore kernel pushes
 the first visit positions before the TensorCore kernel starts, and the
-TensorCore kernel pushes the rest with in-kernel remote DMAs. See layer.py.
+TensorCore kernel pushes the rest with in-kernel remote DMAs. See layer_k512.py.
 Callers go through `fused_ep_moe_v2`; `fused_ep_moe_push` is exported for the
 package's own tests.
 
@@ -30,7 +30,16 @@ client is created (test_fused_ep_moe_push.py sets the same):
     --xla_mosaic_unsafe_allow_multicore_remote_dma=true
 """
 
-from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer import fused_ep_moe_push
+from sglang_tpu.moe.pallas.fused_moe_v2.host import WeightFormat
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512 as _layer_k512
+
+
+def fused_ep_moe_push(*args, weight_format=WeightFormat.FP8, **kwargs):
+    """Push dispatch. Every format, K32Z included, runs layer_k512.py (decode
+    combine, pair kernels, one-hot scale slab): K32Z differs only in its
+    expert FFN."""
+    return _layer_k512.fused_ep_moe_push(*args, weight_format=weight_format, **kwargs)
+
 
 # The keyword arguments `fused_ep_moe_push` takes beyond v2's operands, which
 # `fused_ep_moe_v2(dispatch="push", push_options=...)` forwards. Everything
@@ -54,7 +63,20 @@ PUSH_OPTIONS = (
     "light_prepush",
     "single_barrier",
     "early_scale_scatter",
+    "split_exchange",
+    "onehot_scale_slab",
+    "pair_kernel",
+    "wide_pair_kernel",
+    "decode_combine",
+    "large_schedule_min_rows",
+    "decode_trims",
+    "decode_skip_rows",
     "fuse_metadata",
+    "shared_absmax_reuse",
+    "small_rung",
+    "small_rung_max_rows",
 )
+# K32Z builds take these options as K512 does, with no per-bucket settings of
+# their own (their FFN bodies loop as host.k32z_push_roll_plan chooses).
 
 __all__ = ["PUSH_OPTIONS", "fused_ep_moe_push"]

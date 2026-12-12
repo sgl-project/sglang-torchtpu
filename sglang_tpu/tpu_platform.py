@@ -1373,6 +1373,7 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.hooks.dsv4 import register_tpu_dsv4_resolution_hooks
         from sglang_tpu.kimi_k3 import static_fp8_parts
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import check_dsv41_fused_ep_env
         from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
         from sglang_tpu.qsa_dense import apply_dense_qsa_policy
@@ -1383,6 +1384,7 @@ class TpuSRTPlatform(SRTPlatform):
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
         check_fused_ep_env()
+        check_dsv41_fused_ep_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(

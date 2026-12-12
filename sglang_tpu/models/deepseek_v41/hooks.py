@@ -364,6 +364,37 @@ tpu_dsv41_dspark_prepare_markov_after_load (markov_shard.py)
   Upstream PR or issue: not filed.
   Remove when: core shards the Markov drafts under attention DP.
 
+prepare_tpu_dsv41_fused_ep
+  (registered only with SGLANG_TPU_DSV41_FUSED_EP=1, see fused_ep_hook_specs)
+  Why: the fused EP kernel (fused_ep_moe_v2) needs its own expert layout,
+       converted from the gmm_v2 FP4 expert tensors, which exist only after the
+       quant methods' process_weights_after_loading. The platform's
+       process_model_after_loading is only called from a model's
+       post_load_weights (Kimi-K3 today), which runs inside load_weights,
+       before DefaultModelLoader.postprocess_weights: too early.
+  How: AFTER DefaultModelLoader.postprocess_weights (after
+       prepare_model_for_fused_moe_decode, before precompile) converts the
+       eligible layers' experts, builds the op and sets mlp.dp_local_forward,
+       which NonCudaDecoderMixin._run_moe_ffn_dp_sync (deepseek_v4_platform_stage)
+       calls with this rank's rows. Bodies in
+       sglang_tpu.models.deepseek_v41.fused_ep_op.
+  Upstream PR or issue: not filed.
+  Remove when: the loader offers a platform step after quant-method weight
+       processing.
+prepare_tpu_dsv41_engram_columns
+  (registered only with SGLANG_TPU_DSV41_ENGRAM_COLUMN_PARALLEL=1, see
+  engram_columns_hook_specs)
+  Why: in a decode step every attention-DP rank streams the whole FP8 Engram
+       wkv weight for a few rows; the chip's two cores can split its columns.
+       The per-channel FP8 weight exists only after the quant methods' weight
+       processing (same timing problem as the fused EP layout).
+  How: AFTER DefaultModelLoader.postprocess_weights copies this rank's column
+       slice of each Engram wkv into buffers and re-classes the layer as
+       ColumnSplitWkv, whose forward runs the chip-pair op for at most 32 rows
+       per rank. Bodies in sglang_tpu.models.deepseek_v41.engram_columns.
+  Upstream PR or issue: not filed.
+  Remove when: core grows a column-parallel seam for replicated linears.
+
 mark_weights_loaded, refuse_direct_load, refuse_weight_reset
   (registered only with SGLANG_TPU_DSV41_BAKE_SMALL_CONSTANTS=1, see
   bake_small_constants_hook_specs)
@@ -1286,6 +1317,19 @@ def tpu_dsv41_flush_engram_before_prebuilt(original, manager, batch):
     return result
 
 
+def prepare_tpu_dsv41_fused_ep(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: convert the eligible V4.1
+    MoE layers' experts to the fused EP operands and set their
+    ``dp_local_forward``."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+            prepare_model_for_dsv41_fused_ep,
+        )
+
+        prepare_model_for_dsv41_fused_ep(model)
+    return result
+
+
 def fused_ep_hook_specs():
     """The fused EP hook, only when SGLANG_TPU_DSV41_FUSED_EP=1. Otherwise nothing
     is registered and the default path is untouched."""
@@ -1296,7 +1340,13 @@ def fused_ep_hook_specs():
         return []
     # Never raise here: load_plugins logs a plugin import error and drops all TPU
     # hooks. check_dsv41_fused_ep_env rejects a missing SGLANG_SHARED_EXPERT_TP1.
-    specs = []
+    specs = [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_fused_ep,
+            HookType.AFTER,
+        ),
+    ]
     if tpu_envs.SGLANG_TPU_DSV41_FUSED_EP_LAYOUT.get():
         from sglang_tpu.models.deepseek_v41.expert_layout import place_expert_ids
 

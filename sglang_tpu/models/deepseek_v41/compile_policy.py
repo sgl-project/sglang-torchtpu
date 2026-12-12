@@ -1269,6 +1269,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         if forward_batch.global_num_token_non_padded is None:
             return
         forward_batch.num_token_non_padded = None
+        if forward_batch.forward_mode.is_target_verify():
+            from sglang_tpu.models.deepseek_v41.fused_ep_op import (
+                set_live_verify_rows,
+            )
+
+            set_live_verify_rows(forward_batch, int(forward_batch.input_ids.shape[0]))
         derive_local_num_token_non_padded(forward_batch)
 
     def _ignored_argnames(self) -> tuple[str, ...]:

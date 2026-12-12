@@ -55,6 +55,7 @@ from sglang_tpu.hooks.encoder import (
 from sglang_tpu.hooks.experimental_spec import hook_specs
 from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
 from sglang_tpu.hooks.fp4_kv_exact import hook_specs as fp4_kv_exact_hooks
+from sglang_tpu.hooks.fused_ep_live_rows import hook_specs as fused_ep_live_rows_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -108,6 +109,7 @@ from sglang_tpu.hooks.moe_topk import (
     biased_grouped_topk,
     biased_topk,
     register_router_topk,
+    vision_topk,
 )
 from sglang_tpu.hooks.mtp_fusion_proj import shard_nextn_eh_proj
 from sglang_tpu.hooks.padded_logits_sampling import (
@@ -476,6 +478,11 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.multimodal.dsv41.vl_routing.vision_topk",
+        vision_topk,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._tpu_mha_pool_class",
         draft_mha_pool_class,
         HookType.AROUND,
@@ -610,6 +617,9 @@ HOOKS.extend(dp_sync_shm_hooks())
 # Scheduler ingress: control-broadcast handshake via shm + one-poll idle drain check
 # (pass-through unless SGLANG_TPU_INGRESS_SHM).
 HOOKS.extend(ingress_shm_hooks())
+# Fused EP verify: route only the live rows (pass-through unless
+# SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
+HOOKS.extend(fused_ep_live_rows_hooks())
 # Spec verify MLP-sync prep without redundant uploads (only with
 # SGLANG_TPU_NATIVE_MLP_SYNC_CACHE).
 HOOKS.extend(mlp_sync_cache_hooks())
