@@ -11,8 +11,10 @@ the Perf Lab pack ``sglang-dsv41-l2-layer-unfused`` chains the c4 serving path:
 
   K-9   qa_chain_op._boundary_qa_rope: fold the pending y, the attention gates,
         the wqkv_a W8A8 + q/kv RMSNorm + kv RoPE epilogue (skipped for the first
-        layer with enter="residual": the boundary ran it)
-  qb    the XLA FP8 wq_b, then the V4 Pallas RoPE
+        layer with enter="residual" or "attention": the boundary ran it; run
+        once more for ``exit_layer`` after the last layer)
+  qb    the XLA FP8 wq_b, then the V4 Pallas RoPE (skipped for the first layer
+        with enter="attention")
   csa2  ops/csa2._attend_gathered over the layer's SWA pages and the gathered
         main records
   oproj the FP8 wo_a and wo_b, then the two-shot all-reduce (rank input)
@@ -48,6 +50,7 @@ _BF16_SMALL = frozenset({"q_norm", "kv_norm", "attn_norm", "ffn_norm"})
 
 
 class SegmentOut(NamedTuple):
+    # With exit_layer: y is that layer's normed attention input, the rest its K-9's (the kernel's SegmentOut)
     y: jax.Array  # [T, 5120] bf16, the last layer's MoE output, not yet folded
     residual: jax.Array  # [T, 20480] bf16
     post: jax.Array  # [T, 4] f32
@@ -55,6 +58,8 @@ class SegmentOut(NamedTuple):
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16, each layer's new SWA row
     capture: jax.Array | None = None  # [T, n * 5120] bf16 with capture_layers
+    exit_q_lora: jax.Array | None = None  # [T, 1280] bf16 with exit_layer
+    exit_kv: jax.Array | None = None  # [T, 512] bf16 with exit_layer
 
 
 def _fp8_linear(x, w, s):
@@ -216,6 +221,8 @@ def segment_call(
     enter: str = "pending_y",
     q_lora: jax.Array | None = None,
     kv: jax.Array | None = None,
+    q: jax.Array | None = None,
+    exit_layer: Mapping[str, jax.Array] | None = None,
     n_live: jax.Array | int | None = None,
     slab: jax.Array | None = None,
     slab_offset: int = 0,
@@ -241,10 +248,10 @@ def segment_call(
     capture_layers: Sequence[int] = (),
 ) -> SegmentOut:
     """kernels/l2_mk_segment.segment_call's contract (its serving keywords:
-    ``enter`` / ``q_lora`` / ``kv``, ``n_live``, ``slab`` / ``slab_offset``,
-    ``experts_stacked``), unfused. Stub-only keywords: ``swa_records`` [T] i32
-    (each row's SWA slot, needed for ``swa_overlay``), and the model constants
-    the kernel hard-codes."""
+    ``enter`` / ``q_lora`` / ``q`` / ``kv``, ``exit_layer``, ``n_live``,
+    ``slab`` / ``slab_offset``, ``experts_stacked``), unfused. Stub-only
+    keywords: ``swa_records`` [T] i32 (each row's SWA slot, needed for
+    ``swa_overlay``), and the model constants the kernel hard-codes."""
     from sglang_tpu.dsv4.rope import rope
     from sglang_tpu.kernels.twoshot_all_reduce import twoshot_all_reduce
     from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_swa_rows
@@ -255,8 +262,15 @@ def segment_call(
 
     if swa_overlay and swa_records is None:
         raise ValueError("the stub's swa_overlay needs swa_records")
-    if (enter == "residual") != (q_lora is not None and kv is not None):
-        raise ValueError("enter='residual' takes q_lora and kv; 'pending_y' neither")
+    if (
+        (enter == "residual") != (q_lora is not None)
+        or (enter == "attention") != (q is not None)
+        or (enter == "pending_y") != (kv is None)
+    ):
+        raise ValueError(
+            "enter='residual' takes q_lora and kv, 'attention' q and kv, "
+            "'pending_y' none of them"
+        )
     t = residual.shape[0]
     n_layers = len(layers)
     kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
@@ -267,32 +281,45 @@ def segment_call(
     def all_reduce(x):
         return twoshot_all_reduce(x, world_size=WORLD, rank=rank)
 
-    kvs, captures = [], []
-    for index, big in enumerate(layers):
+    def layer_weights(big, index):
         w = dict(big)
         if slab is not None:
             w.update(unpack_slab(slab[slab_offset + index]))
+        return w
+
+    def seam(w, y, residual, post, comb, pre):
+        """K-9 + qa epilogue: (residual, post, comb, normed input, pre, q_lora, kv)."""
+        residual, post, comb, x, pre, q_lora, kv = _boundary_qa_rope(
+            y, residual, post, comb, w["attn_mix"], w["attn_scale"], w["attn_base"],
+            pre, w["attn_norm"], w["qa_w"], w["qa_s"], w["q_norm"], w["kv_norm"],
+            positions, rope_table, rms_eps, hc_eps, sinkhorn, norm_eps, Q_RANK, qa_eps,
+        )  # fmt: skip
+        return residual, post.reshape(t, MULT), comb, x, pre, q_lora, kv
+
+    kvs, captures = [], []
+    for index, big in enumerate(layers):
+        w = layer_weights(big, index)
         tables = _layer_tables(experts, index, n_layers, experts_stacked)
-        if index == 0 and enter == "residual":
+        if index == 0 and enter != "pending_y":
             post, comb, pre = post.reshape(t, MULT), comb, pre
         else:
-            residual, post, comb, _, pre, q_lora, kv = _boundary_qa_rope(
-                y, residual, post, comb, w["attn_mix"], w["attn_scale"], w["attn_base"],
-                pre, w["attn_norm"], w["qa_w"], w["qa_s"], w["q_norm"], w["kv_norm"],
-                positions, rope_table, rms_eps, hc_eps, sinkhorn, norm_eps, Q_RANK, qa_eps,
-            )  # fmt: skip
-            post = post.reshape(t, MULT)
+            residual, post, comb, _, pre, q_lora, kv = seam(
+                w, y, residual, post, comb, pre
+            )
         kvs.append(kv)
         if index in capture_layers:  # serving's mhc_stream_mean of the attention input
             captures.append(residual.reshape(t, MULT, HIDDEN).mean(axis=1))
         heads = w["wq_b"].shape[1] // HEAD_DIM
-        q = _fp8_linear(q_lora, w["wq_b"], w["wq_b_s"]).reshape(t, heads, HEAD_DIM)
-        q = rope(q, positions, rope_table)
+        if index == 0 and enter == "attention":
+            qh = q.reshape(t, heads, HEAD_DIM)
+        else:
+            qh = _fp8_linear(q_lora, w["wq_b"], w["wq_b_s"]).reshape(t, heads, HEAD_DIM)
+            qh = rope(qh, positions, rope_table)
         swa = w["swa"]
         if swa_overlay:
             swa = write_swa_rows(swa, swa_records, kv)
         o = _attention(
-            q,
+            qh,
             w,
             ratio=kinds[index],
             main=(main_words, main_scales, main_counts),
@@ -332,4 +359,13 @@ def segment_call(
         shared = _shared(x, w["sh_w13"], w["sh_s13"], w["sh_w2"], w["sh_s2"])
         y = all_reduce(routed + shared)
     capture = jnp.concatenate(captures, axis=1) if captures else None
-    return SegmentOut(y, residual, post, comb, pre, jnp.stack(kvs), capture)
+    exit_q_lora = exit_kv = None
+    # The next layer's K-9 + qa epilogue; y becomes its input.
+    if exit_layer is not None:
+        w = layer_weights(exit_layer, n_layers)
+        residual, post, comb, y, pre, exit_q_lora, exit_kv = seam(
+            w, y, residual, post, comb, pre
+        )
+    return SegmentOut(
+        y, residual, post, comb, pre, jnp.stack(kvs), capture, exit_q_lora, exit_kv
+    )

@@ -6,8 +6,12 @@ through the integration's custom op on 8 interpreted CPU devices.
 ``{"segment": [21, 22, 23], "rows": 12, "pad_requests": 0,
    "runs": [[name, kernel, entry, tables], ...]}`` (kernel "stub" or
 "l2_mk_segment", entry "residual" or "pending_y", tables null or "reversed";
-optional "knobs": the kernel's SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS string and
-"captured": the DSpark capture layers, whose loop reads come back as cap<layer>)
+optional "knobs": the kernel's SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS string,
+"captured": the DSpark capture layers, whose loop reads come back as cap<layer>,
+"index": "split" with the segment led by its index layer (entry "attention": its
+q, its qb on each rank in XLA, and kv go in as the hook's _index_entry hands
+them over) and "exit": the next layer, whose K-9 the call runs; the outputs are
+then the state handed to it, y its input, exit_q_lora / exit_kv its stash)
 prints ``RESULTS{json}``: per run vs the first, each output's rel L2 / max abs /
 elements outside the Perf Lab pack's elementwise 5e-2, plus every run's rank
 spread and whether pool rows other than the written ones changed.
@@ -128,6 +132,7 @@ register_cpu_ci(est_time=0, suite="base-a-test-cpu", disabled="helper module, no
 ARGS = json.loads(sys.argv[1]) if __name__ == "__main__" else {"segment": [21, 22, 23]}
 W, HID, E_LOCAL, CTX, RATIO = 8, 5120, 2, 700, 1
 SEGMENT = tuple(ARGS["segment"])
+EXIT = ARGS.get("exit")
 INDEX = (2, 8, 14, 20, 24, 28, 32, 36)
 BF, FP8, FP4 = ml_dtypes.bfloat16, ml_dtypes.float8_e4m3fn, ml_dtypes.float4_e2m1fn
 MESH = Mesh(np.array(jax.devices()[:W]), ("model",))
@@ -238,13 +243,16 @@ lel.build_expert_loop = _u32loop.build_expert_loop
 def kernel_u32(*args, **kwargs):
     """The segment kernel with its streamed weights handed over as u32 views (pltpu.bitcast), as the rung-2 CPU
     checks do: interpret mode cannot take the kernel's HBM ref bitcasts."""
-    layers = [
-        {
+
+    def u32(w):
+        return {
             n: (pltpu.bitcast(v, jnp.uint32) if n in prog.BIG_WEIGHTS else v)
             for n, v in w.items()
         }
-        for w in args[13]
-    ]
+
+    layers = [u32(w) for w in args[13]]
+    if kwargs.get("exit_layer") is not None:
+        kwargs["exit_layer"] = u32(kwargs["exit_layer"])
     return mk.segment_call(*args[:13], layers, *args[14:], **kwargs)
 
 
@@ -278,7 +286,9 @@ def cpu_program(static):
     """l2._program on CPU: the same jitted shard_map program over 8 interpreted devices, each torch operand
     the 8 ranks' local tensors concatenated (what P("model") assembles in serving)."""
     jit_fn, _, _, _ = prog.build_program(static, MESH)
-    names = prog.operand_names(len(static.layers), static.enter)
+    names = prog.operand_names(
+        len(static.layers), static.enter, static.exit_layer is not None
+    )
 
     def run(*tensors):
         xs = [to_jax(n, t) for n, t in zip(names, tensors, strict=True)]
@@ -598,20 +608,50 @@ def rep(a):
     return torch.cat([tt(np.ascontiguousarray(a))] * W)
 
 
-def run(kind, t, models, s, seam, entry="residual", tables=None):
-    """One verify through l2_verify_mk.forward_layer over the segment's layers with `kind` as the kernel."""
-    updated, n_post, n_comb, normed, n_pre, q_lora, kv = seam
-    plan = l2.Plan(
+def index_q(s, q_lora):
+    """The leading index layer's q on every rank (its 8 heads: wq_b FP8 + RoPE, the stub's XLA qb), stacked."""
+    from sglang_tpu.dsv4.rope import rope
+
+    t = q_lora.shape[0]
+
+    def qb(q_lora, wq_b, wq_b_s, positions, table):
+        q = stub._fp8_linear(q_lora, wq_b, wq_b_s).reshape(t, 8, 512)
+        return rope(q, positions, table).reshape(t, 8 * 512)
+
+    out = []
+    for r in range(W):
+        a = layer_arrays(SEGMENT[0], r)
+        args = [q_lora, a["wq_b"], a["wq_b_s"], s["positions"], s["rope_table"]]
+        with pe.tpu_info_for_cpu_export(), pltpu.force_tpu_interpret_mode(INTERP):
+            out.append(np.asarray(jax.jit(qb)(*[jnp.asarray(x) for x in args])))
+    return torch.cat([tt(np.ascontiguousarray(q)) for q in out])
+
+
+def make_plan(kind, knobs=""):
+    index = ARGS.get("index", "off")
+    segments = prog.plain_segments(40, INDEX)
+    if index != "off":
+        segments = prog.index_segments(segments, INDEX)
+    return l2.Plan(
         mode="segment",
         kernel=kind,
         writer="xla",
-        segments=prog.plain_segments(40, INDEX),
+        segments=segments,
         allowed=frozenset({(SEGMENT[0], SEGMENT[-1])}),
         loop_max_rows=64,
         topk=6,
         moe_tp=2,
-        knobs=prog.parse_knobs(ARGS.get("knobs", "")),
+        knobs=prog.parse_knobs(knobs),
+        index=index,
+        index_layers=INDEX,
+        exits=(((SEGMENT[0], SEGMENT[-1]), EXIT),) if EXIT is not None else (),
     )
+
+
+def run(kind, t, models, s, seam, entry="residual", tables=None):
+    """One verify through l2_verify_mk.forward_layer over the segment's layers with `kind` as the kernel."""
+    updated, n_post, n_comb, normed, n_pre, q_lora, kv = seam
+    plan = make_plan(kind, ARGS.get("knobs", ""))
     for table in (l2._STATICS, l2._STAND_INS):
         table.clear()
     l2._PLAN[:] = [plan]
@@ -641,6 +681,15 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
     )
     if entry == "residual":
         qa_chain_op.stash(normed_t, rep(q_lora), rep(kv), roped=True)
+    q_all = index_q(s, q_lora) if entry == "attention" else None
+
+    def index_entry(layer, state, positions, forward_batch):
+        """l2._index_entry once the index layer's own path ran: its q / kv and the boundary's triplet."""
+        residual = state.residual
+        pre, post, comb = state.stats
+        state.release()
+        return residual, dict(post=post, comb=comb, pre=pre, q=q_all, kv=rep(kv))
+
     closed = {}
 
     def close(hc, y, residual, **kw):
@@ -659,6 +708,12 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
             for ts in zip(*(orig_big(m.layers[layer.layer_id]) for m in models))
         ]
 
+    def exits(layer):
+        return [
+            torch.cat(ts)
+            for ts in zip(*(orig_exit(m.layers[layer.layer_id]) for m in models))
+        ]
+
     def buffers(model, ids):
         per_rank = [orig_buffers(m, ids) for m in models]
         if tables is not None:  # negative control: a wrong integration's tables
@@ -675,6 +730,13 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
         mock.patch.object(l2, "big_weights", side_effect=big),
         mock.patch.object(l2, "call_buffers", side_effect=buffers),
         mock.patch.object(mhc, "run_moe_post", side_effect=close),
+        mock.patch.object(l2, "_index_entry", side_effect=index_entry),
+        mock.patch.object(l2, "exit_weights", side_effect=exits),
+        mock.patch.object(l2, "_exit_structure_reason", return_value=None),
+        mock.patch(
+            "sglang.srt.model_executor.forward_context.get_attn_backend",
+            return_value=SimpleNamespace(decoder_stop_layer=None),
+        ),
     ):
         for i in SEGMENT:
             if i in captured:  # the model loop's DSpark read before layer i
@@ -688,6 +750,21 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
                 forward_batch=fb,
                 input_ids_global=None,
             )
+    # With an exit: the state handed to the exit layer, as try_boundary_qa returns it.
+    if EXIT is not None:
+        stash = qa_chain_op.take_precomputed(state.input.rows, with_rope=True)
+        assert stash is not None and stash[2], (
+            "no (q_lora, kv RoPE'd) stashed for the exit layer"
+        )
+        closed.update(
+            y=state.input.rows,
+            residual=state.residual,
+            pre=state.stats[0],
+            post=state.stats[1],
+            comb=state.stats[2],
+            exit_q_lora=stash[0],
+            exit_kv=stash[1],
+        )
     assert not l2._STAND_INS and closed, "the segment did not close"
     out = {k: v.float().reshape(W, t, -1).numpy() for k, v in {**closed, **caps}.items()}
     rows = np.asarray(s["swa_records"])
@@ -711,7 +788,7 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
     return out
 
 
-orig_big, orig_buffers = l2.big_weights, l2.call_buffers
+orig_big, orig_buffers, orig_exit = l2.big_weights, l2.call_buffers, l2.exit_weights
 
 
 def reversed_layers(tables):
@@ -728,21 +805,16 @@ def main():
         models = []
         for r in range(W):
             layers = [SimpleNamespace(layer_id=i) for i in range(40)]
-            for i in SEGMENT:
+            for i in SEGMENT + ((EXIT,) if EXIT is not None else ()):
                 layers[i] = fake_layer(i, r)
             models.append(
-                SimpleNamespace(layers=layers, dspark_layers_to_capture=ARGS.get("captured"))
+                SimpleNamespace(
+                    layers=layers,
+                    dspark_layers_to_capture=ARGS.get("captured"),
+                    end_layer=40,
+                )
             )
-        plan = l2.Plan(
-            mode="segment",
-            kernel="stub",
-            writer="xla",
-            segments=prog.plain_segments(40, INDEX),
-            allowed=frozenset({(SEGMENT[0], SEGMENT[-1])}),
-            loop_max_rows=64,
-            topk=6,
-            moe_tp=2,
-        )
+        plan = make_plan("stub")
         with (
             # the gates' dtype checks want fp4 tables
             mock.patch.object(l2, "_buffer_reason", return_value=None),
@@ -790,6 +862,8 @@ def main():
                     "post",
                     "comb",
                     "pre",
+                    "exit_q_lora",
+                    "exit_kv",
                 ) or k.startswith("cap"):  # the real rows (padding rows carry no request)
                     r0, g0 = r0[:n_live], g0[:n_live]
                 d = np.abs(g0 - r0)

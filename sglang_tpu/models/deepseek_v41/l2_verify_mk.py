@@ -27,6 +27,22 @@ layers stay unfused. With the flag on, the decoder's
   ``mhc_stream_mean`` is that capture bit for bit (``_capture_streams``). The
   segment's first layer is captured by the model loop from the real residual.
 
+Index layers (SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX, default "off": they stay
+unfused between the calls):
+- "post": each run after an index layer is led by it ([2-7], [8-13], ...,
+  [36-39]). At that layer the hook runs its own path up to CSA2 as the unfused
+  layer does (attention input and gates, the attention module's
+  ``_forward_prepare``: q, kv, compressor, index K, main-KV publish, indexer and
+  SparseCore top-k), then its group's SparseCore record gather alone
+  (``gather_main_group``), and the call enters at its attention
+  (``enter="attention"``); its SWA row goes to the call's writer;
+- "split": also, a segment followed by an index layer without Engram (8, 20,
+  24, 28, 32, 36) runs that layer's K-9 seam and qa epilogue at the end of its
+  call (``SegmentStatic.exit_layer``) and closes with the state the G-B-lite
+  boundary into it returns (residual, normed input with (q_lora, kv) stashed,
+  gate triplet), so that layer starts at its q whether it leads a call or runs
+  unfused.
+
 Load time (``prepare``, AFTER every other postprocess_weights hook, so after the
 expert-layout router permutation): per call, one f32 slab of its layers' small
 tensors (norms, per-channel scales, sinks, mHC scale / base, router bias) on
@@ -80,7 +96,7 @@ _SLAB_ATTR = "_tpu_dsv41_l2_mk_slab"
 # 7.27 us per verify); the kernel reads columns 0-575 only (cp_shw13).
 _SH13_ATTR = "_tpu_dsv41_l2_mk_sh13"
 SH13_COLS = 640
-_BUILT: list = []  # layer ids of every call whose buffers were built
+_BUILT: list = []  # (layer ids, slab row layer ids) of every call whose buffers were built
 # id(stand-in HcState) -> (the stand-in, _Pending). HcState takes no weak
 # reference; a new segment drops what an aborted forward left behind.
 _STAND_INS: dict = {}
@@ -99,6 +115,11 @@ class Plan(msgspec.Struct, frozen=True):
     moe_tp: int
     knobs: tuple = ()  # l2_mk_program.parse_knobs
     knobs_by_layers: tuple = ()  # l2_mk_program.parse_knobs_by_layers
+    index: str = "off"  # l2_mk_program.INDEX_MODES
+    index_layers: tuple = ()
+    # ((segment first, last), exit layer): with index "split", the next index
+    # layer whose K-9 seam and qa epilogue the segment's call runs.
+    exits: tuple = ()
 
 
 class _Pending(NamedTuple):
@@ -106,12 +127,13 @@ class _Pending(NamedTuple):
 
     next_layer: int
     last_layer: int
-    y: torch.Tensor
+    y: torch.Tensor  # with ``exit``: the exit layer's normed attention input
     residual: torch.Tensor  # [T, 4, H]
     post: torch.Tensor
     comb: torch.Tensor
     pre: torch.Tensor
     captures: dict  # layer id -> [T, H] bf16 DSpark capture from the kernel
+    exit: Optional[tuple] = None  # (exit layer, q_lora, kv) when the call ran its seam
 
 
 # --------------------------------------------------------------------------- #
@@ -170,11 +192,15 @@ def build_plan(config, *, current_mode: str) -> Plan:
     from sglang_tpu.models.deepseek_v41 import local_expert_moe
 
     parallel = get_parallel()
+    index = prog.parse_index(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX.get())
+    segments = prog.plain_segments(config.num_hidden_layers, index_layers(config))
+    if index != "off":
+        segments = prog.index_segments(segments, index_layers(config))
     return Plan(
         mode=current_mode,
         kernel=_kernel_choice(),
         writer=prog.parse_writer(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER.get()),
-        segments=prog.plain_segments(config.num_hidden_layers, index_layers(config)),
+        segments=segments,
         allowed=prog.parse_segment_filter(
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.get()
         ),
@@ -185,7 +211,67 @@ def build_plan(config, *, current_mode: str) -> Plan:
         knobs_by_layers=prog.parse_knobs_by_layers(
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS.get()
         ),
+        index=index,
+        index_layers=index_layers(config),
     )
+
+
+def _leads(plan: Plan, segment: tuple) -> bool:
+    """Whether the segment's first layer is an index layer (index "post" / "split")."""
+    return plan.index != "off" and segment[0] in plan.index_layers
+
+
+def resolve_index(model, plan: Plan) -> Plan:
+    """The plan's segments against the model's layers: a segment led by an index
+    layer the kernel cannot run, or that _SEGMENTS names by its plain run only
+    ("3-7" instead of "2-7"), falls back to its plain run; with "split", the exit
+    layer of each segment followed by an index layer without Engram."""
+    if plan.index == "off":
+        return plan
+    segments = []
+    for segment in plan.segments:
+        if _leads(plan, segment):
+            why = _layer_reason(model.layers[segment[0]], index_ok=True)
+            plain_named = not _allowed(plan, segment) and _allowed(plan, segment[1:])
+            if why is None and plain_named:
+                why = "segments_filter"
+            if why is not None:
+                logger.info(
+                    "[dsv41] site=%s segment=%s index=False why=%s",
+                    SITE,
+                    prog.segment_name(segment),
+                    why,
+                )
+                segment = segment[1:]
+        segments.append(segment)
+    exits = []
+    for segment in segments if plan.index == "split" else ():
+        following = segment[-1] + 1
+        if (
+            following not in plan.index_layers
+            or following >= len(model.layers)
+            or not _allowed(plan, segment)
+            or _buffer_reason(model, segment, index_ok=_leads(plan, segment))
+        ):
+            continue
+        layer = model.layers[following]
+        why = "engram" if layer.engram is not None else None
+        why = why or _layer_reason(layer, index_ok=True)
+        if why is None:
+            exits.append(((segment[0], segment[-1]), following))
+        else:
+            logger.info(
+                "[dsv41] site=%s segment=%s exit=%d used=False why=%s",
+                SITE,
+                prog.segment_name(segment),
+                following,
+                why,
+            )
+    return msgspec.structs.replace(plan, segments=tuple(segments), exits=tuple(exits))
+
+
+def _exit_layer(plan: Plan, segment: tuple) -> Optional[int]:
+    return dict(plan.exits).get((segment[0], segment[-1]))
 
 
 def prepare(result, model, target_device):
@@ -200,7 +286,9 @@ def prepare(result, model, target_device):
             "[dsv41] site=%s used=False mode=%s why=%s", SITE, current_mode, why
         )
         return result
-    plan = build_plan(model.model.config, current_mode=current_mode)
+    plan = resolve_index(
+        model.model, build_plan(model.model.config, current_mode=current_mode)
+    )
     from sglang_tpu import twoshot_all_reduce
     from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
 
@@ -216,7 +304,8 @@ def prepare(result, model, target_device):
     _MODEL[:] = [weakref.ref(model.model)]
     logger.info(
         "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s "
-        "buffers=%s stacked_experts_gib=%.2f knobs=%s knobs_by_layers=%s",
+        "buffers=%s stacked_experts_gib=%.2f knobs=%s knobs_by_layers=%s "
+        "index=%s exits=%s",
         SITE,
         plan.mode,
         plan.kernel,
@@ -230,6 +319,8 @@ def prepare(result, model, target_device):
             for n, knobs in plan.knobs_by_layers
         )
         or "none",
+        plan.index,
+        ",".join(f"{a}-{b}>{n}" for (a, b), n in plan.exits) or "none",
     )
     return result
 
@@ -266,12 +357,12 @@ def _upload(host: torch.Tensor, device: torch.device) -> torch.Tensor:
     return out
 
 
-def _buffer_reason(model, segment: tuple) -> Optional[str]:
+def _buffer_reason(model, segment: tuple, index_ok: bool = False) -> Optional[str]:
     """The per-layer gate of ``segment`` (no forward state): None when its load
-    buffers are worth building."""
+    buffers are worth building. ``index_ok``: an index layer leads it."""
     layers = [model.layers[i] for i in segment]
     for position, layer in enumerate(layers):
-        why = _layer_reason(layer)
+        why = _layer_reason(layer, index_ok=index_ok and not position)
         if why is None and position and layer.engram is not None:
             why = "engram"
         if why is not None:
@@ -283,16 +374,17 @@ def _buffer_reason(model, segment: tuple) -> Optional[str]:
 
 def build_buffers(model, plan: Plan) -> tuple:
     """Per call of every allowed segment the gate admits: the slab on its first
-    layer and, for a multi-layer call, its layers' expert tables moved into one
-    stack (local_expert_moe.stack_layers). Returns (segments built, bytes per
-    device now held in stacks: moved, not copied)."""
+    layer (with a row for the segment's exit layer after its last call's), and,
+    for a multi-layer call, its layers' expert tables moved into one stack
+    (local_expert_moe.stack_layers). Returns (segments built, bytes per device
+    now held in stacks: moved, not copied)."""
     from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
 
-    built, units, stacked = [], [], 0
+    built, slabs, stacked = [], [], 0
     for segment in plan.segments:
         if not _allowed(plan, segment):
             continue
-        why = _buffer_reason(model, segment)
+        why = _buffer_reason(model, segment, index_ok=_leads(plan, segment))
         if why is not None:
             logger.info(
                 "[dsv41] site=%s segment=%s buffers=False why=%s",
@@ -301,11 +393,16 @@ def build_buffers(model, plan: Plan) -> tuple:
                 why,
             )
             continue
-        for unit in prog.calls(segment, plan.mode):
+        units = prog.calls(segment, plan.mode)
+        exit_layer = _exit_layer(plan, segment)
+        for unit in units:
             layers = [model.layers[i] for i in unit]
             first = layers[0]
             device = first.input_layernorm.weight.device
-            setattr(first, _SLAB_ATTR, _upload(slab_rows(layers), device))
+            last = unit is units[-1] and exit_layer is not None
+            rows = unit + ((exit_layer,) if last else ())
+            slab = slab_rows([model.layers[i] for i in rows])
+            setattr(first, _SLAB_ATTR, _upload(slab, device))
             for layer in layers:
                 w13 = layer.mlp.shared_experts.gate_up_proj.weight
                 to = w13.device if w13.device.type == "meta" else device
@@ -313,9 +410,9 @@ def build_buffers(model, plan: Plan) -> tuple:
             if len(unit) > 1:
                 tables = lem.stack_layers([layer.mlp.experts for layer in layers])
                 stacked += sum(t.numel() * t.element_size() for t in tables)
-            units.append(unit)
+            slabs.append((unit, rows))
         built.append(segment)
-    _BUILT[:] = units
+    _BUILT[:] = slabs
     return built, stacked
 
 
@@ -326,9 +423,9 @@ def refresh_buffers(*_args, **_kwargs) -> None:
     model = _MODEL[0]() if _MODEL else None
     if model is None:
         return
-    for unit in _BUILT:
+    for unit, rows in _BUILT:  # rows: the call's layers, then its exit layer if any
         slab = getattr(model.layers[unit[0]], _SLAB_ATTR)
-        slab.copy_(slab_rows([model.layers[i] for i in unit]).to(slab.device))
+        slab.copy_(slab_rows([model.layers[i] for i in rows]).to(slab.device))
         for i in unit:
             layer = model.layers[i]
             padded = getattr(layer, _SH13_ATTR)
@@ -375,7 +472,9 @@ def forward_layer(original, layer, *args, **kwargs):
     if pending is not None:
         return _continue(layer, pending)
     if _PLAN:
-        out = _try_segment(_PLAN[0], layer, state, bound["forward_batch"])
+        out = _try_segment(
+            _PLAN[0], layer, state, bound["forward_batch"], bound["positions"]
+        )
         if out is not None:
             return out
     return original(layer, *args, **kwargs)
@@ -395,7 +494,7 @@ def _segment_of(plan: Plan, layer) -> Optional[tuple]:
     return None
 
 
-def _try_segment(plan: Plan, layer, state, forward_batch):
+def _try_segment(plan: Plan, layer, state, forward_batch, positions):
     segment = _segment_of(plan, layer)
     if segment is None:
         return None
@@ -406,22 +505,36 @@ def _try_segment(plan: Plan, layer, state, forward_batch):
     if why is not None:
         _log(segment, rows, why)
         return None
-    enter, entry = _entry(state)
-    _log(segment, rows, None, enter)
-    return _run(plan, segment, state, forward_batch, enter, entry)
+    exit_layer = _exit_of(plan, segment, forward_batch)
+    if _leads(plan, segment):
+        enter = "attention"
+        residual, entry = _index_entry(layer, state, positions, forward_batch)
+    else:
+        enter, entry = _entry(state)
+        residual = state.residual
+        state.release()
+    _log(segment, rows, None, enter, exit_layer)
+    return _run(plan, segment, residual, forward_batch, enter, entry, exit_layer)
 
 
-def _log(segment: tuple, rows: int, why: Optional[str], enter: str = "") -> None:
-    key = (segment, rows, why, enter)
+def _log(
+    segment: tuple,
+    rows: int,
+    why: Optional[str],
+    enter: str = "",
+    exit_layer: Optional[int] = None,
+) -> None:
+    key = (segment, rows, why, enter, exit_layer)
     if key not in _LOGGED:
         _LOGGED.add(key)
         logger.info(
-            "[dsv41] site=%s segment=%s rows=%d used=%s%s",
+            "[dsv41] site=%s segment=%s rows=%d used=%s%s%s",
             SITE,
             prog.segment_name(segment),
             rows,
             why is None,
             f" entry={enter}" if why is None else f" why={why}",
+            f" exit=pre{exit_layer}" if exit_layer is not None else "",
         )
 
 
@@ -441,14 +554,19 @@ def _call_reason(plan: Plan, segment, state, forward_batch, rows: int):
     if is_batch_invariant_mode_enabled():
         return "batch_invariant"
     model = _MODEL[0]()
-    why = segment_reason(model, segment) or _buffers_reason(plan, model, segment)
+    leads = _leads(plan, segment)
+    why = segment_reason(model, segment, leads) or _buffers_reason(plan, model, segment)
     if why is not None:
         return why
-    return _forward_reason(model, segment, forward_batch, rows)
+    return _forward_reason(model, segment, forward_batch, rows, leads)
 
 
-def _forward_reason(model, segment, forward_batch, rows: int) -> Optional[str]:
-    """Conditions of this forward (backend metadata, loop bounds, captures)."""
+def _forward_reason(
+    model, segment, forward_batch, rows: int, leads: bool = False
+) -> Optional[str]:
+    """Conditions of this forward (backend metadata, loop bounds, captures).
+    ``leads``: the segment's first layer is its index layer, which gathers the
+    group's records in the hook (``_index_entry``) instead of before it."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     first, last = segment[0], segment[-1]
@@ -461,30 +579,114 @@ def _forward_reason(model, segment, forward_batch, rows: int) -> Optional[str]:
     md = backend.get_or_create_metadata(forward_batch)
     group_map = backend.gather_groups_for(md)
     groups = {group_map.get(i, (i, i))[0] for i in segment}
-    if len(groups) != 1 or min(groups) >= first:
+    if leads:  # one group, which the leading index layer gathers
+        grouped = groups == {first}
+    else:  # one group, gathered before the segment
+        grouped = len(groups) == 1 and min(groups) < first
+    if not grouped:
         return f"gather_groups={sorted(groups)}"
     if md.swa_window_plan is not None:
         return "swa_window_plan"
     if md.positions.shape[0] != rows:
         return f"metadata_rows={md.positions.shape[0]}"
-    if md.gathered_main.get(min(groups)) is None:
+    if not leads and md.gathered_main.get(min(groups)) is None:
         return "no_gathered_main"
     return None
+
+
+def _exit_of(plan: Plan, segment: tuple, forward_batch) -> Optional[int]:
+    """The plan's exit layer of the segment when this forward may run it in the
+    call: not the layer decoder replay's bucket-0 loop stops before (nothing
+    takes its stash), and its K-9 constants and RoPE table the call's."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    exit_layer = _exit_layer(plan, segment)
+    if exit_layer is None:
+        return None
+    model = _MODEL[0]()
+    if exit_layer >= model.end_layer:
+        why = "loop_end"
+    elif get_attn_backend().decoder_stop_layer == exit_layer:
+        why = "decoder_stop"
+    else:
+        key = ("exit", segment[0], exit_layer)
+        if key not in _SEGMENT_REASON:
+            _SEGMENT_REASON[key] = _exit_structure_reason(model, segment[0], exit_layer)
+        why = _SEGMENT_REASON[key]
+    if why is None:
+        return exit_layer
+    if (segment, exit_layer, why) not in _LOGGED:
+        _LOGGED.add((segment, exit_layer, why))
+        logger.info(
+            "[dsv41] site=%s segment=%s exit=%d used=False why=%s",
+            SITE,
+            prog.segment_name(segment),
+            exit_layer,
+            why,
+        )
+    return None
+
+
+def _exit_structure_reason(model, first: int, exit_layer: int) -> Optional[str]:
+    """The exit layer's K-9 runs on the call's constants and RoPE rows (its
+    first layer's): they must be the exit layer's own."""
+    call, seam = model.layers[first], model.layers[exit_layer]
+    # (rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps): what K-9 and qa read
+    if _constants(call)[1:6] != _constants(seam)[1:6]:
+        return "constants"
+    if _rope_table(call) is not _rope_table(seam):
+        return "rope_tables"
+    return None
+
+
+def _index_entry(layer, state, positions, forward_batch) -> tuple:
+    """(residual, entry operands) of a call led by index layer ``layer``: its own
+    path up to CSA2 as its unfused forward runs it (attention input and gate
+    triplet as run_attn_hc / run_attn_post take them, the attention module's
+    ``_forward_prepare``: q, kv, compressor, index K, main-KV publish, indexer,
+    SparseCore selection), then its group's record gather, which the call
+    attends with its own SWA window."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+
+    attn, hc = layer.self_attn, layer.attn_hc
+    residual = state.residual
+    x = mhc.combine(hc, state)
+    stats = state.stats if state.stats is not None else mhc.mix_stats(hc, residual)
+    state.release()
+    backend = get_attn_backend()
+    with attn.maybe_use_decode_attn_tp(forward_batch):
+        q, kv = attn._forward_prepare(x, positions, forward_batch, backend)
+    backend.gather_main_group(
+        layer_id=layer.layer_id,
+        compress_ratio=attn.compress_ratio,
+        forward_batch=forward_batch,
+    )
+    rows, mult = residual.shape[0], prog.MULT
+    pre, post, comb = stats
+    return residual, dict(
+        post=post.reshape(rows, mult),
+        comb=comb.reshape(rows, mult, mult),
+        pre=pre.reshape(rows, mult),
+        q=q.reshape(rows, -1),
+        kv=kv.reshape(rows, prog.HEAD_DIM),
+    )
 
 
 # --------------------------------------------------------------------------- #
 # Segment structure and weights (checked once per segment).
 # --------------------------------------------------------------------------- #
-def segment_reason(model, segment: tuple) -> Optional[str]:
+def segment_reason(model, segment: tuple, leads: bool = False) -> Optional[str]:
     if segment not in _SEGMENT_REASON:
-        _SEGMENT_REASON[segment] = _structural_reason(model, segment)
+        _SEGMENT_REASON[segment] = _structural_reason(model, segment, leads)
     return _SEGMENT_REASON[segment]
 
 
-def _structural_reason(model, segment: tuple) -> Optional[str]:
+def _structural_reason(model, segment: tuple, leads: bool = False) -> Optional[str]:
+    """``leads``: an index layer leads the segment (index "post" / "split")."""
     layers = [model.layers[i] for i in segment]
     for position, layer in enumerate(layers):
-        why = _layer_reason(layer)
+        why = _layer_reason(layer, index_ok=leads and not position)
         if why is None and position and layer.engram is not None:
             why = "engram"
         if why is not None:
@@ -501,13 +703,15 @@ def _structural_reason(model, segment: tuple) -> Optional[str]:
     return None
 
 
-def _layer_reason(layer) -> Optional[str]:
+def _layer_reason(layer, index_ok: bool = False) -> Optional[str]:
+    """``index_ok``: the layer may be an index layer (it leads its call, which
+    enters at its attention; its compressor and indexer run before the call)."""
     from sglang_tpu.models.deepseek_v41 import local_expert_moe, tp8_wo_a
 
     attn, cfg = layer.self_attn, layer.hc_cfg
     if attn.compress_ratio not in (1, 2):
         return f"ratio={attn.compress_ratio}"
-    if attn.compressor is not None or attn.indexer is not None:
+    if not index_ok and (attn.compressor is not None or attn.indexer is not None):
         return "index_layer"
     if not cfg.pre_from_prev or (cfg.mult, cfg.hidden) != (prog.MULT, prog.HIDDEN):
         return "mhc"
@@ -644,6 +848,13 @@ def big_weights(layer) -> list:
     return [named[name] for name in prog.BIG_WEIGHTS]
 
 
+def exit_weights(layer) -> list:
+    """The exit layer's streamed K-9 weights in l2_mk_program.EXIT_WEIGHTS order
+    (its small ones are the call's slab row after its layers)."""
+    named = dict(zip(prog.LAYER_WEIGHTS + prog.EXPERT_TABLES, layer_weights(layer)))
+    return [named[name] for name in prog.EXIT_WEIGHTS]
+
+
 def sh13_padded(w13: torch.Tensor) -> torch.Tensor:
     """Host copy of the shared w13 [K, N] with zero columns up to SH13_COLS."""
     w13 = w13.detach()
@@ -677,9 +888,15 @@ def _rope_table(layer) -> torch.Tensor:
 
 
 def _static(
-    plan: Plan, model, layer_ids: tuple, enter: str, captures: tuple = ()
+    plan: Plan,
+    model,
+    layer_ids: tuple,
+    enter: str,
+    captures: tuple = (),
+    exit_layer: Optional[int] = None,
 ) -> prog.SegmentStatic:
-    static = _STATICS.get((layer_ids, enter, captures))
+    key = (layer_ids, enter, captures, exit_layer)
+    static = _STATICS.get(key)
     if static is None:
         layer = model.layers[layer_ids[0]]
         sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical = _constants(
@@ -708,8 +925,9 @@ def _static(
                 else ()
             ),
             captures=captures,
+            exit_layer=exit_layer,
         )
-        _STATICS[(layer_ids, enter, captures)] = static
+        _STATICS[key] = static
     return static
 
 
@@ -796,19 +1014,26 @@ def _step_inputs(model, segment: tuple, forward_batch):
     return step, backend.token_to_kv_pool
 
 
-def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: dict):
+def _run(
+    plan: Plan,
+    segment: tuple,
+    residual: torch.Tensor,
+    forward_batch,
+    enter: str,
+    entry: dict,
+    exit_layer: Optional[int] = None,
+):
     model = _MODEL[0]()
     _STAND_INS.clear()
-    residual = state.residual
-    state.release()
     shared, pool = _step_inputs(model, segment, forward_batch)
     rows = residual.shape[0]
     carried = dict(entry, residual=residual.flatten(1))
     captured = model.dspark_layers_to_capture
     captures = {}
-    for index, layer_ids in enumerate(prog.calls(segment, plan.mode)):
+    units = prog.calls(segment, plan.mode)
+    for index, layer_ids in enumerate(units):
         call_captures = prog.call_captures(layer_ids, segment[0], captured)
-        (y, flat, post, comb, pre), capture = _call(
+        (y, flat, post, comb, pre), capture, exits = _call(
             plan,
             model,
             layer_ids,
@@ -817,6 +1042,7 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
             pool,
             carried,
             call_captures,
+            exit_layer if index == len(units) - 1 else None,
         )
         carried = dict(y=y, residual=flat, post=post, comb=comb, pre=pre)
         for k, local in enumerate(call_captures):
@@ -830,6 +1056,7 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
         comb=carried["comb"],
         pre=carried["pre"],
         captures=captures,
+        exit=exits,
     )
     if len(segment) == 1:
         return _close(model.layers[segment[0]], pending)
@@ -845,22 +1072,36 @@ def _call(
     pool,
     state: dict,
     captures: tuple = (),
+    exit_layer: Optional[int] = None,
 ):
     """One op call over ``layer_ids``; writes the new SWA pages back. Returns the
-    shifted state (``prog.OUTPUTS``) and the capture [T, len(captures) * H] (None
-    without captures)."""
-    static = _static(plan, model, layer_ids, enter, captures)
+    shifted state (``prog.OUTPUTS``), the capture [T, len(captures) * H] (None
+    without captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv)."""
+    static = _static(plan, model, layer_ids, enter, captures, exit_layer)
     by_name = dict(shared, **state)
     step = [by_name[name] for name in prog.step_names(enter)]
     weights = [t for i in layer_ids for t in big_weights(model.layers[i])]
+    if exit_layer is not None:
+        weights += exit_weights(model.layers[exit_layer])
     weights += call_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
-    outs = _op()(step, weights, pages, list(layer_ids), enter, list(captures))
+    outs = _op()(
+        step,
+        weights,
+        pages,
+        list(layer_ids),
+        enter,
+        list(captures),
+        _NO_EXIT if exit_layer is None else exit_layer,
+    )
     n_out = len(static.outputs)
     for page, new in zip(pages, outs[n_out:], strict=True):
         page.copy_(new)
-    capture = outs[len(prog.OUTPUTS)] if captures else None
-    return tuple(outs[: len(prog.OUTPUTS)]), capture
+    named = dict(zip(static.outputs, outs[:n_out], strict=True))
+    exits = None
+    if exit_layer is not None:
+        exits = (exit_layer, named["exit_q_lora"], named["exit_kv"])
+    return tuple(named[n] for n in prog.OUTPUTS), named.get(prog.CAPTURE), exits
 
 
 def _capture_streams(capture: torch.Tensor) -> torch.Tensor:
@@ -908,9 +1149,11 @@ def _continue(layer, pending: _Pending):
 def _close(layer, pending: _Pending):
     """The segment's last MoE post, as the unfused layer ends: the serving
     boundary into the next layer (or the plain post before an Engram layer and
-    at the model's end)."""
+    at the model's end). With an exit the call ran that boundary itself."""
     from sglang.srt.models import deepseek_v4_mhc as mhc
 
+    if pending.exit is not None:
+        return _close_exit(pending)
     layer._init_boundaries()
     return mhc.run_moe_post(
         layer.ffn_hc,
@@ -923,16 +1166,45 @@ def _close(layer, pending: _Pending):
     )
 
 
+def _close_exit(pending: _Pending):
+    """What qa_chain_op.try_boundary_qa returns into the exit layer, from the
+    call that ran its seam: the residual after it, the normed attention input
+    with (q_lora, kv RoPE'd) stashed under it for the layer's prepare_mqa_qkv,
+    and its gate triplet. ``pre`` is the exit layer's own (its input's collapse)."""
+    from sglang.srt.models import deepseek_v4_mhc as mhc
+    from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+    _, q_lora, kv = pending.exit
+    qa_chain_op.stash(pending.y, q_lora, kv, roped=True)
+    return mhc.HcState(
+        pending.residual,
+        pending.pre,
+        mhc.HcNormed(pending.y),
+        (pending.pre, pending.post, pending.comb),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # The op and its programs.
 # --------------------------------------------------------------------------- #
-def _fake_outputs(step: list, pools: list, enter: str, captures: list) -> list:
+_NO_EXIT = -1  # the op's exit_layer when the call has none
+
+
+def _fake_outputs(
+    step: list, pools: list, enter: str, captures: list, exit_layer: int = _NO_EXIT
+) -> list:
     by_name = dict(zip(prog.step_names(enter), step, strict=True))
     residual, post, comb, pre = (
         by_name[n] for n in ("residual", "post", "comb", "pre")
     )
     rows = residual.shape[0]
     capture = [residual.new_empty((rows, len(captures) * prog.HIDDEN))] if captures else []
+    exits = []
+    if exit_layer != _NO_EXIT:
+        exits = [
+            residual.new_empty((rows, prog.Q_RANK)),
+            residual.new_empty((rows, prog.HEAD_DIM)),
+        ]
     return [
         residual.new_empty((rows, prog.HIDDEN)),
         torch.empty_like(residual),
@@ -940,14 +1212,15 @@ def _fake_outputs(step: list, pools: list, enter: str, captures: list) -> list:
         torch.empty_like(comb),
         torch.empty_like(pre),
         *capture,
+        *exits,
         *(torch.empty_like(p) for p in pools),
     ]
 
 
 def _register_op() -> None:
-    """One generic op: the layer ids, the entry and the call-local capture
-    layers select the static config, the operand shapes (rows bucket, requests,
-    pages) the compiled variant."""
+    """One generic op: the layer ids, the entry, the call-local capture layers
+    and the exit layer select the static config, the operand shapes (rows
+    bucket, requests, pages) the compiled variant."""
     if _OP:
         return
     with _OP_LOCK:
@@ -962,17 +1235,20 @@ def _register_op() -> None:
             layers: list[int],
             enter: str,
             captures: list[int],
+            exit_layer: int,
         ) -> list[torch.Tensor]:
             from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-            program = _program(_STATICS[(tuple(layers), enter, tuple(captures))])
+            exit_id = None if exit_layer == _NO_EXIT else exit_layer
+            key = (tuple(layers), enter, tuple(captures), exit_id)
+            program = _program(_STATICS[key])
             with tpu_info_for_cpu_export():
                 outs = program(*step, *weights, *pools)
             return list(outs)
 
         @op.register_fake
-        def _(step, weights, pools, layers, enter, captures):
-            return _fake_outputs(step, pools, enter, captures)
+        def _(step, weights, pools, layers, enter, captures, exit_layer):
+            return _fake_outputs(step, pools, enter, captures, exit_layer)
 
         _OP.append(op)
 

@@ -20,6 +20,11 @@ produced. The segment returns the same state after its last layer, plus the new 
 local pool writer (the call reads the pools and aliases nothing: XLA copies any operand a remote-DMA kernel aliases,
 F-0134). Collective id 21 (19 = rung 1a, 20 = rung 1b; none in use elsewhere at c0573d5a94 / main 18c0e66d2d).
 
+Around an index layer (its selection and SparseCore record gather run in XLA between two calls) a call may enter at its
+first layer's attention (enter="attention": q and kv are inputs) and may end with the next layer's K-9 seam and qa
+epilogue (exit "index_pre": that layer's input, residual, gates, q_lora and kv are outputs, as the serving boundary into
+it returns them). Neither changes a layer's arithmetic.
+
 Inside the call:
   * One entry barrier: signal the 7 peers at entry, wait just before the first remote write (layer 0's first wo_b
     partial, after K-9, qb and attention), so arrival skew hides under a whole layer's local work. With mk_k9_derep
@@ -106,7 +111,11 @@ MIX_CHUNKS = 16  # mix weight [20480, 128] bf16 = u32 [10240, 128] -> 16 x [640,
 GATE_CHUNKS = 20  # router weight [5120, 384] bf16 (Perf Lab form) = u32 [2560, 384] -> 20 x [128, 384]
 GATE_PER_B = 13  # router chunks per ring B-part ([144, 5120] u32)
 GATE_T_PIECES = 3  # router weight [384, 5120] bf16 (serving's nn.Linear form) = u32 [192, 5120] -> 3 x [64, 5120]
-ENTER_MODES = ("pending_y", "residual")
+ENTER_MODES = ("pending_y", "residual", "attention")
+_ENTER_SUFFIX = {"pending_y": "", "residual": "_res", "attention": "_att"}  # of the kernel's name
+# "index_pre": after its last layer the call runs the next (index) layer's K-9 seam and qa epilogue and stops
+EXIT_MODES = ("pending_y", "index_pre")
+EXIT_BIG = ("attn_mix", "qa_w")  # the exit layer's streamed weights (its small ones: the slab's row L)
 MAX_ROWS = 32  # base-program regime: residual, pads and expert outputs live in VMEM
 ROWS_PER_REQUEST = 6  # DSpark verify: 5 drafts + 1; one CSA2 tile per request
 MAX_SELECTED = 512
@@ -182,6 +191,8 @@ SMALL_LAYOUT, SMALL_LANES = _small_layout()
 
 
 class SegmentOut(NamedTuple):
+    # exit="index_pre": y is the exit layer's normed attention input x and (residual, post, comb, pre) its K-9's
+    # residual and attention gates, as the serving boundary into that layer returns them
     y: jax.Array  # [T, 5120] bf16   the last layer's MoE output (after its all-reduce), pending for the next K-9
     residual: jax.Array  # [T, 20480] bf16
     post: jax.Array  # [T, 4] f32
@@ -189,6 +200,8 @@ class SegmentOut(NamedTuple):
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16  each layer's new SWA row (kv_norm + RoPE), for the local pool writer
     capture: jax.Array | None = None  # [T, n * 5120] bf16  DSpark stream mean of capture_layers[k] at lanes k * 5120
+    exit_q_lora: jax.Array | None = None  # [T, 1280] bf16  exit="index_pre": the exit layer's normed q_lora
+    exit_kv: jax.Array | None = None  # [T, 512] bf16  and its kv (kv_norm + RoPE; its SWA row, not written here)
 
 
 def rows_supported(rows: int) -> bool:
@@ -358,21 +371,27 @@ def _padded_bytes(shape, itemsize) -> int:
     return lead * rows * lanes * itemsize
 
 
-def _io_vmem(d, enter="pending_y") -> dict:
+def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
     """VMEM-resident operands (inputs and outputs Pallas places in VMEM)."""
     t, g, n_layers = d["t"], d["g"], d["L"]
-    first = {} if enter == "pending_y" else {"qlr_in": _padded_bytes((g, Q_RANK), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)}
-    return {**first,
+    exit_pre = exit_mode == "index_pre"
+    first = {
+        "pending_y": {},
+        "residual": {"qlr_in": _padded_bytes((g, Q_RANK), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)},
+        "attention": {"q_in": _padded_bytes((g * HEADS_LOCAL, HEAD_DIM), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)},
+    }[enter]
+    last = {"qlr_out": _padded_bytes((g, Q_RANK), 2), "kvx_out": _padded_bytes((g, KV_DIM), 2)} if exit_pre else {}
+    return {**first, **last,
         "gin": _padded_bytes((MIXES, t), 4), "cos_sin": _padded_bytes((g, 64), 4),
         "inv_rope": _padded_bytes((g, 2, LANE), 4), "mscale": _padded_bytes((g, MAX_SELECTED), 4),
-        "rbias": _padded_bytes((t, EXPERTS), 4), "slab": _padded_bytes((n_layers, SMALL_LANES), 4),
+        "rbias": _padded_bytes((t, EXPERTS), 4), "slab": _padded_bytes((n_layers + exit_pre, SMALL_LANES), 4),
         "gl_out": _padded_bytes((MIXES, LANE), 4), "kv_out": n_layers * _padded_bytes((g, KV_DIM), 2),
     }  # fmt: skip
 
 
 def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
                 rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
-                sh13_cols: int = SH13_FORMS[0]) -> dict:  # fmt: skip
+                sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y") -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
     d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
     if combine1:
@@ -386,7 +405,7 @@ def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "p
             scratch[name] = _padded_bytes(spec_.shape, jnp.dtype(spec_.dtype).itemsize)
         elif space == "smem":
             smem += math.prod(spec_.shape) * 4
-    io = _io_vmem(d, enter)
+    io = _io_vmem(d, enter, exit_mode)
     declared = sum(scratch.values()) + sum(io.values())
     smem += (_scalar_layout(d)["size"] + d["L"] + 1) * 4
     ring = sum(v for k, v in scratch.items() if k in ("w1r", "w2r", "s1r", "s2r", "mixb"))
@@ -401,6 +420,14 @@ def _when(cond, fn):
             fn()
     else:
         pl.when(cond)(fn)
+
+
+def _not(cond):
+    return (not cond) if isinstance(cond, bool) else jnp.logical_not(cond)
+
+
+def _or(a, b):
+    return (a or b) if isinstance(a, bool) and isinstance(b, bool) else jnp.logical_or(a, b)
 
 
 def _bf16r(v):
@@ -475,20 +502,24 @@ _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: na
 }
 
 
-def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0):
-    """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM)."""
-    first = ["y_in"] if enter == "pending_y" else ["qlr_in", "kv_in"]
+def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y"):
+    """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM). The exit layer's
+    weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``."""
+    first = {"pending_y": ["y_in"], "residual": ["qlr_in", "kv_in"], "attention": ["q_in", "kv_in"]}[enter]
+    exit_pre = exit_mode == "index_pre"
     ins = first + ["res_in", "gin", "cos_sin", "inv_rope", "words", "mscale", "rbias", "slab"]
     ins += [f"{name}{li}" for li in range(n_layers) for name in _BIG]
-    ins += list(EXPERT_TABLES)
+    exit_big = [f"{name}{n_layers}" for name in EXIT_BIG] if exit_pre else []
+    ins += exit_big + list(EXPERT_TABLES)
     outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps] + (["capture"] if n_capture else [])
-    hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES}
+    outs += ["qlr_out", "kvx_out"] if exit_pre else []
+    hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES, *exit_big}
     hbm |= {f"{name}{li}" for li in range(n_layers) for name in _BIG}
     return ins, outs, hbm
 
 
 def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stride, gate_t, enter, slab_offset=0,
-                 taps=(), capture_layers=()):  # fmt: skip
+                 taps=(), capture_layers=(), exit_mode="pending_y"):  # fmt: skip
     from sglang_tpu.dsv4.rope import _cos_sin_lanes, _rotate_gptj
     from sglang_tpu.kernels.router_topk import _topk_kernel
     from sglang_tpu.models.deepseek_v41.fused_ep import ACT_FN
@@ -521,7 +552,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError(f"mk_k9_derep {derep}: 0 or 1")
     if bool(derep) != bool(d.get("derep")):
         raise ValueError("mk_k9_derep: dims() must carry derep (build_call sets it) for the gather's semaphores")
-    barrier_in_k9 = bool(derep) and enter != "residual"  # the gather is then the call's first remote write
+    barrier_in_k9 = bool(derep) and enter == "pending_y"  # the gather is then the call's first remote write
     # mk_rec_bufs (v8): gathered-record rows in flight (256 KiB VMEM each, at most t). Attention issues the first
     # rec_bufs rows at its start (or, mk_ar_prefetch, after the previous expert loop) and each later row when its
     # buffer frees, mid-attention behind the next column's weights; rec_bufs >= t puts every row in flight at once.
@@ -572,9 +603,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError("mk_dedup_vec: dims() must carry dedup_vec (build_call sets it) for its buffers")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
-    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers))
+    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
     names = ins + outs + [n for n, _ in _scratch(d)]
     enter_residual = enter == "residual"
+    enter_attention = enter == "attention"  # layer 0's K-9 and qb ran outside: q and kv are inputs
+    entered = enter != "pending_y"  # layer 0 runs no K-9
+    # The exit layer (index n_layers of the weights and the slab) runs only its K-9 + qa epilogue, after the last layer.
+    exit_pre = exit_mode == "index_pre"
     sl = _scalar_layout(d)
     f32, bf16, i32, u32, fp8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32, jnp.float8_e4m3fn
     mesh_id = pl.DeviceIdType.MESH
@@ -765,9 +800,24 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def need_order(li, with_k9):
             """A layer's first ring column in the order it is consumed (not the slot order)."""
-            k9w = [cp for s in range(2) for cp in qa_copies(li, s)] + [
-                cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)] if with_k9 else []  # fmt: skip
+            k9w = exit_order(li) if with_k9 else []
             return k9w + [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)] + [cp_gate(li, c) for c in range(n_gate)]
+
+        def exit_order(li):
+            """A layer's K-9 weights (wqkv_a, the K-9 mix weight): all the exit layer reads."""
+            return [cp for s in range(2) for cp in qa_copies(li, s)] + [
+                cp_mix(li, "attn_mix", k) for k in range(MIX_CHUNKS)]  # fmt: skip
+
+        def entered_order(li):
+            """Layer 0's weights after an entry past its K-9. residual: wq_b + shared w2, then the second column
+            (wo_a, wo_b, K-10 mix), then the router. attention: no wq_b; the second column, then the shared expert
+            (its w13 too, which qb issues otherwise; slot 2 holds no wq_b), then the router."""
+            second = ([cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)]
+                      + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])  # fmt: skip
+            router = [cp_gate(li, c) for c in range(n_gate)]
+            if enter_attention:
+                return second + [cp_shw2(li)] + [cp for h in range(2) for cp in cp_shw13(li, h)] + router
+            return [cp_wqb(li, 0), cp_wqb(li, 1), cp_shw2(li)] + second + router
 
         # ---------------------------------------------------------------- attention DMAs
         def tile_scalars(k):
@@ -878,10 +928,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         for k in range(1, WORLD):
             pl.semaphore_signal(barrier, 1, device_id=(peer(k),), device_id_type=mesh_id)
         if entry_prefetch:  # layer 0's first column now, under the stage-in and rmix (layer(0) then issues nothing)
-            if enter_residual:
-                issue(0, lambda li: (need_order(li, False)[:3] + [cp_woa(li, k) for k in range(KA // QB)]
-                                     + [cp_wob(li, j) for j in range(WORLD)]
-                                     + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)] + need_order(li, False)[3:]))
+            if entered:
+                issue(0, entered_order)
             else:
                 issue(0, lambda li: need_order(li, True))
         rstage, sem_st = R["rstage"], R["sem_st"]
@@ -889,8 +937,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         def cp_stage(src, buf):
             return pltpu.make_async_copy(src, rstage.at[buf], sem_st.at[buf])
 
-        n_first = 0 if enter_residual else 1  # the pending y goes through the staging buffers first
-        stage_in = ([] if enter_residual else [cp_stage(R["y_in"], 0)]) + [
+        n_first = 0 if entered else 1  # the pending y goes through the staging buffers first
+        stage_in = ([] if entered else [cp_stage(R["y_in"], 0)]) + [
             cp_stage(R["res_in"].at[:, pl.ds(i * HIDDEN, HIDDEN)], (i + n_first) % 2) for i in range(MULT)]  # fmt: skip
         stage_in[0].start()
         stage_in[1].start()
@@ -913,6 +961,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 stage_in[i + 2].start()
         if enter_residual:  # the first layer's K-9 ran outside: its q_lora / kv rows are inputs (rows >= t zero)
             R["qlr"][...] = R["qlr_in"][...]
+            R["kvr"][...] = R["kv_in"][...]
+        elif enter_attention:  # its qb too: the RoPE'd bf16 q (row 8t + h, rows >= 8t zero) into q3 as qb leaves it
+            for j in range(HEAD_DIM // LANE):
+                R["q3"][j] = R["q_in"][:, pl.ds(j * LANE, LANE)].astype(f32)
             R["kvr"][...] = R["kv_in"][...]
         else:
             compute_rmix()  # layer 0's K-9
@@ -954,9 +1006,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             _when(hit, lambda: cap_copy(k).wait())
 
         # ================================================================ one layer
-        def k9(lx):
+        def k9(lx, exit_layer=False):
             """MoE->attention seam of layer lx: residual += post * y (+ comb mixing), collapse with pre, norms,
-            wqkv_a W8A8 + q/kv RMSNorm + kv RoPE, mix projection + gates (rung 1b's _seam)."""
+            wqkv_a W8A8 + q/kv RMSNorm + kv RoPE, mix projection + gates (rung 1b's _seam). exit_layer: the exit
+            layer's (nothing of it runs after: no second column; q_lora / kv to the exit outputs)."""
             post_c, _, pre_c = gate_cols()
             rsq = jnp.zeros((g, LANE), f32)
             vsq = jnp.zeros((g, LANE), f32)
@@ -1031,16 +1084,20 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                         acc = part if acc is None else acc + part
                     qs = slab_row(lx, pl.ds(qa_off + c * QA_CHUNK, QA_CHUNK))
                     R["qy"][:, cols] = (acc * x_scale * qs).astype(bf16)
-            if ar_prefetch == 2:  # a later layer's wo_b was issued into WOB_AR_SLOT at the previous layer's MoE AR
+            if ar_prefetch == 2 and not exit_layer:  # a later layer's wo_b went into WOB_AR_SLOT at the previous MoE AR
                 issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)])
                 _when(lx == 0, lambda: issue(lx, lambda li: [cp_wob(li, j) for j in range(WORLD)]))
-            else:
+            elif not exit_layer:
                 issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
 
             def qa_epilogue():
                 _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
                         q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
-                R["kv_out"][lx] = R["kvr"][...]
+                if exit_layer:
+                    R["qlr_out"][...] = R["qlr"][...]
+                    R["kvx_out"][...] = R["kvr"][...]
+                else:
+                    R["kv_out"][lx] = R["kvr"][...]
 
             if not derep:
                 qa_epilogue()
@@ -1052,7 +1109,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 w = pltpu.bitcast(R["mixb"][:, pl.ds(k * LANE, LANE)], bf16)
                 part = jnp.dot(res[:, pl.ds(k * krows, krows)], w, preferred_element_type=f32)
                 proj = part if proj is None else proj + part
-            issue(lx, lambda li: [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])
+            if not exit_layer:
+                issue(lx, lambda li: [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])
             write_gates(proj, sq_res, lx, "attn_scale", "attn_base")
             if derep:  # the qy gather landed under the mix projection: the peers' chunks, then the norms and RoPE
                 for c in range(N_QA):
@@ -1334,6 +1392,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             pair-route all-gather -> ynat. Frees ring slots to layer next_layer's first weights as the loop ends.
             mk_combine1: 1-level owner sends and a direct all-gather instead (c1_combine)."""
             has_next = next_layer < n_layers
+            has_exit = (next_layer == n_layers) if exit_pre else False  # the exit layer's K-9 follows
             xs = R["xs"]
             xs[...] = val[pl.ds(0, tp), :]
             def shared_expert():
@@ -1504,7 +1563,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     _when(has_next, lambda s=s: pl.when(n_u <= s)(lambda: issue_slot(next_layer, s)))
             R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
             # the next layer's K-9 rmix (needs only the residual and K-10's gates) under the first slab DMAs
-            _when(has_next, compute_rmix)
+            _when(_or(has_next, has_exit), compute_rmix)
             # ---- block closes (y-block sends)
             acc, sh_o = R["acc"], R["sh_o"]
             if not combine1:
@@ -1647,6 +1706,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 if ar_prefetch:  # its attention data first (small; its banks and record buffers are free since attention)
                     _when(has_next, lambda: start_attention_dmas(next_layer))
                 _when(has_next, lambda: issue(next_layer, lambda li: need_order(li, True)))
+                _when(has_exit, lambda: issue(n_layers, exit_order))
                 if ar_prefetch == 2:  # then its wo_b, into the 4th ring slot (every expert slab of this layer is waited)
                     _when(has_next, lambda: issue(next_layer, lambda li: [cp_wob(li, j, WOB_AR_SLOT) for j in range(WORLD)]))
             jax.lax.while_loop(lambda nb: nb < WORLD - 1, close, nb_end)  # tail flush (F-0236)
@@ -1732,22 +1792,18 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         def layer(lx):
             first = lx == 0
             cold = first if prefetch else True  # weights of the first ring column not prefetched by layer lx-1
-            skip_k9 = first if enter_residual else False  # entered after the first layer's K-9
+            skip_k9 = first if entered else False  # entered after the first layer's K-9
+            skip_qb = first if enter_attention else False  # entered at the first layer's attention
             if entry_prefetch:  # layer 0's first column was issued at kernel entry
                 cold = False if prefetch else (not first if isinstance(first, bool) else jnp.logical_not(first))
 
             def issue_cold():
                 issue(lx, lambda li: need_order(li, True))
 
-            def entered_order(li):  # wq_b + shared w2, then the second column (wo_a, wo_b, K-10 mix), then the router
-                first = need_order(li, False)
-                return (first[:3] + [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)]
-                        + [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)] + first[3:])  # fmt: skip
-
             def issue_entered():  # no K-9 weights; the second ring column can start at once
                 issue(lx, entered_order)
 
-            if enter_residual:
+            if entered:
                 if not entry_prefetch:
                     _when(skip_k9, issue_entered)
                 _when(jnp.logical_not(skip_k9) & cold if not isinstance(skip_k9, bool) else (not skip_k9 and cold),
@@ -1766,8 +1822,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 _when(first, lambda: start_attention_dmas(lx))
             else:
                 start_attention_dmas(lx)
-            if enter_residual:
-                _when(jnp.logical_not(skip_k9) if not isinstance(skip_k9, bool) else not skip_k9, lambda: k9(lx))
+            if entered:
+                _when(_not(skip_k9), lambda: k9(lx))
 
                 def _store_kv():
                     R["kv_out"][lx] = R["kvr"][...]
@@ -1778,7 +1834,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             if capture_layers:
                 capture_start(lx)
             tap("qlr", R["qlr"])
-            qb(lx)
+            _when(_not(skip_qb), lambda: qb(lx))
             tap("q3", R["q3"])
             attention(lx)
             tap("o3", R["q3"])  # the attention output overwrote q in place
@@ -1801,6 +1857,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 layer(li)
         if combine1:  # the last layer's combine sends (each earlier layer's were waited in the next layer's MoE)
             c1_wait_sends()
+        if exit_pre:  # the exit layer's K-9 seam + qa epilogue (its weights: issued after the last expert loop)
+            if prefetch_mode != 2:
+                issue(n_layers, exit_order)
+            k9(n_layers, exit_layer=True)
 
         # ================================================================ exit
         R["gl_out"][...] = gl[...]
@@ -1810,8 +1870,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         for i, cp in enumerate(out_cps):
             if i >= 2:
                 out_cps[i - 2].wait()
-            if i == 0:
-                rstage[0] = ynat[pl.ds(0, t), :].astype(bf16)
+            if i == 0:  # the pending y, or after the exit layer's K-9 its attention input x
+                rstage[0] = val[pl.ds(0, t), :] if exit_pre else ynat[pl.ds(0, t), :].astype(bf16)
             else:
                 rstage[i % 2] = res[pl.ds(0, t), pl.ds((i - 1) * HIDDEN, HIDDEN)]
             cp.start()
@@ -1825,10 +1885,11 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, have_counts: bool, expert_stride: int,
                sm_scale: float, cfg_items: tuple, eps_items: tuple, gate_t: bool = False, enter: str = "pending_y",
                slab_offset: int = 0, interpret: bool = False, taps: tuple = (),
-               sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = ()):  # fmt: skip
+               sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = (), exit_mode: str = "pending_y"):  # fmt: skip
     """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order).
     capture_layers: call-local layer indices whose DSpark capture (attention-input stream mean) the call returns as
-    one more output, capture [rows, len(capture_layers) * 5120] bf16 in HBM."""
+    one more output, capture [rows, len(capture_layers) * 5120] bf16 in HBM. exit_mode "index_pre": two more outputs,
+    the exit layer's q_lora [g, 1280] and kv [g, 512] bf16 (VMEM)."""
     if not rows_supported(rows):
         raise ValueError(f"segment megakernel takes whole 6-row requests up to {MAX_ROWS} rows, got {rows}")
     if sh13_cols not in SH13_FORMS:
@@ -1853,10 +1914,12 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         d["dedup_vec"] = 1  # _scratch adds the vector dedup's result buffers
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
-    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers))
+    if exit_mode not in EXIT_MODES:
+        raise ValueError(f"exit_mode {exit_mode!r}: one of {EXIT_MODES}")
+    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
-                          taps=taps, capture_layers=capture_layers)  # fmt: skip
+                          taps=taps, capture_layers=capture_layers, exit_mode=exit_mode)  # fmt: skip
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     t, g = d["t"], d["g"]
@@ -1867,11 +1930,13 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
         "capture": ((t, len(capture_layers) * HIDDEN), jnp.bfloat16),
+        "qlr_out": ((g, Q_RANK), jnp.bfloat16),
+        "kvx_out": ((g, KV_DIM), jnp.bfloat16),
     }
-    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols)
+    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode)
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
         base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
-                           sh13_cols=sh13_cols)  # fmt: skip
+                           sh13_cols=sh13_cols, exit_mode=exit_mode)  # fmt: skip
         if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
             raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
                              f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
@@ -1890,8 +1955,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         ),
         out_shape=[(pinned if n in hbm else jax.ShapeDtypeStruct)(*out_shapes[n]) for n in outs],
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID, vmem_limit_bytes=limit),
-        name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{'_res' if enter == 'residual' else ''}"
-              + "".join(f"_cap{li}" for li in capture_layers)),
+        name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{_ENTER_SUFFIX[enter]}"
+              + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -1976,6 +2041,8 @@ def segment_call(
     enter: str = "pending_y",
     q_lora: jax.Array | None = None,
     kv: jax.Array | None = None,
+    q: jax.Array | None = None,
+    exit_layer: Mapping[str, jax.Array] | None = None,
     n_live: jax.Array | int | None = None,
     step: StepOperands | None = None,
     gl_in: jax.Array | None = None,
@@ -2020,7 +2087,11 @@ def segment_call(
                                     _boundary_qa_rope returns as post / comb / pre; K-10 consumes it)
       q_lora=     [T, 1280] bf16    keyword: the seam's qa epilogue outputs (q RMSNormed; kv RMSNormed + RoPE'd)
       kv=         [T, 512] bf16     keyword; returned again as kv[0] for the pool writer
-    Common to both:
+    enter="attention" (the first layer's seam, qa epilogue AND qb ran outside, e.g. an index layer whose selection
+    and record gather sit between its q and its attention): as "residual" but no q_lora, and no wq_b for it
+      q=          [T, 8, 512] or [T, 4096] bf16  keyword: the first layer's RoPE'd q, its 8 local heads
+      kv=         [T, 512] bf16     keyword, as with "residual"
+    Common to all:
       positions   [T] i32
       rope_table  [P, 128] f32      lane-packed [cos | sin] table (get_or_build_rope_lane_table) or plain [P, 64]
       inv_rope    [T, 2, 128] f32   CSA2's inverse-RoPE rows (ops/csa2._inverse_rope(cos_sin, positions))
@@ -2043,6 +2114,10 @@ def segment_call(
       rank        [1] i32           this device's position in the mesh (never lax.axis_index)
 
     Keyword arguments:
+      exit_layer   the next layer's weights (attn_mix, qa_w; with slab=None every LAYER_WEIGHTS small name too): after
+                   its last layer the call runs that layer's K-9 seam and qa epilogue (exit "index_pre") and returns
+                   what the serving boundary into it does: y = its normed attention input x, residual and gates after
+                   its seam, and SegmentOut.exit_q_lora / exit_kv. The slab then has a row for it after the call's.
       n_live       live rows (i32 scalar / [1] or int): rows >= n_live are padding and route no expert (the unfused
                    LOCAL_EXPERT_LIVE_ROWS path). Default starts[-1] (csa2's padding convention: padding requests after
                    the real ones); attention already returns zero rows from starts[-1] on.
@@ -2099,8 +2174,11 @@ def segment_call(
                             route_bias=route_bias, n_live=n_live)  # fmt: skip
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
-    if (enter == "residual") != (q_lora is not None and kv is not None):
-        raise ValueError("enter='residual' takes q_lora and kv (the first layer's seam outputs); 'pending_y' neither")
+    if (enter == "residual") != (q_lora is not None) or (enter == "attention") != (q is not None) or (
+            (enter == "pending_y") != (kv is None)):  # fmt: skip
+        raise ValueError("enter='residual' takes q_lora and kv (the first layer's seam outputs), 'attention' q and kv, "
+                         "'pending_y' none of them")  # fmt: skip
+    exit_mode = "pending_y" if exit_layer is None else "index_pre"
     gate_forms = {w["gate_w"].shape[-1] for w in layers}  # 384: [5120, 384]; 5120: [384, 5120] (u32 views keep it)
     if gate_forms not in ({EXPERTS}, {HIDDEN}):
         raise ValueError(f"gate_w: [5120, 384] or [384, 5120], one form per call, got {[w['gate_w'].shape for w in layers]}")
@@ -2117,26 +2195,34 @@ def segment_call(
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
         taps=tuple(taps), sh13_cols=int(sh13_forms.pop()), capture_layers=tuple(int(li) for li in capture_layers),
+        exit_mode=exit_mode,
     )  # fmt: skip
     assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
     i32 = jnp.int32
-    pad = ((0, g - t),)
-    first = (dict(y_in=y) if enter == "pending_y" else
-             dict(qlr_in=jnp.pad(q_lora.astype(jnp.bfloat16), (*pad, (0, 0))),
-                  kv_in=jnp.pad(kv.astype(jnp.bfloat16), (*pad, (0, 0)))))  # fmt: skip
+
+    def padded(x, rows=g):
+        return jnp.pad(x.astype(jnp.bfloat16), ((0, rows - x.shape[0]), (0, 0)))
+
+    first = {
+        "pending_y": lambda: dict(y_in=y),
+        "residual": lambda: dict(qlr_in=padded(q_lora), kv_in=padded(kv)),
+        # row 8t + h of q3; padding tokens' rows zero
+        "attention": lambda: dict(q_in=padded(q.reshape(t * HEADS_LOCAL, HEAD_DIM), g * HEADS_LOCAL), kv_in=padded(kv)),
+    }[enter]()
+    last = {} if exit_layer is None else {f"{name}{n_layers}": exit_layer[name] for name in EXIT_BIG}
     args = dict(
         **first, res_in=residual.reshape(t, WIDTH), gin=gates_raw(post, comb, pre) if gl_in is None else gl_in,
         cos_sin=step.cos_sin, inv_rope=step.inv_rope, words=main_words, mscale=step.mscale, rbias=step.rbias,
-        slab=small_slab(layers) if slab is None else slab,
-        **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG},
+        slab=small_slab(list(layers) + ([] if exit_layer is None else [exit_layer])) if slab is None else slab,
+        **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG}, **last,
         **dict(zip(EXPERT_TABLES, experts, strict=True)),
     )  # fmt: skip
     if not interpret:  # interpret mode has no memory spaces to pin
         # The HBM BlockSpecs set only the Mosaic memref; unpinned, XLA may prefetch an operand into VMEM while the
         # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
         # Pinned inside one jit with the call (pallas_hbm_pin): jax refuses a pinned value under any other op.
-        hbm = _names(n_layers, tuple(taps), enter)[2]
+        hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode)[2]
         call = with_hbm_pins(call, [3 + i for i, n in enumerate(ins) if n in hbm])
     kinds_op = jnp.asarray(kinds, i32)
     res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
@@ -2153,4 +2239,6 @@ def segment_call(
         pre=gl[20:24].T,
         kv=res["kv_out"][:, :t],
         capture=res.get("capture"),
+        exit_q_lora=res["qlr_out"][:t] if exit_layer is not None else None,
+        exit_kv=res["kvx_out"][:t] if exit_layer is not None else None,
     )

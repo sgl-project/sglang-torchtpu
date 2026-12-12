@@ -27,12 +27,19 @@ Entry (``SegmentStatic.enter``):
                this segment's first K-9 seam and its qa epilogue (G-B-lite):
                the call takes the residual after it, its gate triplet and
                (q_lora, kv), and starts the first layer at wq_b;
+  "attention"  the first layer is an index layer whose own pre-attention path
+               (q, kv, compressor, indexer, SparseCore selection) and record
+               gather ran in XLA (SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX): the call
+               takes the residual, the gate triplet and (q, kv), and starts the
+               first layer at its attention;
   "pending_y"  the kernel's shifted state (a pending MoE output ``y`` and its
                gates): later calls of a segment in "layer" mode, and the
                identity seam (y = 0, post = 0, comb = I) when the boundary left
                no qa results.
 The call returns the last layer's shifted state, which the caller closes with
-the serving boundary.
+the serving boundary; with ``SegmentStatic.exit_layer`` (the next index layer)
+it runs that boundary itself, the exit layer's K-9 seam and qa epilogue, and
+returns its normed input (in ``y``), residual, gates, q_lora and kv.
 
 Every operand is each device's local tensor (``P("model")`` on dim 0, as Muse's
 program); the rank is an input, never ``lax.axis_index``. No torch import here,
@@ -48,10 +55,15 @@ WORLD = 8
 HIDDEN = 5120
 MULT = 4
 HEAD_DIM = 512
+Q_RANK = 1280
 # The DSpark c4 verify buckets (5 drafts + 1 per request, up to 4 requests).
 VERIFY_ROWS = (6, 12, 18, 24)
 MODES = ("off", "layer", "segment")
 WRITERS = ("xla", "sparsecore")
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX: "post" an index layer's attention onward
+# runs as the first layer of the next segment's call; "split" also ends the
+# call before an index layer with that layer's K-9 seam and qa epilogue.
+INDEX_MODES = ("off", "post", "split")
 
 # Per-layer weights, kernels/l2_mk_segment.LAYER_WEIGHTS without "swa" (the pools
 # travel separately: they are the donated operands), each the serving module's
@@ -131,7 +143,10 @@ def _small_layout():
 
 SMALL_LAYOUT, SMALL_LANES = _small_layout()
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
-ENTRIES = ("residual", "pending_y")
+ENTRIES = ("residual", "pending_y", "attention")
+# kernels/l2_mk_segment.EXIT_BIG: the exit layer's streamed weights (operands
+# "x.<name>"); its small ones are the slab's row after the call's layers.
+EXIT_WEIGHTS = ("attn_mix", "qa_w")
 
 # Step operands, in op order. (residual, post, comb, pre) is the entry state
 # (ENTRY_OPERANDS add the rest); ``swa_records`` [T] i32 are the rows' SWA slots
@@ -154,12 +169,20 @@ STEP_OPERANDS = (
     "swa_records",
     "n_live",
 )
-ENTRY_OPERANDS = {"residual": ("q_lora", "kv"), "pending_y": ("y",)}
+ENTRY_OPERANDS = {
+    "residual": ("q_lora", "kv"),
+    "pending_y": ("y",),
+    "attention": ("q", "kv"),  # q [T, 8 * 512] bf16 RoPE'd, kv [T, 512] bf16
+}
 OUTPUTS = ("y", "residual", "post", "comb", "pre")
 # With SegmentStatic.captures, the op returns one more output after OUTPUTS:
 # capture [T, len(captures) * 5120] bf16, the DSpark stream mean of the k-th
 # listed call-local layer's attention-input residual at lanes k * 5120.
 CAPTURE = "capture"
+# With SegmentStatic.exit_layer, two more after those: the exit layer's
+# q_lora [T, 1280] and kv [T, 512] bf16 (its SWA row, written by its own call).
+EXIT_OUTPUTS = ("exit_q_lora", "exit_kv")
+_ENTRY_TAGS = {"residual": "res", "pending_y": "y", "attention": "att"}
 
 
 class SegmentStatic(NamedTuple):
@@ -187,21 +210,29 @@ class SegmentStatic(NamedTuple):
     knobs: tuple = ()  # parse_knobs: the segment kernel's cfg
     # Call-local indices of the layers whose DSpark capture the call returns.
     captures: tuple = ()
+    # The next layer, whose K-9 seam and qa epilogue the call runs after its
+    # last layer (an index layer: SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=split).
+    exit_layer: Optional[int] = None
 
     @property
     def tag(self) -> str:
         """Stable across ranks and restarts: names the exported program."""
         knobs = "".join(f"_{name}{value}" for name, value in self.knobs)
         captures = "".join(f"_cap{i}" for i in self.captures)
+        exit_pre = "" if self.exit_layer is None else f"_pre{self.exit_layer}"
         return (
             f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
-            f"_{self.kernel}_{self.writer}_{'res' if self.enter == 'residual' else 'y'}"
-            f"{knobs}{captures}"
+            f"_{self.kernel}_{self.writer}_{_ENTRY_TAGS[self.enter]}"
+            f"{knobs}{captures}{exit_pre}"
         )
 
     @property
     def outputs(self) -> tuple:
-        return OUTPUTS + ((CAPTURE,) if self.captures else ())
+        return (
+            OUTPUTS
+            + ((CAPTURE,) if self.captures else ())
+            + (EXIT_OUTPUTS if self.exit_layer is not None else ())
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -223,6 +254,23 @@ def plain_segments(num_layers: int, index_layers) -> tuple:
     if run:
         segments.append(tuple(run))
     return tuple(segments)
+
+
+def index_segments(plain: tuple, index_layers) -> tuple:
+    """``plain`` with each run that follows an index layer led by that layer
+    (SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX): DSv4.1 Flash [0-1], [2-7], [8-13],
+    [14-19], [20-23], [24-27], [28-31], [32-35], [36-39]."""
+    index = set(index_layers)
+    return tuple(((run[0] - 1,) + run) if run[0] - 1 in index else run for run in plain)
+
+
+def parse_index(value: Optional[str]) -> str:
+    index = (value or "off").strip().lower()
+    if index not in INDEX_MODES:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX={value!r}: expected one of {INDEX_MODES}"
+        )
+    return index
 
 
 def calls(segment: tuple, mode: str) -> tuple:
@@ -397,21 +445,27 @@ def step_names(enter: str) -> tuple:
     return STEP_OPERANDS + ENTRY_OPERANDS[enter]
 
 
-def weight_names(n_layers: int) -> tuple:
-    """Per layer its large weights, then the call's slab and expert tables."""
+def weight_names(n_layers: int, exit_pre: bool = False) -> tuple:
+    """Per layer its large weights, the exit layer's, then the call's slab and
+    expert tables."""
     names = [f"l{layer}.{n}" for layer in range(n_layers) for n in BIG_WEIGHTS]
+    names += [f"x.{n}" for n in EXIT_WEIGHTS] if exit_pre else []
     return tuple(names) + ("slab",) + EXPERT_TABLES
 
 
-def operand_names(n_layers: int, enter: str = "residual") -> tuple:
+def operand_names(
+    n_layers: int, enter: str = "residual", exit_pre: bool = False
+) -> tuple:
     """Flat op operand names: step, weights, then the per-layer SWA pools
     (donated)."""
     pools = tuple(f"l{layer}.swa" for layer in range(n_layers))
-    return step_names(enter) + weight_names(n_layers) + pools
+    return step_names(enter) + weight_names(n_layers, exit_pre) + pools
 
 
-def pool_argnums(n_layers: int, enter: str = "residual") -> tuple:
-    n = len(operand_names(n_layers, enter))
+def pool_argnums(
+    n_layers: int, enter: str = "residual", exit_pre: bool = False
+) -> tuple:
+    n = len(operand_names(n_layers, enter, exit_pre))
     return tuple(range(n - n_layers, n))
 
 
@@ -457,13 +511,14 @@ def identity_seam(rows: int):
 
 def build_body(static: SegmentStatic):
     """The per-device program body: ``body(*operands) -> (y, residual, post,
-    comb, pre, [capture,] *new_pools)`` in ``operand_names`` /
-    ``static.outputs`` order."""
+    comb, pre, [capture,] [exit_q_lora, exit_kv,] *new_pools)`` in
+    ``operand_names`` / ``static.outputs`` order."""
     from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_segment_rows
 
     segment_call, stub = resolve_kernel(static.kernel)
     n_layers = len(static.layers)
-    names = operand_names(n_layers, static.enter)
+    exit_pre = static.exit_layer is not None
+    names = operand_names(n_layers, static.enter, exit_pre)
 
     def body(*xs):
         ops = dict(zip(names, xs, strict=True))
@@ -490,9 +545,14 @@ def build_body(static: SegmentStatic):
         if static.enter == "residual":
             first = dict(enter="residual", q_lora=ops["q_lora"], kv=ops["kv"])
             y = None
+        elif static.enter == "attention":
+            first = dict(enter="attention", q=ops["q"], kv=ops["kv"])
+            y = None
         else:
             first = dict(enter="pending_y")
             y = ops["y"]
+        if exit_pre:
+            first["exit_layer"] = {n: ops[f"x.{n}"] for n in EXIT_WEIGHTS}
         if stub:
             extra = dict(
                 n_live=n_live,
@@ -551,7 +611,10 @@ def build_body(static: SegmentStatic):
             pools, ops["swa_records"], out.kv, impl=static.writer
         )
         captured = (out.capture,) if static.captures else ()
-        return (out.y, out.residual, out.post, out.comb, out.pre, *captured, *new_pools)
+        exits = (out.exit_q_lora, out.exit_kv) if exit_pre else ()
+        return (
+            out.y, out.residual, out.post, out.comb, out.pre, *captured, *exits, *new_pools,
+        )  # fmt: skip
 
     return body
 
@@ -564,7 +627,8 @@ def build_program(static: SegmentStatic, mesh):
     from jax.sharding import PartitionSpec as P
 
     n_layers = len(static.layers)
-    n_args = len(operand_names(n_layers, static.enter))
+    exit_pre = static.exit_layer is not None
+    n_args = len(operand_names(n_layers, static.enter, exit_pre))
     n_out = len(static.outputs) + n_layers
     sharded = jax.shard_map(
         build_body(static),
@@ -577,7 +641,7 @@ def build_program(static: SegmentStatic, mesh):
     def program(*xs):
         return tuple(sharded(*xs))
 
-    donate = pool_argnums(n_layers, static.enter)
+    donate = pool_argnums(n_layers, static.enter, exit_pre)
     out_shardings = tuple(NamedSharding(mesh, P("model")) for _ in range(n_out))
     jit_fn = jax.jit(
         program, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings

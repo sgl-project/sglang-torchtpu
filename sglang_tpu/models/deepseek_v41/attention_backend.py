@@ -4241,5 +4241,32 @@ class DSV41TPUAttnBackend(AttentionBackend):
         metadata.gathered_main[first] = gathered
         return out
 
+    def gather_main_group(self, *, layer_id: int, compress_ratio: int, forward_batch):
+        """``_attend_main``'s gather at its group's first layer ``layer_id``,
+        without the attention, kept for the group's readers: the L2 verify
+        megakernel (SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX) attends the index layer
+        itself. Valid once its selection ran (forward_low_ratio_sources)."""
+        metadata = self.get_or_create_metadata(forward_batch)
+        if self.gather_groups_for(metadata).get(layer_id, (None,))[0] != layer_id:
+            raise RuntimeError(f"layer {layer_id} does not lead a main-KV gather group")
+        selected = metadata.selected.get(compress_ratio)
+        if selected is None:
+            raise RuntimeError(
+                f"layer {layer_id} (ratio {compress_ratio}) gathers before its "
+                "index source selected"
+            )
+        pool = self.token_to_kv_pool
+        words, scales = pool.get_main_kv(layer_id)
+        metadata.gathered_main[layer_id] = self.csa2_ops.gather_main(
+            words,
+            scales,
+            selected,
+            metadata.full_pages,
+            metadata.query_start_loc,
+            metadata.positions,
+            pool.main_page_records(layer_id),
+            compress_ratio,
+        )
+
 
 slot_metadata.register(DSV41TPUAttnBackend, DSV41TPUAttnBackend.prepare_slot_tables)

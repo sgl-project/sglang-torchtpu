@@ -1471,6 +1471,14 @@ class TpuEnvs:
     # call of that many layers runs its set instead of _KNOBS (no merge); other
     # lengths keep _KNOBS. Empty = _KNOBS for every call.
     SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the index layers around the calls (Perf
+    # Lab A-622 design B). "off": they stay unfused between the calls. "post": an
+    # index layer runs its own pre-attention path (q, kv, compressor, index K,
+    # indexer, SparseCore top-k) and record gather in XLA, then its attention
+    # onward is the first layer of the next call (segments 2-7, 8-13, ..., 36-39).
+    # "split": also, a call followed by an index layer without Engram runs that
+    # layer's K-9 seam and qa epilogue (the boundary into it) before it returns.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX = EnvStr("off")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

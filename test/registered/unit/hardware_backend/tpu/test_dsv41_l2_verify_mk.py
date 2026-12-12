@@ -10,6 +10,7 @@ devices with the stub and with the segment kernel (segment 3-7, rows 6/12/24); a
 through the op on 8 interpreted CPU devices the segment kernel matches the stub
 within the FP8-requantization rel-L2 bounds (dsv41_l2_mk_cpu_numerics.py)."""
 
+import contextlib
 import importlib.util
 import logging
 import os
@@ -24,6 +25,7 @@ from unittest import mock
 
 import jax
 import jax.numpy as jnp
+import msgspec
 import numpy as np
 import torch
 
@@ -301,6 +303,28 @@ class TestSegments(CustomTestCase):
         self.assertEqual(prog.calls((3, 4, 5), "segment"), ((3, 4, 5),))
         self.assertEqual(prog.calls((3, 4, 5), "layer"), ((3,), (4,), (5,)))
 
+    def test_index_layers_lead_the_runs_after_them(self):
+        """SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX: each run after an index layer
+        starts at that layer (A-622 design B); 0-1 has none before it."""
+        self.assertEqual(
+            prog.index_segments(A333_SEGMENTS, INDEX_LAYERS),
+            (
+                (0, 1),
+                (2, 3, 4, 5, 6, 7),
+                (8, 9, 10, 11, 12, 13),
+                (14, 15, 16, 17, 18, 19),
+                (20, 21, 22, 23),
+                (24, 25, 26, 27),
+                (28, 29, 30, 31),
+                (32, 33, 34, 35),
+                (36, 37, 38, 39),
+            ),
+        )
+        self.assertEqual(prog.parse_index(None), "off")
+        self.assertEqual(prog.parse_index(" Split "), "split")
+        with self.assertRaisesRegex(ValueError, "_INDEX="):
+            prog.parse_index("pre")
+
     def test_kernel_knobs(self):
         from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
 
@@ -525,6 +549,10 @@ class TestLayerStructure(CustomTestCase):
                 if enter == "residual":
                     self.assertIsNone(kwargs["y"])
                     self.assertEqual(kwargs["kv"][0, 0], names.index("kv"))
+                elif enter == "attention":
+                    self.assertIsNone(kwargs["y"])
+                    self.assertEqual(kwargs["q"][0, 0], names.index("q"))
+                    self.assertEqual(kwargs["kv"][0, 0], names.index("kv"))
                 else:
                     self.assertEqual(kwargs["y"][0, 0], names.index("y"))
                 n_live = names.index("n_live")
@@ -550,6 +578,42 @@ class TestLayerStructure(CustomTestCase):
         ):  # fmt: skip
             prog.build_body(static)(*operands)
         self.assertEqual(raised.exception.args[0].arguments["cfg"], {"mk_strided": 0})
+        # Entered at an index layer's attention with the next index layer's K-9 at
+        # the exit: q / kv and that layer's two streamed weights reach the kernel,
+        # and its q_lora / kv come back after the shifted state, before the pools.
+        static = static._replace(enter="attention", exit_layer=8, knobs=())
+        self.assertTrue(static.tag.endswith("_att_pre8"))
+        self.assertEqual(static.outputs, prog.OUTPUTS + prog.EXIT_OUTPUTS)
+        names = prog.operand_names(3, "attention", exit_pre=True)
+        self.assertEqual(
+            names[names.index("l2.sh_w2") + 1 :][:3], ("x.attn_mix", "x.qa_w", "slab")
+        )
+        n = len(names)
+        self.assertEqual(prog.pool_argnums(3, "attention", True), (n - 3, n - 2, n - 1))
+        operands = [np.full((2, 2), i, np.float32) for i in range(n)]
+        with (
+            mock.patch.object(prog, "resolve_kernel", return_value=(binder(mk.segment_call), False)),
+            mock.patch.object(mk, "prepare_step", return_value="STEP"),
+            self.assertRaises(Bound) as raised,
+        ):  # fmt: skip
+            prog.build_body(static)(*operands)
+        kwargs = raised.exception.args[0].arguments
+        self.assertEqual(
+            {k: int(v[0, 0]) for k, v in kwargs["exit_layer"].items()},
+            {"attn_mix": names.index("x.attn_mix"), "qa_w": names.index("x.qa_w")},
+        )
+        self.assertEqual(kwargs["q"][0, 0], names.index("q"))
+        fields = mk.SegmentOut._fields
+        out = mk.SegmentOut(*(np.full((1,), i) for i in range(len(fields))))
+        with (
+            mock.patch.object(prog, "resolve_kernel", return_value=(lambda *a, **k: out, False)),
+            mock.patch.object(mk, "prepare_step", return_value="STEP"),
+            mock.patch.object(l2_mk_writer, "write_segment_rows", return_value=["p0", "p1", "p2"]),
+        ):  # fmt: skip
+            got = prog.build_body(static)(*operands)
+        order = ("y", "residual", "post", "comb", "pre", "exit_q_lora", "exit_kv")
+        self.assertEqual([int(g[0]) for g in got[:7]], [fields.index(f) for f in order])
+        self.assertEqual(list(got[7:]), ["p0", "p1", "p2"])
 
     def test_layer_gate(self):
         from sglang_tpu.models.deepseek_v41.ops.mhc import _PACKED
@@ -730,7 +794,10 @@ class TestLoadBuffers(_Isolated):
             built, stacked = l2.build_buffers(model, plan)
         self.assertIn("segment=25-27 buffers=False why=engram@26", logs.output[0])
         self.assertEqual(built, [(3, 4, 5, 6, 7), (21, 22, 23)])
-        self.assertEqual(l2._BUILT, [(3, 4, 5, 6, 7), (21, 22, 23)])
+        self.assertEqual(
+            l2._BUILT,
+            [((3, 4, 5, 6, 7), (3, 4, 5, 6, 7)), ((21, 22, 23), (21, 22, 23))],
+        )
         self.assertEqual(stacked, 8 * per_layer)
         slab = getattr(model.layers[3], l2._SLAB_ATTR)
         self.assertEqual(tuple(slab.shape), (5, prog.SMALL_LANES))
@@ -914,6 +981,103 @@ class TestLoadBuffers(_Isolated):
         self.assertTrue(torch.equal(slab, l2.slab_rows(model.layers[21:24])))
 
 
+def _index_plan(index, mode="segment"):
+    """_plan with SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=index, before resolve_index."""
+    plan = _plan(mode)
+    segments = plan.segments
+    if index != "off":
+        segments = prog.index_segments(segments, INDEX_LAYERS)
+    return msgspec.structs.replace(
+        plan, segments=segments, index=index, index_layers=INDEX_LAYERS
+    )
+
+
+class TestIndexPlan(_Isolated):
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._get_op")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _model(self):
+        model = _real_model()
+        for i in INDEX_LAYERS:
+            _materialize_small(model.layers[i], i)
+        model.layers[1].engram = object()
+        model.layers[14].engram = object()
+        return model
+
+    def test_flag_off_keeps_the_plain_plan(self):
+        """Off by default: the segments between the index layers and no exits,
+        the plan b4-mk2-cov boots."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX", None)
+            self.assertEqual(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX.get(), "off")
+        plan = _index_plan("off")
+        self.assertIs(l2.resolve_index(self._model(), plan), plan)
+        self.assertEqual(plan.segments, A333_SEGMENTS)
+        self.assertEqual(plan.exits, ())
+
+    def test_split_exits_before_every_index_layer_but_engram_ones(self):
+        """The call before an index layer runs its K-9 unless Engram sits between
+        (14) or no call precedes it (2: segment 0-1 never builds); 36-39 ends the
+        model. "post" takes no exits."""
+        model = self._model()
+        plan = l2.resolve_index(model, _index_plan("split"))
+        self.assertEqual(
+            plan.segments, prog.index_segments(A333_SEGMENTS, INDEX_LAYERS)
+        )
+        self.assertEqual(
+            plan.exits,
+            (
+                ((2, 7), 8),
+                ((14, 19), 20),
+                ((20, 23), 24),
+                ((24, 27), 28),
+                ((28, 31), 32),
+                ((32, 35), 36),
+            ),
+        )
+        self.assertEqual(l2.resolve_index(model, _index_plan("post")).exits, ())
+        # The exit layer's small tensors are the call's slab row after its own.
+        built, _ = l2.build_buffers(model, plan)
+        self.assertIn((2, 3, 4, 5, 6, 7), built)
+        slab = getattr(model.layers[2], l2._SLAB_ATTR)
+        self.assertTrue(torch.equal(slab, l2.slab_rows(model.layers[2:9])))
+        self.assertIn(((2, 3, 4, 5, 6, 7), (2, 3, 4, 5, 6, 7, 8)), l2._BUILT)
+        # Layer 8 leads its own call: its slab, stacked tables and padded w13.
+        self.assertEqual(getattr(model.layers[8], l2._SLAB_ATTR).shape[0], 6)
+        self.assertIsNotNone(model.layers[8].mlp.experts._local_expert_stack_base)
+
+    def test_an_index_layer_the_kernel_cannot_run_keeps_its_plain_run(self):
+        model = self._model()
+        model.layers[24].mlp.gate.e_score_correction_bias = None
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            plan = l2.resolve_index(model, _index_plan("split"))
+        self.assertIn((25, 26, 27), plan.segments)
+        self.assertNotIn((24, 25, 26, 27), plan.segments)
+        exits = dict(plan.exits)
+        self.assertNotIn((20, 23), exits)  # no K-9 of layer 24 either
+        self.assertEqual(exits[(25, 27)], 28)
+        self.assertTrue(
+            any("segment=24-27 index=False why=router" in m for m in logs.output)
+        )
+        self.assertTrue(
+            any("segment=20-23 exit=24 used=False why=router" in m for m in logs.output)
+        )
+
+    def test_segments_filter_picks_per_index_layer(self):
+        """_SEGMENTS names either form of a run: "3-7" keeps index layer 2
+        unfused before it, "8-13" fuses layer 8's attention onward."""
+        plan = msgspec.structs.replace(
+            _index_plan("split"), allowed=frozenset({(3, 7), (8, 13)})
+        )
+        plan = l2.resolve_index(self._model(), plan)
+        self.assertIn((3, 4, 5, 6, 7), plan.segments)
+        self.assertIn((8, 9, 10, 11, 12, 13), plan.segments)
+        self.assertEqual(plan.exits, (((3, 7), 8),))
+
+
 # --------------------------------------------------------------------------- #
 # The hook: entry, stand-ins, close.
 # --------------------------------------------------------------------------- #
@@ -925,18 +1089,20 @@ class _FakeOp:
         self.calls = []
         self.captures = []  # (layer ids, captures, the capture output)
 
-    def __call__(self, step, weights, pools, layers, enter, captures):
-        self.calls.append((list(step), list(layers), enter, list(weights)))
+    def __call__(self, step, weights, pools, layers, enter, captures, exit_layer):
+        self.calls.append((list(step), list(layers), enter, list(weights), exit_layer))
         by_name = dict(zip(prog.step_names(enter), step, strict=True))
         y = by_name["y"] if "y" in by_name else torch.zeros_like(by_name["post"])
         seam = [y + 1] + [by_name[n] + 1 for n in prog.OUTPUTS[1:]]
         extra = []
+        rows = by_name["residual"].shape[0]
         if captures:
-            rows = by_name["residual"].shape[0]
             capture = (torch.randn(rows, len(captures) * 5120) * 64).bfloat16()
             capture[:, :8] = 0.0
             self.captures.append((list(layers), list(captures), capture))
             extra = [capture]
+        if exit_layer != l2._NO_EXIT:  # the exit layer's q_lora and kv
+            extra += [torch.full((rows, 1280), 3.0), torch.full((rows, 512), 4.0)]
         return seam + extra + [p + 7 for p in pools]
 
 
@@ -945,26 +1111,37 @@ def _step(call) -> dict:
     return dict(zip(prog.step_names(call[2]), call[0], strict=True))
 
 
-def _fake_static(plan, model, layer_ids, enter, captures=()):
+def _fake_static(plan, model, layer_ids, enter, captures=(), exit_layer=None):
+    exits = prog.EXIT_OUTPUTS if exit_layer is not None else ()
     return SimpleNamespace(
-        outputs=prog.OUTPUTS + ((prog.CAPTURE,) if captures else ())
+        outputs=prog.OUTPUTS + ((prog.CAPTURE,) if captures else ()) + exits
     )
 
 
 class TestHookFlow(_Isolated):
     T = 6
 
-    def _drive(self, mode, start, end, state=None, captured=None, before=None):
+    def _drive(
+        self, mode, start, end, state=None, captured=None, before=None, plan=None,
+        setup=None, backend=None,
+    ):  # fmt: skip
         """forward_layer over layers start..end-1 as the model loop runs them;
-        ``before(i, state)`` runs first at each layer (the loop's DSpark read)."""
+        ``before(i, state)`` runs first at each layer (the loop's DSpark read);
+        ``setup(layers)`` before the loop; ``backend`` the attention backend."""
         layers = [SimpleNamespace(layer_id=i) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
             layer.ffn_hc = f"ffn_hc{layer.layer_id}"
             layer.next_boundary = f"boundary{layer.layer_id + 1}"
             layer.mlp = SimpleNamespace(tp_size=8)
-        model = SimpleNamespace(layers=layers, dspark_layers_to_capture=captured)
-        l2._PLAN[:] = [_plan(mode)]
+        if setup is not None:
+            setup(layers)
+        model = SimpleNamespace(
+            layers=layers, dspark_layers_to_capture=captured, end_layer=40
+        )
+        if backend is None:
+            backend = SimpleNamespace(decoder_stop_layer=None)
+        l2._PLAN[:] = [plan or _plan(mode)]
         l2._MODEL[:] = [lambda: model]
         pages = {i: torch.zeros(2, 64, 512, dtype=torch.bfloat16) for i in range(40)}
         pool = SimpleNamespace(get_swa_pages=lambda i: pages[i])
@@ -996,12 +1173,18 @@ class TestHookFlow(_Isolated):
             mock.patch.object(l2, "call_buffers", side_effect=lambda model, ids: [torch.full((1,), -ids[0])]),
             mock.patch.object(l2, "_op", return_value=fake_op),
             mock.patch.object(mhc, "run_moe_post", closed),
+            mock.patch.object(l2, "exit_weights", side_effect=lambda layer: [torch.ones(1) * -100]),
+            mock.patch.object(l2, "_exit_structure_reason", return_value=None),
+            mock.patch(
+                "sglang.srt.model_executor.forward_context.get_attn_backend",
+                return_value=backend,
+            ),
         ):  # fmt: skip
             for i in range(start, end):
                 if before is not None:
                     before(i, state)
                 state = l2.forward_layer(
-                    original, layers[i], positions=None, state=state, input_ids=None,
+                    original, layers[i], positions="POS", state=state, input_ids=None,
                     forward_batch=forward_batch, input_ids_global=None,
                 )  # fmt: skip
                 seen.append(state)
@@ -1190,6 +1373,130 @@ class TestHookFlow(_Isolated):
         self.assertTrue(torch.equal(bits(f32), bits(capture)))
         self.assertTrue(torch.equal(bits(streams.mean(dim=1)), bits(capture)))
 
+    def _index_layer(self, layers, layer_id, q, kv, order):
+        """``layers[layer_id]`` as an index layer: its attention module's
+        ``_forward_prepare`` returns (q, kv) and records its call in ``order``."""
+
+        def prepare(x, positions, forward_batch, backend):
+            order.append(("prepare", x, positions, backend))
+            return q, kv
+
+        layers[layer_id].self_attn = SimpleNamespace(
+            _forward_prepare=prepare,
+            compress_ratio=2,
+            maybe_use_decode_attn_tp=lambda fb: contextlib.nullcontext(),
+        )
+        layers[layer_id].attn_hc = f"attn_hc{layer_id}"
+
+    def test_index_layer_leads_its_call_at_its_attention(self):
+        """INDEX=post: the index layer runs its own pre-attention path (its
+        attention module's _forward_prepare on the boundary's normed input),
+        then its group's record gather, then one call over it and its run enters
+        at its attention with that q / kv and the boundary's gate triplet."""
+        state, normed, (pre, post, comb), _, _ = self._boundary_state()
+        residual = state.residual
+        q = torch.rand(self.T, 8, 512).bfloat16()
+        kv = torch.rand(self.T, 512).bfloat16()
+        order = []
+        backend = SimpleNamespace(
+            decoder_stop_layer=None,
+            gather_main_group=lambda **kw: order.append(("gather", kw)),
+        )
+        run = self._drive(
+            None, 8, 14, state=state, plan=_index_plan("post"), backend=backend,
+            setup=lambda layers: self._index_layer(layers, 8, q, kv, order),
+        )  # fmt: skip
+        run.original.assert_not_called()
+        self.assertEqual(
+            [c[1:3] for c in run.op.calls], [([8, 9, 10, 11, 12, 13], "attention")]
+        )
+        self.assertEqual(run.op.calls[0][4], l2._NO_EXIT)
+        self.assertEqual([o[0] for o in order], ["prepare", "gather"])
+        self.assertIs(order[0][1], normed)
+        self.assertEqual(order[0][2], "POS")
+        self.assertIs(order[0][3], backend)
+        self.assertEqual(
+            order[1][1], dict(layer_id=8, compress_ratio=2, forward_batch=mock.ANY)
+        )
+        step = _step(run.op.calls[0])
+        self.assertTrue(torch.equal(step["q"], q.reshape(self.T, 4096)))
+        self.assertTrue(torch.equal(step["kv"], kv))
+        for name, value in (("post", post), ("comb", comb), ("pre", pre)):
+            self.assertTrue(torch.equal(step[name], value), name)
+        self.assertTrue(torch.equal(step["residual"], residual.flatten(1)))
+        self.assertIsNone(run.seen[0].streams)  # released, as the original does
+        run.closed.assert_called_once()  # 13 closes: Engram layer 14 follows
+        self.assertEqual(run.closed.call_args.kwargs["next"], "boundary14")
+
+    def test_engram_index_layer_computes_its_own_input_and_gates(self):
+        """Layer 14 follows Engram: no boundary ran its seam, so the entry takes
+        the combine and the mix statistics the unfused layer computes."""
+        state = mhc.HcState(self._residual(), torch.rand(self.T, 4))
+        x = torch.rand(self.T, 5120).bfloat16()
+        stats = (
+            torch.rand(self.T, 4),
+            torch.rand(self.T, 4, 1),
+            torch.rand(self.T, 4, 4),
+        )
+        order = []
+        backend = SimpleNamespace(
+            decoder_stop_layer=None,
+            gather_main_group=lambda **kw: order.append(("gather", kw)),
+        )
+        q, kv = torch.rand(self.T, 8, 512), torch.rand(self.T, 512)
+        with (
+            mock.patch.object(mhc, "combine", return_value=x) as combine,
+            mock.patch.object(mhc, "mix_stats", return_value=stats) as mix,
+        ):
+            run = self._drive(
+                None, 14, 15, state=state, plan=_index_plan("post"), backend=backend,
+                setup=lambda layers: self._index_layer(layers, 14, q, kv, order),
+            )  # fmt: skip
+        self.assertEqual(combine.call_args.args[0], "attn_hc14")
+        self.assertEqual(mix.call_args.args[0], "attn_hc14")
+        self.assertIs(order[0][1], x)
+        step = _step(run.op.calls[0])
+        self.assertTrue(torch.equal(step["post"], stats[1].reshape(self.T, 4)))
+        self.assertTrue(torch.equal(step["pre"], stats[0]))
+
+    def test_split_exit_hands_the_next_index_layer_its_boundary_state(self):
+        """INDEX=split: the call runs the exit layer's K-9 and the segment closes
+        with what try_boundary_qa would return into it (no MoE post): the residual
+        after the seam, the normed input with (q_lora, kv) stashed under it, the
+        gate triplet; the exit layer, unfused here, takes that state. When decoder
+        replay stops before the exit layer, the segment closes as before."""
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        plan = msgspec.structs.replace(
+            _plan(), index="split", index_layers=INDEX_LAYERS, exits=(((3, 7), 8),)
+        )
+        run = self._drive(None, 3, 9, plan=plan)
+        call = run.op.calls[0]
+        self.assertEqual((call[1], call[4]), ([3, 4, 5, 6, 7], 8))
+        # The exit layer's streamed weights follow the call's, before its buffers.
+        self.assertEqual([int(w[0]) for w in call[3]], [3, 4, 5, 6, 7, -100, -3])
+        run.closed.assert_not_called()
+        handed = run.original.call_args.kwargs["state"]
+        self.assertEqual(run.original.call_args.args[0].layer_id, 8)
+        step = _step(call)
+        self.assertTrue(torch.equal(handed.residual.flatten(1), step["residual"] + 1))
+        self.assertTrue(torch.equal(handed.input.rows, step["y"] + 1))
+        pre, post, comb = handed.stats
+        for got, name in ((pre, "pre"), (post, "post"), (comb, "comb")):
+            self.assertTrue(torch.equal(got, step[name] + 1), name)
+        q_lora, kv, roped = qa_chain_op.take_precomputed(
+            handed.input.rows, with_rope=True
+        )
+        self.assertTrue(roped)
+        self.assertTrue((q_lora == 3).all() and (kv == 4).all())
+        self.assertEqual(l2._STAND_INS, {})
+        l2._STAND_INS.clear()
+        stopped = self._drive(
+            None, 3, 8, plan=plan, backend=SimpleNamespace(decoder_stop_layer=8)
+        )
+        self.assertEqual(stopped.op.calls[0][4], l2._NO_EXIT)
+        stopped.closed.assert_called_once()
+
     def test_without_a_plan_every_layer_runs_the_original(self):
         original = mock.Mock(return_value="unfused")
         layer = SimpleNamespace(layer_id=3)
@@ -1331,6 +1638,30 @@ class TestRatioOneSegments(_Isolated):
                 self.assertEqual(out, "fused")
                 self.assertIn(f"segment=37-39 rows={rows} used=True", logs[0])
 
+    def test_an_index_layer_leads_its_own_group(self):
+        """INDEX post / split: a segment led by its index layer is that layer's
+        whole gather group and runs before anything gathered it (the hook does);
+        a run whose layers span two groups is refused."""
+        backend = self._backend()
+        model = SimpleNamespace(end_layer=40, dspark_layers_to_capture=None)
+        for segment in prog.index_segments(A333_SEGMENTS, INDEX_LAYERS)[1:]:
+            backend.forward_metadata = self._metadata(6, segment[0])
+            backend.forward_metadata.gathered_main.clear()
+            with (
+                self.subTest(segment=segment),
+                mock.patch(
+                    "sglang.srt.model_executor.forward_context.get_attn_backend",
+                    return_value=backend,
+                ),
+            ):
+                self.assertIsNone(
+                    l2._forward_reason(model, segment, SimpleNamespace(), 6, leads=True)
+                )
+                # The previous group's last layer too.
+                spanning = (segment[0] - 1,) + segment
+                why = l2._forward_reason(model, spanning, None, 6, leads=True)
+                self.assertRegex(why, rf"^gather_groups=\[\d+, {segment[0]}\]$")
+
     def test_decoder_replay_extend_keeps_the_split_groups(self):
         backend = self._backend()
         fb = SimpleNamespace()
@@ -1361,6 +1692,7 @@ class TestOpAndCacheKey(CustomTestCase):
         }  # fmt: skip
         shapes["q_lora"] = ((t, 1280), torch.bfloat16)
         shapes["kv"] = ((t, 512), torch.bfloat16)
+        shapes["q"] = ((t, 4096), torch.bfloat16)
         expected = [shapes[n] for n in prog.OUTPUTS] + [
             ((9, 64, 512), torch.bfloat16)
         ] * 3
@@ -1374,16 +1706,24 @@ class TestOpAndCacheKey(CustomTestCase):
                     torch.empty(9, 64, 512, dtype=torch.bfloat16) for _ in range(3)
                 ]
                 outs = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
-                    step, [], pools, [3, 4, 5], enter, []
+                    step, [], pools, [3, 4, 5], enter, [], l2._NO_EXIT
                 )
                 captured = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
-                    step, [], pools, [37, 38, 39], enter, [1, 2]
+                    step, [], pools, [37, 38, 39], enter, [1, 2], l2._NO_EXIT
+                )
+                exited = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
+                    step, [], pools, [33, 34, 35], enter, [], 36
                 )
             self.assertEqual([(tuple(o.shape), o.dtype) for o in outs], expected, enter)
             # The capture output sits between the shifted state and the pools.
             with_capture = expected[:5] + [((t, 2 * 5120), torch.bfloat16)] + expected[5:]
             self.assertEqual(
                 [(tuple(o.shape), o.dtype) for o in captured], with_capture, enter
+            )
+            # So do the exit layer's q_lora and kv.
+            with_exit = expected[:5] + [shapes["q_lora"], shapes["kv"]] + expected[5:]
+            self.assertEqual(
+                [(tuple(o.shape), o.dtype) for o in exited], with_exit, enter
             )
 
     def test_kernel_flags_are_in_the_compile_cache_key(self):
@@ -1609,8 +1949,9 @@ _EXPORT = textwrap.dedent(
     results = []
     for case in json.loads(sys.argv[1]):
         t, layers, writer, kernel, enter, *extra = case
-        extra = extra[0] if extra else {}  # kinds, knobs ("name=int,..."), captures
+        extra = extra[0] if extra else {}  # kinds, knobs ("name=int,..."), captures, exit_layer
         n_layers = len(layers)
+        exit_pre = extra.get("exit_layer") is not None
         b = t // 6
         cols = (t + 128 + 63) // 64 + 1  # ops/csa2.swa_metadata_columns
         pages = 1 + b * cols
@@ -1622,8 +1963,8 @@ _EXPORT = textwrap.dedent(
             "swa_meta": ((b, 2 + cols), I32), "main_words": ((t, 512, 128), I32),
             "main_scales": ((t, 512), F32), "main_counts": ((t,), I32),
             "swa_records": ((t,), I32), "n_live": ((1,), I32),
-            "q_lora": ((t, 1280), BF), "kv": ((t, 512), BF),
-            "slab": ((n_layers, prog.SMALL_LANES), F32),
+            "q_lora": ((t, 1280), BF), "kv": ((t, 512), BF), "q": ((t, 4096), BF),
+            "slab": ((n_layers + exit_pre, prog.SMALL_LANES), F32),
         }
         static = prog.SegmentStatic(
             layers=tuple(layers), kinds=tuple(extra.get("kinds", (2,) * n_layers)),
@@ -1631,10 +1972,10 @@ _EXPORT = textwrap.dedent(
             qa_eps=1e-6, logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2,
             kernel=kernel, writer=writer, enter=enter, stacked=n_layers > 1,
             knobs=prog.parse_knobs(extra.get("knobs", "")),
-            captures=tuple(extra.get("captures", ())),
+            captures=tuple(extra.get("captures", ())), exit_layer=extra.get("exit_layer"),
         )
         avals = []
-        for name in prog.operand_names(n_layers, enter):
+        for name in prog.operand_names(n_layers, enter, exit_pre):
             if name.endswith(".swa"):
                 shape, dt = (pages, 64, 512), BF
             elif "." in name:
@@ -1663,7 +2004,8 @@ _EXPORT = textwrap.dedent(
             cfg = {**mk.DEFAULT_CFG, **dict(static.knobs)}
             budget = mk.vmem_budget(t, n_layers, cols, enter, int(cfg["expert_loop_depth"]),
                                     int(cfg.get("mk_rec_bufs", mk.REC_BUFS)), int(cfg.get("mk_combine1", 0)),
-                                    int(cfg.get("mk_dedup_vec", 0)), 640)
+                                    int(cfg.get("mk_dedup_vec", 0)), 640,
+                                    "index_pre" if exit_pre else "pending_y")
             results[-1].update(collective_id=mk.COLLECTIVE_ID,
                                limit_mib=round(budget["limit"] / 2**20, 1),
                                declared_mib=round(budget["declared"] / 2**20, 2),
@@ -1854,6 +2196,45 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["misaligned"], [], result["case"])
             self.assertLessEqual(result["limit_mib"], 62)
 
+    def test_segment_kernel_exports_the_index_split_forms(self):
+        """INDEX=split's calls: entered at an index layer's attention (20-23,
+        2-7, 36-39 with its DSpark captures) and ending with the next index
+        layer's K-9 (20-23 > 24, 2-7 > 8), at their knob sets (4-layer calls the
+        3-layer set, 6-layer calls the 5-layer one): one Mosaic call each, the
+        exit's q_lora / kv after the shifted state and captures, no lane slice
+        Mosaic refuses, the scoped VMEM limit under the 62 MiB cap at 24 rows."""
+        knobs5 = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1"
+        )
+        cases = [
+            [6, [20, 21, 22, 23], "xla", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": _KNOBS_3, "exit_layer": 24}],
+            [24, [20, 21, 22, 23], "xla", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": _KNOBS_3, "exit_layer": 24}],
+            [24, [2, 3, 4, 5, 6, 7], "xla", "l2_mk_segment", "attention",
+             {"knobs": knobs5, "exit_layer": 8}],
+            [24, [36, 37, 38, 39], "xla", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": _KNOBS_3, "captures": [1, 2, 3]}],
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t, layers, _, _, _, extra = result["case"]
+            n = len(layers)
+            captures = extra.get("captures", [])
+            expected = _expected_outs(t, n)
+            tail = [[t, len(captures) * 5120, "bfloat16"]] if captures else []
+            if extra.get("exit_layer") is not None:
+                tail += [[t, 1280, "bfloat16"], [t, 512, "bfloat16"]]
+            self.assertEqual(
+                result["outs"], expected[:5] + tail + expected[5:], result["case"]
+            )
+            self.assertEqual(result["donated"], n)
+            name = (f"dsv41_l2_mk_segment_L{n}_t{t}_att" + "".join(f"_cap{i}" for i in captures)
+                    + ("_xpre" if extra.get("exit_layer") is not None else ""))  # fmt: skip
+            self.assertEqual(result["mosaic"], [[name, 21, result["limit_mib"]]])
+            self.assertEqual(result["misaligned"], [], result["case"])
+            self.assertLessEqual(result["limit_mib"], 62)
+
     def test_unfused_moe_reads_the_stack_in_place_for_tpu(self):
         """A stacked layer's unfused MoE (prefill, non-engaged verifies) exports
         for TPU on the serving (rank 8, ep 1) mesh: the expert loop at rows
@@ -1913,7 +2294,15 @@ NUMERICS_REL_L2 = {
     "pre": 0.05,
     "post": 0.05,
     "comb": 0.05,
+    # INDEX=split's exit: 0.092-0.094 measured (A-661); the exit K-9 on another
+    # layer's slab row gave 0.23, its gates 0.15-0.66.
+    "exit_q_lora": 0.15,
+    "exit_kv": 0.15,
 }
+_KNOBS_3 = (
+    "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,"
+    "mk_router_dots=1,mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
+)
 _NUMERICS = Path(__file__).resolve().with_name("dsv41_l2_mk_cpu_numerics.py")
 # The helper peaks at ~9 GB host memory (8 ranks' weights, their device copies
 # and interpret-mode memory): skip rather than get the suite OOM-killed.
@@ -2025,13 +2414,35 @@ class TestSegmentNumerics(CustomTestCase):
             ],
             segment=(37, 38, 39),
             captured=[37, 38, 39],
-            knobs=(
-                "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,"
-                "mk_router_dots=1,mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
-            ),
+            knobs=_KNOBS_3,
         )
         self._assert_close(case["kernel"], "kernel", first=37)
         self.assertEqual(case["kernel"]["cap37"]["max_abs"], 0.0)
+
+    def test_index_split_call_and_exit(self):
+        """INDEX=split: a call led by its index layer, entered at that layer's
+        attention with the q / kv its own path made, ending with the next index
+        layer's K-9 seam + qa epilogue; the state handed to that layer (input,
+        residual, gates, stashed q_lora / kv) matches the stub's boundary into it.
+        20-23 > 24 at rows 6 with the 3-layer knobs (the exit's qy all-gather,
+        mk_k9_derep), 14-19 > 20 at rows 12 with a padding request and the
+        5-layer knobs (its plain K-9)."""
+        runs = [
+            ["stub", "stub", "attention", None],
+            ["kernel", "l2_mk_segment", "attention", None],
+        ]
+        cases = (
+            (6, 0, (20, 21, 22, 23), 24, _KNOBS_3),
+            (12, 1, (14, 15, 16, 17, 18, 19), 20, "mk_layer_loop=0,mk_rec_bufs=12,"
+             "mk_shared_after_dedup=1,mk_router_dots=1,mk_dedup_vec=1"),
+        )  # fmt: skip
+        for rows, pad, segment, exit_layer, knobs in cases:
+            with self.subTest(segment=segment, rows=rows):
+                case = self._run(
+                    rows, runs, pad_requests=pad, segment=segment, index="split",
+                    exit=exit_layer, knobs=knobs,
+                )  # fmt: skip
+                self._assert_close(case["kernel"], "kernel", first=segment[0])
 
 
 if __name__ == "__main__":

@@ -40,6 +40,7 @@ import torch
 from sglang_tpu.dsv4.rope import cos_sin_positions, cos_sin_rows
 from sglang_tpu.models.deepseek_v41.kernels.csa2.cache import (
     encode_csa2_kv,
+    gather_csa2_kv_sc,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
@@ -356,6 +357,41 @@ def _gather_attend_main(
     return output, gathered_words, gathered_scales, counts
 
 
+def _gather_main(
+    words: jax.Array,
+    scales: jax.Array,
+    selected: jax.Array,
+    main_pages: jax.Array,
+    starts: jax.Array,
+    positions: jax.Array,
+    main_page_records: int,
+    compress_ratio: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``_gather_attend_main``'s gathered (words, scales, counts) without its
+    attention: the same records and SparseCore gather (a copy: the same bits
+    whether ``csa2_pipeline`` gathers in one chunk or several)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    lengths = (positions + 1) // compress_ratio
+    selected = jnp.where(selected < lengths[:, None], selected, -1)
+    records, counts = prepare_main_records(
+        selected,
+        main_pages,
+        starts,
+        page_size=main_page_records,
+        onehot_requests=True,
+    )
+    gathered_words, gathered_scales = gather_csa2_kv_sc(
+        words,
+        scales,
+        records,
+        deep=True,
+        exact_rows=tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get(),
+        live_rows=True,
+    )
+    return gathered_words, gathered_scales, counts
+
+
 def _attend_gathered(
     q: jax.Array,
     gathered_words: jax.Array,
@@ -529,6 +565,15 @@ def _fake_gather_attend(q, *args):
     )
 
 
+def _fake_gather_main(words, scales, selected, *args):
+    tokens = selected.shape[0]
+    return (
+        words.new_empty((tokens, MAX_SELECTED, 128)),
+        scales.new_empty((tokens, MAX_SELECTED)),
+        selected.new_empty((tokens,), dtype=torch.int32),
+    )
+
+
 # name -> (JAX function, fake, donated argument positions)
 _DEFINITIONS = {
     "swa_metadata": (_swa_metadata, _fake_swa_metadata, ()),
@@ -545,6 +590,7 @@ _DEFINITIONS = {
     "attend_main": (_attend_main, _fake_attend, ()),
     "attend_main_extend": (_attend_main_extend, _fake_attend, ()),
     "gather_attend_main": (_gather_attend_main, _fake_gather_attend, ()),
+    "gather_main": (_gather_main, _fake_gather_main, ()),
     "attend_gathered": (_attend_gathered, _fake_attend, ()),
 }
 
@@ -760,6 +806,37 @@ def attention(
         return _op("attend_main_extend" if extend_tiling else "attend_main")(*args)
     out, gathered_words, gathered_scales, counts = _op("gather_attend_main")(*args)
     return out, (gathered_words, gathered_scales, counts)
+
+
+def gather_main(
+    words: torch.Tensor,
+    scales: torch.Tensor,
+    selected: torch.Tensor,
+    main_pages: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    main_page_records: int,
+    compress_ratio: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The ``(words, scales, counts)`` that ``attention(main=(words, scales,
+    selected, main_pages, main_page_records), keep_gathered=True)`` keeps, without
+    the attention: for a caller that attends them itself (the L2 verify
+    megakernel at an index layer). Same arguments as ``main``'s."""
+    if selected.shape[1] > MAX_SELECTED:
+        raise ValueError(f"CSA2 attends at most {MAX_SELECTED} compressed records")
+    if not compress_ratio:
+        raise ValueError("main KV requires a positive compress_ratio")
+    out = _op("gather_main")(
+        words,
+        scales,
+        _i32(selected),
+        _i32(main_pages),
+        _i32(query_start_loc),
+        _i32(positions),
+        int(main_page_records),
+        int(compress_ratio),
+    )
+    return tuple(out)
 
 
 def attention_gathered(
