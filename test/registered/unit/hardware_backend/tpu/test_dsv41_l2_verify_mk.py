@@ -1306,6 +1306,44 @@ _EXPORT = textwrap.dedent(
                         round(vmem[0] / 2**20, 1) if vmem else None])
         return out
 
+    def misaligned_lane_slices(text):
+        # libtpu's Mosaic refuses a slice of a lane-tiled HBM / VMEM ref that is neither whole 128-lane tiles
+        # nor ends at the ref's last lane; jaxlib on CPU does not check it, so it is repeated here.
+        import base64
+        from jax._src.interpreters import mlir as jmlir
+        from jax._src.lib import tpu
+        from jaxlib.mlir import ir
+        from jaxlib.mlir.passmanager import PassManager
+        bad = []
+        for m in re.finditer(r'backend_config = "((?:[^"\\\\]|\\\\.)*)"', text):
+            raw = re.sub(r"\\\\([0-9A-Fa-f]{2})", lambda h: chr(int(h.group(1), 16)), m.group(1))
+            try:
+                body = base64.b64decode(json.loads(raw)["custom_call_config"]["body"])
+            except (ValueError, KeyError, TypeError):
+                continue
+            ctx = jmlir.make_ir_context()
+            tpu.register_dialect(ctx)
+            with ctx, ir.Location.unknown():
+                ctx.allow_unregistered_dialects = True
+                module = ir.Module.parse(body)
+                PassManager.parse("builtin.module(mosaic-serde{serialize=false})").run(module.operation)
+                stack = [module.operation]
+                while stack:
+                    op = stack.pop()
+                    stack += [c.operation for r in op.regions for b in r.blocks for c in b.operations]
+                    if op.name != "tpu.memref_slice":
+                        continue
+                    src, dst = ir.MemRefType(op.operands[0].type), ir.MemRefType(op.results[0].type)
+                    if len(src.shape) < 2 or "semaphore" in str(src) or "smem" in str(src):
+                        continue
+                    size, full = dst.shape[-1], src.shape[-1]
+                    base = op.operands[len(src.shape)].owner  # the lane dim's base index
+                    start = (ir.IntegerAttr(base.attributes["value"]).value
+                             if not isinstance(base, ir.Block) and base.name == "arith.constant" else None)
+                    if size % 128 and size != full and (start is None or start + size != full):
+                        bad.append([str(src), str(dst), start])
+        return sorted(set(map(tuple, bad)))
+
     mesh = Mesh(np.array(jax.devices()[:8]), ("model",))
     results = []
     for case in json.loads(sys.argv[1]):
@@ -1361,7 +1399,8 @@ _EXPORT = textwrap.dedent(
             budget = mk.vmem_budget(t, n_layers, cols, enter)
             results[-1].update(collective_id=mk.COLLECTIVE_ID,
                                limit_mib=round(budget["limit"] / 2**20, 1),
-                               declared_mib=round(budget["declared"] / 2**20, 2))
+                               declared_mib=round(budget["declared"] / 2**20, 2),
+                               misaligned=misaligned_lane_slices(text))
     print("RESULTS" + json.dumps(results))
     """
 )
@@ -1513,6 +1552,9 @@ class TestExport(CustomTestCase):
                 [[f"dsv41_l2_mk_segment_L5_t{t}_res", 21, result["limit_mib"]]],
                 result["case"],
             )
+            # Regression (T-206): the padded [5120, 640] shared w13's 64-lane
+            # tail slice failed libtpu's Mosaic compile at boot.
+            self.assertEqual(result["misaligned"], [], result["case"])
 
     def test_unfused_moe_reads_the_stack_in_place_for_tpu(self):
         """A stacked layer's unfused MoE (prefill, non-engaged verifies) exports

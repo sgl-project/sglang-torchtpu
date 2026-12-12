@@ -93,6 +93,8 @@ SWIGLU_LIMIT = 10.0
 HC_POST_MULT = 2.0
 LANE = 128
 SH13_MAIN = 2 * SHARED_LOCAL // LANE * LANE  # 512: the 128-lane-aligned part of a shared w13 row in ring slot 2
+# Shared w13 column counts the kernel takes: as stored (576), or zero-padded to whole lane tiles at load (640)
+SH13_FORMS = (2 * SHARED_LOCAL, -(-2 * SHARED_LOCAL // LANE) * LANE)
 CH = HIDDEN // LANE  # 40 lane chunks per hidden row: a y owner block is [Rc * 40, 128] f32 (row-packed)
 NORM_COLS = 256  # the production seam's collapse_columns
 QA_CHUNK = 256  # qa_chain.CHUNK_N
@@ -137,7 +139,7 @@ LAYER_WEIGHTS = (
     "ffn_norm",  # [5120] bf16
     "gate_w",  # [5120, 384] bf16    router
     "gate_bias",  # [384] f32
-    "sh_w13",  # [5120, 576] fp8     TP8 shared expert, [gate_r | up_r]
+    "sh_w13",  # [5120, 576] fp8     TP8 shared expert, [gate_r | up_r]; or zero-padded [5120, 640] (SH13_FORMS)
     "sh_s13",  # [576] f32
     "sh_w2",  # [288, 5120] fp8
     "sh_s2",  # [5120] f32
@@ -180,13 +182,13 @@ def rows_supported(rows: int) -> bool:
     return 0 < rows <= MAX_ROWS and rows % ROWS_PER_REQUEST == 0
 
 
-def dims(rows: int, n_layers: int, swa_cols: int, depth: int = 3) -> dict:
+def dims(rows: int, n_layers: int, swa_cols: int, depth: int = 3, sh13_cols: int = SH13_FORMS[0]) -> dict:
     """t rows; tp expert-loop rows (8-aligned, LOOP_ROW_ALIGN); g seam / attention rows (16-aligned: bf16 tiles);
-    rc rows per y owner block; nt CSA2 tiles (= requests)."""
+    rc rows per y owner block; nt CSA2 tiles (= requests); sh13 the shared w13 operand's columns (SH13_FORMS)."""
     tp = -(-rows // 8) * 8
     g = -(-rows // 16) * 16
     return dict(t=rows, tp=tp, g=g, rc=tp // WORLD, blk=(tp // WORLD) * CH, nt=rows // ROWS_PER_REQUEST,
-                L=n_layers, C=swa_cols, slots=max(MIN_SLOTS, depth))  # fmt: skip
+                L=n_layers, C=swa_cols, slots=max(MIN_SLOTS, depth), sh13=sh13_cols)  # fmt: skip
 
 
 def _scalar_layout(d) -> dict:
@@ -272,9 +274,9 @@ def _scratch(d):
         ("s1r", V((d["slots"], rd["s1_rows"], 2 * rd["ring_half"]), f32)),
         ("s2r", V((d["slots"], rd["s2_rows"], HIDDEN), f32)),
         ("mixb", V((WIDTH // 2 // MIX_CHUNKS, MIX_CHUNKS * LANE), u32)),  # K-9 then K-10 mix weight, 16 x [640, 128]
-        # TP8 shared-expert w13 K halves (u32 [640, 576] each): lanes 0-511 go to ring slot 2, the last 64 here, because
-        # a 576-lane DMA slice of the 128-lane-tiled ring is not tile-aligned (Mosaic refuses it)
-        ("shw13t", V((2, HIDDEN // 2 // 4, 2 * SHARED_LOCAL - SH13_MAIN), u32)),
+        # TP8 shared-expert w13 K halves (u32 [640, 576] each): lanes 0-511 go to ring slot 2, the rest of the stored row
+        # here, because a 576-lane DMA slice of the 128-lane-tiled ring is not tile-aligned (Mosaic refuses it)
+        ("shw13t", V((2, HIDDEN // 2 // 4, d["sh13"] - SH13_MAIN), u32)),
         ("acc", V((tp, HIDDEN), f32)),
         ("sh_o", V((tp, HIDDEN), f32)),
         ("stA", V((4, blk, LANE), f32)),
@@ -519,7 +521,9 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         def cp_shw13(li, h):
             """K half h: its first SH13_MAIN lanes into ring slot 2 at lane h * 640, the tail into shw13t[h]."""
             src = u32v(big("sh_w13", li)).at[pl.ds(h * 640, 640)]
-            tail = 2 * SHARED_LOCAL - SH13_MAIN
+            # The rest of the stored row: 64 lanes that end a [., 576] row, or a whole tile of the padded [., 640] one.
+            # Mosaic refuses a 64-lane HBM slice that ends mid-tile.
+            tail = d["sh13"] - SH13_MAIN
             return [
                 pltpu.make_async_copy(src.at[:, pl.ds(0, SH13_MAIN)], w1r.at[2, :, pl.ds(h * 640, SH13_MAIN)],
                                       R["sem_sh"].at[1 + h]),
@@ -1017,7 +1021,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             xq, xsc = fp8_rows(xf)
             gu = None
             for h in range(2):
-                w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], R["shw13t"][h]], axis=1)  # [640, 576]
+                w13t = R["shw13t"][h, :, pl.ds(0, 2 * SHARED_LOCAL - SH13_MAIN)]  # zero columns 576-639 dropped
+                w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], w13t], axis=1)  # [640, 576]
                 w = pltpu.bitcast(w, fp8)
                 part = jnp.dot(xq[:, h * 2560 : (h + 1) * 2560], w, preferred_element_type=f32)
                 gu = part if gu is None else gu + part
@@ -1387,14 +1392,17 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 @functools.cache
 def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, have_counts: bool, expert_stride: int,
                sm_scale: float, cfg_items: tuple, eps_items: tuple, gate_t: bool = False, enter: str = "pending_y",
-               slab_offset: int = 0, interpret: bool = False, taps: tuple = ()):  # fmt: skip
+               slab_offset: int = 0, interpret: bool = False, taps: tuple = (),
+               sh13_cols: int = SH13_FORMS[0]):  # fmt: skip
     """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order)."""
     if not rows_supported(rows):
         raise ValueError(f"segment megakernel takes whole 6-row requests up to {MAX_ROWS} rows, got {rows}")
+    if sh13_cols not in SH13_FORMS:
+        raise ValueError(f"sh_w13: {SH13_FORMS} columns, got {sh13_cols}")
     cfg = dict(cfg_items)
     eps = dict(eps_items)
     depth = int(cfg["expert_loop_depth"])
-    d = dims(rows, n_layers, swa_cols, depth)
+    d = dims(rows, n_layers, swa_cols, depth, sh13_cols)
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     ins, outs, hbm = _names(n_layers, taps, enter)
@@ -1627,6 +1635,9 @@ def segment_call(
     gate_forms = {w["gate_w"].shape[-1] for w in layers}  # 384: [5120, 384]; 5120: [384, 5120] (u32 views keep it)
     if gate_forms not in ({EXPERTS}, {HIDDEN}):
         raise ValueError(f"gate_w: [5120, 384] or [384, 5120], one form per call, got {[w['gate_w'].shape for w in layers]}")
+    sh13_forms = {w["sh_w13"].shape[-1] for w in layers}
+    if len(sh13_forms) != 1 or not sh13_forms <= set(SH13_FORMS):
+        raise ValueError(f"sh_w13: {SH13_FORMS} columns, one form per call, got {[w['sh_w13'].shape for w in layers]}")
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     eps = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn=sinkhorn, norm_eps=norm_eps, qa_eps=qa_eps)
     kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
@@ -1636,7 +1647,7 @@ def segment_call(
         expert_stride=experts[0].shape[0] // n_layers if experts_stacked else 0, sm_scale=float(sm_scale),
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
-        taps=tuple(taps),
+        taps=tuple(taps), sh13_cols=int(sh13_forms.pop()),
     )  # fmt: skip
     assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
