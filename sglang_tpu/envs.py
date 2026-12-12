@@ -1440,6 +1440,30 @@ class TpuEnvs:
     # forward's MoE padded-row bound pick no expert. Needed because the TPU router
     # fast path ignores that bound. Live rows are bitwise unchanged.
     SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS = EnvBool(False)
+    # DeepSeek-V4.1 Layout 2: run a verify's plain layers (the runs between index
+    # layers) through the Layout-2 verify megakernel (models/deepseek_v41/
+    # l2_verify_mk.py): "off", "layer" (one call per plain layer) or "segment" (one
+    # call per run of plain layers). Engages only with attention TP 8, attention
+    # DP 1, the local EP4 expert loop and verify rows 6/12/18/24; logs
+    # site=l2_verify_mk used=... at boot. "off" registers no hook.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: only these segments, by first-last layer
+    # ("3-7,21-23"); empty = every segment the kernel accepts.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: run the unfused-chain stub
+    # (kernels/l2_mk_unfused.py) instead of kernels/l2_mk_segment.py. Integration
+    # checks only: the stub copies each layer's SWA pool for its attention.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB = EnvBool(False)
+    # The local writer of the segment's new SWA rows (after the call, same program):
+    # "xla" (an XLA scatter into the donated pools) or "sparsecore" (the unfused
+    # path's write_swa_pages with one publish plan for the segment).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER = EnvStr("xla")
+    # The segment kernel's knobs (kernels/l2_mk_segment.DEFAULT_CFG) as
+    # "name=int,...", e.g. "mk_strided=0,mk_vmem_mib=62": the Mosaic-compile
+    # fallbacks (mk_strided=0 row copies, mk_layer_loop=0 unrolled layers,
+    # mk_vmem_mib scoped VMEM limit) and the prefetch / ring-depth variants.
+    # Empty = the kernel's defaults. Not read by the stub.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS = EnvStr("")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

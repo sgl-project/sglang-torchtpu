@@ -928,6 +928,22 @@ ALLOW = {
         "live-row width: an index into global_num_tokens_cpu on the host; the DP "
         "gather slot is the attention-DP rank, the same on every rank of a group",
     ),
+    (D41 + "l2_verify_mk.py", "_boot_reason", "attn_tp_rank"): Entry(
+        "load",
+        2,
+        "boot engage/refusal check (comparison + refusal message): runs from "
+        "prepare, the postprocess_weights hook, before any trace; the traced "
+        "rank is the lifted tensor in forward_layer",
+    ),
+    (D41 + "l2_verify_mk.py", "_boot_reason", "moe_ep_rank"): Entry(
+        "load", 2, "the same boot check's other side"
+    ),
+    (D41 + "l2_verify_mk.py", "prepare", "_mesh_rank"): Entry(
+        "load",
+        1,
+        "boot check that this rank sits at its TP-group position; the int is "
+        "dropped (the traced rank is twoshot_all_reduce._rank_tensor, lifted)",
+    ),
     (D41 + "output_projection.py", "_prepare_pair", "get_rank"): Entry(
         "load", 1, "chip-pair id row built at load into a device tensor"
     ),

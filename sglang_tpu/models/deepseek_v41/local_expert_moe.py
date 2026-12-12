@@ -22,7 +22,10 @@ is a padding row (all -inf gating).
 Weights. Core's MXFP4 preparation (dsv4_mxfp4_moe) leaves the gmm layout with
 the half intermediate (1152) padded to a 512 block (1536); fused_ep_op's
 conversions turn it into the K512 push operands, and the kernel's logical trim
-runs the 1152 columns alone.
+runs the 1152 columns alone. ``stack_layers`` can then move several layers'
+tables into one stack per table (the Layout-2 verify megakernel's form); each
+of those layers keeps reading its own experts in place, at its row base in
+the stack (STACK_BASE), through the ``_stacked`` op.
 """
 
 import logging
@@ -40,6 +43,10 @@ READY_ATTR = "_tpu_dsv41_local_expert_moe_ready"
 _KEY_ATTR = "_tpu_dsv41_local_expert_moe_key"
 W1, W2 = "_local_expert_w1", "_local_expert_w2"
 W1_SCALE, W2_SCALE = "_local_expert_w1_scale", "_local_expert_w2_scale"
+TABLES = (W1, W2, W1_SCALE, W2_SCALE)
+# i32 [1]: the table row of this layer's expert 0 when its tables are a stack
+# (stack_layers), else None. A buffer, so compiled graphs take it as an input.
+STACK_BASE = "_local_expert_stack_base"
 _AXIS = "ep"
 # fused_moe_v2.kernel.LOGICAL_TRIM_GRAIN (not imported: this module loads without JAX).
 LOGICAL_GRAIN = 128
@@ -215,7 +222,10 @@ def routing_operands(local_ids, weights, n_local: int):
     return gating, ids, w
 
 
-def _make_jax_fn(mesh, n_local: int, logical: int):
+def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
+    """The op body. ``stacked``: the four tables are a stack (stack_layers) and
+    one more operand, ``base`` [1] i32 after them, is this layer's first row;
+    both kernels read the layer in place at base + e."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -242,7 +252,7 @@ def _make_jax_fn(mesh, n_local: int, logical: int):
 
     loop_max_rows = _loop_max_rows()
 
-    def expert_loop(x, local_ids, weights, w1, w2, w1_scale, w2_scale):
+    def expert_loop(x, local_ids, weights, w1, w2, w1_scale, w2_scale, base):
         from sglang_tpu.models.deepseek_v41.local_expert_loop import build_expert_loop
 
         t = x.shape[0]
@@ -259,24 +269,23 @@ def _make_jax_fn(mesh, n_local: int, logical: int):
             padded_inter=w2.shape[1],
             logical_inter=logical,
             act_fn=fe.ACT_FN,
+            **({"stacked": True} if stacked else {}),
         )
+        operands = (x, local_ids, weights, w1, w2, w1_scale, w2_scale)
+        operands += (base,) if stacked else ()
         run = jax.shard_map(
-            loop, mesh=mesh, in_specs=(P(),) * 7, out_specs=P(), check_vma=False
+            loop,
+            mesh=mesh,
+            in_specs=(P(),) * len(operands),
+            out_specs=P(),
+            check_vma=False,
         )
-        return run(x, local_ids, weights, w1, w2, w1_scale, w2_scale)[:t]
+        return run(*operands)[:t]
 
-    def dsv41_local_expert_moe(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        local_ids: jax.Array,
-        weights: jax.Array,
-    ) -> jax.Array:
+    def run(x, w1, w2, w1_scale, w2_scale, base, local_ids, weights):
         t, k = local_ids.shape
         if 0 < t <= loop_max_rows:
-            return expert_loop(x, local_ids, weights, w1, w2, w1_scale, w2_scale)
+            return expert_loop(x, local_ids, weights, w1, w2, w1_scale, w2_scale, base)
         pad = -t % ROW_ALIGN
         if pad:  # padding rows: no local pick, so all -inf gating
             x = jnp.pad(x, ((0, pad), (0, 0)))
@@ -298,12 +307,37 @@ def _make_jax_fn(mesh, n_local: int, logical: int):
             jnp.zeros((1, 1), jnp.int32),
             topk_ids=ids,
             topk_weights=w,
+            **({"weight_offset": base} if stacked else {}),
         )
         return out[:t]
 
+    def dsv41_local_expert_moe(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        local_ids: jax.Array,
+        weights: jax.Array,
+    ) -> jax.Array:
+        return run(x, w1, w2, w1_scale, w2_scale, None, local_ids, weights)
+
+    def dsv41_local_expert_moe_stacked(
+        x: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        base: jax.Array,
+        local_ids: jax.Array,
+        weights: jax.Array,
+    ) -> jax.Array:
+        return run(x, w1, w2, w1_scale, w2_scale, base, local_ids, weights)
+
     rows = P(_AXIS)
-    in_specs = (rows,) * 7
-    return dsv41_local_expert_moe, in_specs, (rows,)
+    if stacked:
+        return dsv41_local_expert_moe_stacked, (rows,) * 8, (rows,)
+    return dsv41_local_expert_moe, (rows,) * 7, (rows,)
 
 
 def _fake_like_x(x, *_args):
@@ -321,16 +355,18 @@ def _loop_max_rows() -> int:
     return rows
 
 
-def _op_name(n_local: int, logical: int) -> str:
+def _op_name(n_local: int, logical: int, stacked: bool = False) -> str:
     loop = _loop_max_rows()
     return (
         f"sglang_tpu_pallas::dsv41_local_expert_moe_g{n_local}_i{logical}"
-        f"_c{fe.CAPACITY}_q{fe.RHS_QB}" + (f"_loop{loop}" if loop else "")
+        f"_c{fe.CAPACITY}_q{fe.RHS_QB}"
+        + (f"_loop{loop}" if loop else "")
+        + ("_stacked" if stacked else "")
     )
 
 
-def _get_op(n_local: int, logical: int) -> Callable:
-    key = (n_local, logical, _loop_max_rows())
+def _get_op(n_local: int, logical: int, stacked: bool = False) -> Callable:
+    key = (n_local, logical, _loop_max_rows(), stacked)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -338,9 +374,9 @@ def _get_op(n_local: int, logical: int) -> Callable:
         op = _OPS.get(key)
         if op is None:
             mesh = _program_mesh()
-            fn, in_specs, out_specs = _make_jax_fn(mesh, n_local, logical)
+            fn, in_specs, out_specs = _make_jax_fn(mesh, n_local, logical, stacked)
             op = _export_op(
-                _op_name(n_local, logical),
+                _op_name(n_local, logical, stacked),
                 fn,
                 mesh=mesh,
                 input_partition_specs=in_specs,
@@ -384,6 +420,7 @@ def prepare_layer(
     s2 = fused_ep_op._convert_scale(layer, "w2_weight_scale", k=padded)
     for name, tensor in ((W1, w1), (W2, w2), (W1_SCALE, s1), (W2_SCALE, s2)):
         layer.register_buffer(name, tensor, persistent=False)
+    layer.register_buffer(STACK_BASE, None, persistent=False)
     setattr(layer, _KEY_ATTR, (n_local, logical))
     setattr(layer, READY_ATTR, True)
     if not _LOGGED:
@@ -398,6 +435,93 @@ def prepare_layer(
 
 
 _LOGGED: list = []
+
+
+def _leaf_upload(host: torch.Tensor, device: torch.device) -> torch.Tensor:
+    out = host.to(device)
+    if device.type != "cpu":
+        torch.accelerator.synchronize()  # a leaf device buffer before any trace
+    return out
+
+
+def _free(table: torch.Tensor) -> None:
+    """Release ``table``'s buffer now (any alias of it reads empty), as
+    fused_ep_op._release does."""
+    try:
+        table.untyped_storage().resize_(0)
+    except RuntimeError:  # not resizable (e.g. numpy-backed); dropped by the caller
+        pass
+
+
+def stack_layers(experts: list) -> list:
+    """Move the local expert tables of ``experts`` (consecutive layers' prepared
+    modules) into one stack per table, layer i's experts at rows [i * n, (i +
+    1) * n) of w1 / w2 (n * scale rows of the flat scales): the Layout-2 verify
+    megakernel's ``experts_stacked`` form. Each module's tables then ARE the
+    stacks and STACK_BASE holds its first row, so ``apply`` reads the layer in
+    place; the per-layer buffers are freed, so the device keeps one copy.
+
+    A per-layer view of the stack would not do: torch_tpu hands a custom op a
+    non-base view as an as_strided op (eager/tensor_to_buffer.cc GetBuffer),
+    i.e. a copy of the layer's tables at every call. Staged on the host and
+    uploaded as leaf buffers, as Muse stacks its expert groups (a lazy device
+    concatenation stays bound to its sources); each layer's buffer is freed
+    once staged, so the device never holds both. Returns the four stacks in
+    TABLES order."""
+    first = experts[0]
+    key = getattr(first, _KEY_ATTR)
+    n_local, logical = key
+    for module in experts:
+        if not getattr(module, READY_ATTR, False) or getattr(module, _KEY_ATTR) != key:
+            raise ValueError("stack_layers: layers not prepared alike")
+        if getattr(module, STACK_BASE) is not None:
+            raise ValueError("stack_layers: a layer's tables are already a stack")
+        if getattr(module, W1).shape[0] != n_local:  # the bases count experts
+            raise ValueError(f"stack_layers: {W1} holds other than {n_local} experts")
+    # Built first (outside Dynamo): a failure leaves the tables as they are.
+    _get_op(n_local, logical, stacked=True)
+    stacks = []
+    for name in TABLES:
+        parts = [getattr(module, name) for module in experts]
+        lead = parts[0]
+        if any(p.shape != lead.shape or p.dtype != lead.dtype for p in parts):
+            raise ValueError(f"stack_layers: {name} differs across layers")
+        raw = lead.dtype == torch.float4_e2m1fn_x2  # staged through uint8
+        rows, device = lead.shape[0], lead.device
+        host = torch.empty(
+            (len(parts) * rows, *lead.shape[1:]),
+            dtype=torch.uint8 if raw else lead.dtype,
+            device="cpu",
+        )
+        for i, part in enumerate(parts):
+            host[i * rows : (i + 1) * rows].copy_(
+                (part.view(torch.uint8) if raw else part).to("cpu")
+            )
+            _free(part)
+        del parts, lead
+        stack = _leaf_upload(host.view(torch.float4_e2m1fn_x2) if raw else host, device)
+        del host
+        for module in experts:
+            setattr(module, name, stack)
+        stacks.append(stack)
+    device = stacks[0].device
+    for i, module in enumerate(experts):
+        base = torch.tensor([i * n_local], dtype=torch.int32)
+        setattr(module, STACK_BASE, _leaf_upload(base, device))
+    return stacks
+
+
+def stacked_together(experts: list) -> bool:
+    """Whether ``experts`` (consecutive layers) read one stack of exactly their
+    tables, as ``stack_layers(experts)`` left them (the bases are not read:
+    no device sync)."""
+    first = experts[0]
+    n_local = getattr(first, _KEY_ATTR)[0]
+    w1 = getattr(first, W1)
+    return w1.shape[0] == len(experts) * n_local and all(
+        getattr(module, STACK_BASE) is not None and getattr(module, W1) is w1
+        for module in experts
+    )
 
 
 def apply(
@@ -437,13 +561,13 @@ def apply(
     )
     if live_rows_enabled():
         weights, local_ids = mask_padding_rows(weights, local_ids, _moe_row_bound())
-    op = _get_op(n_local, logical)
+    tables = [getattr(layer, name) for name in TABLES]
+    base = getattr(layer, STACK_BASE)
+    if base is None:
+        op = _get_op(n_local, logical)
+    else:  # the layer's rows of a stack, read in place (stack_layers)
+        op = _get_op(n_local, logical, stacked=True)
+        tables.append(base)
     return op(
-        hidden_states,
-        getattr(layer, W1),
-        getattr(layer, W2),
-        getattr(layer, W1_SCALE),
-        getattr(layer, W2_SCALE),
-        local_ids.to(torch.int32),
-        weights.to(torch.float32),
+        hidden_states, *tables, local_ids.to(torch.int32), weights.to(torch.float32)
     )
