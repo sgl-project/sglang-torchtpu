@@ -244,6 +244,104 @@ class TestSconvAttention(CustomTestCase):
         self._decode_matches_one_shot(dynamic=True)
 
 
+class _ConvPool:
+    """The backend's conv-state stream as direct_compile's KV pool."""
+
+    def __init__(self, conv):
+        self.conv = conv
+
+    def get_state(self):
+        return [self.conv[0][0]]
+
+    def set_state(self, state):
+        self.conv[0][0] = state[0]
+
+
+@unittest.skipUnless(_has_torch_tpu(), "Requires torch_tpu")
+class TestSconvBackendVerifyCompile(CustomTestCase):
+    def test_target_verify_forward_compiles(self):
+        """The backend's target-verify forward compiles under direct_compile and
+        matches the op run eagerly on int32 lengths that include the verify window.
+        With int64 lengths the op fails to compile, so the server cannot warm up."""
+        from collections import defaultdict
+        from types import SimpleNamespace
+
+        from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang_tpu.attention_inkling_sconv_pallas import (
+            TpuInklingSconvBackend,
+            build_sconv_pallas_op,
+        )
+        from sglang_tpu.compilation.direct_compile import direct_compile
+
+        dim, width, rows = 256, 3, 16
+        torch.manual_seed(0)
+        state = torch.randn(rows, WIDTH - 1, 1, dim)
+        x = torch.randn(2 * width, dim).to(torch.bfloat16)
+        weight = (torch.randn(dim, 1, WIDTH) * 0.3).to(torch.bfloat16)
+        conv = [[state.to("tpu")]]
+        backend = object.__new__(TpuInklingSconvBackend)
+        backend._distribution_cache = {}
+        backend._query_start_loc_cache = {}
+        backend._slot_memo = None
+        backend._state_ids = IdSpace(key=("mamba", None))
+        backend._extra_buffer_enabled = False
+        backend._spec_window = width
+        # AT_SLOT: each request reads its committed state from its slot row.
+        backend._read_offsets_pool = torch.full((rows,), -1, dtype=torch.int32).to(
+            "tpu"
+        )
+        backend._sconv_op = build_sconv_pallas_op()
+        backend.req_to_token_pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(conv=conv),
+                window_bases=lambda req: 4 + req.clamp(min=0) * width,
+            ),
+            mamba_map=defaultdict(int),
+            get_mamba_indices=lambda indices: indices,
+            translate_mamba_indices=lambda indices: indices,
+            req_index_to_mamba_index_mapping=torch.zeros(1, dtype=torch.int32),
+            mamba_v2p_table=None,
+        )
+        seq_lens = torch.tensor([9, 6])
+        batch = SimpleNamespace(
+            seq_lens=seq_lens.to("tpu"),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+            req_pool_indices=torch.tensor([1, 2]).to("tpu"),
+            mamba_track_mask=None,
+            spec_info=SimpleNamespace(num_tokens_per_req=width),
+        )
+        backend.init_forward_metadata(batch)
+        state_rows, read_offsets = backend._state_rows()
+
+        def forward(metadata, x, weight):
+            with backend.bind_traced_metadata(metadata):
+                return backend.run_sconv(x, layer_id=0, stream=0, weight=weight)
+
+        compiled = direct_compile(
+            forward,
+            specialization_key=lambda metadata, x, weight: (tuple(x.shape),),
+            kv_pool=_ConvPool(conv),
+        )
+        with torch.no_grad():
+            y = compiled(backend.traced_metadata(), x.to("tpu"), weight.to("tpu"))
+        expected_state = state.to("tpu")
+        expected_y = backend._sconv_op(
+            x.to("tpu"),
+            expected_state,
+            weight.to("tpu"),
+            torch.tensor([0, width, 2 * width], dtype=torch.int32).to("tpu"),
+            state_rows,
+            torch.tensor([2, 2, 2], dtype=torch.int32).to("tpu"),
+            (seq_lens + width).to(torch.int32).to("tpu"),
+            read_offsets=read_offsets,
+            batched_only=True,
+            num_spec_tokens=width - 1,
+        )
+        torch.testing.assert_close(y.cpu(), expected_y.cpu(), atol=0, rtol=0)
+        self.assertTrue(torch.equal(conv[0][0].cpu(), expected_state.cpu()))
+
+
 class TestSconvStatePool(CustomTestCase):
     def test_conv_only_pool_layout(self):
         """Inkling's (K-1, dim) conv tuples map to kernel-native [slots, K-1, 1, dim]
