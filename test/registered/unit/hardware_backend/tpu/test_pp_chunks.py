@@ -416,11 +416,18 @@ def test_fill_grows_a_chunk_up_to_the_slowest_step_in_flight():
     assert model.fill(58880, 6656, 0, 0.0, 0.0, chunk, 200.0) == 6656
 
 
-def test_fill_needs_a_step_in_flight_slower_than_the_target():
+@pytest.mark.parametrize("ceiling", [0.0, 50.0, None])
+def test_fill_needs_a_step_in_flight_slower_than_the_target(ceiling):
     model = _cliff_model()
-    for ceiling in (0.0, 50.0, model.target_ms):
-        assert model.fill(58880, 6656, 0, 0.0, 0.0, 5120, ceiling) == 5120
-    # Even a chunk smaller than the target allows does not grow without one.
+    if ceiling is None:
+        ceiling = model.target_ms
+    assert model.fill(58880, 6656, 0, 0.0, 0.0, 5120, ceiling) == 5120
+
+
+def test_fill_leaves_small_and_finishing_chunks_at_the_target():
+    model = _cliff_model()
+    # Even a chunk smaller than the target allows does not grow without a step
+    # in flight slower than the target.
     assert model.fill(58880, 6656, 0, 0.0, 0.0, 2048, model.target_ms) == 2048
     # A chunk that already finishes the request is left alone.
     assert model.fill(58880, 4000, 0, 0.0, 0.0, 4000, 200.0) == 4000

@@ -311,7 +311,30 @@ class StepCostModel:
         time. Only a ceiling above the target grows a chunk; the chunk never
         shrinks. A grown chunk keeps the step total on a granule multiple
         unless it finishes the request, and stays within the step limit and
-        the attention schedule capacity."""
+        the attention schedule capacity.
+
+        Args:
+            prefix: Cached tokens before this request's chunk.
+            remaining: Tokens of this request still to prefill.
+            step_tokens: Tokens already admitted to the step, decode rows
+                included.
+            step_pairs: Sum of chunk tokens times prefix tokens over the
+                step's admitted chunks (attention to cached context). A decode
+                row counts as a one-token chunk on its prefix.
+            step_squares: Sum of squared chunk tokens over the step's admitted
+                chunks (attention within each chunk); a decode row adds 1.
+            chunk: Tokens the planner chose for this request.
+            ceiling_ms: Slowest modeled prefill step still in flight, in ms;
+                0 when none is in flight.
+            step_limit: Cap on the step's total tokens. Unlike in ``chunk()``,
+                the step may end inside a compiled bucket larger than the
+                limit.
+            step_schedule: Attention block pairs the step already uses,
+                counted against ``self.schedule[0]``.
+
+        Returns:
+            The chunk in tokens, never smaller than ``chunk``.
+        """
         if chunk >= remaining or ceiling_ms <= self.target_ms:
             return chunk
         top = self.buckets[-1]
