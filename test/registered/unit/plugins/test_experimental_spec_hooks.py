@@ -278,6 +278,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
         stack = enter_scope(self, ExitStack())
         context = SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False),
+            dllm=SimpleNamespace(dllm_algorithm=None),
             features=SimpleNamespace(
                 enable_custom_logit_processor=False, enable_watermark=False
             ),

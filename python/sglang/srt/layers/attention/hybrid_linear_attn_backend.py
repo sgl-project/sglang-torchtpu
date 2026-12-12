@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Optional, Union
+from typing import TYPE_CHECKING, NamedTuple, Optional, Union
 
 import torch
 
@@ -62,6 +62,15 @@ logger = logging.getLogger(__name__)
 _validate_mamba_replay_state_indices = (
     envs.SGLANG_VALIDATE_MAMBA_REPLAY_STATE_INDICES.get()
 )
+
+
+class MambaPreviewState(NamedTuple):
+    """Per-request committed linear-attention state, read without writing back."""
+
+    conv: torch.Tensor  # [batch, conv_dim, kernel - 1]
+    ssm: torch.Tensor  # [batch, value_heads, value_dim, key_dim]
+    slot_valid: torch.Tensor  # [batch] bool, False for padded rows
+    seq_lens: torch.Tensor  # [batch] tokens including this forward
 
 
 class MambaAttnBackendBase(AttentionBackend):
@@ -135,6 +144,20 @@ class MambaAttnBackendBase(AttentionBackend):
         # Constant (== 1) for mamba-like backends; hoisted so the replay path
         # skips the per-cycle method dispatch.
         self._graph_seq_len_fill_value = self.get_cuda_graph_seq_len_fill_value()
+
+    def read_preview_state(
+        self, layer_id: int, forward_batch: ForwardBatch
+    ) -> MambaPreviewState:
+        """Gather each request's committed state for a read-only preview forward."""
+        cache = self.state_layer_cache(layer_id)
+        indices = self.forward_metadata.mamba_cache_indices
+        slots = indices.clamp(min=0).long()
+        return MambaPreviewState(
+            conv=cache.conv[0].index_select(0, slots),
+            ssm=cache.temporal.index_select(0, slots),
+            slot_valid=indices != self.pad_slot_id,
+            seq_lens=forward_batch.seq_lens,
+        )
 
     def commit_verified_states(
         self,

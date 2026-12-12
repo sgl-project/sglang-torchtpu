@@ -62,6 +62,7 @@ class _SamplingMetadataTestBase(CustomTestCase):
         super().setUp()
         exec_context = SimpleNamespace(
             deterministic=SimpleNamespace(enable_deterministic_inference=False),
+            dllm=SimpleNamespace(dllm_algorithm=None),
             features=SimpleNamespace(enable_custom_logit_processor=True),
         )
         context_patch = patch(

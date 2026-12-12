@@ -1392,6 +1392,33 @@ class TpuSRTPlatform(SRTPlatform):
                 server_args, "tpu.apply_server_args_defaults", dtype="bfloat16"
             )
 
+        if cfg.dllm_algorithm is not None:
+            if cfg.attention_backend == "pallas_tpu_rpa_batched":
+                raise ValueError(
+                    "pallas_tpu_rpa_batched does not support non-causal "
+                    "DECODER_BIDIRECTIONAL attention for diffusion LLM inference; "
+                    "use pallas_tpu_rpa_v3 instead."
+                )
+            if cfg.dcp_size > 1 or cfg.attn_cp_size > 1:
+                raise ValueError(
+                    "TPU context parallelism (dcp_size / attn_cp_size > 1) assumes "
+                    "causal attention and is not supported for diffusion LLM inference."
+                )
+            if cfg.attention_backend is None:
+                declare_resolution(
+                    server_args,
+                    "tpu.apply_server_args_defaults",
+                    attention_backend="pallas_tpu_rpa_v3",
+                )
+            if cfg.kv_cache_dtype == "auto":
+                # The fp8 KV default below is unvalidated for non-causal preview
+                # attention, whose confidences drive the unmasking threshold.
+                declare_resolution(
+                    server_args,
+                    "tpu.apply_server_args_defaults",
+                    kv_cache_dtype="bfloat16",
+                )
+
         _validate_prefill_context_parallel(server_args)
         apply_prefill_cp_sparse_core_override(attn_cp_size=cfg.attn_cp_size)
         hf_config = _load_hf_config(cfg)
