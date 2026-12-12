@@ -5,7 +5,9 @@ through the integration's custom op on 8 interpreted CPU devices.
 ``python dsv41_l2_mk_cpu_numerics.py '<json>'`` with
 ``{"segment": [21, 22, 23], "rows": 12, "pad_requests": 0,
    "runs": [[name, kernel, entry, tables], ...]}`` (kernel "stub" or
-"l2_mk_segment", entry "residual" or "pending_y", tables null or "reversed")
+"l2_mk_segment", entry "residual" or "pending_y", tables null or "reversed";
+optional "knobs": the kernel's SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS string and
+"captured": the DSpark capture layers, whose loop reads come back as cap<layer>)
 prints ``RESULTS{json}``: per run vs the first, each output's rel L2 / max abs /
 elements outside the Perf Lab pack's elementwise 5e-2, plus every run's rank
 spread and whether pool rows other than the written ones changed.
@@ -102,6 +104,7 @@ pe.get_pallas_tpu_device_kind = lambda: "TPU7x"
 from sglang_tpu.env_override import apply_pallas_fori_no_remainder
 
 apply_pallas_fori_no_remainder()
+from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
@@ -607,6 +610,7 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
         loop_max_rows=64,
         topk=6,
         moe_tp=2,
+        knobs=prog.parse_knobs(ARGS.get("knobs", "")),
     )
     for table in (l2._STATICS, l2._STAND_INS):
         table.clear()
@@ -662,6 +666,8 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
         return [torch.cat(ts) for ts in zip(*per_rank)]
 
     fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
+    captured = models[0].dspark_layers_to_capture or ()
+    caps = {}
     with (
         mock.patch.object(l2, "_call_reason", return_value=None),
         mock.patch.object(l2, "_step_inputs", return_value=(shared, pool)),
@@ -671,6 +677,8 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
         mock.patch.object(mhc, "run_moe_post", side_effect=close),
     ):
         for i in SEGMENT:
+            if i in captured:  # the model loop's DSpark read before layer i
+                caps[f"cap{i}"] = mhc_stream_mean(state.residual)
             state = l2.forward_layer(
                 lambda *a, **k: None,
                 models[0].layers[i],
@@ -681,7 +689,7 @@ def run(kind, t, models, s, seam, entry="residual", tables=None):
                 input_ids_global=None,
             )
     assert not l2._STAND_INS and closed, "the segment did not close"
-    out = {k: v.float().reshape(W, t, -1).numpy() for k, v in closed.items()}
+    out = {k: v.float().reshape(W, t, -1).numpy() for k, v in {**closed, **caps}.items()}
     rows = np.asarray(s["swa_records"])
     for i in (
         SEGMENT
@@ -722,7 +730,9 @@ def main():
             layers = [SimpleNamespace(layer_id=i) for i in range(40)]
             for i in SEGMENT:
                 layers[i] = fake_layer(i, r)
-            models.append(SimpleNamespace(layers=layers))
+            models.append(
+                SimpleNamespace(layers=layers, dspark_layers_to_capture=ARGS.get("captured"))
+            )
         plan = l2.Plan(
             mode="segment",
             kernel="stub",
@@ -780,7 +790,7 @@ def main():
                     "post",
                     "comb",
                     "pre",
-                ):  # the real rows (padding rows carry no request)
+                ) or k.startswith("cap"):  # the real rows (padding rows carry no request)
                     r0, g0 = r0[:n_live], g0[:n_live]
                 d = np.abs(g0 - r0)
                 report[name][k] = dict(

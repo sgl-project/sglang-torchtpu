@@ -156,6 +156,10 @@ STEP_OPERANDS = (
 )
 ENTRY_OPERANDS = {"residual": ("q_lora", "kv"), "pending_y": ("y",)}
 OUTPUTS = ("y", "residual", "post", "comb", "pre")
+# With SegmentStatic.captures, the op returns one more output after OUTPUTS:
+# capture [len(captures), T, 5120] bf16, the DSpark stream mean of each listed
+# call-local layer's attention-input residual.
+CAPTURE = "capture"
 
 
 class SegmentStatic(NamedTuple):
@@ -181,16 +185,23 @@ class SegmentStatic(NamedTuple):
     # multi-layer call); a one-layer call takes the layer's own tables.
     stacked: bool = False
     knobs: tuple = ()  # parse_knobs: the segment kernel's cfg
+    # Call-local indices of the layers whose DSpark capture the call returns.
+    captures: tuple = ()
 
     @property
     def tag(self) -> str:
         """Stable across ranks and restarts: names the exported program."""
         knobs = "".join(f"_{name}{value}" for name, value in self.knobs)
+        captures = "".join(f"_cap{i}" for i in self.captures)
         return (
             f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
             f"_{self.kernel}_{self.writer}_{'res' if self.enter == 'residual' else 'y'}"
-            f"{knobs}"
+            f"{knobs}{captures}"
         )
+
+    @property
+    def outputs(self) -> tuple:
+        return OUTPUTS + ((CAPTURE,) if self.captures else ())
 
 
 # --------------------------------------------------------------------------- #
@@ -281,6 +292,38 @@ def parse_knobs(value: Optional[str]) -> tuple:
             )
         out[name] = int(number)
     return tuple(sorted(out.items()))
+
+
+def parse_knobs_by_layers(value: Optional[str]) -> tuple:
+    """``"3:mk_rec_bufs=6,mk_combine1=1;5:mk_rec_bufs=12"`` -> ((3, knobs), (5,
+    knobs)) with each set as parse_knobs; empty -> ()."""
+    out = {}
+    for item in (value or "").split(";"):
+        if not item.strip():
+            continue
+        length, sep, knobs = item.partition(":")
+        if not sep or not length.strip().isdigit() or int(length) < 1:
+            raise ValueError(
+                f"SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS={value!r}: expected "
+                "';'-separated 'layers:name=int,...' items such as 3:mk_rec_bufs=6"
+            )
+        out[int(length)] = parse_knobs(knobs)
+    return tuple(sorted(out.items()))
+
+
+def call_knobs(knobs: tuple, knobs_by_layers: tuple, n_layers: int) -> tuple:
+    """The knob set of a call of ``n_layers`` layers: its length's set from
+    parse_knobs_by_layers when there is one (it replaces ``knobs``), else
+    ``knobs``."""
+    return dict(knobs_by_layers).get(n_layers, knobs)
+
+
+def call_captures(layer_ids: tuple, segment_first: int, captured) -> tuple:
+    """Call-local indices of the DSpark capture layers the call must return: every
+    listed layer of the call but the segment's first, whose capture the model
+    loop takes from the real residual before the segment runs."""
+    wanted = set(captured or ()) - {segment_first}
+    return tuple(i for i, layer in enumerate(layer_ids) if layer in wanted)
 
 
 def parse_segment_filter(value: Optional[str]) -> Optional[frozenset]:
@@ -414,7 +457,8 @@ def identity_seam(rows: int):
 
 def build_body(static: SegmentStatic):
     """The per-device program body: ``body(*operands) -> (y, residual, post,
-    comb, pre, *new_pools)`` in ``operand_names`` / ``OUTPUTS`` order."""
+    comb, pre, [capture,] *new_pools)`` in ``operand_names`` /
+    ``static.outputs`` order."""
     from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_segment_rows
 
     segment_call, stub = resolve_kernel(static.kernel)
@@ -500,12 +544,14 @@ def build_body(static: SegmentStatic):
             sinkhorn=static.sinkhorn,
             norm_eps=static.norm_eps,
             qa_eps=static.qa_eps,
+            capture_layers=static.captures,
             **extra,
         )
         new_pools = write_segment_rows(
             pools, ops["swa_records"], out.kv, impl=static.writer
         )
-        return (out.y, out.residual, out.post, out.comb, out.pre, *new_pools)
+        captured = (out.capture,) if static.captures else ()
+        return (out.y, out.residual, out.post, out.comb, out.pre, *captured, *new_pools)
 
     return body
 
@@ -519,7 +565,7 @@ def build_program(static: SegmentStatic, mesh):
 
     n_layers = len(static.layers)
     n_args = len(operand_names(n_layers, static.enter))
-    n_out = len(OUTPUTS) + n_layers
+    n_out = len(static.outputs) + n_layers
     sharded = jax.shard_map(
         build_body(static),
         mesh=mesh,

@@ -54,6 +54,7 @@ class SegmentOut(NamedTuple):
     comb: jax.Array  # [T, 4, 4] f32
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16, each layer's new SWA row
+    capture: jax.Array | None = None  # [n, T, 5120] bf16 with capture_layers
 
 
 def _fp8_linear(x, w, s):
@@ -237,6 +238,7 @@ def segment_call(
     moe_tp: int = 2,
     n_local: int = N_LOCAL,
     padded_inter: int = INTER_PAD,
+    capture_layers: Sequence[int] = (),
 ) -> SegmentOut:
     """kernels/l2_mk_segment.segment_call's contract (its serving keywords:
     ``enter`` / ``q_lora`` / ``kv``, ``n_live``, ``slab`` / ``slab_offset``,
@@ -265,7 +267,7 @@ def segment_call(
     def all_reduce(x):
         return twoshot_all_reduce(x, world_size=WORLD, rank=rank)
 
-    kvs = []
+    kvs, captures = [], []
     for index, big in enumerate(layers):
         w = dict(big)
         if slab is not None:
@@ -281,6 +283,8 @@ def segment_call(
             )  # fmt: skip
             post = post.reshape(t, MULT)
         kvs.append(kv)
+        if index in capture_layers:  # serving's mhc_stream_mean of the attention input
+            captures.append(residual.reshape(t, MULT, HIDDEN).mean(axis=1))
         heads = w["wq_b"].shape[1] // HEAD_DIM
         q = _fp8_linear(q_lora, w["wq_b"], w["wq_b_s"]).reshape(t, heads, HEAD_DIM)
         q = rope(q, positions, rope_table)
@@ -327,4 +331,5 @@ def segment_call(
         )
         shared = _shared(x, w["sh_w13"], w["sh_s13"], w["sh_w2"], w["sh_s2"])
         y = all_reduce(routed + shared)
-    return SegmentOut(y, residual, post, comb, pre, jnp.stack(kvs))
+    capture = jnp.stack(captures) if captures else None
+    return SegmentOut(y, residual, post, comb, pre, jnp.stack(kvs), capture)

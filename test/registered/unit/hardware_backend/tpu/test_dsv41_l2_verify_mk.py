@@ -314,6 +314,31 @@ class TestSegments(CustomTestCase):
             with self.assertRaisesRegex(ValueError, "name=int"):
                 prog.parse_knobs(bad)
 
+    def test_knobs_per_call_length_replace_the_global_set(self):
+        """A 3-layer call runs its own set whole (V-280's rec_bufs 6, not the
+        5-layer calls' 12, and no global knob leaks into it); other lengths keep
+        the global set."""
+        by_layers = prog.parse_knobs_by_layers(
+            "3:mk_rec_bufs=6,mk_combine1=1; 1:mk_strided=0"
+        )
+        self.assertEqual(
+            by_layers,
+            ((1, (("mk_strided", 0),)), (3, (("mk_combine1", 1), ("mk_rec_bufs", 6)))),
+        )
+        knobs = prog.parse_knobs("mk_layer_loop=0,mk_rec_bufs=12")
+        self.assertEqual(
+            prog.call_knobs(knobs, by_layers, 3),
+            (("mk_combine1", 1), ("mk_rec_bufs", 6)),
+        )
+        self.assertEqual(prog.call_knobs(knobs, by_layers, 5), knobs)
+        self.assertEqual(prog.call_knobs(knobs, (), 3), knobs)
+        self.assertEqual(prog.parse_knobs_by_layers(""), ())
+        for bad in ("mk_rec_bufs=6", "x:mk_rec_bufs=6", "0:mk_rec_bufs=6"):
+            with self.assertRaisesRegex(ValueError, "layers:name=int"):
+                prog.parse_knobs_by_layers(bad)
+        with self.assertRaisesRegex(ValueError, "name=int"):
+            prog.parse_knobs_by_layers("3:mk_shared=0")
+
     def test_segment_filter(self):
         self.assertIsNone(prog.parse_segment_filter(""))
         self.assertEqual(
@@ -893,18 +918,26 @@ class TestLoadBuffers(_Isolated):
 # The hook: entry, stand-ins, close.
 # --------------------------------------------------------------------------- #
 class _FakeOp:
-    """Records each call; returns the seam + 1 (y: the incoming one, else 0)
-    and fresh pools."""
+    """Records each call; returns the seam + 1 (y: the incoming one, else 0),
+    a random bf16 capture per listed capture layer and fresh pools."""
 
     def __init__(self):
         self.calls = []
+        self.captures = []  # (layer ids, captures, the capture output)
 
-    def __call__(self, step, weights, pools, layers, enter):
+    def __call__(self, step, weights, pools, layers, enter, captures):
         self.calls.append((list(step), list(layers), enter, list(weights)))
         by_name = dict(zip(prog.step_names(enter), step, strict=True))
         y = by_name["y"] if "y" in by_name else torch.zeros_like(by_name["post"])
         seam = [y + 1] + [by_name[n] + 1 for n in prog.OUTPUTS[1:]]
-        return seam + [p + 7 for p in pools]
+        extra = []
+        if captures:
+            rows = by_name["residual"].shape[0]
+            capture = (torch.randn(len(captures), rows, 5120) * 64).bfloat16()
+            capture[:, :, :8] = 0.0
+            self.captures.append((list(layers), list(captures), capture))
+            extra = [capture]
+        return seam + extra + [p + 7 for p in pools]
 
 
 def _step(call) -> dict:
@@ -912,17 +945,25 @@ def _step(call) -> dict:
     return dict(zip(prog.step_names(call[2]), call[0], strict=True))
 
 
+def _fake_static(plan, model, layer_ids, enter, captures=()):
+    return SimpleNamespace(
+        outputs=prog.OUTPUTS + ((prog.CAPTURE,) if captures else ())
+    )
+
+
 class TestHookFlow(_Isolated):
     T = 6
 
-    def _drive(self, mode, start, end, state=None):
+    def _drive(self, mode, start, end, state=None, captured=None, before=None):
+        """forward_layer over layers start..end-1 as the model loop runs them;
+        ``before(i, state)`` runs first at each layer (the loop's DSpark read)."""
         layers = [SimpleNamespace(layer_id=i) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
             layer.ffn_hc = f"ffn_hc{layer.layer_id}"
             layer.next_boundary = f"boundary{layer.layer_id + 1}"
             layer.mlp = SimpleNamespace(tp_size=8)
-        model = SimpleNamespace(layers=layers)
+        model = SimpleNamespace(layers=layers, dspark_layers_to_capture=captured)
         l2._PLAN[:] = [_plan(mode)]
         l2._MODEL[:] = [lambda: model]
         pages = {i: torch.zeros(2, 64, 512, dtype=torch.bfloat16) for i in range(40)}
@@ -950,13 +991,15 @@ class TestHookFlow(_Isolated):
         with (
             mock.patch.object(l2, "_call_reason", return_value=None),
             mock.patch.object(l2, "_step_inputs", return_value=(shared, pool)),
-            mock.patch.object(l2, "_static", return_value=None),
+            mock.patch.object(l2, "_static", side_effect=_fake_static),
             mock.patch.object(l2, "big_weights", side_effect=lambda layer: [torch.ones(1) * layer.layer_id]),
             mock.patch.object(l2, "call_buffers", side_effect=lambda model, ids: [torch.full((1,), -ids[0])]),
             mock.patch.object(l2, "_op", return_value=fake_op),
             mock.patch.object(mhc, "run_moe_post", closed),
         ):  # fmt: skip
             for i in range(start, end):
+                if before is not None:
+                    before(i, state)
                 state = l2.forward_layer(
                     original, layers[i], positions=None, state=state, input_ids=None,
                     forward_batch=forward_batch, input_ids_global=None,
@@ -1082,6 +1125,70 @@ class TestHookFlow(_Isolated):
         run = self._drive("segment", 2, 4)  # layer 3 ran the segment
         with self.assertRaisesRegex(RuntimeError, "meant for layer 4"):
             l2.forward_layer(mock.Mock(), run.layers[9], state=run.seen[-1])
+
+    def _drive_capture(self, mode):
+        """Layers 36-39 with DSpark capturing 37-39, the model loop's capture
+        read (mhc_stream_mean of state.residual) before each captured layer."""
+        from sglang.kernels.ops.layernorm.mhc import mhc_stream_mean
+
+        read = {}
+
+        def before(i, state):
+            if i in (37, 38, 39):
+                read[i] = mhc_stream_mean(state.residual)
+
+        run = self._drive("segment" if mode == "segment" else "layer", 36, 40,
+                          captured=[37, 38, 39], before=before)  # fmt: skip
+        return run, read
+
+    def test_capture_layers_inside_a_segment_read_the_kernels_capture(self):
+        """The model loop reads layers 38 and 39's attention-input residual for
+        DSpark, which only the kernel has: their stand-ins hand the loop the
+        kernel's capture bit for bit (the call lists them), and layer 37's
+        capture still comes from the real residual entering the segment."""
+        for mode, expected in (
+            ("segment", [([37, 38, 39], [1, 2])]),
+            ("layer", [([38], [0]), ([39], [0])]),
+        ):
+            with self.subTest(mode=mode):
+                l2._STAND_INS.clear()
+                run, read = self._drive_capture(mode)
+                self.assertEqual([c[:2] for c in run.op.captures], expected)
+                residual, _ = run.unfused[0]  # layer 36's output enters the segment
+                self.assertTrue(torch.equal(read[37], residual.mean(dim=1)))
+                got = {}
+                for layers, captures, capture in run.op.captures:
+                    for row, local in enumerate(captures):
+                        got[layers[local]] = capture[row]
+                for layer in (38, 39):
+                    self.assertTrue(
+                        torch.equal(read[layer].view(torch.int16), got[layer].view(torch.int16)),
+                        (mode, layer),
+                    )  # fmt: skip
+                run.closed.assert_called_once()
+                self.assertEqual(l2._STAND_INS, {})
+
+    def test_capture_streams_mean_is_the_capture_in_any_order(self):
+        """The stand-in's streams for a captured layer average to the capture
+        bit for bit whatever order or precision the mean sums in (f32, or bf16
+        one stream at a time), so the TPU lowering of x.mean(dim=1) cannot
+        perturb what the draft reads."""
+        capture = (torch.randn(24, 5120) * 1000).bfloat16()
+        capture[0, :16] = 0.0
+        streams = l2._capture_streams(capture)
+        self.assertEqual(tuple(streams.shape), (24, 4, 5120))
+
+        def bits(t):
+            return t.contiguous().view(torch.int16)
+
+        for order in ((0, 1, 2, 3), (3, 2, 1, 0), (1, 0, 3, 2), (2, 3, 0, 1)):
+            acc = streams[:, order[0]]
+            for j in order[1:]:
+                acc = (acc + streams[:, j]).bfloat16()
+            self.assertTrue(torch.equal(bits((acc / 4).bfloat16()), bits(capture)), order)
+        f32 = (streams.float().sum(dim=1) / 4).bfloat16()
+        self.assertTrue(torch.equal(bits(f32), bits(capture)))
+        self.assertTrue(torch.equal(bits(streams.mean(dim=1)), bits(capture)))
 
     def test_without_a_plan_every_layer_runs_the_original(self):
         original = mock.Mock(return_value="unfused")
@@ -1211,6 +1318,19 @@ class TestRatioOneSegments(_Isolated):
                     self.assertIs(step["main_words"], words)
                     self.assertEqual(md.gathered_main, {})
 
+    def test_verify_engages_the_capture_segment(self):
+        """Segment 37-39 holds DSpark capture layers 38 and 39 (the call returns
+        their captures); it engages on index layer 36's gather like the others
+        instead of refusing with why=dspark_capture."""
+        backend = self._backend()
+        for rows in (6, 12, 24):
+            with self.subTest(rows=rows):
+                l2._LOGGED.clear()
+                backend.forward_metadata = self._metadata(rows, 36)
+                out, logs, _ = self._drive(backend, (37, 38, 39), rows)
+                self.assertEqual(out, "fused")
+                self.assertIn(f"segment=37-39 rows={rows} used=True", logs[0])
+
     def test_decoder_replay_extend_keeps_the_split_groups(self):
         backend = self._backend()
         fb = SimpleNamespace()
@@ -1254,9 +1374,17 @@ class TestOpAndCacheKey(CustomTestCase):
                     torch.empty(9, 64, 512, dtype=torch.bfloat16) for _ in range(3)
                 ]
                 outs = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
-                    step, [], pools, [3, 4, 5], enter
+                    step, [], pools, [3, 4, 5], enter, []
+                )
+                captured = torch.ops.sglang_tpu_pallas.dsv41_l2_verify_mk(
+                    step, [], pools, [37, 38, 39], enter, [1, 2]
                 )
             self.assertEqual([(tuple(o.shape), o.dtype) for o in outs], expected, enter)
+            # The capture output sits between the shifted state and the pools.
+            with_capture = expected[:5] + [((2, t, 5120), torch.bfloat16)] + expected[5:]
+            self.assertEqual(
+                [(tuple(o.shape), o.dtype) for o in captured], with_capture, enter
+            )
 
     def test_kernel_flags_are_in_the_compile_cache_key(self):
         """F-0086: flags read while lowering must key the compile cache: envs reads
@@ -1272,6 +1400,7 @@ class TestOpAndCacheKey(CustomTestCase):
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS",
+            "SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS",
         ):
             self.assertIn(name, fields)
             self.assertNotIn(name, compile_cache._ENV_FIELDS_NOT_KEYED)
@@ -1479,7 +1608,8 @@ _EXPORT = textwrap.dedent(
     mesh = Mesh(np.array(jax.devices()[:8]), ("model",))
     results = []
     for case in json.loads(sys.argv[1]):
-        t, layers, writer, kernel, enter = case
+        t, layers, writer, kernel, enter, *extra = case
+        extra = extra[0] if extra else {}  # kinds, knobs ("name=int,..."), captures
         n_layers = len(layers)
         b = t // 6
         cols = (t + 128 + 63) // 64 + 1  # ops/csa2.swa_metadata_columns
@@ -1496,10 +1626,12 @@ _EXPORT = textwrap.dedent(
             "slab": ((n_layers, prog.SMALL_LANES), F32),
         }
         static = prog.SegmentStatic(
-            layers=tuple(layers), kinds=(2,) * n_layers, sm_scale=512**-0.5,
-            rms_eps=1e-6, hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6, qa_eps=1e-6,
-            logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2, kernel=kernel,
-            writer=writer, enter=enter, stacked=n_layers > 1,
+            layers=tuple(layers), kinds=tuple(extra.get("kinds", (2,) * n_layers)),
+            sm_scale=512**-0.5, rms_eps=1e-6, hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6,
+            qa_eps=1e-6, logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2,
+            kernel=kernel, writer=writer, enter=enter, stacked=n_layers > 1,
+            knobs=prog.parse_knobs(extra.get("knobs", "")),
+            captures=tuple(extra.get("captures", ())),
         )
         avals = []
         for name in prog.operand_names(n_layers, enter):
@@ -1528,7 +1660,10 @@ _EXPORT = textwrap.dedent(
         ))
         if kernel == "l2_mk_segment":
             from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
-            budget = mk.vmem_budget(t, n_layers, cols, enter)
+            cfg = {**mk.DEFAULT_CFG, **dict(static.knobs)}
+            budget = mk.vmem_budget(t, n_layers, cols, enter, int(cfg["expert_loop_depth"]),
+                                    int(cfg.get("mk_rec_bufs", mk.REC_BUFS)), int(cfg.get("mk_combine1", 0)),
+                                    int(cfg.get("mk_dedup_vec", 0)), 640)
             results[-1].update(collective_id=mk.COLLECTIVE_ID,
                                limit_mib=round(budget["limit"] / 2**20, 1),
                                declared_mib=round(budget["declared"] / 2**20, 2),
@@ -1688,6 +1823,37 @@ class TestExport(CustomTestCase):
             # tail slice failed libtpu's Mosaic compile at boot.
             self.assertEqual(result["misaligned"], [], result["case"])
 
+    def test_segment_kernel_exports_the_three_layer_and_capture_segments(self):
+        """Segments 21-23 (ratio 1) and 37-39 with DSpark capture layers 38 and
+        39, at the 3-layer knob set (V-280's: rec_bufs 6, entry prefetch, K-9
+        de-replication, 1-level combine, the v11 trio): one Mosaic call each,
+        37-39's capture [2, T, 5120] bf16 after the shifted state, no lane
+        slice Mosaic refuses, and the scoped VMEM limit under the 62 MiB cap."""
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,mk_router_dots=1,"
+            "mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
+        )
+        cases = [
+            [24, [21, 22, 23], "xla", "l2_mk_segment", "residual",
+             {"kinds": [1, 1, 1], "knobs": knobs}],
+            [6, [37, 38, 39], "xla", "l2_mk_segment", "residual",
+             {"kinds": [1, 1, 1], "knobs": knobs, "captures": [1, 2]}],
+            [24, [37, 38, 39], "xla", "l2_mk_segment", "residual",
+             {"kinds": [1, 1, 1], "knobs": knobs, "captures": [1, 2]}],
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t, _, _, _, _, extra = result["case"]
+            captures = extra.get("captures", [])
+            expected = _expected_outs(t, 3)
+            if captures:
+                expected = expected[:5] + [[2, t, 5120, "bfloat16"]] + expected[5:]
+            self.assertEqual(result["outs"], expected, result["case"])
+            self.assertEqual(result["donated"], 3)
+            name = f"dsv41_l2_mk_segment_L3_t{t}_res" + "".join(f"_cap{i}" for i in captures)
+            self.assertEqual(result["mosaic"], [[name, 21, result["limit_mib"]]])
+            self.assertEqual(result["misaligned"], [], result["case"])
+            self.assertLessEqual(result["limit_mib"], 62)
+
     def test_unfused_moe_reads_the_stack_in_place_for_tpu(self):
         """A stacked layer's unfused MoE (prefill, non-engaged verifies) exports
         for TPU on the serving (rank 8, ep 1) mesh: the expert loop at rows
@@ -1771,12 +1937,13 @@ class TestSegmentNumerics(CustomTestCase):
     boundary's qa epilogue as c4 serves it, with the serving router weight,
     the load-time slab, stacked expert tables and n_live."""
 
-    def _run(self, rows, runs, pad_requests=0) -> dict:
+    def _run(self, rows, runs, pad_requests=0, segment=(21, 22, 23), **extra) -> dict:
         root = Path(prog.__file__).resolve().parents[3]
         env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
         args = dict(
-            segment=[21, 22, 23], rows=rows, pad_requests=pad_requests, runs=runs
-        )
+            segment=list(segment), rows=rows, pad_requests=pad_requests, runs=runs,
+            **extra,
+        )  # fmt: skip
         proc = subprocess.run(
             [sys.executable, str(_NUMERICS), __import__("json").dumps(args)],
             capture_output=True, text=True, env=env, timeout=1800,
@@ -1791,14 +1958,15 @@ class TestSegmentNumerics(CustomTestCase):
             self.assertEqual(case["pool_rest_changed"][name], 0.0, name)
         return case
 
-    def _assert_close(self, outputs, what, residual_entry=True):
+    def _assert_close(self, outputs, what, residual_entry=True, first=21):
         for key, stats in outputs.items():
-            bound = NUMERICS_REL_L2["kv" if key.startswith("kv") else key]
+            name = "kv" if key.startswith("kv") else key
+            bound = NUMERICS_REL_L2["residual" if key.startswith("cap") else name]
             self.assertLess(stats["rel_l2"], bound, f"{what}: {key} {stats}")
         if residual_entry:
             # The first layer's kv is the boundary's, written as is by both
             # (the identity entry recomputes it in the kernel's K-9).
-            self.assertEqual(outputs["kv21"]["max_abs"], 0.0, what)
+            self.assertEqual(outputs[f"kv{first}"]["max_abs"], 0.0, what)
 
     def test_rows_6_both_entries(self):
         case = self._run(
@@ -1843,6 +2011,27 @@ class TestSegmentNumerics(CustomTestCase):
             pad_requests=1,
         )
         self._assert_close(case["kernel"], "kernel")
+
+    def test_capture_segment_at_the_three_layer_knobs(self):
+        """Segment 37-39 with DSpark capturing 37-39, the 3-layer serving knob
+        set: the loop's reads of layers 38 and 39 (the kernel's capture through
+        the stand-in) match the stub's stream mean of its K-9 residual within
+        the residual's bound, and layer 37's read is the entering residual's."""
+        case = self._run(
+            6,
+            [
+                ["stub", "stub", "residual", None],
+                ["kernel", "l2_mk_segment", "residual", None],
+            ],
+            segment=(37, 38, 39),
+            captured=[37, 38, 39],
+            knobs=(
+                "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,"
+                "mk_router_dots=1,mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
+            ),
+        )
+        self._assert_close(case["kernel"], "kernel", first=37)
+        self.assertEqual(case["kernel"]["cap37"]["max_abs"], 0.0)
 
 
 if __name__ == "__main__":

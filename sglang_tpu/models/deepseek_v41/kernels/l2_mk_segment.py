@@ -188,6 +188,7 @@ class SegmentOut(NamedTuple):
     comb: jax.Array  # [T, 4, 4] f32
     pre: jax.Array  # [T, 4] f32
     kv: jax.Array  # [L, T, 512] bf16  each layer's new SWA row (kv_norm + RoPE), for the local pool writer
+    capture: jax.Array | None = None  # [n, T, 5120] bf16  DSpark stream mean of each capture_layers layer, else None
 
 
 def rows_supported(rows: int) -> bool:
@@ -474,20 +475,20 @@ _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: na
 }
 
 
-def _names(n_layers: int, taps=(), enter="pending_y"):
+def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0):
     """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM)."""
     first = ["y_in"] if enter == "pending_y" else ["qlr_in", "kv_in"]
     ins = first + ["res_in", "gin", "cos_sin", "inv_rope", "words", "mscale", "rbias", "slab"]
     ins += [f"{name}{li}" for li in range(n_layers) for name in _BIG]
     ins += list(EXPERT_TABLES)
-    outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps]
-    hbm = {"y_in", "res_in", "words", "y_out", "res_out", *EXPERT_TABLES}
+    outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps] + (["capture"] if n_capture else [])
+    hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES}
     hbm |= {f"{name}{li}" for li in range(n_layers) for name in _BIG}
     return ins, outs, hbm
 
 
 def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stride, gate_t, enter, slab_offset=0,
-                 taps=()):  # fmt: skip
+                 taps=(), capture_layers=()):  # fmt: skip
     from sglang_tpu.dsv4.rope import _cos_sin_lanes, _rotate_gptj
     from sglang_tpu.kernels.router_topk import _topk_kernel
     from sglang_tpu.models.deepseek_v41.fused_ep import ACT_FN
@@ -571,7 +572,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError("mk_dedup_vec: dims() must carry dedup_vec (build_call sets it) for its buffers")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
-    ins, outs, _ = _names(n_layers, taps, enter)
+    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers))
     names = ins + outs + [n for n, _ in _scratch(d)]
     enter_residual = enter == "residual"
     sl = _scalar_layout(d)
@@ -915,6 +916,40 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             R["kvr"][...] = R["kv_in"][...]
         else:
             compute_rmix()  # layer 0's K-9
+
+        # DSpark capture (capture_layers): the stream mean of a listed layer's attention-input residual (after its
+        # K-9, or the entered residual when K-9 ran outside), what serving's hook takes before the layer runs
+        # (mhc_stream_mean(state.residual): +0 + s0 + s1 + s2 + s3 in f32, times 1/4, bf16). Staged in rstage[0] (idle
+        # between the stage-in and the exit) and written to capture[k] under the rest of the layer.
+        def cap_index(lx):
+            """(captured?, row k of `capture`): static for an unrolled layer, traced in the layer loop."""
+            if isinstance(lx, int):
+                return lx in capture_layers, (capture_layers.index(lx) if lx in capture_layers else 0)
+            hit, k = None, jnp.int32(0)
+            for kk, li in enumerate(capture_layers):
+                hit = (lx == li) if hit is None else hit | (lx == li)
+                k = jnp.where(lx == li, jnp.int32(kk), k)
+            return (False if hit is None else hit), k
+
+        def cap_copy(k):
+            return pltpu.make_async_copy(rstage.at[0], R["capture"].at[k], sem_st.at[0])
+
+        def capture_start(lx):
+            hit, k = cap_index(lx)
+
+            def go():
+                for c in range(HIDDEN // CHUNK):
+                    acc = jnp.zeros((t, CHUNK), f32)
+                    for j in range(MULT):
+                        acc = acc + res[pl.ds(0, t), pl.ds(j * HIDDEN + c * CHUNK, CHUNK)].astype(f32)
+                    rstage[0, :, pl.ds(c * CHUNK, CHUNK)] = (acc * (1.0 / MULT)).astype(bf16)
+                cap_copy(k).start()
+
+            _when(hit, go)
+
+        def capture_wait(lx):
+            hit, k = cap_index(lx)
+            _when(hit, lambda: cap_copy(k).wait())
 
         # ================================================================ one layer
         def k9(lx):
@@ -1738,6 +1773,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 _when(skip_k9, _store_kv)
             else:
                 k9(lx)
+            if capture_layers:
+                capture_start(lx)
             tap("qlr", R["qlr"])
             qb(lx)
             tap("q3", R["q3"])
@@ -1747,6 +1784,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             tap("x", val)
             tap("res_k10", res)
             moe(lx, lx + 1)
+            if capture_layers:  # before the next layer's capture (or the exit) rewrites rstage[0]
+                capture_wait(lx)
 
         if layer_loop:
 
@@ -1784,12 +1823,17 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, have_counts: bool, expert_stride: int,
                sm_scale: float, cfg_items: tuple, eps_items: tuple, gate_t: bool = False, enter: str = "pending_y",
                slab_offset: int = 0, interpret: bool = False, taps: tuple = (),
-               sh13_cols: int = SH13_FORMS[0]):  # fmt: skip
-    """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order)."""
+               sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = ()):  # fmt: skip
+    """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order).
+    capture_layers: call-local layer indices whose DSpark capture (attention-input stream mean) the call returns as
+    one more output, capture [len(capture_layers), rows, 5120] bf16 in HBM."""
     if not rows_supported(rows):
         raise ValueError(f"segment megakernel takes whole 6-row requests up to {MAX_ROWS} rows, got {rows}")
     if sh13_cols not in SH13_FORMS:
         raise ValueError(f"sh_w13: {SH13_FORMS} columns, got {sh13_cols}")
+    capture_layers = tuple(int(li) for li in capture_layers)
+    if list(capture_layers) != sorted(set(capture_layers)) or any(not 0 <= li < n_layers for li in capture_layers):
+        raise ValueError(f"capture_layers {capture_layers}: distinct increasing layer indices in [0, {n_layers})")
     cfg = dict(cfg_items)
     eps = dict(eps_items)
     depth = int(cfg["expert_loop_depth"])
@@ -1807,10 +1851,10 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         d["dedup_vec"] = 1  # _scratch adds the vector dedup's result buffers
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
-    ins, outs, hbm = _names(n_layers, taps, enter)
+    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers))
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
-                          taps=taps)  # fmt: skip
+                          taps=taps, capture_layers=capture_layers)  # fmt: skip
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     t, g = d["t"], d["g"]
@@ -1820,6 +1864,7 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "gl_out": ((MIXES, LANE), jnp.float32),
         "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
+        "capture": ((len(capture_layers), t, HIDDEN), jnp.bfloat16),
     }
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols)
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
@@ -1843,7 +1888,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         ),
         out_shape=[(pinned if n in hbm else jax.ShapeDtypeStruct)(*out_shapes[n]) for n in outs],
         compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID, vmem_limit_bytes=limit),
-        name=f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{'_res' if enter == 'residual' else ''}",
+        name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{'_res' if enter == 'residual' else ''}"
+              + "".join(f"_cap{li}" for li in capture_layers)),
         **extra,
     )
     return call, ins, outs, d
@@ -1948,6 +1994,7 @@ def segment_call(
     interpret: bool = False,
     taps: Sequence[str] = (),
     taps_out: dict | None = None,
+    capture_layers: Sequence[int] = (),
 ) -> SegmentOut:
     """Run L = len(layers) consecutive plain DSv4.1 layers as ONE pallas_call on this device.
 
@@ -2028,6 +2075,9 @@ def segment_call(
                    (0 default; 1: the shared expert runs after the dedup, under the first slabs' DMAs), mk_router_dots
                    (0 default; 1: every router chunk is waited first, then the dots back to back), mk_dedup_vec (0 default;
                    1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic.
+      capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
+                   [n, T, 5120] bf16): the 4-stream mean of the layer's attention-input residual (after its K-9),
+                   as serving's mhc_stream_mean(state.residual) before the layer. () (default): no extra output.
 
     Returns SegmentOut(y, residual, post, comb, pre, kv), kv [L, T, 512] bf16: the SWA row of every layer of the
     segment (kv_norm + RoPE, what ops/csa2.publish_swa writes), for a local writer that aliases the pools AFTER the
@@ -2063,7 +2113,7 @@ def segment_call(
         expert_stride=experts[0].shape[0] // n_layers if experts_stacked else 0, sm_scale=float(sm_scale),
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
-        taps=tuple(taps), sh13_cols=int(sh13_forms.pop()),
+        taps=tuple(taps), sh13_cols=int(sh13_forms.pop()), capture_layers=tuple(int(li) for li in capture_layers),
     )  # fmt: skip
     assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
@@ -2099,4 +2149,5 @@ def segment_call(
         comb=gl[MULT : MULT + MULT * MULT].reshape(MULT, MULT, t).transpose(2, 0, 1),
         pre=gl[20:24].T,
         kv=res["kv_out"][:, :t],
+        capture=res.get("capture"),
     )

@@ -20,7 +20,12 @@ layers stay unfused. With the flag on, the decoder's
 - the layers after the first return a stand-in state (no residual, so a reader
   fails loudly); the last one closes the pending (y, post, comb, pre) with the
   serving MoE post (``deepseek_v4_mhc.run_moe_post`` with its next boundary),
-  exactly as the unfused layer ends.
+  exactly as the unfused layer ends;
+- DSpark capture layers inside the segment (37-39 captures 38 and 39): the call
+  returns their stream means (the kernel's ``capture_layers``), and the stand-in
+  handed to the model loop before such a layer carries streams whose
+  ``mhc_stream_mean`` is that capture bit for bit (``_capture_streams``). The
+  segment's first layer is captured by the model loop from the real residual.
 
 Load time (``prepare``, AFTER every other postprocess_weights hook, so after the
 expert-layout router permutation): per call, one f32 slab of its layers' small
@@ -36,8 +41,8 @@ n_live (the forward's MoE row bound).
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
 TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
 call it also needs a target-verify forward, one gathered main-KV group per
-segment, no SWA window plan, and no DSpark capture, Engram, decoder stop or loop
-end inside the segment (logged once per segment, rows and reason). Everything
+segment, no SWA window plan, and no Engram, decoder stop or loop end inside the
+segment (logged once per segment, rows and reason). Everything
 else keeps the original path. Kernel env flags are read through ``envs`` in
 sglang_tpu, so compile_cache keys them (F-0086).
 """
@@ -93,6 +98,7 @@ class Plan(msgspec.Struct, frozen=True):
     topk: int
     moe_tp: int
     knobs: tuple = ()  # l2_mk_program.parse_knobs
+    knobs_by_layers: tuple = ()  # l2_mk_program.parse_knobs_by_layers
 
 
 class _Pending(NamedTuple):
@@ -105,6 +111,7 @@ class _Pending(NamedTuple):
     post: torch.Tensor
     comb: torch.Tensor
     pre: torch.Tensor
+    captures: dict  # layer id -> [T, H] bf16 DSpark capture from the kernel
 
 
 # --------------------------------------------------------------------------- #
@@ -175,6 +182,9 @@ def build_plan(config, *, current_mode: str) -> Plan:
         topk=int(config.num_experts_per_tok),
         moe_tp=parallel.tp_size // parallel.moe_ep_size,
         knobs=prog.parse_knobs(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS.get()),
+        knobs_by_layers=prog.parse_knobs_by_layers(
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS.get()
+        ),
     )
 
 
@@ -206,7 +216,7 @@ def prepare(result, model, target_device):
     _MODEL[:] = [weakref.ref(model.model)]
     logger.info(
         "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s "
-        "buffers=%s stacked_experts_gib=%.2f knobs=%s",
+        "buffers=%s stacked_experts_gib=%.2f knobs=%s knobs_by_layers=%s",
         SITE,
         plan.mode,
         plan.kernel,
@@ -215,6 +225,11 @@ def prepare(result, model, target_device):
         ",".join(prog.segment_name(s) for s in built) or "none",
         stacked_bytes / 2**30,
         ",".join(f"{k}={v}" for k, v in plan.knobs) or "default",
+        ";".join(
+            f"{n}:" + ",".join(f"{k}={v}" for k, v in knobs)
+            for n, knobs in plan.knobs_by_layers
+        )
+        or "none",
     )
     return result
 
@@ -440,9 +455,6 @@ def _forward_reason(model, segment, forward_batch, rows: int) -> Optional[str]:
     inner = set(segment[1:])
     if last >= model.end_layer:
         return "loop_end"
-    captured = model.dspark_layers_to_capture
-    if captured is not None and inner & set(captured):
-        return "dspark_capture"
     backend = get_attn_backend()
     if backend.decoder_stop_layer is not None and backend.decoder_stop_layer in inner:
         return "decoder_stop"
@@ -664,8 +676,10 @@ def _rope_table(layer) -> torch.Tensor:
     return rope_table(layer.self_attn.freqs_cis)
 
 
-def _static(plan: Plan, model, layer_ids: tuple, enter: str) -> prog.SegmentStatic:
-    static = _STATICS.get((layer_ids, enter))
+def _static(
+    plan: Plan, model, layer_ids: tuple, enter: str, captures: tuple = ()
+) -> prog.SegmentStatic:
+    static = _STATICS.get((layer_ids, enter, captures))
     if static is None:
         layer = model.layers[layer_ids[0]]
         sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical = _constants(
@@ -688,9 +702,14 @@ def _static(plan: Plan, model, layer_ids: tuple, enter: str) -> prog.SegmentStat
             writer=plan.writer,
             enter=enter,
             stacked=len(layer_ids) > 1,
-            knobs=plan.knobs if plan.kernel == _KERNEL else (),
+            knobs=(
+                prog.call_knobs(plan.knobs, plan.knobs_by_layers, len(layer_ids))
+                if plan.kernel == _KERNEL
+                else ()
+            ),
+            captures=captures,
         )
-        _STATICS[(layer_ids, enter)] = static
+        _STATICS[(layer_ids, enter, captures)] = static
     return static
 
 
@@ -785,8 +804,11 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
     shared, pool = _step_inputs(model, segment, forward_batch)
     rows = residual.shape[0]
     carried = dict(entry, residual=residual.flatten(1))
+    captured = model.dspark_layers_to_capture
+    captures = {}
     for index, layer_ids in enumerate(prog.calls(segment, plan.mode)):
-        y, flat, post, comb, pre = _call(
+        call_captures = prog.call_captures(layer_ids, segment[0], captured)
+        (y, flat, post, comb, pre), capture = _call(
             plan,
             model,
             layer_ids,
@@ -794,8 +816,11 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
             shared,
             pool,
             carried,
+            call_captures,
         )
         carried = dict(y=y, residual=flat, post=post, comb=comb, pre=pre)
+        for row, local in enumerate(call_captures):
+            captures[layer_ids[local]] = capture[row]
     pending = _Pending(
         next_layer=segment[0] + 1,
         last_layer=segment[-1],
@@ -804,6 +829,7 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
         post=carried["post"],
         comb=carried["comb"],
         pre=carried["pre"],
+        captures=captures,
     )
     if len(segment) == 1:
         return _close(model.layers[segment[0]], pending)
@@ -811,26 +837,51 @@ def _run(plan: Plan, segment: tuple, state, forward_batch, enter: str, entry: di
 
 
 def _call(
-    plan: Plan, model, layer_ids: tuple, enter: str, shared: dict, pool, state: dict
+    plan: Plan,
+    model,
+    layer_ids: tuple,
+    enter: str,
+    shared: dict,
+    pool,
+    state: dict,
+    captures: tuple = (),
 ):
-    """One op call over ``layer_ids``; writes the new SWA pages back."""
-    _static(plan, model, layer_ids, enter)
+    """One op call over ``layer_ids``; writes the new SWA pages back. Returns the
+    shifted state (``prog.OUTPUTS``) and the capture [len(captures), T, H] (None
+    without captures)."""
+    static = _static(plan, model, layer_ids, enter, captures)
     by_name = dict(shared, **state)
     step = [by_name[name] for name in prog.step_names(enter)]
     weights = [t for i in layer_ids for t in big_weights(model.layers[i])]
     weights += call_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
-    outs = _op()(step, weights, pages, list(layer_ids), enter)
-    for page, new in zip(pages, outs[len(prog.OUTPUTS) :], strict=True):
+    outs = _op()(step, weights, pages, list(layer_ids), enter, list(captures))
+    n_out = len(static.outputs)
+    for page, new in zip(pages, outs[n_out:], strict=True):
         page.copy_(new)
-    return tuple(outs[: len(prog.OUTPUTS)])
+    capture = outs[len(prog.OUTPUTS)] if captures else None
+    return tuple(outs[: len(prog.OUTPUTS)]), capture
+
+
+def _capture_streams(capture: torch.Tensor) -> torch.Tensor:
+    """[T, 4, H] streams whose ``mhc_stream_mean`` (``x.mean(dim=1)``) is
+    ``capture`` [T, H] bit for bit in any summation order and precision: 4 x
+    capture in stream 0 (a power of two, exact) and zeros in the other three.
+    The kernel's capture holds no -0.0 (its f32 sum starts from +0.0)."""
+    rows, hidden = capture.shape
+    zeros = capture.new_zeros((rows, prog.MULT - 1, hidden))
+    return torch.cat([(capture * prog.MULT).unsqueeze(1), zeros], dim=1)
 
 
 def _stand_in(pending: _Pending):
-    """A state with no residual for the segment's later layers to pass on."""
+    """A state for the segment's later layers to pass on. It has no residual (a
+    reader fails loudly), except before a DSpark capture layer: then its streams
+    serve only the model loop's capture read (``_capture_streams``); Engram
+    layers, the other reader, refuse the segment."""
     from sglang.srt.models.deepseek_v4_mhc import HcState
 
-    stand_in = HcState(None)
+    capture = pending.captures.get(pending.next_layer)
+    stand_in = HcState(None if capture is None else _capture_streams(capture))
     _STAND_INS[id(stand_in)] = (stand_in, pending)
     return stand_in
 
@@ -875,24 +926,28 @@ def _close(layer, pending: _Pending):
 # --------------------------------------------------------------------------- #
 # The op and its programs.
 # --------------------------------------------------------------------------- #
-def _fake_outputs(step: list, pools: list, enter: str) -> list:
+def _fake_outputs(step: list, pools: list, enter: str, captures: list) -> list:
     by_name = dict(zip(prog.step_names(enter), step, strict=True))
     residual, post, comb, pre = (
         by_name[n] for n in ("residual", "post", "comb", "pre")
     )
+    rows = residual.shape[0]
+    capture = [residual.new_empty((len(captures), rows, prog.HIDDEN))] if captures else []
     return [
-        residual.new_empty((residual.shape[0], prog.HIDDEN)),
+        residual.new_empty((rows, prog.HIDDEN)),
         torch.empty_like(residual),
         torch.empty_like(post),
         torch.empty_like(comb),
         torch.empty_like(pre),
+        *capture,
         *(torch.empty_like(p) for p in pools),
     ]
 
 
 def _register_op() -> None:
-    """One generic op: the layer ids and the entry select the static config,
-    the operand shapes (rows bucket, requests, pages) the compiled variant."""
+    """One generic op: the layer ids, the entry and the call-local capture
+    layers select the static config, the operand shapes (rows bucket, requests,
+    pages) the compiled variant."""
     if _OP:
         return
     with _OP_LOCK:
@@ -906,17 +961,18 @@ def _register_op() -> None:
             pools: list[torch.Tensor],
             layers: list[int],
             enter: str,
+            captures: list[int],
         ) -> list[torch.Tensor]:
             from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-            program = _program(_STATICS[(tuple(layers), enter)])
+            program = _program(_STATICS[(tuple(layers), enter, tuple(captures))])
             with tpu_info_for_cpu_export():
                 outs = program(*step, *weights, *pools)
             return list(outs)
 
         @op.register_fake
-        def _(step, weights, pools, layers, enter):
-            return _fake_outputs(step, pools, enter)
+        def _(step, weights, pools, layers, enter, captures):
+            return _fake_outputs(step, pools, enter, captures)
 
         _OP.append(op)
 

@@ -1466,6 +1466,11 @@ class TpuEnvs:
     # mk_shared_after_dedup, mk_router_dots, mk_dedup_vec and mk_combine1
     # (each default 0). Empty = the kernel's defaults. Not read by the stub.
     SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: knob sets per call length, as
+    # "layers:name=int,...;layers:..." (e.g. "3:mk_rec_bufs=6,mk_combine1=1"). A
+    # call of that many layers runs its set instead of _KNOBS (no merge); other
+    # lengths keep _KNOBS. Empty = _KNOBS for every call.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS = EnvStr("")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink
