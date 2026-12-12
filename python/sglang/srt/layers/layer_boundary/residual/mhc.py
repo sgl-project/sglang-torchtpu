@@ -103,9 +103,11 @@ class MHCState:
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
-        self.h_res = self.h_res.tensor_split(size)[rank]
-        self.h_post = self.h_post.tensor_split(size)[rank]
-        return residual.tensor_split(size)[rank]
+        from sglang.srt.layers.dp_attention import attn_tp_rows
+
+        self.h_res = attn_tp_rows(self.h_res, size, rank)
+        self.h_post = attn_tp_rows(self.h_post, size, rank)
+        return attn_tp_rows(residual, size, rank)
 
     def gather_residual_attn_tp(self, residual):
         raise NotImplementedError(

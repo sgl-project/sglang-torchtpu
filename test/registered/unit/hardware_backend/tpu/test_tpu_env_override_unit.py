@@ -110,6 +110,17 @@ class TestLibtpuInitArgsOverrides(CustomTestCase):
                 for flag in _DECODE_CP_SPARSE_CORE_OVERRIDES:
                     self.assertEqual(flag in args, expected)
 
+    def test_decode_cp_keeps_sparse_core_all_gather_under_spmd_compile(self):
+        # Under --use-spmd-compile all TP ranks share one executable, so the
+        # SparseCore all-gather offload stays enabled while gather stays off.
+        with patch.dict(os.environ, {"LIBTPU_INIT_ARGS": ""}, clear=False):
+            apply_decode_cp_sparse_core_override(dcp_size=8, use_spmd_compile=True)
+            args = os.environ["LIBTPU_INIT_ARGS"].split()
+        self.assertIn("--xla_tpu_offload_gather_to_sparsecore=false", args)
+        self.assertNotIn(
+            "--xla_tpu_enable_sparse_core_collective_offload_all_gather=false", args
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

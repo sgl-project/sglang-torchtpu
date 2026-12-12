@@ -1382,7 +1382,10 @@ class TpuSRTPlatform(SRTPlatform):
             max_total_tokens=cfg.max_total_tokens,
             num_hidden_layers=_resolve_num_hidden_layers(cfg),
         )
-        apply_decode_cp_sparse_core_override(dcp_size=cfg.dcp_size)
+        apply_decode_cp_sparse_core_override(
+            dcp_size=cfg.dcp_size,
+            use_spmd_compile=bool(getattr(cfg, "use_spmd_compile", False)),
+        )
 
         if cfg.dtype is None or cfg.dtype == "auto":
             declare_resolution(
