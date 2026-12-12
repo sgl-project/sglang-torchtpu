@@ -769,10 +769,8 @@ class TpuEnvs:
     # > 0: megakernel sliding-window layers on SEQ_ALONG_LANE pools use KV chunks of this many
     # tokens (a divisor of the 2 * inter_local-token chunk); their 2048-token window gains nothing.
     SGLANG_TPU_MUSE_MK_SAL_SWA_CHUNK_TOKENS = EnvInt(0)
-    # Megakernel attention: a softmax stream past the request's last chunk skips its iteration
-    # (MKConfig.attn_skip_idle_streams); and, with SWA chunks set, a full-attention layer's last
-    # chunk is masked by key column only (MKConfig.attn_col_mask).
-    SGLANG_TPU_MUSE_MK_ATTN_SKIP_IDLE = EnvBool(False)
+    # Megakernel attention: with SWA chunks set, a full-attention layer's last chunk is
+    # masked by key column only (MKConfig.attn_col_mask).
     SGLANG_TPU_MUSE_MK_ATTN_COL_MASK = EnvBool(False)
     # pages_swa windows DMA'd into SMEM instead of the whole table: "auto" (when the two page
     # tables exceed the SMEM budget), "1" or "0" (forced, e.g. to A/B the two paths)
@@ -843,14 +841,30 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_BASE_STEP_MAX_ROWS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_QUANT = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_AG = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_PAIR_O_RS = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_Y_SEND_GROUP_END = EnvInt(None)
+    # Expert loop knobs; unset = ops._q4_tuned (on for q4 decode/tp) else off / the base plan.
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EX_PAIR_ODD = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_EXPERT_DEPTH = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_TILED_VY2_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_BASE_BUDGET_MIB = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_OPT_VMEM_LIMIT_KIB = EnvInt(None)
+    # Profiling only: fp4 expert arms skip their dots (wrong output), HBM-only expert loop.
+    SGLANG_TPU_MUSE_MK_DEV_EX_NOCOMP = EnvInt(None)
+    # Global-layer attention of the stack2 loop; unset = on for q4 decode/tp (ops._q4_tuned):
+    # fp8 x fp8 QK with per-row Q scales; the pipelined loop also takes the last chunks, masked.
+    SGLANG_TPU_MUSE_MK_DEV_ATTN_FP8_QK = EnvInt(None)
+    SGLANG_TPU_MUSE_MK_DEV_ATTN_TAIL = EnvInt(None)
     # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
     # mixed (gather up to 128 rows, a2a above).
     SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
     # a2a arm: up to this many rows, pool / unpool read a 1/tp column slice of the weights for
     # every row (8 instead of 64 MiB per layer); above it, gathering every row costs more. 0: off.
     SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
-    # EP megakernel without Pallas bounds checks.
-    SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
     # Decode megakernels (TP and EP): rows up to which global-layer chunk loops are hoisted
     # per global layer. 0 (default): one shared loop with tree-walk KV refill, which keeps
     # the loops in IMEM overlays (q8 32k: TP -3 to -6.5%); 64 restores the previous hoisting.
