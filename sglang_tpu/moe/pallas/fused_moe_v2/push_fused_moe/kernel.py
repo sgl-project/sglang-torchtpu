@@ -2350,8 +2350,7 @@ def _build_push_moe_kernel(
                 scratch_shapes=tuple(scratch),
                 grid=(),
             ),
-            # Every output is DMA'd as HBM: pinned, so XLA cannot place one in VMEM.
-            out_shape=[pltpu.HBM(o.shape, o.dtype) for o in out_shape],
+            out_shape=out_shape,
             # The slab operand (last input) is the dispatch slab (output 4):
             # the SparseCore pre-push's rows stay where it wrote them.
             input_output_aliases={n_prefetch + n_inputs - 1: 4},
@@ -2460,17 +2459,6 @@ def _build_push_moe_kernel(
             if weight_offset is None
             else (weight_offset.reshape(1).astype(jnp.int32),)
         )
-        # The kernel DMAs every array operand as HBM: unpinned, XLA may move one
-        # into VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417).
-        operands = (
-            act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
-            *act_scale_arg,
-            w1,
-            w2,
-            *scale_args,
-            *biases,
-            slab.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
-        )
         call = make_call(recv_rows)
         res = call(
             *tables,
@@ -2481,7 +2469,13 @@ def _build_push_moe_kernel(
             rank.astype(jnp.int32),
             *(d.astype(jnp.int32) for d in dispatch),
             *offset_arg,
-            *(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in operands),
+            act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
+            *act_scale_arg,
+            w1,
+            w2,
+            *scale_args,
+            *biases,
+            slab.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
         )
         recv, rscl, _contrib, _contrib_scl, _slab = res
         if rscl.ndim == 3:

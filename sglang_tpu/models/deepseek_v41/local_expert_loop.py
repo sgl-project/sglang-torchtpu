@@ -38,6 +38,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     expert_ffn_blockscale,
     rowquant_fp8,
 )
+from sglang_tpu.pallas_hbm_pin import with_hbm_pins
 
 QB = 512
 _HBM = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
@@ -238,7 +239,7 @@ def build_expert_loop(
         prefetch = (local_ids.astype(jnp.int32), weights.astype(jnp.float32))
         if stacked:
             prefetch += (base.reshape(1).astype(jnp.int32),)
-        out = pl.pallas_call(
+        call = pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=len(prefetch),
@@ -263,13 +264,14 @@ def build_expert_loop(
             ),
             name=f"dsv41_local_expert_loop_t{rows}_g{n_local}_i{logical_inter}_d{depth}"
             + ("_stk" if stacked else ""),
-        )(
-            *prefetch,
-            x,
-            # The kernel DMAs the tables as HBM: unpinned, XLA may prefetch one
-            # into VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417).
-            *(pltpu.with_memory_space_constraint(a, pltpu.HBM) for a in (w1, w2, w1_scale, w2_scale)),
         )
+        if stacked:
+            # The kernel DMAs the stacked tables as HBM: unpinned, XLA may prefetch
+            # one into VMEM (BoundsCheck on dma.hbm_to_vmem, Perf Lab A-417). Only
+            # the _stk build (inside the verify megakernel's segments) is pinned:
+            # the unstacked one runs on every layer outside them (Perf Lab A-573).
+            call = with_hbm_pins(call, range(-4, 0))
+        out = call(*prefetch, x, w1, w2, w1_scale, w2_scale)
         return out.astype(x.dtype)
 
     return fn

@@ -64,6 +64,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang_tpu.pallas_hbm_pin import with_hbm_pins
+
 COLLECTIVE_ID = 21
 WORLD = 8  # TP8 over the 8 TensorCores of one tpu7x 2x2x1 host
 CHIPS = WORLD // 2
@@ -1666,8 +1668,9 @@ def segment_call(
     if not interpret:  # interpret mode has no memory spaces to pin
         # The HBM BlockSpecs set only the Mosaic memref; unpinned, XLA may prefetch an operand into VMEM while the
         # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
+        # Pinned inside one jit with the call (pallas_hbm_pin): jax refuses a pinned value under any other op.
         hbm = _names(n_layers, tuple(taps), enter)[2]
-        args = {n: pltpu.with_memory_space_constraint(a, pltpu.HBM) if n in hbm else a for n, a in args.items()}
+        call = with_hbm_pins(call, [3 + i for i, n in enumerate(ins) if n in hbm])
     kinds_op = jnp.asarray(kinds, i32)
     res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
     if raw_out is not None:
