@@ -11,7 +11,10 @@ export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
 # the full 64 MiB of per-core VMEM on tpu7x (3% faster denoise on
 # Z-Image-Turbo than without it), unless LIBTPU_INIT_ARGS already sets those
 # flags.
-for flag in --xla_tpu_dvfs_p_state=7 --xla_tpu_scoped_vmem_limit_kib=65536; do
+for flag in --xla_tpu_dvfs_p_state=7 --xla_tpu_scoped_vmem_limit_kib=65536 \
+    --xla_mosaic_unsafe_allow_multicore_remote_dma=true \
+    --xla_tpu_use_tc_device_shape_on_sc=true \
+    --xla_tpu_enable_concurrent_sparse_core_offloading=true; do
   case " ${LIBTPU_INIT_ARGS:-} " in
     *" ${flag%%=*}="*) ;;
     *) LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }${flag}" ;;

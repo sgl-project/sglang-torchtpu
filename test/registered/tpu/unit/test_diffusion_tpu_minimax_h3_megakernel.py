@@ -1101,9 +1101,27 @@ class TestMegakernelRefusals(CustomTestCase):
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         flagged = set(hook._LEVER_FLAGS)
-        self.assertEqual(flagged, {"wide_kv", "wide_kv_online", "sum_vouch"})
+        self.assertEqual(
+            flagged,
+            {
+                "wide_kv",
+                "wide_kv_online",
+                "sum_vouch",
+                "weight_ring_3",
+                "uniform_gates",
+                "xor_bulk",
+            },
+        )
         self.assertEqual(hook.DEFAULT_LEVERS | flagged, set(op.LEVER_SHAPES))
         self.assertFalse(hook.DEFAULT_LEVERS & flagged)
+        self.assertNotIn(
+            "uniform_gates",
+            op.effective_levers({"uniform_gates"}, vouched=False),
+        )
+        self.assertIn(
+            "uniform_gates",
+            op.effective_levers({"uniform_adaln", "uniform_gates"}, vouched=False),
+        )
         structured = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE
         with structured.override(True):
             self.assertEqual(hook.read_options().levers, hook.DEFAULT_LEVERS)
@@ -3061,6 +3079,79 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         self.assertIn("%arg5: tensor<1xi32>", signature)
         self.assertEqual(len(exported.in_avals), 14)
         self.assertEqual(exported.in_avals[5].shape, (1,))
+
+    def test_request_caches_step_invariant_onehot_and_rope_tables(self):
+        # Within a request (begin_request -> end_request), identical unmutated
+        # combined_indices and cos_sin_cache reuse cached onehot and (cos, sin)
+        # tensors without recomputing; in-place mutations or a new request
+        # invalidate the cache.
+        arch = _arch()
+        blocks = _blocks(arch, 1)
+        request = _request(arch, tokens=128, used=100)
+        config = _kernel_config(arch, 1)
+        stack = hook.H3MegakernelStack(
+            _bare_model(),
+            [blocks[0].adaln_proj],
+            _meta_packed_weights(config),
+            None,
+            config,
+            devices=1,
+            options=hook.Options(),
+        )
+        oh_calls = [0]
+        rope_calls = [0]
+        orig_oh = pack.table_onehot
+        orig_rope = pack.rope_tables
+
+        def count_oh(*args, **kwargs):
+            oh_calls[0] += 1
+            return orig_oh(*args, **kwargs)
+
+        def count_rope(*args, **kwargs):
+            rope_calls[0] += 1
+            return orig_rope(*args, **kwargs)
+
+        with (
+            patch.object(pack, "table_onehot", side_effect=count_oh),
+            patch.object(pack, "rope_tables", side_effect=count_rope),
+        ):
+            stack.begin_request("req-1")
+            oh1, cos1, sin1, _, _ = stack.operands(
+                request["adaln_input"],
+                request["combined"],
+                request["cos_sin_cache"],
+                request["cu_seqlens"],
+            )
+            oh2, cos2, sin2, _, _ = stack.operands(
+                request["adaln_input"],
+                request["combined"],
+                request["cos_sin_cache"],
+                request["cu_seqlens"],
+            )
+            self.assertEqual((oh_calls[0], rope_calls[0]), (1, 1))
+            self.assertIs(oh1, oh2)
+            self.assertIs(cos1, cos2)
+            self.assertIs(sin1, sin2)
+            # In-place mutation must invalidate via tensor._version.
+            request["combined"][0] = (request["combined"][0] + 1) % 6
+            oh3, cos3, sin3, _, _ = stack.operands(
+                request["adaln_input"],
+                request["combined"],
+                request["cos_sin_cache"],
+                request["cu_seqlens"],
+            )
+            self.assertEqual((oh_calls[0], rope_calls[0]), (2, 1))
+            self.assertIsNot(oh3, oh1)
+            self.assertIs(cos3, cos1)
+            # end_request clears the cache; standalone calls do not retain it.
+            stack.end_request()
+            stack.operands(
+                request["adaln_input"],
+                request["combined"],
+                request["cos_sin_cache"],
+                request["cu_seqlens"],
+            )
+            self.assertEqual((oh_calls[0], rope_calls[0]), (3, 2))
 
 
 if __name__ == "__main__":
