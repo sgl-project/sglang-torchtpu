@@ -201,14 +201,24 @@ def _time_chain(chain, spans, stack):
     model.forward = spans.wrap("model.forward (stub)", model.forward)
 
 
-def _with_carry_hook(eager, load_batch):
-    """load_batch with the plugin's AFTER hook (hooks/experimental_spec.py), which
-    copies STEP_START_IN_DRAFT's attributes onto the loaded batch."""
+def _with_load_hooks(eager, load_batch):
+    """load_batch as serving registers it: the plugin's AFTER hook
+    (hooks/experimental_spec.py, STEP_START_IN_DRAFT's attributes onto the copy)
+    inside DSv4.1's AROUND hook (models/deepseek_v41/hooks.py: host mirror
+    records, SGLANG_TPU_DSV41_DRAFT_FB_MEMO's copy), registered in that order."""
     from sglang_tpu.models.deepseek_v41.draft_step_start import carry_batch_attrs
+    from sglang_tpu.models.deepseek_v41.hooks import (
+        tpu_dsv41_carry_mirror_to_loaded_batch,
+    )
+
+    def after(runner, forward_batch, *args, **kwargs):
+        result = load_batch(runner, forward_batch, *args, **kwargs)
+        return carry_batch_attrs(result, runner, forward_batch, *args, **kwargs)
 
     def hooked(forward_batch, *args, **kwargs):
-        result = load_batch(eager, forward_batch, *args, **kwargs)
-        return carry_batch_attrs(result, eager, forward_batch, *args, **kwargs)
+        return tpu_dsv41_carry_mirror_to_loaded_batch(
+            after, eager, forward_batch, *args, **kwargs
+        )
 
     return hooked
 
@@ -245,13 +255,12 @@ def _chain(stack):
     eager = object.__new__(EagerRunner)
     eager.model_runner = runner
     eager._eager_registry = None
-    eager.load_batch = _with_carry_hook(eager, EagerRunner.load_batch)
+    eager.load_batch = _with_load_hooks(eager, EagerRunner.load_batch)
     runner.eager_runner = eager
     runner.prefill_cuda_graph_runner = eager
 
-    req_to_token = torch.arange(POOL * MAX_CONTEXT, dtype=torch.int64).reshape(
-        POOL, MAX_CONTEXT
-    )
+    # Filled as the scheduler allocates (_allocate); 0 where nothing is allocated.
+    req_to_token = torch.zeros((POOL, MAX_CONTEXT), dtype=torch.int64)
     backend = object.__new__(ab.DSV41TPUAttnBackend)
     torch.nn.Module.__init__(backend) if isinstance(backend, torch.nn.Module) else None
     backend.__dict__.update(
@@ -302,13 +311,25 @@ def _chain(stack):
     policy.extend_bs = BS_BUCKETS[-1]
     model.prepare_forward_batch = policy.prepare_forward_batch
     runner.compile_policy = policy
-    return SimpleNamespace(runner=runner, model=model, backend=backend, policy=policy)
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+
+    return SimpleNamespace(
+        runner=runner,
+        model=model,
+        backend=backend,
+        policy=policy,
+        # block_spec_worker._new_draft_fb_memo: None with the flag off.
+        fb_memo=draft_fb_memo.new_memo(),
+        page_base={slot: slot * MAX_CONTEXT for slot in range(POOL)},
+        allocated={},
+    )
 
 
 def _script(steps=STEPS):
-    """Live (slot, seq_len) per step: joins, leaves, re-admits; slot 1 starts 6
-    tokens short of a FULL_PAGE_TOKENS boundary, so its draft rows straddle a page
-    within the first steps (_page_crossings)."""
+    """Live (slot, seq_len) per step: joins, leaves, re-admits on 12-, 24- and
+    6-row draft buckets; slot 1 starts 6 tokens short of a FULL_PAGE_TOKENS
+    boundary, so its draft rows straddle a page within the first steps
+    (_page_crossings)."""
     live = {1: 250, 2: 900}
     plan = []
     for step in range(steps):
@@ -318,12 +339,44 @@ def _script(steps=STEPS):
             live.pop(2)
         if step == 70:
             live[2] = 4000  # re-admit on a freed slot
+        if step == 82:
+            live[3] = 500  # a new request on slot 3: same slots and bucket
         if step == 95:
             live.pop(1)
             live[4] = 60
+        if step == 108:
+            live.pop(2)
+            live.pop(3)  # one request: the 6-row bucket
+        if step == 120:
+            live[1] = 300
         plan.append(sorted(live.items()))
         live = {s: n + 3 for s, n in live.items()}  # AL ~3.5: 3 tokens per cycle
     return plan
+
+
+# Steps where a slot gets a new request (re-admit, re-owner, a join on a freed
+# slot): the allocator gives it other pages, so its req_to_token row is rewritten.
+_NEW_PAGES = {70: 2, 82: 3, 120: 1}
+
+
+def _give_new_pages(chain, step):
+    slot = _NEW_PAGES.get(step)
+    if slot is not None:
+        chain.page_base[slot] = (POOL + list(_NEW_PAGES).index(step)) * MAX_CONTEXT
+        chain.allocated[slot] = 0
+        chain.backend.req_to_token[slot].zero_()
+
+
+def _allocate(chain, live):
+    """KV slots up to each request's draft rows, allocated before the forward as
+    the scheduler does: a page crossing writes a new page start into req_to_token."""
+    req_to_token = chain.backend.req_to_token
+    for slot, n in live:
+        have, end = chain.allocated.get(slot, 0), n + WIDTH
+        if end > have:
+            base = chain.page_base[slot]
+            req_to_token[slot, have:end] = torch.arange(base + have, base + end)
+            chain.allocated[slot] = end
 
 
 def _page_crossings(plan, page):
@@ -357,6 +410,7 @@ def _draft_step(chain, live, spec_info, *, carry=False, spans=None, offset=0):
             verify_input.req_pool_indices_cpu,
             kv_len_bound=max(seq) + KV_LEN_BOUND_PAD,
         )
+    chain.step_tables = chain.backend._slot_tables
     if carry:
         inputs = _placeholders(pbs, width)
         step_start_carry = (None, None, "", _step_args(seq, slots, pbs))
@@ -375,6 +429,7 @@ def _draft_step(chain, live, spec_info, *, carry=False, spans=None, offset=0):
             spec_info=spec_info,
             capture_hidden_mode=CaptureHiddenMode.NULL,
             step_start_carry=step_start_carry,
+            fb_memo=chain.fb_memo,
         )
     loaded = chain.model.calls[-1]
     return out, loaded
@@ -437,14 +492,48 @@ def _step_args(seq, slots, pbs):
     )
 
 
-def _record(chain, loaded, spec_info) -> dict:
+def _extra_attrs_digest(obj) -> dict:
+    """The attributes besides the dataclass fields (the policy's real counts, the
+    step-start carry, any memo leftover), by name."""
+    fields = getattr(obj, "__dataclass_fields__", {})
+    return {
+        name: _digest(v)
+        for name, v in sorted(vars(obj).items())
+        if name not in fields and name != "spec_info"
+    }
+
+
+def _row_plan_state(chain, before: tuple) -> dict:
+    """This step's row-plan memo outcome and the memo's keys in LRU order."""
+    from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+
+    s = ab._ROW_PLAN_MEMO_STATS
+    now = (s["hit"], s["miss"], s["bypass"])
+    memo = chain.backend.__dict__.get("_row_plan_memo") or {}
+    return {
+        "outcome": tuple(a - b for a, b in zip(now, before)),
+        "keys": _digest([repr(k) for k in memo]),
+    }
+
+
+def _row_plan_counts() -> tuple:
+    from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+
+    s = ab._ROW_PLAN_MEMO_STATS
+    return (s["hit"], s["miss"], s["bypass"])
+
+
+def _record(chain, loaded, spec_info, row_plan_before: tuple) -> dict:
     meta = chain.backend.forward_metadata
     return {
         "batch": _fields_digest(loaded),
+        "batch_extra": _extra_attrs_digest(loaded),
         "metadata": _fields_digest(meta),
+        "metadata_extra": _extra_attrs_digest(meta),
         "carried": getattr(meta, "step_start", None) is not None,
         "padding_state": _digest(spec_info.padding_state),
         "kv_write": _digest(loaded.out_cache_loc),
+        "row_plan": _row_plan_state(chain, row_plan_before),
     }
 
 
@@ -458,7 +547,7 @@ _RECIPE_ENV = {
 
 
 @contextlib.contextmanager
-def _layout2_env(*, carry=False, compiled_rows=False):
+def _layout2_env(*, carry=False, compiled_rows=False, memo=False):
     """Layout 2 c4: TP8 attention, attention DP 1, EP4, page size 1. ``carry``:
     SGLANG_TPU_DSV41_STEP_START_IN_DRAFT=1, which reaches the backend's deferred
     rows only on the compiled rows path, so that path is on (as on TPU with the
@@ -481,6 +570,7 @@ def _layout2_env(*, carry=False, compiled_rows=False):
         env = dict(_RECIPE_ENV)
         if carry:
             env["SGLANG_TPU_DSV41_STEP_START_IN_DRAFT"] = "1"
+        env["SGLANG_TPU_DSV41_DRAFT_FB_MEMO"] = "1" if memo else "0"
         stack.enter_context(patch.dict(os.environ, env))
         if carry or compiled_rows:
             stack.enter_context(
@@ -489,14 +579,26 @@ def _layout2_env(*, carry=False, compiled_rows=False):
         yield stack
 
 
-def _run(steps=STEPS, *, carry=False, compiled_rows=False, spans=None):
+def _run(
+    steps=STEPS, *, carry=False, compiled_rows=False, memo=False, spans=None, trace=None
+):
+    """Per-step records of the script; ``trace`` gets each step's slot tables and
+    draft_fb_memo hit count."""
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+
     records = []
-    with _layout2_env(carry=carry, compiled_rows=compiled_rows) as stack:
+    with _layout2_env(carry=carry, compiled_rows=compiled_rows, memo=memo) as stack:
         chain = _chain(stack)
         if spans is not None:
             _time_chain(chain, spans, stack)
         spec_info = _SpecInfo()
-        for live in _script(steps):
+        for step, live in enumerate(_script(steps)):
+            _give_new_pages(chain, step)
+            _allocate(chain, live)
+            # Each forward must record its own padding, not inherit the last one.
+            spec_info.padding_state = None
+            before = _row_plan_counts()
+            hits = draft_fb_memo.STATS["hit"]
             if spans is not None:
                 spans.begin()
             with spans.span("draft step") if spans else contextlib.nullcontext():
@@ -505,7 +607,9 @@ def _run(steps=STEPS, *, carry=False, compiled_rows=False, spans=None):
                 )
             if spans is not None:
                 spans.end()
-            records.append(_record(chain, loaded, spec_info))
+            records.append(_record(chain, loaded, spec_info, before))
+            if trace is not None:
+                trace.append((chain.step_tables, draft_fb_memo.STATS["hit"] - hits))
     return records
 
 
@@ -532,6 +636,51 @@ def test_step_start_in_draft_chain_carries_and_is_deterministic():
     assert all(r["carried"] for r in a)
 
 
+def _first_difference(a, b):
+    return next(
+        ((i, x, y) for i, (x, y) in enumerate(zip(a, b)) if x != y),
+        None if len(a) == len(b) else (min(len(a), len(b)), "length", "length"),
+    )
+
+
+def test_draft_fb_memo_matches_plain_chain():
+    """SGLANG_TPU_DSV41_DRAFT_FB_MEMO=1 leaves every step's digests as the plain
+    chain's in both draft arms: the loaded batch (fields and other attributes), the
+    metadata, spec_info's padding record, the KV write indices and the row-plan
+    memo's outcome and keys. With STEP_START_IN_DRAFT it serves exactly the steps
+    whose bucket, slots and slot tables repeat the previous step's (joins, leaves,
+    a re-admit, a slot re-owned in one bucket, 6/12/24-row buckets and page
+    crossings rebuild); without the carry it never engages."""
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+
+    stats = draft_fb_memo.STATS
+    for carry in (False, True):
+        plain = _run(carry=carry)
+        stats.update(hit=0, miss=0, bypass=0, kept=0)
+        trace: list = []
+        memo = _run(carry=carry, memo=True, trace=trace)
+        diff = _first_difference(plain, memo)
+        assert diff is None, (carry, diff)
+        if not carry:
+            assert stats["hit"] == stats["miss"] == stats["kept"] == 0, stats
+            continue
+        slots = [tuple(s for s, _ in live) for live in _script()]
+        served = [hit == 1 for _, hit in trace]
+        for step in range(STEPS):
+            repeats = step > 0 and (
+                slots[step] == slots[step - 1] and trace[step][0] is trace[step - 1][0]
+            )
+            seen = any(
+                slots[j] == slots[step] and trace[j][0] is trace[step][0]
+                for j in range(step)
+            )
+            # Served only on the slots and slot tables of an earlier step, and
+            # always when they repeat the previous step's.
+            assert served[step] <= seen and repeats <= served[step], (step, stats)
+        assert stats["kept"] == stats["miss"] == STEPS - sum(served), stats
+        assert sum(served) >= STEPS * 3 // 4, stats
+
+
 def _summarize(spans, skip):
     """Median / p90 us per span over the steps after ``skip``."""
     steady = spans.steps[skip:]
@@ -554,12 +703,21 @@ def _bench(repeats=5, steps=STEPS, skip=16):
     arms = {
         "flag-off (traced rows on CPU)": {},
         "flag-off, compiled rows op": {"compiled_rows": True},
+        "flag-off, compiled rows op + DRAFT_FB_MEMO=1": {
+            "compiled_rows": True,
+            "memo": True,
+        },
         "STEP_START_IN_DRAFT=1": {"carry": True},
+        "STEP_START_IN_DRAFT=1 + DRAFT_FB_MEMO=1": {"carry": True, "memo": True},
     }
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+
     for arm, kw in arms.items():
         spans = _Spans()
         stats = ab._ROW_PLAN_MEMO_STATS
         stats.update(hit=0, miss=0, bypass=0)
+        fb_stats = draft_fb_memo.STATS
+        fb_stats.update(hit=0, miss=0, bypass=0, kept=0)
         try:
             for _ in range(repeats):
                 _run(steps, spans=spans, **kw)
@@ -572,7 +730,8 @@ def _bench(repeats=5, steps=STEPS, skip=16):
         print(
             f"== {arm}: {repeats} runs x {per_run} steps, first {skip} per run "
             f"skipped; row-plan memo hit/miss/bypass "
-            f"{stats['hit']}/{stats['miss']}/{stats['bypass']}"
+            f"{stats['hit']}/{stats['miss']}/{stats['bypass']}; draft_fb_memo "
+            f"hit/miss/kept {fb_stats['hit']}/{fb_stats['miss']}/{fb_stats['kept']}"
         )
         print(f"{'span':32s} {'median_us':>10s} {'p90_us':>10s} {'mean_us':>10s}")
         for name, (med, p90, mean) in _summarize(steady, 0).items():
