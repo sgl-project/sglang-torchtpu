@@ -1581,6 +1581,8 @@ class TestExport(CustomTestCase):
                 "sdy.manual_computation",
                 "stablehlo.custom_call@tpu_custom_call",
             }
+            if loop:  # the _stk loop's tables pinned to HBM in one jit with it
+                allowed.add("func.call@call_pinned")
             self.assertLessEqual(
                 set(result["stack_ops"]), allowed | {"stablehlo.reshape"}
             )
