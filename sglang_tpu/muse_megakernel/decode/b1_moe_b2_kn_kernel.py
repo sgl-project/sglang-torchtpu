@@ -2073,13 +2073,20 @@ def _kn_chip_sharded_impl(
                 )
                 pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).start()
 
-            hoist_split_b2 = bool(
-                split_b2_rpad_swa
-                and split_b2_rpad_ful
-                and (not scoped_b3_body_active)
+            _hoist_b2_raw = bool(
+                (
+                    (split_b2_rpad_swa and split_b2_rpad_ful)
+                    or (
+                        split_b2_rpad_ful
+                        and (not split_b2_rpad_swa)
+                        and (rows == 256)
+                        and (not scoped_b3_w1_active)
+                    )
+                )
                 and (not alloc_eff_cs)
                 and (need_dyn_cs or (has_rope_swa == has_rope_ful))
             )
+            hoist_split_b2 = _hoist_b2_raw
             if hoist_split_b2:
                 hoist_has_rope = has_rope_any if need_dyn_cs else has_rope_swa
                 hoist_cs_ref = cos_sin_ref if hoist_has_rope else None
@@ -2098,21 +2105,22 @@ def _kn_chip_sharded_impl(
                         ),
                         *step_b3_scope3_shapes,
                     )
-                    _prestart_nxt_b3_dmas()
-                    if rpa_kv_pack_bd4:
-                        _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
-                    lax.cond(
-                        is_full_li != 0,
-                        lambda _: _run_b3_split_rpad_only(
-                            is_full=True, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
-                        ),
-                        lambda _: _run_b3_split_rpad_only(
-                            is_full=False, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
-                        ),
-                        None,
-                    )
-                    pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
-                    _wait_nxt_vecs_b3_dmas()
+                    if not scoped_b3_body_active:
+                        _prestart_nxt_b3_dmas()
+                        if rpa_kv_pack_bd4:
+                            _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
+                        lax.cond(
+                            is_full_li != 0,
+                            lambda _: _run_b3_split_rpad_only(
+                                is_full=True, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
+                            ),
+                            lambda _: _run_b3_split_rpad_only(
+                                is_full=False, hoisted_dma_sync=True, kv_stage_ref=eff_kv_stage
+                            ),
+                            None,
+                        )
+                        pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                        _wait_nxt_vecs_b3_dmas()
 
                 if scope_b3_kv_stage:
                     pl.run_scoped(_exec_hoist_split, pltpu.VMEM((rows, 1, 4, 128), jnp.float8_e4m3fn))
@@ -2307,7 +2315,32 @@ def _kn_chip_sharded_impl(
                 pl.run_scoped(lambda wp: _exec_b3_body(wp, None), scoped_b3_wpre_shape)
             else:
                 pl.run_scoped(lambda w1: _exec_b3_body(w_pre_outer, w1), scoped_b3_w1_shape)
-            if split_b2_rpad_ful and not split_b2_rpad_swa:
+            _post_hoist_both = bool(
+                (
+                    (split_b2_rpad_swa and split_b2_rpad_ful)
+                    or (
+                        split_b2_rpad_ful
+                        and (not split_b2_rpad_swa)
+                        and (rows == 256)
+                        and (not scoped_b3_w1_active)
+                    )
+                )
+                and (not alloc_eff_cs)
+                and (need_dyn_cs or (has_rope_swa == has_rope_ful))
+            )
+            if _post_hoist_both:
+                _prestart_nxt_b3_dmas()
+                if rpa_kv_pack_bd4:
+                    _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
+                lax.cond(
+                    is_full_li != 0,
+                    lambda _: _run_b3_split_rpad_only(is_full=True, hoisted_dma_sync=True),
+                    lambda _: _run_b3_split_rpad_only(is_full=False, hoisted_dma_sync=True),
+                    None,
+                )
+                pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[li], kv_out_sem.at[0]).wait()
+                _wait_nxt_vecs_b3_dmas()
+            elif split_b2_rpad_ful and not split_b2_rpad_swa:
                 @pl.when(is_full_li != 0)
                 def _run_ful_rpad_post_wpre():
                     _run_b3_split_rpad_only(is_full=True)
@@ -2903,7 +2936,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         return False
 
     _is_w4a8_swa = bool(getattr(st["config"], "lhs_fp8", False))
-    _w115_swas3 = (world_size == 8 and rows == 128 and (not _is_w4a8_swa) and pps_swa >= 200) or (
+    _w115_swas3 = (world_size == 8 and rows == 128 and pps_swa >= 32) or (
         _is_w4a8_swa
         and (
             (world_size == 8 and rows == 256 and pps_swa > 5)
@@ -3156,7 +3189,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 512
-            and 64 <= pps_ful < 100
+            and 32 <= pps_ful < 100
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 16384, 2, 4
@@ -3175,7 +3208,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 384
-            and 64 <= pps_ful < 100
+            and 32 <= pps_ful < 100
             and _cf_121.chunk_sz == 8192
         ):
             _c_121, _s_121, _g_121 = 16384, 3, 4
@@ -3183,8 +3216,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             use_3scope
             and world_size == 8
             and kv_pack_dense2
-            and rows in (256, 384)
-            and pps_ful >= 64
+            and ((rows == 384 and pps_ful >= 32) or (rows == 256 and pps_ful >= 64))
             and _cf_121.chunk_sz in (4096, 8192)
         ):
             _c_121, _s_121, _g_121 = 16384, 3, 2
@@ -3194,7 +3226,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and kv_pack_dense2
             and rows == 512
             and (not eff_tp2_wo_fp8_a2a)
-            and pps_ful >= 64
+            and pps_ful >= 32
             and _cf_121.chunk_sz == 4096
         ):
             _c_121, _s_121, _g_121 = 16384, 3, 2
@@ -3220,7 +3252,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 8
             and kv_pack_dense2
             and rows == 128
-            and pps_ful >= 64
+            and pps_ful >= 32
             and _cf_121.chunk_sz == 4096
         ):
             _c_121, _s_121, _g_121 = 16384, 4, 2
@@ -3397,6 +3429,57 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
+    # Wave-126 (mk-decode-w126, STRICT 0-ULP): TP=8 D2 B in (384, 512) non-shared SWA swabatch g=8,s=3
+    # (15.0 MiB split SWA -> existing hoist_split_b2): wins 8K..256K across W4A8/BF16 (-322..-453us B=512,
+    # -627..-880us B=384; preserves shared pbf16, 1K/8K B=384, and explicit nobatch8/batch4/slot opt-outs).
+    _swa_b4_only_126 = bool((swa_raw_toks & {"batch4", "b4"}) and not (swa_raw_toks & {"batch2", "b2"}))
+    _bkv_ful_b_126 = (
+        plan_ful["cfg"].num_slots
+        * plan_ful["slot_pg"]
+        * phys_ful
+        * (4 * 128 * jnp.dtype(kv_full_bundle.dtype).itemsize)
+    )
+    if (
+        use_3scope
+        and world_size == 8
+        and kv_pack_dense2
+        and eff_sw_swa is not None
+        and sh_grp_ful == 0
+        and (not pg_swa_in_hbm)
+        and (not plan_swa["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and (not _swa_b4_only_126)
+        and not (swa_raw_toks & {"nobatch8", "nobatch4", "b1", "batch8", "b8", "batch16", "b16"})
+        and (
+            (rows == 512 and pps_swa >= 16)
+            or (rows == 384 and pps_ful >= 32 and _bkv_ful_b_126 > 15 * 1024**2)
+        )
+        and plan_swa["one_blk"]
+        and plan_swa["grp_vec"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and (not plan_swa["cfg"].pv_bf16)
+        and plan_swa["cfg"].swabatch_group_size in (4, 8)
+        and plan_swa["cfg"].num_slots in (2, 3, 4)
+        and ((plan_swa["cfg"].swabatch_group_size, plan_swa["cfg"].num_slots) != (8, 3))
+    ):
+        _cs_126 = plan_swa["cfg"]
+        _sp_s126 = 8 * _cs_126.max_ring_pages
+        _pg_sm_s126 = (max_num_seqs * swa_compact_w_pg) if use_swa_compact else (max_num_seqs * pps_swa)
+        _s2_s126 = list(plan_swa["scope2_shapes"])
+        _bkv_s126 = _s2_s126[2]
+        if (
+            (_pg_sm_s126 + 5) * 4 <= 960 * 1024
+            and len(_bkv_s126.shape) == 6
+            and int(_bkv_s126.shape[0]) == _cs_126.num_slots
+        ):
+            _s2_s126[2] = pltpu.VMEM((3, _sp_s126, *_bkv_s126.shape[2:]), _bkv_s126.dtype)
+            plan_swa = dict(
+                plan_swa,
+                cfg=dataclasses.replace(_cs_126, swabatch_group_size=8, num_slots=3),
+                slot_pg=_sp_s126,
+                smem_words=5,
+                scope2_shapes=tuple(_s2_s126),
+            )
     any_pg_hbm = pg_swa_in_hbm or pg_ful_in_hbm or use_swa_compact
     max_pg_stride = max(pg_swa_stride, pg_ful_stride)
 
@@ -3490,6 +3573,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
         split_b2_rpad_swa = _need_b3_split(plan_swa, phys_swa, kv_swa_bundle.dtype)
         split_b2_rpad_ful = _need_b3_split(plan_ful, phys_ful, kv_full_bundle.dtype)
+        if (
+            world_size == 8
+            and kv_pack_dense2
+            and rows == 384
+            and split_b2_rpad_ful
+            and (not split_b2_rpad_swa)
+            and plan_swa["cfg"].loop_kind == "swabatch"
+            and plan_swa["cfg"].swabatch_group_size >= 8
+            and plan_swa["cfg"].num_slots >= 3
+        ):
+            split_b2_rpad_swa = True
         promote_tp8_b3_hoist = (
             (not st["step_b3_hoist_w_pre"])
             and (rows <= 256)

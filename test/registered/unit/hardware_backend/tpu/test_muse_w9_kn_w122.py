@@ -192,9 +192,9 @@ def test_w122_kn_g2_ring4k_b512_shared_and_0ulp_contracts_and_aot():
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=True, compile_aot=do_aot)
         assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
         assert kw["alias_b1_tp8_in_w2"] is True
-    kw_16, _ = _run_kn(8, 512, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-    assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].num_slots, kw_16["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
-    assert kw_16["alias_b1_tp8_in_w2"] is False
+    kw_8, _ = _run_kn(8, 512, 18, 18, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    assert (kw_8["rpa_cfg_ful"].chunk_sz, kw_8["rpa_cfg_ful"].num_slots, kw_8["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
+    assert kw_8["alias_b1_tp8_in_w2"] is False
 
     # 3. B=512 shared64/128/256 (TP=16 & TP=8, updated for w125 c=16384/sub=2048) + opt-outs & negative guards.
     for rm_f, shg, want, do_aot in (
