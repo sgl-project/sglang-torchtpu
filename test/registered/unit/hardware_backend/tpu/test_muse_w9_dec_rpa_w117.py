@@ -383,9 +383,9 @@ class TestMuseDecRpaW117(unittest.TestCase):
             # TP=8 D2 shared* pg=1 always on B=256/384 (-400KB IMEM!) + B=64/128 (_batch_has_dead -> pg=1)
             ("tp8_bf64_b64_p544",      False, 64,  544, 64,  False, 6250.0),
             ("tp8_bf128_b128_p544",    False, 128, 544, 128, False, 5450.0),
-            ("tp8_bf128_b256_p544",    False, 256, 544, 128, False, 5050.0),
-            ("tp8_sh128_b256_p544",    False, 256, 544, 128, True,  5400.0),
-            ("tp8_bf128_b384_p544",    False, 384, 544, 128, False, 4400.0),
+            ("tp8_bf128_b256_p544",    False, 256, 544, 128, False, 5150.0),
+            ("tp8_sh128_b256_p544",    False, 256, 544, 128, True,  5550.0),
+            ("tp8_bf128_b384_p544",    False, 384, 544, 128, False, 4580.0),
             ("tp8_sh128_b384_p544",    False, 384, 544, 128, True,  4950.0),
             # TP=16 BD4 shared* (_batch_has_dead -> pg=1)
             ("tp16_bf64_b64_p544",     True,  64,  544, 64,  False, 5550.0),
