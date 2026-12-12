@@ -294,8 +294,8 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       image: ${{ needs.build.outputs.digest }}
       suite: stage-b-test-tpu-4-v7
-      # 30-minute execution budget by default.
-      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_E2E_BUDGET_MINUTES || '30') }}
+      # 35-minute execution budget by default: a run on an expired tier-3 cache took 33.
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_E2E_BUDGET_MINUTES || '35') }}
       platform: tpu_oot
       weights_pvc: model-weights
       # Single-chip (tp=1) servers run four at a time, one per chip, before the

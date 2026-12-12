@@ -169,7 +169,7 @@ ${WEIGHTS_VOLUME}
 
                       if [ "$NNODES" -le 1 ]; then
                         # Shared tier-3 root: a torch_tpu or libtpu bump starts a fresh prefix, and
-                        # ci_utils leaves TORCH_TPU_TIER3_ROOT unwiped. Objects expire after 7 days.
+                        # ci_utils leaves TORCH_TPU_TIER3_ROOT unwiped. Objects expire after 2 days.
                         if [ "${PERSISTENT_TIER3}" = 1 ] && stack=$(python3 -c 'from importlib.metadata import version as v; print(v("torch_tpu") + "-" + v("libtpu"))'); then
                           export TORCH_TPU_TIER3_ROOT=/compile-cache/torch_tpu_tier3/$stack
                           export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT=$TORCH_TPU_TIER3_ROOT

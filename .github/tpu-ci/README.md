@@ -192,7 +192,7 @@ and the admission budget. `weekly-update-tpu-est-time.yml` keeps it (and a
 upstream est_time bot has no TPU data.
 
 PR unit and E2E suites also check actual execution against a budget (unit 40
-minutes, E2E 30) after their tests finish. This fails the gate when a suite is too slow, without
+minutes, E2E 35) after their tests finish. This fails the gate when a suite is too slow, without
 interrupting tests. One monotonic timer covers the suite's parallel and serial
 phases, including model loading and precompilation. Queueing and pod startup
 happen before this timer starts.
@@ -210,8 +210,8 @@ the JobSet deadlines above remain separate safeguards.
 `gs://sglang-torchtpu-ci-compile-cache`; torch_tpu's tier-2/3 caches live in `/dev/shm`,
 except that a job with `persistent_tier3` keeps tier-3 in the same bucket under
 `torch_tpu_tier3/<torch_tpu>-<libtpu>/`. Entries are keyed by the program, its compile
-options and `LIBTPU_INIT_ARGS`, and land by rename; `gcloud storage rm -r` of that prefix
-resets it.
+options and `LIBTPU_INIT_ARGS`, and land by rename. A bucket lifecycle rule deletes them 2 days after they are
+written; `gcloud storage rm -r` of that prefix resets it sooner.
 
 ## Kueue
 
