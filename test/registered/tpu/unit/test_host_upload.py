@@ -138,6 +138,16 @@ class TestHostUploadDoesNotWait(CustomTestCase):
         expected[rows] = src.cpu()
         self.assertTrue(torch.equal(dest.cpu(), expected))
 
+    def test_padded_h2d(self):
+        """Bug regression: padded_h2d fell back to blocking H2D on TPU because
+        TpuPlatform reports unpinned host memory, draining the TPU queue on
+        every speculative decode step."""
+        from sglang_tpu.experimental.speculative.spec_utils import padded_h2d
+
+        src = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+        out = self._assert_no_wait("padded_h2d", lambda: padded_h2d(src, 4, DEV))
+        self.assertEqual(out.cpu().tolist(), [[1, 2], [3, 4], [0, 0], [0, 0]])
+
     def test_upload_copies_host_bytes_at_call_time(self):
         from sglang_tpu.host_upload import upload
 

@@ -1916,6 +1916,73 @@ class TestExperimentalSpecHooks(CustomTestCase):
                     worker.init_cuda_graphs()
                 self.assertEqual(calls, expected)
 
+    def test_padded_h2d_async_gate_by_torch_tpu_version(self):
+        """Bug regression: padded_h2d must stay non-blocking on torch_tpu < 0.3
+        (where pageable copies finish at call time) while staying blocking on
+        torch_tpu >= 0.3, missing package metadata, and unpinned non-TPU."""
+        import importlib.metadata
+
+        from sglang_tpu.experimental.speculative import spec_utils
+
+        self.addCleanup(spec_utils._tpu_async_pageable_h2d_safe.cache_clear)
+
+        src = torch.tensor([[1, 2], [3, 4]], dtype=torch.int64)
+        expected = [[1, 2], [3, 4], [0, 0], [0, 0]]
+        orig_to = torch.Tensor.to
+        recorded: list[tuple[object, bool]] = []
+
+        def fake_to(tensor, *args, **kwargs):
+            target = args[0] if args else kwargs.get("device")
+            non_blocking = kwargs.get("non_blocking", False)
+            recorded.append((target, non_blocking))
+            if spec_utils._is_tpu_device(target):
+                return tensor.clone()
+            return orig_to(tensor, *args, **kwargs)
+
+        with (
+            patch.object(torch.Tensor, "to", fake_to),
+            patch.object(spec_utils, "is_pin_memory_available", return_value=False),
+        ):
+            with patch.object(
+                importlib.metadata,
+                "version",
+                return_value="0.2.1.dev20261028201649",
+            ):
+                spec_utils._tpu_async_pageable_h2d_safe.cache_clear()
+                for dev in ("tpu", "tpu:0"):
+                    with self.subTest(version="0.2.1.dev", device=dev):
+                        out = spec_utils.padded_h2d(src, 4, dev)
+                        self.assertEqual(out.tolist(), expected)
+                        self.assertEqual(recorded[-1], (dev, True))
+                for dev in ("cpu", torch.device("cpu")):
+                    with self.subTest(version="0.2.1.dev", device=dev):
+                        out = spec_utils.padded_h2d(src, 4, dev)
+                        self.assertEqual(out.tolist(), expected)
+                        self.assertEqual(recorded[-1], (dev, False))
+
+            for ver in ("0.3.0.dev20261201", "0.3.0"):
+                with (
+                    self.subTest(version=ver),
+                    patch.object(importlib.metadata, "version", return_value=ver),
+                ):
+                    spec_utils._tpu_async_pageable_h2d_safe.cache_clear()
+                    out = spec_utils.padded_h2d(src, 4, "tpu")
+                    self.assertEqual(out.tolist(), expected)
+                    self.assertEqual(recorded[-1], ("tpu", False))
+
+            with (
+                self.subTest(version="missing"),
+                patch.object(
+                    importlib.metadata,
+                    "version",
+                    side_effect=importlib.metadata.PackageNotFoundError("torch_tpu"),
+                ),
+            ):
+                spec_utils._tpu_async_pageable_h2d_safe.cache_clear()
+                out = spec_utils.padded_h2d(src, 4, "tpu")
+                self.assertEqual(out.tolist(), expected)
+                self.assertEqual(recorded[-1], ("tpu", False))
+
 
 if __name__ == "__main__":
     unittest.main()
