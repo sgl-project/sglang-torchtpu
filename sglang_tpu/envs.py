@@ -583,6 +583,11 @@ class TpuEnvs:
     # (independent of the Full leaf window when set). Unset: 131072 on the unified
     # KV pool, else 1/4 of SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.
     SGLANG_TPU_HICACHE_WRITE_BACK_SWA_COPY_AHEAD_TOKENS = EnvInt(None)
+    # A device-to-host backup is issued at once, not after the in-flight forwards, when
+    # every node it copies was last inserted or unlocked before the oldest running
+    # forward's batch formed (the test the KV free fence applies to frees): no running
+    # forward writes those pages, so the copy can run under the forward.
+    SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON = EnvBool(False)
 
     # TPU PD KV transfer (disaggregation/tpu/conn.py)
     # Transfers between logged latency summaries; 0 disables.

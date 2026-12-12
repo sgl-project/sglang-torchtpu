@@ -80,6 +80,7 @@ class KVFreeFenceStats(msgspec.Struct):
     max_device_sync_s: float = 0.0
     dma_reads_deferred: int = 0
     dma_reads_immediate: int = 0
+    dma_reads_past_write_horizon: int = 0
 
 
 class KVFreeFence:
@@ -137,6 +138,17 @@ class KVFreeFence:
             return None
         self.stats.pages_held += num_pages
         return self._formed
+
+    def no_running_forward_writes(self, write_horizon: Optional[float]) -> bool:
+        """Whether values last inserted or unlocked at ``write_horizon`` (the radix
+        tree's counter) are out of every running forward's reach: the test
+        ``hold_tag`` applies to frees, for DMA reads."""
+        if write_horizon is None:
+            return False
+        oldest_running = next(
+            (t for seq, t, _ in self._in_flight if seq > self._device_done), None
+        )
+        return oldest_running is None or write_horizon < oldest_running
 
     def on_batch_formed(self) -> None:
         """Call once the next batch's requests are fixed, before any result is
@@ -252,7 +264,7 @@ class KVFreeFence:
             "write horizon %d, borrowed %d, held now %d; non-forward pool "
             "allocations %d, device syncs %d (%.3f per allocation, %.1f ms), "
             "longest %.1f ms; %d forwards in flight; DMA reads deferred %d, "
-            "immediate %d",
+            "immediate %d, past write horizon %d",
             window_s,
             stats.pages_held,
             stats.pages_freed_idle,
@@ -267,6 +279,7 @@ class KVFreeFence:
             len(self._in_flight),
             stats.dma_reads_deferred,
             stats.dma_reads_immediate,
+            stats.dma_reads_past_write_horizon,
         )
 
     @contextmanager
@@ -339,7 +352,7 @@ class _DeferredDmaEvent:
         return None
 
 
-def fence_hicache_backups(controller, fence: KVFreeFence) -> None:
+def fence_hicache_backups(controller, fence: KVFreeFence, tree_cache=None) -> None:
     """Defer the tree's HiCache engine backups behind in-flight forwards. Only
     the tree's controller backs up pages a running forward can still write;
     other controllers (e.g. the decode offload manager's) read finished KV and
@@ -353,12 +366,75 @@ def fence_hicache_backups(controller, fence: KVFreeFence) -> None:
         controller
     ).__name__
     controller.kv_free_fence = fence
+    from sglang_tpu.envs import envs
+
+    core = getattr(tree_cache, "tree_core", None)
+    if core is None or not envs.SGLANG_TPU_HICACHE_BACKUP_PAST_WRITE_HORIZON.get():
+        return
+
+    def node_write_horizon(node_ids) -> Optional[float]:
+        return backup_write_horizon(core, tree_cache, node_ids)
+
+    controller.node_write_horizon = node_write_horizon
+    logger.info("HiCache backups past the write horizon are issued unfenced.")
 
 
-def deferred_dma_read(fence: Optional[KVFreeFence], issue: Callable[[], object]):
+def latest_write_horizon(tree_core, node_ids) -> Optional[float]:
+    """Latest write horizon of the named nodes alone; None when any is unknown or none
+    is named. A backup reads more than the node it acks: use backup_write_horizon."""
+    try:
+        return max(tree_core.node_by_id(node_id).write_horizon for node_id in node_ids)
+    except (KeyError, ValueError, AttributeError, TypeError):
+        return None
+
+
+def backup_write_horizon(core, tree_cache, node_ids) -> Optional[float]:
+    """Latest write horizon over every node whose device pages a queued backup of
+    ``node_ids`` reads, or None (defer) when any of them is unknown.
+
+    A backup operation names only the node it acks, but it also copies the
+    device-only window slices of that node's ancestors within one sliding window
+    (``SWAComponent._collect_unbacked_swa_nodes``), and an ancestor can be written
+    by a running forward while the node is not: an insert through the ancestor to
+    a sibling branch adopts the request's fresh pages into it
+    (``_recover_from_incoming``, ``_unevict_node_on_insert``) and stamps the
+    insert's root path, which the old sibling is not on. The nodes read are the
+    ack's publish set, recorded when the backup was queued and kept current
+    across node splits; an ack without one is not understood and defers."""
+    receipts = getattr(tree_cache, "ongoing_write_through", None)
+    if receipts is None:
+        return None
+    horizon: Optional[float] = None
+    for node_id in node_ids:
+        receipt = receipts.get(node_id)
+        if receipt is None:
+            return None
+        for read_id in (node_id, *receipt.publish_node_ids):
+            try:
+                stamp = core.node_by_id(read_id).write_horizon
+            except (KeyError, AttributeError):
+                return None
+            if stamp is None:
+                return None
+            if horizon is None or stamp > horizon:
+                horizon = stamp
+    return horizon
+
+
+def deferred_dma_read(
+    fence: Optional[KVFreeFence],
+    issue: Callable[[], object],
+    write_horizon: Optional[float] = None,
+):
     """Issue a DMA that reads KV pages once no in-flight forward may still write
-    them; returns its completion event. Without a fence, issues at once."""
+    them; returns its completion event. Without a fence, issues at once. So does a
+    read of values no running forward writes (``write_horizon`` given and before
+    the oldest running forward's batch formed): DMAs are not ordered against
+    device compute, so the copy then runs under the forward."""
     if fence is None:
+        return issue()
+    if fence.no_running_forward_writes(write_horizon):
+        fence.stats.dma_reads_past_write_horizon += 1
         return issue()
     event = _DeferredDmaEvent(fence, issue)
     fence.after_in_flight(event.issue)
