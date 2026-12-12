@@ -30,9 +30,9 @@ def worker(monkeypatch):
     clock = _Clock()
     monkeypatch.setattr(gpu_worker_module.time, "monotonic", clock)
     monkeypatch.setattr(
-        gpu_worker_module.torch,
-        "get_device_module",
-        lambda: SimpleNamespace(empty_cache=lambda: releases.append(clock.now)),
+        gpu_worker_module.torch.accelerator,
+        "empty_cache",
+        lambda: releases.append(clock.now),
     )
     monkeypatch.setattr(
         type(gpu_worker_module.current_platform), "is_cpu", lambda self: False

@@ -372,7 +372,7 @@ class Platform:
     @classmethod
     def empty_cache(cls) -> None:
         """Release cached device memory for the current platform."""
-        torch.get_device_module().empty_cache()
+        torch.accelerator.empty_cache()
 
     @classmethod
     def get_attn_backend_cls_str(
