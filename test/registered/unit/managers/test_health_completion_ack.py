@@ -596,6 +596,20 @@ class TestSchedulerHealthWiring(CustomTestCase):
         send.assert_called_once()
         self.assertTrue(probe.finished())
 
+    def test_a_request_not_yet_admissible_waits_in_its_place(self):
+        """A request the backend still holds (_decode_admission_ready) stays
+        waiting, ahead of later arrivals, while those behind it are admitted."""
+        scheduler = self._scheduler(mode=DisaggregationMode.DECODE)
+        held, user = _req("held"), _req("user")
+        scheduler.waiting_queue = [held, user]
+        scheduler._decode_admission_ready = lambda req: req is not held
+        _, selected = self._prebuilt(scheduler)
+        self.assertEqual(selected, [user])
+        self.assertEqual(list(scheduler.waiting_queue), [held])
+        scheduler._decode_admission_ready = lambda req: True
+        _, selected = self._prebuilt(scheduler)
+        self.assertEqual(selected, [held])
+
     def test_acknowledged_probe_waits_for_restore_before_retirement(self):
         scheduler = self._scheduler(mode=DisaggregationMode.DECODE)
         self._prebuilt(scheduler)

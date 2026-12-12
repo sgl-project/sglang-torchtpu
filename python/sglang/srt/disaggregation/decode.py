@@ -4630,11 +4630,16 @@ class SchedulerDisaggregationDecodeMixin:
                     continue
             elif health_check_only:
                 continue
-            # A host-restored request joins only after the copy is ready.
-            if len(can_run_list) < num_not_used_batch and (
-                not host_restore
-                or req.kv.restore_done_event is None
-                or id(req) in restores_ready
+            # A host-restored request joins only after the copy is ready, and
+            # one a backend is still checking only once it is admissible.
+            if (
+                len(can_run_list) < num_not_used_batch
+                and (
+                    not host_restore
+                    or req.kv.restore_done_event is None
+                    or id(req) in restores_ready
+                )
+                and self._decode_admission_ready(req)
             ):
                 can_run_list.append(req)
                 if req.kv.restore_done_event is not None:
@@ -4716,6 +4721,12 @@ class SchedulerDisaggregationDecodeMixin:
                 self.tree_cache,
                 copy_stream=forward_stream if on_forward else None,
             )
+
+    def _decode_admission_ready(self: Scheduler, req: Req) -> bool:
+        """Whether a waiting request may join a decode batch now. A backend that
+        verifies received KV asynchronously holds a request until its verdict is
+        read; the answer must be the same on every rank that admits it."""
+        return True
 
     def _host_restores_ready(self: Scheduler) -> set[int]:
         """Ids of the waiting requests whose restore copy has finished on every
