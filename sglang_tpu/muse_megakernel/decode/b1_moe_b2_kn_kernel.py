@@ -3575,21 +3575,41 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 )
             )
             kn_kw["nc1024_small_m"] = not b128_nc_off
+        is_moe_fp8_su2 = (
+            bool(getattr(base_cfg, "lhs_fp8", False))
+            and int(getattr(base_cfg, "tile_m", 0)) == 64
+            and len(getattr(base_cfg, "m_buckets", ())) <= 2
+            and rows in (256, 384)
+            and scale_block_kn >= 256
+        )
+        is_small_m16_unroll = (
+            rows in (32, 64)
+            and scale_block_kn >= 256
+            and int(getattr(base_cfg, "tile_m", 0)) <= 32
+        )
+        if is_small_m16_unroll and hasattr(base_cfg, "unroll_m16_gmm1"):
+            kn_kw["unroll_m16_gmm1"] = True
         if (
             (
-                rows == 128
+                is_small_m16_unroll
+                or is_moe_fp8_su2
                 or (
-                    rows == 256
-                    and bool(getattr(base_cfg, "lhs_fp8", False))
-                    and (world_size == 16 or pps_chk_nc > 5)
-                )
-                or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
-                or (
-                    rows == 512
-                    and (world_size == 8 or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 200))
+                    (
+                        rows == 128
+                        or (
+                            rows == 256
+                            and bool(getattr(base_cfg, "lhs_fp8", False))
+                            and (world_size == 16 or pps_chk_nc > 5)
+                        )
+                        or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
+                        or (
+                            rows == 512
+                            and (world_size == 8 or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 200))
+                        )
+                    )
+                    and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
                 )
             )
-            and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
             and scale_block_kn >= 256
             and hasattr(base_cfg, "unroll_m16_gmm2")
         ):
@@ -3624,7 +3644,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     (
                         rows in (256, 384)
                         and world_size in (8, 16)
-                        and (not is_w4a8_su2)
+                        and ((not is_w4a8_su2) or is_moe_fp8_su2)
                         and len(getattr(base_cfg, "m_buckets", ())) <= 2
                     )
                     or (
@@ -3691,8 +3711,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     world_size == 16
                     and (
                         (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
-                        or (rows == 256 and is_w4a8_fp and pps_chk_nc > 5)
-                        or (rows == 384 and ((is_w4a8_fp and (5 < pps_chk_nc < 60)) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))))
+                        or (rows == 256 and is_w4a8_fp and (not is_moe_fp8_su2) and pps_chk_nc > 5)
+                        or (rows == 384 and ((is_w4a8_fp and (not is_moe_fp8_su2) and (5 < pps_chk_nc < 60)) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))))
                         or (
                             rows == 512
                             and (
@@ -5557,6 +5577,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         or (plan_ful["cfg"].loop_kind == "ring4k")
     )
     is_w4a8_cim = bool(getattr(st["config"], "lhs_fp8", False))
+    is_moe_fp8_cim = (
+        is_w4a8_cim
+        and int(getattr(st["config"], "tile_m", 0)) == 64
+        and len(getattr(st["config"], "m_buckets", ())) <= 2
+        and rows in (256, 384)
+    )
     is_lc_cim = max(pps_swa, pps_ful) >= 128
     _max_pps_cim = max(pps_swa, pps_ful)
     _w115_cim0 = (
@@ -5571,8 +5597,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         or (world_size == 8 and rows == 256 and is_w4a8_cim and _max_pps_cim > 5 and (not final_norm_only_last))
         or (world_size == 16 and rows == 128 and is_w4a8_cim and _max_pps_cim > 5)
-        or (world_size == 16 and rows == 256 and ((is_w4a8_cim and _max_pps_cim > 5) or ((not is_w4a8_cim) and (60 <= _max_pps_cim < 100))))
-        or (world_size == 16 and rows == 384 and (5 < _max_pps_cim < 100) and (is_w4a8_cim or _max_pps_cim >= 60) and (not final_norm_only_last))
+        or (world_size == 16 and rows == 256 and (((is_w4a8_cim and (not is_moe_fp8_cim)) and _max_pps_cim > 5) or ((not is_w4a8_cim) and (60 <= _max_pps_cim < 100))))
+        or (world_size == 16 and rows == 384 and (5 < _max_pps_cim < 100) and ((is_w4a8_cim and (not is_moe_fp8_cim)) or _max_pps_cim >= 60) and (not final_norm_only_last))
         or (world_size == 16 and rows == 512 and is_w4a8_cim and (60 <= _max_pps_cim < 100))
     )
     compact_imem_kn = False if _w115_cim0 else bool(

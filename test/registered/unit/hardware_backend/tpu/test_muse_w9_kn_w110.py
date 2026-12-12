@@ -188,7 +188,7 @@ def test_w110_kn_tp8_b32_b64_128k_defer_b2_and_b512_w4a8_u4g2_aot_and_guards():
     # 1. TP=8 B=32 1K/8K/256K defer_b2=True (with 256K (8192, 3, 2)) & 128K guard (8192, 2, 4).
     for B_c, pps_s, pps_f, rs_c, rf_c, exp_sg, max_im in (
         (32, 5, 5, rm8_1k, rm8_1k, (2048, 4, 1), 3850.0),
-        (32, 20, 20, rm8_8k, rm8_8k, (4096, 4, 4), 3850.0),
+        (32, 20, 20, rm8_8k, rm8_8k, (4096, 4, 4), 3950.0),
         (32, 20, 544, rm8_8k, rm8_256k, (8192, 3, 2), 3850.0),
     ):
         kw, im = _run_kn(8, B_c, pps_s, pps_f, rm_s=rs_c, rm_f=rf_c)

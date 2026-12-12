@@ -467,7 +467,8 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
     for tp_i, B_i, pps_i, fp8_v, tn_i, im_cap in (
         (8, 128, 128, True, 512, 4250.0),
         (8, 64, 18, False, 1024, 4220.0),
-        (8, 64, 128, False, 512, 3600.0),
+        # k-dec-moe-53: B=64 U1M16 adds +652KB (3670.5KB < 4096KB) for -2.25ms (-9.51%) 0-ULP win
+        (8, 64, 128, False, 512, 3750.0),
         (16, 128, 4, True, 1024, 4220.0),
     ):
         kw, nm, im = _run_case(

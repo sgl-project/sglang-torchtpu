@@ -637,6 +637,9 @@ class TpuEnvs:
     # 0.0 = off). Compresses off-chip MoE RS wires (rs_chip_send/rs_chip_recv) to float8_e4m3fn
     # when pair_rs=True and rows_per_rank >= 16 (at S_rs == 1.0, skips send/recv scale muls).
     SGLANG_TPU_MUSE_KERNEL_DECODE_RS_FP8_SCALE = EnvFloat(0.0)
+    # Opt-in Top-20 #5 Decode MoE mild activation quantization (fp8 e4m3 per-token activations
+    # with K=N statx tile/unroll/gmm2_scale=2.0 tuning). Default False keeps BF16 0-ULP decode.
+    SGLANG_TPU_MUSE_DECODE_MOE_FP8_ACT = EnvBool(False)
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)
