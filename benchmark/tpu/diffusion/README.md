@@ -8,7 +8,11 @@ recipe compiles per transformer block (`--regional-compile`), which keeps each b
 and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips. The MiniMax-H3 recipe runs each
 denoise step's DiT blocks as one Pallas megakernel call instead of compiled blocks, on 1, 2 or 4 chips of a host or on
 8 chips of a 2x2x2 slice over two hosts. The Wan2.2 megakernel recipe runs the 40 DiT blocks of a forward as one Pallas
-call (`SGLANG_TPU_ENABLE_WAN_MEGAKERNEL`), CFG-parallel x Ulysses over every core with no ring.
+call (`SGLANG_TPU_ENABLE_WAN_MEGAKERNEL`), CFG-parallel x Ulysses over every core with no ring. With
+`SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS=128` the Wan VAE's last convolution runs at 128 output channels (zero-padded
+weights, the 3 real channels kept), and with
+`SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS=xla_tpu_enable_offloading_copy_to_sparsecore=false` the decode's relayout copies run
+on the TensorCores.
 
 | Recipe | Model | Cores | Parallelism |
 | :--- | :--- | :---: | :--- |

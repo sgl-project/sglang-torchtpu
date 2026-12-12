@@ -2766,6 +2766,11 @@ class KVCacheConfigurator:
         # The paged KV pool the TPU MLA kernels use, plus an index-key cache for
         # each layer that runs its own indexer.
         PoolCls = current_platform.get_dsa_kv_pool_cls()
+        extra = (
+            {"index_dcp": 1}
+            if self.is_draft_worker and self.loc_space_scale > 1
+            else {}
+        )
         return PoolCls(
             max_total_num_tokens,
             page_size=self.pool_page_size,
@@ -2787,6 +2792,7 @@ class KVCacheConfigurator:
                 )
             ],
             index_kpool=get_dsa_index_kpool(self.model_config.hf_config),
+            **extra,
         )
 
     def _build_dsa_kv_pool(

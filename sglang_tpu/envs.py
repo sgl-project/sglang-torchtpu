@@ -92,6 +92,10 @@ class TpuEnvs:
     # (engram_mxfp4_convert output, already MXFP4). "" = the checkpoint: with
     # engram_embed_quant = "mxfp4" its FP8 tables are requantized while loading.
     SGLANG_TPU_DSV41_ENGRAM_TABLE_DIR = EnvStr("")
+    # Warn once per cpu_export_jax_op op when one input shape exports more than
+    # this many static-arg variants (for example one per layer). 0 disables.
+    # Diagnostic only (see pallas_export_stats.py).
+    SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD = EnvInt(16)
     # Kimi-K3: run these RMSNorm-fed dense decode GEMVs as fp8 W8A8 with a static
     # input scale (see kimi_k3/static_fp8.py). Comma-separated subset of
     # moe_front, latent_up, kda_qkvg, mla_qkv_a, or "all" (every validated part:
@@ -192,6 +196,17 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # Wan VAE decode: output channels the decoder's last convolution (96 -> 3)
+    # computes, with zero-padded weights; the real channels are kept, each the
+    # same sum of products. tpu7x ran the 3-channel convolution ~9x slower per
+    # pixel than the 96-channel ones beside it. Unset: the stock convolution.
+    SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS = EnvInt(None)
+    # Wan VAE decode (multimodal_gen/wan_vae.py): XLA compiler options for the
+    # decode's programs only, comma-separated "name=value"
+    # (torch.tpu.compiler.custom_compiler_options), e.g.
+    # "xla_tpu_enable_offloading_copy_to_sparsecore=false": the relayout copies
+    # around each convolution on the TensorCores (bitwise, faster). Unset: none.
+    SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS = EnvStr(None)
     # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.
@@ -497,6 +512,11 @@ class TpuEnvs:
     # TpuBlockSpecWorker's candidate acceptance by block verification (Sun et al.
     # 2024, Algorithm 2) instead of token-wise rejection; lossless either way.
     SGLANG_TPU_SPEC_BLOCK_VERIFICATION = EnvBool(False)
+    # TpuChainSpecWorker draft steps by running requests, "R:K,..." (from R running
+    # draft K; e.g. "1:7,5:3"); launch speculative_num_steps = largest K. Unset: fixed.
+    SGLANG_TPU_SPEC_STEPS_BY_RUNNING = EnvStr(None)
+    # SGLANG_SIMULATE_ACC_LEN per draft-step count of that schedule, "K:AL,...".
+    SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS = EnvStr(None)
     # PD on the experimental spec worker: the prefill ships the target's draft-input
     # hidden states (pd_hidden_pool.py) and the decode builds the draft KV and carry,
     # instead of the prefill running the draft over the prompt.
@@ -573,6 +593,9 @@ class TpuEnvs:
     # selected set per row (order may differ).
     # 0 = off. Read at trace time.
     SGLANG_TPU_SCTOPK_ROW_GROUPS = EnvInt(0)
+    # SparseCore top-k: rows longer than one slice scan the narrowest long-row
+    # bucket that holds the longest row, not the full padded width. Same selection.
+    SGLANG_TPU_SCTOPK_LONG_ROWS = EnvBool(True)
     # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).

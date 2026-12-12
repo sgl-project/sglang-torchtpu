@@ -5,7 +5,7 @@
 This module wraps the JAX/Pallas ``gmm_v2`` grouped-matmul kernel
 (``sglang_tpu.moe.pallas.gmm_v2``) and assembles it into a
 single-host fused-MoE op exposed to PyTorch via
-``torch_tpu._internal.pallas.jax_op``. It mirrors the pattern used by the
+``torch.tpu.pallas.jax_op``. It mirrors the pattern used by the
 ragged-paged-attention v3 backend in
 ``sglang_tpu.attention_pallas_rpa_v3``: register one custom
 ``torch.library`` op whose implementation is a ``jax.jit``-traced JAX
@@ -46,7 +46,7 @@ mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS, and
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here —
-# ``torch_tpu._internal.pallas.jax_op`` inspects ``param.annotation is
+# ``torch.tpu.pallas.jax_op`` inspects ``param.annotation is
 # jax.Array`` at registration time; PEP 563 would turn those into
 # strings and validation would reject them.
 
@@ -55,7 +55,6 @@ import math
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
-from torch_tpu._internal.pallas import jax_op
 
 from sglang_tpu.envs import envs as tpu_envs
 
@@ -109,7 +108,7 @@ _PALLAS_MOE_OP = None
 # ---- JAX kernel body -------------------------------------------------------
 #
 # ``_fused_moe_jax`` (with ``_fuse_act_name``) is the
-# function that ``torch_tpu._internal.pallas.jax_op`` exports and that all the
+# function that ``torch.tpu.pallas.jax_op`` exports and that all the
 # per-shape JAX traces specialise. It lives at module scope (not in the
 # ``_build_fused_moe_op`` closure) so unit tests can import and call it
 # directly with JAX inputs — exercising the exact production execution path
@@ -117,8 +116,8 @@ _PALLAS_MOE_OP = None
 #
 # JAX is imported inside each function body, not at module scope, so importing
 # ``fused_moe_op`` on a non-TPU host stays cheap (the only inbound paths to
-# this module are TPU-only: ``UnquantizedFusedMoEMethod.forward_tpu`` and the
-# op registration in ``FusedMoE.__init__``, which is gated on ``_is_tpu``).
+# this module are TPU-only: ``TpuUnquantizedFusedMoEMethod.forward_tpu`` and the
+# op registration in the plugin MoE methods' ``create_moe_runner``).
 
 
 def _padded_token_count(m: int, topk: int, sublane: int) -> int:
@@ -1472,8 +1471,8 @@ def _build_fused_moe_op():
 
     Mirrors ``_build_pallas_kernel_op`` in attention_pallas_rpa_v3.py — registration
     is heavy (``inspect.signature`` on a JAX function + JAX export) and
-    cannot run inside a dynamo trace, so ``FusedMoE.__init__``
-    (fused_moe_triton/layer.py) calls this eagerly at layer construction,
+    cannot run inside a dynamo trace, so plugin MoE methods call this from
+    ``create_moe_runner`` during layer construction,
     before torch.compile traces the model. The model code path just looks
     up the op cached in ``_PALLAS_MOE_OP``.
     """
@@ -1536,7 +1535,7 @@ def _build_fused_moe_op():
             gather_permute_with_sc_combine,
         )
 
-    custom_op = jax_op(op_name, _wrapped)
+    custom_op = torch.tpu.pallas.jax_op(op_name, _wrapped)
 
     def _fake_impl(
         hidden_states: torch.Tensor,

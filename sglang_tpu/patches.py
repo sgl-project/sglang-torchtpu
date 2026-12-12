@@ -79,10 +79,10 @@ def _configure_eager_mode() -> None:
 
 
 def _register_tpu_compile_backend() -> None:
-    # Importing `torch_tpu._internal.compile` registers the "tpu" backend with
+    # Importing `torch_tpu` autoloads the TPU backend and registers "tpu" with
     # torch._dynamo so that `torch.compile(backend="tpu", ...)` works. Must run
     # before any code applies that decorator (e.g. on imports of layers/models).
-    import torch_tpu._internal.compile  # noqa: F401
+    import torch_tpu  # noqa: F401
 
 
 _tpu_sampler_backend_registered = False

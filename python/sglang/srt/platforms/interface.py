@@ -133,6 +133,10 @@ class SRTPlatform(DeviceMixin):
         """
         pass
 
+    def may_reassign_node_rank(self, server_args) -> bool:
+        """Whether launch-time topology normalization may reassign node_rank."""
+        return False
+
     supports_mamba_extra_buffer: bool = False
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
@@ -177,6 +181,14 @@ class SRTPlatform(DeviceMixin):
         """Default multimodal (ViT) attention backend; None keeps the built-in
         per-device choice in ``VisionAttention._determine_attention_backend``."""
         return None
+
+    def get_scheduler_extension_cls(self) -> type:
+        """Class of the per-scheduler backend collaborators (SchedulerExtension)."""
+        from sglang.srt.managers.scheduler_components.backend_extension import (
+            SchedulerExtension,
+        )
+
+        return SchedulerExtension
 
     def get_graph_runner_cls(self) -> Optional[type]:
         """Return the graph runner class, or None for the in-tree default.

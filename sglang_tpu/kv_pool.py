@@ -283,6 +283,8 @@ class TpuFusedMHATokenToKVPool(MHATokenToKVPool):
             _cdiv(self.head_dim, self.HEAD_DIM_ALIGNMENT) * self.HEAD_DIM_ALIGNMENT
         )
         self.kv_packing = _torch_dtype_packing(self.store_dtype)
+        # Match MHATokenToKVPool's layout contract for StaticKVStorage / KVStorage.
+        self.kv_cache_layout = f"{self.kv_pool_layout()}:{self.kv_layout_tag()}"
         # K and V are interleaved along the kv-heads axis, then packed in 32-bit lanes.
         self.num_kv_heads_x2 = (
             _cdiv(self.head_num * 2, self.kv_packing) * self.kv_packing
@@ -1371,6 +1373,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         index_head_dim: int,
         index_key_layers: list[bool],
         index_kpool: int = 1,
+        index_dcp: Optional[int] = None,
     ):
         # Skip MLATokenToKVPool.__init__: it allocates flat [size, 1, 576]
         # buffers, which the kernels cannot use. TpuFusedMLATokenToKVPool does
@@ -1429,7 +1432,7 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         self.model_layer_ids = tuple(
             range(self.start_layer, self.start_layer + self.layer_num)
         )
-        self.index_dcp = self.index_dcp_size()
+        self.index_dcp = self.index_dcp_size() if index_dcp is None else int(index_dcp)
         if self.index_dcp > 1 and index_kpool > 1 and not self.raw_ring_pages_cnt:
             raise ValueError(
                 "Decode context parallelism already replicates indexer, so use "

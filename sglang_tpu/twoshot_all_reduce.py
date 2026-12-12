@@ -24,11 +24,9 @@ _OPS_LOCK = Lock()
 
 @functools.cache
 def _get_mesh(world_size: int):
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
     from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
 
-    mesh = get_pallas_mesh(("model",), (world_size,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("model",), (world_size,))
     # MESH-addressed remote DMAs: positions must be the ranks (SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK).
     check_pallas_mesh(mesh, site="twoshot_all_reduce", whole_chips=False)
     return mesh

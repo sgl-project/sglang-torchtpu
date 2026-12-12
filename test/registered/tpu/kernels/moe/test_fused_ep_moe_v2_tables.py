@@ -37,7 +37,7 @@ import pytest
 jax = pytest.importorskip("jax")
 jnp = jax.numpy
 
-from sglang_tpu.moe.pallas.fused_moe_v2 import host, layer  # noqa: E402
+from sglang_tpu.moe.pallas.fused_moe_v2 import host, kernel, layer  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fusion  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import routing  # noqa: E402
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (  # noqa: E402
@@ -1363,6 +1363,205 @@ def test_push_combine_paths_by_token_count():
     assert fs_combine_chunk(256, 6) == 32 and fs_combine_chunk(1024, 6) == 32
     # Below COMBINE_MIN_TOKENS v2's step rule refuses, whatever the fs chunk.
     assert not combine_step_tokens(128) and not combine_step_tokens(96)
+
+
+_V7X = SimpleNamespace(smem_capacity_bytes=1 << 20)  # one TPU v7x core
+
+
+@pytest.mark.parametrize(
+    "t_local,topk,scale_words,fits",
+    [
+        (8192, 10, None, True),  # 640 KiB <= 992 KiB
+        (12288, 10, None, True),  # 960 KiB
+        (16384, 8, None, False),  # 1,024 KiB
+        (16384, 10, None, False),  # 1,280 KiB, vllm-project/vllm-torchtpu#3694
+        (4096, 10, 128, True),  # fused scales: 480 KiB + 0.5 KiB
+        (8192, 10, 128, True),  # 960 KiB + 0.5 KiB
+        (12288, 10, 128, False),  # 1,440 KiB + 0.5 KiB
+    ],
+)
+def test_combine_tables_fit_the_chips_smem_less_headroom(
+    t_local, topk, scale_words, fits
+):
+    assert (
+        kernel.combine_tables_fit(t_local, topk, scale_words=scale_words, info=_V7X)
+        is fits
+    )
+
+
+def _combine_args(t_local, topk, recv_rows=64, lane_blocks=1, tile_m=128):
+    rng = np.random.default_rng(0)
+    arrivals = rng.standard_normal((recv_rows, lane_blocks, 128)).astype(np.float32)
+    arrival_scales = rng.uniform(0.5, 1.5, (4, tile_m)).astype(np.float32)
+    pos = rng.integers(0, recv_rows, (t_local, topk)).astype(np.int32)
+    mirror_pos = rng.integers(0, 4 * tile_m, (t_local, topk)).astype(np.int32)
+    weights = rng.uniform(0, 1, (t_local, topk)).astype(np.float32)
+    expected = np.einsum(
+        "tk,tkh->th",
+        weights * arrival_scales.reshape(-1)[mirror_pos],
+        arrivals.reshape(recv_rows, -1)[pos],
+    )
+    args = tuple(
+        jnp.asarray(a) for a in (arrivals, arrival_scales, pos, mirror_pos, weights)
+    )
+    return args, expected
+
+
+def _smem(monkeypatch, capacity):
+    info = SimpleNamespace(smem_capacity_bytes=capacity)
+    monkeypatch.setattr(kernel.pltpu, "get_tpu_info", lambda: info)
+
+
+def _no_kernel(**kwargs):
+    raise AssertionError(f"the combine kernel was built over SMEM: {kwargs}")
+
+
+def test_combine_arrivals_uses_xla_when_tables_overflow_smem(monkeypatch):
+    t_local, topk = 256, 10  # 20 KiB of tables
+    assert kernel.combine_step_tokens(t_local)
+    _smem(monkeypatch, host.SMEM_HEADROOM_BYTES + 16 * 1024)
+    monkeypatch.setattr(layer, "build_combine_kernel", _no_kernel)
+    args, expected = _combine_args(t_local, topk)
+    got = layer._combine_arrivals(*args, jnp.float32)
+    np.testing.assert_allclose(np.asarray(got), expected, rtol=1e-5, atol=1e-5)
+
+
+def test_combine_arrivals_uses_kernel_when_tables_fit(monkeypatch):
+    t_local, topk = 256, 10
+    _smem(monkeypatch, 1 << 20)
+    sentinel = jnp.zeros((t_local, 128), jnp.float32)
+    built = {}
+
+    def fake_builder(**kwargs):
+        built.update(kwargs)
+        return lambda arrivals, coef, rows: sentinel
+
+    monkeypatch.setattr(layer, "build_combine_kernel", fake_builder)
+    args, _ = _combine_args(t_local, topk)
+    assert layer._combine_arrivals(*args, jnp.float32) is sentinel
+    assert (built["t_local"], built["topk"]) == (t_local, topk)
+
+
+def test_fused_scale_combine_falls_back_to_plain_kernel_when_tables_overflow(
+    monkeypatch,
+):
+    """Fused scales need 30 KiB of tables plus the 2 KiB mirror here and the
+    plain build 20 KiB; a 24 KiB budget keeps the plain kernel and skips the
+    fused one. (Push's fused-scale combine lives in layer_k512.py, which has
+    its own SMEM guard; this is v2's fused-scale path.)"""
+    t_local, topk = 256, 10
+    _smem(monkeypatch, host.SMEM_HEADROOM_BYTES + 24 * 1024)
+    sentinel = jnp.zeros((t_local, 128), jnp.float32)
+
+    def plain_only(**kwargs):
+        if kwargs.get("fuse_scales"):
+            raise AssertionError(f"the fused combine was built over SMEM: {kwargs}")
+        return lambda arrivals, coef, rows: sentinel
+
+    monkeypatch.setattr(layer, "build_combine_kernel", plain_only)
+    args, _ = _combine_args(t_local, topk)
+    assert layer._combine_arrivals(*args, jnp.float32, fuse_scales=True) is sentinel
+
+
+def test_combine_prefetch_bytes_counts_fold_select_routes():
+    """fold_select adds one int32 route flag per token to either build."""
+    assert kernel.combine_prefetch_bytes(256, 10, fold_select=True) == (
+        2 * 256 * 10 + 256
+    ) * 4
+    assert kernel.combine_prefetch_bytes(
+        256, 10, scale_words=512, fold_select=True
+    ) == (3 * 256 * 10 + 512 + 256) * 4
+
+
+def test_build_combine_kernel_rejects_oversized_tables_and_unaligned_tokens(
+    monkeypatch,
+):
+    """A direct build raises ValueError instead of failing Mosaic's SMEM
+    allocation; the fused build checks its mirror when it is called."""
+    pltpu = kernel.pltpu
+    v7x = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: v7x)
+    build = partial(
+        kernel._build_combine_kernel,
+        hidden=128,
+        lane_blocks=1,
+        wire_dtype=jnp.float32,
+        out_dtype=jnp.float32,
+    )
+    with pytest.raises(ValueError, match="t_local=8"):
+        build(t_local=8, topk=10)
+    with pytest.raises(ValueError, match=r"1310720 bytes.*1015808-byte SMEM budget"):
+        build(t_local=16384, topk=10)
+    t_local, topk = 8192, 10  # 960 KiB of fused tables before the mirror
+    fused = build(t_local=t_local, topk=topk, fuse_scales=True)
+    tables = jnp.zeros((t_local, topk), jnp.int32)
+    with pytest.raises(ValueError, match=r"1048576 bytes"):
+        fused(
+            jnp.zeros((64, 1, 128), jnp.float32),
+            jnp.zeros((64, 256), jnp.float32),  # 64 KiB mirror
+            tables,
+            tables.astype(jnp.float32),
+            tables,
+        )
+
+
+@pytest.mark.parametrize(
+    "push,t_local,uses_kernel",
+    [(False, 12288, True), (False, 16384, False), (True, 8192, True)],
+    ids=["t12288_kernel", "t16384_xla", "push_t8192_fused"],
+)
+def test_combine_at_prefill_buckets_compiles_and_matches_reference(
+    push, t_local, uses_kernel
+):
+    """The vllm-project/vllm-torchtpu#3694 prefill buckets on the chip (top-10,
+    hidden 4096).
+
+    12288 x 10 (960 KiB of pos and coef) must compile on the plain kernel and
+    16384 x 10 (1,280 KiB) takes the XLA epilogue. The fused-scale build at
+    8192 x 10 with a 32 KiB mirror sits exactly on the 992 KiB budget, so it
+    is the shape that shows whether SMEM_HEADROOM_BYTES is enough.
+    """
+    devices = jax.devices()
+    if devices[0].platform != "tpu":
+        pytest.skip("requires a TPU to compile the combine kernel")
+    topk, lane_blocks, lanes, tile_m = 10, 32, 128, 128
+    hidden = lane_blocks * lanes
+    recv_rows, scale_sublanes = 8192, 64
+    rng = np.random.default_rng(0)
+    arrivals_f32 = rng.standard_normal((recv_rows, lane_blocks, lanes), np.float32)
+    scales = rng.uniform(0.5, 1.5, (scale_sublanes, tile_m)).astype(np.float32)
+    pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, scale_sublanes * tile_m, (t_local, topk), np.int32)
+    weights = rng.uniform(0.0, 1.0, (t_local, topk)).astype(np.float32)
+
+    with jax.default_device(devices[0]):
+        scale_words = scales.size if push else None
+        assert (
+            bool(kernel.combine_step_tokens(t_local))
+            and kernel.combine_tables_fit(t_local, topk, scale_words=scale_words)
+        ) is uses_kernel
+        arrivals = jnp.asarray(arrivals_f32).astype(jnp.float8_e4m3fn)
+        combine = (
+            partial(layer._combine_arrivals, fuse_scales=True)
+            if push
+            else layer._combine_arrivals
+        )
+        combined = combine(
+            arrivals,
+            jnp.asarray(scales),
+            jnp.asarray(pos),
+            jnp.asarray(mirror_pos),
+            jnp.asarray(weights),
+            jnp.bfloat16,
+        )
+        out = np.asarray(combined.astype(jnp.float32))
+        rows_f32 = np.asarray(arrivals.astype(jnp.float32)).reshape(recv_rows, hidden)
+
+    assert out.shape == (t_local, hidden)
+    sample = rng.choice(t_local, size=64, replace=False)
+    coef = weights[sample] * scales.reshape(-1)[mirror_pos[sample]]
+    expected = np.einsum("sk,skh->sh", coef, rows_f32[pos[sample]])
+    np.testing.assert_allclose(out[sample], expected, rtol=2e-2, atol=2e-2)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 # Copyright 2026 Google LLC
 # SPDX-License-Identifier: Apache-2.0
 # NOTE: do *not* add `from __future__ import annotations` here —
-# `sglang_tpu.pallas_jax_op.cpu_export_jax_op` / `torch_tpu._internal.pallas.jax_op`
+# `sglang_tpu.pallas_jax_op.cpu_export_jax_op` / `torch.tpu.pallas.jax_op`
 # inspects `param.annotation is jax.Array` at registration time.
 """PyTorch custom-op registration and model integration for `fused_moe_decode`.
 
@@ -83,9 +83,7 @@ def get_fused_moe_decode_max_tokens() -> int:
 
 @functools.cache
 def _get_mesh(world_size: int, axis_name: str = _DEFAULT_MESH_AXIS):
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
-    return get_pallas_mesh((axis_name,), (world_size,))
+    return torch.tpu.pallas.get_pallas_mesh((axis_name,), (world_size,))
 
 
 def _build_op(

@@ -19,6 +19,7 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import functools
 import logging
 import threading
 from typing import cast
@@ -27,6 +28,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from sglang_tpu._logging import get_logger
 from sglang_tpu.moe.pallas.fused_moe_v2 import host as _host
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     HIDDEN_LANE_BLOCK,
@@ -56,6 +58,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     shard_push_tables_in_rows,
     shard_token_gather,
     shard_transport_tables_in_blocks,
+    smem_budget,
     token_gather_window_rows,
     weight_form,
     weight_format_of_dtype,
@@ -63,7 +66,9 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
 from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     build_combine_kernel,
     build_fused_ep_moe_kernel,
+    combine_prefetch_bytes,
     combine_step_tokens,
+    combine_tables_fit,
     rowquant_fp8,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.plan_kernel import (
@@ -83,6 +88,8 @@ from sglang_tpu.moe.pallas.fused_moe_v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+
+logger = get_logger(__name__)
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror the `scoring_func` branches in python/sglang/srt/layers/moe/topk.py.
@@ -231,6 +238,19 @@ def _side_scatter_add(side):
     return scatter_add
 
 
+# The standard logging.Logger has no info_once; log each shape once.
+@functools.lru_cache(maxsize=None)
+def _log_combine_over_smem(t_local, topk):
+    logger.info(
+        "fused EP MoE v2: the combine tables for t_local=%d, topk=%d take %d "
+        "bytes, over the %d-byte SMEM budget; using the XLA combine",
+        t_local,
+        topk,
+        combine_prefetch_bytes(t_local, topk),
+        smem_budget(),
+    )
+
+
 def _combine_arrivals(
     arrivals,
     arrival_scales,
@@ -269,12 +289,14 @@ def _combine_arrivals(
     kernel stores and returns a sublane as several rows of 128 lanes
     (host.mirror_rows_per_tile), and the shape here is whatever it returned.
 
-    Where the kernel path applies (kernel.combine_step_tokens) the row gather
-    and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
-    with a SparseCore gather whose output is in HBM at any size, so the rows
-    are written out and read straight back before the sum sees them.
-    Everywhere else the gather is not offloaded and there is no round trip to
-    remove, so the fused XLA epilogue below stays.
+    Where the kernel path applies (kernel.combine_step_tokens, and the pos
+    and coef tables fit SMEM: kernel.combine_tables_fit) the row gather and
+    the weighted sum are one Mosaic call: XLA answers `arrivals[rows]` with a
+    SparseCore gather whose output is in HBM at any size, so the rows are
+    written out and read straight back before the sum sees them. Below the
+    token threshold the gather is not offloaded and there is no round trip to
+    remove, so the fused XLA epilogue below stays; it also stays where the
+    tables would overflow SMEM.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
@@ -294,6 +316,7 @@ def _combine_arrivals(
         routes is None
         and combine_step_tokens(t_local)
         and _combine_fuse_scales(arrival_scales)
+        and combine_tables_fit(t_local, topk, scale_words=arrival_scales.size)
     ):
         # The kernel forms each slot's scale * router weight in SMEM from the
         # mirror itself, the same f32 product, so the row-scale lookup and its
@@ -313,6 +336,12 @@ def _combine_arrivals(
         fuse_scales
         and combine_step_tokens(t_local)
         and scale_lanes <= HIDDEN_LANE_BLOCK
+        and combine_tables_fit(
+            t_local,
+            topk,
+            scale_words=arrival_scales.size,
+            fold_select=routes is not None,
+        )
     ):
         # The flat mirror index of (scl >> shift, scl & (scale_lanes - 1)) is
         # scl itself, which is what the fused lookup reads.
@@ -331,7 +360,10 @@ def _combine_arrivals(
         return combine(arrivals, arrival_scales, scl, topk_weights, rows, routes=routes)
     row_scales = _lookup_row_scales(arrival_scales, scl, shift)
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_step_tokens(t_local):
+    step_tokens = combine_step_tokens(t_local)
+    if step_tokens and combine_tables_fit(
+        t_local, topk, fold_select=routes is not None
+    ):
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -344,6 +376,8 @@ def _combine_arrivals(
         if routes is None:
             return combine(arrivals, coef, rows)
         return combine(arrivals, coef, rows, routes=routes)
+    if step_tokens:
+        _log_combine_over_smem(t_local, topk)
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []

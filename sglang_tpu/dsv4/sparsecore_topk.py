@@ -55,6 +55,8 @@ NUM_BUCKETS = 256
 MAX_SLICE_WORDS = 32 * 1024
 # Width step of the short-row buckets.
 SHORT_ROW_BUCKET = 4096
+# Long-row bucket widths are 3 * 2**m and 4 * 2**m times this.
+LONG_ROW_BUCKET = 16 * 1024
 # Unroll factor for the loops that walk the whole resident slice.
 SCAN_UNROLL = 8
 
@@ -105,6 +107,7 @@ def _topk_body(
     write_empty: bool,
     return_scores: bool,
     local_idxs_hbm: Any = None,
+    row_stride: int | None = None,
 ):
     dcp_merge = local_idxs_hbm is not None
     num_subcores = 16
@@ -665,9 +668,13 @@ def _topk_body(
         words = pl.multiple_of(_cdiv_dyn(words) * LANES, LANES)
         return row_len, busy, part, lo, words
 
+    row_words = row_stride if row_stride is not None else p * slice_len
+
     def slice_copy(wave, off, lo, words):
         row = wave * groups_per_chip + core * groups_per_core + group_id
-        src = pl.multiple_of(row * (p * slice_len) + lo, LANES)
+        if row_stride is not None:
+            row = jnp.minimum(row, b - 1)
+        src = pl.multiple_of(row * row_words + lo, LANES)
         return pltpu.make_async_copy(
             scores_hbm.at[pl.ds(src, words)],
             slices_vmem.at[pl.ds(pl.multiple_of(off, LANES), words)],
@@ -761,6 +768,7 @@ def _sc_topk_direct(
     write_empty: bool = True,
     return_scores: bool = True,
     scheduling_group_id: int | None = None,
+    width: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Single-stage SparseCore top-k on 32 subcores.
 
@@ -770,8 +778,12 @@ def _sc_topk_direct(
 
     ``scores`` may be f32 or the same values already bitcast to i32; the kernel
     compares raw bits either way.
+
+    ``width`` < n: top-k over each row's first ``width`` words, read in place at
+    the row stride ``n`` (no XLA slice of the rows; see strided_reads_fit).
     """
-    b, n = scores.shape
+    b, row_stride = scores.shape
+    n = row_stride if width is None else width
     info = pltpu.get_tpu_info()
     sc = info.sparse_core
     if sc is None:
@@ -786,12 +798,16 @@ def _sc_topk_direct(
     slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     padded_b = num_waves * groups_per_chip
-    # When p == 1 and not dcp_merge, only lengths and outputs need padded_b
-    # rows: padding scores would copy a decode step's few rows out to 32.
-    pad_b = 0 if (p == 1 and local_idxs is None) else (padded_b - b)
-    pad_n = slice_len * p - n
-    if pad_b > 0 or pad_n > 0:
-        words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
+    strided = width is not None
+    if strided:
+        assert local_idxs is None and strided_reads_fit(row_stride, width, p)
+    else:
+        # When p == 1 and not dcp_merge, only lengths and outputs need padded_b
+        # rows: padding scores would copy a decode step's few rows out to 32.
+        pad_b = 0 if (p == 1 and local_idxs is None) else (padded_b - b)
+        pad_n = slice_len * p - n
+        if pad_b > 0 or pad_n > 0:
+            words = jnp.pad(words, ((0, pad_b), (0, pad_n)))
 
     lengths = jnp.pad(row_lengths.astype(jnp.int32), (0, padded_b - b))
     wave_loop = local_idxs is None
@@ -859,6 +875,7 @@ def _sc_topk_direct(
         num_waves=num_waves,
         write_empty=write_empty,
         return_scores=return_scores,
+        row_stride=row_stride if strided else None,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -874,7 +891,8 @@ def _sc_topk_direct(
         ),
         scratch_types=scratch_types,
         mesh=mesh,
-        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}",
+        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}"
+        + (f"_s{row_stride}" if strided else ""),
     )(words.reshape(-1), lengths_in, *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
@@ -948,9 +966,9 @@ def sparsecore_topk(
     candidates back to HBM.
 
     ``branch_max_len`` replaces ``max(row_lengths)`` when choosing the
-    short-row width branch. A caller that selects a slice of a larger batch's
-    rows passes the larger batch's longest row, so every row runs the same
-    branch (same width, same tie-breaking) as in the unsliced call.
+    width branch. A caller that selects a slice of a larger batch's rows
+    passes the larger batch's longest row, so every row runs the same branch
+    (same width, same tie-breaking) as in the unsliced call.
     """
     del stage2_scheduling_group_id
     if scores.ndim != 2:
@@ -970,129 +988,147 @@ def sparsecore_topk(
 
     p = _pick_partition(b, n, k)
 
-    # A pool sized for long contexts pads every row to n, but rows whose valid
-    # prefix fits one slice (all short sequences) need no multi-subcore
-    # partition: pick at run time.
-    if p > 1 and _short_rows_fast_path():
-        widths = [
+    def _direct(rows, lengths, width, width_p):
+        # A narrower bucket reads each row's first `width` words in place: an XLA
+        # slice of the rows would relayout the whole padded buffer every call.
+        strided = width < n and strided_reads_fit(n, width, width_p)
+        return _sc_topk_direct(
+            rows if width == n or strided else rows[:, :width],
+            k,
+            lengths,
+            p=width_p,
+            write_empty=write_empty_rows,
+            return_scores=return_scores,
+            scheduling_group_id=scheduling_group_id,
+            width=width if strided else None,
+        )
+
+    def _run(width, width_p, rows=scores):
+        return lambda _: _direct(rows, row_lengths, width, width_p)
+
+    # A pool sized for long contexts pads every row to n; scan only the
+    # narrowest bucket that holds the longest row, picked at run time.
+    buckets = _width_buckets(b, n, k) if p > 1 else []
+    if not buckets:
+        return _run(n, p)(None)
+    max_len = (
+        jnp.max(row_lengths)
+        if branch_max_len is None
+        else jnp.asarray(branch_max_len, jnp.int32)
+    )
+    branch = jnp.sum(jnp.asarray([w for w, _ in buckets], jnp.int32) < max_len)
+    # Flat before the switch, so the row-contiguous producer's buffer reaches every
+    # branch as a bitcast rather than in a tiled 2-D layout.
+    flat = (
+        scores
+        if scores.dtype == jnp.int32
+        else jax.lax.bitcast_convert_type(scores, jnp.int32)
+    ).reshape(-1)
+    rows = flat.reshape(b, n)
+    branches = [_run(w, wp, rows) for w, wp in buckets] + [_run(n, p, rows)]
+
+    long_cap = _row_groups_cap(b)
+    p_long = _pick_partition(long_cap, n, k) if long_cap else 0
+    off = _row_groups_off_reason(b, long_cap, branch_max_len, row_lengths, n, p_long)
+    # Short buckets: one subcore scans the row in one slice (SHORT_ROWS).
+    num_short = sum(w <= MAX_SLICE_WORDS for w, _ in buckets)
+    if not off and not num_short:
+        off = "short rows off"
+    if off:
+        if off != "flag off":
+            _log_row_groups(b, n, k, long_cap, p_long, off)
+        return jax.lax.switch(branch, branches, None)
+    # SGLANG_TPU_SCTOPK_ROW_GROUPS: a batch with a few rows past the widest
+    # single-subcore slice, all within one window of <cap> consecutive rows,
+    # ranks that window alone (partitioned for <cap> rows) and every other row
+    # unpartitioned at that slice width, instead of all rows at the bucket of the
+    # longest row. Long rows spread wider keep the per-width branches. One more
+    # branch in the same switch, so the default path is still one conditional.
+    short_width, short_p = buckets[num_short - 1]
+    # The window scans the narrowest long-row bucket that holds its longest row
+    # (the full row past the last bucket), like the per-width branches, with
+    # the partition re-picked for <cap> rows. The selection does not depend on
+    # the width or the partition (exact k-th key, ties to the lowest column).
+    windows = [
+        (w, _pick_partition(long_cap, w, k)) for w, _ in buckets[num_short:]
+    ] + [(n, p_long)]
+    is_long = row_lengths > short_width
+    long_rows = jnp.sum(is_long.astype(jnp.int32))
+
+    # The long rows must sit in one window of long_cap consecutive rows (a
+    # request's verify rows are adjacent): a contiguous slice, where a row
+    # gather of the [b, n] scores makes XLA split and copy all of them.
+    row_ids = jnp.arange(b, dtype=jnp.int32)
+    first_long = jnp.min(jnp.where(is_long, row_ids, b))
+    last_long = jnp.max(jnp.where(is_long, row_ids, -1))
+    window = jnp.minimum(first_long, b - long_cap)
+    # With a long row, max_len > short_width, so every short bucket is below it
+    # and branch - num_short indexes windows.
+    window_branch = jnp.clip(branch - num_short, 0, len(windows) - 1)
+
+    def _grouped(_):
+        # The long_cap-row window holding every long row, ranked together;
+        # short rows ranked with long rows' lengths zeroed.
+        picked_long = jax.lax.dynamic_slice_in_dim(is_long, window, long_cap)
+        short = _direct(rows, jnp.where(is_long, 0, row_lengths), short_width, short_p)
+        window_rows = jax.lax.dynamic_slice_in_dim(rows, window, long_cap)
+        window_lengths = jnp.where(
+            picked_long,
+            jax.lax.dynamic_slice_in_dim(row_lengths, window, long_cap),
+            0,
+        )
+        long = jax.lax.switch(
+            window_branch,
+            [
+                lambda _, w=w, wp=wp: _direct(window_rows, window_lengths, w, wp)
+                for w, wp in windows
+            ],
+            None,
+        )
+
+        def merge(short_out, long_out):
+            here = jax.lax.dynamic_slice_in_dim(short_out, window, long_cap)
+            kept = jnp.where(picked_long[:, None], long_out, here)
+            return jax.lax.dynamic_update_slice_in_dim(
+                short_out, kept, window, axis=0
+            )
+
+        if return_scores:
+            return merge(short[0], long[0]), merge(short[1], long[1])
+        return merge(short, long)
+
+    _log_row_groups(b, n, k, long_cap, p_long, "")
+    # Branches: the buckets, the full width, then grouped.
+    branch = jnp.where(
+        (long_rows > 0) & (last_long - first_long < long_cap), len(buckets) + 1, branch
+    )
+    return jax.lax.switch(branch, branches + [_grouped], None)
+
+
+def strided_reads_fit(row_stride: int, width: int, p: int) -> bool:
+    """Whether p slices of a row's first ``width`` words stay inside the row
+    (a padded slice tail would read past the last row)."""
+    return _align_to(width // p, LANES) * p <= row_stride and row_stride % LANES == 0
+
+
+def _width_buckets(b: int, n: int, k: int) -> list[tuple[int, int]]:
+    """(width, P) of the run-time width branches narrower than ``n``, ascending."""
+    widths = []
+    if _short_rows_fast_path():
+        widths += [
             w
             for w in range(SHORT_ROW_BUCKET, MAX_SLICE_WORDS + 1, SHORT_ROW_BUCKET)
             if w >= k
         ]
-
-        def _short(width):
-            return lambda _: _sc_topk_direct(
-                scores[:, :width],
-                k,
-                row_lengths,
-                p=1,
-                write_empty=write_empty_rows,
-                return_scores=return_scores,
-                scheduling_group_id=scheduling_group_id,
-            )
-
-        def _long(_):
-            return _sc_topk_direct(
-                scores,
-                k,
-                row_lengths,
-                p=p,
-                write_empty=write_empty_rows,
-                return_scores=return_scores,
-                scheduling_group_id=scheduling_group_id,
-            )
-
-        max_len = (
-            jnp.max(row_lengths)
-            if branch_max_len is None
-            else jnp.asarray(branch_max_len, jnp.int32)
+    if _long_rows_fast_path():
+        # A long bucket saves at least one slice's scan over the full row.
+        widths += sorted(
+            c * LONG_ROW_BUCKET << m
+            for m in range(n.bit_length())
+            for c in (3, 4)
+            if MAX_SLICE_WORDS < c * LONG_ROW_BUCKET << m <= n - MAX_SLICE_WORDS
         )
-        branch = jnp.sum(jnp.asarray(widths, jnp.int32) < max_len)
-        long_cap = _row_groups_cap(b)
-        p_long = _pick_partition(long_cap, n, k) if long_cap else 0
-        off = _row_groups_off_reason(
-            b, long_cap, branch_max_len, row_lengths, n, p_long
-        )
-        if off:
-            if off != "flag off":
-                _log_row_groups(b, n, k, long_cap, p_long, off)
-            return jax.lax.switch(branch, [_short(w) for w in widths] + [_long], None)
-        # SGLANG_TPU_SCTOPK_ROW_GROUPS: a batch with a few rows past the widest
-        # single-subcore slice, all within one window of <cap> consecutive rows,
-        # ranks that window alone at the full width (p > 1) and every other row
-        # unpartitioned at that slice width, instead of all rows at the full
-        # width. Long rows spread wider keep the full-width call. One more branch
-        # in the same switch, so still one conditional.
-        short_width = widths[-1]
-        is_long = row_lengths > short_width
-        long_rows = jnp.sum(is_long.astype(jnp.int32))
-
-        # The long rows must sit in one window of long_cap consecutive rows (a
-        # request's verify rows are adjacent): a contiguous slice, where a row
-        # gather of the [b, n] scores makes XLA split and copy all of them.
-        rows = jnp.arange(b, dtype=jnp.int32)
-        first_long = jnp.min(jnp.where(is_long, rows, b))
-        last_long = jnp.max(jnp.where(is_long, rows, -1))
-        window = jnp.minimum(first_long, b - long_cap)
-
-        def _grouped(_):
-            # The long_cap-row window holding every long row, ranked together;
-            # short rows ranked with long rows' lengths zeroed.
-            picked_long = jax.lax.dynamic_slice_in_dim(is_long, window, long_cap)
-            short = _sc_topk_direct(
-                scores[:, :short_width],
-                k,
-                jnp.where(is_long, 0, row_lengths),
-                p=1,
-                write_empty=write_empty_rows,
-                return_scores=return_scores,
-                scheduling_group_id=scheduling_group_id,
-            )
-            long = _sc_topk_direct(
-                jax.lax.dynamic_slice_in_dim(scores, window, long_cap),
-                k,
-                jnp.where(
-                    picked_long,
-                    jax.lax.dynamic_slice_in_dim(row_lengths, window, long_cap),
-                    0,
-                ),
-                p=p_long,
-                write_empty=write_empty_rows,
-                return_scores=return_scores,
-                scheduling_group_id=scheduling_group_id,
-            )
-
-            def merge(short_out, long_out):
-                here = jax.lax.dynamic_slice_in_dim(short_out, window, long_cap)
-                kept = jnp.where(picked_long[:, None], long_out, here)
-                return jax.lax.dynamic_update_slice_in_dim(
-                    short_out, kept, window, axis=0
-                )
-
-            if return_scores:
-                return merge(short[0], long[0]), merge(short[1], long[1])
-            return merge(short, long)
-
-        _log_row_groups(b, n, k, long_cap, p_long, "")
-        # Branches: the short widths, then grouped, then full width.
-        branch = jnp.where(
-            long_rows == 0,
-            branch,
-            jnp.where(last_long - first_long < long_cap, len(widths), len(widths) + 1),
-        )
-        return jax.lax.switch(
-            branch, [_short(w) for w in widths] + [_grouped, _long], None
-        )
-
-    return _sc_topk_direct(
-        scores,
-        k,
-        row_lengths,
-        p=p,
-        write_empty=write_empty_rows,
-        return_scores=return_scores,
-        scheduling_group_id=scheduling_group_id,
-    )
+    return [(w, _pick_partition(b, w, k)) for w in widths]
 
 
 def _row_groups_cap(b: int) -> int:
@@ -1156,6 +1192,13 @@ def _short_rows_fast_path() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.get()
+
+
+def _long_rows_fast_path() -> bool:
+    # Read at trace time; a process keeps one value.
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_SCTOPK_LONG_ROWS.get()
 
 
 @functools.partial(

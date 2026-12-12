@@ -132,7 +132,6 @@ from sglang_tpu.hooks.routed_experts_capture import (
 )
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
-from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.skip_dead_dp_uploads import (
     hook_specs as skip_dead_dp_uploads_hooks,
 )
@@ -207,16 +206,6 @@ HOOKS: list[tuple] = [
         "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
         pin_scheduler_main_thread,
         HookType.BEFORE,
-    ),
-    (
-        "sglang.srt.managers.scheduler.Scheduler.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
-    ),
-    (
-        "sglang.srt.disaggregation.encoder.server.MMEncoder.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
     ),
     (
         "sglang.srt.disaggregation.encoder.server.MMEncoder.__init__",

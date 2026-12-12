@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """SGLANG_TPU_SCTOPK_ROW_GROUPS: sparsecore_topk ranks a few long rows apart
-(partitioned, full width) and the rest at the widest single-subcore slice.
+(partitioned, at the narrowest long-row bucket holding them, else the full
+width) and the rest at the widest single-subcore slice.
 The SparseCore kernel is replaced by an exact reference top-k (CPU cannot run
 it), so this checks the grouping, merge and branch choice: every row gets the
 reference set, whichever branch runs. Kernel set-equality between partition
@@ -20,9 +21,19 @@ register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 
 
 def _reference(
-    scores, k, row_lengths, *, p=1, write_empty=True, return_scores=False, **_
+    scores,
+    k,
+    row_lengths,
+    *,
+    p=1,
+    write_empty=True,
+    return_scores=False,
+    width=None,
+    **_,
 ):
     del p, write_empty
+    if width is not None:
+        scores = scores[:, :width]  # the kernel's in-place read of each prefix
     n = scores.shape[1]
     s = (
         scores
@@ -42,7 +53,7 @@ def _sets(ids):
 
 
 class TestRowGroups(CustomTestCase):
-    def _run(self, lengths, cap, n=131072, k=2048):
+    def _run(self, lengths, cap, n=131072, k=2048, long_rows=True):
         from sglang_tpu.dsv4 import sparsecore_topk as m
         from sglang_tpu.envs import envs as tpu_envs
 
@@ -53,7 +64,9 @@ class TestRowGroups(CustomTestCase):
 
         def spy(scores, k, row_lengths, **kw):
             # lax.switch traces every branch: record only the executed calls.
-            shape, p = scores.shape, kw.get("p", 1)
+            # (rows, scanned width): a narrower bucket reads the rows in place.
+            shape = (scores.shape[0], kw.get("width") or scores.shape[1])
+            p = kw.get("p", 1)
             jax.debug.callback(lambda: calls.append((shape, p)))
             return _reference(scores, k, row_lengths, **kw)
 
@@ -61,6 +74,7 @@ class TestRowGroups(CustomTestCase):
         with (
             tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.override(0),
             tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.override(True),
+            tpu_envs.SGLANG_TPU_SCTOPK_LONG_ROWS.override(long_rows),
             mock.patch.object(m, "_sc_topk_direct", _reference),
         ):
             baseline = np.asarray(m.sparsecore_topk(scores, k, lengths))
@@ -68,6 +82,7 @@ class TestRowGroups(CustomTestCase):
         with (
             tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.override(cap),
             tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.override(True),
+            tpu_envs.SGLANG_TPU_SCTOPK_LONG_ROWS.override(long_rows),
             mock.patch.object(m, "_sc_topk_direct", spy),
         ):
             got = (
@@ -100,6 +115,19 @@ class TestRowGroups(CustomTestCase):
         self.assertEqual({c[0] for c in calls}, {(64, 131072)})
         self._run([9000] * 58 + [120000] * 6, cap=8)  # window clamped at the end
         self._run([33000, 32768, 32769] + [5] * 61, cap=4)  # boundary lengths
+
+    def test_window_scans_the_long_row_bucket(self):
+        # The longest row fits the 65536 long-row bucket: the window scans it
+        # (partitioned for 8 rows), the other rows the widest slice.
+        lengths = [60000] * 6 + [9000] * 58
+        calls = self._run(lengths, cap=8)
+        self.assertEqual({c[0] for c in calls}, {(64, 32768), (8, 65536)})
+        calls = self._run(lengths, cap=8, long_rows=False)  # no long buckets
+        self.assertEqual({c[0] for c in calls}, {(64, 32768), (8, 131072)})
+        # Spread past the window: the per-width branch of the longest row.
+        calls = self._run([60000] * 4 + [9000] * 56 + [60000] * 4, cap=16)
+        self.assertEqual({c[0] for c in calls}, {(64, 65536)})
+        self._run([98304, 98305] + [5] * 62, cap=4)  # last bucket edge, full row
 
     def test_small_batches_keep_the_full_width(self):
         calls = self._run([120000] * 6 + [9000] * 18, cap=8)  # b24 < 64 rows

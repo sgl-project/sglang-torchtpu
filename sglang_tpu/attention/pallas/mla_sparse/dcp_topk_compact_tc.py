@@ -27,6 +27,11 @@ from jax.experimental.pallas import tpu as pltpu
 
 _BLOCK_TOKENS = 128
 _LANES = 128
+# upper: bf16[in_width, in_width] is staged in VMEM (2 * in_width^2 bytes).
+# At in_width=4096, upper alone is 32 MiB and hits CompileTimeScopedVmemOom
+# (36-40 MiB > 32 MiB scoped VMEM limit). Cap at 2560 (~12.5 MiB for upper)
+# so wider top-k shapes fall back cleanly to localize_topk (SparseCore).
+_MAX_IN_WIDTH = 2560
 
 
 def _is_pow2(x: int) -> bool:
@@ -41,6 +46,7 @@ def dcp_topk_compact_tc_supported(
     group: int = 1,
 ) -> bool:
     num_tokens, width = rows_shape
+    in_width = -(-width // _LANES) * _LANES
     return (
         _is_pow2(group)
         and group <= _LANES
@@ -48,6 +54,7 @@ def dcp_topk_compact_tc_supported(
         and _is_pow2(dcp_size)
         and page_size % group == 0
         and width % group == 0
+        and 0 < in_width <= _MAX_IN_WIDTH
         and num_tokens % 8 == 0
         and num_tokens > 0
     )
