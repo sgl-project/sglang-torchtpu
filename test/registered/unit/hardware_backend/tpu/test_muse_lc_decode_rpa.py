@@ -16809,7 +16809,8 @@ class TestMuseLongContextDecodeRpa(unittest.TestCase):
         rm_rg16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,pbf16,batch2,batch4,swanoz,noquest"
         for B_a, rm_f, df_len, pps_a, im_cap in (
             (64, rm_bd4_fp8, 4, 544, 5400.0),
-            (256, rm_rg16, 3, 520, 4000.0),
+            # w124 (#108) promotes TP=16 B=256 pps>=400 to c32768 s=4 g=2 (split+scoped_wpre, ~5118.5KB IMEM).
+            (256, rm_rg16, 3, 520, 5400.0),
         ):
             env_a16 = {
                 "SGLANG_TPU_KV_PACK_HEADS": "0", "SGLANG_TPU_KV_PACK_DENSE2": "0",

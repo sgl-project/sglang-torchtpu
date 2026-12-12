@@ -162,10 +162,10 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     rm_sh8 = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
     rm_bf8 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
 
-    # 1. TP=16 BD4 split_b2_rpad_ful + scoped_b3_wpre_shape + c32768 s=4/3 g=2 + K=60 TPU7x AOT.
+    # 1. TP=16 BD4 split_b2_rpad_ful + scoped_b3_wpre_shape/scoped_b3_w1_shape + c32768 s=5/4/3 g=2 + K=60 TPU7x AOT.
     for B_i, pps_i, fp8_v, want_s, want_spl, want_ob2, want_scw, want_al, do_aot in (
-        (512, 514, True,  4, True,  False, False, False, True),
-        (512, 514, False, 4, True,  False, False, False, True),
+        (512, 514, True,  5, True,  True,  False, False, True),
+        (512, 514, False, 5, True,  True,  False, False, True),
         (512, 258, True,  3, True,  True,  False, False, True),
         (512, 130, True,  3, True,  True,  False, False, False),
         (512, 130, False, 3, False, True,  False, True,  True),
@@ -186,16 +186,16 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
         assert (kw["scoped_b3_wpre_shape"] is not None) is want_scw, (B_i, pps_i, fp8_v)
         assert kw["alias_b3_s3_moe_in_ffn"] is want_al, (B_i, pps_i, fp8_v)
 
-    # Guards: B=512/256 32K stay c16384 s=4 g=2 unsplit; explicit c32768/nobatch2/s2 opt-outs respected.
-    for B_i in (256, 512):
+    # Guards: B=256 32K stays c16384 s=4 g=2 unsplit; B=512 32K promoted to c16384 s=2 g=4 unsplit in w125; opt-outs respected.
+    for B_i, want_32 in ((256, (16384, 4, 2)), (512, (16384, 2, 4))):
         kw32, _ = _run_kn(16, B_i, 68, 68, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-        assert (kw32["rpa_cfg_ful"].chunk_sz, kw32["rpa_cfg_ful"].num_slots, kw32["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
+        assert (kw32["rpa_cfg_ful"].chunk_sz, kw32["rpa_cfg_ful"].num_slots, kw32["rpa_cfg_ful"].ring_group_size) == want_32
         assert kw32["split_b2_rpad_ful"] is False and kw32["scoped_b3_wpre_shape"] is None
     kw_opt16, _ = _run_kn(16, 512, 68, 514, rm_s=rm16, rm_f=f"{rm16},c32768", lhs_fp8=True)
     assert (kw_opt16["rpa_cfg_ful"].chunk_sz, kw_opt16["rpa_cfg_ful"].num_slots, kw_opt16["rpa_cfg_ful"].ring_group_size) == (16384, 2, 4)
 
-    # 2. TP=8 D2 B=512 c16384 s=3 g=2 via 0-ULP alias_b1_tp8_in_w2 (-2.0 MiB outer VMEM) + tp2_wo_fp8_a2a fallback.
-    for pps_i, fp8_v, do_aot in ((130, True, True), (258, True, False), (514, True, True), (514, False, False)):
+    # 2. TP=8 D2 B=512 c16384 s=3 g=2 via 0-ULP alias_b1_tp8_in_w2 (-2.0 MiB outer VMEM) + tp2_wo_fp8_a2a fallback + 16K guard.
+    for pps_i, fp8_v, do_aot in ((68, True, False), (130, True, True), (258, True, False), (514, True, True), (514, False, False)):
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
         assert (c.chunk_sz, c.num_slots, c.ring_group_size) == (16384, 3, 2), (pps_i, c)
@@ -203,11 +203,11 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     kw_fb, _ = _run_kn(8, 512, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=True, tp2_wo_fp8_a2a=True)
     assert (kw_fb["rpa_cfg_ful"].chunk_sz, kw_fb["rpa_cfg_ful"].num_slots, kw_fb["rpa_cfg_ful"].ring_group_size) == (16384, 2, 2)
     assert kw_fb["alias_b1_tp8_in_w2"] is False
-    kw_32, _ = _run_kn(8, 512, 68, 68, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
-    assert (kw_32["rpa_cfg_ful"].chunk_sz, kw_32["rpa_cfg_ful"].num_slots, kw_32["rpa_cfg_ful"].ring_group_size) == (4096, 4, 4)
-    assert kw_32["alias_b1_tp8_in_w2"] is False
+    kw_16, _ = _run_kn(8, 512, 36, 36, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
+    assert (kw_16["rpa_cfg_ful"].chunk_sz, kw_16["rpa_cfg_ful"].num_slots, kw_16["rpa_cfg_ful"].ring_group_size) == (4096, 3, 4)
+    assert kw_16["alias_b1_tp8_in_w2"] is False
 
-    # 3. TP=8 D2 B=512 shared128/256 c=8192 sub=2048 pg=2 pbp=16 s=3 (SH256/BF256 via alias_b1_tp8_in_w2) + K=60 AOT.
+    # 3. TP=8 D2 B=512 shared128/256 c=16384 sub=2048 pg=2 pbp=16 s=3 (w125 0-ULP; SH256/BF256 via alias_b1_tp8_in_w2) + K=60 AOT.
     for rm_f, shg, want_b1w2, do_aot in (
         (rm_sh8.replace("shared64", "shared128"), 128, False, True),
         (rm_bf8.replace("shared64", "shared128"), 128, False, True),
@@ -216,7 +216,7 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     ):
         kw, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_f, sh_grp=shg, lhs_fp8=True, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
-        assert (c.chunk_sz, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, c.num_slots) == (8192, 2048, 2, 16, 3), (shg, c)
+        assert (c.chunk_sz, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, c.num_slots) == (16384, 2048, 2, 16, 3), (shg, c)
         assert kw["alias_b1_tp8_in_w2"] is want_b1w2
 
     # 4. TP=8 D2 B in (32, 64) 2-scope split_2s -> c16384 s=4 g=2 on pps>=200 (128K..256K); 32K..64K preserved.
