@@ -558,7 +558,8 @@ def _bench(repeats=5, steps=STEPS, skip=16):
     }
     for arm, kw in arms.items():
         spans = _Spans()
-        ab._ROW_PLAN_MEMO_STATS.clear()
+        stats = ab._ROW_PLAN_MEMO_STATS
+        stats.update(hit=0, miss=0, bypass=0)
         try:
             for _ in range(repeats):
                 _run(steps, spans=spans, **kw)
@@ -570,7 +571,8 @@ def _bench(repeats=5, steps=STEPS, skip=16):
         steady.steps = [c for i, c in enumerate(spans.steps) if i % per_run >= skip]
         print(
             f"== {arm}: {repeats} runs x {per_run} steps, first {skip} per run "
-            f"skipped; row-plan memo {dict(ab._ROW_PLAN_MEMO_STATS)}"
+            f"skipped; row-plan memo hit/miss/bypass "
+            f"{stats['hit']}/{stats['miss']}/{stats['bypass']}"
         )
         print(f"{'span':32s} {'median_us':>10s} {'p90_us':>10s} {'mean_us':>10s}")
         for name, (med, p90, mean) in _summarize(steady, 0).items():
