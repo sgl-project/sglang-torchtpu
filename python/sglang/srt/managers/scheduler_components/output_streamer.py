@@ -15,6 +15,7 @@ from typing import (
     Optional,
 )
 
+import numpy as np
 import torch
 import zmq
 
@@ -63,6 +64,24 @@ logger = logging.getLogger(__name__)
 
 
 DEFAULT_FORCE_STREAM_INTERVAL = envs.SGLANG_FORCE_STREAM_INTERVAL.get()
+_USE_PICKLE_IPC = envs.SGLANG_USE_PICKLE_IPC.get()
+
+
+def _pack_top_logprob_rows(rows: list, as_array: bool):
+    """Send a chunk of numpy decode rows as one [rows, k] array, or as lists.
+
+    One array pickles as a single buffer instead of rows * k Python numbers; list
+    rows (prefill) are packed with them, and ragged chunks fall back to lists.
+    """
+    if not any(isinstance(row, np.ndarray) for row in rows):
+        return rows
+    if as_array:
+        try:
+            dtype = next(row.dtype for row in rows if isinstance(row, np.ndarray))
+            return np.array(rows, dtype=dtype)
+        except ValueError:
+            pass
+    return [row.tolist() if isinstance(row, np.ndarray) else row for row in rows]
 
 
 class OutputSink(Enum):
@@ -781,15 +800,23 @@ class _GenerationStreamAccumulator:
                         send_output_token_logprobs_offset:logprob_end
                     ]
                 )
+                # The typed msgpack IPC and the Rust frontend take nested lists only.
+                as_array = _USE_PICKLE_IPC and self.output_sink is not OutputSink.RUST
                 self.output_top_logprobs_val.append(
-                    req.logprob.output_top_logprobs_val[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_val[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array,
+                    )
                 )
                 self.output_top_logprobs_idx.append(
-                    req.logprob.output_top_logprobs_idx[
-                        send_output_token_logprobs_offset:logprob_end
-                    ]
+                    _pack_top_logprob_rows(
+                        req.logprob.output_top_logprobs_idx[
+                            send_output_token_logprobs_offset:logprob_end
+                        ],
+                        as_array,
+                    )
                 )
                 self.output_token_ids_logprobs_val.append(
                     req.logprob.output_token_ids_logprobs_val[
