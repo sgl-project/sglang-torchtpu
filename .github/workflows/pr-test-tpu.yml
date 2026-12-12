@@ -275,7 +275,7 @@ jobs:
       # Unit suite (kernels/backends; each test self-contained, no model server) runs
       # first so a broken kernel fails before the serving suite claims the slice.
       suite: stage-a-test-tpu-unit
-      # Both PR suites use a 40-minute execution budget by default.
+      # 40-minute execution budget by default; the E2E suite has its own below.
       execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
       # The PR gate runs the plugin platform (mode B); nightly lanes cover mode A.
       platform: tpu_oot
@@ -294,9 +294,15 @@ jobs:
       ref: ${{ github.event.pull_request.head.sha || github.sha }}
       image: ${{ needs.build.outputs.digest }}
       suite: stage-b-test-tpu-4-v7
-      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_BUDGET_MINUTES || '40') }}
+      # 35-minute execution budget by default: a run on an expired tier-3 cache took 33.
+      execution_budget_minutes: ${{ fromJSON(vars.TPU_PR_GATE_E2E_BUDGET_MINUTES || '35') }}
       platform: tpu_oot
       weights_pvc: model-weights
+      # Single-chip (tp=1) servers run four at a time, one per chip, before the
+      # whole-node files.
+      tpu_chip_workers: 4
+      # Servers load executables earlier PR runs compiled from the bucket.
+      persistent_tier3: true
     permissions:
       contents: read
       id-token: write

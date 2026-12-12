@@ -12,7 +12,8 @@ overlap, so a whole-node test never shares a host.
 Pinning needs `TPU_VISIBLE_CHIPS` -- `TPU_VISIBLE_DEVICES` is not honoured by
 libtpu here, and without a pin every process opens every chip and they collide
 on /dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
-compilation-cache roots, since the shared ones would race.
+compilation-cache roots, since the shared ones would race. A persistent tier-3
+root is shared instead: torch_tpu renames each entry into place.
 """
 
 import json
@@ -64,12 +65,21 @@ def default_root_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "sglang-chip-workers")
 
 
+def _persistent_tier3_root() -> Optional[str]:
+    """The run's tier-3 root when it is the launchers' persistent one, which
+    ci_utils._clear_compilation_caches() leaves in place."""
+    root = os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
+    return root if root and root == os.environ.get("TORCH_TPU_TIER3_ROOT") else None
+
+
 def _worker_env(chip: int, workdir: str) -> dict:
     env = dict(os.environ)
     env.update(_PIN_ENV)
     env["TPU_VISIBLE_CHIPS"] = str(chip)
     env["TMPDIR"] = workdir
-    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = os.path.join(workdir, "tier3")
+    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = (
+        _persistent_tier3_root() or os.path.join(workdir, "tier3")
+    )
     env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(workdir, "inductor")
     return env
 

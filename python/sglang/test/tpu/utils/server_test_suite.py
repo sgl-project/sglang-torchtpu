@@ -16,12 +16,49 @@ complete ``server_args`` dictionary, and writes ordinary unittest methods. One
             self.assertGreater(output["meta_info"]["spec_verify_ct"], 0)
 """
 
+import math
 import os
 import statistics
 import unittest
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, ClassVar
+
+
+def chip_url_for_test() -> str:
+    """DEFAULT_URL_FOR_TEST, moved to one port block per pinned chip.
+
+    chip_parallel.py runs chips=1 files side by side under TPU_VISIBLE_CHIPS,
+    which the shared default does not read; unpinned runs get the default.
+    """
+    from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER
+
+    visible = os.environ.get("TPU_VISIBLE_CHIPS", "")
+    chip = int(visible) if visible.isdigit() else 0
+    # A server's derived ports stay within --port +/- 500 (server_args.py).
+    return f"http://127.0.0.1:{DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000 * (1 + chip)}"
+
+
+def chip_pin_for_test() -> tuple[dict[str, str], list[str]]:
+    """Server env and flags that give each chip-pinned tp=1 server its own device.
+
+    A server worker claims the TPU device numbered LOCAL_RANK, which defeats
+    chip_parallel.py's libtpu chip pin: every server took device 0. So the
+    server sees the whole host again and co-located mode binds it to device
+    --base-gpu-id, the worker's chip index. Unpinned runs get nothing.
+    """
+    visible = os.environ.get("TPU_VISIBLE_CHIPS", "")
+    if not visible.isdigit():
+        return {}, []
+    host_bounds = os.environ.get("TPU_CHIPS_PER_HOST_BOUNDS", "2,2,1")
+    num_chips = math.prod(int(n) for n in host_bounds.split(","))
+    env = {
+        "SGLANG_TPU_PD_COLOCATED": "1",
+        "TPU_VISIBLE_CHIPS": ",".join(str(chip) for chip in range(num_chips)),
+        "TPU_CHIPS_PER_PROCESS_BOUNDS": host_bounds,
+        "TPU_PROCESS_BOUNDS": os.environ.get("TPU_HOST_BOUNDS", "1,1,1"),
+    }
+    return env, ["--base-gpu-id", visible]
 
 
 def resolve_tpu_model_path(model_id: str) -> str:

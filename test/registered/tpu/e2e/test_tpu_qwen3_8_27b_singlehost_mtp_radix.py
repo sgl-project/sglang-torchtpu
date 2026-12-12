@@ -114,6 +114,8 @@ class TestQwen38MtpRadix(TPULauncherTestCase):
             **super().get_runtime_envs(),
             "MODEL": MODEL_PATH,
             "SGLANG_IS_IN_CI": None,
+            # Every request is text on a language-only server: its ViT never runs.
+            "SGLANG_TPU_VIT_PRECOMPILE_SIZES": "",
         }
 
     def test_second_turn_reuses_decode_snapshots(self):
