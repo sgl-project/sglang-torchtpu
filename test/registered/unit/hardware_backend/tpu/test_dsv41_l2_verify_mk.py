@@ -1093,6 +1093,138 @@ class TestHookFlow(_Isolated):
         original.assert_called_once_with(layer, None, state, None, "fb", None)
 
 
+class TestRatioOneSegments(_Isolated):
+    """T-191 refused segments 21-23, 25-27, 29-31 and 33-35 in every verify
+    (why=gather_groups): decoder replay's split of the gather groups at the tail
+    start (layer 20) reached the verify forward. A verify reads the backend's full
+    groups, so each runs on its index layer's kept gather and releases it."""
+
+    RATIO1_SEGMENTS = ((21, 22, 23), (25, 26, 27), (29, 30, 31), (33, 34, 35))
+
+    def _backend(self):
+        from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+
+        ratios = [0, 0] + [2] * 18 + [1] * 20
+        full = ab.main_gather_groups(
+            compress_ratios=ratios,
+            index_source_layer_ids=INDEX_LAYERS,
+            source_layer_of=lambda i: 20 if ratios[i] == 1 else max(
+                s for s in (2, 8, 14) if s <= i
+            ),
+            layer_ids=range(40),
+        )
+        backend = object.__new__(ab.DSV41TPUAttnBackend)
+        backend.gather_groups = full
+        # As T-191 boots: decoder replay with the tail at the source (layer 20).
+        _, backend.replay_gather_groups = ab._decoder_tail_sets(
+            low_ratios=(1, 2), compress_ratios=ratios, num_hidden_layers=40,
+            gather_groups=full, late=20, decoder_replay=True,
+        )  # fmt: skip
+        backend.token_to_kv_pool = "pool"
+        backend._swa_metadata = lambda md: None
+        backend._attention_cos_sin = lambda table, md: "inv_rope"
+        return backend
+
+    @staticmethod
+    def _metadata(rows, first, tail_rows=None):
+        gathered = (
+            torch.full((rows, 512, 128), first, dtype=torch.int32),
+            torch.ones(rows, 512),
+            torch.full((rows,), 512, dtype=torch.int32),
+        )
+        return SimpleNamespace(
+            tail_rows=tail_rows,
+            swa_window_plan=None,
+            positions=torch.arange(rows),
+            query_start_loc=torch.tensor([0, rows]),
+            swa_meta=torch.zeros(1, 8, dtype=torch.int32),
+            swa_write_records=torch.zeros(rows, dtype=torch.int32),
+            gathered_main={first: gathered},
+        )
+
+    def _drive(self, backend, segment, rows):
+        """forward_layer at the segment's first layer of a verify forward, its
+        forward gates real, the device and buffer gates (TPU-only) passed."""
+        layers = [SimpleNamespace(layer_id=i) for i in range(40)]
+        model = SimpleNamespace(
+            layers=layers, end_layer=40, dspark_layers_to_capture=[37, 38, 39]
+        )
+        l2._PLAN[:] = [_plan()]
+        l2._MODEL[:] = [lambda: model]
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+        )
+        state = mhc.HcState(torch.zeros(rows, 4, 8), torch.zeros(rows, 4))
+        ran = mock.Mock(return_value="fused")
+        with (
+            mock.patch(
+                "sglang.srt.model_executor.forward_context.get_attn_backend",
+                return_value=backend,
+            ),
+            mock.patch.object(
+                l2, "_call_reason",
+                side_effect=lambda plan, seg, st, fb, n: l2._forward_reason(model, seg, fb, n),
+            ),
+            mock.patch.object(l2, "_run", ran),
+            self.assertLogs(l2.logger, level="INFO") as logs,
+        ):  # fmt: skip
+            out = l2.forward_layer(
+                mock.Mock(return_value="unfused"), layers[segment[0]],
+                positions=None, state=state, input_ids=None,
+                forward_batch=forward_batch, input_ids_global=None,
+            )  # fmt: skip
+        return out, logs.output, forward_batch
+
+    def test_verify_engages_the_ratio_one_segments(self):
+        backend = self._backend()
+        for segment in self.RATIO1_SEGMENTS:
+            for rows in (6, 12, 24):
+                with self.subTest(segment=segment, rows=rows):
+                    l2._LOGGED.clear()
+                    first = segment[0] - 1
+                    md = backend.forward_metadata = self._metadata(rows, first)
+                    out, logs, fb = self._drive(backend, segment, rows)
+                    name = prog.segment_name(segment)
+                    self.assertEqual(out, "fused")
+                    self.assertIn(f"segment={name} rows={rows} used=True", logs[0])
+                    with (
+                        mock.patch(
+                            "sglang.srt.model_executor.forward_context.get_attn_backend",
+                            return_value=backend,
+                        ),
+                        mock.patch.object(l2, "_rope_table", return_value="table"),
+                        mock.patch(
+                            "sglang_tpu.twoshot_all_reduce._rank_tensor",
+                            return_value=torch.zeros(1, dtype=torch.int32),
+                        ),
+                        mock.patch(
+                            "sglang_tpu.models.deepseek_v41.local_expert_moe._moe_row_bound",
+                            return_value=None,
+                        ),
+                    ):  # fmt: skip
+                        words = md.gathered_main[first][0]
+                        step, _ = l2._step_inputs(
+                            SimpleNamespace(layers=[None] * 40), segment, fb
+                        )
+                    # The segment attends its index layer's gather, its group's
+                    # last reader, and releases it.
+                    self.assertIs(step["main_words"], words)
+                    self.assertEqual(md.gathered_main, {})
+
+    def test_decoder_replay_extend_keeps_the_split_groups(self):
+        backend = self._backend()
+        fb = SimpleNamespace()
+        for tail_rows in (0, 128):
+            backend.forward_metadata = self._metadata(6, 20, tail_rows)
+            model = SimpleNamespace(end_layer=40, dspark_layers_to_capture=None)
+            with mock.patch(
+                "sglang.srt.model_executor.forward_context.get_attn_backend",
+                return_value=backend,
+            ):
+                why = l2._forward_reason(model, (21, 22, 23), fb, 6)
+            self.assertEqual(why, "gather_groups=[21, 22, 23]")
+
+
 # --------------------------------------------------------------------------- #
 # The op's fake shapes and the compile-cache key.
 # --------------------------------------------------------------------------- #

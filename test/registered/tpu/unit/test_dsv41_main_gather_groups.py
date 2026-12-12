@@ -15,6 +15,7 @@ from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.models.deepseek_v41.attention_backend import (
     DSV41TPUAttnBackend,
+    _decoder_tail_sets,
     main_gather_groups,
 )
 
@@ -52,7 +53,7 @@ class _RecordingOps:
         self.gathers = []  # (layer id, keep_gathered)
         self.reads = {}  # layer id -> gather it attended
 
-    def attention(self, q, *_, main, keep_gathered):
+    def attention(self, q, *_, main, keep_gathered, extend_tiling=False):
         self.gathers.append((q, keep_gathered))
         return (q, ("kv", q)) if keep_gathered else q
 
@@ -75,37 +76,63 @@ class TestMainGatherGroups(CustomTestCase):
         ratios = [0, 1, 1, 1, 1, 1]
         self.assertEqual(_groups(ratios, [1, 4], [1]), [(1, 3), (4, 5)])
 
-    def test_forward_frees_each_kept_gather_after_its_last_layer(self):
-        """Later layers attend their own group's first gather, at most one gather
-        is kept at a time, and none outlives the forward: a gather left on the
-        metadata holds [T, 512, 128] words into the next program."""
+    @staticmethod
+    def _backend(late=20):
+        """The backend's two maps as __init__ builds them under decoder replay."""
         group_map = _group_map(V41_RATIOS, V41_KV_SOURCES, V41_INDEX_SOURCES)
         backend = object.__new__(DSV41TPUAttnBackend)
         backend.gather_groups = group_map
-        backend.csa2_ops = ops = _RecordingOps()
+        _, backend.replay_gather_groups = _decoder_tail_sets(
+            low_ratios=(1, 2),
+            compress_ratios=V41_RATIOS,
+            num_hidden_layers=40,
+            gather_groups=group_map,
+            late=late,
+            decoder_replay=True,
+        )
+        backend.csa2_ops = _RecordingOps()
         backend.token_to_kv_pool = SimpleNamespace(
             get_main_kv=lambda layer_id: (None, None),
             main_page_records=lambda layer_id: 0,
         )
-        metadata = SimpleNamespace(
+        return backend, group_map
+
+    @staticmethod
+    def _metadata(tail_rows=None):
+        return SimpleNamespace(
             selected={1: "ratio-1 selection", 2: "ratio-2 selection"},
             full_pages=None,
             swa_meta=None,
             query_start_loc=None,
             positions=None,
             gathered_main={},
+            tail_rows=tail_rows,
         )
 
+    @staticmethod
+    def _attend(backend, metadata, layer_id, ratio):
+        backend._attend_main(
+            q=layer_id,
+            swa=None,
+            sink=None,
+            cos_sin=None,
+            layer=SimpleNamespace(layer_id=layer_id, scaling=1.0),
+            compress_ratio=ratio,
+            metadata=metadata,
+        )
+
+    def test_forward_frees_each_kept_gather_after_its_last_layer(self):
+        """Later layers attend their own group's first gather, at most one gather
+        is kept at a time, and none outlives the forward: a gather left on the
+        metadata holds [T, 512, 128] words into the next program. A verify
+        forward keeps the full groups under decoder replay too: the split serves
+        its extends, so the ratio-1 layers past the tail start still reuse."""
+        backend, group_map = self._backend()
+        ops = backend.csa2_ops
+        metadata = self._metadata()
+
         def attend(layer_id, ratio):
-            backend._attend_main(
-                q=layer_id,
-                swa=None,
-                sink=None,
-                cos_sin=None,
-                layer=SimpleNamespace(layer_id=layer_id, scaling=1.0),
-                compress_ratio=ratio,
-                metadata=metadata,
-            )
+            self._attend(backend, metadata, layer_id, ratio)
 
         for layer_id, ratio in enumerate(V41_RATIOS):
             if ratio:
@@ -126,6 +153,23 @@ class TestMainGatherGroups(CustomTestCase):
             },
         )
         self.assertEqual(metadata.gathered_main, {})
+
+    def test_decoder_replay_extend_keeps_no_gather_into_the_tail(self):
+        """A decoder-replay extend (tail_rows set; 0 = bucket 0, whose loop stops
+        at the tail start) takes the split groups: with the tail starting inside
+        group (20, 23), layer 20 gathers without keeping it, so no gather is left
+        for tail layers that run on other rows or not at all."""
+        backend, _ = self._backend(late=21)
+        for tail_rows in (0, 128):
+            backend.csa2_ops = ops = _RecordingOps()
+            metadata = self._metadata(tail_rows)
+            for layer_id, ratio in enumerate(V41_RATIOS[:21]):
+                if ratio:
+                    self._attend(backend, metadata, layer_id, ratio)
+            self.assertEqual(
+                ops.gathers, [(2, True), (8, True), (14, True), (20, False)]
+            )
+            self.assertEqual(metadata.gathered_main, {})
 
 
 if __name__ == "__main__":
