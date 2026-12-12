@@ -38,9 +38,13 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.fused_topk import (
+    candidate_byte_table,
+)
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
     candidate_windows,
     fp8_gathered_mqa_logits,
+    fp8_gathered_mqa_topk,
 )
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -1339,4 +1343,84 @@ def select_fp8_prepared(
             unordered,
             context_width,
         ),
+    )
+
+
+def _score_and_select_fused(
+    q, weights, lengths, gathered_candidates, topk, block, context_width, tables
+):
+    """`_score_and_select_candidates` with the top-k fused into the scorer
+    (one call for all rows); IDs come back valid-ascending then -1."""
+    keys, block_ids, offsets, valid_queries, block_spans = gathered_candidates
+    capacity = block_ids.shape[1] * block
+    k = min(topk, context_width, capacity)
+    lengths = jnp.where(valid_queries, jnp.clip(lengths, 0, context_width), 0)
+    windows = candidate_windows(block_ids, block_spans, lengths, block)
+    if tables is None:
+        tables = candidate_byte_table(block_ids, block)
+    selected = fp8_gathered_mqa_topk(
+        q,
+        keys,
+        weights.astype(jnp.float32),
+        windows,
+        tables,
+        query_start_loc=offsets,
+        output_width=capacity,
+        k=k,
+        block=block,
+    )
+    return jnp.pad(
+        selected, ((0, 0), (0, min(topk, context_width) - k)), constant_values=-1
+    )
+
+
+def select_fp8_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    gathered_candidates: tuple[jax.Array, ...],
+    topk: int,
+    candidate_block_size: int,
+    context_width: int,
+    tables: jax.Array | None = None,
+) -> jax.Array:
+    """`select_fp8_prepared` (unordered) with the TensorCore top-k fused into
+    `fp8_gathered_mqa_topk`: no score buffer, SparseCore top-k or sort. IDs
+    are valid-ascending then -1, as `compact_ids` returns them. ``tables``:
+    `candidate_byte_table` of the prepared block IDs, built here when None."""
+    gathered_candidates = PreparedCandidates(*gathered_candidates)
+    lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
+
+    def short():
+        ids = jnp.broadcast_to(
+            jnp.arange(min(topk, context_width), dtype=jnp.int32),
+            (q.shape[0], min(topk, context_width)),
+        )
+        return jnp.where(ids < lengths[:, None], ids, -1)
+
+    def scored(lengths, view):
+        return _score_and_select_fused(
+            q,
+            weights,
+            lengths,
+            view,
+            topk,
+            candidate_block_size,
+            context_width,
+            tables,
+        )
+
+    if _branch_free_consumers(q.shape[0]):
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        return jnp.where(
+            is_short, short(), scored(jnp.where(is_short, 0, lengths), view)
+        )
+
+    return jax.lax.cond(
+        jnp.max(lengths) <= topk,
+        short,
+        lambda: scored(lengths, gathered_candidates),
     )
