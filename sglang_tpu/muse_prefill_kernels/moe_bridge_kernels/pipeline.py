@@ -2731,7 +2731,7 @@ def fused_moe_full_bridge_and_ffn(
         )
         fused_b1_b2_mode = envs.SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2.get()
         t_local = attn_s.shape[0]
-        he_dim = wp_fp8.shape[1]
+        he_dim = wp_fp8.shape[-1]
         num_base_local = max(1, int(bias.shape[0]) // ep_size)
         num_local_experts = w1_l.shape[1] if w1_l.ndim == 4 else w1_l.shape[0]
         _eplb_rep_prune = (
@@ -2745,6 +2745,18 @@ def fused_moe_full_bridge_and_ffn(
         )
         go_l_flat = go_l.reshape(-1)
         go_val = go_l_flat[0]
+        wp_layer_idx = (
+            go_l_flat[1] if (wp_fp8.ndim == 3 and go_l_flat.shape[0] >= 2) else None
+        )
+        wu_layer_idx = (
+            go_l_flat[1] if (wu_fp8.ndim == 3 and go_l_flat.shape[0] >= 2) else None
+        )
+        if (wp_fp8.ndim == 3 and wp_layer_idx is None) or (
+            wu_fp8.ndim == 3 and wu_layer_idx is None
+        ):
+            raise ValueError(
+                "3D wpool/wunpool stack requires 2-element group_offset [go, layer_idx]"
+            )
         my_id = go_val // num_local_experts
         rank_mask_2d = jnp.arange(ep_size, dtype=jnp.int32)[:, None] == my_id
         eff_b2_two_half = b2_two_half and (t_local % 256 == 0)
@@ -3528,6 +3540,11 @@ def fused_moe_full_bridge_and_ffn(
             return r_bf16, None, None, smid, tk_u8, tk_w
 
         def _call_b2(r_bf16_in, r_fp8_in, sc_in, half_idx: int | None = None):
+            wp_2d = (
+                jax.lax.dynamic_index_in_dim(wp_fp8, wp_layer_idx, axis=0, keepdims=False)
+                if wp_layer_idx is not None
+                else wp_fp8
+            )
             if b2_fp8_lhs:
                 if b2_layout == "rowtile":
                     if half_idx is not None:
@@ -3535,12 +3552,12 @@ def fused_moe_full_bridge_and_ffn(
                         sl = slice(0, ht) if half_idx == 0 else slice(ht, 2 * ht)
                         r_fp8_in, sc_in = r_fp8_in[sl], sc_in[sl]
                     return pallas_wpool_prenorm_int8_quant_fp8_rowtile(
-                        r_fp8_in, sc_in, wp_fp8, wp_sc, pe_w
+                        r_fp8_in, sc_in, wp_2d, wp_sc, pe_w
                     )
                 return pallas_wpool_prenorm_int8_quant_fp8_nstream(
                     r_fp8_in,
                     sc_in,
-                    wp_fp8,
+                    wp_2d,
                     wp_sc,
                     pe_w,
                     pack_sc_in_i8=b2_i8pack or b2_pack_bf16_sc,
@@ -3552,11 +3569,11 @@ def fused_moe_full_bridge_and_ffn(
                     sl = slice(0, ht) if half_idx == 0 else slice(ht, 2 * ht)
                     r_bf16_in = r_bf16_in[sl]
                 return pallas_wpool_prenorm_int8_quant_rowtile(
-                    r_bf16_in, wp_fp8, wp_sc, pe_w
+                    r_bf16_in, wp_2d, wp_sc, pe_w
                 )
             return pallas_wpool_prenorm_int8_quant_nstream(
                 r_bf16_in,
-                wp_fp8,
+                wp_2d,
                 wp_sc,
                 pe_w,
                 pack_bf16_sc=b2_pack_bf16_sc,
@@ -3663,6 +3680,7 @@ def fused_moe_full_bridge_and_ffn(
                         _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                     ),
                     ag_axis_name=expert_axis,
+                    wpool_layer_idx=wp_layer_idx,
                     **_b2_fp4_kw,
                 )
                 local_topk_ids_u8, global_topk_u8, local_topk_weights = (
@@ -3774,6 +3792,7 @@ def fused_moe_full_bridge_and_ffn(
                             emit_fp8_gmm=True,
                             static_fp8_scale=_static_fp8_lhs_scale,
                             b2_vecs_prescaled=_b2_prescaled_p,
+                            wpool_layer_idx=wp_layer_idx,
                             **_b2_fp4_kw,
                         )
                         i8_h = fp8_h if fp8_h.ndim == 3 else fp8_h.reshape((off_en - off_st) * k_grp, 128)
@@ -3851,6 +3870,7 @@ def fused_moe_full_bridge_and_ffn(
                                     _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                                 ),
                                 b2_vecs_prescaled=_b2_prescaled_p,
+                                wpool_layer_idx=wp_layer_idx,
                                 **_b2_fp4_kw,
                             )
                         )
@@ -3937,11 +3957,13 @@ def fused_moe_full_bridge_and_ffn(
                         off += ck
                     stream_shard_mid = smid
                     if ag_chunks[0][3] is not None:
-                        sc_local = jnp.empty((t_local,), dtype=ag_chunks[0][3].dtype)
-                        for off_c, _, _, sc_v in ag_chunks:
-                            sc_local = jax.lax.dynamic_update_slice(
-                                sc_local, sc_v, (off_c,)
+                        sc_local = (
+                            ag_chunks[0][3]
+                            if len(ag_chunks) == 1
+                            else jnp.concatenate(
+                                [sc_v for _, _, _, sc_v in ag_chunks], axis=0
                             )
+                        )
                         hidden_states_scale = jax.lax.all_gather(
                             sc_local, axis_name=expert_axis, axis=0, tiled=True
                         ).reshape(-1)
@@ -3969,17 +3991,13 @@ def fused_moe_full_bridge_and_ffn(
                             ep_size * t_local, k_grp, 128
                         )
                     else:
-                        hs_buf = jnp.empty(
-                            (ep_size, t_local * k_grp, 128),
-                            dtype=ag_chunks[0][2].dtype,
-                        )
-                        for off_c, ck_c, ag_c, _ in ag_chunks:
-                            hs_buf = jax.lax.dynamic_update_slice(
-                                hs_buf,
-                                ag_c.reshape(ep_size, ck_c * k_grp, 128),
-                                (0, off_c * k_grp, 0),
-                            )
-                        hidden_states = hs_buf.reshape(ep_size * t_local, k_grp, 128)
+                        hidden_states = jnp.concatenate(
+                            [
+                                ag_c.reshape(ep_size, ck_c * k_grp, 128)
+                                for _, ck_c, ag_c, _ in ag_chunks
+                            ],
+                            axis=1,
+                        ).reshape(ep_size * t_local, k_grp, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))
                 or (
@@ -4020,6 +4038,7 @@ def fused_moe_full_bridge_and_ffn(
                         static_fp8_scale=(
                             _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                         ),
+                        wpool_layer_idx=wp_layer_idx,
                         **_b2_fp4_kw,
                     )
                     i8_all = fp8_all.reshape(
@@ -4049,6 +4068,7 @@ def fused_moe_full_bridge_and_ffn(
                         half_idx=None,
                         topk=topk,
                         stream_bf16=eff_stream_bf16,
+                        wpool_layer_idx=wp_layer_idx,
                     )
                 i8_all, local_topk_ids_u8 = jax.lax.optimization_barrier(
                     (i8_all, local_topk_ids_u8)
@@ -4201,6 +4221,7 @@ def fused_moe_full_bridge_and_ffn(
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                             ),
+                            wpool_layer_idx=wp_layer_idx,
                             **_b2_fp4_kw,
                         )
                     )
@@ -4227,6 +4248,7 @@ def fused_moe_full_bridge_and_ffn(
                         full_stream_mid=True,
                         topk=topk,
                         stream_bf16=eff_stream_bf16,
+                        wpool_layer_idx=wp_layer_idx,
                     )
                 i8_0, smid_0, tk_u8_0, tk_w_0 = jax.lax.optimization_barrier(
                     (i8_0, smid_0, tk_u8_0, tk_w_0)
@@ -4259,6 +4281,7 @@ def fused_moe_full_bridge_and_ffn(
                             static_fp8_scale=(
                                 _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
                             ),
+                            wpool_layer_idx=wp_layer_idx,
                             **_b2_fp4_kw,
                         )
                     )
@@ -4286,6 +4309,7 @@ def fused_moe_full_bridge_and_ffn(
                             stream_mid_prev=smid_0_1,
                             topk=topk,
                             stream_bf16=eff_stream_bf16,
+                            wpool_layer_idx=wp_layer_idx,
                         )
                     )
                 local_topk_ids_u8 = jnp.concatenate([tk_u8_0, tk_u8_1], axis=0)
@@ -4311,12 +4335,9 @@ def fused_moe_full_bridge_and_ffn(
                         ag_sc_1 = jax.lax.all_gather(
                             sc_1, axis_name=expert_axis, axis=0, tiled=True
                         ).reshape(ep_size, c1_tok)
-                        sc_buf = jnp.empty((ep_size, t_local), dtype=ag_sc_0.dtype)
-                        sc_buf = jax.lax.dynamic_update_slice(sc_buf, ag_sc_0, (0, 0))
-                        sc_buf = jax.lax.dynamic_update_slice(
-                            sc_buf, ag_sc_1, (0, c0_tok)
-                        )
-                        hidden_states_scale = sc_buf.reshape(-1)
+                        hidden_states_scale = jnp.concatenate(
+                            [ag_sc_0, ag_sc_1], axis=1
+                        ).reshape(-1)
                     else:
                         sc_01_local = jnp.concatenate([sc_0, sc_1], axis=0)
                         hidden_states_scale = jax.lax.all_gather(
@@ -5502,7 +5523,7 @@ def fused_moe_full_bridge_and_ffn(
                                     l_act_k = None
                                     tw_k = tw_lk
                                     act_k = None
-                                inv_k, gs_k, gst_k, trecv_k, _rk_unused, ck_k = (
+                                inv_k, gs_k, gst_k, trecv_k, rk_k, ck_k = (
                                     pallas_fused_qblock_sortfree_route(
                                         u8_gk,
                                         u8_lk,
@@ -5522,7 +5543,7 @@ def fused_moe_full_bridge_and_ffn(
                                         native_pack=True,
                                         compact_rotate_rs=_rot_ck,
                                         skip_sentinel_bucket=True,
-                                        return_rank_cnts=False,
+                                        return_rank_cnts=True,
                                         bitonic_stage_a=(
                                             (ep_size == 8 and c_tok_k in (2048, 4096))
                                             or (ep_size == 16 and c_tok_k in (2048, 3072, 4096))
@@ -5583,7 +5604,7 @@ def fused_moe_full_bridge_and_ffn(
                                     (lhs_k, gs_k, gst_k),
                                     None,
                                     act_k,
-                                    (inv_k, ("psum", gs_k), off_k, _h_tile_m),
+                                    (inv_k, rk_k, off_k, _h_tile_m),
                                 )
                             raw_lk = u8_lk.astype(jnp.int32)
                             raw_gk = u8_gk.astype(jnp.int32)
@@ -5924,6 +5945,10 @@ def fused_moe_full_bridge_and_ffn(
             uses_native_4slab_d = (d_layout == "4slab") and not (
                 d_coal or d_ik_ag or has_w4_wu
             )
+            if wu_layer_idx is not None and not uses_native_4slab_d:
+                wu_fp8 = jax.lax.dynamic_index_in_dim(
+                    wu_fp8, wu_layer_idx, axis=0, keepdims=False
+                )
             if eff_stream_bf16 and stream_shard_mid is not None:
                 if uses_native_4slab_d:
                     if jnp.dtype(stream_shard_mid.dtype) != jnp.bfloat16:
@@ -5939,6 +5964,7 @@ def fused_moe_full_bridge_and_ffn(
                     emit_static_fp8_attn_in=eff_emit_static_fp8,
                     scrub_mxu_nan=(t_local < 256),
                     stream_bf16=eff_stream_bf16,
+                    wunpool_layer_idx=wu_layer_idx,
                 )
                 if d_layout == "4slab"
                 else functools.partial(

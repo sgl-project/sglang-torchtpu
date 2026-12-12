@@ -71,6 +71,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     salu_overlap: bool = False,
     scrub_mxu_nan: bool = True,
     stream_bf16: bool = False,
+    wunpool_layer_idx: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Design D1 (4-Slab Pipelined VMEM Cache): Single-kernel fused combine + unpool + norms.
 
@@ -98,7 +99,19 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     chunk_size, topk = inv_perm_c.shape
     n2_cols, lanes = out_buf_3d.shape[1], out_buf_3d.shape[2]
     he_dim = n2_cols * lanes
-    w_k, h_dim = wunpool_fp8.shape
+    w_k, h_dim = wunpool_fp8.shape[-2], wunpool_fp8.shape[-1]
+    use_wu_stack = wunpool_fp8.ndim == 3
+    if wunpool_fp8.ndim not in (2, 3) or (
+        use_wu_stack != (wunpool_layer_idx is not None)
+    ):
+        raise ValueError(
+            f"wunpool_fp8 shape {wunpool_fp8.shape} incompatible with wunpool_layer_idx={wunpool_layer_idx}"
+        )
+    wu_sp_args = (
+        [jnp.asarray(wunpool_layer_idx, dtype=jnp.int32).reshape(1)]
+        if use_wu_stack
+        else []
+    )
     assert he_dim == w_k == 4096 and h_dim == 8192
     stream_bf16_out = bool(stream_bf16)
     smid_in_dtype = jnp.dtype(stream_shard_mid.dtype)
@@ -707,6 +720,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             next_sem_ref,
             ns_sem_ref,
             *tail_zs_refs,
+            wu_idx_ref=None,
         ):
             ns_2x_ref = tail_zs_refs[0] if stream_bf16_out else None
             step = pl.program_id(0)
@@ -775,8 +789,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 # begins without waiting behind wunpool HBM->VMEM streaming (0-ULP).
                 _start_step(0, 0)
                 for s in range(num_slabs):
+                    _wu_src = (
+                        wunpool_hbm_ref.at[wu_idx_ref[0], :, pl.ds(s * slab_w, slab_w)]
+                        if wu_idx_ref is not None
+                        else wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)]
+                    )
                     pltpu.make_async_copy(
-                        src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
+                        src_ref=_wu_src,
                         dst_ref=w_cache_ref.at[s],
                         sem=w_sem_ref if loop_slabs else w_sem_ref.at[s],
                     ).start()
@@ -1177,12 +1196,14 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         ]
         zs_call_args = [
             inv_perm_c.reshape(-1),
+            *wu_sp_args,
             out_buf_3d,
             wunpool_fp8,
             stream_shard_mid,
             w_pad,
             vecs_3d,
         ]
+        zs_base_n = len(zs_call_args)
         zs_aliases: dict[int, int] = {}
         if stream_out is not None:
             zs_aliases[len(zs_call_args)] = 0
@@ -1192,12 +1213,17 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             zs_aliases[len(zs_call_args)] = 1
             zs_in_specs.append(pl.BlockSpec(memory_space=pltpu.HBM))
             zs_call_args.append(next_in_out)
-        n_extra_zs = len(zs_call_args) - 6
-        zs_kernel_fn = (
-            (lambda *r: _d_4slab_zs_kernel(*r[:6], *r[6 + n_extra_zs :]))
-            if n_extra_zs
-            else _d_4slab_zs_kernel
-        )
+        n_extra_zs = len(zs_call_args) - zs_base_n
+        if use_wu_stack:
+            zs_kernel_fn = lambda inv_r, wu_ir, *r: _d_4slab_zs_kernel(  # noqa: E731
+                inv_r, *r[:5], *r[5 + n_extra_zs :], wu_idx_ref=wu_ir
+            )
+        else:
+            zs_kernel_fn = (
+                (lambda *r: _d_4slab_zs_kernel(*r[:6], *r[6 + n_extra_zs :]))
+                if n_extra_zs
+                else _d_4slab_zs_kernel
+            )
         return pl.pallas_call(
             zs_kernel_fn,
             out_shape=(
@@ -1205,7 +1231,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 jax.ShapeDtypeStruct((eff_next_out_rows, next_in_cols), next_in_dtype),
             ),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=1,
+                num_scalar_prefetch=1 + len(wu_sp_args),
                 grid=(num_steps,),
                 in_specs=zs_in_specs,
                 out_specs=[
@@ -1256,6 +1282,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         u_scratch_ref,
         u_fp8_scratch_ref,
         *tail_refs,
+        wu_idx_ref=None,
     ):
         next_vmem_ref = next_dma_sem = None
         if use_next_async:
@@ -1316,8 +1343,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             # step-0 Phase 1 overlaps wunpool HBM->VMEM streaming (0-ULP).
             _start_step(0, 0)
             for s in range(num_slabs):
+                _wu_src = (
+                    wunpool_hbm_ref.at[wu_idx_ref[0], :, pl.ds(s * slab_w, slab_w)]
+                    if wu_idx_ref is not None
+                    else wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)]
+                )
                 pltpu.make_async_copy(
-                    src_ref=wunpool_hbm_ref.at[:, pl.ds(s * slab_w, slab_w)],
+                    src_ref=_wu_src,
                     dst_ref=w_cache_ref.at[s],
                     sem=w_sem_ref.at[s],
                 ).start()
@@ -1960,21 +1992,27 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             ).wait()
 
     u_fp8_rows = tok_tile_eff if fp8_unpool else 8
+    base_n_4s = 6 + len(wu_sp_args)
     extra_in_list, extra_spec, aliases = [], [], {}
     if stream_out is not None:
-        aliases[6 + len(extra_in_list)] = 0
+        aliases[base_n_4s + len(extra_in_list)] = 0
         extra_in_list.append(stream_out)
         extra_spec.append(pl.BlockSpec(memory_space=pltpu.HBM))
     if next_in_out is not None:
-        aliases[6 + len(extra_in_list)] = 1
+        aliases[base_n_4s + len(extra_in_list)] = 1
         extra_in_list.append(next_in_out)
         extra_spec.append(pl.BlockSpec(memory_space=pltpu.HBM))
     n_extra_4s = len(extra_in_list)
-    kernel = (
-        (lambda *r: _d_4slab_kernel(*r[:6], *r[6 + n_extra_4s :]))
-        if n_extra_4s
-        else _d_4slab_kernel
-    )
+    if use_wu_stack:
+        kernel = lambda inv_r, wu_ir, *r: _d_4slab_kernel(  # noqa: E731
+            inv_r, *r[:5], *r[5 + n_extra_4s :], wu_idx_ref=wu_ir
+        )
+    else:
+        kernel = (
+            (lambda *r: _d_4slab_kernel(*r[:6], *r[6 + n_extra_4s :]))
+            if n_extra_4s
+            else _d_4slab_kernel
+        )
     extra_in = tuple(extra_in_list)
     next_out_map = (
         out_tok_map
@@ -1988,7 +2026,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             jax.ShapeDtypeStruct((eff_next_out_rows, next_in_cols), next_in_dtype),
         ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=1 + len(wu_sp_args),
             grid=(num_steps,),
             in_specs=[
                 pl.BlockSpec(memory_space=pltpu.HBM),
@@ -2101,6 +2139,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         input_output_aliases=aliases,
     )(
         inv_perm_c.reshape(-1),
+        *wu_sp_args,
         out_buf_3d,
         wunpool_fp8,
         w_pad,

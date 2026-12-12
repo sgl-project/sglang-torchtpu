@@ -13577,3 +13577,237 @@ def test_w87_entry_lmh_unaligned_and_a3_ck64_3200_3968():
 
         integration._build_entry_op.cache_clear()
         integration._ops.cache_clear()
+
+
+def test_w88_3d_wpool_wunpool_stack_wiring_and_interpret_0ulp() -> None:
+    """Verify 3D K=N wpool/wunpool stack wiring, guards, and race-detected 0-ULP Interpret parity."""
+    import contextlib
+    import gc as py_gc
+    from types import SimpleNamespace
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    import torch
+
+    from sglang_tpu.fp8_moe import (
+        resolve_kn_layer_idx,
+        resolve_kn_stacked_weight,
+    )
+    from sglang_tpu.models.muse_spark import MuseSparkDecoderLayer
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import (
+        kernel_b2,
+        kernel_d,
+    )
+
+    wpool_3d = torch.zeros((3, 8, 8), dtype=torch.float8_e4m3fn)
+    wunpool_3d = torch.zeros((3, 8, 8), dtype=torch.float8_e4m3fn)
+    w1_4d = torch.zeros((3, 4, 8, 8), dtype=torch.bfloat16)
+    w2_4d = torch.zeros((3, 4, 8, 8), dtype=torch.bfloat16)
+    s1_4d = torch.ones((3, 4, 1, 8), dtype=torch.bfloat16)
+    s2_4d = torch.ones((3, 4, 1, 8), dtype=torch.bfloat16)
+    holder = SimpleNamespace(
+        _w76_kn_w1=w1_4d,
+        _w76_kn_w2=w2_4d,
+        _w76_kn_s1=s1_4d,
+        _w76_kn_s2=s2_4d,
+        _w76_kn_wp=wpool_3d,
+        _w76_kn_wu=wunpool_3d,
+    )
+    exp = torch.nn.Module()
+    exp.register_buffer("_tpu_fused_rs_group_offset", torch.tensor([8], dtype=torch.int32))
+    exp.__dict__["_w76_kn_slices"] = {
+        "w13_weight": (holder, "_w76_kn_w1", 2),
+        "w2_weight": (holder, "_w76_kn_w2", 2),
+        "w13_weight_scale": (holder, "_w76_kn_s1", 2),
+        "w2_weight_scale": (holder, "_w76_kn_s2", 2),
+    }
+    assert resolve_kn_layer_idx(exp) == 2
+    assert resolve_kn_layer_idx(torch.nn.Module()) is None
+
+    lw_match = SimpleNamespace(
+        _buffers={},
+        _w76_kn_slices={
+            "wpool": (holder, "_w76_kn_wp", 2),
+            "wunpool": (holder, "_w76_kn_wu", 2),
+        },
+    )
+    assert resolve_kn_stacked_weight(lw_match, "wpool", 2) is wpool_3d
+    assert resolve_kn_stacked_weight(lw_match, "wunpool", 2) is wunpool_3d
+    wp_mismatch = resolve_kn_stacked_weight(lw_match, "wpool", 1)
+    assert wp_mismatch.ndim == 2 and wp_mismatch.shape == (8, 8)
+
+    pk = object.__new__(integration.MusePrefillKernels)
+    torch.nn.Module.__init__(pk)
+    pk.eplb_moe_op = None
+    moe_calls = []
+    pk._moe_op = lambda *, is_fp8_expert, gather_next, is_4d=False: (
+        lambda *a: (moe_calls.append((is_4d, a)), (a[0], a[1]))[1]
+    )
+    pk.a1_ag_under_d = False
+    pk.causal_chunk_stream = False
+    pk.a1_rpa_layout = False
+    pk.a1_variant = "v10_sp"
+    pk.a3_variant = "v3"
+    pk.a3_kdeep_wo = 0
+    pk.tp16_owner_a1 = False
+    pk.fused_glue = True
+    pk.a3_rpa_out = True
+    pk.ep_tp2_mode = False
+    pk.topk_prune_enabled = False
+    pk.skip_pad_moe_tokens = False
+    pk._a1_skip = False
+    pk._a3_skip = False
+    pk._cur_real_tokens_t = None
+    pk.start = 0
+    pk.end = 1
+    pk.tp_size = 8
+    pk.tp_rank = 0
+    pk.kv_size = 8
+    pk.no_next_norm = torch.ones((8,), dtype=torch.bfloat16)
+    pk._forward_ulysses_v10 = lambda **kw: torch.zeros((8, 8), dtype=torch.bfloat16)
+    pk.ops = SimpleNamespace(
+        a1_ulysses_qkv_chunk=None,
+        gather=lambda x: x,
+        a1=lambda *a: (torch.zeros((8, 8)), torch.zeros((8, 8)), torch.zeros((8, 8))),
+        a3=lambda *a: torch.zeros((8, 8), dtype=torch.bfloat16),
+    )
+    lyr = object.__new__(MuseSparkDecoderLayer)
+    torch.nn.Module.__init__(lyr)
+    lyr.input_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_attention_residual_gate = SimpleNamespace(
+        alpha=torch.ones((8,)), beta=torch.ones((8,))
+    )
+    lyr.pre_feedforward_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_feedforward_layernorm = SimpleNamespace(weight=torch.ones((8,), dtype=torch.bfloat16))
+    lyr.post_feedforward_residual_gate = SimpleNamespace(
+        alpha=torch.ones((8,)), beta=torch.ones((8,))
+    )
+    lyr.self_attn = SimpleNamespace(
+        num_heads=1,
+        num_kv_heads=1,
+        rotary_emb=None,
+        o_proj=SimpleNamespace(),
+        attn=SimpleNamespace(layer_id=0),
+    )
+    exp_run = torch.nn.Module()
+    exp_run.register_buffer("w13_weight", torch.empty((0,), dtype=torch.bfloat16))
+    exp_run.register_buffer("_tpu_fused_rs_group_offset", torch.tensor([8], dtype=torch.int32))
+    exp_run.__dict__["_w76_kn_slices"] = dict(exp.__dict__["_w76_kn_slices"])
+    lyr.mlp = SimpleNamespace(
+        experts=exp_run,
+        e_score_correction_bias=torch.zeros((4,)),
+        pre_expert_norm=SimpleNamespace(weight=torch.ones((8,))),
+        post_expert_norm=SimpleNamespace(weight=torch.ones((8,))),
+    )
+    lw_run = SimpleNamespace(
+        _buffers={},
+        _w76_kn_slices={
+            "wpool": (holder, "_w76_kn_wp", 2),
+            "wunpool": (holder, "_w76_kn_wu", 2),
+        },
+        wqkvg=torch.zeros((8, 8)),
+        wqkvg_scale=torch.ones((8,)),
+        w_gate=torch.zeros((8, 8)),
+        w_gate_scale=torch.ones((8,)),
+        wo=torch.zeros((8, 8)),
+        wo_shape=(8, 8),
+        wo_scale=torch.ones((8,)),
+        wrouter=torch.zeros((8, 4)),
+        wpool_scale=torch.ones((8,)),
+        wunpool_scale=torch.ones((8,)),
+    )
+    pk._layer(
+        layer=lyr,
+        weights=lw_run,
+        rope=(torch.zeros((8, 8)), torch.zeros((8, 8))),
+        stream_shard=torch.zeros((8, 8), dtype=torch.bfloat16),
+        attn_in=torch.zeros((8, 8), dtype=torch.bfloat16),
+        next_norm=torch.ones((8,), dtype=torch.bfloat16),
+        forward_batch=None,
+        layer_idx=2,
+    )
+    assert len(moe_calls) == 1 and moe_calls[0][0] is True
+    assert moe_calls[0][1][7] is wpool_3d
+    assert moe_calls[0][1][15].tolist() == [8, 2]
+    assert moe_calls[0][1][16] is wunpool_3d
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="on_wait",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+
+    @contextlib.contextmanager
+    def _race_interp_ctx():
+        real_pc = pl.pallas_call
+
+        def _wrapped(*a, **kw):
+            kw["interpret"] = eager_interp
+            return real_pc(*a, **kw)
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch.object(pl, "pallas_call", _wrapped),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            yield
+
+    rng = np.random.default_rng(20261288)
+    try:
+        with _race_interp_ctx():
+            t_b2 = 128
+            attn_b2 = jnp.asarray((rng.standard_normal((t_b2, 8192)) * 0.2).astype(np.float32), dtype=jnp.bfloat16)
+            st_b2 = jnp.asarray((rng.standard_normal((t_b2, 8192)) * 0.2).astype(np.float32), dtype=jnp.float32)
+            a_a = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)), dtype=jnp.float32)
+            b_a = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)), dtype=jnp.float32)
+            pffn = jnp.asarray(rng.standard_normal((8192,)) * 0.1, dtype=jnp.bfloat16)
+            wr = jnp.asarray(rng.standard_normal((8192, 128)) * 0.02, dtype=jnp.bfloat16)
+            bias_b2 = jnp.asarray(rng.standard_normal((128,)) * 0.01, dtype=jnp.float32)
+            wp_s = jnp.asarray(rng.standard_normal((3, 8192, 4096)) * 0.1, dtype=jnp.float8_e4m3fn)
+            wpsc = jnp.asarray(rng.uniform(0.05, 0.2, (4096,)), dtype=jnp.float32)
+            pew = jnp.asarray(rng.standard_normal((4096,)) * 0.1, dtype=jnp.bfloat16)
+            lidx = jnp.int32(2)
+
+            b2_ref = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                attn_b2, st_b2, a_a, b_a, pffn, wr, bias_b2, wp_s[2], wpsc, pew,
+                router_mode="bf16_hilo_pre", fp8_wpool=True, emit_fp8_gmm=True, static_fp8_scale=8.0,
+            )
+            b2_got = kernel_b2.pallas_fused_b1_b2_wpool_quant(
+                attn_b2, st_b2, a_a, b_a, pffn, wr, bias_b2, wp_s, wpsc, pew,
+                router_mode="bf16_hilo_pre", fp8_wpool=True, emit_fp8_gmm=True, static_fp8_scale=8.0,
+                wpool_layer_idx=lidx,
+            )
+            for ra, ga in zip(b2_ref, b2_got):
+                if ra is None and ga is None:
+                    continue
+                np.testing.assert_array_equal(np.asarray(ra), np.asarray(ga))
+
+            for tok_d, zs_flag in ((64, False), (128, True)):
+                t_d = tok_d
+                obuf = jnp.asarray(rng.standard_normal((t_d * 8, 32, 128)) * 0.2, dtype=jnp.bfloat16)
+                inv_p = jnp.asarray(rng.integers(0, t_d * 8, size=(t_d, 8)), dtype=jnp.int32)
+                tw_d = jnp.asarray(rng.uniform(0.05, 0.2, (t_d, 8)), dtype=jnp.bfloat16)
+                smid_d = jnp.asarray(rng.standard_normal((t_d, 8192)) * 0.2, dtype=jnp.float32)
+                wu_s = jnp.asarray(rng.standard_normal((3, 4096, 8192)) * 0.1, dtype=jnp.float8_e4m3fn)
+                wusc = jnp.asarray(rng.uniform(0.05, 0.2, (8192,)), dtype=jnp.float32)
+                pffnw = jnp.asarray(rng.standard_normal((8192,)) * 0.1, dtype=jnp.bfloat16)
+                af = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)), dtype=jnp.float32)
+                bf = jnp.asarray(rng.uniform(0.5, 1.5, (8192,)), dtype=jnp.float32)
+                ninw = jnp.asarray(rng.standard_normal((8192,)) * 0.1, dtype=jnp.bfloat16)
+                d_ref = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    obuf, inv_p, tw_d, smid_d, wu_s[2], wusc, pffnw, af, bf, ninw,
+                    tok_tile=tok_d, zero_spill=zs_flag, fp8_unpool=True, emit_static_fp8_attn_in=True,
+                )
+                d_got = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                    obuf, inv_p, tw_d, smid_d, wu_s, wusc, pffnw, af, bf, ninw,
+                    tok_tile=tok_d, zero_spill=zs_flag, fp8_unpool=True, emit_static_fp8_attn_in=True,
+                    wunpool_layer_idx=lidx,
+                )
+                for ra, ga in zip(d_ref, d_got):
+                    np.testing.assert_array_equal(np.asarray(ra), np.asarray(ga))
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
