@@ -1086,6 +1086,34 @@ def _shared_swa_prefill_budget_cls() -> type:
         ) -> bool:
             # H2D pins both bands. Realize the selected joint budget while their
             # holes can still be compacted, including pending prefill/decode demand.
+            full_tokens, swa_tokens = self._load_back_demand(
+                full_tokens=full_tokens,
+                extend_input_len=extend_input_len,
+                max_new_tokens=max_new_tokens,
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+            return (
+                self.allocator.reclaim_for_prealloc(
+                    self.tree_cache,
+                    KVDemand(
+                        full_tokens=full_tokens,
+                        window_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: swa_tokens},
+                    ),
+                )
+                is None
+            )
+
+        def _load_back_demand(
+            self,
+            *,
+            full_tokens: int,
+            extend_input_len: int,
+            max_new_tokens: int,
+            chunk_limit: int | None,
+            window_host_hit_lengths=None,
+        ) -> Tuple[int, int]:
+            """(FULL, SWA) tokens ``prepare_load_back`` reclaims for."""
             full_tokens = int(self.ceil_paged_tokens(full_tokens + self.total_offset))
             swa_tokens = int(
                 self.ceil_paged_tokens(
@@ -1098,15 +1126,36 @@ def _shared_swa_prefill_budget_cls() -> type:
                     + self.swa_offset
                 )
             )
-            return (
-                self.allocator.reclaim_for_prealloc(
-                    self.tree_cache,
-                    KVDemand(
-                        full_tokens=full_tokens,
-                        window_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: swa_tokens},
-                    ),
-                )
-                is None
+            return full_tokens, swa_tokens
+
+        def load_back_room(
+            self,
+            *,
+            host_load_tokens: int,
+            full_tokens: int,
+            extend_input_len: int,
+            max_new_tokens: int,
+            chunk_limit: int | None,
+            window_host_hit_lengths=None,
+            **_,
+        ) -> Tuple[int, bool]:
+            """What ``prepare_load_back`` with the same budget needs, read only:
+            see ``TpuUnifiedSWATokenToKVPoolAllocator.load_back_room``.
+            ``host_load_tokens`` are the FULL tokens the load itself copies."""
+            full_tokens, swa_tokens = self._load_back_demand(
+                full_tokens=full_tokens,
+                extend_input_len=extend_input_len,
+                max_new_tokens=max_new_tokens,
+                chunk_limit=chunk_limit,
+                window_host_hit_lengths=window_host_hit_lengths,
+            )
+            return self.allocator.load_back_room(
+                full_tokens,
+                swa_tokens,
+                load_full_tokens=host_load_tokens,
+                load_swa_tokens=max(
+                    (window_host_hit_lengths or {}).values(), default=0
+                ),
             )
 
         def _joint_chunk_cap(
@@ -1360,6 +1409,37 @@ class TpuUnifiedSWATokenToKVPoolAllocator(SWATokenToKVPoolAllocator):
             self._page_ids_needed(num_full_pages, num_swa_pages)
             <= self._free_page_count()
         )
+
+    def load_back_room(
+        self,
+        full_tokens: int,
+        swa_tokens: int,
+        *,
+        load_full_tokens: int,
+        load_swa_tokens: int,
+    ) -> Tuple[int, bool]:
+        """For a host load-back whose reclaim (``reclaim_for_prealloc``) asks for
+        ``full_tokens`` and ``swa_tokens`` and whose copy lands in
+        ``load_full_tokens`` and ``load_swa_tokens``: the tokens of shared pages
+        the reclaim needs free, and whether the load would run now without
+        evicting for shared pages and without waiting for a forward (its copy
+        targets must be free pages the KV free fence does not hold). Reads
+        counts only. A draft sidecar short of pages is not counted: its reclaim
+        (``_reclaim_draft_swa_sidecar``) frees window entries, which freeing
+        shared pages does not replace."""
+        ps = self.page_size
+        need = self._page_ids_needed(
+            _cdiv(max(0, int(full_tokens)), ps), _cdiv(max(0, int(swa_tokens)), ps)
+        )
+        load = self._page_ids_needed(
+            _cdiv(max(0, int(load_full_tokens)), ps),
+            _cdiv(max(0, int(load_swa_tokens)), ps),
+        )
+        ready = (
+            need <= self._free_page_count()
+            and load <= self._page_store.unheld_free_pages()
+        )
+        return need * ps, ready
 
     def _demand_tokens(self, demand) -> Tuple[int, int]:
         """(full, swa) tokens of an upstream ``KVDemand``."""

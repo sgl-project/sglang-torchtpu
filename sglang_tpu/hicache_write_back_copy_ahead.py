@@ -63,6 +63,13 @@ window victims early, at the HiCache poll, under these rules:
     formation and, on the P/D prefill, on each pass of the result wait, whose passes
     the ranks leave together (the readiness of the result is MIN-reduced).
 Only the Full pool has a reserve; a window pool's shortfall is evicted as before.
+
+Room demand (``room_demand_tokens``, set by ``prefill_defer_host_loads`` for one
+queued request at a time; 0 otherwise) is a free-ahead target and a window size for
+that one request: while it is set the Full window covers at least the tokens still
+to be freed for it and ``free_ahead`` demotes up to it, under the rules above. The
+victims and their order are those the request's own eviction would have taken; they
+are copied and acknowledged before they leave, where that eviction waits.
 """
 
 from __future__ import annotations
@@ -152,6 +159,10 @@ class WriteBackCopyAhead:
         self.swa_copy_ahead_tokens = swa_copy_ahead_tokens
         # Full-KV tokens kept free on device by demoting acked victims early; 0: off.
         self.free_ahead_tokens = free_ahead_tokens
+        # Full-KV tokens a deferred host load-back needs free on device (pages the
+        # fence holds do not count); 0: none. Set and cleared on batch-formation
+        # passes only, which the ranks make together.
+        self.room_demand_tokens = 0
         # Window copies whose ack was finished; the result-wait poll walks again
         # only when this moved, which is the same pass on every rank.
         self.num_acks_finished = 0
@@ -232,6 +243,11 @@ class WriteBackCopyAhead:
             available -= held.num_pages * cache.page_size
         return available
 
+    def free_target_tokens(self) -> int:
+        """Full-KV tokens ``free_ahead`` keeps free: the reserve, or a deferred host
+        load-back's room when that is larger."""
+        return max(self.free_ahead_tokens, self.room_demand_tokens)
+
     def _ready_to_demote(self, node: UnifiedTreeNode) -> bool:
         """Whether ``node`` can leave the device with no copy and no wait, into pages
         that are free at once."""
@@ -251,17 +267,14 @@ class WriteBackCopyAhead:
 
     def free_ahead(self) -> int:
         """Demote the next eviction victims that are ready, in eviction order, until
-        ``free_ahead_tokens`` are free; the Full tokens demoted. See the module
+        ``free_target_tokens`` are free; the Full tokens demoted. See the module
         docstring for the rules."""
         cache = self._cache
-        if (
-            self.free_ahead_tokens <= 0
-            or cache.disable
-            or cache.cache_controller is None
-        ):
+        target = self.free_target_tokens()
+        if target <= 0 or cache.disable or cache.cache_controller is None:
             return 0
         ct = BASE_COMPONENT_TYPE
-        shortfall = self.free_ahead_tokens - self.free_device_tokens()
+        shortfall = target - self.free_device_tokens()
         if shortfall <= 0:
             return 0
         core: UnifiedTreeCore = cache.tree_core
@@ -305,6 +318,13 @@ class WriteBackCopyAhead:
                 full_cap = self.copy_ahead_tokens - swa_cap
             else:
                 swa_cap = self.swa_copy_ahead_tokens
+        if self.room_demand_tokens > 0:
+            # The victims a deferred host load-back still needs gone are copied
+            # now, whatever the window's size: its eviction would copy them at
+            # once too, and wait.
+            full_cap = max(
+                full_cap, self.room_demand_tokens - self.free_device_tokens()
+            )
         self._prune_acked()
         window: set[int] = set()
         # Copies in flight are locked, so neither walk sees them: subtract them.
@@ -641,7 +661,7 @@ def install(cache_cls: Optional[type] = None) -> None:
         orig_check_hicache_events(self)
         copy_ahead = self._write_back_copy_ahead
         if copy_ahead is not None:
-            if copy_ahead.free_ahead_tokens > 0:
+            if copy_ahead.free_target_tokens() > 0:
                 # After the poll above finished the acks every rank has, and before
                 # the refill, which then covers the victims behind the demoted ones.
                 copy_ahead._walked_in_wait = False
