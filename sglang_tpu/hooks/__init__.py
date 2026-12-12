@@ -59,6 +59,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
+from sglang_tpu.hooks.hyperconnection import eager_gated_residual
 from sglang_tpu.hooks.k3_megakernel import (
     attach_k3_megakernel,
     k3_megakernel_forward,
@@ -162,6 +163,11 @@ HOOKS: list[tuple] = [
         "sglang.srt.mem_cache.kv_cache_configurator.KVCacheConfigurator._build_hybrid_swa_kv_pool",
         inkling2_swa_kv_pool,
         HookType.AROUND,
+    ),
+    (
+        "sglang.srt.layers.hyperconnection.GatedResidual.__init__",
+        eager_gated_residual,
+        HookType.AFTER,
     ),
     (
         "sglang.srt.utils.process.set_gpu_proc_affinity",
