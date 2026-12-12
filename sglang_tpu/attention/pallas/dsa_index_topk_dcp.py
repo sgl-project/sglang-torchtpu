@@ -227,6 +227,26 @@ def merge_dcp_topk_threshold(
     """
     rank = dcp_rank.reshape(())
     dcp_size = all_scores.shape[0]
+    try:
+        from jax.experimental.pallas import tpu as pltpu
+        from sglang_tpu.dsv4.sparsecore_topk import (
+            LANES as _SC_LANES,
+            sparsecore_topk_dcp_merge,
+        )
+        _has_sc = pltpu.get_tpu_info().sparse_core is not None
+    except Exception:
+        _has_sc = False
+    if _has_sc and topk % _SC_LANES == 0:
+        scores_2d = jnp.moveaxis(all_scores, 0, 1).reshape(
+            own_indices.shape[0], dcp_size * topk
+        )
+        return sparsecore_topk_dcp_merge(
+            scores_2d,
+            own_indices,
+            topk,
+            dcp_rank=rank,
+            dcp_size=dcp_size,
+        )
     neg_inf = jnp.int32(BITS_NEG_INF)
     own_valid = own_indices >= 0
     own_keys = _sortable_u32(jnp.where(own_valid, own_scores, neg_inf))
