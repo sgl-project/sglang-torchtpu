@@ -426,38 +426,61 @@ def _gate_group_failure_on_drain(polls, pollers, groups):
     return polls
 
 
+# Poll states in the fixed-size collective that also checks the count; more take a
+# second collective. Arbitrary; a decode's transfer queue holds a few dozen.
+_POLL_REDUCE_CAPACITY = 256
+# Pads the unused slots: larger than any KVPoll, so the MIN leaves it alone.
+_POLL_PAD = torch.iinfo(torch.int32).max
+
+
 def _reduce_status_and_gate_group_failure(polls, pollers, groups):
     """Reduce transfer status before applying the group-wide drain gate."""
     # A single-rank group has nothing to reduce.
     groups = [group for group in groups if dist.get_world_size(group) != 1]
     if groups:
-        _check_poll_count_agreement(len(polls), groups)
-        tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
-        for group in groups:
-            _all_reduce_min_bounded(tensor_to_reduce, group)
-        polls = tensor_to_reduce.tolist()
+        if envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get():
+            polls = _reduce_polls_checking_count(polls, groups)
+        else:
+            tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
+            for group in groups:
+                _all_reduce_min_bounded(tensor_to_reduce, group)
+            polls = tensor_to_reduce.tolist()
     return _gate_group_failure_on_drain(polls, pollers, groups)
 
 
-def _check_poll_count_agreement(count: int, groups: List[dist.ProcessGroup]) -> None:
-    """Fail loudly when ranks poll different numbers of requests.
+def _reduce_polls_checking_count(
+    polls: List[int], groups: List[dist.ProcessGroup]
+) -> List[int]:
+    """MIN-reduce the poll states, raising if ranks poll different counts.
 
     Gloo completes a MIN all_reduce on the rank with the shortest tensor and
-    leaves every longer peer waiting for it indefinitely, so a rank whose
-    queue drifted from its peers by one request turns into a silent partial
-    hang rather than an error.
+    leaves longer peers waiting, so the count rides a tensor of fixed length.
     """
-    if not envs.SGLANG_DISAGGREGATION_POLL_CHECK_COUNT.get():
-        return
-    bounds = torch.tensor([count, -count], dtype=torch.int64, device="cpu")
+    count = len(polls)
+    head = polls[:_POLL_REDUCE_CAPACITY]
+    fused = torch.full(
+        (2 + _POLL_REDUCE_CAPACITY,), _POLL_PAD, dtype=torch.int32, device="cpu"
+    )
+    fused[0], fused[1] = count, -count
+    fused[2 : 2 + len(head)] = torch.tensor(head, dtype=torch.int32, device="cpu")
+    # Every group, before raising: a rank that left early would strand its
+    # peers in a later group's collective.
     for group in groups:
-        _all_reduce_min_bounded(bounds, group)
-    low, high = int(bounds[0]), -int(bounds[1])
+        _all_reduce_min_bounded(fused, group)
+    low, high = int(fused[0]), -int(fused[1])
     if low != high:
         raise RuntimeError(
             f"Transfer-status poll count differs across ranks: this rank polls "
             f"{count} requests, peers poll between {low} and {high}"
         )
+    reduced = fused[2 : 2 + len(head)].tolist()
+    if count <= _POLL_REDUCE_CAPACITY:
+        return reduced
+    # The count agreed, so every rank reduces a tail of the same length.
+    tail = torch.tensor(polls[_POLL_REDUCE_CAPACITY:], dtype=torch.uint8, device="cpu")
+    for group in groups:
+        _all_reduce_min_bounded(tail, group)
+    return reduced + tail.tolist()
 
 
 def kv_layout_signature(kv_args: KVArgs) -> int:
