@@ -286,9 +286,6 @@ def prepare(result, model, target_device):
             "[dsv41] site=%s used=False mode=%s why=%s", SITE, current_mode, why
         )
         return result
-    plan = resolve_index(
-        model.model, build_plan(model.model.config, current_mode=current_mode)
-    )
     from sglang_tpu import twoshot_all_reduce
     from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
 
@@ -298,7 +295,11 @@ def prepare(result, model, target_device):
     # The slab copies each layer's sink row, which the attention backend binds
     # only at its init, after load. Binding is idempotent: the backend's later
     # call keeps these buffers and re-copies the rows in place.
+    # resolve_index's layer gate reads the row too: bind before it.
     bind_local_attn_sinks(model)
+    plan = resolve_index(
+        model.model, build_plan(model.model.config, current_mode=current_mode)
+    )
     built, stacked_bytes = build_buffers(model.model, plan)
     _PLAN[:] = [plan]
     _MODEL[:] = [weakref.ref(model.model)]
