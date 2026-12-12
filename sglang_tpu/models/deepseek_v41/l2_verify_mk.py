@@ -61,6 +61,12 @@ segment, no SWA window plan, and no Engram, decoder stop or loop end inside the
 segment (logged once per segment, rows and reason). Everything
 else keeps the original path. Kernel env flags are read through ``envs`` in
 sglang_tpu, so compile_cache keys them (F-0086).
+
+Expected engagement (SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT, on by default with the
+flag on): ``prepare`` fails the boot when its plan holds no built call of an
+expected segment, and after warmup (``TpuGraphRunner._finish_warmup``) every rank
+fails it when a verify rows bucket left one unfused; both name each missing
+segment and its why. "none" turns the check off.
 """
 
 import logging
@@ -101,6 +107,13 @@ _BUILT: list = []  # (layer ids, slab row layer ids) of every call whose buffers
 # reference; a new segment drops what an aborted forward left behind.
 _STAND_INS: dict = {}
 _LOGGED: set = set()
+# The expected-engagement check (SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT).
+_EXPECT: list = []  # [Expect] once prepare ran with the check on
+_PLAN_WHY: dict = {}  # (first, last) -> why prepare left that segment out
+# Per verify rows bucket the hook saw: segment -> None (engaged) or why not; a
+# segment that missed in any trace of the bucket stays missed.
+_ENGAGED: dict = {}
+_EXITS: dict = {}  # (rows, segment) -> the exit layer its engaged call ran
 
 
 class Plan(msgspec.Struct, frozen=True):
@@ -120,6 +133,15 @@ class Plan(msgspec.Struct, frozen=True):
     # ((segment first, last), exit layer): with index "split", the next index
     # layer whose K-9 seam and qa epilogue the segment's call runs.
     exits: tuple = ()
+
+
+class Expect(NamedTuple):
+    """What the boot must engage: ``segments`` (first, last) pairs, each in every
+    verify rows bucket, or with ``count`` at least that many per bucket."""
+
+    source: str  # the setting the expectation comes from
+    segments: tuple = ()
+    count: int = 0
 
 
 class _Pending(NamedTuple):
@@ -193,14 +215,11 @@ def build_plan(config, *, current_mode: str) -> Plan:
 
     parallel = get_parallel()
     index = prog.parse_index(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX.get())
-    segments = prog.plain_segments(config.num_hidden_layers, index_layers(config))
-    if index != "off":
-        segments = prog.index_segments(segments, index_layers(config))
     return Plan(
         mode=current_mode,
         kernel=_kernel_choice(),
         writer=prog.parse_writer(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER.get()),
-        segments=segments,
+        segments=_design_segments(config, index),
         allowed=prog.parse_segment_filter(
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.get()
         ),
@@ -214,6 +233,14 @@ def build_plan(config, *, current_mode: str) -> Plan:
         index=index,
         index_layers=index_layers(config),
     )
+
+
+def _design_segments(config, index: str) -> tuple:
+    """The plan's segments before resolve_index (its fallbacks)."""
+    segments = prog.plain_segments(config.num_hidden_layers, index_layers(config))
+    if index != "off":
+        segments = prog.index_segments(segments, index_layers(config))
+    return segments
 
 
 def _leads(plan: Plan, segment: tuple) -> bool:
@@ -242,6 +269,7 @@ def resolve_index(model, plan: Plan) -> Plan:
                     prog.segment_name(segment),
                     why,
                 )
+                _PLAN_WHY[(segment[0], segment[-1])] = f"index:{why}"
                 segment = segment[1:]
         segments.append(segment)
     exits = []
@@ -280,11 +308,14 @@ def prepare(result, model, target_device):
     if target_device.type != "tpu" or type(model).__name__ != "DeepseekV4ForCausalLM":
         return result
     current_mode = mode()
+    expect = expectation(model.model)
+    _EXPECT[:] = [] if expect is None else [expect]
     why = _boot_reason(current_mode)
     if why is not None:
         logger.info(
             "[dsv41] site=%s used=False mode=%s why=%s", SITE, current_mode, why
         )
+        check_boot(expect, None, (), boot_why=why)
         return result
     from sglang_tpu import twoshot_all_reduce
     from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
@@ -323,11 +354,180 @@ def prepare(result, model, target_device):
         plan.index,
         ",".join(f"{a}-{b}>{n}" for (a, b), n in plan.exits) or "none",
     )
+    check_boot(expect, plan, built)
     return result
 
 
 def _allowed(plan: Plan, segment: tuple) -> bool:
     return plan.allowed is None or (segment[0], segment[-1]) in plan.allowed
+
+
+# --------------------------------------------------------------------------- #
+# Expected engagement (SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT): a boot whose plan
+# or verify buckets leave out an expected segment fails instead of serving
+# unfused (T-180; T-242 / T-243 booted used=True with an empty plan).
+# --------------------------------------------------------------------------- #
+_EXPECT_ENV = "SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT"
+
+
+def expectation(model) -> Optional[Expect]:
+    """What this boot must engage, or None (_EXPECT "none"). Default: the
+    _SEGMENTS list, else every segment of the plan before resolve_index whose
+    layers the kernel covers (compress ratio 1 or 2, no Engram after the first
+    layer: DSv4.1-Flash's 0-1 is neither)."""
+    value = (tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT.get() or "").strip()
+    if value.lower() == "none":
+        return None
+    if value.isdigit():
+        return Expect(f"{_EXPECT_ENV}={value}", count=int(value))
+    if value:
+        try:
+            pairs = prog.parse_segment_filter(value)
+        except ValueError:
+            raise ValueError(
+                f"{_EXPECT_ENV}={value!r}: expected none, a count, or first-last "
+                "layer ranges such as 2-7,8-13"
+            ) from None
+        return Expect(f"{_EXPECT_ENV}={value}", segments=tuple(sorted(pairs)))
+    allowed = prog.parse_segment_filter(
+        tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.get()
+    )
+    if allowed is not None:
+        return Expect("SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS", tuple(sorted(allowed)))
+    index = prog.parse_index(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX.get())
+    covered = tuple(
+        (s[0], s[-1])
+        for s in _design_segments(model.config, index)
+        if all(model.layers[i].self_attn.compress_ratio in (1, 2) for i in s)
+        and all(model.layers[i].engram is None for i in s[1:])
+    )
+    return Expect("default", covered)
+
+
+def _expect_text(expect: Expect) -> str:
+    if expect.count:
+        return f"{expect.source} (at least {expect.count} per rows bucket)"
+    names = ",".join(prog.segment_name(p) for p in expect.segments)
+    return f"{expect.source}: {names or 'none'}"
+
+
+def _engagement_error(expect: Expect, where: str, misses: list) -> RuntimeError:
+    return RuntimeError(
+        f"L2 verify megakernel: the {where} does not engage the expected segments "
+        f"({_expect_text(expect)}). Missing: "
+        + "; ".join(f"{name} why={why}" for name, why in misses)
+        + f". {_EXPECT_ENV}=none boots without this check."
+    )
+
+
+def _plan_why(plan: Plan, pair: tuple) -> str:
+    """Why prepare's plan holds no built call of the segment ``pair``."""
+    if pair in _PLAN_WHY:
+        return _PLAN_WHY[pair]
+    planned = {(s[0], s[-1]): s for s in plan.segments}
+    if pair not in planned:
+        return f"no_such_segment@index={plan.index}"
+    if not _allowed(plan, planned[pair]):
+        return "not_in_segments_filter"
+    return "not_built"
+
+
+def check_boot(
+    expect: Optional[Expect], plan: Optional[Plan], built, boot_why=None
+) -> None:
+    """At load (every rank): the boot plan holds a built call of each expected
+    segment (with a count: that many), else raise naming each miss."""
+    if expect is None or (not expect.segments and not expect.count):
+        return
+    if plan is None:  # the boot gate refused the megakernel
+        names = [prog.segment_name(p) for p in expect.segments] or ["all"]
+        raise _engagement_error(expect, "boot", [(n, boot_why) for n in names])
+    built = {(s[0], s[-1]) for s in built}
+    if expect.count:
+        if len(built) >= expect.count:
+            return
+        misses = sorted(
+            (prog.segment_name(pair), why) for pair, why in _PLAN_WHY.items()
+        )
+        raise _engagement_error(
+            expect,
+            "boot plan",
+            misses or [("segments", f"built={len(built)}<{expect.count}")],
+        )
+    misses = [
+        (prog.segment_name(pair), _plan_why(plan, pair))
+        for pair in expect.segments
+        if pair not in built
+    ]
+    if misses:
+        raise _engagement_error(expect, "boot plan", misses)
+
+
+def _note_engagement(segment: tuple, rows: int, why, exit_layer) -> None:
+    """The hook's decision for ``segment`` in a verify trace of ``rows`` rows."""
+    bucket = _ENGAGED.setdefault(rows, {})
+    if bucket.get(segment) is None:
+        bucket[segment] = why
+    if why is None and exit_layer is not None:
+        _EXITS[(rows, segment)] = exit_layer
+
+
+def check_engagement() -> None:
+    """After warmup (every rank): each expected segment engaged in every verify
+    rows bucket a warmup trace reached (with a count: that many per bucket).
+    Logs the engaged segments per bucket on one line, then raises on a miss."""
+    if not _EXPECT or not _PLAN:
+        return
+    expect, plan = _EXPECT[0], _PLAN[0]
+    if not expect.segments and not expect.count:
+        return
+    buckets, misses = [], []
+    for rows in sorted(_ENGAGED):
+        decided = {(s[0], s[-1]): why for s, why in _ENGAGED[rows].items()}
+        engaged = sorted(s for s, why in _ENGAGED[rows].items() if why is None)
+        names = ",".join(
+            prog.segment_name(s)
+            + (f">{_EXITS[(rows, s)]}" if (rows, s) in _EXITS else "")
+            for s in engaged
+        )
+        buckets.append(f"{rows}:{names or 'none'}")
+        if expect.count:
+            if len(engaged) < expect.count:
+                misses += [
+                    (f"rows={rows} {prog.segment_name(pair)}", why)
+                    for pair, why in sorted(decided.items())
+                    if why is not None
+                ] or [(f"rows={rows}", f"engaged={len(engaged)}<{expect.count}")]
+            continue
+        for pair in expect.segments:
+            if pair in decided and decided[pair] is None:
+                continue
+            why = decided.get(pair) or _plan_why(plan, pair)
+            if why == "not_built":  # built at load, never reached at these rows
+                why = "not_called"
+            misses.append((f"rows={rows} {prog.segment_name(pair)}", why))
+    if not _ENGAGED:
+        misses.append(("verify", "no_verify_trace_reached_the_hook"))
+    logger.info(
+        "[dsv41] site=%s engaged rows=%s expect=%s missing=%s",
+        SITE,
+        ";".join(buckets) or "none",
+        _expect_text(expect),
+        ",".join(name.replace(" ", ":") for name, _ in misses) or "none",
+    )
+    if misses:
+        raise _engagement_error(expect, "warmup", misses)
+
+
+def after_warmup(result, runner, *_args, **_kwargs):
+    """AFTER TpuGraphRunner._finish_warmup (on every rank, before the server
+    reports ready): check_engagement for the target model's runner."""
+    if type(runner.model).__name__ != "DeepseekV4ForCausalLM":  # the draft's runner
+        return result
+    model = _MODEL[0]() if _MODEL else None
+    if model is not None and runner.model.model is model:
+        check_engagement()
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -393,6 +593,7 @@ def build_buffers(model, plan: Plan) -> tuple:
                 prog.segment_name(segment),
                 why,
             )
+            _PLAN_WHY[(segment[0], segment[-1])] = f"buffers:{why}"
             continue
         units = prog.calls(segment, plan.mode)
         exit_layer = _exit_layer(plan, segment)
@@ -525,6 +726,8 @@ def _log(
     enter: str = "",
     exit_layer: Optional[int] = None,
 ) -> None:
+    if why != "not_verify":
+        _note_engagement(segment, rows, why, exit_layer)
     key = (segment, rows, why, enter, exit_layer)
     if key not in _LOGGED:
         _LOGGED.add(key)
@@ -1324,6 +1527,12 @@ def hook_specs() -> list:
         # The slab copies small weights: rewrite it where the packed mHC
         # buffers are refreshed (online loads, raw updates, weight-check reset).
         *((target, refresh_buffers, HookType.AFTER) for target in REFRESH_TARGETS),
+        # Every verify bucket is traced by now: the expected-engagement check.
+        (
+            "sglang_tpu.graph_runner.tpu_graph_runner.TpuGraphRunner._finish_warmup",
+            after_warmup,
+            HookType.AFTER,
+        ),
     ]
 
 

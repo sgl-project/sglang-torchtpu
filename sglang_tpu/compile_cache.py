@@ -106,6 +106,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # Boot check of which L2 verify megakernel segments engaged.
+        "SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT",
     }
 )
 

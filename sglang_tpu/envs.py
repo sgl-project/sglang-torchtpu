@@ -1479,6 +1479,13 @@ class TpuEnvs:
     # "split": also, a call followed by an index layer without Engram runs that
     # layer's K-9 seam and qa epilogue (the boundary into it) before it returns.
     SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
+    # fails (at load for the boot plan, after warmup for every verify rows bucket,
+    # naming each missing segment and its why). Empty = the _SEGMENTS list, or
+    # without one every segment of the plan whose layers the kernel covers;
+    # "2-7,8-13" = those; "N" = at least N per rows bucket; "none" = no check.
+    # Host-side only (not in the compile-cache key).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT = EnvStr("")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

@@ -123,6 +123,8 @@ class _Isolated(CustomTestCase):
         for table in (l2._STAND_INS, l2._STATICS, l2._SEGMENT_REASON):
             table.clear()
         l2._LOGGED.clear()
+        for table in (l2._EXPECT, l2._PLAN_WHY, l2._ENGAGED, l2._EXITS):
+            table.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -250,8 +252,11 @@ class TestFlagAndGates(_Isolated):
         model = DeepseekV4ForCausalLM(model=Decoder(config=config))
         tpu = SimpleNamespace(type="tpu")
         self.assertIs(l2.prepare("r", SimpleNamespace(), tpu), "r")  # not the target
+        # The expected-engagement check would fail these boots: TestExpectedEngagement.
+        no_check = tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT.override("none")
         with (
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"),
+            no_check,
             mock.patch.object(l2, "_boot_reason", return_value="attn_dp=8"),
             self.assertLogs(l2.logger, logging.INFO) as logs,
         ):
@@ -262,6 +267,7 @@ class TestFlagAndGates(_Isolated):
         with (
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"),
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.override("3-7,21-23"),
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT.override("none"),
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB.override(True),
             mock.patch.object(l2, "_boot_reason", return_value=None),
             mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
@@ -1076,6 +1082,290 @@ class TestIndexPlan(_Isolated):
         self.assertIn((3, 4, 5, 6, 7), plan.segments)
         self.assertIn((8, 9, 10, 11, 12, 13), plan.segments)
         self.assertEqual(plan.exits, (((3, 7), 8),))
+
+
+# --------------------------------------------------------------------------- #
+# Expected engagement in the real load order.
+# --------------------------------------------------------------------------- #
+# T-242 / T-243 (INDEX=split) and A-620's list of T-244 / T-245 (INDEX=off).
+SPLIT_SEGMENTS = "2-7,8-13,14-19,20-23,24-27,28-31,32-35,36-39"
+OFF_SEGMENTS = "3-7,9-13,15-19,21-23,25-27,29-31,33-35,37-39"
+SPLIT_EXITS = "2-7>8,14-19>20,20-23>24,24-27>28,28-31>32,32-35>36"
+
+
+class TestExpectedEngagement(_Isolated):
+    """Design B's boot in serving order: load leaves every attention layer, the
+    index layers included, without its sink row; postprocess_weights runs
+    prepare (boot gate, sinks, plan, buffers); the attention backend's init
+    binds the rows again; warmup traces each verify rows bucket through the
+    hook; TpuGraphRunner._finish_warmup runs the check. T-242 / T-243 booted
+    8b9fad8db8, whose prepare resolved the plan before binding the sinks."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._get_op")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _serving_model():
+        from torch import nn
+
+        from sglang.srt.models.deepseek_v4 import MqaAttentionBase
+
+        decoder = _real_model()
+        for i in INDEX_LAYERS:
+            _materialize_small(decoder.layers[i], i)
+        decoder.layers[1].engram = object()  # DSv4.1-Flash's Engram layers
+        decoder.layers[14].engram = object()
+        attns = []
+        for layer in decoder.layers:
+            attn = object.__new__(MqaAttentionBase)
+            nn.Module.__init__(attn)
+            for name, value in vars(layer.self_attn).items():
+                if name != "attn_mqa":
+                    setattr(attn, name, value)
+            attn.attn_mqa = nn.Module()
+            attn.attn_mqa.scaling = layer.self_attn.attn_mqa.scaling
+            attn.attn_tp_size, attn.attn_tp_rank = 8, 5
+            attn.n_heads, attn.n_local_heads = 64, 8
+            seed = torch.Generator().manual_seed(layer.layer_id)
+            attn.attn_sink = nn.Parameter(torch.randn(64, generator=seed))
+            attn._attn_sink_local = None
+            layer.self_attn = attn
+            attns.append(attn)
+
+        class Decoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.layers, self.attns = decoder.layers, nn.ModuleList(attns)
+                self.config = SimpleNamespace(
+                    num_hidden_layers=40,
+                    kv_source_layer_ids=[2, 8, 14, 20],
+                    index_source_layer_ids=list(INDEX_LAYERS),
+                    num_experts_per_tok=6,
+                )
+
+        class DeepseekV4ForCausalLM(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.model = Decoder()
+
+        return DeepseekV4ForCausalLM()
+
+    @contextlib.contextmanager
+    def _env(self, index, segments="", expect=None, old_order=False, boot_why=None):
+        from sglang_tpu import attn_tp_runtime
+        from sglang_tpu.models.deepseek_v41 import attention_tp
+
+        parallel = SimpleNamespace(tp_size=8, moe_ep_size=4)
+        with contextlib.ExitStack() as stack:
+            for cm in (
+                tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"),
+                tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX.override(index),
+                tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS.override(segments),
+                tpu_envs.SGLANG_TPU_DSV41_ATTN_SINK_ROW.override(True),
+                mock.patch.object(attn_tp_runtime, "dsv41_tp8_layout_enabled", return_value=True),
+                mock.patch.object(l2, "_boot_reason", return_value=boot_why),
+                mock.patch("sglang.srt.runtime_context.get_parallel", return_value=parallel),
+                mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._loop_max_rows", return_value=64),
+                mock.patch("sglang_tpu.twoshot_all_reduce._mesh_rank"),
+                mock.patch("sglang_tpu.twoshot_all_reduce._ensure_rank_tensors"),
+            ):  # fmt: skip
+                stack.enter_context(cm)
+            if expect is not None:
+                stack.enter_context(
+                    tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT.override(expect)
+                )
+            if old_order:
+                # 8b9fad8db8's prepare: resolve_index, then bind, then build_buffers.
+                bind, build = attention_tp.bind_local_attn_sinks, l2.build_buffers
+                stack.enter_context(
+                    mock.patch.object(attention_tp, "bind_local_attn_sinks", lambda m: 0)
+                )
+                stack.enter_context(
+                    mock.patch.object(
+                        l2, "build_buffers", lambda d, p: (bind(model_of[0]), build(d, p))[1]
+                    )
+                )
+            model_of = []
+            yield model_of
+
+    def _boot(
+        self, model, index, segments="", expect=None, old_order=False, boot_why=None
+    ):
+        """postprocess_weights' prepare, then the backend's bind. Returns the logs."""
+        from sglang_tpu.models.deepseek_v41.attention_tp import bind_local_attn_sinks
+
+        with (
+            self._env(index, segments, expect, old_order, boot_why) as model_of,
+            self.assertLogs(l2.logger, logging.INFO) as logs,
+        ):
+            model_of.append(model)
+            try:
+                l2.prepare("r", model, SimpleNamespace(type="tpu"))
+            finally:
+                self.boot_logs = logs.output
+            bind_local_attn_sinks(model)
+        return logs.output
+
+    def _warmup(self, model, rows_buckets=(6, 12, 24), loop_max_rows=64):
+        """The verify buckets' traces through forward_layer at every layer: the
+        hook's own segment lookup and decision with the load-time gates (layer
+        structure, buffers); the TPU-only forward gates pass."""
+        decoder = model.model
+        forward_batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+        )
+
+        def call_reason(plan, segment, state, fb, rows):
+            leads = l2._leads(plan, segment)
+            return (
+                prog.rows_reason(rows, loop_max_rows)
+                or l2._buffer_reason(decoder, segment, index_ok=leads)
+                or l2._buffers_reason(plan, decoder, segment)
+            )
+
+        with (
+            mock.patch.object(l2, "_call_reason", side_effect=call_reason),
+            mock.patch.object(l2, "_exit_of", side_effect=lambda p, s, fb: l2._exit_layer(p, s)),
+            mock.patch.object(l2, "_index_entry", side_effect=lambda la, st, pos, fb: (st.residual, {})),
+            mock.patch.object(l2, "_entry", return_value=("pending_y", {})),
+            mock.patch.object(l2, "_run", return_value="fused"),
+        ):  # fmt: skip
+            for rows in rows_buckets:
+                for layer in decoder.layers:
+                    state = mhc.HcState(torch.zeros(rows, 4, 8), torch.zeros(rows, 4))
+                    l2.forward_layer(
+                        mock.Mock(return_value="unfused"), layer,
+                        positions=None, state=state, input_ids=None,
+                        forward_batch=forward_batch, input_ids_global=None,
+                    )  # fmt: skip
+
+    def _finish_warmup(self, model):
+        runner = SimpleNamespace(model=model)
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            try:
+                self.assertIsNone(l2.after_warmup(None, runner, []))
+            finally:
+                self.warmup_logs = logs.output
+        return logs.output
+
+    def _assert_complete(self, index, segments, exits):
+        model = self._serving_model()
+        logs = self._boot(model, index, segments)
+        plan = l2._PLAN[0]
+        names = segments.split(",")
+        self.assertEqual(
+            [prog.segment_name(s) for s in plan.segments if l2._allowed(plan, s)],
+            names,
+        )
+        self.assertEqual([prog.segment_name(u) for u, _ in l2._BUILT], names)
+        self.assertIn(f"segments={segments} buffers={segments} ", logs[-1])
+        self.assertIn(f"index={index} exits={exits}", logs[-1])
+        self.assertFalse([m for m in logs if "index=False" in m or "buffers=False" in m])
+        self._warmup(model)
+        line = self._finish_warmup(model)[-1]
+        engaged = segments
+        if index == "split":
+            engaged = ",".join(
+                n + (f">{dict(e.split('>') for e in exits.split(','))[n]}" if n in exits else "")
+                for n in names
+            )
+        self.assertIn(
+            f"engaged rows=6:{engaged};12:{engaged};24:{engaged} "
+            f"expect=SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS: {segments} missing=none",
+            line,
+        )
+
+    def test_split_plan_is_complete_in_the_real_load_order(self):
+        self._assert_complete("split", SPLIT_SEGMENTS, SPLIT_EXITS)
+
+    def test_off_plan_is_complete_in_the_real_load_order(self):
+        self._assert_complete("off", OFF_SEGMENTS, "none")
+
+    def test_old_load_order_fails_at_boot_naming_each_segment(self):
+        """8b9fad8db8's order (T-242 / T-243): every index-led segment falls back
+        with why=missing:sink, the plan is empty and the boot fails at load."""
+        with self.assertRaises(RuntimeError) as caught:
+            self._boot(self._serving_model(), "split", SPLIT_SEGMENTS, old_order=True)
+        message = str(caught.exception)
+        self.assertIn("boot plan does not engage", message)
+        for name in SPLIT_SEGMENTS.split(","):
+            self.assertIn(f"{name} why=index:missing:sink", message)
+        self.assertIn("SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT=none", message)
+        # The boot line is still logged first, with the empty plan T-242 showed.
+        self.assertIn("segments= buffers=none", self.boot_logs[-1])
+
+    def test_old_load_order_boots_with_the_check_off(self):
+        logs = self._boot(
+            self._serving_model(), "split", SPLIT_SEGMENTS, expect="none", old_order=True
+        )
+        self.assertIn("segments= buffers=none", logs[-1])
+        self.assertEqual(l2._EXPECT, [])
+
+    def test_a_rows_bucket_that_stays_unfused_fails_after_warmup(self):
+        """The plan is complete, but the 24-row bucket is over the expert loop's
+        rows: every rank fails after warmup, naming each segment at 24 rows."""
+        model = self._serving_model()
+        self._boot(model, "off", OFF_SEGMENTS)
+        self._warmup(model, loop_max_rows=12)
+        with self.assertRaises(RuntimeError) as caught:
+            self._finish_warmup(model)
+        message = str(caught.exception)
+        self.assertIn("warmup does not engage", message)
+        for name in OFF_SEGMENTS.split(","):
+            self.assertIn(f"rows=24 {name} why=rows=24>expert_loop_max_rows=12", message)
+            self.assertNotIn(f"rows=12 {name}", message)
+        self.assertIn(f"engaged rows=6:{OFF_SEGMENTS};12:{OFF_SEGMENTS};24:none", self.warmup_logs[-1])
+
+    def test_expect_list_count_and_default(self):
+        model = self._serving_model()
+        # An explicit list overrides _SEGMENTS: 2-7 is not a segment at INDEX=off.
+        with self.assertRaises(RuntimeError) as caught:
+            self._boot(model, "off", OFF_SEGMENTS, expect="2-7,3-7")
+        self.assertIn("2-7 why=no_such_segment@index=off", str(caught.exception))
+        self.assertNotIn("3-7 why", str(caught.exception))
+        # A count: at least N engaged per bucket.
+        self.setUp()
+        model = self._serving_model()
+        self._boot(model, "off", "3-7,9-13", expect="2")
+        self._warmup(model)
+        self.assertIn("missing=none", self._finish_warmup(model)[-1])
+        self.setUp()
+        with self.assertRaises(RuntimeError) as caught:
+            self._boot(self._serving_model(), "off", "3-7,9-13", expect="3")
+        self.assertIn("built=2<3", str(caught.exception))
+        # Default without _SEGMENTS: every planned segment the kernel covers
+        # (0-1 holds Engram layer 1 after its first layer: never a call).
+        self.setUp()
+        model = self._serving_model()
+        self._boot(model, "split")
+        want = tuple(sorted(prog.parse_segment_filter(SPLIT_SEGMENTS)))
+        self.assertEqual(l2._EXPECT[0], l2.Expect("default", want))
+        with self.assertRaises(ValueError):
+            self._boot(self._serving_model(), "off", expect="3-x")
+
+    def test_boot_gate_refusal_fails_unless_the_check_is_off(self):
+        with self.assertRaises(RuntimeError) as caught:
+            self._boot(self._serving_model(), "off", OFF_SEGMENTS, boot_why="attn_dp=8")
+        self.assertIn("3-7 why=attn_dp=8", str(caught.exception))
+        self.assertEqual(l2._PLAN, [])
+
+    def test_the_draft_runners_warmup_is_not_checked(self):
+        model = self._serving_model()
+        self._boot(model, "off", OFF_SEGMENTS)
+        draft = SimpleNamespace(model=SimpleNamespace(model=object()))
+        self.assertIsNone(l2.after_warmup(None, draft, []))  # no trace yet, no raise
+
+    def test_the_check_runs_after_tpu_graph_runner_warmup(self):
+        with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"):
+            specs = {target: (hook, kind) for target, hook, kind in l2.hook_specs()}
+        target = "sglang_tpu.graph_runner.tpu_graph_runner.TpuGraphRunner._finish_warmup"
+        self.assertIsNotNone(_resolve(target))
+        from sglang.srt.plugins.hook_registry import HookType
+
+        self.assertEqual(specs[target], (l2.after_warmup, HookType.AFTER))
 
 
 # --------------------------------------------------------------------------- #
