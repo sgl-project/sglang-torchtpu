@@ -607,6 +607,18 @@ def _ragged_paged_attention_kernel_loop(
             out_dtype
         )
 
+    def _seq_page_bounds(seq_idx):
+        # First and last page_indices slots of seq_idx: its cdiv(kv_len,
+        # page_size) pages, never past the next row's first slot.
+        start = cdiv(cu_kv_lens_ref[seq_idx], page_size)
+        last = jnp.minimum(
+            start + cdiv(kv_lens_ref[seq_idx], page_size),
+            cdiv(cu_kv_lens_ref[seq_idx + 1], page_size),
+        )
+        # An empty row still needs an index inside the table.
+        last = jnp.maximum(last - 1, start)
+        return start, jnp.minimum(last, num_page_indices - 1)
+
     def _async_copy(src, dst, sem, wait):
         if debug_mode:
             return
@@ -674,7 +686,7 @@ def _ragged_paged_attention_kernel_loop(
         bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, bkv_sz)
         bkv_sz_frm_new = jnp.minimum(bkv_sz - bkv_sz_frm_cache, kv_left_frm_new)
         # sglang-jax: use cu_kv_lens for page_indices offset.
-        start_kv_page_idx = cdiv(cu_kv_lens_ref[seq_idx], page_size)
+        start_kv_page_idx, last_kv_page_idx = _seq_page_bounds(seq_idx)
         page_indices_offset = start_kv_page_idx + kv_p_start
 
         if not wait:
@@ -683,7 +695,9 @@ def _ragged_paged_attention_kernel_loop(
 
             for i in range(bkv_p):
                 sz = jnp.clip(kv_left_frm_cache - i * page_size, 0, page_size)
-                page_idx = jnp.minimum(page_indices_offset + i, num_page_indices - 1)
+                # Pages past the sequence's cached KV copy sz == 0 tokens;
+                # clamp them to its own last page, not the next sequence's.
+                page_idx = jnp.minimum(page_indices_offset + i, last_kv_page_idx)
                 _async_copy(
                     cache_hbm_ref.at[pl.ds(page_indices_ref[page_idx] * page_size, sz)],
                     vmem_ref.at[pl.ds(i * page_size, sz)],
@@ -717,7 +731,7 @@ def _ragged_paged_attention_kernel_loop(
         ignore = offset % page_size
         p_ignore = kv_p_start - bkv_id * bkv_p
         # sglang-jax: use cu_kv_lens for page_indices offset.
-        start_kv_page_idx = cdiv(cu_kv_lens_ref[seq_idx], page_size)
+        start_kv_page_idx, last_kv_page_idx = _seq_page_bounds(seq_idx)
         page_indices_offset = start_kv_page_idx + kv_p_start
 
         cache_hbm_shape = updated_kv_cache_hbm_ref.shape
@@ -728,14 +742,14 @@ def _ragged_paged_attention_kernel_loop(
         def loop_body(i, states):
             update_sz, ignore = states
             sz = jnp.minimum(page_size - ignore, update_sz)
+            # Valid inputs stay in range; the clamp keeps a kv_len that
+            # overruns the reserved slots from writing another sequence's page.
+            page_idx = jnp.minimum(page_indices_offset + i, last_kv_page_idx)
 
             _async_copy(
                 vmem_ref.at[pl.ds((p_ignore + i) * page_size + ignore, sz)],
                 cache_hbm_ref.at[
-                    pl.ds(
-                        page_indices_ref[page_indices_offset + i] * page_size + ignore,
-                        sz,
-                    )
+                    pl.ds(page_indices_ref[page_idx] * page_size + ignore, sz)
                 ],
                 sem,
                 wait,
