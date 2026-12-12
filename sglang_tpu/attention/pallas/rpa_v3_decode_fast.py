@@ -41,6 +41,7 @@ _ENABLE_RG_PG1_REPACK = True
 _ENABLE_RG_PG1_FAST_W118 = True
 _ENABLE_SH_C16K_W119 = True
 _ENABLE_PG1_LEAN_W120 = True
+_ENABLE_SWA_LEAN_W121 = True
 
 
 @dataclass(frozen=True)
@@ -2190,19 +2191,16 @@ def _default_swabatch_thresh(
     return None
 
 
-def _dispatch_swabatch_w_pg(
-    max_re_b,
+def _swabatch_gears(
     *,
     max_ring_pages: int,
     page_size: int,
-    run_fn,
     bypass_gears: bool = False,
     swabatch_thresh: tuple[int, ...] | None = None,
-):
-    """Dispatches active-window page count gears consistently across pre-DMA & compute."""
+) -> list[tuple[int, int]]:
+    """Returns deduplicated ``(thresh_tok, w_pg)`` gears below ``max_ring_pages``."""
     if bypass_gears:
-        run_fn(max_ring_pages)
-        return
+        return []
     gears: list[tuple[int, int]] = []
     seen_pg: set[int] = set()
     thresh_list = (
@@ -2217,6 +2215,70 @@ def _dispatch_swabatch_w_pg(
         elif pg not in seen_pg:
             gears.append((thresh, pg))
             seen_pg.add(pg)
+    return gears
+
+
+def _swa_seq_window_bounds(kv_len, *, page_size: int, eff_sw):
+    """Computes ``(first_key, rel_first, rel_end)`` for a ``dq=1`` sequence."""
+    cache_kv = jnp.maximum(kv_len - 1, 0)
+    if eff_sw is not None:
+        fk = jnp.maximum(cache_kv - (eff_sw - 1), 0)
+        base = (
+            fk & jnp.int32(~(page_size - 1))
+            if _is_pow2(page_size)
+            else _pow2_div(fk, page_size) * page_size
+        )
+        return fk, fk - base, cache_kv - base
+    return jnp.int32(0), jnp.int32(0), cache_kv
+
+
+def _scan_swa_max_re_early(
+    n_active,
+    *,
+    max_thresh: int,
+    kv_lens_ref,
+    cu_q_lens_ref,
+    page_size: int,
+    eff_sw,
+):
+    """Scans active sequences for max relative window end, exiting once ``> max_thresh``."""
+    def _cond(st):
+        s_i, mx_re, _ = st
+        return (s_i < n_active) & (mx_re <= max_thresh)
+
+    def _body(st):
+        s_i, mx_re, q_prev = st
+        q_next = cu_q_lens_ref[s_i + 1]
+        kvl = kv_lens_ref[s_i]
+        act_i = ((q_next - q_prev) > 0) & (kvl > 0)
+        _, _, re_i = _swa_seq_window_bounds(kvl, page_size=page_size, eff_sw=eff_sw)
+        mx_re = jnp.where(act_i, jnp.maximum(mx_re, re_i), mx_re)
+        return (s_i + 1, mx_re, q_next)
+
+    _, max_re_b, _ = lax.while_loop(
+        _cond,
+        _body,
+        (jnp.int32(0), jnp.int32(0), cu_q_lens_ref[0]),
+    )
+    return max_re_b
+
+
+def _dispatch_swabatch_w_pg(
+    max_re_b,
+    *,
+    max_ring_pages: int,
+    page_size: int,
+    run_fn,
+    bypass_gears: bool = False,
+    swabatch_thresh: tuple[int, ...] | None = None,
+):
+    """Dispatches active-window page count gears consistently across pre-DMA & compute."""
+    gears = _swabatch_gears(
+        max_ring_pages=max_ring_pages,
+        page_size=page_size,
+        bypass_gears=bypass_gears,
+        swabatch_thresh=swabatch_thresh,
+    )
     if not gears:
         run_fn(max_ring_pages)
         return
@@ -2393,29 +2455,62 @@ def _start_swabatch_group_dmas(
 
     # 0cap: precompute sequence metadata once outside lax.cond; branch once per group on alt_source.
     seq_meta = []
-    for sub in range(group_sz):
-        seq = group_sz * g_idx + sub
-        _, act, _, _, _, npg, pb = _rpad_seq_info(
-            seq,
-            kv_lens_ref=kv_lens_ref,
-            page_indices_ref=page_indices_ref,
-            cu_q_lens_ref=cu_q_lens_ref,
-            cu_kv_lens_ref=cu_kv_lens_ref,
-            num_page_indices=num_page_indices,
-            page_size=page_size,
-            sliding_window=sliding_window,
-            dq=1,
-            swa_compact_w_pg=swa_compact_w_pg,
-        )
-        seq_meta.append(((seq < n_active) & act, npg, pb))
+    if _ENABLE_SWA_LEAN_W121 and (kv_lens_ref.shape[0] >= 128):
+        base_seq = group_sz * g_idx
+        q_prev = cu_q_lens_ref[base_seq]
+        for sub in range(group_sz):
+            seq = base_seq + sub
+            q_next = cu_q_lens_ref[seq + 1]
+            kv_len = kv_lens_ref[seq]
+            act = ((q_next - q_prev) > 0) & (kv_len > 0)
+            q_prev = q_next
+            fk, _, re_s = _swa_seq_window_bounds(
+                kv_len, page_size=page_size, eff_sw=sliding_window
+            )
+            npg = _pow2_cdiv(re_s, page_size)
+            if swa_compact_w_pg is not None:
+                pb = jnp.int32(seq) * jnp.int32(swa_compact_w_pg)
+            else:
+                pb = _pow2_cdiv(cu_kv_lens_ref[seq], page_size) + (
+                    _pow2_div(fk, page_size) if sliding_window is not None else jnp.int32(0)
+                )
+            seq_meta.append(((seq < n_active) & act, npg, pb))
+    else:
+        for sub in range(group_sz):
+            seq = group_sz * g_idx + sub
+            _, act, _, _, _, npg, pb = _rpad_seq_info(
+                seq,
+                kv_lens_ref=kv_lens_ref,
+                page_indices_ref=page_indices_ref,
+                cu_q_lens_ref=cu_q_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                num_page_indices=num_page_indices,
+                page_size=page_size,
+                sliding_window=sliding_window,
+                dq=1,
+                swa_compact_w_pg=swa_compact_w_pg,
+            )
+            seq_meta.append(((seq < n_active) & act, npg, pb))
 
     def _issue_dmas(kv_hbm, pg_ref, max_pg_idx: int, off_base=0, slot_off=0) -> None:
         n_phys = kv_hbm.shape[0]
+        _swa_compact_fast = bool(
+            _ENABLE_SWA_LEAN_W121
+            and (swa_compact_w_pg is not None)
+            and (alt_source is None)
+            and (w_pg <= swa_compact_w_pg)
+            and isinstance(off_base, int)
+            and (off_base == 0)
+            and isinstance(slot_off, int)
+            and (slot_off == 0)
+            and (max_pg_idx >= w_pg - 1)
+        )
         safe_pg = jnp.clip(pg_ref[slot_off + max_pg_idx], 0, n_phys - 1)
         sub_info = []
+        pb_lim = (max_pg_idx - (w_pg - 1)) if _swa_compact_fast else max_pg_idx
         for act_seq, npg, pb in seq_meta:
             pb_safe = slot_off + jnp.where(
-                act_seq, jnp.clip(pb - off_base, 0, max_pg_idx), jnp.int32(0)
+                act_seq, jnp.clip(pb - off_base, 0, pb_lim), jnp.int32(0)
             )
             pg0 = jnp.clip(pg_ref[pb_safe], 0, n_phys - 1)
             safe_pg = jnp.where(act_seq, pg0, safe_pg)
@@ -2423,12 +2518,19 @@ def _start_swabatch_group_dmas(
         for sub, (act_seq, npg, pb_safe, pg0) in enumerate(sub_info):
             sub_fallback = jnp.where(act_seq, pg0, safe_pg)
             for p_i in range(w_pg):
-                pg_idx = jnp.clip(pb_safe + p_i, slot_off, slot_off + max_pg_idx)
-                pg = jnp.where(
-                    act_seq & (p_i < npg),
-                    jnp.clip(pg_ref[pg_idx], 0, n_phys - 1),
-                    sub_fallback,
-                )
+                if _ENABLE_SWA_LEAN_W121 and (p_i == 0):
+                    pg = sub_fallback
+                else:
+                    pg_idx = (
+                        (pb_safe + p_i)
+                        if _swa_compact_fast
+                        else jnp.clip(pb_safe + p_i, slot_off, slot_off + max_pg_idx)
+                    )
+                    pg = jnp.where(
+                        act_seq & (p_i < npg),
+                        jnp.clip(pg_ref[pg_idx], 0, n_phys - 1),
+                        sub_fallback,
+                    )
                 pltpu.make_async_copy(
                     kv_hbm.at[pl.ds(pg, 1)],
                     bkv_vmem_ref.at[slot, pl.ds(sub * w_pg + p_i, 1)],
@@ -2562,52 +2664,88 @@ def prepare_and_start_rpad_dmas(
         )
 
     if cfg.loop_kind == "swabatch":
-        def _scan_swa_b(s_i, acc):
-            mx_re, mn_pg, all_a = acc
-            _, act_i, kvl_i, rf_i, re_i, npg_i, _ = _seq_info(s_i)
-            if duo_sink_tok > 0:
-                _, _, _, _, npg_i = _duo_seq_layout(
-                    kvl_i,
-                    rf_i,
-                    re_i,
-                    npg_i,
-                    act_i,
-                    w_pg=cfg.max_ring_pages,
-                    duo_sink_tokens=duo_sink_tok,
-                    page_size=page_size,
-                )
-            return (
-                jnp.where(act_i, jnp.maximum(mx_re, re_i), mx_re),
-                jnp.where(act_i, jnp.minimum(mn_pg, npg_i), mn_pg),
-                all_a & act_i,
-            )
-
-        max_re_b, min_pg_b, all_act_b = lax.fori_loop(
-            0,
-            n_active,
-            _scan_swa_b,
-            (jnp.int32(0), jnp.int32(cfg.max_ring_pages), jnp.bool_(True)),
+        eff_b_tokens = max_num_seqs if b_tokens is None else int(b_tokens)
+        can_grp_pre = _resolve_swabatch_group_flag(
+            use_grp_vec,
+            cfg=cfg,
+            one_block_per_seq=one_block_per_seq,
+            decode_query_size=decode_query_size,
+            kv_pack_dense2=kv_pack_dense2,
+            probe=probe,
+            b_tokens=eff_b_tokens,
+            max_num_seqs=max_num_seqs,
+            bkv_slot_pages=bkv_vmem_ref.shape[1],
+            has_init_sv=(
+                True
+                if (use_grp_vec is None and init_sv_vmem_ref is None)
+                else (init_sv_vmem_ref is not None)
+            ),
         )
+        eff_swabatch_thresh = _default_swabatch_thresh(
+            max_ring_pages=cfg.max_ring_pages,
+            page_size=page_size,
+            max_num_seqs=max_num_seqs,
+            interpret_mode=interpret_mode,
+            swabatch_thresh=swabatch_thresh,
+        )
+        _pre_early_scan = bool(
+            _ENABLE_SWA_LEAN_W121
+            and (max_num_seqs >= 128)
+            and can_grp_pre
+            and (use_grp_vec is True or init_sv_vmem_ref is not None)
+            and (not cfg.u4_flat)
+            and (duo_sink_tok == 0)
+            and (probe != "dense_kv")
+        )
+        if _pre_early_scan:
+            _pre_gears = _swabatch_gears(
+                max_ring_pages=cfg.max_ring_pages,
+                page_size=page_size,
+                bypass_gears=False,
+                swabatch_thresh=eff_swabatch_thresh,
+            )
+            if not _pre_gears:
+                max_re_b = jnp.int32(cfg.max_ring_pages * page_size)
+            else:
+                max_re_b = _scan_swa_max_re_early(
+                    n_active,
+                    max_thresh=_pre_gears[-1][0],
+                    kv_lens_ref=kv_lens_ref,
+                    cu_q_lens_ref=cu_q_lens_ref,
+                    page_size=page_size,
+                    eff_sw=eff_sw,
+                )
+            min_pg_b, all_act_b = jnp.int32(0), jnp.bool_(False)
+        else:
+            def _scan_swa_b(s_i, acc):
+                mx_re, mn_pg, all_a = acc
+                _, act_i, kvl_i, rf_i, re_i, npg_i, _ = _seq_info(s_i)
+                if duo_sink_tok > 0:
+                    _, _, _, _, npg_i = _duo_seq_layout(
+                        kvl_i,
+                        rf_i,
+                        re_i,
+                        npg_i,
+                        act_i,
+                        w_pg=cfg.max_ring_pages,
+                        duo_sink_tokens=duo_sink_tok,
+                        page_size=page_size,
+                    )
+                return (
+                    jnp.where(act_i, jnp.maximum(mx_re, re_i), mx_re),
+                    jnp.where(act_i, jnp.minimum(mn_pg, npg_i), mn_pg),
+                    all_a & act_i,
+                )
+
+            max_re_b, min_pg_b, all_act_b = lax.fori_loop(
+                0,
+                n_active,
+                _scan_swa_b,
+                (jnp.int32(0), jnp.int32(cfg.max_ring_pages), jnp.bool_(True)),
+            )
 
         def _prep_swa(w_pg: int):
             grp_sz = cfg.swabatch_group_size
-            eff_b_tokens = max_num_seqs if b_tokens is None else int(b_tokens)
-            can_grp_pre = _resolve_swabatch_group_flag(
-                use_grp_vec,
-                cfg=cfg,
-                one_block_per_seq=one_block_per_seq,
-                decode_query_size=decode_query_size,
-                kv_pack_dense2=kv_pack_dense2,
-                probe=probe,
-                b_tokens=eff_b_tokens,
-                max_num_seqs=max_num_seqs,
-                bkv_slot_pages=bkv_vmem_ref.shape[1],
-                has_init_sv=(
-                    True
-                    if (use_grp_vec is None and init_sv_vmem_ref is None)
-                    else (init_sv_vmem_ref is not None)
-                ),
-            )
 
             def _prep_single():
                 if not cfg.lazy_slot_zero:
@@ -2654,39 +2792,40 @@ def prepare_and_start_rpad_dmas(
 
             if can_grp_pre:
                 n_grp = (n_active + grp_sz - 1) // grp_sz
-                for g_init in range(cfg.num_slots - 1):
-                    @pl.when(g_init < n_grp)
-                    def _(gi=g_init):
-                        _start_swabatch_group_dmas(
-                            gi,
-                            gi,
-                            w_pg,
-                            group_sz=grp_sz,
-                            n_active=n_active,
-                            kv_cache_hbm_ref=kv_cache_hbm_ref,
-                            bkv_vmem_ref=bkv_vmem_ref,
-                            bkv_sems=bkv_sems,
-                            kv_lens_ref=kv_lens_ref,
-                            page_indices_ref=page_indices_ref,
-                            cu_q_lens_ref=cu_q_lens_ref,
-                            cu_kv_lens_ref=cu_kv_lens_ref,
-                            num_page_indices=num_page_indices,
-                            page_size=page_size,
-                            sliding_window=eff_sw,
-                            duo_sink_tokens=duo_sink_tok,
-                            alt_source=alt_source,
-                            swa_compact_w_pg=swa_compact_w_pg,
-                        )
+
+                def _start_pre_grp(gi):
+                    _start_swabatch_group_dmas(
+                        gi,
+                        gi,
+                        w_pg,
+                        group_sz=grp_sz,
+                        n_active=n_active,
+                        kv_cache_hbm_ref=kv_cache_hbm_ref,
+                        bkv_vmem_ref=bkv_vmem_ref,
+                        bkv_sems=bkv_sems,
+                        kv_lens_ref=kv_lens_ref,
+                        page_indices_ref=page_indices_ref,
+                        cu_q_lens_ref=cu_q_lens_ref,
+                        cu_kv_lens_ref=cu_kv_lens_ref,
+                        num_page_indices=num_page_indices,
+                        page_size=page_size,
+                        sliding_window=eff_sw,
+                        duo_sink_tokens=duo_sink_tok,
+                        alt_source=alt_source,
+                        swa_compact_w_pg=swa_compact_w_pg,
+                    )
+
+                if _ENABLE_SWA_LEAN_W121:
+                    @pl.loop(0, jnp.minimum(n_grp, cfg.num_slots - 1))
+                    def _pre_swa_init_lp(gi):
+                        _start_pre_grp(gi)
+                else:
+                    for g_init in range(cfg.num_slots - 1):
+                        @pl.when(g_init < n_grp)
+                        def _(gi=g_init):
+                            _start_pre_grp(gi)
             else:
                 _prep_single()
-
-        eff_swabatch_thresh = _default_swabatch_thresh(
-            max_ring_pages=cfg.max_ring_pages,
-            page_size=page_size,
-            max_num_seqs=max_num_seqs,
-            interpret_mode=interpret_mode,
-            swabatch_thresh=swabatch_thresh,
-        )
         _dispatch_swabatch_w_pg(
             max_re_b,
             max_ring_pages=cfg.max_ring_pages,
@@ -7504,19 +7643,27 @@ def _run_rpad_vmem_core(
                             _sd_mode=True,
                         )
             else:
-                for st_init in range(ahead_rg):
-                    @pl.when(st_init < total_grp_steps)
-                    def _(si=st_init):
-                        om = meta_base_off + 2 * si
-                        gb = written_cnt_smem_ref[om + 0]
-                        _start_grp_dmas(
-                            gb >> 16,
-                            gb & jnp.int32(0xFFFF),
-                            si,
-                            written_cnt_smem_ref[om + 1],
-                            st_idx=si,
-                            _sd_mode=False,
-                        )
+                def _issue_rg_init(si):
+                    om = meta_base_off + 2 * si
+                    gb = written_cnt_smem_ref[om + 0]
+                    _start_grp_dmas(
+                        gb >> 16,
+                        gb & jnp.int32(0xFFFF),
+                        si,
+                        written_cnt_smem_ref[om + 1],
+                        st_idx=si,
+                        _sd_mode=False,
+                    )
+
+                if _ENABLE_SWA_LEAN_W121:
+                    @pl.loop(0, jnp.minimum(total_grp_steps, ahead_rg))
+                    def _init_rg_lp(si):
+                        _issue_rg_init(si)
+                else:
+                    for st_init in range(ahead_rg):
+                        @pl.when(st_init < total_grp_steps)
+                        def _(si=st_init):
+                            _issue_rg_init(si)
             _exec_fn = _make_exec_grp_ring(_sd_mode)
             if _use_reg_carry:
                 _q_zero_sh = (
@@ -11642,11 +11789,16 @@ def _run_rpad_vmem_core(
                                 pg_slot=nxt_st & 1,
                             )
 
-                for st_init in range(ahead_sh):
-
-                    @pl.when(st_init < total_priv_steps)
-                    def _(si=st_init):
+                if _ENABLE_SWA_LEAN_W121:
+                    @pl.loop(0, jnp.minimum(total_priv_steps, ahead_sh))
+                    def _init_priv_lp(si):
                         _issue_priv_step(si, si)
+                else:
+                    for st_init in range(ahead_sh):
+
+                        @pl.when(st_init < total_priv_steps)
+                        def _(si=st_init):
+                            _issue_priv_step(si, si)
 
                 def _exec_priv(st_i, slot, fut_slot):
                     fut_st = st_i + ahead_sh
@@ -12023,15 +12175,50 @@ def _run_rpad_vmem_core(
                 all_a & act_i,
             )
 
+        eff_swabatch_thresh = _default_swabatch_thresh(
+            max_ring_pages=max_ring_pages,
+            page_size=page_size,
+            max_num_seqs=max_num_seqs,
+            interpret_mode=interpret_mode,
+            swabatch_thresh=swabatch_thresh,
+        )
         if prestarted_bkv_state is not None:
             if len(prestarted_bkv_state) != 3:
                 raise ValueError("prestarted_bkv_state must be a 3-tuple for swabatch")
             max_re_b, min_pg_b, all_act_b = prestarted_bkv_state
             bkv_prestarted = not cfg.u4_flat
         else:
-            max_re_b, min_pg_b, all_act_b = lax.fori_loop(
-                0, n_active, _scan_swa_b, (jnp.int32(0), jnp.int32(max_ring_pages), jnp.bool_(True))
+            _core_early_scan = bool(
+                _ENABLE_SWA_LEAN_W121
+                and (max_num_seqs >= 128)
+                and can_grp_vec
+                and (not cfg.u4_flat)
+                and (duo_sink_tok == 0)
+                and (probe != "dense_kv")
             )
+            if _core_early_scan:
+                _core_gears = _swabatch_gears(
+                    max_ring_pages=max_ring_pages,
+                    page_size=page_size,
+                    bypass_gears=False,
+                    swabatch_thresh=eff_swabatch_thresh,
+                )
+                if not _core_gears:
+                    max_re_b = jnp.int32(max_ring_pages * page_size)
+                else:
+                    max_re_b = _scan_swa_max_re_early(
+                        n_active,
+                        max_thresh=_core_gears[-1][0],
+                        kv_lens_ref=kv_lens_ref,
+                        cu_q_lens_ref=cu_q_lens_ref,
+                        page_size=page_size,
+                        eff_sw=eff_sw,
+                    )
+                min_pg_b, all_act_b = jnp.int32(0), jnp.bool_(False)
+            else:
+                max_re_b, min_pg_b, all_act_b = lax.fori_loop(
+                    0, n_active, _scan_swa_b, (jnp.int32(0), jnp.int32(max_ring_pages), jnp.bool_(True))
+                )
             bkv_prestarted = False
         hoist_done_pre_wpg = bkv_prestarted and use_hoist_kv
         if hoist_done_pre_wpg:
@@ -12375,10 +12562,15 @@ def _run_rpad_vmem_core(
                             _prefetch_pg_window(nxt_g & 1, pb0_n, span_n)
 
                 if not bkv_prestarted:
-                    for g_init in range(ahead_g):
-                        @pl.when(g_init < n_grp)
-                        def _(gi=g_init):
+                    if _ENABLE_SWA_LEAN_W121:
+                        @pl.loop(0, jnp.minimum(n_grp, ahead_g))
+                        def _swa_init_lp(gi):
                             _issue_swa_grp(gi, gi)
+                    else:
+                        for g_init in range(ahead_g):
+                            @pl.when(g_init < n_grp)
+                            def _(gi=g_init):
+                                _issue_swa_grp(gi, gi)
                 if not hoist_done_pre_wpg:
                     precompute_hoisted_new_kv()
 
@@ -12475,7 +12667,30 @@ def _run_rpad_vmem_core(
 
                     rf_list, re_list, sk_list, act_list = [], [], [], []
                     duo_spg_c = cdiv(duo_sink_tok, page_size) if duo_sink_tok > 0 else 0
-                    for sub in range(grp_sz):
+                    _grp_lean_meta = bool(
+                        _ENABLE_SWA_LEAN_W121
+                        and (max_num_seqs >= 128)
+                        and skip_kv_write
+                        and cfg.lazy_slot_zero
+                        and (duo_sink_tok == 0)
+                        and (probe != "dense_kv")
+                    )
+                    if _grp_lean_meta:
+                        base_seq_g = grp_sz * g_i
+                        q_prev_g = cu_q_lens_ref[base_seq_g]
+                        for sub in range(grp_sz):
+                            seq = base_seq_g + sub
+                            q_next_g = cu_q_lens_ref[seq + 1]
+                            kvl = kv_lens_ref[seq]
+                            act = (seq < n_active) & ((q_next_g - q_prev_g) > 0) & (kvl > 0)
+                            q_prev_g = q_next_g
+                            _, rf_raw, re_raw = _swa_seq_window_bounds(
+                                kvl, page_size=page_size, eff_sw=eff_sw
+                            )
+                            rf_list.append(jnp.where(act, rf_raw, jnp.int32(0)))
+                            re_list.append(jnp.where(act, re_raw, jnp.int32(0)))
+                            act_list.append(act)
+                    for sub in (() if _grp_lean_meta else range(grp_sz)):
                         seq = grp_sz * g_i + sub
                         q_r, act_raw, kvl, rf, re_raw, npg_raw, _ = seq_info(seq)
                         act = (seq < n_active) & act_raw
@@ -12888,13 +13103,6 @@ def _run_rpad_vmem_core(
             else:
                 _run_swa_single()
 
-        eff_swabatch_thresh = _default_swabatch_thresh(
-            max_ring_pages=max_ring_pages,
-            page_size=page_size,
-            max_num_seqs=max_num_seqs,
-            interpret_mode=interpret_mode,
-            swabatch_thresh=swabatch_thresh,
-        )
         _dispatch_swabatch_w_pg(
             max_re_b,
             max_ring_pages=max_ring_pages,
