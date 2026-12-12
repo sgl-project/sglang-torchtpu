@@ -168,17 +168,20 @@ class TpuEnvs:
     # split them 16 ways, so there a refused kernel fails startup. The launch
     # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
     SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
-    # H3 megakernel: rows a device the packed sequence pads to when a request
-    # fits them (a multiple of 128). Unset: the kernel's padded_rows rule. With
-    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices runs
-    # the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
+    # H3 megakernel: rows a device the packed sequence pads to, one count or
+    # several separated by commas (multiples of 128), e.g. "4224,4864": a
+    # request pads to the fewest listed rows it fits, one program each, so a
+    # smaller canvas does not run a larger one's padding. A request no count
+    # holds pads by the kernel's padded_rows rule; unset: that rule for all.
+    # With SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices
+    # runs the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
     # (minimax_h3/megakernel/op.py STRUCTURED_TILINGS).
-    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvInt(None)
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvTuple(())
     # H3 megakernel: shape the kernel's loops from each request's live length
     # on the host (kernel.stack static_structure): the narrowed last query tile
     # and cut key tile, and with no query tile of padding the dense walk. One
     # program serves every live length of a loop structure, at the row counts
-    # it was checked at (minimax_h3/megakernel/op.py STRUCTURED_SHAPES); other row
+    # it was timed at (minimax_h3/megakernel/op.py structured_tiling); other row
     # counts keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
     # padded_rows gives 18,944 (512-row query tiles) and drops the phase C
     # down-weight prefetch at 4 devices (VMEM headroom at 9,600 rows). Unset:
@@ -205,8 +208,8 @@ class TpuEnvs:
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN = EnvBool(True)
     # H3 megakernel: the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE) always take the kernel
-    # levers that keep the bits, each at the row counts minimax_h3/megakernel/op.py
-    # LEVER_SHAPES lists (minimax_h3/megakernel/hook.py DEFAULT_LEVERS). The key
+    # levers that keep the bits (minimax_h3/megakernel/hook.py DEFAULT_LEVERS),
+    # each where minimax_h3/megakernel/op.py lever_applies to the call. The key
     # grouping goes with the tiling, so it is a choice: at most one of
     # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
     # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
@@ -226,13 +229,20 @@ class TpuEnvs:
     # max: rounding moves with them (a failed step still recomputes with the
     # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # H3 megakernel, MiniMax-H3-Image servers only (a video server warns and
+    # ignores it): phase B query tiles of 2, 4 or 8 devices' rows when a
+    # request's rows a device are few (1K and 2K: 2,560 for 640 a device; 4K's
+    # 2,304 stay one device's). Changes rounding, and so the image of a seed.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES = EnvBool(False)
     # H3 megakernel tiling of the static-structure calls (with
     # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
     # call's own tiling (minimax_h3/megakernel/op.py structured_tiling), name=value
     # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
     # block_kv_compute=1024+block_kv_compute_online=512". Fields in op.py
     # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
-    # change rounding; a tiling over VMEM fails at compile. Unset: none.
+    # change rounding. Row counts where they change the timed query tiles or
+    # would be over VMEM keep their own tiling (op.py structured_tiling; the
+    # startup line lists them). Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
     # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
     # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.

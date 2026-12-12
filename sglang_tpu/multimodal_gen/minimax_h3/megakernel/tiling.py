@@ -34,13 +34,18 @@ class Tiling:
     what it cuts, so a shape needs only 128-row granularity.
 
     Attributes:
-      qkv_rows: Token rows phase A holds; QKV weights stream once per tile.
+      qkv_rows: Token rows phase A holds; QKV weights stream once per tile
+        (``fit`` passes over a 704-row tile that would not fit VMEM).
       mlp_rows: Token rows phase C holds; its weights stream once per tile.
       block_q: Query rows per attention tile.
       split_q_tiles: Also allow query tiles that cross a device boundary at
         their middle (a multiple of 256 that divides all rows, whose half
         divides a device's rows), e.g. 3840 at 9600 rows a device: each
         output tile then goes out as two halves.
+      span_q_tiles: Also allow query tiles of several devices' whole rows: the
+        largest multiple of a device's rows under ``block_q`` whose count of
+        devices divides the devices (e.g. 2,560 at 640 rows a device on 8);
+        each output tile then goes out in one piece a device.
       block_kv: Key rows per attention DMA step (see ``kv_divisor``).
       key_tile: Key rows per attention DMA step whatever the rows (a multiple
         of 16), in place of ``block_kv``'s divisor (0): ``stack``'s dense walk
@@ -60,6 +65,7 @@ class Tiling:
     mlp_rows: int = 512
     block_q: int = 4096
     split_q_tiles: bool = False
+    span_q_tiles: bool = False
     block_kv: int = 2560
     key_tile: int = 0
     block_kv_compute: int = 2048
@@ -100,6 +106,12 @@ class Tiling:
             )
         qkv = divisor(rows, self.qkv_rows, 16)
         mlp = divisor(rows, self.mlp_rows, 16)
+        chunk = divisor(math.gcd(qkv, mlp), self.chunk_rows, 16)
+        if qkv >= 704 and chunk > 16 and self.stage_slots > 22:
+            # 24 staging slots of a 704-row tile do not fit 64 MiB of scoped
+            # VMEM over 32-row (64.2) or 64-row chunks (65.1); 16-row ones do.
+            # 22 slots would, 1.5-4.6% slower than the smaller tile.
+            qkv = divisor(rows, min(self.qkv_rows, 640), 16)
         block_q = divisor(rows, self.block_q, 128)
         if self.split_q_tiles:
             # 256-row multiples whose halves are whole 128-row tiles.
@@ -109,6 +121,13 @@ class Tiling:
                 if (rows * devices) % b == 0 and rows % (b // 2) == 0
             ]
             block_q = max([block_q] + halves)
+        if self.span_q_tiles:
+            spans = [
+                rows * count
+                for count in range(2, devices + 1)
+                if devices % count == 0 and rows * count <= self.block_q
+            ]
+            block_q = max([block_q] + spans)
         return dataclasses.replace(
             self,
             qkv_rows=qkv,

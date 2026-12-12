@@ -39,6 +39,12 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (  # noqa: E402
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTConfig,
 )
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3 import (
+    MiniMaxH3PipelineConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+    MiniMaxH3ImagePipelineConfig,
+)
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     maybe_init_distributed_environment_and_model_parallel,
     model_parallel_is_initialized,
@@ -155,7 +161,7 @@ _SPEC_TEXT_TOKENS = {
 # 1344x768, 124 frames at 24 fps: 37 latent frames of 48x84, 207 audio frames.
 _SPEC_SHAPE = dict(latent_t=37, latent_h=48, latent_w=84, audio_t=207)
 # The static-structure option's row counts: (devices, rows a device,
-# SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS), as op.STRUCTURED_SHAPES.
+# SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS), of op.structured_rows.
 _STRUCTURED = (
     (16, 2432, 2432),
     (8, 4992, None),
@@ -817,7 +823,7 @@ def _flags(
     the tiling bounds, vouching, rows a device and sharded AdaLN projections."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
-    assert set(levers) <= set(op.LEVER_SHAPES), levers
+    assert set(levers) <= op.LEVERS, levers
     values = {
         "STATIC_STRUCTURE": structured,
         "TILING": tiling or None,
@@ -1045,7 +1051,7 @@ class TestMegakernelRefusals(CustomTestCase):
                 hook.unsupported_reason(self.model, options),
             )
             self.assertIsNone(
-                hook.unsupported_reason(self.model, hook.Options(rows=4096))
+                hook.unsupported_reason(self.model, hook.Options(rows=(4096,)))
             )
 
     @_needs(_HAS_JAX, "JAX (op.parse_tiling)")
@@ -1091,7 +1097,7 @@ class TestMegakernelRefusals(CustomTestCase):
         with _flags(both, vouch=True):
             self.assertEqual(hook.read_options().levers, both)
 
-    @_needs(_HAS_JAX, "JAX (op.LEVER_SHAPES)")
+    @_needs(_HAS_JAX, "JAX (op.LEVERS)")
     def test_structured_options_take_every_lever_that_keeps_the_bits(self):
         # Every kernel lever is a default (it keeps the bits) or one of the
         # three flags: the key grouping, which goes with the tiling, and
@@ -1102,7 +1108,7 @@ class TestMegakernelRefusals(CustomTestCase):
 
         flagged = set(hook._LEVER_FLAGS)
         self.assertEqual(flagged, {"wide_kv", "wide_kv_online", "sum_vouch"})
-        self.assertEqual(hook.DEFAULT_LEVERS | flagged, set(op.LEVER_SHAPES))
+        self.assertEqual(hook.DEFAULT_LEVERS | flagged, op.LEVERS)
         self.assertFalse(hook.DEFAULT_LEVERS & flagged)
         structured = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE
         with structured.override(True):
@@ -1992,19 +1998,19 @@ class TestStaticStructureOption(CustomTestCase):
         # length as a tensor; each structure logs once.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
-        for name, (devices, rows, _, _) in _SERVED.items():
+        for name, (devices, _, _, _) in _SERVED.items():
             options = _served_options(name)
             local = (
                 hook.padded_seq_len(
                     37_761,
                     devices=devices,
                     config=self.config,
-                    rows=rows,
+                    rows=options.rows,
                     structured=True,
                 )
                 // devices
             )
-            self.assertIn((devices, local), op.STRUCTURED_SHAPES)
+            self.assertIn(local, op.structured_rows(devices))
             loops = _loops(self.config, devices, local, options)
             plain = dataclasses.replace(options, vouch_margin=None)
             stack = _structured_stack(_bare_model(), self.config, devices, plain)
@@ -2127,7 +2133,7 @@ class TestMegakernelOptions(CustomTestCase):
                         tiling_overrides=bounds_,
                         vouch_margin=hook.VOUCH_MARGIN,
                         shard_adaln=True,
-                        rows=rows,
+                        rows=(rows,) if rows else (),
                     ),
                 )
                 built = hook._op_for(config, devices, options)
@@ -2140,15 +2146,46 @@ class TestMegakernelOptions(CustomTestCase):
                             vouch_margin=hook.VOUCH_MARGIN,
                             levers=frozenset(levers),
                             tiling_overrides=bounds_,
+                            span_q_tiles=False,
                             trace=0,
                         ),
                     ),
                 )
-                host_only = dataclasses.replace(options, rows=None, shard_adaln=False)
+                host_only = dataclasses.replace(options, rows=(), shard_adaln=False)
                 self.assertIs(hook._op_for(config, devices, host_only), built)
                 traced = dataclasses.replace(options, trace=2)
                 self.assertEqual(hook._op_for(config, devices, traced)[1]["trace"], 2)
                 self.assertEqual(build.call_count, 2)
+
+    def test_only_the_image_pipeline_spans_query_tiles(self):
+        # Spanning query tiles change rounding: the flag, off by default,
+        # reaches the op on the image pipeline only. A video server warns and
+        # keeps its op, with or without the static structure.
+        op = op_module()
+        config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50)
+        flag = tpu_envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES
+        image, video = MiniMaxH3ImagePipelineConfig(), MiniMaxH3PipelineConfig()
+        for on, pipeline_config, structured, want in (
+            (True, image, False, True),
+            (False, image, False, False),
+            (True, video, False, False),
+            (True, video, True, False),
+        ):
+            server_args = SimpleNamespace(pipeline_config=pipeline_config)
+            with (
+                self.subTest(on=on, structured=structured, want=want),
+                _flags(structured=structured),
+                flag.override(on),
+                patch(_GLOBAL_SERVER_ARGS, server_args),
+                patch.dict(hook._OPS, clear=True),
+                patch.object(op, "build_stack_op") as build,
+                patch.object(hook.logger, "warning") as warning,
+            ):
+                options = hook.read_options()
+                hook._op_for(config, 8, options)
+                self.assertIs(options.span_q_tiles, want)
+                self.assertIs(build.call_args.kwargs["span_q_tiles"], want)
+                self.assertEqual(warning.called, on and pipeline_config is video)
 
     def test_enable_logs_the_options(self):
         # enable with the newest 4-chip flags: the op, the stack and the
@@ -2181,7 +2218,13 @@ class TestMegakernelOptions(CustomTestCase):
             self.assertEqual(options.levers, flags)
             self.assertEqual(
                 padding.keywords,
-                dict(devices=devices, config=stack.config, rows=rows, structured=True),
+                dict(
+                    devices=devices,
+                    config=stack.config,
+                    rows=(rows,),
+                    structured=True,
+                    overrides=options.tiling_overrides,
+                ),
             )
             (on,) = [line for line in logs if "megakernel on" in line]
             self.assertIn(f"Ulysses {devices}", on)
@@ -2196,14 +2239,40 @@ class TestMegakernelOptions(CustomTestCase):
             else:
                 self.assertIn("by margin 1.1, checked on each step's own peaks", on)
             (line,) = [line for line in logs if "static loop structure" in line]
-            self.assertIn("(at 4864, 4992 rows a device", line)
-            for lever in flags:
-                self.assertIn(f"kernel lever {lever} at 4864 rows a device", line)
+            rows_of = re.compile(r"(\(at|lever (\w+) at|\(ignored at) ([\d, ]+) rows")
+            at = {
+                found[1] or found[0]: {int(count) for count in found[2].split(", ")}
+                for found in rows_of.findall(line)
+            }
+            self.assertLessEqual({2048, 4352, 4864, 4992, 5376, 5760}, at["(at"])
+            for lever in flags - {"epilogue_chunks"}:
+                self.assertEqual(at[lever], at["(at"], lever)
+            if "epilogue_chunks" in flags:
+                self.assertLessEqual({4352, 4864, 5376}, at["epilogue_chunks"])
+                self.assertFalse({2048, 5760} & at["epilogue_chunks"])
             self.assertIn(
                 "tiling bounds block_kv_compute=1024, block_kv_compute_online=512, "
-                "block_q=4864",
+                "block_q=4864 (ignored at",
                 line,
             )
+            self.assertLessEqual({5376, 5760}, at["(ignored at"])
+            self.assertFalse({2048, 4352, 4864} & at["(ignored at"])
+
+    def test_startup_names_rows_whose_overrides_are_over_vmem(self):
+        # 128-row chunks take 65.25 MiB under 2,560 rows' 640-row phase tiles
+        # (libtpu has 63.94) and fit under 2,048 rows' 512-row ones.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
+
+        options = hook.Options(
+            tiling_overrides=op_module().parse_tiling("chunk_rows=128")
+        )
+        with self.assertLogs(hook.logger, "INFO") as logs:
+            hook._log_structured(8, ref.Config(), options)
+        (line,) = logs.output
+        ignored = re.search(r"\(ignored at ([\d, ]+) rows a device: other", line)[1]
+        ignored = set(map(int, ignored.split(", ")))
+        self.assertIn(2560, ignored)
+        self.assertNotIn(2048, ignored)
 
 
 def op_module():
@@ -2658,14 +2727,15 @@ def _served_small_errors(heads: int | None = None) -> dict:
     )
     with contextlib.ExitStack() as stack:
         for patcher in (
-            patch.object(op, "STRUCTURED_SHAPES", frozenset({shape})),
             patch.object(
-                op, "STRUCTURED_TILINGS", {shape: tl.Tiling(**_SERVED_TILING)}
+                op,
+                "STRUCTURED_TILINGS",
+                {shape: tl.Tiling(**_SERVED_TILING)},
             ),
             patch.object(
                 op,
-                "LEVER_SHAPES",
-                {lever: frozenset({shape}) for lever in op.LEVER_SHAPES},
+                "KV_GROUP_SHAPES",
+                {lever: frozenset({shape}) for lever in op.KV_GROUP_SHAPES},
             ),
             patch.object(op, "sharded_stack", plain),
             patch.object(op, "sharded_vouched_stack", vouched),
@@ -2966,7 +3036,11 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
             (name, served[0], _served_options(name)) for name, served in _SERVED.items()
         ]
         cases += [
-            (f"{devices} x {rows}", devices, hook.Options(structured=True, rows=pad))
+            (
+                f"{devices} x {rows}",
+                devices,
+                hook.Options(structured=True, rows=(pad,) if pad else ()),
+            )
             for devices, rows, pad in _STRUCTURED
         ]
         for name, devices, options in cases:

@@ -775,6 +775,27 @@ def _served_sum_checks(sp: int, races: bool) -> dict:
     }
 
 
+def _step_outputs(used: int, first: int, count: int):
+    """The vouched op's outputs (rows, next heads, tally) for ``used`` live rows
+    of 512 under ``static_structure=first`` and ``structure_rows=count``, with
+    256-row query and key tiles and the served levers."""
+    config, mesh, operands, weights, _, tiling, options = _served_case(1)
+    tiling = dataclasses.replace(
+        tiling, block_kv=256, block_kv_compute=64, block_kv_compute_online=32
+    )
+    options = dict(
+        options, static_structure=first, structure_rows=count, sum_bounds=True
+    )
+    levers = dict(split_items=True, zero_ahead=True, mask_scores=True)
+    fn = op.sharded_vouched_stack(
+        mesh, config, tiling, _MARGIN, _interpret(False), options=options | levers
+    )
+    vouch = jnp.asarray(_heads(config, (1, 2)), jnp.int32)
+    operands = (*operands[:-1], jnp.asarray([used], jnp.int32))
+    out = jax.jit(fn)(*operands, vouch, jnp.zeros(2, jnp.int32), *_weight_list(weights))
+    return [np.asarray(value) for value in jax.device_get(out)]
+
+
 def _assert_served_sums(test, checks: dict) -> None:
     # sum_bounds changes only the peaks; the certificate is a max over each
     # head's rows, so the walk's order (split items, key groups) leaves it.
@@ -829,6 +850,19 @@ class TestSumVouchedStep(CustomTestCase):
 
     def test_served_walk(self):
         _assert_served_sums(self, _served_sum_checks(1, races=False))
+
+    def test_a_step_of_live_lengths_keeps_the_certificate(self):
+        # One program for live lengths 257-512 (structure_rows) runs padding
+        # rows their own programs do not. Those rows' sums (+inf at some, see
+        # _assert_served_sums) must not reach the certificate, nor their
+        # attention the rows: the step's rows, next heads and tally are the
+        # live length's own program's.
+        for used in (280, 390):
+            with self.subTest(used=used):
+                own = _step_outputs(used, used, 1)
+                for mine, theirs in zip(_step_outputs(used, 257, 256), own):
+                    self.assertEqual(mine.tobytes(), theirs.tobytes())
+                self.assertTrue(own[1].any())
 
     def test_two_devices(self):
         code = """
