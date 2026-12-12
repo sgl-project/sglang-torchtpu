@@ -139,7 +139,8 @@ def _routed(
 def _shared(x, w13, s13, w2, s2):
     """TP8 shared expert: FP8 gate|up, clamped SwiGLU, FP8 down (a partial)."""
     half = w2.shape[0]
-    gu = _fp8_linear(x, w13, s13).astype(jnp.float32)
+    # The serving operand is padded to 640 columns (l2_verify_mk.SH13_COLS).
+    gu = _fp8_linear(x, w13[:, : 2 * half], s13).astype(jnp.float32)
     gate = jnp.minimum(jax.nn.silu(gu[:, :half]), SWIGLU_LIMIT)
     up = jnp.clip(gu[:, half:], -SWIGLU_LIMIT, SWIGLU_LIMIT)
     return _fp8_linear((gate * up).astype(x.dtype), w2, s2)
