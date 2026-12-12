@@ -994,6 +994,20 @@ class Envs:
     SGLANG_HICACHE_HF3FS_CONFIG_PATH = EnvStr(None)
     SGLANG_HICACHE_DECODE_OFFLOAD_STRIDE = EnvInt(None)
     SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM = EnvBool(False)
+    # A window slice is "needed" while a child of its node cannot end a match without it:
+    # the child is shorter than the window (its window reaches into the slice) or holds no
+    # sliding-window KV (the node is the deepest usable boundary of that path).
+    # write_back: an internal node whose Full KV already has a host copy and whose needed
+    # slice is on device only gets a window backup before the window LRU walk drops the
+    # device copy (and is a copy-ahead candidate at its window's size). Off: the walk backs
+    # up a window only for a node without a Full host copy.
+    SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES = EnvBool(False)
+    # Sliding-window host pool eviction first frees the slices no boundary needs any more
+    # (LRU order), then walks as before but skips needed slices, so pressure takes whole host
+    # leaves and each path stays resumable at its parent. Off: slices are freed node by node
+    # in LRU order, an ancestor's (older) first, which leaves a path with all of its Full KV
+    # cached and no boundary a match can end at.
+    SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED = EnvBool(False)
     SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR = EnvStr(None)
     # File-backend LRU eviction (opt-in; sizes accept SI/IEC suffixes, "0" disables).
     SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE = EnvStr(None)
