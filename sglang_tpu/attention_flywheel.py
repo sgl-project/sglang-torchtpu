@@ -456,7 +456,7 @@ class TpuFlywheelAttnBackend(BaseTpuPallasRpaAttnBackend):
             max_num_seqs=bs,
             page_size=self.page_size,
         )
-        device = self.forward_metadata.kv_lens.device
+        device = self.forward_metadata.cu_q_lens.device
         return FlywheelStepOperands(
             kv_write_slices=self._value_metadata(
                 name="flywheel_kv_write_slices",
