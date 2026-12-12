@@ -56,6 +56,10 @@ CONFIG["server_args"].update(
         # rank runs the per-token mHC seam on 1/tp of the tokens, and a
         # reduce-scatter + all-gather replace the all-reduce.
         "enable_attn_tp_input_scattered": True,
+        # Under Dynamo every graph, decode and verify included, compiles to a
+        # different program on each rank, and on libtpu 0.0.50 those return
+        # garbage at attention TP 8 (google-pytorch/torch_tpu#7450, #1700).
+        "tpu_compile_tracer": "direct",
     }
 )
 CONFIG["server_args"].update(HICACHE_ARGS)

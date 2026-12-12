@@ -16,8 +16,10 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import gc
 import threading
 import unittest
+import weakref
 from types import SimpleNamespace
 from typing import List
 from unittest.mock import MagicMock, patch
@@ -34,6 +36,7 @@ from sglang.srt.mem_cache.hybrid_cache import hybrid_pool_assembler
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
+from sglang.srt.mem_cache.l2_transfer import L2TransferEngine
 from sglang.srt.mem_cache.pool_host.group import HostPoolGroup, PoolEntry
 from sglang.srt.platforms import current_platform
 from sglang.test.test_utils import CustomTestCase
@@ -41,6 +44,7 @@ from sglang_tpu.kv_free_fence import KVFreeFence, fence_hicache_backups
 from sglang_tpu.kv_pool_host import (
     TPU_DMA_LAYOUT,
     TpuDMAHostKVPool,
+    TpuDMAMambaPoolHost,
 )
 from sglang_tpu.raiden_transfer import RaidenKVTransfer
 from sglang_tpu.tpu_dma_hybrid_cache_controller import (
@@ -95,6 +99,8 @@ class _FakeEntry:
         self.device_pool = device_pool
         self.device_indices_from_anchor_fn = None
         self.packed_draft_device_pools = ()
+        self.layer_mapper = None
+        self.device_translate = None
 
 
 class _FakeGroup:
@@ -144,6 +150,7 @@ class TestPlainKvController(CustomTestCase):
         device_pool = MagicMock()
 
         def init_base(controller, *args, **kwargs):
+            controller.io_backend = kwargs["io_backend"]
             controller.mem_pool_device = device_pool
             controller.mem_pool_host = _FakeGroup(
                 _FakeEntry(PoolName.KV, _FakeHostPool(), device_pool), []
@@ -1034,6 +1041,92 @@ class TestDraftSidecarPlatformHook(CustomTestCase):
         self.assertIsInstance(host_pool, _RecordingPool)
         self.assertIs(built["args"][0], pool)
         self.assertEqual(built["kwargs"]["pool_label"], "draft")
+
+
+class _LoggedStateDma:
+    """A recurrent-state pool's DMA engine that logs each backup and each wait on it."""
+
+    def __init__(self, log: list):
+        self.log = log
+
+    def backup(self, device_pages, host_pages):
+        self.log.append(("dma", device_pages, host_pages))
+        event = MagicMock()
+        event.synchronize.side_effect = lambda: self.log.append(("dma waited",))
+        return event
+
+
+class TestHostOnlyStateCheckpoint(CustomTestCase):
+    """SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT copies a state slot to the host inside the
+    tree insert (MambaComponent._backup_mamba_slot), and the slot may be freed or
+    rewritten once that returns."""
+
+    def _controller(self):
+        self.log = []
+        state_host = object.__new__(TpuDMAMambaPoolHost)
+        state_host.page_size = 1
+        state_host.transfer = _LoggedStateDma(self.log)
+        device_pool = MagicMock()
+
+        def init_base(controller, *args, io_backend, **kwargs):
+            controller.io_backend = io_backend
+            controller.is_kv_sharded = False
+            controller.mem_pool_device = device_pool
+            controller.mem_pool_host = _FakeGroup(
+                _FakeEntry(PoolName.KV, _FakeHostPool(), device_pool),
+                [_FakeEntry(PoolName.MAMBA, state_host, object())],
+            )
+            controller.l2_transfer_engine = L2TransferEngine(io_backend)
+
+        with patch.object(HybridCacheController, "__init__", init_base):
+            return TpuDMAHybridCacheController(io_backend="raiden")
+
+    def _setup(self):
+        from sglang.srt.mem_cache.unified_cache.components.mamba import (
+            MambaComponent,
+        )
+
+        ctrl = self._controller()
+        self.fence = KVFreeFence(
+            synchronize_device=lambda: self.log.append(("device sync",))
+        )
+        fence_hicache_backups(ctrl, self.fence)
+        mamba = SimpleNamespace(cache=SimpleNamespace(cache_controller=ctrl))
+        self.checkpoint = lambda host_slot, device_slot: (
+            MambaComponent._backup_mamba_slot(
+                mamba, torch.tensor([host_slot]), torch.tensor([device_slot])
+            )
+        )
+
+    def test_copy_follows_the_in_flight_forward_and_lands_before_return(self):
+        """The DMA engine is ordered against neither compute nor torch events: a
+        copy issued while a forward runs can read the slot before it is written, and
+        one still running at return can read the slot after it is reused."""
+        self._setup()
+        self.fence.on_batch_formed()
+        self.fence.on_forward_launched(SimpleNamespace(copy_done=None))
+
+        self.checkpoint(host_slot=3, device_slot=5)
+
+        self.assertEqual(
+            self.log, [("device sync",), ("dma", [5], [3]), ("dma waited",)]
+        )
+
+    def test_copy_without_an_in_flight_forward_skips_the_device_sync(self):
+        self._setup()
+        self.checkpoint(host_slot=3, device_slot=5)
+        self.assertEqual(self.log, [("dma", [5], [3]), ("dma waited",)])
+
+    def test_dropping_the_controller_frees_it_without_the_gc(self):
+        """A reference cycle leaves the host pools to the garbage collector, which at
+        exit runs after the TPU runtime is gone: the process then crashes."""
+        if gc.isenabled():
+            gc.disable()
+            self.addCleanup(gc.enable)
+        controller = self._controller()
+        freed = weakref.ref(controller)
+        del controller
+        self.assertIsNone(freed())
 
 
 class TestDispatch(CustomTestCase):

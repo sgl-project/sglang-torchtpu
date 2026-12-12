@@ -16,7 +16,9 @@ both engines), the draft's DSA top-k at the last prompt row.
 roles() also builds either engine with attention DP: eight workers of
 attention TP 1 on the same host.
 
-Neither engine keeps a prefix cache.
+PREFILL_CONFIG keeps a prefix cache whose KDA states live only in the HiCache
+host pool, so a later turn of a conversation prefills only its new tokens; the
+decode keeps none, and roles() builds both engines without one.
 """
 
 from copy import deepcopy
@@ -32,9 +34,9 @@ _SERVER = deepcopy(MTP_CONFIG)
 _args = _SERVER["server_args"]
 for _key in HICACHE_ARGS:
     _args.pop(_key, None)
-# No prefix cache either: the P/D decode never keeps one, and on the prefill the
-# KDA snapshot slots (extra_buffer) would cap running requests at a fifth of
-# max_mamba_cache_size.
+# No prefix cache in roles(): the P/D decode never keeps one, and with KDA
+# snapshot slots on the device (extra_buffer) a prefill's running requests are
+# capped at a fifth of max_mamba_cache_size. PREFILL_CONFIG adds a host-only one.
 _args["disable_radix_cache"] = True
 _args.pop("mamba_radix_cache_strategy", None)
 _args.update(
@@ -51,7 +53,14 @@ _SERVER["runtime_env"]["SGLANG_TPU_CHECK_RECOMPILATION"] = "1"
 GROUP = deepcopy(PD_SINGLEHOST_GROUP)
 # Attention DP over the host's eight chips. The MTP draft shares the target's
 # lm_head and runs in a worker's attention-TP group, so the head follows it.
-_ATTN_DP = {"dp_size": 8, "enable_dp_attention": True, "enable_dp_lm_head": True}
+# Attention DP compiles through the whole-model fallback; the direct tracer is
+# not validated on it, so it keeps the Dynamo tracer it was brought up on.
+_ATTN_DP = {
+    "dp_size": 8,
+    "enable_dp_attention": True,
+    "enable_dp_lm_head": True,
+    "tpu_compile_tracer": "dynamo",
+}
 
 
 def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
@@ -75,4 +84,44 @@ def roles(*, prefill_dp: bool = False, decode_dp: bool = False):
     return prefill, decode
 
 
+# Cap on the pool with_prefix_cache derives: the largest this TP8 prefill has run
+# with on tpu7x. With 67 state slots it left 18.3 GB of a TensorCore's 94.7 GB HBM
+# for programs; each further slot takes 18 MB.
+PREFILL_MAX_TOTAL_TOKENS = 2_977_152
+
+
+def with_prefix_cache(prefill):
+    """Give a TP8 prefill role the host-only prefix cache, sized for its
+    max_running_requests and context_length."""
+    args = prefill["server_args"]
+    # A running request holds 3 state slots (live + 2 ping-pong snapshots). The other
+    # 64 (server.py's headroom) cover Raiden sends still holding slots.
+    state_slots = 3 * args["max_running_requests"] + 64
+    # A hit needs a state, each prompt leaves one, and they live in the host pool:
+    # hicache_ratio x state_slots. One full context per state is all the KV a hit can
+    # reach. At 134 x 10,240 tokens, per tpu7x TensorCore (94.7 GB HBM): 15.3 GB target
+    # and 1.4 GB draft KV, 39.0 GB weights, 1.2 GB states, 37.8 GB left for programs;
+    # on the host, all 8 ranks: 152 GB KV (hicache_ratio x the device pool, so half
+    # of it is out of reach) and 21 GB states.
+    max_total_tokens = min(
+        HICACHE_ARGS["hicache_ratio"] * state_slots * args["context_length"],
+        PREFILL_MAX_TOTAL_TOKENS,
+    )
+    args.update(HICACHE_ARGS)
+    args.update(
+        {
+            "disable_radix_cache": False,
+            "mamba_radix_cache_strategy": "extra_buffer",
+            # A P/D prefill publishes the state at the end of the prompt, where
+            # the next turn branches off.
+            "hybrid_cache_checkpoints_level": 2,
+            "max_mamba_cache_size": state_slots,
+            "max_total_tokens": max_total_tokens,
+        }
+    )
+    prefill["runtime_env"]["SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"] = "1"
+    return prefill
+
+
 PREFILL_CONFIG, DECODE_CONFIG = roles()
+PREFILL_CONFIG = with_prefix_cache(PREFILL_CONFIG)
