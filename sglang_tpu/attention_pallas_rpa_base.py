@@ -191,8 +191,9 @@ class PallasForwardMetadata:
     # (a single-token row's new token included iff this rank owns its page)
     # and a mixed batch's ``distribution`` is ``[chunk_rows, chunk_rows, rows]``
     # (its chunk rows first, its decode rows last).
-    # i32[max_num_seqs]  unsharded KV length per sequence
-    dcp_kv_lens_global: torch.Tensor | None = None
+    # i32[max_num_seqs]  unsharded KV length per sequence (None while
+    # dcp_kv_lens_global_pending holds it).
+    _dcp_kv_lens_global: torch.Tensor | None = None
     # i32[1]  this rank's index inside its DCP group
     dcp_rank: torch.Tensor | None = None
     # Pooled DSA indexer with a raw ring (kv_pool.kpool_raw_ring_pages) only:
@@ -208,6 +209,9 @@ class PallasForwardMetadata:
     # (batch seq_lens, i32 scalar bump): kv_lens before its cast and bump, which
     # the kv_lens property applies on read (in-graph under compile).
     kv_lens_pending: tuple[torch.Tensor, torch.Tensor] | None = None
+    # (batch seq_lens, i32 scalar bump): deferred dcp_kv_lens_global for target
+    # verify so the cast/bump/where run in-graph under compile instead of eager.
+    dcp_kv_lens_global_pending: tuple[torch.Tensor, torch.Tensor] | None = None
 
     @property
     def kv_lens(self) -> torch.Tensor:
@@ -216,6 +220,17 @@ class PallasForwardMetadata:
         seq_lens, bump = self.kv_lens_pending
         return seq_lens.to(torch.int32) + bump
 
+    @property
+    def dcp_kv_lens_global(self) -> torch.Tensor | None:
+        if self._dcp_kv_lens_global is not None:
+            return self._dcp_kv_lens_global
+        if self.dcp_kv_lens_global_pending is not None:
+            seq_lens, bump = self.dcp_kv_lens_global_pending
+            return torch.where(
+                seq_lens > 0, seq_lens.to(torch.int32) + bump, 0
+            ).to(torch.int32)
+        return None
+
 
 _orig_pallas_md_init = PallasForwardMetadata.__init__
 
@@ -223,6 +238,8 @@ _orig_pallas_md_init = PallasForwardMetadata.__init__
 def _pallas_md_init(self, *args, **kwargs):
     if "kv_lens" in kwargs and "_kv_lens" not in kwargs:
         kwargs["_kv_lens"] = kwargs.pop("kv_lens")
+    if "dcp_kv_lens_global" in kwargs and "_dcp_kv_lens_global" not in kwargs:
+        kwargs["_dcp_kv_lens_global"] = kwargs.pop("dcp_kv_lens_global")
     _orig_pallas_md_init(self, *args, **kwargs)
 
 
@@ -1335,6 +1352,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 pass
 
         dcp_kv_lens_global: torch.Tensor | None = None
+        dcp_kv_lens_global_pending: tuple[torch.Tensor, torch.Tensor] | None = None
         dcp_rank: torch.Tensor | None = None
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
@@ -1401,12 +1419,14 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             if forward_batch.forward_mode.is_target_verify():
                 # A verify batch's host seq_lens are a bound, not the committed
                 # lengths: they already count the verify rows and, under overlap
-                # scheduling, may run ahead by host_len_slack. Writes and causal
-                # extents need the exact lengths, so take the device ones.
-                verify_kv_lens = forward_batch.seq_lens.to(torch.int32) + kv_len_bump
-                dcp_kv_lens_global = torch.where(
-                    forward_batch.seq_lens > 0, verify_kv_lens, 0
-                ).to(torch.int32)
+                # scheduling, may run ahead by host_len_slack. Defer the cast,
+                # bump, and zero-mask to dcp_kv_lens_global reads (in-graph) so
+                # no eager PJRT launches break overlap scheduling.
+                dcp_kv_lens_global = None
+                dcp_kv_lens_global_pending = (
+                    forward_batch.seq_lens,
+                    device_scalar(kv_len_bump, torch.int32, device),
+                )
             else:
                 dcp_kv_lens_global = _padded(target_global)
             dcp_rank = self._dcp_rank_tensor
@@ -1483,6 +1503,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             swa_page_indices=swa_page_indices,
             swa_group_page_indices=swa_group_page_indices,
             dcp_kv_lens_global=dcp_kv_lens_global,
+            dcp_kv_lens_global_pending=dcp_kv_lens_global_pending,
             dcp_rank=dcp_rank,
             decode_query_size=decode_query_size,
             segments=segments,

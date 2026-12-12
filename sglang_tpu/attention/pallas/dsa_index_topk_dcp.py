@@ -106,6 +106,7 @@ def dsa_indexer_step_dcp(
     dcp_size: int,
     interleave_size: int,
     segments: str = "all",
+    decode_query_size: int = 1,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """``dsa_indexer_step`` over this rank's shard of the index-key cache.
 
@@ -154,6 +155,7 @@ def dsa_indexer_step_dcp(
         compression_ratio=1,
         num_kv_pages_per_block=_NUM_KV_PAGES_PER_BLOCK,
         num_queries_per_block=_NUM_QUERIES_PER_BLOCK,
+        decode_query_size=decode_query_size,
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
@@ -357,6 +359,7 @@ def kpool_indexer_step_dcp(
     dcp_size: int,
     interleave_size: int,
     segments: str = "all",
+    decode_query_size: int = 1,
     max_query_length: int | None = None,
     raw_page_base: jax.Array | None = None,
     raw_ring_pages_cnt: int = 0,
@@ -425,6 +428,7 @@ def kpool_indexer_step_dcp(
         causal_offset=kpool - 1,
         num_kv_pages_per_block=(block_pages,) * 3,
         num_queries_per_block=_KPOOL_NUM_QUERIES_PER_BLOCK,
+        decode_query_size=decode_query_size,
         segments=segments,
         enable_early_exit=False,
         kv_layout=KVLayout.HEAD_ALONG_SUBLANE,
