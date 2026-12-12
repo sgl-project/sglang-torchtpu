@@ -30,6 +30,16 @@ from sglang_tpu.envs import envs as tpu_envs
 logger = logging.getLogger(__name__)
 
 
+def _engage_pp_override_fast_path() -> bool:
+    """SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST: turn on the exact fast path of the
+    draft scope's pp override (draft_pp_context), process-wide. Never turns it off."""
+    if not tpu_envs.SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST.get():
+        return False
+    set_pp_override_fast_path(True)
+    logger.info("[dsv41] site=draft_context_pp_fast used=True")
+    return True
+
+
 class TpuDraftWorker(ABC):
     """Owns the draft ModelRunner; shares the target's req_to_token pool and allocator.
 
@@ -41,9 +51,7 @@ class TpuDraftWorker(ABC):
 
     def __init__(self, target_runner: ModelRunner) -> None:
         self._target_runner = target_runner
-        if tpu_envs.SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST.get():
-            set_pp_override_fast_path(True)
-            logger.info("[dsv41] site=draft_context_pp_fast used=True")
+        _engage_pp_override_fast_path()
         # Resolved here, in the target scope, as EAGLEWorkerV2 resolves its own.
         self.parallel_layout = resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=self._draft_tp_execution())
