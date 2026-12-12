@@ -160,35 +160,41 @@ def test_w122_kn_g2_ring4k_b512_shared_and_0ulp_contracts_and_aot():
     rm_sh8 = "w8,c4096,shared64,q256,pbf16,batchfull,shfp8,foldcol,batch4,swanoz,noquest"
     rm_bf8 = "w8,c4096,shared64,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest"
 
-    # 1. TP=16 BD4 g=2 ring4k (B=256 pps>=200 & B=512 200<=pps<=272 -> c16384 s=4 g=2) + opt-out & guards.
-    for B_i, pps_i, do_aot in ((256, 258, False), (256, 514, True), (512, 258, True)):
+    # 1. TP=16 BD4 g=2 ring4k (w124: B=256/512 128K -> c32768 s=3 g=2, 256K -> c32768 s=4 g=2) + opt-out & guards.
+    for B_i, pps_i, want_cfg, do_aot in (
+        (256, 258, (32768, 3, 2), False),
+        (256, 514, (32768, 4, 2), True),
+        (512, 258, (32768, 3, 2), True),
+    ):
         kw, _ = _run_kn(16, B_i, 68, pps_i, rm_s=rm16, rm_f=rm16, lhs_fp8=True, compile_aot=do_aot)
-        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
+        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == want_cfg
     kw_opt, _ = _run_kn(16, 512, 68, 258, rm_s=rm16, rm_f=f"{rm16},nobatch2", lhs_fp8=True)
     assert (kw_opt["rpa_cfg_ful"].chunk_sz, kw_opt["rpa_cfg_ful"].num_slots, kw_opt["rpa_cfg_ful"].ring_group_size) == (8192, 4, 4)
     kw_64, _ = _run_kn(16, 512, 68, 130, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-    assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (16384, 4, 2)
-    # Guards: TP=16 B=512 256K W4A8 stays c16384 s=2 g=4; B=384/128 256K promoted to c32768 s=3 g=2 in w123.
+    assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (32768, 3, 2)
+    # Guards: w124 promotes TP=16 B=512/384 256K to c32768 s=4 g=2; B=128 256K stays c32768 s=3 g=2 unsplit.
     kw_512_256, _ = _run_kn(16, 512, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-    assert (kw_512_256["rpa_cfg_ful"].chunk_sz, kw_512_256["rpa_cfg_ful"].num_slots, kw_512_256["rpa_cfg_ful"].ring_group_size) == (16384, 2, 4)
+    assert (kw_512_256["rpa_cfg_ful"].chunk_sz, kw_512_256["rpa_cfg_ful"].num_slots, kw_512_256["rpa_cfg_ful"].ring_group_size) == (32768, 4, 2)
     kw_384_256, _ = _run_kn(16, 384, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
-    assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots, kw_384_256["rpa_cfg_ful"].ring_group_size) == (32768, 3, 2)
+    assert (kw_384_256["rpa_cfg_ful"].chunk_sz, kw_384_256["rpa_cfg_ful"].num_slots, kw_384_256["rpa_cfg_ful"].ring_group_size) == (32768, 4, 2)
     kw_128_256, _ = _run_kn(16, 128, 68, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False)
     assert (kw_128_256["rpa_cfg_ful"].chunk_sz, kw_128_256["rpa_cfg_ful"].num_slots, kw_128_256["rpa_cfg_ful"].ring_group_size) == (32768, 3, 2)
 
-    # 2. TP=8 D2 g=2 ring4k: B=256/384 pps>=200 -> c16384 s=3 g=2; B=512 64K -> c8192 s=4 g=2 & 128K/256K -> w123 c16384 s=2 g=2.
+    # 2. TP=8 D2 g=2 ring4k: B=256/384 pps>=200 -> c16384 s=3 g=2; B=512 64K..256K -> w124 c16384 s=3 g=2 (via alias_b1_tp8_in_w2).
     for B_i in (256, 384):
         kw, _ = _run_kn(8, B_i, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=False, compile_aot=True)
         assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
         kw_64, _ = _run_kn(8, B_i, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
         assert (kw_64["rpa_cfg_ful"].chunk_sz, kw_64["rpa_cfg_ful"].num_slots, kw_64["rpa_cfg_ful"].ring_group_size) == (8192, 3, 4)
     kw_512_64, _ = _run_kn(8, 512, 68, 130, rm_s=rm8, rm_f=rm8, lhs_fp8=True, compile_aot=False)
-    assert (kw_512_64["rpa_cfg_ful"].chunk_sz, kw_512_64["rpa_cfg_ful"].num_slots, kw_512_64["rpa_cfg_ful"].ring_group_size) == (8192, 4, 2)
+    assert (kw_512_64["rpa_cfg_ful"].chunk_sz, kw_512_64["rpa_cfg_ful"].num_slots, kw_512_64["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
     for pps_i, do_aot in ((258, False), (514, True)):
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=True, compile_aot=do_aot)
-        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 2, 2)
+        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
+        assert kw["alias_b1_tp8_in_w2"] is True
     kw_32, _ = _run_kn(8, 512, 68, 68, rm_s=rm8, rm_f=rm8, lhs_fp8=True)
     assert (kw_32["rpa_cfg_ful"].chunk_sz, kw_32["rpa_cfg_ful"].num_slots, kw_32["rpa_cfg_ful"].ring_group_size) == (4096, 4, 4)
+    assert kw_32["alias_b1_tp8_in_w2"] is False
 
     # 3. B=512 shared64/128/256 (TP=16 & TP=8) + opt-outs & negative guards (TP=8 BF128/SH256 stay untouched).
     for rm_f, shg, want, do_aot in (
@@ -208,15 +214,17 @@ def test_w122_kn_g2_ring4k_b512_shared_and_0ulp_contracts_and_aot():
     for rm_f, shg, want, do_aot in (
         (rm_sh8, 64, (4096, 2048, 2, 16, 3), True),
         (rm_bf8, 64, (4096, 2048, 2, 16, 3), True),
-        (rm_sh8.replace("shared64", "shared128"), 128, (4096, 2048, 2, 16, 3), True),
+        (rm_sh8.replace("shared64", "shared128"), 128, (8192, 2048, 2, 16, 3), True),
+        (rm_bf8.replace("shared64", "shared128"), 128, (8192, 2048, 2, 16, 3), False),
+        (rm_sh8.replace("shared64", "shared256"), 256, (8192, 2048, 2, 16, 3), False),
     ):
         kw, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_f, sh_grp=shg, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
         assert (c.chunk_sz, c.sh_sub_chunk, c.priv_group_size, c.priv_blk_pages, c.num_slots) == want, (shg, c)
-    # Negative guards: TP=8 B=512 BF128 & SH256 stay untouched (BF128 regresses, SH256 OOMs VMEM).
-    kw_bf128, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_bf8.replace("shared64", "shared128"), sh_grp=128)
+    # Opt-out guards: explicit noprivgrp / shc4096 preserve non-promoted TP=8 B=512 shared128/256.
+    kw_bf128, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=f"{rm_bf8.replace('shared64', 'shared128')},noprivgrp", sh_grp=128)
     assert kw_bf128["rpa_cfg_ful"].priv_blk_pages != 16
-    kw_sh256, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=rm_sh8.replace("shared64", "shared256"), sh_grp=256)
+    kw_sh256, _ = _run_kn(8, 512, 68, 544, rm_s=rm_swa8, rm_f=f"{rm_sh8.replace('shared64', 'shared256')},shc4096", sh_grp=256)
     assert kw_sh256["rpa_cfg_ful"].priv_blk_pages != 16
 
     # 4. Strict 0-ULP quick wins: TP=16 B=128 short_cfg=None (AOT checked) + TP=8 B=256 32K SWA use_bkv_in_ici AOT.
