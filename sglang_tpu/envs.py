@@ -51,6 +51,11 @@ class TpuEnvs:
     # it, a cached list of state slots instead of rebuilding it in every
     # get_state/set_state. Same swap decisions and pool contents.
     SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: keep the pool tensors a handback
+    # swaps out alive until the next handback on the same pool, so they are not
+    # freed while the launch worker still holds them as donated inputs. Same swap
+    # decisions and pool contents; only when the old tensor objects die moves.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP = EnvBool(False)
     # Debug: once per direct_compile executable, log the bound inputs that are
     # views, non-contiguous or offset (name, shape, stride, offset, is-view): each
     # can cost an eager as_strided before the launch. Log only.
