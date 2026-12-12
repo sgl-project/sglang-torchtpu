@@ -25,6 +25,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 
 maybe_stub_sgl_kernel()
 
+from sglang.srt.configs.shared_experts import SharedExpertsConfig
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.model_executor.model_runner import ModelRunner
@@ -78,6 +79,7 @@ class _DraftModel(torch.nn.Module):
     def __init__(self):
         super().__init__()
         self.calls = []
+        self.shared_experts_config = SharedExpertsConfig()
 
     def forward(self, input_ids, positions, forward_batch, **kwargs):
         self.calls.append(forward_batch)
@@ -96,7 +98,7 @@ def _digest(value) -> str:
         if isinstance(v, torch.Tensor):
             h.update(f"T{tuple(v.shape)}{v.dtype}".encode())
             if v.device.type != "meta":
-                h.update(v.detach().cpu().contiguous().view(torch.uint8).numpy())
+                h.update(v.detach().cpu().reshape(-1).contiguous().view(torch.uint8).numpy())
         elif isinstance(v, (list, tuple)):
             h.update(f"L{len(v)}".encode())
             for x in v:
@@ -140,7 +142,7 @@ def _chain(stack):
         model=model,
         is_draft_worker=True,
         forward_pass_id=0,
-        req_to_token_pool=None,
+        req_to_token_pool=SimpleNamespace(holds_state_slots=False),
         token_to_kv_pool_allocator=None,
         msprobe_debugger=None,
         canary_manager=None,
@@ -154,6 +156,7 @@ def _chain(stack):
         eplb_manager=None,
         spec_algorithm=SpeculativeAlgorithm.DSPARK,
         pp_group=SimpleNamespace(is_last_rank=True),
+        device_timer=None,
     )
     eager = object.__new__(EagerRunner)
     eager.model_runner = runner
