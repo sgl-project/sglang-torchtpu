@@ -532,6 +532,46 @@ class TestRadixEvictionUnderFence(CustomTestCase):
         self.fence.on_forward_done(first)
         self.assertEqual(self.allocator.held_pages.num_pages, 0)
 
+    def test_preserve_write_horizon_unlock_skips_hold_after_read_only_transfer(self):
+        """Releasing a lock that only covered a read, after the request's forward
+        finished, leaves write_horizon unchanged: evicting the path does not hold
+        its pages behind a forward launched since."""
+        from sglang.srt.mem_cache.base_prefix_cache import TreeLock
+        from sglang.srt.mem_cache.common import _unlock_req
+
+        self._insert(list(range(PAGE)))
+        locked = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", list(range(PAGE)))))
+        ).last_device_node
+        receipt = self.cache.inc_lock_ref(locked).to_dec_params()
+        # A later forward forms and launches while the transfer holds the lock on
+        # a prefix written before it.
+        first = self._launch()
+        req = SimpleNamespace(lock=TreeLock(node=locked, receipt=receipt))
+        _unlock_req(req, self.cache, preserve_write_horizon=True)
+        self._evict_all()
+        self.assertEqual(self.allocator.held_pages.num_pages, 0)
+        self.assertEqual(self.fence.stats.pages_freed_past_write_horizon, 1)
+        self.fence.on_forward_done(first)
+
+    def test_unlock_without_preserve_stamps_and_holds(self):
+        """The default release re-stamps: the same sequence holds the page."""
+        from sglang.srt.mem_cache.base_prefix_cache import TreeLock
+        from sglang.srt.mem_cache.common import _unlock_req
+
+        self._insert(list(range(PAGE)))
+        locked = self.cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", list(range(PAGE)))))
+        ).last_device_node
+        receipt = self.cache.inc_lock_ref(locked).to_dec_params()
+        first = self._launch()
+        req = SimpleNamespace(lock=TreeLock(node=locked, receipt=receipt))
+        _unlock_req(req, self.cache)
+        self._evict_all()
+        self.assertEqual(self.allocator.held_pages.num_pages, 1)
+        self.fence.on_forward_done(first)
+        self.assertEqual(self.allocator.held_pages.num_pages, 0)
+
     def test_every_tree_device_free_records_its_node_stamp(self):
         """A device value freed without recording its node's stamp is released
         early whenever its eviction also frees an older node's value."""

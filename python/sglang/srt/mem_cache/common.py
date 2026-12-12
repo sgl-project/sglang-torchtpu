@@ -404,9 +404,51 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     req.kv.retraction_backup = None
 
 
-def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):
+def _snapshot_write_horizon(tree_cache: BasePrefixCache, node_id) -> list:
+    """``(node, write_horizon)`` along ``node_id``'s root path, on cores that track a
+    write horizon per node (the Python UnifiedTreeCore); empty otherwise."""
+    core = getattr(tree_cache, "tree_core", None)
+    node_by_id = getattr(core, "node_by_id", None)
+    if node_by_id is None:
+        return []
+    try:
+        node = node_by_id(node_id)
+    except KeyError:
+        return []
+    if not hasattr(node, "write_horizon"):
+        return []
+    saved = []
+    while node is not None:
+        saved.append((node, node.write_horizon))
+        node = node.parent
+    return saved
+
+
+def _unlock_req(
+    req: Req, tree_cache: BasePrefixCache, *, preserve_write_horizon: bool = False
+) -> None:
+    """Release the request's tree lock. ``preserve_write_horizon`` keeps the path's
+    write_horizon across the unlock: for a lock that only covered a read (a finished
+    PD prefill's KV transfer), whose forward completed before the release."""
+    lock = req.lock
+    if not preserve_write_horizon or lock is None:
+        tree_cache.unlock(lock)
+        return
+    saved = _snapshot_write_horizon(tree_cache, lock.node)
+    tree_cache.unlock(lock)
+    for node, horizon in saved:
+        node.write_horizon = horizon
+
+
+def release_kv_cache(
+    req: Req,
+    tree_cache: BasePrefixCache,
+    *,
+    checkpoint: bool,
+    preserve_write_horizon: bool = False,
+):
     """Give the request's kv row back; with ``checkpoint`` the tree first keeps
-    what it can key."""
+    what it can key. ``preserve_write_horizon``: see ``_unlock_req``."""
     assert (not req.kv.holds_kv) == req.kv.is_kv_released
     # A mamba-capable cache may alloc mamba state before alloc KV cache
     if not req.kv.holds_kv:
@@ -441,7 +483,7 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool)
         tree_cache.checkpoint(req, up_to=owned_kv_len)
     # The protected prefix is not this req's to free.
     tree_cache.free_kv_row(req.kv, [(req.kv.cache_protected_len, owned_kv_len)])
-    tree_cache.unlock(req.lock)
+    _unlock_req(req, tree_cache, preserve_write_horizon=preserve_write_horizon)
     req.lock = None
     _release_overallocated_kv_indices(
         req, owned_kv_len, req.kv.kv_allocated_len, tree_cache
