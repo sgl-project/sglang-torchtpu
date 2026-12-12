@@ -55,10 +55,10 @@ class TestMuseDecRpaW112(unittest.TestCase):
             ("tp8_bf_b256_p544", rm_8_bf, False, True, 8, 256, 64, 544, False, "1", (4096, 3, 2, 16, 2048)),
             ("tp8_sh_b256_p272", rm_8_sh, False, True, 8, 256, 64, 272, False, "1", (4096, 3, 2, 16, 2048)),
             ("tp8_sh_b256_p544", rm_8_sh, False, True, 8, 256, 64, 544, False, "1", (4096, 3, 2, 16, 2048)),
-            ("tp8_bf_sh128_b256", rm_8_bf.replace("shared64", "shared128"), False, True, 8, 256, 128, 544, False, "1", (8192, 3, 2, 16, 2048)),
+            ("tp8_bf_sh128_b256", rm_8_bf.replace("shared64", "shared128"), False, True, 8, 256, 128, 544, False, "1", (16384, 3, 2, 16, 2048)),
             ("tp8_bf_sh256_b256", rm_8_bf.replace("shared64", "shared256"), False, True, 8, 256, 256, 544, False, "1", (8192, 3, 2, 16, 2048)),
-            ("tp8_sh_sh128_b256", rm_8_sh.replace("shared64", "shared128"), False, True, 8, 256, 128, 544, False, "1", (8192, 3, 2, 16, 2048)),
-            ("tp8_sh_sh256_b256", rm_8_sh.replace("shared64", "shared256"), False, True, 8, 256, 256, 544, False, "1", (8192, 3, 2, 16, 2048)),
+            ("tp8_sh_sh128_b256", rm_8_sh.replace("shared64", "shared128"), False, True, 8, 256, 128, 544, False, "1", (16384, 3, 2, 16, 2048)),
+            ("tp8_sh_sh256_b256", rm_8_sh.replace("shared64", "shared256"), False, True, 8, 256, 256, 544, False, "1", (16384, 3, 2, 16, 2048)),
             # TP8 D2 B=256 TILE_M128=0 (legacy 18 MiB outer-hoist VMEM guard), short-ctx guards & opt-outs
             ("tp8_bf_b256_tm0", rm_8_bf, False, True, 8, 256, 64, 544, False, "0", (4096, 3, 4, 8, 2048)),
             ("tp8_sh_b256_tm0", rm_8_sh, False, True, 8, 256, 64, 544, False, "0", (4096, 3, 4, 8, 2048)),

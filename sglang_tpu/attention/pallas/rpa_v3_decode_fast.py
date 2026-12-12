@@ -39,6 +39,7 @@ _MASK_LOGIT = -1.0e30
 _ENABLE_RG_SKIP0_V4 = True
 _ENABLE_RG_PG1_REPACK = True
 _ENABLE_RG_PG1_FAST_W118 = True
+_ENABLE_SH_C16K_W119 = True
 
 
 @dataclass(frozen=True)
@@ -1958,7 +1959,46 @@ def _start_fetch_bkv_pages(
     if (
         cfg.loop_kind == "ring4k" or cfg.loop_kind.startswith("shared")
     ) and not interpret_mode:
-        lax.fori_loop(0, n_pages, _dma_page, None)
+        if (
+            bool(_ENABLE_SH_C16K_W119)
+            and cfg.loop_kind.startswith("shared")
+            and (cfg.chunk_sz == 16384)
+            and (cfg.max_ring_pages == 32)
+            and (cfg.sh_sub_chunk == 2048)
+            and (quest_smem_ref is None)
+        ):
+            _mrp_d = cfg.max_ring_pages
+
+            @pl.when(n_pages == _mrp_d)
+            def _dma_sh_full():
+                if num_page_indices >= _mrp_d:
+                    _sb_c = jnp.clip(seq_pg_base, 0, num_page_indices - _mrp_d)
+                    for _pf_i in range(_mrp_d):
+                        pg = page_indices_ref[_sb_c + _pf_i]
+                        pltpu.make_async_copy(
+                            kv_cache_hbm_ref.at[pl.ds(pg, 1)],
+                            bkv_vmem_ref.at[slot, pl.ds(_pf_i, 1)],
+                            bkv_sems.at[slot],
+                        ).start()
+                else:
+                    for _pf_i in range(_mrp_d):
+                        _dma_page(_pf_i, None)
+
+            @pl.when(n_pages < _mrp_d)
+            def _dma_sh_tail():
+                _n4 = n_pages // 4
+
+                @pl.loop(0, _n4)
+                def _u4_t(g4):
+                    bp = g4 * 4
+                    for j4 in range(4):
+                        _dma_page(bp + j4, None)
+
+                @pl.loop(_n4 * 4, n_pages)
+                def _ur_t(ir):
+                    _dma_page(ir, None)
+        else:
+            lax.fori_loop(0, n_pages, _dma_page, None)
         return
 
     if (
@@ -8751,11 +8791,27 @@ def _run_rpad_vmem_core(
                             pg_slot=nxt_b & 1,
                         )
 
-            for b_init in range(ahead_sh):
+            _w119_sh_c16k_c = (
+                bool(_ENABLE_SH_C16K_W119)
+                and cfg.loop_kind.startswith("shared")
+                and (cfg.chunk_sz == 16384)
+                and (cfg.max_ring_pages == 32)
+                and (cfg.sh_sub_chunk == 4 * page_size)
+            )
+            if _w119_sh_c16k_c:
 
-                @pl.when(b_init < n_blocks)
-                def _(bi=b_init):
-                    issue(jnp.int32(bi))
+                @pl.loop(0, ahead_sh)
+                def _init_cons_lp(_bi):
+                    @pl.when(_bi < n_blocks)
+                    def _():
+                        issue(_bi)
+
+            else:
+                for b_init in range(ahead_sh):
+
+                    @pl.when(b_init < n_blocks)
+                    def _(bi=b_init):
+                        issue(jnp.int32(bi))
 
             _use_d2_shfp8_kvsplit = (
                 (probe != "nocompute")
@@ -8927,14 +8983,14 @@ def _run_rpad_vmem_core(
                         state_vmem_ref[1, l0, :] = state_vmem_ref[1, l0, :] * al0 + l0_v * be0
                         state_vmem_ref[2, l0, :] = state_vmem_ref[2, l0, :] * al0 + pv0 * (be0 * pv_sc_f)
 
-                    def _run_4qt_d2(slot, qi_f):
+                    def _run_4qt_d2(slot, qi_f, n_sub_cnt):
                         ls = [pl.ds(pl.multiple_of((4 * qi_f + k) * 512, 512), 512) for k in range(4)]
 
-                        @pl.loop(0, n_sub_f)
+                        @pl.loop(0, n_sub_cnt)
                         def _q4_u1(si):
                             _step_q4_kv(slot, si * sub_w_f, ls)
 
-                    def _run_4qt_part(slot, qi_f):
+                    def _run_4qt_part(slot, qi_f, n_sub_cnt):
                         @pl.loop(0, 2)
                         def _pp_d2(pi_s):
                             qa = (4 * qi_f + 2 * pi_s) * 512
@@ -8944,17 +9000,19 @@ def _run_rpad_vmem_core(
 
                             @pl.when(active_heads > qb)
                             def _p2_s():
-                                @pl.loop(0, n_sub_f)
+                                @pl.loop(0, n_sub_cnt)
                                 def _q2_lp(si):
                                     _step_q2_kv(slot, si * sub_w_f, la, lb)
 
                             @pl.when((active_heads > qa) & (active_heads <= qb))
                             def _p1_s():
-                                @pl.loop(0, n_sub_f)
+                                @pl.loop(0, n_sub_cnt)
                                 def _q1_lp(si):
                                     _step_q1_kv(slot, si * sub_w_f, la)
 
-                    @pl.loop(0, n_full_b)
+                    _ft_d2_sh4qt = bool(_w119_sh_c16k_c and (max_ring_rows > sub_w_f))
+
+                    @pl.loop(0, n_blocks if _ft_d2_sh4qt else n_full_b)
                     def _blk_pl_4qt_m(block):
                         slot = block % num_slots
 
@@ -8962,24 +9020,42 @@ def _run_rpad_vmem_core(
                         def _nxt_4qt_m():
                             issue(block + ahead_sh)
 
-                        wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                        if _ft_d2_sh4qt:
+                            off_b = block * max_ring_pages
+                            cnt_b = jnp.minimum(n_pages - off_b, max_ring_pages)
+                            wait_fetch_pages(cnt_b, slot)
+                            val_b = jnp.minimum(end_token - (first_page + off_b) * page_size, max_ring_rows)
+                            n_sub_cur = val_b // sub_w_f
+                        else:
+                            wait_fetch_pages(jnp.int32(max_ring_pages), slot)
+                            n_sub_cur = jnp.int32(n_sub_f)
 
-                        @pl.loop(0, n_quads_f)
-                        def _quad_d2_lp(qi_f):
-                            b0 = (4 * qi_f) * 512
-                            b3 = (4 * qi_f + 3) * 512
-                            if active_heads is not None:
+                        def _run_d2_quads():
+                            @pl.loop(0, n_quads_f)
+                            def _quad_d2_lp(qi_f):
+                                b0 = (4 * qi_f) * 512
+                                b3 = (4 * qi_f + 3) * 512
+                                if active_heads is not None:
 
-                                @pl.when(active_heads > b3)
-                                def _do_f4():
-                                    _run_4qt_d2(slot, qi_f)
+                                    @pl.when(active_heads > b3)
+                                    def _do_f4():
+                                        _run_4qt_d2(slot, qi_f, n_sub_cur)
 
-                                @pl.when((active_heads > b0) & (active_heads <= b3))
-                                def _do_p4():
-                                    _run_4qt_part(slot, qi_f)
+                                    @pl.when((active_heads > b0) & (active_heads <= b3))
+                                    def _do_p4():
+                                        _run_4qt_part(slot, qi_f, n_sub_cur)
 
-                            else:
-                                _run_4qt_d2(slot, qi_f)
+                                else:
+                                    _run_4qt_d2(slot, qi_f, n_sub_cur)
+
+                        if _ft_d2_sh4qt:
+
+                            @pl.when(n_sub_cur > 0)
+                            def _do_d2_quads():
+                                _run_d2_quads()
+
+                        else:
+                            _run_d2_quads()
                 else:
                   @pl.loop(0, n_full_b)
                   def _blk_pl_2qt_m(block):
@@ -9099,21 +9175,55 @@ def _run_rpad_vmem_core(
                     slot_t = n_full_b % num_slots
                     off_t = n_full_b * max_ring_pages
                     cnt_t = jnp.minimum(n_pages - off_t, max_ring_pages)
-                    wait_fetch_pages(cnt_t, slot_t)
-                    val_t = end_token - (first_page + off_t) * page_size
-                    _accum_tail_shared_or_priv(
-                        q,
-                        head_offset,
-                        slot_t,
-                        val_t,
-                        active_heads=active_heads,
-                        q_exp2_sc=q_exp2_sc,
-                        tight_priv=False,
-                        q_vmem_row=q_vmem_row,
-                        q_heads=q_heads,
-                        q_in_vmem_ref=q_in_vmem_ref,
-                        q_deq_vmem_ref=q_deq_vmem_ref,
-                    )
+                    if _w119_sh_c16k_c and (max_ring_rows > sub_w_f) and ((q_heads % 2048) == 0):
+                        val_t = end_token - (first_page + off_t) * page_size
+                        n_f_sub_t = val_t // sub_w_f
+                        rem_v_t = val_t - n_f_sub_t * sub_w_f
+
+                        @pl.when(rem_v_t > 0)
+                        def _trem_d2m():
+                            ro_r = n_f_sub_t * sub_w_f
+
+                            @pl.loop(0, q_heads // 512)
+                            def _tr_lp(qi_r):
+                                qh_r = qi_r * 512
+                                lr = pl.ds(pl.multiple_of(qh_r, 512), 512)
+
+                                @pl.when(jnp.bool_(True) if active_heads is None else (active_heads > qh_r))
+                                def _tr_act():
+                                    k_r = _bkv_fp8_chunk(slot_t, ro_r, sub_w_f, kind="k", valid_tokens=val_t)
+                                    s_r = jnp.matmul(
+                                        q_in_vmem_ref[lr, :], k_r.T, preferred_element_type=jnp.float32
+                                    )
+                                    col_r = _bkv_col_iota(ro_r, sub_w_f, 512, kv_pack_dense2=kv_pack_dense2)
+                                    s_r = jnp.where(col_r < val_t, s_r, _MASK_LOGIT)
+                                    m_r, al_r, be_r, l_r, p_r = _softmax_fm(
+                                        s_r, q_deq_vmem_ref[lr, :] * exp2_f_m, state_vmem_ref[0, lr, :]
+                                    )
+                                    v_r = _bkv_fp8_chunk(slot_t, ro_r, sub_w_f, kind="v", valid_tokens=val_t)
+                                    pv_r = jnp.matmul(p_r, v_r, preferred_element_type=jnp.float32)
+                                    state_vmem_ref[0, lr, :] = m_r
+                                    state_vmem_ref[1, lr, :] = state_vmem_ref[1, lr, :] * al_r + l_r * be_r
+                                    state_vmem_ref[2, lr, :] = state_vmem_ref[2, lr, :] * al_r + pv_r * (
+                                        be_r * pv_sc_f
+                                    )
+
+                    else:
+                        wait_fetch_pages(cnt_t, slot_t)
+                        val_t = end_token - (first_page + off_t) * page_size
+                        _accum_tail_shared_or_priv(
+                            q,
+                            head_offset,
+                            slot_t,
+                            val_t,
+                            active_heads=active_heads,
+                            q_exp2_sc=q_exp2_sc,
+                            tight_priv=False,
+                            q_vmem_row=q_vmem_row,
+                            q_heads=q_heads,
+                            q_in_vmem_ref=q_in_vmem_ref,
+                            q_deq_vmem_ref=q_deq_vmem_ref,
+                        )
             elif _use_d2_shfp8_kvsplit:
                 # Wave-97 (dec-rpa-w97): On TP=8 D2 shfp8 shared64 (q_heads==1024),
                 # keep running (m, l, a) in registers across full KV ring blocks via
@@ -9829,11 +9939,27 @@ def _run_rpad_vmem_core(
                                     pg_slot=nxt_b & 1,
                                 )
 
-                    for bi in range(ahead_sh):
+                    _w119_sh_c16k_h1 = (
+                        bool(_ENABLE_SH_C16K_W119)
+                        and cfg.loop_kind.startswith("shared")
+                        and (cfg.chunk_sz == 16384)
+                        and (cfg.max_ring_pages == 32)
+                        and (cfg.sh_sub_chunk == 4 * page_size)
+                    )
+                    if _w119_sh_c16k_h1:
 
-                        @pl.when(bi < n_blocks_sh)
-                        def _(_bi=bi):
-                            _issue_sh(jnp.int32(_bi))
+                        @pl.loop(0, ahead_sh)
+                        def _init_h1_lp(_bi):
+                            @pl.when(_bi < n_blocks_sh)
+                            def _():
+                                _issue_sh(_bi)
+
+                    else:
+                        for bi in range(ahead_sh):
+
+                            @pl.when(bi < n_blocks_sh)
+                            def _(_bi=bi):
+                                _issue_sh(jnp.int32(_bi))
 
                     if _pre_qsc:
                         if group > 64 and _n_qt > 1:
@@ -10071,7 +10197,9 @@ def _run_rpad_vmem_core(
                                         pv0 * _v_sc_f32 if _use_v_sc else pv0
                                     )
 
-                                @pl.loop(0, n_full_sh)
+                                _ft_d2m4 = bool(_w119_sh_c16k_h1 and (_sw == 4 * page_size))
+
+                                @pl.loop(0, n_blocks_sh if _ft_d2m4 else n_full_sh)
                                 def _bp_d2_m4(blk):
                                     sl_sh = blk % num_slots
 
@@ -10079,42 +10207,59 @@ def _run_rpad_vmem_core(
                                     def _pf_d2m4():
                                         _issue_sh(blk + ahead_sh)
 
-                                    wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
-                                    s3_q = 3 * _seqs_per_qt
-                                    seqs4 = [k * _seqs_per_qt for k in range(4)]
-                                    ls4 = [pl.ds(pl.multiple_of(k * _qt_out, _qt_out), _qt_out) for k in range(4)]
+                                    if _ft_d2m4:
+                                        cnt_c = jnp.minimum(n_pages_sh - blk * max_ring_pages, max_ring_pages)
+                                        wait_fetch_pages(cnt_c, sl_sh)
+                                        _ns_c = cnt_c // jnp.int32(4)
+                                    else:
+                                        wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
+                                        _ns_c = jnp.int32(_n_sub)
 
-                                    @pl.when(size > s3_q)
-                                    def _f4_bf():
-                                        @pl.loop(0, _n_sub)
-                                        def _sub_q4(si):
-                                            _step_bf4_kv(sl_sh, si * _sw, seqs4, ls4)
+                                    def _run_d2m4_body():
+                                        s3_q = 3 * _seqs_per_qt
+                                        seqs4 = [k * _seqs_per_qt for k in range(4)]
+                                        ls4 = [pl.ds(pl.multiple_of(k * _qt_out, _qt_out), _qt_out) for k in range(4)]
 
-                                    @pl.when(size <= s3_q)
-                                    def _p4_bf():
-                                        @pl.loop(0, 2)
-                                        def _pp4_bf(pi_s):
-                                            s0_p = (2 * pi_s) * _seqs_per_qt
-                                            s1_p = s0_p + _seqs_per_qt
-                                            l0_p = pl.ds(pl.multiple_of((2 * pi_s) * _qt_out, _qt_out), _qt_out)
-                                            l1_p = pl.ds(pl.multiple_of((2 * pi_s + 1) * _qt_out, _qt_out), _qt_out)
+                                        @pl.when(size > s3_q)
+                                        def _f4_bf():
+                                            @pl.loop(0, _ns_c)
+                                            def _sub_q4(si):
+                                                _step_bf4_kv(sl_sh, si * _sw, seqs4, ls4)
 
-                                            @pl.when(size > s1_p)
-                                            def _p2_b():
-                                                q0_v = _load_d2m_q(s0_p)
-                                                q1_v = _load_d2m_q(s1_p)
+                                        @pl.when(size <= s3_q)
+                                        def _p4_bf():
+                                            @pl.loop(0, 2)
+                                            def _pp4_bf(pi_s):
+                                                s0_p = (2 * pi_s) * _seqs_per_qt
+                                                s1_p = s0_p + _seqs_per_qt
+                                                l0_p = pl.ds(pl.multiple_of((2 * pi_s) * _qt_out, _qt_out), _qt_out)
+                                                l1_p = pl.ds(pl.multiple_of((2 * pi_s + 1) * _qt_out, _qt_out), _qt_out)
 
-                                                @pl.loop(0, _n_sub)
-                                                def _s2_lp(si):
-                                                    _step_bf2_kv(sl_sh, si * _sw, q0_v, q1_v, l0_p, l1_p)
+                                                @pl.when(size > s1_p)
+                                                def _p2_b():
+                                                    q0_v = _load_d2m_q(s0_p)
+                                                    q1_v = _load_d2m_q(s1_p)
 
-                                            @pl.when((size > s0_p) & (size <= s1_p))
-                                            def _p1_b():
-                                                q0_v = _load_d2m_q(s0_p)
+                                                    @pl.loop(0, _ns_c)
+                                                    def _s2_lp(si):
+                                                        _step_bf2_kv(sl_sh, si * _sw, q0_v, q1_v, l0_p, l1_p)
 
-                                                @pl.loop(0, _n_sub)
-                                                def _s1_lp(si):
-                                                    _step_bf1_kv(sl_sh, si * _sw, q0_v, l0_p)
+                                                @pl.when((size > s0_p) & (size <= s1_p))
+                                                def _p1_b():
+                                                    q0_v = _load_d2m_q(s0_p)
+
+                                                    @pl.loop(0, _ns_c)
+                                                    def _s1_lp(si):
+                                                        _step_bf1_kv(sl_sh, si * _sw, q0_v, l0_p)
+
+                                    if _ft_d2m4:
+
+                                        @pl.when(_ns_c > 0)
+                                        def _do_d2m4():
+                                            _run_d2m4_body()
+
+                                    else:
+                                        _run_d2m4_body()
                             else:
                               @pl.loop(0, n_full_sh)
                               def _bp_d2_multi(blk):
@@ -10571,7 +10716,9 @@ def _run_rpad_vmem_core(
                                         pv3 * _v_sc_f32 if _use_v_sc else pv3
                                     )
 
-                                @pl.loop(0, n_full_sh)
+                                _ft_b4m4 = bool(_w119_sh_c16k_h1 and (_sw == 4 * page_size))
+
+                                @pl.loop(0, n_blocks_sh if _ft_b4m4 else n_full_sh)
                                 def _bpb_bd4_m4(blk):
                                     sl_sh = blk % num_slots
 
@@ -10579,107 +10726,123 @@ def _run_rpad_vmem_core(
                                     def _pf_b4m4():
                                         _issue_sh(blk + ahead_sh)
 
-                                    wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
+                                    if _ft_b4m4:
+                                        cnt_c = jnp.minimum(n_pages_sh - blk * max_ring_pages, max_ring_pages)
+                                        wait_fetch_pages(cnt_c, sl_sh)
+                                        _ns_b4 = cnt_c // jnp.int32(4)
+                                    else:
+                                        wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
+                                        _ns_b4 = jnp.int32(_n_sub)
 
-                                    @pl.loop(0, _n_qt // 4)
-                                    def _q4_b4_lp(qi_q):
-                                        s0_q = (4 * qi_q) * _seqs_per_qt
-                                        s3_q = (4 * qi_q + 3) * _seqs_per_qt
-                                        seqs = [(4 * qi_q + k) * _seqs_per_qt for k in range(4)]
-                                        ls4 = [
-                                            pl.ds(pl.multiple_of((4 * qi_q + k) * _qt_out, _qt_out), _qt_out)
-                                            for k in range(4)
-                                        ]
+                                    def _run_b4m4_body():
+                                        @pl.loop(0, _n_qt // 4)
+                                        def _q4_b4_lp(qi_q):
+                                            s0_q = (4 * qi_q) * _seqs_per_qt
+                                            s3_q = (4 * qi_q + 3) * _seqs_per_qt
+                                            seqs = [(4 * qi_q + k) * _seqs_per_qt for k in range(4)]
+                                            ls4 = [
+                                                pl.ds(pl.multiple_of((4 * qi_q + k) * _qt_out, _qt_out), _qt_out)
+                                                for k in range(4)
+                                            ]
 
-                                        @pl.when(size > s3_q)
-                                        def _f4_b4():
-                                            def _f4_s(si, _):
-                                                _step_b4_q4(sl_sh, si * _sw, seqs, ls4)
-                                                return None
+                                            @pl.when(size > s3_q)
+                                            def _f4_b4():
+                                                def _f4_s(si, _):
+                                                    _step_b4_q4(sl_sh, si * _sw, seqs, ls4)
+                                                    return None
 
-                                            lax.fori_loop(0, _n_sub, _f4_s, None)
+                                                lax.fori_loop(0, _ns_b4, _f4_s, None)
 
-                                        @pl.when((size > s0_q) & (size <= s3_q))
-                                        def _p4_b4():
-                                            @pl.loop(0, 2)
-                                            def _pp_b4(pi_s):
-                                                s0_p = (4 * qi_q + 2 * pi_s) * _seqs_per_qt
-                                                s1_p = s0_p + _seqs_per_qt
-                                                l0_p = pl.ds(
-                                                    pl.multiple_of((4 * qi_q + 2 * pi_s) * _qt_out, _qt_out),
-                                                    _qt_out,
-                                                )
-                                                l1_p = pl.ds(
-                                                    pl.multiple_of((4 * qi_q + 2 * pi_s + 1) * _qt_out, _qt_out),
-                                                    _qt_out,
-                                                )
+                                            @pl.when((size > s0_q) & (size <= s3_q))
+                                            def _p4_b4():
+                                                @pl.loop(0, 2)
+                                                def _pp_b4(pi_s):
+                                                    s0_p = (4 * qi_q + 2 * pi_s) * _seqs_per_qt
+                                                    s1_p = s0_p + _seqs_per_qt
+                                                    l0_p = pl.ds(
+                                                        pl.multiple_of((4 * qi_q + 2 * pi_s) * _qt_out, _qt_out),
+                                                        _qt_out,
+                                                    )
+                                                    l1_p = pl.ds(
+                                                        pl.multiple_of((4 * qi_q + 2 * pi_s + 1) * _qt_out, _qt_out),
+                                                        _qt_out,
+                                                    )
 
-                                                @pl.when(size > s1_p)
-                                                def _p2_b4():
-                                                    qi0_p = _load_bd4_qm(s0_p)
-                                                    qi1_p = _load_bd4_qm(s1_p)
+                                                    @pl.when(size > s1_p)
+                                                    def _p2_b4():
+                                                        qi0_p = _load_bd4_qm(s0_p)
+                                                        qi1_p = _load_bd4_qm(s1_p)
 
-                                                    def _s2_f(si, _):
-                                                        ro = si * _sw
-                                                        kp = _load_bkv_bd4_kv(
-                                                            bkv_vmem_ref, sl_sh, ro, _sw, kind="k",
-                                                            page_size=page_size, interpret_mode=interpret_mode,
-                                                        )
-                                                        se0, so0 = _bd4_logits_split(qi0_p, kp, _seqs_per_qt, _ws_h)
-                                                        m0, al0, l0, p0 = _sm_h1_bd4m(
-                                                            se0, so0, state_vmem_ref[0, l0_p, :]
-                                                        )
-                                                        se1, so1 = _bd4_logits_split(qi1_p, kp, _seqs_per_qt, _ws_h)
-                                                        vp = _load_bkv_bd4_kv(
-                                                            bkv_vmem_ref, sl_sh, ro, _sw, kind="v",
-                                                            page_size=page_size, interpret_mode=interpret_mode,
-                                                        )
-                                                        pv0 = _pv_h1_bd4m(p0, vp)
-                                                        state_vmem_ref[0, l0_p, :] = m0
-                                                        state_vmem_ref[1, l0_p, :] = state_vmem_ref[1, l0_p, :] * al0 + l0
-                                                        state_vmem_ref[2, l0_p, :] = state_vmem_ref[2, l0_p, :] * al0 + (
-                                                            pv0 * _v_sc_f32 if _use_v_sc else pv0
-                                                        )
-                                                        m1, al1, l1, p1 = _sm_h1_bd4m(
-                                                            se1, so1, state_vmem_ref[0, l1_p, :]
-                                                        )
-                                                        pv1 = _pv_h1_bd4m(p1, vp)
-                                                        state_vmem_ref[0, l1_p, :] = m1
-                                                        state_vmem_ref[1, l1_p, :] = state_vmem_ref[1, l1_p, :] * al1 + l1
-                                                        state_vmem_ref[2, l1_p, :] = state_vmem_ref[2, l1_p, :] * al1 + (
-                                                            pv1 * _v_sc_f32 if _use_v_sc else pv1
-                                                        )
-                                                        return None
+                                                        def _s2_f(si, _):
+                                                            ro = si * _sw
+                                                            kp = _load_bkv_bd4_kv(
+                                                                bkv_vmem_ref, sl_sh, ro, _sw, kind="k",
+                                                                page_size=page_size, interpret_mode=interpret_mode,
+                                                            )
+                                                            se0, so0 = _bd4_logits_split(qi0_p, kp, _seqs_per_qt, _ws_h)
+                                                            m0, al0, l0, p0 = _sm_h1_bd4m(
+                                                                se0, so0, state_vmem_ref[0, l0_p, :]
+                                                            )
+                                                            se1, so1 = _bd4_logits_split(qi1_p, kp, _seqs_per_qt, _ws_h)
+                                                            vp = _load_bkv_bd4_kv(
+                                                                bkv_vmem_ref, sl_sh, ro, _sw, kind="v",
+                                                                page_size=page_size, interpret_mode=interpret_mode,
+                                                            )
+                                                            pv0 = _pv_h1_bd4m(p0, vp)
+                                                            state_vmem_ref[0, l0_p, :] = m0
+                                                            state_vmem_ref[1, l0_p, :] = state_vmem_ref[1, l0_p, :] * al0 + l0
+                                                            state_vmem_ref[2, l0_p, :] = state_vmem_ref[2, l0_p, :] * al0 + (
+                                                                pv0 * _v_sc_f32 if _use_v_sc else pv0
+                                                            )
+                                                            m1, al1, l1, p1 = _sm_h1_bd4m(
+                                                                se1, so1, state_vmem_ref[0, l1_p, :]
+                                                            )
+                                                            pv1 = _pv_h1_bd4m(p1, vp)
+                                                            state_vmem_ref[0, l1_p, :] = m1
+                                                            state_vmem_ref[1, l1_p, :] = state_vmem_ref[1, l1_p, :] * al1 + l1
+                                                            state_vmem_ref[2, l1_p, :] = state_vmem_ref[2, l1_p, :] * al1 + (
+                                                                pv1 * _v_sc_f32 if _use_v_sc else pv1
+                                                            )
+                                                            return None
 
-                                                    lax.fori_loop(0, _n_sub, _s2_f, None)
+                                                        lax.fori_loop(0, _ns_b4, _s2_f, None)
 
-                                                @pl.when((size > s0_p) & (size <= s1_p))
-                                                def _p1_b4():
-                                                    qi0_p = _load_bd4_qm(s0_p)
+                                                    @pl.when((size > s0_p) & (size <= s1_p))
+                                                    def _p1_b4():
+                                                        qi0_p = _load_bd4_qm(s0_p)
 
-                                                    def _s1_f(si, _):
-                                                        ro = si * _sw
-                                                        kp = _load_bkv_bd4_kv(
-                                                            bkv_vmem_ref, sl_sh, ro, _sw, kind="k",
-                                                            page_size=page_size, interpret_mode=interpret_mode,
-                                                        )
-                                                        se0, so0 = _bd4_logits_split(qi0_p, kp, _seqs_per_qt, _ws_h)
-                                                        m0, al0, l0, p0 = _sm_h1_bd4m(
-                                                            se0, so0, state_vmem_ref[0, l0_p, :]
-                                                        )
-                                                        vp = _load_bkv_bd4_kv(
-                                                            bkv_vmem_ref, sl_sh, ro, _sw, kind="v",
-                                                            page_size=page_size, interpret_mode=interpret_mode,
-                                                        )
-                                                        pv0 = _pv_h1_bd4m(p0, vp)
-                                                        state_vmem_ref[0, l0_p, :] = m0
-                                                        state_vmem_ref[1, l0_p, :] = state_vmem_ref[1, l0_p, :] * al0 + l0
-                                                        state_vmem_ref[2, l0_p, :] = state_vmem_ref[2, l0_p, :] * al0 + (
-                                                            pv0 * _v_sc_f32 if _use_v_sc else pv0
-                                                        )
-                                                        return None
+                                                        def _s1_f(si, _):
+                                                            ro = si * _sw
+                                                            kp = _load_bkv_bd4_kv(
+                                                                bkv_vmem_ref, sl_sh, ro, _sw, kind="k",
+                                                                page_size=page_size, interpret_mode=interpret_mode,
+                                                            )
+                                                            se0, so0 = _bd4_logits_split(qi0_p, kp, _seqs_per_qt, _ws_h)
+                                                            m0, al0, l0, p0 = _sm_h1_bd4m(
+                                                                se0, so0, state_vmem_ref[0, l0_p, :]
+                                                            )
+                                                            vp = _load_bkv_bd4_kv(
+                                                                bkv_vmem_ref, sl_sh, ro, _sw, kind="v",
+                                                                page_size=page_size, interpret_mode=interpret_mode,
+                                                            )
+                                                            pv0 = _pv_h1_bd4m(p0, vp)
+                                                            state_vmem_ref[0, l0_p, :] = m0
+                                                            state_vmem_ref[1, l0_p, :] = state_vmem_ref[1, l0_p, :] * al0 + l0
+                                                            state_vmem_ref[2, l0_p, :] = state_vmem_ref[2, l0_p, :] * al0 + (
+                                                                pv0 * _v_sc_f32 if _use_v_sc else pv0
+                                                            )
+                                                            return None
 
-                                                    lax.fori_loop(0, _n_sub, _s1_f, None)
+                                                        lax.fori_loop(0, _ns_b4, _s1_f, None)
+
+                                    if _ft_b4m4:
+
+                                        @pl.when(_ns_b4 > 0)
+                                        def _do_b4m4():
+                                            _run_b4m4_body()
+
+                                    else:
+                                        _run_b4m4_body()
                             else:
                               @pl.loop(0, n_full_sh)
                               def _bpb_bd4_multi(blk):
@@ -11046,6 +11209,19 @@ def _run_rpad_vmem_core(
                                     state_vmem_ref[1, l0_h, :] = cl0
                                     state_vmem_ref[2, l0_h, :] = ca0
 
+                    _ft_h1_multi = bool(
+                        _w119_sh_c16k_h1
+                        and (_sw == 4 * page_size)
+                        and (
+                            (_h1_fast_d2_multi and (max_num_tokens >= 256) and (_n_qt == 4))
+                            or (
+                                _h1_fast_bd4_multi
+                                and (max_num_tokens in (256, 384))
+                                and ((_n_qt % 4) == 0)
+                            )
+                        )
+                    )
+
                     @pl.loop(
                         n_pages_sh // max_ring_pages if (_h1_fast_d2 or _h1_fast_bd4) else 0,
                         n_blocks_sh,
@@ -11053,13 +11229,16 @@ def _run_rpad_vmem_core(
                     def _blk_sh(blk):
                         sl_sh = blk % num_slots
                         off_sh = blk * max_ring_pages
+                        if _ft_h1_multi:
+                            cnt_sh = jnp.minimum(n_pages_sh - off_sh, max_ring_pages)
+                        else:
 
-                        @pl.when(blk + ahead_sh < n_blocks_sh)
-                        def _pf_sh():
-                            _issue_sh(blk + ahead_sh)
+                            @pl.when(blk + ahead_sh < n_blocks_sh)
+                            def _pf_sh():
+                                _issue_sh(blk + ahead_sh)
 
-                        cnt_sh = jnp.minimum(n_pages_sh - off_sh, max_ring_pages)
-                        wait_fetch_pages(cnt_sh, sl_sh)
+                            cnt_sh = jnp.minimum(n_pages_sh - off_sh, max_ring_pages)
+                            wait_fetch_pages(cnt_sh, sl_sh)
                         is_full_blk = cnt_sh == max_ring_pages
 
                         if not (_h1_fast_d2 or _h1_fast_bd4):
@@ -11170,23 +11349,26 @@ def _run_rpad_vmem_core(
                                         pvs * _v_sc_f32 if _use_v_sc else pvs
                                     )
 
-                            pg_pos = jnp.int32(0)
-                            if (
-                                max_ring_pages > 4
-                                and ((4 * page_size) % 128 == 0)
-                                and (not kv_pack_bd4 or ((4 * page_size) // 2) % 128 == 0)
-                            ):
-                                _c4_tok = 4 * page_size
+                            if _ft_h1_multi:
+                                pg_pos = (cnt_sh // jnp.int32(4)) * jnp.int32(4)
+                            else:
+                                pg_pos = jnp.int32(0)
+                                if (
+                                    max_ring_pages > 4
+                                    and ((4 * page_size) % 128 == 0)
+                                    and (not kv_pack_bd4 or ((4 * page_size) // 2) % 128 == 0)
+                                ):
+                                    _c4_tok = 4 * page_size
 
-                                def _c4_body(p0):
-                                    _accum_tail_chunk(pl.multiple_of(p0 * page_size, page_size), _c4_tok)
-                                    return p0 + jnp.int32(4)
+                                    def _c4_body(p0):
+                                        _accum_tail_chunk(pl.multiple_of(p0 * page_size, page_size), _c4_tok)
+                                        return p0 + jnp.int32(4)
 
-                                pg_pos = lax.while_loop(
-                                    lambda p0: p0 + jnp.int32(4) <= cnt_sh,
-                                    _c4_body,
-                                    jnp.int32(0),
-                                )
+                                    pg_pos = lax.while_loop(
+                                        lambda p0: p0 + jnp.int32(4) <= cnt_sh,
+                                        _c4_body,
+                                        jnp.int32(0),
+                                    )
 
                             @pl.loop(pg_pos, cnt_sh)
                             def _pg_lp(pg_i):
