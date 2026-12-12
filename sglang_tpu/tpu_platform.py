@@ -71,6 +71,51 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
+@register_resolution_hook("handle_pd_disaggregation")
+def _preserve_muse_spark_free_swa_slots(server_args, previous):
+    """Keep SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=True for Muse Spark on TPU.
+
+    Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False unless
+    already set; with it off and a chunk-insert stride, long chunked prefills
+    hold out-of-window SWA slots until the next stride checkpoint, raising SWA
+    pool usage under tight TPU --swa-full-tokens-ratio budgets.
+    How: run at handle_pd_disaggregation (directly before
+    apply_muse_spark_env_defaults and after handle_expert_pack) and set the env
+    var to True when unset on TPU for Muse Spark checkpoints, so the upstream
+    hook honors is_set().
+    Remove when: upstream stops turning slot freeing off for Muse Spark, or
+    scopes that default by platform.
+    """
+    previous(server_args)
+    cfg = _resolving_view(server_args)
+    if (
+        cfg.device != "tpu"
+        or envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+    ):
+        return
+
+    from sglang.srt.arg_groups.muse_spark_hook import _muse_spark_arch_of
+    from sglang.srt.connector import ConnectorType, parse_connector_type
+    from sglang.srt.hf_transformers import get_config
+
+    if parse_connector_type(cfg.model_path) == ConnectorType.INSTANCE:
+        return
+    hf_config = get_config(
+        cfg.model_path,
+        trust_remote_code=cfg.trust_remote_code,
+        revision=cfg.revision,
+        model_config_parser=cfg.model_config_parser,
+    )
+    arch = _muse_spark_arch_of(hf_config)
+    if arch is None:
+        return
+    envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.set(True)
+    logger.info(
+        "%s TPU default: SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=True",
+        arch,
+    )
+
+
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
