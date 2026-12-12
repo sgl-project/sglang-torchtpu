@@ -10,7 +10,7 @@ import torch
 
 from sglang.srt import platforms
 from sglang.srt.distributed import parallel_state
-from sglang.srt.layers import dp_attention
+from sglang.srt.layers import dp_attention, logits_processor
 from sglang.srt.layers.logits_processor import LogitsMetadata
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
@@ -175,6 +175,53 @@ class TestLogitsMetadataCapabilities(CustomTestCase):
                 )
                 # A rank-uniform platform keeps the synchronized physical mode.
                 self.assertEqual(metadata.forward_mode, mode)
+
+
+class TestLogitsGathererCapabilities(CustomTestCase):
+    def test_multimem_gatherer_needs_triton_not_a_device_name(self):
+        execution = SimpleNamespace(
+            features=SimpleNamespace(
+                enable_fp32_lm_head=False,
+                enable_mis=False,
+                aux_hidden_state_capture=None,
+                return_aux_hidden_state_layer_ids=None,
+            ),
+            deterministic=SimpleNamespace(rl_on_policy_target=None),
+            kernel=SimpleNamespace(sampling_backend="pytorch"),
+        )
+        parallel = SimpleNamespace(
+            enable_dp_lm_head=False,
+            enable_tp_lm_head_all_to_all=False,
+            tp_size=8,
+            attn_dp_size=1,
+            tp_group=SimpleNamespace(cpu_group=None),
+        )
+        # The device name is held fixed: only the capability may decide.
+        for is_tpu in (False, True):
+            for supports_triton in (True, False):
+                with (
+                    self.subTest(is_tpu=is_tpu, supports_triton=supports_triton),
+                    patch.object(
+                        platforms,
+                        "_current_platform",
+                        _platform(supports_triton=supports_triton),
+                    ),
+                    patch.object(logits_processor, "_is_tpu", is_tpu),
+                    patch.object(logits_processor, "get_exec", return_value=execution),
+                    patch.object(
+                        logits_processor, "get_parallel", return_value=parallel
+                    ),
+                    patch.object(
+                        logits_processor.triton_symm_mem_ag,
+                        "recommended_max_tokens",
+                        return_value=128,
+                    ),
+                    patch.object(
+                        logits_processor.triton_symm_mem_ag, "MultimemAllGatherer"
+                    ) as gatherer,
+                ):
+                    logits_processor.LogitsProcessor(SimpleNamespace(vocab_size=128))
+                    self.assertIs(gatherer.call_args.kwargs["enabled"], supports_triton)
 
 
 class TestCollectiveCapabilities(CustomTestCase):
