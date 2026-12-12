@@ -71,6 +71,7 @@ from sglang_tpu.cp_layout import TpuCpHostLayout
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.speculative.adaptive_steps import adaptive_verify_widths
 from sglang_tpu.host_metadata_cache import HostMetadataCache
+from sglang_tpu.host_upload import device_scalar
 from sglang_tpu.kv_row_write import (
     get_write_rows_op,
     kv_write_segments,
@@ -142,8 +143,10 @@ class _LayerAttention(NamedTuple):
 class PallasForwardMetadata:
     """Per-forward-pass metadata shared by every attention layer."""
 
-    # i32[max_num_seqs]  total KV length per sequence (after appending new K/V)
-    kv_lens: torch.Tensor
+    # i32[max_num_seqs]  total KV length per sequence (after appending new K/V);
+    # None while kv_lens_pending holds it. Stored under _kv_lens so pytree
+    # flattening never triggers the kv_lens property eagerly on the host.
+    _kv_lens: torch.Tensor | None
     # i32[max_num_seqs + 1]  cumulative sum of query lengths (starts at 0)
     cu_q_lens: torch.Tensor
     # i32[max_num_seqs + 1]  cumulative sum of page-aligned KV lengths
@@ -193,14 +196,37 @@ class PallasForwardMetadata:
     # i32[1]  this rank's index inside its DCP group
     dcp_rank: torch.Tensor | None = None
     # Pooled DSA indexer with a raw ring (kv_pool.kpool_raw_ring_pages) only:
-    # i32[max_num_seqs]  first ring page of each row's request slot
-    raw_page_base: torch.Tensor | None = None
+    # i64[max_num_seqs]  each row's request slot (device), whose ring starts at
+    # slot * raw_ring_pages_cnt
+    raw_ring_slots: torch.Tensor | None = None
     # Prefill context parallelism using ring attention (SGLANG_TPU_PCP_MODE=ring)
     cp_ring: PcpRingMetadata | None = None
     # Sparse MLA under DCP only: i32[max_num_seqs * pages_per_seq * dcp]  the
     # replicated indexer's page table covering the allocator's whole slot space.
     # ``page_indices`` and ``kv_lens`` keep their base striped-latent meanings.
     dcp_index_page_indices: torch.Tensor | None = None
+    # (batch seq_lens, i32 scalar bump): kv_lens before its cast and bump, which
+    # the kv_lens property applies on read (in-graph under compile).
+    kv_lens_pending: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    @property
+    def kv_lens(self) -> torch.Tensor:
+        if self._kv_lens is not None:
+            return self._kv_lens
+        seq_lens, bump = self.kv_lens_pending
+        return seq_lens.to(torch.int32) + bump
+
+
+_orig_pallas_md_init = PallasForwardMetadata.__init__
+
+
+def _pallas_md_init(self, *args, **kwargs):
+    if "kv_lens" in kwargs and "_kv_lens" not in kwargs:
+        kwargs["_kv_lens"] = kwargs.pop("kv_lens")
+    _orig_pallas_md_init(self, *args, **kwargs)
+
+
+PallasForwardMetadata.__init__ = _pallas_md_init
 
 
 def _make_active_num_tokens(cu_q_lens: torch.Tensor, non_empty_bs: int) -> torch.Tensor:
@@ -1266,15 +1292,12 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
             assert forward_batch.spec_info is not None
             verify_width = forward_batch.spec_info.num_tokens_per_req
             kv_len_bump = verify_width
-            kv_lens = (forward_batch.seq_lens + verify_width).to(torch.int32)
             query_width = verify_width
         elif self._is_extend_including_draft(forward_batch.forward_mode):
             # EXTEND and DRAFT_EXTEND use current lengths.
             assert forward_batch.extend_seq_lens is not None
-            kv_lens = forward_batch.seq_lens.to(torch.int32)
             query_lens = self._extend_query_lens(forward_batch, bs)
         else:
-            kv_lens = forward_batch.seq_lens.to(torch.int32)
             if (
                 forward_batch.forward_mode.is_decode()
                 and forward_batch.spec_info is not None
@@ -1283,8 +1306,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 # speculative_step_id.  Bump seq_lens so the kernel sees KV
                 # entries from prior draft steps.
                 kv_len_bump = self.speculative_step_id + 1
-                kv_lens = kv_lens + kv_len_bump
             query_width = 1
+        # The cast and bump run where kv_lens is read, inside the compiled forward.
+        kv_lens = None
+        kv_lens_pending = (
+            forward_batch.seq_lens,
+            device_scalar(kv_len_bump, torch.int32, device),
+        )
 
         max_kv_len = -1
         seq_lens_cpu = getattr(forward_batch, "seq_lens_cpu", None)
@@ -1311,9 +1339,6 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         seq_lens_host: torch.Tensor | None = None
         ext_host: torch.Tensor | None = None
         if self._dcp > 1:
-            # Device lengths of a verify batch (committed + verify rows), as the
-            # unsharded path uses them; kv_lens is rebound to the stripe below.
-            verify_kv_lens = kv_lens
             # The kernel derives the global query position of a local key from
             # the unsharded lengths, so it needs them alongside the shard.
             # seq_lens_cpu holds the live rows only; the bucket's padding rows
@@ -1372,11 +1397,13 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
                 return out.to(device, non_blocking=True)
 
             kv_lens = _padded(self._dcp_lens(target_host))
+            kv_lens_pending = None
             if forward_batch.forward_mode.is_target_verify():
                 # A verify batch's host seq_lens are a bound, not the committed
                 # lengths: they already count the verify rows and, under overlap
                 # scheduling, may run ahead by host_len_slack. Writes and causal
                 # extents need the exact lengths, so take the device ones.
+                verify_kv_lens = forward_batch.seq_lens.to(torch.int32) + kv_len_bump
                 dcp_kv_lens_global = torch.where(
                     forward_batch.seq_lens > 0, verify_kv_lens, 0
                 ).to(torch.int32)
@@ -1447,6 +1474,7 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         # Page tables change with KV growth, so they are value-checked.
         return PallasForwardMetadata(
             kv_lens=kv_lens,
+            kv_lens_pending=kv_lens_pending,
             cu_q_lens=cu_q_lens,
             cu_kv_lens=cu_kv_lens,
             page_indices=page_indices_dev,

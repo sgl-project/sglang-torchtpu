@@ -348,7 +348,7 @@ class TestSparseIndexerKvLens(CustomTestCase):
                 distribution="distribution",
                 decode_query_size=1,
                 segments="all",
-                raw_page_base="raw_page_base",
+                raw_ring_slots=torch.tensor([1, 3]),
             ),
             token_to_kv_pool=SimpleNamespace(
                 get_index_key_cache=lambda layer_id: f"index{layer_id}",
@@ -421,7 +421,10 @@ class TestSparseIndexerKvLens(CustomTestCase):
             kpool=4,
         )
         args = backend._index_topk_op.call_args.args
-        self.assertEqual((args[11], args[-1]), ("raw_page_base", 66))
+        # Each row's ring starts at its request slot times the ring pages.
+        self.assertEqual(args[-1], 66)
+        self.assertEqual(args[11].dtype, torch.int32)
+        self.assertEqual(args[11].tolist(), [66, 198])
 
     def test_kpool_query_bound_tracks_the_compiled_metadata_mode(self):
         # Decode and uniform verify/draft extend take their static per-request

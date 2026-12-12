@@ -192,7 +192,7 @@ class TestWorkerSwitchesDraftSteps(CustomTestCase):
 
         def warmup(op, *args):
             if op is spec_ops.select_verify_rows:
-                selections.append((tuple(args[0].shape), args[3]))
+                selections.append((tuple(args[0].shape), args[2]))
             return op(*args)
 
         with (
@@ -208,7 +208,7 @@ class TestWorkerSwitchesDraftSteps(CustomTestCase):
         ):
             worker._warmup_logical_bs_ops()
         self.assertEqual(
-            set(selections), {((b, 16), 8) for b in (1, 2, 4)} | {((8, 16), 4)}
+            set(selections), {((b, 17), 8) for b in (1, 2, 4)} | {((8, 17), 4)}
         )
 
 
@@ -243,7 +243,7 @@ class TestFusedDraftLength(CustomTestCase):
                 ),
                 reuse_dsa_topk_indices=False,
             )
-            tokens, dense = drafter._fused_draft_steps(
+            tokens, dense, _ = drafter._fused_draft_steps(
                 forward_batch,
                 torch.zeros((3, 4)),
                 torch.tensor([1, 2]),
@@ -252,7 +252,7 @@ class TestFusedDraftLength(CustomTestCase):
                 torch.zeros(2, dtype=torch.int64),
                 torch.ones(2) if sampled else None,
                 torch.full((2,), 4, dtype=torch.int32) if sampled else None,
-                torch.zeros((2, width - 1)) if sampled else None,
+                torch.zeros((1,), dtype=torch.int64) if sampled else None,
                 None,
             )
             self.assertEqual(tokens.shape, (2, width - 1))
