@@ -1,0 +1,444 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU harness for the target verify's host chain (layout 2 c4, no DP attention).
+
+Drives the real TpuSpecWorker._prepare_verify_forward_batch (ForwardBatch.init_new,
+set_bucket_dp_metadata) -> ModelRunner.forward -> EagerRunner._execute_extend
+(load_batch with the serving hooks) -> DeepseekV4DecoderTpuCompilePolicy
+.prepare_forward_batch (the shim's padding, _upload_host_padded_inputs,
+cut_launch_prep) -> DSV41TPUAttnBackend.init_forward_metadata over scripted spec
+cycles: one request, a second joining (6 -> 12 rows), one finishing, and a
+prefill in between. Only the target model's forward is stubbed. Each verify
+records every input the verify program would receive (the loaded batch's fields
+and the forward metadata, each tensor by dtype, shape and bytes), so a later
+verify ForwardBatch / prepare / metadata memo can be compared bitwise against
+the plain path.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from torch.utils import _pytree as pytree
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import maybe_stub_sgl_kernel
+
+maybe_stub_sgl_kernel()
+
+import test_native_mlp_sync_cache as NM  # noqa: E402
+
+from sglang.srt.configs.shared_experts import SharedExpertsConfig  # noqa: E402
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput  # noqa: E402
+from sglang.srt.model_executor.forward_mode import (  # noqa: E402
+    CaptureHiddenMode,
+    ForwardMode,
+)
+from sglang.srt.model_executor.model_runner import ModelRunner  # noqa: E402
+from sglang.srt.model_executor.runner.eager_runner import EagerRunner  # noqa: E402
+from sglang.srt.speculative.dflash_info import DFlashVerifyInput  # noqa: E402
+from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
+from sglang_tpu.compilation import slot_metadata  # noqa: E402
+from sglang_tpu.experimental.speculative.base_spec_worker import (  # noqa: E402
+    TpuSpecWorker,
+)
+from sglang_tpu.models.deepseek_v41.fused_ep_op import (  # noqa: E402
+    set_live_verify_rows,
+)
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+BLOCK = 5  # DSpark block size
+WIDTH = BLOCK + 1  # verify rows per request
+POOL = 9
+MAX_CONTEXT = 1 << 14
+BS_BUCKETS = (1, 2, 4)
+VOCAB = 64
+HIDDEN = 8
+# 2 * verify_window_rows past the longest committed length (_slot_kv_len_bound).
+KV_LEN_BOUND_PAD = 2 * WIDTH
+
+
+class _TargetModel(torch.nn.Module):
+    """The target's forward, stubbed: records what the program would receive."""
+
+    def __init__(self, backend_ref):
+        super().__init__()
+        self.calls = []
+        self.backend_ref = backend_ref
+        self.shared_experts_config = SharedExpertsConfig()
+        self.vision = None
+
+    def forward(self, input_ids, positions, forward_batch, **kwargs):
+        self.calls.append(
+            (input_ids, positions, forward_batch, self.backend_ref().forward_metadata)
+        )
+        rows = input_ids.shape[0]
+        logits = (
+            (input_ids[:, None].float() * 3 + positions[:, None].float())
+            + torch.arange(VOCAB, dtype=torch.float32)[None, :]
+        ) % 17.0
+        return LogitsProcessorOutput(
+            next_token_logits=logits,
+            hidden_states=torch.zeros((rows, HIDDEN), dtype=torch.bfloat16),
+        )
+
+
+def _leaf(v):
+    """A program input as (dtype, shape, bytes digest); other leaves by repr."""
+    if isinstance(v, torch.Tensor):
+        h = hashlib.sha1()
+        if v.device.type != "meta":
+            h.update(v.detach().cpu().reshape(-1).contiguous().view(torch.uint8).numpy())
+        return ("T", str(v.dtype), tuple(v.shape), v.device.type, h.hexdigest()[:16])
+    if isinstance(v, (int, float, bool, str, type(None))):
+        return ("V", repr(v))
+    return ("O", type(v).__name__, repr(v)[:200])
+
+
+def _flatten(obj, prefix: str, out: dict, depth: int = 0) -> None:
+    """Every tensor and scalar reachable from ``obj`` by field name (dataclass
+    fields, then other attributes), flattened to ``prefix.name[i]`` keys."""
+    if depth > 4:
+        out[prefix] = ("O", type(obj).__name__, "depth")
+        return
+    if isinstance(obj, (torch.Tensor, int, float, bool, str, type(None))):
+        out[prefix] = _leaf(obj)
+    elif isinstance(obj, (list, tuple)):
+        out[prefix + "#len"] = ("V", len(obj))
+        for i, x in enumerate(obj):
+            _flatten(x, f"{prefix}[{i}]", out, depth + 1)
+    elif isinstance(obj, dict):
+        for k in sorted(obj, key=str):
+            _flatten(obj[k], f"{prefix}[{k!r}]", out, depth + 1)
+    elif type(obj) in pytree.SUPPORTED_NODES:
+        leaves, _ = pytree.tree_flatten(obj)
+        _flatten(list(leaves), prefix + f"<{type(obj).__name__}>", out, depth + 1)
+    elif hasattr(obj, "__dict__") or hasattr(obj, "__dataclass_fields__"):
+        names = list(getattr(obj, "__dataclass_fields__", {}))
+        names += [n for n in vars(obj) if n not in names] if hasattr(obj, "__dict__") else []
+        for name in names:
+            v = getattr(obj, name, None)
+            if callable(v) and not isinstance(v, torch.Tensor):
+                continue
+            if isinstance(v, torch.nn.Module):
+                continue
+            _flatten(v, f"{prefix}.{name}", out, depth + 1)
+    else:
+        out[prefix] = _leaf(obj)
+
+
+# Host-side objects the program does not receive: the runner chain, sampling and
+# the scheduler's request objects (identity, not values).
+_SKIP_BATCH = ("spec_info", "sampling_info", "tpu_step_start", "reqs", "req_to_token_pool",
+               "token_to_kv_pool", "attn_backend", "mm_inputs", "lora_ids")
+
+
+def _record(call) -> dict:
+    """The verify program's inputs: the flattened args (tokens, positions), every
+    field of the loaded batch and of the forward metadata."""
+    input_ids, positions, fb, meta = call
+    out: dict = {}
+    _flatten(input_ids, "arg.input_ids", out)
+    _flatten(positions, "arg.positions", out)
+    batch = {}
+    names = list(getattr(fb, "__dataclass_fields__", {})) + [
+        n for n in vars(fb) if n not in getattr(fb, "__dataclass_fields__", {})
+    ]
+    for name in names:
+        if name in _SKIP_BATCH:
+            continue
+        v = getattr(fb, name, None)
+        if callable(v) and not isinstance(v, torch.Tensor):
+            continue
+        batch[name] = v
+    _flatten(batch, "batch", out)
+    _flatten(meta, "meta", out)
+    spec = fb.spec_info
+    _flatten(getattr(spec, "padding_state", None), "spec.padding", out)
+    return out
+
+
+def _with_load_hooks(eager, load_batch):
+    """load_batch as serving registers it (see test_dsv41_draft_chain_harness)."""
+    from sglang_tpu.models.deepseek_v41.draft_step_start import carry_batch_attrs
+    from sglang_tpu.models.deepseek_v41.hooks import (
+        tpu_dsv41_carry_mirror_to_loaded_batch,
+    )
+
+    def after(runner, forward_batch, *args, **kwargs):
+        result = load_batch(runner, forward_batch, *args, **kwargs)
+        return carry_batch_attrs(result, runner, forward_batch, *args, **kwargs)
+
+    def hooked(forward_batch, *args, **kwargs):
+        return tpu_dsv41_carry_mirror_to_loaded_batch(
+            after, eager, forward_batch, *args, **kwargs
+        )
+
+    return hooked
+
+
+def _chain(stack):
+    """The real target runner chain around the stubbed target model."""
+    from sglang_tpu.compilation.bucketer import Bucketer
+    from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+    from sglang_tpu.models.deepseek_v41 import compile_policy as cp
+
+    holder = {}
+    model = _TargetModel(lambda: holder["backend"])
+    runner = object.__new__(ModelRunner)
+    runner.__dict__.update(
+        device="cpu",
+        model=model,
+        is_draft_worker=False,
+        forward_pass_id=0,
+        req_to_token_pool=SimpleNamespace(holds_state_slots=False),
+        token_to_kv_pool_allocator=None,
+        msprobe_debugger=None,
+        canary_manager=None,
+        enable_elastic_ep=False,
+        decode_cuda_graph_runner=None,
+        lora_manager=None,
+        hisparse_coordinator=None,
+        uocr_greedy_graph=None,
+        support_pp=False,
+        is_generation=True,
+        eplb_manager=None,
+        spec_algorithm=SpeculativeAlgorithm.DSPARK,
+        pp_group=SimpleNamespace(is_last_rank=True),
+        device_timer=None,
+        ngram_embedding_manager=SimpleNamespace(enabled=False),
+        server_args=SimpleNamespace(enable_prefill_weight_versions=False),
+    )
+    eager = object.__new__(EagerRunner)
+    eager.model_runner = runner
+    eager._eager_registry = None
+    eager.load_batch = _with_load_hooks(eager, EagerRunner.load_batch)
+    runner.eager_runner = eager
+    runner.prefill_cuda_graph_runner = eager
+
+    req_to_token = torch.zeros((POOL, MAX_CONTEXT), dtype=torch.int64)
+    backend = object.__new__(ab.DSV41TPUAttnBackend)
+    torch.nn.Module.__init__(backend) if isinstance(backend, torch.nn.Module) else None
+    backend.__dict__.update(
+        model_runner=runner,
+        device=torch.device("cpu"),
+        req_to_token=req_to_token,
+        token_to_kv_pool=SimpleNamespace(
+            full_to_swa_index_mapping=None, swa_valid_from=None, request_window=None
+        ),
+        request_window=None,
+        max_context_len=MAX_CONTEXT,
+        page_size=ab.FULL_PAGE_TOKENS,
+        forward_metadata=None,
+        _slot_tables=None,
+        _idle_metadata_inputs={},
+        is_dspark_draft=False,
+        low_ratios=(),
+        decoder_low_ratios=(),
+        gather_groups={},
+        last_candidate_consumer={},
+        decoder_replay=False,
+        _attn_tp8=True,
+    )
+    holder["backend"] = backend
+    runner.attn_backend = backend
+    # The KV id plan binding needs a real pool's id spaces; stood in as in
+    # test_compiled_forward_shim (no program input comes from it at page size 1).
+    runner.runner_ids = SimpleNamespace(
+        own_plan=lambda _: SimpleNamespace(bind=lambda *_, **__: None)
+    )
+    runner.model_config = SimpleNamespace(
+        hf_config=SimpleNamespace(
+            model_type="deepseek_v41",
+            vision_n_layers=0,
+            vocab_size=VOCAB,
+            image_token_id=None,
+            engram_pad_token_id=0,
+            hidden_size=HIDDEN,
+            num_hidden_layers=40,
+        ),
+        use_engram=False,
+        model_is_mrope=False,
+        requires_mm_token_modalities=False,
+        vocab_size=VOCAB,
+    )
+    runner.dtype = torch.bfloat16
+    policy = cp.DeepseekV4DecoderTpuCompilePolicy(
+        model_runner=runner,
+        t_bucketer=Bucketer(
+            name="Token", buckets=[b * WIDTH for b in BS_BUCKETS] + [64]
+        ),
+        b_bucketer=Bucketer(name="Bs", buckets=list(BS_BUCKETS)),
+        owner=model,
+        tracer="direct",
+    )
+    policy.extend_bs = BS_BUCKETS[-1]
+    model.prepare_forward_batch = policy.prepare_forward_batch
+    runner.compile_policy = policy
+    worker = SimpleNamespace(
+        target_worker=SimpleNamespace(model_runner=runner),
+        num_verify_rows=WIDTH,
+        _b_bucketer=lambda: SimpleNamespace(buckets=list(BS_BUCKETS)),
+    )
+    return SimpleNamespace(
+        runner=runner,
+        model=model,
+        backend=backend,
+        policy=policy,
+        worker=worker,
+        page_base={slot: slot * MAX_CONTEXT for slot in range(POOL)},
+        allocated={},
+    )
+
+
+def _script():
+    """Per cycle: ("verify", [(slot, committed len), ...]) or ("prefill", slot, len).
+    One request for 8 cycles, a second joins (prefill, then 12 rows), one finishes
+    (6 rows again)."""
+    plan = []
+    live = {1: 250}
+    for cycle in range(24):
+        if cycle == 8:
+            plan.append(("prefill", 2, 900))
+            live[2] = 900
+        if cycle == 17:
+            live.pop(1)
+        plan.append(("verify", sorted(live.items())))
+        live = {s: n + 3 for s, n in live.items()}  # AL ~3.5: 3 tokens per cycle
+    return plan
+
+
+def _padded_bs(bs):
+    return next(b for b in BS_BUCKETS if b >= bs)
+
+
+def _allocate(chain, live):
+    """KV slots up to each request's verify rows, allocated before the forward."""
+    req_to_token = chain.backend.req_to_token
+    for slot, n in live:
+        have, end = chain.allocated.get(slot, 0), n + WIDTH
+        if end > have:
+            base = chain.page_base[slot]
+            req_to_token[slot, have:end] = torch.arange(base + have, base + end)
+            chain.allocated[slot] = end
+
+
+def _verify_view(chain, live, *, stale_seq_lens=None):
+    """The bucket-padded ScheduleBatch view _build_verify_batch hands
+    _prepare_verify_forward_batch, and the verify input; ``stale_seq_lens``
+    replaces the device seq_lens (the negative check)."""
+    bs, pbs = len(live), _padded_bs(len(live))
+    pad = pbs - bs
+    slots = [s for s, _ in live] + [0] * pad
+    seq = [n for _, n in live] + [0] * pad
+    req_to_token = chain.backend.req_to_token
+    locs = torch.cat(
+        [req_to_token[s, n : n + WIDTH] for s, n in live]
+        + [torch.zeros(pad * WIDTH, dtype=torch.int64)]
+    )
+    seq_lens = torch.tensor(seq, dtype=torch.int64)
+    if stale_seq_lens is not None:
+        seq_lens = stale_seq_lens
+    positions = (torch.arange(WIDTH)[None, :] + torch.tensor(seq)[:, None]).reshape(-1)
+    tokens = (positions * 7 + 3) % VOCAB
+    batch = NM._schedule_batch(
+        forward_mode=ForwardMode.DECODE,
+        req_pool_indices=torch.tensor(slots, dtype=torch.int64),
+        seq_lens=seq_lens,
+        seq_lens_cpu=torch.tensor(seq, dtype=torch.int64),
+        seq_lens_sum=int(sum(seq)),
+        out_cache_loc=locs,
+        reqs=[],
+        global_num_tokens=None,
+        global_num_tokens_for_logprob=None,
+    )
+    spec = DFlashVerifyInput(
+        draft_token=tokens,
+        positions=positions,
+        draft_token_num=WIDTH,
+        custom_mask=None,
+        capture_hidden_mode=CaptureHiddenMode.FULL,
+    )
+    return batch, spec, torch.tensor(slots, dtype=torch.int64), seq
+
+
+def _verify(chain, live, *, stale_seq_lens=None):
+    """One target verify: slot tables, the verify build, then the forward."""
+    batch, spec, slots, seq = _verify_view(chain, live, stale_seq_lens=stale_seq_lens)
+    slot_metadata.prepare(
+        chain.backend, slots, kv_len_bound=max(seq) + KV_LEN_BOUND_PAD
+    )
+    fb = TpuSpecWorker._prepare_verify_forward_batch(chain.worker, batch, spec)
+    set_live_verify_rows(fb, len(live) * WIDTH)
+    chain.runner.forward(fb)
+    return batch
+
+
+def _prefill(chain, slot, n):
+    """A prefill between verifies: the chain's state it touches (KV slots, slot
+    tables) moves; it is not recorded."""
+    _allocate(chain, [(slot, n)])
+
+
+@contextlib.contextmanager
+def _layout2_env():
+    """Layout 2 c4: TP8 attention, attention DP 1, EP4, page size 1."""
+    from sglang.srt.runtime_context import get_context
+
+    with contextlib.ExitStack() as stack:
+        override = get_context().override_server_args(
+            tp_size=8, dp_size=1, attn_dp_size=1, ep_size=4, page_size=1
+        )
+        override.install()
+        stack.callback(override.restore)
+        for target in (
+            "sglang.srt.layers.dp_attention.is_dp_attention_enabled",
+            "sglang_tpu.compilation.decoder_compile_policy.is_dp_attention_enabled",
+            "sglang_tpu.experimental.speculative.draft_forward.is_dp_attention_enabled",
+        ):
+            stack.enter_context(patch(target, return_value=False))
+        fbi = "sglang.srt.model_executor.forward_batch_info."
+        # No pinned allocator on a CPU host; init_new takes its TPU branches.
+        stack.enter_context(patch(fbi + "_is_cpu", True))
+        stack.enter_context(patch(fbi + "_is_tpu", True))
+        stack.enter_context(patch(fbi + "mambaish_config", lambda config: None))
+        stack.enter_context(
+            patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA": "1",
+                    "SGLANG_TPU_SPEC_DEVICE_ROWS": "1",
+                },
+            )
+        )
+        yield stack
+
+
+def _run(*, stale_at=None):
+    """Per-verify records of the script; ``stale_at``: the verify index that
+    reuses the previous verify's seq_lens (a deliberately stale field)."""
+    records, prev_seq_lens, i = [], None, 0
+    with _layout2_env() as stack:
+        chain = _chain(stack)
+        for item in _script():
+            if item[0] == "prefill":
+                _prefill(chain, item[1], item[2])
+                continue
+            live = item[1]
+            _allocate(chain, live)
+            stale = prev_seq_lens if i == stale_at else None
+            batch = _verify(chain, live, stale_seq_lens=stale)
+            prev_seq_lens = batch.seq_lens
+            records.append(_record(chain.model.calls[-1]))
+            i += 1
+    return records
+
+
+def test_verify_chain_runs_the_script():
+    recs = _run()
+    assert len(recs) == 24
