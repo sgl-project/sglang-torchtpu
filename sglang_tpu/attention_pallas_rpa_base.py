@@ -226,9 +226,9 @@ class PallasForwardMetadata:
             return self._dcp_kv_lens_global
         if self.dcp_kv_lens_global_pending is not None:
             seq_lens, bump = self.dcp_kv_lens_global_pending
-            return torch.where(
-                seq_lens > 0, seq_lens.to(torch.int32) + bump, 0
-            ).to(torch.int32)
+            return torch.where(seq_lens > 0, seq_lens.to(torch.int32) + bump, 0).to(
+                torch.int32
+            )
         return None
 
 

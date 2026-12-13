@@ -33,9 +33,9 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
 )
 
 _F32_MIN = float(jnp.finfo(jnp.float32).min)
-def _infer_row_prefetch(
-    *, width: int, block: int, dcp_size: int, num_rows: int
-) -> int:
+
+
+def _infer_row_prefetch(*, width: int, block: int, dcp_size: int, num_rows: int) -> int:
     """Infer HBM->VMEM row prefetch depth via Little's Law: ceil(L_dma / T_compute).
 
     Estimates loaded HBM->VMEM DMA cycles for one light row (half the average
@@ -61,6 +61,8 @@ def _infer_row_prefetch(
     compute_cycles = compute_cycles_per_block * light_blocks
     needed = math.ceil(dma_cycles / compute_cycles)
     return max(1, min(needed, max(1, num_rows - 1), max_row_prefetch))
+
+
 # Softmax widths in blocks, plus the row's full width: one static code path each.
 BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16)
 # Rows per schedule, gather and kernel call: the packed gather buffer holds every

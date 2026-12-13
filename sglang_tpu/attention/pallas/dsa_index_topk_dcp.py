@@ -230,10 +230,8 @@ def merge_dcp_topk_threshold(
     rank = dcp_rank.reshape(())
     dcp_size = all_scores.shape[0]
     from sglang_tpu.attention.pallas.mla_sparse_dcp import _get_sparse_core_info
-    from sglang_tpu.dsv4.sparsecore_topk import (
-        LANES as _SC_LANES,
-        sparsecore_topk_dcp_merge,
-    )
+    from sglang_tpu.dsv4.sparsecore_topk import LANES as _SC_LANES
+    from sglang_tpu.dsv4.sparsecore_topk import sparsecore_topk_dcp_merge
 
     if _get_sparse_core_info() is not None and topk % _SC_LANES == 0:
         scores_2d = jnp.moveaxis(all_scores, 0, 1).reshape(

@@ -240,7 +240,7 @@ def kernel(
     _, num_q_heads, head_dim = q_hbm_ref.shape
 
     if seq_along_lane:
-        (_, kv_sublane_groups, kv_packing, page_size) = cache_kv_hbm_ref.shape
+        _, kv_sublane_groups, kv_packing, page_size = cache_kv_hbm_ref.shape
         kv_head_dim_groups = head_dim // kv_packing
         page_size_per_kv_packing = page_size // kv_packing
     else:
