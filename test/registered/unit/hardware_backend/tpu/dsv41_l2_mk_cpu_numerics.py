@@ -287,7 +287,10 @@ def cpu_program(static):
     the 8 ranks' local tensors concatenated (what P("model") assembles in serving)."""
     jit_fn, _, _, _ = prog.build_program(static, MESH)
     names = prog.operand_names(
-        len(static.layers), static.enter, static.exit_layer is not None
+        len(static.layers),
+        static.enter,
+        static.exit_layer is not None,
+        static.exit_engram is not None,
     )
 
     def run(*tensors):
@@ -880,5 +883,109 @@ def main():
     print("RESULTS" + json.dumps(results))
 
 
+def engram_exit_main():
+    """{"engram_exit": true, "segment": [8..13], "index": "split", "exit": 14, "rows", "knobs"}:
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT vs the serving path on the same verify.
+    "plain": layer 14 without Engram, so the call's exit hands over its folded residual h;
+    "eg": layer 14 with Engram through the hook (the stashed hash ids, the module's lookup and
+    a TP8 split wkv returning each rank's slice), the program's gather and the kernel's gate.
+    The serving path's gate is engram_tp8_split's program on h with the same slices.
+    Prints RESULTS{json}: eg vs that gate (real rows of rank 0) and the eg call's static."""
+    from jax.sharding import Mesh as _Mesh
+
+    from sglang_tpu.models.deepseek_v41 import engram_tp8_split as es
+
+    t, m, eps = ARGS["rows"], 4, 1e-6
+    models = []
+    for r in range(W):
+        layers = [SimpleNamespace(layer_id=i, engram=None) for i in range(40)]
+        for i in SEGMENT + (EXIT,):
+            layers[i] = fake_layer(i, r)
+        models.append(
+            SimpleNamespace(layers=layers, dspark_layers_to_capture=None, end_layer=40)
+        )
+    with (
+        mock.patch.object(l2, "_buffer_reason", return_value=None),
+        mock.patch("sglang_tpu.models.deepseek_v41.local_expert_moe._get_op"),
+    ):
+        for model in models:
+            assert l2.build_buffers(model, make_plan("stub"))[0] == [SEGMENT]
+    s = step_arrays(t, 0)
+    seam = boundary(s, models[0].layers[SEGMENT[0]])
+    rng = np.random.default_rng(11)
+    kv = torch.from_numpy(
+        np.concatenate(
+            [
+                rng.standard_normal((t, m * HID), dtype=np.float32),
+                rng.standard_normal((t, HID), dtype=np.float32) * 0.05,
+            ],
+            axis=1,
+        )
+    ).bfloat16()
+    slices = torch.cat(
+        [
+            torch.cat([kv[:, c] for c in es.split_columns(kv.shape[1], HID, r, W)], 1)
+            for r in range(W)
+        ]
+    )  # the op's operand: rank r's slice at rows r * t
+    weight = (
+        torch.from_numpy(1 + 0.1 * rng.standard_normal((m, HID), dtype=np.float32))
+        * torch.from_numpy(1 + 0.1 * rng.standard_normal((m, HID), dtype=np.float32))
+    ).float()
+    hash_ids = torch.arange(W * t * 2, dtype=torch.int32).reshape(W * t, 2)
+    engram = SimpleNamespace(
+        layer_hash_index=1, eps=eps, clamp_value=eps, image_token_id=None,
+        q_weight=weight, k_weight=torch.ones(m, HID),
+        embed_rows=lambda ids, fb, cp: torch.zeros(W * t, 2, 16, dtype=torch.bfloat16),
+        wkv=lambda x: (slices, None),
+    )  # fmt: skip
+    orig_try = l2._try_segment
+
+    def try_segment(plan, layer, state, forward_batch, positions):
+        l2._HASH_IDS[:] = [(forward_batch, hash_ids)]  # the forward's hasher ran first
+        return orig_try(plan, layer, state, forward_batch, positions)
+
+    outs = {}
+    for name in ("plain", "eg"):
+        pltpu.reset_tpu_interpret_mode_state()
+        models[0].layers[EXIT].engram = engram if name == "eg" else None
+        with (
+            mock.patch.object(l2, "_try_segment", side_effect=try_segment),
+            # Operands stack the 8 ranks' rows (W * t): the kernel itself sees t.
+            mock.patch.object(l2, "_engram_max_rows", return_value=W * t),
+            mock.patch.object(
+                l2, "_engram_gate_weight", side_effect=lambda e: torch.cat([weight] * W)
+            ),
+        ):
+            outs[name] = run("l2_mk_segment", t, models, s, seam, entry="attention")
+        gc.collect()
+    statics = [[x.tag, list(x.exit_engram or ())] for x in l2._STATICS.values()]
+    done = [[x.layer, x.skipped] for x in l2._ENGRAM_DONE]
+    h = outs["plain"]["residual"].reshape(W * t, m, HID)
+    gate = jax.jit(
+        es.sharded_gate(_Mesh(np.array(jax.devices()[:W]), (es._AXIS,)), W, eps, eps)
+    )
+    ref = gate(
+        jnp.asarray(h).astype(jnp.bfloat16),
+        jnp.asarray(slices.float().numpy()).astype(jnp.bfloat16),
+        jnp.asarray(np.concatenate([weight.numpy()] * W)),
+        jnp.arange(W, dtype=jnp.int32),
+    )
+    ref = np.asarray(ref.astype(jnp.float32)).reshape(W, t, m, HID)
+    got = outs["eg"]["residual"].reshape(W, t, m, HID)
+    n_live = int(s["n_live"][0])
+    g0, r0 = got[0, :n_live], ref[0, :n_live]
+    d = np.abs(g0 - r0)
+    ulp = np.abs(g0.view(np.int32).astype(np.int64) - r0.view(np.int32).astype(np.int64)) >> 16
+    report = dict(
+        statics=statics, engram_done=done,
+        rank_spread=float(np.abs(got - got[:1]).max()),
+        max_abs=float(d.max()), scale=float(np.abs(r0).max()),
+        differ=int((d > 0).sum()), of=int(d.size), max_ulp=int(ulp.max()),
+        moved=int((g0 != h.reshape(W, t, m, HID)[0, :n_live]).sum()),
+    )  # fmt: skip
+    print("RESULTS" + json.dumps(report))
+
+
 if __name__ == "__main__":
-    main()
+    engram_exit_main() if ARGS.get("engram_exit") else main()
