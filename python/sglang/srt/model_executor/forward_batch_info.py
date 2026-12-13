@@ -1444,6 +1444,18 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             # Pure TP+SP: local input width.
             num_tokens_per_dp = self._forward_num_tokens()
 
+        tokens_per_rank, rank_offset = _attn_tp_local_shard_bounds(
+            num_tokens_per_dp, sharded=sharded
+        )
+        if (
+            rank_offset == 0
+            and self.global_num_token_non_padded is not None
+            and isinstance(self.global_num_token_non_padded_cpu, int)
+            and 0 <= self.global_num_token_non_padded_cpu <= tokens_per_rank
+        ):
+            self.num_token_non_padded = self.global_num_token_non_padded
+            return
+
         self.num_token_non_padded = compute_local_num_token_non_padded(
             global_num_token_non_padded=self.global_num_token_non_padded,
             num_tokens_per_dp=num_tokens_per_dp,

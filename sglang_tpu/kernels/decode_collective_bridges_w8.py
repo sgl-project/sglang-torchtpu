@@ -9991,6 +9991,127 @@ def _select_b2_qkv_d2d2_overlap(
     return vmem_cols, bm, tn
 
 
+def _run_chip_next_in_norm_only_core(
+    s_buf,
+    next_in_gain_ref,
+    next_in_pair,
+    out_next_full_ref,
+    *,
+    me,
+    world_size: int,
+    next_in_eps: float,
+    next_in_scale_input: bool,
+    next_in_fp8_act_scale: float | None = None,
+    compact_imem: bool = False,
+) -> None:
+    """Compute only ``next_in_norm(s_buf) -> out_next_full_ref / next_in_pair`` (for L0 iter-0)."""
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    r_pair, hidden = s_buf.shape
+    half_h = hidden // 2
+    side = me & jnp.int32(1)
+    chip = me >> jnp.int32(1)
+    side_c0 = pl.multiple_of(side * half_h, 128)
+
+    next_in_is_3d_i32 = (
+        out_next_full_ref is not None
+        and len(out_next_full_ref.shape) == 3
+        and out_next_full_ref.dtype == jnp.int32
+    )
+    next_in_fp8 = out_next_full_ref is not None and out_next_full_ref.dtype == jnp.float8_e4m3fn
+    next_in_ral = 32 if next_in_fp8 else (8 if next_in_is_3d_i32 else 16)
+    next_in_is_quant = next_in_fp8 or next_in_is_3d_i32
+    next_in_inv_mult = jnp.float32(1.0 / float(next_in_fp8_act_scale)) if next_in_is_quant else None
+    half_i32_tiles = half_h // 512 if next_in_is_3d_i32 else 0
+    t3d_align = (
+        16 if (half_i32_tiles % 16 == 0)
+        else (8 if (half_i32_tiles % 8 == 0) else (4 if (half_i32_tiles % 4 == 0) else (2 if (half_i32_tiles % 2 == 0) else 1)))
+    ) if next_in_is_3d_i32 else 1
+    chip_r0_next = pl.multiple_of(chip * r_pair, next_in_ral)
+    next_in_side_t0 = pl.multiple_of(side * half_i32_tiles, t3d_align) if next_in_is_3d_i32 else 0
+
+    def _quant_next_in(nn):
+        return (
+            jnp.clip(nn, jnp.float32(-448.0), jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+            if next_in_is_quant
+            else nn.astype(jnp.bfloat16)
+        )
+
+    def _store_next_in_chunk(r_sl, c_g, off: int, cw: int, nn) -> None:
+        if next_in_is_3d_i32:
+            q8 = _quant_next_in(nn)
+            out_next_full_ref[
+                r_sl, pl.ds(next_in_side_t0 + (off // 512), cw // 512), :
+            ] = pltpu.bitcast(q8.reshape(q8.shape[0], cw // 128, 128), jnp.int32)
+        else:
+            out_next_full_ref[r_sl, c_g] = _quant_next_in(nn)
+
+    if (r_pair <= 32 or r_pair in (48, 64, 96)) and (not next_in_fp8 or r_pair % 32 == 0):
+        col_blk_epi = 1024 if r_pair <= 32 else 512
+        full_spans = _tile_spans(hidden, col_blk_epi)
+        sq = jnp.zeros((r_pair, 128), dtype=jnp.float32)
+        for off, cw in full_spans:
+            c_sl = pl.ds(pl.multiple_of(off, 128), cw)
+            nv = s_buf[:, c_sl] * next_in_gain_ref[0:1, c_sl] if next_in_scale_input else s_buf[:, c_sl]
+            sq = sq + _fold_cols_to_128(nv * nv)
+        inv_n = lax.rsqrt(
+            jnp.sum(sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+            + jnp.float32(next_in_eps)
+        )
+        if out_next_full_ref is not None and (r_pair >= 16 or next_in_is_3d_i32):
+            inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
+            half_spans = _tile_spans(half_h, col_blk_epi)
+            for off, cw in half_spans:
+                c_g = pl.ds(pl.multiple_of(side_c0 + off, 128), cw)
+                sv = s_buf[:, c_g]
+                ng = next_in_gain_ref[0:1, c_g]
+                nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
+                _store_next_in_chunk(pl.ds(chip_r0_next, r_pair), c_g, off, cw, nn)
+        else:
+            for off, cw in _tile_spans(hidden, 1024 if r_pair <= 16 else 512):
+                c_sl = pl.ds(pl.multiple_of(off, 128), cw)
+                sv = s_buf[:, c_sl]
+                ng = next_in_gain_ref[0:1, c_sl]
+                nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
+                next_in_pair[:, c_sl] = nn.astype(jnp.bfloat16)
+    else:
+        bm_p = _pick_strip(r_pair, 32)
+        col_blk = 512 if (half_h % 512 == 0) else _COL_STRIP
+
+        def _row_ni(r0):
+            rs = pl.ds(r0, bm_p)
+            sq = jnp.zeros((bm_p, 128), dtype=jnp.float32)
+            for c0 in range(0, hidden, col_blk):
+                c_sl = pl.ds(c0, col_blk)
+                nv = s_buf[rs, c_sl] * next_in_gain_ref[0:1, c_sl] if next_in_scale_input else s_buf[rs, c_sl]
+                sq = sq + _fold_cols_to_128(nv * nv)
+            inv_n = lax.rsqrt(
+                jnp.sum(sq, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
+                + jnp.float32(next_in_eps)
+            )
+            if out_next_full_ref is not None:
+                inv_n_out = inv_n * next_in_inv_mult if next_in_is_quant else inv_n
+                rs_go = pl.ds(pl.multiple_of(chip_r0_next + r0, next_in_ral), bm_p)
+                for c0 in range(0, half_h, col_blk):
+                    c_g = pl.ds(pl.multiple_of(side_c0 + c0, 128), col_blk)
+                    sv = s_buf[rs, c_g]
+                    ng = next_in_gain_ref[0:1, c_g]
+                    nn = (sv * ng) * inv_n_out if next_in_scale_input else (sv * inv_n_out) * ng
+                    _store_next_in_chunk(rs_go, c_g, c0, col_blk, nn)
+            else:
+                for c0 in range(0, hidden, col_blk):
+                    c_sl = pl.ds(c0, col_blk)
+                    sv = s_buf[rs, c_sl]
+                    ng = next_in_gain_ref[0:1, c_sl]
+                    nn = (sv * ng) * inv_n if next_in_scale_input else (sv * inv_n) * ng
+                    next_in_pair[rs, c_sl] = nn.astype(jnp.bfloat16)
+
+        _fori_strips(r_pair, bm_p, _row_ni)
+
+
 def _run_chip_b2_vmem_core(
     stream_chip_hbm,
     moe_out_ref,
@@ -10073,6 +10194,7 @@ def _run_chip_b2_vmem_core(
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
     rope_active=None,
+    skip_post_ff: bool = False,
 ) -> None:
     """Reusable VMEM-resident Wave-9 chip-sharded Bridge 2b core (`standalone` & `b1+MoE+b2`).
 
@@ -10095,42 +10217,67 @@ def _run_chip_b2_vmem_core(
         _signal_barrier(me, world_size)
     if not skip_stream_load:
         pltpu.make_async_copy(stream_chip_hbm, s_buf, s_in_sem.at[0]).start()
-    if not prestarted_w_post_dma:
+    if (not skip_post_ff) and (not prestarted_w_post_dma):
         pltpu.make_async_copy(w_post_hbm, w_post_buf, w_post_sem.at[0]).start()
     if not prestarted_w_qkv_dma:
         pltpu.make_async_copy(next_w_qkv_hbm, w_qkv_buf, w_qkv_sem.at[0]).start()
     if not prestarted_w_gate_dma:
         pltpu.make_async_copy(next_w_gate_hbm, w_gate_buf, w_gate_sem.at[0]).start()
 
-    _run_chip_sharded_post_fast_core(
-        moe_out_ref, w_post_buf, s_post_ref, s_buf,
-        post_ff_gain_ref, pf_alpha_ref, pf_beta_ref, next_in_gain_ref,
-        next_in_pair, mate_tok_buf, moe_full_buf,
-        post_shard, mate_post_shard, chip_cols_buf, post_pair_full, cols_3d_buf,
-        w_post_sem, s_in_sem,
-        tok_s1_send, tok_s1_recv, tok_s2_send, tok_s2_recv,
-        post_d2d_send, post_d2d_recv, post_ici_send, post_ici_recv,
-        me=me, world_size=world_size, sharded_moe_in=sharded_moe_in,
-        post_ff_eps=post_ff_eps, post_ff_scale_input=post_ff_scale_input,
-        next_in_eps=next_in_eps, next_in_scale_input=next_in_scale_input,
-        round_stream_bf16_for_norm=False,
-        on_stream_updated_fn=(
-            None
-            if skip_stream_store
-            else (
-                lambda: pltpu.make_async_copy(
-                    s_buf, out_stream_chip_hbm, s_out_sem.at[0]
-                ).start()
-            )
-        ),
-        tok_d2d2_send=tok_d2d2_send,
-        tok_d2d2_recv=tok_d2d2_recv,
-        out_next_full_ref=next_in_vmem if (r_pair >= 16 or (len(next_in_vmem.shape) == 3 and next_in_vmem.dtype == jnp.int32)) else None,
-        skip_barrier_wait=skip_barrier_wait,
-        skip_stream_load=skip_stream_load,
-        next_in_fp8_act_scale=next_in_fp8_act_scale,
-        compact_imem=compact_imem,
+    _out_next_full = (
+        next_in_vmem
+        if (r_pair >= 16 or (len(next_in_vmem.shape) == 3 and next_in_vmem.dtype == jnp.int32))
+        else None
     )
+    if skip_post_ff:
+        if not skip_barrier_wait:
+            _wait_barrier(world_size)
+        if not skip_stream_load:
+            _dma_wait(s_buf, s_in_sem.at[0])
+        if not skip_stream_store:
+            pltpu.make_async_copy(s_buf, out_stream_chip_hbm, s_out_sem.at[0]).start()
+        _run_chip_next_in_norm_only_core(
+            s_buf,
+            next_in_gain_ref,
+            next_in_pair,
+            _out_next_full,
+            me=me,
+            world_size=world_size,
+            next_in_eps=next_in_eps,
+            next_in_scale_input=next_in_scale_input,
+            next_in_fp8_act_scale=next_in_fp8_act_scale,
+            compact_imem=compact_imem,
+        )
+    else:
+        _run_chip_sharded_post_fast_core(
+            moe_out_ref, w_post_buf, s_post_ref, s_buf,
+            post_ff_gain_ref, pf_alpha_ref, pf_beta_ref, next_in_gain_ref,
+            next_in_pair, mate_tok_buf, moe_full_buf,
+            post_shard, mate_post_shard, chip_cols_buf, post_pair_full, cols_3d_buf,
+            w_post_sem, s_in_sem,
+            tok_s1_send, tok_s1_recv, tok_s2_send, tok_s2_recv,
+            post_d2d_send, post_d2d_recv, post_ici_send, post_ici_recv,
+            me=me, world_size=world_size, sharded_moe_in=sharded_moe_in,
+            post_ff_eps=post_ff_eps, post_ff_scale_input=post_ff_scale_input,
+            next_in_eps=next_in_eps, next_in_scale_input=next_in_scale_input,
+            round_stream_bf16_for_norm=False,
+            on_stream_updated_fn=(
+                None
+                if skip_stream_store
+                else (
+                    lambda: pltpu.make_async_copy(
+                        s_buf, out_stream_chip_hbm, s_out_sem.at[0]
+                    ).start()
+                )
+            ),
+            tok_d2d2_send=tok_d2d2_send,
+            tok_d2d2_recv=tok_d2d2_recv,
+            out_next_full_ref=_out_next_full,
+            skip_barrier_wait=skip_barrier_wait,
+            skip_stream_load=skip_stream_load,
+            next_in_fp8_act_scale=next_in_fp8_act_scale,
+            compact_imem=compact_imem,
+        )
     next_in_is_packed_3d = len(next_in_vmem.shape) == 3 and next_in_vmem.dtype == jnp.int32
     next_in_fp8_scale = (
         float(next_in_fp8_act_scale)
@@ -10183,6 +10330,9 @@ def _run_chip_b2_vmem_core(
         interpret_mode=interpret_mode,
         prestarted_w_qkv_dma=prestarted_w_qkv_dma,
     )
+    # Guard r_pair==32 skip_post_ff against post_pair_full/gate VMEM overlap alias across layer 0->1.
+    if skip_post_ff and r_pair == 32:
+        vmem_ov_cols = 0
     _disjoint_refs = (
         next_in_vmem, qkv_dst, gate_dst, w_qkv_buf, w_gate_buf, s_buf, post_pair_full,
     )
@@ -10613,6 +10763,7 @@ def _moe_to_attn_chip_sharded_bridge_kernel(
     interpret_mode: bool,
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
+    skip_post_ff: bool = False,
 ) -> None:
     """Wave-9 Chip-Sharded Bridge 2b (`TP=8` & `TP=16`, `0` `op_d2d1`, `-50%` `in_ici`, `0` `scf.for`)."""
     _run_chip_b2_vmem_core(
@@ -10632,6 +10783,7 @@ def _moe_to_attn_chip_sharded_bridge_kernel(
         interpret_mode=interpret_mode,
         next_in_fp8_act_scale=next_in_fp8_act_scale,
         compact_imem=compact_imem,
+        skip_post_ff=skip_post_ff,
     )
 
 
@@ -10664,6 +10816,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
     next_in_fp8_act_scale: float | None = None,
     next_in_packed_i32: bool = False,
     compact_imem: bool = False,
+    skip_post_ff: bool = False,
     collective_id: int = _W8_CID_BASE + 9,
     interpret: bool = False,
 ):
@@ -10775,6 +10928,7 @@ def moe_to_attn_chip_sharded_bridge_jax(
                 None if next_in_fp8_act_scale is None else float(next_in_fp8_act_scale)
             ),
             compact_imem=bool(compact_imem),
+            skip_post_ff=bool(skip_post_ff),
         ),
         interpret=interpret,
         out_shape=out_shape,
