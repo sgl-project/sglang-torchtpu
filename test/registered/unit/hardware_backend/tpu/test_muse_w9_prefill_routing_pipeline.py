@@ -2254,3 +2254,232 @@ def test_w46_ep8_pow2_b2_pipe_and_ep16_hbm393_parity() -> None:
     finally:
         jax.clear_caches()
         py_gc.collect()
+
+
+def test_w47_3d_wpool_wunpool_stack_no_psum_aot_and_guards() -> None:
+    """Verify w88 3D wpool/wunpool stack indexing, zero all-reduce check, concat, and negative guards."""
+    import gc as py_gc
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import topologies
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline
+
+    sd = jax.ShapeDtypeStruct
+    base_env = {
+        "SGLANG_TPU_MUSE_KERNEL_ENABLED": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_GLUE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SHORT_PREFILL_TILES": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_LAYOUT_DEQUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_ROUTER_HILO_PRE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_SCATTER": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "1",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_MODE": "q_block",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+        "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B1_B2_PREPACK": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_DBL_STREAM": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_POW2_CHUNKS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_PACK_BF16_SCALE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_FP8_LHS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_SINGLE_WRITE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": (
+            "8192:1024,2048,2048,2048,1024;4096:512,1536,1536,512;"
+            "3072:512,1024,1024,512;2048:512,512,512,512;"
+            "1536:256,512,512,256;1024:512,512;512:256,256"
+        ),
+        "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+        "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+        "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+        "SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+        "SGLANG_TPU_MUSE_KERNEL_VECTORIZED_DEQUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "131072",
+    }
+    in_sp = (
+        P("model", None), P("model", None), *((P(),) * 8),
+        *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+    )
+    try:
+        with _tpu7x_cpu_context(interpret=False):
+            for ep, topo_name, e_base, e_rep, t_loc, forbid in (
+                (8, "tpu7x=2x2x1", 32, 2, 512, ()),
+                (8, "tpu7x=2x2x1", 32, 2, 2048, ()),
+                (16, "tpu7x=2x2x2", 16, 2, 512, ()),
+                (16, "tpu7x=2x2x2", 16, 2, 2048, ("all-reduce",)),
+            ):
+                e_loc = e_base + e_rep
+                topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+                mesh = Mesh(np.array(topo.devices).reshape(ep), ("model",))
+                sh_r, sh_m, sh_m0 = NamedSharding(mesh, P()), NamedSharding(mesh, P("model")), NamedSharding(mesh, P("model", None))
+                specs = (
+                    sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((4, 8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep, 2), jnp.int32, sharding=sh_m),
+                    sd((4, 4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                )
+                env = {
+                    **base_env,
+                    "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": ("1" if ep == 8 else "0"),
+                    "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": str(e_rep),
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_SPEC": "1",
+                }
+                with mock.patch.dict(os.environ, env):
+                    comp = jax.jit(
+                        jax.shard_map(
+                            lambda *x: pipeline.fused_moe_full_bridge_and_ffn(
+                                *x[:22],
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                d_emit_static_fp8_attn_in=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                valid_tokens=x[22],
+                                topk_prune_cfg=None,
+                                eplb_mode="q_block",
+                                causal_chunk_stream=True,
+                                causal_chunk_spec="1",
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    ).lower(*specs).compile()
+                txt = comp.as_text()
+                for ln in txt.splitlines():
+                    if ("dynamic-slice(" in ln or "= slice(" in ln) and "f8e4m3fn" in ln:
+                        assert "8192,4096" not in ln and "4096,8192" not in ln, (
+                            f"EP={ep} T={t_loc} unexpected wpool/wunpool slice: {ln}"
+                        )
+                    if ep == 16 and t_loc == 512 and "dynamic-update-slice(" in ln and "f8e4m3fn" in ln:
+                        assert "16,16384,128" not in ln and "8192,32,128" not in ln, (
+                            f"EP={ep} T={t_loc} unexpected hs_buf DUS: {ln}"
+                        )
+                for tok in forbid:
+                    assert tok not in txt, f"EP={ep} T={t_loc} unexpected {tok}"
+                del comp
+                jax.clear_caches()
+                py_gc.collect()
+
+            topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+            sh_r8, sh_m8, sh_m08 = NamedSharding(mesh8, P()), NamedSharding(mesh8, P("model")), NamedSharding(mesh8, P("model", None))
+            bad_specs = (
+                sd((8 * 512, 8192), jnp.bfloat16, sharding=sh_m08),
+                sd((8 * 512, 8192), jnp.float32, sharding=sh_m08),
+                sd((8192,), jnp.float32, sharding=sh_r8),
+                sd((8192,), jnp.float32, sharding=sh_r8),
+                sd((8192,), jnp.bfloat16, sharding=sh_r8),
+                sd((8192, 256), jnp.bfloat16, sharding=sh_r8),
+                sd((256,), jnp.float32, sharding=sh_r8),
+                sd((4, 8192, 4096), jnp.float8_e4m3fn, sharding=sh_r8),
+                sd((4096,), jnp.float32, sharding=sh_r8),
+                sd((4096,), jnp.bfloat16, sharding=sh_r8),
+                sd((8 * 34, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m8),
+                sd((8 * 34, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m8),
+                sd((8 * 34, 8, 8192), jnp.bfloat16, sharding=sh_m8),
+                sd((8 * 34, 8, 4096), jnp.bfloat16, sharding=sh_m8),
+                sd((4096,), jnp.bfloat16, sharding=sh_r8),
+                sd((8,), jnp.int32, sharding=sh_m8),
+                sd((4, 4096, 8192), jnp.float8_e4m3fn, sharding=sh_r8),
+                sd((8192,), jnp.float32, sharding=sh_r8),
+                sd((8192,), jnp.bfloat16, sharding=sh_r8),
+                sd((8192,), jnp.float32, sharding=sh_r8),
+                sd((8192,), jnp.float32, sharding=sh_r8),
+                sd((8192,), jnp.bfloat16, sharding=sh_r8),
+                sd((1,), jnp.int32, sharding=sh_r8),
+            )
+            try:
+                with mock.patch.dict(os.environ, base_env):
+                    jax.jit(
+                        jax.shard_map(
+                            lambda *x: pipeline.fused_moe_full_bridge_and_ffn(
+                                *x[:22],
+                                mesh=mesh8,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                d_emit_static_fp8_attn_in=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                valid_tokens=x[22],
+                                eplb_mode="q_block",
+                            ),
+                            mesh=mesh8,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    ).lower(*bad_specs)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("Expected ValueError for 3D wpool/wunpool with 1D group_offset")
+    finally:
+        jax.clear_caches()
+        py_gc.collect()

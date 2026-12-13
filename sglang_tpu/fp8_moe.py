@@ -171,6 +171,27 @@ def resolve_kn_weight(mod, key: str, default=None):
     return getattr(mod, key, default)
 
 
+def resolve_kn_layer_idx(mod) -> int | None:
+    """Return the stacked K=N layer index from ``mod._w76_kn_slices['w13_weight']``."""
+    kn_slices = mod.__dict__.get("_w76_kn_slices")
+    if kn_slices is None:
+        return None
+    entry = kn_slices.get("w13_weight")
+    return int(entry[2]) if entry is not None else None
+
+
+def resolve_kn_stacked_weight(mod, key: str, expected_idx: int):
+    """Return the 3D K=N stack when ``key`` shares ``expected_idx``, else 2D weight."""
+    kn_slices = mod.__dict__.get("_w76_kn_slices")
+    if kn_slices is not None and key in kn_slices:
+        holder, attr, idx = kn_slices[key]
+        if int(idx) == int(expected_idx):
+            stack = getattr(holder, attr)
+            if stack.ndim == 3:
+                return stack
+    return resolve_kn_weight(mod, key)
+
+
 def resolve_kn_moe_weights(
     mod, base_go: torch.Tensor
 ) -> tuple[

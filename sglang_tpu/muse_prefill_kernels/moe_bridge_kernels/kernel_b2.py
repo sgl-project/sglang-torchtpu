@@ -1845,6 +1845,7 @@ def pallas_fused_b1_b2_wpool_quant(
     b2_wpool_vecs_prescaled: bool = False,
     emit_nvfp4_static_scale: float = 0.0,
     stream_bf16: bool = False,
+    wpool_layer_idx: jax.Array | None = None,
 ) -> tuple[jax.Array, ...]:
     """Single-launch fused Kernel B1 + VMEM-cached 32 MiB wpool_fp8 B2 + packed-bf16-scale quant.
 
@@ -1853,7 +1854,12 @@ def pallas_fused_b1_b2_wpool_quant(
     exact 16-bit bf16 row scales into columns [4096:4224] of `x_moe_i8` (0 sync `ag_sc` psums).
     """
     t_local, h_dim = attn_out_shard.shape
-    w_k, he_dim = wpool_fp8.shape
+    w_k, he_dim = wpool_fp8.shape[-2], wpool_fp8.shape[-1]
+    use_wp_stack = wpool_fp8.ndim == 3
+    if wpool_fp8.ndim not in (2, 3) or (use_wp_stack != (wpool_layer_idx is not None)):
+        raise ValueError(
+            f"wpool_fp8 shape {wpool_fp8.shape} incompatible with wpool_layer_idx={wpool_layer_idx}"
+        )
     num_experts = wrouter.shape[1]
     if row_range is not None:
         row_start, row_end = int(row_range[0]), int(row_range[1])
@@ -2119,6 +2125,7 @@ def pallas_fused_b1_b2_wpool_quant(
         wpool_ref,
         b2_vecs_ref,
         *tail_refs,
+        wp_idx_ref=None,
     ):
         x_moe_fp8_out_ref = x_moe_sc_out_ref = x_moe_i8_out_ref = None
         x_ag_buf_ref = x_ag_dma_sems = None
@@ -2221,8 +2228,13 @@ def pallas_fused_b1_b2_wpool_quant(
             @pl.when(step == 0)
             def _pf_wpool0():
                 for _ws in range(wp_async_n):
+                    _wp_src = (
+                        wpool_ref.at[wp_idx_ref[0], :, pl.ds(_ws * wp_slab_w, wp_slab_w)]
+                        if wp_idx_ref is not None
+                        else wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)]
+                    )
                     pltpu.make_async_copy(
-                        src_ref=wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)],
+                        src_ref=_wp_src,
                         dst_ref=wpool_cache_ref.at[_ws],
                         sem=wpool_sem_ref.at[_ws],
                     ).start()
@@ -2566,8 +2578,13 @@ def pallas_fused_b1_b2_wpool_quant(
             for _ws in range(wp_async_n):
                 @pl.when(step == 0)
                 def _wait_wp_slab(_ws=_ws):
+                    _wp_src = (
+                        wpool_ref.at[wp_idx_ref[0], :, pl.ds(_ws * wp_slab_w, wp_slab_w)]
+                        if wp_idx_ref is not None
+                        else wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)]
+                    )
                     pltpu.make_async_copy(
-                        src_ref=wpool_ref.at[:, pl.ds(_ws * wp_slab_w, wp_slab_w)],
+                        src_ref=_wp_src,
                         dst_ref=wpool_cache_ref.at[_ws],
                         sem=wpool_sem_ref.at[_ws],
                     ).wait()
@@ -3055,16 +3072,31 @@ def pallas_fused_b1_b2_wpool_quant(
     smid_rows = (
         t_local if (full_stream_mid or stream_mid_prev is not None) else out_rows
     )
+    sp_args = (
+        (jnp.asarray(wpool_layer_idx, dtype=jnp.int32).reshape(1),)
+        if use_wp_stack
+        else ()
+    )
+    num_sp = len(sp_args)
     kernel_fn = _fused_b1_b2_kernel
     extra_in = ()
     extra_specs = []
     aliases = {}
     if stream_mid_prev is not None:
-        # Operand 8 (after 8 base inputs) is stream_mid's aliased HBM buffer; skip its input ref.
-        kernel_fn = lambda *r: _fused_b1_b2_kernel(*r[:8], *r[9:])  # noqa: E731
+        # Operand 8 (+ num_sp) is stream_mid's aliased HBM buffer; skip its input ref.
+        if use_wp_stack:
+            kernel_fn = lambda wp_ir, *r: _fused_b1_b2_kernel(  # noqa: E731
+                *r[:8], *r[9:], wp_idx_ref=wp_ir
+            )
+        else:
+            kernel_fn = lambda *r: _fused_b1_b2_kernel(*r[:8], *r[9:])  # noqa: E731
         extra_in = (stream_mid_prev,)
         extra_specs = [pl.BlockSpec(memory_space=pltpu.HBM)]
-        aliases = {8: (2 if (emit_fp8_gmm and not use_static_fp8) else 1)}
+        aliases = {8 + num_sp: (2 if (emit_fp8_gmm and not use_static_fp8) else 1)}
+    elif use_wp_stack:
+        kernel_fn = lambda wp_ir, *r: _fused_b1_b2_kernel(  # noqa: E731
+            *r, wp_idx_ref=wp_ir
+        )
 
     if emit_fp8_gmm:
         if use_static_fp8:
@@ -3088,14 +3120,14 @@ def pallas_fused_b1_b2_wpool_quant(
                     pl.BlockSpec(memory_space=pltpu.HBM)
                     if (use_hbm_out or use_in_kernel_ag)
                     else (
-                        pl.BlockSpec((bm, he_dim), lambda i: (i, 0))
+                        pl.BlockSpec((bm, he_dim), lambda i, *_: (i, 0))
                         if use_2d_out
-                        else pl.BlockSpec((bm, out_grp, LANE), lambda i: (i, 0, 0))
+                        else pl.BlockSpec((bm, out_grp, LANE), lambda i, *_: (i, 0, 0))
                     )
                 ),
                 pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
-                pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
+                pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
+                pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
             ]
         else:
             out_shape_b12 = (
@@ -3114,12 +3146,14 @@ def pallas_fused_b1_b2_wpool_quant(
                 (
                     pl.BlockSpec(memory_space=pltpu.HBM)
                     if use_in_kernel_ag
-                    else pl.BlockSpec((bm, he_dim // LANE, LANE), lambda i: (i, 0, 0))
+                    else pl.BlockSpec(
+                        (bm, he_dim // LANE, LANE), lambda i, *_: (i, 0, 0)
+                    )
                 ),
-                pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
+                pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
-                pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
+                pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
+                pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
             ]
     else:
         out_shape_b12 = (
@@ -3129,10 +3163,10 @@ def pallas_fused_b1_b2_wpool_quant(
             jax.ShapeDtypeStruct((out_rows, LANE), jnp.bfloat16),
         )
         out_specs_b12 = [
-            pl.BlockSpec((bm, out_cols), lambda i: (i, 0)),
+            pl.BlockSpec((bm, out_cols), lambda i, *_: (i, 0)),
             pl.BlockSpec(memory_space=pltpu.HBM),
-            pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
-            pl.BlockSpec((bm, LANE), lambda i: (i, 0)),
+            pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
+            pl.BlockSpec((bm, LANE), lambda i, *_: (i, 0)),
         ]
 
     extra_scratch = (
@@ -3170,21 +3204,29 @@ def pallas_fused_b1_b2_wpool_quant(
         kernel_fn,
         out_shape=out_shape_b12,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=0,
+            num_scalar_prefetch=num_sp,
             grid=(num_steps,),
             in_specs=[
-                pl.BlockSpec((bm, h_dim), lambda i, m_off=m_offset: (i + m_off, 0)),
+                pl.BlockSpec((bm, h_dim), lambda i, *_, m_off=m_offset: (i + m_off, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
-                pl.BlockSpec((8, h_dim), lambda i: (0, 0)),
-                pl.BlockSpec(bias_block_shape, lambda i: (0, 0)),
-                pl.BlockSpec((h_dim, num_experts), lambda i: (0, 0)),
-                pl.BlockSpec(w_lo_block_shape, lambda i, _idx=w_lo_idx: (_idx, 0)),
+                pl.BlockSpec((8, h_dim), lambda i, *_: (0, 0)),
+                pl.BlockSpec(bias_block_shape, lambda i, *_: (0, 0)),
+                pl.BlockSpec((h_dim, num_experts), lambda i, *_: (0, 0)),
+                pl.BlockSpec(
+                    w_lo_block_shape, lambda i, *_, _idx=w_lo_idx: (_idx, 0)
+                ),
                 (
                     pl.BlockSpec(memory_space=pltpu.HBM)
                     if use_wp_async
-                    else pl.BlockSpec((h_dim, he_dim), lambda i: (0, 0))
+                    else (
+                        pl.BlockSpec(
+                            (None, h_dim, he_dim), lambda i, wp_ir: (wp_ir[0], 0, 0)
+                        )
+                        if use_wp_stack
+                        else pl.BlockSpec((h_dim, he_dim), lambda i, *_: (0, 0))
+                    )
                 ),
-                pl.BlockSpec((8, he_dim), lambda i: (0, 0)),
+                pl.BlockSpec((8, he_dim), lambda i, *_: (0, 0)),
                 *extra_specs,
             ],
             out_specs=out_specs_b12,
@@ -3213,6 +3255,7 @@ def pallas_fused_b1_b2_wpool_quant(
         input_output_aliases=aliases,
         name=f"pallas_fused_b1_b2_{router_mode}_{tag_fp8}{tag_half}_bm{bm}{f256_sfx}{dbl_sfx}{tag_out}{ag_sfx}{wps_sfx}{nv4_sfx}{sbf16_sfx}",
     )(
+        *sp_args,
         attn_out_shard,
         stream_shard,
         b1_vecs,

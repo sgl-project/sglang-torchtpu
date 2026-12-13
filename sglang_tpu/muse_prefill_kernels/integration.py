@@ -34,7 +34,12 @@ import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.fp8_moe import resolve_kn_moe_weights, resolve_kn_weight
+from sglang_tpu.fp8_moe import (
+    resolve_kn_layer_idx,
+    resolve_kn_moe_weights,
+    resolve_kn_stacked_weight,
+    resolve_kn_weight,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -5213,6 +5218,7 @@ class MusePrefillKernels(torch.nn.Module):
             w1_61, w2_61, s1_61, s2_61, go_61, is_4d_61 = resolve_kn_moe_weights(
                 experts, base_go_61
             )
+            kn_idx_61 = resolve_kn_layer_idx(experts) if is_4d_61 else None
             moe_args_61 = (
                 attn_shard_61,
                 res_shard_61,
@@ -5221,7 +5227,11 @@ class MusePrefillKernels(torch.nn.Module):
                 layer.pre_feedforward_layernorm.weight,
                 weights.wrouter,
                 b1_bias_arg,
-                resolve_kn_weight(weights, "wpool"),
+                (
+                    resolve_kn_stacked_weight(weights, "wpool", kn_idx_61)
+                    if kn_idx_61 is not None
+                    else resolve_kn_weight(weights, "wpool")
+                ),
                 b2_wpsc_arg,
                 moe.pre_expert_norm.weight,
                 w1_61,
@@ -5230,7 +5240,11 @@ class MusePrefillKernels(torch.nn.Module):
                 s2_61,
                 moe.post_expert_norm.weight,
                 go_61,
-                resolve_kn_weight(weights, "wunpool"),
+                (
+                    resolve_kn_stacked_weight(weights, "wunpool", kn_idx_61)
+                    if kn_idx_61 is not None
+                    else resolve_kn_weight(weights, "wunpool")
+                ),
                 weights.wunpool_scale,
                 layer.post_feedforward_layernorm.weight,
                 layer.post_feedforward_residual_gate.alpha,
@@ -5810,6 +5824,7 @@ class MusePrefillKernels(torch.nn.Module):
         w1_arg, w2_arg, s1_arg, s2_arg, go_arg, is_4d = resolve_kn_moe_weights(
             experts, base_go
         )
+        kn_idx = resolve_kn_layer_idx(experts) if is_4d else None
         moe_args = (
             attn_out_shard,
             stream_shard,
@@ -5818,7 +5833,11 @@ class MusePrefillKernels(torch.nn.Module):
             layer.pre_feedforward_layernorm.weight,
             weights.wrouter,
             b1_bias_arg,
-            resolve_kn_weight(weights, "wpool"),
+            (
+                resolve_kn_stacked_weight(weights, "wpool", kn_idx)
+                if kn_idx is not None
+                else resolve_kn_weight(weights, "wpool")
+            ),
             b2_wpsc_arg,
             moe.pre_expert_norm.weight,
             w1_arg,
@@ -5827,7 +5846,11 @@ class MusePrefillKernels(torch.nn.Module):
             s2_arg,
             moe.post_expert_norm.weight,
             go_arg,
-            resolve_kn_weight(weights, "wunpool"),
+            (
+                resolve_kn_stacked_weight(weights, "wunpool", kn_idx)
+                if kn_idx is not None
+                else resolve_kn_weight(weights, "wunpool")
+            ),
             weights.wunpool_scale,
             layer.post_feedforward_layernorm.weight,
             layer.post_feedforward_residual_gate.alpha,
