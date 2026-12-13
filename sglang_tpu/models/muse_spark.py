@@ -10669,10 +10669,9 @@ class MuseSparkForConditionalGeneration(nn.Module):
         l0_attn = l0_lyr.self_attn
         l0_vecs_row = None
         l0_first_armed = False
-        # Gate live L0 fold to TP=8 (wins -129..-300us at B>=128, -33us at B=32); TP=16 keeps
-        # standalone embed_l0_rpad (+0.0us/+0.0KB) to avoid TP=16 B=384 8K loop regression.
+        # Arm L0 fold into kn on both TP=8 and TP=16 (with 1-gear L0 SWA & scoped L0 body bypass on TP=16 8K+).
         if (
-            warm_tp == 8
+            warm_tp in (8, 16)
             and self.pp_group.is_first_rank
             and kn_start == 0
             and emb_w is not None

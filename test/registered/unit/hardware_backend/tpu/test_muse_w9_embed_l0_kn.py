@@ -112,6 +112,40 @@ def test_embed_gather_and_skip_post_ff_interpret_race_and_0ulp_parity():
         np.testing.assert_array_equal(xa, xc)
     for sa, sb in zip(kv0_el0.addressable_shards, kv_w8.addressable_shards):
         np.testing.assert_array_equal(np.asarray(sa.data).view(np.uint8), np.asarray(sb.data).view(np.uint8))
+
+    # Verify r_pair > 32 (TP=8 B=256, r_pair=64) embed_gather fast path (1024-col + emb_3d_buf lo_sq) is 0-ULP & race-free
+    B2 = 256
+    ids2 = _put(rng.integers(0, ws * 16, size=(B2,), dtype=np.int32), jnp.int32, P())
+    kvl2 = _put(np.full((B2,), 16, np.int32), jnp.int32, P())
+    pgs2 = _put(np.arange(B2 * 2, dtype=np.int32) % 12, jnp.int32, P())
+    cq2 = _put(np.arange(B2 + 1, dtype=np.int32), jnp.int32, P())
+    ckv2 = _put(np.arange(B2 + 1, dtype=np.int32) * 1024, jnp.int32, P())
+    dist2 = _put(np.array([B2, B2, B2], dtype=np.int32), jnp.int32, P())
+    cs2 = _put(np.ones((B2, 2, 128), np.float32), jnp.float32, P())
+    buf2 = io.StringIO()
+    with mock.patch.dict(os.environ, base_env), jax.set_mesh(mesh), redirect_stdout(buf2), redirect_stderr(buf2):
+        st_eg2 = jax.jit(jax.shard_map(
+            lambda ids_i, embw_i: emdl0.embed_gather_chip_sharded_jax(ids_i, embw_i, world_size=ws, embed_eps=1e-5, interpret=ip),
+            mesh=mesh, in_specs=(P(), P("model")), out_specs=P("model"), check_vma=False,
+        ))(ids2, emb_w)
+        st_el02, _, _ = jax.jit(jax.shard_map(
+            lambda ids_i, embw_i, ing_i, wq0, sq0, wg0, sg0, kv0_r, kvl_i, pgs_v, cq_v, ckv_v, dt_v, cs_v: emdl0.embed_l0_rpad_chip_sharded_jax(
+                ids_i, embw_i, ing_i, wq0, sq0, wg0, sg0, kv0_r, kvl_i, pgs_v, cq_v, ckv_v, dt_v,
+                cos_sin_step=cs_v, world_size=ws, embed_eps=1e-5, l0_eps=1e-5, l0_scale_input=False,
+                qkv_norm_eps=1e-5, query_scale=1.0, k_scale=0.1, v_scale=0.1,
+                rpa_sm_scale=sm_sc, rpa_sliding_window=2047, rpa_k_scale=0.1, rpa_v_scale=0.1,
+                rpa_out_norm_eps=1e-5, rpa_mode_str=rm_str, kv_pack_dense2=True, kv_pack_bd4=False,
+                skip_kv_write=True, allow_large_b=True, interpret=ip,
+            ),
+            mesh=mesh, in_specs=(P(), P("model"), P(), P("model"), P(), P("model")) + (P(),) * 8,
+            out_specs=(P("model"), P("model"), P("model")), check_vma=False,
+        ))(ids2, emb_w, l0_ing, l0_wq, l0_sq, l0_wg, l0_sg, kv_swa0, kvl2, pgs2, cq2, ckv2, dist2, cs2)
+        jax.block_until_ready((st_eg2, st_el02))
+    log2 = buf2.getvalue().lower()
+    assert "race detected" not in log2 and "uninitialized" not in log2, log2
+    for sa, sb in zip(st_eg2.addressable_shards, st_el02.addressable_shards):
+        assert np.all(np.isfinite(np.asarray(sa.data)))
+        np.testing.assert_array_equal(np.asarray(sa.data).view(np.uint32), np.asarray(sb.data).view(np.uint32))
     jax.clear_caches()
     gc.collect()
 
@@ -263,18 +297,21 @@ def test_kn_l0_first_tpu7x_aot_and_guards():
     assert raised_eg
 
     # Real K=63 (62 decoder layers + model.norm) AOT contracts + K=62 backward-compat guard
-    for tp_i, B_i, pps_i, fp8_v, l0f, k_v, im_cap in (
-        (8,  64,  64, False, True,  63, 4700.0),
-        (8,  128, 64, True,  True,  63, 5400.0),
-        (8,  384, 8,  True,  True,  63, 6650.0),
-        (16, 64,  64, False, True,  63, 4950.0),
-        (16, 256, 8,  True,  True,  63, 5800.0),
-        (16, 384, 8,  True,  True,  63, 6200.0),
-        (16, 512, 8,  True,  True,  63, 6250.0),
-        (8,  384, 8,  True,  False, 62, 6650.0),
+    for tp_i, B_i, pps_i, fp8_v, l0f, k_v, im_cap, exp_bypass in (
+        (8,  64,  64, False, True,  63, 4700.0, False),
+        (8,  128, 64, True,  True,  63, 5400.0, False),
+        (8,  384, 8,  True,  True,  63, 6650.0, False),
+        (16, 64,  64, False, True,  63, 4950.0, False),
+        (16, 256, 8,  True,  True,  63, 5800.0, False),
+        (16, 256, 64, True,  True,  63, 5300.0, True),
+        (16, 384, 8,  True,  True,  63, 6200.0, False),
+        (16, 384, 64, True,  True,  63, 5950.0, True),
+        (16, 512, 8,  True,  True,  63, 6250.0, False),
+        (8,  384, 8,  True,  False, 62, 6650.0, False),
     ):
         kw, nm, im = _run_kn(tp_i, B_i, pps_i, K_vecs=k_v, l0_first=l0f, lhs_fp8=fp8_v, compile_aot=True)
         assert kw["l0_attn_first"] is l0f and kw["final_norm_only_last"] is True
+        assert kw["l0_bypass_swa_gears"] is exp_bypass, (tp_i, B_i, pps_i, kw.get("l0_bypass_swa_gears"))
         assert ("_l0_" in nm) == l0f, (l0f, nm)
         assert im <= im_cap, (tp_i, B_i, l0f, im, im_cap)
 
@@ -543,7 +580,7 @@ def test_ops_muse_spark_l0_first_wiring_and_20():
     assert "_w76_kn_layer_meta_i32" in m._non_persistent_buffers_set
     assert "_w76_kn_fp_stack_b64" in m._non_persistent_buffers_set
 
-    # Negative guard: warm_tp==16 keeps l0_attn_first=False cleanly
+    # Positive TP=16 check: warm_tp==16 arms l0_attn_first=True with unified KV & HOST_MAT buffers
     m16 = object.__new__(MuseSparkTextModel)
     torch.nn.Module.__init__(m16)
     m16.layers = [_mk_lyr(i, 16) for i in range(8)]
@@ -598,7 +635,11 @@ def test_ops_muse_spark_l0_first_wiring_and_20():
     ):
         gen16._prepare_decode_collective_bridges(3)
     st16 = m16._w75_step_c_kn_state
-    assert st16 is not None and st16["l0_attn_first"] is False
+    assert st16 is not None and st16["l0_attn_first"] is True and st16["final_norm_only_last"] is True
+    assert st16["w_qkv_stack"].shape[0] == 8 and st16["w_gate_stack"].shape[0] == 8
+    assert st16["layer_meta_i32"].shape == (8, 4) and st16["vecs_stack"].shape[0] == 9
+    assert isinstance(m16.layers[0].self_attn._buffers["_w7_wqkv_w8k"], torch.Tensor)
+    assert m16.layers[1].self_attn._buffers["_w7_wqkv_w8k"] is None
 
 
 if __name__ == "__main__":
