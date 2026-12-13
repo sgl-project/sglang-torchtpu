@@ -1127,6 +1127,12 @@ class TpuEnvs:
     # argmax). Each step's (max, id) exchange and pick are unchanged, so the drafts are
     # those of the gathered path; inert (used=False) outside the TP8 layout.
     SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS = EnvBool(False)
+    # CSA2 main-KV gather (gather_main and the gather-and-attend leader): at the verify
+    # buckets of 1-4 requests x 6 rows (page tables up to 4096 columns), the callers'
+    # compressed-length mask, the page lookup, the records and the valid counts as one
+    # Pallas call (decode_preparation.main_records_masked_call) instead of ~6 XLA ops
+    # and the page-id custom call. Integer ops only: bitwise. Logs site=main_records_small.
+    SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED = EnvBool(False)
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)

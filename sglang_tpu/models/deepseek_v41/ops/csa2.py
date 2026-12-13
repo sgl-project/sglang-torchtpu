@@ -296,6 +296,69 @@ def _attend_swa_non_causal(
     )
 
 
+_RECORDS_LOGGED: set = set()
+
+
+def _main_records(
+    selected, main_pages, starts, positions, main_page_records, compress_ratio
+):
+    """(records [T, 512], counts [T]) of the selections below each token's compressed
+    length; one fused call under SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED at its
+    buckets, else the length mask and ``prepare_main_records``."""
+    if _small_records_fused(selected.shape[0], main_pages.shape):
+        from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
+
+        call = prep.main_records_masked_call(
+            (selected, positions, main_pages, starts),
+            page_size=main_page_records,
+            compress_ratio=compress_ratio,
+        )
+        return call(selected, positions, main_pages, starts)
+    lengths = (positions + 1) // compress_ratio
+    selected = jnp.where(selected < lengths[:, None], selected, -1)
+    return prepare_main_records(
+        selected,
+        main_pages,
+        starts,
+        page_size=main_page_records,
+        onehot_requests=True,
+    )
+
+
+def _small_records_fused(tokens: int, pages_shape) -> bool:
+    """SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED at one of its (tokens, requests)
+    buckets and page-table widths, on TPU; logged once per shape."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED.get():
+        return False
+    from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
+
+    requests, columns = pages_shape
+    if jax.default_backend() != "tpu":
+        used, why = False, "backend"
+    elif (tokens, requests) not in prep.SMALL_MAIN_RECORD_BATCHES:
+        used, why = False, "bucket"
+    elif columns > prep.SMALL_MAIN_RECORD_MAX_COLUMNS:
+        used, why = False, "columns"
+    else:
+        used, why = True, "on"
+    key = (tokens, requests, columns, used)
+    if key not in _RECORDS_LOGGED:
+        _RECORDS_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=main_records_small rows=%d requests=%d columns=%d "
+            "used=%s why=%s",
+            tokens,
+            requests,
+            columns,
+            used,
+            why,
+        )
+    return used
+
+
 def _gather_attend_main(
     q: jax.Array,
     words: jax.Array,
@@ -321,14 +384,8 @@ def _gather_attend_main(
     block 6, 96-row gather chunks) halted the chip under prefill tails."""
     # As the epic caller: ids at or past the token's compressed length are
     # invalid. Selections must still form a valid prefix per row.
-    lengths = (positions + 1) // compress_ratio
-    selected = jnp.where(selected < lengths[:, None], selected, -1)
-    records, counts = prepare_main_records(
-        selected,
-        main_pages,
-        starts,
-        page_size=main_page_records,
-        onehot_requests=True,
+    records, counts = _main_records(
+        selected, main_pages, starts, positions, main_page_records, compress_ratio
     )
     output, gathered_words, gathered_scales = csa2_pipeline(
         q,
@@ -372,14 +429,8 @@ def _gather_main(
     whether ``csa2_pipeline`` gathers in one chunk or several)."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    lengths = (positions + 1) // compress_ratio
-    selected = jnp.where(selected < lengths[:, None], selected, -1)
-    records, counts = prepare_main_records(
-        selected,
-        main_pages,
-        starts,
-        page_size=main_page_records,
-        onehot_requests=True,
+    records, counts = _main_records(
+        selected, main_pages, starts, positions, main_page_records, compress_ratio
     )
     gathered_words, gathered_scales = gather_csa2_kv_sc(
         words,
