@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from collections import deque
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
@@ -34,15 +35,24 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
+# Retain recent pageable host staging buffers across steps so async H2D DMAs
+# cannot read freed/reused host memory when pinned memory is unavailable on TPU,
+# without falling back to blocking H2D (which drains the entire TPU queue and
+# collapses step-to-step overlap).
+_H2D_KEEPALIVE: deque[torch.Tensor] = deque(maxlen=64)
+
+
 def padded_h2d(rows_cpu: torch.Tensor, rows: int, device: str) -> torch.Tensor:
-    """Zero-pad host rows to a batch bucket and upload asynchronously when pinned."""
+    """Zero-pad host rows to a batch bucket and upload asynchronously."""
     padded = torch.zeros(
         (rows, *rows_cpu.shape[1:]),
         dtype=rows_cpu.dtype,
         pin_memory=is_pin_memory_available(device),
     )
     padded[: rows_cpu.shape[0]] = rows_cpu
-    return padded.to(device, non_blocking=padded.is_pinned())
+    if not padded.is_pinned():
+        _H2D_KEEPALIVE.append(padded)
+    return padded.to(device, non_blocking=True)
 
 
 @contextlib.contextmanager
