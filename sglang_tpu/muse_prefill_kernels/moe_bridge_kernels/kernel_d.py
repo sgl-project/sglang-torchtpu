@@ -185,18 +185,18 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 and (emit_static_fp8_attn_in or allow_4slab_bf16_next)
                 and fp8_unpool
                 and in_buf_is_fp8
-                and num_rows >= 256
+                and num_rows >= 128
             )
         )
         or (tok_tile_eff >= 32 and chunk_size <= 32)
     ) and not (emit_fp8_attn_in or use_blk_fp8_unpool)
     if not use_zero_spill:
         # _d_4slab_kernel with t128+fp8q512+c16h+bf16 next_in exceeds 63 MiB (63.51M>63.00M),
-        # while emit_static_fp8_attn_in=True or fp8q4096 bf16 next_in (num_rows >= 256) fits cleanly at t128.
+        # while emit_static_fp8_attn_in=True or fp8q4096 bf16 next_in (num_rows >= 128) fits cleanly at t128.
         if chunk_size <= 32 and chunk_size % 16 == 0:
             tok_tile_eff = min(tok_tile_eff, 16)
         elif not emit_static_fp8_attn_in and not (
-            allow_4slab_bf16_next and num_rows >= 256
+            allow_4slab_bf16_next and num_rows >= 128
         ):
             tok_tile_eff = min(tok_tile_eff, 64)
 
@@ -317,6 +317,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         and fp8_unpool
         and n2_cols == 32
     )
+    use_u32_p1_relayout = bool(fuse_mxu_p1_q4k and in_buf_is_fp8)
     p_step_top = 256 if d_fast_dma else slab_w
     p34_r_blk_top = (
         64
@@ -328,7 +329,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         else tok_tile_eff
     )
     if use_d_w6_fast and h_dim % 1024 == 0:
-        _p3_rb_top, _p3_step_top = 64, 2048
+        _p3_rb_top, _p3_step_top = 64, 256
     elif (
         tok_tile_eff == 128
         and d_fast_dma
@@ -345,7 +346,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     else:
         _p3_rb_top, _p3_step_top = p34_r_blk_top, p_step_top
     if use_d_w6_fast and h_dim % 2048 == 0:
-        p4_r_blk_top, _p4_step_override = 64, 2048
+        p4_r_blk_top, _p4_step_override = 64, 512
     else:
         p4_r_blk_top = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk_top
         _p4_step_override = None
@@ -568,52 +569,98 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         return jnp.concatenate(amax_groups, axis=0) if track_amax else None
 
     def _combine_mxu_quant_q4k_phase1(
-        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref
+        buf_2x_ref, slot, w_vmem_ref, u_fp8_scratch_ref, f8_scr_ref=None
     ):
-        """Combine via 4096-col MXU dots + per-row FP8 quant in-VREG (0-ULP, -1 MiB VMEM)."""
+        """Combine via 4096-col MXU dots + u32 byte-transpose relayout + per-row FP8 quant in-VREG."""
         u_sc_parts = []
         if use_wpack:
-            w_all_f32 = w_vmem_ref[...]
-            if inv_abs_sfp8_py != 1.0:
-                w_all_f32 = (
-                    (w_all_f32 * jnp.float32(inv_abs_sfp8_py))
-                    .astype(jnp.bfloat16)
-                    .astype(jnp.float32)
-                )
-            else:
-                w_all_f32 = w_all_f32.astype(jnp.bfloat16).astype(jnp.float32)
+            w_all_raw = w_vmem_ref[...]
+            w_all_bf16 = (
+                (w_all_raw * jnp.float32(inv_abs_sfp8_py)).astype(jnp.bfloat16)
+                if inv_abs_sfp8_py != 1.0
+                else w_all_raw.astype(jnp.bfloat16)
+            )
             eye_m16 = (
                 jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 1) >> jnp.int32(3)
             ) == jax.lax.broadcasted_iota(jnp.int32, (16, LANE), 0)
+            zero_m16 = jnp.zeros((16, LANE), dtype=jnp.bfloat16)
+        _m8 = jnp.uint32(0x00FF00FF)
+        _m8_hi = jnp.uint32(0xFF00FF00)
+        _m16 = jnp.uint32(0x0000FFFF)
+        _m16_hi = jnp.uint32(0xFFFF0000)
         for b_16 in range(tok_tile_eff // 16):
             r0, r1 = b_16 * 16, (b_16 + 1) * 16
             m0, m1 = r0 * topk, r1 * topk
             if use_wpack:
-                w_row_1 = w_all_f32[b_16 : b_16 + 1, :].astype(jnp.bfloat16)
+                w_row_1 = w_all_bf16[b_16 : b_16 + 1, :]
                 w_16x128 = jnp.where(
                     eye_m16,
                     jnp.broadcast_to(w_row_1, (16, LANE)),
-                    jnp.bfloat16(0.0),
+                    zero_m16,
                 )
             else:
                 w_16x128 = w_vmem_ref[r0:r1, :]
-            vals_tile = _load_mxu_tile_128x1024(buf_2x_ref, slot, m0, m1, 0, 32, 32)
+            if f8_scr_ref is not None:
+                # Manual 4x4 u32 byte transpose + (8, 8, 128) sublane-tile swap avoids
+                # Mosaic's generic (128, 32, 128)->(128, 4096) f8 repack & VREG spills (0-ULP).
+                for g in range(4):
+                    m_g = m0 + g * 32
+                    r_cols = ([], [], [], [])
+                    for s_p in range(8):
+                        ma, mb, mc, md = (
+                            m_g + 4 * s_p,
+                            m_g + 4 * s_p + 1,
+                            m_g + 4 * s_p + 2,
+                            m_g + 4 * s_p + 3,
+                        )
+                        x_a = pltpu.bitcast(buf_2x_ref[slot, ma, :, :], jnp.uint32)
+                        x_b = pltpu.bitcast(buf_2x_ref[slot, mb, :, :], jnp.uint32)
+                        x_c = pltpu.bitcast(buf_2x_ref[slot, mc, :, :], jnp.uint32)
+                        x_d = pltpu.bitcast(buf_2x_ref[slot, md, :, :], jnp.uint32)
+                        ab02 = (x_a & _m8) | ((x_b & _m8) << jnp.uint32(8))
+                        ab13 = ((x_a >> jnp.uint32(8)) & _m8) | (x_b & _m8_hi)
+                        cd02 = (x_c & _m8) | ((x_d & _m8) << jnp.uint32(8))
+                        cd13 = ((x_c >> jnp.uint32(8)) & _m8) | (x_d & _m8_hi)
+                        r_cols[0].append(
+                            (ab02 & _m16) | ((cd02 & _m16) << jnp.uint32(16))
+                        )
+                        r_cols[1].append(
+                            (ab13 & _m16) | ((cd13 & _m16) << jnp.uint32(16))
+                        )
+                        r_cols[2].append((ab02 >> jnp.uint32(16)) | (cd02 & _m16_hi))
+                        r_cols[3].append((ab13 >> jnp.uint32(16)) | (cd13 & _m16_hi))
+                    j_tiles_by_k = []
+                    for k_b in range(4):
+                        q_stack = jnp.stack(r_cols[k_b], axis=0).transpose(1, 0, 2)
+                        j_tiles_by_k.append(
+                            [
+                                pltpu.bitcast(q_stack[q], jnp.float8_e4m3fn)
+                                for q in range(8)
+                            ]
+                        )
+                    f8_scr_ref[g * 32 : (g + 1) * 32, :] = jnp.concatenate(
+                        [j_tiles_by_k[j % 4][j // 4] for j in range(32)], axis=1
+                    )
+                vals_tile = f8_scr_ref[...]
+                if scrub_mxu_nan:
+                    vals_tile = _scrub_vals(vals_tile.astype(jnp.bfloat16))
+            else:
+                vals_tile = _load_mxu_tile_128x1024(buf_2x_ref, slot, m0, m1, 0, 32, 32)
             u_4k_bf16 = jnp.dot(
                 w_16x128,
                 vals_tile,
                 preferred_element_type=jnp.float32,
             ).astype(jnp.bfloat16)
-            amax_b = vpu_tree_max_128(jnp.abs(u_4k_bf16.astype(jnp.float32)))
+            amax_b = vpu_tree_max_128(jnp.abs(u_4k_bf16)).astype(jnp.float32)
             row_amax_b = jnp.max(amax_b, axis=1, keepdims=True)
             u_sc_b = row_amax_b * jnp.float32(1.0 / 448.0)
-            u_sc_b = jnp.where(row_amax_b == 0, jnp.zeros_like(u_sc_b), u_sc_b)
             inv_u_sc_b = jnp.where(
                 row_amax_b == 0,
                 jnp.zeros_like(row_amax_b),
                 jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
             )
-            for c_blk in range(2):
-                u0, u1 = c_blk * 2048, (c_blk + 1) * 2048
+            for c_blk in range(4):
+                u0, u1 = c_blk * 1024, (c_blk + 1) * 1024
                 u_fp8_scratch_ref[r0:r1, u0:u1] = jnp.clip(
                     u_4k_bf16[:, u0:u1].astype(jnp.float32) * inv_u_sc_b,
                     -448.0,
@@ -1284,6 +1331,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         *tail_refs,
         wu_idx_ref=None,
     ):
+        f8_relayout_ref = None
+        if use_u32_p1_relayout:
+            f8_relayout_ref = tail_refs[-1]
+            tail_refs = tail_refs[:-1]
         next_vmem_ref = next_dma_sem = None
         if use_next_async:
             next_vmem_ref, next_dma_sem = tail_refs[-2], tail_refs[-1]
@@ -1339,8 +1390,8 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
 
         @pl.when(step == 0)
         def _init_step0():
-            # Start step-0 token gather (4 MiB) before the 32 MiB wunpool slabs so
-            # step-0 Phase 1 overlaps wunpool HBM->VMEM streaming (0-ULP).
+            # Start step-0 token gather (4 MiB) before the 32 MiB wunpool slabs and
+            # step-0 stream_mid DMA so step-0 transfers overlap Phase 1 (0-ULP).
             _start_step(0, 0)
             for s in range(num_slabs):
                 _wu_src = (
@@ -1353,17 +1404,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     dst_ref=w_cache_ref.at[s],
                     sem=w_sem_ref.at[s],
                 ).start()
-
-        if not eff_salu_ovlp:
-            @pl.when(step + 1 < num_steps)
-            def _prefetch_next():
-                _start_step(step + 1, 1 - slot)
-
-        _wait_step(slot)
-
-        if use_smid_async:
-            @pl.when(step == 0)
-            def _smid_step0_split():
+            if use_smid_async:
                 _smid_r0 = tile_off * tok_tile_eff if tile_off else 0
                 if use_smid_split_p3:
                     for _bi in range(smid_n_sems):
@@ -1379,6 +1420,13 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         dst_ref=smid_vmem_ref,
                         sem=smid_dma_sem,
                     ).start()
+
+        if not eff_salu_ovlp:
+            @pl.when(step + 1 < num_steps)
+            def _prefetch_next():
+                _start_step(step + 1, 1 - slot)
+
+        _wait_step(slot)
 
         # Phase 1: Zero-spill combine into u_scratch_ref [tok_tile_eff, 4096]
         amax_u_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
@@ -1424,6 +1472,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 slot,
                 w_vmem_ref,
                 u_fp8_scratch_ref,
+                f8_relayout_ref,
             )
         elif eff_mxu_combine:
             track_mxu_amax = fp8_unpool and not use_blk_fp8_unpool
@@ -2105,6 +2154,11 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         pltpu.SemaphoreType.DMA((next_n_sems,) if use_next_split_p4 else ()),
                     ]
                     if use_next_async
+                    else []
+                ),
+                *(
+                    [pltpu.VMEM((128, 4096), jnp.float8_e4m3fn)]
+                    if use_u32_p1_relayout
                     else []
                 ),
             ],
