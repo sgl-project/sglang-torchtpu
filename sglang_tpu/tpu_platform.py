@@ -1150,13 +1150,24 @@ def _validate_decode_context_parallel(server_args) -> None:
                 f"backend={cfg.attention_backend!r}, "
                 f"transfer={cfg.disaggregation_transfer_backend!r})."
             )
-        if cfg.speculative_algorithm and not tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get():
-            raise ValueError(
-                "--disaggregation-mode decode with --decode-context-parallel-size > 1 "
-                "and speculative decoding on TPU requires "
-                "SGLANG_TPU_DCP_SHARD_DRAFT=1 so target and draft KV pools share "
-                "the same widened block layout."
-            )
+        if cfg.speculative_algorithm:
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+            if algo.is_dflash():
+                raise ValueError(
+                    "--disaggregation-mode decode with "
+                    "--decode-context-parallel-size > 1 does not support DFLASH on "
+                    "TPU: DFLASH keeps an unsharded draft KV pool whose block count "
+                    "differs from the DCP-sharded target pool."
+                )
+            if not tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get():
+                raise ValueError(
+                    "--disaggregation-mode decode with "
+                    "--decode-context-parallel-size > 1 and speculative decoding on "
+                    "TPU requires SGLANG_TPU_DCP_SHARD_DRAFT=1 so target and draft "
+                    "KV pools share the same widened block layout."
+                )
     if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
             "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
@@ -1974,6 +1985,9 @@ class TpuSRTPlatform(SRTPlatform):
         return True
 
     def dcp_shards_dsa_draft(self) -> bool:
+        # Specific to DSA drafts (is_deepseek_dsa, e.g. GLM/DeepSeek NEXTN):
+        # pallas_tpu_mla_sparse is the only TPU backend supporting DCP draft
+        # attention; non-DSA and DFlash drafts remain unsharded.
         from sglang_tpu.envs import envs as tpu_envs
 
         return tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get()

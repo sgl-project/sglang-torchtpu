@@ -307,13 +307,10 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
-def _dcp_global_kv_lens(
-    backend, forward_batch: Optional[ForwardBatch]
-) -> torch.Tensor:
+def _dcp_global_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
     # The fused draft loop runs every step on step 0's metadata and passes
     # each step's absolute (global) KV length in-graph.
-    spec_info = getattr(forward_batch, "spec_info", None)
-    draft_kv_lens = getattr(spec_info, "rpa_draft_kv_lens", None)
+    draft_kv_lens = getattr(forward_batch.spec_info, "rpa_draft_kv_lens", None)
     if draft_kv_lens is not None:
         return draft_kv_lens
     return backend.forward_metadata.dcp_kv_lens_global

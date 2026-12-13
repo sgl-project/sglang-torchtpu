@@ -44,8 +44,6 @@ PREFILL_MAX_TOTAL_TOKENS = 20_000_000
 PREFILL_MAX_RUNNING = 32
 PREFILL_MAMBA_SLOTS = 400
 DECODE_DCP_SIZE = 8
-# Per-rank local tokens under dcp_size=8 (16M global tokens across the 8 DCP ranks).
-DECODE_MAX_TOTAL_TOKENS = 2_000_000
 DECODE_MAMBA_SLOTS = 384
 
 # Operating points that beat the colocated curve, in curve order (not sorted by
@@ -179,10 +177,13 @@ def get_config(point: str) -> dict:
             "torch_compile_max_bs": decode_mr,
             "tpu_compile_bs": list(decode_buckets),
             "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
-            "max_total_tokens": DECODE_MAX_TOTAL_TOKENS,
+            "mem_fraction_static": 0.88,
             "scheduler_recv_interval": 8,
         }
     )
+    # With sharded draft KV (SGLANG_TPU_DCP_SHARD_DRAFT=1), the decode KV pool
+    # fills the rest of HBM (~37M+ global tokens across 8 DCP ranks).
+    decode["server_args"].pop("max_total_tokens", None)
     decode["runtime_env"].update(
         {
             **common_env,

@@ -681,7 +681,9 @@ def part_destination_blocks(
         stripes = int(pool.get("stripes", 1))
         if is_last_page_pool(pool["tag"]):
             if stripes > 1:
-                local = list(full)[start // stripes : (start + count + stripes - 1) // stripes]
+                local = list(full)[
+                    start // stripes : (start + count + stripes - 1) // stripes
+                ]
             else:
                 local = list(full)[start : start + count]
             if last_page and local:
