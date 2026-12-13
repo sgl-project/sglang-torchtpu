@@ -624,7 +624,11 @@ def _invoke_v3_kernel(
                     "nobkv8192",
                 }
             ) and not tp8_bq8k:
-                eff_lc_toks.add("bkv8192")
+                # TP=8 LC Full <=192K avoids the >4096KB IMEM cliff with bkv=4096.
+                if (not is_tp16_sq_target) and per_seq_kv_capacity <= 196608:
+                    eff_lc_toks.add("bkv4096")
+                else:
+                    eff_lc_toks.add("bkv8192")
             if not (eff_lc_toks & {"s3", "mixed_s3"}):
                 eff_lc_toks.add("s2")
             if "noprefix_fast" not in eff_lc_toks:
