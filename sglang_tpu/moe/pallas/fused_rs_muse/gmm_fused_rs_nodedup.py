@@ -1315,6 +1315,11 @@ def kernel_main_fused_rs(
     static_fp8_lhs: bool = False,
     w4a8_k_chain: int = 0,
     has_fp4_lhs: bool = False,
+    bs_meta_smem_ref=None,
+    bs_rot_smem_ref=None,
+    bs_rotate_rs: bool = False,
+    bs_inter32_min_kf: int = 0,
+    bs_cand_groups: int = 0,
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -1338,8 +1343,10 @@ def kernel_main_fused_rs(
     # group_start_ref is either (local_start,) or the metadata precomputed by
     # _precompute_fused_rs_metadata: (local_start, local_end, total_recv,
     # local_num_gm, gm_id_to_group_id[S], gm_id_to_m_offset[S + 1]).
-    has_precomputed_counts = group_start_ref.shape[0] >= 3
-    precomputed_meta = group_start_ref.shape[0] > 3
+    in_kernel_bs_meta = bs_meta_smem_ref is not None
+    eff_bs_meta_ref = bs_meta_smem_ref if in_kernel_bs_meta else topk_indices_ref
+    has_precomputed_counts = in_kernel_bs_meta or group_start_ref.shape[0] >= 3
+    precomputed_meta = (not in_kernel_bs_meta) and (group_start_ref.shape[0] > 3)
     with jax.named_scope("routing_scalar_prologue"):
         group_offset = group_offset_ref[0]
         local_start = group_start_ref[0]
@@ -1347,8 +1354,17 @@ def kernel_main_fused_rs(
         def _sum_local_group_size(local_group_id, count):
             return count + lhs_group_sizes_ref[group_offset + local_group_id]
 
-        if has_precomputed_counts:
+        if in_kernel_bs_meta:
+            local_end = local_start + lax.fori_loop(
+                0,
+                dims.size_group,
+                _sum_local_group_size,
+                jnp.int32(0),
+            )
+            total_recv = group_start_ref[1]
+        elif has_precomputed_counts:
             local_end = group_start_ref[1]
+            total_recv = group_start_ref[2]
         else:
             local_end = local_start + lax.fori_loop(
                 0,
@@ -1357,22 +1373,19 @@ def kernel_main_fused_rs(
                 jnp.int32(0),
             )
 
-        def _count_remote_receive(assignment_row, count):
-            gathered_index = lhs_indices_ref[assignment_row]
-            if pack_indices:
-                gathered_index = gathered_index // top_k
-            destination_chip = gathered_index // chunk_size
-            row_is_local = jnp.logical_and(
-                assignment_row >= local_start, assignment_row < local_end
-            )
-            is_remote_receive = jnp.logical_and(
-                destination_chip == my_id, jnp.logical_not(row_is_local)
-            )
-            return count + is_remote_receive.astype(jnp.int32)
+            def _count_remote_receive(assignment_row, count):
+                gathered_index = lhs_indices_ref[assignment_row]
+                if pack_indices:
+                    gathered_index = gathered_index // top_k
+                destination_chip = gathered_index // chunk_size
+                row_is_local = jnp.logical_and(
+                    assignment_row >= local_start, assignment_row < local_end
+                )
+                is_remote_receive = jnp.logical_and(
+                    destination_chip == my_id, jnp.logical_not(row_is_local)
+                )
+                return count + is_remote_receive.astype(jnp.int32)
 
-        if has_precomputed_counts:
-            total_recv = group_start_ref[2]
-        else:
             total_recv = lax.fori_loop(
                 0,
                 dims.size_m,
@@ -1585,10 +1598,283 @@ def kernel_main_fused_rs(
         )
         return num_gm
 
-    if precomputed_meta:
+    @jax.named_scope("fill_block_scatter_metadata_smem")
+    def _make_bs_meta_runners():
+        _n_slots_f = metadata_ref.gm_id_to_group_id.shape[0]
+        _bs_stride_f = 3 * ep_size + 2
+        _meta_last_f = _n_slots_f * _bs_stride_f
+        _aux_stride_f = 1 + ep_size
+        _aux_offset_f = (_n_slots_f + 1) * _bs_stride_f
+        _blk_f = tile_m // ep_size
+        _use_inter32_f = bool(
+            inter32_enabled
+            and bs_inter32_min_kf > 0
+            and bs_rotate_rs
+            and (tile_m % ep_size == 0)
+        )
+        _cand_groups_f = bs_cand_groups if bs_cand_groups > 0 else dims.size_group
+
+        def _rot_chip(r):
+            if bs_rotate_rs and (ep_size & (ep_size - 1)) == 0:
+                return lax.bitwise_and(my_id + 1 + r, jnp.int32(ep_size - 1))
+            if bs_rotate_rs:
+                return jnp.mod(my_id + 1 + r, ep_size)
+            return r
+
+        if hot_interleave:
+            def _scan_hi(g, carry):
+                hot_cand_c, hot_t_c, sum_cand_c = carry
+                gs_g = lhs_group_sizes_ref[group_offset + g]
+                gt_g = jnp.where(gs_g > 0, (gs_g + tile_m - 1) // tile_m, jnp.int32(0))
+                is_cand = g < _cand_groups_f
+                better = jnp.logical_and(is_cand, gt_g > hot_t_c)
+                return (
+                    jnp.where(better, g, hot_cand_c),
+                    jnp.where(better, gt_g, hot_t_c),
+                    sum_cand_c + jnp.where(is_cand, gt_g, jnp.int32(0)),
+                )
+
+            _hc, _ht, _sum_cand = lax.fori_loop(
+                0, dims.size_group, _scan_hi, (jnp.int32(0), jnp.int32(-1), jnp.int32(0))
+            )
+            _cold_t = _sum_cand - _ht
+            _hi_active = jnp.logical_and(
+                jnp.logical_and(_ht >= 4, _cold_t >= 2),
+                _ht * _cand_groups_f >= 2 * _sum_cand,
+            )
+            _hot_slot_v = jnp.where(_hi_active, _hc, jnp.int32(-1))
+            _n_pairs_v = jnp.minimum(_ht, _cold_t)
+        else:
+            _hot_slot_v = jnp.int32(-1)
+            _n_pairs_v = jnp.int32(0)
+
+        def _init_ep(c, _u):
+            bs_rot_smem_ref[6, c] = group_start_ref[2 + c]
+            bs_rot_smem_ref[7, c] = jnp.int32(0)
+            bs_rot_smem_ref[8, c] = jnp.int32(0)
+            return _u
+
+        def _prepare_group_bs(g, cur_m_off, *, accum_total: bool):
+            def _load_cnt(c, min_kf):
+                cv = group_start_ref[2 + ep_size + g * ep_size + c]
+                bs_rot_smem_ref[0, c] = cv
+                if accum_total:
+                    bs_rot_smem_ref[7, c] = bs_rot_smem_ref[7, c] + cv
+                return (
+                    jnp.minimum(min_kf, cv // jnp.int32(_blk_f))
+                    if _use_inter32_f
+                    else min_kf
+                )
+
+            raw_kf = lax.fori_loop(0, ep_size, _load_cnt, jnp.int32(0x7FFFFFFF))
+            k_full = (
+                jnp.where(raw_kf >= jnp.int32(bs_inter32_min_kf), raw_kf, jnp.int32(0))
+                if _use_inter32_f
+                else jnp.int32(0)
+            )
+
+            def _prep_ist(r, acc_pair):
+                acc_ist, acc_rot_smem = acc_pair
+                c_r = _rot_chip(r)
+                cv_r = bs_rot_smem_ref[0, c_r]
+                rem_r = cv_r - k_full * jnp.int32(_blk_f) if _use_inter32_f else cv_r
+                if _use_inter32_f:
+                    bs_rot_smem_ref[1, c_r] = rem_r
+                    bs_rot_smem_ref[3, r] = acc_rot_smem
+                bs_rot_smem_ref[2, c_r] = acc_ist
+                return (
+                    acc_ist + rem_r,
+                    acc_rot_smem + (cv_r if _use_inter32_f else jnp.int32(0)),
+                )
+
+            lax.fori_loop(0, ep_size, _prep_ist, (jnp.int32(0), cur_m_off))
+            return k_full
+
+        def _emit_tile_bs(dst_gm, ti, g_size, cur_m_off, k_full):
+            is_inter = jnp.logical_and(_use_inter32_f, ti < k_full)
+            is_tail = jnp.logical_and(
+                _use_inter32_f, jnp.logical_and(k_full > 0, ti >= k_full)
+            )
+            m_st = cur_m_off + ti * tile_m
+            rem_ti = ti - k_full
+            rel_st = jnp.where(_use_inter32_f, rem_ti * tile_m, ti * tile_m)
+            rel_en = jnp.minimum(
+                rel_st + tile_m,
+                jnp.where(_use_inter32_f, g_size - k_full * tile_m, g_size),
+            )
+            bs_base = dst_gm * _bs_stride_f
+            aux_base = _aux_offset_f + dst_gm * _aux_stride_f
+
+            def _calc_both(r, blk_tup):
+                acc_src, total_b, local_b = blk_tup
+                c_r = _rot_chip(r)
+                ist_c = bs_rot_smem_ref[2, c_r]
+                rcnt_c = bs_rot_smem_ref[1 if _use_inter32_f else 0, c_r]
+                in_st = jnp.clip(rel_st - ist_c, 0, rcnt_c)
+                in_en = jnp.clip(rel_en - ist_c, 0, rcnt_c)
+                len_tail_c = in_en - in_st
+                c_base = bs_rot_smem_ref[6, c_r]
+                dst_tail_c = c_base + k_full * jnp.int32(_blk_f) + in_st
+                len_v = jnp.where(is_inter, jnp.int32(_blk_f), len_tail_c)
+                dst_v = jnp.where(
+                    is_inter, c_base + ti * jnp.int32(_blk_f), dst_tail_c
+                )
+                bs_meta_smem_ref[bs_base + ep_size + c_r] = dst_v
+                bs_meta_smem_ref[bs_base + 2 * ep_size + c_r] = len_v
+                src_cr = jnp.where(is_inter, r * jnp.int32(_blk_f), acc_src)
+                bs_meta_smem_ref[bs_base + c_r] = src_cr
+                if _use_inter32_f:
+                    r_smem_b = bs_rot_smem_ref[3, r]
+                    smem_v = jnp.where(
+                        is_inter,
+                        r_smem_b + ti * jnp.int32(_blk_f),
+                        jnp.where(
+                            is_tail,
+                            r_smem_b + k_full * jnp.int32(_blk_f) + in_st,
+                            m_st + r * jnp.int32(_blk_f),
+                        ),
+                    )
+                    bs_meta_smem_ref[aux_base + 1 + r] = smem_v
+                has_v = (len_v > 0).astype(jnp.int32)
+                bs_rot_smem_ref[8, c_r] = bs_rot_smem_ref[8, c_r] + has_v
+                return (
+                    acc_src + len_v,
+                    total_b + has_v,
+                    jnp.where(c_r == my_id, has_v, local_b),
+                )
+
+            _, total_blks, local_blks = lax.fori_loop(
+                0, ep_size, _calc_both, (jnp.int32(0), jnp.int32(0), jnp.int32(0))
+            )
+            bs_meta_smem_ref[bs_base + 3 * ep_size] = total_blks - local_blks
+            bs_meta_smem_ref[bs_base + 3 * ep_size + 1] = local_blks
+            if _use_inter32_f:
+                bs_meta_smem_ref[aux_base] = jnp.where(
+                    is_inter, jnp.int32(1), jnp.where(is_tail, jnp.int32(2), jnp.int32(0))
+                )
+
+        def _adv_chip(c, _u):
+            bs_rot_smem_ref[6, c] = bs_rot_smem_ref[6, c] + bs_rot_smem_ref[0, c]
+            return _u
+
+        def _grp_loop(g, carry):
+            num_gm_c, cur_m_off, hot_ord_c, cold_ord_c = carry
+            g_size = lhs_group_sizes_ref[group_offset + g]
+            g_tiles = jnp.where(
+                g_size > 0, (g_size + tile_m - 1) // tile_m, jnp.int32(0)
+            )
+
+            @pl.when(g_size > 0)
+            def _do_nonempty_grp():
+                k_full = _prepare_group_bs(g, cur_m_off, accum_total=True)
+
+                def _ti_loop(ti, _u_ti):
+                    tm_id = num_gm_c + ti
+                    if hot_interleave:
+                        is_in_cand = g < _cand_groups_f
+                        is_hot_g = jnp.logical_and(is_in_cand, g == _hot_slot_v)
+                        ho = hot_ord_c + ti
+                        co = cold_ord_c + ti
+                        dst_gm = jnp.where(
+                            _hot_slot_v < 0,
+                            tm_id,
+                            jnp.where(
+                                is_hot_g,
+                                jnp.where(ho < _n_pairs_v, 2 * ho, _n_pairs_v + ho),
+                                jnp.where(
+                                    is_in_cand,
+                                    jnp.where(co < _n_pairs_v, 2 * co + 1, _n_pairs_v + co),
+                                    tm_id,
+                                ),
+                            ),
+                        )
+                    else:
+                        dst_gm = tm_id
+
+                    m_st = cur_m_off + ti * tile_m
+                    m_en = jnp.minimum(m_st + tile_m, cur_m_off + g_size)
+                    metadata_ref.gm_id_to_group_id[dst_gm] = g
+                    if hot_interleave:
+                        metadata_ref.gm_id_to_m_offset[dst_gm] = m_st
+                        metadata_ref.gm_id_to_m_offset[_n_slots_f + dst_gm] = m_en
+                    else:
+                        metadata_ref.gm_id_to_m_offset[dst_gm] = m_st
+                        metadata_ref.gm_id_to_m_offset[dst_gm + 1] = m_en
+                    _emit_tile_bs(dst_gm, ti, g_size, cur_m_off, k_full)
+                    return _u_ti
+
+                lax.fori_loop(0, g_tiles, _ti_loop, jnp.int32(0))
+                lax.fori_loop(0, ep_size, _adv_chip, jnp.int32(0))
+
+            if hot_interleave:
+                is_in_cand_g = g < _cand_groups_f
+                is_hot_g = jnp.logical_and(is_in_cand_g, g == _hot_slot_v)
+                new_hot_ord = hot_ord_c + jnp.where(is_hot_g, g_tiles, jnp.int32(0))
+                new_cold_ord = cold_ord_c + jnp.where(
+                    jnp.logical_and(is_in_cand_g, jnp.logical_not(is_hot_g)),
+                    g_tiles,
+                    jnp.int32(0),
+                )
+            else:
+                new_hot_ord = hot_ord_c
+                new_cold_ord = cold_ord_c
+            return num_gm_c + g_tiles, cur_m_off + g_size, new_hot_ord, new_cold_ord
+
+        def _write_delta(c, _u):
+            bs_meta_smem_ref[_meta_last_f + c] = (
+                bs_rot_smem_ref[7, c] - bs_rot_smem_ref[8, c]
+            )
+            return _u
+
+        def _bs_head(stop_ngm):
+            lax.fori_loop(0, ep_size, _init_ep, jnp.int32(0))
+            carry0 = (jnp.int32(0), local_start, jnp.int32(0), jnp.int32(0))
+            if stop_ngm is None:
+                return jnp.int32(0), carry0, _hot_slot_v
+            st0 = (jnp.int32(0), *carry0)
+            g_out, n_out, m_out, ho_out, co_out = lax.while_loop(
+                lambda st: jnp.logical_and(st[0] < dims.size_group, st[1] < stop_ngm),
+                lambda st: (st[0] + jnp.int32(1), *_grp_loop(st[0], st[1:])),
+                st0,
+            )
+            return g_out, (n_out, m_out, ho_out, co_out), _hot_slot_v
+
+        def _bs_tail(g_st, carry_in):
+            num_gm_out, _, _, _ = lax.fori_loop(g_st, dims.size_group, _grp_loop, carry_in)
+            lax.fori_loop(0, ep_size, _write_delta, jnp.int32(0))
+            if not hot_interleave:
+                @pl.when(num_gm_out == 0)
+                def _empty_m0():
+                    metadata_ref.gm_id_to_m_offset[0] = local_start
+            return num_gm_out
+
+        return _bs_head, _bs_tail
+
+    hot_slot_smem = jnp.int32(-1)
+    _split_bs_meta = bool(
+        in_kernel_bs_meta
+        and (not hot_interleave)
+        and (gather_2ahead_mode in (1, 3, 4, 5, 6) and not eo3_enabled)
+    )
+    _bs_tail_fn = None
+    _bs_g_resume = jnp.int32(0)
+    _bs_carry_resume = None
+    if in_kernel_bs_meta:
+        _bs_head_fn, _bs_tail_fn = _make_bs_meta_runners()
+        if _split_bs_meta:
+            _bs_g_resume, _bs_carry_resume, hot_slot_smem = _bs_head_fn(jnp.int32(2))
+            head_num_gm = _bs_carry_resume[0]
+            local_num_gm = head_num_gm
+        else:
+            _bs_g_resume, _bs_carry_resume, hot_slot_smem = _bs_head_fn(None)
+            local_num_gm = _bs_tail_fn(_bs_g_resume, _bs_carry_resume)
+            head_num_gm = local_num_gm
+    elif precomputed_meta:
         local_num_gm = copy_local_metadata()
+        head_num_gm = local_num_gm
     else:
         local_num_gm = fill_local_metadata()
+        head_num_gm = local_num_gm
 
     # (out_buf was zero-initialized and awaited above, before the entry-barrier
     # signal, so incoming ICI writes can never race the zeroing.)
@@ -1805,7 +2091,7 @@ def kernel_main_fused_rs(
         _ensure_cm_wt_ready = None
 
     if hot_interleave:
-        hot_slot = group_start_ref[4]
+        hot_slot = hot_slot_smem if in_kernel_bs_meta else group_start_ref[4]
         hot_w1_loaded_ref[0] = jnp.int32(0)
 
         @pl.when(jnp.logical_and(local_num_gm > 0, hot_slot >= 0))
@@ -3048,12 +3334,12 @@ def kernel_main_fused_rs(
         if block_scatter:
             _bs_stride = 3 * ep_size + 2
             _bs_base = t_gm * _bs_stride
-            if topk_indices_ref.ndim == 1:
-                send_blks = topk_indices_ref[_bs_base + 3 * ep_size]
-                local_blks = topk_indices_ref[_bs_base + 3 * ep_size + 1]
+            if eff_bs_meta_ref.ndim == 1:
+                send_blks = eff_bs_meta_ref[_bs_base + 3 * ep_size]
+                local_blks = eff_bs_meta_ref[_bs_base + 3 * ep_size + 1]
             else:
-                send_blks = topk_indices_ref[t_gm, 3 * ep_size]
-                local_blks = topk_indices_ref[t_gm, 3 * ep_size + 1]
+                send_blks = eff_bs_meta_ref[t_gm, 3 * ep_size]
+                local_blks = eff_bs_meta_ref[t_gm, 3 * ep_size + 1]
             gm_id_ref[1 + t_stg] = gm_id_ref[1 + t_stg] + send_blks
             gm_id_ref[9 + t_stg] = gm_id_ref[9 + t_stg] + local_blks
             if rotate_rs_mode >= 1 and (ep_size & (ep_size - 1)) == 0:
@@ -3064,14 +3350,14 @@ def kernel_main_fused_rs(
                 )
                 for _st in _xor_steps:
                     _tgt = lax.bitwise_xor(my_id, jnp.int32(_st))
-                    if topk_indices_ref.ndim == 1:
-                        _src_t = topk_indices_ref[_bs_base + _tgt]
-                        _dst_t = topk_indices_ref[_bs_base + ep_size + _tgt]
-                        _len_t = topk_indices_ref[_bs_base + 2 * ep_size + _tgt]
+                    if eff_bs_meta_ref.ndim == 1:
+                        _src_t = eff_bs_meta_ref[_bs_base + _tgt]
+                        _dst_t = eff_bs_meta_ref[_bs_base + ep_size + _tgt]
+                        _len_t = eff_bs_meta_ref[_bs_base + 2 * ep_size + _tgt]
                     else:
-                        _src_t = topk_indices_ref[t_gm, _tgt]
-                        _dst_t = topk_indices_ref[t_gm, ep_size + _tgt]
-                        _len_t = topk_indices_ref[t_gm, 2 * ep_size + _tgt]
+                        _src_t = eff_bs_meta_ref[t_gm, _tgt]
+                        _dst_t = eff_bs_meta_ref[t_gm, ep_size + _tgt]
+                        _len_t = eff_bs_meta_ref[t_gm, 2 * ep_size + _tgt]
 
                     @pl.when(_len_t > 0)
                     def _(_c=_tgt, _src=_src_t, _dst=_dst_t, _len=_len_t):
@@ -3086,14 +3372,14 @@ def kernel_main_fused_rs(
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
 
-                if topk_indices_ref.ndim == 1:
-                    _src_self = topk_indices_ref[_bs_base + my_id]
-                    _dst_self = topk_indices_ref[_bs_base + ep_size + my_id]
-                    _len_self = topk_indices_ref[_bs_base + 2 * ep_size + my_id]
+                if eff_bs_meta_ref.ndim == 1:
+                    _src_self = eff_bs_meta_ref[_bs_base + my_id]
+                    _dst_self = eff_bs_meta_ref[_bs_base + ep_size + my_id]
+                    _len_self = eff_bs_meta_ref[_bs_base + 2 * ep_size + my_id]
                 else:
-                    _src_self = topk_indices_ref[t_gm, my_id]
-                    _dst_self = topk_indices_ref[t_gm, ep_size + my_id]
-                    _len_self = topk_indices_ref[t_gm, 2 * ep_size + my_id]
+                    _src_self = eff_bs_meta_ref[t_gm, my_id]
+                    _dst_self = eff_bs_meta_ref[t_gm, ep_size + my_id]
+                    _len_self = eff_bs_meta_ref[t_gm, 2 * ep_size + my_id]
 
                 @pl.when(_len_self > 0)
                 def _(_src=_src_self, _dst=_dst_self, _len=_len_self):
@@ -3107,14 +3393,14 @@ def kernel_main_fused_rs(
 
                 return
             for c in range(ep_size):
-                if topk_indices_ref.ndim == 1:
-                    _src_c = topk_indices_ref[_bs_base + c]
-                    _dst_c = topk_indices_ref[_bs_base + ep_size + c]
-                    _len_c = topk_indices_ref[_bs_base + 2 * ep_size + c]
+                if eff_bs_meta_ref.ndim == 1:
+                    _src_c = eff_bs_meta_ref[_bs_base + c]
+                    _dst_c = eff_bs_meta_ref[_bs_base + ep_size + c]
+                    _len_c = eff_bs_meta_ref[_bs_base + 2 * ep_size + c]
                 else:
-                    _src_c = topk_indices_ref[t_gm, c]
-                    _dst_c = topk_indices_ref[t_gm, ep_size + c]
-                    _len_c = topk_indices_ref[t_gm, 2 * ep_size + c]
+                    _src_c = eff_bs_meta_ref[t_gm, c]
+                    _dst_c = eff_bs_meta_ref[t_gm, ep_size + c]
+                    _len_c = eff_bs_meta_ref[t_gm, 2 * ep_size + c]
                 has_c = _len_c > 0
                 is_loc_c = c == my_id
 
@@ -3384,7 +3670,7 @@ def kernel_main_fused_rs(
     _gather_divisor_top = top_k if pack_indices else 1
     _inter32_gather_kw = (
         {
-            "bs_meta_ref": topk_indices_ref,
+            "bs_meta_ref": eff_bs_meta_ref,
             "ep_size": ep_size,
             "my_id": my_id,
             "tile_idx_smem_ref": tile_idx_smem_ref,
@@ -3402,7 +3688,7 @@ def kernel_main_fused_rs(
     if _two_ahead_gather:
 
         @jax.named_scope("dma_gather_prologue_2ahead")
-        @pl.when(local_num_gm > 0)
+        @pl.when(head_num_gm > 0)
         def _():
             if inter32_enabled:
 
@@ -3421,7 +3707,7 @@ def kernel_main_fused_rs(
                     )
                     return _u
 
-                lax.fori_loop(0, jnp.minimum(local_num_gm, 2), _pro_g, jnp.int32(0))
+                lax.fori_loop(0, jnp.minimum(head_num_gm, 2), _pro_g, jnp.int32(0))
             else:
                 dma_gather_gm_start(
                     hidden_states_ref,
@@ -3457,7 +3743,7 @@ def kernel_main_fused_rs(
 
         if not inter32_enabled:
 
-            @pl.when(local_num_gm > 1)
+            @pl.when(head_num_gm > 1)
             def _():
                 dma_gather_gm_start(
                     hidden_states_ref,
@@ -3469,6 +3755,9 @@ def kernel_main_fused_rs(
                     divisor=_gather_divisor_top,
                     packed_u16=packed_u16_lhs,
                 )
+
+    if _split_bs_meta:
+        local_num_gm = _bs_tail_fn(_bs_g_resume, _bs_carry_resume)
 
     if _split_entry_barrier:
         sync_barrier_wait()
@@ -4120,7 +4409,7 @@ def kernel_main_fused_rs(
 
                 _inter32_scale_kw = (
                     {
-                        "bs_meta_ref": topk_indices_ref,
+                        "bs_meta_ref": eff_bs_meta_ref,
                         "gm_id": gm_id,
                         "n_slots_gm": _n_slots_gm,
                         "ep_size": ep_size,
@@ -4648,8 +4937,8 @@ def kernel_main_fused_rs(
         _n_sl_bs = metadata_ref.gm_id_to_group_id.shape[0]
         _meta_last = (
             _n_sl_bs * (3 * ep_size + 2)
-            if topk_indices_ref.ndim == 1
-            else topk_indices_ref.shape[0] - 1
+            if eff_bs_meta_ref.ndim == 1
+            else eff_bs_meta_ref.shape[0] - 1
         )
         if rotate_rs_mode >= 1 and (ep_size & (ep_size - 1)) == 0:
             if inter32_enabled:
@@ -4657,9 +4946,9 @@ def kernel_main_fused_rs(
                 def _sig_ex(_step, _u):
                     _tgt_ex = lax.bitwise_xor(my_id, _step)
                     _extra = (
-                        topk_indices_ref[_meta_last + _tgt_ex]
-                        if topk_indices_ref.ndim == 1
-                        else topk_indices_ref[_meta_last, _tgt_ex]
+                        eff_bs_meta_ref[_meta_last + _tgt_ex]
+                        if eff_bs_meta_ref.ndim == 1
+                        else eff_bs_meta_ref[_meta_last, _tgt_ex]
                     )
 
                     @pl.when(_extra > 0)
@@ -4678,9 +4967,9 @@ def kernel_main_fused_rs(
                 for _step in range(1, ep_size):
                     _tgt_ex = lax.bitwise_xor(my_id, jnp.int32(_step))
                     _extra = (
-                        topk_indices_ref[_meta_last + _tgt_ex]
-                        if topk_indices_ref.ndim == 1
-                        else topk_indices_ref[_meta_last, _tgt_ex]
+                        eff_bs_meta_ref[_meta_last + _tgt_ex]
+                        if eff_bs_meta_ref.ndim == 1
+                        else eff_bs_meta_ref[_meta_last, _tgt_ex]
                     )
 
                     @pl.when(_extra > 0)
@@ -4694,9 +4983,9 @@ def kernel_main_fused_rs(
         else:
             for _c in range(ep_size):
                 _extra = (
-                    topk_indices_ref[_meta_last + _c]
-                    if topk_indices_ref.ndim == 1
-                    else topk_indices_ref[_meta_last, _c]
+                    eff_bs_meta_ref[_meta_last + _c]
+                    if eff_bs_meta_ref.ndim == 1
+                    else eff_bs_meta_ref[_meta_last, _c]
                 )
 
                 @pl.when(jnp.logical_and(_c != my_id, _extra > 0))
@@ -4796,6 +5085,37 @@ def kernel_main_fused_rs(
         pl.semaphore_wait(recv_sem_ref.at[0], total_recv)
         if fp8_direct_write:
             pl.semaphore_wait(scale_recv_sem_ref.at[0], total_recv)
+
+    if in_kernel_bs_meta and in_kernel_post_norm_size > 0 and not fp8_direct_write:
+        _safe_rows_ep = min(1024, chunk_size * top_k)
+        _act_cnt_ep = total_recv + bs_rot_smem_ref[7, my_id]
+
+        @pl.when(_act_cnt_ep < _safe_rows_ep)
+        def _zero_unwritten_head_ep():
+            _z_cap = min(tile_m, _safe_rows_ep)
+            scatter_staging_3x_ref[0, :_z_cap, :, :] = jnp.zeros(
+                (_z_cap, scatter_staging_3x_ref.shape[2], num_lanes),
+                dtype=scatter_staging_3x_ref.dtype,
+            )
+            _rem_z = jnp.int32(_safe_rows_ep) - _act_cnt_ep
+            _n_z_blk = (_rem_z + jnp.int32(_z_cap - 1)) // jnp.int32(_z_cap)
+
+            def _z_dma_step(_zi, _u):
+                _pos = _act_cnt_ep + _zi * jnp.int32(_z_cap)
+                _len = jnp.minimum(jnp.int32(_z_cap), jnp.int32(_safe_rows_ep) - _pos)
+                pltpu.make_async_copy(
+                    src_ref=scatter_staging_3x_ref.at[0, pl.ds(0, _len), :, :],
+                    dst_ref=out_buf_ref.at[pl.ds(_pos, _len), :, :],
+                    sem=output_sem_ref.at[0],
+                ).start()
+                pltpu.make_async_copy(
+                    src_ref=scatter_staging_3x_ref.at[0, pl.ds(0, _len), :, :],
+                    dst_ref=out_buf_ref.at[pl.ds(_pos, _len), :, :],
+                    sem=output_sem_ref.at[0],
+                ).wait()
+                return _u
+
+            lax.fori_loop(0, _n_z_blk, _z_dma_step, jnp.int32(0))
 
     # All ICI DMA writes go directly to out_buf_ref (the pallas_call output).
     # No input_output_aliases needed — avoids XLA tiling copy on weight inputs.
@@ -6138,7 +6458,17 @@ def gmm_v2_fused_rs(
 
     perm_gm_opt = None
     hot_slot_opt = None
-    if eff_hot_interleave:
+    group_start_raw = group_start
+    use_in_kernel_bs_meta = bool(
+        envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
+        and not expert_tp
+        and not fp8_direct_write
+        and block_scatter
+        and group_start_raw.shape[0] >= 2 + ep_size + size_group * ep_size
+        and not pack_indices
+        and size_m < 262_144
+    )
+    if eff_hot_interleave and not use_in_kernel_bs_meta:
         from .moe_imbalance_planner import interleave_hot_expert_tiles_jax
 
         _go_hi = group_offset[0]
@@ -6162,8 +6492,9 @@ def gmm_v2_fused_rs(
 
     # Expert TP builds the routing metadata ahead of the kernel in XLA and
     # leaves each tile's output writes in flight until its staging slot is reused.
-    group_start_raw = group_start
-    if (
+    if use_in_kernel_bs_meta:
+        group_start = group_start_raw
+    elif (
         envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
         and not expert_tp
         and not block_scatter
@@ -6206,7 +6537,17 @@ def gmm_v2_fused_rs(
             and envs.SGLANG_TPU_MUSE_KERNEL_DEBUG_COMPARE.get()
             and "cpu" in {d.platform for d in jax.local_devices()}
         ):
-            _span_w = group_start[1] - _base_w
+            _dbg_local_end = (
+                group_start_raw[0]
+                + jnp.sum(
+                    lax.dynamic_slice_in_dim(
+                        group_sizes, group_offset[0], size_group
+                    ).astype(jnp.int32)
+                )
+                if use_in_kernel_bs_meta
+                else group_start[1]
+            )
+            _span_w = _dbg_local_end - _base_w
             _ovf_w = _span_w > jnp.int32(smem_rows)
 
             def _on_ovf(sp):
@@ -6248,50 +6589,56 @@ def gmm_v2_fused_rs(
         and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0) <= 0
     )
     if block_scatter:
-        if group_start_raw.shape[0] >= 2 + ep_size + size_group * ep_size:
-            secondary_idx_ref = _precompute_block_scatter_meta_closed_form(
-                group_sizes,
-                group_offset,
-                group_start_raw,
-                size_group=size_group,
-                tile_m=tile_m,
-                num_slots=max_num_gm_static,
-                ep_size=ep_size,
-                perm_gm=perm_gm_opt,
-                rotate_rs=(_rot_rs_val >= 2),
-                inter32_min_kf=(_inter32_val if _use_inter32_cf else 0),
-                smem_base_offset=_base_w,
-            )
+        if use_in_kernel_bs_meta:
+            secondary_idx_ref = jnp.zeros((1,), dtype=jnp.int32)
         else:
-            _hdr_len = 5 if eff_hot_interleave else 4
-            gm_m_offset_vec = group_start[_hdr_len + max_num_gm_static :]
-            secondary_idx_ref = _precompute_block_scatter_meta(
-                gm_m_offset_vec,
-                lhs_indices,
-                chunk_size=chunk_size,
-                ep_size=ep_size,
-                my_id=group_offset[0] // size_group,
-                num_slots=max_num_gm_static if eff_hot_interleave else None,
-                rotate_rs=(_rot_rs_val >= 2),
-            )
-        if flatten_bs_meta:
-            secondary_idx_ref = secondary_idx_ref.reshape(-1)
+            if group_start_raw.shape[0] >= 2 + ep_size + size_group * ep_size:
+                secondary_idx_ref = _precompute_block_scatter_meta_closed_form(
+                    group_sizes,
+                    group_offset,
+                    group_start_raw,
+                    size_group=size_group,
+                    tile_m=tile_m,
+                    num_slots=max_num_gm_static,
+                    ep_size=ep_size,
+                    perm_gm=perm_gm_opt,
+                    rotate_rs=(_rot_rs_val >= 2),
+                    inter32_min_kf=(_inter32_val if _use_inter32_cf else 0),
+                    smem_base_offset=_base_w,
+                )
+            else:
+                _hdr_len = 5 if eff_hot_interleave else 4
+                gm_m_offset_vec = group_start[_hdr_len + max_num_gm_static :]
+                secondary_idx_ref = _precompute_block_scatter_meta(
+                    gm_m_offset_vec,
+                    lhs_indices,
+                    chunk_size=chunk_size,
+                    ep_size=ep_size,
+                    my_id=group_offset[0] // size_group,
+                    num_slots=max_num_gm_static if eff_hot_interleave else None,
+                    rotate_rs=(_rot_rs_val >= 2),
+                )
+            if flatten_bs_meta:
+                secondary_idx_ref = secondary_idx_ref.reshape(-1)
 
     if smem_rows < size_m:
-        _hdr_len_w = 5 if eff_hot_interleave else 4
-        if group_start.shape[0] > 3:
-            _shift_w = (
-                jnp.zeros_like(group_start)
-                .at[0:2]
-                .set(_base_w)
-                .at[_hdr_len_w + max_num_gm_static :]
-                .set(_base_w)
-            )
-            group_start = group_start - _shift_w
-        elif group_start.shape[0] >= 2:
-            group_start = group_start.at[0:2].add(-_base_w)
+        if use_in_kernel_bs_meta:
+            group_start = group_start.at[0].add(-_base_w)
         else:
-            group_start = group_start - _base_w
+            _hdr_len_w = 5 if eff_hot_interleave else 4
+            if group_start.shape[0] > 3:
+                _shift_w = (
+                    jnp.zeros_like(group_start)
+                    .at[0:2]
+                    .set(_base_w)
+                    .at[_hdr_len_w + max_num_gm_static :]
+                    .set(_base_w)
+                )
+                group_start = group_start - _shift_w
+            elif group_start.shape[0] >= 2:
+                group_start = group_start.at[0:2].add(-_base_w)
+            else:
+                group_start = group_start - _base_w
         window_lhs = lax.dynamic_slice_in_dim(lhs_indices, _base_w, smem_rows)
         window_tk = (
             lax.dynamic_slice_in_dim(topk_indices, _base_w, smem_rows)
@@ -6628,6 +6975,7 @@ def gmm_v2_fused_rs(
         f"{'-lhsc' if _short_prefill_lhsc else ''}"
         f"{_kc_tag}"
         f"{_sfp8_tag}"
+        f"{'-ikm' if use_in_kernel_bs_meta else ''}"
     )
     kernel_kwargs = dict(
         fused_dims=fused_dims,
@@ -6722,6 +7070,7 @@ def gmm_v2_fused_rs(
         or has_w8_ext
         or eff_eo_mode >= 1
         or _use_inter32_cf
+        or use_in_kernel_bs_meta
     ):
         assert not fp8_direct_write, (
             "prefill chipmate/hot_interleave/w8_ext/eo does not support fp8_direct_write"
@@ -6868,6 +7217,16 @@ def gmm_v2_fused_rs(
             n_eo_scratch = 5
         if _use_inter32_cf:
             ext_scratch.append(pltpu.SMEM((4, tile_m), jnp.int32))
+        if use_in_kernel_bs_meta:
+            _bs_smem_len = (max_num_gm_static + 1) * (3 * ep_size + 2) + (
+                max_num_gm_static * (1 + ep_size) if _use_inter32_cf else 0
+            )
+            ext_scratch.extend(
+                [
+                    pltpu.SMEM((_bs_smem_len,), jnp.int32),
+                    pltpu.SMEM((9, ep_size), jnp.int32),
+                ]
+            )
 
         if enable_chipmate:
             _w1_p_rows = (
@@ -6968,6 +7327,12 @@ def gmm_v2_fused_rs(
                 cur += 1
             else:
                 tile_idx_smem_r = None
+            if use_in_kernel_bs_meta:
+                bs_meta_smem_r = all_refs[cur]
+                bs_rot_smem_r = all_refs[cur + 1]
+                cur += 2
+            else:
+                bs_meta_smem_r = bs_rot_smem_r = None
             return kernel_main_fused_rs(
                 *sp_in,
                 out_r,
@@ -6980,6 +7345,11 @@ def gmm_v2_fused_rs(
                 tile_idx_smem_ref=tile_idx_smem_r,
                 w4a8_k_chain=_w4a8_kc_eff,
                 has_fp4_lhs=has_fp4_lhs,
+                bs_meta_smem_ref=bs_meta_smem_r,
+                bs_rot_smem_ref=bs_rot_smem_r,
+                bs_rotate_rs=(_rot_rs_val >= 2),
+                bs_inter32_min_kf=(_inter32_val if _use_inter32_cf else 0),
+                bs_cand_groups=size_group_phys,
                 **kernel_kwargs,
             )
 
