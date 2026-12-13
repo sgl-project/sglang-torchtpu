@@ -1422,6 +1422,7 @@ def resolve_b2_ag_wave_schedule(num_steps: int, ep_size: int) -> tuple[int, ...]
     """
     if ep_size == 16:
         fixed_16: dict[int, tuple[int, ...]] = {
+            4: (1, 1, 1, 1),
             6: (1, 1, 1, 1, 1, 1),
             8: (1, 1, 1, 1, 1, 1, 1, 1),
             10: (2, 2, 1, 1, 1, 1, 1, 1),
@@ -2026,6 +2027,14 @@ def pallas_fused_b1_b2_wpool_quant(
             and he_dim % 2048 == 0
         ):
             sub_n = 2048
+        elif (
+            use_in_kernel_ag
+            and ag_ep_size == 16
+            and num_steps <= 12
+            and use_b12_fast
+            and he_dim % 512 == 0
+        ):
+            sub_n = 512
         elif use_in_kernel_ag and use_b12_fast and he_dim % 1024 == 0:
             sub_n = 1024
         else:
@@ -2035,8 +2044,7 @@ def pallas_fused_b1_b2_wpool_quant(
     use_ep16_c24k_ag = bool(
         use_in_kernel_ag
         and ag_ep_size == 16
-        and num_steps == 12
-        and not stream_bf16_out
+        and (num_steps <= 8 or (num_steps == 12 and not stream_bf16_out))
         and not use_bm256
         and not use_2d_out
         and use_b12_fast
@@ -2076,7 +2084,7 @@ def pallas_fused_b1_b2_wpool_quant(
     use_ag_tail_crit = bool(use_in_kernel_ag)
     use_wp_async = bool(
         use_in_kernel_ag
-        and ag_ep_size == 8
+        and ag_ep_size in (8, 16)
         and num_steps <= 8
         and fp8_wpool
         and not use_bm256
@@ -2696,12 +2704,11 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
             # Quantize into 3D-compatible [bm * out_grp, 128] fp8 staging:
-            # 128x4096 (EP=8 >=6 steps), 64x4096 (or 32x2048) for static_fp8, 8x512 for nvfp4/dynamic.
+            # 128x4096 (EP=8 >=4 steps, EP=16 >=12 steps), 64x4096 (or 32x2048) for static_fp8, 8x512 for nvfp4/dynamic.
             if (
                 use_static_fp8
                 and not use_nvfp4_e2m1
-                and ag_ep_size == 8
-                and num_steps >= 4
+                and ((ag_ep_size == 8 and num_steps >= 4) or (ag_ep_size == 16 and num_steps >= 12))
                 and bm % 128 == 0
                 and he_dim % 4096 == 0
             ):
