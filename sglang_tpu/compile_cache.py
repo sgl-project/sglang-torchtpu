@@ -112,6 +112,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START",
         # Which host thread reads the packed DSpark result, and when.
         "SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN",
+        # Host memo of the carried step-start splits and keys (equal keys).
+        "SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO",
     }
 )
 

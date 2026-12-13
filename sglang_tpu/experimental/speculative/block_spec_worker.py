@@ -344,6 +344,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: commit realises a PendingAccept in its
     # draft KV writer. Not inherited (_accept_in_writer_decision).
     _supports_accept_in_writer = True
+    # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO (with STEP_START_IN_DRAFT): the step's
+    # carry is a draft_step_start.StepCarry, split once. Decided in __init__.
+    _carry_memo = False
 
     def __init__(
         self,
@@ -426,6 +429,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT, fixed per process (after the two
         # decisions it requires).
         self._step_start_in_draft = _step_start_in_draft_decision(self)
+        self._carry_memo = _step_start_carry_memo_decision(self)
         self._step_fields_warm: set = set()
         self._step_fields_frozen = False
         # Whether the step-start op also returns commit's draft ring rows: the
@@ -973,10 +977,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         _require_device(
             self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
         )
+        carry = _carry_tuple
+        if self._carry_memo:
+            # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: the same tuple, split once.
+            from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+            carry = draft_step_start.step_carry
         relay = relay_pad.served_map() if self._relay_at_step_start else None
         held = None if relay is None else relay.held()
         if held is None:
-            return DeferredStepStart((None, None, "", step_args), relay=None)
+            return DeferredStepStart(carry(None, None, "", step_args), relay=None)
         relay_args, shares, commit, mm_pad_shift = _share_held_relay(
             relay, held, step_args
         )
@@ -988,7 +998,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             )
         )
         return DeferredStepStart(
-            (relay_args, (commit, mm_pad_shift), shares, step_args), relay=relay
+            carry(relay_args, (commit, mm_pad_shift), shares, step_args), relay=relay
         )
 
     def _warmup_step_start_in_draft(self) -> None:
@@ -2129,12 +2139,35 @@ def _step_start_in_draft_decision(worker) -> bool:
     return used
 
 
+def _carry_tuple(relay_args, relay_key, shares: str, step_args: tuple) -> tuple:
+    return (relay_args, relay_key, shares, step_args)
+
+
+def _step_start_carry_memo_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO for this worker, fixed per process:
+    only where the step carries its start into the draft. Logged once per
+    outcome (flag off logs nothing)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO.get():
+        return False
+    used = bool(getattr(worker, "_step_start_in_draft", False))
+    why = "step_start_in_draft" if used else "step_start_in_draft_off"
+    if (used, why) not in _STEP_START_IN_DRAFT_LOGGED:
+        _STEP_START_IN_DRAFT_LOGGED.add((used, why))
+        logger.info("[dsv41] site=step_start_carry_memo used=%s why=%s", used, why)
+    return used
+
+
 def _carry_step_key(carry: tuple) -> tuple:
     """The step-start part of a carry's draft specialization key (relay op, pad
     shift, shares, static argument values and tensor signatures): known at the step
     start, before the draft forward adds its row-field buffers and layout."""
     from sglang_tpu.models.deepseek_v41 import draft_step_start
 
+    if isinstance(carry, draft_step_start.StepCarry):
+        # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: the carry split at step start.
+        return draft_step_start.key(carry.base)
     relay_args, relay_key, shares, step_args = carry
     return draft_step_start.key(
         draft_step_start.StepStartCarry(

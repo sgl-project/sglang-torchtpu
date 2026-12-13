@@ -1917,14 +1917,10 @@ def _deferred_rows_metadata(
     slot tables' fields pass through, as there."""
     from sglang_tpu.models.deepseek_v41 import draft_step_start
 
-    relay_args, relay_key, shares, step_args = _carried_step_start(forward_batch)
-    carry = draft_step_start.StepStartCarry(
-        relay_args=relay_args,
-        relay_key=relay_key,
-        shares=shares,
-        step_args=step_args,
-        draft_buffers=buffers,
-        draft_layout=layout,
+    # A plain carry tuple builds the StepStartCarry here; a StepCarry
+    # (SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO) reuses its step-start splits.
+    carry = draft_step_start.draft_carry(
+        _carried_step_start(forward_batch), buffers, layout
     )
     metadata = _compiled_rows_metadata(
         tables, ratios, _DEFERRED_ROW_FIELDS(len(ratios))

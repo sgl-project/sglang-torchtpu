@@ -393,10 +393,15 @@ def _padded_bs(bs):
     return next(b for b in BS_BUCKETS if b >= bs)
 
 
-def _draft_step(chain, live, spec_info, *, carry=False, spans=None, offset=0):
+def _draft_step(
+    chain, live, spec_info, *, carry=False, carry_memo=False, spans=None, offset=0
+):
     """One draft call as block_spec_worker runs it: slot tables prepared first
     (slot_metadata.prepare), then forward_draft_rows. ``carry``: the
-    STEP_START_IN_DRAFT form (placeholder inputs, a no-relay carry)."""
+    STEP_START_IN_DRAFT form (placeholder inputs, a no-relay carry); ``carry_memo``:
+    that carry as SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO builds it (step_carry)."""
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
     width = WIDTH
     slots = [s for s, _ in live]
     seq = [n for _, n in live]
@@ -413,7 +418,8 @@ def _draft_step(chain, live, spec_info, *, carry=False, spans=None, offset=0):
     chain.step_tables = chain.backend._slot_tables
     if carry:
         inputs = _placeholders(pbs, width)
-        step_start_carry = (None, None, "", _step_args(seq, slots, pbs))
+        build = draft_step_start.step_carry if carry_memo else _carry_tuple
+        step_start_carry = build(None, None, "", _step_args(seq, slots, pbs))
     else:
         inputs = _real_inputs(chain, live, pad, offset, width)
         step_start_carry = None
@@ -432,7 +438,12 @@ def _draft_step(chain, live, spec_info, *, carry=False, spans=None, offset=0):
             fb_memo=chain.fb_memo,
         )
     loaded = chain.model.calls[-1]
+    chain.last_carry = step_start_carry
     return out, loaded
+
+
+def _carry_tuple(relay_args, relay_key, shares, step_args):
+    return (relay_args, relay_key, shares, step_args)
 
 
 def _real_inputs(chain, live, pad, offset, width):
@@ -523,9 +534,26 @@ def _row_plan_counts() -> tuple:
     return (s["hit"], s["miss"], s["bypass"])
 
 
+def _carry_keys(chain, meta) -> dict:
+    """The carried draft's specialization-key part, its static pytree context and
+    the step-start key (block_spec_worker._carry_step_key), by value."""
+    from sglang_tpu.experimental.speculative.block_spec_worker import _carry_step_key
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+    carry = getattr(meta, "step_start", None)
+    if carry is None:
+        return {}
+    return {
+        "carry_key": repr(draft_step_start.key(carry)),
+        "carry_static": repr(carry.static()),
+        "carry_step_key": repr(_carry_step_key(chain.last_carry)),
+    }
+
+
 def _record(chain, loaded, spec_info, row_plan_before: tuple) -> dict:
     meta = chain.backend.forward_metadata
     return {
+        **_carry_keys(chain, meta),
         "batch": _fields_digest(loaded),
         "batch_extra": _extra_attrs_digest(loaded),
         "metadata": _fields_digest(meta),
@@ -547,7 +575,7 @@ _RECIPE_ENV = {
 
 
 @contextlib.contextmanager
-def _layout2_env(*, carry=False, compiled_rows=False, memo=False):
+def _layout2_env(*, carry=False, compiled_rows=False, memo=False, carry_memo=False):
     """Layout 2 c4: TP8 attention, attention DP 1, EP4, page size 1. ``carry``:
     SGLANG_TPU_DSV41_STEP_START_IN_DRAFT=1, which reaches the backend's deferred
     rows only on the compiled rows path, so that path is on (as on TPU with the
@@ -571,6 +599,7 @@ def _layout2_env(*, carry=False, compiled_rows=False, memo=False):
         if carry:
             env["SGLANG_TPU_DSV41_STEP_START_IN_DRAFT"] = "1"
         env["SGLANG_TPU_DSV41_DRAFT_FB_MEMO"] = "1" if memo else "0"
+        env["SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO"] = "1" if carry_memo else "0"
         stack.enter_context(patch.dict(os.environ, env))
         if carry or compiled_rows:
             stack.enter_context(
@@ -580,14 +609,23 @@ def _layout2_env(*, carry=False, compiled_rows=False, memo=False):
 
 
 def _run(
-    steps=STEPS, *, carry=False, compiled_rows=False, memo=False, spans=None, trace=None
+    steps=STEPS,
+    *,
+    carry=False,
+    compiled_rows=False,
+    memo=False,
+    carry_memo=False,
+    spans=None,
+    trace=None,
 ):
     """Per-step records of the script; ``trace`` gets each step's slot tables and
     draft_fb_memo hit count."""
     from sglang_tpu.models.deepseek_v41 import draft_fb_memo
 
     records = []
-    with _layout2_env(carry=carry, compiled_rows=compiled_rows, memo=memo) as stack:
+    with _layout2_env(
+        carry=carry, compiled_rows=compiled_rows, memo=memo, carry_memo=carry_memo
+    ) as stack:
         chain = _chain(stack)
         if spans is not None:
             _time_chain(chain, spans, stack)
@@ -603,7 +641,12 @@ def _run(
                 spans.begin()
             with spans.span("draft step") if spans else contextlib.nullcontext():
                 _, loaded = _draft_step(
-                    chain, live, spec_info, carry=carry, spans=spans
+                    chain,
+                    live,
+                    spec_info,
+                    carry=carry,
+                    carry_memo=carry_memo,
+                    spans=spans,
                 )
             if spans is not None:
                 spans.end()
@@ -679,6 +722,35 @@ def test_draft_fb_memo_matches_plain_chain():
             assert served[step] <= seen and repeats <= served[step], (step, stats)
         assert stats["kept"] == stats["miss"] == STEPS - sum(served), stats
         assert sum(served) >= STEPS * 3 // 4, stats
+
+
+def test_step_start_carry_memo_matches_plain_chain():
+    """SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO=1 (carries built by step_carry)
+    leaves every step's digests as the plain chain's, with and without the draft
+    ForwardBatch memo: the loaded batch, the metadata and its carry's tensors, the
+    carry's static context, the draft specialization key's carry part and the
+    step-start key (equal tuples), padding, KV writes and row-plan outcomes."""
+    from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+    for memo in (False, True):
+        plain = _run(carry=True, memo=memo)
+        trace: list = []
+        cached = _run(carry=True, memo=memo, carry_memo=True, trace=trace)
+        diff = _first_difference(plain, cached)
+        assert diff is None, (memo, diff)
+        assert all("carry_key" in r for r in cached)
+        assert len({r["carry_key"] for r in cached}) == len(BS_BUCKETS)
+    # The memo's draft carries keep their key.
+    with _layout2_env(carry=True, carry_memo=True) as stack:
+        chain = _chain(stack)
+        live = _script(1)[0]
+        _allocate(chain, live)
+        _draft_step(chain, live, _SpecInfo(), carry=True, carry_memo=True)
+        carry = chain.backend.forward_metadata.step_start
+        assert carry._rs_sig is not None
+        assert draft_step_start.key(carry) is draft_step_start.key(carry)
+        assert isinstance(chain.last_carry, draft_step_start.StepCarry)
+        assert carry.step is chain.last_carry.base.step
 
 
 def _summarize(spans, skip):

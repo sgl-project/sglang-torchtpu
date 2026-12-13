@@ -1011,6 +1011,12 @@ class TpuEnvs:
     # slots, lengths and spec_info are set per verify, prepare is skipped except
     # the per-step uploads and the launch-prep cut. Same batches and metadata.
     SGLANG_TPU_DSV41_VERIFY_FB_MEMO = EnvBool(False)
+    # With SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: split the busy step's carried
+    # step-start arguments once (draft_step_start.step_carry) and reuse the splits
+    # in the draft metadata's carry, and the relay + step tensor signature in the
+    # draft's specialization key (kept on the carry); the verify's in-trace rows
+    # key skips its pytree walk. Same carries, same keys (equal tuples).
+    SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill

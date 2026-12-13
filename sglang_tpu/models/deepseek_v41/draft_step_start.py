@@ -64,7 +64,18 @@ class StepStartCarry:
     context): the relay's (commit, mm_pad_shift) or None, the relay / step-start
     share spec, both argument lists' non-tensor values, the draft layout."""
 
-    __slots__ = ("relay", "step", "draft_buffers", "relay_key", "shares", "layout")
+    # _rs_sig / _key: SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO's relay + step tensor
+    # signature and specialization key, None off the memo; not pytree parts.
+    __slots__ = (
+        "relay",
+        "step",
+        "draft_buffers",
+        "relay_key",
+        "shares",
+        "layout",
+        "_rs_sig",
+        "_key",
+    )
 
     def __init__(
         self,
@@ -86,6 +97,8 @@ class StepStartCarry:
         self.relay_key = relay_key
         self.shares = shares
         self.layout = draft_layout
+        self._rs_sig = None
+        self._key = None
 
     @property
     def held(self) -> bool:
@@ -117,6 +130,26 @@ class StepStartCarry:
             self.draft_buffers,
         )
 
+    def with_draft(self, draft_buffers: tuple, draft_layout: str) -> "StepStartCarry":
+        """SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: this step-start carry (built by
+        ``step_carry`` with no draft buffers) with the draft forward's row-field
+        buffers and layout: the same relay / step splits, so the same tensors and
+        static parts as StepStartCarry(...) on the same arguments, without
+        flattening them again. Keeps the relay + step signature for ``key``."""
+        draft_buffers = tuple(draft_buffers)
+        if not all(isinstance(t, torch.Tensor) for t in draft_buffers):
+            raise TypeError("draft row-field buffers must be tensors")
+        carry = object.__new__(StepStartCarry)
+        carry.relay = self.relay
+        carry.step = self.step
+        carry.draft_buffers = draft_buffers
+        carry.relay_key = self.relay_key
+        carry.shares = self.shares
+        carry.layout = draft_layout
+        carry._rs_sig = _rs_signature(self)
+        carry._key = None
+        return carry
+
     def relay_args(self) -> Optional[tuple]:
         return None if self.relay is None else _join(*self.relay)
 
@@ -140,6 +173,8 @@ def _unflatten(children, context) -> StepStartCarry:
     carry.relay_key = relay_key
     carry.shares = shares
     carry.layout = layout
+    carry._rs_sig = None
+    carry._key = None
     return carry
 
 
@@ -178,12 +213,84 @@ def _signature(tensors) -> tuple:
     return tuple((tuple(t.shape), str(t.dtype)) for t in pytree.tree_leaves(tensors))
 
 
+def _flat_signature(tensors: tuple) -> tuple:
+    """_signature of a flat tuple of tensors (its pytree leaves are the tensors
+    themselves, in order), without the pytree walk."""
+    return tuple((tuple(t.shape), str(t.dtype)) for t in tensors)
+
+
+def _rs_signature(carry: StepStartCarry) -> tuple:
+    """The relay + step tensors' part of the carry's _signature (they lead
+    carry.tensors()), cached on the carry."""
+    sig = carry._rs_sig
+    if sig is None:
+        relay = () if carry.relay is None else carry.relay.tensors
+        sig = _flat_signature(relay) + _flat_signature(carry.step.tensors)
+        carry._rs_sig = sig
+    return sig
+
+
+class StepCarry(tuple):
+    """SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: a busy step's carry tuple (relay
+    args, (commit, mm_pad_shift), shares, step args), as the plain path passes it
+    (block_spec_worker -> forward_batch.tpu_step_start), that also holds ``base``:
+    its StepStartCarry without draft buffers, split once at the step start. The
+    step-start key and the draft metadata's carry (``StepStartCarry.with_draft``)
+    reuse its splits and signature instead of flattening the same arguments up to
+    three more times."""
+
+    base: StepStartCarry
+
+
+def step_carry(
+    relay_args: Optional[tuple],
+    relay_key: Optional[tuple],
+    shares: str,
+    step_args: tuple,
+) -> StepCarry:
+    carry = StepCarry((relay_args, relay_key, shares, step_args))
+    carry.base = StepStartCarry(
+        relay_args=relay_args,
+        relay_key=relay_key,
+        shares=shares,
+        step_args=step_args,
+        draft_buffers=(),
+        draft_layout="",
+    )
+    # Marks the base as a memo carry for ``key`` (and is the step key's part).
+    _rs_signature(carry.base)
+    return carry
+
+
+def draft_carry(carried: tuple, draft_buffers: tuple, layout: str) -> StepStartCarry:
+    """The draft forward's StepStartCarry for the step's carry tuple ``carried``
+    (attention_backend._deferred_rows_metadata): from a StepCarry's base under the
+    memo, else built from the tuple."""
+    if isinstance(carried, StepCarry):
+        return carried.base.with_draft(draft_buffers, layout)
+    relay_args, relay_key, shares, step_args = carried
+    return StepStartCarry(
+        relay_args=relay_args,
+        relay_key=relay_key,
+        shares=shares,
+        step_args=step_args,
+        draft_buffers=draft_buffers,
+        draft_layout=layout,
+    )
+
+
 def key(carry: Optional[StepStartCarry]) -> tuple:
     """Specialization key for the fused draft step-start inputs: everything the
     trace bakes in (the static context) plus every carried tensor's shape and
-    dtype. ``(None,)`` for a draft without a carry."""
+    dtype. ``(None,)`` for a draft without a carry.
+
+    Under SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO (a carry from ``step_carry`` /
+    ``with_draft``, which set _rs_sig) the signature is the cached relay + step
+    part plus the buffers', and the key is kept on the carry: equal tuples."""
     if carry is None:
         return (None,)
+    if carry._key is not None:
+        return carry._key
     relay_key = carry.relay_key
     if relay_key is not None:
         commit, mm_pad_shift = relay_key
@@ -196,7 +303,16 @@ def key(carry: Optional[StepStartCarry]) -> tuple:
         carry.step.static[1],
         carry.layout,
     )
-    return ("step_start_in_draft", spec_free, _signature(carry.tensors()))
+    if carry._rs_sig is None:
+        # Not a memo carry: as without the flag.
+        return ("step_start_in_draft", spec_free, _signature(carry.tensors()))
+    out = (
+        "step_start_in_draft",
+        spec_free,
+        _rs_signature(carry) + _flat_signature(carry.draft_buffers),
+    )
+    carry._key = out
+    return out
 
 
 class Expanded(NamedTuple):
@@ -251,14 +367,30 @@ class RowsInTrace:
         )
 
 
+# SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO, read once per process (rows_key).
+_CARRY_MEMO_ON: list = [None]
+
+
+def _carry_memo_on() -> bool:
+    on = _CARRY_MEMO_ON[0]
+    if on is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        on = bool(tpu_envs.SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO.get())
+        _CARRY_MEMO_ON[0] = on
+    return on
+
+
 def rows_key(rows: Optional[RowsInTrace]) -> tuple:
     if rows is None:
         return (None,)
-    return (
-        "rows_in_trace",
-        rows.layout,
-        _signature((rows.positions, rows.out_cache_loc, rows.buffers)),
-    )
+    if _carry_memo_on():
+        # The same leaves in order: two tensors, then the buffers tuple's.
+        sig = _flat_signature((rows.positions, rows.out_cache_loc))
+        sig += _flat_signature(rows.buffers)
+    else:
+        sig = _signature((rows.positions, rows.out_cache_loc, rows.buffers))
+    return ("rows_in_trace", rows.layout, sig)
 
 
 def _rows_flatten(rows: RowsInTrace):
