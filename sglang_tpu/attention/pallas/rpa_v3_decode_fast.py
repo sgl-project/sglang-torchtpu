@@ -42,6 +42,7 @@ _ENABLE_RG_PG1_FAST_W118 = True
 _ENABLE_SH_C16K_W119 = True
 _ENABLE_PG1_LEAN_W120 = True
 _ENABLE_SWA_LEAN_W121 = True
+_ENABLE_W122_LEAN_CORE = True
 
 
 @dataclass(frozen=True)
@@ -1368,6 +1369,7 @@ def _exp2_fold_col(
     *,
     pre_scaled_q: bool = False,
     cast_bf16: bool = False,
+    scale_fp8: float | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Computes ``exp2((scores - ref_m) * exp2_sc)`` & ``[q, 128]`` sum without wide concats."""
     n_cols = scores.shape[1] // 128
@@ -1381,7 +1383,11 @@ def _exp2_fold_col(
             jnp.exp2((scores[:, j * 128 : (j + 1) * 128] - ref_m_128) * exp2_sc)
             for j in range(n_cols)
         ]
-    if cast_bf16:
+    if scale_fp8 is not None:
+        sc_f = jnp.float32(scale_fp8)
+        p_fp8_cols = [(p * sc_f).astype(jnp.float8_e4m3fn) for p in p_cols]
+        p_full = p_fp8_cols[0] if len(p_fp8_cols) == 1 else jnp.concatenate(p_fp8_cols, axis=1)
+    elif cast_bf16:
         p_bf_cols = [p.astype(jnp.bfloat16) for p in p_cols]
         p_full = p_bf_cols[0] if len(p_bf_cols) == 1 else jnp.concatenate(p_bf_cols, axis=1)
     else:
@@ -1392,6 +1398,48 @@ def _exp2_fold_col(
             nxt.append(p_cols[-1])
         p_cols = nxt
     return p_full, p_cols[0]
+
+
+def _mask_swa_pg0_split(
+    s_mat: jax.Array,
+    col_mat: jax.Array,
+    rf_v,
+    re_v,
+    p0_w: int,
+    *,
+    n_u32: int | None = None,
+) -> jax.Array:
+    """Page-0-only ``col >= rf`` SWA mask (0 <= rf < page_size guarantees pages >=1 satisfy col >= rf)."""
+    if n_u32 is not None:
+        return jnp.concatenate(
+            [
+                jnp.where(
+                    (col_mat[:, :p0_w] >= rf_v) & (col_mat[:, :p0_w] < re_v),
+                    s_mat[:, :p0_w],
+                    _MASK_LOGIT,
+                ),
+                jnp.where(col_mat[:, p0_w:n_u32] < re_v, s_mat[:, p0_w:n_u32], _MASK_LOGIT),
+                jnp.where(
+                    (col_mat[:, n_u32 : n_u32 + p0_w] >= rf_v)
+                    & (col_mat[:, n_u32 : n_u32 + p0_w] < re_v),
+                    s_mat[:, n_u32 : n_u32 + p0_w],
+                    _MASK_LOGIT,
+                ),
+                jnp.where(col_mat[:, n_u32 + p0_w :] < re_v, s_mat[:, n_u32 + p0_w :], _MASK_LOGIT),
+            ],
+            axis=1,
+        )
+    return jnp.concatenate(
+        [
+            jnp.where(
+                (col_mat[:, :p0_w] >= rf_v) & (col_mat[:, :p0_w] < re_v),
+                s_mat[:, :p0_w],
+                _MASK_LOGIT,
+            ),
+            jnp.where(col_mat[:, p0_w:] < re_v, s_mat[:, p0_w:], _MASK_LOGIT),
+        ],
+        axis=1,
+    )
 
 
 def _broadcast_minor_128_any(src_128: jax.Array, width: int) -> jax.Array:
@@ -7707,7 +7755,9 @@ def _run_rpad_vmem_core(
 
         def _run_repacked_pg1(pg1_blk_pg: int, sub_pg: int):
             _pg1_lean_sh = bool(
-                _ENABLE_PG1_LEAN_W120 and (not init_from_hoist) and _use_pg1_always
+                _ENABLE_PG1_LEAN_W120
+                and ((not init_from_hoist) or _ENABLE_W122_LEAN_CORE)
+                and _use_pg1_always
             )
             n_sub_1 = pg1_blk_pg // sub_pg
             sub_tok_1 = sub_pg * page_size
@@ -7771,14 +7821,35 @@ def _run_rpad_vmem_core(
                 s_i = gb >> 16
                 b_i = gb & jnp.int32(0xFFFF)
                 seq = base_seq + s_i
-                _, act_r, _, _, re_r, tpg_r, pb = seq_info(seq)
-                e_pg_s, _ = _rg_eff_pg_tok(tpg_r, re_r)
-                eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
+                if (
+                    _ENABLE_W122_LEAN_CORE
+                    and (eff_sw is None)
+                    and (duo_sink_tok == 0)
+                    and (probe != "dense_kv")
+                    and (not use_quest_rg)
+                    and (swa_compact_w_pg is None)
+                ):
+                    kvl_i = kv_lens_ref[seq]
+                    tpg_i = _pow2_cdiv(jnp.maximum(kvl_i - dq, 0), page_size)
+                    eff_pg = (
+                        tpg_i
+                        if init_from_hoist
+                        else jnp.where(tpg_i > shared_pgs, tpg_i - shared_pgs, jnp.int32(0))
+                    )
+                    pb = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+                else:
+                    _, act_r, _, _, re_r, tpg_r, pb = seq_info(seq)
+                    e_pg_s, _ = _rg_eff_pg_tok(tpg_r, re_r)
+                    eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
                 cur_pg = jnp.clip(eff_pg - b_i * pg1_blk_pg, 0, pg1_blk_pg)
                 pb_blk = jnp.clip(pb + shared_pgs + b_i * pg1_blk_pg, 0, num_page_indices - 1)
                 sem = bkv_sems.at[sl]
                 if pg_hbm_buf is not None:
-                    pb0_s, span_s = _seq_pg_win(s_i)
+                    if _ENABLE_W122_LEAN_CORE:
+                        pb0_s = jnp.clip(pb + shared_pgs, 0, num_page_indices - 1)
+                        span_s = jnp.clip(eff_pg, 1, pg_stride)
+                    else:
+                        pb0_s, span_s = _seq_pg_win(s_i)
                     dst_off, pg_off_al = _ensure_pg_window(s_i & 1, s_i, pb0_s, span_s)
 
                     def _rd(idx_g):
@@ -8291,6 +8362,16 @@ def _run_rpad_vmem_core(
         # Unpack K before QK and V after exp2 in 8-bit VREGs (4x smaller than
         # uint32) and slice large shared Q batches (shared32/64) into 256-row
         # chunks without an inner K/state RMW loop.
+        def _q_deq_only_fp8(q_bf16):
+            q_amax = jnp.max(jnp.abs(q_bf16.astype(jnp.float32)), axis=1, keepdims=True)
+            return _broadcast_minor_128(
+                jnp.where(
+                    q_amax == 0.0,
+                    jnp.float32(1.0),
+                    q_amax * jnp.float32(1.0 / 448.0),
+                )
+            )
+
         def _quant_q_tile_fp8(q_bf16):
             q_f32 = q_bf16.astype(jnp.float32)
             q_amax = jnp.max(jnp.abs(q_f32), axis=1, keepdims=True)
@@ -8857,7 +8938,11 @@ def _run_rpad_vmem_core(
                             _accum_q_tile(
                                 q0_v,
                                 q_tile_in=q_in_t,
-                                eff_sc_in=q_deq_t * jnp.float32(exp2_scale),
+                                eff_sc_in=(
+                                    q_deq_t
+                                    if _ENABLE_W122_LEAN_CORE
+                                    else (q_deq_t * jnp.float32(exp2_scale))
+                                ),
                             )
                         else:
                             q_raw_t = q_vmem_ref[
@@ -9108,8 +9193,11 @@ def _run_rpad_vmem_core(
                     m_s = jnp.maximum(cm, blk_m_s)
                     al_s = jnp.exp2((cm - m_s) * sc_t)
                     be_s = jnp.exp2((blk_m_s - m_s) * sc_t)
-                    p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t)
-                    p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                    if _ENABLE_W122_LEAN_CORE:
+                        p_d, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t, scale_fp8=448.0)
+                    else:
+                        p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t)
+                        p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
                     return m_s, al_s, be_s, l_s, p_d
 
                 if (q_heads % 2048) == 0:
@@ -9119,7 +9207,7 @@ def _run_rpad_vmem_core(
                         k_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="k", valid_tokens=None)
                         s0 = jnp.matmul(q_in_vmem_ref[ls[0], :], k_s.T, preferred_element_type=jnp.float32)
                         m0, al0, be0, l0, p0 = _softmax_fm(
-                            s0, q_deq_vmem_ref[ls[0], :] * exp2_f_m, state_vmem_ref[0, ls[0], :]
+                            s0, (q_deq_vmem_ref[ls[0], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[ls[0], :] * exp2_f_m), state_vmem_ref[0, ls[0], :]
                         )
                         s1 = jnp.matmul(q_in_vmem_ref[ls[1], :], k_s.T, preferred_element_type=jnp.float32)
                         v_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="v", valid_tokens=None)
@@ -9128,7 +9216,7 @@ def _run_rpad_vmem_core(
                         state_vmem_ref[1, ls[0], :] = state_vmem_ref[1, ls[0], :] * al0 + l0 * be0
                         state_vmem_ref[2, ls[0], :] = state_vmem_ref[2, ls[0], :] * al0 + pv0 * (be0 * pv_sc_f)
                         m1, al1, be1, l1, p1 = _softmax_fm(
-                            s1, q_deq_vmem_ref[ls[1], :] * exp2_f_m, state_vmem_ref[0, ls[1], :]
+                            s1, (q_deq_vmem_ref[ls[1], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[ls[1], :] * exp2_f_m), state_vmem_ref[0, ls[1], :]
                         )
                         s2 = jnp.matmul(q_in_vmem_ref[ls[2], :], k_s.T, preferred_element_type=jnp.float32)
                         pv1 = jnp.matmul(p1, v_s, preferred_element_type=jnp.float32)
@@ -9136,7 +9224,7 @@ def _run_rpad_vmem_core(
                         state_vmem_ref[1, ls[1], :] = state_vmem_ref[1, ls[1], :] * al1 + l1 * be1
                         state_vmem_ref[2, ls[1], :] = state_vmem_ref[2, ls[1], :] * al1 + pv1 * (be1 * pv_sc_f)
                         m2, al2, be2, l2, p2 = _softmax_fm(
-                            s2, q_deq_vmem_ref[ls[2], :] * exp2_f_m, state_vmem_ref[0, ls[2], :]
+                            s2, (q_deq_vmem_ref[ls[2], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[ls[2], :] * exp2_f_m), state_vmem_ref[0, ls[2], :]
                         )
                         s3 = jnp.matmul(q_in_vmem_ref[ls[3], :], k_s.T, preferred_element_type=jnp.float32)
                         pv2 = jnp.matmul(p2, v_s, preferred_element_type=jnp.float32)
@@ -9144,7 +9232,7 @@ def _run_rpad_vmem_core(
                         state_vmem_ref[1, ls[2], :] = state_vmem_ref[1, ls[2], :] * al2 + l2 * be2
                         state_vmem_ref[2, ls[2], :] = state_vmem_ref[2, ls[2], :] * al2 + pv2 * (be2 * pv_sc_f)
                         m3, al3, be3, l3, p3 = _softmax_fm(
-                            s3, q_deq_vmem_ref[ls[3], :] * exp2_f_m, state_vmem_ref[0, ls[3], :]
+                            s3, (q_deq_vmem_ref[ls[3], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[ls[3], :] * exp2_f_m), state_vmem_ref[0, ls[3], :]
                         )
                         pv3 = jnp.matmul(p3, v_s, preferred_element_type=jnp.float32)
                         state_vmem_ref[0, ls[3], :] = m3
@@ -9155,7 +9243,7 @@ def _run_rpad_vmem_core(
                         k_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="k", valid_tokens=None)
                         s0 = jnp.matmul(q_in_vmem_ref[l0, :], k_s.T, preferred_element_type=jnp.float32)
                         m0, al0, be0, l0_v, p0 = _softmax_fm(
-                            s0, q_deq_vmem_ref[l0, :] * exp2_f_m, state_vmem_ref[0, l0, :]
+                            s0, (q_deq_vmem_ref[l0, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l0, :] * exp2_f_m), state_vmem_ref[0, l0, :]
                         )
                         s1 = jnp.matmul(q_in_vmem_ref[l1, :], k_s.T, preferred_element_type=jnp.float32)
                         v_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="v", valid_tokens=None)
@@ -9164,7 +9252,7 @@ def _run_rpad_vmem_core(
                         state_vmem_ref[1, l0, :] = state_vmem_ref[1, l0, :] * al0 + l0_v * be0
                         state_vmem_ref[2, l0, :] = state_vmem_ref[2, l0, :] * al0 + pv0 * (be0 * pv_sc_f)
                         m1, al1, be1, l1_v, p1 = _softmax_fm(
-                            s1, q_deq_vmem_ref[l1, :] * exp2_f_m, state_vmem_ref[0, l1, :]
+                            s1, (q_deq_vmem_ref[l1, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l1, :] * exp2_f_m), state_vmem_ref[0, l1, :]
                         )
                         pv1 = jnp.matmul(p1, v_s, preferred_element_type=jnp.float32)
                         state_vmem_ref[0, l1, :] = m1
@@ -9175,7 +9263,7 @@ def _run_rpad_vmem_core(
                         k_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="k", valid_tokens=None)
                         s0 = jnp.matmul(q_in_vmem_ref[l0, :], k_s.T, preferred_element_type=jnp.float32)
                         m0, al0, be0, l0_v, p0 = _softmax_fm(
-                            s0, q_deq_vmem_ref[l0, :] * exp2_f_m, state_vmem_ref[0, l0, :]
+                            s0, (q_deq_vmem_ref[l0, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l0, :] * exp2_f_m), state_vmem_ref[0, l0, :]
                         )
                         v_s = _bkv_fp8_chunk(slot, so, sub_w_f, kind="v", valid_tokens=None)
                         pv0 = jnp.matmul(p0, v_s, preferred_element_type=jnp.float32)
@@ -9277,8 +9365,8 @@ def _run_rpad_vmem_core(
                         def _do_p2():
                             qi0 = q_in_vmem_ref[l0_p, :]
                             qi1 = q_in_vmem_ref[l1_p, :]
-                            sc0_p = q_deq_vmem_ref[l0_p, :] * exp2_f_m
-                            sc1_p = q_deq_vmem_ref[l1_p, :] * exp2_f_m
+                            sc0_p = q_deq_vmem_ref[l0_p, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l0_p, :] * exp2_f_m
+                            sc1_p = q_deq_vmem_ref[l1_p, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l1_p, :] * exp2_f_m
                             st = (
                                 state_vmem_ref[0, l0_p, :],
                                 state_vmem_ref[1, l0_p, :],
@@ -9331,7 +9419,7 @@ def _run_rpad_vmem_core(
 
                         def _do_p1():
                             qi0 = q_in_vmem_ref[l0_p, :]
-                            sc0_p = q_deq_vmem_ref[l0_p, :] * exp2_f_m
+                            sc0_p = q_deq_vmem_ref[l0_p, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[l0_p, :] * exp2_f_m
                             st1 = (
                                 state_vmem_ref[0, l0_p, :],
                                 state_vmem_ref[1, l0_p, :],
@@ -9398,7 +9486,7 @@ def _run_rpad_vmem_core(
                                     col_r = _bkv_col_iota(ro_r, sub_w_f, 512, kv_pack_dense2=kv_pack_dense2)
                                     s_r = jnp.where(col_r < val_t, s_r, _MASK_LOGIT)
                                     m_r, al_r, be_r, l_r, p_r = _softmax_fm(
-                                        s_r, q_deq_vmem_ref[lr, :] * exp2_f_m, state_vmem_ref[0, lr, :]
+                                        s_r, (q_deq_vmem_ref[lr, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[lr, :] * exp2_f_m), state_vmem_ref[0, lr, :]
                                     )
                                     v_r = _bkv_fp8_chunk(slot_t, ro_r, sub_w_f, kind="v", valid_tokens=val_t)
                                     pv_r = jnp.matmul(p_r, v_r, preferred_element_type=jnp.float32)
@@ -9436,8 +9524,8 @@ def _run_rpad_vmem_core(
                 n_sub_f = max_ring_rows // sub_w_f
                 q_in_0 = q_in_vmem_ref[pl.ds(0, 512), :]
                 q_in_1 = q_in_vmem_ref[pl.ds(512, 512), :]
-                sc_0 = q_deq_vmem_ref[pl.ds(0, 512), :] * jnp.float32(exp2_scale)
-                sc_1 = q_deq_vmem_ref[pl.ds(512, 512), :] * jnp.float32(exp2_scale)
+                sc_0 = q_deq_vmem_ref[pl.ds(0, 512), :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[pl.ds(0, 512), :] * jnp.float32(exp2_scale)
+                sc_1 = q_deq_vmem_ref[pl.ds(512, 512), :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[pl.ds(512, 512), :] * jnp.float32(exp2_scale)
                 l0_sl = pl.ds(head_offset, 512)
                 l1_sl = pl.ds(head_offset + 512, 512)
                 pv_sc_f = jnp.float32(v_scale_val / 448.0)
@@ -9450,8 +9538,11 @@ def _run_rpad_vmem_core(
                     m_s = jnp.maximum(cm, blk_m_s)
                     al_s = jnp.exp2((cm - m_s) * sc_t)
                     be_s = jnp.exp2((blk_m_s - m_s) * sc_t)
-                    p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t)
-                    p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                    if _ENABLE_W122_LEAN_CORE:
+                        p_d, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t, scale_fp8=448.0)
+                    else:
+                        p_s, l_s = _exp2_fold_col(s_sub, blk_m_s, sc_t)
+                        p_d = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
                     return m_s, al_s, be_s, l_s, p_d
 
                 def _step_pair_d2(slot_i, sub_off, st):
@@ -9807,7 +9898,7 @@ def _run_rpad_vmem_core(
                                 _to_bd4_q(q_in_vmem_ref[qs[0], :]), k_pair, n_sq_q, width_s_sm
                             )
                             m0, al0, be0, l0, p0 = _bd4_sm_q(
-                                se0, so0, q_deq_vmem_ref[os_l[0], :] * exp2_sm, state_vmem_ref[0, os_l[0], :]
+                                se0, so0, (q_deq_vmem_ref[os_l[0], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os_l[0], :] * exp2_sm), state_vmem_ref[0, os_l[0], :]
                             )
                             se1, so1 = _bd4_logits_split(
                                 _to_bd4_q(q_in_vmem_ref[qs[1], :]), k_pair, n_sq_q, width_s_sm
@@ -9818,7 +9909,7 @@ def _run_rpad_vmem_core(
                             state_vmem_ref[1, os_l[0], :] = state_vmem_ref[1, os_l[0], :] * al0 + l0 * be0
                             state_vmem_ref[2, os_l[0], :] = state_vmem_ref[2, os_l[0], :] * al0 + pv0 * (be0 * pv_sc_sm)
                             m1, al1, be1, l1, p1 = _bd4_sm_q(
-                                se1, so1, q_deq_vmem_ref[os_l[1], :] * exp2_sm, state_vmem_ref[0, os_l[1], :]
+                                se1, so1, (q_deq_vmem_ref[os_l[1], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os_l[1], :] * exp2_sm), state_vmem_ref[0, os_l[1], :]
                             )
                             se2, so2 = _bd4_logits_split(
                                 _to_bd4_q(q_in_vmem_ref[qs[2], :]), k_pair, n_sq_q, width_s_sm
@@ -9828,7 +9919,7 @@ def _run_rpad_vmem_core(
                             state_vmem_ref[1, os_l[1], :] = state_vmem_ref[1, os_l[1], :] * al1 + l1 * be1
                             state_vmem_ref[2, os_l[1], :] = state_vmem_ref[2, os_l[1], :] * al1 + pv1 * (be1 * pv_sc_sm)
                             m2, al2, be2, l2, p2 = _bd4_sm_q(
-                                se2, so2, q_deq_vmem_ref[os_l[2], :] * exp2_sm, state_vmem_ref[0, os_l[2], :]
+                                se2, so2, (q_deq_vmem_ref[os_l[2], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os_l[2], :] * exp2_sm), state_vmem_ref[0, os_l[2], :]
                             )
                             se3, so3 = _bd4_logits_split(
                                 _to_bd4_q(q_in_vmem_ref[qs[3], :]), k_pair, n_sq_q, width_s_sm
@@ -9838,7 +9929,7 @@ def _run_rpad_vmem_core(
                             state_vmem_ref[1, os_l[2], :] = state_vmem_ref[1, os_l[2], :] * al2 + l2 * be2
                             state_vmem_ref[2, os_l[2], :] = state_vmem_ref[2, os_l[2], :] * al2 + pv2 * (be2 * pv_sc_sm)
                             m3, al3, be3, l3, p3 = _bd4_sm_q(
-                                se3, so3, q_deq_vmem_ref[os_l[3], :] * exp2_sm, state_vmem_ref[0, os_l[3], :]
+                                se3, so3, (q_deq_vmem_ref[os_l[3], :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os_l[3], :] * exp2_sm), state_vmem_ref[0, os_l[3], :]
                             )
                             pv3 = _bd4_pv_q(p3, v_pair)
                             state_vmem_ref[0, os_l[3], :] = m3
@@ -9860,7 +9951,7 @@ def _run_rpad_vmem_core(
                                         _to_bd4_q(q_in_vmem_ref[qs_i, :]), k_pair, n_sq_q, width_s_sm
                                     )
                                     mi, ali, bei, li, pi_d = _bd4_sm_q(
-                                        sei, soi, q_deq_vmem_ref[os_i, :] * exp2_sm, state_vmem_ref[0, os_i, :]
+                                        sei, soi, (q_deq_vmem_ref[os_i, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os_i, :] * exp2_sm), state_vmem_ref[0, os_i, :]
                                     )
                                     v_pair = _bkv_fp8_chunk(slot, sub_off, sub_w_sm, kind="v", valid_tokens=None)
                                     pvi = _bd4_pv_q(pi_d, v_pair)
@@ -9918,8 +10009,8 @@ def _run_rpad_vmem_core(
                         def _do_2t():
                             q_s0 = _to_bd4_q(q_in_vmem_ref[qs0, :])
                             q_s1 = _to_bd4_q(q_in_vmem_ref[qs1, :])
-                            sc0 = q_deq_vmem_ref[os0, :] * exp2_sm
-                            sc1 = q_deq_vmem_ref[os1, :] * exp2_sm
+                            sc0 = q_deq_vmem_ref[os0, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os0, :] * exp2_sm
+                            sc1 = q_deq_vmem_ref[os1, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os1, :] * exp2_sm
                             cm0 = state_vmem_ref[0, os0, :]
                             cl0 = state_vmem_ref[1, os0, :]
                             ca0 = state_vmem_ref[2, os0, :]
@@ -9946,7 +10037,7 @@ def _run_rpad_vmem_core(
 
                         def _do_1t():
                             q_s0 = _to_bd4_q(q_in_vmem_ref[qs0, :])
-                            sc0 = q_deq_vmem_ref[os0, :] * exp2_sm
+                            sc0 = q_deq_vmem_ref[os0, :] if _ENABLE_W122_LEAN_CORE else q_deq_vmem_ref[os0, :] * exp2_sm
                             cm0 = state_vmem_ref[0, os0, :]
                             cl0 = state_vmem_ref[1, os0, :]
                             ca0 = state_vmem_ref[2, os0, :]
@@ -11615,7 +11706,11 @@ def _run_rpad_vmem_core(
                                 )[:, 0].reshape(_st_qt_sh, 128)
                             q_in_vm[pl.ds(pl.multiple_of(qi * 512, 512), 512), :] = q_in_t
                             lt = pl.ds(pl.multiple_of(qi * _st_qt_sh, _st_qt_sh), _st_qt_sh)
-                            q_deq_vm[lt, :] = q_deq_t
+                            q_deq_vm[lt, :] = (
+                                (q_deq_t * jnp.float32(exp2_scale))
+                                if _ENABLE_W122_LEAN_CORE
+                                else q_deq_t
+                            )
                             state_vmem_ref[0, lt, :] = state_vmem_ref[0, lt, :] * q_gain_t
 
                         consume(
@@ -11635,9 +11730,20 @@ def _run_rpad_vmem_core(
                         @pl.loop(0, _n_qt_sh)
                         def _scale_m_out(qi):
                             lt = pl.ds(pl.multiple_of(qi * _st_qt_sh, _st_qt_sh), _st_qt_sh)
-                            state_vmem_ref[0, lt, :] = (
-                                state_vmem_ref[0, lt, :] * q_deq_vm[lt, :]
-                            )
+                            if _ENABLE_W122_LEAN_CORE:
+                                q_t_o = q_vmem_ref[
+                                    pl.ds(first_row + qi * _seqs_per_qt_sh, _seqs_per_qt_sh), :, :
+                                ].reshape(512, 128)
+                                q_dq_o = _q_deq_only_fp8(q_t_o)
+                                if kv_pack_bd4 and q_head_rows == 16:
+                                    q_dq_o = q_dq_o.reshape(_seqs_per_qt_sh, 2, 8, 128)[:, 0].reshape(
+                                        _st_qt_sh, 128
+                                    )
+                                state_vmem_ref[0, lt, :] = state_vmem_ref[0, lt, :] * q_dq_o
+                            else:
+                                state_vmem_ref[0, lt, :] = (
+                                    state_vmem_ref[0, lt, :] * q_deq_vm[lt, :]
+                                )
 
                     pl.run_scoped(
                         _run_stream_q_fp8_hoisted,
@@ -12852,16 +12958,22 @@ def _run_rpad_vmem_core(
                                     _MASK_LOGIT,
                                 )
                             elif sliding_window is not None:
-                                se_s = jnp.where(
-                                    (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
-                                    se_s,
-                                    _MASK_LOGIT,
-                                )
-                                so_s = jnp.where(
-                                    (col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub]),
-                                    so_s,
-                                    _MASK_LOGIT,
-                                )
+                                if _ENABLE_W122_LEAN_CORE and (w_pg >= 2):
+                                    p0_w = page_size // 4
+                                    rf_v, re_v = rf_list[sub], re_list[sub]
+                                    se_s = _mask_swa_pg0_split(se_s, col_sub_e, rf_v, re_v, p0_w, n_u32=n_u32)
+                                    so_s = _mask_swa_pg0_split(so_s, col_sub_o, rf_v, re_v, p0_w, n_u32=n_u32)
+                                else:
+                                    se_s = jnp.where(
+                                        (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
+                                        se_s,
+                                        _MASK_LOGIT,
+                                    )
+                                    so_s = jnp.where(
+                                        (col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub]),
+                                        so_s,
+                                        _MASK_LOGIT,
+                                    )
                             else:
                                 se_s = jnp.where(col_sub_e < re_list[sub], se_s, _MASK_LOGIT)
                                 so_s = jnp.where(col_sub_o < re_list[sub], so_s, _MASK_LOGIT)
@@ -12951,16 +13063,22 @@ def _run_rpad_vmem_core(
                                     _MASK_LOGIT,
                                 )
                             elif sliding_window is not None:
-                                se_s = jnp.where(
-                                    (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
-                                    se_s,
-                                    _MASK_LOGIT,
-                                )
-                                so_s = jnp.where(
-                                    (col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub]),
-                                    so_s,
-                                    _MASK_LOGIT,
-                                )
+                                if _ENABLE_W122_LEAN_CORE and (w_pg >= 2):
+                                    p0_w = page_size // 2
+                                    rf_v, re_v = rf_list[sub], re_list[sub]
+                                    se_s = _mask_swa_pg0_split(se_s, col_sub_e, rf_v, re_v, p0_w)
+                                    so_s = _mask_swa_pg0_split(so_s, col_sub_o, rf_v, re_v, p0_w)
+                                else:
+                                    se_s = jnp.where(
+                                        (col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub]),
+                                        se_s,
+                                        _MASK_LOGIT,
+                                    )
+                                    so_s = jnp.where(
+                                        (col_sub_o >= rf_list[sub]) & (col_sub_o < re_list[sub]),
+                                        so_s,
+                                        _MASK_LOGIT,
+                                    )
                             else:
                                 se_s = jnp.where(col_sub_e < re_list[sub], se_s, _MASK_LOGIT)
                                 so_s = jnp.where(col_sub_o < re_list[sub], so_s, _MASK_LOGIT)
