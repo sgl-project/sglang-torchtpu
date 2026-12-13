@@ -81,6 +81,10 @@ def _parallel(*, pp_size: int = 1, ep_size: int = 1, ep_rank: int = 0):
     return SimpleNamespace(pp_size=pp_size, moe_ep_size=ep_size, moe_ep_rank=ep_rank)
 
 
+def _exec_config(*, ep_join_mode: str | None = None):
+    return SimpleNamespace(moe=SimpleNamespace(ep_join_mode=ep_join_mode))
+
+
 class TestTpuSyncReceiverAndHandlers(CustomTestCase):
     def test_parse_dtype(self) -> None:
         self.assertIs(tpu_sync_receiver.parse_dtype("bfloat16"), torch.bfloat16)
@@ -177,7 +181,10 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             tp_size=1,
             state={},
         )
-        with patch.object(handlers, "get_parallel", return_value=_parallel()):
+        with (
+            patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+        ):
             with self.assertRaises(KeyError):
                 handlers.init_receiver(
                     context=ctx,
@@ -205,15 +212,121 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             tp_size=4,
             state={},
         )
-        with patch.object(handlers, "get_parallel", return_value=_parallel(pp_size=2)):
+        with (
+            patch.object(handlers, "get_parallel", return_value=_parallel(pp_size=2)),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+        ):
             with self.assertRaisesRegex(ValueError, "pipeline parallelism"):
                 handlers.init_receiver(context=ctx, payload=payload)
 
-        with patch.object(
-            handlers, "get_parallel", return_value=_parallel(ep_size=2, ep_rank=0)
+        with (
+            patch.object(
+                handlers, "get_parallel", return_value=_parallel(ep_size=2, ep_rank=0)
+            ),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
         ):
             with self.assertRaisesRegex(ValueError, "ep_size in"):
                 handlers.init_receiver(context=ctx, payload=payload)
+
+        with (
+            patch.object(
+                handlers, "get_parallel", return_value=_parallel(ep_size=4, ep_rank=0)
+            ),
+            patch.object(
+                handlers, "get_exec", return_value=_exec_config(ep_join_mode="scale")
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "elastic EP scale-up join"):
+                handlers.init_receiver(context=ctx, payload=payload)
+
+        with (
+            patch.object(
+                handlers, "get_parallel", return_value=_parallel(ep_size=4, ep_rank=0)
+            ),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                handlers,
+                "get_global_expert_location_metadata",
+                return_value=SimpleNamespace(),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "expert location metadata"):
+                handlers.init_receiver(context=ctx, payload=payload)
+        self.assertEqual(ctx.state, {})
+
+    def test_init_receiver_allows_ep_recover_and_ep1_expert_location(self) -> None:
+        model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
+        payload = {
+            "controller_address": "127.0.0.1:50000",
+            "job_name": "engine-0",
+            "weight_shapes": {"weight": [4, 4]},
+            "weight_dtypes": {"weight": "bfloat16"},
+            "bind_ip": "127.0.0.1",
+        }
+        fake_ctrl = _FakeControllerClient()
+        with (
+            patch.object(
+                tpu_sync_receiver,
+                "_new_weight_synchronizer",
+                side_effect=lambda tensors, *, parallelism, bind_ip: _FakeSynchronizer(
+                    [[t] for t in tensors], parallelism=parallelism, bind_ip=bind_ip
+                ),
+            ),
+            patch.object(
+                tpu_sync_receiver, "_controller_client", return_value=fake_ctrl
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
+        ):
+            # Recover mode reuses the rank's original contiguous expert slice (offset == 0).
+            ctx_recover = PluginWeightUpdateContext(
+                runners=[("target", SimpleNamespace(model=model))],
+                tp_rank=0,
+                tp_size=4,
+                state={},
+            )
+            with (
+                patch.object(
+                    handlers,
+                    "get_parallel",
+                    return_value=_parallel(ep_size=4, ep_rank=0),
+                ),
+                patch.object(
+                    handlers,
+                    "get_exec",
+                    return_value=_exec_config(ep_join_mode="recover"),
+                ),
+            ):
+                handlers.init_receiver(context=ctx_recover, payload=payload)
+            self.assertIn(handlers._RECEIVER_KEY, ctx_recover.state)
+
+            # With ep_size == 1, every logical expert is transferred so metadata is safe.
+            ctx_ep1 = PluginWeightUpdateContext(
+                runners=[("target", SimpleNamespace(model=model))],
+                tp_rank=0,
+                tp_size=4,
+                state={},
+            )
+            with (
+                patch.object(
+                    handlers,
+                    "get_parallel",
+                    return_value=_parallel(ep_size=1, ep_rank=0),
+                ),
+                patch.object(handlers, "get_exec", return_value=_exec_config()),
+                patch.object(
+                    handlers,
+                    "get_global_expert_location_metadata",
+                    return_value=SimpleNamespace(),
+                ),
+            ):
+                handlers.init_receiver(context=ctx_ep1, payload=payload)
+            self.assertIn(handlers._RECEIVER_KEY, ctx_ep1.state)
+            self.assertEqual(len(fake_ctrl.registrations), 2)
 
     def test_handler_lifecycle_and_release_hbm(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
@@ -235,6 +348,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         with (
             patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
             patch.object(
                 tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
             ),
@@ -263,15 +377,9 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             ws = created[0]
 
             # Sync #1: staging already bound by init_receiver -> h2d -> unbind.
-            weights = handlers.install(
-                context=ctx, payload={"sync_uuid": 1, "snapshot_parity": True}
-            )
+            weights = handlers.install(context=ctx, payload={"sync_uuid": 1})
             self.assertEqual(len(weights), 1)
             self.assertEqual(ws.events, ["wait:1", "h2d", "unbind"])
-            handlers.verify_parity(
-                context=ctx,
-                payload={"sync_uuid": 1, "expect_equal": True},
-            )
 
             # Calling install after release without prepare_receive must fail loudly.
             with self.assertRaisesRegex(RuntimeError, "prepare_receive"):
@@ -283,8 +391,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             handlers.install(context=ctx, payload={"sync_uuid": 2})
             self.assertEqual(ws.events[-3:], ["wait:2", "h2d", "unbind"])
 
-            # Re-initializing replaces the previous receiver and clears stale parity snapshots.
-            ctx.state[handlers._PARITY_SNAPSHOT_KEY] = {"stale": ()}
+            # Re-initializing replaces the previous receiver.
             handlers.init_receiver(
                 context=ctx,
                 payload={
@@ -299,9 +406,10 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             self.assertIn("shutdown", ws.events)
             self.assertEqual(len(created), 2)
             self.assertIsNot(ctx.state[handlers._RECEIVER_KEY], ws)
-            self.assertNotIn(handlers._PARITY_SNAPSHOT_KEY, ctx.state)
 
-    def test_verify_parity_detects_mismatch_when_expect_equal(self) -> None:
+    def test_install_requires_positive_int_sync_uuid(self) -> None:
+        """Missing or <=0 sync_uuid would skip the wait or match an older transfer
+        and run h2d() on stale staging buffers."""
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(
             runners=[("target", SimpleNamespace(model=model))],
@@ -309,22 +417,63 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             tp_size=1,
             state={},
         )
-        ctx.state[handlers._PARITY_SNAPSHOT_KEY] = handlers._snapshot_param_hashes(
-            model
-        )
-        handlers.verify_parity(
-            context=ctx, payload={"sync_uuid": 1, "expect_equal": True}
-        )
+        created: list[_FakeSynchronizer] = []
 
-        ctx.state[handlers._PARITY_SNAPSHOT_KEY] = handlers._snapshot_param_hashes(
-            model
-        )
-        with torch.no_grad():
-            model.weight.add_(1.0)
-        with self.assertRaisesRegex(RuntimeError, "bit-exact parity FAILED"):
-            handlers.verify_parity(
-                context=ctx, payload={"sync_uuid": 1, "expect_equal": True}
+        def _make_ws(tensors, *, parallelism, bind_ip):
+            ws = _FakeSynchronizer(
+                [[t] for t in tensors], parallelism=parallelism, bind_ip=bind_ip
             )
+            created.append(ws)
+            return ws
+
+        with (
+            patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
+            patch.object(
+                tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
+            ),
+            patch.object(
+                tpu_sync_receiver,
+                "_controller_client",
+                return_value=_FakeControllerClient(),
+            ),
+            patch.object(
+                tpu_sync_receiver, "_unit_id", side_effect=lambda j, r: f"{j}/{r}"
+            ),
+            patch.object(
+                tpu_sync_receiver, "_variable_metadata", side_effect=lambda **kw: kw
+            ),
+        ):
+            handlers.init_receiver(
+                context=ctx,
+                payload={
+                    "controller_address": "127.0.0.1:50000",
+                    "job_name": "engine-0",
+                    "weight_shapes": {"weight": [4, 4]},
+                    "weight_dtypes": {"weight": "bfloat16"},
+                    "bind_ip": "127.0.0.1",
+                },
+            )
+            ws = created[0]
+            for bad_payload in (
+                {},
+                {"sync_uuid": None},
+                {"sync_uuid": 0},
+                {"sync_uuid": -1},
+                {"sync_uuid": True},
+                {"sync_uuid": False},
+                {"sync_uuid": "1"},
+                {"sync_uuid": 1.5},
+            ):
+                with self.subTest(payload=bad_payload):
+                    with self.assertRaisesRegex(
+                        ValueError, "sync_uuid must be an integer >= 1"
+                    ):
+                        handlers.install(context=ctx, payload=bad_payload)
+
+            self.assertEqual(ws.events, [])
+            handlers.install(context=ctx, payload={"sync_uuid": 1})
+            self.assertEqual(ws.events, ["wait:1", "h2d", "unbind"])
 
     def test_receive_weights_times_out_on_hung_wait(self) -> None:
         release_wait = threading.Event()
@@ -363,6 +512,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         try:
             with (
                 patch.object(handlers, "get_parallel", return_value=_parallel()),
+                patch.object(handlers, "get_exec", return_value=_exec_config()),
                 patch.object(
                     tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
                 ),
@@ -436,6 +586,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
 
         with (
             patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
             patch.object(
                 tpu_sync_receiver, "_new_weight_synchronizer", side_effect=_make_ws
             ),
@@ -483,6 +634,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         }
         with (
             patch.object(handlers, "get_parallel", return_value=_parallel()),
+            patch.object(handlers, "get_exec", return_value=_exec_config()),
             patch.object(
                 tpu_sync_receiver,
                 "_new_weight_synchronizer",
@@ -526,7 +678,15 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         )
         target = SimpleNamespace(model=model, weight_updater=weight_updater)
         platform_handlers = TpuSRTPlatform.get_weight_update_handlers(SimpleNamespace())
-        self.assertIn("tpu_sync.install", platform_handlers)
+        self.assertEqual(
+            {k for k in platform_handlers if k.startswith("tpu_sync.")},
+            {
+                "tpu_sync.init_receiver",
+                "tpu_sync.prepare_receive",
+                "tpu_sync.install",
+            },
+        )
+        self.assertNotIn("tpu_sync.verify_parity", platform_handlers)
 
         def _make_ws(tensors, *, parallelism, bind_ip):
             return _HangingSynchronizer(
@@ -549,6 +709,7 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                     ),
                 ),
                 patch.object(handlers, "get_parallel", return_value=_parallel()),
+                patch.object(handlers, "get_exec", return_value=_exec_config()),
                 patch.object(
                     tpu_sync_receiver,
                     "_new_weight_synchronizer",
