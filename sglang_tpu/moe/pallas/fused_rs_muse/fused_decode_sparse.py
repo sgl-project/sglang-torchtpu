@@ -366,6 +366,14 @@ def _read_rs_stat_fp8_scale() -> float:
     return val if val > 0.0 else 0.0
 
 
+def _read_moe_fp8_act_optin() -> bool:
+    """Read opt-in Top-20 #5 Decode MoE fp8 e4m3 activation toggle from ``sglang_tpu.envs``."""
+    from sglang_tpu.envs import envs
+
+    ev = getattr(envs, "SGLANG_TPU_MUSE_DECODE_MOE_FP8_ACT", None)
+    return bool(ev.get()) if ev is not None else False
+
+
 def _read_min_expert_rows() -> int:
     """Read opt-in cold-expert skip threshold (>=2 all layers; <=-2 middle layers; 1=off)."""
     from sglang_tpu.envs import envs
@@ -549,6 +557,12 @@ def default_sparse_decode_config(
     ts_w_eff = raw_ts_w if ts_r_eff > 0 else 0.0
     ts_sr_eff = raw_ts_sr if ts_r_eff > 0 else 0.0
     gmm2_stat_sc = _read_gmm2_stat_fp8_scale()
+    moe_fp8_act_raw = _read_moe_fp8_act_optin()
+    moe_fp8_act = (
+        (scale_block >= 256)
+        and moe_fp8_act_raw
+        and (batch_size == 64 or batch_size >= 256)
+    )
     fast_gs = _read_fast_gs_knob(
         default=(
             scale_block >= 256
@@ -560,8 +574,10 @@ def default_sparse_decode_config(
     lhs_fp8_min_b = _read_lhs_fp8_min_batch()
     w4a8_eligible = (
         (scale_block >= 256)
-        and use_verify_lhs_fp8
-        and (batch_size >= max(32, lhs_fp8_min_b))
+        and (
+            moe_fp8_act
+            or (use_verify_lhs_fp8 and (batch_size >= max(32, lhs_fp8_min_b)))
+        )
     )
     route_kw = dict(
         hoist_k256_scales=hoist_sc,
@@ -639,6 +655,11 @@ def default_sparse_decode_config(
         )
     raw_min_m = _read_lhs_fp8_min_m()
     lhs_fp8_mode_eff = _read_lhs_fp8_mode()
+    if moe_fp8_act:
+        if not lhs_fp8_mode_eff:
+            lhs_fp8_mode_eff = "statx"
+        if gmm2_stat_sc <= 0.0:
+            gmm2_stat_sc = 2.0
     if batch_size <= 64:
         is_b16 = batch_size <= 16
         tile_m_small = 16 if is_b16 else 32
@@ -702,8 +723,9 @@ def default_sparse_decode_config(
             or (ep == 8 and (batch_size != 384 or use_verify_lhs_fp8))
             or (ep == 16 and batch_size >= 512)
         )
-        and use_verify_tm128
+        and (use_verify_tm128 or (moe_fp8_act and batch_size >= 512))
         and batch_size >= 256
+        and not (moe_fp8_act and batch_size < 512)
     )
     b128_w4a8 = w4a8_eligible and (batch_size == 128)
     if b128_w4a8 and eff_strip != "adaptive":
@@ -749,7 +771,10 @@ def default_sparse_decode_config(
             # at B >= 256 (or explicit UNROLL_STRIPS=1), keep compact unroll_strips=True
             # with strip_unroll_2x=False and nc1024_small_m=None across LHS_FP8=0 & W4A8,
             # while honoring explicit UNROLL_STRIPS=0 cleanly.
-            if not explicit_w9["unroll_strips"]:
+            if moe_fp8_act and (not explicit_w9["unroll_strips"]) and batch_size < 512:
+                use_strip_u2 = True
+                nc1024_small_m_def = True
+            elif not explicit_w9["unroll_strips"]:
                 route_kw["unroll_strips"] = True
         elif ((not w4a8_eligible) or use_fp8_u2) and (not unroll_strips):
             use_strip_u2 = True
@@ -771,7 +796,9 @@ def default_sparse_decode_config(
         else (32 if (b128_w4a8 and not b128_tm64) else 64)
     )
     m_bkts_large = (
-        (
+        (16, 64)
+        if (moe_fp8_act and batch_size in (256, 384))
+        else (
             (16, 64, 128)
             if (
                 (
@@ -809,9 +836,13 @@ def default_sparse_decode_config(
             else 128
             if (w4a8_eligible and tile_m_large >= 128)
             else (
-                32
-                if (w4a8_eligible and lhs_fp8_mode_eff in ("statx", "perrow"))
-                else 0
+                0
+                if moe_fp8_act
+                else (
+                    32
+                    if (w4a8_eligible and lhs_fp8_mode_eff in ("statx", "perrow"))
+                    else 0
+                )
             )
         )
         if raw_min_m < 0

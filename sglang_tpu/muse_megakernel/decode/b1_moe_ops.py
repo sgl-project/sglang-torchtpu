@@ -1335,6 +1335,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
     final_scale_input: bool = False,
     lm_head_argmax_cfg: tuple | None = None,
     l0_attn_first: bool = False,
+    pre_exp_fp8_act_scale: float | None = None,
 ) -> Callable:
     """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 37 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
@@ -1353,6 +1354,15 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         raise ValueError(
             f"muse_w75_kn_rpad does not support pre_exp_fp4_act_scale > 0, got {eff_fp4}"
         )
+    eff_fp8 = None if pre_exp_fp8_act_scale is None else float(pre_exp_fp8_act_scale)
+    if eff_fp4 > 0.0 and eff_fp8 is not None and eff_fp8 > 0.0:
+        raise ValueError(
+            "Cannot specify both pre_exp_fp8_act_scale and pre_exp_fp4_act_scale > 0"
+        )
+    from sglang_tpu.envs import envs
+
+    moe_fp8_ev = getattr(envs, "SGLANG_TPU_MUSE_DECODE_MOE_FP8_ACT", None)
+    moe_fp8_optin = bool(moe_fp8_ev.get()) if moe_fp8_ev is not None else False
     eff_sw_swa = (
         int(rpa_sliding_window_swa)
         if (rpa_sliding_window_swa is not None and int(rpa_sliding_window_swa) > 0)
@@ -1437,6 +1447,8 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         eff_fsc,
         eff_lmh_cfg,
         eff_l0_first,
+        eff_fp8,
+        moe_fp8_optin,
     )
     op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
     if op is not None:
@@ -1576,7 +1588,11 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                             "pre_exp_fp8_act_scale": None,
                         }
                         if eff_fp4 > 0.0
-                        else {}
+                        else (
+                            {"pre_exp_fp8_act_scale": eff_fp8}
+                            if eff_fp8 is not None
+                            else {}
+                        )
                     ),
                     **(
                         {
@@ -1630,10 +1646,13 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 kn_sig_items = (*kn_sig_items, eff_fn_last, eff_feps, eff_fsc)
             if eff_lmh_cfg is not None:
                 kn_sig_items = (*kn_sig_items, eff_lmh_cfg)
+            if eff_fp8 is not None or moe_fp8_optin:
+                kn_sig_items = (*kn_sig_items, eff_fp8, moe_fp8_optin)
+            fp8tag = "_fp8a" if (eff_fp8 is not None or moe_fp8_optin) else ""
             cfg_sig = hashlib.sha1(repr(kn_sig_items).encode("utf-8")).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::muse_w75_kn_rpad_tp{world_size}_{rtag}_rep{num_replicas}"
-                f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{fntag}{l0tag}{swtag}_{cfg_sig}"
+                f"_{replica_cost_mode}{stag}{ftag}{qtag}{d2tag}{lbtag}{rpatag}{fntag}{l0tag}{swtag}{fp8tag}_{cfg_sig}"
             )
             op = _export_superkernel_op(
                 op_name,

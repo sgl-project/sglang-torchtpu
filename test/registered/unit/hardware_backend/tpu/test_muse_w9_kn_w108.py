@@ -200,7 +200,11 @@ def test_w108_kn_b128_w4a8_u4g2_aot_and_guards():
     assert kw16_w4["cfg"].unroll_m16_gmm2 is True
     assert kw8_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(128, 8, False)]
     assert kw8_256["cfg"].unroll_m16_gmm2 is False
-    assert kw16_64["cfg"].unroll_m16_gmm2 is False
+    if has_u4g2:
+        assert kw16_64["cfg"].unroll_m16_gmm2 is True
+        assert getattr(kw16_64["cfg"], "unroll_m16_gmm1", False) is True
+    else:
+        assert kw16_64["cfg"].unroll_m16_gmm2 is False
 
 
 def test_w108_w4a8_u4g2_interpret_parity():

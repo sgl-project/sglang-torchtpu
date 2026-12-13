@@ -206,7 +206,10 @@ def test_w111_kn_tp8_b512_bf16_u4g2_aot_and_guards():
     assert kw16_512_bf["cfg"].unroll_m16_gmm2 is False
     assert kw8_256_bf["cfg"].unroll_m16_gmm2 is False
     assert kw8_384_bf["cfg"].unroll_m16_gmm2 is exp_384_u4
-    assert kw8_64_bf["cfg"].unroll_m16_gmm2 is False
+    if has_u4g2:
+        assert kw8_64_bf["cfg"].unroll_m16_gmm2 is True
+    else:
+        assert kw8_64_bf["cfg"].unroll_m16_gmm2 is False
 
 
 def test_w111_b512_bf16_u4g2_interpret_parity():
