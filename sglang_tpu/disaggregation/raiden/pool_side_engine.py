@@ -57,15 +57,15 @@ from sglang_tpu.disaggregation.raiden.host_pool import slot_host_bytes
 from sglang_tpu.disaggregation.raiden.pool_spans import (
     DRAFT_HALF,
     RING_HALF,
-    draft_req_id,
-    draft_uuid,
-    part_req_id,
     _derived_uuid,
     _new_transfer_state,
+    draft_req_id,
+    draft_uuid,
     is_state_pool,
     is_swa_pool,
     parse_req_id,
     part_destination_blocks,
+    part_req_id,
     part_spans,
     ring_req_id,
     ring_uuid,
@@ -363,8 +363,7 @@ class TwinBook:
     def feed(self, req_id: str, half: str, kind: str) -> None:
         if half == "fa" and req_id not in self._halves:
             if not (
-                self._hold_undeclared
-                and (_may_have_twin(req_id) or self._hold_parts)
+                self._hold_undeclared and (_may_have_twin(req_id) or self._hold_parts)
             ):
                 self._ready.append((req_id, kind))
                 return

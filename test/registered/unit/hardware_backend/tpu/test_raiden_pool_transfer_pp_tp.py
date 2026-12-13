@@ -1670,8 +1670,6 @@ def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
     assert mapped(src_cp=2) == [0]
 
 
-
-
 def _make_dcp_sharded_world(*, ring: bool, tp: int = TP):
     """PP2 prefill (dcp=1) -> TP+DCP decode with TpuDcpSplitMLATokenToKVPool and
     SGLANG_TPU_DCP_SHARDED_INDEX=1."""
@@ -1738,7 +1736,9 @@ def test_dcp_sharded_index_page_striped_transfer(ring, num_pages):
 
     # Check every striped KV & sharded-index page landed on its owner rank.
     for stage in w.stages:
-        src_by_tag = {p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)}
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
         for tag, src in src_by_tag.items():
             if pl.is_last_page_pool(tag):
                 owner = (num_pages - 1) % TP
@@ -1754,7 +1754,9 @@ def test_dcp_sharded_index_page_striped_transfer(ring, num_pages):
                         p["tag"]: blocks_of(x)
                         for p, x in zip(dst_rank.pools, dst_rank.tensors)
                     }
-                    assert torch.equal(dst_by_tag[tag][dst_stripes[-1]], src[src_pages[-1]])
+                    assert torch.equal(
+                        dst_by_tag[tag][dst_stripes[-1]], src[src_pages[-1]]
+                    )
             else:
                 for g, src_id in enumerate(src_pages):
                     owner = g % TP
@@ -1791,7 +1793,9 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
     assert all(ROOM in d.done_recv for d in w.decodes)
     for stage in w.stages:
         assert len(stage.early[ROOM]["parts"]) == 2
-        src_by_tag = {p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)}
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
         for tag, src in src_by_tag.items():
             if pl.is_last_page_pool(tag):
                 owner = (len(src_pages) - 1) % TP
@@ -1807,7 +1811,9 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
                         p["tag"]: blocks_of(x)
                         for p, x in zip(dst_rank.pools, dst_rank.tensors)
                     }
-                    assert torch.equal(dst_by_tag[tag][dst_stripes[g // TP]], src[src_id])
+                    assert torch.equal(
+                        dst_by_tag[tag][dst_stripes[g // TP]], src[src_id]
+                    )
 
     # Decode prefix cache: 1 stripe (4 prefill pages) already cached on decode.
     w2 = _make_dcp_sharded_world(ring=True)
@@ -1831,7 +1837,9 @@ def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
     assert all(ROOM in t.done_send for t in w2.stages)
     assert all(ROOM in d.done_recv for d in w2.decodes)
     for stage in w2.stages:
-        src_by_tag = {p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)}
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
         for tag, src in src_by_tag.items():
             if pl.is_last_page_pool(tag):
                 continue
@@ -1879,7 +1887,9 @@ def test_dcp_raw_ring_page_and_platform_validation():
         assert pool.raw_ring_page(2, 1024) == 2 * 4 + 1
         assert pool.raw_ring_page(2, 4 * 1024) == 2 * 4 + 0
 
-    def cfg(mode: str, backend: str = "pallas_tpu_mla_sparse", transfer: str = "raiden"):
+    def cfg(
+        mode: str, backend: str = "pallas_tpu_mla_sparse", transfer: str = "raiden"
+    ):
         return SimpleNamespace(
             dcp_size=8,
             attn_dcp_size=8,
@@ -1923,6 +1933,7 @@ def test_dcp_raw_ring_page_and_platform_validation():
         with pytest.raises(ValueError, match="SGLANG_TPU_DCP_SHARDED_INDEX=1"):
             _validate_decode_context_parallel(cfg("decode"))
 
+
 def test_dcp_draft_engine_split_destination_and_twin_book():
     """DCP decode splits unsharded draft KV pools into pool_draft_engine,
     expands widened page IDs to token-page IDs, and holds TwinBook settlement
@@ -1932,8 +1943,12 @@ def test_dcp_draft_engine_split_destination_and_twin_book():
     pools = [
         dict(tag="mla.nope.l0", storage_index=0, block_stride_bytes=1024, stripes=8),
         dict(tag="dsa.idx.l0", storage_index=1, block_stride_bytes=256, stripes=8),
-        dict(tag="draft.mla.nope.l0", storage_index=2, block_stride_bytes=1024, stripes=1),
-        dict(tag="draft.dsa.idx.l0", storage_index=3, block_stride_bytes=256, stripes=1),
+        dict(
+            tag="draft.mla.nope.l0", storage_index=2, block_stride_bytes=1024, stripes=1
+        ),
+        dict(
+            tag="draft.dsa.idx.l0", storage_index=3, block_stride_bytes=256, stripes=1
+        ),
     ]
     tensors = ["t0", "t1", "d0", "d1"]
     main_pools, main_tensors, draft_pools, draft_tensors = pool_draft_engine.split(
@@ -1946,9 +1961,7 @@ def test_dcp_draft_engine_split_destination_and_twin_book():
     assert [p["storage_index"] for p in draft_pools] == [0, 1]
     assert draft_tensors == ["d0", "d1"]
 
-    fake_link = SimpleNamespace(
-        pools=draft_pools, tags=[p["tag"] for p in draft_pools]
-    )
+    fake_link = SimpleNamespace(pools=draft_pools, tags=[p["tag"] for p in draft_pools])
     fake_transfer = SimpleNamespace(pools=main_pools, draft=fake_link)
     fake_req = SimpleNamespace(full=[5, 9])
 

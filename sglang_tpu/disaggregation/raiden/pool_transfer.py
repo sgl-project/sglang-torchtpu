@@ -40,8 +40,8 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _HEAD_MAJOR_KV_RANK,
     _kv_rank,
     _new_transfer_state,
-    group_ranks,
     draft_req_id,
+    group_ranks,
     is_draft_pool,
     is_last_page_pool,
     is_replicated_pool,
@@ -921,7 +921,9 @@ class RaidenPoolTransfer:
                 "pick a stage layout that gives each stage some, or "
                 f"{pool_side_engine.DISABLE_HYBRID_SWA}"
             )
-        expected_addrs = 2 + (2 if local else 0) + (2 if ring else 0) + (2 if draft else 0)
+        expected_addrs = (
+            2 + (2 if local else 0) + (2 if ring else 0) + (2 if draft else 0)
+        )
         if len(addresses) != expected_addrs:
             raise ValueError(
                 "Raiden pipeline workers disagree on auxiliary engines "
@@ -1446,9 +1448,7 @@ class RaidenPoolTransfer:
                     ]
                 if to_draft:
                     draft = [entry for entry in spans if is_draft_pool(entry.tag)]
-                    spans = [
-                        entry for entry in spans if not is_draft_pool(entry.tag)
-                    ]
+                    spans = [entry for entry in spans if not is_draft_pool(entry.tag)]
                 self.client.register_request_blocks(
                     req_id=req_id,
                     uuid=uuid,

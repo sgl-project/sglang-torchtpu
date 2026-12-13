@@ -248,7 +248,9 @@ def _settled(transfer, req_id: str) -> None:
     request = transfer.receives.get(room)
     if request is None:
         return
-    dkey = () if key is None else (("g", key[1]) if isinstance(key, tuple) else ("p", key))
+    dkey = (
+        () if key is None else (("g", key[1]) if isinstance(key, tuple) else ("p", key))
+    )
     state = request.drafts.get(dkey)
     if state is not None:
         state["done"] = True
