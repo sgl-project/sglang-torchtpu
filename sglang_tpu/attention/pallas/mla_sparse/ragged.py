@@ -339,7 +339,6 @@ def gather_ragged_blocks(
     total: jax.Array,
     *,
     block: int,
-    dcp_size: int = 1,
     gather_rope: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """The scheduled blocks' rows, packed: (u8[C, block * 4, 128], u8[C, block, 128])."""
@@ -410,6 +409,7 @@ def sparse_attention_ragged(
     sm_scale: float,
     k_scale: float,
     block: int,
+    dcp_size: int = 1,
     gather_rope: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """``sparse_ragged_paged_attention(..., return_lse=True, kv_shards=...)`` for a

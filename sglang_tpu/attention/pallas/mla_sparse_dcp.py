@@ -354,7 +354,7 @@ def sparse_mla_attention_dcp(
             sm_scale=sm_scale,
             k_scale=k_scale,
             block=128,
-            dcp_size=shards,
+            dcp_size=dcp_size,
             gather_rope=not zero_rope,
         )
     elif use_trimmed:
