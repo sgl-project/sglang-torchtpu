@@ -2800,6 +2800,7 @@ def pallas_a1_chunk_1way(
     vmem_limit_mb: int = 64,
     next_ag_in: jax.Array | None = None,
     collective_id: int = 13,
+    _allow_pad: bool = True,
 ) -> tuple[jax.Array, ...]:
     """1-Way Async-HBM-Write A1 Chunk Kernel supporting uneven chunks, `rpa_layout`, `local`/`remote` modes, and `q_gate_only`.
 
@@ -2983,6 +2984,45 @@ def pallas_a1_chunk_1way(
                 + 4 * tm_eff * 128 * 4
                 + sm * n_dim * 4
             )
+        if (
+            _allow_pad
+            and not q_gate_only
+            and x_elem_b == 1
+            and k_dim <= 8192
+            and tm >= 160
+            and h_sub >= 1088
+            and h_sub % 128 == 64
+            and tm_eff < 192
+        ):
+            _c1w_divs = (2048, 1536, 1280, 1024, 960, 896, 768, 640, 576, 512, 448, 384, 320, 256)
+            c_pad = _next_chunk_pad(h_sub, _c1w_divs)
+            pad_rows = c_pad - h_sub
+            q_p, g_p, kv_p = pallas_a1_chunk_1way(
+                jnp.pad(x_chunk_3d, ((0, 0), (0, pad_rows), (0, 0))),
+                wqkvg_fp8,
+                wqkvg_scale_2d,
+                jnp.pad(cos_3d, ((0, 0), (0, pad_rows), (0, 0))),
+                jnp.pad(sin_3d, ((0, 0), (0, pad_rows), (0, 0))),
+                None,
+                t_shard=c_pad,
+                row_off=0,
+                h_q_local=h_q_local,
+                h_kv_local=h_kv_local,
+                rpa_layout=rpa_layout,
+                mode="all",
+                tp_axis=tp_axis,
+                q_gate_only=False,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                fold_q_scale=fold_q_scale,
+                rope_mode=rope_mode,
+                tm=tm,
+                vmem_limit_mb=vmem_limit_mb,
+                next_ag_in=None,
+                collective_id=collective_id,
+                _allow_pad=False,
+            )
+            return (q_p[:, :h_sub], g_p[:, :h_sub], kv_p[:, :h_sub])
         num_m = h_sub // tm_eff
         est_mb = math.ceil(est_chosen / (1 << 20))
         if vmem_limit_mb >= 62:
@@ -4209,6 +4249,7 @@ def pallas_a1_qg_1way_fkv(
     rope_mode: str = "interleaved_roll",
     tm: int = 256,
     vmem_limit_mb: int = 64,
+    _allow_pad: bool = True,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array | None]:
     """1-Way `Q + Gate` Chunk Kernel (`fp8@fp8` or `s8 -> bf16@fp8`) with optional zero-VMEM `kv_local` P2P All-to-All overlapped under Chunk 0's MXU compute."""
     tp_deg = cos_3d.shape[0]
@@ -4243,6 +4284,49 @@ def pallas_a1_qg_1way_fkv(
                 cos_3d = cos_3d[:, row_off : row_off + h_sub, :]
                 sin_3d = sin_3d[:, row_off : row_off + h_sub, :]
                 cos_is_chunk = True
+    if (
+        _allow_pad
+        and not s8_packed
+        and kv_local is None
+        and outs is None
+        and mode == "all"
+        and row_off == 0
+        and h_sub == t_shard
+        and vmem_limit_mb >= 64
+        and k_dim <= 8192
+        and n_dim <= 2048
+        and tm >= 128
+        and tm_eff < 192
+        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+    ):
+        _qgf_divs = (512, 384, 320, 256)
+        c_pad = _next_chunk_pad(h_sub, _qgf_divs)
+        pad_rows = c_pad - h_sub
+        (q_p, g_p), _ = pallas_a1_qg_1way_fkv(
+            jnp.pad(x_3d, ((0, 0), (0, pad_rows), (0, 0))),
+            gain_2d,
+            wqg_fp8,
+            wqg_scale_2d,
+            jnp.pad(cos_3d, ((0, 0), (0, c_pad - cos_3d.shape[1]), (0, 0))) if cos_3d.shape[1] < c_pad else cos_3d,
+            jnp.pad(sin_3d, ((0, 0), (0, c_pad - sin_3d.shape[1]), (0, 0))) if sin_3d.shape[1] < c_pad else sin_3d,
+            None,
+            kv_local=None,
+            s8_packed=False,
+            per_group_128=per_group_128,
+            t_shard=c_pad,
+            row_off=0,
+            h_q_local=h_q_local,
+            rpa_layout=rpa_layout,
+            mode="all",
+            tp_axis=tp_axis,
+            fold_q_scale=fold_q_scale,
+            k_scale=k_scale,
+            rope_mode=rope_mode,
+            tm=tm,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )
+        return (q_p[:, :h_sub], g_p[:, :h_sub]), None
     num_m = h_sub // tm_eff
     n_ranks = tp_deg - 1 if mode == "remote" else tp_deg
     total_steps = n_ranks * num_m
@@ -5272,8 +5356,24 @@ def pallas_quant_chunk0_s8_unsliced(
     c0_rows: int,
     strided_128: bool = True,
     vmem_limit_mb: int = 16,
+    _allow_pad: bool = True,
 ) -> jax.Array:
     """Quantizes `x_full_bf16[:c0_rows]` to `int8[c0_rows, k_dim + 128]` directly without slicing `x_full_bf16`."""
+    if _allow_pad and c0_rows >= 704 and c0_rows % 128 == 64:
+        c_pad = ((c0_rows + 255) // 256) * 256
+        x_in = (
+            x_full_bf16
+            if x_full_bf16.shape[0] >= c_pad
+            else jnp.pad(x_full_bf16, ((0, c_pad - x_full_bf16.shape[0]), (0, 0)))
+        )
+        return pallas_quant_chunk0_s8_unsliced(
+            x_in,
+            inv_gain_2d,
+            c0_rows=c_pad,
+            strided_128=strided_128,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )[:c0_rows]
     _, k_dim = x_full_bf16.shape
     tm_q = next(t for t in (256, 128, 64, 32) if c0_rows % t == 0)
 
@@ -5586,6 +5686,7 @@ def pallas_a1_qg_1way_fkv_zc(
     rope_mode: str = "interleaved_roll",
     tm: int = 256,
     vmem_limit_mb: int = 64,
+    _allow_pad: bool = True,
 ) -> tuple[tuple[jax.Array, jax.Array], jax.Array | None]:
     """Zero-copy 1-Way `Q + Gate` kernel: 2D `ag_2d` (`tiled=True`), unsliced 2D `cos_2d`/`sin_2d`, unreshaped `kv_local`, and SMEM `valid_tokens_1d` skip."""
     h_sub = ag_2d.shape[0] // (1 if mode == "local" else tp_deg)
@@ -5680,6 +5781,67 @@ def pallas_a1_qg_1way_fkv_zc(
         if _qg1_pick is not None:
             tm_eff = _qg1_pick
             _qg1_slice_rope = True
+    if (
+        _allow_pad
+        and not s8_packed
+        and vmem_limit_mb >= 64
+        and k_dim <= 8192
+        and n_dim <= 2048
+        and outs is None
+        and valid_tokens_1d is None
+        and mode == "all"
+        and row_off == 0
+        and h_sub == t_shard
+        and not fuse_kv
+        and tm_eff < 192
+        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+    ):
+        _qg1_divs = (896, 768, 640, 512, 448, 384, 320, 256)
+        c_pad = _next_chunk_pad(h_sub, _qg1_divs)
+        pad_rows = c_pad - h_sub
+        ag_pad = jnp.pad(
+            ag_2d.reshape(tp_deg, h_sub, in_cols), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, in_cols)
+        cos_pad = jnp.pad(
+            cos_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, 128)
+        sin_pad = jnp.pad(
+            sin_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, 128)
+        (q_p, g_p), _ = pallas_a1_qg_1way_fkv_zc(
+            ag_pad,
+            gain_2d,
+            wqg_fp8,
+            wqg_scale_2d,
+            cos_pad,
+            sin_pad,
+            None,
+            kv_local=None,
+            s8_packed=s8_packed,
+            strided_128=strided_128,
+            valid_tokens_1d=None,
+            tp_deg=tp_deg,
+            t_shard=c_pad,
+            row_off=0,
+            h_q_local=h_q_local,
+            rpa_layout=rpa_layout,
+            mode="all",
+            tp_axis=tp_axis,
+            fold_q_scale=fold_q_scale,
+            k_scale=k_scale,
+            rope_mode=rope_mode,
+            tm=tm,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )
+        q_cols = (h_q_local // 2, 2, 128) if rpa_layout else (q_size,)
+        return (
+            (
+                q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub].reshape(tp_deg * h_sub, *q_cols),
+                g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub].reshape(tp_deg * h_sub, q_size),
+            ),
+            None,
+        )
     if _qg1_slice_rope and (row_off % tm_eff != 0 or t_shard % tm_eff != 0):
         cos_2d = cos_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :].reshape(
             tp_deg * h_sub, 128
@@ -6196,6 +6358,13 @@ def _find_prime_pad(
     return None
 
 
+def _next_chunk_pad(h_sub: int, divs: tuple[int, ...]) -> int:
+    """Returns padded per-rank row count for `%128 == 64` chunk alignment."""
+    if h_sub <= 2624 or any((h_sub + 64) % d == 0 for d in divs):
+        return h_sub + 64
+    return _find_prime_pad(h_sub - 64, divs) or (h_sub + 64)
+
+
 def pallas_a1_chunk_1way_zc(
     ag_2d: jax.Array,
     wqkvg_fp8: jax.Array,
@@ -6217,6 +6386,7 @@ def pallas_a1_chunk_1way_zc(
     rope_mode: str = "interleaved_roll",
     tm: int = 256,
     vmem_limit_mb: int = 64,
+    _allow_pad: bool = True,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Tier 1 Lossless (`v5x4`) Zero-Copy 1-Way Chunk Kernel: 2D `ag_2d` (`tiled=True`), unsliced 2D `cos_2d`/`sin_2d`, direct 4D `KV`, and SMEM `valid_tokens_1d` skip."""
     assert h_kv_local == 2
@@ -6233,8 +6403,9 @@ def pallas_a1_chunk_1way_zc(
         _zc_slice_rope = False
 
         _zc_sm_map = {
-            960: 192, 896: 224, 832: 208, 672: 224,
-            640: 160, 576: 192, 448: 224, 416: 208, 384: 192, 320: 160,
+            960: 192, 896: 224, 832: 208, 704: 176, 672: 224,
+            640: 160, 576: 192, 480: 160, 448: 224, 416: 208, 384: 192,
+            352: 176, 320: 160, 288: 144,
         }
 
         def _pick_zc_tile(cands: tuple[int, ...], check_off: bool) -> tuple[int, int, int] | None:
@@ -6283,7 +6454,7 @@ def pallas_a1_chunk_1way_zc(
                     return t_cand, sm_cand, vmem_pick
             return None
 
-        picked = _pick_zc_tile((1024, 896, 832, 768, 640, 512, 448, 416, 384, 320, 256, 224, 208, 192, 160, 128, 64, 32), check_off=True)
+        picked = _pick_zc_tile((1024, 960, 896, 832, 768, 704, 640, 576, 512, 480, 448, 416, 384, 352, 320, 288, 256, 224, 208, 192, 160, 128, 64, 32), check_off=True)
         if picked is not None:
             tm_eff, sm, eff_vmem_mb = picked
         if (
@@ -6292,7 +6463,7 @@ def pallas_a1_chunk_1way_zc(
             and h_sub >= 128
             and row_off % 8 == 0
         ):
-            picked_sl = _pick_zc_tile((896, 832, 768, 640, 512, 448, 416, 384, 320, 256, 224, 208, 192, 160, 128), check_off=False)
+            picked_sl = _pick_zc_tile((960, 896, 832, 768, 704, 640, 576, 512, 480, 448, 416, 384, 352, 320, 288, 256, 224, 208, 192, 160, 128), check_off=False)
             if picked_sl is not None and (picked_sl[0] > tm_eff or (picked_sl[0] == tm_eff and picked_sl[1] > sm)):
                 tm_eff, sm, eff_vmem_mb = picked_sl
                 _zc_slice_rope = True
@@ -6327,6 +6498,58 @@ def pallas_a1_chunk_1way_zc(
     inv_v_scale = 1.0 / v_scale
     q_cols = (h_q_local // 2, 2, 128) if rpa_layout else (q_size,)
     kv_cols = (1, 4, 128) if rpa_layout else (2 * kv_size,)
+    if (
+        _allow_pad
+        and outs is None
+        and valid_tokens_1d is None
+        and row_off == 0
+        and h_sub == t_shard
+        and tm >= 128
+        and k_dim <= 8192
+        and n_dim <= 2560
+        and h_sub >= 1088
+        and h_sub % 128 == 64
+        and tm_eff < 192
+    ):
+        _c1wzc_divs = (1024, 896, 768, 640, 576, 512, 448, 384, 320, 256)
+        c_pad = _next_chunk_pad(h_sub, _c1wzc_divs)
+        pad_rows = c_pad - h_sub
+        ag_pad = jnp.pad(
+            ag_2d.reshape(tp_deg, h_sub, k_dim), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, k_dim)
+        cos_pad = jnp.pad(
+            cos_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, 128)
+        sin_pad = jnp.pad(
+            sin_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * c_pad, 128)
+        q_p, g_p, kv_p = pallas_a1_chunk_1way_zc(
+            ag_pad,
+            wqkvg_fp8,
+            wqkvg_scale_2d,
+            cos_pad,
+            sin_pad,
+            None,
+            valid_tokens_1d=None,
+            tp_deg=tp_deg,
+            t_shard=c_pad,
+            row_off=0,
+            h_q_local=h_q_local,
+            h_kv_local=h_kv_local,
+            rpa_layout=rpa_layout,
+            fold_q_scale=fold_q_scale,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            rope_mode=rope_mode,
+            tm=tm,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )
+        return (
+            q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub].reshape(tp_deg * h_sub, *q_cols),
+            g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub].reshape(tp_deg * h_sub, q_size),
+            kv_p.reshape(tp_deg, c_pad, *kv_cols)[:, :h_sub].reshape(tp_deg * h_sub, *kv_cols),
+        )
     has_skip = valid_tokens_1d is not None
 
     def _run(*args):
