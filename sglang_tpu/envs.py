@@ -56,6 +56,13 @@ class TpuEnvs:
     # freed while the launch worker still holds them as donated inputs. Same swap
     # decisions and pool contents; only when the old tensor objects die moves.
     SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP: a handback adds the
+    # tensors it swaps out to its pool's kept ones instead of dropping the kept
+    # ones, and the TPU spec worker drops every pool's kept tensors at the start
+    # of each batch, when none of its launches is in flight (at most 4 handbacks'
+    # worth per pool otherwise). Same swap decisions and pool contents; only when
+    # the old tensor objects die moves. Changes no program.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START = EnvBool(False)
     # Debug: once per direct_compile executable, log the bound inputs that are
     # views, non-contiguous or offset (name, shape, stride, offset, is-view): each
     # can cost an eager as_strided before the launch. Log only.

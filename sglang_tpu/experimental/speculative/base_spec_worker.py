@@ -84,7 +84,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu._logging import get_logger
-from sglang_tpu.compilation import host_input_mirror, slot_metadata
+from sglang_tpu.compilation import host_input_mirror, kv_handback, slot_metadata
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
@@ -352,6 +352,10 @@ class TpuSpecWorker(BaseSpecWorker):
     # SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE, decided in __init__: the fused
     # writer's simulated accept draws its lengths on device (sim_dev variants).
     _sim_accept_on_device = False
+    # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START (with
+    # DEFER_DROP), decided in __init__: forward_batch_generation drops the KV
+    # tensors earlier handbacks swapped out before its first launch.
+    _kv_release_at_batch_start = False
     # SGLANG_TPU_DSV41_STEP_START_ROWS, decided in __init__ by a worker that
     # implements _select_step_start_rows (TpuBlockSpecWorker). _step_start holds
     # the running step's StepStartRows (step / idle step), None outside one.
@@ -442,6 +446,10 @@ class TpuSpecWorker(BaseSpecWorker):
             dp_attention=self._dp_attention,
             linear_attn=self._target_has_linear_attn,
             lora=runner.lora_manager is not None,
+        )
+        self._kv_release_at_batch_start = bool(
+            tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START.get()
+            and tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP.get()
         )
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
@@ -1746,6 +1754,10 @@ class TpuSpecWorker(BaseSpecWorker):
         on_publish_verify: Callable[[torch.Tensor], None] | None = None,
     ) -> GenerationBatchResult:
         self._check_supported(batch=batch, pp_proxy_tensors=pp_proxy_tensors)
+        if self._kv_release_at_batch_start:
+            # Before this batch's launches; the last batch's left the launch worker
+            # ~1 ms ago at 6 rows. Correct at any time: only the cost moves.
+            kv_handback.release_held()
         if getattr(batch, "mixed_verify", None) is not None:
             # A mixed prefill + verify DP step (sglang.srt.speculative.mixed_verify);
             # checked first: its verify-only and idle ranks see is_extend_in_batch.

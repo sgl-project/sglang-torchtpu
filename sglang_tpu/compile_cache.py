@@ -108,6 +108,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
         # Boot check of which L2 verify megakernel segments engaged.
         "SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT",
+        # When the host drops swapped-out KV tensor objects.
+        "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START",
     }
 )
 

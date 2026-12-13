@@ -71,6 +71,15 @@ def _installed_for(pool) -> dict:
 # drops them instead, long after that launch was handed to the device.
 _DEFERRED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
+# SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START: a pool keeps at
+# most this many handbacks' swapped-out tensors when nothing calls
+# release_held(); past it the handback releases them itself (counted as late).
+# Arbitrary: one batch runs at most two handbacks per pool today.
+_MAX_HELD_HANDBACKS = 4
+
+# release_held(): [calls, tensors released, host ns].
+_HELD_RELEASES = [0, 0, 0]
+
 
 def release_deferred(pool=None) -> int:
     """Drop the swapped-out tensors kept for ``pool`` (every pool when None);
@@ -79,6 +88,27 @@ def release_deferred(pool=None) -> int:
         return len(_DEFERRED.pop(pool, ()))
     count = sum(len(tensors) for tensors in _DEFERRED.values())
     _DEFERRED.clear()
+    return count
+
+
+def release_held() -> int:
+    """SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START: drop every
+    pool's held swapped-out tensors; the caller runs it when none of this
+    process's launches is in flight. Timed and logged every _LOG_EVERY calls."""
+    start = time.perf_counter_ns()
+    count = release_deferred()
+    stats = _HELD_RELEASES
+    stats[0] += 1
+    stats[1] += count
+    stats[2] += time.perf_counter_ns() - start
+    if stats[0] == 1 or stats[0] % _LOG_EVERY == 0:
+        logger.info(
+            "[direct_compile] KV handback batch-start release calls=%d "
+            "released=%d release_us_per_call=%.1f",
+            stats[0],
+            stats[1],
+            stats[2] / 1e3 / stats[0],
+        )
     return count
 
 
@@ -171,7 +201,12 @@ class KVHandback:
     """
 
     def __init__(
-        self, pool, *, lean: bool | None = None, defer_drop: bool | None = None
+        self,
+        pool,
+        *,
+        lean: bool | None = None,
+        defer_drop: bool | None = None,
+        release_at_batch_start: bool | None = None,
     ) -> None:
         self.pool = pool
         from sglang_tpu.envs import envs as tpu_envs
@@ -179,14 +214,19 @@ class KVHandback:
         if lean is None:
             lean = tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.get()
         if defer_drop is None:
-            defer_drop = (
-                tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP.get()
-            )
+            defer_drop = tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP.get()
+        if release_at_batch_start is None:
+            release_at_batch_start = tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START.get()
         # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN: time the whole loop once and
         # keep plain weak references (a dead one only fails the identity check).
         self.lean = lean
         # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP (see _DEFERRED).
         self.defer_drop = defer_drop
+        # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START, with
+        # DEFER_DROP: keep adding to the pool's deferred tensors; release_held()
+        # drops them (up to _MAX_HELD_HANDBACKS handbacks' worth).
+        self.hold = defer_drop and release_at_batch_start
+        self.late_releases = 0
         # Host time dropping the previous handback's swapped-out tensors, and
         # how many were dropped (defer_drop only).
         self.release_ns = 0
@@ -225,7 +265,7 @@ class KVHandback:
             raise ValueError(
                 f"KV handback: {len(updates)} outputs for {len(state)} pool tensors"
             )
-        dropped = self._release_previous() if self.defer_drop else None
+        dropped = self._release_previous(len(updates)) if self.defer_drop else None
         if self.lean:
             self._handback_lean(state, updates, dropped)
             return
@@ -259,18 +299,25 @@ class KVHandback:
             start = time.perf_counter_ns()
             self.pool.set_state(state)
             self.set_state_ns += time.perf_counter_ns() - start
-            self._keep_dropped(dropped)
             if not self._after_swap_done:
                 self._after_swap_done = True
                 _after_first_swap(self.pool)
+        # After set_state; also without a swap, which may carry a held list.
+        self._keep_dropped(dropped)
         self._finish_call()
 
-    def _release_previous(self) -> list:
+    def _release_previous(self, count: int) -> list:
         """Drop what the last handback on this pool swapped out; returns the
-        list this call collects its own swapped-out tensors in."""
+        list this call collects its own swapped-out tensors in. When holding,
+        that is the pool's held list itself, unless it is full (late release)."""
         start = time.perf_counter_ns()
         previous = _DEFERRED.pop(self.pool, None)
+        if self.hold and (
+            previous is None or len(previous) < _MAX_HELD_HANDBACKS * count
+        ):
+            return [] if previous is None else previous
         if previous:
+            self.late_releases += self.hold
             self.released += len(previous)
             del previous
         self.release_ns += time.perf_counter_ns() - start
@@ -321,10 +368,10 @@ class KVHandback:
         if swap:
             self.pool.set_state(state)
             self.set_state_ns += time.perf_counter_ns() - middle
-            self._keep_dropped(dropped)
             if not self._after_swap_done:
                 self._after_swap_done = True
                 _after_first_swap(self.pool)
+        self._keep_dropped(dropped)
         self._finish_call()
 
     def _finish_call(self) -> None:
@@ -334,7 +381,7 @@ class KVHandback:
                 "[direct_compile] KV handback pool=%s calls=%d swapped=%d "
                 "copied=%d fast_checks=%d guard_us_per_call=%.1f "
                 "set_state_us_per_call=%.1f lean=%s defer_drop=%s released=%d "
-                "release_us_per_call=%.1f",
+                "release_us_per_call=%.1f hold=%s late_releases=%d",
                 type(self.pool).__name__,
                 self.calls,
                 self.swapped,
@@ -347,4 +394,6 @@ class KVHandback:
                 self.defer_drop,
                 self.released,
                 self.release_ns / 1e3 / self.calls,
+                self.hold,
+                self.late_releases,
             )
