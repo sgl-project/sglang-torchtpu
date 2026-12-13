@@ -162,7 +162,6 @@ class TestFlywheelGdnOp(CustomTestCase):
                     op(*args, **kwargs)
 
 
-
 class TestFlywheelKdaBackend(CustomTestCase):
     def test_factory_picks_the_backend_class(self):
         from unittest import mock
@@ -178,6 +177,7 @@ class TestFlywheelKdaBackend(CustomTestCase):
             runner = types.SimpleNamespace(decode_attention_backend_str=backend)
             with mock.patch.object(want, "__init__", return_value=None):
                 self.assertIs(type(create_tpu_kda_backend(runner)), want)
+
 
 if __name__ == "__main__":
     unittest.main()
