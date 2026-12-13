@@ -3368,9 +3368,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if (
             k_layers > 2
             and (kv_pack_dense2 or kv_pack_bd4)
-            and rows >= 64
             and (not has_sh_ful)
-            and (0 < pps_ful <= 8)
+            and (
+                (rows >= 64 and (0 < pps_ful <= 8))
+                or (world_size == 8 and kv_pack_dense2 and rows == 32 and (5 < pps_ful <= 8))
+            )
             and not (
                 ful_raw_toks_128
                 & {"batchfull", "nobatchfull", "w7auto", "w7auto2", "b1", "nobatch4", "streamdyn", "dyn2k"}
@@ -3524,7 +3526,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             False, mode_override=(f"{eff_mode_swa},s3" if eff_mode_swa else "s3")
         )
         plan_ful = _resolve_ful_plan(
-            False, mode_override=(f"{rpa_mode_str_ful},s3" if rpa_mode_str_ful else "s3")
+            False, mode_override=(f"{eff_mode_ful},s3" if eff_mode_ful else "s3")
         )
     elif world_size == 16 and 32 <= rows <= 64 and kv_pack_bd4:
         if (
@@ -3980,7 +3982,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and sh_grp_ful == 64
                 and pps_ful >= 200
                 and _cf_sh122.chunk_sz == 8192
-                and _cf_sh122.sh_sub_chunk == 1024
+                and _cf_sh122.sh_sub_chunk in (1024, 4096)
             ):
                 _sh_upd_122 = (16384, 2048, _cf_sh122.priv_group_size, _cf_sh122.priv_blk_pages, 3)
             elif (
@@ -4063,23 +4065,24 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and _cf_sh122.sh_sub_chunk == 2048
                 and _pg_cur_127 == 2
                 and _pbp_cur_127 == 16
-                and _cf_sh122.num_slots == 3
+                and _cf_sh122.num_slots >= 5
             ):
-                # Wave-128 (STRICT 0-ULP): TP=8 2-scope B=128 BF64/SH64 s=3->4 (-137..-175us, -14..-15KB).
+                # Wave-128 (STRICT 0-ULP): TP=8 2-scope B=128 BF64/SH64 s=5->4 (20M->16M unlocks outer_2s_l2:
+                # -137..-175us, -14..-15KB).
                 _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 4)
             elif (
                 (not use_3scope)
                 and rows == 64
                 and sh_grp_ful == 64
                 and _is_shfp8_122
-                and _allow_sh_c16k_125
-                and _cf_sh122.chunk_sz == 4096
+                and _cf_sh122.chunk_sz == 8192
                 and _cf_sh122.sh_sub_chunk == 2048
                 and _pg_cur_127 == 2
                 and _pbp_cur_127 == 16
-                and _cf_sh122.num_slots == 3
+                and _cf_sh122.num_slots >= 5
             ):
-                # Wave-128 (STRICT 0-ULP): TP=8 2-scope B=64 SH64 c=4096->8192 s=3->4 (-126.5us, -10KB).
+                # Wave-128 (STRICT 0-ULP): TP=8 2-scope B=64 SH64 c=8192 s=5->4 (20M->16M unlocks outer_2s_l2:
+                # -126.5us, -10KB).
                 _sh_upd_122 = (8192, 2048, _pg_cur_127, _pbp_cur_127, 4)
         if _sh_upd_122 is not None:
             _c_sh, _sub_sh, _pg_sh, _pbp_sh, _s_sh = _sh_upd_122
@@ -4263,11 +4266,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     hoist_2s_en = bool(
         (not use_3scope)
         and (not st["interpret_mode"])
-        and world_size == 8
-        and kv_pack_dense2
-        and sh_grp_swa == 0
-        and sh_grp_ful == 0
-        and pps_ful > 5
+        and (
+            (world_size == 8 and kv_pack_dense2 and sh_grp_swa == 0 and sh_grp_ful == 0 and pps_ful > 5)
+            or (
+                world_size == 16
+                and kv_pack_bd4
+                and rows == 64
+                and sh_grp_ful == 64
+                and bool(plan_ful["cfg"].shared_fp8_qkpv)
+                and pps_ful >= 200
+            )
+        )
     )
     eff_rope_swa = bool(has_rope_any) if swa_has_rope is None else bool(swa_has_rope)
     eff_rope_ful = bool(has_rope_any) if ful_has_rope is None else bool(ful_has_rope)
@@ -4405,7 +4414,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (sh_grp_ful == 0)
             and split_b2_rpad_ful
             and (not split_b2_rpad_swa)
-            and (pps_ful < 64)
+            and ((pps_ful < 64) or (pps_ful >= 400))
             and (w_pre_stack.dtype == w_qkv_stack.dtype)
         )
         if promote_tp8_b3_hoist:
