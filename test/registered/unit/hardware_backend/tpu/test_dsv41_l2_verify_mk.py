@@ -1079,8 +1079,7 @@ class TestIndexPlan(_Isolated):
 
     def test_engram_exit_takes_14_only_with_the_flag_and_the_kernel(self):
         """ENGRAM_EXIT: 8-13 > 14 joins the exits, but only for the segment
-        kernel (the stub has no Engram gate) and without image tokens (the kernel
-        has no image-token mask); otherwise 14 stays refused, logged."""
+        kernel (the stub has no Engram gate); otherwise 14 stays refused, logged."""
         model = self._model()
         model.layers[14].engram = SimpleNamespace(
             image_token_id=None, q_weight=torch.ones(4, 5120)
@@ -1091,20 +1090,46 @@ class TestIndexPlan(_Isolated):
         on = l2.resolve_index(model, msgspec.structs.replace(base, engram_exit=True))
         self.assertEqual(dict(on.exits)[(8, 13)], 14)
         self.assertEqual(set(on.exits) - set(off.exits), {((8, 13), 14)})
-        for why, change in (
-            ("engram_kernel=stub", lambda: msgspec.structs.replace(base, kernel="stub")),
-            ("engram_image_tokens", None),
-        ):
-            plan = msgspec.structs.replace(change() if change else base, engram_exit=True)
-            if change is None:
-                model.layers[14].engram.image_token_id = 7
-            with self.assertLogs(l2.logger, logging.INFO) as logs:
-                refused = l2.resolve_index(model, plan)
-            self.assertNotIn(14, dict(refused.exits).values())
-            self.assertTrue(
-                any(f"segment=8-13 exit=14 used=False why={why}" in m for m in logs.output),
-                logs.output,
-            )
+        plan = msgspec.structs.replace(base, kernel="stub", engram_exit=True)
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            refused = l2.resolve_index(model, plan)
+        self.assertNotIn(14, dict(refused.exits).values())
+        self.assertTrue(
+            any("segment=8-13 exit=14 used=False why=engram_kernel=stub" in m for m in logs.output),
+            logs.output,
+        )
+
+    def test_engram_exit_follows_the_boot_not_the_load_time_image_token(self):
+        """T-326: DSv4.1-Flash's config has vision layers, so at load (when the
+        plan is built) layer 14's Engram holds image_token_id, which a text-only
+        boot's attention backend clears at its init, before any forward. A
+        text-only boot takes 8-13 > 14 (after the clear the model's gate runs
+        unmasked, as the kernel's); a multimodal boot keeps 14 refused."""
+        from sglang_tpu.models.deepseek_v41.attention_backend import DSV41TPUAttnBackend
+
+        model = self._model()
+        model.config = SimpleNamespace(vision_n_layers=2)
+        model.layers[1].engram = SimpleNamespace(image_token_id=7)
+        engram = SimpleNamespace(image_token_id=7, q_weight=torch.ones(4, 5120))
+        model.layers[14].engram = engram
+        plan = msgspec.structs.replace(
+            _index_plan("split"), kernel=l2._KERNEL, engram_exit=True
+        )
+        for multimodal in (False, True):
+            with self.subTest(multimodal=multimodal):
+                engram.image_token_id = 7
+                boot = SimpleNamespace(is_multimodal=multimodal)
+                with mock.patch(
+                    "sglang.srt.runtime_context.process_model_config", return_value=boot
+                ), self.assertLogs(l2.logger, logging.INFO) as logs:
+                    resolved = l2.resolve_index(model, plan)
+                    l2.logger.info("end of resolve_index")  # assertLogs needs one record
+                refusal = "segment=8-13 exit=14 used=False why=engram_image_tokens"
+                self.assertEqual(any(refusal in m for m in logs.output), multimodal)
+                self.assertEqual(dict(resolved.exits).get((8, 13)), None if multimodal else 14)
+                runner = SimpleNamespace(model=SimpleNamespace(model=model), model_config=boot)
+                DSV41TPUAttnBackend._drop_text_only_image_mask(runner)
+                self.assertEqual(engram.image_token_id, 7 if multimodal else None)
 
     def test_an_index_layer_the_kernel_cannot_run_keeps_its_plain_run(self):
         model = self._model()
@@ -1867,7 +1892,7 @@ class TestHookFlow(_Isolated):
         self.assertEqual(stopped.op.calls[0][4], l2._NO_EXIT)
         stopped.closed.assert_called_once()
 
-    def _engram_exit_drive(self, rows, engram_block=None):
+    def _engram_exit_drive(self, rows, engram_block=None, image_token_id=None):
         """8-13 > 14 (INDEX=split, ENGRAM_EXIT) over layers 8..14 at ``rows``
         verify rows: layer 14 has Engram, whose wkv returns this rank's TP8 split
         slice; 14-19 is not in the plan, so layer 14 runs the original."""
@@ -1883,7 +1908,7 @@ class TestHookFlow(_Isolated):
         kv_slice = torch.rand(rows, 5 * 640).bfloat16()
         looked_up = []
         engram = SimpleNamespace(
-            layer_hash_index=2, eps=1e-6, clamp_value=1e-6, image_token_id=None,
+            layer_hash_index=2, eps=1e-6, clamp_value=1e-6, image_token_id=image_token_id,
             q_weight=torch.full((4, 5120), 2.0), k_weight=torch.full((4, 5120), 3.0),
             embed_rows=lambda ids, fb, cp: looked_up.append((ids, fb, cp)) or torch.ones(rows, 3, 8),
             wkv=lambda x: (kv_slice, None),
@@ -1959,6 +1984,24 @@ class TestHookFlow(_Isolated):
             self._engram_exit_drive(
                 6, engram_block=lambda state: state.with_residual(state.residual + 0)
             )
+
+    def test_engram_exit_closes_before_14_while_the_gate_masks_image_tokens(self):
+        """The plan takes 8-13 > 14 at load for a text-only boot, whose attention
+        backend clears layer 14's image_token_id before any forward. A verify
+        that still finds it set must not gate in the call (the kernel's gate
+        would gate image rows the model leaves ungated): the call closes before
+        14, logged, and the loop's Engram runs."""
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            e = self._engram_exit_drive(6, image_token_id=7)
+        self.assertEqual(e.run.op.calls[0][4], l2._NO_EXIT)
+        self.assertEqual(len(e.run.op.calls[0][3]), 7)  # no exit or Engram operands
+        self.assertEqual(e.looked_up, [])
+        e.run.closed.assert_called_once()
+        e.loop_engram.assert_called_once()
+        self.assertTrue(
+            any("segment=8-13 exit=14 rows=6 used=False why=engram_image_tokens" in m for m in logs.output),
+            logs.output,
+        )
 
     def test_engram_exit_keeps_r4s_path_above_12_rows(self):
         """18 / 24 rows: the kernel's Engram kv tile holds 12 rows, so the call

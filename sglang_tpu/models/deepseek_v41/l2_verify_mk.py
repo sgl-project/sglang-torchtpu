@@ -1506,11 +1506,21 @@ def _engram_exit_reason(plan: Plan, layer) -> Optional[str]:
     engram = layer.engram
     if plan.kernel != _KERNEL:
         return f"engram_kernel={plan.kernel}"  # the stub has no exit_engram
-    if engram.image_token_id is not None:
+    if engram.image_token_id is not None and _serves_images():
         return "engram_image_tokens"  # the kernel has no image-token mask
     if tuple(engram.q_weight.shape) != (prog.MULT, prog.HIDDEN):
         return f"engram_shape={tuple(engram.q_weight.shape)}"
     return None
+
+
+def _serves_images() -> bool:
+    """Whether this boot serves multimodal prompts. The plan is built at load, while
+    a V4.1 vision checkpoint's Engram layers still hold image_token_id; on a
+    text-only boot DSV41TPUAttnBackend._drop_text_only_image_mask clears it at
+    the backend's init, before any forward, so every Engram gate runs unmasked."""
+    from sglang.srt.runtime_context import process_model_config
+
+    return bool(process_model_config().is_multimodal)
 
 
 def _engram_exit_operands(
@@ -1524,7 +1534,11 @@ def _engram_exit_operands(
     engram = model.layers[exit_layer].engram
     stashed = _HASH_IDS[0] if _HASH_IDS else None
     why = None
-    if stashed is None or stashed[0] is not forward_batch:
+    if engram.image_token_id is not None:
+        # The plan took the exit for a text-only boot (_serves_images), but the
+        # model's gate still masks image tokens and the kernel's has no mask.
+        why = "engram_image_tokens"
+    elif stashed is None or stashed[0] is not forward_batch:
         why = "engram_no_hash_ids"
     elif stashed[1].shape[0] != rows:
         why = f"engram_hash_rows={stashed[1].shape[0]}"
