@@ -4048,8 +4048,8 @@ def _stationary_q_v2_process(
 
         def _pair_col_bf16(a0, a1, l0, l1):
             if use_sub8_l:
-                l0 = jnp.broadcast_to(jnp.sum(l0, axis=0, keepdims=True), (8, tq_sz))
-                l1 = jnp.broadcast_to(jnp.sum(l1, axis=0, keepdims=True), (8, tq_sz))
+                l0 = jnp.sum(l0, axis=0, keepdims=True)
+                l1 = jnp.sum(l1, axis=0, keepdims=True)
             inv_l0 = jnp.where(
                 l0 > 0.0,
                 pltpu.reciprocal(l0, approx=True) * v_scale_val,
@@ -4060,20 +4060,23 @@ def _stationary_q_v2_process(
                 pltpu.reciprocal(l1, approx=True) * v_scale_val,
                 0.0,
             )
+            if use_sub8_l:
+                inv_l0 = jnp.broadcast_to(inv_l0, (8, tq_sz))
+                inv_l1 = jnp.broadcast_to(inv_l1, (8, tq_sz))
             if use_a3_out_norm:
                 o0_8 = a0.reshape(8, 8, tq_sz) * inv_l0[None, :, :]
                 o1_8 = a1.reshape(8, 8, tq_sz) * inv_l1[None, :, :]
-                ss0 = jnp.broadcast_to(
-                    jnp.sum(jnp.sum(o0_8 * o0_8, axis=0), axis=0, keepdims=True),
-                    (8, tq_sz),
-                )
-                ss1 = jnp.broadcast_to(
-                    jnp.sum(jnp.sum(o1_8 * o1_8, axis=0), axis=0, keepdims=True),
-                    (8, tq_sz),
-                )
+                ss0 = jnp.sum(jnp.sum(o0_8 * o0_8, axis=0), axis=0, keepdims=True)
+                ss1 = jnp.sum(jnp.sum(o1_8 * o1_8, axis=0), axis=0, keepdims=True)
                 sc_mult = float(a3_out_fp8_mult) if use_a3_out_fp8 else 1.0
-                sc0 = lax.rsqrt(ss0 * (1.0 / 64.0) + float(a3_out_norm_eps)) * sc_mult
-                sc1 = lax.rsqrt(ss1 * (1.0 / 64.0) + float(a3_out_norm_eps)) * sc_mult
+                sc0 = jnp.broadcast_to(
+                    lax.rsqrt(ss0 * (1.0 / 64.0) + float(a3_out_norm_eps)) * sc_mult,
+                    (8, tq_sz),
+                )
+                sc1 = jnp.broadcast_to(
+                    lax.rsqrt(ss1 * (1.0 / 64.0) + float(a3_out_norm_eps)) * sc_mult,
+                    (8, tq_sz),
+                )
                 o0_f = (o0_8 * sc0[None, :, :]).reshape(64, tq_sz)
                 o1_f = (o1_8 * sc1[None, :, :]).reshape(64, tq_sz)
                 if use_a3_out_fp8:
