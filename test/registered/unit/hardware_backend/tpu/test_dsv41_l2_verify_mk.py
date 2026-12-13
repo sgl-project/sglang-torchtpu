@@ -3209,6 +3209,39 @@ class TestSegmentNumerics(CustomTestCase):
             self.assertEqual(case["pool_rest_changed"][name], 0.0, name)
         return case
 
+    def test_engram_exit_matches_the_tp8_split_gate(self):
+        """ENGRAM_EXIT at 12 rows (8-13 > 14, r4 knobs): the serving wiring (the
+        hook's lookup and TP8 split wkv slice, the program's gather, the kernel's
+        gate in the exit K-9) against serving's TP8 split gate on the same folded
+        residual: identical on every rank, within the split gate's own tolerance
+        vs the stock gate (1e-2 of the largest value). Measured: 1 of 245,760
+        elements 1 bf16 ulp apart (the gate's f32 sums run in another order)."""
+        root = Path(prog.__file__).resolve().parents[3]
+        env = dict(os.environ, PYTHONPATH=f"{root / 'python'}{os.pathsep}{root}")
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+            "mk_stage_par=1"
+        )
+        args = dict(
+            engram_exit=True, segment=[8, 9, 10, 11, 12, 13], index="split", exit=14,
+            rows=12, knobs=knobs,
+        )  # fmt: skip
+        proc = subprocess.run(
+            [sys.executable, str(_NUMERICS), __import__("json").dumps(args)],
+            capture_output=True, text=True, env=env, timeout=1800,
+        )  # fmt: skip
+        self.assertEqual(proc.returncode, 0, proc.stderr[-4000:])
+        r = __import__("json").loads(proc.stdout.split("RESULTS", 1)[1])
+        (tag, exit_engram), *_ = r["statics"]
+        self.assertTrue(tag.endswith("_pre14_eg8"), tag)
+        self.assertEqual(exit_engram, [1e-6, 1e-6, 8])
+        self.assertEqual(r["engram_done"], [[14, False]])  # set for the loop's skip
+        self.assertEqual(r["rank_spread"], 0.0)
+        self.assertGreater(r["moved"], r["of"] // 4)  # the gate moved the residual
+        self.assertLessEqual(r["max_abs"], 1e-2 * r["scale"], r)
+        self.assertLessEqual(r["max_ulp"], 1, r)
+
     def _assert_close(self, outputs, what, residual_entry=True, first=21):
         for key, stats in outputs.items():
             name = "kv" if key.startswith("kv") else key
