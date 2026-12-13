@@ -697,10 +697,12 @@ def _kn_chip_sharded_impl(
         outer_b1_tp8_mate = next(it)
     else:
         outer_b1_tp8_send = outer_b1_tp8_mate = None
-    if outer_b1_nobar_2s and (not sharded_moe_in) and (world_size == 16):
+    if outer_b1_nobar_2s and ((world_size == 8) or (not sharded_moe_in)):
         sems["c1c_send"] = next(it)
         sems["c1c_recv"] = next(it)
-    if outer_b1_nobar_2s and (r_pair == 8):
+    _need_2s_mate = outer_b1_nobar_2s and (world_size == 8) and (defer_b2_weights or split_b2_rpad_any)
+    outer_b1_2s_mate = next(it) if _need_2s_mate else None
+    if outer_b1_nobar_2s and ((r_pair == 8) or ((world_size == 8) and (defer_b2_weights or split_b2_rpad_any))):
         outer_b1_2s_rs = (next(it), next(it), next(it), next(it))
     else:
         outer_b1_2s_rs = None
@@ -860,7 +862,9 @@ def _kn_chip_sharded_impl(
                     wo_buf = _alias_wo_buf(
                         msc["w1_buf"], msc["w2_buf"], w_mode=msc["w_mode"], o_in=o_in, half=half
                     )
-                if outer_b1_nobar_2s and (not interpret_mode):
+                if outer_b1_2s_mate is not None:
+                    mate_recv_s1 = outer_b1_2s_mate
+                elif outer_b1_nobar_2s and (not interpret_mode):
                     # Wave-133: outer w1_buf[1][128:128+rows] is dead after B2(li-1).w_post (< in_ag)
                     # and disjoint from rs1/rs2 in w1_buf[1][0:96], allowing 0-barrier 2-scope B1.
                     mate_recv_s1 = (
@@ -5414,14 +5418,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and getattr(sp, "dtype", None) == jnp.uint32
             for sp in st["step_c_outer_scratch"][: st["step_c_n_moe_outer"]]
         )
-        outer_b1_nobar_2s = bool(
-            (world_size == 16)
-            and (not st["interpret_mode"])
-            and (not is_tp2_wo_kn)
-            and (rows in (64, 128))
-            and (st["hidden"] == 8192)
-            and _has_w1_8m_2s
-        )
+        outer_b1_nobar_2s = False
         alias_b1_tp8_in_w2 = False
         alias_b3_rs2_b_unused = False
         alias_b3_pre_my_in_w1 = False
@@ -5547,24 +5544,53 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 *kn_extra_outer,
                 *(b2_ni_shape if outer_2s_l2 else ()),
             )
+        outer_b1_nobar_2s = bool(
+            (world_size in (8, 16))
+            and (not st["interpret_mode"])
+            and (not is_tp2_wo_kn)
+            and (
+                (world_size == 16 and rows in (64, 128) and _has_w1_8m_2s)
+                or (
+                    world_size == 8
+                    and rows == 64
+                    and eff_defer_b2
+                    and (not split_2s)
+                )
+            )
+            and (st["hidden"] == 8192)
+        )
 
-    if outer_b1_nobar_2s and (not st["sharded_moe_in"]) and (world_size == 16):
+    if outer_b1_nobar_2s and ((not st["sharded_moe_in"]) or (world_size == 8)):
         outer_scratch = (
             *outer_scratch,
             pltpu.SemaphoreType.DMA((1,)),
             pltpu.SemaphoreType.DMA((1,)),
         )
-    if outer_b1_nobar_2s and (st["r_pair"] == 8):
-        # Wave-133: at r_pair==8 (TP=16 B=64), _can_alias_scope1_rs_in_w1 is False, so keep
-        # rs1_a/b, rs2_a/b in dedicated outer VMEM (512 KB) to prevent 1-shot RS from racing Scope-2 RPAd.
+    if outer_b1_nobar_2s and (eff_defer_b2 or split_2s) and (world_size == 8):
+        outer_scratch = (
+            *outer_scratch,
+            vmem((rows, st["hidden"] // 2), jnp.bfloat16),
+        )
+    if outer_b1_nobar_2s and ((st["r_pair"] == 8) or ((world_size == 8) and eff_defer_b2)):
         _h_rs = st["hidden"] // 2
-        outer_scratch = (
-            *outer_scratch,
-            vmem((32, _h_rs), jnp.bfloat16),
-            vmem((16, _h_rs), jnp.bfloat16),
-            vmem((8, _h_rs), jnp.bfloat16),
-            vmem((8, _h_rs), jnp.bfloat16),
-        )
+        if st["r_pair"] == 8:
+            outer_scratch = (
+                *outer_scratch,
+                vmem((32, _h_rs), jnp.bfloat16),
+                vmem((16, _h_rs), jnp.bfloat16),
+                vmem((8, _h_rs), jnp.bfloat16),
+                vmem((8, _h_rs), jnp.bfloat16),
+            )
+        else:
+            _rp_rs = st["r_pair"]
+            _q_rs = _h_rs // 2
+            outer_scratch = (
+                *outer_scratch,
+                vmem((2 * _rp_rs, _q_rs), jnp.bfloat16),
+                vmem((2 * _rp_rs, _q_rs), jnp.bfloat16),
+                vmem((_rp_rs, _q_rs), jnp.bfloat16),
+                vmem((_rp_rs, _q_rs), jnp.bfloat16),
+            )
     num_rep = st["num_replicas"]
     has_spec = spec_home_slot_stack is not None
     has_fp = free_params_stack is not None
