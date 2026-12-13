@@ -3226,7 +3226,7 @@ def fp8_lm_head_distributed_topk_jax(
                     ((not fp8_act) and 64 < x.shape[0] <= 128 and w8k.shape[1] >= 2048)
                     or (
                         fp8_act
-                        and (128 < x.shape[0] <= 256 or (x.shape[0] > 384 and local_width >= 20480))
+                        and (128 < x.shape[0] <= 256 or (x.shape[0] >= 256 and local_width >= 20480))
                         and w8k.shape[1] >= 2048
                     )
                 )
