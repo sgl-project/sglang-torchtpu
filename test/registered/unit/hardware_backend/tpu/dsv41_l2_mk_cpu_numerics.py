@@ -6,7 +6,9 @@ through the integration's custom op on 8 interpreted CPU devices.
 ``{"segment": [21, 22, 23], "rows": 12, "pad_requests": 0,
    "runs": [[name, kernel, entry, tables], ...]}`` (kernel "stub" or
 "l2_mk_segment", entry "residual" or "pending_y", tables null or "reversed";
+an optional fifth item: that run's own knobs string;
 optional "knobs": the kernel's SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS string,
+"ref": the run the others are compared with (default "stub"),
 "captured": the DSpark capture layers, whose loop reads come back as cap<layer>,
 "index": "split" with the segment led by its index layer (entry "attention": its
 q, its qb on each rank in XLA, and kv go in as the hook's _index_entry hands
@@ -651,10 +653,10 @@ def make_plan(kind, knobs=""):
     )
 
 
-def run(kind, t, models, s, seam, entry="residual", tables=None):
+def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None):
     """One verify through l2_verify_mk.forward_layer over the segment's layers with `kind` as the kernel."""
     updated, n_post, n_comb, normed, n_pre, q_lora, kv = seam
-    plan = make_plan(kind, ARGS.get("knobs", ""))
+    plan = make_plan(kind, ARGS.get("knobs", "") if knobs is None else knobs)
     for table in (l2._STATICS, l2._STAND_INS):
         table.clear()
     l2._PLAN[:] = [plan]
@@ -831,12 +833,15 @@ def main():
         seam = boundary(s, models[0].layers[SEGMENT[0]])
         case = {}
         timings = {}
-        for name, kind, entry, tables in ARGS["runs"]:
+        for name, kind, entry, tables, *knobs in ARGS["runs"]:
             t1 = time.time()
             reverse = reversed_layers if tables == "reversed" else None
             # Interpret mode keeps every run's device memory otherwise.
             pltpu.reset_tpu_interpret_mode_state()
-            case[name] = run(kind, t, models, s, seam, entry=entry, tables=reverse)
+            case[name] = run(
+                kind, t, models, s, seam, entry=entry, tables=reverse,
+                knobs=knobs[0] if knobs else None,
+            )  # fmt: skip
             timings[name] = round(time.time() - t1, 1)
             gc.collect()
         report = {"seconds": timings, "rank_spread": {}, "pool_rest_changed": {}}
@@ -849,9 +854,10 @@ def main():
             report["pool_rest_changed"][name] = max(
                 v for k, v in out.items() if k.endswith("_changed")
             )
-        ref = case["stub"]
+        ref_name = ARGS.get("ref", "stub")
+        ref = case[ref_name]
         for name, out in case.items():
-            if name == "stub":
+            if name == ref_name:
                 continue
             report[name] = {}
             for k, r in ref.items():

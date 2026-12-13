@@ -171,7 +171,7 @@ EXPERT_TABLES = ("w1", "w2", "s1", "s2")
 DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
                    mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
                    mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0,
-                   mk_stage_par=0)  # fmt: skip
+                   mk_stage_par=0, mk_trow_in=0)  # fmt: skip
 SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
 DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
 WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
@@ -664,6 +664,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError(f"mk_stage_par {stage_par}: 0 or 1")
     if bool(stage_par) != bool(d.get("stage_par")):
         raise ValueError("mk_stage_par: dims() must carry stage_par (build_call sets it) for the staging buffers")
+    # mk_trow_in (SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS): 1 the entry rows (q_in / qlr_in / kv_in) come in at T rows
+    # and mscale as [T * 4, 128] (row r's 512 scales at rows 4r..4r+3, the gather's flat order), so XLA runs no pad
+    # per call; the kernel zeroes the padding rows itself. Same values in every scratch row: bit-identical to 0.
+    trow = int(cfg.get("mk_trow_in", 0) or 0)
+    if trow not in (0, 1):
+        raise ValueError(f"mk_trow_in {trow}: 0 or 1")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
     ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")))
@@ -980,6 +986,21 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             for j in range(dst.shape[0]):
                 dst[j, rows, :] = v[:, j * LANE : (j + 1) * LANE]
 
+        def entry_rows(dst, src):
+            """dst [g, n] = src [g, n], or src [t, n] (mk_trow_in) and dst's rows >= t zero, as XLA's pad left them."""
+            n = src.shape[0]
+            if n == dst.shape[0]:
+                dst[...] = src[...]
+                return
+            dst[pl.ds(0, n), :] = src[...]
+            dst[pl.ds(n, dst.shape[0] - n), :] = jnp.zeros((dst.shape[0] - n, dst.shape[1]), dst.dtype)
+
+        def main_scales(row):
+            """[1, 512] f32 record scales of query row `row`: one mscale row, or four [., 128] rows with mk_trow_in."""
+            if not trow:
+                return R["mscale"][pl.ds(row, 1), :]
+            return jnp.concatenate([R["mscale"][pl.ds(row * 4 + j, 1), :] for j in range(MAX_SELECTED // LANE)], axis=1)
+
         def heads_store(dst, h, v):
             """dst[8t + h] = v[t] for t < g (token-major [g * 8, 512] rows of a lane-blocked ref)."""
             if strided:
@@ -1046,12 +1067,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             if not stage_par and i + 2 < len(stage_in):
                 stage_in[i + 2].start()
         if enter_residual:  # the first layer's K-9 ran outside: its q_lora / kv rows are inputs (rows >= t zero)
-            R["qlr"][...] = R["qlr_in"][...]
-            R["kvr"][...] = R["kv_in"][...]
+            entry_rows(R["qlr"], R["qlr_in"])
+            entry_rows(R["kvr"], R["kv_in"])
         elif enter_attention:  # its qb too: the RoPE'd bf16 q (row 8t + h, rows >= 8t zero) into q3 as qb leaves it
+            q_rows = pl.ds(0, R["q_in"].shape[0])  # g * 8, or t * 8 with mk_trow_in (q3's rows past it zeroed above)
             for j in range(HEAD_DIM // LANE):
-                R["q3"][j] = R["q_in"][:, pl.ds(j * LANE, LANE)].astype(f32)
-            R["kvr"][...] = R["kv_in"][...]
+                R["q3"][j, q_rows, :] = R["q_in"][:, pl.ds(j * LANE, LANE)].astype(f32)
+            entry_rows(R["kvr"], R["kv_in"])
         else:
             compute_rmix()  # layer 0's K-9
 
@@ -1339,7 +1361,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     dec = dec_ref[...]
                     s_m = jax.lax.dot_general(q_i, dec, (((1,), (1,)), ((), ())), preferred_element_type=f32)
                     s_m = s_m[:HEADS_LOCAL]
-                    kv_scales = R["mscale"][pl.ds(row, 1), :]
+                    kv_scales = main_scales(row)
                     if have_counts:
                         count = sc("cnt", row)
                     else:
@@ -2145,7 +2167,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{_ENTER_SUFFIX[enter]}"
               + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")
               + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")
-              + ("_sp" if stage_par else "") + ("_eg" if exit_engram else "")),
+              + ("_sp" if stage_par else "") + ("_eg" if exit_engram else "")
+              + ("_tr" if int(cfg.get("mk_trow_in", 0) or 0) else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2158,15 +2181,17 @@ class StepOperands(NamedTuple):
     scal: jax.Array  # [n] i32 SMEM: positions, starts, swa_meta, counts, live rows (_scalar_layout)
     cos_sin: jax.Array  # [g, 64] f32 RoPE rows of the positions (rows >= T: position 0)
     inv_rope: jax.Array  # [g, 2, 128] f32
-    mscale: jax.Array  # [g, 512] f32 main record scales (rows >= T zero)
+    mscale: jax.Array  # [g, 512] f32 main record scales (rows >= T zero); trow: [T * 4, 128], no padding rows
     rbias: jax.Array  # [T, 384] f32 router choice bias (zero in serving)
     counts_given: bool  # static: main_counts given (else derived per layer kind)
     swa_cols: int  # static: C, the SWA page-table columns of swa_meta
 
 
 def prepare_step(positions, rope_table, inv_rope, starts, swa_meta, main_scales, main_counts, *, route_bias=None,
-                 n_live=None) -> StepOperands:  # fmt: skip
-    """The per-step operands of segment_call (see its docstring for each input), prepared once for every call."""
+                 n_live=None, trow=False) -> StepOperands:  # fmt: skip
+    """The per-step operands of segment_call (see its docstring for each input), prepared once for every call.
+    trow (the calls' mk_trow_in): mscale is main_scales' row-major [T * 4, 128] view, which XLA folds into the
+    gather's own flat-to-[T, 512] reshape instead of padding it to g rows."""
     from sglang_tpu.dsv4.rope import cos_sin_rows
 
     t = positions.shape[0]
@@ -2182,7 +2207,8 @@ def prepare_step(positions, rope_table, inv_rope, starts, swa_meta, main_scales,
         scal=scal,
         cos_sin=cos_sin_rows(rope_table, jnp.pad(positions.astype(i32), pad)).astype(jnp.float32),
         inv_rope=jnp.pad(inv_rope.astype(jnp.float32), (*pad, (0, 0), (0, 0))),
-        mscale=jnp.pad(main_scales.astype(jnp.float32), (*pad, (0, 0))),
+        mscale=(main_scales.astype(jnp.float32).reshape(t * (MAX_SELECTED // LANE), LANE) if trow
+                else jnp.pad(main_scales.astype(jnp.float32), (*pad, (0, 0)))),  # fmt: skip
         rbias=jnp.zeros((t, EXPERTS), jnp.float32) if route_bias is None else route_bias.astype(jnp.float32),
         counts_given=main_counts is not None,
         swa_cols=swa_meta.shape[1] - 2,
@@ -2349,7 +2375,9 @@ def segment_call(
                    (0 default; bitmask 1: K-9's gates written under the o-proj RS round, 2: K-10's under the first
                    slabs), mk_att_pipe (0 default; 1: two record-decode buffers, the tile's record waits hoisted),
                    mk_no_bounds (0 default; 1: DMA bounds checks off, HBM operands pinned), mk_stage_par (0 default;
-                   1: a staging buffer per stream, every stage-in / write-back copy in flight at once); also bit-exact.
+                   1: a staging buffer per stream, every stage-in / write-back copy in flight at once), mk_trow_in (0
+                   default; 1: q / q_lora / kv enter at T rows and step.mscale is [T * 4, 128], no XLA pads per call;
+                   needs step from prepare_step(trow=True)); also bit-exact.
       capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
                    [T, n * 5120] bf16, capture_layers[k] at lanes k * 5120): the 4-stream mean of the layer's
                    attention-input residual (after its K-9),
@@ -2365,11 +2393,15 @@ def segment_call(
     t = residual.shape[0]
     n_layers = len(layers)
     nt = t // ROWS_PER_REQUEST
+    trow = bool(int({**DEFAULT_CFG, **(cfg or {})}["mk_trow_in"] or 0))
     if step is None:
         if starts.shape != (nt + 1,) or swa_meta.shape[0] != nt:
             raise ValueError(f"segment megakernel: {t} rows need {nt} six-row requests, got starts {starts.shape}")
         step = prepare_step(positions, rope_table, inv_rope, starts, swa_meta, main_scales, main_counts,
-                            route_bias=route_bias, n_live=n_live)  # fmt: skip
+                            route_bias=route_bias, n_live=n_live, trow=trow)  # fmt: skip
+    if trow != (step.mscale.shape == (t * (MAX_SELECTED // LANE), LANE)):
+        raise ValueError(f"mk_trow_in {int(trow)}: prepare_step(trow={trow}) makes the step's mscale, got "
+                         f"{step.mscale.shape}")  # fmt: skip
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     if (enter == "residual") != (q_lora is not None) or (enter == "attention") != (q is not None) or (
@@ -2406,11 +2438,14 @@ def segment_call(
     def padded(x, rows=g):
         return jnp.pad(x.astype(jnp.bfloat16), ((0, rows - x.shape[0]), (0, 0)))
 
+    def entry(x, rows=g):  # mk_trow_in: the kernel zeroes the padding rows (entry_rows), no XLA pad per call
+        return x.astype(jnp.bfloat16) if trow else padded(x, rows)
+
     first = {
         "pending_y": lambda: dict(y_in=y),
-        "residual": lambda: dict(qlr_in=padded(q_lora), kv_in=padded(kv)),
+        "residual": lambda: dict(qlr_in=entry(q_lora), kv_in=entry(kv)),
         # row 8t + h of q3; padding tokens' rows zero
-        "attention": lambda: dict(q_in=padded(q.reshape(t * HEADS_LOCAL, HEAD_DIM), g * HEADS_LOCAL), kv_in=padded(kv)),
+        "attention": lambda: dict(q_in=entry(q.reshape(t * HEADS_LOCAL, HEAD_DIM), g * HEADS_LOCAL), kv_in=entry(kv)),
     }[enter]()
     last = {} if exit_layer is None else {f"{name}{n_layers}": exit_layer[name] for name in EXIT_BIG}
     if exit_engram is not None:

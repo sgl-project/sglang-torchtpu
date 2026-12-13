@@ -338,8 +338,10 @@ def parse_writer(value: Optional[str]) -> str:
 # (v7), mk_entry_prefetch (v9); OPT-56's mk_gates_late (V-325, bitmask: 1 K-9,
 # 2 K-10), mk_att_pipe (V-327) and mk_no_bounds (V-328, Mosaic DMA bounds
 # checks off on HBM-pinned operands); mk_stage_par (V-323, a staging buffer
-# per entry / exit stream). Each moves DMA issue points, gate writes or the
-# dedup's vector form only: bit-identical outputs to the knob off.
+# per entry / exit stream); mk_trow_in (the entry rows and record scales at T
+# rows, no XLA pads; SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS adds it to every call).
+# Each moves DMA issue points, gate writes, operand padding or the dedup's
+# vector form only: bit-identical outputs to the knob off.
 KNOBS = (
     "expert_loop_depth",
     "mk_prefetch",
@@ -358,6 +360,7 @@ KNOBS = (
     "mk_att_pipe",
     "mk_no_bounds",
     "mk_stage_par",
+    "mk_trow_in",
 )
 
 
@@ -654,6 +657,7 @@ def build_body(static: SegmentStatic):
                     scales,
                     counts,
                     n_live=n_live,
+                    trow=bool(dict(static.knobs).get("mk_trow_in", 0)),
                 ),
                 cfg=dict(static.knobs),
             )

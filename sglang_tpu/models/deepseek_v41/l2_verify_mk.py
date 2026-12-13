@@ -159,6 +159,8 @@ class Plan(msgspec.Struct, frozen=True):
     # SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT: an exit layer with Engram is
     # taken too, its gate applied in the call (rows <= ENGRAM_MAX_ROWS).
     engram_exit: bool = False
+    # SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: every kernel call adds mk_trow_in=1.
+    trow: bool = False
 
 
 class Expect(NamedTuple):
@@ -268,6 +270,7 @@ def build_plan(config, *, current_mode: str) -> Plan:
         index=index,
         index_layers=index_layers(config),
         engram_exit=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get()),
+        trow=bool(tpu_envs.SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS.get()),
     )
 
 
@@ -375,7 +378,7 @@ def prepare(result, model, target_device):
     logger.info(
         "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s "
         "buffers=%s stacked_experts_gib=%.2f knobs=%s knobs_by_layers=%s "
-        "index=%s exits=%s",
+        "index=%s exits=%s trow=%s",
         SITE,
         plan.mode,
         plan.kernel,
@@ -395,6 +398,7 @@ def prepare(result, model, target_device):
             for (a, b), n in plan.exits
         )
         or "none",
+        plan.trow,
     )
     check_boot(expect, plan, built)
     return result
@@ -794,6 +798,8 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
         residual = state.residual
         state.release()
     _log(segment, rows, None, enter, exit_layer, engram is not None)
+    if plan.trow:
+        _log_trow(segment, rows, None if plan.kernel == _KERNEL else "kernel")
     return _run(
         plan, segment, residual, forward_batch, enter, entry, exit_layer, engram
     )
@@ -1217,11 +1223,7 @@ def _static(
             writer=plan.writer,
             enter=enter,
             stacked=len(layer_ids) > 1,
-            knobs=(
-                prog.call_knobs(plan.knobs, plan.knobs_by_layers, len(layer_ids))
-                if plan.kernel == _KERNEL
-                else ()
-            ),
+            knobs=_call_knobs(plan, layer_ids),
             captures=captures,
             exit_layer=exit_layer,
             exit_engram=exit_engram,
@@ -1600,6 +1602,31 @@ def _engram_gate_weight(engram) -> torch.Tensor:
     if weight is None:
         weight = engram.q_weight.float() * engram.k_weight.float()
     return weight.float().contiguous()
+
+
+def _call_knobs(plan: Plan, layer_ids: tuple) -> tuple:
+    """The kernel knobs of a call of ``layer_ids``; SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS
+    adds mk_trow_in=1 to its set."""
+    if plan.kernel != _KERNEL:
+        return ()
+    knobs = prog.call_knobs(plan.knobs, plan.knobs_by_layers, len(layer_ids))
+    if plan.trow:
+        knobs = tuple(sorted({**dict(knobs), "mk_trow_in": 1}.items()))
+    return knobs
+
+
+def _log_trow(segment: tuple, rows: int, why: Optional[str]) -> None:
+    key = ("trow", segment, rows, why)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=l2_mk_trow_operands segment=%s rows=%d used=%s%s",
+        prog.segment_name(segment),
+        rows,
+        why is None,
+        f" why={why}" if why is not None else "",
+    )
 
 
 def _log_engram_exit(segment, exit_layer, rows, why, kv_world=0) -> None:

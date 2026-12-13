@@ -392,6 +392,34 @@ class TestSegments(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "name=int"):
             prog.parse_knobs_by_layers("3:mk_shared=0")
 
+    def test_trow_flag_adds_its_knob_to_every_kernel_call(self):
+        """SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: off by default; on, every
+        l2_mk_segment call's knob set (global or per length) gains mk_trow_in=1,
+        the stub's stays empty, and each call logs site=l2_mk_trow_operands."""
+        with mock.patch.dict(os.environ):
+            os.environ.pop("SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS", None)
+            self.assertFalse(tpu_envs.SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS.get())
+        knobs = prog.parse_knobs("mk_layer_loop=0,mk_rec_bufs=12")
+        by_layers = prog.parse_knobs_by_layers("4:mk_rec_bufs=6")
+        plan = l2.Plan(
+            mode="segment", kernel=l2._KERNEL, writer="xla", segments=(), allowed=None,
+            loop_max_rows=64, topk=6, moe_tp=2, knobs=knobs, knobs_by_layers=by_layers,
+        )  # fmt: skip
+        self.assertEqual(l2._call_knobs(plan, (2, 3, 4, 5, 6, 7)), knobs)
+        on = msgspec.structs.replace(plan, trow=True)
+        self.assertEqual(
+            l2._call_knobs(on, (2, 3, 4, 5, 6, 7)),
+            (("mk_layer_loop", 0), ("mk_rec_bufs", 12), ("mk_trow_in", 1)),
+        )
+        self.assertEqual(
+            l2._call_knobs(on, (24, 25, 26, 27)), (("mk_rec_bufs", 6), ("mk_trow_in", 1))
+        )
+        self.assertEqual(l2._call_knobs(msgspec.structs.replace(on, kernel="stub"), (2, 3)), ())
+        l2._LOGGED.discard(("trow", (2, 3, 4, 5, 6, 7), 12, None))
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            l2._log_trow((2, 3, 4, 5, 6, 7), 12, None)
+        self.assertIn("site=l2_mk_trow_operands segment=2-7 rows=12 used=True", logs.output[0])
+
     def test_segment_filter(self):
         self.assertIsNone(prog.parse_segment_filter(""))
         self.assertEqual(
@@ -2958,7 +2986,7 @@ _EXPORT = textwrap.dedent(
             outs=[[a.shape[0] // 8, *a.shape[1:], str(a.dtype)] for a in exported.out_avals],
             kernels=sorted(set(re.findall(r'kernel_name = "([a-z0-9_]+)', text))),
             mosaic=mosaic_calls(text), all_to_all=text.count("stablehlo.all_to_all"),
-            partition_id="partition_id" in text,
+            partition_id="partition_id" in text, pads=text.count("stablehlo.pad"),
         ))
         if kernel == "l2_mk_segment":
             from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
@@ -3413,6 +3441,32 @@ NUMERICS_REL_L2 = {
     "exit_q_lora": 0.15,
     "exit_kv": 0.15,
 }
+class TestTrowOperands(CustomTestCase):
+    def test_trow_calls_export_without_the_per_call_pads(self):
+        """mk_trow_in: an index-led call (20-23 > 24, serving's c4 r4 knobs) at rows
+        6 / 12 / 24 lowers for TPU as one Mosaic call named _tr, with three
+        stablehlo.pad fewer than the knob off (q, kv and the record scales), and
+        no lane slice Mosaic refuses."""
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+            "mk_stage_par=1"
+        )
+        cases = [
+            [t, [20, 21, 22, 23], "xla", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": knobs + trow, "exit_layer": 24}]
+            for t in (6, 12, 24) for trow in ("", ",mk_trow_in=1")
+        ]  # fmt: skip
+        results = _run_export(cases)
+        for off, on in zip(results[0::2], results[1::2]):
+            t = on["case"][0]
+            (name, _, _), = on["mosaic"]
+            self.assertEqual(name, off["mosaic"][0][0] + "_tr", t)
+            self.assertEqual(off["pads"] - on["pads"], 3, t)
+            self.assertEqual(on["outs"], off["outs"], t)
+            self.assertEqual(on["misaligned"], [], t)
+
+
 _KNOBS_3 = (
     "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,"
     "mk_router_dots=1,mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
@@ -3591,6 +3645,30 @@ class TestSegmentNumerics(CustomTestCase):
                 )  # fmt: skip
                 self._assert_close(case["kernel"], "kernel", first=segment[0])
 
+
+    def test_trow_operands_are_bitwise(self):
+        """SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: index-led calls with mk_trow_in=1
+        against the same calls without it (serving's c4 r4 knobs): every output and
+        the written pool rows bit-identical, at 6 rows (20-23 > 24) and at 12 rows
+        with a padding request (24-27 > 28)."""
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+            "mk_stage_par=1"
+        )
+        runs = [
+            ["kernel", "l2_mk_segment", "attention", None],
+            ["trow", "l2_mk_segment", "attention", None, knobs + ",mk_trow_in=1"],
+        ]
+        for rows, pad, segment, exit_layer in ((6, 0, (20, 21, 22, 23), 24),
+                                               (12, 1, (24, 25, 26, 27), 28)):  # fmt: skip
+            with self.subTest(rows=rows, pad=pad):
+                case = self._run(
+                    rows, runs, pad_requests=pad, segment=segment, index="split",
+                    exit=exit_layer, knobs=knobs, ref="kernel",
+                )  # fmt: skip
+                for name, diff in case["trow"].items():
+                    self.assertEqual(diff["max_abs"], 0.0, name)
 
 if __name__ == "__main__":
     unittest.main()

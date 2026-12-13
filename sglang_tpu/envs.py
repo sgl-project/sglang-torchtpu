@@ -1595,6 +1595,11 @@ class TpuEnvs:
     # and wkv, gathered over TP8 when split) and the model loop skips that layer's
     # Engram. 18 / 24 rows keep the plain exit. Not bitwise (the gate's f32 sums).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: every l2_mk_segment call takes its entry q / kv
+    # at the verify rows and the record scales as [T * 4, 128] (kernel knob mk_trow_in),
+    # so XLA runs no pad per call in the index hand-off windows. Bitwise; logs
+    # site=l2_mk_trow_operands per call.
+    SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS = EnvBool(False)
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
     # fails (at load for the boot plan, after warmup for every verify rows bucket,
     # naming each missing segment and its why). Empty = the _SEGMENTS list, or
