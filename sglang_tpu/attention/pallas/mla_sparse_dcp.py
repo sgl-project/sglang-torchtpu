@@ -30,7 +30,10 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     sparse_attention_owned_rows_dcp,
     sparse_ragged_paged_attention,
 )
-from sglang_tpu.attention.pallas.mla_sparse.ragged import sparse_attention_ragged
+from sglang_tpu.attention.pallas.mla_sparse.ragged import (
+    CHUNK_ROWS,
+    sparse_attention_ragged,
+)
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
     NOPE_DIM,
     ROPE_DIM,
@@ -312,10 +315,10 @@ def sparse_mla_attention_dcp(
 
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
-    # Cap at CHUNK_ROWS (64): within a single SparseCore gather + bucketed
-    # attention launch (covers decode/MTP-3 up to bs=16). Above 64 tokens,
-    # multi-chunk ragged launch overhead exceeds the trimmed per-query path.
-    use_ragged = num_tokens <= 64 and width % 128 == 0
+    # Cap at CHUNK_ROWS (single SparseCore gather + bucketed attention launch,
+    # covering decode/MTP-3 up to bs=16). Above one chunk, multi-chunk ragged
+    # launch overhead exceeds the trimmed per-query path.
+    use_ragged = num_tokens <= CHUNK_ROWS and width % 128 == 0
     chunk = math.gcd(gather_chunk_tokens, num_tokens)
     use_trimmed = (
         not use_ragged
