@@ -155,9 +155,15 @@ def test_w119_kn_tp8_tp16_contracts_and_guards():
     kw = _run_kn(16, 512, 34, 34, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=True)
     assert kw["cfg"].fast_plan == 1 and kw["compact_imem"] is True and kw["rpa_cfg_swa"].num_slots == 3
 
-    # 4. TP=16 B=512 W4A8 128K (pps=262): mb3 + u4g2 + fp1 + swas3
+    # 4. TP=16 B=512 W4A8 128K (pps=262): w133 Pillar 1 upgrades to tm64+(16, 64)+su2+fp1+replica_tile_m=128
     kw = _run_kn(16, 512, 262, 262, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=True)
-    assert kw["cfg"].m_buckets == (16, 64, 128) and kw["cfg"].unroll_m16_gmm2 is True and kw["cfg"].fast_plan == 1
+    assert (
+        kw["cfg"].tile_m == 64
+        and kw["cfg"].m_buckets == (16, 64)
+        and kw["cfg"].replica_tile_m == 128
+        and kw["cfg"].strip_unroll_2x is True
+        and kw["cfg"].fast_plan == 1
+    )
 
     # 5. TP=16 B=256 W4A8 32K (pps=68): fp1 + cim0
     kw = _run_kn(16, 256, 68, 68, rm_s=rm16_8k, rm_f=rm16_lc, lhs_fp8=True)

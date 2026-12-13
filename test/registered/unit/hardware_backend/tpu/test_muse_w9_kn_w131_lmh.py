@@ -452,7 +452,7 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
             raised = True
         assert raised, f"Expected ValueError for {bad_args}"
 
-    # fast_plan=2->1 demotion active win on TP=16 B=512 1K_w4 under fnorm=True + strict guards
+    # fast_plan=2->1 demotion active win on TP=16 B=512 1K_w4 (w133 Pillar 1 upgrades both fnorm=True/False)
     kw_384_fn, _, _ = _run_case(8, 384, 18, lhs_fp8=True, fnorm=True, compile_aot=False)
     kw_384_no, _, _ = _run_case(8, 384, 18, lhs_fp8=True, fnorm=False, compile_aot=False)
     assert int(kw_384_fn["cfg"].fast_plan) == int(kw_384_no["cfg"].fast_plan) == 2
@@ -461,7 +461,8 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
     assert int(kw_512_fn["cfg"].fast_plan) == 1
     assert im_512_fn <= 4220.0, f"TP16 B512 1K_w4 fnorm IMEM={im_512_fn:.1f}KB > 4220KB"
     kw_512_no, _, _ = _run_case(16, 512, 4, lhs_fp8=True, fnorm=False, compile_aot=False)
-    assert int(kw_512_no["cfg"].fast_plan) == 2
+    assert int(kw_512_no["cfg"].fast_plan) == 1
+    assert kw_512_no["cfg"].tile_m == 64 and kw_512_no["cfg"].replica_tile_m == 128
 
     # Fused 2-scope #19 lm_head_argmax K=62 TPU7x AOT contracts
     for tp_i, B_i, pps_i, fp8_v, tn_i, im_cap in (

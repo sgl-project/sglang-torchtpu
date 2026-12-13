@@ -135,6 +135,7 @@ class SparseDecodeConfig:
     rs_stat_fp8_scale: float = 0.0  # Wave-AG-3: opt-in static-FP8 MoE Phase-2 RS wire S_rs (0 = off)
     min_expert_rows: int = 1  # Wave-86: opt-in whole-expert cold-burst skip at B >= 256 (1 = off)
     min_expert_score: float = 0.0  # Wave-87: opt-in min router weight guard for min_expert_rows (0 = off)
+    replica_tile_m: int = 0  # Wave-133: optional replica planner tile_m override (0 = use tile_m; preserves 0-ULP when tile_m shrinks)
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
@@ -2674,6 +2675,11 @@ def plan_and_prime_muse_sparse_from_vmem(
         spec_enabled = jnp.bool_(False)
 
     gain_f32_buf[...] = norm_ref[...].reshape(1, _H).astype(jnp.float32) + 1.0
+    eff_replica_tile_m = (
+        int(cfg.replica_tile_m)
+        if int(getattr(cfg, "replica_tile_m", 0)) > 0
+        else tile_m
+    )
 
     # 2. In-kernel tie-exact routing.
     from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_routing import (
@@ -2750,7 +2756,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             hoist_holder_vecs=cfg.static_holder_mask,
             precompute_owner_loads=(has_replicas and cfg.static_holder_mask),
             replica_cost_mode=replica_cost_mode,
-            replica_tile_m=tile_m,
+            replica_tile_m=eff_replica_tile_m,
             topk=_TOPK,
             route_eps=1e-15,
             route_scale=1.0,
@@ -2794,7 +2800,7 @@ def plan_and_prime_muse_sparse_from_vmem(
             holder_slot_expert_smem,
             owner_load_smem,
             cost_mode=replica_cost_mode,
-            tile_m=tile_m,
+            tile_m=eff_replica_tile_m,
             moved_flag_smem=moved_flag_smem,
             vpu_precomputed_loads=(not is_dense and cfg.static_holder_mask),
             fast_plan=getattr(cfg, "fast_plan", False),
@@ -5397,6 +5403,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
             def _row_tile_body(tile_idx, _c):
                 if cfg.fast_gs and batch_size <= tile_m:
+                    tile_off = jnp.int32(0)
                     base_pos = row_start
                     cur_rows = r_e
                     is_first_tile = jnp.bool_(True)
@@ -5407,6 +5414,27 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                     cur_rows = jnp.minimum(tile_m, r_e - tile_off)
                     is_first_tile = tile_idx == 0
                     is_last_tile = tile_idx == (n_row_tiles - 1)
+
+                _rep_tm = int(getattr(cfg, "replica_tile_m", 0))
+                if (
+                    use_lhs_fp8
+                    and (_bf16_statx_cutoff > 0)
+                    and (_rep_tm > tile_m)
+                    and (_rep_tm % tile_m == 0)
+                    and (not (cfg.fast_gs and batch_size <= tile_m))
+                ):
+                    # Preserve exact BF16-vs-FP8 bucket precision of base tile size _rep_tm (e.g. 128)
+                    # when splitting into smaller execution tiles (e.g. 64): a remainder sub-tile
+                    # (e.g. rows 64..69 of a 70-row expert) stays in the FP8 bucket for 0-ULP parity!
+                    _base_off = (tile_off // jnp.int32(_rep_tm)) * jnp.int32(_rep_tm)
+                    _base_cur = jnp.minimum(jnp.int32(_rep_tm), r_e - _base_off)
+                    bkt_rows = jnp.where(
+                        _base_cur > jnp.int32(_bf16_statx_cutoff),
+                        jnp.maximum(cur_rows, jnp.int32(_bf16_statx_cutoff + 1)),
+                        cur_rows,
+                    )
+                else:
+                    bkt_rows = cur_rows
 
                 if hoist_direct_gather:
                     def _gather_direct_fp8():
@@ -5419,7 +5447,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
 
                     if _bf16_statx_cutoff > 0:
                         lax.cond(
-                            cur_rows <= _bf16_statx_cutoff,
+                            bkt_rows <= _bf16_statx_cutoff,
                             lambda: _gather_rows_to_3d(base_pos, cur_rows, direct_2d=True),
                             _gather_direct_fp8,
                         )
@@ -5446,9 +5474,9 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                         bd_idx = bd_idx + (cur_rows > _r).astype(jnp.int32)
                     b_idx = jnp.int32(0)
                     for _b in m_buckets[:-1]:
-                        b_idx = b_idx + (cur_rows > _b).astype(jnp.int32)
+                        b_idx = b_idx + (bkt_rows > _b).astype(jnp.int32)
                     idx = jnp.where(
-                        cur_rows <= bd_rows_tuple[-1],
+                        bkt_rows <= bd_rows_tuple[-1],
                         bd_idx,
                         len(bd_rows_tuple) + b_idx,
                     )
@@ -5473,7 +5501,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
                 elif len(m_buckets) > 1:
                     b_idx = jnp.int32(0)
                     for _b in m_buckets[:-1]:
-                        b_idx = b_idx + (cur_rows > _b).astype(jnp.int32)
+                        b_idx = b_idx + (bkt_rows > _b).astype(jnp.int32)
                     branches = [
                         (
                             lambda b=b: (
@@ -7715,6 +7743,11 @@ def _sparse_fp8_decode_kernel(
         spec_enabled = jnp.bool_(False)
 
     gain_f32_buf[...] = norm_ref[...].reshape(1, _H).astype(jnp.float32) + 1.0
+    eff_replica_tile_m = (
+        int(cfg.replica_tile_m)
+        if int(getattr(cfg, "replica_tile_m", 0)) > 0
+        else tile_m
+    )
 
     # 2. In-kernel tie-exact routing.
     if is_dense:
@@ -7760,7 +7793,7 @@ def _sparse_fp8_decode_kernel(
             hoist_holder_vecs=cfg.static_holder_mask,
             precompute_owner_loads=(has_replicas and cfg.static_holder_mask),
             replica_cost_mode=replica_cost_mode,
-            replica_tile_m=tile_m,
+            replica_tile_m=eff_replica_tile_m,
             topk=_TOPK,
             route_eps=1e-15,
             route_scale=1.0,
@@ -7788,7 +7821,7 @@ def _sparse_fp8_decode_kernel(
             holder_slot_expert_smem,
             owner_load_smem,
             cost_mode=replica_cost_mode,
-            tile_m=tile_m,
+            tile_m=eff_replica_tile_m,
             moved_flag_smem=moved_flag_smem,
             vpu_precomputed_loads=(not is_dense and cfg.static_holder_mask),
             fast_plan=getattr(cfg, "fast_plan", 0),
