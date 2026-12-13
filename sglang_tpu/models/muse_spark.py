@@ -6837,6 +6837,46 @@ class MuseSparkDecoderLayer(nn.Module):
         )
 
 
+class _FusedGreedyLogits:
+    """Carrier for fused ``kn_k62_fnorm -> fp8_lm_head_argmax`` greedy outputs."""
+
+    __slots__ = ("top_logits", "top_ids")
+
+    def __init__(self, top_logits: torch.Tensor, top_ids: torch.Tensor) -> None:
+        self.top_logits = top_logits
+        self.top_ids = top_ids
+
+
+def _select_kn_fused_lm_head_tn(
+    *,
+    tp: int,
+    n_tok: int,
+    pps_ful: int,
+    is_shared_ful: bool,
+) -> Optional[int]:
+    """Return optimal ``lmh_tn`` (512 or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
+
+    Strictly gated to silicon-verified 2-scope (``use_3scope=False``) winning regimes:
+    - TP=8 B=128: shared prefix (``tn=1024``) or non-shared ``8 < pps <= 24`` (``tn=512``);
+    - TP=8 B=64: shared prefix or non-shared ``5 < pps <= 24`` (``tn=1024``), or ``60 <= pps < 200`` (``tn=512``).
+    All 3-scope regimes (``B>=256``, TP=8 B=128 ``pps<=8``, TP=16 B=128 ``pps>=8``), TP=16,
+    TP=8 B=64 ``pps<=5`` or ``pps>=200``, and TP=8 B=128 non-shared ``pps>24`` stay unfused (return None).
+    """
+    if tp == 8 and n_tok == 128:
+        if is_shared_ful:
+            return 1024
+        if 8 < pps_ful <= 24:
+            return 512
+        return None
+    if tp == 8 and n_tok == 64:
+        if is_shared_ful or (5 < pps_ful <= 24):
+            return 1024
+        if 60 <= pps_ful < 200:
+            return 512
+        return None
+    return None
+
+
 class MuseSparkTextModel(nn.Module):
     def __init__(
         self,
@@ -7727,7 +7767,8 @@ class MuseSparkTextModel(nn.Module):
         cos_sin_step: Optional[torch.Tensor],
         n_tok: int,
         pending_step_c_kv_writes: list,
-    ) -> Optional[Tuple[torch.Tensor, Optional[torch.Tensor], int]]:
+        fused_lm_head_ctx: Optional[dict] = None,
+    ) -> Optional[Tuple[torch.Tensor | _FusedGreedyLogits, Optional[torch.Tensor], int]]:
         """Run fused K=N ``@pl.loop(0, K)`` Step (c) superkernel when LayerMajor KV pool is active."""
         kn_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_KN", None)
         step_c_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_DECODE_STEP_C_SUPERKERNEL", None)
@@ -7952,6 +7993,35 @@ class MuseSparkTextModel(nn.Module):
             if k_sum_bundle is None:
                 return None
 
+        lmh_cfg: Optional[tuple] = None
+        lmh_tail: tuple = ()
+        if (
+            fused_lm_head_ctx is not None
+            and is_fn_last
+            and int(fused_lm_head_ctx["world_size"]) == tp
+        ):
+            pps_ful_kn = int(ref_ful["page_indices"].shape[0]) // max(
+                1, int(ctxs[0]["kv_lens"].shape[0])
+            )
+            is_sh_ful_kn = int(ref_ful["distribution"].shape[0]) > 3
+            lmh_tn = _select_kn_fused_lm_head_tn(
+                tp=tp,
+                n_tok=n_tok,
+                pps_ful=pps_ful_kn,
+                is_shared_ful=is_sh_ful_kn,
+            )
+            if lmh_tn is not None:
+                lmh_cfg = (
+                    int(fused_lm_head_ctx["local_width"]),
+                    int(fused_lm_head_ctx["org_vocab_size"]),
+                    int(fused_lm_head_ctx["global_vocab_size"]),
+                    int(fused_lm_head_ctx["org_vocab_padded_count"]),
+                    float(fused_lm_head_ctx["logit_scale"]),
+                    int(lmh_tn),
+                    True,
+                )
+                lmh_tail = (fused_lm_head_ctx["w8k"], fused_lm_head_ctx["scale"])
+
         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
             get_b1_moe_b2_rpad_kn_chip_sharded_op,
         )
@@ -7984,6 +8054,7 @@ class MuseSparkTextModel(nn.Module):
                 if is_fn_last
                 else {}
             ),
+            **({"lm_head_argmax_cfg": lmh_cfg} if lmh_cfg is not None else {}),
         )
 
         cs_tail = (cos_sin_step,) if has_rope_any else ()
@@ -8021,10 +8092,17 @@ class MuseSparkTextModel(nn.Module):
             *spec_tail,
             *fp_tail,
             *ksum_tail,
+            *lmh_tail,
             kn_state["k_scale"],
             kn_state["v_scale"],
         )
-        if is_fn_last:
+        if lmh_cfg is not None:
+            top_logits, top_ids, kv_merged_stack = op_out
+            next_stream: torch.Tensor | _FusedGreedyLogits = _FusedGreedyLogits(
+                top_logits, top_ids
+            )
+            next_gated = None
+        elif is_fn_last:
             next_stream, kv_merged_stack = op_out
             next_gated = None
         else:
@@ -8046,7 +8124,8 @@ class MuseSparkTextModel(nn.Module):
         forward_batch: ForwardBatch,
         input_embeds: Optional[torch.Tensor] = None,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
-    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | PPProxyTensors:
+        fused_lm_head_ctx: Optional[dict] = None,
+    ) -> torch.Tensor | Tuple[torch.Tensor, torch.Tensor] | PPProxyTensors | _FusedGreedyLogits:
         n_tok_in = input_ids.shape[0] if input_embeds is None else input_embeds.shape[0]
         prefill_handles_in = (
             self.prefill_kernels is not None
@@ -8381,6 +8460,7 @@ class MuseSparkTextModel(nn.Module):
             Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
         ] = None
         final_hidden: Optional[torch.Tensor] = None
+        fused_greedy_out: Optional[_FusedGreedyLogits] = None
         if (
             cos_sin_step is None
             and kernels is None
@@ -8495,9 +8575,15 @@ class MuseSparkTextModel(nn.Module):
                         cos_sin_step=cos_sin_step,
                         n_tok=n_tok_in,
                         pending_step_c_kv_writes=pending_step_c_kv_writes,
+                        fused_lm_head_ctx=fused_lm_head_ctx,
                     )
                     if kn_out is not None:
                         stream, carried_gated, kn_step = kn_out
+                        if isinstance(stream, _FusedGreedyLogits):
+                            fused_greedy_out = stream
+                            carried_gated = None
+                            layer_idx += kn_step
+                            break
                         if layer_idx + kn_step == self.end_layer and self.pp_group.is_last_rank:
                             final_hidden = stream
                             carried_gated = None
@@ -8637,6 +8723,9 @@ class MuseSparkTextModel(nn.Module):
             )
 
             flush_pending_step_c_kv_writes(pending_step_c_kv_writes)
+
+        if fused_greedy_out is not None:
+            return fused_greedy_out
 
         if not self.pp_group.is_last_rank:
             proxy = {
@@ -9134,6 +9223,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 self.lm_head.quant_method = TpuFp8LmHeadMethod(
                     self.lm_head, use_zsp_kernel=True, tn=1024
                 )
+            self._prewarm_step_c_kn_lm_head_ops()
         if not self._megakernel_enabled:
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
@@ -10044,6 +10134,16 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         ),
                         **({"pre_exp_fp4_act_scale": fp4_scale_pw} if fp4_scale_pw > 0.0 else {}),
                     )
+                    if kn_state_obj is not None and bool(
+                        kn_state_obj.get("final_norm_only_last", False)
+                    ):
+                        self.__dict__["_w131_kn_lmh_pw_meta"] = (
+                            warm_tp,
+                            tuple(sorted(super_cfgs)),
+                            bool(has_free_params),
+                            tuple(step_c_kn_cfgs),
+                            float(fp4_scale_pw),
+                        )
                     if hetero_k2_cfgs or fnorm_k2_cfg is not None:
                         from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
                             get_b1_moe_b2_rpad_k2_chip_sharded_op,
@@ -11113,6 +11213,193 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def get_attention_sliding_window_size(self) -> Optional[int]:
         return self.text_config.sliding_window - 1
 
+    def _resolve_kn_lm_head_static_meta(self) -> Optional[dict]:
+        """Return static FP8 ``lm_head`` metadata for fused ``kn_k62_fnorm`` argmax, or None."""
+        if not self.pp_group.is_last_rank:
+            return None
+        fused_flag = getattr(tpu_envs, "SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK", None)
+        if fused_flag is None or not bool(fused_flag.get()):
+            return None
+        lm_head = self.lm_head
+        if (
+            (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+            or getattr(lm_head, "bias", None) is not None
+        ):
+            return None
+        w8k = getattr(lm_head, "fp8_w8k", None)
+        scale = getattr(lm_head, "fp8_scale", None)
+        if w8k is None or scale is None:
+            return None
+        lp = self.logits_processor
+        if getattr(lp, "final_logit_softcapping", None):
+            return None
+        eff_scale = 1.0 if lp.logit_scale is None else float(lp.logit_scale)
+        if eff_scale <= 0.0:
+            return None
+        try:
+            from sglang_tpu.kernels import fp8_lm_head_fused
+
+            if not hasattr(fp8_lm_head_fused, "run_fp8_lm_head_argmax_vmem_core"):
+                return None
+            from sglang_tpu.sampler import distributed_top_k_candidate_width
+            from sglang_tpu.top_k import (
+                TpuVocabShard,
+                _group_spans_world,
+                _is_canonical_pallas_shard,
+                _pallas_shards_cover_vocab,
+            )
+        except ImportError:
+            return None
+        if distributed_top_k_candidate_width(lp, lm_head) is None:
+            return None
+        group = (
+            get_parallel().attn_tp_group
+            if lp.use_attn_tp_group
+            else get_parallel().tp_group
+        )
+        world_size = int(getattr(group, "world_size", 0))
+        model_rank = getattr(group, "rank_in_group", None)
+        if (
+            world_size not in (8, 16)
+            or not isinstance(model_rank, int)
+            or not _group_spans_world(group)
+        ):
+            return None
+        try:
+            shard = TpuVocabShard.from_lm_head(lm_head)
+        except (AttributeError, TypeError, ValueError):
+            return None
+        hidden_size = int(self.text_config.hidden_size)
+        if (
+            not _is_canonical_pallas_shard(shard, model_rank, world_size)
+            or not _pallas_shards_cover_vocab(shard, world_size)
+            or shard.width < 1
+            or int(w8k.shape[0]) != hidden_size
+            or int(w8k.shape[1]) < shard.width
+            or (int(w8k.shape[1]) % 512) != 0
+        ):
+            return None
+        return {
+            "w8k": w8k,
+            "scale": scale,
+            "world_size": world_size,
+            "local_width": int(shard.width),
+            "org_vocab_size": int(shard.org_vocab_size),
+            "global_vocab_size": int(shard.global_vocab_size),
+            "org_vocab_padded_count": int(shard.org_vocab_padded_count),
+            "logit_scale": eff_scale,
+        }
+
+    def _prewarm_step_c_kn_lm_head_ops(self) -> None:
+        """Register fused ``kn_k62_fnorm -> fp8_lm_head_argmax`` custom ops before tracing."""
+        pw_meta = self.__dict__.get("_w131_kn_lmh_pw_meta")
+        if pw_meta is None:
+            return
+        static_meta = self._resolve_kn_lm_head_static_meta()
+        if static_meta is None:
+            return
+        warm_tp, super_cfgs, has_free_params, step_c_kn_cfgs, fp4_scale_pw = pw_meta
+        if int(warm_tp) != 8 or int(static_meta["world_size"]) != int(warm_tp):
+            return
+        from sglang_tpu.muse_megakernel.decode.b1_moe_ops import (
+            get_b1_moe_b2_rpad_kn_chip_sharded_op,
+        )
+
+        tn_variants = (1024, 512)
+        fp_variants = (False, True) if has_free_params else (False,)
+        for num_rep, has_spec, cost_mode, bf16_rtr in super_cfgs:
+            for kn_item in step_c_kn_cfgs:
+                if len(kn_item) < 13 or not bool(kn_item[10]):
+                    continue
+                (
+                    rm_swa,
+                    rm_ful,
+                    ra_kn,
+                    rf_kn,
+                    sw_swa,
+                    has_q_kn,
+                    d2_kn,
+                    bd4_kn,
+                    lb_kn,
+                    sc_kn,
+                    _,
+                    feps_kn,
+                    fsc_kn,
+                ) = kn_item[:13]
+                for tn_v in tn_variants:
+                    lmh_cfg = (
+                        static_meta["local_width"],
+                        static_meta["org_vocab_size"],
+                        static_meta["global_vocab_size"],
+                        static_meta["org_vocab_padded_count"],
+                        static_meta["logit_scale"],
+                        tn_v,
+                        True,
+                    )
+                    for fp_kn in fp_variants:
+                        get_b1_moe_b2_rpad_kn_chip_sharded_op(
+                            warm_tp,
+                            bf16_router=bf16_rtr,
+                            num_replicas=num_rep,
+                            has_spec_slot=has_spec,
+                            replica_cost_mode=cost_mode,
+                            swa_has_rope=ra_kn,
+                            ful_has_rope=rf_kn,
+                            has_free_params=fp_kn,
+                            has_k_summary=bool(has_q_kn),
+                            kv_pack_dense2=bool(d2_kn),
+                            kv_pack_bd4=bool(bd4_kn),
+                            allow_large_b=lb_kn,
+                            rpa_mode_str_swa=str(rm_swa),
+                            rpa_mode_str_ful=str(rm_ful),
+                            rpa_sliding_window_swa=sw_swa,
+                            scalar_cfg=sc_kn,
+                            **({"pre_exp_fp4_act_scale": fp4_scale_pw} if fp4_scale_pw > 0.0 else {}),
+                            final_norm_only_last=True,
+                            final_eps=float(feps_kn),
+                            final_scale_input=bool(fsc_kn),
+                            lm_head_argmax_cfg=lmh_cfg,
+                        )
+
+    def _resolve_fused_kn_lm_head_ctx(
+        self,
+        forward_batch: Optional[ForwardBatch],
+        n_tok: int,
+        *,
+        autotune_run_lm_head: Optional[bool] = None,
+    ) -> Optional[dict]:
+        """Return fused ``kn_k62_fnorm -> fp8_lm_head_argmax`` context when all serving guards pass."""
+        if (
+            autotune_run_lm_head is False
+            or n_tok not in (64, 128)
+            or not self.pp_group.is_last_rank
+            or self.capture_aux_hidden_states
+            or self.model.layers_to_capture
+            or not bool(self.model.__dict__.get("_w75_step_c_kn_ready", False))
+            or forward_batch is None
+            or forward_batch.forward_mode != ForwardMode.DECODE
+        ):
+            return None
+        from sglang.srt.layers import layernorm_sp
+        from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+
+        if (
+            getattr(forward_batch, "logits_output_mode", None)
+            is not LogitsOutputMode.DISTRIBUTED_GREEDY
+            or getattr(forward_batch, "draft_extend_select_index", None) is not None
+            or getattr(forward_batch, "token_indices_to_pool", None) is not None
+            or getattr(forward_batch, "multi_item_delimiter_indices", None) is not None
+            or getattr(forward_batch, "return_logprob", False)
+            or getattr(forward_batch, "return_hidden_states", False)
+            or getattr(forward_batch, "capture_hidden_mode", CaptureHiddenMode.NULL)
+            != CaptureHiddenMode.NULL
+            or getattr(self.logits_processor, "compute_input_logprobs", False)
+            or getattr(self.logits_processor, "expected_aux_hidden_states", None) is not None
+            or layernorm_sp.runs_sp(forward_batch.forward_mode, n_tok)
+        ):
+            return None
+        return self._resolve_kn_lm_head_static_meta()
+
     @torch.no_grad()
     def forward(
         self,
@@ -11150,15 +11437,37 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 f"{input_ids.shape[0]} tokens fell outside the EP programs (decode/verify up "
                 "to SGLANG_TPU_MUSE_MK_MAX_ROWS rows, extend through prefill/spep)"
             )
+        n_tok_fwd = (
+            int(input_ids.shape[0]) if input_embeds is None else int(input_embeds.shape[0])
+        )
+        fused_lmh_ctx = (
+            self._resolve_fused_kn_lm_head_ctx(
+                forward_batch,
+                n_tok_fwd,
+                autotune_run_lm_head=kwargs.get("_autotune_run_lm_head"),
+            )
+            if pp_proxy_tensors is None
+            else None
+        )
         hidden_states = self.model(
             input_ids,
             positions,
             forward_batch,
             input_embeds=input_embeds,
             pp_proxy_tensors=pp_proxy_tensors,
+            **({"fused_lm_head_ctx": fused_lmh_ctx} if fused_lmh_ctx is not None else {}),
         )
         if not self.pp_group.is_last_rank:
             return hidden_states
+        if isinstance(hidden_states, _FusedGreedyLogits):
+            from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+            return LogitsProcessorOutput(
+                next_token_logits=None,
+                next_token_global_top_k_logits=hidden_states.top_logits.float(),
+                next_token_global_top_k_token_ids=hidden_states.top_ids.to(torch.int64),
+                mm_input_embeds=getattr(forward_batch, "mm_input_embeds", None),
+            )
         aux_hidden_states = None
         if self.capture_aux_hidden_states:
             hidden_states, aux_hidden_states = hidden_states

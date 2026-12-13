@@ -59,6 +59,146 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
 )
 
 
+def _run_fused_lmh_epilogue(
+    out_hidden_vmem,
+    lmh_w8k_hbm,
+    lmh_scale_hbm,
+    lmh_out_val_ref,
+    lmh_out_id_ref,
+    *,
+    world_size: int,
+    local_width: int,
+    org_vocab_size: int,
+    global_vocab_size: int,
+    org_vocab_padded_count: int,
+    logit_scale: float,
+    tn: int,
+    bm_mxu: int,
+    use_vreg_carry: bool,
+    vmem_shapes,
+    sem_shapes,
+    prestarted_w_buf=None,
+    prestarted_scale_vmem=None,
+    prestarted_w_sem=None,
+    prestarted_scale_sem=None,
+    compact_imem: bool = True,
+) -> None:
+    """Run `#19` VMEM-direct FP8 LM head + online exact argmax + 1-hop VMEM AG epilogue."""
+    from jax.experimental import pallas as pl
+    from sglang_tpu.kernels.fp8_lm_head_fused import (
+        run_fp8_lm_head_argmax_vmem_core,
+    )
+
+    if prestarted_w_buf is not None:
+        # w_buf (vmem_shapes[0]), scale_vmem (vmem_shapes[-1]), w_sem (sem_shapes[0]),
+        # and scale_sem (sem_shapes[-1]) are already live and prefetched by caller.
+        def _run_inner(*refs):
+            (
+                best_val_buf,
+                best_idx_buf,
+                pack_tmp_v,
+                pack_tmp_i,
+                send_val_buf,
+                send_id_buf,
+                recv_val_buf,
+                recv_id_buf,
+                ag_send_sem,
+                ag_val_recv_sem,
+                ag_id_recv_sem,
+            ) = refs
+            run_fp8_lm_head_argmax_vmem_core(
+                out_hidden_vmem,
+                lmh_w8k_hbm,
+                prestarted_scale_vmem,
+                lmh_out_val_ref,
+                lmh_out_id_ref,
+                prestarted_w_buf,
+                best_val_buf,
+                best_idx_buf,
+                pack_tmp_v,
+                pack_tmp_i,
+                send_val_buf,
+                send_id_buf,
+                recv_val_buf,
+                recv_id_buf,
+                prestarted_w_sem,
+                ag_send_sem,
+                ag_val_recv_sem,
+                ag_id_recv_sem,
+                world_size=world_size,
+                local_width=local_width,
+                org_vocab_size=org_vocab_size,
+                global_vocab_size=global_vocab_size,
+                org_vocab_padded_count=org_vocab_padded_count,
+                logit_scale=logit_scale,
+                tn=tn,
+                bm_mxu=bm_mxu,
+                use_vreg_carry=use_vreg_carry,
+                prestarted_w_initial=True,
+                scale_hbm_ref=lmh_scale_hbm,
+                scale_sem=prestarted_scale_sem,
+                prestarted_scale_dma=True,
+                compact_imem=compact_imem,
+            )
+
+        pl.run_scoped(_run_inner, *vmem_shapes[1:-1], *sem_shapes[1:-1])
+        return
+
+    def _run_all(*refs):
+        n_v = len(vmem_shapes)
+        v_refs = refs[:n_v]
+        s_refs = refs[n_v:]
+        (
+            w_buf,
+            best_val_buf,
+            best_idx_buf,
+            pack_tmp_v,
+            pack_tmp_i,
+            send_val_buf,
+            send_id_buf,
+            recv_val_buf,
+            recv_id_buf,
+            scale_vmem,
+        ) = v_refs
+        w_sem, ag_send_sem, ag_val_recv_sem, ag_id_recv_sem, scale_sem = s_refs
+        run_fp8_lm_head_argmax_vmem_core(
+            out_hidden_vmem,
+            lmh_w8k_hbm,
+            scale_vmem,
+            lmh_out_val_ref,
+            lmh_out_id_ref,
+            w_buf,
+            best_val_buf,
+            best_idx_buf,
+            pack_tmp_v,
+            pack_tmp_i,
+            send_val_buf,
+            send_id_buf,
+            recv_val_buf,
+            recv_id_buf,
+            w_sem,
+            ag_send_sem,
+            ag_val_recv_sem,
+            ag_id_recv_sem,
+            world_size=world_size,
+            local_width=local_width,
+            org_vocab_size=org_vocab_size,
+            global_vocab_size=global_vocab_size,
+            org_vocab_padded_count=org_vocab_padded_count,
+            logit_scale=logit_scale,
+            tn=tn,
+            bm_mxu=bm_mxu,
+            use_vreg_carry=use_vreg_carry,
+            prestarted_w_initial=False,
+            scale_hbm_ref=lmh_scale_hbm,
+            scale_sem=scale_sem,
+            prestarted_scale_dma=False,
+            compact_imem=compact_imem,
+        )
+
+    pl.run_scoped(_run_all, *vmem_shapes, *sem_shapes)
+
+
 def _kn_chip_sharded_impl(
     all_refs,
     *,
@@ -174,6 +314,19 @@ def _kn_chip_sharded_impl(
     final_scale_input: bool = False,
     step_b3_scope3_fnorm_shapes: tuple = (),
     scope2_fnorm_shapes: tuple = (),
+    fuse_lm_head_argmax: bool = False,
+    lmh_local_width: int = 0,
+    lmh_org_vocab_size: int = 0,
+    lmh_global_vocab_size: int = 0,
+    lmh_org_vocab_padded_count: int = 0,
+    lmh_logit_scale: float = 1.0,
+    lmh_tn: int = 1024,
+    lmh_bm_mxu: int = 0,
+    lmh_use_vreg_carry: bool = False,
+    lmh_vmem_shapes: tuple = (),
+    lmh_sem_shapes: tuple = (),
+    lmh_prefetch: bool = False,
+    lmh_compact_imem: bool = True,
 ) -> None:
     """Fused K-layer Step (c) chip-sharded kernel body inside ``@pl.loop(0, k_layers)``."""
     from jax import lax
@@ -267,14 +420,27 @@ def _kn_chip_sharded_impl(
     pg_swa_hbm_ref = next(it) if eff_pg_swa_input_hbm else None
     pg_ful_hbm_ref = next(it) if pg_ful_in_hbm else None
     k_summary_ful_hbm = next(it) if (rpa_has_quest_swa or rpa_has_quest_ful) else None
+    if fuse_lm_head_argmax:
+        lmh_w8k_hbm = next(it)
+        lmh_scale_hbm = next(it)
+    else:
+        lmh_w8k_hbm = lmh_scale_hbm = None
 
     if final_norm_only_last:
-        out_hidden_ref = next(it)
-        out_stream_chip_hbm = out_hidden_ref
+        if fuse_lm_head_argmax:
+            out_hidden_ref = None
+            lmh_out_val_ref = next(it)
+            lmh_out_id_ref = next(it)
+            out_stream_chip_hbm = None
+        else:
+            out_hidden_ref = next(it)
+            lmh_out_val_ref = lmh_out_id_ref = None
+            out_stream_chip_hbm = out_hidden_ref
         out_kv_merged_hbm = next(it)  # (K-1, B, 1, 4, 128) HBM
         out_gated_ref = None
     else:
         out_hidden_ref = None
+        lmh_out_val_ref = lmh_out_id_ref = None
         out_stream_chip_hbm = next(it)
         out_gated_ref = next(it)
         out_kv_merged_hbm = next(it)  # (K, B, 1, 4, 128) HBM
@@ -1576,7 +1742,24 @@ def _kn_chip_sharded_impl(
             if final_norm_only_last:
                 def _run_2s_fnorm() -> None:
                     def _scope2_fnorm(*fn_refs) -> None:
-                        (out_hidden_vmem,) = fn_refs
+                        out_hidden_vmem = fn_refs[0]
+                        _pf_w_buf = _pf_sc_vmem = _pf_w_sem = _pf_sc_sem = None
+                        if fuse_lm_head_argmax and lmh_prefetch:
+                            _pf_w_buf, _pf_sc_vmem, _pf_w_sem, _pf_sc_sem = fn_refs[1:5]
+                            from sglang_tpu.kernels.fp8_lm_head_fused import (
+                                prestart_fp8_lm_head_w_dma,
+                            )
+
+                            prestart_fp8_lm_head_w_dma(
+                                lmh_w8k_hbm,
+                                _pf_w_buf,
+                                _pf_w_sem,
+                                tn=lmh_tn,
+                                vp=int(lmh_w8k_hbm.shape[1]),
+                                scale_hbm_ref=lmh_scale_hbm,
+                                scale_vmem_ref=_pf_sc_vmem,
+                                scale_sem=_pf_sc_sem,
+                            )
                         _signal_barrier(me, world_size)
                         _run_chip_sharded_post_fast_core(
                             moe_dst_vmem, w_post_outer, v["s_post"], s_buf,
@@ -1611,10 +1794,46 @@ def _kn_chip_sharded_impl(
                             me=me, world_size=world_size, ag_3d_buf=(exp_3d_buf if r_pair == 8 else None),
                             r_pair_in=r_pair, copy_local_from_pair=(r_pair == 8), compact_imem=True,
                         )
-                        _cp_h = pltpu.make_async_copy(out_hidden_vmem, out_hidden_ref, sems["s_out_sem"].at[0])
-                        _cp_h.start()
-                        _cp_h.wait()
-                    pl.run_scoped(_scope2_fnorm, *scope2_fnorm_shapes)
+                        if fuse_lm_head_argmax:
+                            _run_fused_lmh_epilogue(
+                                out_hidden_vmem,
+                                lmh_w8k_hbm,
+                                lmh_scale_hbm,
+                                lmh_out_val_ref,
+                                lmh_out_id_ref,
+                                world_size=world_size,
+                                local_width=lmh_local_width,
+                                org_vocab_size=lmh_org_vocab_size,
+                                global_vocab_size=lmh_global_vocab_size,
+                                org_vocab_padded_count=lmh_org_vocab_padded_count,
+                                logit_scale=lmh_logit_scale,
+                                tn=lmh_tn,
+                                bm_mxu=lmh_bm_mxu,
+                                use_vreg_carry=lmh_use_vreg_carry,
+                                vmem_shapes=lmh_vmem_shapes,
+                                sem_shapes=lmh_sem_shapes,
+                                prestarted_w_buf=_pf_w_buf,
+                                prestarted_scale_vmem=_pf_sc_vmem,
+                                prestarted_w_sem=_pf_w_sem,
+                                prestarted_scale_sem=_pf_sc_sem,
+                                compact_imem=lmh_compact_imem,
+                            )
+                        else:
+                            _cp_h = pltpu.make_async_copy(out_hidden_vmem, out_hidden_ref, sems["s_out_sem"].at[0])
+                            _cp_h.start()
+                            _cp_h.wait()
+                    _fn2_shapes = (
+                        (
+                            *scope2_fnorm_shapes,
+                            lmh_vmem_shapes[0],
+                            lmh_vmem_shapes[-1],
+                            lmh_sem_shapes[0],
+                            lmh_sem_shapes[-1],
+                        )
+                        if (fuse_lm_head_argmax and lmh_prefetch)
+                        else scope2_fnorm_shapes
+                    )
+                    pl.run_scoped(_scope2_fnorm, *_fn2_shapes)
                 lax.cond(li == k_layers - 1, lambda _: _run_2s_fnorm(), lambda _: _run_2s_post_s1(), None)
             else:
                 _run_2s_post_s1()
@@ -3152,6 +3371,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     final_norm_only_last: bool = False,
     final_eps: float = 1e-5,
     final_scale_input: bool = False,
+    lmh_w8k: jax.Array | None = None,
+    lmh_scale: jax.Array | None = None,
+    lmh_local_width: int = 0,
+    lmh_org_vocab_size: int = 0,
+    lmh_global_vocab_size: int = 0,
+    lmh_org_vocab_padded_count: int = 0,
+    lmh_logit_scale: float = 1.0,
+    lmh_tn: int = 1024,
+    lmh_prefetch: bool = True,
+    lmh_compact_imem: bool = True,
 ):
     """Fused K-layer ``@pl.loop(0, K)`` chip-sharded Step (c) superkernel."""
     import dataclasses
@@ -3189,6 +3418,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     k_layers = int(wo_stack.shape[0])
     if final_norm_only_last and k_layers < 2:
         raise ValueError(f"final_norm_only_last requires k_layers >= 2, got {k_layers}")
+    if (lmh_w8k is None) != (lmh_scale is None):
+        raise ValueError("lmh_w8k and lmh_scale must be provided together")
+    fuse_lm_head_argmax = bool(lmh_w8k is not None and lmh_scale is not None)
+    if fuse_lm_head_argmax and not final_norm_only_last:
+        raise ValueError("Fused FP8 lm_head argmax epilogue requires final_norm_only_last=True")
     rows, o_in = gated_attn.shape
     raw_pre_cols = int(w_pre_stack.shape[2])
     pre_cols = raw_pre_cols // 2 if raw_pre_cols == _H else raw_pre_cols
@@ -3353,7 +3587,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
                         or (rows == 256 and is_w4a8_fp and pps_chk_nc > 5)
                         or (rows == 384 and ((is_w4a8_fp and (5 < pps_chk_nc < 60)) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))))
-                        or (rows == 512 and ((is_w4a8_fp and pps_chk_nc > 5) or ((not is_w4a8_fp) and (5 < pps_chk_nc <= 24))))
+                        or (
+                            rows == 512
+                            and (
+                                (is_w4a8_fp and (pps_chk_nc > 5 or final_norm_only_last))
+                                or ((not is_w4a8_fp) and (5 < pps_chk_nc <= 24))
+                            )
+                        )
                     )
                 )
             )
@@ -3432,6 +3672,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     if kv_pack_bd4:
         kv_pack_dense2 = False
     use_3scope = bool(st["use_3scope"])
+    if fuse_lm_head_argmax and use_3scope:
+        raise ValueError(
+            "Fused FP8 lm_head argmax epilogue is strictly gated to 2-scope kn_k62_fnorm "
+            f"(got use_3scope=True for world_size={world_size}, rows={rows})"
+        )
     has_sh_swa = int(distribution_swa.shape[0]) > 3
     has_sh_ful = int(distribution_full.shape[0]) > 3
     sh_grp_swa = get_shared_group_size(rpa_mode_str_swa) if has_sh_swa else 0
@@ -5065,6 +5310,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         + ((h_sp,) if pg_swa_input_hbm else ())
         + ((h_sp,) if pg_ful_in_hbm else ())
         + ((h_sp,) if any_quest else ())
+        + ((h_sp, h_sp) if fuse_lm_head_argmax else ())
     )
     hbm_tensors = (
         wo_stack, w_pre_stack, w_rtr_stack, w1_stack, s1_stack, w2_stack, s2_stack,
@@ -5084,6 +5330,44 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if any_quest
         else ()
     )
+    lmh_eff_tn = int(lmh_tn)
+    lmh_bm_mxu = 0
+    lmh_use_vreg_carry = False
+    lmh_vmem_shapes: tuple = ()
+    lmh_sem_shapes: tuple = ()
+    lmh_args: tuple = ()
+    if fuse_lm_head_argmax:
+        from sglang_tpu.kernels.fp8_lm_head_fused import (
+            fp8_lm_head_argmax_pack_rows,
+            fp8_lm_head_argmax_scratch_shapes,
+        )
+
+        lmh_vp = int(lmh_w8k.shape[1])
+        (
+            lmh_eff_tn,
+            lmh_bm_mxu,
+            lmh_use_vreg_carry,
+            lmh_vmem_shapes_list,
+            lmh_sem_shapes_list,
+        ) = fp8_lm_head_argmax_scratch_shapes(
+            b_pad=rows,
+            h=int(st["hidden"]),
+            vp=lmh_vp,
+            world_size=world_size,
+            tn=int(lmh_tn),
+            include_scale_vmem=True,
+        )
+        lmh_vmem_shapes = tuple(lmh_vmem_shapes_list)
+        lmh_sem_shapes = tuple(lmh_sem_shapes_list)
+        _lmh_sc = lmh_scale.reshape(1, lmh_vp).astype(jnp.float32)
+        lmh_args = (
+            (lmh_w8k, _lmh_sc)
+            if interpret
+            else (
+                pltpu.with_memory_space_constraint(lmh_w8k, hbm),
+                pltpu.with_memory_space_constraint(_lmh_sc, hbm),
+            )
+        )
     call_args = (
         *scalar_args,
         stream_chip.astype(jnp.float32),
@@ -5091,6 +5375,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         *([cos_sin_step] if use_cs else []),
         *hbm_tensors,
         *quest_args,
+        *lmh_args,
     )
 
     _kv_out_k = (k_layers - 1) if final_norm_only_last else k_layers
@@ -5108,13 +5393,24 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     )
     _fnorm_2s = (vmem((rows, st["hidden"]), jnp.bfloat16),) if (final_norm_only_last and (not use_3scope)) else ()
     if final_norm_only_last:
-        out_shape = (
-            jax.ShapeDtypeStruct((rows, st["hidden"]), jnp.bfloat16),
-            pltpu.HBM((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn)
-            if not interpret
-            else jax.ShapeDtypeStruct((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn),
-        )
-        out_specs = (h_sp, h_sp)
+        if fuse_lm_head_argmax:
+            _lmh_pr = fp8_lm_head_argmax_pack_rows(rows)
+            out_shape = (
+                jax.ShapeDtypeStruct((_lmh_pr, 128), jnp.float32),
+                jax.ShapeDtypeStruct((_lmh_pr, 128), jnp.int32),
+                pltpu.HBM((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn)
+                if not interpret
+                else jax.ShapeDtypeStruct((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn),
+            )
+            out_specs = (v_sp, v_sp, h_sp)
+        else:
+            out_shape = (
+                jax.ShapeDtypeStruct((rows, st["hidden"]), jnp.bfloat16),
+                pltpu.HBM((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn)
+                if not interpret
+                else jax.ShapeDtypeStruct((_kv_out_k, rows, 1, 4, 128), jnp.float8_e4m3fn),
+            )
+            out_specs = (h_sp, h_sp)
         outer_scratch = (*outer_scratch, vmem((rows, o_in), jnp.bfloat16))
     else:
         out_shape = (
@@ -5293,6 +5589,19 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         final_scale_input=bool(final_scale_input),
         step_b3_scope3_fnorm_shapes=_fnorm_s3,
         scope2_fnorm_shapes=_fnorm_2s,
+        fuse_lm_head_argmax=fuse_lm_head_argmax,
+        lmh_local_width=int(lmh_local_width),
+        lmh_org_vocab_size=int(lmh_org_vocab_size),
+        lmh_global_vocab_size=int(lmh_global_vocab_size),
+        lmh_org_vocab_padded_count=int(lmh_org_vocab_padded_count),
+        lmh_logit_scale=float(lmh_logit_scale),
+        lmh_tn=lmh_eff_tn,
+        lmh_bm_mxu=lmh_bm_mxu,
+        lmh_use_vreg_carry=lmh_use_vreg_carry,
+        lmh_vmem_shapes=lmh_vmem_shapes,
+        lmh_sem_shapes=lmh_sem_shapes,
+        lmh_prefetch=bool(lmh_prefetch),
+        lmh_compact_imem=bool(lmh_compact_imem),
     )
 
     pallas_kwargs = {
@@ -5305,7 +5614,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             scratch_shapes=outer_scratch,
         ),
         "name": (
-            f"muse_w75_k{k_layers}_rpad_b{rows}_tp{world_size}{'_fn' if final_norm_only_last else ''}"
+            f"muse_w75_k{k_layers}_rpad_b{rows}_tp{world_size}"
+            f"{'_fnlmh' if fuse_lm_head_argmax else ('_fn' if final_norm_only_last else '')}"
             f"{'_bd4' if kv_pack_bd4 else ('_d2' if kv_pack_dense2 else '')}"
         ),
     }
