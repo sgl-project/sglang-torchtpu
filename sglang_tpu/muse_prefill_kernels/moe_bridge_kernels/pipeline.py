@@ -2432,20 +2432,30 @@ def _finalize_topk_prune_and_ag(
         if topk == 8 and (t_local * topk) % 128 == 0:
             tk_p = tk_u8_all.reshape(-1, 128)
             rows_p = int(tk_p.shape[0])
-            if (ep_sz_ag == 16 and rows_p >= 64 and rows_p % 32 == 0) or (
-                ep_sz_ag == 8 and rows_p == 128
+            if (ep_sz_ag in (8, 16) and rows_p >= 32 and rows_p % 32 == 0) or (
+                ep_sz_ag == 8 and rows_p == 16
             ):
                 from sglang_tpu.kernels.xor1_bridge_all_gather import (
                     xor1_bridge_all_gather,
                 )
 
-                global_topk_u8 = xor1_bridge_all_gather(
-                    tk_p,
-                    axis_name=axis_name,
-                    tiled=False,
-                    xy_torus=(ep_sz_ag != 16),
-                    collective_id=29,
-                ).reshape(ep_sz_ag * t_local, topk)
+                if rows_p == 16:
+                    tk_pad = jnp.pad(tk_p, ((0, 16), (0, 0)))
+                    global_topk_u8 = xor1_bridge_all_gather(
+                        tk_pad,
+                        axis_name=axis_name,
+                        tiled=False,
+                        xy_torus=False,
+                        collective_id=29,
+                    )[:, :16, :].reshape(ep_sz_ag * t_local, topk)
+                else:
+                    global_topk_u8 = xor1_bridge_all_gather(
+                        tk_p,
+                        axis_name=axis_name,
+                        tiled=False,
+                        xy_torus=(ep_sz_ag != 16),
+                        collective_id=29,
+                    ).reshape(ep_sz_ag * t_local, topk)
             else:
                 global_topk_u8 = jax.lax.all_gather(
                     tk_p, axis_name=axis_name, axis=0, tiled=True
@@ -3930,8 +3940,11 @@ def fused_moe_full_bridge_and_ffn(
                                 and topk == 8
                                 and (t_local * topk) % 128 == 0
                                 and (
-                                    (ep_size == 8 and t_local == 2048)
-                                    or (ep_size == 16 and t_local in (2048, 3072, 4096))
+                                    (ep_size == 8 and t_local in (512, 1024, 2048, 4096))
+                                    or (
+                                        ep_size == 16
+                                        and t_local in (512, 1024, 2048, 3072, 4096)
+                                    )
                                 )
                             ):
                                 from sglang_tpu.kernels.xor1_bridge_all_gather import (
