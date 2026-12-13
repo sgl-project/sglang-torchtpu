@@ -1133,6 +1133,12 @@ class TpuEnvs:
     # Pallas call (decode_preparation.main_records_masked_call) instead of ~6 XLA ops
     # and the page-id custom call. Integer ops only: bitwise. Logs site=main_records_small.
     SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED = EnvBool(False)
+    # Index layers at verify sizes (<= 24 rows): the main wq_b reads q_lora through an
+    # XLA optimization barrier (models/deepseek_v41/main_q_fence.py), so XLA no longer
+    # merges its quantization and dequantization with the indexer's wq_b and may run
+    # the main q projection inside the SparseCore top-k / gather waits. Same values;
+    # logs site=idx_main_q_fence per layer and rows.
+    SGLANG_TPU_DSV41_IDX_MAIN_Q_FENCE = EnvBool(False)
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)

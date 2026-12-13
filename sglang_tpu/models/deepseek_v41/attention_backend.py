@@ -3753,7 +3753,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
                     table,
                 )
         else:
-            q, _ = layer.wq_b(q_lora)
+            from sglang_tpu.models.deepseek_v41.main_q_fence import main_q_input
+
+            q, _ = layer.wq_b(main_q_input(layer, q_lora))
             q = apply_rope(
                 q.view(-1, layer.n_local_heads, layer.head_dim), positions, table
             )
