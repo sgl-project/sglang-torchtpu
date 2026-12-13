@@ -3367,61 +3367,74 @@ def _stationary_q_v2_process(
             if ready_p is not None:
                 _fl2()
 
+        if use_mk128:
+            _k128_i = lax.broadcasted_iota(jnp.int32, (1, 128, 1), 1)
+            if use_bd4_c128:
+                _k_off0_c = (
+                    4 * (_k128_i & 31)
+                    + jnp.where((_k128_i & 32) != 0, 2, 0)
+                    + jnp.where(_k128_i >= 64, 1, 0)
+                )
+                _k_off1_c = _k_off0_c + 128
+            elif kv_pack_bd4:
+                _k_off0_c = jnp.where(
+                    _k128_i < 64, 4 * _k128_i, 4 * (_k128_i - 64) + 2
+                )
+                _k_off1_c = _k_off0_c + 1
+            elif use_d2_c128:
+                _k_off0_c = jnp.where(
+                    _k128_i < 64, 2 * _k128_i, 2 * (_k128_i - 64) + 1
+                )
+                _k_off1_c = _k_off0_c + 128
+            elif kv_pack_dense2:
+                _k_off0_c = 2 * _k128_i
+                _k_off1_c = _k_off0_c + 1
+            else:
+                _k_off0_c = _k128_i
+                _k_off1_c = _k128_i + 128
+        else:
+            _k256_i = lax.broadcasted_iota(jnp.int32, (1, 256, 1), 1)
+            if kv_pack_bd4:
+                _kh_i = _k256_i % 128
+                _kev_i = jnp.where(_kh_i < 64, 4 * _kh_i, 4 * (_kh_i - 64) + 2)
+                _k_off256_c = jnp.where(_k256_i < 128, _kev_i, _kev_i + 1)
+            elif kv_pack_dense2:
+                _k_off256_c = jnp.where(
+                    _k256_i < 128, 2 * _k256_i, 2 * (_k256_i - 128) + 1
+                )
+            else:
+                _k_off256_c = _k256_i
+
         def _make_dyn_mask(q_first, key_pos_base, max_valid_kv):
             if use_mk128:
-                q_pos_h = q_first + lax.broadcasted_iota(
-                    jnp.int32, (1, 128, tq_sz), 2
-                )
-                k_128 = lax.broadcasted_iota(jnp.int32, (1, 128, tq_sz), 1)
-                if use_bd4_c128:
-                    k_b = (
-                        4 * (k_128 & 31)
-                        + jnp.where((k_128 & 32) != 0, 2, 0)
-                        + jnp.where(k_128 >= 64, 1, 0)
+                kv_lim = max_valid_kv - key_pos_base
+                k0 = jnp.broadcast_to(_k_off0_c, (1, 128, tq_sz))
+                k1 = jnp.broadcast_to(_k_off1_c, (1, 128, tq_sz))
+                m0 = k0 < kv_lim
+                m1 = k1 < kv_lim
+                if use_causal_mask or (sliding_window is not None):
+                    q_rel = (q_first - key_pos_base) + lax.broadcasted_iota(
+                        jnp.int32, (1, 128, tq_sz), 2
                     )
-                    kp0 = key_pos_base + k_b
-                    kp1 = key_pos_base + (k_b + 128)
-                elif kv_pack_bd4:
-                    k_e = jnp.where(k_128 < 64, 4 * k_128, 4 * (k_128 - 64) + 2)
-                    kp0 = key_pos_base + k_e
-                    kp1 = key_pos_base + (k_e + 1)
-                elif use_d2_c128:
-                    k_c128 = jnp.where(
-                        k_128 < 64, 2 * k_128, 2 * (k_128 - 64) + 1
-                    )
-                    kp0 = key_pos_base + k_c128
-                    kp1 = key_pos_base + (k_c128 + 128)
-                elif kv_pack_dense2:
-                    kp0 = key_pos_base + 2 * k_128
-                    kp1 = key_pos_base + (2 * k_128 + 1)
-                else:
-                    kp0 = key_pos_base + k_128
-                    kp1 = key_pos_base + (k_128 + 128)
-                m0 = kp0 < max_valid_kv
-                m1 = kp1 < max_valid_kv
-                if use_causal_mask:
-                    m0 = jnp.logical_and(m0, q_pos_h >= kp0)
-                    m1 = jnp.logical_and(m1, q_pos_h >= kp1)
-                if sliding_window is not None:
-                    m0 = jnp.logical_and(m0, q_pos_h < kp0 + sliding_window)
-                    m1 = jnp.logical_and(m1, q_pos_h < kp1 + sliding_window)
+                    if use_causal_mask:
+                        m0 = jnp.logical_and(m0, k0 <= q_rel)
+                        m1 = jnp.logical_and(m1, k1 <= q_rel)
+                    if sliding_window is not None:
+                        q_sw_rel = q_rel - sliding_window
+                        m0 = jnp.logical_and(m0, k0 > q_sw_rel)
+                        m1 = jnp.logical_and(m1, k1 > q_sw_rel)
                 return (m0, m1)
-            q_pos = q_first + lax.broadcasted_iota(jnp.int32, (1, 256, tq_sz), 2)
-            k_raw = lax.broadcasted_iota(jnp.int32, (1, 256, tq_sz), 1)
-            if kv_pack_bd4:
-                k_h = k_raw % 128
-                k_ev = jnp.where(k_h < 64, 4 * k_h, 4 * (k_h - 64) + 2)
-                k_off = jnp.where(k_raw < 128, k_ev, k_ev + 1)
-            elif kv_pack_dense2:
-                k_off = jnp.where(k_raw < 128, 2 * k_raw, 2 * (k_raw - 128) + 1)
-            else:
-                k_off = k_raw
-            kp = key_pos_base + k_off
-            msk = kp < max_valid_kv
-            if use_causal_mask:
-                msk = jnp.logical_and(msk, q_pos >= kp)
-            if sliding_window is not None:
-                msk = jnp.logical_and(msk, q_pos < kp + sliding_window)
+            kv_lim = max_valid_kv - key_pos_base
+            k_off = jnp.broadcast_to(_k_off256_c, (1, 256, tq_sz))
+            msk = k_off < kv_lim
+            if use_causal_mask or (sliding_window is not None):
+                q_rel = (q_first - key_pos_base) + lax.broadcasted_iota(
+                    jnp.int32, (1, 256, tq_sz), 2
+                )
+                if use_causal_mask:
+                    msk = jnp.logical_and(msk, k_off <= q_rel)
+                if sliding_window is not None:
+                    msk = jnp.logical_and(msk, k_off > (q_rel - sliding_window))
             return msk
 
         def _eval_sh_strip_all_heads(
