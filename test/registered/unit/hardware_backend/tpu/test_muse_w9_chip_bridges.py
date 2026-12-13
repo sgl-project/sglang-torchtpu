@@ -12588,3 +12588,162 @@ def test_w75_fast_entry_lookup_and_wave_am_kn_aot():
                 )
             ).trace(*in_args).lower(lowering_platforms=("tpu",)).compile()
             assert "tpu_custom_call" in comp_kn.as_text()
+
+
+def test_k_pre_a3_1_xor_smem_single_ssem_0ulp():
+    """Verify k-pre-a3-1 1D SMEM tables, single-ssem waits, and ack overlap (`0-ULP`, `detect_races=True`)."""
+    import contextlib
+    import gc as py_gc
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import pallas_ulysses_xor_a2a_gate_wo
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit, kernel_a3
+    from sglang_tpu.muse_prefill_kernels.attn_kernels.reference import FP8_MAX, rms_normalize_fp32
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+
+    @contextlib.contextmanager
+    def _race_interp_ctx():
+        real_pc = pl.pallas_call
+
+        def _wrapped(*a, **kw):
+            kw["interpret"] = eager_interp
+            return real_pc(*a, **kw)
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            mock.patch.object(pl, "pallas_call", _wrapped),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            yield
+
+    rng = np.random.default_rng(20261213)
+    try:
+        with _race_interp_ctx():
+            # 1. xor1 (m_passes=1/2/3, n_k_sub=1/2) & 1pass & large strict 0-ULP + race detection
+            for tp_i, ck_i, q_loc_i, n_dim_i, mode in (
+                (16, 160, 128, 512, "1pass"),
+                (16, 1536, 128, 512, "xor1"),
+                (8, 128, 1024, 512, "xor1"),
+                (8, 1024, 1024, 512, "large"),
+            ):
+                mesh_c = Mesh(np.array(jax.devices("cpu")[:tp_i]), ("model",))
+                q3_j = jax.device_put(
+                    jnp.asarray((rng.standard_normal((tp_i, tp_i, ck_i, q_loc_i)) * 0.25).astype(np.float32), jnp.float8_e4m3fn),
+                    NamedSharding(mesh_c, P("model", None, None, None)),
+                )
+                g_j = jax.device_put(
+                    jnp.asarray((rng.standard_normal((tp_i, ck_i, tp_i * q_loc_i)) * 0.25).astype(np.float32), jnp.bfloat16),
+                    NamedSharding(mesh_c, P("model", None, None)),
+                )
+                w_j = jax.device_put(
+                    jnp.asarray((rng.standard_normal((tp_i * q_loc_i, n_dim_i)) * 0.1).astype(np.float32), jnp.float8_e4m3fn),
+                    NamedSharding(mesh_c, P()),
+                )
+                ws_j = jax.device_put(
+                    jnp.asarray(rng.uniform(0.02, 0.08, (1, n_dim_i)), jnp.float32),
+                    NamedSharding(mesh_c, P()),
+                )
+
+                def _cmp(q4, g3, w, ws, _m=mode, _tp=tp_i, _ck=ck_i, _ql=q_loc_i, _nd=n_dim_i):
+                    q3, g2 = q4[0], g3[0]
+                    a_3d = lax.all_to_all(q3, "model", split_axis=0, concat_axis=0, tiled=True).reshape(_tp, _ck, _ql)
+                    me = lax.axis_index("model").astype(jnp.int32)
+                    d_ord = jnp.asarray(
+                        (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+                        if _tp == 16
+                        else (0, 1, 2, 4, 3, 5, 6, 7),
+                        jnp.int32,
+                    )
+
+                    def _hop_body(s, acc):
+                        peer = lax.bitwise_xor(me, d_ord[s])
+                        k_sub_i = 512 if _ql > 512 else _ql
+                        n_sub_i = _ql // k_sub_i
+                        for sub_i in range(n_sub_i):
+                            k_off = peer * _ql + sub_i * k_sub_i
+                            g_s = lax.dynamic_slice(g2, (0, k_off), (_ck, k_sub_i))
+                            a_s = lax.dynamic_slice(
+                                lax.dynamic_index_in_dim(a_3d, peer, axis=0, keepdims=False),
+                                (0, sub_i * k_sub_i),
+                                (_ck, k_sub_i),
+                            )
+                            w_s = lax.dynamic_slice(w, (k_off, 0), (k_sub_i, _nd))
+                            gs = jax.nn.sigmoid(g_s.astype(jnp.float32)).astype(jnp.bfloat16)
+                            qp = jnp.clip(
+                                (gs * a_s.astype(jnp.bfloat16)).astype(jnp.float32),
+                                -FP8_MAX,
+                                FP8_MAX,
+                            ).astype(jnp.float8_e4m3fn)
+                            acc = acc + jnp.dot(qp, w_s, preferred_element_type=jnp.float32)
+                        return acc
+
+                    acc_hop = lax.fori_loop(0, _tp, _hop_body, jnp.zeros((_ck, _nd), jnp.float32))
+                    ref = (acc_hop * (ws * kernel_a3.STATIC_A3_ACT_SCALE)).astype(jnp.bfloat16)
+                    if _m == "1pass":
+                        cand = entry_exit.pallas_ulysses_xor_a2a_gate_wo_1pass(q3, g2, w, ws, tp_axis="model")
+                    elif _m == "xor1":
+                        cand = pallas_ulysses_xor_a2a_gate_wo(q3, g2, w, ws, tp_axis="model")
+                    else:
+                        cand = entry_exit.pallas_ulysses_xor_a2a_gate_wo_large(q3, g2, w, ws, m_chunk=512, tp_axis="model")
+                    return ref[None], cand[None]
+
+                ref_o, cand_o = jax.block_until_ready(
+                    jax.shard_map(
+                        _cmp,
+                        mesh=mesh_c,
+                        in_specs=(P("model", None, None, None), P("model", None, None), P(), P()),
+                        out_specs=(P("model", None, None), P("model", None, None)),
+                        check_vma=False,
+                    )(q3_j, g_j, w_j, ws_j)
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(lax.bitcast_convert_type(cand_o, jnp.uint16)),
+                    np.asarray(lax.bitcast_convert_type(ref_o, jnp.uint16)),
+                )
+
+        # 3. TPU7x AOT IMEM checks for xor1 ck=1024..8192 bn=8192
+        topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+        sh16 = NamedSharding(mesh16, P("model"))
+        for ck_aot in (1024, 4096, 8192):
+            comp = (
+                jax.jit(
+                    jax.shard_map(
+                        lambda q, g, w, ws: pallas_ulysses_xor_a2a_gate_wo(q[0], g[0], w[0], ws[0], tp_axis="model")[None],
+                        mesh=mesh16,
+                        in_specs=(P("model"),) * 4,
+                        out_specs=P("model"),
+                        check_vma=False,
+                    )
+                )
+                .trace(
+                    jax.ShapeDtypeStruct((16, 16, ck_aot, 512), jnp.float8_e4m3fn, sharding=sh16),
+                    jax.ShapeDtypeStruct((16, ck_aot, 8192), jnp.bfloat16, sharding=sh16),
+                    jax.ShapeDtypeStruct((16, 8192, 8192), jnp.float8_e4m3fn, sharding=sh16),
+                    jax.ShapeDtypeStruct((16, 1, 8192), jnp.float32, sharding=sh16),
+                )
+                .lower(lowering_platforms=("tpu",))
+                .compile()
+            )
+            imem = int(comp.memory_analysis().generated_code_size_in_bytes)
+            assert 0 < imem < 1_000_000, f"ck={ck_aot} imem={imem}"
+    finally:
+        jax.clear_caches()
+        py_gc.collect()

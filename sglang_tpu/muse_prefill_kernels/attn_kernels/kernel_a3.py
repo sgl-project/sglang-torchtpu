@@ -3924,6 +3924,70 @@ def a3_v17_option3d_single_kernel_fused_gate_a2a_wo_3d_sp(
 # -----------------------------------------------------------------------------
 # Wave 9: Static-FP8 Ulysses Sequence-Parallel Attention (`v10_sp`, TP=8 / TP=16)
 # -----------------------------------------------------------------------------
+def _init_xor_smem_tables(
+    tp_deg: int,
+    q_local: int,
+    use_pair: bool,
+    n_k_steps: int,
+    me: jax.Array,
+    peer_smem,
+    ridx_smem,
+    k0_smem,
+    slo_smem,
+    shi_smem,
+) -> None:
+    """Populate 1D SMEM peer, slot, K-offset, and hi/lo index tables once in kernel prologue."""
+    c_bit = me & jnp.int32(1)
+    is_odd = c_bit == jnp.int32(1)
+    c_shift = c_bit << jnp.int32(2)
+    tp8_order = (0, 1, 2, 4, 3, 5, 6, 7)
+    tp16_nopair_order = (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
+
+    def _d_val_pair(slot_i: int) -> jax.Array:
+        if slot_i in (0, 1, 2, 3, 12, 13, 14, 15):
+            return jnp.int32(slot_i)
+        if slot_i == 4:
+            return jnp.int32(4) + c_shift
+        if slot_i == 5:
+            return jnp.int32(5) + c_shift
+        if slot_i == 6:
+            return jnp.int32(8) - c_shift
+        if slot_i == 7:
+            return jnp.int32(9) - c_shift
+        if slot_i == 8:
+            return jnp.int32(6) + c_shift
+        if slot_i == 9:
+            return jnp.int32(7) + c_shift
+        if slot_i == 10:
+            return jnp.int32(10) - c_shift
+        return jnp.int32(11) - c_shift
+
+    for slot_i in range(tp_deg):
+        if use_pair:
+            dv = _d_val_pair(slot_i)
+            ridx_smem[slot_i] = dv
+            peer_smem[slot_i] = lax.bitwise_xor(me, dv)
+        else:
+            dv_const = tp8_order[slot_i] if tp_deg == 8 else tp16_nopair_order[slot_i]
+            ridx_smem[slot_i] = jnp.int32(slot_i)
+            peer_smem[slot_i] = lax.bitwise_xor(me, jnp.int32(dv_const))
+
+    for st in range(n_k_steps):
+        if use_pair:
+            s0_v = _d_val_pair(2 * st)
+            s1_v = s0_v + jnp.int32(1)
+            k0_smem[st] = (
+                lax.bitwise_and(lax.bitwise_xor(me, s0_v), jnp.int32(-2)) * q_local
+            )
+            slo_smem[st] = lax.select(is_odd, s1_v, s0_v)
+            shi_smem[st] = lax.select(is_odd, s0_v, s1_v)
+        else:
+            dv_const = tp8_order[st] if tp_deg == 8 else tp16_nopair_order[st]
+            k0_smem[st] = lax.bitwise_xor(me, jnp.int32(dv_const)) * q_local
+            slo_smem[st] = jnp.int32(st)
+            shi_smem[st] = jnp.int32(st)
+
+
 def _ulysses_norm_quant_tile(
     attn_ref,
     out_ref,

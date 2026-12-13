@@ -2005,11 +2005,12 @@ def pallas_ulysses_xor_a2a_gate_wo(
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    if act_scale is None:
-        from sglang_tpu.muse_prefill_kernels.attn_kernels.kernel_a3 import (
-            STATIC_A3_ACT_SCALE,
-        )
+    from sglang_tpu.muse_prefill_kernels.attn_kernels.kernel_a3 import (
+        STATIC_A3_ACT_SCALE,
+        _init_xor_smem_tables,
+    )
 
+    if act_scale is None:
         act_scale = STATIC_A3_ACT_SCALE
 
     if q_3d.ndim != 3:
@@ -2074,31 +2075,18 @@ def pallas_ulysses_xor_a2a_gate_wo(
     sub_n = 1024 if (bn >= 1024 and bn % 1024 == 0) else 512
     out_bm = (
         256
-        if (not use_tp16_pair_ks1024 and m_chunk >= 512 and m_chunk % 256 == 0)
+        if (
+            (not use_tp16_pair_ks1024 or vmem_limit_mb >= 56)
+            and m_chunk >= 512
+            and m_chunk % 256 == 0
+        )
         else (128 if (m_chunk >= 256 and m_chunk % 128 == 0) else 64)
     )
     fp8_max = 448.0
     n_out_chunks = m_chunk // out_bm
-    # Hop-ordered XOR schedule on 2x2x2 (TP=16; core-orthogonal Y/Z & XY/XZ pairs when
-    # paired k_sub=1024 so core 0 and core 1 drive orthogonal torus links in parallel)
-    # or 2x2x1 (TP=8).
-    d_order = jnp.asarray(
-        (
-            (0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10, 11, 12, 13, 14, 15),
-            (0, 1, 2, 3, 8, 9, 4, 5, 10, 11, 6, 7, 12, 13, 14, 15),
-        )
-        if use_tp16_pair_ks1024
-        else (
-            (0, 1, 2, 4, 8, 3, 5, 6, 9, 10, 12, 7, 11, 13, 14, 15)
-            if tp_deg == 16
-            else (0, 1, 2, 4, 3, 5, 6, 7)
-        ),
-        dtype=jnp.int32,
-    )
     n_k_steps = 8 if use_tp16_pair_ks1024 else tp_deg
 
     def _kern(
-        d_smem,
         src_hbm,
         g_hbm,
         w_hbm,
@@ -2114,14 +2102,30 @@ def pallas_ulysses_xor_a2a_gate_wo(
         w_sems,
         g_sems,
         out_sems,
+        ack_sems,
+        peer_smem,
+        ridx_smem,
+        k0_smem,
+        slo_smem,
+        shi_smem,
     ):
         me = lax.axis_index(tp_axis).astype(jnp.int32)
-        c_bit = me & jnp.int32(1)
-        is_odd = c_bit == jnp.int32(1)
+        _init_xor_smem_tables(
+            tp_deg,
+            q_local,
+            use_tp16_pair_ks1024,
+            n_k_steps,
+            me,
+            peer_smem,
+            ridx_smem,
+            k0_smem,
+            slo_smem,
+            shi_smem,
+        )
 
         def _start_pass_a2a(m_p):
-            rbuf = lax.rem(m_p, 2)
-            m_off = m_p * m_chunk
+            rbuf = m_p & jnp.int32(1)
+            m_off = pl.multiple_of(m_p * m_chunk, m_chunk)
             sem_base = rbuf * tp_deg
             pltpu.make_async_copy(
                 src_hbm.at[pl.ds(me, 1), pl.ds(m_off, m_chunk), :],
@@ -2129,31 +2133,22 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 rsems.at[sem_base],
             ).start()
             for slot in range(1, tp_deg):
-                if use_tp16_pair_ks1024:
-                    d_val = d_smem[c_bit, slot]
-                    peer = lax.bitwise_xor(me, d_val)
-                    r_idx = d_val
-                else:
-                    peer = lax.bitwise_xor(me, d_smem[slot])
-                    r_idx = slot
+                peer = peer_smem[slot]
+                r_idx = ridx_smem[slot]
                 pltpu.make_async_remote_copy(
                     src_ref=src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
                     dst_ref=recv_vmem.at[rbuf, pl.ds(r_idx, 1), :, :],
-                    send_sem=ssems.at[sem_base + r_idx],
+                    send_sem=ssems.at[rbuf],
                     recv_sem=rsems.at[sem_base + r_idx],
                     device_id={tp_axis: peer},
                 ).start()
 
-        def _step_k0(step_idx):
-            if use_tp16_pair_ks1024:
-                p0 = lax.bitwise_xor(me, d_smem[c_bit, 2 * step_idx])
-                return lax.bitwise_and(p0, jnp.int32(-2)) * q_local
-            return lax.bitwise_xor(me, d_smem[step_idx]) * q_local
-
         barrier = pltpu.get_barrier_semaphore()
         for off in range(1, tp_deg):
-            pl.semaphore_signal(barrier, device_id={tp_axis: lax.rem(me + off, tp_deg)})
-        k0_init = _step_k0(jnp.int32(0))
+            pl.semaphore_signal(
+                barrier, device_id={tp_axis: lax.bitwise_xor(me, jnp.int32(off))}
+            )
+        k0_init = pl.multiple_of(k0_smem[0], k_sub)
         pltpu.make_async_copy(
             w_hbm.at[pl.ds(k0_init, k_sub), :],
             w_buf.at[0, :, :],
@@ -2178,8 +2173,8 @@ def pallas_ulysses_xor_a2a_gate_wo(
         act_sc_f32 = jnp.float32(act_scale)
 
         def _pass_body(m_p, _):
-            m_off = m_p * m_chunk
-            rbuf = lax.rem(m_p, 2)
+            m_off = pl.multiple_of(m_p * m_chunk, m_chunk)
+            rbuf = m_p & jnp.int32(1)
             sem_base = rbuf * tp_deg
 
             for m0 in range(0, m_chunk, bm):
@@ -2187,16 +2182,15 @@ def pallas_ulysses_xor_a2a_gate_wo(
                     acc_vmem[m0 : m0 + bm, c0 : c0 + sub_n] = z_tile
 
             def _k_body(step_idx, _):
-                cur_k0 = _step_k0(step_idx)
                 if use_tp16_pair_ks1024:
-                    cur = lax.rem(step_idx, 2)
-                    nxt = lax.rem(step_idx + 1, 2)
-                    s0 = d_smem[c_bit, 2 * step_idx]
-                    s1 = d_smem[c_bit, 2 * step_idx + 1]
+                    cur = step_idx & jnp.int32(1)
+                    nxt = (step_idx + jnp.int32(1)) & jnp.int32(1)
+                    s_lo = slo_smem[step_idx]
+                    s_hi = shi_smem[step_idx]
 
                     @pl.when(step_idx + 1 < n_k_steps)
                     def _prefetch_nxt():
-                        nk0 = _step_k0(step_idx + 1)
+                        nk0 = pl.multiple_of(k0_smem[step_idx + 1], k_sub)
                         pltpu.make_async_copy(
                             w_hbm.at[pl.ds(nk0, k_sub), :],
                             w_buf.at[nxt, :, :],
@@ -2209,14 +2203,14 @@ def pallas_ulysses_xor_a2a_gate_wo(
                         ).start()
 
                     pltpu.make_async_copy(
-                        recv_vmem.at[rbuf, pl.ds(s0, 1), :, :],
-                        recv_vmem.at[rbuf, pl.ds(s0, 1), :, :],
-                        rsems.at[sem_base + s0],
+                        recv_vmem.at[0, pl.ds(0, 1), :, :],
+                        recv_vmem.at[0, pl.ds(0, 1), :, :],
+                        rsems.at[sem_base + s_lo],
                     ).wait()
                     pltpu.make_async_copy(
-                        recv_vmem.at[rbuf, pl.ds(s1, 1), :, :],
-                        recv_vmem.at[rbuf, pl.ds(s1, 1), :, :],
-                        rsems.at[sem_base + s1],
+                        recv_vmem.at[0, pl.ds(0, 1), :, :],
+                        recv_vmem.at[0, pl.ds(0, 1), :, :],
+                        rsems.at[sem_base + s_hi],
                     ).wait()
                     if m_passes >= 2:
 
@@ -2225,12 +2219,12 @@ def pallas_ulysses_xor_a2a_gate_wo(
                             _start_pass_a2a(jnp.int32(1))
                     pltpu.make_async_copy(
                         g_buf.at[cur, :, :],
-                        g_hbm.at[pl.ds(m_off, m_chunk), pl.ds(cur_k0, k_sub)],
+                        g_hbm.at[pl.ds(0, m_chunk), pl.ds(0, k_sub)],
                         g_sems.at[cur],
                     ).wait()
                     pltpu.make_async_copy(
                         w_buf.at[cur, :, :],
-                        w_hbm.at[pl.ds(cur_k0, k_sub), :],
+                        w_hbm.at[pl.ds(0, k_sub), :],
                         w_sems.at[cur],
                     ).wait()
 
@@ -2239,14 +2233,15 @@ def pallas_ulysses_xor_a2a_gate_wo(
                         g_sig = jax.nn.sigmoid(g_buf[cur, m0:m1, :].astype(jnp.float32)).astype(
                             jnp.bfloat16
                         )
-                        r0 = recv_vmem[rbuf, s0, m0:m1, :].astype(jnp.bfloat16)
-                        r1 = recv_vmem[rbuf, s1, m0:m1, :].astype(jnp.bfloat16)
-                        r_full = jnp.concatenate(
-                            [lax.select(is_odd, r1, r0), lax.select(is_odd, r0, r1)],
-                            axis=1,
-                        )
-                        prod = (g_sig * r_full).astype(jnp.float32)
-                        q_fp8 = jnp.clip(prod, -fp8_max, fp8_max).astype(jnp.float8_e4m3fn)
+                        r_lo = recv_vmem[rbuf, s_lo, m0:m1, :].astype(jnp.bfloat16)
+                        q_lo = jnp.clip(
+                            (g_sig[:, :512] * r_lo).astype(jnp.float32), -fp8_max, fp8_max
+                        ).astype(jnp.float8_e4m3fn)
+                        r_hi = recv_vmem[rbuf, s_hi, m0:m1, :].astype(jnp.bfloat16)
+                        q_hi = jnp.clip(
+                            (g_sig[:, 512:] * r_hi).astype(jnp.float32), -fp8_max, fp8_max
+                        ).astype(jnp.float8_e4m3fn)
+                        q_fp8 = jnp.concatenate([q_lo, q_hi], axis=1)
                         for c0 in range(0, bn, sub_n):
                             c1 = c0 + sub_n
                             acc_vmem[m0:m1, c0:c1] = acc_vmem[m0:m1, c0:c1] + jnp.dot(
@@ -2256,19 +2251,23 @@ def pallas_ulysses_xor_a2a_gate_wo(
                             )
                 else:
                     slot = step_idx
+                    cur_k0 = pl.multiple_of(k0_smem[slot], k_sub)
                     if n_k_sub == 2:
                         pltpu.make_async_copy(
-                            recv_vmem.at[rbuf, pl.ds(slot, 1), :, :],
-                            recv_vmem.at[rbuf, pl.ds(slot, 1), :, :],
+                            recv_vmem.at[0, pl.ds(0, 1), :, :],
+                            recv_vmem.at[0, pl.ds(0, 1), :, :],
                             rsems.at[sem_base + slot],
                         ).wait()
 
                     for sub in range(n_k_sub):
-                        cur = sub if n_k_sub == 2 else lax.rem(slot, 2)
-                        nxt = ((sub + 1) % 2) if n_k_sub == 2 else lax.rem(slot + 1, 2)
-                        cur_sub_k0 = cur_k0 + sub * k_sub
+                        cur = sub if n_k_sub == 2 else (slot & jnp.int32(1))
+                        nxt = (
+                            ((sub + 1) % 2)
+                            if n_k_sub == 2
+                            else ((slot + jnp.int32(1)) & jnp.int32(1))
+                        )
                         if n_k_sub == 2 and sub == 0:
-                            nk0 = cur_k0 + k_sub
+                            nk0 = pl.multiple_of(cur_k0 + k_sub, k_sub)
                             pltpu.make_async_copy(
                                 w_hbm.at[pl.ds(nk0, k_sub), :],
                                 w_buf.at[nxt, :, :],
@@ -2283,7 +2282,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
 
                             @pl.when(slot + 1 < tp_deg)
                             def _prefetch_nxt():
-                                nk0 = _step_k0(slot + 1)
+                                nk0 = pl.multiple_of(k0_smem[slot + 1], k_sub)
                                 pltpu.make_async_copy(
                                     w_hbm.at[pl.ds(nk0, k_sub), :],
                                     w_buf.at[nxt, :, :],
@@ -2297,18 +2296,18 @@ def pallas_ulysses_xor_a2a_gate_wo(
 
                         if n_k_sub == 1:
                             pltpu.make_async_copy(
-                                recv_vmem.at[rbuf, pl.ds(slot, 1), :, :],
-                                recv_vmem.at[rbuf, pl.ds(slot, 1), :, :],
+                                recv_vmem.at[0, pl.ds(0, 1), :, :],
+                                recv_vmem.at[0, pl.ds(0, 1), :, :],
                                 rsems.at[sem_base + slot],
                             ).wait()
                         pltpu.make_async_copy(
                             g_buf.at[cur, :, :],
-                            g_hbm.at[pl.ds(m_off, m_chunk), pl.ds(cur_sub_k0, k_sub)],
+                            g_hbm.at[pl.ds(0, m_chunk), pl.ds(0, k_sub)],
                             g_sems.at[cur],
                         ).wait()
                         pltpu.make_async_copy(
                             w_buf.at[cur, :, :],
-                            w_hbm.at[pl.ds(cur_sub_k0, k_sub), :],
+                            w_hbm.at[pl.ds(0, k_sub), :],
                             w_sems.at[cur],
                         ).wait()
 
@@ -2334,16 +2333,27 @@ def pallas_ulysses_xor_a2a_gate_wo(
 
             lax.fori_loop(0, n_k_steps, _k_body, None)
 
+            if m_passes > 2:
+
+                @pl.when(m_p + 2 < m_passes)
+                def _sig_ack():
+                    for d in range(1, tp_deg):
+                        pl.semaphore_signal(
+                            ack_sems.at[rbuf],
+                            device_id={tp_axis: lax.bitwise_xor(me, jnp.int32(d))},
+                        )
+
             @pl.when(m_p + 1 < m_passes)
             def _pref_next_pass_wg():
-                k0_p = _step_k0(jnp.int32(0))
+                k0_p = pl.multiple_of(k0_smem[0], k_sub)
+                m_nxt = pl.multiple_of((m_p + 1) * m_chunk, m_chunk)
                 pltpu.make_async_copy(
                     w_hbm.at[pl.ds(k0_p, k_sub), :],
                     w_buf.at[0, :, :],
                     w_sems.at[0],
                 ).start()
                 pltpu.make_async_copy(
-                    g_hbm.at[pl.ds((m_p + 1) * m_chunk, m_chunk), pl.ds(k0_p, k_sub)],
+                    g_hbm.at[pl.ds(m_nxt, m_chunk), pl.ds(k0_p, k_sub)],
                     g_buf.at[0, :, :],
                     g_sems.at[0],
                 ).start()
@@ -2353,7 +2363,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 if idx >= 2:
                     pltpu.make_async_copy(
                         out_buf.at[ob_s, :, :],
-                        out_hbm.at[pl.ds(m_off + m0 - 2 * out_bm, out_bm), :],
+                        out_hbm.at[pl.ds(0, out_bm), :],
                         out_sems.at[ob_s],
                     ).wait()
                 for c0 in range(0, bn, sub_n):
@@ -2367,33 +2377,24 @@ def pallas_ulysses_xor_a2a_gate_wo(
                     out_hbm.at[pl.ds(m_off + m0, out_bm), :],
                     out_sems.at[ob_s],
                 ).start()
-            for slot in range(1, tp_deg):
-                if use_tp16_pair_ks1024:
-                    d_val = d_smem[c_bit, slot]
-                    peer = lax.bitwise_xor(me, d_val)
-                    r_idx = d_val
-                else:
-                    peer = lax.bitwise_xor(me, d_smem[slot])
-                    r_idx = slot
-                pltpu.make_async_copy(
-                    src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                    src_hbm.at[pl.ds(peer, 1), pl.ds(m_off, m_chunk), :],
-                    ssems.at[sem_base + r_idx],
-                ).wait()
+            s_wait_tmpl = pltpu.make_async_copy(
+                src_hbm.at[pl.ds(0, 1), pl.ds(0, m_chunk), :],
+                src_hbm.at[pl.ds(0, 1), pl.ds(0, m_chunk), :],
+                ssems.at[rbuf],
+            )
+            for _ in range(tp_deg - 1):
+                s_wait_tmpl.wait()
             if m_passes > 2:
 
                 @pl.when(m_p + 2 < m_passes)
                 def _next_a2a():
-                    b2 = pltpu.get_barrier_semaphore()
-                    for off in range(1, tp_deg):
-                        pl.semaphore_signal(b2, device_id={tp_axis: lax.rem(me + off, tp_deg)})
-                    pl.semaphore_wait(b2, tp_deg - 1)
+                    pl.semaphore_wait(ack_sems.at[rbuf], tp_deg - 1)
                     _start_pass_a2a(m_p + 2)
             for tail_idx in range(max(0, n_out_chunks - 2), n_out_chunks):
                 ob_s = tail_idx % 2
                 pltpu.make_async_copy(
                     out_buf.at[ob_s, :, :],
-                    out_hbm.at[pl.ds(m_off + tail_idx * out_bm, out_bm), :],
+                    out_hbm.at[pl.ds(0, out_bm), :],
                     out_sems.at[ob_s],
                 ).wait()
             return None
@@ -2407,7 +2408,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
     call_kw = dict(
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+            num_scalar_prefetch=0,
             grid=(1,),
             in_specs=[
                 any_spec,
@@ -2423,10 +2424,16 @@ def pallas_ulysses_xor_a2a_gate_wo(
                 pltpu.VMEM((2, m_chunk, k_sub), jnp.bfloat16),
                 pltpu.VMEM((2, out_bm, bn), jnp.bfloat16),
                 pltpu.SemaphoreType.DMA((n_recv_slots * tp_deg,)),
-                pltpu.SemaphoreType.DMA((n_recv_slots * tp_deg,)),
+                pltpu.SemaphoreType.DMA((n_recv_slots,)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.REGULAR((2,)),
+                pltpu.SMEM((tp_deg,), jnp.int32),
+                pltpu.SMEM((tp_deg,), jnp.int32),
+                pltpu.SMEM((n_k_steps,), jnp.int32),
+                pltpu.SMEM((n_k_steps,), jnp.int32),
+                pltpu.SMEM((n_k_steps,), jnp.int32),
             ],
         ),
         out_shape=jax.ShapeDtypeStruct((c_k, n_dim), jnp.bfloat16),
@@ -2441,5 +2448,5 @@ def pallas_ulysses_xor_a2a_gate_wo(
     if interpret is not False:
         call_kw["interpret"] = interpret
     return pl.pallas_call(_kern, **call_kw)(
-        d_order, q_3d, gate_2d, wo_fp8, wo_scale_2d
+        q_3d, gate_2d, wo_fp8, wo_scale_2d
     )
