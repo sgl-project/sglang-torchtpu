@@ -18,14 +18,18 @@ from sglang.srt.utils import kill_process_tree
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import (
     DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
-    DEFAULT_URL_FOR_TEST,
     CustomTestCase,
     popen_launch_server,
+)
+from sglang.test.tpu.utils.server_test_suite import (
+    chip_pin_for_test,
+    chip_url_for_test,
 )
 
 register_tpu_ci(
     est_time=600,
     suite="stage-b-test-tpu-4-v7",
+    chips=1,
     labels=["singlehost", "qwen3-0.6b", "accuracy", "flywheel"],
 )
 
@@ -55,9 +59,10 @@ def _skip_if_no_tpu():
 def _serve(attention_backend, kv_cache_dtype):
     """Greedy (output ids, RPA-style top-2 logprobs) per prompt, then the long
     prompt again, which hits the radix cache."""
+    pin_env, pin_args = chip_pin_for_test()
     process = popen_launch_server(
         MODEL,
-        DEFAULT_URL_FOR_TEST,
+        chip_url_for_test(),
         timeout=DEFAULT_TIMEOUT_FOR_SERVER_LAUNCH,
         other_args=[
             "--dtype",
@@ -87,7 +92,9 @@ def _serve(attention_backend, kv_cache_dtype):
             "--tpu-compile-tokens",
             "64",
             "512",
+            *pin_args,
         ],
+        env=pin_env,
     )
     try:
         return [_generate(p) for p in PROMPTS + PROMPTS[-1:]]
@@ -97,7 +104,7 @@ def _serve(attention_backend, kv_cache_dtype):
 
 def _generate(prompt):
     resp = requests.post(
-        f"{DEFAULT_URL_FOR_TEST}/generate",
+        f"{chip_url_for_test()}/generate",
         json={
             "text": prompt,
             "sampling_params": {"max_new_tokens": MAX_NEW_TOKENS, "temperature": 0},
