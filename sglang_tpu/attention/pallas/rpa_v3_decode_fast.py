@@ -44,6 +44,7 @@ _ENABLE_PG1_LEAN_W120 = True
 _ENABLE_SWA_LEAN_W121 = True
 _ENABLE_W122_LEAN_CORE = True
 _ENABLE_W123_DMA_BD4_LEAN = True
+_ENABLE_W124_PG1_TAIL_PIPE = True
 
 
 @dataclass(frozen=True)
@@ -6867,8 +6868,55 @@ def _run_rpad_vmem_core(
                 return dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
             return dead_acc
 
+        # Wave-124 (dec-rpa-w124): When _use_pg1_repack is active with _use_pg1_always=False
+        # (e.g. g=4 ring4k), scan only kv_lens/cu_q_lens to determine _batch_has_dead and defer
+        # _build_one_grp SMEM emission into _pipe_uniform so heterogeneous batches skip wasted
+        # group metadata writes and run _run_repacked_pg1 with _pg1_lean_sh=True (STRICT 0-ULP).
+        _fast_dead_scan = bool(
+            _ENABLE_W124_PG1_TAIL_PIPE and (not _use_pg1_always) and _use_pg1_repack
+        )
         if _use_pg1_always:
             _batch_has_dead = jnp.bool_(True)
+            total_grp_steps = jnp.int32(0)
+        elif _fast_dead_scan:
+            _dead_meta_lean = (
+                (eff_sw is None)
+                and (duo_sink_tok == 0)
+                and (probe != "dense_kv")
+                and (not use_quest_rg)
+                and (swa_compact_w_pg is None)
+                and (dq == 1)
+            )
+
+            def _check_dead_only(g_i, dead_acc):
+                mx_pg = jnp.int32(0)
+                mn_pg = jnp.int32(0x7FFFFFFF)
+                for sub in range(grp_sz):
+                    idx_g = grp_sz * g_i + sub
+                    seq = base_seq + idx_g
+                    if _dead_meta_lean:
+                        seq_c = jnp.minimum(seq, base_seq + n_seqs - 1)
+                        q_len = cu_q_lens_ref[seq_c + 1] - cu_q_lens_ref[seq_c]
+                        kvl_r = kv_lens_ref[seq_c]
+                        act_raw = (q_len > 0) & (kvl_r > 0)
+                        tpg_raw = _pow2_cdiv(jnp.maximum(kvl_r - 1, 0), page_size)
+                        e_pg_s = (
+                            tpg_raw
+                            if init_from_hoist
+                            else jnp.where(
+                                tpg_raw > shared_pgs, tpg_raw - shared_pgs, jnp.int32(0)
+                            )
+                        )
+                    else:
+                        _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
+                        e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
+                    eff_pg = jnp.where((idx_g < n_seqs) & act_raw, e_pg_s, jnp.int32(0))
+                    mx_pg = jnp.maximum(mx_pg, eff_pg)
+                    mn_pg = jnp.minimum(mn_pg, eff_pg)
+                n_b_chk = cdiv(mx_pg, blk_pg)
+                return dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
+
+            _batch_has_dead = lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False))
             total_grp_steps = jnp.int32(0)
         else:
             _batch_has_dead = lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
@@ -7168,7 +7216,9 @@ def _run_rpad_vmem_core(
             if pg_hbm_buf is not None and st_idx is not None:
                 nxt_st = st_idx + 1
 
-                @pl.when(nxt_st < total_grp_steps)
+                _tot_g_pf = written_cnt_smem_ref[1] if _fast_dead_scan else total_grp_steps
+
+                @pl.when(nxt_st < _tot_g_pf)
                 def _pf_grp_pg():
                     g_nxt = written_cnt_smem_ref[meta_base_off + 2 * nxt_st] >> 16
                     fl_nxt = written_cnt_smem_ref[meta_base_off + 2 * nxt_st + 1]
@@ -7204,7 +7254,9 @@ def _run_rpad_vmem_core(
         def _make_exec_grp_ring(_sd_mode: bool):
           def _exec_grp_ring(st_i, sl, fut_sl, carry=None):
             fut_st = st_i + ahead_rg
-            @pl.when(fut_st < total_grp_steps)
+            _tot_g_ex = written_cnt_smem_ref[1] if _fast_dead_scan else total_grp_steps
+
+            @pl.when(fut_st < _tot_g_ex)
             def _pf_grp():
                 fom = meta_base_off + 2 * fut_st
                 fgb = written_cnt_smem_ref[fom + 0]
@@ -7852,10 +7904,11 @@ def _run_rpad_vmem_core(
           return _exec_grp_ring
 
         def _run_ring_pipeline(_sd_mode: bool):
+            _tot_g_run = written_cnt_smem_ref[1] if _fast_dead_scan else total_grp_steps
             if _sd_mode:
                 @pl.loop(0, ahead_rg)
                 def _init_sd_dma(si):
-                    @pl.when(si < total_grp_steps)
+                    @pl.when(si < _tot_g_run)
                     def _():
                         om = meta_base_off + 2 * si
                         gb = written_cnt_smem_ref[om + 0]
@@ -7881,12 +7934,12 @@ def _run_rpad_vmem_core(
                     )
 
                 if _ENABLE_SWA_LEAN_W121:
-                    @pl.loop(0, jnp.minimum(total_grp_steps, ahead_rg))
+                    @pl.loop(0, jnp.minimum(_tot_g_run, ahead_rg))
                     def _init_rg_lp(si):
                         _issue_rg_init(si)
                 else:
                     for st_init in range(ahead_rg):
-                        @pl.when(st_init < total_grp_steps)
+                        @pl.when(st_init < _tot_g_run)
                         def _(si=st_init):
                             _issue_rg_init(si)
             _exec_fn = _make_exec_grp_ring(_sd_mode)
@@ -7906,7 +7959,7 @@ def _run_rpad_vmem_core(
                     _mask_rc = num_slots - 1
                     lax.fori_loop(
                         0,
-                        total_grp_steps,
+                        _tot_g_run,
                         lambda st_i, c: _exec_fn(
                             st_i, st_i & _mask_rc, (st_i + ahead_rg) & _mask_rc, c
                         ),
@@ -7923,18 +7976,18 @@ def _run_rpad_vmem_core(
                         )
                     lax.fori_loop(
                         0,
-                        total_grp_steps,
+                        _tot_g_run,
                         _rc_np2,
                         (jnp.int32(0), jnp.int32(ahead_rg % num_slots), _init_carry),
                     )
             else:
-                _run_ring_slots(total_grp_steps, num_slots, ahead_rg, _exec_fn)
+                _run_ring_slots(_tot_g_run, num_slots, ahead_rg, _exec_fn)
 
         def _run_repacked_pg1(pg1_blk_pg: int, sub_pg: int):
             _pg1_lean_sh = bool(
                 _ENABLE_PG1_LEAN_W120
                 and ((not init_from_hoist) or _ENABLE_W122_LEAN_CORE)
-                and _use_pg1_always
+                and (_use_pg1_always or _ENABLE_W124_PG1_TAIL_PIPE)
             )
             n_sub_1 = pg1_blk_pg // sub_pg
             sub_tok_1 = sub_pg * page_size
@@ -8240,7 +8293,12 @@ def _run_rpad_vmem_core(
                     pv = jnp.matmul(pe_d, ve, preferred_element_type=jnp.float32) + jnp.matmul(
                         po_d, vo, preferred_element_type=jnp.float32
                     )
-                return (pv * v_scale_val) if (v_scale is not None and v_scale_val != 1.0) else pv
+                if v_scale is not None and v_scale_val != 1.0:
+                    pv = pv * v_scale_val
+                    # Prevent x86-64 LLVM FP_CONTRACT from folding pv_raw*v_scale across
+                    # loop/cond boundaries differently under CPU Pallas Interpret (TPU untouched).
+                    return lax.optimization_barrier(pv) if interpret_mode else pv
+                return pv
 
             def _pg1_step(st_i, carry_all):
                 m_c, l_c, a_c, q_c, sl, fut_sl = carry_all
@@ -8423,6 +8481,118 @@ def _run_rpad_vmem_core(
                             pv_t = _pg1_pv(sl, pe_t, po_t, off_t)
                             return m_t, cl * al_t + l_t, ca * al_t + pv_t
 
+                        buckets = [b for b in (1, 8, 16, 32) if b < sub_pg] + [sub_pg]
+                        # Wave-124 (dec-rpa-w124): Pipeline _do_tail in _run_repacked_pg1
+                        # (STRICT 0-ULP, 0 extra VMEM):
+                        # - Overlap odd full sub-chunk PV(0) with masked tail QK(1) when rem_pg
+                        #   selects the top bucket (rem_pg > prev_b), plus _full_pair for n_f_sub>=2.
+                        # - Unify fallback single-sub_pg compute (has_odd_f | rem_pg>prev_b) and
+                        #   trim _run_small to buckets[:-1], halving IMEM overhead so LIVERG & SH
+                        #   stay well below the IMEM cliff while preserving untouched D2 B<128 SH.
+                        _pg1_tail_pipe = bool(
+                            _ENABLE_W124_PG1_TAIL_PIPE
+                            and (len(buckets) >= 2)
+                            and (init_from_hoist or kv_pack_bd4 or (max_num_tokens >= 128))
+                        )
+                        if _pg1_tail_pipe:
+                            prev_b = buckets[-2]
+                            if n_sub_1 == 2:
+                                base_s_t = 0
+                                has_odd_f = n_f_sub > 0
+                                st_p = (m_c, l_c, a_c)
+                            else:
+                                n_fp_t = n_f_sub // 2
+                                base_s_t = 2 * n_fp_t
+                                has_odd_f = (n_f_sub - base_s_t) > 0
+                                st_p = lax.fori_loop(0, n_fp_t, _full_pair, (m_c, l_c, a_c))
+                            is_pt = has_odd_f & (rem_pg > prev_b)
+
+                            def _do_pt(st_in):
+                                cm, cl, ca = st_in
+                                off0 = base_s_t * sub_tok_1
+                                off1 = (base_s_t + 1) * sub_tok_1
+                                end_p_t = (base_s_t + 2) * sub_pg
+
+                                @pl.when(cur_pg_u < end_p_t)
+                                def _zp_pt():
+                                    _zero_pages_u32(sl, cur_pg_u, end_p_t)
+
+                                se0, so0 = _pg1_qk(sl, q_c, off0, sub_tok_1, False)
+                                m0, al0, pe0, po0, l0 = _bd4_softmax_reduce(
+                                    se0, so0, cm, exp2_scale, sub_hw_1, q_grp_out_rows,
+                                    use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                                )
+                                se1, so1 = _pg1_qk(sl, q_c, off1, rem_tok, True)
+                                pv0 = _pg1_pv(sl, pe0, po0, off0)
+                                m1, al1, pe1, po1, l1 = _bd4_softmax_reduce(
+                                    se1, so1, m0, exp2_scale, sub_hw_1, q_grp_out_rows,
+                                    use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                                )
+                                pv1 = _pg1_pv(sl, pe1, po1, off1)
+                                cl0 = cl * al0 + l0
+                                ca0 = ca * al0 + pv0
+                                return m1, cl0 * al1 + l1, ca0 * al1 + pv1
+
+                            def _do_ot(st_in):
+                                do_big0 = has_odd_f | (rem_pg > prev_b)
+                                base_p_0 = base_s_t * sub_pg
+                                off0 = base_s_t * sub_tok_1
+
+                                def _run_big0(st_b):
+                                    cm, cl, ca = st_b
+                                    end_p_0 = base_p_0 + sub_pg
+
+                                    @pl.when(cur_pg_u < end_p_0)
+                                    def _zp_big0():
+                                        _zero_pages_u32(sl, cur_pg_u, end_p_0)
+
+                                    le0 = jnp.where(has_odd_f, jnp.int32(sub_tok_1), rem_tok)
+                                    se_t, so_t = _pg1_qk(sl, q_c, off0, le0, True)
+                                    m_t, al_t, pe_t, po_t, l_t = _bd4_softmax_reduce(
+                                        se_t, so_t, cm, exp2_scale, sub_hw_1, q_grp_out_rows,
+                                        use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                                    )
+                                    pv_t = _pg1_pv(sl, pe_t, po_t, off0)
+                                    return m_t, cl * al_t + l_t, ca * al_t + pv_t
+
+                                st_t = lax.cond(do_big0, _run_big0, lambda s_: s_, st_in)
+                                small_b = buckets[:-1]
+
+                                def _run_small(st_r):
+                                    off_r = n_f_sub * sub_tok_1
+                                    base_p_r = n_f_sub * sub_pg
+
+                                    def _do_sb(w_b: int, st_b):
+                                        if w_b > 1:
+
+                                            @pl.when(cur_pg_u < base_p_r + w_b)
+                                            def _zp_sb():
+                                                _zero_pages_u32(sl, cur_pg_u, base_p_r + w_b)
+
+                                        return _pg1_run_bucket(sl, q_c, off_r, w_b, rem_tok, st_b)
+
+                                    def _disp_sb(idx_b, st_b):
+                                        w_b = small_b[idx_b]
+                                        if idx_b == len(small_b) - 1:
+                                            return _do_sb(w_b, st_b)
+                                        return lax.cond(
+                                            rem_pg <= w_b,
+                                            lambda s_: _do_sb(w_b, s_),
+                                            lambda s_: _disp_sb(idx_b + 1, s_),
+                                            st_b,
+                                        )
+
+                                    return _disp_sb(0, st_r)
+
+                                return lax.cond(
+                                    (rem_tok > 0) & (rem_pg <= prev_b),
+                                    _run_small,
+                                    lambda s_: s_,
+                                    st_t,
+                                )
+
+                            return lax.cond(is_pt, _do_pt, _do_ot, st_p)
+
                         st_t = lax.fori_loop(0, n_f_sub, _full_sub_t, (m_c, l_c, a_c))
 
                         def _run_rem_bucket(st_in):
@@ -8446,8 +8616,6 @@ def _run_rpad_vmem_core(
                                     pv_t = _pg1_pv(sl, pe_t, po_t, off_r)
                                     return m_t, cl * al_t + l_t, ca * al_t + pv_t
                                 return _pg1_run_bucket(sl, q_c, off_r, w_b, rem_tok, st_b)
-
-                            buckets = [b for b in (1, 8, 16, 32) if b < sub_pg] + [sub_pg]
 
                             def _dispatch_b(idx_b, st_b):
                                 w_b = buckets[idx_b]
@@ -8540,6 +8708,9 @@ def _run_rpad_vmem_core(
         elif _use_pg1_repack:
             @pl.when(~_batch_has_dead)
             def _pipe_uniform():
+                if _fast_dead_scan:
+                    written_cnt_smem_ref[1] = 0
+                    lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
                 _run_ring_pipeline(False)
 
             @pl.when(_batch_has_dead)
