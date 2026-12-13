@@ -1331,8 +1331,9 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
     final_norm_only_last: bool = False,
     final_eps: float = 1e-5,
     final_scale_input: bool = False,
+    lm_head_argmax_cfg: tuple | None = None,
 ) -> Callable:
-    """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 35 args)."""
+    """Return cached TorchTPU custom op for fused ``@pl.loop(0, K)`` Step (c) superkernel (<= 37 args)."""
     if world_size not in SUPPORTED_WORLD_SIZES:
         raise ValueError(
             f"muse_w75_kn_rpad supports world_size in {SUPPORTED_WORLD_SIZES}, got {world_size}"
@@ -1366,6 +1367,25 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
     eff_fn_last = bool(final_norm_only_last)
     eff_feps = float(final_eps) if eff_fn_last else 1e-5
     eff_fsc = bool(final_scale_input) if eff_fn_last else False
+    eff_lmh_cfg: tuple | None = None
+    if lm_head_argmax_cfg is not None:
+        if not eff_fn_last:
+            raise ValueError("lm_head_argmax_cfg requires final_norm_only_last=True")
+        if len(lm_head_argmax_cfg) != 7:
+            raise ValueError(
+                f"lm_head_argmax_cfg must have 7 entries, got {len(lm_head_argmax_cfg)}"
+            )
+        eff_lmh_cfg = (
+            int(lm_head_argmax_cfg[0]),
+            int(lm_head_argmax_cfg[1]),
+            int(lm_head_argmax_cfg[2]),
+            int(lm_head_argmax_cfg[3]),
+            float(lm_head_argmax_cfg[4]),
+            int(lm_head_argmax_cfg[5]),
+            bool(lm_head_argmax_cfg[6]),
+        )
+        if eff_lmh_cfg[0] <= 0 or eff_lmh_cfg[4] <= 0.0 or eff_lmh_cfg[5] not in (512, 1024):
+            raise ValueError(f"Invalid lm_head_argmax_cfg: {eff_lmh_cfg}")
     if len(scalar_cfg) != len(_K2_DEFAULT_SCALARS):
         raise ValueError(
             f"scalar_cfg must have {len(_K2_DEFAULT_SCALARS)} entries, got {len(scalar_cfg)}"
@@ -1409,6 +1429,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
         eff_fn_last,
         eff_feps,
         eff_fsc,
+        eff_lmh_cfg,
     )
     op = _B1_MOE_B2_KN_RPAD_OPS.get(key)
     if op is not None:
@@ -1425,6 +1446,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 + (("spec_home_slot_stack",) if has_spec_slot else ())
                 + (("free_params_stack",) if has_free_params else ())
                 + (("k_summary_full",) if has_k_summary else ())
+                + (("lmh_w8k", "lmh_scale") if eff_lmh_cfg is not None else ())
             )
             if len(tensor_names) + len(_KN_STATIC_SPECS) > 37:
                 raise ValueError(
@@ -1472,8 +1494,26 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 if has_free_params:
                     fp_arg = t_args[pos]
                     pos += 1
-                ksum_arg = t_args[pos] if has_k_summary else None
-                return b1_moe_b2_rpad_kn_chip_sharded_jax(
+                ksum_arg = None
+                if has_k_summary:
+                    ksum_arg = t_args[pos]
+                    pos += 1
+                lmh_kw: dict = {}
+                if eff_lmh_cfg is not None:
+                    lmh_w8k_arg, lmh_scale_arg = t_args[pos : pos + 2]
+                    lmh_kw = {
+                        "lmh_w8k": lmh_w8k_arg,
+                        "lmh_scale": lmh_scale_arg,
+                        "lmh_local_width": eff_lmh_cfg[0],
+                        "lmh_org_vocab_size": eff_lmh_cfg[1],
+                        "lmh_global_vocab_size": eff_lmh_cfg[2],
+                        "lmh_org_vocab_padded_count": eff_lmh_cfg[3],
+                        "lmh_logit_scale": eff_lmh_cfg[4],
+                        "lmh_tn": eff_lmh_cfg[5],
+                        "lmh_prefetch": eff_lmh_cfg[6],
+                        "lmh_compact_imem": True,
+                    }
+                out = b1_moe_b2_rpad_kn_chip_sharded_jax(
                     *t_args[:n_base],
                     cos_sin_step=cs_arg,
                     rep_w1_stack=rep_args[0],
@@ -1530,7 +1570,27 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                         if eff_fn_last
                         else {}
                     ),
+                    **lmh_kw,
                 )
+                if eff_lmh_cfg is None:
+                    return out
+                import jax.numpy as jnp
+
+                packed_val, packed_id, kv_out = out
+                tokens = int(t_args[2].shape[0])
+                pack_rows = int(packed_val.shape[0])
+                if pack_rows == 8:
+                    out_v = packed_val[0, :tokens].reshape(tokens, 1)
+                    out_i = packed_id[0, :tokens].reshape(tokens, 1)
+                else:
+                    n_chunks = pack_rows // 8
+                    out_v = jnp.concatenate(
+                        [packed_val[ch * 8, :] for ch in range(n_chunks)], axis=0
+                    )[:tokens].reshape(tokens, 1)
+                    out_i = jnp.concatenate(
+                        [packed_id[ch * 8, :] for ch in range(n_chunks)], axis=0
+                    )[:tokens].reshape(tokens, 1)
+                return out_v, out_i, kv_out
 
             rtag = "r16" if bf16_router else "r32"
             stag = "_sp" if has_spec_slot else ""
@@ -1542,13 +1602,15 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 f"_r{int(eff_swa_rope) if eff_swa_rope is not None else 'd'}"
                 f"{int(eff_ful_rope) if eff_ful_rope is not None else 'd'}"
             )
-            fntag = "_fn" if eff_fn_last else ""
+            fntag = "_fnlmh" if eff_lmh_cfg is not None else ("_fn" if eff_fn_last else "")
             swtag = f"_{f'sw{eff_sw_swa}' if eff_sw_swa > 0 else 'full'}"
             kn_sig_items: tuple = (eff_rmode_swa, eff_rmode_ful, sc_norm)
             if eff_fp4 > 0.0:
                 kn_sig_items = (*kn_sig_items, eff_fp4)
             if eff_fn_last:
                 kn_sig_items = (*kn_sig_items, eff_fn_last, eff_feps, eff_fsc)
+            if eff_lmh_cfg is not None:
+                kn_sig_items = (*kn_sig_items, eff_lmh_cfg)
             cfg_sig = hashlib.sha1(repr(kn_sig_items).encode("utf-8")).hexdigest()[:8]
             op_name = (
                 f"sglang_tpu_pallas::muse_w75_kn_rpad_tp{world_size}_{rtag}_rep{num_replicas}"
@@ -1559,7 +1621,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
                 world_size,
                 tensor_names,
                 _KN_STATIC_SPECS,
-                2 if eff_fn_last else 3,
+                3 if (eff_lmh_cfg is not None or not eff_fn_last) else 2,
                 _local_step_c_kn,
             )
             _B1_MOE_B2_KN_RPAD_OPS[key] = op
@@ -3475,6 +3537,7 @@ def prewarm_b1_moe_superkernel_ops(
                     fsc_kn = bool(kn_item[12]) if fn_last_kn else False
                 else:
                     fn_last_kn, feps_kn, fsc_kn = False, 1e-5, False
+                lmh_cfg_kn = kn_item[13] if (fn_last_kn and len(kn_item) >= 14) else None
                 for fp_kn in fp_kn_variants:
                     kn_key = (
                         *b1_key,
@@ -3492,6 +3555,7 @@ def prewarm_b1_moe_superkernel_ops(
                         fn_last_kn,
                         feps_kn,
                         fsc_kn,
+                        lmh_cfg_kn,
                     )
                     if kn_key in seen_stepc_kn:
                         continue
@@ -3521,6 +3585,11 @@ def prewarm_b1_moe_superkernel_ops(
                                 "final_scale_input": fsc_kn,
                             }
                             if fn_last_kn
+                            else {}
+                        ),
+                        **(
+                            {"lm_head_argmax_cfg": lmh_cfg_kn}
+                            if lmh_cfg_kn is not None
                             else {}
                         ),
                     )
