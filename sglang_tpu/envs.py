@@ -1121,6 +1121,12 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN = EnvBool(False)
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_ANCHORS = EnvBool(True)
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_PICK = EnvBool(True)
+    # With MARKOV_SHARD under the TP8 layout (every rank holds every row): each rank
+    # scores its own rows against its vocab slice instead of gathering the W identical
+    # copies (no row or anchor all-to-all; 1/W of the scorer rows and of the per-step
+    # argmax). Each step's (max, id) exchange and pick are unchanged, so the drafts are
+    # those of the gathered path; inert (used=False) outside the TP8 layout.
+    SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS = EnvBool(False)
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)

@@ -175,6 +175,7 @@ def make_markov(
     row_all_gather: bool = False,
     tail_lean_anchors: bool = False,
     tail_lean_pick: bool = False,
+    replicated_rows: bool = False,
 ):
     """The SPMD drafts over ``mesh``: (normed rows [W*bs*gamma, D] bf16, anchor
     ids [W*bs] int32, rank [W] int32, head [V, D], w1 [V, R], w2 [V, R]), all
@@ -223,12 +224,22 @@ def make_markov(
     own gather. ``tail_lean_pick`` (SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_PICK): each
     step's global pick is one reduce (_pick_global) instead of argmax +
     take_along_axis. Both move or select the same bits: the drafts are identical.
+
+    ``replicated_rows`` (SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS; the caller passes it
+    only under the TP8 layout, where every rank holds the same rows and anchor ids):
+    no row or anchor gather; each rank scores its own bs rows against its slice and
+    returns their drafts. Every per-step exchange and pick is the gathered path's, and
+    each (row, vocab) score is the same dot product, so where the ranks' rows are
+    equal the drafts are too; where they differ, every rank still picks from the same
+    exchanged pairs, so the ranks' drafts agree. The row-variant switches (pre-gather
+    FP8, all-gather, lean anchors, live rows) have no gather to change and are inert.
     """
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
     assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
+    assert not (replicated_rows and live_rows), "live rows compact a gather"
     shard = vocab // world
 
     def gather(v):
@@ -372,6 +383,13 @@ def make_markov(
     def local(x, prev, rank, w, w1, w2, w1_full=None):
         rows, width = x.shape
         bs = prev.shape[0]
+        if replicated_rows:
+            if tail_lean_anchors:
+                _log_tail("anchors", False, "replicated_rows", bs)
+            if tail_lean_pick:
+                _log_tail("pick", True, "on", bs)
+            every = x.reshape(bs, gamma, width)
+            return score(every, prev, rank, w, w1, w2, w1_full)
         nb = world * bs
         # Below a 16-request bucket the gather is small and the extra scale
         # exchange doesn't pay.
@@ -517,6 +535,7 @@ def _build_op_fp8(
     row_all_gather=False,
     tail_lean_anchors=False,
     tail_lean_pick=False,
+    replicated_rows=False,
 ):
     """``_build_op`` for the FP8 head: ``w`` is the FP8 [V, D] slice and ``w_scale``
     its FP32 [V] per-row scales (the target head's buffers)."""
@@ -537,6 +556,7 @@ def _build_op_fp8(
         + ("_ag" if row_all_gather else "")
         + ("_la" if tail_lean_anchors else "")
         + ("_lp" if tail_lean_pick else "")
+        + ("_rr" if replicated_rows else "")
     )
     out = (P(_AXIS, None),)
     if fewer and drop:
@@ -679,6 +699,29 @@ def _tail_lean_kwargs() -> dict:
     return out
 
 
+def _replicated_kwargs(bs: "int | None" = None) -> dict:
+    """The _build_op keyword for MARKOV_REPLICATED_ROWS: present only when the flag is
+    on under the TP8 layout (flag-off key unchanged); logged once per value (and per
+    draft bucket ``bs`` at the draft call)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = bool(tpu_envs.SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS.get())
+    if not flag:
+        return {}
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+
+    used = dsv41_tp8_layout_enabled()
+    if _not_compiling():
+        _log_once(
+            ("replicated_rows", used, bs),
+            "[dsv41] site=markov_replicated_rows rows=%s used=%s why=%s",
+            "load" if bs is None else bs,
+            used,
+            "tp8_layout" if used else "not_tp8_layout",
+        )
+    return {"replicated_rows": True} if used else {}
+
+
 def _fp8_head(model) -> bool:
     """SGLANG_TPU_DSV41_MARKOV_FP8_HEAD with the target's FP8 vocab slice present
     (VOCAB_PARALLEL_FP8); logged once."""
@@ -724,6 +767,7 @@ def _build_op(
     row_all_gather: bool = False,
     tail_lean_anchors: bool = False,
     tail_lean_pick: bool = False,
+    replicated_rows: bool = False,
 ) -> Callable:
     """The torch op of ``make_markov``; builds the mesh, so call it at load.
     Each form has its own op name: ``_fc`` (7 operands), ``_fc6`` (``drop``);
@@ -733,7 +777,8 @@ def _build_op(
     ``live_rows`` (MARKOV_LIVE_ROWS) adds ``_lr``, ``fp8_pre_gather``
     (MARKOV_FP8_PRE_GATHER, FP8 head only) ``_pq`` and ``row_all_gather``
     (MARKOV_ROW_ALL_GATHER) ``_ag``, ``tail_lean_anchors`` / ``tail_lean_pick``
-    (MARKOV_TAIL_LEAN) ``_la`` / ``_lp``; each is passed only when True, as a keyword."""
+    (MARKOV_TAIL_LEAN) ``_la`` / ``_lp``, ``replicated_rows`` (MARKOV_REPLICATED_ROWS)
+    ``_rr``; each is passed only when True, as a keyword."""
     import jax
     from jax.sharding import PartitionSpec as P
     from torch_tpu._internal.pallas import get_pallas_mesh
@@ -761,6 +806,7 @@ def _build_op(
         row_all_gather,
         tail_lean_anchors,
         tail_lean_pick,
+        replicated_rows=replicated_rows,
     )
     if fp8:
         return _build_op_fp8(
@@ -779,6 +825,7 @@ def _build_op(
             row_all_gather,
             tail_lean_anchors,
             tail_lean_pick,
+            replicated_rows,
         )
     specs = (
         P(_AXIS, None),
@@ -799,6 +846,8 @@ def _build_op(
         name += "_la"
     if tail_lean_pick:
         name += "_lp"
+    if replicated_rows:
+        name += "_rr"
     if fewer and drop:
 
         def _wrapped_dropped(
@@ -919,6 +968,7 @@ def prepare_markov_shard(model) -> bool:
         **_live_kwargs(),
         **_row_kwargs(fp8),
         **_tail_lean_kwargs(),
+        **_replicated_kwargs(),
     )
     logger.info(
         "DSpark Markov shard: rank %d holds vocab rows [%d, %d) of w1/w2",
@@ -931,7 +981,7 @@ def prepare_markov_shard(model) -> bool:
     # shared compile, so every rank also states the op it built here.
     logger.info(
         "[dsv41] site=markov_shard_load rank=%d fewer=%s drop_w1_slice=%s fp8_head_prebuilt=%s "
-        "step_major=%s live_rows=%s tail_lean=%s",
+        "step_major=%s live_rows=%s tail_lean=%s replicated_rows=%s",
         rank,
         fewer,
         drop,
@@ -939,6 +989,7 @@ def prepare_markov_shard(model) -> bool:
         step_major,
         _live_rows(),
         sorted(_tail_lean_kwargs()),
+        bool(_replicated_kwargs()),
     )
     return True
 
@@ -1013,6 +1064,7 @@ def sharded_drafts(
         **_live_kwargs(),
         **_row_kwargs(fp8),
         **_tail_lean_kwargs(),
+        **_replicated_kwargs(int(prev.shape[0])),
     )
     x, prev, rank = (
         normed.to(torch.bfloat16),
