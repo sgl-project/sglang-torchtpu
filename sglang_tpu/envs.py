@@ -1131,7 +1131,8 @@ class TpuEnvs:
     # buckets of 1-4 requests x 6 rows (page tables up to 4096 columns), the callers'
     # compressed-length mask, the page lookup, the records and the valid counts as one
     # Pallas call (decode_preparation.main_records_masked_call) instead of ~6 XLA ops
-    # and the page-id custom call. Integer ops only: bitwise. Logs site=main_records_small.
+    # and the page-id custom call. Integer ops only: bitwise.
+    # Logs site=main_records_small.
     SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED = EnvBool(False)
     # Index layers at verify sizes (<= 24 rows): the main wq_b reads q_lora through an
     # XLA optimization barrier (models/deepseek_v41/main_q_fence.py), so XLA no longer
