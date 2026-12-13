@@ -965,6 +965,13 @@ def xor1_bridge_all_gather(
         and (
             (tp_size == 16 and rows in (32, 64, 96, 128))
             or (tp_size == 8 and rows in (64, 256))
+            or (
+                cols <= 128
+                and (
+                    (tp_size == 16 and rows in (192, 256))
+                    or (tp_size == 8 and rows in (32, 96, 128, 192))
+                )
+            )
         )
     ):
         return _ag_1stage_direct_u8(
