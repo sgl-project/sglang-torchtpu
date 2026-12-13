@@ -11,7 +11,8 @@ through the serving hooks, as the block draft's trace does: tpu_dsv41_dspark_for
 -> dspark_forward -> each stage's attention (tpu_dsv41_dspark_attention ->
 dspark_attention_forward -> the V4.1 backend's prepare_mqa_qkv) -> greedy_markov_drafts
 -> the sharded Markov drafts. CSA2 (TPU only) and the Markov op are stubbed. With every
-flag the tree defines on, at 6 / 12 / 24 rows (1 / 2 / 4 requests x 6):
+flag the tree defines on, at the draft block's 5 / 10 / 20 rows (1 / 2 / 4 requests x
+block 5) and the verify buckets' 6 / 12 / 24:
 - the draft traces, never reaches the fence, and its attention is the flags-off
   program (the same aten graph) with the same bits;
 - the target's index layers still fence, and the draft's log lines (its stage ids
@@ -42,9 +43,10 @@ FLAGS = {
     "SGLANG_TPU_DSV41_IDX_PUBLISH_ASYNC_WIDTH": 24576,
 }
 R7_FLAGS = tuple(list(FLAGS)[:4])
-WIDTH = 6  # DSpark block 5: 6 rows per request
-GAMMA = WIDTH - 1
-REQUESTS = (1, 2, 4)  # 6 / 12 / 24 rows
+BLOCK = 5  # DSpark block 5: the draft block forward runs 5 rows per request
+REQUESTS = (1, 2, 4)
+DRAFT_ROWS = tuple(n * BLOCK for n in REQUESTS)
+VERIFY_ROWS = tuple(n * (BLOCK + 1) for n in REQUESTS)
 STAGES = 3
 HIDDEN = 64
 FENCE_LOGGER = "sglang_tpu.models.deepseek_v41.main_q_fence"
@@ -191,8 +193,7 @@ class DraftTraceFlagsTest(unittest.TestCase):
             hidden = torch.zeros(rows, HIDDEN, dtype=torch.bfloat16)
             return make_fx(fn)(hidden, torch.arange(rows)).code
 
-        for requests in REQUESTS:
-            rows = requests * WIDTH
+        for rows in DRAFT_ROWS + VERIFY_ROWS:
             for attn in self.stages:
                 with self.subTest(rows=rows, layer=attn.layer_id):
                     off, _, _ = self._attention(attn, rows)
@@ -221,7 +222,7 @@ class DraftTraceFlagsTest(unittest.TestCase):
         from sglang_tpu.models.deepseek_v41 import hooks
         from sglang_tpu.models.deepseek_v41 import markov_shard as ms
 
-        rows = requests * WIDTH
+        rows = requests * BLOCK
         stages = self.stages
 
         def original(model, input_ids, positions, forward_batch, *args, **kwargs):
@@ -239,8 +240,8 @@ class DraftTraceFlagsTest(unittest.TestCase):
         setattr(head, ms._W2, torch.zeros(8, 4, dtype=torch.bfloat16))
         setattr(head, ms._RANK, torch.zeros(1, dtype=torch.int32))
         model = types.SimpleNamespace(
-            gamma=GAMMA,
-            sample_from_anchor=False,
+            gamma=BLOCK,
+            sample_from_anchor=True,
             markov_head=head,
             lm_head=types.SimpleNamespace(weight=torch.zeros(8, HIDDEN)),
             embed=torch.randn(64, HIDDEN, generator=torch.Generator().manual_seed(3)),
@@ -252,12 +253,12 @@ class DraftTraceFlagsTest(unittest.TestCase):
         def build(*key, **kw):
             built.append(kw)
             return lambda x, prev, *rest: torch.zeros(
-                prev.shape[0], GAMMA, dtype=torch.int32
+                prev.shape[0], BLOCK, dtype=torch.int32
             )
 
         input_ids = torch.arange(rows) % 64
         fb = types.SimpleNamespace(
-            spec_info=types.SimpleNamespace(draft_token_num=WIDTH),
+            spec_info=types.SimpleNamespace(draft_token_num=BLOCK),
             forward_mode=types.SimpleNamespace(is_target_verify=lambda: False),
             batch_size=requests,
         )
@@ -285,11 +286,11 @@ class DraftTraceFlagsTest(unittest.TestCase):
 
     def test_the_draft_forward_traces_with_every_flag_on(self):
         for requests in REQUESTS:
-            with self.subTest(rows=requests * WIDTH):
+            with self.subTest(rows=requests * BLOCK):
                 self.fenced.clear()
                 with _flags_on(), self.assertLogs(FENCE_LOGGER, level="INFO") as logs:
                     out, built = self._draft_forward(requests)
-                self.assertEqual(tuple(out.next_draft_tokens.shape), (requests, GAMMA))
+                self.assertEqual(tuple(out.next_draft_tokens.shape), (requests, BLOCK))
                 self.assertEqual(self.fenced, [])
                 # MARKOV_REPLICATED_ROWS reached the draft's Markov op.
                 self.assertEqual(built, [{"replicated_rows": True}])
@@ -297,7 +298,7 @@ class DraftTraceFlagsTest(unittest.TestCase):
                 for attn in self.stages:
                     self.assertIn(
                         f"site=idx_main_q_fence draft_stage={attn.layer_id} "
-                        f"rows={requests * WIDTH} used=False why=draft",
+                        f"rows={requests * BLOCK} used=False why=draft",
                         text,
                     )
                 # No line under a target layer's (layer, rows) key.
@@ -334,8 +335,7 @@ class DraftTraceFlagsTest(unittest.TestCase):
 
     def test_target_index_layers_still_fence_at_6_12_24_rows(self):
         with _flags_on():
-            for requests in REQUESTS:
-                rows = requests * WIDTH
+            for rows in VERIFY_ROWS:
                 with self.subTest(rows=rows):
                     self.fenced.clear()
                     self._prepare(self._target_layer(2, object()), rows)
@@ -348,8 +348,8 @@ class DraftTraceFlagsTest(unittest.TestCase):
         """Draft stage 2 traces first at 6 rows; target layer 2 at 6 rows still
         fences and logs its own line."""
         with _flags_on(), self.assertLogs(FENCE_LOGGER, level="INFO") as logs:
-            self._attention(self.stages[2], WIDTH)
-            self._prepare(self._target_layer(2, object()), WIDTH)
+            self._attention(self.stages[2], 6)
+            self._prepare(self._target_layer(2, object()), 6)
         text = "\n".join(logs.output)
         self.assertIn("draft_stage=2 rows=6 used=False why=draft", text)
         self.assertIn(
