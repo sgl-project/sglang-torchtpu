@@ -312,6 +312,9 @@ def sparse_mla_attention_dcp(
 
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
+    # Cap at CHUNK_ROWS (64): within a single SparseCore gather + bucketed
+    # attention launch (covers decode/MTP-3 up to bs=16). Above 64 tokens,
+    # multi-chunk ragged launch overhead exceeds the trimmed per-query path.
     use_ragged = num_tokens <= 64 and width % 128 == 0
     chunk = math.gcd(gather_chunk_tokens, num_tokens)
     use_trimmed = (

@@ -969,11 +969,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             weight_scale,
             self._topk,
             rows.segments,
-            *(
-                (self.forward_metadata.decode_query_size,)
-                if self.forward_metadata.decode_query_size > 1
-                else ()
-            ),
+            decode_query_size=self.forward_metadata.decode_query_size,
         )
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.

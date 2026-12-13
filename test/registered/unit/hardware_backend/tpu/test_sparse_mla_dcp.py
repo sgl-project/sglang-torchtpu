@@ -514,7 +514,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             return [p for p in range(n) if (p // PAGE) % world == rank]
 
         def shard_topk(query, key, hw, cache, seq_lens, pages, cu, dist, rank_t,
-                       weight_scale, k, segments):  # fmt: skip
+                       weight_scale, k, segments, decode_query_size=1):  # fmt: skip
             # Stand-in for dsa_indexer_step_dcp: the best k of the owned keys.
             assert segments == "decode"
             rank = int(rank_t)
