@@ -36,10 +36,11 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
     # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn)
+    #    (w132 promoted TP=8 B=128 non-shared 8 < pps <= 24 to 3-scope, beating 2-scope fused lm_head by -435..-542us at K=62)
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) == 512
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) == 512
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) is None  # 3-scope (w132)!
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) is None  # 3-scope (w132)!
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) is None  # 3-scope (w132)!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=8, is_shared_ful=False) is None  # 3-scope!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None  # 3-scope!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=25, is_shared_ful=False) is None
@@ -441,6 +442,7 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
         dict(tp=8, B_w=128, pps_f=18, fnorm=False, with_lmh=True),
         dict(tp=8, B_w=256, pps_f=18, fnorm=True, with_lmh=True),
         dict(tp=8, B_w=128, pps_f=4, fnorm=True, with_lmh=True),
+        dict(tp=8, B_w=128, pps_f=18, fnorm=True, with_lmh=True),  # 3-scope (w132)
         dict(tp=16, B_w=128, pps_f=18, fnorm=True, with_lmh=True),
     ):
         raised = False
@@ -463,7 +465,7 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
 
     # Fused 2-scope #19 lm_head_argmax K=62 TPU7x AOT contracts
     for tp_i, B_i, pps_i, fp8_v, tn_i, im_cap in (
-        (8, 128, 18, True, 512, 4250.0),
+        (8, 128, 128, True, 512, 4250.0),
         (8, 64, 18, False, 1024, 4220.0),
         (8, 64, 128, False, 512, 3600.0),
         (16, 128, 4, True, 1024, 4220.0),

@@ -3447,12 +3447,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         pps_chk_nc = max(
             int(page_indices_swa.shape[0]), int(page_indices_full.shape[0])
         ) // max(1, int(kv_lens.shape[0]))
+        is_non_shared_kn = int(distribution_full.shape[0]) <= 3
         if hasattr(base_cfg, "nc1024_small_m"):
-            # Wave-106/107: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx: -343.2 us 1K,
-            # -123.9 us 8K, -17.6 us & -200.5 KB 256K -> <4096 KB), TP=16 BF16 1K (pps<=5, with
-            # u4g2 + SWA b4s3: -196.1 us -568.5 KB -> 4067 KB), and TP=8 W4A8 (lhs_fp8) 8K
-            # (5 < pps < 64: -107.2..-124.8 us 11/15, -193.5 KB); TP=16 >=8K BF16, TP=8 W4A8
-            # 1K/LC, TP=16 W4A8, and other batches stay nc1024_small_m=True.
+            # Wave-106/107/132: B=128 uses nc1024_small_m=False on TP=8 BF16 (all ctx),
+            # TP=16 BF16, TP=8 W4A8, and TP=16 W4A8 pps<=5 or non-shared 8 < pps < 60 (w132:
+            # 6K/8K/12K/16K wins -74..-144us and shrinks IMEM -215KB -> 3104.5KB, 0-ULP);
+            # TP=16 W4A8 4K(pps=8), >=32K/shared and other batches stay nc1024_small_m=True.
             is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
                 rows == 128
@@ -3461,7 +3461,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     ((not is_w4a8_nc) and (world_size in (8, 16)))
                     or (
                         is_w4a8_nc
-                        and (world_size == 8 or (world_size == 16 and pps_chk_nc <= 5))
+                        and (
+                            world_size == 8
+                            or (
+                                world_size == 16
+                                and (pps_chk_nc <= 5 or (8 < pps_chk_nc < 60 and is_non_shared_kn))
+                            )
+                        )
                     )
                 )
             )
@@ -3477,7 +3483,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                 or (
                     rows == 512
-                    and ((world_size == 8 and pps_chk_nc > 5) or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 200))
+                    and (world_size == 8 or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 200))
                 )
             )
             and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
@@ -3490,10 +3496,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             kn_kw["unroll_strips"] = bool(
                 rows == 128
                 and (
-                    (
-                        world_size == 8
-                        and ((24 < pps_chk_nc < 60) or pps_chk_nc >= 200)
-                    )
+                    world_size == 8
                     or (
                         world_size == 16
                         and (
@@ -3599,6 +3602,24 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             )
             if use_fp1:
                 kn_kw["fast_plan"] = 1
+        if (
+            world_size == 8
+            and rows == 128
+            and scale_block_kn >= 256
+            and bool(getattr(base_cfg, "lhs_fp8", False))
+            and is_non_shared_kn
+            and pps_chk_nc < 200
+            and spec_home_slot_stack is None
+            and not getattr(base_cfg, "spec_home_slots", ())
+            and int(getattr(base_cfg, "spec_prime_parts", 0)) == 0
+            and hasattr(base_cfg, "spec_prime_parts")
+            and hasattr(base_cfg, "spec_skip_replicated")
+        ):
+            # Wave-132: speculative 2-part slot-0 weight prime with spec_skip_replicated=False
+            # guarantees identical expert execution order (0-ULP across all replica maps) and
+            # adds -38..-165us at K=62 across TP=8 B=128 W4A8 non-shared 1K..64K (+0.5KB IMEM).
+            kn_kw["spec_prime_parts"] = 2
+            kn_kw["spec_skip_replicated"] = False
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
@@ -3628,7 +3649,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and _sharded_pre
             and (
                 (world_size == 16 and _pps_ful_pre >= 8)
-                or (world_size == 8 and _pps_ful_pre <= 8 and int(distribution_full.shape[0]) <= 3)
+                or (world_size == 8 and _pps_ful_pre <= 24 and int(distribution_full.shape[0]) <= 3)
             )
         )
         else None
