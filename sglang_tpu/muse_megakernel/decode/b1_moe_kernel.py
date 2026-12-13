@@ -1934,6 +1934,343 @@ def b1_moe_chip_sharded_jax(
     )(*call_args)
 
 
+def _write_decode_kv_unified_6d_stack_sc(
+    kv_stack: jax.Array,
+    extra_seq: tuple[jax.Array, ...],
+    c_swa: jax.Array,
+    c_ful: jax.Array,
+    kv_lens: jax.Array,
+    pg_swa: jax.Array,
+    pg_ful: jax.Array,
+    cu_q_lens: jax.Array,
+    cu_kv_lens: jax.Array,
+    distribution: jax.Array,
+    src_rows_1d: jax.Array,
+    layer_ids_1d: jax.Array,
+    *,
+    n_swa_i: int,
+    n_ful_i: int,
+    phys_swa: int,
+    phys_ful: int,
+    n_pool_swa: int,
+    n_pool_ful: int,
+    kv_pack_dense2: bool,
+    kv_pack_bd4: bool,
+    k_summary_root: jax.Array | None,
+    sc_info,
+) -> tuple[jax.Array, ...]:
+    """SparseCore offload for Step (c) LayerMajor 6D KV flush (non-collective, ~120us at B=384).
+
+    Keeps caches in native float8_e4m3fn 2D view ``(-1, 128)`` (avoiding ``bitcast_convert_type``
+    2.0 GB buffer copies) and bitcasts inside the SparseCore ``pl.kernel`` to ``int32`` for
+    4:1 packed HBM DMAs across all vector subcores.
+    """
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.experimental.pallas import tpu_sc as plsc
+
+    from sglang_tpu.attention.pallas.util import cdiv
+    from sglang_tpu.muse_megakernel.decode.quest_k_summary_kernel import (
+        update_quest_k_summary_multi_layer_jax,
+    )
+
+    chunk = 16
+    t_tokens = kv_stack.shape[1]
+    max_num_seqs = kv_lens.shape[0]
+    n_pg_swa, n_pg_ful = pg_swa.shape[0], pg_ful.shape[0]
+    pack = 4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1)
+    psize_swa = phys_swa * pack
+    psize_ful = phys_ful * pack
+
+    cq_i32 = cu_q_lens.reshape(-1).astype(jnp.int32)
+    qs = cq_i32[:max_num_seqs]
+    ql = cq_i32[1 : max_num_seqs + 1] - qs
+    ckv = cu_kv_lens.reshape(-1).astype(jnp.int32)[:max_num_seqs]
+    kvl_1d = kvl_1d_raw = kv_lens.reshape(-1).astype(jnp.int32)[:max_num_seqs]
+    n_seqs = jnp.clip(distribution.reshape(-1).astype(jnp.int32)[2], 0, max_num_seqs)
+    seq_i = jnp.arange(max_num_seqs, dtype=jnp.int32)
+    act = (seq_i < n_seqs) & (ql == 1) & (kvl_1d_raw >= 1)
+    pos = jnp.maximum(kvl_1d, 1) - 1
+
+    # Gather non-iota rows (e.g. q_len == 0 gaps) only when needed; zero-copy slice for iota decode.
+    all_iota = jnp.all(~act | (qs == seq_i))
+    q_safe = jnp.clip(jnp.where(act, qs, jnp.int32(0)), 0, t_tokens - 1)
+
+    def _iota_slice(args):
+        ks_a, ext_a = args
+        if t_tokens == max_num_seqs:
+            return ks_a, ext_a
+        if t_tokens > max_num_seqs:
+            return ks_a[:, :max_num_seqs], tuple(e[:max_num_seqs] for e in ext_a)
+        pad_tok = max_num_seqs - t_tokens
+        return (
+            jnp.pad(ks_a, ((0, 0), (0, pad_tok), (0, 0), (0, 0), (0, 0))),
+            tuple(jnp.pad(e, ((0, pad_tok), (0, 0), (0, 0), (0, 0))) for e in ext_a),
+        )
+
+    ks_use, ext_use = lax.cond(
+        all_iota,
+        _iota_slice,
+        lambda args: (args[0][:, q_safe], tuple(e[q_safe] for e in args[1])),
+        (kv_stack, extra_seq),
+    )
+
+    pg_off_s = cdiv(ckv, psize_swa) + (pos // psize_swa)
+    eff_pg_s = pg_swa.reshape(-1).astype(jnp.int32)[jnp.clip(pg_off_s, 0, n_pg_swa - 1)]
+    d_base_s = eff_pg_s * (n_pool_swa * phys_swa) + ((pos % psize_swa) // pack)
+
+    pg_off_f = cdiv(ckv, psize_ful) + (pos // psize_ful)
+    eff_pg_f = pg_ful.reshape(-1).astype(jnp.int32)[jnp.clip(pg_off_f, 0, n_pg_ful - 1)]
+    d_base_f = eff_pg_f * (n_pool_ful * phys_ful) + ((pos % psize_ful) // pack)
+
+    sl_1d = (pos & (pack - 1)) if pack > 1 else jnp.zeros_like(pos)
+    n_sc = (max_num_seqs + chunk - 1) // chunk
+    seq_pad = n_sc * chunk
+    if seq_pad > max_num_seqs:
+        pad_n = seq_pad - max_num_seqs
+        act = jnp.pad(act, (0, pad_n))
+        d_base_s = jnp.pad(d_base_s, (0, pad_n))
+        d_base_f = jnp.pad(d_base_f, (0, pad_n))
+        sl_1d = jnp.pad(sl_1d, (0, pad_n))
+
+    n_sub = sc_info.num_cores * sc_info.num_subcores
+    vm = plsc.VectorSubcoreMesh(
+        core_axis_name="c",
+        subcore_axis_name="s",
+        num_cores=sc_info.num_cores,
+        num_subcores=sc_info.num_subcores,
+    )
+
+    all_layers = jnp.concatenate([ks_use, *(e[None, ...] for e in ext_use)], axis=0) if ext_use else ks_use
+    if seq_pad > max_num_seqs:
+        all_layers_pad = jnp.pad(
+            all_layers, ((0, 0), (0, seq_pad - max_num_seqs), (0, 0), (0, 0), (0, 0))
+        )
+    else:
+        all_layers_pad = all_layers
+
+    mode_tag = "bd4" if kv_pack_bd4 else ("d2" if kv_pack_dense2 else "u")
+
+    def _run_pool_sc(
+        cache_arr: jax.Array,
+        d_base_seq: jax.Array,
+        src_pool: jax.Array,
+        lid_pool: jax.Array,
+        n_layers: int,
+        phys: int,
+        pool_tag: str,
+    ) -> jax.Array:
+        n_tiles = n_layers * n_sc
+        n_steps = max(2, (n_tiles + n_sub - 1) // n_sub)
+        padded_tiles = n_steps * n_sub
+
+        dst_mat = (lid_pool * phys).reshape(n_layers, 1, 1) + d_base_seq.reshape(1, n_sc, chunk)
+        act_mat = jnp.broadcast_to(act.reshape(1, n_sc, chunk), (n_layers, n_sc, chunk))
+        dst_tiles = jnp.where(act_mat, dst_mat, jnp.int32(-1)).reshape(n_tiles, chunk)
+        slot_tiles = jnp.broadcast_to(
+            sl_1d.reshape(1, n_sc, chunk), (n_layers, n_sc, chunk)
+        ).reshape(n_tiles, chunk)
+        src_2d = all_layers_pad[src_pool].reshape(-1, 128)
+        if padded_tiles > n_tiles:
+            pad_t = padded_tiles - n_tiles
+            dst_tiles = jnp.pad(dst_tiles, ((0, pad_t), (0, 0)), constant_values=-1)
+            slot_tiles = jnp.pad(slot_tiles, ((0, pad_t), (0, 0)))
+            src_2d = jnp.pad(src_2d, ((0, pad_t * chunk * 4), (0, 0)))
+
+        dst_flat = dst_tiles.reshape(-1)
+        slot_flat = slot_tiles.reshape(-1)
+        cache_ref = jax.new_ref(cache_arr.reshape(-1, 128))
+
+        def _kern(d_hbm, s_hbm, src_hbm, c_hbm, *scratches):
+            cid = lax.axis_index(("c", "s"))
+            src_i32 = src_hbm.bitcast(jnp.int32)
+            c_i32 = c_hbm.bitcast(jnp.int32)
+            num_c = c_i32.shape[0]
+            if pack == 1:
+                (osem,) = scratches
+            else:
+                rmw_v, w_v, rsem, osem = scratches
+
+            def _body(dr, sr, src_r):
+                dv = dr[...]
+                if pack == 1:
+                    ocps = []
+                    for r in range(chunk):
+                        d = dv[r]
+                        act_r = (d >= 0) & (d < num_c)
+                        sd = jnp.clip(d, 0, num_c - 1)
+                        cp = pltpu.make_async_copy(
+                            src_r.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
+                        )
+                        ocps.append((act_r, cp))
+
+                        @pl.when(act_r)
+                        def _(_cp=cp):
+                            _cp.start()
+
+                    for act_r, cp in ocps:
+
+                        @pl.when(act_r)
+                        def _(_cp=cp):
+                            _cp.wait()
+
+                    return
+
+                sv = sr[...]
+                rcps = []
+                for r in range(chunk):
+                    d = dv[r]
+                    sl = sv[r]
+                    act_r = (d >= 0) & (d < num_c)
+                    rmw = act_r & (sl != 0)
+                    sd = jnp.clip(d, 0, num_c - 1)
+                    cp = pltpu.make_async_copy(
+                        c_i32.at[pl.ds(sd, 1)], rmw_v.at[pl.ds(r, 1)], rsem.at[r]
+                    )
+                    rcps.append((rmw, cp))
+
+                    @pl.when(rmw)
+                    def _(_cp=cp):
+                        _cp.start()
+
+                for rmw, cp in rcps:
+
+                    @pl.when(rmw)
+                    def _(_cp=cp):
+                        _cp.wait()
+
+                ocps = []
+                for r in range(chunk):
+                    d = dv[r]
+                    act_r = (d >= 0) & (d < num_c)
+                    sd = jnp.clip(d, 0, num_c - 1)
+                    s = sv[r].astype(jnp.uint32)
+                    if kv_pack_bd4:
+                        is_odd = s & jnp.uint32(1)
+                        is_hi = (s >> jnp.uint32(1)) & jnp.uint32(1)
+                        s3 = is_odd & is_hi
+                        shf = is_hi << jnp.uint32(4)
+                        m_lo = (jnp.minimum(s, jnp.uint32(1)) * jnp.uint32(0xFFFF)) | (
+                            s3 * jnp.uint32(0xFFFF0000)
+                        )
+                        m_hi = is_hi * jnp.uint32(0xFFFF)
+                        ins_lo_m = (jnp.uint32(1) - is_odd) * jnp.uint32(0xFFFFFFFF)
+                        ins_hi_m = is_odd * jnp.uint32(0xFFFFFFFF)
+                        v_c = (
+                            src_r[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
+                            & jnp.uint32(0xFFFF)
+                        ) << shf
+                        o_lo = rmw_v[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
+                        o_hi = rmw_v[pl.ds(r, 1), pl.ds(64, 64)].astype(jnp.uint32)
+                        w_v[pl.ds(r, 1), pl.ds(0, 64)] = (
+                            (o_lo & m_lo) | (v_c & ins_lo_m)
+                        ).astype(jnp.int32)
+                        w_v[pl.ds(r, 1), pl.ds(64, 64)] = (
+                            (o_hi & m_hi) | (v_c & ins_hi_m)
+                        ).astype(jnp.int32)
+                    else:
+                        shf = s << jnp.uint32(4)
+                        m = s * jnp.uint32(0x0000FFFF)
+                        for c_off in (0, 64):
+                            v_c = (
+                                src_r[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
+                                & jnp.uint32(0xFFFF)
+                            ) << shf
+                            o_c = rmw_v[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
+                            w_v[pl.ds(r, 1), pl.ds(c_off, 64)] = ((o_c & m) | v_c).astype(
+                                jnp.int32
+                            )
+
+                    cp = pltpu.make_async_copy(
+                        w_v.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
+                    )
+                    ocps.append((act_r, cp))
+
+                    @pl.when(act_r)
+                    def _(_cp=cp):
+                        _cp.start()
+
+                for act_r, cp in ocps:
+
+                    @pl.when(act_r)
+                    def _(_cp=cp):
+                        _cp.wait()
+
+            pltpu.emit_pipeline(
+                _body,
+                grid=(n_steps,),
+                tiling=pltpu.Tiling.SPARSE_CORE,
+                in_specs=(
+                    pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
+                    pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
+                    pl.BlockSpec((chunk, 128), lambda s: (s * n_sub + cid, 0)),
+                ),
+            )(d_hbm, s_hbm, src_i32)
+
+        scratches = (
+            (pltpu.SemaphoreType.DMA((chunk,)),)
+            if pack == 1
+            else (
+                pltpu.VMEM((chunk, 128), jnp.int32),
+                pltpu.VMEM((chunk, 128), jnp.int32),
+                pltpu.SemaphoreType.DMA((chunk,)),
+                pltpu.SemaphoreType.DMA((chunk,)),
+            )
+        )
+        pl.kernel(
+            _kern,
+            out_type=(),
+            scratch_types=scratches,
+            cost_estimate=pl.CostEstimate(
+                flops=0,
+                transcendentals=0,
+                bytes_accessed=n_layers * seq_pad * (1536 if pack > 1 else 1024),
+            ),
+            compiler_params=pltpu.CompilerParams(
+                use_tc_tiling_on_sc=True,
+                needs_layout_passes=True,
+                disable_bounds_checks=True,
+            ),
+            mesh=vm,
+            name=(
+                f"StepC_write_kv_unified_6d_stack_sc_{mode_tag}_{pool_tag}"
+                f"_p{psize_swa if pool_tag == 'swa' else psize_ful}-l{n_layers}-b{max_num_seqs}"
+            ),
+        )(dst_flat, slot_flat, src_2d, cache_ref)
+        return jax.freeze(cache_ref).reshape(cache_arr.shape)
+
+    out_s = _run_pool_sc(
+        c_swa, d_base_s, src_rows_1d[:n_swa_i], layer_ids_1d[:n_swa_i], n_swa_i, phys_swa, "swa"
+    )
+    out_f = _run_pool_sc(
+        c_ful, d_base_f, src_rows_1d[n_swa_i:], layer_ids_1d[n_swa_i:], n_ful_i, phys_ful, "ful"
+    )
+    if k_summary_root is None:
+        return out_s, out_f
+    ksum_toks = ((max_num_seqs + 7) // 8) * 8
+    ksum_src = (
+        jnp.pad(all_layers, ((0, 0), (0, ksum_toks - max_num_seqs), (0, 0), (0, 0), (0, 0)))
+        if ksum_toks > max_num_seqs
+        else all_layers
+    )
+    ful_src = ksum_src[src_rows_1d[n_swa_i:]]
+    kvl_ksum = jnp.where((ql == 1) & (kvl_1d_raw >= 1), kvl_1d_raw, jnp.int32(0))
+    out_ks = update_quest_k_summary_multi_layer_jax(
+        tuple(ful_src[fi] for fi in range(n_ful_i)),
+        (k_summary_root,),
+        kvl_ksum,
+        pg_ful,
+        jnp.arange(max_num_seqs + 1, dtype=jnp.int32),
+        cu_kv_lens,
+        distribution,
+        page_size=psize_ful,
+        kv_pack_bd4=kv_pack_bd4,
+        layer_page_offsets=layer_ids_1d[n_swa_i:],
+    )[0]
+    return out_s, out_f, out_ks
+
+
 def write_decode_kv_unified_6d_stack_jax(
     kv_stack: jax.Array,
     extra_kv: tuple[jax.Array, ...],
@@ -2111,6 +2448,46 @@ def write_decode_kv_unified_6d_stack_jax(
             f"k_summary n_sub={ksum_n_sub} must divide page_size={page_size}"
         )
     sub_toks = page_size // ksum_n_sub
+    interpret_mode = interpret is not False
+    tpu_version = 0 if interpret_mode else get_tpu_version()
+    if (
+        not interpret_mode
+        and not has_ksum
+        and tpu_version >= 7
+        and assume_decode_q1
+        and max_num_seqs >= 96
+        and n_tot <= n_stack_layers + n_extra
+        and kv_tail_shape == (1, 4, 128)
+        and cache_dtype == jnp.float8_e4m3fn
+        and (phys_page_size % 2) == 0
+    ):
+        sc_info = pltpu.get_tpu_info().sparse_core
+        if sc_info is not None:
+            return _write_decode_kv_unified_6d_stack_sc(
+                kv_stack,
+                extra_seq,
+                c_swa,
+                c_ful,
+                kv_lens,
+                pg_swa,
+                pg_ful,
+                cu_q_lens,
+                cu_kv_lens,
+                distribution,
+                src_rows_1d,
+                layer_ids_1d,
+                n_swa_i=n_swa_i,
+                n_ful_i=n_ful_i,
+                phys_swa=phys_page_size,
+                phys_ful=c_ful.shape[2],
+                n_pool_swa=n_pool_swa,
+                n_pool_ful=n_pool_ful,
+                kv_pack_dense2=kv_pack_dense2,
+                kv_pack_bd4=kv_pack_bd4,
+                k_summary_root=k_summary_root,
+                sc_info=sc_info,
+            )
+
     max_unified_rows = 512 if is_packed else 256
     t_pad_chk = align_to(max(t_tokens, 1), 8)
     seq_pad_chk = align_to(max(max_num_seqs, 1), 8)
@@ -2209,8 +2586,7 @@ def write_decode_kv_unified_6d_stack_jax(
         axis=0,
     ).astype(jnp.int32)
 
-    interpret_mode = interpret is not False
-    tpu_version = 0 if interpret_mode else get_tpu_version()
+    t_pad = t_pad_chk
 
     def _run_unified_fast(ks_in, ext_in, cs_in, cf_in, ksum_in=None):
         kv_stack_flat = ks_in.reshape((n_stack_layers * t_tokens, *kv_tail_shape))
@@ -2375,11 +2751,12 @@ def write_decode_kv_unified_6d_stack_jax(
 
             if is_packed:
                 def _prep_packed_seq(seq_idx, acc):
-                    r_cnt, kr_cnt, all_iota = acc
+                    r_cnt, kr_cnt, all_iota, act_cnt = acc
                     q_start, q_len, active, pos, d_swa, d_ful, pg_ful_v = _seq_meta(seq_idx)
                     dst_swa_smem[seq_idx] = d_swa
                     dst_ful_smem[seq_idx] = d_ful
-                    need_rmw = active & (q_len == 1) & ((pos & pack_mask) != 0)
+                    is_act_dec = active & (q_len == 1)
+                    need_rmw = is_act_dec & ((pos & pack_mask) != 0)
 
                     @pl.when(need_rmw)
                     def _rec():
@@ -2415,10 +2792,11 @@ def write_decode_kv_unified_6d_stack_jax(
                         r_cnt + jnp.where(need_rmw, jnp.int32(1), jnp.int32(0)),
                         kr_cnt + kr_inc,
                         all_iota & active & (q_len == 1) & (q_start == seq_idx),
+                        act_cnt + jnp.where(is_act_dec, jnp.int32(1), jnp.int32(0)),
                     )
 
-                r_per_layer, kr_per_layer, is_iota = lax.fori_loop(
-                    0, n_seqs, _prep_packed_seq, (jnp.int32(0), jnp.int32(0), jnp.bool_(True))
+                r_per_layer, kr_per_layer, is_iota, n_act_dec = lax.fori_loop(
+                    0, n_seqs, _prep_packed_seq, (jnp.int32(0), jnp.int32(0), jnp.bool_(True), jnp.int32(0))
                 )
                 n_blk8 = n_seqs // 8
                 n_blk8_ceil = (n_seqs + 7) // 8
@@ -2766,10 +3144,13 @@ def write_decode_kv_unified_6d_stack_jax(
 
                         @pl.when(~use_fast_vec)
                         def _wave_scalar():
-                            def _wr_seq_sc(s_idx, _unused):
-                                qs, ql, act, pos, d_swa, d_ful, pg_ful_v = _seq_meta(s_idx)
+                            w_stride_sc = ((n_act_dec + 7) // 8) * 8
 
-                                @pl.when(act & (ql == 1))
+                            def _wr_seq_sc(s_idx, a_idx):
+                                qs, ql, act, pos, d_swa, d_ful, pg_ful_v = _seq_meta(s_idx)
+                                is_act_dec = act & (ql == 1)
+
+                                @pl.when(is_act_dec)
                                 def _pack_sc():
                                     slot = pos & pack_mask
                                     sub_idx = (pos % page_size) // sub_toks if has_ksum else jnp.int32(0)
@@ -2791,17 +3172,35 @@ def write_decode_kv_unified_6d_stack_jax(
                                             else raw_u16
                                         )
 
+                                        if not interpret_mode:
+                                            wb_s = (w_cur + dl) * w_stride_sc + a_idx
+                                            wb_blk = (wb_s // 8) * 8
+                                            w_old8 = _read_4d_8rows_u32(
+                                                w_vmem, wb_blk, interpret_mode=False
+                                            )
+
                                         @pl.when(slot == 0)
                                         def _s0_sc():
-                                            _store_vmem_row_and_dma(
-                                                w_sc_5d,
-                                                dl,
-                                                c_out,
-                                                dst_row,
-                                                u16_ev,
-                                                out_sem,
-                                                interpret_mode=interpret_mode,
-                                            )
+                                            if interpret_mode:
+                                                _store_vmem_row_and_dma(
+                                                    w_sc_5d,
+                                                    dl,
+                                                    c_out,
+                                                    dst_row,
+                                                    u16_ev,
+                                                    out_sem,
+                                                    interpret_mode=True,
+                                                )
+                                            else:
+                                                upd8 = jnp.where(r_sub8 == (wb_s & 7), u16_ev, w_old8)
+                                                _store_4d_8rows_u32(
+                                                    w_vmem, wb_blk, upd8, interpret_mode=False
+                                                )
+                                                pltpu.make_async_copy(
+                                                    src_ref=w_vmem.at[pl.ds(wb_s, 1)],
+                                                    dst_ref=c_out.at[pl.ds(dst_row, 1)],
+                                                    sem=out_sem.at[sem_cur],
+                                                ).start()
 
                                         @pl.when(slot != 0)
                                         def _srmw_sc():
@@ -2827,15 +3226,26 @@ def write_decode_kv_unified_6d_stack_jax(
                                                 kv_pack_bd4=kv_pack_bd4,
                                                 interpret_mode=interpret_mode,
                                             )
-                                            _store_vmem_row_and_dma(
-                                                w_sc_5d,
-                                                dl,
-                                                c_out,
-                                                dst_row,
-                                                pk,
-                                                out_sem,
-                                                interpret_mode=interpret_mode,
-                                            )
+                                            if interpret_mode:
+                                                _store_vmem_row_and_dma(
+                                                    w_sc_5d,
+                                                    dl,
+                                                    c_out,
+                                                    dst_row,
+                                                    pk,
+                                                    out_sem,
+                                                    interpret_mode=True,
+                                                )
+                                            else:
+                                                upd8 = jnp.where(r_sub8 == (wb_s & 7), pk, w_old8)
+                                                _store_4d_8rows_u32(
+                                                    w_vmem, wb_blk, upd8, interpret_mode=False
+                                                )
+                                                pltpu.make_async_copy(
+                                                    src_ref=w_vmem.at[pl.ds(wb_s, 1)],
+                                                    dst_ref=c_out.at[pl.ds(dst_row, 1)],
+                                                    sem=out_sem.at[sem_cur],
+                                                ).start()
 
                                         if has_ksum and li >= n_swa_i:
                                             k_u32 = raw_u16 & jnp.uint32(0xFF)
@@ -2896,17 +3306,31 @@ def write_decode_kv_unified_6d_stack_jax(
 
                                     for dl in range(cnt):
                                         _one_sc(dl, lo + dl)
-                                    wref = w_sc_5d.at[pl.ds(0, cnt), pl.ds(0, 1)]
-                                    pltpu.make_async_copy(wref, wref, out_sem.at[0]).wait()
+                                    if interpret_mode:
+                                        wref = w_sc_5d.at[pl.ds(0, cnt), pl.ds(0, 1)]
+                                        pltpu.make_async_copy(wref, wref, out_sem.at[0]).wait()
                                     if has_ksum and n_ful_w > 0:
                                         kwref = ksum_w_sc_5d.at[pl.ds(0, n_ful_w)]
                                         pltpu.make_async_copy(kwref, kwref, ksum_out_sem.at[0]).wait()
 
-                                return jnp.int32(0)
+                                return a_idx + jnp.where(is_act_dec, jnp.int32(1), jnp.int32(0))
+
+                            if (not interpret_mode) and wi >= 2:
+                                @pl.when(n_act_dec > 0)
+                                def _wt_sc():
+                                    wr = w_vmem.at[pl.ds(0, eff_pw * n_act_dec)]
+                                    pltpu.make_async_copy(wr, wr, out_sem.at[sem_cur]).wait()
 
                             lax.fori_loop(0, n_seqs, _wr_seq_sc, jnp.int32(0))
 
-                    @pl.when(use_fast_vec)
+                    n_drain_rows = jnp.where(use_fast_vec, n_seqs, n_act_dec)
+                    drain_out = (
+                        use_fast_vec | (n_act_dec > 0)
+                        if not interpret_mode
+                        else use_fast_vec
+                    )
+
+                    @pl.when(drain_out)
                     def _drain_fast_out():
                         cnts0 = [
                             min(eff_pw, n_tot - i * eff_pw)
@@ -2919,36 +3343,38 @@ def write_decode_kv_unified_6d_stack_jax(
                             if (i & 1) == 1
                         ]
                         if cnts0:
-                            wr0 = w_vmem.at[pl.ds(0, cnts0[-1] * n_seqs)]
+                            wr0 = w_vmem.at[pl.ds(0, cnts0[-1] * n_drain_rows)]
                             pltpu.make_async_copy(wr0, wr0, out_sem.at[0]).wait()
                         if cnts1:
-                            wr1 = w_vmem.at[pl.ds(0, cnts1[-1] * n_seqs)]
+                            wr1 = w_vmem.at[pl.ds(0, cnts1[-1] * n_drain_rows)]
                             pltpu.make_async_copy(wr1, wr1, out_sem.at[1]).wait()
                         if has_ksum:
-                            ks_cnts0 = [
-                                sum(
-                                    1
-                                    for dl in range(min(eff_pw, n_tot - i * eff_pw))
-                                    if (i * eff_pw + dl) >= n_swa_i
-                                )
-                                for i in range(n_waves)
-                                if (i & 1) == 0
-                            ]
-                            ks_cnts1 = [
-                                sum(
-                                    1
-                                    for dl in range(min(eff_pw, n_tot - i * eff_pw))
-                                    if (i * eff_pw + dl) >= n_swa_i
-                                )
-                                for i in range(n_waves)
-                                if (i & 1) == 1
-                            ]
-                            if ks_cnts0 and ks_cnts0[-1] > 0:
-                                kw0 = ksum_w_vmem.at[pl.ds(0, ks_cnts0[-1] * n_seqs)]
-                                pltpu.make_async_copy(kw0, kw0, ksum_out_sem.at[0]).wait()
-                            if ks_cnts1 and ks_cnts1[-1] > 0:
-                                kw1 = ksum_w_vmem.at[pl.ds(0, ks_cnts1[-1] * n_seqs)]
-                                pltpu.make_async_copy(kw1, kw1, ksum_out_sem.at[1]).wait()
+                            @pl.when(use_fast_vec)
+                            def _drain_ks():
+                                ks_cnts0 = [
+                                    sum(
+                                        1
+                                        for dl in range(min(eff_pw, n_tot - i * eff_pw))
+                                        if (i * eff_pw + dl) >= n_swa_i
+                                    )
+                                    for i in range(n_waves)
+                                    if (i & 1) == 0
+                                ]
+                                ks_cnts1 = [
+                                    sum(
+                                        1
+                                        for dl in range(min(eff_pw, n_tot - i * eff_pw))
+                                        if (i * eff_pw + dl) >= n_swa_i
+                                    )
+                                    for i in range(n_waves)
+                                    if (i & 1) == 1
+                                ]
+                                if ks_cnts0 and ks_cnts0[-1] > 0:
+                                    kw0 = ksum_w_vmem.at[pl.ds(0, ks_cnts0[-1] * n_seqs)]
+                                    pltpu.make_async_copy(kw0, kw0, ksum_out_sem.at[0]).wait()
+                                if ks_cnts1 and ks_cnts1[-1] > 0:
+                                    kw1 = ksum_w_vmem.at[pl.ds(0, ks_cnts1[-1] * n_seqs)]
+                                    pltpu.make_async_copy(kw1, kw1, ksum_out_sem.at[1]).wait()
             else:
                 def _prep_unpacked_seq(seq_idx, a_cnt):
                     q_start, q_len, active, _pos, d_swa, d_ful, _pg_ful_v = _seq_meta(seq_idx)
