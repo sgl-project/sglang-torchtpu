@@ -127,6 +127,8 @@ class _Isolated(CustomTestCase):
             table.clear()
         l2._DEFERRED.clear()
         l2._FLUSHED.clear()
+        l2._HASH_IDS.clear()
+        l2._ENGRAM_DONE.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -160,6 +162,24 @@ class TestFlagAndGates(_Isolated):
         with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("on"):
             with self.assertRaisesRegex(ValueError, "off', 'layer', 'segment"):
                 l2.hook_specs()
+
+    def test_engram_exit_hooks_only_with_its_flag(self):
+        """ENGRAM_EXIT off (default): r4's hooks exactly; on: the hash-id stash
+        and the Engram pass-through, on targets that exist in core."""
+        engram_targets = {
+            "sglang.srt.layers.engram.EngramHasher.forward": l2.stash_hash_ids,
+            "sglang.srt.layers.engram.Engram.forward": l2.skip_applied_engram,
+        }
+        self.assertFalse(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get())
+        with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"):
+            off = l2.hook_specs()
+            with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.override(True):
+                on = l2.hook_specs()
+        self.assertFalse({t for t, *_ in off} & set(engram_targets))
+        self.assertEqual(on[: len(off)], off)
+        self.assertEqual({t: h for t, h, _ in on[len(off) :]}, engram_targets)
+        for target in engram_targets:
+            self.assertIsNotNone(_resolve(target), target)
 
     def test_prepare_runs_after_the_weight_rewriting_hooks(self):
         """AFTER hooks run in registration order; prepare copies the router
@@ -1057,6 +1077,35 @@ class TestIndexPlan(_Isolated):
         self.assertEqual(getattr(model.layers[8], l2._SLAB_ATTR).shape[0], 6)
         self.assertIsNotNone(model.layers[8].mlp.experts._local_expert_stack_base)
 
+    def test_engram_exit_takes_14_only_with_the_flag_and_the_kernel(self):
+        """ENGRAM_EXIT: 8-13 > 14 joins the exits, but only for the segment
+        kernel (the stub has no Engram gate) and without image tokens (the kernel
+        has no image-token mask); otherwise 14 stays refused, logged."""
+        model = self._model()
+        model.layers[14].engram = SimpleNamespace(
+            image_token_id=None, q_weight=torch.ones(4, 5120)
+        )
+        base = msgspec.structs.replace(_index_plan("split"), kernel=l2._KERNEL)
+        off = l2.resolve_index(model, base)
+        self.assertNotIn(14, dict(off.exits).values())
+        on = l2.resolve_index(model, msgspec.structs.replace(base, engram_exit=True))
+        self.assertEqual(dict(on.exits)[(8, 13)], 14)
+        self.assertEqual(set(on.exits) - set(off.exits), {((8, 13), 14)})
+        for why, change in (
+            ("engram_kernel=stub", lambda: msgspec.structs.replace(base, kernel="stub")),
+            ("engram_image_tokens", None),
+        ):
+            plan = msgspec.structs.replace(change() if change else base, engram_exit=True)
+            if change is None:
+                model.layers[14].engram.image_token_id = 7
+            with self.assertLogs(l2.logger, logging.INFO) as logs:
+                refused = l2.resolve_index(model, plan)
+            self.assertNotIn(14, dict(refused.exits).values())
+            self.assertTrue(
+                any(f"segment=8-13 exit=14 used=False why={why}" in m for m in logs.output),
+                logs.output,
+            )
+
     def test_an_index_layer_the_kernel_cannot_run_keeps_its_plain_run(self):
         model = self._model()
         model.layers[24].mlp.gate.e_score_correction_bias = None
@@ -1427,10 +1476,11 @@ class TestHookFlow(_Isolated):
 
     def _drive(
         self, mode, start, end, state=None, captured=None, before=None, plan=None,
-        setup=None, backend=None, flush=None,
+        setup=None, backend=None, flush=None, forward_batch=None, engram_block=None,
     ):  # fmt: skip
         """forward_layer over layers start..end-1 as the model loop runs them;
         ``before(i, state)`` runs first at each layer (the loop's DSpark read);
+        ``engram_block(i, state) -> state`` then (the loop's Engram block);
         ``setup(layers)`` before the loop; ``backend`` the attention backend;
         ``flush`` the deferred writer's flush op, the loop then runs inside
         flush_after_layers."""
@@ -1466,9 +1516,10 @@ class TestHookFlow(_Isolated):
             return mhc.HcState(*unfused[-1])
 
         original = mock.Mock(side_effect=run_unfused)
-        forward_batch = SimpleNamespace(
-            forward_mode=SimpleNamespace(is_target_verify=lambda: True)
-        )
+        if forward_batch is None:
+            forward_batch = SimpleNamespace(
+                forward_mode=SimpleNamespace(is_target_verify=lambda: True)
+            )
         if state is None:
             state = mhc.HcState(self._residual(), torch.rand(self.T, 4))
         seen = []
@@ -1494,6 +1545,8 @@ class TestHookFlow(_Isolated):
                 for i in range(start, end):
                     if before is not None:
                         before(i, state)
+                    if engram_block is not None:
+                        state = engram_block(i, state)
                     state = l2.forward_layer(
                         original, layers[i], positions="POS", state=state, input_ids=None,
                         forward_batch=forward_batch, input_ids_global=None,
@@ -1814,6 +1867,109 @@ class TestHookFlow(_Isolated):
         self.assertEqual(stopped.op.calls[0][4], l2._NO_EXIT)
         stopped.closed.assert_called_once()
 
+    def _engram_exit_drive(self, rows, engram_block=None):
+        """8-13 > 14 (INDEX=split, ENGRAM_EXIT) over layers 8..14 at ``rows``
+        verify rows: layer 14 has Engram, whose wkv returns this rank's TP8 split
+        slice; 14-19 is not in the plan, so layer 14 runs the original."""
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        self.T = rows
+        plan = msgspec.structs.replace(
+            _plan(allowed=frozenset({(8, 13)})), kernel=l2._KERNEL, index="split",
+            index_layers=INDEX_LAYERS, segments=prog.index_segments(A333_SEGMENTS, INDEX_LAYERS),
+            exits=(((8, 13), 14),), engram_exit=True,
+        )  # fmt: skip
+        hash_ids = torch.arange(rows * 3, dtype=torch.int32).reshape(rows, 3)
+        kv_slice = torch.rand(rows, 5 * 640).bfloat16()
+        looked_up = []
+        engram = SimpleNamespace(
+            layer_hash_index=2, eps=1e-6, clamp_value=1e-6, image_token_id=None,
+            q_weight=torch.full((4, 5120), 2.0), k_weight=torch.full((4, 5120), 3.0),
+            embed_rows=lambda ids, fb, cp: looked_up.append((ids, fb, cp)) or torch.ones(rows, 3, 8),
+            wkv=lambda x: (kv_slice, None),
+        )  # fmt: skip
+        fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
+        loop_engram = mock.Mock(side_effect=lambda e, x, *a, **k: x + 1000)
+
+        def block(i, state):  # deepseek_v4's Engram block before layer i
+            if i != 14:
+                return state
+            if engram_block is not None:
+                return engram_block(state)
+            x = l2.skip_applied_engram(loop_engram, engram, state.residual, hash_ids[:, 2], fb)
+            return state.with_residual(x)
+
+        def setup(layers):
+            layers[14].engram = engram
+            self._index_layer(layers, 8, torch.rand(rows, 8, 512), torch.rand(rows, 512), [])
+
+        backend = SimpleNamespace(decoder_stop_layer=None, gather_main_group=lambda **kw: None)
+        l2.stash_hash_ids(hash_ids, None, None, fb)  # the forward's hasher ran first
+        state, *_ = self._boundary_state()
+        qa_chain_op.take_precomputed(state.input.rows)  # layer 8 leads: its own path
+        run = self._drive(
+            None, 8, 15, state=state, plan=plan, setup=setup, backend=backend,
+            forward_batch=fb, engram_block=block,
+        )  # fmt: skip
+        return SimpleNamespace(
+            run=run, hash_ids=hash_ids, kv_slice=kv_slice, looked_up=looked_up,
+            loop_engram=loop_engram, fb=fb,
+        )  # fmt: skip
+
+    def test_engram_exit_gates_in_the_call_and_the_loop_passes_it_through(self):
+        """ENGRAM_EXIT at <= 12 rows: the call takes layer 14's Engram operands
+        after the exit weights (its lookup of the forward's hash ids, the wkv's
+        TP8 slice, q * k in f32); the model loop's Engram on 14 passes the call's
+        residual through (it must not apply twice), and layer 14 gets the exit's
+        state (normed input with the qa stash, gate triplet) back."""
+        from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+        for rows in (6, 12):
+            with self.subTest(rows=rows):
+                l2._STAND_INS.clear()
+                e = self._engram_exit_drive(rows)
+                call = e.run.op.calls[0]
+                self.assertEqual((call[1], call[2], call[4]), ([8, 9, 10, 11, 12, 13], "attention", 14))
+                weights = call[3]
+                self.assertEqual([int(w[0]) for w in weights[:7]], [8, 9, 10, 11, 12, 13, -100])
+                self.assertIs(weights[7], e.kv_slice)
+                self.assertTrue(torch.equal(weights[8], torch.full((4, 5120), 6.0)))
+                self.assertEqual(weights[8].dtype, torch.float32)
+                self.assertEqual(int(weights[9][0]), -8)  # the call's buffers last
+                ids, fb, cp = e.looked_up[0]
+                self.assertTrue(torch.equal(ids, e.hash_ids[:, 2]))
+                self.assertIs(fb, e.fb)
+                self.assertFalse(cp)
+                e.loop_engram.assert_not_called()
+                e.run.closed.assert_not_called()
+                handed = e.run.original.call_args.kwargs["state"]
+                self.assertEqual(e.run.original.call_args.args[0].layer_id, 14)
+                step = _step(call)
+                self.assertTrue(torch.equal(handed.residual.flatten(1), step["residual"] + 1))
+                self.assertTrue((handed.input.rows == 1).all())  # the call's y (no y in)
+                self.assertTrue(torch.equal(handed.stats[1], step["post"] + 1))
+                q_lora, kv, roped = qa_chain_op.take_precomputed(handed.input.rows, with_rope=True)
+                self.assertTrue(roped and (q_lora == 3).all() and (kv == 4).all())
+                self.assertEqual(l2._ENGRAM_DONE, [])
+
+    def test_engram_exit_fails_loudly_when_the_loop_rewrites_the_residual(self):
+        """The loop's Engram block must hand the call's residual through: a new
+        residual means layer 14's Engram ran on top of the call's (twice)."""
+        with self.assertRaisesRegex(RuntimeError, "Engram ran in the call"):
+            self._engram_exit_drive(
+                6, engram_block=lambda state: state.with_residual(state.residual + 0)
+            )
+
+    def test_engram_exit_keeps_r4s_path_above_12_rows(self):
+        """18 / 24 rows: the kernel's Engram kv tile holds 12 rows, so the call
+        closes before layer 14 (r4's plain post) and the loop applies its Engram."""
+        e = self._engram_exit_drive(18)
+        self.assertEqual(e.run.op.calls[0][4], l2._NO_EXIT)
+        self.assertEqual(len(e.run.op.calls[0][3]), 7)  # no exit or Engram operands
+        self.assertEqual(e.looked_up, [])
+        e.run.closed.assert_called_once()
+        e.loop_engram.assert_called_once()
+
     def test_deferred_writer_flushes_every_call_once_after_the_layer_loop(self):
         """WRITER=pallas_rmw_once: no call copies a pool back; after the loop one
         flush op takes the forward's records, each call's rows in layer order and
@@ -2096,6 +2252,8 @@ class TestOpAndCacheKey(CustomTestCase):
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS",
             "SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS",
+            "SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX",
+            "SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT",
         ):
             self.assertIn(name, fields)
             self.assertNotIn(name, compile_cache._ENV_FIELDS_NOT_KEYED)
@@ -2518,10 +2676,15 @@ _EXPORT = textwrap.dedent(
             kernel=kernel, writer=writer, enter=enter, stacked=n_layers > 1,
             knobs=prog.parse_knobs(extra.get("knobs", "")),
             captures=tuple(extra.get("captures", ())), exit_layer=extra.get("exit_layer"),
+            exit_engram=tuple(extra["exit_engram"]) if extra.get("exit_engram") else None,
         )
         avals = []
-        for name in prog.operand_names(n_layers, enter, exit_pre):
-            if name.endswith(".swa"):
+        for name in prog.operand_names(n_layers, enter, exit_pre, static.exit_engram is not None):
+            if name == "x.engram_kv":  # whole rows, or the rank's TP8 split slice
+                shape, dt = (t, 25600 // static.exit_engram[2]), BF
+            elif name == "x.engram_w":
+                shape, dt = (4, 5120), F32
+            elif name.endswith(".swa"):
                 shape, dt = (pages, 64, 512), BF
             elif "." in name:
                 shape, dt = BIG[name.split(".", 1)[1]]
@@ -2542,7 +2705,8 @@ _EXPORT = textwrap.dedent(
             donated=main.count("jax.buffer_donor") + main.count("tf.aliasing_output"),
             outs=[[a.shape[0] // 8, *a.shape[1:], str(a.dtype)] for a in exported.out_avals],
             kernels=sorted(set(re.findall(r'kernel_name = "([a-z0-9_]+)', text))),
-            mosaic=mosaic_calls(text),
+            mosaic=mosaic_calls(text), all_to_all=text.count("stablehlo.all_to_all"),
+            partition_id="partition_id" in text,
         ))
         if kernel == "l2_mk_segment":
             from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
@@ -2622,6 +2786,36 @@ _EXPORT_STACKED_MOE = textwrap.dedent(
         results.append(dict(
             rows=rows, outs=[list(a.shape) for a in exported.out_avals], stack_ops=sorted(ops),
             kernels=sorted(set(re.findall(r'kernel_name = "([A-Za-z0-9_]+)', text)))))
+    print("RESULTS" + json.dumps(results))
+    """
+)
+
+
+# l2_mk_program.gather_engram_kv in the program's shard_map on 8 CPU devices: each
+# rank's engram_tp8_split slice in, whole kv rows on every rank out.
+_GATHER = textwrap.dedent(
+    """
+    import json, os, sys
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, PartitionSpec as P
+    from sglang_tpu.models.deepseek_v41 import engram_tp8_split as es
+    from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
+
+    mesh = Mesh(np.array(jax.devices()[:8]), ("model",))
+    f = jax.jit(jax.shard_map(lambda k: prog.gather_engram_kv(k, 8), mesh=mesh,
+                              in_specs=P("model"), out_specs=P("model"), check_vma=False))
+    results = []
+    for rows in json.loads(sys.argv[1]):
+        kv = jnp.asarray(np.random.default_rng(rows).standard_normal((rows, 25600)), jnp.bfloat16)
+        slices = [jnp.concatenate([kv[:, c] for c in es.split_columns(25600, 5120, r, 8)], 1)
+                  for r in range(8)]
+        got = np.asarray(f(jnp.concatenate(slices)).astype(jnp.float32)).reshape(8, rows, 25600)
+        bad = np.asarray(f(jnp.concatenate(slices[::-1])).astype(jnp.float32)).reshape(8, rows, 25600)
+        want = np.asarray(kv.astype(jnp.float32))
+        results.append(dict(rows=rows, equal=[bool(np.array_equal(g, want)) for g in got],
+                            reversed_equal=bool(np.array_equal(bad[0], want))))
     print("RESULTS" + json.dumps(results))
     """
 )
@@ -2779,6 +2973,42 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["mosaic"], [[name, 21, result["limit_mib"]]])
             self.assertEqual(result["misaligned"], [], result["case"])
             self.assertLessEqual(result["limit_mib"], 62)
+
+    def test_engram_kv_gather_rebuilds_whole_rows_on_every_rank(self):
+        """The program's gather of the TP8 split kv slices (ENGRAM_EXIT with
+        SGLANG_TPU_DSV41_ENGRAM_TP8_SPLIT) is the replicated wkv's kv bit for bit
+        on every rank; ranks out of order break it (positive control)."""
+        for result in _run_export([6, 12], script=_GATHER):
+            self.assertEqual(result["equal"], [True] * 8, result["rows"])
+            self.assertFalse(result["reversed_equal"], result["rows"])
+
+    def test_engram_exit_exports_the_8_13_call_at_6_and_12_rows(self):
+        """ENGRAM_EXIT's serving form: 8-13 > 14 at the r4 knobs with layer 14's
+        Engram (TP8 split kv slice): one Mosaic call (the _eg kernel, collective
+        id 21), the gather as one XLA all-to-all and no partition-id (refused by
+        the serving SPMD compile), the exit outputs, no lane slice Mosaic refuses."""
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+            "mk_stage_par=1"
+        )
+        cases = [
+            [t, [8, 9, 10, 11, 12, 13], "pallas_rmw_once", "l2_mk_segment", "attention",
+             {"knobs": knobs, "exit_layer": 14, "exit_engram": [1e-6, 1e-6, 8]}]
+            for t in (6, 12)
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t = result["case"][0]
+            name = f"dsv41_l2_mk_segment_L6_t{t}_att_xpre_gl_ap_nb_sp_eg"
+            self.assertEqual(result["mosaic"], [[name, 21, result["mosaic"][0][2]]])
+            self.assertEqual(result["all_to_all"], 1, result["case"])
+            self.assertFalse(result["partition_id"], result["case"])
+            self.assertEqual(result["misaligned"], [], result["case"])
+            self.assertEqual(
+                result["outs"][:7],
+                _expected_outs(t, 0) + [[t, 1280, "bfloat16"], [t, 512, "bfloat16"]],
+            )
+            self.assertLessEqual(result["mosaic"][0][2], 62)
 
     def test_stage_par_keeps_the_vmem_headroom(self):
         """mk_stage_par's extra staging buffers must not take the kernel's 12 MiB

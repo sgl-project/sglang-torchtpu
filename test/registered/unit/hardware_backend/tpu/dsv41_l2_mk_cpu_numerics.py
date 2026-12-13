@@ -287,7 +287,10 @@ def cpu_program(static):
     the 8 ranks' local tensors concatenated (what P("model") assembles in serving)."""
     jit_fn, _, _, _ = prog.build_program(static, MESH)
     names = prog.operand_names(
-        len(static.layers), static.enter, static.exit_layer is not None
+        len(static.layers),
+        static.enter,
+        static.exit_layer is not None,
+        static.exit_engram is not None,
     )
 
     def run(*tensors):
