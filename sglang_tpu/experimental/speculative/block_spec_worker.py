@@ -55,7 +55,7 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
-from sglang_tpu.experimental.speculative import relay_pad, spec_ops
+from sglang_tpu.experimental.speculative import packed_result, relay_pad, spec_ops
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
     _warm_execute,
@@ -1711,6 +1711,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             )
         if carried:
             self._land_draft_step_start(logits_output)
+        # SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN: the previous result's read, now that
+        # its commit has long been launched and this step's draft is queued.
+        packed_result.issue_pending_reads()
         hidden = logits_output.hidden_states
         draft_tokens = logits_output.next_draft_tokens
         if hidden is None or draft_tokens is None:

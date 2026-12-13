@@ -942,6 +942,16 @@ class TpuEnvs:
     # never confirmed and the KV free fence could free its pages. The tail is a few
     # int64s and the copy runs off the scheduler thread. Default off until measured.
     SGLANG_TPU_SYNC_DRAFT_TAIL_D2H = EnvBool(False)
+    # With SGLANG_TPU_DSV41_PACKED_RESULT_D2H: the scheduler thread reads a packed
+    # DSpark result itself, so it never waits for the result-copy thread to take
+    # the GIL back after its D2H (result_copy_worker.MainThreadRead). "sync": a
+    # blocking D2H when the result is processed. "early": a non_blocking D2H
+    # issued after the next step's draft launch (else before the next result's
+    # copy, else when processed), waited on through copy_done. "check": "early",
+    # plus a blocking D2H when processed that must equal it bitwise (logged).
+    # Same tensor, same bytes; results the pack does not cover keep the thread.
+    # Under SGLANG_TPU_SYNC_DRAFT_TAIL_D2H every mode reads as "sync". "" = off.
+    SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN = EnvStr("")
     # Spec step: read the verify input's host lengths once per step and answer the
     # KV length bounds / sums / prefix lists from those ints (fresh tensors per
     # call), and reuse the sampled-row filter flags while the host sampling params
