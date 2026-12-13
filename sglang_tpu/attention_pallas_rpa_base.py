@@ -777,12 +777,25 @@ class BaseTpuPallasRpaAttnBackend(AttentionBackend):
         pcp_ring = current_platform.pcp_ring_enabled()
         self._dcp = parallel.attn_dcp_size
         if self._dcp > 1 and model_runner.is_draft_worker:
-            _check_draft_pool_unsharded(model_runner, self._dcp)
-            # The draft does not join the DCP group: its pool is unsharded and
-            # spans the allocator's widened locs (KVCacheConfigurator
-            # loc_space_scale), paged at page_size on TPU
-            # (dcp_draft_pool_uses_token_pages).
-            self._dcp = 1
+            from sglang.srt.mem_cache.kv_cache_configurator import (
+                draft_loc_space_scale,
+            )
+
+            scale = draft_loc_space_scale(
+                hf_config=model_runner.model_config.hf_config,
+                use_mla_backend=model_runner.use_mla_backend,
+                dcp_size=self._dcp,
+            )
+            if scale == 1 and self.runs_dcp_target_verify:
+                # Sharded DSA NEXTN draft joins the DCP group like the target.
+                pass
+            else:
+                _check_draft_pool_unsharded(model_runner, self._dcp)
+                # The draft does not join the DCP group: its pool is unsharded and
+                # spans the allocator's widened locs (KVCacheConfigurator
+                # loc_space_scale), paged at page_size on TPU
+                # (dcp_draft_pool_uses_token_pages).
+                self._dcp = 1
         # Distinct query-head blocks across the stripe group (1 or its size).
         if self._dcp > 1:
             self._dcp_rank, self._dcp_group, self._dcp_head_blocks = dcp_stripe_group(

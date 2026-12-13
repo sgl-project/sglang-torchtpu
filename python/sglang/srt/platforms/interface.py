@@ -549,6 +549,10 @@ class SRTPlatform(DeviceMixin):
         reserved widened page 0 (KVCacheConfigurator.pool_pad_tokens)."""
         return False
 
+    def dcp_shards_dsa_draft(self) -> bool:
+        """Whether a DSA EAGLE/NEXTN draft shards its KV like the DCP target."""
+        return False
+
     def dcp_replicates_q_heads(self) -> bool:
         """Whether ``--dcp-replicate-q-proj`` applies to GQA/MHA attention."""
         return False

@@ -836,5 +836,72 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 )
 
 
+class TestDcpShardDraftFlag(unittest.TestCase):
+    def test_dsa_nextn_respects_env_flag_and_keeps_dflash_unsharded(self):
+        from sglang.srt.configs.model_config import (
+            dsa_draft_shards_under_dcp,
+            mla_attention_dcp_size,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
+
+        dsa_cfg = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLMNextN"],
+            index_topk=2048,
+        )
+        dflash_cfg = SimpleNamespace(architectures=["DFlashDraftModel"])
+
+        # Default (SGLANG_TPU_DCP_SHARD_DRAFT=True): DSA NEXTN shards with target.
+        with tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.override(True):
+            self.assertTrue(dsa_draft_shards_under_dcp(dsa_cfg, 8))
+            self.assertEqual(
+                mla_attention_dcp_size(dsa_cfg, dcp_size=8, is_nextn=True), 8
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dsa_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                1,
+            )
+            # DFlash / non-DSA remains unsharded under dcp_draft_pool_uses_token_pages.
+            self.assertEqual(
+                mla_attention_dcp_size(dflash_cfg, dcp_size=8, is_nextn=True), 1
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dflash_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                8,
+            )
+
+        # Disabled (SGLANG_TPU_DCP_SHARD_DRAFT=False): A/B fallback to unsharded draft.
+        with tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.override(False):
+            self.assertFalse(dsa_draft_shards_under_dcp(dsa_cfg, 8))
+            self.assertEqual(
+                mla_attention_dcp_size(dsa_cfg, dcp_size=8, is_nextn=True), 1
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dsa_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                8,
+            )
+
+    def test_dcp_global_kv_lens_prefers_rpa_draft_kv_lens(self):
+        from sglang_tpu.attention_pallas_mla_sparse import _dcp_global_kv_lens
+
+        base_lens = torch.tensor([128, 256], dtype=torch.int32)
+        draft_lens = torch.tensor([129, 257], dtype=torch.int32)
+        backend = SimpleNamespace(
+            forward_metadata=SimpleNamespace(dcp_kv_lens_global=base_lens)
+        )
+        self.assertIs(_dcp_global_kv_lens(backend, None), base_lens)
+        fb_plain = SimpleNamespace(spec_info=SimpleNamespace(rpa_draft_kv_lens=None))
+        self.assertIs(_dcp_global_kv_lens(backend, fb_plain), base_lens)
+        fb_draft = SimpleNamespace(
+            spec_info=SimpleNamespace(rpa_draft_kv_lens=draft_lens)
+        )
+        self.assertIs(_dcp_global_kv_lens(backend, fb_draft), draft_lens)
+
+
 if __name__ == "__main__":
     unittest.main()

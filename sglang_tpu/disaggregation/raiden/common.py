@@ -468,24 +468,10 @@ def get_raiden_kv_caches(
             )
         ]
 
-    # A raw ring's blocks are ring pages by request slot (full_ring). Under DCP,
-    # target KV pools hold widened pages while unsharded draft KV pools hold
-    # dcp_size token pages per widened page, so validate them separately.
-    draft_start = len(full) - num_draft_full - num_hidden_full
-    draft_end = len(full) - num_hidden_full
-    target_paged_full = [
-        buf
-        for i, (buf, ring) in enumerate(zip(full, full_ring, strict=True))
-        if not ring and not (draft_start <= i < draft_end)
-    ]
-    draft_paged_full = [
-        buf
-        for i, (buf, ring) in enumerate(zip(full, full_ring, strict=True))
-        if not ring and draft_start <= i < draft_end
-    ]
+    # A raw ring's blocks are ring pages by request slot (full_ring).
+    paged_full = [buf for buf, ring in zip(full, full_ring, strict=True) if not ring]
     for name, group in (
-        ("full KV", target_paged_full),
-        ("draft full KV", draft_paged_full),
+        ("full KV", paged_full),
         ("SWA KV", swa),
         ("GDN state", state),
         ("unified draft KV", draft),

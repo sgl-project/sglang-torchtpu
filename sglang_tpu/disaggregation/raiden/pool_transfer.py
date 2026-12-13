@@ -24,11 +24,7 @@ from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.runtime_context import get_disagg, get_parallel
 from sglang.srt.utils.network import NetworkAddress
-from sglang_tpu.disaggregation.raiden import (
-    pool_draft_engine,
-    pool_ring_engine,
-    pool_side_engine,
-)
+from sglang_tpu.disaggregation.raiden import pool_ring_engine, pool_side_engine
 from sglang_tpu.disaggregation.raiden.host_pool import (
     StagingAdmission,
     ranks_per_node,
@@ -40,9 +36,7 @@ from sglang_tpu.disaggregation.raiden.pool_spans import (
     _HEAD_MAJOR_KV_RANK,
     _kv_rank,
     _new_transfer_state,
-    draft_req_id,
     group_ranks,
-    is_draft_pool,
     is_last_page_pool,
     is_replicated_pool,
     is_state_pool,
@@ -504,8 +498,6 @@ class Receive(msgspec.Struct):
     twins: dict[tuple, dict] = {}
     # Ring halves (pool_ring_engine) of the same transfers, likewise.
     rings: dict[tuple, dict] = {}
-    # Draft halves (pool_draft_engine) of DCP transfers, likewise.
-    drafts: dict[tuple, dict] = {}
 
 
 class StagingPlan(msgspec.Struct, frozen=True):
@@ -526,8 +518,6 @@ class RaidenPoolTransfer:
     side: pool_side_engine.SideLink | None = None
     # The ring engine's link, on a decode that keeps raw rows in a ring.
     ring: pool_ring_engine.RingLink | None = None
-    # The draft engine's link, on a DCP decode with unsharded draft KV pools.
-    draft: pool_draft_engine.DraftLink | None = None
     # (rank, workers) on a tensor-parallel producer: its ranks all hold every
     # page, and page i of a transfer moves from rank i % workers.
     stripe: tuple[int, int] | None = None
@@ -565,14 +555,6 @@ class RaidenPoolTransfer:
         self.pools, self.tensors, ring_pools, ring_tensors = pool_ring_engine.split(
             all_pools, all_tensors
         )
-        # Under DCP page striping, unsharded draft KV pools hold dcp_size token
-        # pages per widened target page, so they get their own engine on decode.
-        if not self.producer and any(int(p.get("stripes", 1)) > 1 for p in self.pools):
-            self.pools, self.tensors, draft_pools, draft_tensors = (
-                pool_draft_engine.split(self.pools, self.tensors)
-            )
-        else:
-            draft_pools, draft_tensors = [], []
         if not self.pools and family is None:
             raise ValueError(
                 "Raiden pipeline transfer requires at least one KV or state pool"
@@ -610,14 +592,8 @@ class RaidenPoolTransfer:
         self.done_recv = set()
         self.failed = set()
         self.retired = set()
-        (
-            self.controller,
-            dispatch,
-            side_addresses,
-            ring_addresses,
-            draft_addresses,
-        ) = self._rendezvous(
-            side=family, ring=bool(ring_pools), draft=bool(draft_pools)
+        self.controller, dispatch, side_addresses, ring_addresses = self._rendezvous(
+            side=family, ring=bool(ring_pools)
         )
         self.client = ReshardClient(self.controller)
         self.unit_fields = dict(
@@ -681,17 +657,6 @@ class RaidenPoolTransfer:
                 addresses=ring_addresses,
                 slots=side_slots,
             )
-        if draft_pools:
-            if self.side is not None:
-                self.side.book._hold_parts = True
-            self.draft = pool_draft_engine.build(
-                self,
-                pools=draft_pools,
-                tensors=draft_tensors,
-                addresses=draft_addresses,
-                max_blocks=self.max_blocks,
-                slots=staging.slots,
-            )
         if self.engine is not None:
             fingerprint = self._register_pools(
                 engine=self.engine,
@@ -708,8 +673,6 @@ class RaidenPoolTransfer:
             fingerprint = ""
         if self.ring is not None:
             pool_ring_engine.register_unit(self, fingerprint)
-        if self.draft is not None:
-            pool_draft_engine.register_unit(self, fingerprint)
         if family is not None:
             self.side = pool_side_engine.build(
                 self,
@@ -851,24 +814,18 @@ class RaidenPoolTransfer:
             )
 
     def _rendezvous(
-        self, *, side, ring: bool = False, draft: bool = False
-    ) -> tuple[
-        str,
-        str,
-        tuple[str, str] | None,
-        tuple[str, str] | None,
-        tuple[str, str] | None,
-    ]:
+        self, *, side, ring: bool = False
+    ) -> tuple[str, str, tuple[str, str] | None, tuple[str, str] | None]:
         """Host the shared reshard controller on rank 0 and hand every worker its
-        (reshard service, Raiden controller) addresses, plus optional side, ring,
-        and DCP draft stores."""
+        (reshard service, Raiden controller) addresses, plus the second store's
+        when a pool family has its own engine (``side``, the family or None)
+        and the ring store's with ``ring``."""
         from tpu_sync.api.torch.reshard_store import RaidenId, ReshardStore
 
         manager = self.manager
         self.store = None
         self.side_store = None
         self.ring_store = None
-        self.draft_store = None
         addresses = None
         if self.rank == 0:
 
@@ -901,10 +858,6 @@ class RaidenPoolTransfer:
                 with pool_side_engine.private_native_servers():
                     self.ring_store = store(pool_ring_engine.STORE_NAME)
                 addresses += store_addresses(self.ring_store)
-            if draft:
-                with pool_side_engine.private_native_servers():
-                    self.draft_store = store(pool_draft_engine.STORE_NAME)
-                addresses += store_addresses(self.draft_store)
         pp_group = get_parallel().pp_group if manager.pp_size > 1 else None
         if pp_group is not None:
             addresses = pp_group.broadcast_object(addresses, src=0)
@@ -921,13 +874,13 @@ class RaidenPoolTransfer:
                 "pick a stage layout that gives each stage some, or "
                 f"{pool_side_engine.DISABLE_HYBRID_SWA}"
             )
-        expected_addrs = (
-            2 + (2 if local else 0) + (2 if ring else 0) + (2 if draft else 0)
-        )
-        if len(addresses) != expected_addrs:
+        # A ring comes with a second store (pool_ring_engine.check_support).
+        if ring != (len(addresses) == 6):
             raise ValueError(
-                "Raiden pipeline workers disagree on auxiliary engines "
-                f"(expected {expected_addrs} addresses, got {len(addresses)})"
+                "Raiden pipeline workers disagree on the raw ring engine: rank "
+                f"{self.rank} has {'a' if ring else 'no'} raw ring but rank 0 has "
+                f"{'none' if ring else 'one'}; set SGLANG_TPU_DSA_KPOOL_RAW_RING "
+                "alike on every rank"
             )
         if pp_group is not None:
             stage_has_full = pp_group.all_gather_object(bool(self.pools))
@@ -946,20 +899,11 @@ class RaidenPoolTransfer:
             if self.pools
             else None
         )
-        idx = 2
-        side_addr = addresses[idx : idx + 2] if local else None
-        if local:
-            idx += 2
-        ring_addr = addresses[idx : idx + 2] if ring else None
-        if ring:
-            idx += 2
-        draft_addr = addresses[idx : idx + 2] if draft else None
         return (
             addresses[0],
             addresses[1],
-            side_addr,
-            ring_addr,
-            draft_addr,
+            addresses[2:4] if local else None,
+            addresses[4:6] if ring else None,
         )
 
     def _plan_staging(self, *, reserved_bytes: int) -> StagingPlan:
@@ -1387,17 +1331,6 @@ class RaidenPoolTransfer:
             )
         return json.loads(stripes.pop())
 
-    def _dst_draft_engine(self, room) -> bool:
-        replies = self.replies.get(room)
-        if not replies:
-            return False
-        flags = {bool(meta.get("draft_engine")) for meta in replies.values()}
-        if len(flags) != 1:
-            raise ValueError(
-                "Raiden pipeline consumers of one request disagree on draft engine"
-            )
-        return flags.pop()
-
     def _register_blocks(
         self,
         room,
@@ -1417,9 +1350,7 @@ class RaidenPoolTransfer:
             dst_attn_tp = self._dst_attn_tp(room)
             has_pages = bool(full)
             ring = []
-            draft = []
             to_ring = with_side and self._dst_ring(room)
-            to_draft = self._dst_draft_engine(room)
             if self.engine is not None:
                 spans = part_spans(
                     self.pools,
@@ -1446,9 +1377,6 @@ class RaidenPoolTransfer:
                     spans = [
                         entry for entry in spans if not is_last_page_pool(entry.tag)
                     ]
-                if to_draft:
-                    draft = [entry for entry in spans if is_draft_pool(entry.tag)]
-                    spans = [entry for entry in spans if not is_draft_pool(entry.tag)]
                 self.client.register_request_blocks(
                     req_id=req_id,
                     uuid=uuid,
@@ -1470,13 +1398,6 @@ class RaidenPoolTransfer:
                     # ring half (empty if it holds no raw rows) so the decode
                     # names all of them with contiguous transfer_rank 0..K-1.
                     empty=to_ring and has_pages,
-                )
-                pool_draft_engine.register(
-                    self,
-                    req_id=req_id,
-                    uuid=uuid,
-                    spans=draft,
-                    empty=to_draft and has_pages,
                 )
         except Exception as error:
             self._fail_room(
@@ -1544,11 +1465,7 @@ class RaidenPoolTransfer:
         """Every layer tag of this worker, on any of its engines."""
         tags = [pool["tag"] for pool in self.pools]
         tags += self.side.tags if self.side is not None else []
-        return (
-            tags
-            + (self.ring.tags if self.ring is not None else [])
-            + (self.draft.tags if self.draft is not None else [])
-        )
+        return tags + (self.ring.tags if self.ring is not None else [])
 
     def _announce(self, room, item: dict, payload: bytes, aux: bytes, key: str) -> None:
         """Send a PIPELINE_READY frame to every consumer not yet told."""
@@ -1978,7 +1895,6 @@ class RaidenPoolTransfer:
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
                 **pool_ring_engine.consumer_fields(self),
-                **pool_draft_engine.consumer_fields(self),
             )
         ).encode()
         for info in infos:
@@ -2127,11 +2043,10 @@ class RaidenPoolTransfer:
             if request.accepted or request.future is not None:
                 pool_side_engine.resume_twin(self, request, key=())
                 pool_ring_engine.resume(self, request, key=())
-                pool_draft_engine.resume(self, request, key=())
                 return True
             if time.monotonic() < request.next_attempt:
                 return False
-            sources, args, twin, ring, draft = self._plan_closing(room, request)
+            sources, args, twin, ring = self._plan_closing(room, request)
             reason = pool_side_engine.unplaceable(self, args, twin)
             if reason is not None:
                 self._fail_room_held(room, reason)
@@ -2149,7 +2064,7 @@ class RaidenPoolTransfer:
                         )
                 self.done_recv.add(room)
                 return True
-            paired = twin is not None or ring is not None or draft is not None
+            paired = twin is not None or ring is not None
             if not self._admit(room, request, twin=paired):
                 return False
             mgr.update_status(room, KVPoll.Transferring)
@@ -2163,13 +2078,9 @@ class RaidenPoolTransfer:
                 metas=sources,
                 ranks=ranks,
                 ring=ring is not None,
-                draft=draft is not None,
             )
             pool_ring_engine.start(
                 self, room, request, key=(), ring=ring, metas=sources
-            )
-            pool_draft_engine.start(
-                self, room, request, key=(), draft=draft, metas=sources
             )
             if mgr.attn_tp_rank != 0:
                 # Rank 0 plans one transfer into every attention-TP rank's
@@ -2227,10 +2138,7 @@ class RaidenPoolTransfer:
         ring = pool_ring_engine.destination(
             self, request, start=start, count=source_full
         )
-        draft = pool_draft_engine.destination(
-            self, request, start=start, count=source_full
-        )
-        return sources, args, twin, ring, draft
+        return sources, args, twin, ring
 
     def _submit_pull(self, metas, ranks, *, req_id: str, uuid: int, args: dict):
         """Coordinate one transfer from the source stages ``ranks``, announced
@@ -2298,7 +2206,6 @@ class RaidenPoolTransfer:
         for index in sorted(request.parts):
             part = request.parts[index]
             if part["accepted"] or part["future"] is not None:
-                pool_draft_engine.resume(self, request, key=("p", index))
                 continue
             if part["done"]:
                 # Rank 0 started it for this attention-TP rank, and it landed.
@@ -2316,18 +2223,8 @@ class RaidenPoolTransfer:
                     "Raiden pipeline sources disagree on an early part's pages"
                 )
             start, count = geometries.pop()
-            draft = pool_draft_engine.destination(
-                self, request, start=start, count=count
-            )
-            if not self._admit(room, request, ("p", index), twin=draft is not None):
+            if not self._admit(room, request, ("p", index)):
                 return False
-            if self.side is not None:
-                self.side.book.expect(
-                    part_req_id(room, index), False, draft=draft is not None
-                )
-            pool_draft_engine.start(
-                self, room, request, key=("p", index), draft=draft, metas=sources
-            )
             if mgr.attn_tp_rank != 0:
                 part["accepted"] = True
                 continue
@@ -2373,7 +2270,6 @@ class RaidenPoolTransfer:
             if state["accepted"] or state["future"] is not None:
                 pool_side_engine.resume_twin(self, request, key=("g", group))
                 pool_ring_engine.resume(self, request, key=("g", group))
-                pool_draft_engine.resume(self, request, key=("g", group))
                 continue
             if state["done"]:
                 # Rank 0 started it for this attention-TP rank, and it landed.
@@ -2405,14 +2301,11 @@ class RaidenPoolTransfer:
             ring = pool_ring_engine.destination(
                 self, request, start=start, count=count, only_tags=group_tags
             )
-            draft = pool_draft_engine.destination(
-                self, request, start=start, count=count, only_tags=group_tags
-            )
             reason = pool_side_engine.unplaceable(self, args, twin)
             if reason is not None:
                 self._fail_room_held(room, f"group {group}: {reason}")
                 return False
-            paired = twin is not None or ring is not None or draft is not None
+            paired = twin is not None or ring is not None
             if not self._admit(room, request, ("g", group), twin=paired):
                 return False
             metas = sorted(metas, key=lambda m: int(m["rank"]))
@@ -2425,13 +2318,9 @@ class RaidenPoolTransfer:
                 metas=metas,
                 ranks=ranks,
                 ring=ring is not None,
-                draft=draft is not None,
             )
             pool_ring_engine.start(
                 self, room, request, key=("g", group), ring=ring, metas=metas
-            )
-            pool_draft_engine.start(
-                self, room, request, key=("g", group), draft=draft, metas=metas
             )
             full_metas = [meta for meta in metas if meta.get("full_engine", True)]
             if not full_metas or not args["transfer_pool_tags"]:
@@ -2484,7 +2373,6 @@ class RaidenPoolTransfer:
                     *request.groups.values(),
                     *request.twins.values(),
                     *request.rings.values(),
-                    *request.drafts.values(),
                 ]
             )
             and (not request.parts or self._parts_landed(request))
@@ -2510,7 +2398,6 @@ class RaidenPoolTransfer:
             try:
                 pool_side_engine.complete_twin(self, str(room))
                 pool_ring_engine.complete(self, str(room))
-                pool_draft_engine.complete(self, str(room))
                 self.client.complete_request_blocks(str(room), room, self.unit)
             except RuntimeError as error:
                 if _EARLY_COMPLETION not in str(error):
@@ -2548,7 +2435,6 @@ class RaidenPoolTransfer:
                         *request.groups.values(),
                         *request.twins.values(),
                         *request.rings.values(),
-                        *request.drafts.values(),
                     ]
                 )
             )
@@ -2568,7 +2454,6 @@ class RaidenPoolTransfer:
                 )
                 pool_side_engine.complete_twin(self, stage_req_id(room, group))
                 pool_ring_engine.complete(self, stage_req_id(room, group))
-                pool_draft_engine.complete(self, stage_req_id(room, group))
             return
         request = self.receives.get(room)
         if request is not None:
@@ -2590,7 +2475,6 @@ class RaidenPoolTransfer:
                 self.client.complete_request_blocks(
                     part_req_id(room, index), part_uuid(room, index), self.unit
                 )
-                pool_draft_engine.complete(self, part_req_id(room, index))
             return
         request = self.receives.get(room)
         if request is not None:
@@ -2621,11 +2505,7 @@ class RaidenPoolTransfer:
         """Whether the twin or the ring half of transfer ``key`` still holds
         the staging reservation they share with it."""
         twin = pool_side_engine.twin_live(request, key=key)
-        return (
-            twin
-            or pool_ring_engine.live(request, key=key)
-            or pool_draft_engine.live(request, key=key)
-        )
+        return twin or pool_ring_engine.live(request, key=key)
 
     def _settle_transfer(
         self, room, request, state: dict, *, key: tuple | None, req_id: str
@@ -2689,7 +2569,7 @@ class RaidenPoolTransfer:
             if self.side is not None:
                 status = pool_side_engine.merge(
                     self,
-                    pool_draft_engine.feed(self, pool_ring_engine.feed(self, status)),
+                    pool_ring_engine.feed(self, status),
                     mgr._poll_engine_status(
                         name=self.side.family.store_name, engine=self.side.engine
                     ),
@@ -2755,7 +2635,6 @@ class RaidenPoolTransfer:
                     self.client.complete_request_blocks(str(room), room, self.unit)
                 pool_side_engine.complete_twin(self, str(room))
                 pool_ring_engine.complete(self, str(room))
-                pool_draft_engine.complete(self, str(room))
             self.retired.add(room)
         for room, item in self.sent.items():
             self._try_release(room)
@@ -2792,15 +2671,6 @@ class RaidenPoolTransfer:
                     state,
                     key=None,
                     req_id=ring_req_id(pool_side_engine._key_req_id(room, key)),
-                )
-        for key, state in request.drafts.items():
-            if state["future"] is not None and state["future"].done():
-                self._settle_transfer(
-                    room,
-                    request,
-                    state,
-                    key=None,
-                    req_id=draft_req_id(pool_side_engine._key_req_id(room, key)),
                 )
         for group, state in request.groups.items():
             if state["future"] is not None and state["future"].done():
@@ -2852,7 +2722,6 @@ class RaidenPoolTransfer:
                     *transfers,
                     *request.twins.values(),
                     *request.rings.values(),
-                    *request.drafts.values(),
                 ]
             )
         ):
@@ -2882,4 +2751,3 @@ class RaidenPoolTransfer:
         self.admission.forget(room)
         pool_side_engine.forget(self, room)
         pool_ring_engine.forget(self, room)
-        pool_draft_engine.forget(self, room)
