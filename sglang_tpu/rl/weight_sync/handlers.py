@@ -22,8 +22,21 @@ from sglang_tpu.rl.weight_sync.tpu_sync_receiver import (
 
 logger = logging.getLogger(__name__)
 
-_RECEIVER_KEY = "tpu_sync_receiver"
+# {job_name: TpuSyncReceiver}; the trainer may split one sync into several transfer groups, one job each,
+# so an engine stages one group's weights at a time
+_RECEIVER_KEY = "tpu_sync_receivers"
 _PARITY_SNAPSHOT_KEY = "tpu_sync_parity_before"
+
+
+def _receiver(
+    context: PluginWeightUpdateContext, payload: dict[str, Any], handler: str
+) -> TpuSyncReceiver:
+    receiver = context.state.get(_RECEIVER_KEY, {}).get(payload["job_name"])
+    if receiver is None:
+        raise RuntimeError(
+            f"tpu_sync.{handler} requires tpu_sync.init_receiver to run first for job {payload['job_name']!r}"
+        )
+    return receiver
 
 
 def _target_runner(context: PluginWeightUpdateContext):
@@ -71,22 +84,24 @@ def init_receiver(
             f"got ep_size={ep_size}"
         )
 
-    prev: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
+    job_name = payload["job_name"]
+    receivers: dict[str, TpuSyncReceiver] = context.state.setdefault(_RECEIVER_KEY, {})
+    prev = receivers.get(job_name)
     if prev is not None:
         if prev.has_active_wait:
             raise RuntimeError(
                 f"tpu-sync receiver on tp_rank={context.tp_rank} still has a blocked "
                 "waiter thread from a prior timed-out transfer; retire the engine"
             )
-        context.state.pop(_RECEIVER_KEY, None)
+        del receivers[job_name]
         prev.shutdown()
     context.state.pop(_PARITY_SNAPSHOT_KEY, None)
 
     runner = _target_runner(context)
-    context.state[_RECEIVER_KEY] = TpuSyncReceiver(
+    receivers[job_name] = TpuSyncReceiver(
         model=runner.model,
         controller_address=payload["controller_address"],
-        job_name=payload["job_name"],
+        job_name=job_name,
         weight_shapes=payload["weight_shapes"],
         weight_dtypes=payload["weight_dtypes"],
         parallelism=int(payload.get("parallelism", 8)),
@@ -109,12 +124,7 @@ def prepare_receive(
     *, context: PluginWeightUpdateContext, payload: dict[str, Any]
 ) -> list[tuple[str, Any]]:
     """Re-bind transient HBM staging tensors before an incoming transfer."""
-    receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
-    if receiver is None:
-        raise RuntimeError(
-            "tpu_sync.prepare_receive requires tpu_sync.init_receiver to run first"
-        )
-    receiver.prepare_receive()
+    _receiver(context, payload, "prepare_receive").prepare_receive()
     return []
 
 
@@ -128,11 +138,7 @@ def install(
     Qwen3.5 GatedDeltaNet, MoE EP per-expert weights, direct_compile Parameter
     identity preservation, and online channelwise FP8 reload (#2431).
     """
-    receiver: TpuSyncReceiver | None = context.state.get(_RECEIVER_KEY)
-    if receiver is None:
-        raise RuntimeError(
-            "tpu_sync.install requires tpu_sync.init_receiver to run first"
-        )
+    receiver = _receiver(context, payload, "install")
     if payload.get("snapshot_parity"):
         context.state[_PARITY_SNAPSHOT_KEY] = _snapshot_param_hashes(
             _target_runner(context).model
