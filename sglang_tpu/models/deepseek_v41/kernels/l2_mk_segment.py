@@ -116,6 +116,8 @@ _ENTER_SUFFIX = {"pending_y": "", "residual": "_res", "attention": "_att"}  # of
 # "index_pre": after its last layer the call runs the next (index) layer's K-9 seam and qa epilogue and stops
 EXIT_MODES = ("pending_y", "index_pre")
 EXIT_BIG = ("attn_mix", "qa_w")  # the exit layer's streamed weights (its small ones: the slab's row L)
+ENGRAM_INS = ("eg_kv", "eg_w")  # exit_engram: the exit layer's Engram kv rows and gate weight (VMEM)
+ENGRAM_MAX_ROWS = 12  # eg_kv's VMEM (16 rows x 50 KiB) fits the 12 MiB headroom there; 18 / 24 rows (32) do not
 MAX_ROWS = 32  # base-program regime: residual, pads and expert outputs live in VMEM
 ROWS_PER_REQUEST = 6  # DSpark verify: 5 drafts + 1; one CSA2 tile per request
 MAX_SELECTED = 512
@@ -399,6 +401,8 @@ def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
         "attention": {"q_in": _padded_bytes((g * HEADS_LOCAL, HEAD_DIM), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)},
     }[enter]
     last = {"qlr_out": _padded_bytes((g, Q_RANK), 2), "kvx_out": _padded_bytes((g, KV_DIM), 2)} if exit_pre else {}
+    if d.get("engram"):
+        last.update(eg_kv=_padded_bytes((g, (MULT + 1) * HIDDEN), 2), eg_w=_padded_bytes((MULT, HIDDEN), 4))
     return {**first, **last,
         "gin": _padded_bytes((MIXES, t), 4), "cos_sin": _padded_bytes((g, 64), 4),
         "inv_rope": _padded_bytes((g, 2, LANE), 4), "mscale": _padded_bytes((g, MAX_SELECTED), 4),
@@ -410,7 +414,7 @@ def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
 def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
                 rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
                 sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y", gates_late: int = 0,
-                att_pipe: int = 0, stage_par: int = 0) -> dict:  # fmt: skip
+                att_pipe: int = 0, stage_par: int = 0, engram: int = 0) -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
     d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
     if combine1:
@@ -423,6 +427,8 @@ def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "p
         d["att_pipe"] = 1
     if stage_par:
         d["stage_par"] = 1
+    if engram:
+        d["engram"] = 1
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -527,15 +533,15 @@ _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: na
 }
 
 
-def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y"):
+def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y", exit_engram=False):
     """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM). The exit layer's
-    weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``."""
+    weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``; exit_engram adds ENGRAM_INS (VMEM)."""
     first = {"pending_y": ["y_in"], "residual": ["qlr_in", "kv_in"], "attention": ["q_in", "kv_in"]}[enter]
     exit_pre = exit_mode == "index_pre"
     ins = first + ["res_in", "gin", "cos_sin", "inv_rope", "words", "mscale", "rbias", "slab"]
     ins += [f"{name}{li}" for li in range(n_layers) for name in _BIG]
     exit_big = [f"{name}{n_layers}" for name in EXIT_BIG] if exit_pre else []
-    ins += exit_big + list(EXPERT_TABLES)
+    ins += exit_big + list(EXPERT_TABLES) + (list(ENGRAM_INS) if exit_engram else [])
     outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps] + (["capture"] if n_capture else [])
     outs += ["qlr_out", "kvx_out"] if exit_pre else []
     hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES, *exit_big}
@@ -660,13 +666,19 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError("mk_stage_par: dims() must carry stage_par (build_call sets it) for the staging buffers")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
-    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
+    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")))
     names = ins + outs + [n for n, _ in _scratch(d)]
     enter_residual = enter == "residual"
     enter_attention = enter == "attention"  # layer 0's K-9 and qb ran outside: q and kv are inputs
     entered = enter != "pending_y"  # layer 0 runs no K-9
     # The exit layer (index n_layers of the weights and the slab) runs only its K-9 + qa epilogue, after the last layer.
     exit_pre = exit_mode == "index_pre"
+    # exit_engram: the exit layer has Engram; its gate runs on the folded residual inside the exit K-9 (engram_fold),
+    # from eg_kv [g, (MULT + 1) * HIDDEN] bf16 (key per copy, then the value) and eg_w [MULT, HIDDEN] f32 (q * k).
+    exit_engram = bool(d.get("engram"))
+    if exit_engram and not exit_pre:
+        raise ValueError("exit_engram needs exit_mode 'index_pre' (the exit layer's K-9 runs in the call)")
+    eg_eps, eg_clamp = (float(eps[k]) for k in ("eg_eps", "eg_clamp")) if exit_engram else (None, None)
     sl = _scalar_layout(d)
     f32, bf16, i32, u32, fp8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32, jnp.float8_e4m3fn
     mesh_id = pl.DeviceIdType.MESH
@@ -1080,6 +1092,38 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             _when(hit, lambda: cap_copy(k).wait())
 
         # ================================================================ one layer
+        def engram_fold(post_c):
+            """exit_engram: the exit seam's fold (residual += post * y + comb mixing) into res, then the exit layer's
+            Engram gate per (row, copy) over it: hooks.tpu_dsv41_engram_gate's math on the whole kv (key per copy, then
+            the value), f32 sums over 128-lane partials. Returns the gates, MULT [g, 1] f32 columns."""
+            hsq = [jnp.zeros((g, LANE), f32) for _ in range(MULT)]
+            ksq = [jnp.zeros((g, LANE), f32) for _ in range(MULT)]
+            dot = [jnp.zeros((g, LANE), f32) for _ in range(MULT)]
+            for ec in range(HIDDEN // NORM_COLS):
+                cs = pl.ds(ec * NORM_COLS, NORM_COLS)
+                yv = ynat[:, cs]
+                for j in range(MULT):
+                    nbf = (post_c[j] * yv + rmix[j, :, cs]).astype(bf16)
+                    res[:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)] = nbf
+                    h = nbf.astype(f32)
+                    key = R["eg_kv"][:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)].astype(f32)
+                    hw = h * R["eg_w"][pl.ds(j, 1), cs]
+                    for k in range(NORM_COLS // LANE):
+                        ls = slice(k * LANE, (k + 1) * LANE)
+                        hsq[j] = hsq[j] + h[:, ls] * h[:, ls]
+                        ksq[j] = ksq[j] + key[:, ls] * key[:, ls]
+                        dot[j] = dot[j] + hw[:, ls] * key[:, ls]
+            gates = []
+            for j in range(MULT):
+                rstd = jax.lax.rsqrt(jnp.sum(hsq[j], axis=1, keepdims=True) / HIDDEN + eg_eps) * jax.lax.rsqrt(
+                    jnp.sum(ksq[j], axis=1, keepdims=True) / HIDDEN + eg_eps)  # fmt: skip
+                dj = jnp.sum(dot[j], axis=1, keepdims=True) * rstd * (HIDDEN**-0.5)
+                mag = jnp.sqrt(jnp.maximum(jnp.abs(dj), eg_clamp))
+                # engram_host.signed_sqrt: the sign bit decides, so -0.0 stays negative
+                neg = pltpu.bitcast(dj, i32) < 0
+                gates.append(jax.nn.sigmoid(jnp.where(neg, -mag, mag)))
+            return gates
+
         def k9(lx, exit_layer=False):
             """MoE->attention seam of layer lx: residual += post * y (+ comb mixing), collapse with pre, norms,
             wqkv_a W8A8 + q/kv RMSNorm + kv RoPE, mix projection + gates (rung 1b's _seam). exit_layer: the exit
@@ -1087,12 +1131,18 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             post_c, _, pre_c = gate_cols()
             rsq = jnp.zeros((g, LANE), f32)
             vsq = jnp.zeros((g, LANE), f32)
+            eg_gate = engram_fold(post_c) if exit_layer and exit_engram else None
             for ec in range(HIDDEN // NORM_COLS):
                 cs = pl.ds(ec * NORM_COLS, NORM_COLS)
                 yv = ynat[:, cs]
                 news = []
                 for j in range(MULT):
-                    nbf = (post_c[j] * yv + rmix[j, :, cs]).astype(bf16)
+                    if eg_gate is None:
+                        nbf = (post_c[j] * yv + rmix[j, :, cs]).astype(bf16)
+                    else:  # engram_gate's h + gate * value on the folded residual engram_fold stored
+                        h = res[:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)].astype(f32)
+                        nbf = (h + eg_gate[j] * R["eg_kv"][:, pl.ds(MULT * HIDDEN + ec * NORM_COLS, NORM_COLS)]
+                               .astype(f32)).astype(bf16)  # fmt: skip
                     res[:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)] = nbf
                     nf = nbf.astype(f32)
                     for k in range(NORM_COLS // LANE):
@@ -1985,7 +2035,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, have_counts: bool, expert_stride: int,
                sm_scale: float, cfg_items: tuple, eps_items: tuple, gate_t: bool = False, enter: str = "pending_y",
                slab_offset: int = 0, interpret: bool = False, taps: tuple = (),
-               sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = (), exit_mode: str = "pending_y"):  # fmt: skip
+               sh13_cols: int = SH13_FORMS[0], capture_layers: tuple = (), exit_mode: str = "pending_y",
+               exit_engram: bool = False):  # fmt: skip
     """The per-device pallas_call: fn(rank [1] i32, scal [n] i32, kinds [L] i32, *inputs in `_names` order).
     capture_layers: call-local layer indices whose DSpark capture (attention-input stream mean) the call returns as
     one more output, capture [rows, len(capture_layers) * 5120] bf16 in HBM. exit_mode "index_pre": two more outputs,
@@ -2028,12 +2079,16 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     if stage_par:  # only where its buffers leave the kernel's 12 MiB headroom under the cap; else the 2-slot ring
         # (r18 / r24 with mk_rec_bufs 12 and the gates_late / att_pipe buffers), and the name has no _sp
         fit = [vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
-                           gates_late, att_pipe, sp)["declared"] + (12 << 20) for sp in (0, 1)]  # fmt: skip
+                           gates_late, att_pipe, sp, int(exit_engram))["declared"] + (12 << 20) for sp in (0, 1)]  # fmt: skip
         stage_par = int(fit[1] <= max(VMEM_CAP, fit[0]))
         cfg["mk_stage_par"] = stage_par
+    if exit_engram:
+        if exit_mode != "index_pre" or rows > ENGRAM_MAX_ROWS or not {"eg_eps", "eg_clamp"} <= set(eps):
+            raise ValueError(f"exit_engram: exit_mode 'index_pre', at most {ENGRAM_MAX_ROWS} rows, eg_eps / eg_clamp")
+        d["engram"] = 1  # _io_vmem adds eg_kv / eg_w
     if stage_par:
         d["stage_par"] = 1  # _scratch gives each staged stream its own rstage buffer and semaphore
-    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
+    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode, exit_engram)
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
                           taps=taps, capture_layers=capture_layers, exit_mode=exit_mode)  # fmt: skip
@@ -2051,11 +2106,11 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "kvx_out": ((g, KV_DIM), jnp.bfloat16),
     }
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
-                         gates_late, att_pipe, stage_par)  # fmt: skip
+                         gates_late, att_pipe, stage_par, int(exit_engram))  # fmt: skip
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
         base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
                            sh13_cols=sh13_cols, exit_mode=exit_mode, gates_late=gates_late,
-                           stage_par=stage_par)  # fmt: skip
+                           stage_par=stage_par, engram=int(exit_engram))  # fmt: skip
         if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
             raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
                              f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
@@ -2090,7 +2145,7 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{_ENTER_SUFFIX[enter]}"
               + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")
               + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")
-              + ("_sp" if stage_par else "")),
+              + ("_sp" if stage_par else "") + ("_eg" if exit_engram else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2177,6 +2232,7 @@ def segment_call(
     kv: jax.Array | None = None,
     q: jax.Array | None = None,
     exit_layer: Mapping[str, jax.Array] | None = None,
+    exit_engram: Mapping | None = None,
     n_live: jax.Array | int | None = None,
     step: StepOperands | None = None,
     gl_in: jax.Array | None = None,
@@ -2252,6 +2308,10 @@ def segment_call(
                    its last layer the call runs that layer's K-9 seam and qa epilogue (exit "index_pre") and returns
                    what the serving boundary into it does: y = its normed attention input x, residual and gates after
                    its seam, and SegmentOut.exit_q_lora / exit_kv. The slab then has a row for it after the call's.
+      exit_engram  the exit layer's Engram, applied to the residual inside its seam (between the fold and the
+                   collapse, where the model loop applies it): {"kv": [T, (4 + 1) * 5120] bf16, the wkv projection of
+                   its lookup on every rank (key per copy, then the value), "weight": [4, 5120] f32 q_weight * k_weight,
+                   "eps", "clamp"}. Needs exit_layer and at most ENGRAM_MAX_ROWS rows; no image-token mask.
       n_live       live rows (i32 scalar / [1] or int): rows >= n_live are padding and route no expert (the unfused
                    LOCAL_EXPERT_LIVE_ROWS path). Default starts[-1] (csa2's padding convention: padding requests after
                    the real ones); attention already returns zero rows from starts[-1] on.
@@ -2317,6 +2377,8 @@ def segment_call(
         raise ValueError("enter='residual' takes q_lora and kv (the first layer's seam outputs), 'attention' q and kv, "
                          "'pending_y' none of them")  # fmt: skip
     exit_mode = "pending_y" if exit_layer is None else "index_pre"
+    if exit_engram is not None and exit_layer is None:
+        raise ValueError("exit_engram needs exit_layer")
     gate_forms = {w["gate_w"].shape[-1] for w in layers}  # 384: [5120, 384]; 5120: [384, 5120] (u32 views keep it)
     if gate_forms not in ({EXPERTS}, {HIDDEN}):
         raise ValueError(f"gate_w: [5120, 384] or [384, 5120], one form per call, got {[w['gate_w'].shape for w in layers]}")
@@ -2325,6 +2387,8 @@ def segment_call(
         raise ValueError(f"sh_w13: {SH13_FORMS} columns, one form per call, got {[w['sh_w13'].shape for w in layers]}")
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     eps = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn=sinkhorn, norm_eps=norm_eps, qa_eps=qa_eps)
+    if exit_engram is not None:
+        eps.update(eg_eps=float(exit_engram["eps"]), eg_clamp=float(exit_engram["clamp"]))
     kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
     n_cols = step.swa_cols
     call, ins, outs, d = build_call(
@@ -2333,7 +2397,7 @@ def segment_call(
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
         taps=tuple(taps), sh13_cols=int(sh13_forms.pop()), capture_layers=tuple(int(li) for li in capture_layers),
-        exit_mode=exit_mode,
+        exit_mode=exit_mode, exit_engram=exit_engram is not None,
     )  # fmt: skip
     assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
@@ -2349,6 +2413,8 @@ def segment_call(
         "attention": lambda: dict(q_in=padded(q.reshape(t * HEADS_LOCAL, HEAD_DIM), g * HEADS_LOCAL), kv_in=padded(kv)),
     }[enter]()
     last = {} if exit_layer is None else {f"{name}{n_layers}": exit_layer[name] for name in EXIT_BIG}
+    if exit_engram is not None:
+        last.update(eg_kv=padded(exit_engram["kv"]), eg_w=jnp.asarray(exit_engram["weight"], jnp.float32))
     args = dict(
         **first, res_in=residual.reshape(t, WIDTH), gin=gates_raw(post, comb, pre) if gl_in is None else gl_in,
         cos_sin=step.cos_sin, inv_rope=step.inv_rope, words=main_words, mscale=step.mscale, rbias=step.rbias,
