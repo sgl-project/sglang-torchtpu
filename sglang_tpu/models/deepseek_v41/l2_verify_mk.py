@@ -46,7 +46,12 @@ unfused between the calls):
   call (``SegmentStatic.exit_layer``) and closes with the state the G-B-lite
   boundary into it returns (residual, normed input with (q_lora, kv) stashed,
   gate triplet), so that layer starts at its q whether it leads a call or runs
-  unfused.
+  unfused. With SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT the call before index
+  layer 14 (Engram) takes that exit too at verify rows <= 12: the hook runs the
+  layer's Engram lookup and wkv before the call (the forward's hash ids come from
+  stash_hash_ids), the call gates the folded residual inside the exit K-9 (a TP8
+  split kv slice is gathered in the program), and the model loop's Engram on
+  that layer passes the call's residual through (skip_applied_engram).
 
 Load time (``prepare``, AFTER every other postprocess_weights hook, so after the
 expert-layout router permutation): per call, one f32 slab of its layers' small
@@ -125,6 +130,11 @@ _DEFERRED: list = []
 _FLUSHED: dict = {}
 FLUSH_OP_NAME = "sglang_tpu_pallas::dsv41_l2_verify_mk_swa_flush"
 _FLUSH_OP: list = []
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT: [(forward_batch, hash ids)] of the
+# current target verify (stash_hash_ids), and [_EngramDone] from the call that
+# applied its exit layer's Engram until that layer takes its state.
+_HASH_IDS: list = []
+_ENGRAM_DONE: list = []
 
 
 class Plan(msgspec.Struct, frozen=True):
@@ -144,6 +154,9 @@ class Plan(msgspec.Struct, frozen=True):
     # ((segment first, last), exit layer): with index "split", the next index
     # layer whose K-9 seam and qa epilogue the segment's call runs.
     exits: tuple = ()
+    # SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT: an exit layer with Engram is
+    # taken too, its gate applied in the call (rows <= ENGRAM_MAX_ROWS).
+    engram_exit: bool = False
 
 
 class Expect(NamedTuple):
@@ -166,7 +179,8 @@ class _Pending(NamedTuple):
     comb: torch.Tensor
     pre: torch.Tensor
     captures: dict  # layer id -> [T, H] bf16 DSpark capture from the kernel
-    exit: Optional[tuple] = None  # (exit layer, q_lora, kv) when the call ran its seam
+    # (exit layer, q_lora, kv, Engram applied) when the call ran its seam
+    exit: Optional[tuple] = None
 
 
 class _Deferred(NamedTuple):
@@ -251,6 +265,7 @@ def build_plan(config, *, current_mode: str) -> Plan:
         ),
         index=index,
         index_layers=index_layers(config),
+        engram_exit=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get()),
     )
 
 
@@ -302,7 +317,9 @@ def resolve_index(model, plan: Plan) -> Plan:
         ):
             continue
         layer = model.layers[following]
-        why = "engram" if layer.engram is not None else None
+        why = None
+        if layer.engram is not None:
+            why = _engram_exit_reason(plan, layer) if plan.engram_exit else "engram"
         why = why or _layer_reason(layer, index_ok=True)
         if why is None:
             exits.append(((segment[0], segment[-1]), following))
@@ -371,7 +388,11 @@ def prepare(result, model, target_device):
         )
         or "none",
         plan.index,
-        ",".join(f"{a}-{b}>{n}" for (a, b), n in plan.exits) or "none",
+        ",".join(
+            f"{a}-{b}>{n}" + ("eg" if model.model.layers[n].engram is not None else "")
+            for (a, b), n in plan.exits
+        )
+        or "none",
     )
     check_boot(expect, plan, built)
     return result
@@ -693,6 +714,12 @@ def forward_layer(original, layer, *args, **kwargs):
     pending = _take_stand_in(state)
     if pending is not None:
         return _continue(layer, pending)
+    if _ENGRAM_DONE:
+        state = _take_engram_exit(layer, state)
+        if "state" in kwargs:
+            kwargs["state"] = state
+        else:
+            args = (*args[:1], state, *args[2:])
     if _PLAN:
         out = _try_segment(
             _PLAN[0], layer, state, bound["forward_batch"], bound["positions"]
@@ -727,7 +754,12 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
     if why is not None:
         _log(segment, rows, why)
         return None
-    exit_layer = _exit_of(plan, segment, forward_batch)
+    exit_layer = _exit_of(plan, segment, forward_batch, rows)
+    engram = None
+    if exit_layer is not None and _MODEL[0]().layers[exit_layer].engram is not None:
+        engram = _engram_exit_operands(segment, exit_layer, forward_batch, rows)
+        if engram is None:  # logged: the call closes before the Engram layer
+            exit_layer = None
     if _leads(plan, segment):
         enter = "attention"
         residual, entry = _index_entry(layer, state, positions, forward_batch)
@@ -735,8 +767,10 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
         enter, entry = _entry(state)
         residual = state.residual
         state.release()
-    _log(segment, rows, None, enter, exit_layer)
-    return _run(plan, segment, residual, forward_batch, enter, entry, exit_layer)
+    _log(segment, rows, None, enter, exit_layer, engram is not None)
+    return _run(
+        plan, segment, residual, forward_batch, enter, entry, exit_layer, engram
+    )
 
 
 def _log(
@@ -745,10 +779,11 @@ def _log(
     why: Optional[str],
     enter: str = "",
     exit_layer: Optional[int] = None,
+    engram: bool = False,
 ) -> None:
     if why != "not_verify":
         _note_engagement(segment, rows, why, exit_layer)
-    key = (segment, rows, why, enter, exit_layer)
+    key = (segment, rows, why, enter, exit_layer, engram)
     if key not in _LOGGED:
         _LOGGED.add(key)
         logger.info(
@@ -758,7 +793,9 @@ def _log(
             rows,
             why is None,
             f" entry={enter}" if why is None else f" why={why}",
-            f" exit=pre{exit_layer}" if exit_layer is not None else "",
+            (f" exit=pre{exit_layer}" + ("_eg" if engram else ""))
+            if exit_layer is not None
+            else "",
         )
 
 
@@ -818,10 +855,11 @@ def _forward_reason(
     return None
 
 
-def _exit_of(plan: Plan, segment: tuple, forward_batch) -> Optional[int]:
+def _exit_of(plan: Plan, segment: tuple, forward_batch, rows: int) -> Optional[int]:
     """The plan's exit layer of the segment when this forward may run it in the
     call: not the layer decoder replay's bucket-0 loop stops before (nothing
-    takes its stash), and its K-9 constants and RoPE table the call's."""
+    takes its stash), its K-9 constants and RoPE table the call's, and with
+    Engram at most ENGRAM_MAX_ROWS rows (the kernel's kv tile)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
 
     exit_layer = _exit_layer(plan, segment)
@@ -832,6 +870,8 @@ def _exit_of(plan: Plan, segment: tuple, forward_batch) -> Optional[int]:
         why = "loop_end"
     elif get_attn_backend().decoder_stop_layer == exit_layer:
         why = "decoder_stop"
+    elif model.layers[exit_layer].engram is not None and rows > _engram_max_rows():
+        why = f"engram_rows>{_engram_max_rows()}"
     else:
         key = ("exit", segment[0], exit_layer)
         if key not in _SEGMENT_REASON:
@@ -1118,9 +1158,17 @@ def _static(
     enter: str,
     captures: tuple = (),
     exit_layer: Optional[int] = None,
+    exit_engram: Optional[tuple] = None,
 ) -> prog.SegmentStatic:
+    # The op selects its program by this key: an exit layer's Engram form is the
+    # same in every forward of the boot (its rows bound drops the exit instead).
     key = (layer_ids, enter, captures, exit_layer)
     static = _STATICS.get(key)
+    if static is not None and static.exit_engram != exit_engram:
+        raise RuntimeError(
+            f"L2 verify megakernel: call {prog.segment_name(layer_ids)} > {exit_layer} "
+            f"with Engram {exit_engram}, built with {static.exit_engram}"
+        )
     if static is None:
         layer = model.layers[layer_ids[0]]
         sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical = _constants(
@@ -1150,6 +1198,7 @@ def _static(
             ),
             captures=captures,
             exit_layer=exit_layer,
+            exit_engram=exit_engram,
         )
         _STATICS[key] = static
     return static
@@ -1246,9 +1295,11 @@ def _run(
     enter: str,
     entry: dict,
     exit_layer: Optional[int] = None,
+    engram: Optional["_EngramExit"] = None,
 ):
     model = _MODEL[0]()
     _STAND_INS.clear()
+    _ENGRAM_DONE.clear()
     shared, pool = _step_inputs(model, segment, forward_batch)
     rows = residual.shape[0]
     carried = dict(entry, residual=residual.flatten(1))
@@ -1257,6 +1308,7 @@ def _run(
     units = prog.calls(segment, plan.mode)
     for index, layer_ids in enumerate(units):
         call_captures = prog.call_captures(layer_ids, segment[0], captured)
+        last = index == len(units) - 1
         (y, flat, post, comb, pre), capture, exits = _call(
             plan,
             model,
@@ -1266,7 +1318,8 @@ def _run(
             pool,
             carried,
             call_captures,
-            exit_layer if index == len(units) - 1 else None,
+            exit_layer if last else None,
+            engram if last else None,
         )
         carried = dict(y=y, residual=flat, post=post, comb=comb, pre=pre)
         for k, local in enumerate(call_captures):
@@ -1297,17 +1350,24 @@ def _call(
     state: dict,
     captures: tuple = (),
     exit_layer: Optional[int] = None,
+    engram: Optional["_EngramExit"] = None,
 ):
     """One op call over ``layer_ids``; writes the new SWA pages back (a deferred
     writer: hands its rows to the flush). Returns the shifted state
     (``prog.OUTPUTS``), the capture [T, len(captures) * H] (None without
-    captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv)."""
-    static = _static(plan, model, layer_ids, enter, captures, exit_layer)
+    captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv, whether
+    the call applied its Engram)."""
+    exit_engram = None if engram is None else engram.static
+    static = _static(
+        plan, model, layer_ids, enter, captures, exit_layer, exit_engram=exit_engram
+    )
     by_name = dict(shared, **state)
     step = [by_name[name] for name in prog.step_names(enter)]
     weights = [t for i in layer_ids for t in big_weights(model.layers[i])]
     if exit_layer is not None:
         weights += exit_weights(model.layers[exit_layer])
+    if engram is not None:  # prog.EXIT_ENGRAM, after the exit weights
+        weights += [engram.kv, engram.weight]
     weights += call_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
     outs = _op()(
@@ -1328,7 +1388,7 @@ def _call(
             page.copy_(new)
     exits = None
     if exit_layer is not None:
-        exits = (exit_layer, named["exit_q_lora"], named["exit_kv"])
+        exits = (exit_layer, named["exit_q_lora"], named["exit_kv"], engram is not None)
     return tuple(named[n] for n in prog.OUTPUTS), named.get(prog.CAPTURE), exits
 
 
@@ -1402,14 +1462,167 @@ def _close_exit(pending: _Pending):
     from sglang.srt.models import deepseek_v4_mhc as mhc
     from sglang_tpu.models.deepseek_v41 import qa_chain_op
 
-    _, q_lora, kv = pending.exit
+    exit_layer, q_lora, kv, engram_applied = pending.exit
     qa_chain_op.stash(pending.y, q_lora, kv, roped=True)
-    return mhc.HcState(
+    state = mhc.HcState(
         pending.residual,
         pending.pre,
         mhc.HcNormed(pending.y),
         (pending.pre, pending.post, pending.comb),
     )
+    if engram_applied:
+        # The model loop runs the exit layer's Engram on state.residual first:
+        # skip_applied_engram passes it through, _take_engram_exit restores this.
+        _ENGRAM_DONE[:] = [_EngramDone(exit_layer, state)]
+    return state
+
+
+# --------------------------------------------------------------------------- #
+# The exit layer's Engram (SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT).
+# --------------------------------------------------------------------------- #
+class _EngramExit(NamedTuple):
+    """One forward's Engram operands of a call's exit layer (prog.EXIT_ENGRAM)."""
+
+    static: tuple  # SegmentStatic.exit_engram: (eps, clamp_value, kv_world)
+    kv: torch.Tensor  # [T, 5 * 5120] bf16, or the rank's TP8 split slice
+    weight: torch.Tensor  # [4, 5120] f32 q_weight * k_weight
+
+
+class _EngramDone(NamedTuple):
+    layer: int  # the exit layer, whose Engram the call applied
+    state: object  # the HcState _close_exit handed the model loop
+    skipped: bool = False  # the model loop's Engram.forward passed it through
+
+
+def _engram_max_rows() -> int:
+    from sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment import ENGRAM_MAX_ROWS
+
+    return ENGRAM_MAX_ROWS
+
+
+def _engram_exit_reason(plan: Plan, layer) -> Optional[str]:
+    """Why the call before ``layer`` (an index layer with Engram) cannot apply
+    its Engram, or None."""
+    engram = layer.engram
+    if plan.kernel != _KERNEL:
+        return f"engram_kernel={plan.kernel}"  # the stub has no exit_engram
+    if engram.image_token_id is not None:
+        return "engram_image_tokens"  # the kernel has no image-token mask
+    if tuple(engram.q_weight.shape) != (prog.MULT, prog.HIDDEN):
+        return f"engram_shape={tuple(engram.q_weight.shape)}"
+    return None
+
+
+def _engram_exit_operands(
+    segment: tuple, exit_layer: int, forward_batch, rows: int
+) -> Optional[_EngramExit]:
+    """The exit layer's Engram operands for this forward, or None (logged): its
+    lookup of the forward's hash ids (staged / HBM rows, the TP8 dedup lookup)
+    and wkv (the TP8 split's slice when on), as Engram.forward runs them, moved
+    before the call; the gate weight as tpu_dsv41_engram_gate takes it."""
+    model = _MODEL[0]()
+    engram = model.layers[exit_layer].engram
+    stashed = _HASH_IDS[0] if _HASH_IDS else None
+    why = None
+    if stashed is None or stashed[0] is not forward_batch:
+        why = "engram_no_hash_ids"
+    elif stashed[1].shape[0] != rows:
+        why = f"engram_hash_rows={stashed[1].shape[0]}"
+    if why is not None:
+        _log_engram_exit(segment, exit_layer, rows, why)
+        return None
+    hash_ids = stashed[1][:, engram.layer_hash_index]
+    emb = engram.embed_rows(hash_ids, forward_batch, False)
+    kv, _ = engram.wkv(emb.flatten(-2))
+    full = (prog.MULT + 1) * prog.HIDDEN
+    kv_world = full // kv.shape[-1]
+    if kv.dim() != 2 or kv_world not in (1, prog.WORLD) or kv_world * kv.shape[-1] != full:
+        raise RuntimeError(
+            f"L2 verify megakernel: layer {exit_layer}'s Engram kv {tuple(kv.shape)} is "
+            f"neither whole rows nor a TP{prog.WORLD} split slice"
+        )
+    _log_engram_exit(segment, exit_layer, rows, None, kv_world)
+    return _EngramExit(
+        (float(engram.eps), float(engram.clamp_value), kv_world),
+        kv.to(torch.bfloat16),
+        _engram_gate_weight(engram),
+    )
+
+
+def _engram_gate_weight(engram) -> torch.Tensor:
+    """q_weight * k_weight in f32: the module's load-time product buffer under
+    SGLANG_TPU_DSV41_ENGRAM_GLUE_FUSE, as tpu_dsv41_engram_gate takes it."""
+    from sglang_tpu.models.deepseek_v41 import engram_glue
+
+    weight = None
+    if engram_glue.enabled():
+        weight = engram_glue.gate_weight_for(engram.q_weight, engram.k_weight)
+    if weight is None:
+        weight = engram.q_weight.float() * engram.k_weight.float()
+    return weight.float().contiguous()
+
+
+def _log_engram_exit(segment, exit_layer, rows, why, kv_world=0) -> None:
+    key = ("engram_exit", segment, exit_layer, rows, why)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=%s_engram_exit segment=%s exit=%d rows=%d used=%s%s",
+        SITE,
+        prog.segment_name(segment),
+        exit_layer,
+        rows,
+        why is None,
+        f" why={why}"
+        if why is not None
+        else f" kv={'whole' if kv_world == 1 else f'split{kv_world}'}",
+    )
+
+
+def stash_hash_ids(result, hasher, input_ids, forward_batch, *_args, **_kwargs):
+    """AFTER EngramHasher.forward: a target verify's hash ids (a local of the
+    model forward), for the call that applies an exit layer's Engram early. A
+    forward starts here: what an aborted one left behind goes."""
+    _HASH_IDS.clear()
+    _ENGRAM_DONE.clear()
+    if forward_batch is not None and forward_batch.forward_mode.is_target_verify():
+        _HASH_IDS.append((forward_batch, result))
+    return result
+
+
+def skip_applied_engram(original, engram, x, *args, **kwargs):
+    """AROUND Engram.forward: the exit layer's Engram that the call already
+    applied (x is the residual _close_exit handed out) passes x through."""
+    done = _ENGRAM_DONE[0] if _ENGRAM_DONE else None
+    model = _MODEL[0]() if _MODEL else None
+    if (
+        done is None
+        or x is not done.state.streams
+        or model is None
+        or model.layers[done.layer].engram is not engram
+    ):
+        return original(engram, x, *args, **kwargs)
+    _ENGRAM_DONE[0] = done._replace(skipped=True)
+    return x
+
+
+def _take_engram_exit(layer, state):
+    """At the exit layer whose Engram the call applied: the state _close_exit
+    built (the model loop's Engram block rebuilt it without its normed input and
+    gate triplet). A state that did not come through the skip fails loudly: its
+    Engram would apply twice."""
+    done = _ENGRAM_DONE[0]
+    model = _MODEL[0]() if _MODEL else None
+    if model is None or model.layers[done.layer] is not layer:
+        return state
+    _ENGRAM_DONE.clear()
+    if not done.skipped or state.streams is not done.state.streams:
+        raise RuntimeError(
+            f"L2 verify megakernel: layer {done.layer}'s Engram ran in the call, but "
+            "the model loop did not hand the call's residual through it unchanged"
+        )
+    return done.state
 
 
 # --------------------------------------------------------------------------- #
@@ -1678,6 +1891,22 @@ def hook_specs() -> list:
                 HookType.AROUND,
             )
         ]
+    engram = []
+    if tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get():
+        # The call before an Engram exit layer looks up its rows early (the hash
+        # ids), and the model loop's Engram on that layer is then a pass-through.
+        engram = [
+            (
+                "sglang.srt.layers.engram.EngramHasher.forward",
+                stash_hash_ids,
+                HookType.AFTER,
+            ),
+            (
+                "sglang.srt.layers.engram.Engram.forward",
+                skip_applied_engram,
+                HookType.AROUND,
+            ),
+        ]
     return [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
@@ -1700,6 +1929,7 @@ def hook_specs() -> list:
             HookType.AFTER,
         ),
         *flush,
+        *engram,
     ]
 
 

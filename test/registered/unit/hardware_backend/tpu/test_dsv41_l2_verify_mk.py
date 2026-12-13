@@ -1230,7 +1230,7 @@ class TestExpectedEngagement(_Isolated):
 
         with (
             mock.patch.object(l2, "_call_reason", side_effect=call_reason),
-            mock.patch.object(l2, "_exit_of", side_effect=lambda p, s, fb: l2._exit_layer(p, s)),
+            mock.patch.object(l2, "_exit_of", side_effect=lambda p, s, fb, rows: l2._exit_layer(p, s)),
             mock.patch.object(l2, "_index_entry", side_effect=lambda la, st, pos, fb: (st.residual, {})),
             mock.patch.object(l2, "_entry", return_value=("pending_y", {})),
             mock.patch.object(l2, "_run", return_value="fused"),
@@ -1408,7 +1408,9 @@ def _step(call) -> dict:
     return dict(zip(prog.step_names(call[2]), call[0], strict=True))
 
 
-def _fake_static(plan, model, layer_ids, enter, captures=(), exit_layer=None):
+def _fake_static(
+    plan, model, layer_ids, enter, captures=(), exit_layer=None, exit_engram=None
+):
     exits = prog.EXIT_OUTPUTS if exit_layer is not None else ()
     deferred = plan.writer in prog.DEFERRED_WRITERS
     return SimpleNamespace(
@@ -1432,7 +1434,7 @@ class TestHookFlow(_Isolated):
         ``setup(layers)`` before the loop; ``backend`` the attention backend;
         ``flush`` the deferred writer's flush op, the loop then runs inside
         flush_after_layers."""
-        layers = [SimpleNamespace(layer_id=i) for i in range(40)]
+        layers = [SimpleNamespace(layer_id=i, engram=None) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
             layer.ffn_hc = f"ffn_hc{layer.layer_id}"

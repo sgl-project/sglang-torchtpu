@@ -155,7 +155,9 @@ ENTRIES = ("residual", "pending_y", "attention")
 # "x.<name>"); its small ones are the slab's row after the call's layers.
 EXIT_WEIGHTS = ("attn_mix", "qa_w")
 # With SegmentStatic.exit_engram, after the exit weights (operands "x.<name>"): the exit
-# layer's Engram kv [T, 5 * 5120] bf16 (whole rows on every rank) and q * k [4, 5120] f32.
+# layer's Engram kv and q * k [4, 5120] f32. kv is [T, 5 * 5120] bf16 (whole rows on every
+# rank), or with kv_world W > 1 this rank's engram_tp8_split slice [T, 5 * 5120 / W] (slice
+# r of each 5120 block), which the program gathers into whole rows before the kernel.
 EXIT_ENGRAM = ("engram_kv", "engram_w")
 
 # Step operands, in op order. (residual, post, comb, pre) is the entry state
@@ -226,8 +228,9 @@ class SegmentStatic(NamedTuple):
     # The next layer, whose K-9 seam and qa epilogue the call runs after its
     # last layer (an index layer: SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=split).
     exit_layer: Optional[int] = None
-    # (eps, clamp_value) of the exit layer's Engram, which the call applies inside the
-    # exit seam (kernels/l2_mk_segment's exit_engram); None: the exit layer has none.
+    # (eps, clamp_value, kv_world) of the exit layer's Engram, which the call applies
+    # inside the exit seam (kernels/l2_mk_segment's exit_engram); kv_world: the ranks
+    # its kv operand is split over (EXIT_ENGRAM). None: the exit layer has none.
     exit_engram: Optional[tuple] = None
 
     @property
@@ -236,7 +239,9 @@ class SegmentStatic(NamedTuple):
         knobs = "".join(f"_{name}{value}" for name, value in self.knobs)
         captures = "".join(f"_cap{i}" for i in self.captures)
         exit_pre = "" if self.exit_layer is None else f"_pre{self.exit_layer}"
-        exit_pre += "" if self.exit_engram is None else "_eg"
+        if self.exit_engram is not None:
+            kv_world = self.exit_engram[2]
+            exit_pre += "_eg" if kv_world == 1 else f"_eg{kv_world}"
         return (
             f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
             f"_{self.kernel}_{self.writer}_{_ENTRY_TAGS[self.enter]}"
@@ -549,6 +554,25 @@ def identity_seam(rows: int):
     )
 
 
+def gather_engram_kv(kv_slice, world: int):
+    """Whole Engram kv rows [T, (MULT + 1) * HIDDEN] on every rank from each rank's
+    engram_tp8_split slice [T, (MULT + 1) * HIDDEN / world] (slice r of every block,
+    rank r = mesh position r): one all-to-all of copies over "model", the split
+    gate's exchange idiom. Inside the program's shard_map."""
+    import jax
+    import jax.numpy as jnp
+
+    rows, width = kv_slice.shape
+    blocks = MULT + 1
+    part = width // blocks
+    if part * blocks != width or part * world != HIDDEN:
+        raise ValueError(f"Engram kv slice width {width} is not {blocks} blocks of {HIDDEN}/{world}")
+    copies = jnp.broadcast_to(kv_slice[None], (world, rows, width)).reshape(-1, width)
+    every = jax.lax.all_to_all(copies, "model", 0, 0, tiled=True)
+    every = every.reshape(world, rows, blocks, part)  # [source rank, row, block, lane]
+    return jnp.transpose(every, (1, 2, 0, 3)).reshape(rows, blocks * HIDDEN)
+
+
 def build_body(static: SegmentStatic):
     """The per-device program body: ``body(*operands) -> (y, residual, post,
     comb, pre, [capture,] [exit_q_lora, exit_kv,] *new_pools)`` in
@@ -596,9 +620,12 @@ def build_body(static: SegmentStatic):
         if exit_pre:
             first["exit_layer"] = {n: ops[f"x.{n}"] for n in EXIT_WEIGHTS}
         if exit_engram:
-            eps, clamp = static.exit_engram
+            eps, clamp, kv_world = static.exit_engram
+            kv = ops["x.engram_kv"]
+            if kv_world > 1:
+                kv = gather_engram_kv(kv, kv_world)
             first["exit_engram"] = dict(
-                kv=ops["x.engram_kv"], weight=ops["x.engram_w"], eps=eps, clamp=clamp
+                kv=kv, weight=ops["x.engram_w"], eps=eps, clamp=clamp
             )
         if stub:
             extra = dict(

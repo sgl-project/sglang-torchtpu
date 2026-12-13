@@ -1546,6 +1546,12 @@ class TpuEnvs:
     # "split": also, a call followed by an index layer without Engram runs that
     # layer's K-9 seam and qa epilogue (the boundary into it) before it returns.
     SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=split: a call followed by an index
+    # layer WITH Engram (8-13 > 14) also takes that exit, at verify rows <= 12: the
+    # call applies the layer's Engram gate inside its K-9 (kv = the layer's lookup
+    # and wkv, gathered over TP8 when split) and the model loop skips that layer's
+    # Engram. 18 / 24 rows keep the plain exit. Not bitwise (the gate's f32 sums).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT = EnvBool(False)
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
     # fails (at load for the boot plan, after warmup for every verify rows bucket,
     # naming each missing segment and its why). Empty = the _SEGMENTS list, or
