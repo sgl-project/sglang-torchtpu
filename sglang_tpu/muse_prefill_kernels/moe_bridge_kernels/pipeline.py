@@ -4999,10 +4999,20 @@ def fused_moe_full_bridge_and_ffn(
                         lhs_fp4_scale=_eff_lhs_fp4_scale,
                         lhs_fp4_pew=_eff_lhs_fp4_pew,
                     )
+                    _gmm_scrubbed_head = bool(
+                        envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
+                        and (ep_size * ob.shape[0] < 262_144)
+                        and (
+                            envs.SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META.get()
+                            or envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS.get()
+                            or envs.SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS.get()
+                            or bool(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get())
+                        )
+                    )
                     if act_cnt_in is not None and (
-                        (not uses_4slab_scrub)
+                        ((not uses_4slab_scrub) and not _gmm_scrubbed_head)
                         or _has_topk_prune
-                        or (_needs_moe_micro_chunk and _has_sentinel)
+                        or (_needs_moe_micro_chunk and _has_sentinel and not _gmm_scrubbed_head)
                     ):
                         safe_rows = min(1024, ob.shape[0])
 
@@ -5201,7 +5211,21 @@ def fused_moe_full_bridge_and_ffn(
                             lhs_fp4_pew=_eff_lhs_fp4_pew,
                         )
                         act_k = jnp.sum(l_k_active.astype(jnp.int32))
-                        if (not uses_4slab_scrub) or _has_topk_prune or _has_sentinel:
+                        _gmm_scrubbed_head_mc = bool(
+                            envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
+                            and (ep_size * c_sub * topk < 262_144)
+                            and (
+                                envs.SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META.get()
+                                or envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS.get()
+                                or envs.SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS.get()
+                                or bool(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get())
+                            )
+                        )
+                        if (
+                            ((not uses_4slab_scrub) and not _gmm_scrubbed_head_mc)
+                            or _has_topk_prune
+                            or (_has_sentinel and not _gmm_scrubbed_head_mc)
+                        ):
                             raw_k = jax.lax.cond(
                                 act_k < safe_k,
                                 lambda b: b.at[:safe_k].set(
