@@ -1017,6 +1017,11 @@ class TpuEnvs:
     # draft's specialization key (kept on the carry); the verify's in-trace rows
     # key skips its pytree walk. Same carries, same keys (equal tuples).
     SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO = EnvBool(False)
+    # Launch input assembly: packed_bases from the fields' leaves alone (no lifted
+    # values or view specs, which only a flatten reads), and with
+    # SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE each shared key path prefix of the
+    # launch's tensor leaves read once per call. The same tensors in the same order.
+    SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill

@@ -39,6 +39,7 @@ import collections
 import contextlib
 import functools
 import logging
+import operator
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -79,6 +80,7 @@ from sglang_tpu.models.deepseek_v41.memory_pool import (
     SWA_PAGE_TOKENS,
 )
 from sglang_tpu.models.deepseek_v41.metadata_pack import (
+    lift_bases,
     lift_views,
     pack_upload,
     restore_views,
@@ -256,6 +258,8 @@ class DSV41TPUForwardMetadata:
     @property
     def packed_bases(self) -> tuple:
         """The upload buffers the packed input fields view (see ``lift_views``)."""
+        if LAUNCH_INPUTS_FAST:
+            return _lifted_bases(self)
         return _lifted_inputs(self)[1]
 
 
@@ -317,6 +321,42 @@ def _lifted_inputs(m: "DSV41TPUForwardMetadata") -> tuple:
         lifted = (list(values), (), ())
     m.__dict__["_lifted"] = (key, lifted)
     return lifted
+
+
+def _launch_inputs_fast_env() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST.get())
+
+
+# SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST, read once at import (a launch reads
+# packed_bases once per base, so a per-read env lookup would cost more than it saves).
+LAUNCH_INPUTS_FAST = _launch_inputs_fast_env()
+_LIFTED_FIELDS_GET = operator.attrgetter(
+    *(f for f in _METADATA_INPUT_FIELDS if f != "tail")
+)
+
+
+def _lifted_bases(m: "DSV41TPUForwardMetadata") -> tuple:
+    """``_lifted_inputs(m)[1]`` through ``lift_bases``: the same bases, cached per
+    field identity like ``_lifted_inputs`` (the cache pins the field values, so
+    their ids cannot be reused while it holds them)."""
+    values = _LIFTED_FIELDS_GET(m)
+    key = tuple(map(id, values))
+    cached = m.__dict__.get("_lifted")
+    if cached is not None and cached[0] == key:
+        return cached[1][1]
+    cached = m.__dict__.get("_lifted_bases")
+    if cached is not None and cached[0] == key:
+        return cached[2]
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS.get():
+        bases = lift_bases(values)
+    else:
+        bases = ()
+    m.__dict__["_lifted_bases"] = (key, values, bases)
+    return bases
 
 
 def _register_metadata_pytree() -> None:

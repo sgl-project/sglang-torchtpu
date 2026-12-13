@@ -114,6 +114,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN",
         # Host memo of the carried step-start splits and keys (equal keys).
         "SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO",
+        # How a launch resolves its tensor inputs (the same tensors, in order).
+        "SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST",
     }
 )
 

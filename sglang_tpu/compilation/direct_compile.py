@@ -1786,6 +1786,57 @@ def _prefix_cache_enabled() -> bool:
     return tpu_envs.SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE.get()
 
 
+def _launch_inputs_fast_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST.get()
+
+
+def _step_getter(key: Any) -> tuple[tuple, Callable[[Any], Any]] | None:
+    """One key path step as (its identity, its getter), the getter as _leaf_getter
+    builds it; None for a step _leaf_getter leaves to _get_path. The identity
+    carries the key type: SequenceKey(0) and DictKey(0) are different reads."""
+    if isinstance(key, tree_util.SequenceKey):
+        return ("seq", key.idx), operator.itemgetter(key.idx)
+    if isinstance(key, tree_util.DictKey):
+        return ("dict", key.key), operator.itemgetter(key.key)
+    if isinstance(key, tree_util.GetAttrKey) and "." not in key.name:
+        return ("attr", key.name), operator.attrgetter(key.name)
+    return None
+
+
+def _shared_prefix_program(
+    paths: Sequence[tree_util.KeyPath],
+) -> tuple[tuple, tuple]:
+    """SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST: the leaves' getters as one program that
+    reads each distinct key path prefix once per call. Returns ``(steps, leaf
+    slots)``: step ``i`` fills slot ``i + 1`` with ``getter(slots[source])``, slot
+    0 is the call, and leaf ``j`` is ``slots[leaf_slots[j]]``. The same reads as
+    the per-leaf getters, minus the repeats (a shared prefix such as the attention
+    metadata, or its packed_bases property, is read once instead of per leaf)."""
+    slot_of: dict[tuple, int] = {(): 0}
+    steps: list[tuple[int, Callable[[Any], Any]]] = []
+    leaf_slots: list[int] = []
+    for path in paths:
+        reads = [_step_getter(key) for key in path]
+        if any(read is None for read in reads):
+            # A dotted attribute name: _get_path from the call, as _leaf_getter.
+            steps.append((0, functools.partial(_get_path, path=path)))
+            leaf_slots.append(len(steps))
+            continue
+        prefix: tuple = ()
+        slot = 0
+        for step_id, getter in reads:
+            prefix = (*prefix, step_id)
+            known = slot_of.get(prefix)
+            if known is None:
+                steps.append((slot, getter))
+                known = slot_of[prefix] = len(steps)
+            slot = known
+        leaf_slots.append(slot)
+    return tuple(steps), tuple(leaf_slots)
+
+
 def _leaf_getter(path: tree_util.KeyPath) -> Callable[[Any], Any]:
     """_get_path(value, path) as one prebuilt callable: the same subscripts and
     attribute reads, without re-dispatching on the key types every call."""
@@ -1869,6 +1920,9 @@ class _CompiledArtifact:
     # ((leaf getter, traced shape), ...)), rebuilt whenever either tuple is
     # replaced (release/refresh_model_inputs, SPMD bind); outcomes logged once.
     use_prefix_cache: bool = field(default_factory=_prefix_cache_enabled)
+    # SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST: the plan's leaves resolved through
+    # _shared_prefix_program (only with the prefix cache).
+    use_shared_prefixes: bool = field(default_factory=_launch_inputs_fast_enabled)
     launch_plan: tuple | None = None
     logged_prefix: set = field(default_factory=set)
     # bake_constants: the model inputs this executable holds as constants.
@@ -2063,15 +2117,23 @@ class _CompiledArtifact:
             or plan[0] is not self.tensor_inputs_key_paths
             or plan[1] is not self.tensor_inputs_traced_shapes
         ):
+            leaves = tuple(
+                zip(
+                    map(_leaf_getter, self.tensor_inputs_key_paths),
+                    self.tensor_inputs_traced_shapes,
+                )
+            )
+            shared = (
+                _shared_prefix_program(self.tensor_inputs_key_paths)
+                + (self.tensor_inputs_traced_shapes,)
+                if self.use_shared_prefixes
+                else None
+            )
             plan = (
                 self.tensor_inputs_key_paths,
                 self.tensor_inputs_traced_shapes,
-                tuple(
-                    zip(
-                        map(_leaf_getter, self.tensor_inputs_key_paths),
-                        self.tensor_inputs_traced_shapes,
-                    )
-                ),
+                leaves,
+                shared,
             )
             self.launch_plan = plan
         return plan
@@ -2088,6 +2150,26 @@ class _CompiledArtifact:
             except Exception:
                 return None
             # torch.Size compares element-wise with the traced tuple.
+            if not _is_tpu_tensor(value) or value.shape != traced_shape:
+                return None
+            values.append(value)
+        return values
+
+    @staticmethod
+    def _shared_tensor_inputs(call: Any, program: tuple) -> list | None:
+        """_planned_tensor_inputs through a _shared_prefix_program: the same leaves
+        and checks; None when any read or check fails (the walk then raises)."""
+        steps, leaf_slots, traced_shapes = program
+        slots = [call]
+        append = slots.append
+        try:
+            for source, getter in steps:
+                append(getter(slots[source]))
+        except Exception:
+            return None
+        values = []
+        for slot, traced_shape in zip(leaf_slots, traced_shapes):
+            value = slots[slot]
             if not _is_tpu_tensor(value) or value.shape != traced_shape:
                 return None
             values.append(value)
@@ -2153,8 +2235,12 @@ class _CompiledArtifact:
         if self.use_prefix_cache and why is None:
             # The model-input tuple is the static prefix as is; only the KV state
             # (re-read above) and the per-call leaves are new each launch.
-            _, _, planned = self._launch_plan()
-            leaves = self._planned_tensor_inputs(call, planned)
+            _, _, planned, shared = self._launch_plan()
+            leaves = (
+                self._planned_tensor_inputs(call, planned)
+                if shared is None
+                else self._shared_tensor_inputs(call, shared)
+            )
             if leaves is None:
                 leaves = []
                 self._append_tensor_inputs(call, leaves)
