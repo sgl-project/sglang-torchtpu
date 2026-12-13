@@ -59,7 +59,14 @@ def main_q_input(layer, q_lora: torch.Tensor) -> torch.Tensor:
     # log line would break fullgraph capture.
     if torch.compiler.is_dynamo_compiling():
         return q_lora
+    from sglang.srt.models.deepseek_v4_dspark import DSparkAttention
+
     rows = int(q_lora.shape[0])
+    if isinstance(layer, DSparkAttention):
+        # The DSpark draft's attention runs this path too and has no indexer field
+        # (Perf Lab T-316): its q_lora, as with the flag off.
+        _log_draft(layer, rows)
+        return q_lora
     if layer.indexer is None:
         used, why = False, "no_indexer"
     elif not 0 < rows <= MAX_ROWS:
@@ -77,3 +84,16 @@ def main_q_input(layer, q_lora: torch.Tensor) -> torch.Tensor:
             why,
         )
     return fence(q_lora) if used else q_lora
+
+
+def _log_draft(layer, rows: int) -> None:
+    # The draft's stage ids restart at 0: its own key, so the target's lines stay.
+    key = ("draft", int(layer.layer_id), rows)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=idx_main_q_fence draft_stage=%d rows=%d used=False why=draft",
+        key[1],
+        rows,
+    )
