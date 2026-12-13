@@ -5732,6 +5732,35 @@ def resolve_step_c_rpa_plan(
             chunk_sz=16384,
             max_ring_pages=32,
         )
+    if (
+        bool(getattr(_rpa_mod, "_ENABLE_W125_PG1_QUAD_SH_LEAN", False))
+        and (not shared_bad)
+        and (not k2_fused)
+        and kv_pack_bd4
+        and (world_size is None or int(world_size) == 16)
+        and _is_shfp8_w119
+        and sh_grp == 128
+        and eff_b == 384
+        and (page_size == 512)
+        and cfg_rpa.chunk_sz == 4096
+        and cfg_rpa.max_ring_pages == 8
+        and cfg_rpa.sh_sub_chunk == 0
+        and bkv_slot_pages >= 32
+        and not (
+            raw_toks
+            & {"c8192", "c8k", "shc4096", "shc1024", "c2048", "noprivgrp", "s2", "s3"}
+        )
+    ):
+        # Wave-125 (dec-rpa-w125): On K>2 TP=16 BD4 shfp8 shared128 B=384, promote
+        # c=4096 sub=0 -> c=16384 mrp=32 sub=4096 (0 extra VMEM since bkv_slot_pages=64>=32,
+        # preserving sub_w=4096 for STRICT 0-ULP: -85KB IMEM, -0.15ms SH480P, -0.08ms SH256P;
+        # preserves B=256 where c16k exceeds 63.94M VMEM and B=512).
+        cfg_rpa = dataclasses.replace(
+            cfg_rpa,
+            chunk_sz=16384,
+            max_ring_pages=32,
+            sh_sub_chunk=4096,
+        )
     return cfg_rpa, one_block_per_seq, bkv_slot_pages, use_grp_vec, True
 
 
