@@ -140,6 +140,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     pad_state_rows,
     select_verify_rows,
     select_verify_rows_packed,
+    simulated_draw_params,
     simulated_real_accept_logits_step,
     simulated_real_accept_top_k_step,
     simulated_real_draft_accept_inputs,
@@ -194,6 +195,7 @@ _SAMPLING_WARMUP_VARIANTS = [{"greedy": True}] + [
 
 
 _VERIFY_INPUT_PACK_LOGGED: set[tuple[bool, str]] = set()
+_SIM_ON_DEVICE_LOGGED: set[bool] = set()
 
 
 def _new_verify_fb_memo(*, dp_attention: bool, linear_attn: bool, lora: bool):
@@ -347,6 +349,9 @@ class TpuSpecWorker(BaseSpecWorker):
     # Verify steps that would fuse but ran the standalone accept because the TP
     # rank check reads the accept before commit on that step (_rank_check_due).
     _accept_in_writer_rank_check_steps = 0
+    # SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE, decided in __init__: the fused
+    # writer's simulated accept draws its lengths on device (sim_dev variants).
+    _sim_accept_on_device = False
     # SGLANG_TPU_DSV41_STEP_START_ROWS, decided in __init__ by a worker that
     # implements _select_step_start_rows (TpuBlockSpecWorker). _step_start holds
     # the running step's StepStartRows (step / idle step), None outside one.
@@ -478,6 +483,10 @@ class TpuSpecWorker(BaseSpecWorker):
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
         self._sim_accept_logged: set[tuple[int, bool]] = set()
+        self._sim_accept_on_device = self._sim_accept_on_device_decision()
+        # int32 [lower, upper, threshold] (spec_ops.simulated_draw_params), built
+        # with the simulated tensors when _sim_accept_on_device.
+        self._sim_draw_params: torch.Tensor | None = None
         register_host_batch_padder(self._pad_bs)
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
@@ -694,6 +703,33 @@ class TpuSpecWorker(BaseSpecWorker):
             for pbs in buckets
             for n in range(self.num_verify_rows)
         }
+        if self._sim_accept_on_device:
+            self._sim_draw_params = torch.tensor(
+                simulated_draw_params(self._simulate_acc_len, self.num_verify_rows),
+                dtype=torch.int32,
+            ).to(self.device)
+
+    def _sim_accept_on_device_decision(self) -> bool:
+        """SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE: the fused writer draws the
+        simulated accept lengths (the sim_dev variants); logged once per process.
+        Off without real-draft-token simulation or with another draw method."""
+        if not tpu_envs.SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE.get():
+            return False
+        why = "fused_writer_draws"
+        if not (self._simulate_acc_len > 0 and self._simulate_real_tokens):
+            why = "no_real_draft_token_simulation"
+        elif SIMULATE_ACC_METHOD != "match-expected":
+            why = f"method={SIMULATE_ACC_METHOD}"
+        used = why == "fused_writer_draws"
+        if used not in _SIM_ON_DEVICE_LOGGED:
+            _SIM_ON_DEVICE_LOGGED.add(used)
+            logger.info(
+                "[dsv41] site=sim_accept_on_device used=%s why=%s acc_len=%s",
+                used,
+                why,
+                self._simulate_acc_len,
+            )
+        return used
 
     @staticmethod
     def _snapshot_warm_baseline() -> None:
@@ -1138,7 +1174,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 return None  # fixed-token simulation: finalize_accept
             if not self._sim_accept_compiled(padded_bs):
                 return None
-            return "sim_top_k" if has_top_k else "sim_logits"
+            prefix = "sim_dev_" if self._sim_accept_on_device else "sim_"
+            return prefix + ("top_k" if has_top_k else "logits")
         if not greedy:
             return None  # sampled / filtered / target-only / candidates: rng_step
         if has_top_k:
@@ -1182,7 +1219,11 @@ class TpuSpecWorker(BaseSpecWorker):
         draft_tokens = draft_result.draft_tokens
         bs, n = draft_tokens.shape
         forced = ()
-        if variant.startswith("sim_"):
+        if variant.startswith("sim_dev_"):
+            # The writer draws each request's length: no host draw.
+            forced = (self._sim_draw_params,)
+            rows = bs * (n + 1)
+        elif variant.startswith("sim_"):
             forced = (self._simulated_accept(bs)[0],)
             rows = bs * (n + 1)
         else:

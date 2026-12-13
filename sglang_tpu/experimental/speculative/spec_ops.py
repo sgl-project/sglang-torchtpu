@@ -1150,6 +1150,86 @@ def _sim_accept_logits_body(
     return _finalize(draft_tokens, num_correct, bonus, seq_lens, live_mask)
 
 
+# Out of 2**24: the resolution of the hashed uniforms below.
+_SIM_DRAW_SCALE = 1 << 24
+_SIM_DRAW_SALT = 0x5EED51A1
+
+
+def simulated_draw_params(
+    simulate_acc_len: float, max_len: int
+) -> tuple[int, int, int]:
+    """(lower, upper, threshold) of SIMULATE_ACC_METHOD=match-expected: a request
+    commits ``upper`` tokens when its 24-bit draw is below ``threshold``, else
+    ``lower``; P(upper) = threshold / 2**24 = frac(simulate_acc_len), the
+    weight spec_utils.sample_simulated_acc_len gives it (both clamped to
+    [1, max_len])."""
+    length = max(1.0, min(float(max_len), simulate_acc_len))
+    lower = int(length // 1)
+    upper = lower + 1 if lower < max_len else lower
+    threshold = round((length - lower) * _SIM_DRAW_SCALE) if upper > lower else 0
+    return lower, upper, threshold
+
+
+def draw_simulated_correct(
+    draft_tokens: torch.Tensor, seq_lens: torch.Tensor, draw_params: torch.Tensor
+) -> torch.Tensor:
+    """[pbs] forced number of accepted drafts, one draw per request on device:
+    the commit length is draw_params[1] (upper) where the request's 24-bit hash
+    is below draw_params[2], else draw_params[0] (lower), minus the bonus.
+
+    The hash keys on (row, length before the verify, first draft token): every
+    TP rank holds the same values, so ranks agree without a broadcast. A
+    request's length grows every step, so its draws never repeat a key; the
+    draft token separates two requests that pass the same length in one row.
+    """
+    bs, n = draft_tokens.shape
+    device = draft_tokens.device
+    row = torch.arange(bs, dtype=torch.int32, device=device)
+    first = (
+        draft_tokens[:, 0].to(torch.int32)
+        if n > 0
+        else torch.zeros((bs,), dtype=torch.int32, device=device)
+    )
+    key = _fmix32(seq_lens.to(torch.int32) * _u32(0x9E3779B1) + _u32(_SIM_DRAW_SALT))
+    key = _fmix32(key ^ (row * _u32(0x85EBCA77)))
+    key = _fmix32(key ^ (first * _u32(0xC2B2AE3D)))
+    bits = (key >> 8) & 0xFFFFFF
+    params = draw_params.to(torch.int32)
+    commit = torch.where(bits < params[2], params[1], params[0])
+    return (commit - 1).to(spec_int_dtype())
+
+
+def _sim_drawn_accept_top_k_body(
+    top_ids: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    draw_params: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """FUSED_ACCEPT["sim_dev_top_k"]: _sim_accept_top_k_body on device draws
+    (SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE)."""
+    forced = draw_simulated_correct(draft_tokens, seq_lens, draw_params)
+    return _sim_accept_top_k_body(
+        top_ids, draft_tokens, forced, num_verify_drafts, seq_lens, live_mask
+    )
+
+
+def _sim_drawn_accept_logits_body(
+    target_logits: torch.Tensor,
+    draft_tokens: torch.Tensor,
+    draw_params: torch.Tensor,
+    num_verify_drafts: torch.Tensor,
+    seq_lens: torch.Tensor,
+    live_mask: torch.Tensor,
+) -> AcceptResult:
+    """FUSED_ACCEPT["sim_dev_logits"]: _sim_accept_logits_body on device draws."""
+    forced = draw_simulated_correct(draft_tokens, seq_lens, draw_params)
+    return _sim_accept_logits_body(
+        target_logits, draft_tokens, forced, num_verify_drafts, seq_lens, live_mask
+    )
+
+
 # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the accept ops the draft KV writer traces in
 # place of their own program, by variant (a static element of the writer's key).
 # Each maps to the very body its standalone op calls, so outputs are the same
@@ -1160,8 +1240,13 @@ FUSED_ACCEPT = {
     "sim_top_k": _sim_accept_top_k_body,
     "greedy_logits": _accept_greedy_body,
     "greedy_top_k": _accept_greedy_top_k_body,
+    # SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE: the sim bodies on device draws; the
+    # draw parameters take forced_correct's place.
+    "sim_dev_logits": _sim_drawn_accept_logits_body,
+    "sim_dev_top_k": _sim_drawn_accept_top_k_body,
 }
-# The standalone compiled op of each variant (the env-off / fallback path).
+# The standalone compiled op of each variant (the env-off / fallback path). The
+# sim_dev variants have none: their fallback is the sim op on a host draw.
 FUSED_ACCEPT_OPS = {
     "sim_logits": simulated_real_accept_logits_step,
     "sim_top_k": simulated_real_accept_top_k_step,
@@ -1186,7 +1271,8 @@ def fused_accept_warm_args(
     [pbs * width, vocab_size] logits or int32 [pbs * width, top_k_width] top-k
     ids (TARGET_CANDIDATES, or 1 for the simulated top-1 verify),
     spec_int_dtype [pbs, width - 1] drafts, the simulated forced-correct
-    tensor (the worker's cached [pbs] tensor; sim variants only), int32 [pbs]
+    tensor (the worker's cached [pbs] tensor; sim variants only; for sim_dev
+    variants the worker's int32 [3] draw parameters), int32 [pbs]
     verify caps (or the worker's), spec_int_dtype seq_lens, bool live_mask (all
     False: the warmup commits no row, as the unfused writer warms with zero
     commit_lens). Shared by the writer's warmup and the tests, so both build the
@@ -1207,7 +1293,11 @@ def fused_accept_warm_args(
             (pbs,), width - 1, dtype=torch.int32, device=device
         )
     head = (target, torch.zeros((pbs, width - 1), dtype=int_dtype, device=device))
-    if variant.startswith("sim_"):
+    if variant.startswith("sim_dev_"):
+        if forced_correct is None:
+            raise ValueError("a device-drawn accept warms with its draw parameters")
+        head = (*head, forced_correct)
+    elif variant.startswith("sim_"):
         if forced_correct is None:
             raise ValueError("a simulated accept warms with its forced_correct tensor")
         head = (*head, forced_correct)

@@ -922,6 +922,13 @@ class TpuEnvs:
     # warmups). Sampled accepts, fixed-token simulation, idle steps, the rank
     # check and linear attention keep the accept op (logged once).
     SGLANG_TPU_DSV41_ACCEPT_IN_WRITER = EnvBool(False)
+    # With SGLANG_TPU_DSV41_ACCEPT_IN_WRITER and compiled real-draft-token
+    # simulation (SGLANG_SIMULATE_ACC_METHOD=match-expected): the fused writer
+    # draws each request's simulated accept length on device, from a hash of
+    # its row, length and first draft token, instead of the host drawing one
+    # length per step with torch's CPU RNG. Same per-request distribution
+    # (floor / ceil of SGLANG_SIMULATE_ACC_LEN); different draws. Simulation only.
+    SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE = EnvBool(False)
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that

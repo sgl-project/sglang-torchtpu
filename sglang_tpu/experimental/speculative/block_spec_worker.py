@@ -1339,7 +1339,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 width=self.num_verify_rows,
                 vocab_size=vocab_size,
                 device=self.device,
-                forced_correct=self._simulated_correct.get((pbs, 0)),
+                forced_correct=(
+                    self._sim_draw_params
+                    if variant.startswith("sim_dev_")
+                    else self._simulated_correct.get((pbs, 0))
+                ),
                 num_verify_drafts=self._all_drafts[pbs],
                 top_k_width=self._top_k_ids_width(),
             )
