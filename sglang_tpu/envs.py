@@ -351,6 +351,12 @@ class TpuEnvs:
     # Under the TP8 layout the FP8 head scores the TP group's first rank's rows, as
     # the BF16 head does.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 under the TP8 layout (one attention-TP group over the
+    # world), the verify's top-1 head scores this rank's own FP8 head rows instead
+    # of all-to-alling every rank's rows and scales to keep rank 0's copy. Bitwise
+    # equal while every rank holds the same head rows (the TP8 residual is
+    # replicated); other layouts ignore it. Read at load; the op name carries it.
+    SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP

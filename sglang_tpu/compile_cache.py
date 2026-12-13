@@ -116,6 +116,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO",
         # How a launch resolves its tensor inputs (the same tensors, in order).
         "SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST",
+        # The top-1 head's op name carries it (_lr), so FX graphs see it.
+        "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS",
     }
 )
 

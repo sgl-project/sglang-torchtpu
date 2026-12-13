@@ -6,6 +6,9 @@ the verify reads only each row's top-1.
   host devices): ids equal the argmax of make_head_fp8's [T, V] logits on the same
   mesh, values equal their max, bit for bit, including rows whose max is tied across
   shards and inside one shard (the lowest id wins, as torch.argmax);
+- HEAD_TOP1_LOCAL_ROWS at tp == world: bitwise the exchange path when every rank
+  holds the same rows (6/12/24 rows, 8 and 16 ranks), one all-to-all instead of
+  three; refused or ignored when the TP group is not the world;
 - the gate: on only with the FP8 head under simulated real-draft-token acceptance;
 - the negotiated width (1 for a head with the top-1 op; unchanged otherwise) and the
   modes a non-speculative batch can still select (never DISTRIBUTED_TOP_K at width 1);
@@ -112,17 +115,101 @@ _WORLD_CHECK = textwrap.dedent(
 )
 
 
+# SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS at tp == world: with the same head rows on
+# every rank (the TP8 residual), scoring the local rows is bit for bit the exchange
+# of rank 0's rows, with only the pair all-to-all left; with one rank's rows
+# different it is not (the flag relies on the replication).
+_LOCAL_ROWS_CHECK = textwrap.dedent(
+    """
+    import os
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    _flags = os.environ.get("XLA_FLAGS", "").split()
+    os.environ["XLA_FLAGS"] = " ".join(
+        [f for f in _flags if not f.startswith("--xla_force_host_platform_device_count")]
+        + ["--xla_force_host_platform_device_count=16"]
+    )
+    import jax, jax.numpy as jnp, numpy as np, torch
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.models.deepseek_v41 import vocab_parallel_head as vph
+
+    width = 256
+    rng = np.random.default_rng(11)
+    for world in (8, 16):
+        vocab = world * 64
+        shard = vocab // world
+        w = rng.standard_normal((vocab, width)).astype(np.float32) * 0.05
+        lo, hi = 2 * shard + 20, (world - 1) * shard + 7
+        w[hi] = w[lo]  # a cross-shard tie: the lowest id must win on both paths
+        w8, scale = vph.quantize_slice_fp8(torch.from_numpy(w).bfloat16())
+        w8 = jnp.asarray(w8.float().numpy()).astype(jnp.float8_e4m3fn)
+        scale = jnp.asarray(scale.numpy())
+        mesh = Mesh(np.array(jax.devices()[:world]), (vph._AXIS,))
+        put = lambda a, *s: jax.device_put(a, NamedSharding(mesh, P(*s)))
+        ws, ss = put(w8, vph._AXIS, None), put(scale, vph._AXIS)
+        old = jax.jit(vph.make_head_fp8_top1(mesh, world, vocab, world))
+        new = jax.jit(vph.make_head_fp8_top1(mesh, world, vocab, world, True))
+        for t in (6, 12, 24):
+            rows = rng.standard_normal((t, width)).astype(np.float32)
+            rows[1] = w[lo] * 40.0
+            x = np.tile(rows, (world, 1))
+            xs = put(jnp.asarray(x, jnp.bfloat16), vph._AXIS, None)
+            v0, i0 = (np.asarray(a) for a in old(xs, ws, ss))
+            v1, i1 = (np.asarray(a) for a in new(xs, ws, ss))
+            np.testing.assert_array_equal(i1, i0)
+            np.testing.assert_array_equal(v1.view(np.uint32), v0.view(np.uint32))
+            assert (i1[1::t] == lo).all(), (world, t, i1[1::t, 0])
+            hlo = new.lower(xs, ws, ss).as_text()
+            assert hlo.count("all_to_all") == 1, (world, t, hlo.count("all_to_all"))
+            assert old.lower(xs, ws, ss).as_text().count("all_to_all") == 3
+            # Rank 3's rows alone point at a row of rank 3's vocab slice: only the
+            # local path scores that slice on them, for every rank.
+            x[3 * t : 4 * t] = w[3 * shard + 5] * 40.0
+            xs = put(jnp.asarray(x, jnp.bfloat16), vph._AXIS, None)
+            i0 = np.asarray(old(xs, ws, ss)[1])
+            i1 = np.asarray(new(xs, ws, ss)[1])
+            assert (i1 == 3 * shard + 5).all() and (i0 != 3 * shard + 5).all()
+    print("LOCAL_ROWS_OK")
+    """
+)
+
+
+def _run_check(script: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=900,
+        stdin=subprocess.DEVNULL,
+    )
+
+
 class TestVerifyTop1Head(CustomTestCase):
     def test_top1_equals_full_head_argmax_over_ranks(self):
-        proc = subprocess.run(
-            [sys.executable, "-c", _WORLD_CHECK],
-            capture_output=True,
-            text=True,
-            timeout=900,
-            stdin=subprocess.DEVNULL,
-        )
+        proc = _run_check(_WORLD_CHECK)
         self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
         self.assertIn("TOP1_WORLDS_OK", proc.stdout, proc.stderr[-3000:])
+
+    def test_local_rows_equal_the_exchange_of_replicated_rows(self):
+        proc = _run_check(_LOCAL_ROWS_CHECK)
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+        self.assertIn("LOCAL_ROWS_OK", proc.stdout, proc.stderr[-3000:])
+
+    def test_local_rows_only_over_one_group_spanning_the_world(self):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import vocab_parallel_head as vph
+
+        for flag, world, tp, want in (
+            (True, 8, 8, True),
+            (True, 8, 1, False),  # attention DP: every rank's own rows are scored
+            (True, 16, 8, False),  # two TP groups: rank 8's rows differ from rank 0's
+            (False, 8, 8, False),
+        ):
+            with tpu_envs.SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS.override(flag):
+                self.assertEqual(
+                    vph._top1_local_rows(world=world, tp=tp), want, (flag, world, tp)
+                )
+        with self.assertRaises(AssertionError):
+            vph.make_head_fp8_top1(None, 16, 16 * 64, 8, True)
 
     def test_gate(self):
         from sglang.srt.environ import envs as core_envs
