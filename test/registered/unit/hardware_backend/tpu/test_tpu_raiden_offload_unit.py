@@ -3041,9 +3041,7 @@ class TestDcpDraftHostPoolPartitioning(unittest.TestCase):
         target = self._make_pool(
             num_pages=target_pages, page_size=device_page, layers=2
         )
-        draft = self._make_pool(
-            num_pages=draft_pages, page_size=device_page, layers=1
-        )
+        draft = self._make_pool(num_pages=draft_pages, page_size=device_page, layers=1)
         created = []
 
         def fake_create(io_backend, dev_pool, page_num, *, draft_pools=()):
