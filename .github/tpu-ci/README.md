@@ -41,15 +41,15 @@ CI pools today:
 
 | Node pool | `ci-tpu-pool` | Shape | Hosts |
 |---|---|---|---|
-| `ci-tpu7x-2x2x1` | `pr-gate` | 2x2x1 | 5 (autoscaled; at least 3 kept warm) |
-| `ci-tpu7x-2x2x1-nightly` | `nightly-1h` | 2x2x1 | 3 |
+| `ci-tpu7x-2x2x1` | `pr-gate` | 2x2x1 | up to 8 (autoscaled; at least 3 kept warm) |
+| `ci-tpu7x-2x2x1-nightly` | `nightly-1h` | 2x2x1 | up to 4 (autoscaled) |
 | `ci-tpu7x-2x2x2` | `nightly` | 2x2x2 | 2 (one slice) |
 
 The `ci-tpu-pool` values are only names; they do not tie a pool to a lane.
 
-**How a shape's slices are split** (`priority: nightly`, `min_hosts: {pr-gate: 5}` on 2x2x1):
+**How a shape's slices are split** (`priority: nightly`, `min_hosts: {pr-gate: 8}` on 2x2x1):
 - Each lane keeps its `min_hosts`, in whole slices, and never lends them, so a PR never
-  waits behind a nightly job for those 5 hosts.
+  waits behind a nightly job for those 8 hosts.
 - The priority lane (nightly) holds every other slice. When one frees up, a waiting
   nightly job gets it before a PR job that would have to borrow it.
 - While nightly is idle, PR jobs may also use nightly's slices. Running jobs are never

@@ -267,6 +267,17 @@ def _create_dflash_worker_for_tpu(
     worker._out_tokens_bufs = []
     worker._new_seq_lens_bufs = []
     worker._draft_sampler = None
+    worker._use_aux_graph = False
+    worker._aux_overlap = False
+    worker._aux_pending = False
+    worker._aux_done = None
+    worker._aux_stream = None
+    worker._megakernel_embed = None
+    worker._megakernel_accept = None
+    worker._megakernel_aux = None
+    worker._megakernel_sampled = None
+    worker._megakernel_tails = {}
+    worker._tail_graph = False
 
     class _MockEmbed(nn.Module):
         def forward(self, ids):

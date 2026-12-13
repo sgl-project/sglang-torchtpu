@@ -130,6 +130,34 @@ class TestMoeRingCostModel(CustomTestCase):
         self.assertFalse(prefers_ring(512, TOPK, 16, HIDDEN, INTER))
         self.assertTrue(prefers_ring(16, TOPK, 16, HIDDEN, INTER))
 
+    def test_expert_parallel_scaling(self):
+        from sglang_tpu.moe.pallas.moe_ring import (
+            gmm_cost_cycles,
+            prefers_ring,
+            ring_cost_cycles,
+        )
+
+        # EP = 1 default matches explicit global_num_experts == num_experts.
+        for cost in (ring_cost_cycles, gmm_cost_cycles):
+            self.assertEqual(
+                cost(64, TOPK, 72, HIDDEN, INTER),
+                cost(64, TOPK, 72, HIDDEN, INTER, global_num_experts=72),
+            )
+            # Holding local experts fixed, larger global_num_experts (higher EP)
+            # means fewer local hits and fewer owned rows, so lower cost.
+            self.assertLess(
+                cost(64, TOPK, 72, HIDDEN, INTER, global_num_experts=EXPERTS),
+                cost(64, TOPK, 72, HIDDEN, INTER),
+            )
+        # Decode sizes under EP4 still prefer the ring; at T=512 EP8 (4096
+        # global pairs, 512 owned), _route's O(pairs^2) compare pushes gmm ahead.
+        self.assertTrue(
+            prefers_ring(64, TOPK, 72, HIDDEN, INTER, global_num_experts=EXPERTS)
+        )
+        self.assertFalse(
+            prefers_ring(512, TOPK, 36, HIDDEN, INTER, global_num_experts=EXPERTS)
+        )
+
 
 @unittest.skipUnless(_HAS_TPU, "requires a JAX TPU backend")
 class TestMoeRing(CustomTestCase):
@@ -266,9 +294,18 @@ class TestMoeRing(CustomTestCase):
             ):
                 _fused_moe_jax(*args, **call)
             self.assertFalse(ring.called)
-            # Expert parallelism keeps the gmm path.
-            _fused_moe_jax(*args, **call, global_num_experts=2 * EXPERTS)
-            self.assertFalse(ring.called)
+            # Expert parallelism dispatches to moe_ring with shifted local ids.
+            _fused_moe_jax(
+                *args,
+                **call,
+                global_num_experts=2 * EXPERTS,
+                expert_group_offset=EXPERTS,
+            )
+            self.assertTrue(ring.called)
+            np.testing.assert_array_equal(
+                np.asarray(ring.call_args.args[1]),
+                np.asarray(ids.astype(jnp.int32) - EXPERTS),
+            )
             # One token is not the ring's case.
             ring.reset_mock()
             one = (
@@ -284,6 +321,88 @@ class TestMoeRing(CustomTestCase):
             )
             _fused_moe_jax(*one, **call)
             self.assertFalse(ring.called)
+
+    def test_expert_parallel_matches_gmm(self):
+        from sglang_tpu.moe.pallas.fused_moe_op import _fused_moe_jax
+
+        local_experts = EXPERTS // 4
+        offset = local_experts
+        w1 = self.w1[offset : offset + local_experts]
+        w2 = self.w2[offset : offset + local_experts]
+        s1 = self.s1[offset : offset + local_experts]
+        s2 = self.s2[offset : offset + local_experts]
+        x, ids, wts = self.batch(32, 41, pool=EXPERTS)
+        common = dict(
+            topk=TOPK,
+            global_num_experts=EXPERTS,
+            activation_name=f"silu_and_mul_clamp:{LIMIT}",
+            permute_dense_threshold=512,
+        )
+        with (
+            mock.patch(
+                "sglang_tpu.moe.pallas.moe_stream.maybe_moe_stream", return_value=None
+            ),
+            mock.patch(
+                "sglang_tpu.moe.pallas.moe_ring.maybe_moe_ring", return_value=None
+            ),
+        ):
+            want = np.asarray(
+                _fused_moe_jax(
+                    x,
+                    w1,
+                    w2,
+                    wts,
+                    ids,
+                    s1,
+                    s2,
+                    None,
+                    None,
+                    expert_group_offset=offset,
+                    **common,
+                ),
+                np.float32,
+            )
+        for label, offset_kw in (
+            ("int_offset", dict(expert_group_offset=offset)),
+            ("tensor_offset", dict(expert_group_offset_tensor=jnp.int32(offset))),
+        ):
+            with self.subTest(label=label):
+                got = np.asarray(
+                    _fused_moe_jax(
+                        x,
+                        w1,
+                        w2,
+                        wts,
+                        ids,
+                        s1,
+                        s2,
+                        None,
+                        None,
+                        **offset_kw,
+                        **common,
+                    ),
+                    np.float32,
+                )
+                np.testing.assert_allclose(got, want, rtol=2**-7, atol=1e-6)
+        # All pairs outside this rank's local window produce zeros.
+        other_ids = jnp.zeros_like(ids)
+        out = np.asarray(
+            _fused_moe_jax(
+                x,
+                w1,
+                w2,
+                wts,
+                other_ids,
+                s1,
+                s2,
+                None,
+                None,
+                expert_group_offset=offset,
+                **common,
+            ),
+            np.float32,
+        )
+        np.testing.assert_array_equal(out, 0)
 
     def test_fit_moe_ring(self):
         from sglang_tpu.moe.pallas.moe_ring import fit_moe_ring

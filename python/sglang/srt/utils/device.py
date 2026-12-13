@@ -657,11 +657,15 @@ def async_h2d_tensor(tensor: torch.Tensor, device: torch.device | str) -> torch.
 
 
 def async_d2h(tensor: torch.Tensor) -> torch.Tensor:
-    """Enqueue an accelerator-to-pinned-host copy on the current stream."""
+    """Enqueue a device-to-host copy on the current stream, pinned when available;
+    otherwise pageable, and non-blocking only where the platform opts in."""
     if tensor.device.type == "cpu":
         return tensor
     if not is_pin_memory_available(tensor.device):
-        return tensor.to("cpu")
+        return tensor.to(
+            "cpu",
+            non_blocking=current_platform.supports_async_d2h_without_pinned_memory(),
+        )
     host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
     host.copy_(tensor, non_blocking=True)
     tensor.record_stream(torch.get_device_module(tensor.device).current_stream())

@@ -67,6 +67,8 @@ dependencies = [
   "soundfile==0.13.1",
   "tiktoken",
   "timm==1.0.25",
+  # Inkling chat rendering and output parsing (pinned as in pyproject.toml).
+  "tml-renderers==0.4.1",
   "torchao==0.9.0",
   "tqdm",
   "mistral_common>=1.11.0",
@@ -114,7 +116,7 @@ ray = ["ray[default]>=2.54.0"]
 
 # Kernels for --attention-backend flywheel; pulled into dev_tpu so the TPU
 # test image runs its unit and e2e tests.
-flywheel = ["flywheel-tpu==0.4.1"]
+flywheel = ["flywheel-tpu==0.5.0"]
 
 tracing = [
   "opentelemetry-api",

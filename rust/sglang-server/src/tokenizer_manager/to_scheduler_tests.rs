@@ -1052,6 +1052,38 @@ fn admitted_request_keeps_registration() {
     );
 }
 
+/// A request's dispatch finish time is stamped once the scheduler channel
+/// takes it, and never for one a full channel refuses.
+#[test]
+fn dispatch_finish_time_is_stamped_when_the_channel_takes_the_request() {
+    let (mut intake, _detok_rx, consumer, _tm_tx, _mm_rx) = make_intake();
+    let dispatch_finish_time = |req: &Request| match &req.kind {
+        RequestKind::Generate(g) => g.dispatch_finish_time.clone(),
+        other => panic!("not a generate request: {other:?}"),
+    };
+    let before = std::time::SystemTime::now();
+    // The test channel holds 16; the 17th request is refused.
+    let stamps: Vec<_> = (0..17)
+        .map(|id| {
+            let req = generate_req(id, SamplingParams::default());
+            let stamp = dispatch_finish_time(&req);
+            assert_eq!(stamp.get(), None, "unstamped before dispatch");
+            intake.drive(req);
+            stamp
+        })
+        .collect();
+    assert_eq!(consumer.drain(32).len(), 16);
+    for stamp in &stamps[..16] {
+        let stamped = stamp.get().expect("dispatched");
+        assert!(before <= stamped && stamped <= std::time::SystemTime::now());
+    }
+    assert_eq!(
+        stamps[16].get(),
+        None,
+        "a refused request was never dispatched"
+    );
+}
+
 /// A pool return in `Failed` state (failed encode) is rejected via the same
 /// path and deregistered, not leaked.
 #[test]
@@ -1321,11 +1353,14 @@ fn encode_like_worker(req: &mut Request, input_ids: Vec<i64>, buffers: Vec<Buffe
 
 /// An abort while the request is out in the mm pool cancels it: the sink is
 /// deregistered at once, no AbortReq is sent (the scheduler never saw the
-/// rid), and the returning request is dropped instead of pushed -- releasing
-/// the shm its buffers carry -- so no GPU time or KV memory goes to a client
-/// that left.
+/// rid), the request's `MmCancellation` runs its callbacks for the processor,
+/// and the returning request is dropped instead of pushed -- releasing the shm
+/// its buffers carry -- so no GPU time or KV memory goes to a client that left.
 #[test]
 fn abort_while_in_mm_pool_drops_on_return() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     let (mut intake, detok_rx, consumer, _tm_tx, mm_rx) = make_intake();
     let (tx, mut rx) = mpsc::channel(8);
     let mut req = mm_pretokenized_req("mm-gone");
@@ -1333,8 +1368,26 @@ fn abort_while_in_mm_pool_drops_on_return() {
     intake.drive(req);
     let mut req = mm_rx.try_recv().expect("sent to the mm pool");
     assert!(matches!(detok_rx.try_recv(), Ok(DetokMsg::Register { .. })));
+    let RequestKind::Generate(g) = &req.kind else {
+        panic!("a generate request");
+    };
+    let cancellation = g.mm.as_ref().unwrap().cancellation.clone();
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let count = |cancels: &Arc<AtomicUsize>| {
+        let cancels = cancels.clone();
+        move || {
+            cancels.fetch_add(1, Ordering::SeqCst);
+        }
+    };
+    cancellation.on_cancel(count(&cancels));
+    assert!(!cancellation.is_cancelled());
 
     intake.on_abort(AbortSource::Guard("mm-gone".to_string().into()));
+    assert!(cancellation.is_cancelled());
+    assert_eq!(cancels.load(Ordering::SeqCst), 1);
+    // A processor that registers after the abort is told at once.
+    cancellation.on_cancel(count(&cancels));
+    assert_eq!(cancels.load(Ordering::SeqCst), 2);
     assert!(
         matches!(detok_rx.try_recv(), Ok(DetokMsg::Deregister { rid }) if rid.as_str() == "mm-gone")
     );

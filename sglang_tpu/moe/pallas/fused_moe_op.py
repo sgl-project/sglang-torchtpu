@@ -5,7 +5,7 @@
 This module wraps the JAX/Pallas ``gmm_v2`` grouped-matmul kernel
 (``sglang_tpu.moe.pallas.gmm_v2``) and assembles it into a
 single-host fused-MoE op exposed to PyTorch via
-``torch_tpu._internal.pallas.jax_op``. It mirrors the pattern used by the
+``torch.tpu.pallas.jax_op``. It mirrors the pattern used by the
 ragged-paged-attention v3 backend in
 ``sglang_tpu.attention_pallas_rpa_v3``: register one custom
 ``torch.library`` op whose implementation is a ``jax.jit``-traced JAX
@@ -46,7 +46,7 @@ mxfp4 path. ``"swiglu_oai"`` is supported for GPT-OSS, and
 """
 
 # NOTE: do *not* add ``from __future__ import annotations`` here —
-# ``torch_tpu._internal.pallas.jax_op`` inspects ``param.annotation is
+# ``torch.tpu.pallas.jax_op`` inspects ``param.annotation is
 # jax.Array`` at registration time; PEP 563 would turn those into
 # strings and validation would reject them.
 
@@ -55,7 +55,6 @@ import math
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import torch
-from torch_tpu._internal.pallas import jax_op
 
 from sglang_tpu.envs import envs as tpu_envs
 
@@ -73,7 +72,7 @@ _PALLAS_MOE_OP = None
 # ---- JAX kernel body -------------------------------------------------------
 #
 # ``_fused_moe_jax`` (with ``_fuse_act_name``) is the
-# function that ``torch_tpu._internal.pallas.jax_op`` exports and that all the
+# function that ``torch.tpu.pallas.jax_op`` exports and that all the
 # per-shape JAX traces specialise. It lives at module scope (not in the
 # ``_build_fused_moe_op`` closure) so unit tests can import and call it
 # directly with JAX inputs — exercising the exact production execution path
@@ -81,8 +80,8 @@ _PALLAS_MOE_OP = None
 #
 # JAX is imported inside each function body, not at module scope, so importing
 # ``fused_moe_op`` on a non-TPU host stays cheap (the only inbound paths to
-# this module are TPU-only: ``UnquantizedFusedMoEMethod.forward_tpu`` and the
-# op registration in ``FusedMoE.__init__``, which is gated on ``_is_tpu``).
+# this module are TPU-only: ``TpuUnquantizedFusedMoEMethod.forward_tpu`` and the
+# op registration in the plugin MoE methods' ``create_moe_runner``).
 
 
 def _padded_token_count(m: int, topk: int, sublane: int) -> int:
@@ -780,6 +779,48 @@ def _fused_moe_jax(
                 hidden_size=hidden_size,
             ).astype(out_dtype)
 
+    # 2..N tokens with combine (speculative verify) on the same packed MXFP4
+    # experts: the few-token variant streams each distinct local hit expert once
+    # for every row; the decode MoE is bound by the experts' weights, not rows.
+    # Off by default (0); read it before importing the kernel module.
+    few_token_max = tpu_envs.SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS.get()
+    if 1 < m <= few_token_max and not no_combine:
+        from sglang_tpu.moe.pallas import single_token_moe
+
+        if (
+            m <= single_token_moe.FEW_TOKENS_MAX
+            and single_token_moe.validated(
+                hidden_size,
+                w1.shape[2] // 2,
+                global_num_experts or num_experts,
+                topk,
+                activation_name,
+            )
+            and single_token_moe.eligible(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                w1_bias,
+                w2_bias,
+                w1_channel_scale,
+                w2_channel_scale,
+            )
+        ):
+            return single_token_moe.few_token_moe(
+                hidden_states,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                topk_ids,
+                topk_weights,
+                offset=(expert_group_offset if global_num_experts > num_experts else 0),
+                act=_fuse_act_name(activation_name),
+                hidden_size=hidden_size,
+            ).astype(out_dtype)
+
     # uint8 rhs = packed FP4 (2 float4 codes/byte along K); gmm_v2 unpacks to
     # float4_e2m1fn in-kernel when told packed_fp4=True (real K = shape[1] * 2).
     # Block size (32 MXFP4, 512 NVFP4) is data-driven from the scale.
@@ -817,12 +858,11 @@ def _fused_moe_jax(
 
     # Two or more tokens: distinct experts streamed once through a VMEM ring, where
     # that kernel covers the call and its cost model beats gmm_v2; None otherwise.
-    # Guard the import with the cheap eligibility checks so unquantized/EP calls
+    # Guard the import with the cheap eligibility checks so unquantized calls
     # (including CPU-only unit tests without torch_tpu) do not import moe_ring.
     if (
         m != 1
         and not no_combine
-        and global_num_experts <= num_experts
         and not w_quant_bits
         and w1_scale is not None
         and w2_scale is not None
@@ -844,7 +884,10 @@ def _fused_moe_jax(
             w2_bias,
             activation_name=activation_name,
             no_combine=no_combine,
-            use_group_offset=global_num_experts > num_experts,
+            expert_group_offset=(
+                expert_group_offset if global_num_experts > num_experts else 0
+            ),
+            global_num_experts=global_num_experts or num_experts,
             w_quant_bits=w_quant_bits,
         )
         if out is not None:
@@ -1366,8 +1409,8 @@ def _build_fused_moe_op():
 
     Mirrors ``_build_pallas_kernel_op`` in attention_pallas_rpa_v3.py — registration
     is heavy (``inspect.signature`` on a JAX function + JAX export) and
-    cannot run inside a dynamo trace, so ``FusedMoE.__init__``
-    (fused_moe_triton/layer.py) calls this eagerly at layer construction,
+    cannot run inside a dynamo trace, so plugin MoE methods call this from
+    ``create_moe_runner`` during layer construction,
     before torch.compile traces the model. The model code path just looks
     up the op cached in ``_PALLAS_MOE_OP``.
     """
@@ -1430,7 +1473,7 @@ def _build_fused_moe_op():
             gather_permute_with_sc_combine,
         )
 
-    custom_op = jax_op(op_name, _wrapped)
+    custom_op = torch.tpu.pallas.jax_op(op_name, _wrapped)
 
     def _fake_impl(
         hidden_states: torch.Tensor,

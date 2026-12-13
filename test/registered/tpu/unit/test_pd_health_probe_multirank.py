@@ -8,9 +8,8 @@ accuracy or native Raiden DMA.
 
 from __future__ import annotations
 
-import importlib.util
+import json
 import os
-import shlex
 import signal
 import subprocess
 import sys
@@ -20,18 +19,27 @@ from pathlib import Path
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 
+# One eight-rank run of ~270 s on the whole host, too long for the PR gate.
 register_tpu_ci(
     est_time=600,
-    suite="stage-a-test-tpu-unit",
+    suite="nightly-tpu-4-v7",
+    nightly=True,
     chips=4,
     labels=["singlehost", "infra", "pd", "collectives"],
 )
 
 _WORKER = "--pd-health-worker"
-_LAUNCHERS = (
-    "torch_tpu._internal.distributed.distributed",
-    "torch_tpu._internal.distributed.environment",
-    "torch_tpu._internal.distributed.launchers.singlehost_wrapper",
+_LAUNCH_ENV_PREFIX = "TPU_LAUNCH_ENV_JSON="
+_LAUNCH_ENV_SCRIPT = (
+    "import json, os, torch, torch_tpu; "
+    "torch.tpu.distributed.set_tpu_launch_env(); "
+    "sb = os.environ['TORCH_TPU_SLICEBUILDER_ADDRESSES']; "
+    "world = len(sb.split(',')); "
+    f"print({_LAUNCH_ENV_PREFIX!r} + json.dumps({{"
+    "'TORCH_TPU_TOPOLOGY': os.environ.get('TORCH_TPU_TOPOLOGY', ''), "
+    "'TORCH_TPU_SLICEBUILDER_ADDRESSES': sb, "
+    "'WORLD_SIZE': str(world)"
+    "}))"
 )
 
 
@@ -45,26 +53,20 @@ def _launch_environment():
         "JOB_COMPLETION_INDEX",
     ):
         environment.pop(key, None)
-    for module in _LAUNCHERS:
-        try:
-            exists = importlib.util.find_spec(module) is not None
-        except ModuleNotFoundError:
-            exists = False
-        if exists:
-            output = subprocess.check_output(
-                [sys.executable, "-m", module], env=environment, text=True, timeout=60
-            )
-            break
-    else:
-        raise RuntimeError("No supported torch_tpu distributed launcher installed")
+    output = subprocess.check_output(
+        [sys.executable, "-c", _LAUNCH_ENV_SCRIPT],
+        env=environment,
+        text=True,
+        timeout=60,
+    )
     keys = {"TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "WORLD_SIZE"}
-    found = set()
+    launch_env: dict[str, str] = {}
     for line in output.splitlines():
-        key, separator, value = line.removeprefix("export ").partition("=")
-        if separator and key in keys:
-            environment[key] = shlex.split(value)[0]
-            found.add(key)
-    assert found == keys, found
+        if line.startswith(_LAUNCH_ENV_PREFIX):
+            launch_env = json.loads(line.removeprefix(_LAUNCH_ENV_PREFIX))
+            break
+    assert launch_env.keys() == keys, launch_env
+    environment.update(launch_env)
     assert int(environment["WORLD_SIZE"]) == 8, "Requires one eight-device TPU host"
     return environment
 

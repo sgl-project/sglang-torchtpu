@@ -712,6 +712,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         """Whether the node's KV is already backed up to host."""
         return self._node_arena[node_id].backuped
 
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
+        return self._needs_incremental_component_backup(self.node_by_id(node_id))
+
     def is_root(self, node_id: NodeId) -> bool:
         """Whether the node is the tree root."""
         return self.node_by_id(node_id) is self.root_node
@@ -2030,6 +2034,16 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._tracked_unbacked_tokens = 0
         return result
 
+    def demote_stale_swa_windows(
+        self,
+        component_type: ComponentType,
+        last_node_id: NodeId,
+        exempt: Optional[tuple[int, int]] = None,
+    ) -> None:
+        self.components_by_type[component_type].demote_stale_windows(
+            last_node=self.node_by_id(last_node_id), exempt=exempt
+        )
+
     def evict_device_next_node(
         self, component_type: ComponentType, tracker: dict[ComponentType, int]
     ) -> EvictDeviceNextNodeResult:
@@ -2204,12 +2218,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         ), f"D-leaf {node.id} has write {node.write_through_pending_id} in flight"
         self._begin_tracking_unbacked_tokens()
         try:
+            if is_write_back and (
+                not node.backuped or self._needs_incremental_component_backup(node)
+            ):
+                result.backup_kv = self._build_backup_kv_action(node, write_back=True)
+                return result
             if not node.backuped:
-                if is_write_back:
-                    result.backup_kv = self._build_backup_kv_action(
-                        node, write_back=True
-                    )
-                    return result
                 # Write-through: node has no backup, delete entirely.
                 self._delete_unbacked_device_leaf(
                     node,

@@ -13,6 +13,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
 )
 from sglang.srt.environ import envs
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -184,6 +185,10 @@ def _kimi_k3_overrides(server_args: Any, hf_config: Any) -> dict:
 @_register_for("KimiK31ForConditionalGeneration")
 def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
     cfg = resolving_view(server_args)
+    if cfg.dcp_size > 1 and not current_platform.runs_mla_dcp_in_model():
+        # The platform's attention backend runs MLA DCP itself; the policy
+        # below picks GPU backends whose DCP runs in the model forward.
+        return {}
     overrides = {}
     if cfg.dcp_size > 1:
         if cfg.speculative_algorithm not in (None, "DSPARK", "DFLASH"):
@@ -238,6 +243,10 @@ def _kimi_k31_overrides(server_args: Any, hf_config: Any) -> dict:
         ):
             logger.info("Kimi-K3.1 DCP enables replicated Q projection by default.")
             overrides["dcp_replicate_q_proj"] = True
+    if cfg.enable_flashmla_prefill_token_packing is None:
+        logger.info("Kimi-K3.1 enables FlashMLA prefill token packing by default.")
+        overrides["enable_flashmla_prefill_token_packing"] = True
+    overrides["decode_state_free_radix_default"] = True
     return overrides
 
 

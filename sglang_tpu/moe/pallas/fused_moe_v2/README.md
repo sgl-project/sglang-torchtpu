@@ -51,6 +51,17 @@ separately from CPU table tests and TPU-target export.
   `stage="fused"`. The package does not implement a layout optimizer, dynamic
   weight movement or SGLang's EPLB recorder/control plane.
 
+### Static expert placement in DeepSeek-V4.1
+
+A V4.1 server with fused EP turns static placement on with
+`--init-expert-location <file>` (the file holds `physical_to_logical_map`, one
+row of physical-slot -> logical-expert ids per layer) and, for replica slots,
+`--ep-num-redundant-experts N`. SGLang's stock loader stores each target layer's
+experts in slot order, and the V4.1 provider cuts the op's `expert_slot` table
+from the same expert location metadata, so weights and table cannot disagree.
+Runtime EPLB and `--ep-dispatch-algorithm fake` are refused, as is a file without
+a row for every fused layer. The DSpark draft layers are not placed.
+
 ## Dispatch and optional fusion
 
 `all_gather` remains the default. `push` sends routed activations directly to
@@ -60,6 +71,15 @@ function's defaults, not vLLM's environment defaults. In particular, enabling
 `exchange_row_gather` requires `tc_exchange`. Model configuration should choose
 the options explicitly after measuring its shapes. No environment variables
 are read by this package.
+
+**Push requires two XLA flags.** Its SparseCore pre-push and in-kernel remote
+DMAs need both of these in `LIBTPU_INIT_ARGS` when libtpu starts, before the
+JAX client is created (`test_fused_ep_moe_push.py` sets the same):
+
+```
+--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0
+--xla_mosaic_unsafe_allow_multicore_remote_dma=true
+```
 
 `shared_expert=(w13, s13, w2, s2)` with `shared_limit` is push-only and requires
 replicated per-channel FP8 weights. It returns the shared result separately:

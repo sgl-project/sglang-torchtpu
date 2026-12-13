@@ -1,7 +1,8 @@
 """Two-level request broadcast for multi-node TP groups.
 
 The tokenizer puts multimodal tensors in shared memory on the source node.
-Node leaders exchange the request metadata and a packed buffer of tensor bytes.
+Node leaders exchange the request metadata, then the tensor bytes, split across
+parallel Gloo groups; a small batch of several tensors goes packed in one call.
 Each remote leader receives into a shared-memory segment and repoints the
 handles before broadcasting the small requests to its local ranks.
 Tensors that could not be put in shared memory keep using the existing tensor
@@ -14,13 +15,15 @@ by node, with the same number of TP ranks on each node.
 
 from __future__ import annotations
 
+import concurrent.futures
 import logging
 import math
 import mmap
 import os
 import sys
+import threading
 from multiprocessing import shared_memory
-from typing import Any, List, Optional
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -40,6 +43,16 @@ from sglang.srt.utils.stale_shm_cleanup import make_shm_name
 logger = logging.getLogger(__name__)
 
 _BROADCASTERS: dict[tuple[int, ...], NodeFanoutBroadcaster] = {}
+
+# A Gloo broadcast between two leaders runs over one TCP connection, well below
+# the host link's bandwidth, so leaders split the tensor bytes over this many
+# groups, each driven by its own thread.
+_STREAMS = 8
+# Small transfers use fewer streams: about one per this many bytes.
+_MIN_STREAM_BYTES = 2 << 20
+
+# Stream j sends its (tensor index, start byte, end byte) pieces in order.
+_Streams = List[List[Tuple[int, int, int]]]
 
 
 def node_fanout_enabled() -> bool:
@@ -102,12 +115,23 @@ class NodeFanoutBroadcaster:
             for i in range(nnodes)
         ]
         self._leader_group = dist.new_group(ranks[::per_node], backend="gloo")
+        self._stream_groups = [self._leader_group] + [
+            dist.new_group(ranks[::per_node], backend="gloo")
+            for _ in range(_STREAMS - 1)
+        ]
         node = rank_in_group // per_node
         self._node_group = node_groups[node]
         self._rank = ranks[rank_in_group]
         self._src = ranks[0]
         self._node_src = ranks[node * per_node]
         self._is_leader = rank_in_group % per_node == 0
+        self._stream_pool = (
+            concurrent.futures.ThreadPoolExecutor(
+                _STREAMS - 1, thread_name_prefix="node-fanout"
+            )
+            if self._is_leader
+            else None
+        )
 
     def broadcast(self, reqs: Optional[List[Any]]) -> List[Any]:
         if not self._is_leader:
@@ -135,31 +159,37 @@ class NodeFanoutBroadcaster:
             offsets.append(total)
             total += _page_align(size)
         total = max(total, 1)
+        # Every leader derives the same plan from the broadcast metadata.
+        streams = _split_streams(sizes, len(self._stream_groups))
+        # On one stream, each tensor costs a blocking Gloo call; packing a small
+        # batch of several tensors at the receivers' offsets sends one.
+        pack = len(streams) == 1 and len(slots) > 1
         if self._rank == self._src:
-            # Pack the tokenizer's mappings at the receivers' offsets for one
-            # Gloo call per request batch. A segment that failed to open sends
-            # zeros so the leaders stay in step. _finalize_shm_features then
-            # rejects the request on every rank.
-            packed = torch.empty(total, dtype=torch.uint8)
-            for slot, offset, size in zip(slots, offsets, sizes):
+            # Send from the tokenizer's mappings. A segment that failed to open
+            # sends zeros so the leaders stay in step. _finalize_shm_features
+            # then rejects the request on every rank.
+            sources = []
+            for slot, size in zip(slots, sizes):
                 tensor = slot.get().tensor
-                dst = packed[offset : offset + size]
-                if tensor is None:
-                    dst.zero_()
-                else:
-                    dst.copy_(tensor.view(torch.uint8).reshape(-1))
-                del tensor, dst
+                sources.append(
+                    torch.zeros(size, dtype=torch.uint8)
+                    if tensor is None
+                    else tensor.view(torch.uint8).reshape(-1)
+                )
+                del tensor
+            if not pack:
+                self._broadcast_streams(streams, lambda i, a, b: sources[i][a:b])
+                return
+            packed = torch.empty(total, dtype=torch.uint8)
+            for source, offset in zip(sources, offsets):
+                packed[offset : offset + source.numel()].copy_(source)
             dist.broadcast(packed, src=self._src, group=self._leader_group)
             return
         shm = _allocate_segment(total)
         if shm is None:
             # Stay in step with the other leaders, then leave pointers that fail
             # to open, so _finalize_shm_features rejects the request on all ranks.
-            dist.broadcast(
-                torch.empty(total, dtype=torch.uint8),
-                src=self._src,
-                group=self._leader_group,
-            )
+            self._receive(torch.empty(total, dtype=torch.uint8), offsets, streams, pack)
             for slot in slots:
                 pointer = slot.get()
                 slot.set(
@@ -171,7 +201,7 @@ class NodeFanoutBroadcaster:
         try:
             # Receive straight into this node's segment: no extra copy.
             segment = torch.frombuffer(shm.buf, dtype=torch.uint8)
-            dist.broadcast(segment[:total], src=self._src, group=self._leader_group)
+            self._receive(segment[:total], offsets, streams, pack)
             del segment
             for slot, offset in zip(slots, offsets):
                 pointer = slot.get()
@@ -186,6 +216,127 @@ class NodeFanoutBroadcaster:
                 )
         finally:
             shm.close()
+
+    def _receive(
+        self, buffer: torch.Tensor, offsets: List[int], streams: _Streams, pack: bool
+    ) -> None:
+        """Receive into ``buffer``, which holds tensor i at ``offsets[i]``."""
+        if pack:
+            dist.broadcast(buffer, src=self._src, group=self._leader_group)
+        else:
+            self._broadcast_streams(streams, _at_offsets(buffer, offsets))
+
+    def _broadcast_streams(
+        self, streams: _Streams, piece: Callable[[int, int, int], torch.Tensor]
+    ) -> None:
+        """Broadcast stream j's pieces on stream group j, all streams at once.
+
+        Pieces view the caller's buffers, so this returns only once no stream
+        can still touch them.
+        """
+
+        def run(j: int) -> None:
+            for index, start, end in streams[j]:
+                dist.broadcast(
+                    piece(index, start, end),
+                    src=self._src,
+                    group=self._stream_groups[j],
+                )
+
+        workers = _StreamWorkers()
+        try:
+            for j in range(1, len(streams)):
+                # submit() queues the stream before starting a thread, so a
+                # failed thread start can leave it queued without a future.
+                self._stream_pool.submit(workers.run, run, j)
+            if streams:
+                run(0)
+            workers.join(max(len(streams) - 1, 0))
+        except BaseException:
+            workers.cancel()
+            raise
+
+
+class _StreamWorkers:
+    """The worker streams of one transfer.
+
+    A stream that starts after ``cancel`` returns without running, and
+    ``cancel`` waits for the streams already running. ``join(n)`` waits for
+    ``n`` streams and raises the first worker error.
+    """
+
+    def __init__(self) -> None:
+        self._changed = threading.Condition()
+        self._cancelled = False
+        self._started = 0
+        self._finished = 0
+        self._error: Optional[BaseException] = None
+
+    def run(self, fn: Callable[[int], None], j: int) -> None:
+        with self._changed:
+            if self._cancelled:
+                return
+            self._started += 1
+        try:
+            fn(j)
+        except BaseException as error:
+            with self._changed:
+                self._error = self._error or error
+        finally:
+            with self._changed:
+                self._finished += 1
+                self._changed.notify_all()
+
+    def cancel(self) -> None:
+        with self._changed:
+            self._cancelled = True
+        self._wait_for_running()
+
+    def _wait_for_running(self) -> None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._finished == self._started)
+
+    def join(self, submitted: int) -> None:
+        with self._changed:
+            self._changed.wait_for(lambda: self._finished == submitted)
+            error = self._error
+        if error is not None:
+            raise error
+
+
+def _split_streams(sizes: List[int], max_streams: int) -> _Streams:
+    """Split the tensors' bytes, in order, into near-equal runs.
+
+    Uses about one run per ``_MIN_STREAM_BYTES`` and at most ``max_streams``.
+    A tensor may span runs; zero-byte tensors send nothing.
+    """
+    total = sum(sizes)
+    count = min(max_streams, -(-total // _MIN_STREAM_BYTES))
+    if count == 0:
+        return []
+    per_stream = -(-total // count)
+    streams: _Streams = [[]]
+    room = per_stream
+    for index, size in enumerate(sizes):
+        start = 0
+        while start < size:
+            if room == 0:
+                streams.append([])
+                room = per_stream
+            end = min(size, start + room)
+            streams[-1].append((index, start, end))
+            room -= end - start
+            start = end
+    return streams
+
+
+def _at_offsets(
+    buffer: torch.Tensor, offsets: List[int]
+) -> Callable[[int, int, int], torch.Tensor]:
+    """Pieces of a receive buffer that holds tensor i at ``offsets[i]``."""
+    return lambda index, start, end: buffer[
+        offsets[index] + start : offsets[index] + end
+    ]
 
 
 def _allocate_segment(size: int) -> Optional[shared_memory.SharedMemory]:

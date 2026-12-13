@@ -45,9 +45,7 @@ def moe_tp_layout_reason() -> Optional[str]:
 
 @functools.cache
 def _get_mesh(world_size: int):
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
-    return get_pallas_mesh((_MESH_AXIS,), (world_size,))
+    return torch.tpu.pallas.get_pallas_mesh((_MESH_AXIS,), (world_size,))
 
 
 def _build_op(

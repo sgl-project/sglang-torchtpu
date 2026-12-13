@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""MiniMax-H3 fused QK RMSNorm + RoPE on TPU (minimax_h3_qk_norm_rope).
+"""MiniMax-H3 fused QK RMSNorm + RoPE on TPU (minimax_h3.kernels.qk_norm_rope).
 
 The kernel is checked against a float32 CPU reference of the CUDA fused
 kernel's numerics (RMSNorm in float32 rounded to bf16, then the half-split
@@ -22,8 +22,8 @@ from sglang.multimodal_gen.runtime.layers.rotary_embedding import RotaryEmbeddin
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.utils import is_in_ci
-from sglang_tpu.multimodal_gen import minimax_h3_qk_norm_rope as qk_rope
 from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
 
 register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -145,8 +145,6 @@ class TestMiniMaxH3QkNormRopeTpu(unittest.TestCase):
 
     def test_compiled_matches_eager(self):
         # The DiT blocks call the op inside torch.compile.
-        import torch_tpu._internal.compile  # noqa: F401
-
         q_norm, k_norm = _norms("tpu")
         q, k, cache, pos = _inputs(37, 56, 56, "tpu")
         original = Mock(side_effect=AssertionError("fell back to the unfused path"))
@@ -198,7 +196,7 @@ class TestMiniMaxH3QkNormRopeTpu(unittest.TestCase):
             with (
                 patch("sglang_tpu.patches._register_aten_fallbacks"),
                 patch("sglang_tpu.multimodal_gen.rope.install"),
-                patch("sglang_tpu.multimodal_gen.minimax_h3.install"),
+                patch("sglang_tpu.multimodal_gen.minimax_h3.patches.install"),
                 patch.object(qk_rope, "install") as install,
             ):
                 worker.install_runtime_patches()

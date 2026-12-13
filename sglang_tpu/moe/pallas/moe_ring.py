@@ -7,13 +7,12 @@ Where it sits among the MoE paths (`--moe-runner-backend`):
     one kernel for the whole MoE block: routing, routed experts, shared expert
     and the cross-rank all-reduce (fused_moe_decode, moe_tp_decode).
   pallas_tpu (default), per fused-MoE call:
-    EP = 1 and the cost model below prefers it: this kernel;
+    the cost model below prefers it (EP = 1 or EP > 1): this kernel;
     otherwise: gmm_v2.
 
-At EP = 1 (every expert is on this rank, as a 1/TP slice of its width) a small
-batch touches many experts with only a few rows each, so the time goes to
-reading each touched expert's weights from HBM, not to the matmuls. gmm_v2
-reads them one tile at a time. This kernel:
+For a small token batch (each touched local expert gets only a few rows), the
+time goes to reading each touched expert's weights from HBM, not to the matmuls.
+gmm_v2 reads them one tile at a time. This kernel:
 
   * keeps `slots` expert-sized buffers in VMEM and always has the next
     `slots - 1` experts' weights being copied in while it computes the current
@@ -593,12 +592,24 @@ def _vmem_tiles(num_bytes: int) -> int:
 
 
 def _expected_experts_with_rows(
-    tokens: int, topk: int, num_experts: int
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    global_num_experts: int | None = None,
 ) -> list[float]:
-    """Expected number of experts routed c of the tokens, c = 0..tokens, when
-    every token picks topk distinct experts uniformly: what the trace-time
-    choice assumes, since the real routing is only known at run time."""
-    p = min(1.0, topk / num_experts)
+    """Expected number of local experts routed c of the tokens, c = 0..tokens,
+    under uniform routing: what the trace-time choice assumes, since the real
+    routing is only known at run time.
+
+    Args:
+      tokens: T, input token count.
+      topk: k, distinct experts picked per token across all EP ranks.
+      num_experts: local experts stored on this rank.
+      global_num_experts: total experts across all EP ranks. None means EP = 1
+        (every expert is local, so global_num_experts == num_experts).
+    """
+    total_experts = global_num_experts or num_experts
+    p = min(1.0, topk / total_experts)
     return [
         num_experts * math.comb(tokens, c) * p**c * (1.0 - p) ** (tokens - c)
         for c in range(tokens + 1)
@@ -658,7 +669,10 @@ def _ring_cycles(
     # loop an expert costs the longer of its copy and its row tiles; the first
     # expert's copy also pays the latency, less the prologue it overlaps.
     copy = weight_bytes / _HBM_BYTES_PER_CYCLE
-    first_copy = max(0.0, _HBM_TO_VMEM_LATENCY + copy - prologue)
+    experts_hit = sum(experts_with_rows[1:])
+    first_copy = min(1.0, experts_hit) * max(
+        0.0, _HBM_TO_VMEM_LATENCY + copy - prologue
+    )
     # One row tile through one expert, by tile size: (cycles, plus per row
     # block of the tile, plus per VMEM tile of the expert's weights). The row
     # blocks are the gather and the add into the accumulator; a weight tile is
@@ -694,25 +708,36 @@ def _ring_cycles(
 
 
 def _gmm_cycles(
-    experts_hit: float, tokens: int, topk: int, num_experts: int, hidden: int, n: int
+    experts_hit: float,
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    global_num_experts: int | None = None,
 ) -> float:
-    """Cycles of the gmm_v2 path for one call that hits experts_hit experts.
+    """Cycles of the gmm_v2 path for one call that hits experts_hit local experts.
 
-    gmm_v2 runs two kernels (gate/up, then down). Each scans all the experts'
-    groups, then runs one step per (expert, row tile). The cycle counts were
-    read from their compiled schedules the same way as in _ring_cycles.
+    gmm_v2 runs two kernels (gate/up, then down). Each scans all the local
+    experts' groups, then runs one step per (expert, row tile) over this rank's
+    owned rows. The cycle counts were read from their compiled schedules the
+    same way as in _ring_cycles.
     """
+    total_experts = global_num_experts or num_experts
     pairs = tokens * topk
-    # gmm_v2's row tile: the pairs rounded up to a power of two, 16 to 128 rows.
+    owned_pairs = pairs * num_experts / total_experts
+    # gmm_v2's row tile: x_sorted's leading dim (pairs) rounded up to a power
+    # of two, 16 to 128 rows. Only owned_pairs rows belong to this rank's
+    # experts, so gmm_v2 visits ceil(owned_pairs / tile_rows) row tiles.
     tile_rows = min(128, max(16, 1 << (pairs - 1).bit_length()))
-    tiles = pl.cdiv(pairs, tile_rows)
-    steps = experts_hit + tiles - 1
-    # XLA around the two kernels sorts the pairs' rows and adds the results
-    # back: 3387 cycles, plus 3.27 per VMEM tile of the sorted rows (bf16
-    # [pairs, H]): 2 to gather them and 1.1 to combine the output. From 512
-    # pairs XLA gathers in loops whose trip counts depend on the data; 13.4 per
-    # tile is their static count and the roughest number here.
-    sorted_row_tiles = _vmem_tiles(2 * pairs * hidden)
+    tiles = max(1, math.ceil(owned_pairs / tile_rows))
+    steps = experts_hit + tiles - 1 if experts_hit > 0 else 0.0
+    # XLA / SparseCore around the two kernels gathers the owned rows and adds
+    # the results back: 3387 cycles, plus 3.27 per VMEM tile of the sorted rows
+    # (bf16 [owned_pairs, H]): 2 to gather them and 1.1 to combine the output.
+    # From 512 pairs XLA gathers in loops whose trip counts depend on the data;
+    # 13.4 per tile is their static count and the roughest number here.
+    sorted_row_tiles = _vmem_tiles(2 * math.ceil(owned_pairs) * hidden)
     total = 3387 + (3.27 if pairs < 512 else 13.4) * sorted_row_tiles
     # dma.general, which moves the row tiles, in XLA's DMA model.
     strided_latency, strided_bytes_per_cycle = 2796, 343
@@ -767,11 +792,16 @@ def _gmm_cycles(
 
 
 def ring_cost_cycles(
-    tokens: int, topk: int, num_experts: int, hidden: int, n: int
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    global_num_experts: int | None = None,
 ) -> float:
     """Modelled cycles of one moe_ring call under uniform routing."""
     return _ring_cycles(
-        _expected_experts_with_rows(tokens, topk, num_experts),
+        _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts),
         tokens,
         topk,
         num_experts,
@@ -781,18 +811,38 @@ def ring_cost_cycles(
 
 
 def gmm_cost_cycles(
-    tokens: int, topk: int, num_experts: int, hidden: int, n: int
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    global_num_experts: int | None = None,
 ) -> float:
     """Modelled cycles of the gmm_v2 path for the same call under uniform routing."""
-    missed = _expected_experts_with_rows(tokens, topk, num_experts)[0]
-    return _gmm_cycles(num_experts - missed, tokens, topk, num_experts, hidden, n)
-
-
-def prefers_ring(tokens: int, topk: int, num_experts: int, hidden: int, n: int) -> bool:
-    """Whether the model puts this call's moe_ring cycles under its gmm_v2 cycles."""
-    return ring_cost_cycles(tokens, topk, num_experts, hidden, n) < gmm_cost_cycles(
-        tokens, topk, num_experts, hidden, n
+    ewr = _expected_experts_with_rows(tokens, topk, num_experts, global_num_experts)
+    return _gmm_cycles(
+        num_experts - ewr[0],
+        tokens,
+        topk,
+        num_experts,
+        hidden,
+        n,
+        global_num_experts,
     )
+
+
+def prefers_ring(
+    tokens: int,
+    topk: int,
+    num_experts: int,
+    hidden: int,
+    n: int,
+    global_num_experts: int | None = None,
+) -> bool:
+    """Whether the model puts this call's moe_ring cycles under its gmm_v2 cycles."""
+    return ring_cost_cycles(
+        tokens, topk, num_experts, hidden, n, global_num_experts
+    ) < gmm_cost_cycles(tokens, topk, num_experts, hidden, n, global_num_experts)
 
 
 def maybe_moe_ring(
@@ -808,22 +858,26 @@ def maybe_moe_ring(
     *,
     activation_name: str,
     no_combine: bool,
-    use_group_offset: bool,
+    expert_group_offset: int | jax.Array = 0,
+    global_num_experts: int = 0,
     w_quant_bits: int,
 ) -> jax.Array | None:
     """The ring kernel's output for a fused-MoE call it covers, else None.
 
-    Covers bf16 tokens with every expert local, unbiased FP8 experts with
-    per-channel scales and the clamped SiLU, where the kernel fits VMEM
-    (fit_moe_ring) and the cost model puts it under gmm_v2 (prefers_ring)."""
+    Covers bf16 tokens, unbiased FP8 experts with per-channel scales and the
+    clamped SiLU, where the kernel fits VMEM (fit_moe_ring) and the cost model
+    puts it under gmm_v2 (prefers_ring). Under expert parallelism,
+    expert_group_offset is this rank's first global expert id (an int or a
+    traced scalar): pairs routed to other ranks' experts contribute nothing
+    here, and the caller's reduction over the EP group sums the ranks."""
     if not activation_name.startswith("silu_and_mul_clamp:"):
         return None
     clamp_limit = float(activation_name.split(":", 1)[1])
     tokens, hidden = hidden_states.shape
     num_experts, w1_k, two_n = w1.shape
+    total_experts = global_num_experts or num_experts
     if (
         no_combine
-        or use_group_offset
         or w_quant_bits
         or w1_bias is not None
         or w2_bias is not None
@@ -837,12 +891,19 @@ def maybe_moe_ring(
         or w1_scale.shape != (num_experts, 1, 1, two_n)
         or w2_scale.shape != (num_experts, 1, 1, hidden)
         or not fit_moe_ring(tokens, hidden, two_n)
-        or not prefers_ring(tokens, topk_ids.shape[1], num_experts, hidden, two_n // 2)
+        or not prefers_ring(
+            tokens,
+            topk_ids.shape[1],
+            num_experts,
+            hidden,
+            two_n // 2,
+            global_num_experts=total_experts,
+        )
     ):
         return None
     return moe_ring(
         hidden_states,
-        topk_ids,
+        topk_ids.astype(jnp.int32) - expert_group_offset,
         topk_weights,
         w1,
         w1_scale,

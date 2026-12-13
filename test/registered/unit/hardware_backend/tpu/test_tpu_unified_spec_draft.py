@@ -774,7 +774,7 @@ class TestDraftSwaSidecarAndFence(unittest.TestCase):
                     prev_prefix_len=prev_len,
                 )
             )
-            cache.components[ComponentType.SWA]._demote_stale_windows(
+            cache.components[ComponentType.SWA].demote_stale_windows(
                 last_node=cache.tree_core.node_by_id(res.last_device_node)
             )
             return full_idx

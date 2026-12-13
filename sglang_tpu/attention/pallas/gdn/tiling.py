@@ -23,6 +23,8 @@ from jax.experimental import pallas as pl
 from sglang_tpu.attention.pallas.gdn import config
 
 GDNConfig = config.GDNConfig
+# Default TPU sublane count (8 on TPU v6e/v7x) for callers that omit num_sublanes.
+_DEFAULT_NUM_SUBLANES = 8
 
 
 def decode_tile_target(
@@ -154,6 +156,7 @@ def get_vmem_estimate_bytes(
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     state_out_buffers: int = 2,
+    num_sublanes: int = _DEFAULT_NUM_SUBLANES,
 ) -> int:
     """Estimates total on-chip VMEM footprint in bytes for a GDN tile."""
     aligned_d_k = align_to(d_k, num_lanes)
@@ -201,7 +204,7 @@ def get_vmem_estimate_bytes(
                 + 3 * chunk_sz * (aligned_d_v + aligned_d_k)
                 + kda_decay_elems
             )
-            + 8 * 8 * num_lanes
+            + num_sublanes * num_sublanes * num_lanes
         )
         * carry_scratch_bytes
     )
@@ -224,6 +227,7 @@ def calculate_decode_tile_size(
     window_size: int = 1,
     tile_sizes: tuple[int, ...] = GDNConfig.DECODE_TILE_SIZES,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    num_sublanes: int = _DEFAULT_NUM_SUBLANES,
 ) -> int:
     """Largest decode tile whose VMEM estimate fits the limit.
 
@@ -276,6 +280,7 @@ def calculate_decode_tile_size(
             is_decode=True,
             window_size=window_size,
             attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return cand
@@ -297,6 +302,7 @@ def calculate_decode_state_out_buffers(
     kernel_size: int = 4,
     window_size: int = 1,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
+    num_sublanes: int = _DEFAULT_NUM_SUBLANES,
 ) -> int:
     """2, or 1 when double-buffered state output windows do not fit the limit.
 
@@ -321,6 +327,7 @@ def calculate_decode_state_out_buffers(
             window_size=window_size,
             attention_mode=attention_mode,
             state_out_buffers=buffers,
+            num_sublanes=num_sublanes,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return buffers
@@ -342,6 +349,7 @@ def calculate_mixed_tile_size(
     tile_sizes: tuple[int, ...] = GDNConfig.MIXED_TILE_SIZES,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     max_tile_size: int | None = None,
+    num_sublanes: int = _DEFAULT_NUM_SUBLANES,
 ) -> int:
     """Largest prefill chunk whose VMEM estimate fits the limit.
 
@@ -375,10 +383,17 @@ def calculate_mixed_tile_size(
 
     # Keep the prefill chunk fixed at the largest candidate (up to 128 tokens,
     # or max_tile_size when radix caching is active) and shrink only for VMEM.
+    # In KDA, once n_v >= HEADS_PER_GROUP fills a full sublane group,
+    # MAX_KDA_FULL_GROUP_CHUNK saturates the intra-chunk pipeline while C=128
+    # doubles per-token off-diagonal work.
+    is_kda_full_group = (
+        attention_mode == config.AttentionMode.KDA and n_v >= GDNConfig.HEADS_PER_GROUP
+    )
     prefill_candidates = [
         c
         for c in tile_sizes
-        if max_tile_size is None or max_tile_size <= 0 or c <= max_tile_size
+        if (max_tile_size is None or max_tile_size <= 0 or c <= max_tile_size)
+        and (not is_kda_full_group or c <= GDNConfig.MAX_KDA_FULL_GROUP_CHUNK)
     ]
     if not prefill_candidates:
         prefill_candidates = [tile_sizes[-1]]
@@ -398,11 +413,33 @@ def calculate_mixed_tile_size(
             conv_state_dim_size=conv_state_dim_size,
             is_decode=False,
             attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
         )
         if vmem_est <= vmem_capacity_limit_bytes:
             return candidate
 
     return mixed_tile_size
+
+
+def clip_mixed_tile_size(
+    mixed_tile_size: int,
+    batch_size: int,
+    *,
+    align: int | None = None,
+) -> int:
+    """Clips `mixed_tile_size` to `batch_size`, preserving solver divisibility.
+
+    When `align` is given and divides the clipped size (for example, SGLang's
+    16-aligned `padded_batch_size`, which is divisible by every power-of-two
+    `GDNConfig.triangular_block_size` <= 16), keeps the clipped size so short
+    prefills remain single-tile. Otherwise rounds down to a power of two so
+    `GDNConfig.triangular_block_size` divides the chunk even for small
+    non-power-of-two token buckets or explicit tile overrides.
+    """
+    clipped = max(1, min(mixed_tile_size, batch_size))
+    if align is not None and align > 0 and clipped % align == 0:
+        return clipped
+    return 1 << (clipped.bit_length() - 1)
 
 
 def get_tile_sizes(
@@ -425,6 +462,7 @@ def get_tile_sizes(
     mixed_tile_size: int | None = None,
     attention_mode: config.AttentionMode = config.AttentionMode.GDN,
     max_mixed_tile_size: int | None = None,
+    num_sublanes: int = _DEFAULT_NUM_SUBLANES,
 ) -> tuple[int, int]:
     """Derives decode and mixed tile sizes within each kernel's VMEM limit.
 
@@ -474,6 +512,7 @@ def get_tile_sizes(
             kernel_size=kernel_size,
             window_size=window_size,
             attention_mode=attention_mode,
+            num_sublanes=num_sublanes,
         )
         decode_tile_size = min(decode_tile_target(active_num_seqs, n_v), vmem_fit)
 
@@ -495,9 +534,15 @@ def get_tile_sizes(
             kernel_size=kernel_size,
             attention_mode=attention_mode,
             max_tile_size=max_mixed_tile_size,
+            num_sublanes=num_sublanes,
         )
 
-    # Guarantee strictly positive tile sizes (>= 1) for Pallas grid compilation.
+    # Guarantee strictly positive tile sizes (>= 1) for Pallas grid compilation,
+    # keeping mixed_tile_size divisible by every triangular_block_size (<= 16).
     decode_tile_size = max(1, min(decode_tile_size, padded_batch_size))
-    mixed_tile_size = max(1, min(mixed_tile_size, padded_batch_size))
+    mixed_tile_size = clip_mixed_tile_size(
+        mixed_tile_size,
+        padded_batch_size,
+        align=GDNConfig.MAX_TRIANGULAR_BLOCK_SIZE,
+    )
     return decode_tile_size, mixed_tile_size

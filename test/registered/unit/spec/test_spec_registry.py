@@ -4,6 +4,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from parameterized import parameterized
+
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import handle_speculative_decoding
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
@@ -32,6 +34,21 @@ class _RegistryIsolated(CustomTestCase):
 
 
 class TestFromString(_RegistryIsolated):
+    @parameterized.expand(
+        [
+            (None, True, True),
+            ("DFLASH", True, True),
+            ("DSPARK", True, True),
+            ("EAGLE", True, False),
+            ("EAGLE3", True, False),
+            ("FROZEN_KV_MTP", False, False),
+        ]
+    )
+    def test_builtin_host_cache_capabilities(self, name, decode_radix, hicache_dcp):
+        algo = SpeculativeAlgorithm.from_string(name)
+        self.assertEqual(algo.supports_pd_decode_radix_cache(None), decode_radix)
+        self.assertEqual(algo.supports_hicache_dcp(None), hicache_dcp)
+
     def test_none_input_returns_none_member(self):
         self.assertIs(SpeculativeAlgorithm.from_string(None), SpeculativeAlgorithm.NONE)
 
@@ -165,6 +182,10 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
         self.assertEqual(self.algo.is_some(), not self.algo.is_none())
         self.assertEqual(SpeculativeAlgorithm.EAGLE.is_some(), self.algo.is_some())
 
+    def test_host_cache_capabilities_default_off(self):
+        self.assertFalse(self.algo.supports_pd_decode_radix_cache(None))
+        self.assertFalse(self.algo.supports_hicache_dcp(None))
+
     def test_tpu_direct_compile_defaults_off(self):
         self.assertFalse(self.algo.supports_tpu_direct_compile())
 
@@ -202,8 +223,32 @@ class TestCustomSpecAlgoInterface(_RegistryIsolated):
 
 
 class TestServerArgsHook(_RegistryIsolated):
-    def test_handle_speculative_decoding_invokes_custom_handle_server_args(self):
+    @parameterized.expand(["NONE", "UNKNOWN"])
+    def test_decode_radix_gate_reports_incompatible_algorithm(self, name):
+        server_args = SimpleNamespace(
+            disaggregation_mode="decode",
+            disaggregation_decode_enable_radix_cache=True,
+            speculative_draft_model_path=None,
+            speculative_draft_model_revision=None,
+            speculative_moe_runner_backend=None,
+            moe_runner_backend="auto",
+            speculative_algorithm=name,
+            decrypted_draft_config_file=None,
+            trust_remote_code=False,
+        )
+        with self.assertRaisesRegex(
+            ValueError, "incompatible with speculative decoding"
+        ):
+            handle_speculative_decoding(server_args)
+
+    @parameterized.expand([("null", False), ("decode", True)])
+    def test_handle_speculative_decoding_invokes_custom_handle_server_args(
+        self, mode, decode_cache
+    ):
         class CustomHandleServerArgs(CustomSpecAlgo):
+            def supports_pd_decode_radix_cache(self, cfg):
+                return cfg.enable_hierarchical_cache
+
             def handle_server_args(self, server_args):
                 server_args.custom_spec_handle_seen = self.name
                 server_args.speculative_num_draft_tokens = 7
@@ -215,8 +260,9 @@ class TestServerArgsHook(_RegistryIsolated):
             return MagicMock
 
         server_args = SimpleNamespace(
-            disaggregation_mode="null",
-            disaggregation_decode_enable_radix_cache=False,
+            disaggregation_mode=mode,
+            disaggregation_decode_enable_radix_cache=decode_cache,
+            enable_hierarchical_cache=decode_cache,
             speculative_draft_model_path=None,
             speculative_draft_model_revision=None,
             speculative_moe_runner_backend=None,

@@ -6,15 +6,18 @@ features arrive inline (the tokenizer's fallback). After the scheduler broadcast
 every rank must hold SHM handles for the first request
 and inline tensors for the fallback. After ``_finalize_shm_features`` every rank
 must see the exact pixels while every segment is unlinked. Also exercise empty
-polls, entirely inline inputs, and a remote node that cannot allocate SHM.
+polls, entirely inline inputs, tensors split across the parallel stream groups,
+small batches packed into one call, and a remote node that cannot allocate SHM.
 """
 
+import concurrent.futures
 import datetime
 import errno
 import mmap
 import os
 import pickle
 import sys
+import threading
 import unittest
 from array import array
 from contextlib import ExitStack
@@ -157,7 +160,15 @@ def _exercise_receiver(rank, receiver):
         "ALLOCATIONGRANULARITY",
         max(mmap.ALLOCATIONGRANULARITY, 65536),
     ):
-        _check_packed_batch(rank, receiver)
+        _check_packed_batch(rank, receiver, streamed=False)
+
+    # Tiny stream pieces put every stream group to work and split tensors across
+    # streams, as large images and videos do at the default piece size.
+    with patch.object(node_fanout, "_MIN_STREAM_BYTES", 1):
+        _check_mixed_requests(rank, receiver, 60)
+        _check_packed_batch(rank, receiver, streamed=True)
+        _check_failure(rank, receiver, "allocation")
+        _check_mixed_requests(rank, receiver, 70)
 
     # No SHM on any node: this must not enter a materialization collective.
     # This tensor is large enough to use broadcast_pyobj's separate buffer path.
@@ -190,7 +201,11 @@ def _exercise_receiver(rank, receiver):
 def _check_failure(rank, receiver, fault):
     reqs = None
     if rank == 0:
-        req = _request(f"failed-{fault}", [torch.ones(8, dtype=torch.uint8)])
+        # Two SHM tensors: packed in one call at the default stream size.
+        req = _request(
+            f"failed-{fault}",
+            [torch.ones(8, dtype=torch.uint8), torch.ones(5, dtype=torch.uint8)],
+        )
         wrap_shm_features(req, force=True)
         if fault == "source":
             req.mm_inputs.mm_items[0].feature.close_and_unlink()
@@ -281,7 +296,7 @@ def _check_mixed_requests(rank, receiver, base):
     _assert_unlinked(names)
 
 
-def _check_packed_batch(rank, receiver):
+def _check_packed_batch(rank, receiver, streamed):
     expected = _request(
         "packed",
         [
@@ -313,7 +328,17 @@ def _check_packed_batch(rank, receiver):
                 [BatchTokenizedEmbeddingReqInput(batch=[req, _request("text", None)])]
             )
         )
-    reqs = receiver._broadcast_reqs_across_ranks(reqs)
+    broadcast_streams = node_fanout.NodeFanoutBroadcaster._broadcast_streams
+    with patch.object(
+        node_fanout.NodeFanoutBroadcaster,
+        "_broadcast_streams",
+        autospec=True,
+        side_effect=broadcast_streams,
+    ) as spy:
+        reqs = receiver._broadcast_reqs_across_ranks(reqs)
+    # A small batch of several tensors goes in one packed call, not per tensor.
+    if rank % (WORLD // NNODES) == 0:
+        assert spy.called == streamed
     batch = reqs[0].batch
     assert [req.rid for req in batch] == ["packed", "text"]
     names, offsets = [], []
@@ -526,6 +551,99 @@ class TestNodeFanoutBroadcast(unittest.TestCase):
                     shm.unlink()
                 except FileNotFoundError:
                     pass
+
+    def test_stream_split_covers_every_byte_in_order(self):
+        mib = 1 << 20
+        cases = (
+            [],
+            [0, 0],
+            [5],
+            [2 * mib],
+            [2 * mib + 1],
+            [3 * mib, 0, 7, 5 * mib + 3],
+            [mib // 3] * 40,
+            [64 * mib],
+        )
+        for sizes in cases:
+            with self.subTest(sizes=sizes):
+                streams = node_fanout._split_streams(sizes, 8)
+                self.assertLessEqual(len(streams), 8)
+                self.assertTrue(all(streams))
+                # Reading the streams in order walks every tensor's bytes in order.
+                runs = []
+                for index, start, end in (p for s in streams for p in s):
+                    self.assertLess(start, end)
+                    if runs and runs[-1][0] == index and runs[-1][2] == start:
+                        runs[-1] = (index, runs[-1][1], end)
+                    else:
+                        runs.append((index, start, end))
+                self.assertEqual(
+                    runs, [(i, 0, size) for i, size in enumerate(sizes) if size]
+                )
+                lengths = [sum(end - start for _, start, end in s) for s in streams]
+                if lengths:
+                    self.assertEqual(len(set(lengths[:-1])), min(1, len(lengths) - 1))
+                    self.assertLessEqual(lengths[-1], lengths[0])
+        self.assertEqual(len(node_fanout._split_streams([5], 8)), 1)
+        self.assertEqual(len(node_fanout._split_streams([3 * mib], 8)), 2)
+        self.assertEqual(len(node_fanout._split_streams([64 * mib], 8)), 8)
+
+    def test_failed_thread_start_never_runs_the_queued_stream(self):
+        # ThreadPoolExecutor.submit() queues stream 2 before its thread fails to
+        # start, so the caller gets no future for it. Stream 1 is mid-transfer:
+        # the error must surface only after stream 1 finishes, and stream 2 must
+        # never touch the caller's buffer, even once a worker picks it up.
+        entered, release = threading.Event(), threading.Event()
+        finished, starts = [], []
+        start_thread = threading.Thread.start
+        wait_for_running = node_fanout._StreamWorkers._wait_for_running
+
+        def start(thread):
+            starts.append(thread)
+            if len(starts) == 2:
+                # Fail only once stream 1 is inside its broadcast.
+                entered.wait(60)
+                raise RuntimeError("can't start new thread")
+            start_thread(thread)
+
+        def broadcast(tensor, src, group):
+            if group == "group-1":
+                entered.set()
+                release.wait(60)
+            finished.append(group)
+
+        def release_then_wait(workers):
+            # The cancellation is recorded: only now may stream 1 finish.
+            release.set()
+            wait_for_running(workers)
+
+        pool = concurrent.futures.ThreadPoolExecutor(2)
+        broadcaster = object.__new__(node_fanout.NodeFanoutBroadcaster)
+        broadcaster._src = 0
+        broadcaster._stream_groups = ["group-0", "group-1", "group-2"]
+        broadcaster._stream_pool = pool
+        try:
+            with (
+                patch.object(node_fanout.dist, "broadcast", side_effect=broadcast),
+                patch.object(
+                    node_fanout._StreamWorkers, "_wait_for_running", release_then_wait
+                ),
+            ):
+                with (
+                    patch.object(threading.Thread, "start", start),
+                    self.assertRaisesRegex(RuntimeError, "can't start new thread"),
+                ):
+                    broadcaster._broadcast_streams(
+                        [[(0, 0, 1)], [(0, 1, 2)], [(0, 2, 3)]],
+                        lambda index, start, end: torch.zeros(end - start),
+                    )
+                self.assertEqual(finished, ["group-1"])
+                # Drain the queue, stream 2 included, while broadcasts are observed.
+                pool.shutdown(wait=True)
+            self.assertEqual(finished, ["group-1"])
+        finally:
+            release.set()
+            pool.shutdown(wait=True)
 
     def test_pixels_reach_every_rank_through_node_shm(self):
         with TemporaryDirectory() as directory:

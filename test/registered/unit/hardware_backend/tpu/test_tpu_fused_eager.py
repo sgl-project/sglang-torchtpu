@@ -67,14 +67,14 @@ class TestFusedEagerOps(unittest.TestCase):
                 self.assertTrue(torch.equal(got.cpu(), want), rows)
 
     def test_no_region_while_tracing_or_already_deferring(self):
-        from torch_tpu._internal import execution_mode
+        import torch_tpu  # noqa: F401
 
         with patch("torch.compiler.is_compiling", return_value=True):
             with fused_eager_ops() as fused:
                 self.assertFalse(fused)
         with fused_eager_ops(enabled=False) as fused:
             self.assertFalse(fused)
-        with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_AND_FUSE):
+        with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_AND_FUSE):
             with fused_eager_ops() as fused:
                 self.assertFalse(fused)
         # Host tensors are skipped.

@@ -40,6 +40,7 @@ from sglang_tpu.attention_pallas_rpa_dcp import (
     merge_lse,
     sink_fold,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -134,6 +135,7 @@ def _run_cp_merge(partial_outs, partial_lses):
             group,
             group.world_size,
             _rank_tensor(group.rank_in_group),
+            rs_dtype=torch.float32,
         ),
     )
 
@@ -231,6 +233,62 @@ class TestCpLseAgOutRsMha(CustomTestCase):
             self.assertFalse(torch.isnan(out).any())
             torch.testing.assert_close(
                 out, ref_out[:, head_slice], atol=1e-5, rtol=1e-5
+            )
+
+    def test_rs_dtype_env_defaults_to_bfloat16_and_supports_override(self):
+        cp, num_tokens, num_keys = 4, 5, 31
+        scores, values = _random_problem(
+            num_tokens, cp * self.HEADS_PER_RANK, num_keys, self.HEAD_DIM, seed=19
+        )
+        key_rank = torch.arange(num_keys) % cp
+        partial_outs, partial_lses = [], []
+        for rank in range(cp):
+            owned = (key_rank == rank).view(1, 1, num_keys).expand_as(scores)
+            out_r, lse_r = _softmax_over(scores, values, owned)
+            partial_outs.append(out_r.to(torch.bfloat16))
+            partial_lses.append(lse_r)
+        ref_out, ref_lse = _softmax_over(scores, values, torch.ones_like(scores).bool())
+        for env_val, want_dtype, tol in (
+            ("bf16", torch.bfloat16, 2e-2),
+            ("fp32", torch.float32, 2e-2),
+        ):
+            with (
+                self.subTest(env_val=env_val),
+                tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override(env_val),
+            ):
+                results = _simulate_group(
+                    cp,
+                    lambda group: cp_lse_ag_out_rs(
+                        partial_outs[group.rank_in_group].clone(),
+                        partial_lses[group.rank_in_group].clone(),
+                        group,
+                        group.world_size,
+                        _rank_tensor(group.rank_in_group),
+                    ),
+                )
+                for rank in range(cp):
+                    head_slice = slice(
+                        rank * self.HEADS_PER_RANK, (rank + 1) * self.HEADS_PER_RANK
+                    )
+                    out, lse = results[rank]
+                    self.assertEqual(out.dtype, want_dtype)
+                    self.assertFalse(torch.isnan(out).any())
+                    torch.testing.assert_close(
+                        out.float(), ref_out[:, head_slice], atol=tol, rtol=tol
+                    )
+                    torch.testing.assert_close(
+                        lse, ref_lse[:, head_slice], atol=1e-5, rtol=1e-5
+                    )
+        with (
+            tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("int8"),
+            self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE"),
+        ):
+            cp_lse_ag_out_rs(
+                partial_outs[0],
+                partial_lses[0],
+                _FakeDcpGroup(cp, 0, None, []),
+                cp,
+                _rank_tensor(0),
             )
 
     def test_single_rank_group_is_a_passthrough(self):
@@ -459,6 +517,7 @@ class TestAllHeadsLocal(CustomTestCase):
                             group.world_size,
                             _rank_tensor(group.rank_in_group),
                             scatter_heads=False,
+                            rs_dtype=torch.float32,
                         ),
                     )
                     for out, lse in results:
@@ -530,7 +589,8 @@ class TestAllHeadsLocal(CustomTestCase):
                     None, self.HEADS,
                 )  # fmt: skip
 
-        results = _simulate_group(cp, run)
+        with tpu_envs.SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE.override("fp32"):
+            results = _simulate_group(cp, run)
         # The kernel ran on the rank's own heads, never on cp * heads.
         self.assertEqual(set(seen), {q.shape})
         return results

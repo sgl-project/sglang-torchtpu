@@ -1,4 +1,4 @@
-"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3_ulysses_overlap).
+"""MiniMax-H3 Ulysses head-group pipeline on TPU (minimax_h3.ulysses_overlap).
 
 The pipeline is meant to change only the schedule and data movement of the
 attention core, so its kernels are checked bit for bit against the paths they
@@ -23,10 +23,10 @@ from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3_qk_norm_rope as qk_rope
-from sglang_tpu.multimodal_gen import minimax_h3_ulysses_overlap as overlap
-from sglang_tpu.multimodal_gen import minimax_h3_ulysses_pack as pack
 from sglang_tpu.multimodal_gen import tpu_splash_attn, worker
+from sglang_tpu.multimodal_gen.minimax_h3 import ulysses_overlap as overlap
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import qk_norm_rope as qk_rope
+from sglang_tpu.multimodal_gen.minimax_h3.kernels import ulysses_pack as pack
 
 register_tpu_ci(est_time=90, suite="stage-a-test-tpu-unit", chips=1)
 
@@ -38,9 +38,12 @@ FLAGS_ON = " ".join(overlap.LIBTPU_FLAGS)
 def _skip_unless_tpu7x(test):
     if importlib.util.find_spec("torch_tpu") is None:
         test.skipTest("torch_tpu not available")
-    from torch_tpu._internal.utils.hardware import get_tpu_device_name
+    import torch_tpu  # noqa: F401
 
-    chip = get_tpu_device_name()
+    try:
+        chip = torch.tpu.get_device_properties().name
+    except RuntimeError as e:
+        test.skipTest(f"No recognized TPU attached: {e}")
     if "7" not in chip:
         test.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
 

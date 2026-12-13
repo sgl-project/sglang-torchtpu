@@ -611,7 +611,8 @@ def supported_engine():
                 attn_dp_size=1,
                 page_size=64,
             ),
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            spec_algorithm=SimpleNamespace(name="NONE", is_none=lambda: True),
+            draft_worker=None,
             tree_cache=_tree_cache(),
             model_config=SimpleNamespace(
                 is_hybrid_swa=False, is_hybrid_swa_compress=False
@@ -626,6 +627,7 @@ def supported_engine():
         disagg=SimpleNamespace(
             disaggregation_decode_enable_radix_cache=True,
             optimistic_prefill_attempts=0,
+            disaggregation_decode_host_receive_threshold=1,
         ),
         device=SimpleNamespace(sleep_on_idle=False),
         parallel=SimpleNamespace(attn_cp_size=1),

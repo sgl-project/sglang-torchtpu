@@ -672,12 +672,6 @@ def launch_context(server_cls, cores=(None, None)):
                 host="::", port=30000, warmups=None, api_key=None
             ),
         ),
-        # No GC warning, no `--warmups`.
-        patch.object(
-            server_module,
-            "get_observability",
-            return_value=SimpleNamespace(gc_warning_threshold_secs=0.0),
-        ),
         patch.object(
             server_module,
             "get_disagg",
@@ -1121,6 +1115,62 @@ class TestRustServerExtension(CustomTestCase):
             abort, req
         )
         scheduler.output_streamer.release_detokenize_state.assert_called_once_with(req)
+
+    def test_an_ext_goes_to_the_subclass_or_fails_the_request(self):
+        """An ``ext`` buffer is for an embedding package's ``_admit_ext``,
+        which gets its exact bytes, once the other buffers are attached, and
+        returns the request to admit; the base server fails the request rather
+        than serve it without one."""
+        import msgspec
+        import numpy as np
+
+        from sglang.srt.managers.io_struct import (
+            TokenizedGenerateReqInput,
+            msgpack_encode,
+        )
+        from sglang.srt.sampling.sampling_params import SamplingParams
+
+        header = msgpack_encode(
+            TokenizedGenerateReqInput(
+                rid="r1",
+                input_text="t",
+                input_ids=None,
+                input_embeds=None,
+                mm_inputs=None,
+                token_type_ids=None,
+                sampling_params=SamplingParams(),
+                return_logprob=False,
+                logprob_start_len=0,
+                top_logprobs_num=0,
+                token_ids_logprob=None,
+                stream=False,
+            )
+        )
+        ext = msgspec.msgpack.encode({"k": False})
+        buffers = {
+            "input_ids": np.array([1, 2], dtype=np.int64),
+            "ext": np.frombuffer(ext, dtype=np.uint8),
+        }
+
+        class ReadsExt(RustServer):
+            def _admit_ext(self, obj, ext):
+                self.seen = (obj, ext)
+                return sentinel.admitted
+
+        reader = ReadsExt(Mock(), http_port=0)
+        self.assertIs(reader._admit(header, buffers), sentinel.admitted)
+        obj, seen = reader.seen
+        self.assertEqual(seen, ext)
+        self.assertEqual(list(obj.input_ids), [1, 2])
+        reader.server.push_error.assert_not_called()
+
+        server = RustServer(Mock(), http_port=0)
+        message = "the request carries an ext buffer this server does not read"
+        with self.assertRaisesRegex(RuntimeError, message):
+            server._admit(header, buffers)
+        server.server.push_error.assert_called_once_with(
+            "r1", f"invalid request: {message}"
+        )
 
     def test_freeze_gc_skips_the_detokenizer_socket_in_rust_mode(self):
         """The scheduler freezes its own GC either way; only without the Rust

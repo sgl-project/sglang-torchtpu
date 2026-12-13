@@ -19,6 +19,7 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import functools
 import threading
 from typing import cast
 
@@ -26,6 +27,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 
+from sglang_tpu._logging import get_logger
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
@@ -52,6 +54,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
     shard_push_tables_in_rows,
     shard_token_gather,
     shard_transport_tables_in_blocks,
+    smem_budget,
     token_gather_window_rows,
     weight_form,
     weight_format_of_dtype,
@@ -59,7 +62,9 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
 from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     build_combine_kernel,
     build_fused_ep_moe_kernel,
+    combine_prefetch_bytes,
     combine_step_tokens,
+    combine_tables_fit,
     rowquant_fp8,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.preprocessing import PreprocessTopology
@@ -73,6 +78,8 @@ from sglang_tpu.moe.pallas.fused_moe_v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+
+logger = get_logger(__name__)
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror the `scoring_func` branches in python/sglang/srt/layers/moe/topk.py.
@@ -117,7 +124,7 @@ _ONEHOT_SCALE_MAX_CELLS = 1 << 19
 
 
 def _lookup_row_scales(arrival_scales, scl, shift):
-    """``arrival_scales[scl >> shift, scl & (tile_m - 1)]``, bit for bit.
+    """``arrival_scales[scl >> shift, scl & (scale_lanes - 1)]``, bit for bit.
 
     For small mirrors the gather lowers to slow scalar reads, so the row is
     picked by a one-hot matmul instead. An f32 matmul would spread one NaN of
@@ -127,12 +134,12 @@ def _lookup_row_scales(arrival_scales, scl, shift):
     picks it exactly at HIGHEST precision, and the lane is selected in
     integers. NaN payloads, infinities, -0.0 and denormals come back intact.
     """
-    sublanes, tile_m = arrival_scales.shape
+    scale_rows, scale_lanes = arrival_scales.shape
     sub = jnp.right_shift(scl, shift)
-    lane = scl & (tile_m - 1)
+    lane = scl & (scale_lanes - 1)
     if (
         arrival_scales.dtype != jnp.float32
-        or scl.size * sublanes > _ONEHOT_SCALE_MAX_CELLS
+        or scl.size * scale_rows > _ONEHOT_SCALE_MAX_CELLS
     ):
         return arrival_scales[sub, lane]
     shape = scl.shape
@@ -141,14 +148,27 @@ def _lookup_row_scales(arrival_scales, scl, shift):
     halves = jnp.concatenate(
         [(raw >> 16).astype(jnp.float32), (raw & 0xFFFF).astype(jnp.float32)], axis=1
     )
-    hit = (sub[:, None] == jnp.arange(sublanes, dtype=sub.dtype)[None]).astype(
+    hit = (sub[:, None] == jnp.arange(scale_rows, dtype=sub.dtype)[None]).astype(
         jnp.float32
     )
     picked = jnp.dot(hit, halves, precision=lax.Precision.HIGHEST).astype(jnp.uint32)
-    word = (picked[:, :tile_m] << 16) | picked[:, tile_m:]
-    keep = lane[:, None] == jnp.arange(tile_m, dtype=lane.dtype)[None]
+    word = (picked[:, :scale_lanes] << 16) | picked[:, scale_lanes:]
+    keep = lane[:, None] == jnp.arange(scale_lanes, dtype=lane.dtype)[None]
     word = jnp.sum(jnp.where(keep, word, jnp.uint32(0)), axis=1, dtype=jnp.uint32)
     return lax.bitcast_convert_type(word, jnp.float32).reshape(shape)
+
+
+# The standard logging.Logger has no info_once; log each shape once.
+@functools.lru_cache(maxsize=None)
+def _log_combine_over_smem(t_local, topk):
+    logger.info(
+        "fused EP MoE v2: the combine tables for t_local=%d, topk=%d take %d "
+        "bytes, over the %d-byte SMEM budget; using the XLA combine",
+        t_local,
+        topk,
+        combine_prefetch_bytes(t_local, topk),
+        smem_budget(),
+    )
 
 
 def _combine_arrivals(
@@ -164,17 +184,22 @@ def _combine_arrivals(
     Two tables index two different objects, so each owns its own clamp.
     `pos` is the arrival ROW: a row of `arrivals`, and on the kernel path
     below it is a DMA address. `mirror_pos` is a position in the wire's scale
-    mirror, which is [sublanes, tile_m] because a transport can only address
+    mirror, sublane * tile_m + offset, because a transport can only address
     the mirror a sublane at a time and a sublane holds tile_m f32 whatever is
     written in it -- so a whole source TILE's scales are one sublane and the
-    mirror position is NOT the arrival row.
+    mirror position is NOT the arrival row. The position is flat, so it reads
+    the same f32 however the mirror's rows are grouped: above a lane block the
+    kernel stores and returns a sublane as several rows of 128 lanes
+    (host.mirror_rows_per_tile), and the shape here is whatever it returned.
 
-    Where the kernel path applies (kernel.combine_step_tokens) the row gather
-    and the weighted sum are one Mosaic call: XLA answers `arrivals[rows]`
-    with a SparseCore gather whose output is in HBM at any size, so the rows
-    are written out and read straight back before the sum sees them.
-    Everywhere else the gather is not offloaded and there is no round trip to
-    remove, so the fused XLA epilogue below stays.
+    Where the kernel path applies (kernel.combine_step_tokens, and the pos
+    and coef tables fit SMEM: kernel.combine_tables_fit) the row gather and
+    the weighted sum are one Mosaic call: XLA answers `arrivals[rows]` with a
+    SparseCore gather whose output is in HBM at any size, so the rows are
+    written out and read straight back before the sum sees them. Below the
+    token threshold the gather is not offloaded and there is no round trip to
+    remove, so the fused XLA epilogue below stays; it also stays where the
+    tables would overflow SMEM.
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
@@ -182,17 +207,18 @@ def _combine_arrivals(
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
-    mirror_sublanes, tile_m = arrival_scales.shape
+    scale_rows, scale_lanes = arrival_scales.shape
     hidden = lane_blocks * lanes
     # A gather clamps an out-of-range index to the last one; a DMA does not,
     # and a sublane index clamped on its own would pair the last sublane with
     # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(tile_m, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
+    shift = pow2_shift(scale_lanes, "the mirror's lane count")
+    scl = jnp.minimum(mirror_pos, scale_rows * scale_lanes - 1)
     row_scales = _lookup_row_scales(arrival_scales, scl, shift)
     coef = row_scales * topk_weights.astype(jnp.float32)
-    if combine_step_tokens(t_local):
+    step_tokens = combine_step_tokens(t_local)
+    if step_tokens and combine_tables_fit(t_local, topk):
         combine = build_combine_kernel(
             t_local=t_local,
             topk=topk,
@@ -202,6 +228,8 @@ def _combine_arrivals(
             out_dtype=out_dtype,
         )
         return combine(arrivals, coef, rows)
+    if step_tokens:
+        _log_combine_over_smem(t_local, topk)
     rows_fp8 = arrivals[pos.T.reshape(-1)]  # f8 [K*t, lane blocks, 128]
     coef_k = coef.T.reshape(-1)  # k-major [K*t_local]
     terms = []
@@ -403,6 +431,7 @@ def fused_ep_moe_v2(
     rank=None,
     mesh_ep_ranks=None,
     sharded_plan=False,
+    agq_min_local_tokens=AGQ_MIN_LOCAL_TOKENS,
     scoring_fn="softmax",
     score_bias=None,
     hash_topk_ids=None,
@@ -434,6 +463,8 @@ def fused_ep_moe_v2(
     weights still come from gating. act_fn selects a fused activation.
     block must divide local routing pairs; ragged_stride must cover the
     no-drop bound. sharded_plan changes plan construction only.
+    agq_min_local_tokens sets the local token threshold for hoisting the
+    activation all-gather ahead of slab scatters (all_gather dispatch).
 
     token_replica_groups splits duplicate token rows within TP groups and
     restores their order afterward. mesh_ep_ranks maps mesh indices to EP
@@ -963,7 +994,7 @@ def fused_ep_moe_v2(
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
-        if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
+        if not use_split_sc and t_local >= agq_min_local_tokens:
             slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
         merged_scale_bits = None
         if use_split_sc:
@@ -1300,6 +1331,7 @@ def fused_ep_moe_v2(
         mesh_ep_ranks,
         token_layout,
         bool(sharded_plan),
+        int(agq_min_local_tokens),
         preprocess_topology if use_split_sc else None,
         x.dtype,
         w1.dtype,

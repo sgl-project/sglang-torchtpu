@@ -256,6 +256,11 @@ class UnifiedTreeCoreInterface(ABC):
         ...
 
     @abstractmethod
+    def needs_incremental_component_backup(self, node_id: NodeId) -> bool:
+        """Whether an auxiliary component has device data missing from host."""
+        ...
+
+    @abstractmethod
     def is_root(self, node_id: NodeId) -> bool:
         """Whether the node is the tree root."""
         ...
@@ -381,6 +386,22 @@ class UnifiedTreeCoreInterface(ABC):
     ) -> DecSwaLockOnlyResult:
         """Release one window's receipt without releasing peer components."""
         raise NotImplementedError("This tree core does not support independent windows")
+
+    def demote_stale_swa_windows(
+        self,
+        component_type: ComponentType,
+        last_node_id: NodeId,
+        exempt: Optional[tuple[int, int]] = None,
+    ) -> None:
+        """Move the stale windows of ``component_type`` on ``last_node_id``'s root
+        path (chunk boundaries, earlier turns, one abandoned output beside the
+        path) to its device LRU eviction end; a node overlapping the token span
+        ``exempt`` stays put. The backing of SGLANG_OPT_SWA_EVICT_STALE_WINDOWS_FIRST;
+        the registry routes that switch to a core declaring
+        ``TreeCoreFeature.SWA_STALE_WINDOW_DEMOTION``."""
+        raise NotImplementedError(
+            "This tree core does not support stale SWA window demotion"
+        )
 
     # ==== Device eviction (driven step-wise by the Controller's evict()) ====
 

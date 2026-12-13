@@ -4,8 +4,9 @@
 The Run:AI counterpart of ``ep_local_expert_reader``, which serves
 ``DefaultModelLoader``: the same model opt-in
 (``supports_tpu_ep_local_expert_reads``), expert range
-(``tpu_local_routed_expert_range``), tensor-name rule (``local_expert_id``) and
-``SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS`` switch. Tensor names come from the
+(``tpu_local_routed_expert_range``, or per layer under expert location metadata,
+``tpu_local_routed_experts_by_layer``), tensor-name rule (``local_expert_id``)
+and ``SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS`` switch. Tensor names come from the
 safetensors shard headers, read through Run:AI, so object-storage checkpoints
 take the same path. Run:AI is handed only the kept names, so the skipped byte
 ranges are never requested.
@@ -16,7 +17,9 @@ Hook header (AFTER ``get_model_loader``):
        ``ep_size`` times the bytes it needs.
   How: AFTER ``get_model_loader`` swaps in ``EPLocalRunaiModelStreamerLoader``
        for Run:AI loads. It filters the primary source by the model's EP-local
-       expert range and takes the stock stream when the model has none.
+       expert range (per layer under expert location metadata, for a model
+       loader that names its layers) and takes the stock stream when the model
+       has none.
   Upstream PR or issue: not filed (plugin-only loader).
   Remove when: upstream ``RunaiModelStreamerLoader`` takes a per-source expert
        range like ``DefaultModelLoader.Source.local_expert_range``.
@@ -25,7 +28,7 @@ Hook header (AFTER ``get_model_loader``):
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 
 import msgspec
 import torch
@@ -38,7 +41,9 @@ from sglang.srt.model_loader.weight_utils import (
 from sglang_tpu._logging import get_logger
 from sglang_tpu.ep_local_expert_reader import (
     local_expert_id,
+    routed_expert_key,
     tpu_local_routed_expert_range,
+    tpu_local_routed_experts_by_layer,
 )
 
 logger = get_logger(__name__)
@@ -56,11 +61,36 @@ class ExpertFetchPlan(msgspec.Struct, frozen=True):
 
 
 def plan_expert_fetch(
-    names: Iterable[str], expert_range: tuple[int, int] | None
+    names: Iterable[str],
+    expert_range: tuple[int, int] | None,
+    *,
+    layer_experts: Mapping[int, frozenset[int]] | None = None,
+    layer_of: Callable[[str], int | None] | None = None,
 ) -> ExpertFetchPlan:
-    """Skip the routed experts outside ``expert_range``; None skips nothing."""
-    kept, skipped, local = set(), set(), set()
+    """Skip the routed experts outside ``expert_range``; None skips nothing.
+
+    With ``layer_experts`` (layer id -> experts this rank stores) a routed-expert
+    tensor is kept only if its expert is in its own layer's set, the layer being
+    ``layer_of(prefix)``. A tensor whose layer is unknown is kept and not
+    counted as local. ``ValueError`` if a (layer, expert) pair of
+    ``layer_experts`` has no tensor among ``names``: the naming rule would
+    otherwise leave expert slots unloaded without notice.
+    """
+    kept, skipped, local, found = set(), set(), set(), set()
     for name in names:
+        if layer_experts is not None:
+            key = routed_expert_key(name)
+            layer = None if key is None else layer_of(key[0])
+            wanted = None if layer is None else layer_experts.get(layer)
+            if wanted is None:
+                kept.add(name)
+            elif key[1] in wanted:
+                kept.add(name)
+                local.add(name)
+                found.add((layer, key[1]))
+            else:
+                skipped.add(name)
+            continue
         eid = None if expert_range is None else local_expert_id(name, expert_range)
         if eid == -1:
             skipped.add(name)
@@ -68,9 +98,28 @@ def plan_expert_fetch(
         kept.add(name)
         if eid is not None:
             local.add(name)
+    if layer_experts is not None:
+        absent = sorted(
+            (layer, eid)
+            for layer, experts in layer_experts.items()
+            for eid in experts
+            if (layer, eid) not in found
+        )
+        if absent:
+            raise ValueError(
+                f"{len(absent)} (layer, expert) pairs this rank stores have no "
+                f"routed-expert tensor in the checkpoint, e.g. {absent[:3]}. "
+                "SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS=1 streams whole shards."
+            )
     return ExpertFetchPlan(
         kept=frozenset(kept), skipped=frozenset(skipped), local_experts=frozenset(local)
     )
+
+
+def _has_expert_location() -> bool:
+    from sglang.srt.eplb.expert_location import get_global_expert_location_metadata
+
+    return get_global_expert_location_metadata() is not None
 
 
 class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
@@ -79,21 +128,32 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
     # A subclass that reads some tensors outside the stream (``_split_kept``)
     # sets this so it plans even when the model has no EP-local range.
     _plans_without_expert_range = False
+    # A model loader that knows its checkpoint's layer naming sets this to a
+    # ``prefix -> layer id | None`` callable (None for a tensor outside the target
+    # layers). Under expert location metadata each layer then reads the experts
+    # its own slots hold; without it, or without metadata, the contiguous range.
+    _expert_layer_id: Callable[[str], int | None] | None = None
 
     def __init__(self, load_config):
         super().__init__(load_config)
         self._primary_model_config = None
         self._expert_range: tuple[int, int] | None = None
+        self._layer_experts: dict[int, frozenset[int]] | None = None
 
     def _get_all_weights(self, model_config, model):
         self._primary_model_config = model_config
         if self.load_config.draft_model_idx is None and not model_config.is_draft_model:
-            self._expert_range = tpu_local_routed_expert_range(model)
+            if self._expert_layer_id is not None and _has_expert_location():
+                self._layer_experts = tpu_local_routed_experts_by_layer(model)
+            else:
+                self._expert_range = tpu_local_routed_expert_range(model)
         yield from super()._get_all_weights(model_config, model)
 
     def _get_weights_iterator(self, source):
         if not self._is_primary_source(source) or (
-            self._expert_range is None and not self._plans_without_expert_range
+            self._expert_range is None
+            and self._layer_experts is None
+            and not self._plans_without_expert_range
         ):
             yield from super()._get_weights_iterator(source)
             return
@@ -111,7 +171,12 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
             plan = (
                 None
                 if shard_of is None
-                else plan_expert_fetch(shard_of, self._expert_range)
+                else plan_expert_fetch(
+                    shard_of,
+                    self._expert_range,
+                    layer_experts=self._layer_experts,
+                    layer_of=self._expert_layer_id,
+                )
             )
             streamed, extra = (
                 (None, iter(()))
@@ -194,13 +259,18 @@ class EPLocalRunaiModelStreamerLoader(RunaiModelStreamerLoader):
     def _log_plan(
         self, *, plan: ExpertFetchPlan, streamed: frozenset[str], num_files: int
     ) -> None:
+        scope = (
+            f"experts {self._expert_range}"
+            if self._layer_experts is None
+            else "the experts of each layer's own slots"
+        )
         logger.info(
             "[ep-local-runai] streaming %d tensors from %d shards; skipping %d "
-            "routed-expert tensors outside experts %s; %d read outside the stream",
+            "routed-expert tensors outside %s; %d read outside the stream",
             len(streamed),
             num_files,
             len(plan.skipped),
-            self._expert_range,
+            scope,
             len(plan.kept - streamed),
         )
 
