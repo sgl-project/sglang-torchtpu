@@ -456,3 +456,95 @@ def test_even_rows_gate_and_tile8_coexist(monkeypatch):
             assert selection._even_untiled_rows(144, 128) == 48
         rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
         assert selection._even_untiled_rows(rows + 96, 128) is None
+
+
+# SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS: candidate consumers of programs up to
+# that many rows select through the TensorCore top-k fused into the scorer.
+def _stand_in_fused(q, weights, lengths, gathered, topk, block, width, tables):
+    return indexer._compact(
+        _stand_in_scored(q, weights, lengths, gathered, topk, block, True, width)
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["long", "short", "idle", "at_topk", "above_topk", "holes"]
+)
+@pytest.mark.parametrize("branch_free", [True, False])
+def test_fused_topk_select_wraps_the_scorer_like_the_sparsecore_select(
+    monkeypatch, case, branch_free
+):
+    """select_fp8_prepared_topk takes the short / scored decision, the validity
+    mask and the branch-free form exactly as select_fp8_prepared + _compact (the
+    scorers are stand-ins: the fused kernel's own check runs on TPU)."""
+    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+    monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
+    monkeypatch.setattr(selection, "_score_and_select_fused", _stand_in_fused)
+    monkeypatch.setattr(selection, "_branch_free_consumers", lambda rows: branch_free)
+    q8, weights, lengths, gathered, width = _prepared_inputs(case)
+    want = jax.jit(
+        lambda q, w, n, g: indexer._compact(
+            selection.select_fp8_prepared(q, w, n, g, _TOPK, _BLOCK, True, width)
+        )
+    )(q8, weights, lengths, gathered)
+    got = jax.jit(
+        lambda q, w, n, g: selection.select_fp8_prepared_topk(
+            q, w, n, g, _TOPK, _BLOCK, width
+        )
+    )(q8, weights, lengths, gathered)
+    assert got.dtype == want.dtype and got.shape == want.shape
+    np.testing.assert_array_equal(np.asarray(want), np.asarray(got))
+
+
+def test_fused_topk_gate(caplog):
+    """Off by default; on, only programs of at most MAX_ROWS rows whose k is
+    the fused kernel's (a power of two, a multiple of 128) take it, and the
+    torch op dispatches to select_prepared_topk with one engagement line per
+    rows and decision."""
+    import logging
+
+    import torch
+
+    from sglang_tpu import compile_cache
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS
+    assert flag.default == 0
+    # It changes the lowered selection: compile_cache must key it (F-0086).
+    _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+    assert flag.name in fields and flag.name not in compile_cache._ENV_FIELDS_NOT_KEYED
+    shape = dict(count=2048, block_size=8, width=1 << 20, topk=512)
+    assert indexer.fused_topk_reason(rows=6, **shape) == "off"
+    calls = []
+
+    def fake_op(name):
+        return lambda *args: calls.append((name, args[-3:])) or name
+
+    q = lambda rows: torch.zeros(rows, 32, 128)  # noqa: E731
+    prepared = (torch.zeros(1), torch.zeros(6, 2048, dtype=torch.int32))
+    indexer._FUSED_TOPK_LOGGED.clear()
+    with flag.override(6), caplog.at_level(logging.INFO):
+        assert indexer.fused_topk_reason(rows=6, **shape) is None
+        assert indexer.fused_topk_reason(rows=12, **shape) == "rows>6"
+        assert indexer.fused_topk_reason(rows=6, **{**shape, "count": 48}) == "k=384"
+        assert indexer.fused_topk_reason(rows=6, **{**shape, "width": 300}) == "k=300"
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(indexer, "_op", fake_op)
+            for rows in (6, 6, 12):
+                indexer.select_prepared(
+                    q(rows), torch.zeros(rows, 32), torch.zeros(rows), prepared,
+                    width=1 << 20,
+                )  # fmt: skip
+    assert [name for name, _ in calls] == [
+        "select_prepared_topk",
+        "select_prepared_topk",
+        "select_prepared",
+    ]
+    assert calls[0][1] == (1 << 20, 512, 8)
+    lines = [
+        r.getMessage() for r in caplog.records if "idx_fused_topk" in r.getMessage()
+    ]
+    assert [line.split("[dsv41] ", 1)[1] for line in lines] == [
+        "site=idx_fused_topk rows=6 used=True",
+        "site=idx_fused_topk rows=12 used=False why=rows>6",
+    ]

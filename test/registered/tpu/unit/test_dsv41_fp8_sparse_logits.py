@@ -29,9 +29,18 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
     gather_candidate_keys,
 )
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.fused_topk import (
+    candidate_byte_table,
+)
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
+    candidate_windows,
+    fp8_gathered_mqa_logits,
+    fp8_gathered_mqa_topk,
+)
 from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
     prepare_fp8_candidates,
     select_fp8_prepared,
+    select_fp8_prepared_topk,
 )
 
 
@@ -190,6 +199,64 @@ def test_candidate_scoring_matches_dense_reference_real_tpu(counts, unordered):
     )
     assert selected.shape == (f["owners"].size, k)
     _assert_top_scores(selected, scores, allowed, k, ordered=not unordered)
+
+
+@pytest.mark.parametrize(
+    "counts", [[1] * 8, [2] * 4, [3] * 4, [6], [6] * 2, [6] * 4, [1, 3, 2, 6, 5]]
+)
+@pytest.mark.parametrize("short", [False, True])
+def test_fused_topk_matches_the_sparsecore_select_real_tpu(counts, short):
+    """SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS (Perf Lab V-307): the TensorCore
+    top-k fused into the gathered scorer returns what the SparseCore top-k +
+    ops/indexer._compact sort returns (the fixture has no tie at the k-th score;
+    with one, the fused kernel takes the lowest column), and its scores are the
+    unfused scorer's bit for bit."""
+    assert jax.default_backend() == "tpu"
+    f = _candidate_fixture(counts, short=short)
+    k, block, width = 512, f["block"], f["width"]
+    pages, owners, lengths, candidates = map(
+        jnp.asarray, (f["pages"], f["owners"], f["lengths"], f["candidates"])
+    )
+    prepared = jax.jit(
+        lambda: prepare_fp8_candidates(
+            f["banks"],
+            pages,
+            candidates,
+            owners,
+            _layout_args(f["layout"]),
+            block,
+            width,
+        )
+    )()
+    sparsecore = jax.jit(
+        lambda q, w: select_fp8_prepared(q, w, lengths, prepared, k, block, True, width)
+    )
+    fused = jax.jit(
+        lambda q, w: select_fp8_prepared_topk(q, w, lengths, prepared, k, block, width)
+    )
+    for scale in (1.0, 2.0):
+        weights = f["weights"] * scale
+        np.testing.assert_array_equal(
+            np.asarray(fused(f["q"], weights)),
+            _sorted_ids(np.asarray(sparsecore(f["q"], weights))),
+        )
+    if short:
+        return
+    keys, block_ids, offsets, valid, spans = prepared
+    windows = candidate_windows(block_ids, spans, jnp.where(valid, lengths, 0), block)
+    capacity = block_ids.shape[1] * block
+    _, debug = fp8_gathered_mqa_topk(
+        f["q"], keys, f["weights"], windows, candidate_byte_table(block_ids, block),
+        query_start_loc=offsets, output_width=capacity, k=k, block=block,
+        debug_scores=True,
+    )  # fmt: skip
+    plain = fp8_gathered_mqa_logits(
+        f["q"], keys, f["weights"], windows, query_start_loc=offsets,
+        output_width=capacity,
+    )  # fmt: skip
+    np.testing.assert_array_equal(
+        np.asarray(debug).view(np.uint32), np.asarray(plain).view(np.uint32)
+    )
 
 
 @pytest.mark.parametrize("banks_count", [1, 2])

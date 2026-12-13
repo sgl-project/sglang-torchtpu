@@ -40,6 +40,7 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
     prepare_fp8_candidates,
     select_fp8_indexer_jax,
     select_fp8_prepared,
+    select_fp8_prepared_topk,
 )
 
 logger = get_logger(__name__)
@@ -375,6 +376,65 @@ def _select_prepared(
     return _compact(selected[:, : min(topk, width)])
 
 
+def _select_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> jax.Array:
+    """`_select_prepared` with the TensorCore top-k fused into the scorer: the
+    IDs come back valid-ascending then -1, so no `_compact` sort."""
+    q8, q_scales, _ = quantize_index_rows(q)
+    return select_fp8_prepared_topk(
+        q8,
+        weights.astype(jnp.float32) * q_scales,
+        jnp.clip(lengths, 0, width),
+        (keys, block_ids, offsets, valid, spans),
+        topk,
+        block_size,
+        width,
+    )
+
+
+def fused_topk_reason(*, rows: int, count: int, block_size: int, width: int, topk: int):
+    """Why a candidate-consumer select of ``rows`` rows keeps the SparseCore top-k
+    (SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS), or None."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    max_rows = tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS.get()
+    if max_rows <= 0:
+        return "off"
+    if rows > max_rows:
+        return f"rows>{max_rows}"
+    # fp8_gathered_mqa_topk's k: a power of two, a multiple of 128.
+    k = min(topk, width, count * block_size)
+    if k != topk or k % PAGE_RECORDS or k & (k - 1):
+        return f"k={k}"
+    return None
+
+
+_FUSED_TOPK_LOGGED: set = set()
+
+
+def _log_fused_topk(rows: int, why) -> None:
+    if (rows, why) in _FUSED_TOPK_LOGGED:
+        return
+    _FUSED_TOPK_LOGGED.add((rows, why))
+    logger.info(
+        "[dsv41] site=idx_fused_topk rows=%d used=%s%s",
+        rows,
+        why is None,
+        "" if why is None else f" why={why}",
+    )
+
+
 # =============================================================================
 # Fakes and registration
 # =============================================================================
@@ -407,6 +467,7 @@ _DEFINITIONS = {
     "select": (_select, _fake_select, ()),
     "prepare_candidates": (_prepare_candidates, None, ()),
     "select_prepared": (_select_prepared, _fake_select_prepared, ()),
+    "select_prepared_topk": (_select_prepared_topk, _fake_select_prepared, ()),
 }
 
 
@@ -567,7 +628,14 @@ def select_prepared(
     ``width`` is ``index_pages.shape[1] * 128``; the other arguments are as in
     ``select``. Returns ``selected`` only; the candidates pass through.
     """
-    return _op("select_prepared")(
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why != "off":
+        _log_fused_topk(rows, why)
+    name = "select_prepared_topk" if why is None else "select_prepared"
+    return _op(name)(
         q,
         weights,
         _i32(lengths).reshape(-1),

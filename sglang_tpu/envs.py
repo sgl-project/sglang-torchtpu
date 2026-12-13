@@ -1342,6 +1342,12 @@ class TpuEnvs:
     # then -1), the same set as the sorted ids but in scan order, so CSA2 accumulates in a
     # different order: same-set exact, not bitwise (needs an accuracy check). Default off.
     SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
+    # DSV4.1 candidate-consumer layers (24/28/32/36): programs of at most this many
+    # rows select with the TensorCore top-k fused into the gathered scorer
+    # (fp8_gathered_mqa_topk: no score buffer, SparseCore top-k or sort; Perf Lab
+    # V-307). Same set as the SparseCore path; ties at the k-th score go to the
+    # lowest column instead of an arbitrary one. 0 = off; logs site=idx_fused_topk.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS = EnvInt(0)
     # DSV4.1 indexer decode: the dense scorer also reduces block maxima, which
     # the maxima-based block top-k consumes (and folds for the 1M publishing layer).
     SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)

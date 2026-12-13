@@ -444,9 +444,7 @@ def fp8_gathered_mqa_logits(
     )[:, :output_width]
 
 
-@jax.jit(
-    static_argnames=("output_width", "k", "block", "query_count", "debug_scores")
-)
+@jax.jit(static_argnames=("output_width", "k", "block", "query_count", "debug_scores"))
 def fp8_gathered_mqa_topk(
     q: jax.Array,
     keys: jax.Array,
@@ -558,7 +556,11 @@ def _gathered_call(
             pltpu.VMEM((slots, q_tile, topk), jnp.int32),
             # Order keys of one group's rows, read by every bisection step.
             pltpu.VMEM(
-                (PACKED_FP8_PREPARED_PAIRS * q_tile, width // PAGE_RECORDS, PAGE_RECORDS),
+                (
+                    PACKED_FP8_PREPARED_PAIRS * q_tile,
+                    width // PAGE_RECORDS,
+                    PAGE_RECORDS,
+                ),
                 jnp.int32,
             ),
         )
