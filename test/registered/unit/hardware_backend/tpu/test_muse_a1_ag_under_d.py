@@ -529,7 +529,7 @@ class TestMuseA1AgUnderD(CustomTestCase):
                     for got_x, ref_x in zip(out_zs, out_ref):
                         _assert_bits_equal(self, got_x, ref_x)
 
-                    # Verify num_steps=1 (nr=128) stays on _d_4slab_zs_kernel and matches slice 0:128,
+                    # Verify num_steps=1 (nr=128) routes to _d_4slab_kernel cleanly and matches slice 0:128,
                     # and verify partial-row out_row_start=128 in-place alias path on _d_4slab_zs_kernel.
                     with mock.patch.dict(os.environ, env_on):
                         seen_names.clear()
@@ -553,7 +553,7 @@ class TestMuseA1AgUnderD(CustomTestCase):
                         )
                         self.assertEqual(len(seen_names), 1)
                         self.assertIn(
-                            "pallas_d_combine_4slab_v3_t128", seen_names[0]
+                            "pallas_d_combine_unpool_4slab_t128", seen_names[0]
                         )
                         _assert_bits_equal(self, out_128[0], out_ref[0][:128])
                         _assert_bits_equal(self, out_128[1], out_ref[1][:128])
@@ -1356,6 +1356,338 @@ class TestMuseA1AgUnderD(CustomTestCase):
                             sd((8192,), jnp.float32, sharding=sh0),
                             sd((8192,), jnp.float32, sharding=sh0),
                             sd((8192,), jnp.float32, sharding=sh0),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                    )
+                    imem = int(
+                        getattr(
+                            low.compile().memory_analysis(),
+                            "generated_code_size_in_bytes",
+                            -1,
+                        )
+                    )
+                    self.assertGreater(imem, 0)
+                    self.assertLessEqual(imem, imem_cap)
+                    del low
+        finally:
+            jax.clear_caches()
+            gc.collect()
+
+    def test_d_w6_nr128_u32_relayout_and_p34_parity_and_aot(self):
+        """Verify nr=128 fast routing, u32 Phase-1 relayout, bf16-amax quant, and P3/P4 tiling."""
+        import gc
+        import os
+
+        import jax
+        import jax.numpy as jnp
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import kernel_d
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        env_on = {
+            "SGLANG_TPU_MUSE_KERNEL_D_T64_C16": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_T128_FAST": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_OPT": "3",
+            "SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE": "128",
+            "SGLANG_TPU_MUSE_KERNEL_D_FP8_UNPOOL": "4096",
+            "SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE": "1",
+            "SGLANG_TPU_MUSE_KERNEL_D_PREPACK_VECS": "1",
+            "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        }
+        env_t64 = dict(env_on, SGLANG_TPU_MUSE_KERNEL_D_TOK_TILE="64")
+        rng = np.random.default_rng(20261227)
+        topk, n2, lanes, h_dim, he_dim, n_layers = 8, 32, 128, 8192, 4096, 4
+        wu_3d = jnp.asarray(
+            (rng.standard_normal((n_layers, he_dim, h_dim)) * 0.15).astype(
+                np.float32
+            ),
+            jnp.float8_e4m3fn,
+        )
+        wusc = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        pf = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        af = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        bf = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        ni = jnp.asarray(rng.uniform(0.5, 1.5, (h_dim,)), jnp.float32)
+        layer_idx = jnp.int32(2)
+
+        real_pc = pl.pallas_call
+        seen_names: list[str] = []
+
+        def _nan_interp(*args, **kwargs):
+            seen_names.append(str(kwargs.get("name", "")))
+            kwargs["interpret"] = pltpu.InterpretParams(
+                detect_races=True, uninitialized_memory="nan"
+            )
+            return real_pc(*args, **kwargs)
+
+        try:
+            with (
+                mock.patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+                mock.patch.object(pl, "pallas_call", _nan_interp),
+            ):
+                # 1. nr=128 with scrub_mxu_nan=True, masked NaN tokens, and an all-zero token row.
+                nr_128 = 128
+                ob_128_np = (
+                    rng.standard_normal((nr_128 * topk, n2, lanes)) * 0.25
+                ).astype(np.float32)
+                ob_128_np[0:topk] = 0.0  # all-zero row exercises zero amax quant path
+                ob_128_f8 = jnp.asarray(ob_128_np, jnp.float8_e4m3fn)
+                # Inject NaNs on row 1's expert slots masked to zero weight.
+                nan_fp8 = jnp.broadcast_to(
+                    jnp.asarray(np.float32("nan"), jnp.float8_e4m3fn),
+                    (topk, n2, lanes),
+                )
+                ob_128_f8 = ob_128_f8.at[topk : 2 * topk].set(nan_fp8)
+                inv_128 = jnp.asarray(
+                    np.broadcast_to(
+                        np.arange(topk, dtype=np.int32)[None, :], (nr_128, topk)
+                    )
+                    + np.arange(nr_128, dtype=np.int32)[:, None] * topk
+                )
+                tw_128 = jnp.asarray(
+                    rng.uniform(0.05, 0.2, (nr_128, topk)).astype(np.float32),
+                    jnp.bfloat16,
+                ).at[1].set(jnp.bfloat16(0.0))
+                smid_128_f32 = jnp.asarray(
+                    rng.standard_normal((nr_128, h_dim)).astype(np.float32)
+                )
+                smid_128_bf16 = smid_128_f32.astype(jnp.bfloat16)
+
+                for sbf16, sfp8, smid_in in (
+                    (True, True, smid_128_bf16),
+                    (False, False, smid_128_f32),
+                ):
+                    with mock.patch.dict(os.environ, env_on):
+                        seen_names.clear()
+                        out_got = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob_128_f8,
+                            inv_128,
+                            tw_128,
+                            smid_in,
+                            wu_3d,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=128,
+                            zero_spill=False,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=sfp8,
+                            scrub_mxu_nan=True,
+                            stream_bf16=sbf16,
+                            wunpool_layer_idx=layer_idx,
+                        )
+                        self.assertEqual(len(seen_names), 1)
+                        self.assertIn(
+                            "pallas_d_combine_unpool_4slab_t128", seen_names[0]
+                        )
+                    with mock.patch.dict(os.environ, env_t64):
+                        out_ref = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob_128_f8,
+                            inv_128,
+                            tw_128,
+                            smid_in,
+                            wu_3d,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=64,
+                            zero_spill=False,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=sfp8,
+                            scrub_mxu_nan=True,
+                            stream_bf16=sbf16,
+                            wunpool_layer_idx=layer_idx,
+                        )
+                    for got_x, ref_x in zip(out_got, out_ref):
+                        self.assertTrue(
+                            bool(jnp.all(jnp.isfinite(got_x.astype(jnp.float32))))
+                        )
+                        _assert_bits_equal(self, got_x, ref_x)
+
+                # 2. 3-step (cs=384) 3D wunpool_layer_idx + in-place stream_out/next_in_out alias.
+                cs = 384
+                ob_384 = jnp.asarray(
+                    (rng.standard_normal((cs * topk, n2, lanes)) * 0.25).astype(
+                        np.float32
+                    ),
+                    jnp.float8_e4m3fn,
+                )
+                inv_384 = jnp.asarray(
+                    np.broadcast_to(
+                        np.arange(topk, dtype=np.int32)[None, :], (cs, topk)
+                    )
+                    + np.arange(cs, dtype=np.int32)[:, None] * topk
+                )
+                tw_384 = jnp.asarray(
+                    rng.uniform(0.05, 0.2, (cs, topk)).astype(np.float32),
+                    jnp.bfloat16,
+                )
+                smid_384_f32 = jnp.asarray(
+                    rng.standard_normal((cs, h_dim)).astype(np.float32)
+                )
+                smid_384_bf16 = smid_384_f32.astype(jnp.bfloat16)
+
+                for sbf16, sfp8, smid_in in (
+                    (True, True, smid_384_bf16),
+                    (False, True, smid_384_f32),
+                ):
+                    with mock.patch.dict(os.environ, env_on):
+                        seen_names.clear()
+                        out_full = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob_384,
+                            inv_384,
+                            tw_384,
+                            smid_in,
+                            wu_3d,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=128,
+                            zero_spill=False,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=sfp8,
+                            scrub_mxu_nan=False,
+                            stream_bf16=sbf16,
+                            wunpool_layer_idx=layer_idx,
+                        )
+                        self.assertEqual(len(seen_names), 1)
+                        self.assertIn(
+                            "pallas_d_combine_unpool_4slab_t128", seen_names[0]
+                        )
+                        ns_init = jnp.zeros_like(out_full[0])
+                        ni_init = jnp.zeros_like(out_full[1])
+                        seen_names.clear()
+                        out_alias = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob_384,
+                            inv_384,
+                            tw_384,
+                            smid_in,
+                            wu_3d,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=128,
+                            zero_spill=False,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=sfp8,
+                            row_start=128,
+                            num_rows=256,
+                            stream_out=ns_init,
+                            out_row_start=128,
+                            out_total_rows=384,
+                            next_in_out=ni_init,
+                            scrub_mxu_nan=False,
+                            stream_bf16=sbf16,
+                            wunpool_layer_idx=layer_idx,
+                        )
+                        self.assertEqual(len(seen_names), 1)
+                        self.assertIn(
+                            "pallas_d_combine_unpool_4slab_t128", seen_names[0]
+                        )
+                        _assert_bits_equal(
+                            self, out_alias[0][128:], out_full[0][128:]
+                        )
+                        _assert_bits_equal(
+                            self, out_alias[1][128:], out_full[1][128:]
+                        )
+
+                    with mock.patch.dict(os.environ, env_t64):
+                        out_ref = kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                            ob_384,
+                            inv_384,
+                            tw_384,
+                            smid_in,
+                            wu_3d,
+                            wusc,
+                            pf,
+                            af,
+                            bf,
+                            ni,
+                            tok_tile=64,
+                            zero_spill=False,
+                            fp8_unpool=True,
+                            emit_static_fp8_attn_in=sfp8,
+                            scrub_mxu_nan=False,
+                            stream_bf16=sbf16,
+                            wunpool_layer_idx=layer_idx,
+                        )
+                    for got_x, ref_x in zip(out_full, out_ref):
+                        _assert_bits_equal(self, got_x, ref_x)
+
+            sd = jax.ShapeDtypeStruct
+            with (
+                mock.patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                jax.default_device(jax.devices("cpu")[0]),
+                mock.patch.dict(os.environ, env_on),
+            ):
+                topo = topologies.get_topology_desc(
+                    platform="tpu", topology_name="tpu7x=2x2x2"
+                )
+                sh0 = jax.sharding.SingleDeviceSharding(topo.devices[0])
+                for sbf16, sfp8, nr, imem_cap in (
+                    (False, False, 128, 1_900_000),
+                    (True, True, 128, 1_900_000),
+                    (True, True, 2048, 1_900_000),
+                    (False, False, 3072, 1_900_000),
+                ):
+                    sm_dt = jnp.bfloat16 if sbf16 else jnp.float32
+                    low = (
+                        jax.jit(
+                            lambda ob, ip, w, sm, wu_, ws_, pf_, af_, bf_, ni_, li_, _sf=sfp8, _sb=sbf16, _nr=nr: (
+                                kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                                    ob,
+                                    ip,
+                                    w,
+                                    sm,
+                                    wu_,
+                                    ws_,
+                                    pf_,
+                                    af_,
+                                    bf_,
+                                    ni_,
+                                    tok_tile=128,
+                                    zero_spill=False,
+                                    fp8_unpool=True,
+                                    emit_static_fp8_attn_in=_sf,
+                                    scrub_mxu_nan=(_nr < 256),
+                                    stream_bf16=_sb,
+                                    wunpool_layer_idx=li_,
+                                )
+                            )
+                        )
+                        .trace(
+                            sd((nr * 8, 32, 128), jnp.float8_e4m3fn, sharding=sh0),
+                            sd((nr, 8), jnp.int32, sharding=sh0),
+                            sd((nr, 8), jnp.bfloat16, sharding=sh0),
+                            sd((nr, 8192), sm_dt, sharding=sh0),
+                            sd((4, 4096, 8192), jnp.float8_e4m3fn, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((8192,), jnp.float32, sharding=sh0),
+                            sd((), jnp.int32, sharding=sh0),
                         )
                         .lower(lowering_platforms=("tpu",))
                     )
