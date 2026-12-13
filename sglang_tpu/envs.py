@@ -1389,6 +1389,13 @@ class TpuEnvs:
     # IDX_MAXIMA engages only for programs of at most this many rows (verify
     # buckets); extend programs keep the default selection.
     SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # DSV4.1 dense index scorer (fp8_paged_mqa_logits; Perf Lab K-8 V-382), on
+    # verify calls (block maxima) of at most 24 rows: 32768-key tiles, 6 K buffers,
+    # issue depth 12 and block maxima folded in registers, with each fragment's
+    # head-sum path keyed to today's 65536-key tile. Same scores and maxima
+    # bitwise. Prefill, resident-K and other calls keep today's kernel. Read at
+    # trace time.
+    SGLANG_TPU_DSV41_IDX_SCORER_V382 = EnvBool(False)
     # DeepSeek-V4.1 indexer: a decode/verify program whose rows exceed the untiled
     # score cap (2^27 elements / width: 128 rows at the 1M publisher, 256 at 512K) keeps
     # the pipelined (maxima / block top-k) path: rows become the largest divisor of T
