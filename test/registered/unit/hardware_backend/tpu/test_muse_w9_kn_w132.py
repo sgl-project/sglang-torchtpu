@@ -215,7 +215,8 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
     kw_64k_w4, im_64k_w4 = _run_case(8, 128, 128, lhs_fp8=True, compile_aot=True)
     assert kw_64k_w4["use_3scope"] is False and kw_64k_w4["cfg"].unroll_strips is True
     assert kw_64k_w4["cfg"].spec_prime_parts == 2 and kw_64k_w4["cfg"].spec_skip_replicated is False
-    assert im_64k_w4 <= 3950.0, f"TP8 B128 64K_w4 IMEM={im_64k_w4:.1f}KB"
+    # w82 #136 (l0_attn_first) added +6.5KB -> 3956.5KB (< 4096KB)
+    assert im_64k_w4 <= 3970.0, f"TP8 B128 64K_w4 IMEM={im_64k_w4:.1f}KB"
 
     kw_1k_w4, _ = _run_case(8, 128, 4, lhs_fp8=True, compile_aot=False)
     assert kw_1k_w4["use_3scope"] is True and kw_1k_w4["cfg"].unroll_strips is True

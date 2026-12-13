@@ -6813,6 +6813,7 @@ def _run_chip_b1_vmem_core(
     tp2_wo_fp8_act_mult: float = _TP2_WO_FP8_A2A_ACT_MULT,
     interpret_mode: bool = False,
     compact_imem: bool = False,
+    allow_wors_1shot_nobar: bool = False,
 ) -> None:
     """Reusable VMEM-resident Wave-9 chip-sharded Bridge 1b core (`standalone` & `b1+MoE(+b2)`).
 
@@ -7238,8 +7239,10 @@ def _run_chip_b1_vmem_core(
                 world_size == 16
                 and r_pair == 8
                 and half == 4096
-                and not skip_barrier_signal
-                and not skip_barrier_wait
+                and (
+                    allow_wors_1shot_nobar
+                    or ((not skip_barrier_signal) and (not skip_barrier_wait))
+                )
                 and exp_3d_buf is not None
                 and tuple(exp_3d_buf.shape) == (8, 8, half)
                 and exp_3d_buf.dtype == my_pair_bf16.dtype
