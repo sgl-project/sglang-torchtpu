@@ -39,6 +39,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+from sglang_tpu.attention_inkling_sconv_pallas import TpuInklingSconvBackend
 
 
 class _BackendNoInit(TpuGDNAttnBackend):
@@ -502,6 +503,68 @@ class TestGDNExtendTrimming(CustomTestCase):
                 hybrid = object.__new__(HybridLinearAttnBackend)
                 hybrid.linear_attn_backend = object.__new__(backend_cls)
                 self.assertIs(hybrid.linear_extend_trims_padding, False)
+
+
+class _SconvBackendNoInit(TpuInklingSconvBackend):
+    """TpuInklingSconvBackend without the JAX-op build / ModelRunner dependency."""
+
+    __init__ = _BackendNoInit.__init__
+
+
+class TestInklingSconvSeqLens(CustomTestCase):
+    """The Inkling sconv op takes the GDN kernel's lengths: int32, including this
+    forward's tokens (the verify window too). Raw forward_batch.seq_lens are int64
+    and miss the verify window; the op then fails to compile at target-verify
+    precompile and an Inkling-2-Small server cannot start."""
+
+    def _passed_seq_lens(self, forward_mode, num_tokens):
+        dim, k, width = 8, 4, 3
+        backend = _SconvBackendNoInit()
+        backend._spec_window = width
+        backend._read_offsets_pool = torch.zeros(5, dtype=torch.int32)
+        backend._extra_buffer_enabled = False
+        backend._sconv_op = Mock(side_effect=lambda x, *args, **kwargs: x)
+        backend.req_to_token_pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(conv=[[torch.zeros(5, k - 1, 1, dim)]]),
+                window_bases=lambda req: 10 + req.clamp(min=0) * width,
+            ),
+            mamba_map=defaultdict(int),
+            get_mamba_indices=lambda indices: indices,
+            translate_mamba_indices=lambda indices: indices,
+            req_index_to_mamba_index_mapping=torch.zeros(1, dtype=torch.int32),
+            mamba_v2p_table=None,
+        )
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([17, 29, 5]),
+            forward_mode=forward_mode,
+            req_pool_indices=torch.tensor([2, 1, 3]),
+            extend_seq_lens=torch.tensor([3, 4, 2]),
+            mamba_track_mask=None,
+            spec_info=SimpleNamespace(num_tokens_per_req=width),
+        )
+        backend.init_forward_metadata(batch)
+        backend.run_sconv(
+            torch.zeros(num_tokens, dim),
+            layer_id=0,
+            stream=0,
+            weight=torch.zeros(dim, k),
+        )
+        # seq_lens is the op's seventh positional argument.
+        return backend, batch.seq_lens, backend._sconv_op.call_args.args[6]
+
+    def test_sconv_op_gets_the_kernel_seq_lens(self):
+        for mode, num_tokens, bump in (
+            (ForwardMode.DECODE, 3, 0),
+            (ForwardMode.EXTEND, 9, 0),
+            (ForwardMode.TARGET_VERIFY, 9, 3),
+        ):
+            with self.subTest(mode=mode.name):
+                backend, raw, passed = self._passed_seq_lens(mode, num_tokens)
+                self.assertIsNot(passed, raw)
+                self.assertEqual(passed.dtype, torch.int32)
+                self.assertEqual(passed.tolist(), [17 + bump, 29 + bump, 5 + bump])
+                self.assertTrue(torch.equal(passed, backend._kernel_seq_lens()))
 
 
 if __name__ == "__main__":
