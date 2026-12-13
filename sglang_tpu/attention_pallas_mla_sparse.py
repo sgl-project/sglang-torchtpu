@@ -918,8 +918,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         this forward: the forward's own, or target verify's rows as one-token
         sequences (dcp_verify_rows)."""
         md = self.forward_metadata
-        raw_base = md.raw_page_base if getattr(self, "raw_ring_pages_cnt", 0) else None
-        if not forward_batch.forward_mode.is_target_verify():
+        raw_base = (
+            self._raw_ring_args()[0] if getattr(self, "raw_ring_pages_cnt", 0) else None
+        )
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or md.decode_query_size > 1
+        ):
             return DcpIndexRows(
                 seq_lens=md.dcp_kv_lens_global,
                 page_indices=md.page_indices,
@@ -964,6 +969,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             weight_scale,
             self._topk,
             rows.segments,
+            decode_query_size=self.forward_metadata.decode_query_size,
         )
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.
@@ -1174,10 +1180,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             rows.raw_page_base if rows.raw_page_base is not None else rows.seq_lens
         )
         n_pick = self._topk // kpool
-        # Each expanded verify row is a 1-token sequence, so max_query_length=1.
+        # Expanded verify rows (when decode_query_size == 1) are 1-token sequences.
         max_q = (
             1
-            if forward_batch.forward_mode.is_target_verify()
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and md.decode_query_size == 1
+            )
             else _kpool_query_bound(md, num_tokens=query.shape[0])
         )
         pool_indices, scores = self._kpool_topk_dcp_op(
@@ -1198,6 +1207,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             rows.segments,
+            md.decode_query_size,
             max_q,
             raw_ring_pages_cnt,
         )

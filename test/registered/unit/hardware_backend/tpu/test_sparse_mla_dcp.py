@@ -169,6 +169,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -233,6 +234,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -305,6 +307,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -407,6 +410,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -438,6 +442,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -509,7 +514,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             return [p for p in range(n) if (p // PAGE) % world == rank]
 
         def shard_topk(query, key, hw, cache, seq_lens, pages, cu, dist, rank_t,
-                       weight_scale, k, segments):  # fmt: skip
+                       weight_scale, k, segments, decode_query_size=1):  # fmt: skip
             # Stand-in for dsa_indexer_step_dcp: the best k of the owned keys.
             assert segments == "decode"
             rank = int(rank_t)
@@ -536,6 +541,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
         def rank_main(rank):
             md = SimpleNamespace(
                 dcp_kv_lens_global=torch.tensor(lens, dtype=torch.int32),
+                decode_query_size=1,
                 page_indices=torch.zeros(len(lens), dtype=torch.int32),
                 cu_q_lens=torch.arange(len(lens) + 1, dtype=torch.int32),
                 distribution=torch.tensor([len(lens)] * 3, dtype=torch.int32),
