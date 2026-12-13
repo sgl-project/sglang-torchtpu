@@ -834,6 +834,11 @@ class TpuEnvs:
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.
     # Implies the packed layout. Same outputs.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER = EnvBool(False)
+    # With ENGRAM_GLUE_FUSE under the TP8 layout (every rank stages the same hash
+    # ids): each owner takes its own columns locally and gathers them once, then
+    # sends one copy to every rank; no ids all-to-all and 1/W of the gathered rows.
+    # Same rows. Read at load; the op name carries it.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP = EnvBool(False)
     # SC_GATHER only for lookups of at least this many hash rows per rank (a
     # program's static token count): below it the SparseCore's fixed cost loses.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS = EnvInt(256)
