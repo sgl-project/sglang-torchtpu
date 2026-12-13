@@ -43,6 +43,9 @@ POINT = os.environ.get("AGENTX_PD_POINT", "1pp8-2tp8-c112")
 PREFILL_MAX_TOTAL_TOKENS = 20_000_000
 PREFILL_MAX_RUNNING = 32
 PREFILL_MAMBA_SLOTS = 400
+DECODE_DCP_SIZE = 8
+# Per-rank local tokens under dcp_size=8 (16M global tokens across the 8 DCP ranks).
+DECODE_MAX_TOTAL_TOKENS = 2_000_000
 DECODE_MAMBA_SLOTS = 384
 
 # Operating points that beat the colocated curve, in curve order (not sorted by
@@ -169,27 +172,25 @@ def get_config(point: str) -> dict:
         {
             **common_sa,
             "ep_size": 1,
+            "dcp_size": DECODE_DCP_SIZE,
+            "moe_runner_backend": "pallas_tpu_fused_decode",
+            "tpu_compile_tracer": "direct",
             "max_running_requests": decode_mr,
             "torch_compile_max_bs": decode_mr,
             "tpu_compile_bs": list(decode_buckets),
             "max_mamba_cache_size": DECODE_MAMBA_SLOTS,
+            "max_total_tokens": DECODE_MAX_TOTAL_TOKENS,
             "scheduler_recv_interval": 8,
         }
     )
-    # The decode KV pool fills the rest of HBM.
-    decode["server_args"].pop("max_total_tokens", None)
     decode["runtime_env"].update(
         {
             **common_env,
             "SGLANG_RAIDEN_HOST_POOL_GB": "300",
             "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": "6",
-            "SGLANG_TPU_DSA_MLA_KV_SHARDS": "8",
-            "SGLANG_TPU_DSA_INDEX_KV_SHARD": "1",
+            "SGLANG_TPU_DCP_SHARDED_INDEX": "1",
+            "SGLANG_TPU_DCP_SPEC_VERIFY": "1",
             "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1",
-            "SGLANG_TPU_DSA_KV_SHARD_RAGGED_BLOCK": "128",
-            "SGLANG_TPU_DSA_OWNED_ROWS_KERNEL": "1",
-            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT": "1",
-            "SGLANG_TPU_ENABLE_MOE_RING_KERNEL": "1",
             "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": "1",
         }
     )
