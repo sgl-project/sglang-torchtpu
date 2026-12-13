@@ -4199,7 +4199,7 @@ def pallas_ulysses_gate_fuse(
     c_orig = c_k
 
     def _pick_gf(ck: int) -> tuple[bool, int, int, int]:
-        u512 = ck >= 4096 and ck % 512 == 0
+        u512 = (ck == 1536 or ck >= 4096) and ck % 512 == 0
         t_req = (512 if u512 else 256) if tm is None else tm
         v_req = (48 if u512 else 32) if vmem_limit_mb is None else vmem_limit_mb
         t_eff = next(
