@@ -125,6 +125,8 @@ class _Isolated(CustomTestCase):
         l2._LOGGED.clear()
         for table in (l2._EXPECT, l2._PLAN_WHY, l2._ENGAGED, l2._EXITS):
             table.clear()
+        l2._DEFERRED.clear()
+        l2._FLUSHED.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -1373,11 +1375,13 @@ class TestExpectedEngagement(_Isolated):
 # --------------------------------------------------------------------------- #
 class _FakeOp:
     """Records each call; returns the seam + 1 (y: the incoming one, else 0),
-    a random bf16 capture per listed capture layer and fresh pools."""
+    a random bf16 capture per listed capture layer and fresh pools (``deferred``:
+    the call's rows [L, T, 512], each layer's filled with its id)."""
 
-    def __init__(self):
+    def __init__(self, deferred=False):
         self.calls = []
         self.captures = []  # (layer ids, captures, the capture output)
+        self.deferred = deferred
 
     def __call__(self, step, weights, pools, layers, enter, captures, exit_layer):
         self.calls.append((list(step), list(layers), enter, list(weights), exit_layer))
@@ -1393,6 +1397,9 @@ class _FakeOp:
             extra = [capture]
         if exit_layer != l2._NO_EXIT:  # the exit layer's q_lora and kv
             extra += [torch.full((rows, 1280), 3.0), torch.full((rows, 512), 4.0)]
+        if self.deferred:
+            ids = torch.tensor(layers, dtype=torch.float32)[:, None, None]
+            return seam + extra + [ids.expand(len(layers), rows, 512).bfloat16()]
         return seam + extra + [p + 7 for p in pools]
 
 
@@ -1403,8 +1410,13 @@ def _step(call) -> dict:
 
 def _fake_static(plan, model, layer_ids, enter, captures=(), exit_layer=None):
     exits = prog.EXIT_OUTPUTS if exit_layer is not None else ()
+    deferred = plan.writer in prog.DEFERRED_WRITERS
     return SimpleNamespace(
-        outputs=prog.OUTPUTS + ((prog.CAPTURE,) if captures else ()) + exits
+        outputs=prog.OUTPUTS
+        + ((prog.CAPTURE,) if captures else ())
+        + exits
+        + ((prog.KV_ROWS,) if deferred else ()),
+        deferred=deferred,
     )
 
 
@@ -1413,11 +1425,13 @@ class TestHookFlow(_Isolated):
 
     def _drive(
         self, mode, start, end, state=None, captured=None, before=None, plan=None,
-        setup=None, backend=None,
+        setup=None, backend=None, flush=None,
     ):  # fmt: skip
         """forward_layer over layers start..end-1 as the model loop runs them;
         ``before(i, state)`` runs first at each layer (the loop's DSpark read);
-        ``setup(layers)`` before the loop; ``backend`` the attention backend."""
+        ``setup(layers)`` before the loop; ``backend`` the attention backend;
+        ``flush`` the deferred writer's flush op, the loop then runs inside
+        flush_after_layers."""
         layers = [SimpleNamespace(layer_id=i) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
@@ -1431,12 +1445,13 @@ class TestHookFlow(_Isolated):
         )
         if backend is None:
             backend = SimpleNamespace(decoder_stop_layer=None)
-        l2._PLAN[:] = [plan or _plan(mode)]
         l2._MODEL[:] = [lambda: model]
         pages = {i: torch.zeros(2, 64, 512, dtype=torch.bfloat16) for i in range(40)}
         pool = SimpleNamespace(get_swa_pages=lambda i: pages[i])
         shared = {n: torch.full((1,), i) for i, n in enumerate(prog.STEP_OPERANDS)}
-        fake_op = _FakeOp()
+        plan = plan or _plan(mode)
+        l2._PLAN[:] = [plan]
+        fake_op = _FakeOp(deferred=plan.writer in prog.DEFERRED_WRITERS)
         closed = mock.Mock(
             side_effect=lambda hc, y, r, **kw: mhc.HcState(
                 r + 100, kw["precomputed"][0]
@@ -1462,6 +1477,7 @@ class TestHookFlow(_Isolated):
             mock.patch.object(l2, "big_weights", side_effect=lambda layer: [torch.ones(1) * layer.layer_id]),
             mock.patch.object(l2, "call_buffers", side_effect=lambda model, ids: [torch.full((1,), -ids[0])]),
             mock.patch.object(l2, "_op", return_value=fake_op),
+            mock.patch.object(l2, "_flush_op", return_value=flush),
             mock.patch.object(mhc, "run_moe_post", closed),
             mock.patch.object(l2, "exit_weights", side_effect=lambda layer: [torch.ones(1) * -100]),
             mock.patch.object(l2, "_exit_structure_reason", return_value=None),
@@ -1470,14 +1486,23 @@ class TestHookFlow(_Isolated):
                 return_value=backend,
             ),
         ):  # fmt: skip
-            for i in range(start, end):
-                if before is not None:
-                    before(i, state)
-                state = l2.forward_layer(
-                    original, layers[i], positions="POS", state=state, input_ids=None,
-                    forward_batch=forward_batch, input_ids_global=None,
-                )  # fmt: skip
-                seen.append(state)
+
+            def loop(_model):
+                nonlocal state
+                for i in range(start, end):
+                    if before is not None:
+                        before(i, state)
+                    state = l2.forward_layer(
+                        original, layers[i], positions="POS", state=state, input_ids=None,
+                        forward_batch=forward_batch, input_ids_global=None,
+                    )  # fmt: skip
+                    seen.append(state)
+                return state
+
+            if flush is None:
+                loop(model)
+            else:
+                l2.flush_after_layers(loop, model)
         return SimpleNamespace(
             seen=seen, op=fake_op, closed=closed, original=original, pages=pages,
             layers=layers, unfused=unfused,
@@ -1786,6 +1811,44 @@ class TestHookFlow(_Isolated):
         )
         self.assertEqual(stopped.op.calls[0][4], l2._NO_EXIT)
         stopped.closed.assert_called_once()
+
+    def test_deferred_writer_flushes_every_call_once_after_the_layer_loop(self):
+        """WRITER=pallas_rmw_once: no call copies a pool back; after the loop one
+        flush op takes the forward's records, each call's rows in layer order and
+        those layers' pools, and its new pools are copied back. A loop that never
+        reaches the flush fails the after-warmup check instead of serving stale
+        SWA rows."""
+        plan = msgspec.structs.replace(_plan(), writer="pallas_rmw_once")
+        flushed = []
+
+        def flush(records, rows, pools):
+            flushed.append((records, rows, pools))
+            return [p + 9 for p in pools]
+
+        run = self._drive(None, 2, 15, plan=plan, flush=flush)
+        self.assertEqual(
+            [c[1] for c in run.op.calls], [[3, 4, 5, 6, 7], [9, 10, 11, 12, 13]]
+        )
+        records, rows, pools = flushed.pop()
+        self.assertEqual(flushed, [])
+        self.assertIs(records, _step(run.op.calls[0])["swa_records"])
+        self.assertEqual(
+            [r[:, 0, 0].tolist() for r in rows], [[3, 4, 5, 6, 7], [9, 10, 11, 12, 13]]
+        )
+        layers = [3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
+        self.assertEqual(len(pools), len(layers))
+        for i in range(40):
+            self.assertTrue((run.pages[i] == (9 if i in layers else 0)).all(), i)
+        self.assertEqual(l2._DEFERRED, [])
+        l2._FLUSHED.clear()
+        l2.check_writer()  # nothing deferred, nothing to flush
+        l2._FLUSHED[int(records.shape[0])] = [2, 2]  # the shared records' rows: 1
+        l2.check_writer()
+        stale = self._drive(None, 2, 9, plan=plan)  # no flush_after_layers around it
+        self.assertEqual(len(stale.op.calls), 1)
+        self.assertTrue((stale.pages[3] == 0).all())
+        with self.assertRaisesRegex(RuntimeError, r"rows=1 calls=3 flushed=2"):
+            l2.check_writer()
 
     def test_without_a_plan_every_layer_runs_the_original(self):
         original = mock.Mock(return_value="unfused")
@@ -2231,8 +2294,79 @@ class TestPallasRmwWriter(CustomTestCase):
         self._chain(6, 12, num_pages, records)
         self._chain(4, 6, num_pages, [r[:6] for r in records])
 
+    def _stack_chain(self, blocks, rows, num_pages, calls):
+        """pallas_rmw_once: one stack writer per verify over calls of ``blocks``
+        layers vs one pallas_rmw call per block, bit for bit, call after call."""
+        n = sum(blocks)
+        rng = np.random.default_rng(n * 100 + rows)
+        pools = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(n)]
+        bounds = [sum(blocks[:b]) for b in range(len(blocks) + 1)]
+
+        @jax.jit
+        def per_call(p, r, v):
+            p = list(p)
+            for a, b in zip(bounds[:-1], bounds[1:]):
+                p[a:b] = l2_mk_writer.write_segment_rows(
+                    p[a:b], r, v[a:b], impl="pallas_rmw", interpret=True
+                )
+            return p
+
+        @jax.jit
+        def stack(p, r, v):
+            blocks_ = [v[a:b] for a, b in zip(bounds[:-1], bounds[1:])]
+            return l2_mk_writer.write_stack_rows(p, r, blocks_, interpret=True)
+
+        got, want = pools, pools
+        for i, records in enumerate(calls):
+            values = _random_bf16(rng, (n, rows, 512))
+            got, want = stack(got, records, values), per_call(want, records, values)
+            for layer in range(n):
+                np.testing.assert_array_equal(
+                    _bits(got[layer]), _bits(want[layer]),
+                    err_msg=f"blocks={blocks} rows={rows} call={i} layer={layer} {records}",
+                )  # fmt: skip
+
+    def test_stack_writer_matches_the_per_call_writers(self):
+        """The stack writer (rows of every call as their own operand, one Mosaic
+        call) is the per-call pallas_rmw writers bit for bit: the serving c4 stack
+        (2-7, 8-13, 14-19 six layers, 20-23 ... 36-39 four) at 6 rows, unequal
+        blocks at every bucket over serving's verify records, and A-738's edge
+        records; layer mode's one-layer blocks."""
+        num_pages = 12
+        self._stack_chain(
+            (6, 6, 6, 4, 4, 4, 4, 4),
+            6,
+            num_pages,
+            [_verify_records(np.random.default_rng(0), 6, num_pages)],
+        )
+        for rows in prog.VERIFY_ROWS:
+            b = rows // 6
+            rng = np.random.default_rng(rows)
+            calls = [
+                _verify_records(rng, rows, 20, starts=[61 + 64 * i for i in range(b)]),
+                _verify_records(rng, rows, 20, pad_requests=b - 1, pad_rows=3),
+            ]  # fmt: skip
+            self._stack_chain((6, 4, 1), rows, 20, calls)
+        cap = num_pages * PAGE
+        edges = [
+            [79, 80, 127, 128, cap - 17, cap - 16, cap - 1, 64, -1, 5, cap, cap + 3],
+            [200, 210, 201, 211, 202, 212, 203, 213, 204, 214, 205, 215],
+            [-1, 0, 63, cap, cap + 1, -7, -1, 1, 2, 3, cap + 64, 10**6],
+        ]
+        records = [jnp.asarray(np.array(c, np.int32)) for c in edges]
+        self._stack_chain((4, 6), 12, num_pages, records)
+        self._stack_chain((1, 1, 1), 6, num_pages, [r[:6] for r in records])
+        with self.assertRaisesRegex(ValueError, "3 pools for 4 layers"):
+            l2_mk_writer.write_stack_rows(
+                [jnp.zeros((4, PAGE, 512), jnp.bfloat16)] * 3,
+                jnp.zeros((6,), jnp.int32),
+                [jnp.zeros((4, 6, 512), jnp.bfloat16)],
+                interpret=True,
+            )
+
     def test_flag_value_and_errors(self):
         self.assertEqual(prog.parse_writer(" Pallas_RMW "), "pallas_rmw")
+        self.assertEqual(prog.parse_writer("pallas_rmw_once"), "pallas_rmw_once")
         self.assertIn("pallas_rmw", prog.WRITERS)
         self.assertEqual(prog.parse_writer(None), "xla")
         with self.assertRaisesRegex(ValueError, "pallas_rmw writes"):
@@ -2338,6 +2472,25 @@ _EXPORT = textwrap.dedent(
     mesh = Mesh(np.array(jax.devices()[:8]), ("model",))
     results = []
     for case in json.loads(sys.argv[1]):
+        if case[0] == "flush":  # ["flush", rows, blocks]: the deferred writer's flush program
+            _, t, blocks = case
+            pages = 1 + (t // 6) * ((t + 128 + 63) // 64 + 1)
+            shard = NamedSharding(mesh, P("model"))
+            avals = [jax.ShapeDtypeStruct((8 * t,), I32, sharding=shard)]
+            avals += [jax.ShapeDtypeStruct((8 * n, t, 512), BF, sharding=shard) for n in blocks]
+            avals += [jax.ShapeDtypeStruct((8 * pages, 64, 512), BF, sharding=shard)] * sum(blocks)
+            jit_fn, n_args, donate, _ = prog.build_flush_program(tuple(blocks), mesh)
+            with pe.tpu_info_for_cpu_export(), jax._src.config.export_ignore_forward_compatibility(True):
+                exported = jax.export.export(jit_fn, platforms=["tpu"])(*avals)
+            text = exported.mlir_module()
+            main = re.search(r"func.func public @main\\((.*?)\\) ->", text, re.S).group(1)
+            results.append(dict(
+                case=case, n_args=n_args, donate=list(donate),
+                donated=main.count("jax.buffer_donor") + main.count("tf.aliasing_output"),
+                outs=[[a.shape[0] // 8, *a.shape[1:], str(a.dtype)] for a in exported.out_avals],
+                mosaic=mosaic_calls(text), misaligned=misaligned_lane_slices(text),
+            ))
+            continue
         t, layers, writer, kernel, enter, *extra = case
         extra = extra[0] if extra else {}  # kinds, knobs ("name=int,..."), captures, exit_layer
         n_layers = len(layers)
@@ -2652,6 +2805,42 @@ class TestExport(CustomTestCase):
                 [m[:2] for m in result["mosaic"]],
                 [[name, 21], [f"dsv41_l2_mk_swa_rmw_writer_L{n}_t{t}", None]],
                 result["case"],
+            )
+            self.assertEqual(result["misaligned"], [], result["case"])
+
+    def test_deferred_writer_exports_the_calls_and_one_flush(self):
+        """WRITER=pallas_rmw_once: the split call 2-7 > 8 lowers for TPU with the
+        segment kernel alone, nothing donated, its rows [6, 6, 512] the last
+        output; the flush of the c4 stack (6/6/6/4/4/4/4/4) at rows 6 and 24 is
+        one Mosaic writer that donates the 38 pools and returns them."""
+        knobs5 = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1"
+        )
+        blocks = [6, 6, 6, 4, 4, 4, 4, 4]
+        cases = [
+            [6, [2, 3, 4, 5, 6, 7], "pallas_rmw_once", "l2_mk_segment", "attention",
+             {"knobs": knobs5, "exit_layer": 8}],
+            ["flush", 6, blocks],
+            ["flush", 24, blocks],
+        ]  # fmt: skip
+        call, *flushes = _run_export(cases)
+        self.assertEqual(call["donated"], 0)
+        self.assertEqual(
+            [m[:2] for m in call["mosaic"]],
+            [["dsv41_l2_mk_segment_L6_t6_att_xpre", 21]],
+        )
+        self.assertEqual(call["outs"][-1], [6, 6, 512, "bfloat16"])
+        self.assertEqual(len(call["outs"]), 5 + 2 + 1)
+        for result in flushes:
+            _, t, _ = result["case"]
+            pages = 1 + (t // 6) * ((t + 128 + 63) // 64 + 1)
+            self.assertEqual(result["donated"], 38, result["case"])
+            self.assertEqual(result["donate"], list(range(9, 47)))
+            self.assertEqual(result["outs"], [[pages, 64, 512, "bfloat16"]] * 38)
+            self.assertEqual(
+                [m[:2] for m in result["mosaic"]],
+                [[f"dsv41_l2_mk_swa_stack_writer_L38_b8_t{t}", None]],
             )
             self.assertEqual(result["misaligned"], [], result["case"])
 

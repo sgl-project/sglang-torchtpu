@@ -10,7 +10,10 @@ TP8 ("model",) mesh,
      only, this step's SWA row of every layer returned;
   2. the local writer (``kernels/l2_mk_writer.py``): those rows into the donated
      pools. The kernel itself aliases nothing: XLA copies every operand a
-     remote-DMA kernel aliases (F-0134), a pool copy per call.
+     remote-DMA kernel aliases (F-0134), a pool copy per call. With the writer
+     "pallas_rmw_once" the call returns the rows instead and donates nothing;
+     the flush program (``build_flush_program``) writes every call's rows once
+     after the layer stack.
 
 Serving forms go in as they are, nothing is transposed or reshaped per call:
 the router weight as nn.Linear's [384, 5120]; the small per-layer tensors
@@ -59,8 +62,11 @@ Q_RANK = 1280
 # The DSpark c4 verify buckets (5 drafts + 1 per request, up to 4 requests).
 VERIFY_ROWS = (6, 12, 18, 24)
 MODES = ("off", "layer", "segment")
-# SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER: kernels/l2_mk_writer.write_segment_rows's impl.
-WRITERS = ("xla", "sparsecore", "pallas_rmw")
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER: kernels/l2_mk_writer.write_segment_rows's impl,
+# or "pallas_rmw_once": the call returns its rows (KV_ROWS) and donates no pool;
+# one flush program (build_flush_program) writes every call's rows after the stack.
+WRITERS = ("xla", "sparsecore", "pallas_rmw", "pallas_rmw_once")
+DEFERRED_WRITERS = ("pallas_rmw_once",)
 # SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX: "post" an index layer's attention onward
 # runs as the first layer of the next segment's call; "split" also ends the
 # call before an index layer with that layer's K-9 seam and qa epilogue.
@@ -183,6 +189,9 @@ CAPTURE = "capture"
 # With SegmentStatic.exit_layer, two more after those: the exit layer's
 # q_lora [T, 1280] and kv [T, 512] bf16 (its SWA row, written by its own call).
 EXIT_OUTPUTS = ("exit_q_lora", "exit_kv")
+# With a DEFERRED_WRITERS writer, the last output in place of the new pools: the
+# call's SWA rows [L, T, 512] bf16 (the kernel's ``kv``), for the flush program.
+KV_ROWS = "kv_rows"
 _ENTRY_TAGS = {"residual": "res", "pending_y": "y", "attention": "att"}
 
 
@@ -228,11 +237,18 @@ class SegmentStatic(NamedTuple):
         )
 
     @property
+    def deferred(self) -> bool:
+        """The call leaves its pools unwritten and returns KV_ROWS instead."""
+        return self.writer in DEFERRED_WRITERS
+
+    @property
     def outputs(self) -> tuple:
+        """The named outputs; the new pools follow unless ``deferred``."""
         return (
             OUTPUTS
             + ((CAPTURE,) if self.captures else ())
             + (EXIT_OUTPUTS if self.exit_layer is not None else ())
+            + ((KV_ROWS,) if self.deferred else ())
         )
 
 
@@ -513,7 +529,8 @@ def identity_seam(rows: int):
 def build_body(static: SegmentStatic):
     """The per-device program body: ``body(*operands) -> (y, residual, post,
     comb, pre, [capture,] [exit_q_lora, exit_kv,] *new_pools)`` in
-    ``operand_names`` / ``static.outputs`` order."""
+    ``operand_names`` / ``static.outputs`` order; ``static.deferred``: the
+    call's SWA rows (KV_ROWS) instead of the new pools."""
     from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_segment_rows
 
     segment_call, stub = resolve_kernel(static.kernel)
@@ -608,9 +625,12 @@ def build_body(static: SegmentStatic):
             capture_layers=static.captures,
             **extra,
         )
-        new_pools = write_segment_rows(
-            pools, ops["swa_records"], out.kv, impl=static.writer
-        )
+        if static.deferred:
+            new_pools = (out.kv,)
+        else:
+            new_pools = write_segment_rows(
+                pools, ops["swa_records"], out.kv, impl=static.writer
+            )
         captured = (out.capture,) if static.captures else ()
         exits = (out.exit_q_lora, out.exit_kv) if exit_pre else ()
         return (
@@ -622,17 +642,25 @@ def build_body(static: SegmentStatic):
 
 def build_program(static: SegmentStatic, mesh):
     """``(jit_fn, n_args, donate_argnums, out_shardings)``: ``build_body`` under
-    ``shard_map`` over ``mesh`` (axis "model"), jitted with the pools donated."""
+    ``shard_map`` over ``mesh`` (axis "model"), jitted with the pools donated
+    (none when ``static.deferred``)."""
+    n_layers = len(static.layers)
+    exit_pre = static.exit_layer is not None
+    n_args = len(operand_names(n_layers, static.enter, exit_pre))
+    n_out = len(static.outputs) + (0 if static.deferred else n_layers)
+    donate = () if static.deferred else pool_argnums(n_layers, static.enter, exit_pre)
+    return _sharded_jit(build_body(static), mesh, n_args, n_out, donate)
+
+
+def _sharded_jit(body, mesh, n_args: int, n_out: int, donate: tuple):
+    """``(jit_fn, n_args, donate, out_shardings)``: ``body`` under ``shard_map``
+    over ``mesh`` (every operand and output ``P("model")``), jitted."""
     import jax
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 
-    n_layers = len(static.layers)
-    exit_pre = static.exit_layer is not None
-    n_args = len(operand_names(n_layers, static.enter, exit_pre))
-    n_out = len(static.outputs) + n_layers
     sharded = jax.shard_map(
-        build_body(static),
+        body,
         mesh=mesh,
         in_specs=(P("model"),) * n_args,
         out_specs=(P("model"),) * n_out,
@@ -642,9 +670,40 @@ def build_program(static: SegmentStatic, mesh):
     def program(*xs):
         return tuple(sharded(*xs))
 
-    donate = pool_argnums(n_layers, static.enter, exit_pre)
     out_shardings = tuple(NamedSharding(mesh, P("model")) for _ in range(n_out))
     jit_fn = jax.jit(
         program, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings
     )
     return jit_fn, n_args, donate, out_shardings
+
+
+# --------------------------------------------------------------------------- #
+# The deferred writer's flush (writer "pallas_rmw_once").
+# --------------------------------------------------------------------------- #
+def flush_tag(blocks: tuple) -> str:
+    """Names the flush program of calls of ``blocks`` layers each."""
+    return f"swa_flush_L{sum(blocks)}_b{'.'.join(map(str, blocks))}"
+
+
+def build_flush_body(blocks: tuple):
+    """``body(records, *rows, *pools) -> new pools``: one [L_b, T, 512] rows
+    operand per call (``blocks`` = each call's layer count, in pool order), then
+    every one of their layers' pools, written by one stack writer."""
+    from sglang_tpu.models.deepseek_v41.kernels.l2_mk_writer import write_stack_rows
+
+    n_blocks = len(blocks)
+
+    def body(records, *xs):
+        rows, pools = xs[:n_blocks], xs[n_blocks:]
+        return tuple(write_stack_rows(list(pools), records, list(rows)))
+
+    return body
+
+
+def build_flush_program(blocks: tuple, mesh):
+    """``build_program``'s tuple for the flush of ``blocks``: the pools
+    donated."""
+    n_layers, n_blocks = sum(blocks), len(blocks)
+    n_args = 1 + n_blocks + n_layers
+    donate = tuple(range(1 + n_blocks, n_args))
+    return _sharded_jit(build_flush_body(blocks), mesh, n_args, n_layers, donate)

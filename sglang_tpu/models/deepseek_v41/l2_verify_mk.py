@@ -16,7 +16,12 @@ layers stay unfused. With the flag on, the decoder's
 - calls: one op per segment ("segment") or per layer ("layer"), each one
   program (l2_mk_program: the kernel, then the local writer of the new SWA rows
   into the donated pools); the caller copies the new pools back, as the unfused
-  SWA publish does;
+  SWA publish does. With the writer "pallas_rmw_once" a call only returns its
+  rows; after the layer stack (AROUND DeepseekV4Model's layer loop, same verify
+  program) one flush op writes every call's rows and the caller copies those
+  pools back. No reader of a fused layer's pool runs in between: the kernels
+  overlay this step's rows themselves and other readers touch only their own
+  layer's pool (Perf Lab A-812);
 - the layers after the first return a stand-in state (no residual, so a reader
   fails loudly); the last one closes the pending (y, post, comb, pre) with the
   serving MoE post (``deepseek_v4_mhc.run_moe_post`` with its next boundary),
@@ -114,6 +119,12 @@ _PLAN_WHY: dict = {}  # (first, last) -> why prepare left that segment out
 # segment that missed in any trace of the bucket stays missed.
 _ENGAGED: dict = {}
 _EXITS: dict = {}  # (rows, segment) -> the exit layer its engaged call ran
+# Writer "pallas_rmw_once": [_Deferred] while a forward's calls wait for the flush;
+# per verify rows bucket, [calls deferred, calls flushed] over every trace.
+_DEFERRED: list = []
+_FLUSHED: dict = {}
+FLUSH_OP_NAME = "sglang_tpu_pallas::dsv41_l2_verify_mk_swa_flush"
+_FLUSH_OP: list = []
 
 
 class Plan(msgspec.Struct, frozen=True):
@@ -156,6 +167,14 @@ class _Pending(NamedTuple):
     pre: torch.Tensor
     captures: dict  # layer id -> [T, H] bf16 DSpark capture from the kernel
     exit: Optional[tuple] = None  # (exit layer, q_lora, kv) when the call ran its seam
+
+
+class _Deferred(NamedTuple):
+    """One forward's calls under a deferred writer, waiting for the flush."""
+
+    records: torch.Tensor  # [T] i32 swa_records, the same for every call
+    pool: object  # the backend's token_to_kv_pool
+    calls: list  # (layer ids, their SWA rows [L, T, 512] bf16), in layer order
 
 
 # --------------------------------------------------------------------------- #
@@ -527,6 +546,7 @@ def after_warmup(result, runner, *_args, **_kwargs):
     model = _MODEL[0]() if _MODEL else None
     if model is not None and runner.model.model is model:
         check_engagement()
+        check_writer()
     return result
 
 
@@ -1278,9 +1298,10 @@ def _call(
     captures: tuple = (),
     exit_layer: Optional[int] = None,
 ):
-    """One op call over ``layer_ids``; writes the new SWA pages back. Returns the
-    shifted state (``prog.OUTPUTS``), the capture [T, len(captures) * H] (None
-    without captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv)."""
+    """One op call over ``layer_ids``; writes the new SWA pages back (a deferred
+    writer: hands its rows to the flush). Returns the shifted state
+    (``prog.OUTPUTS``), the capture [T, len(captures) * H] (None without
+    captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv)."""
     static = _static(plan, model, layer_ids, enter, captures, exit_layer)
     by_name = dict(shared, **state)
     step = [by_name[name] for name in prog.step_names(enter)]
@@ -1299,9 +1320,12 @@ def _call(
         _NO_EXIT if exit_layer is None else exit_layer,
     )
     n_out = len(static.outputs)
-    for page, new in zip(pages, outs[n_out:], strict=True):
-        page.copy_(new)
     named = dict(zip(static.outputs, outs[:n_out], strict=True))
+    if static.deferred:
+        _defer(layer_ids, named[prog.KV_ROWS], shared["swa_records"], pool)
+    else:
+        for page, new in zip(pages, outs[n_out:], strict=True):
+            page.copy_(new)
     exits = None
     if exit_layer is not None:
         exits = (exit_layer, named["exit_q_lora"], named["exit_kv"])
@@ -1389,13 +1413,91 @@ def _close_exit(pending: _Pending):
 
 
 # --------------------------------------------------------------------------- #
+# The deferred writer (SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER=pallas_rmw_once).
+# --------------------------------------------------------------------------- #
+def _defer(layer_ids: tuple, rows: torch.Tensor, records: torch.Tensor, pool) -> None:
+    if not _DEFERRED:
+        _DEFERRED.append(_Deferred(records, pool, []))
+    _DEFERRED[0].calls.append((tuple(layer_ids), rows))
+    _FLUSHED.setdefault(int(records.shape[0]), [0, 0])[0] += 1
+
+
+def flush_after_layers(original, model, *args, **kwargs):
+    """AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev (the deferred
+    writer): after the layer loop, still in the verify program, one flush op
+    writes every engaged call's rows."""
+    _DEFERRED.clear()  # what a forward that raised left behind
+    out = original(model, *args, **kwargs)
+    if _DEFERRED:
+        _flush(_DEFERRED.pop())
+    return out
+
+
+def _flush(deferred: _Deferred) -> None:
+    layer_ids = tuple(i for ids, _ in deferred.calls for i in ids)
+    blocks = tuple(len(ids) for ids, _ in deferred.calls)
+    pages = [deferred.pool.get_swa_pages(i) for i in layer_ids]
+    new = _flush_op()(deferred.records, [rows for _, rows in deferred.calls], pages)
+    for page, value in zip(pages, new, strict=True):
+        page.copy_(value)
+    rows = int(deferred.records.shape[0])
+    _FLUSHED.setdefault(rows, [0, 0])[1] += len(blocks)
+    key = ("flush", rows, layer_ids, blocks)
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=%s_writer used=True writer=%s rows=%d calls=%d layers=%d "
+            "first=%d last=%d blocks=%s",
+            SITE,
+            _PLAN[0].writer,
+            rows,
+            len(blocks),
+            len(layer_ids),
+            layer_ids[0],
+            layer_ids[-1],
+            ",".join(map(str, blocks)),
+        )
+
+
+def check_writer() -> None:
+    """After warmup (every rank), with a deferred writer: every call that left
+    its rows to the flush was flushed, in each verify rows bucket."""
+    if not _PLAN or _PLAN[0].writer not in prog.DEFERRED_WRITERS:
+        return
+    counts = sorted(_FLUSHED.items())
+    misses = [
+        f"rows={rows} calls={deferred} flushed={flushed}"
+        for rows, (deferred, flushed) in counts
+        if flushed != deferred
+    ]
+    logger.info(
+        "[dsv41] site=%s_writer writer=%s flushed rows=%s missing=%s",
+        SITE,
+        _PLAN[0].writer,
+        ";".join(f"{rows}:{flushed}/{deferred}" for rows, (deferred, flushed) in counts)
+        or "none",
+        ",".join(misses) or "none",
+    )
+    if misses:
+        raise RuntimeError(
+            f"L2 verify megakernel: the {_PLAN[0].writer} writer left calls' SWA rows "
+            "unwritten (no flush after the layer loop): " + "; ".join(misses)
+        )
+
+
+# --------------------------------------------------------------------------- #
 # The op and its programs.
 # --------------------------------------------------------------------------- #
 _NO_EXIT = -1  # the op's exit_layer when the call has none
 
 
 def _fake_outputs(
-    step: list, pools: list, enter: str, captures: list, exit_layer: int = _NO_EXIT
+    step: list,
+    pools: list,
+    enter: str,
+    captures: list,
+    exit_layer: int = _NO_EXIT,
+    deferred: bool = False,
 ) -> list:
     by_name = dict(zip(prog.step_names(enter), step, strict=True))
     residual, post, comb, pre = (
@@ -1409,6 +1511,10 @@ def _fake_outputs(
             residual.new_empty((rows, prog.Q_RANK)),
             residual.new_empty((rows, prog.HEAD_DIM)),
         ]
+    if deferred:  # KV_ROWS [L, T, 512] instead of the pools
+        written = [residual.new_empty((len(pools), rows, prog.HEAD_DIM))]
+    else:
+        written = [torch.empty_like(p) for p in pools]
     return [
         residual.new_empty((rows, prog.HIDDEN)),
         torch.empty_like(residual),
@@ -1417,7 +1523,7 @@ def _fake_outputs(
         torch.empty_like(pre),
         *capture,
         *exits,
-        *(torch.empty_like(p) for p in pools),
+        *written,
     ]
 
 
@@ -1452,14 +1558,38 @@ def _register_op() -> None:
 
         @op.register_fake
         def _(step, weights, pools, layers, enter, captures, exit_layer):
-            return _fake_outputs(step, pools, enter, captures, exit_layer)
+            exit_id = None if exit_layer == _NO_EXIT else exit_layer
+            static = _STATICS.get((tuple(layers), enter, tuple(captures), exit_id))
+            deferred = static is not None and static.deferred
+            return _fake_outputs(step, pools, enter, captures, exit_layer, deferred)
 
+        @torch.library.custom_op(FLUSH_OP_NAME, mutates_args=())
+        def flush(
+            records: torch.Tensor, rows: list[torch.Tensor], pools: list[torch.Tensor]
+        ) -> list[torch.Tensor]:
+            from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+            program = _flush_program(tuple(int(r.shape[0]) for r in rows))
+            with tpu_info_for_cpu_export():
+                outs = program(records, *rows, *pools)
+            return list(outs)
+
+        @flush.register_fake
+        def _(records, rows, pools):
+            return [torch.empty_like(p) for p in pools]
+
+        _FLUSH_OP.append(flush)
         _OP.append(op)
 
 
 def _op():
     _register_op()
     return _OP[0]
+
+
+def _flush_op():
+    _register_op()
+    return _FLUSH_OP[0]
 
 
 def _program(static: prog.SegmentStatic):
@@ -1471,27 +1601,8 @@ def _program(static: prog.SegmentStatic):
     with _OP_LOCK:
         program = _PROGRAMS.get(static)
         if program is None:
-            from jax.sharding import PartitionSpec as P
-            from torch_tpu._internal.pallas import pallas as pallas_impl
-
-            from sglang_tpu.pallas_jax_op import _CpuExportJaxCallable
-            from sglang_tpu.twoshot_all_reduce import _get_mesh
-
-            mesh = _get_mesh(prog.WORLD)
-            jit_fn, n_args, donate, out_shardings = prog.build_program(static, mesh)
             name = f"dsv41_l2_verify_mk_{static.tag}"
-            program = _CpuExportJaxCallable(
-                name=f"jax_{name}",
-                jit_fn=jit_fn,
-                trace_key=pallas_impl._get_kernel_invocation_key(
-                    name, [], {"donate": donate}
-                ),
-                mesh=mesh,
-                input_partition_specs=(P("model"),) * n_args,
-                static_argnums=(),
-                donate_argnums=donate,
-            )
-            program.sglang_output_shardings = out_shardings
+            program = _exported(name, lambda mesh: prog.build_program(static, mesh))
             _PROGRAMS[static] = program
             logger.info(
                 "[dsv41] site=%s built program=%s layers=%d",
@@ -1499,6 +1610,49 @@ def _program(static: prog.SegmentStatic):
                 name,
                 len(static.layers),
             )
+    return program
+
+
+def _flush_program(blocks: tuple):
+    """The deferred writer's exported flush of calls of ``blocks`` layers."""
+    key = ("flush", blocks)
+    program = _PROGRAMS.get(key)
+    if program is not None:
+        return program
+    with _OP_LOCK:
+        program = _PROGRAMS.get(key)
+        if program is None:
+            name = f"dsv41_l2_verify_mk_{prog.flush_tag(blocks)}"
+            program = _exported(
+                name, lambda mesh: prog.build_flush_program(blocks, mesh)
+            )
+            _PROGRAMS[key] = program
+            logger.info(
+                "[dsv41] site=%s built program=%s layers=%d", SITE, name, sum(blocks)
+            )
+    return program
+
+
+def _exported(name: str, build):
+    """``build(mesh)``'s jitted shard_map as the op's CPU-exported callable."""
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import pallas as pallas_impl
+
+    from sglang_tpu.pallas_jax_op import _CpuExportJaxCallable
+    from sglang_tpu.twoshot_all_reduce import _get_mesh
+
+    mesh = _get_mesh(prog.WORLD)
+    jit_fn, n_args, donate, out_shardings = build(mesh)
+    program = _CpuExportJaxCallable(
+        name=f"jax_{name}",
+        jit_fn=jit_fn,
+        trace_key=pallas_impl._get_kernel_invocation_key(name, [], {"donate": donate}),
+        mesh=mesh,
+        input_partition_specs=(P("model"),) * n_args,
+        static_argnums=(),
+        donate_argnums=donate,
+    )
+    program.sglang_output_shardings = out_shardings
     return program
 
 
@@ -1512,6 +1666,18 @@ def hook_specs() -> list:
 
     if mode() == "off":
         return []
+    writer = prog.parse_writer(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER.get())
+    flush = []
+    if writer in prog.DEFERRED_WRITERS:
+        # The deferred writer's one flush, after every layer's call.
+        flush = [
+            (
+                "sglang.srt.models.deepseek_v4.DeepseekV4Model"
+                "._forward_layers_hc_pre_from_prev",
+                flush_after_layers,
+                HookType.AROUND,
+            )
+        ]
     return [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
@@ -1533,6 +1699,7 @@ def hook_specs() -> list:
             after_warmup,
             HookType.AFTER,
         ),
+        *flush,
     ]
 
 

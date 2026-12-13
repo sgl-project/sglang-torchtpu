@@ -16,7 +16,9 @@ slots are unique. Every layer of a segment writes the same ``records``.
 call per segment: a [P, 64, 512] BF16 pool is (8,128)(2,1)-tiled in HBM, so one
 token slot is no DMA target and the aligned unit is a 16-slot tile (16 KiB). It
 reads every touched tile of every layer HBM -> VMEM, merges the rows into them
-with a sublane select and writes the tiles back.
+with a sublane select and writes the tiles back. ``write_stack_rows`` is the same
+read-modify-write once per verify over every engaged call's layers (writer
+"pallas_rmw_once", Perf Lab A-812), each call's rows its own operand.
 """
 
 import functools
@@ -53,7 +55,44 @@ def _rmw_kernel(n_layers, rows, page_size, capacity, recs_ref, rows_hbm, *refs):
     # the pool outputs, then the scratch.
     outs = refs[n_layers : 2 * n_layers]
     rows_vmem, buf, rsem, rdsem, wrsem = refs[2 * n_layers :]
+    rows_copy = pltpu.make_async_copy(rows_hbm, rows_vmem, rsem.at[0])
+    _rmw_tiles(
+        rows, page_size, capacity, recs_ref, outs, rows_vmem, buf, rdsem, wrsem,
+        start_rows=rows_copy.start, wait_rows=rows_copy.wait,
+    )  # fmt: skip
 
+
+def _rmw_stack_kernel(blocks, rows, page_size, capacity, recs_ref, *refs):
+    # refs: one [L_b, T, W] rows operand per block (call), the aliased pool
+    # inputs, the pool outputs, then the scratch.
+    n_blocks, n_layers = len(blocks), sum(blocks)
+    rows_hbm = refs[:n_blocks]
+    outs = refs[n_blocks + n_layers : n_blocks + 2 * n_layers]
+    rows_vmem, buf, rsem, rdsem, wrsem = refs[n_blocks + 2 * n_layers :]
+    starts = [sum(blocks[:b]) for b in range(n_blocks)]
+    copies = [
+        pltpu.make_async_copy(
+            rows_hbm[b], rows_vmem.at[pl.ds(starts[b], blocks[b])], rsem.at[b]
+        )
+        for b in range(n_blocks)
+    ]
+
+    def each(method):
+        return lambda: [getattr(copy, method)() for copy in copies]
+
+    _rmw_tiles(
+        rows, page_size, capacity, recs_ref, outs, rows_vmem, buf, rdsem, wrsem,
+        start_rows=each("start"), wait_rows=each("wait"),
+    )  # fmt: skip
+
+
+def _rmw_tiles(
+    rows, page_size, capacity, recs_ref, outs, rows_vmem, buf, rdsem, wrsem, *,
+    start_rows, wait_rows,
+):  # fmt: skip
+    """The tile read-modify-write of ``rows_vmem`` [L, T, W] into the pools
+    ``outs``; ``start_rows`` / ``wait_rows`` bring the rows from HBM."""
+    n_layers = len(outs)
     rec = [recs_ref[t] for t in range(rows)]
     valid = [(r >= page_size) & (r < capacity) for r in rec]
     # A valid record's tile key; a dropped one gets a key no other record has.
@@ -85,10 +124,9 @@ def _rmw_kernel(n_layers, rows, page_size, capacity, recs_ref, rows_hbm, *refs):
                     fn(layer, t)
 
     # Every read in flight at once, then merge, then every write.
-    rows_copy = pltpu.make_async_copy(rows_hbm, rows_vmem, rsem.at[0])
-    rows_copy.start()
+    start_rows()
     each_lead(lambda layer, t: tile_copy(layer, t, True).start())
-    rows_copy.wait()
+    wait_rows()
     each_lead(lambda layer, t: tile_copy(layer, t, True).wait())
 
     width = buf.shape[-1]
@@ -140,6 +178,57 @@ def _write_pallas_rmw(pools, records, rows, *, interpret=False):
         # Pinned or XLA may place a pool in VMEM around the call (LF-0022).
         call = with_hbm_pins(call, range(1, 2 + n_layers))
     return list(call(records.astype(jnp.int32), rows.astype(dtype), *pools))
+
+
+def write_stack_rows(pools, records: jax.Array, row_blocks, *, interpret: bool = False):
+    """New ``pools`` (L x [P, 64, 512] bf16) with ``row_blocks`` (one [L_b, T, 512]
+    per call, sum L_b = L, in pool order) written at ``records`` [T]: the
+    pallas_rmw writer once for the whole verify stack (writer "pallas_rmw_once",
+    Perf Lab A-812). Each call's rows stay their own operand, so nothing is
+    concatenated."""
+    row_blocks = list(row_blocks)
+    blocks = tuple(int(r.shape[0]) for r in row_blocks)
+    n_layers, n_blocks = sum(blocks), len(blocks)
+    if len(pools) != n_layers:
+        raise ValueError(f"{len(pools)} pools for {n_layers} layers of rows")
+    t, width = row_blocks[0].shape[1], row_blocks[0].shape[2]
+    num_pages, page_size = pools[0].shape[0], pools[0].shape[1]
+    dtype = pools[0].dtype
+    if page_size % RMW_TILE or dtype != jnp.bfloat16:
+        raise ValueError(
+            f"pallas_rmw writes [P, 16k, W] bf16 pages, not {pools[0].shape} {dtype}"
+        )
+    # Every read of the old pages (the segment kernels') finishes before the write.
+    pools, row_blocks = jax.lax.optimization_barrier((list(pools), row_blocks))
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    pinned = jax.ShapeDtypeStruct if interpret else pltpu.HBM
+    call = pl.pallas_call(
+        functools.partial(
+            _rmw_stack_kernel, blocks, t, page_size, num_pages * page_size
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(),
+            in_specs=[hbm] * (n_blocks + n_layers),
+            out_specs=[hbm] * n_layers,
+            scratch_shapes=[
+                pltpu.VMEM((n_layers, t, width), dtype),
+                pltpu.VMEM((n_layers, t, RMW_TILE, width), dtype),
+                pltpu.SemaphoreType.DMA((n_blocks,)),
+                pltpu.SemaphoreType.DMA((n_layers, t)),
+                pltpu.SemaphoreType.DMA((n_layers, t)),
+            ],
+        ),
+        out_shape=[pinned(p.shape, p.dtype) for p in pools],
+        input_output_aliases={1 + n_blocks + i: i for i in range(n_layers)},
+        name=f"dsv41_l2_mk_swa_stack_writer_L{n_layers}_b{n_blocks}_t{t}",
+        **({"interpret": True} if interpret else {}),
+    )
+    if not interpret:
+        call = with_hbm_pins(call, range(1, 1 + n_blocks + n_layers))
+    return list(
+        call(records.astype(jnp.int32), *[r.astype(dtype) for r in row_blocks], *pools)
+    )
 
 
 def _write_sparsecore(pools, records, rows):
