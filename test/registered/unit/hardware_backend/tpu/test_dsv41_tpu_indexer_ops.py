@@ -548,3 +548,70 @@ def test_fused_topk_gate(caplog):
         "site=idx_fused_topk rows=6 used=True",
         "site=idx_fused_topk rows=12 used=False why=rows>6",
     ]
+
+
+def _top_ids_in_visit_order(scores, block_ids, order, k, block):
+    """Sorted logical IDs of each row's top-k finite scores, ties in `order`."""
+    width = scores.shape[1]
+    position = np.empty(width, np.int64)
+    position[np.concatenate([np.arange(s, s + n) for s, n in order])] = np.arange(width)
+    out = np.full((scores.shape[0], k), -1, np.int32)
+    for row in range(scores.shape[0]):
+        cols = np.flatnonzero(np.isfinite(scores[row]))
+        picked = cols[np.lexsort((position[cols], -scores[row, cols]))[:k]]
+        ids = np.sort(block_ids[row, picked // block] * block + picked % block)
+        out[row, : ids.size] = ids
+    return out
+
+
+def test_fused_select_rows_takes_ties_in_the_sparsecore_visit_order():
+    """fused_topk.select_rows ranks ties at the k-th score across score rows by
+    the visit order it is given. At the serving width (2048 x 8 columns) the
+    SparseCore top-k scans columns 12288.. before 8192..; with the winners and
+    ties only past column 8192, column order would pick other IDs."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.kernels.deepseek_v41.index_selection import streaming_topk
+    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import fused_topk
+
+    rows, width, k, block = 2, 2048 * 8, 512, 8
+    order = streaming_topk.unordered_visit_order(width, k, generation=7)
+    rng = np.random.default_rng(3)
+    scores = rng.integers(0, 40, (rows, width)).astype(np.float32) / 8
+    scores[:, :8192] -= 1000.0
+    scores[rng.random((rows, width)) < 0.2] = -np.inf
+    block_ids = np.full((rows, width // block), -1, np.int32)
+    splits = []
+    for row in range(rows):
+        used = width // block - 40
+        split = int(rng.integers(1, used))
+        ids = rng.choice(1 << 17, used, replace=False)
+        block_ids[row, :split] = np.sort(ids[:split])
+        block_ids[row, split:used] = np.sort(ids[split:])
+        scores[row, used * block :] = -np.inf
+        splits.append(split * block)
+    keys = fused_topk.order_keys(jnp.asarray(scores)).reshape(rows, -1, 128)
+    tables = fused_topk.candidate_byte_table(jnp.asarray(block_ids), block)
+
+    def kernel(keys_ref, tables_ref, out_ref):
+        selected = fused_topk.select_rows(
+            keys_ref, splits, [tables_ref[r] for r in range(rows)], k=k,
+            block=block, visit_order=order,
+        )  # fmt: skip
+        for r in range(rows):
+            for c, chunk in enumerate(selected[r]):
+                out_ref[r : r + 1, c * 128 : (c + 1) * 128] = chunk
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    with pltpu.force_tpu_interpret_mode():
+        got = pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((rows, k), jnp.int32),
+            in_specs=[vmem, vmem],
+            out_specs=vmem,
+        )(keys, tables)
+    want = _top_ids_in_visit_order(scores, block_ids, order, k, block)
+    by_column = _top_ids_in_visit_order(scores, block_ids, ((0, width),), k, block)
+    assert np.any(want != by_column), "fixture does not tell the orders apart"
+    np.testing.assert_array_equal(np.asarray(got), want)

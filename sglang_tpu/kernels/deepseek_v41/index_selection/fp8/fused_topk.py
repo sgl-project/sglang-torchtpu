@@ -4,7 +4,8 @@ The scorer's masked score rows ([width / 128, 128] f32, VMEM-resident) are
 reduced to their top-k logical token IDs without an HBM round trip:
 
 1. 32-step bisection on an order-preserving int32 key finds the k-th score.
-2. Ties at it are taken in column order; -inf is never selected.
+2. Ties at it are taken in a given visit order (the SparseCore top-k's scan
+   order, so both pick the same IDs) or column order; -inf is never selected.
 3. Winners are compacted by a two-level gather: score row by an exclusive
    prefix of row totals, lane by in-row rank; both are one-hot MXU passes
    over values exact in BF16. The same row pass gathers the row's candidate
@@ -102,7 +103,33 @@ def _bitonic_merge(chunks):
     return chunks
 
 
-def select_rows(key_buffer, splits, tables, *, k, block):
+def _visit_positions(rows, visit_order, height):
+    """Where each score row (128 columns) falls in ``visit_order``."""
+    if visit_order is None:
+        return rows
+    # Row runs; the run holding the last column may end inside a row.
+    runs = [
+        (start // PAGE_RECORDS, pl.cdiv(start + size, PAGE_RECORDS))
+        for start, size in visit_order
+    ]
+    spans = sorted(runs)
+    if (
+        any(start % PAGE_RECORDS for start, _ in visit_order)
+        or spans[0][0] != 0
+        or spans[-1][1] != height
+        or any(a[1] != b[0] for a, b in zip(spans, spans[1:]))
+    ):
+        raise ValueError("Tie visit order must tile the score rows in 128 columns")
+    positions, base = rows, 0
+    for first, end in runs:
+        if first != base:  # a run already in place needs no move
+            inside = (rows >= first) & (rows < end)
+            positions = jnp.where(inside, rows + (base - first), positions)
+        base += end - first
+    return positions
+
+
+def select_rows(key_buffer, splits, tables, *, k, block, visit_order=None):
     """Top-k logical IDs of the rows whose keys fill ``key_buffer``.
 
     Args:
@@ -111,6 +138,8 @@ def select_rows(key_buffer, splits, tables, *, k, block):
         tables: Per row, BF16 [3 * 128 / block, R] `candidate_byte_table` rows.
         k: IDs per row, a power of two and a multiple of 128.
         block: Tokens per candidate block.
+        visit_order: Column runs (start, size) starting on 128-column rows, in
+            the order ties at the k-th score are taken; None: column order.
 
     Returns:
         Per row, k / 128 int32 (1, 128) chunks: valid IDs ascending, then -1.
@@ -130,7 +159,14 @@ def select_rows(key_buffer, splits, tables, *, k, block):
     inclusive_lanes = _mask(i <= j).astype(jnp.bfloat16)
     ones = jnp.ones((lanes, lanes), jnp.bfloat16)
     i, j = iotas((height, height))
-    before_rows = _mask(j < i).astype(jnp.bfloat16)
+    # Ties are ranked within a score row by lane, across rows by visit order;
+    # positions on one row and one column of indices, then one broadcast compare.
+    earlier = _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (1, height), 1), visit_order, height
+    ) < _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (height, 1), 0), visit_order, height
+    )
+    before_rows = _mask(earlier).astype(jnp.bfloat16)
     through_rows = _mask(j <= i).astype(jnp.bfloat16)
 
     def bisect(i, thresholds):
@@ -155,7 +191,7 @@ def select_rows(key_buffer, splits, tables, *, k, block):
         key = key_buffer[r]
         kth = threshold ^ jnp.int32(_INT_MIN)
         above, tied = key > kth, key == kth
-        # Ties at the k-th score in column order; never -inf.
+        # Ties at the k-th score in visit order; never -inf.
         tied_bits = _mask(tied).astype(jnp.bfloat16)
         tie_rank = _dot(tied_bits, inclusive_lanes) + _dot(
             before_rows, _dot(tied_bits, ones).astype(jnp.bfloat16)

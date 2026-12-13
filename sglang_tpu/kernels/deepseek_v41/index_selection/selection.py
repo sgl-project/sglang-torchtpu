@@ -23,6 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import xla_metadata
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels.deepseek_v41.index_selection import (
     block_topk,
@@ -1346,11 +1347,28 @@ def select_fp8_prepared(
     )
 
 
+def _candidate_tie_order(width: int, k: int, logical_block_count: int):
+    """Column runs in the order `_select_candidate_tokens` (unordered) takes
+    ties at the k-th score: the SparseCore top-k's scan order, or None (by
+    column, as lax.top_k) where that path falls back."""
+    if not streaming_topk.is_supported(
+        width,
+        k,
+        reconstruct_threshold=topk_reconstruction_threshold(k),
+        logical_block_count=logical_block_count,
+    ):
+        return None
+    return streaming_topk.unordered_visit_order(
+        width, k, generation=pltpu.get_tpu_info().generation
+    )
+
+
 def _score_and_select_fused(
     q, weights, lengths, gathered_candidates, topk, block, context_width, tables
 ):
     """`_score_and_select_candidates` with the top-k fused into the scorer
-    (one call for all rows); IDs come back valid-ascending then -1."""
+    (one call for all rows); IDs come back valid-ascending then -1, ties at
+    the k-th score resolved as the SparseCore top-k resolves them."""
     keys, block_ids, offsets, valid_queries, block_spans = gathered_candidates
     capacity = block_ids.shape[1] * block
     k = min(topk, context_width, capacity)
@@ -1368,6 +1386,7 @@ def _score_and_select_fused(
         output_width=capacity,
         k=k,
         block=block,
+        tie_order=_candidate_tie_order(capacity, k, block_ids.shape[1]),
     )
     return jnp.pad(
         selected, ((0, 0), (0, min(topk, context_width) - k)), constant_values=-1

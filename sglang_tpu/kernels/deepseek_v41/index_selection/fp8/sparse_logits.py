@@ -73,10 +73,11 @@ def _kernel(
     topk=None,
     block=None,
     score_width=None,
+    tie_order=None,
 ):
     """``topk``: publish top-k logical IDs (fused_topk) of ``score_width``
-    columns instead of scores; a second output, when present, receives the
-    scores too (debug)."""
+    columns instead of scores, ties at the k-th taken in ``tie_order``; a
+    second output, when present, receives the scores too (debug)."""
     *outputs, scratch = refs
     out, debug_out = outputs[0], outputs[1] if len(outputs) > 1 else None
     tables = None
@@ -239,7 +240,12 @@ def _kernel(
                     splits.append(windows[row * 4 + 1] - windows[row * 4])
                     row_tables.append(tables[row])
             selected = fused_topk.select_rows(
-                rank_keys, splits, row_tables, k=topk, block=block
+                rank_keys,
+                splits,
+                row_tables,
+                k=topk,
+                block=block,
+                visit_order=tie_order,
             )
             for p, query in enumerate(group):
                 slot = slot_of(step, p)
@@ -444,7 +450,16 @@ def fp8_gathered_mqa_logits(
     )[:, :output_width]
 
 
-@jax.jit(static_argnames=("output_width", "k", "block", "query_count", "debug_scores"))
+@jax.jit(
+    static_argnames=(
+        "output_width",
+        "k",
+        "block",
+        "query_count",
+        "debug_scores",
+        "tie_order",
+    )
+)
 def fp8_gathered_mqa_topk(
     q: jax.Array,
     keys: jax.Array,
@@ -459,14 +474,17 @@ def fp8_gathered_mqa_topk(
     query_start: jax.Array | int = 0,
     query_count: int | None = None,
     debug_scores: bool = False,
+    tie_order: tuple[tuple[int, int], ...] | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`fp8_gathered_mqa_logits` with its top-k fused: int32 [rows, k] logical
-    token IDs of each row's k highest finite scores (ties at the k-th by
-    column), valid IDs ascending then -1. Scores stay in VMEM.
+    token IDs of each row's k highest finite scores, valid IDs ascending then
+    -1. Scores stay in VMEM.
 
     ``tables``: `fused_topk.candidate_byte_table` of the queries' candidate
-    block IDs (``block`` tokens each). ``debug_scores`` also returns the
-    scores `fp8_gathered_mqa_logits` would.
+    block IDs (``block`` tokens each). ``tie_order``: output-column runs
+    (start, size) in the order ties at the k-th score are taken, e.g.
+    `streaming_topk.unordered_visit_order`; None takes them by column.
+    ``debug_scores`` also returns the scores `fp8_gathered_mqa_logits` would.
     """
     rows = q.shape[0] if query_count is None else query_count
     if k < PAGE_RECORDS or k % PAGE_RECORDS or k & (k - 1):
@@ -488,6 +506,7 @@ def fp8_gathered_mqa_topk(
         topk=k,
         block=block,
         debug_scores=debug_scores,
+        tie_order=tie_order,
     )
     return (result[0], result[1][:, :output_width]) if debug_scores else result
 
@@ -506,6 +525,7 @@ def _gathered_call(
     topk=None,
     block=None,
     debug_scores=False,
+    tie_order=None,
 ):
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
     groups = query_start_loc.shape[0] - 1
@@ -579,6 +599,7 @@ def _gathered_call(
             topk=topk,
             block=block,
             score_width=width,
+            tie_order=tie_order,
         ),
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(

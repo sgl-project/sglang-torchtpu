@@ -59,12 +59,18 @@ def _sorted_ids(ids):
     return np.where(ids == limit, -1, ids)
 
 
-def _candidate_fixture(counts, short, seed=371):
+def _candidate_fixture(counts, short, seed=371, width=4096, count=128, dup_pages=0):
+    """``dup_pages``: every K page a copy of one of that many pages, so tokens at
+    one in-page offset score equal (ties at the k-th score)."""
     rng = np.random.default_rng(seed)
-    width, page_size, block, count, padding = 4096, 128, 8, 128, 3
+    page_size, block, padding = 128, 8, 3
     groups = len(counts)
     layout = PackedFP8Layout(groups * width // page_size, page_size=page_size)
-    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    keys = rng.normal(size=(layout.pages * page_size, 128))
+    if dup_pages:
+        keys = keys.reshape(layout.pages, page_size, 128)
+        keys = keys[rng.integers(0, dup_pages, layout.pages)].reshape(-1, 128)
+    keys = jnp.asarray(keys, jnp.bfloat16)
     records = jnp.arange(keys.shape[0], dtype=jnp.int32)
     banks = jax.jit(lambda b: write_fp8_records(b, records, keys, layout))(
         _zero_banks(layout)
@@ -208,9 +214,8 @@ def test_candidate_scoring_matches_dense_reference_real_tpu(counts, unordered):
 def test_fused_topk_matches_the_sparsecore_select_real_tpu(counts, short):
     """SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS (Perf Lab V-307): the TensorCore
     top-k fused into the gathered scorer returns what the SparseCore top-k +
-    ops/indexer._compact sort returns (the fixture has no tie at the k-th score;
-    with one, the fused kernel takes the lowest column), and its scores are the
-    unfused scorer's bit for bit."""
+    ops/indexer._compact sort returns, and its scores are the unfused scorer's
+    bit for bit."""
     assert jax.default_backend() == "tpu"
     f = _candidate_fixture(counts, short=short)
     k, block, width = 512, f["block"], f["width"]
@@ -257,6 +262,58 @@ def test_fused_topk_matches_the_sparsecore_select_real_tpu(counts, short):
     np.testing.assert_array_equal(
         np.asarray(debug).view(np.uint32), np.asarray(plain).view(np.uint32)
     )
+
+
+@pytest.mark.parametrize("dup_pages", [1, 3])
+@pytest.mark.parametrize("counts", [[6], [6] * 2, [1, 3, 2]])
+def test_fused_topk_breaks_ties_as_the_sparsecore_select_real_tpu(counts, dup_pages):
+    """With K pages repeated, rows tie at the k-th score across all 2048 x 8
+    candidate columns (the serving width, where the SparseCore top-k scans its
+    blocks out of column order); the fused top-k still returns the SparseCore
+    top-k + sort's IDs, taking ties in streaming_topk's scan order."""
+    assert jax.default_backend() == "tpu"
+    f = _candidate_fixture(
+        counts, short=False, width=1 << 15, count=2048, dup_pages=dup_pages
+    )
+    k, block, width = 512, f["block"], f["width"]
+    pages, owners, lengths, candidates = map(
+        jnp.asarray, (f["pages"], f["owners"], f["lengths"], f["candidates"])
+    )
+    prepared = jax.jit(
+        lambda: prepare_fp8_candidates(
+            f["banks"],
+            pages,
+            candidates,
+            owners,
+            _layout_args(f["layout"]),
+            block,
+            width,
+        )
+    )()
+    sparsecore = jax.jit(
+        lambda q, w: select_fp8_prepared(q, w, lengths, prepared, k, block, True, width)
+    )
+    fused = jax.jit(
+        lambda q, w: select_fp8_prepared_topk(q, w, lengths, prepared, k, block, width)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(fused(f["q"], f["weights"])),
+        _sorted_ids(np.asarray(sparsecore(f["q"], f["weights"]))),
+    )
+    keys, block_ids, offsets, valid, spans = prepared
+    windows = candidate_windows(block_ids, spans, jnp.where(valid, lengths, 0), block)
+    scores = np.asarray(
+        fp8_gathered_mqa_logits(
+            f["q"],
+            keys,
+            f["weights"],
+            windows,
+            query_start_loc=offsets,
+            output_width=block_ids.shape[1] * block,
+        )  # fmt: skip
+    )
+    kth = -np.sort(-scores, axis=1)[:, k - 1 : k]
+    assert np.any(np.sum(scores == kth, axis=1) > 1), "fixture has no tie at the k-th"
 
 
 @pytest.mark.parametrize("banks_count", [1, 2])
