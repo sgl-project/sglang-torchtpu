@@ -2778,6 +2778,27 @@ class TestExport(CustomTestCase):
             self.assertEqual(result["misaligned"], [], result["case"])
             self.assertLessEqual(result["limit_mib"], 62)
 
+    def test_stage_par_keeps_the_vmem_headroom(self):
+        """mk_stage_par's extra staging buffers must not take the kernel's 12 MiB
+        VMEM headroom: with rec_bufs 12, gates_late and att_pipe they would at 24
+        rows (build_call then refuses the call at boot), so there 2-7 > 8 keeps
+        the 2-slot ring and its name has no _sp; at 12 rows it engages."""
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_stage_par=1"
+        )
+        cases = [
+            [t, [2, 3, 4, 5, 6, 7], "pallas_rmw_once", "l2_mk_segment", "attention",
+             {"knobs": knobs, "exit_layer": 8}]
+            for t in (12, 24)
+        ]  # fmt: skip
+        for result in _run_export(cases):
+            t = result["case"][0]
+            name = f"dsv41_l2_mk_segment_L6_t{t}_att_xpre_gl_ap" + ("_sp" if t == 12 else "")
+            self.assertEqual(result["mosaic"], [[name, 21, result["mosaic"][0][2]]])
+            self.assertEqual(result["misaligned"], [], result["case"])
+            self.assertLessEqual(result["mosaic"][0][2], 62)
+
     def test_pallas_rmw_writer_exports_with_the_split_forms(self):
         """WRITER=pallas_rmw: the split calls 2-7 > 8 (6 rows) and 8-13 with its
         exit refused (12 rows), and 20-23 > 24 at 12 rows, lower for TPU with

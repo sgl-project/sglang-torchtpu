@@ -168,7 +168,8 @@ _SMALL = (
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
 DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
                    mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
-                   mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0)  # fmt: skip
+                   mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0,
+                   mk_stage_par=0)  # fmt: skip
 SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
 DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
 WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
@@ -248,6 +249,16 @@ def _ring_dims():
     )
 
 
+def _stage_slots(d) -> int:
+    """rstage slots: 2 (the ring), or with mk_stage_par one per staged stream (y + MULT residual streams) less the
+    buffers borrowed for staging, which are idle at entry (before layer 0's o-proj / router) and at exit: xg (exactly
+    [t, HIDDEN] bf16; its all-gather sends and arrivals are waited inside each layer) and, when tp == t, xs. Borrowing
+    keeps r24 at one extra slot (build_call keeps the ring where even that takes the 12 MiB headroom)."""
+    if not d.get("stage_par"):
+        return 2
+    return MULT + 1 - 1 - (1 if d["tp"] == d["t"] else 0)
+
+
 def _scratch(d):
     """[(name, scratch spec)] in call order (budget: vmem_budget)."""
     rd = _ring_dims()
@@ -261,7 +272,9 @@ def _scratch(d):
         ("ynat", V((g, HIDDEN), f32)),  # y (bf16 values), rows >= t zero
         ("rmix", V((MULT, g, HIDDEN), f32)),  # sum_i comb[i, j] * residual_i of the next seam
         ("val", V((g, HIDDEN), bf16)),  # collapsed, normed seam value: attention input (K-9) / MoE input (K-10)
-        ("rstage", V((2, t, HIDDEN), bf16)),  # entry / exit DMA staging of y and the residual streams (exact t rows)
+        # entry / exit DMA staging of y and the residual streams (exact t rows); mk_stage_par: one buffer per stream,
+        # the last ones borrowed from xg / xs (_stage_slots)
+        ("rstage", V((_stage_slots(d), t, HIDDEN), bf16)),
         ("mh", V((MIXES, LANE), f32)),
         ("sqh", V((1, LANE), f32)),
         # ---- K-9 epilogue, qb, attention
@@ -322,7 +335,7 @@ def _scratch(d):
         ("agb", V((WORLD, blk, LANE), bf16)),
         ("yst", V((tp * CH, LANE), f32)),
         # ---- DMA semaphores: one per (kind, chunk); every one is waited before its buffer is reused
-        ("sem_st", D((2,))),  # entry / exit staging
+        ("sem_st", D((MULT + 1 if d.get("stage_par") else 2,))),  # entry / exit staging
         ("sem_qa", D((2, N_QA))),  # wqkv_a K-halves
         ("sem_mix", D((MIX_CHUNKS,))),  # K-9 then K-10 mix weight (mixb)
         ("sem_wqb", D((2,))),
@@ -397,7 +410,7 @@ def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
 def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
                 rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
                 sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y", gates_late: int = 0,
-                att_pipe: int = 0) -> dict:  # fmt: skip
+                att_pipe: int = 0, stage_par: int = 0) -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
     d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
     if combine1:
@@ -408,6 +421,8 @@ def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "p
         d["gates_late"] = int(gates_late)
     if att_pipe:
         d["att_pipe"] = 1
+    if stage_par:
+        d["stage_par"] = 1
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -632,6 +647,17 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     if bool(att_pipe) != bool(d.get("att_pipe")):
         raise ValueError("mk_att_pipe: dims() must carry att_pipe (build_call sets it) for the second decode buffer")
     rec_hoist = bool(att_pipe) and rec_bufs >= t  # every row's record DMA is in flight from the attention start
+    # mk_stage_par (K-25 V-323): 1 each staged stream (y and the 4 residual streams) has its own staging buffer: the
+    # entry starts every stage-in copy at once, right after the barrier signals and ahead of mk_entry_prefetch's
+    # column, and the exit starts each write-back right after its convert, all waited at the end; 0 the 2-slot ring
+    # (start 0, 1; wait, convert, start i + 2). The extra buffers are rstage slots plus the idle xg and (tp == t) xs,
+    # so r24 adds one [t, HIDDEN] bf16 slot (build_call keeps the ring where that slot would take the 12 MiB VMEM
+    # headroom). Only the DMA buffers and issue order change: bit-identical to 0.
+    stage_par = int(cfg.get("mk_stage_par", 0) or 0)
+    if stage_par not in (0, 1):
+        raise ValueError(f"mk_stage_par {stage_par}: 0 or 1")
+    if bool(stage_par) != bool(d.get("stage_par")):
+        raise ValueError("mk_stage_par: dims() must carry stage_par (build_call sets it) for the staging buffers")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
     ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
@@ -958,21 +984,38 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         # ================================================================ entry
         for k in range(1, WORLD):
             pl.semaphore_signal(barrier, 1, device_id=(peer(k),), device_id_type=mesh_id)
-        if entry_prefetch:  # layer 0's first column now, under the stage-in and rmix (layer(0) then issues nothing)
+        rstage, sem_st = R["rstage"], R["sem_st"]
+        if stage_par:  # a buffer per staged stream: rstage's slots, then xg and (tp == t) xs (_stage_slots)
+            stage_bufs = [rstage.at[k] for k in range(rstage.shape[0])] + [R["xg"]] + ([R["xs"]] if tp == t else [])
+            if len(stage_bufs) != MULT + 1:
+                raise ValueError(f"mk_stage_par: {len(stage_bufs)} staging buffers for {MULT + 1} streams")
+            stage_sems = [sem_st.at[k] for k in range(MULT + 1)]
+        else:  # the 2-slot ring
+            stage_bufs = [rstage.at[k % 2] for k in range(MULT + 1)]
+            stage_sems = [sem_st.at[k % 2] for k in range(MULT + 1)]
+
+        def cp_stage(src, buf):
+            return pltpu.make_async_copy(src, stage_bufs[buf], stage_sems[buf])
+
+        def entry_column():
             if entered:
                 issue(0, entered_order)
             else:
                 issue(0, lambda li: need_order(li, True))
-        rstage, sem_st = R["rstage"], R["sem_st"]
-
-        def cp_stage(src, buf):
-            return pltpu.make_async_copy(src, rstage.at[buf], sem_st.at[buf])
 
         n_first = 0 if entered else 1  # the pending y goes through the staging buffers first
         stage_in = ([] if entered else [cp_stage(R["y_in"], 0)]) + [
-            cp_stage(R["res_in"].at[:, pl.ds(i * HIDDEN, HIDDEN)], (i + n_first) % 2) for i in range(MULT)]  # fmt: skip
-        stage_in[0].start()
-        stage_in[1].start()
+            cp_stage(R["res_in"].at[:, pl.ds(i * HIDDEN, HIDDEN)], i + n_first) for i in range(MULT)]  # fmt: skip
+        if stage_par:  # every stream's copy first, so its bytes land ahead of the entry column's weights
+            for cp in stage_in:
+                cp.start()
+            if entry_prefetch:  # layer 0's first column behind the stage-in (layer(0) then issues nothing)
+                entry_column()
+        else:
+            if entry_prefetch:  # layer 0's first column now, under the stage-in and rmix (layer(0) then issues nothing)
+                entry_column()
+            stage_in[0].start()
+            stage_in[1].start()
         if g > t:
             res[pl.ds(t, g - t), :] = jnp.zeros((g - t, WIDTH), bf16)
             ynat[pl.ds(t, g - t), :] = jnp.zeros((g - t, HIDDEN), f32)
@@ -985,10 +1028,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         for i, cp in enumerate(stage_in):
             cp.wait()
             if i < n_first:
-                ynat[pl.ds(0, t), :] = rstage[0].astype(f32)
+                ynat[pl.ds(0, t), :] = stage_bufs[0][...].astype(f32)
             else:
-                res[pl.ds(0, t), pl.ds((i - n_first) * HIDDEN, HIDDEN)] = rstage[i % 2]
-            if i + 2 < len(stage_in):
+                res[pl.ds(0, t), pl.ds((i - n_first) * HIDDEN, HIDDEN)] = stage_bufs[i][...]
+            if not stage_par and i + 2 < len(stage_in):
                 stage_in[i + 2].start()
         if enter_residual:  # the first layer's K-9 ran outside: its q_lora / kv rows are inputs (rows >= t zero)
             R["qlr"][...] = R["qlr_in"][...]
@@ -1921,19 +1964,19 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         # ================================================================ exit
         R["gl_out"][...] = gl[...]
-        out_cps = [pltpu.make_async_copy(rstage.at[0], R["y_out"], sem_st.at[0])] + [
-            pltpu.make_async_copy(rstage.at[(i + 1) % 2], R["res_out"].at[:, pl.ds(i * HIDDEN, HIDDEN)],
-                                  sem_st.at[(i + 1) % 2]) for i in range(MULT)]  # fmt: skip
+        out_cps = [pltpu.make_async_copy(stage_bufs[0], R["y_out"], stage_sems[0])] + [
+            pltpu.make_async_copy(stage_bufs[i + 1], R["res_out"].at[:, pl.ds(i * HIDDEN, HIDDEN)],
+                                  stage_sems[i + 1]) for i in range(MULT)]  # fmt: skip
         for i, cp in enumerate(out_cps):
-            if i >= 2:
+            if not stage_par and i >= 2:
                 out_cps[i - 2].wait()
             if i == 0:  # the pending y, or after the exit layer's K-9 its attention input x
-                rstage[0] = val[pl.ds(0, t), :] if exit_pre else ynat[pl.ds(0, t), :].astype(bf16)
+                stage_bufs[0][...] = val[pl.ds(0, t), :] if exit_pre else ynat[pl.ds(0, t), :].astype(bf16)
             else:
-                rstage[i % 2] = res[pl.ds(0, t), pl.ds((i - 1) * HIDDEN, HIDDEN)]
+                stage_bufs[i][...] = res[pl.ds(0, t), pl.ds((i - 1) * HIDDEN, HIDDEN)]
             cp.start()
-        out_cps[-2].wait()
-        out_cps[-1].wait()
+        for cp in out_cps if stage_par else out_cps[-2:]:
+            cp.wait()
 
     return kernel
 
@@ -1975,10 +2018,21 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     att_pipe = int(cfg.get("mk_att_pipe", 0) or 0)
     if att_pipe:
         d["att_pipe"] = 1  # _scratch adds the second decode buffer (dec2)
+    stage_par = int(cfg.get("mk_stage_par", 0) or 0)
+    if stage_par not in (0, 1):
+        raise ValueError(f"mk_stage_par {stage_par}: 0 or 1")
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     if exit_mode not in EXIT_MODES:
         raise ValueError(f"exit_mode {exit_mode!r}: one of {EXIT_MODES}")
+    if stage_par:  # only where its buffers leave the kernel's 12 MiB headroom under the cap; else the 2-slot ring
+        # (r18 / r24 with mk_rec_bufs 12 and the gates_late / att_pipe buffers), and the name has no _sp
+        fit = [vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
+                           gates_late, att_pipe, sp)["declared"] + (12 << 20) for sp in (0, 1)]  # fmt: skip
+        stage_par = int(fit[1] <= max(VMEM_CAP, fit[0]))
+        cfg["mk_stage_par"] = stage_par
+    if stage_par:
+        d["stage_par"] = 1  # _scratch gives each staged stream its own rstage buffer and semaphore
     ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
@@ -1997,10 +2051,11 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "kvx_out": ((g, KV_DIM), jnp.bfloat16),
     }
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
-                         gates_late, att_pipe)  # fmt: skip
+                         gates_late, att_pipe, stage_par)  # fmt: skip
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
         base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
-                           sh13_cols=sh13_cols, exit_mode=exit_mode, gates_late=gates_late)  # fmt: skip
+                           sh13_cols=sh13_cols, exit_mode=exit_mode, gates_late=gates_late,
+                           stage_par=stage_par)  # fmt: skip
         if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
             raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
                              f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
@@ -2034,7 +2089,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         compiler_params=pltpu.CompilerParams(**params),
         name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{_ENTER_SUFFIX[enter]}"
               + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")
-              + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")),
+              + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")
+              + ("_sp" if stage_par else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2232,7 +2288,8 @@ def segment_call(
                    1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic. mk_gates_late
                    (0 default; bitmask 1: K-9's gates written under the o-proj RS round, 2: K-10's under the first
                    slabs), mk_att_pipe (0 default; 1: two record-decode buffers, the tile's record waits hoisted),
-                   mk_no_bounds (0 default; 1: DMA bounds checks off, HBM operands pinned); also bit-exact.
+                   mk_no_bounds (0 default; 1: DMA bounds checks off, HBM operands pinned), mk_stage_par (0 default;
+                   1: a staging buffer per stream, every stage-in / write-back copy in flight at once); also bit-exact.
       capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
                    [T, n * 5120] bf16, capture_layers[k] at lanes k * 5120): the 4-stream mean of the layer's
                    attention-input residual (after its K-9),
