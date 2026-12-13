@@ -1,42 +1,48 @@
-"""Hybrid HiCache controller for TPU (full + SWA pools) over a TPU DMA backend.
+"""Coordinate TPU DMA and GCS restores for FULL and SWA pages.
 
-Hybrid sliding-window models run under the unified cache with a
-``HostPoolGroup`` of two host pools: the full-attention pool (anchor,
-``PoolName.KV``) and the SWA pool (``PoolName.SWA``), each mirroring its own
-device sub-pool with its own page-id space. Each ``TpuDMAHostKVPool`` owns a
-``TpuDMAKVTransfer`` engine over just its sub-pool's layers, so a transfer
-issues one all-layer engine copy per pool.
+For hybrid sliding-window models, the unified cache groups two host pools
+in a ``HostPoolGroup``. The full-attention pool (``PoolName.KV``) anchors
+the group. The sliding-window pool (``PoolName.SWA``) has its own page IDs.
+Each ``TpuDMAHostKVPool`` mirrors its device pool and uses a separate
+``TpuDMAKVTransfer`` engine to copy all its layers in one call.
 
-torch_tpu has no real device streams or events, so the CUDA
-``HybridCacheController`` data path (side streams, per-layer load loop,
-recorded events) is replaced the same way ``TpuDMAHiCacheController``
-replaces the single-pool path: the engine issues every copy off the scheduler
-thread and returns poll-only future-events, which serve as the acks and feed a
-``BatchDoneCounter`` gating the whole forward instead of a per-layer
-``LayerDoneCounter``; index tensors stay host-resident throughout
-(``SGLANG_TPU_REQ_TO_TOKEN_ON_HOST=1``).
+The controller batches queued transfers and publishes acknowledgements.
+Indices stay on the host. The forward pass waits for one DMA event that
+covers every pool in the batch. With GCS, the controller also checks page
+availability while requests wait and schedules restores into host memory.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Any, Callable, List, Optional
+import time
+from functools import cached_property
+from typing import Any, Callable, Optional
 
 import torch
+from typing_extensions import override
 
-from sglang.srt.managers.cache_controller import BatchDoneCounter, HiCacheAck
-from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
-from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
+from sglang.srt.managers.cache_controller import (
+    BatchDoneCounter,
     CacheOperation,
+    HiCacheAck,
+)
+from sglang.srt.mem_cache.base_prefix_cache import CacheRequestHandle
+from sglang.srt.mem_cache.hicache_storage import (
+    PoolName,
+    PoolTransfer,
+)
+from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
+    PrefetchOperation,
 )
+from sglang.srt.mem_cache.l2_transfer import TransferCompletion
 from sglang.srt.mem_cache.pool_host.base import uses_shared_host_layout
-from sglang_tpu.kv_free_fence import (
-    KVFreeFence,
-    assert_not_forward_write_target,
-    deferred_dma_read,
-)
-from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, CombinedFutureEvent, TransferEvent
+from sglang_tpu.hicache.dma_transfer import TpuDMATransferEngine
+from sglang_tpu.hicache.gcs.backend import HiCacheGCS
+from sglang_tpu.hicache.gcs.restore import GcsPrefetchOperation, GcsRestore
+from sglang_tpu.hicache.restore_scheduler import RestoreScheduler
+from sglang_tpu.kv_free_fence import KVFreeFence, assert_not_forward_write_target
 
 logger = logging.getLogger(__name__)
 
@@ -45,13 +51,10 @@ logger = logging.getLogger(__name__)
 _KV_PAGE_POOLS = frozenset(
     (PoolName.KV, PoolName.SWA, PoolName.DRAFT, PoolName.DRAFT_SWA)
 )
-# Recurrent-state slots: the fence does not hold freed slots, so a load into one
-# waits for the in-flight forwards instead (see start_loading).
-_STATE_SLOT_POOLS = frozenset((PoolName.MAMBA,))
 
 
 def _check_kv_page_pool(name: PoolName) -> None:
-    if name not in _KV_PAGE_POOLS | _STATE_SLOT_POOLS:
+    if name not in _KV_PAGE_POOLS and name != PoolName.MAMBA:
         raise NotImplementedError(
             f"The TPU hybrid HiCache path does not offload the {name.value} pool."
         )
@@ -272,72 +275,30 @@ class TpuDMAHybridCacheController(HybridCacheController):
 
     # ----- transfers ----------------------------------------------------------
 
-    def _issue_pool_dmas(self, op: CacheOperation, load: bool) -> List[TransferEvent]:
-        """One all-layer engine copy per pool entry of the merged operation.
+    @cached_property
+    def _dma_engine(self) -> TpuDMATransferEngine:
+        return TpuDMATransferEngine(self.mem_pool_host, self.io_backend)
 
-        The ``HostPoolGroup`` transfer methods discard the returned
-        future-events, so the child host pools are driven directly.
-        """
-        anchor = self.mem_pool_host.anchor_entry
-        events = []
-        if load:
-            events.append(
-                anchor.host_pool.load_all_layer(
-                    anchor.device_pool, op.host_indices, op.device_indices
-                )
-            )
-        else:
-            events.append(
-                anchor.host_pool.backup_from_device_all_layer(
-                    anchor.device_pool,
-                    op.host_indices,
-                    op.device_indices,
-                    self.io_backend,
-                )
-            )
-        for transfer in op.pool_transfers or []:
-            entry = self.mem_pool_host.entry_map.get(transfer.name)
-            if entry is None or entry is anchor:
-                continue
-            if load:
-                events.append(
-                    entry.host_pool.load_all_layer(
-                        entry.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                    )
-                )
-            else:
-                events.append(
-                    entry.host_pool.backup_from_device_all_layer(
-                        entry.device_pool,
-                        transfer.host_indices,
-                        transfer.device_indices,
-                        self.io_backend,
-                    )
-                )
-        return events
+    def _transfer_ack(
+        self, op: CacheOperation, completion: TransferCompletion
+    ) -> HiCacheAck:
+        return HiCacheAck(
+            start_event=completion.start_event,
+            finish_event=completion.finish_event,
+            node_ids=op.node_ids,
+            num_tokens=len(op.device_indices),
+            timing_enabled=completion.timing_enabled,
+            num_tokens_by_pool=self._num_tokens_by_pool(op),
+            num_bytes=self._transfer_num_bytes(op),
+        )
 
     def start_writing(self) -> None:
         if not self.write_queue:
             return
         op = CacheOperation.merge_ops(self.write_queue)
         self.write_queue.clear()
-
-        finish_event = deferred_dma_read(
-            self.kv_free_fence,
-            lambda: CombinedFutureEvent(self._issue_pool_dmas(op, load=False)),
-        )
-        self.ack_write_queue.append(
-            HiCacheAck(
-                start_event=NOOP_EVENT,
-                finish_event=finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
-        )
+        completion = self._dma_engine.submit_device_to_host(op, self.kv_free_fence)
+        self.ack_write_queue.append(self._transfer_ack(op, completion))
 
     def start_loading(self) -> int:
         if not self.load_queue:
@@ -345,29 +306,9 @@ class TpuDMAHybridCacheController(HybridCacheController):
         producer_id = self.layer_done_counter.update_producer()
         op = CacheOperation.merge_ops(self.load_queue)
         self.load_queue.clear()
-        # A request that finished one step ago may still be writing its freed
-        # state slot in the in-flight forward, and that slot can be this load's target.
-        if self.kv_free_fence is not None and any(
-            t.name in _STATE_SLOT_POOLS for t in op.pool_transfers or ()
-        ):
-            self.kv_free_fence.wait_for_in_flight()
-
-        # All pools' H2d; each future-event comes back before its DMA lands.
-        # The consuming forward's CompiledForwardShim wait() polls the combined
-        # event through the whole-batch gate (poll-only; never Await), so the
-        # DMAs overlap whatever the scheduler runs before that forward.
-        finish_event = CombinedFutureEvent(self._issue_pool_dmas(op, load=True))
-        self.layer_done_counter.set_event(producer_id, finish_event)
-        self.ack_load_queue.append(
-            HiCacheAck(
-                start_event=NOOP_EVENT,
-                finish_event=finish_event,
-                node_ids=op.node_ids,
-                num_tokens=len(op.device_indices),
-                num_tokens_by_pool=self._num_tokens_by_pool(op),
-                num_bytes=self._transfer_num_bytes(op),
-            )
-        )
+        completion = self._dma_engine.submit_host_to_device(op, self.kv_free_fence)
+        self.layer_done_counter.set_event(producer_id, completion.finish_event)
+        self.ack_load_queue.append(self._transfer_ack(op, completion))
         return producer_id
 
     def is_load_back_event_done(
@@ -394,3 +335,91 @@ class TpuDMAHybridCacheController(HybridCacheController):
         )
         all_reduce(done, torch.distributed.ReduceOp.MIN)
         return bool(done.item())
+
+    # ----- storage restores --------------------------------------------------
+
+    @override
+    def attach_storage_backend(self, *args, **kwargs):
+        # Upstream starts workers before registering sidecars. Only roll back
+        # workers started by this call, never a previously attached backend.
+        was_enabled = self.enable_storage
+        try:
+            return super().attach_storage_backend(*args, **kwargs)
+        except Exception:
+            if not was_enabled and self.enable_storage:
+                try:
+                    self.detach_storage_backend()
+                except Exception:
+                    logger.exception(
+                        "Failed to detach storage after pool registration failed"
+                    )
+            raise
+
+    @override
+    def prefetch(
+        self,
+        handle: CacheRequestHandle,
+        new_input_tokens: list[int],
+        last_hash: Optional[str] = None,
+        prefix_keys: Optional[list[str]] = None,
+        extra_pools: Optional[list[PoolTransfer]] = None,
+        assume_stored: bool = False,
+    ) -> PrefetchOperation:
+        if (
+            not extra_pools
+            or assume_stored
+            or not isinstance(self.storage_backend, HiCacheGCS)
+        ):
+            return super().prefetch(
+                handle,
+                new_input_tokens,
+                last_hash,
+                prefix_keys,
+                extra_pools,
+                assume_stored,
+            )
+        operation = GcsPrefetchOperation(
+            handle, new_input_tokens, last_hash, prefix_keys, extra_pools
+        )
+        operation.start_exists_check(self.storage_backend, self.page_size)
+        self.prefetch_queue.put(operation)
+        return operation
+
+    @override
+    def _storage_hit_query(self, operation) -> tuple[list[str], int]:
+        if isinstance(operation, GcsPrefetchOperation):
+            return operation.storage_hit_query(self.storage_backend, self.page_size)
+        return super()._storage_hit_query(operation)
+
+    @override
+    def _start_storage_worker_threads(self) -> None:
+        self._restore_scheduler = None
+        if isinstance(self.storage_backend, HiCacheGCS):
+            self._restore_scheduler = RestoreScheduler.configure_queues(
+                self, self.storage_backend
+            )
+        super()._start_storage_worker_threads()
+
+    @override
+    def prefetch_io_aux_func(self):
+        if self._restore_scheduler is None:
+            return super().prefetch_io_aux_func()
+        self._restore_scheduler.run(self.prefetch_buffer, self._io_thread_should_run)
+
+    @override
+    def _reduce_prefetch_ack(self, ack) -> None:
+        super()._reduce_prefetch_ack(ack)
+        # The completion ack follows all FULL and sidecar reductions in FIFO order.
+        if ack.completed_req:
+            backend = self.storage_backend
+            if isinstance(backend, HiCacheGCS) and backend.metrics is not None:
+                backend.metrics.restore_duration.observe(
+                    time.monotonic() - ack.operation.start_time
+                )
+
+    @override
+    def _page_transfer_with_stable_layout(self, operation: PrefetchOperation) -> None:
+        if isinstance(self.storage_backend, HiCacheGCS):
+            if GcsRestore(self, operation).try_restore():
+                return
+        super()._page_transfer_with_stable_layout(operation)

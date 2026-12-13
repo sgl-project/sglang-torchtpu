@@ -224,6 +224,8 @@ class StorageBackendFactory:
             return backend_class(storage_config, mem_pool_host)
         elif backend_name == "tensorcast":
             return backend_class(storage_config)
+        elif backend_name == "gcs":
+            return backend_class(storage_config)
         else:
             raise ValueError(f"Unknown built-in backend: {backend_name}")
 

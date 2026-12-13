@@ -6,7 +6,7 @@ transfer path can't be ported. This module drives tpu-sync's
 fused device KV buffer and raiden's DMA-pinned host pool, returning a pollable
 ``RaidenFuture``. A raiden "block" is one page of the fused buffer, and a single
 ``D2h`` / ``H2d`` call covers all registered layers; raiden issues the copies
-on its own background thread, so the call returns before anything is submitted.
+on its own background thread. The caller polls the returned future.
 Completion is poll-only (``is_ready()``; never ``Await()``, which can deadlock
 the running model), and a DMA that completes with an error raises at the poll.
 """
@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 import time
 from typing import TYPE_CHECKING, Any, List, Literal
 
@@ -22,7 +23,7 @@ from sglang.srt.distributed.parallel_state import get_tensor_model_parallel_rank
 from sglang.srt.utils.network import get_free_port
 from sglang_tpu.disaggregation.raiden.common import PORTS_PER_RANK
 from sglang_tpu.envs import envs
-from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, page_major_tensors
+from sglang_tpu.tpu_dma_hicache import NOOP_EVENT, HostPageLayout, page_major_tensors
 
 if TYPE_CHECKING:
     from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -146,6 +147,9 @@ class RaidenKVTransfer:
     dereference freed buffers (segfault). We retain it on ``self``.
     """
 
+    # Concurrent prefetch workers can request the first layout probe together.
+    _host_layout_lock = threading.Lock()
+
     def __init__(
         self,
         device_pool: TpuFusedMHATokenToKVPool,
@@ -166,6 +170,7 @@ class RaidenKVTransfer:
                 f"the same number of pages; got {sorted({t.shape[0] for t in tensors})}"
             )
         self.layer_num = len(tensors)
+        self._page_tensor_bytes = [t.nbytes // t.shape[0] for t in tensors]
 
         # outer list = raiden "layer" (one per tensor), inner list = shard (one
         # per TPU core here). Keep-alive: the buffers must outlive raiden.
@@ -217,7 +222,7 @@ class RaidenKVTransfer:
             "Raiden KV transfer ready: %d tensors, %d host pages, %.2f MiB per page",
             self.layer_num,
             num_host_pages,
-            sum(t.nbytes // t.shape[0] for t in tensors) / 2**20,
+            sum(self._page_tensor_bytes) / 2**20,
         )
 
     def backup(
@@ -249,6 +254,42 @@ class RaidenKVTransfer:
             return NOOP_EVENT
         fut = self._mgr.h2d(host_page_ids, device_page_ids, [1] * n)
         return RaidenFutureEvent(fut)
+
+    def host_page_layout(self) -> HostPageLayout | None:
+        """Cached `_host_page_layout`; the host buffers never move."""
+        with self._host_layout_lock:
+            if not hasattr(self, "_host_layout"):
+                self._host_layout = self._host_page_layout()
+                logger.info(
+                    "Raiden host page layout for direct reads: %s",
+                    (
+                        "unavailable"
+                        if self._host_layout is None
+                        else f"{len(self._host_layout.layer_bases)} tensors x {self._host_layout.num_pages} pages"
+                    ),
+                )
+            return self._host_layout
+
+    def read_page(self, host_page_id: int) -> bytes:
+        """Snapshot one host page after its D2H completion has been acknowledged."""
+        return b"".join(
+            self._mgr.read_block_bytes(layer, host_page_id)
+            for layer in range(self.layer_num)
+        )
+
+    def write_page(self, host_page_id: int, payload: bytes | memoryview) -> None:
+        """Restore every tensor synchronously before the controller may issue H2D."""
+        # The Raiden binding accepts bytes per layer. Slice a view before
+        # materializing that layer, so the entire input page is never duplicated.
+        payload = memoryview(payload)
+        if len(payload) != sum(self._page_tensor_bytes):
+            raise ValueError("L3 data page has an unexpected byte count")
+        offset = 0
+        for layer, size in enumerate(self._page_tensor_bytes):
+            self._mgr.write_block_bytes(
+                layer, host_page_id, bytes(payload[offset : offset + size])
+            )
+            offset += size
 
     def host_control_address(self, local_ip: str) -> str:
         """Reachable pull-serve endpoint, distinct from the block data port."""
@@ -318,3 +359,66 @@ class RaidenKVTransfer:
         if self._host_transfers[req_id] is None:
             raise RuntimeError(f"Cannot forget active Raiden transfer: {req_id}")
         del self._host_transfers[req_id]
+
+    def _host_page_layout(self) -> HostPageLayout | None:
+        """Verify the host layout before reading L3 pages in place.
+
+        Each tensor stores consecutive pages starting at its base address. An
+        L3 page object is those blocks in tensor order (see `read_page`). Returns None unless
+        every tensor is one contiguous, unstaged, single-shard buffer with that stride, so
+        an older raiden build or another pool layout keeps the staged copy.
+        """
+        manager = self._mgr
+        sizes = self._page_tensor_bytes
+        try:
+            impl = manager._impl
+            if (
+                not sizes
+                or self.num_host_pages <= 0
+                or impl.num_shards != 1
+                or impl.num_layers != len(sizes)
+                or manager.num_pools() != len(sizes)
+                or impl.has_explicit_pools()
+                or impl.pool_staging_summary_native()["mode"] != "full"
+            ):
+                return None
+            count = self.num_host_pages
+            bases = []
+            for layer, size in enumerate(sizes):
+                spec = manager.pool_spec(layer)
+                if (
+                    size <= 0
+                    or spec["num_blocks"] != count
+                    or spec["storage_index"] != layer
+                    or spec["base_offset_bytes"] != 0
+                    or spec["block_stride_bytes"] != size
+                    or len(spec["regions"]) != 1
+                ):
+                    return None
+                # The first and last block pin down base and stride.
+                first = manager.get_block_ref(layer, 0)
+                last = manager.get_block_ref(layer, count - 1)
+                base = first["ptr"]
+                for index, ref in ((0, first), (count - 1, last)):
+                    if (
+                        base <= 0
+                        or ref["ptr"] != base + index * size
+                        or ref["pool_idx"] != layer
+                        or ref["shard_idx"] != 0
+                        or ref["block_id"] != index
+                        or ref["block_stride_bytes"] != size
+                    ):
+                        return None
+                bases.append(base)
+            return HostPageLayout(bases, list(sizes), count)
+        except (
+            AttributeError,
+            KeyError,
+            IndexError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            OverflowError,
+        ) as exc:
+            logger.info("Raiden host page layout probe failed: %r", exc)
+            return None

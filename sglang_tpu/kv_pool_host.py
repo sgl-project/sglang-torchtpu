@@ -1,29 +1,28 @@
 """Host-side KV pools for TPU HiCache.
 
-``TpuFusedMHATokenToKVPoolHost`` backs the torch_tpu io backend with plain torch
-copies; ``TpuDMAHostKVPool`` backs the TPU DMA io backends with the backend's
-host memory. The rest of this docstring describes the TPU DMA pool.
+``TpuFusedMHATokenToKVPoolHost`` uses plain torch copies for the torch_tpu
+I/O backend. ``TpuDMAHostKVPool`` delegates host memory and whole-page copies
+to a ``TpuDMAKVTransfer`` engine. Raiden is the default unless
+``--hicache-io-backend`` selects another engine.
 
-``MHATokenToKVPoolHost`` (the CUDA host pool) allocates split ``[layer, token,
-head, dim]`` K/V tensors and moves data with ``sgl_kernel`` kernels — neither
-works on TPU. This subclass keeps the HiCache ``HostKVCache`` interface but
-delegates storage and transfer to a ``TpuDMAKVTransfer`` engine (raiden unless
-``--hicache-io-backend`` names another): the engine owns the host memory and
-copies whole pages of the fused device buffer.
+The CUDA host pool (``MHATokenToKVPoolHost``) uses separate K/V tensors in
+``[layer, token, head, dim]`` order and ``sgl_kernel`` kernels. TPU DMA needs
+the fused device layout. The TPU pool keeps the ``HostKVCache`` interface
+and translates token indices into engine page IDs. It allocates and frees
+whole pages of ``page_size`` consecutive tokens so ``host_index // page_size``
+stays valid even when the pool is fragmented.
 
-HiCache addresses the host pool at **token** granularity, but engines address
-**pages**. A page is ``page_size`` consecutive tokens. To keep the two
-consistent under fragmentation, this pool allocates and frees at page
-granularity and only ever hands out whole, page-aligned token runs, so
-``host_index // page_size`` is an exact engine page id.
-
-Scope is L2 (TPU<->host) only; the L3 flat-page accessors raise so a future
-storage-backend port has an explicit, loud extension point.
+L3 backups use detached snapshots. If the engine exposes a verified layout,
+restores write directly into reserved pages. Otherwise they use a staging
+buffer. Hybrid FULL/SWA models need separate pools for L3 because the
+unified TPU host arena supports only L2.
 """
 
 from __future__ import annotations
 
 import functools
+import hashlib
+import json
 import logging
 import math
 import sys
@@ -34,6 +33,7 @@ from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 import numpy as np
 import torch
+from typing_extensions import override
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
@@ -64,6 +64,8 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
+    DirectReadTarget,
+    HostPageLayout,
     TransferEvent,
     create_tpu_dma_kv_transfer,
     is_tpu_dma_hicache_backend,
@@ -456,6 +458,7 @@ class TpuDMAHostKVPool(HostKVCache):
         self.device = device
 
         self.size_per_token = self.get_size_per_token()
+        self.storage_format_tag = self._storage_format_tag()
         if host_size > 0:
             self.size = sync_fixed_hicache_size(
                 int(host_size * 1e9 // self.size_per_token), host_size
@@ -636,23 +639,88 @@ class TpuDMAHostKVPool(HostKVCache):
         )
 
     # ------------------------------------------------------------------ #
-    # L3 storage seams (not yet supported on TPU)
+    # L3 snapshots, staged restores and direct read targets.
     # ------------------------------------------------------------------ #
 
-    def get_data_page(self, index, flat: bool = True):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+    @property
+    def page_nbytes(self) -> int:
+        """Byte length of a complete host page including packed draft tensors."""
+        return self.size_per_token * self.page_size
 
-    def get_dummy_flat_data_page(self):
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+    def get_data_page(self, index, flat: bool = True) -> torch.Tensor:
+        # The opaque byte row has no tensor shape to restore when flat=False.
+        del flat
+        payload = self.transfer.read_page(self._storage_page_id(index))
+        if len(payload) != self.page_nbytes:
+            raise ValueError("DMA host page has an unexpected byte count")
+        # frombuffer retains its bytearray owner; storage can safely hold this
+        # snapshot while the native host pool changes or the source is freed.
+        return torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+
+    def direct_read_target(self, offsets) -> DirectReadTarget | None:
+        """Translate token offsets to a direct read destination.
+
+        The caller keeps the pool and its layout alive through the read. Return None unless this
+        pool owns its raiden host pages one-to-one, the object size matches the layout, and
+        every page is distinct. The caller owns `offsets` (the prefetch operation allocated
+        them), so no free-list check is made here; range is checked by the native reader.
+        """
+        layout_of = getattr(self.transfer, "host_page_layout", None)
+        layout = layout_of() if layout_of else None
+        if layout is None or self._host_page_translator is not None:
+            return None
+        # Engines may still return the original three positional fields.
+        if not isinstance(layout, HostPageLayout):
+            layout = HostPageLayout(*layout)
+        if sum(layout.bytes_per_layer_page) != self.page_nbytes:
+            return None
+        page_ids = [self._storage_page_id(i) for i in offsets]
+        if len(set(page_ids)) != len(page_ids):
+            return None
+        return DirectReadTarget(page_ids, layout)
+
+    def get_dummy_flat_data_page(self) -> torch.Tensor:
+        return torch.zeros(self.page_nbytes, dtype=torch.uint8)
 
     def set_from_flat_data_page(self, index: int, data_page: torch.Tensor) -> None:
-        raise NotImplementedError(
-            f"L3 storage is not supported on --hicache-io-backend {self.io_backend}"
-        )
+        page_id = self._storage_page_id(index)
+        if data_page.nbytes != self.page_nbytes:
+            raise ValueError("L3 data page has an unexpected byte count")
+        payload = memoryview(data_page.contiguous().view(torch.uint8).numpy()).cast("B")
+        self.transfer.write_page(page_id, payload)
+
+    def _storage_format_tag(self) -> str:
+        pools = (self.device_pool, *self.draft_pools)
+        metadata = {
+            "page_size": self.page_size,
+            "pools": [
+                {
+                    "layout": (
+                        pool.kv_layout_tag()
+                        if hasattr(pool, "kv_layout_tag")
+                        else f"{type(pool).__module__}.{type(pool).__qualname__}"
+                    ),
+                    "start_layer": getattr(pool, "start_layer", None),
+                    "layer_num": getattr(pool, "layer_num", None),
+                    "mamba_layer_ids": getattr(pool, "mamba_layer_ids", None),
+                    "buffers": [
+                        (str(t.dtype), tuple(t.shape[1:]))
+                        for t in page_major_tensors(pool)
+                    ],
+                }
+                for pool in pools
+            ],
+        }
+        encoded = json.dumps(metadata, sort_keys=True, separators=(",", ":"))
+        return "tpu-dma-v1-" + hashlib.sha256(encoded.encode()).hexdigest()
+
+    def _storage_page_id(self, index) -> int:
+        index = int(index)
+        if index % self.page_size:
+            raise ValueError("L3 host index must be page-aligned")
+        if not 0 <= index < self.size:
+            raise IndexError("L3 host page is outside the pool")
+        return index // self.page_size
 
 
 @functools.cache
@@ -1107,6 +1175,11 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
             device_indices, self._unified_pool.swa_group_pages
         )
         return self.transfer.load(host_pages, device_pages)
+
+    @override
+    def direct_read_target(self, offsets):
+        # Logical pages map onto a shared arena, so reads keep the staged copy.
+        return None
 
 
 def _unified_swa_layer_mappings(

@@ -16,6 +16,12 @@ pip install --no-deps -e .        # this plugin (dist "sglang-tpu")
 `--no-deps` keeps pip from re-resolving the fork's dependency tree; the editable
 fork already satisfies the plugin's `sglang` requirement.
 
+## GCS HiCache
+
+TPU prefill servers can use the `gcs` backend to share KV pages across
+hosts and reuse them after a restart. [Build the native client](rust/gcs/README.md)
+and [configure a shared GCS prefix](hicache/gcs/README.md).
+
 ## Two platform identities, one code base
 
 | Mode | Select with | Platform class | `is_out_of_tree()` | Status |
@@ -65,6 +71,9 @@ sglang_tpu/
   attention/pallas/      Pallas attention kernels (was layers/attention/pallas)
   moe/pallas/            Pallas MoE kernels (was layers/moe/pallas)
   disaggregation/{tpu,raiden}/
+  hicache/restore_scheduler.py  parallel KV restores and ordered acknowledgements
+  hicache/gcs/           GCS L3 KV backend, registered as the `gcs` HiCache storage backend (README inside)
+  rust/gcs/              native GCS client crate, built as the sglang-gcs-client wheel (README inside)
   graph_runner/          decode graph runner + ViT compile runners
   <everything else>      was python/sglang/srt/hardware_backend/tpu/
 ```

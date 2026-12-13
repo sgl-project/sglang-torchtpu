@@ -1274,7 +1274,7 @@ class TestTpuUnifiedDMAHiCache(unittest.TestCase):
             self.created_engines.append(eng)
             return eng
 
-        tpu_dma_hicache._ENGINES[self.BACKEND_NAME] = _factory
+        tpu_dma_hicache.register_tpu_dma_hicache_backend(self.BACKEND_NAME, _factory)
 
     def tearDown(self):
         tpu_dma_hicache._ENGINES.clear()

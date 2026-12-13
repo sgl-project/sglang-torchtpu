@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""
-TPU HiCache is implemented with a generic "TPU DMA path" with a swappable
-H2D/D2H copy engine (which uses Raiden by default).
+"""TPU HiCache controllers and DMA transfer engines.
 
-The overall design is:
-- TpuDMAHiCacheController (single-pool radix cache controller)
-- TpuDMAHybridCacheController (unified full+SWA pool controller)
-- TpuDMAHostKVPool (stores the host memory pool)
+TpuDMAHiCacheController manages a single pool. TpuDMAHybridCacheController
+manages the FULL pool and its sidecars. TpuDMAHostKVPool holds the host
+pages for each pool.
 
-The swappable copy engine must adhere to the TpuDMAKVTransfer and
-TransferEvent protocols located in this file. Please only use APIs
-in the interface in the TPU HiCache implementation (and add more if needed).
+Raiden is the default copy engine. Engines implement TpuDMAKVTransfer and
+TransferEvent. Engines that support storage also implement StoragePageTransfer.
+They can expose a verified HostPageLayout through host_page_layout() for
+in-place reads or use write_page() to copy from a staging buffer.
 """
 
 from __future__ import annotations
 
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, NamedTuple, Protocol
 
 
 class TransferEvent(Protocol):
@@ -57,6 +55,42 @@ class TpuDMAKVTransfer(Protocol):
         """
 
 
+class StoragePageTransfer(TpuDMAKVTransfer, Protocol):
+    """An L3 engine also provides synchronous access to complete host pages."""
+
+    def read_page(self, host_page: int) -> bytes:
+        """Synchronously snapshot one host page for L3, in page_major_tensors order.
+
+        The controller keeps the source allocated and waits for D2H completion.
+        """
+
+    def write_page(self, host_page: int, payload: bytes | memoryview) -> None:
+        """Synchronously restore one complete host page before its H2D can start."""
+
+
+class HostPageLayout(NamedTuple):
+    """Verified addresses and strides for an engine that permits direct reads."""
+
+    layer_bases: list[int]
+    bytes_per_layer_page: list[int]
+    num_pages: int
+
+
+class DirectReadTarget(NamedTuple):
+    """Unpublished host pages borrowed for one synchronous storage read."""
+
+    page_ids: list[int]
+    layout: HostPageLayout
+
+
+class _Engine(NamedTuple):
+    factory: Callable[..., TpuDMAKVTransfer]
+    supports_l3: bool
+
+
+_ENGINES: dict[str, _Engine] = {}
+
+
 def page_major_tensors(device_pool) -> list:
     """The device tensors a page of ``device_pool`` spans, each indexed by page on dim 0.
 
@@ -79,15 +113,24 @@ def page_major_tensors(device_pool) -> list:
 
 
 def register_tpu_dma_hicache_backend(
-    name: str, factory: Callable[[Any, int], TpuDMAKVTransfer]
+    name: str,
+    factory: Callable[[Any, int], TpuDMAKVTransfer],
+    *,
+    supports_l3: bool = False,
 ) -> None:
     """Register ``factory(device_pool, num_host_pages)`` as engine ``name``.
 
+    ``supports_l3`` promises the engine implements ``read_page`` / ``write_page``.
     Raises ``ValueError`` if ``name`` is already registered.
     """
     if name in _ENGINES:
         raise ValueError(f"TPU DMA HiCache backend {name!r} is already registered")
-    _ENGINES[name] = factory
+    _ENGINES[name] = _Engine(factory, supports_l3)
+
+
+def tpu_dma_hicache_supports_l3(io_backend: str | None) -> bool:
+    engine = _ENGINES.get(io_backend)
+    return engine is not None and engine.supports_l3
 
 
 def is_tpu_dma_hicache_backend(io_backend: str | None) -> bool:
@@ -112,11 +155,10 @@ def create_tpu_dma_kv_transfer(
             f"--hicache-io-backend {io_backend!r} is not one of "
             f"{', '.join(sorted(_ENGINES))}"
         )
+    factory = _ENGINES[io_backend].factory
     if draft_pools:
-        return _ENGINES[io_backend](
-            device_pool, num_host_pages, draft_pools=draft_pools
-        )
-    return _ENGINES[io_backend](device_pool, num_host_pages)
+        return factory(device_pool, num_host_pages, draft_pools=draft_pools)
+    return factory(device_pool, num_host_pages)
 
 
 # An already-complete event, for an empty copy and the unused ack start slot.
@@ -150,12 +192,9 @@ class CombinedFutureEvent:
             event.synchronize()
 
 
-_ENGINES: dict[str, Callable[[Any, int], TpuDMAKVTransfer]] = {}
-
-
 def _raiden(
     device_pool, num_host_pages: int, draft_pools: tuple = ()
-) -> TpuDMAKVTransfer:
+) -> StoragePageTransfer:
     # Looked up per call, so tpu-sync loads only when a raiden engine is built
     # and tests can patch RaidenKVTransfer.
     from sglang_tpu import raiden_transfer
@@ -165,4 +204,4 @@ def _raiden(
     )
 
 
-register_tpu_dma_hicache_backend("raiden", _raiden)
+register_tpu_dma_hicache_backend("raiden", _raiden, supports_l3=True)

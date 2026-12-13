@@ -710,6 +710,11 @@ class TpuEnvs:
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
 
+    ############### HiCache: GCS L3 storage ###############
+
+    # Path to a locally built libsglang_gcs_client.so for use without the wheel.
+    SGLANG_TPU_HICACHE_GCS_LIB_PATH = EnvStr(None)
+
     @classmethod
     def names(cls) -> list[str]:
         return sorted(

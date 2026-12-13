@@ -65,7 +65,8 @@ class TestShardedDSAHiCache(CustomTestCase):
             self.assertIs(kwargs["start_event"], start)
             return completion
 
-        cc = SimpleNamespace(
+        cc = object.__new__(HiCacheController)
+        vars(cc).update(
             load_queue=[CacheOperation(indices, indices, node_id=7)],
             ack_load_queue=[],
             layer_done_counter=SimpleNamespace(
@@ -81,7 +82,7 @@ class TestShardedDSAHiCache(CustomTestCase):
             _num_tokens_by_pool=lambda op: {"kv": 64},
             _transfer_num_bytes=lambda op: 0,
         )
-        self.assertEqual(HiCacheController.start_loading(cc), 0)
+        self.assertEqual(cc.start_loading(), 0)
         self.assertEqual(events, ["prepare", "fence", "describe", "submit"])
         self.assertEqual(cc.ack_load_queue[0].num_tokens, 64)
         self.assertIs(cc.ack_load_queue[0].finish_event, completion.finish_event)

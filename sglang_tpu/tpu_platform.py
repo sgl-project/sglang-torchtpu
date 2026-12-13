@@ -27,6 +27,7 @@ from sglang_tpu._logging import get_logger
 from sglang_tpu.tpu_dma_hicache import (
     is_tpu_dma_hicache_backend,
     tpu_dma_hicache_backends,
+    tpu_dma_hicache_supports_l3,
 )
 
 if TYPE_CHECKING:
@@ -485,9 +486,26 @@ def validate_kv_offload_pools(
     attention_backends: tuple,
     use_mla: bool,
     hybrid_linear: bool,
+    storage_backend: str | None = None,
 ) -> None:
     """Reject KV offload when the device pool or a backend reading it cannot
     take ``io_backend``'s reloads."""
+    if storage_backend is not None and is_tpu_dma_hicache_backend(io_backend):
+        # Only the plugin-loaded gcs backend can use these host pools; the
+        # built-in backends need host pool methods the TPU DMA pools lack.
+        if not tpu_dma_hicache_supports_l3(io_backend):
+            raise ValueError(
+                f"{io_backend} io backend supports only L2 (TPU<->host) "
+                f"offload. Remove --hicache-storage-backend ({storage_backend!r}) "
+                "or choose a different --hicache-io-backend."
+            )
+        if storage_backend != "gcs":
+            raise ValueError(
+                f"{io_backend} io backend supports only L2 (TPU<->host) "
+                "offload and the plugin L3 backend (gcs). Remove "
+                f"--hicache-storage-backend ({storage_backend!r}) or choose a "
+                "different --hicache-io-backend."
+            )
     backends = tuple(dict.fromkeys((attention_backend, *attention_backends)))
     if use_mla:
         if (
