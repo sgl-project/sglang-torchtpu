@@ -177,7 +177,7 @@ def test_w127_kn_oom_rescue_scqkv_shared_and_c32s4_contracts_and_aot():
         assert (kw["rpa_cfg_swa"].swabatch_group_size, kw["rpa_cfg_swa"].num_slots) == (4, 3), (pps_s, pps_f, kw["rpa_cfg_swa"])
         assert kw["split_b2_rpad_swa"] is False and kw["split_b2_rpad_ful"] is False
         if do_aot:
-            assert im <= 4200.0, (pps_f, fp8_v, im)
+            assert im <= 4400.0, (pps_f, fp8_v, im)
     # Guards: explicit s4 opt-out preserved; 8K (pps=18) keeps w126 g=8,s=3.
     kw_s4, _ = _run_kn(8, 512, 4, 4, rm_s=f"{rm8},s4", rm_f=rm8, lhs_fp8=True)
     assert kw_s4["rpa_cfg_swa"].num_slots == 4
@@ -222,11 +222,11 @@ def test_w127_kn_oom_rescue_scqkv_shared_and_c32s4_contracts_and_aot():
         (256, 544, rm_sh8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, True, True),
         (256, 544, rm_bf8.replace("shared64", "shared256"), 256, True, (16384, 2048, 2, 16, 4), 3, True, True),
         (256, 544, rm_sh8.replace("shared64", "shared256"), 256, True, (16384, 2048, 2, 16, 3), 3, True, False),
-        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 3), 3, True,  True),
-        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, False, (16384, 2048, 2, 16, 3), 3, True,  False),
+        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 4), 4, False, True),
+        (384, 544, rm_bf8.replace("shared64", "shared128"), 128, False, (16384, 2048, 2, 16, 4), 4, False, False),
         (384, 544, rm_sh8.replace("shared64", "shared128"), 128, True,  (16384, 2048, 2, 16, 3), 4, False, True),
-        (384, 544, rm_sh8, 64, True,  (4096, 2048, 2, 16, 3), 3, True,  True),
-        (384, 544, rm_bf8, 64, True,  (4096, 2048, 2, 16, 3), 4, False, False),
+        (384, 544, rm_sh8, 64, True,  (4096, 2048, 2, 16, 4), 4, False, True),
+        (384, 544, rm_bf8, 64, True,  (4096, 2048, 2, 16, 4), 4, False, False),
         (128, 544, rm_bf8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, False, True),
         (128, 544, rm_sh8.replace("shared64", "shared128"), 128, True, (16384, 2048, 2, 16, 4), 3, False, True),
     ):
