@@ -3324,7 +3324,7 @@ def fused_moe_full_bridge_and_ffn(
                 )
                 _ep8_8k_rt = (
                     (ep_size == 8 and t_local in (1024, 2048, 4096))
-                    or (ep_size == 16 and t_local in (2048, 3072, 4096))
+                    or (ep_size == 16 and t_local in (3072, 4096))
                 )
                 inv_p, _gs_rt, _gst_rt, _trecv_rt, _rc_rt, _ck_rt = (
                     pallas_fused_qblock_sortfree_route(
@@ -5583,7 +5583,7 @@ def fused_moe_full_bridge_and_ffn(
                                         return_rank_cnts=True,
                                         bitonic_stage_a=(
                                             (ep_size == 8 and c_tok_k in (2048, 4096))
-                                            or (ep_size == 16 and c_tok_k in (2048, 3072, 4096))
+                                            or (ep_size == 16 and c_tok_k in (3072, 4096))
                                         ),
                                         fast_stage_b=(
                                             (ep_size == 8 and c_tok_k in (1024, 2048))
