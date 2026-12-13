@@ -190,6 +190,7 @@ def get_config(point: str) -> dict:
             "SGLANG_RAIDEN_HOST_POOL_GB": "300",
             "SGLANG_RAIDEN_PIPELINE_COORD_WORKERS": "6",
             "SGLANG_TPU_DCP_SHARDED_INDEX": "1",
+            "SGLANG_TPU_DCP_SHARD_DRAFT": "1",
             "SGLANG_TPU_DCP_SPEC_VERIFY": "1",
             "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1",
             "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": "1",

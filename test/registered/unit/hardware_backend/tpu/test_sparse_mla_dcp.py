@@ -179,7 +179,12 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, mine, None, layer, SimpleNamespace(spec_info=None), topk_indices=rows
+                backend,
+                mine,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -244,7 +249,12 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, mine, None, layer, SimpleNamespace(spec_info=None), topk_indices=rows
+                backend,
+                mine,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -318,7 +328,13 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, q_all, None, layer, SimpleNamespace(spec_info=None), q_rope=q_pe_all, topk_indices=rows
+                backend,
+                q_all,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                q_rope=q_pe_all,
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -422,7 +438,9 @@ class TestIndexPageIndices(CustomTestCase):
         TpuPallasSparseMlaAttnBackend._rebind_dcp_metadata(backend)
         self.assertIs(md.page_indices, stripe)
         self.assertIs(md.kv_lens, local_kv)
-        self.assertIs(_index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv)
+        self.assertIs(
+            _index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv
+        )
         expected = index_page_indices(stripe, num_seqs=2, dcp=4)
         torch.testing.assert_close(_index_page_indices(backend), expected)
 
@@ -456,7 +474,9 @@ class TestIndexPageIndices(CustomTestCase):
         self.assertIsNone(md.dcp_index_page_indices)
         self.assertIs(md.page_indices, stripe)
         self.assertIs(md.kv_lens, local_kv)
-        self.assertIs(_index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv)
+        self.assertIs(
+            _index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv
+        )
         self.assertIs(_index_page_indices(backend), stripe)
 
 
@@ -567,7 +587,9 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             return TpuPallasSparseMlaAttnBackend._index_topk_dcp_shards(
                 backend,
                 forward_batch=SimpleNamespace(
-                    forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True, spec_info=None
+                    forward_mode=ForwardMode.DECODE,
+                    reuse_dsa_topk_indices=True,
+                    spec_info=None,
                 ),
                 layer_id=0,
                 query=torch.zeros(len(lens), 2, 4),
