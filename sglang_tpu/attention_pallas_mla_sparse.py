@@ -919,7 +919,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         sequences (dcp_verify_rows)."""
         md = self.forward_metadata
         raw_base = self._raw_ring_args()[0] if getattr(self, "raw_ring_pages_cnt", 0) else None
-        if not forward_batch.forward_mode.is_target_verify() or getattr(md, "decode_query_size", 1) > 1:
+        if not forward_batch.forward_mode.is_target_verify() or md.decode_query_size > 1:
             return DcpIndexRows(
                 seq_lens=md.dcp_kv_lens_global,
                 page_indices=md.page_indices,
@@ -964,7 +964,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             weight_scale,
             self._topk,
             rows.segments,
-            *((getattr(self.forward_metadata, "decode_query_size", 1),) if getattr(self.forward_metadata, "decode_query_size", 1) > 1 else ()),
+            *((self.forward_metadata.decode_query_size,) if self.forward_metadata.decode_query_size > 1 else ()),
         )
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.

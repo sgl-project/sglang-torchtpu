@@ -35,10 +35,14 @@ def pad_rows(tensor: torch.Tensor, rows: int) -> torch.Tensor:
     return torch.nn.functional.pad(tensor, [0, 0] * (tensor.dim() - 1) + [0, pad])
 
 
-# Retain recent pageable host staging buffers across steps so async H2D DMAs
-# cannot read freed/reused host memory when pinned memory is unavailable on TPU,
-# without falling back to blocking H2D (which drains the entire TPU queue and
-# collapses step-to-step overlap).
+# On TPU, is_pin_memory_available("tpu") is False, so the local `padded` CPU
+# staging tensor allocated in padded_h2d() (e.g. verify_plan [pbs, 9] int64 on
+# every decode step) is pageable (padded.is_pinned() == False).
+# Keeping recent unpinned `padded` buffers alive in this 64-entry ring (~140 KB,
+# >30 steps / ~300 ms vs ~0.13 ms H2D DMA) prevents Python from freeing/reusing
+# the host memory before the async DMA completes (the TorchTPU 0.3.0 UAF from
+# #2438), without falling back to blocking H2D (which drains the entire queued
+# TPU stream on torch_tpu and collapses step-to-step overlap).
 _H2D_KEEPALIVE: deque[torch.Tensor] = deque(maxlen=64)
 
 
