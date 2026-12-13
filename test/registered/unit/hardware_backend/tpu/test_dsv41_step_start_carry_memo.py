@@ -171,7 +171,10 @@ class StepStartCarryMemoTest(CustomTestCase):
             self.assertFalse(bsw._step_start_carry_memo_decision(worker))
         self.assertEqual(
             [m.split("site=step_start_carry_memo ")[1] for m in logs.output],
-            ["used=True why=step_start_in_draft", "used=False why=step_start_in_draft_off"],
+            [
+                "used=True why=step_start_in_draft",
+                "used=False why=step_start_in_draft_off",
+            ],
         )
 
 
