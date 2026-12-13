@@ -1170,7 +1170,7 @@ def pallas_entry_fused_a2a_norm(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             collective_id=301 if tp_deg > 1 else None,
-            vmem_limit_bytes=32 * (1 << 20),
+            vmem_limit_bytes=(48 if out_dtype == jnp.float32 else 32) * (1 << 20),
             disable_bounds_checks=True,
         ),
         name=f"pallas_embed_rmsnorm_bf16_a2a_tm{tm}",
@@ -1278,26 +1278,56 @@ def _sc_gather_2d(
                         pl.ds(subchunk_idx * row_subchunk_size, row_subchunk_size)
                     ]
                     idx_rem = jnp.bitwise_and(subchunk_ids, 1)
+                    if packing == 2:
+                        dshifts = jnp.left_shift(idx_rem, 4)
 
-                    def _col_loop_2(
-                        col_base, g_s=g_refs[s], idx_r=idx_rem, o_off=out_row_off
-                    ):
-                        csl = pl.ds(col_base, unpack_col_chunk)
-                        for i in range(num_lanes // packing):
-                            packed = jnp.zeros((1, unpack_col_chunk), dtype=jnp.int32)
-                            for j in range(packing):
-                                k = i * packing + j
-                                dshift = jnp.left_shift(idx_r[k], 4)
-                                val = jnp.bitwise_and(
+                        def _col_loop_2(
+                            col_base, g_s=g_refs[s], ds_v=dshifts, o_off=out_row_off
+                        ):
+                            csl = pl.ds(col_base, unpack_col_chunk)
+                            for i in range(num_lanes // 2):
+                                k0 = i * 2
+                                v0 = jnp.bitwise_and(
                                     jnp.bitwise_right_shift(
-                                        g_s[pl.ds(k, 1), csl], dshift
+                                        g_s[pl.ds(k0, 1), csl], ds_v[k0]
                                     ),
                                     0xFFFF,
                                 )
-                                packed = jnp.bitwise_or(
-                                    packed, jnp.left_shift(val, j * 16)
+                                v1 = jnp.left_shift(
+                                    jnp.bitwise_right_shift(
+                                        g_s[pl.ds(k0 + 1, 1), csl], ds_v[k0 + 1]
+                                    ),
+                                    16,
                                 )
-                            out_ref[pl.ds(o_off + i, 1), csl] = packed
+                                out_ref[pl.ds(o_off + i, 1), csl] = jnp.bitwise_or(
+                                    v0, v1
+                                )
+                    else:
+
+                        def _col_loop_2(
+                            col_base,
+                            g_s=g_refs[s],
+                            idx_r=idx_rem,
+                            o_off=out_row_off,
+                        ):
+                            csl = pl.ds(col_base, unpack_col_chunk)
+                            for i in range(num_lanes // packing):
+                                packed = jnp.zeros(
+                                    (1, unpack_col_chunk), dtype=jnp.int32
+                                )
+                                for j in range(packing):
+                                    k = i * packing + j
+                                    dshift = jnp.left_shift(idx_r[k], 4)
+                                    val = jnp.bitwise_and(
+                                        jnp.bitwise_right_shift(
+                                            g_s[pl.ds(k, 1), csl], dshift
+                                        ),
+                                        0xFFFF,
+                                    )
+                                    packed = jnp.bitwise_or(
+                                        packed, jnp.left_shift(val, j * 16)
+                                    )
+                                out_ref[pl.ds(o_off + i, 1), csl] = packed
 
                     plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(_col_loop_2)
 

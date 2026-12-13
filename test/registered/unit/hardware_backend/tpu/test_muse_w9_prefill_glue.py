@@ -14030,3 +14030,89 @@ def test_w88_3d_wpool_wunpool_stack_wiring_and_interpret_0ulp() -> None:
     finally:
         jax.clear_caches()
         py_gc.collect()
+
+
+def test_k_pre_entry_1_fast_pack_and_f32_vmem48() -> None:
+    """Verify entry_exit _sc_gather_2d bf16 fast-pack 0-ULP equivalence and f32 vmem48 limit."""
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import entry_exit
+
+    # 1. Bitwise equivalence of packing=2 fast formula vs legacy loop on all even/odd pairs
+    rng = np.random.default_rng(202612)
+    g_raw = rng.integers(0, 1 << 32, size=(16, 128), dtype=np.uint32).view(np.int32)
+    idx_rem = rng.integers(0, 2, size=(16,), dtype=np.int32)
+    dshifts = np.left_shift(idx_rem, 4)
+    for i in range(8):
+        k0 = i * 2
+        v0 = np.bitwise_and(np.right_shift(g_raw[k0], dshifts[k0]), 0xFFFF)
+        v1 = np.left_shift(np.right_shift(g_raw[k0 + 1], dshifts[k0 + 1]), 16)
+        fast = np.bitwise_or(v0, v1)
+        legacy = np.zeros((128,), dtype=np.int32)
+        for j in range(2):
+            k = k0 + j
+            val = np.bitwise_and(np.right_shift(g_raw[k], np.left_shift(idx_rem[k], 4)), 0xFFFF)
+            legacy = np.bitwise_or(legacy, np.left_shift(val, j * 16))
+        np.testing.assert_array_equal(fast, legacy)
+
+    # 2. Verify pallas_entry_fused_a2a_norm sets vmem_limit_bytes=48MiB for f32, 32MiB for bf16
+    #    and runs cleanly under InterpretParams(detect_races=True, uninitialized_memory="nan").
+    race_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+    )
+    real_pallas = pl.pallas_call
+    seen_vmem: dict[str, int] = {}
+
+    def _wrap_pallas(*args, **kwargs):
+        cp = kwargs.get("compiler_params")
+        seen_vmem[kwargs.get("name", "")] = int(getattr(cp, "vmem_limit_bytes", 0))
+        kwargs["interpret"] = race_interp
+        return real_pallas(*args, **kwargs)
+
+    mesh_8 = Mesh(np.array(jax.devices("cpu")[:8]), ("model",))
+    src = jax.device_put(
+        jnp.asarray(rng.standard_normal((8 * 8, 64, 128)) * 0.5, jnp.bfloat16),
+        NamedSharding(mesh_8, P("model")),
+    )
+    v_mask = jax.device_put(
+        jnp.broadcast_to(
+            jnp.asarray(rng.integers(0, 2, (8, 64, 1)), jnp.int32), (8, 64, 128)
+        ),
+        NamedSharding(mesh_8, P("model")),
+    )
+    with mock.patch.object(pl, "pallas_call", _wrap_pallas), jax.default_device(jax.devices("cpu")[0]):
+        seen_vmem.clear()
+        out_f32 = jax.block_until_ready(
+            jax.shard_map(
+                lambda x, m: entry_exit.pallas_entry_fused_a2a_norm(
+                    x, tp_axis="model", out_dtype=jnp.float32, valid_mask_2d=m[0]
+                ),
+                mesh=mesh_8,
+                in_specs=(P("model"), P("model")),
+                out_specs=P("model"),
+                check_vma=False,
+            )(src, v_mask)
+        )
+        assert any(v == 48 * (1 << 20) for k, v in seen_vmem.items() if "a2a_tm" in k), seen_vmem
+        seen_vmem.clear()
+        out_bf16 = jax.block_until_ready(
+            jax.shard_map(
+                lambda x, m: entry_exit.pallas_entry_fused_a2a_norm(
+                    x, tp_axis="model", out_dtype=jnp.bfloat16, valid_mask_2d=m[0]
+                ),
+                mesh=mesh_8,
+                in_specs=(P("model"), P("model")),
+                out_specs=P("model"),
+                check_vma=False,
+            )(src, v_mask)
+        )
+        assert any(v == 32 * (1 << 20) for k, v in seen_vmem.items() if "a2a_tm" in k), seen_vmem
+    assert np.all(np.isfinite(np.asarray(out_f32)))
+    assert np.all(np.isfinite(np.asarray(out_bf16, np.float32)))
