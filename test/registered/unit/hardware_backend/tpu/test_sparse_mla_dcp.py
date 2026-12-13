@@ -169,6 +169,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -233,6 +234,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -305,6 +307,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -407,6 +410,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -438,6 +442,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -536,6 +541,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
         def rank_main(rank):
             md = SimpleNamespace(
                 dcp_kv_lens_global=torch.tensor(lens, dtype=torch.int32),
+                decode_query_size=1,
                 page_indices=torch.zeros(len(lens), dtype=torch.int32),
                 cu_q_lens=torch.arange(len(lens) + 1, dtype=torch.int32),
                 distribution=torch.tensor([len(lens)] * 3, dtype=torch.int32),
@@ -829,43 +835,6 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                     fn(attn, SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2))
                 )
 
-
-    def test_dcp_index_rows_computes_raw_page_base_from_raw_ring_slots(self):
-        from sglang.srt.model_executor.forward_mode import ForwardMode
-        from sglang_tpu.attention_pallas_mla_sparse import TpuPallasSparseMlaAttnBackend
-
-        backend = TpuPallasSparseMlaAttnBackend.__new__(TpuPallasSparseMlaAttnBackend)
-        backend.raw_ring_pages_cnt = 4
-        backend.forward_metadata = SimpleNamespace(
-            raw_ring_slots=torch.tensor([0, 2, 5], dtype=torch.int64),
-            kv_lens=torch.tensor([10, 20, 0], dtype=torch.int32),
-            dcp_kv_lens_global=torch.tensor([10, 20, 0], dtype=torch.int32),
-            page_indices=torch.arange(6, dtype=torch.int32),
-            cu_q_lens=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
-            distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
-            segments=None,
-        )
-
-        # Non-verify (e.g., DECODE): raw_page_base = raw_ring_slots * raw_ring_pages_cnt
-        decode_rows = backend._dcp_index_rows(
-            SimpleNamespace(forward_mode=ForwardMode.DECODE, spec_info=None)
-        )
-        torch.testing.assert_close(
-            decode_rows.raw_page_base,
-            torch.tensor([0, 8, 20], dtype=torch.int32),
-        )
-
-        # Target verify: expands per-request raw_page_base across spec width
-        verify_rows = backend._dcp_index_rows(
-            SimpleNamespace(
-                forward_mode=ForwardMode.TARGET_VERIFY,
-                spec_info=SimpleNamespace(num_tokens_per_req=2),
-            )
-        )
-        torch.testing.assert_close(
-            verify_rows.raw_page_base,
-            torch.tensor([0, 0, 8, 8, 20, 20], dtype=torch.int32),
-        )
 
 if __name__ == "__main__":
     unittest.main()

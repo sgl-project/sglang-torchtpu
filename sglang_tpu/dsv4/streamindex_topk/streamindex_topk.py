@@ -997,10 +997,9 @@ def streamindex_topk(
                 f" ({decode_req_batch_size * decode_query_size})."
             )
     if decode_query_size > 1:
-        if enable_early_exit or cp_size > 1:
+        if enable_early_exit:
             raise NotImplementedError(
-                "decode_query_size > 1 is not supported with enable_early_exit "
-                "or cp_size > 1."
+                "decode_query_size > 1 is not supported with enable_early_exit."
             )
         is_decode = jnp.arange(seq_lens.shape[0]) < distribution[1]
         uniform = jnp.all(~is_decode | (jnp.diff(cu_q_lens) == decode_query_size))
