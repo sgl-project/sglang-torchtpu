@@ -266,6 +266,18 @@ def emit_xor1_ag_phases(
                 _slice_inter(5, me, py, h1, px),
             )
 
+        def _xy_s2_none(me, px, py):
+            return (
+                _slice_inter(2, me, None, h0, py),
+                _slice_inter(4, me, None, h1, px),
+            )
+
+        def _xy_s2_fwd(me, px, py):
+            return (
+                _slice_inter(3, me, px, h0, py),
+                _slice_inter(5, me, py, h1, px),
+            )
+
         def _xy_s1_d2d(mate, px, py):
             return (
                 _slice_d2d(1, mate, px, h0),
@@ -283,15 +295,18 @@ def emit_xor1_ag_phases(
         def _xy_p1():
             me, mate, px, py, _ = _xy_peers()
             _copy_self_and_own(me, mate)
-            for c in _xy_s1_ops(me, px, py):
+            for c in (*_xy_s1_ops(me, px, py), *_xy_s2_none(me, px, py)):
                 c.start()
 
         def _xy_p2():
             me, mate, px, py, _ = _xy_peers()
-            for c in _xy_s1_ops(me, px, py):
-                c.wait_recv()
-            for c in (*_xy_s2_inter(me, px, py), *_xy_s1_d2d(mate, px, py)):
-                c.start()
+            s1 = _xy_s1_ops(me, px, py)
+            s2_f = _xy_s2_fwd(me, px, py)
+            d1 = _xy_s1_d2d(mate, px, py)
+            for idx in range(2):
+                s1[idx].wait_recv()
+                s2_f[idx].start()
+                d1[idx].start()
 
         def _xy_p3():
             me, mate, px, py, pxy = _xy_peers()
@@ -415,14 +430,54 @@ def emit_xor1_ag_phases(
                 for peer in peers
             )
 
+        def _xyz_s2_one(me, px, py, pz, idx):
+            slab_idx, ow_idx = divmod(idx, 2)
+            h_sl, dst_peer, owners = (
+                (parts[0], py, (None, px)),
+                (parts[1], pz, (None, py)),
+                (parts[2], px, (None, pz)),
+            )[slab_idx]
+            sem_i = (3 + idx) if pipe_xyz else (3 + slab_idx)
+            return _slice_inter(sem_i, me, owners[ow_idx], h_sl, dst_peer)
+
+        def _xyz_s3_one(me, px, py, pz, pxy, pxz, pyz, pxyz, idx):
+            si, ow, sl, dst, _ = _xyz_s3_specs(me, px, py, pz, pxy, pxz, pyz, pxyz)[idx]
+            return _slice_inter(si, me, ow, sl, dst)
+
+        def _xyz_s1_one(me, px, py, pz, slab_idx):
+            dst = (px, py, pz)[slab_idx]
+            return _slice_inter(slab_idx, me, None, parts[slab_idx], dst)
+
+        def _xyz_d1_one(mate, px, py, pz, slab_idx):
+            return _slice_d2d(1 + slab_idx, mate, (px, py, pz)[slab_idx], parts[slab_idx])
+
+        def _xyz_d2_one(mate, px, py, pz, pxy, pxz, pyz, idx):
+            slab_idx, p_idx = divmod(idx, 2)
+            peer = ((py, pxy), (pz, pyz), (px, pxz))[slab_idx][p_idx]
+            return _slice_d2d(4 + slab_idx, mate, peer, parts[slab_idx])
+
         def _xyz_p1():
-            me, mate, px, py, pz, *_ = _xyz_peers()
+            me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
             _copy_self_and_own(me, mate)
             for c in _xyz_s1_ops(me, px, py, pz):
                 c.start()
+            if pipe_xyz:
+                # Eagerly start local (None-owner) Stage-2 & Stage-3 sends at t=0.
+                for idx in (0, 2, 4):
+                    _xyz_s2_one(me, px, py, pz, idx).start()
+                for idx in (0, 4, 8):
+                    _xyz_s3_one(me, px, py, pz, pxy, pxz, pyz, pxyz, idx).start()
 
         def _xyz_p2():
-            me, mate, px, py, pz, *_ = _xyz_peers()
+            me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
+            if pipe_xyz:
+                # Per-slab forwarding with zero cross-axis wait: s1[i] unlocks s2_fwd[i], s3_w2[i], d1[i].
+                for slab_idx in range(3):
+                    _xyz_s1_one(me, px, py, pz, slab_idx).wait_recv()
+                    _xyz_s2_one(me, px, py, pz, slab_idx * 2 + 1).start()
+                    _xyz_s3_one(me, px, py, pz, pxy, pxz, pyz, pxyz, slab_idx * 4 + 2).start()
+                    _xyz_d1_one(mate, px, py, pz, slab_idx).start()
+                return
             for c in _xyz_s1_ops(me, px, py, pz):
                 c.wait_recv()
             for c in (*_xyz_s2_inter(me, px, py, pz), *_xyz_s1_d2d(mate, px, py, pz)):
@@ -430,6 +485,16 @@ def emit_xor1_ag_phases(
 
         def _xyz_p3():
             me, mate, px, py, pz, pxy, pxz, pyz, pxyz = _xyz_peers()
+            if pipe_xyz:
+                for slab_idx in range(3):
+                    _xyz_s2_one(me, px, py, pz, slab_idx * 2).wait_recv()
+                    _xyz_s3_one(me, px, py, pz, pxy, pxz, pyz, pxyz, slab_idx * 4 + 1).start()
+                    _xyz_d2_one(mate, px, py, pz, pxy, pxz, pyz, slab_idx * 2).start()
+                for slab_idx in range(3):
+                    _xyz_s2_one(me, px, py, pz, slab_idx * 2 + 1).wait_recv()
+                    _xyz_s3_one(me, px, py, pz, pxy, pxz, pyz, pxyz, slab_idx * 4 + 3).start()
+                    _xyz_d2_one(mate, px, py, pz, pxy, pxz, pyz, slab_idx * 2 + 1).start()
+                return
             for c in _xyz_s2_inter(me, px, py, pz):
                 c.wait_recv()
             for c in (
