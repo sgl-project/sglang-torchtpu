@@ -249,9 +249,9 @@ def test_w133_kn_routing_and_k62_tpu7x_aot_and_guards():
     assert kw_16_128_1k["use_3scope"] is False and kw_16_128_1k["outer_b1_nobar_2s"] is True
     assert kw_16_128_1k["cfg"].spec_prime_parts == 2 and kw_16_128_1k["cfg"].spec_skip_replicated is False
 
-    # TP=8 B=64 guard: outer_b1_nobar_2s stays False
+    # Wave-134: TP=8 B=64 (eff_defer_b2 and not split_2s) enables outer_b1_nobar_2s
     kw_8_64, _ = _run_case(8, 64, 18, lhs_fp8=False, compile_aot=False)
-    assert kw_8_64["outer_b1_nobar_2s"] is False
+    assert kw_8_64["outer_b1_nobar_2s"] is True
 
     # Pillar 3: TP=16 B=128 3-scope outer_b1_nobar_b128 + sp2_noskip
     kw_16_128_8k, im_16_128_8k = _run_case(16, 128, 18, lhs_fp8=True, compile_aot=True)
