@@ -7923,8 +7923,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     assert qkv_cols == q_size + kv_cols and n_dim == tp_deg * q_size
     assert (
         (q_size <= 512 or (tp_deg == 8 and q_size <= 1024))
-        and c_k >= 128
-        and c_k % 128 == 0
+        and c_k >= 64
+        and c_k % 64 == 0
     )
 
     num_q_slices = q_size // 128
@@ -7935,7 +7935,56 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     #   and c_k>=1536 uses tb=512 (ns=16); bf16 Q uses tb=512 (ns=12) or c_k=512 tb=256 (ns=16).
     wg_one_buf = False
     wqkv_one_buf = False
-    if q_size > 512:
+    _ck64_cfg = None
+    if c_k % 128 == 64:
+        _tp16_ok = tp_deg == 16 and h_kv_local == 1 and q_size <= 512
+        _tp8_ok = tp_deg == 8 and h_kv_local == 2 and q_size > 512
+        _hw_ok = k_dim <= 8192 and k_dim % 8 == 0 and q_size % 128 == 0 and vmem_limit_mb >= 62
+        if c_k == 64 and _tp16_ok and _hw_ok:
+            t_blk = 64
+            num_q_slots = min(max_q_slots, 16)
+            _ck64_cfg = (64, 64, True, 0, False, 0, False, False, 32)
+        elif c_k in (192, 320, 448, 576, 960) and (is_fp8_q or c_k == 192) and _hw_ok and (_tp16_ok or _tp8_ok):
+            t_blk = c_k
+            _tm_64 = {192: 192, 320: 160, 448: 224, 576: 192, 960: 192}[c_k]
+            if _tp16_ok and c_k <= 448:
+                num_q_slots = min(max_q_slots, 16 if c_k == 192 else 8)
+                _ck64_cfg = (_tm_64, c_k, True, 0, False, 0, False, False, 48)
+            elif _tp16_ok:
+                num_q_slots = min(max_q_slots, 8)
+                wg_one_buf = True
+                wqkv_one_buf = True
+                _ck64_cfg = (_tm_64, c_k, False, 512, True, 0, False, False, 56)
+            else:
+                num_q_slots = min(max_q_slots, 8 if c_k <= 448 else 4)
+                wg_one_buf = True
+                wqkv_one_buf = True
+                _ck64_cfg = (_tm_64, c_k, False, 512, True, 512, True, False, 62 if c_k >= 576 else 56)
+        elif _allow_pad:
+            if c_k >= 2112 and _hw_ok and (_tp16_ok or _tp8_ok):
+                _c64_divs = (
+                    ((1536, 1408, 1280, 1152, 1024, 896) if is_fp8_q else (896, 640, 512))
+                    if tp_deg == 8
+                    else ((2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024) if is_fp8_q else (1024, 768, 512))
+                )
+                _cpad64 = _find_prime_pad(c_k - 64, _c64_divs)
+                _pad_amt = (_cpad64 - c_k) if _cpad64 is not None else 64
+            else:
+                _pad_amt = 64
+            x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_pad_amt, x_fp8_shard, cos_own, sin_own, use_rope)
+            q_p, kv_p, g_p = pallas_a1_ulysses_qkv_gate_async_a2a(
+                x_p_in, w_qkv_3d, w_qkv_sc_3d, w_gate_fp8, w_gate_sc_2d, cs_p_in, sn_p_in,
+                h_q_local=h_q_local, h_kv_local=h_kv_local, k_scale=k_scale, v_scale=v_scale,
+                fold_q_scale=fold_q_scale, q_out_dtype=q_out_dtype, q_exp_scale=q_exp_scale,
+                rope_mode=rope_mode, has_rope=has_rope, tp_axis=tp_axis, peers_1d=peers_1d,
+                max_q_slots=max_q_slots, vmem_limit_mb=vmem_limit_mb, _allow_pad=False,
+            )
+            return q_p[:, :c_k, :], kv_p[:, :c_k, :], g_p[:c_k, :]
+        else:
+            t_blk = 64
+            num_q_slots = min(max_q_slots, tp_deg)
+            _ck64_cfg = (64, 64, False, 0, False, 0, False, False, vmem_limit_mb)
+    elif q_size > 512:
         if (
             is_fp8_q
             and tp_deg == 8
@@ -8075,7 +8124,11 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             and vmem_limit_mb >= 62
         ):
             t_blk = 1024
-            num_q_slots = min(max_q_slots, 4 if c_k == 16384 else 8)
+            if c_k in (16384, 32768):
+                num_q_slots = min(max_q_slots, 12)
+                wqkv_one_buf = True
+            else:
+                num_q_slots = min(max_q_slots, 8)
             wg_one_buf = True
         elif (
             not is_fp8_q
@@ -8440,216 +8493,233 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             )
         )
     )
-    use_native_x = (
+    if _ck64_cfg is not None:
         (
-            num_blk >= 2
-            or (is_fp8_q and num_blk == 1)
-            or (not is_fp8_q and wg_one_buf)
+            tm_eff,
+            tm_gate,
+            inline_gate,
+            sub_n_qkv,
+            qkv_col_outer,
+            sub_n_gate,
+            gate_col_outer,
+            grid_idx_outer,
+            eff_compiler_vmem_mb,
+        ) = _ck64_cfg
+        use_native_x = False
+        if inline_gate:
+            wg_one_buf = False
+            wqkv_one_buf = False
+    else:
+        use_native_x = (
+            (
+                num_blk >= 2
+                or (is_fp8_q and num_blk == 1)
+                or (not is_fp8_q and wg_one_buf)
+            )
+            and t_blk <= max_native_tblk
+            and est_native_x_vmem <= int((vmem_limit_mb - 1) * (1 << 20))
         )
-        and t_blk <= max_native_tblk
-        and est_native_x_vmem <= int((vmem_limit_mb - 1) * (1 << 20))
-    )
-    if not use_native_x:
-        wg_one_buf = False
-        wqkv_one_buf = False
-    x_phys_lvls = 1 if num_blk == 1 else 2
-    phys_native_x_vmem = (
-        x_phys_lvls * t_blk * (k_dim + (128 * 8 if use_rope else 0))
-        + num_q_slots * t_blk * (q_size * q_elem_bytes + kv_cols)
-        + (1 if wqkv_one_buf else 2) * k_dim * qkv_cols
-        + (1 if wg_one_buf else 2) * k_dim * q_size
-        + 2 * t_blk * q_size * 2
-    )
-    tight_vmem_mb = max(28, math.ceil(phys_native_x_vmem / (1 << 20)) + 4)
-    if 48 < tight_vmem_mb <= 50:
-        tight_vmem_mb = 48
-    if vmem_limit_mb >= 62 and k_dim <= 8192:
-        if tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 640:
-            eff_compiler_vmem_mb = 36
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 768:
-            eff_compiler_vmem_mb = 48
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (896, 1152, 1920, 2048):
-            eff_compiler_vmem_mb = 48
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (1408, 1664, 1792, 2304):
-            eff_compiler_vmem_mb = 52
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 2560:
-            eff_compiler_vmem_mb = 52 if use_rope else 56
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 11520 and not wqkv_one_buf:
-            eff_compiler_vmem_mb = 48
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 15360 and not wqkv_one_buf:
-            eff_compiler_vmem_mb = 52
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (2816, 3840, 4608, 5120, 6400, 9216):
-            eff_compiler_vmem_mb = 56
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3456, 6912, 10368):
-            eff_compiler_vmem_mb = 52
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 9600:
-            eff_compiler_vmem_mb = 58
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3584, 5376, 5760, 7680, 10752, 13440, 17280, 19200):
-            eff_compiler_vmem_mb = 60
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 38400:
-            eff_compiler_vmem_mb = 58 if use_rope else 60
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 28800 and use_rope:
-            eff_compiler_vmem_mb = 58
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (8192, 12288, 32768) and use_rope:
-            eff_compiler_vmem_mb = 56
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (11520, 15360):
-            eff_compiler_vmem_mb = 58
-        elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (18432, 23040, 24576, 26880, 28800, 30720, 34560, 46080):
-            eff_compiler_vmem_mb = 62
-        elif tp_deg == 16 and h_kv_local == 1 and not is_fp8_q and c_k == 512:
-            eff_compiler_vmem_mb = 35
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (640, 896, 1024, 1920, 2560) and wg_one_buf:
-            eff_compiler_vmem_mb = 52
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1152, 3584) and wg_one_buf:
-            eff_compiler_vmem_mb = 56
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k == 2688 and wg_one_buf:
-            eff_compiler_vmem_mb = 56
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (5760, 9600, 10368, 11520, 17280, 28800, 34560) and wg_one_buf:
-            eff_compiler_vmem_mb = 58
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1280, 1408, 1792, 2816, 4608, 7680, 8064, 10752, 12288, 13440, 18432, 19200, 20480, 23040, 24576, 26880, 38400) and wg_one_buf:
-            eff_compiler_vmem_mb = 60
-        elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1536, 3072, 3840, 5120, 6144, 6400, 9216, 15360, 30720, 46080) and wg_one_buf:
-            eff_compiler_vmem_mb = 62
-        elif (use_native_x or num_blk == 1) and tight_vmem_mb <= 48:
-            eff_compiler_vmem_mb = tight_vmem_mb
+        if not use_native_x:
+            wg_one_buf = False
+            wqkv_one_buf = False
+        x_phys_lvls = 1 if num_blk == 1 else 2
+        phys_native_x_vmem = (
+            x_phys_lvls * t_blk * (k_dim + (128 * 8 if use_rope else 0))
+            + num_q_slots * t_blk * (q_size * q_elem_bytes + kv_cols)
+            + (1 if wqkv_one_buf else 2) * k_dim * qkv_cols
+            + (1 if wg_one_buf else 2) * k_dim * q_size
+            + 2 * t_blk * q_size * 2
+        )
+        tight_vmem_mb = max(28, math.ceil(phys_native_x_vmem / (1 << 20)) + 4)
+        if 48 < tight_vmem_mb <= 50:
+            tight_vmem_mb = 48
+        if vmem_limit_mb >= 62 and k_dim <= 8192:
+            if tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 640:
+                eff_compiler_vmem_mb = 36
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 768:
+                eff_compiler_vmem_mb = 48
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (896, 1152, 1920, 2048):
+                eff_compiler_vmem_mb = 48
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (1408, 1664, 1792, 2304):
+                eff_compiler_vmem_mb = 52
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 2560:
+                eff_compiler_vmem_mb = 52 if use_rope else 56
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 11520 and not wqkv_one_buf:
+                eff_compiler_vmem_mb = 48
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 15360 and not wqkv_one_buf:
+                eff_compiler_vmem_mb = 52
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (2816, 3840, 4608, 5120, 6400, 9216):
+                eff_compiler_vmem_mb = 56
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3456, 6912, 10368):
+                eff_compiler_vmem_mb = 52
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 9600:
+                eff_compiler_vmem_mb = 58
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (3584, 5376, 5760, 7680, 10752, 13440, 17280, 19200):
+                eff_compiler_vmem_mb = 60
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 38400:
+                eff_compiler_vmem_mb = 58 if use_rope else 60
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k == 28800 and use_rope:
+                eff_compiler_vmem_mb = 58
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (8192, 12288, 32768) and use_rope:
+                eff_compiler_vmem_mb = 56
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (11520, 15360):
+                eff_compiler_vmem_mb = 58
+            elif tp_deg == 16 and h_kv_local == 1 and is_fp8_q and c_k in (18432, 23040, 24576, 26880, 28800, 30720, 34560, 46080):
+                eff_compiler_vmem_mb = 62
+            elif tp_deg == 16 and h_kv_local == 1 and not is_fp8_q and c_k == 512:
+                eff_compiler_vmem_mb = 35
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (640, 896, 1024, 1920, 2560) and wg_one_buf:
+                eff_compiler_vmem_mb = 52
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1152, 3584) and wg_one_buf:
+                eff_compiler_vmem_mb = 56
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k == 2688 and wg_one_buf:
+                eff_compiler_vmem_mb = 56
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (5760, 9600, 10368, 11520, 17280, 28800, 34560) and wg_one_buf:
+                eff_compiler_vmem_mb = 58
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1280, 1408, 1792, 2816, 4608, 7680, 8064, 10752, 12288, 13440, 18432, 19200, 20480, 23040, 24576, 26880, 38400) and wg_one_buf:
+                eff_compiler_vmem_mb = 60
+            elif tp_deg == 8 and is_fp8_q and q_size > 512 and c_k in (1536, 3072, 3840, 5120, 6144, 6400, 9216, 15360, 30720, 46080) and wg_one_buf:
+                eff_compiler_vmem_mb = 62
+            elif (use_native_x or num_blk == 1) and tight_vmem_mb <= 48:
+                eff_compiler_vmem_mb = tight_vmem_mb
+            else:
+                eff_compiler_vmem_mb = vmem_limit_mb
         else:
             eff_compiler_vmem_mb = vmem_limit_mb
-    else:
-        eff_compiler_vmem_mb = vmem_limit_mb
-    tp8_ig_short = bool(
-        is_fp8_q
-        and tp_deg == 8
-        and q_size > 512
-        and k_dim <= 8192
-        and vmem_limit_mb >= 62
-        and c_k in (128, 256, 384)
-    )
-    grid_idx_outer = bool(
-        is_fp8_q
-        and tp_deg == 8
-        and c_k < 4096
-        and q_size > 512
-        and use_native_x
-        and (wg_one_buf or num_blk >= 3 or (tp8_ig_short and c_k in (128, 384)))
-        and not (tp8_ig_short and c_k == 256)
-    )
-    tp16_ig_short = bool(
-        tp_deg == 16
-        and h_kv_local == 1
-        and q_size <= 512
-        and (
-            c_k in (128, 256)
-            or (
-                is_fp8_q
-                and (
-                    c_k in (384, 512)
-                    or (k_dim <= 8192 and vmem_limit_mb >= 62 and c_k in (640, 768, 896, 1024))
-                )
-            )
-        )
-    )
-    tp16_sn512_tm128 = bool(
-        is_fp8_q
-        and tp_deg == 16
-        and h_kv_local == 1
-        and q_size >= 512
-        and q_size % 512 == 0
-        and not tp16_ig_short
-        and (c_k in (640, 768, 896, 1024, 1152, 1280, 1408, 1664, 1792, 1920, 2304, 2816, 3584, 3840, 4608, 5120, 6400, 7680, 9216, 11520, 14336, 15360) or (c_k >= 4096 and c_k % 2048 == 0))
-    )
-    tp16_tm128_c2048 = bool(
-        is_fp8_q
-        and tp_deg == 16
-        and h_kv_local == 1
-        and c_k in (1536, 2048)
-        and q_size >= 256
-        and q_size % 256 == 0
-    )
-    sub_n_tp16_256 = bool(
-        is_fp8_q
-        and tp_deg == 16
-        and c_k >= 512
-        and q_size >= 256
-        and q_size % 256 == 0
-        and not tp16_ig_short
-    )
-    tp8_sn256_c1024 = bool(
-        is_fp8_q
-        and tp_deg == 8
-        and c_k == 1024
-        and wg_one_buf
-        and q_size >= 512
-        and q_size % 256 == 0
-    )
-    sub_n_tp8_512 = bool(
-        tp_deg == 8
-        and not tp8_sn256_c1024
-        and (wg_one_buf or (is_fp8_q and c_k in (512, 1024)))
-        and q_size >= 512
-        and q_size % 512 == 0
-    )
-    sub_n_qkv = (
-        512
-        if (tp16_sn512_tm128 or sub_n_tp8_512)
-        else (256 if (sub_n_tp16_256 or tp8_sn256_c1024) else 0)
-    )
-    qkv_col_outer = bool(
-        sub_n_qkv > 0
-        and (t_blk % 256 == 0 or tp16_sn512_tm128)
-        and not tp8_sn256_c1024
-    )
-    sub_n_gate = (
-        sub_n_qkv
-        if (qkv_col_outer and tp_deg == 8 and q_size > 512)
-        else (0 if qkv_col_outer else sub_n_qkv)
-    )
-    gate_col_outer = bool(qkv_col_outer and sub_n_gate > 0)
-    if tp16_ig_short or tp16_sn512_tm128 or tp16_tm128_c2048 or (tp8_ig_short and c_k in (128, 384)):
-        tm_eff = 128
-    elif tp8_ig_short and c_k == 256:
-        tm_eff = 256
-    elif qkv_col_outer:
-        tm_eff = 256
-    elif sub_n_qkv == 256:
-        tm_eff = 128
-    else:
-        tm_eff = (
-            128
-            if ((t_blk == 512 and q_size <= 512) or t_blk % 256 != 0)
-            else next(t for t in (256, 128) if t_blk % t == 0)
-        )
-    inline_gate = bool(
-        tp16_ig_short
-        or tp8_ig_short
-        or (
+        tp8_ig_short = bool(
             is_fp8_q
             and tp_deg == 8
             and q_size > 512
-            and c_k >= 1024
+            and k_dim <= 8192
+            and vmem_limit_mb >= 62
+            and c_k in (128, 256, 384)
+        )
+        grid_idx_outer = bool(
+            is_fp8_q
+            and tp_deg == 8
+            and c_k < 4096
+            and q_size > 512
             and use_native_x
-            and not wg_one_buf
-            and not qkv_col_outer
-            and t_blk % tm_eff == 0
+            and (wg_one_buf or num_blk >= 3 or (tp8_ig_short and c_k in (128, 384)))
+            and not (tp8_ig_short and c_k == 256)
         )
-    )
-    if inline_gate:
-        wqkv_one_buf = False
-        tm_gate = tm_eff
-    elif qkv_col_outer:
-        if tp16_sn512_tm128 and t_blk in (640, 768, 1280, 1792):
-            tm_gate = 128 if t_blk == 640 else (768 if t_blk == 768 else t_blk // 2)
+        tp16_ig_short = bool(
+            tp_deg == 16
+            and h_kv_local == 1
+            and q_size <= 512
+            and (
+                c_k in (128, 256)
+                or (
+                    is_fp8_q
+                    and (
+                        c_k in (384, 512)
+                        or (k_dim <= 8192 and vmem_limit_mb >= 62 and c_k in (640, 768, 896, 1024))
+                    )
+                )
+            )
+        )
+        tp16_sn512_tm128 = bool(
+            is_fp8_q
+            and tp_deg == 16
+            and h_kv_local == 1
+            and q_size >= 512
+            and q_size % 512 == 0
+            and not tp16_ig_short
+            and (c_k in (640, 768, 896, 1024, 1152, 1280, 1408, 1664, 1792, 1920, 2304, 2816, 3584, 3840, 4608, 5120, 6400, 7680, 9216, 11520, 14336, 15360) or (c_k >= 4096 and c_k % 2048 == 0))
+        )
+        tp16_tm128_c2048 = bool(
+            is_fp8_q
+            and tp_deg == 16
+            and h_kv_local == 1
+            and c_k in (1536, 2048)
+            and q_size >= 256
+            and q_size % 256 == 0
+        )
+        sub_n_tp16_256 = bool(
+            is_fp8_q
+            and tp_deg == 16
+            and c_k >= 512
+            and q_size >= 256
+            and q_size % 256 == 0
+            and not tp16_ig_short
+        )
+        tp8_sn256_c1024 = bool(
+            is_fp8_q
+            and tp_deg == 8
+            and c_k == 1024
+            and wg_one_buf
+            and q_size >= 512
+            and q_size % 256 == 0
+        )
+        sub_n_tp8_512 = bool(
+            tp_deg == 8
+            and not tp8_sn256_c1024
+            and (wg_one_buf or (is_fp8_q and c_k in (512, 1024)))
+            and q_size >= 512
+            and q_size % 512 == 0
+        )
+        sub_n_qkv = (
+            512
+            if (tp16_sn512_tm128 or sub_n_tp8_512)
+            else (256 if (sub_n_tp16_256 or tp8_sn256_c1024) else 0)
+        )
+        qkv_col_outer = bool(
+            sub_n_qkv > 0
+            and (t_blk % 256 == 0 or tp16_sn512_tm128)
+            and not tp8_sn256_c1024
+        )
+        sub_n_gate = (
+            sub_n_qkv
+            if (qkv_col_outer and tp_deg == 8 and q_size > 512)
+            else (0 if qkv_col_outer else sub_n_qkv)
+        )
+        gate_col_outer = bool(qkv_col_outer and sub_n_gate > 0)
+        if tp16_ig_short or tp16_sn512_tm128 or tp16_tm128_c2048 or (tp8_ig_short and c_k in (128, 384)):
+            tm_eff = 128
+        elif tp8_ig_short and c_k == 256:
+            tm_eff = 256
+        elif qkv_col_outer:
+            tm_eff = 256
+        elif sub_n_qkv == 256:
+            tm_eff = 128
         else:
-            tm_gate = 1024 if t_blk % 1024 == 0 else (512 if t_blk % 512 == 0 else 256)
-    elif sub_n_gate == 512 and t_blk == 512:
-        tm_gate = 512
-    elif sub_n_gate > 0:
-        tm_gate = 256 if t_blk % 256 == 0 else 128
-    elif grid_idx_outer and t_blk % 512 == 0:
-        tm_gate = 512
-    else:
-        tm_gate = next(
-            t for t in ((256, 128) if q_size > 512 else (512, 256, 128)) if t_blk % t == 0
+            tm_eff = (
+                128
+                if ((t_blk == 512 and q_size <= 512) or t_blk % 256 != 0)
+                else next(t for t in (256, 128) if t_blk % t == 0)
+            )
+        inline_gate = bool(
+            tp16_ig_short
+            or tp8_ig_short
+            or (
+                is_fp8_q
+                and tp_deg == 8
+                and q_size > 512
+                and c_k >= 1024
+                and use_native_x
+                and not wg_one_buf
+                and not qkv_col_outer
+                and t_blk % tm_eff == 0
+            )
         )
+        if inline_gate:
+            wqkv_one_buf = False
+            tm_gate = tm_eff
+        elif qkv_col_outer:
+            if tp16_sn512_tm128 and t_blk in (640, 768, 1280, 1792):
+                tm_gate = 128 if t_blk == 640 else (768 if t_blk == 768 else t_blk // 2)
+            else:
+                tm_gate = 1024 if t_blk % 1024 == 0 else (512 if t_blk % 512 == 0 else 256)
+        elif sub_n_gate == 512 and t_blk == 512:
+            tm_gate = 512
+        elif sub_n_gate > 0:
+            tm_gate = 256 if t_blk % 256 == 0 else 128
+        elif grid_idx_outer and t_blk % 512 == 0:
+            tm_gate = 512
+        else:
+            tm_gate = next(
+                t for t in ((256, 128) if q_size > 512 else (512, 256, 128)) if t_blk % t == 0
+            )
     use_1d_rsem = bool(tp_deg * num_blk >= 256)
 
     # Per-core orthogonal torus peer schedules (SMEM-prefetched for 2D-grid native
