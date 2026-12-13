@@ -142,8 +142,9 @@ def test_step_c_sc_routing_guards_and_tpu7x_aot_hlo():
                 ).lower(*in_s).compile()
         return comp, seen_tc, seen_sc
 
-    # 1. SC offload targets: B >= 96 with assume_decode_q1=True, has_ksum=False across BD4, Dense2, Unpacked, t_toks != B
+    # 1. SC offload targets: B >= 64 with assume_decode_q1=True, has_ksum=False across BD4, Dense2, Unpacked, t_toks != B
     for B, t_toks, bd4, d2, has_ks in (
+        (64, 64, True, False, False),
         (128, 128, True, False, False),
         (384, 384, True, False, False),
         (512, 512, True, False, False),
@@ -154,7 +155,7 @@ def test_step_c_sc_routing_guards_and_tpu7x_aot_hlo():
         comp, seen_tc, seen_sc = _run_aot(B, t_toks, bd4=bd4, d2=d2, has_ksum=has_ks)
         hlo = comp.as_text()
         ms = comp.memory_analysis()
-        assert len(seen_sc) == 2 and all(n.startswith("StepC_write_kv_unified_6d_stack_") for n in seen_sc), seen_sc
+        assert len(seen_sc) == 1 and seen_sc[0].startswith("StepC_write_kv_unified_6d_stack_sc_"), seen_sc
         assert "StepC_write_kv_unified_6d_stack_" in hlo
         assert 'async_execution_thread="sparsecore"' in hlo
         assert "all-gather" not in hlo and "all-reduce" not in hlo
@@ -163,9 +164,9 @@ def test_step_c_sc_routing_guards_and_tpu7x_aot_hlo():
         # Confirm zero 1.5GB+ KV cache copy in HBM temp buffer (only small src_layers slice)
         assert ms.temp_size_in_bytes < 64 * 1024 * 1024, (B, ms.temp_size_in_bytes)
 
-    # 2. TC fallback guards: B <= 64, assume_decode_q1=False, odd phys_page_size, has_ksum=True
+    # 2. TC fallback guards: B <= 32, assume_decode_q1=False, odd phys_page_size, has_ksum=True
     for B, aq1, phys_ov, has_ks in (
-        (64, True, None, False),
+        (32, True, None, False),
         (384, False, None, False),
         (128, True, 127, False),
         (384, True, None, True),

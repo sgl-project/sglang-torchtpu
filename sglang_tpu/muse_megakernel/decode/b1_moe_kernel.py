@@ -2051,201 +2051,197 @@ def _write_decode_kv_unified_6d_stack_sc(
         all_layers_pad = all_layers
 
     mode_tag = "bd4" if kv_pack_bd4 else ("d2" if kv_pack_dense2 else "u")
+    n_tot = n_swa_i + n_ful_i
+    n_tiles = n_tot * n_sc
+    n_swa_tiles = n_swa_i * n_sc
+    n_steps = max(2, (n_tiles + n_sub - 1) // n_sub)
+    padded_tiles = n_steps * n_sub
 
-    def _run_pool_sc(
-        cache_arr: jax.Array,
-        d_base_seq: jax.Array,
-        src_pool: jax.Array,
-        lid_pool: jax.Array,
-        n_layers: int,
-        phys: int,
-        pool_tag: str,
-    ) -> jax.Array:
-        n_tiles = n_layers * n_sc
-        n_steps = max(2, (n_tiles + n_sub - 1) // n_sub)
-        padded_tiles = n_steps * n_sub
+    dst_s = (layer_ids_1d[:n_swa_i] * phys_swa).reshape(n_swa_i, 1, 1) + d_base_s.reshape(1, n_sc, chunk)
+    dst_f = (layer_ids_1d[n_swa_i:] * phys_ful).reshape(n_ful_i, 1, 1) + d_base_f.reshape(1, n_sc, chunk)
+    dst_all = jnp.concatenate([dst_s, dst_f], axis=0)
+    act_mat = jnp.broadcast_to(act.reshape(1, n_sc, chunk), (n_tot, n_sc, chunk))
+    dst_tiles = jnp.where(act_mat, dst_all, jnp.int32(-1)).reshape(n_tiles, chunk)
+    slot_tiles = jnp.broadcast_to(
+        sl_1d.reshape(1, n_sc, chunk), (n_tot, n_sc, chunk)
+    ).reshape(n_tiles, chunk)
+    # Clamping src BlockSpec to n_tiles - 1 avoids copying 12 MB src_2d for tail tile padding.
+    src_2d = all_layers_pad[src_rows_1d].reshape(-1, 128)
+    if padded_tiles > n_tiles:
+        pad_t = padded_tiles - n_tiles
+        dst_tiles = jnp.pad(dst_tiles, ((0, pad_t), (0, 0)), constant_values=-1)
+        slot_tiles = jnp.pad(slot_tiles, ((0, pad_t), (0, 0)))
 
-        dst_mat = (lid_pool * phys).reshape(n_layers, 1, 1) + d_base_seq.reshape(1, n_sc, chunk)
-        act_mat = jnp.broadcast_to(act.reshape(1, n_sc, chunk), (n_layers, n_sc, chunk))
-        dst_tiles = jnp.where(act_mat, dst_mat, jnp.int32(-1)).reshape(n_tiles, chunk)
-        slot_tiles = jnp.broadcast_to(
-            sl_1d.reshape(1, n_sc, chunk), (n_layers, n_sc, chunk)
-        ).reshape(n_tiles, chunk)
-        src_2d = all_layers_pad[src_pool].reshape(-1, 128)
-        if padded_tiles > n_tiles:
-            pad_t = padded_tiles - n_tiles
-            dst_tiles = jnp.pad(dst_tiles, ((0, pad_t), (0, 0)), constant_values=-1)
-            slot_tiles = jnp.pad(slot_tiles, ((0, pad_t), (0, 0)))
-            src_2d = jnp.pad(src_2d, ((0, pad_t * chunk * 4), (0, 0)))
+    cs_ref = jax.new_ref(c_swa.reshape(-1, 128))
+    cf_ref = jax.new_ref(c_ful.reshape(-1, 128))
 
-        dst_flat = dst_tiles.reshape(-1)
-        slot_flat = slot_tiles.reshape(-1)
-        cache_ref = jax.new_ref(cache_arr.reshape(-1, 128))
+    def _emit_pool_body(dr, sr, src_r, c_i32, num_c, scratches):
+        dv = dr[...]
+        if pack == 1:
+            (osem,) = scratches
+            ocps = []
+            for r in range(chunk):
+                d = dv[r]
+                act_r = (d >= 0) & (d < num_c)
+                sd = jnp.clip(d, 0, num_c - 1)
+                cp = pltpu.make_async_copy(
+                    src_r.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
+                )
+                ocps.append((act_r, cp))
 
-        def _kern(d_hbm, s_hbm, src_hbm, c_hbm, *scratches):
-            cid = lax.axis_index(("c", "s"))
-            src_i32 = src_hbm.bitcast(jnp.int32)
-            c_i32 = c_hbm.bitcast(jnp.int32)
-            num_c = c_i32.shape[0]
-            if pack == 1:
-                (osem,) = scratches
-            else:
-                rmw_v, w_v, rsem, osem = scratches
+                @pl.when(act_r)
+                def _(_cp=cp):
+                    _cp.start()
 
-            def _body(dr, sr, src_r):
-                dv = dr[...]
-                if pack == 1:
-                    ocps = []
-                    for r in range(chunk):
-                        d = dv[r]
-                        act_r = (d >= 0) & (d < num_c)
-                        sd = jnp.clip(d, 0, num_c - 1)
-                        cp = pltpu.make_async_copy(
-                            src_r.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
-                        )
-                        ocps.append((act_r, cp))
+            for act_r, cp in ocps:
 
-                        @pl.when(act_r)
-                        def _(_cp=cp):
-                            _cp.start()
+                @pl.when(act_r)
+                def _(_cp=cp):
+                    _cp.wait()
 
-                    for act_r, cp in ocps:
+            return
 
-                        @pl.when(act_r)
-                        def _(_cp=cp):
-                            _cp.wait()
-
-                    return
-
-                sv = sr[...]
-                rcps = []
-                for r in range(chunk):
-                    d = dv[r]
-                    sl = sv[r]
-                    act_r = (d >= 0) & (d < num_c)
-                    rmw = act_r & (sl != 0)
-                    sd = jnp.clip(d, 0, num_c - 1)
-                    cp = pltpu.make_async_copy(
-                        c_i32.at[pl.ds(sd, 1)], rmw_v.at[pl.ds(r, 1)], rsem.at[r]
-                    )
-                    rcps.append((rmw, cp))
-
-                    @pl.when(rmw)
-                    def _(_cp=cp):
-                        _cp.start()
-
-                for rmw, cp in rcps:
-
-                    @pl.when(rmw)
-                    def _(_cp=cp):
-                        _cp.wait()
-
-                ocps = []
-                for r in range(chunk):
-                    d = dv[r]
-                    act_r = (d >= 0) & (d < num_c)
-                    sd = jnp.clip(d, 0, num_c - 1)
-                    s = sv[r].astype(jnp.uint32)
-                    if kv_pack_bd4:
-                        is_odd = s & jnp.uint32(1)
-                        is_hi = (s >> jnp.uint32(1)) & jnp.uint32(1)
-                        s3 = is_odd & is_hi
-                        shf = is_hi << jnp.uint32(4)
-                        m_lo = (jnp.minimum(s, jnp.uint32(1)) * jnp.uint32(0xFFFF)) | (
-                            s3 * jnp.uint32(0xFFFF0000)
-                        )
-                        m_hi = is_hi * jnp.uint32(0xFFFF)
-                        ins_lo_m = (jnp.uint32(1) - is_odd) * jnp.uint32(0xFFFFFFFF)
-                        ins_hi_m = is_odd * jnp.uint32(0xFFFFFFFF)
-                        v_c = (
-                            src_r[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
-                            & jnp.uint32(0xFFFF)
-                        ) << shf
-                        o_lo = rmw_v[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
-                        o_hi = rmw_v[pl.ds(r, 1), pl.ds(64, 64)].astype(jnp.uint32)
-                        w_v[pl.ds(r, 1), pl.ds(0, 64)] = (
-                            (o_lo & m_lo) | (v_c & ins_lo_m)
-                        ).astype(jnp.int32)
-                        w_v[pl.ds(r, 1), pl.ds(64, 64)] = (
-                            (o_hi & m_hi) | (v_c & ins_hi_m)
-                        ).astype(jnp.int32)
-                    else:
-                        shf = s << jnp.uint32(4)
-                        m = s * jnp.uint32(0x0000FFFF)
-                        for c_off in (0, 64):
-                            v_c = (
-                                src_r[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
-                                & jnp.uint32(0xFFFF)
-                            ) << shf
-                            o_c = rmw_v[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
-                            w_v[pl.ds(r, 1), pl.ds(c_off, 64)] = ((o_c & m) | v_c).astype(
-                                jnp.int32
-                            )
-
-                    cp = pltpu.make_async_copy(
-                        w_v.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
-                    )
-                    ocps.append((act_r, cp))
-
-                    @pl.when(act_r)
-                    def _(_cp=cp):
-                        _cp.start()
-
-                for act_r, cp in ocps:
-
-                    @pl.when(act_r)
-                    def _(_cp=cp):
-                        _cp.wait()
-
-            pltpu.emit_pipeline(
-                _body,
-                grid=(n_steps,),
-                tiling=pltpu.Tiling.SPARSE_CORE,
-                in_specs=(
-                    pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
-                    pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
-                    pl.BlockSpec((chunk, 128), lambda s: (s * n_sub + cid, 0)),
-                ),
-            )(d_hbm, s_hbm, src_i32)
-
-        scratches = (
-            (pltpu.SemaphoreType.DMA((chunk,)),)
-            if pack == 1
-            else (
-                pltpu.VMEM((chunk, 128), jnp.int32),
-                pltpu.VMEM((chunk, 128), jnp.int32),
-                pltpu.SemaphoreType.DMA((chunk,)),
-                pltpu.SemaphoreType.DMA((chunk,)),
+        rmw_v, w_v, rsem, osem = scratches
+        sv = sr[...]
+        rcps = []
+        for r in range(chunk):
+            d = dv[r]
+            sl = sv[r]
+            act_r = (d >= 0) & (d < num_c)
+            rmw = act_r & (sl != 0)
+            sd = jnp.clip(d, 0, num_c - 1)
+            cp = pltpu.make_async_copy(
+                c_i32.at[pl.ds(sd, 1)], rmw_v.at[pl.ds(r, 1)], rsem.at[r]
             )
-        )
-        pl.kernel(
-            _kern,
-            out_type=(),
-            scratch_types=scratches,
-            cost_estimate=pl.CostEstimate(
-                flops=0,
-                transcendentals=0,
-                bytes_accessed=n_layers * seq_pad * (1536 if pack > 1 else 1024),
-            ),
-            compiler_params=pltpu.CompilerParams(
-                use_tc_tiling_on_sc=True,
-                needs_layout_passes=True,
-                disable_bounds_checks=True,
-            ),
-            mesh=vm,
-            name=(
-                f"StepC_write_kv_unified_6d_stack_sc_{mode_tag}_{pool_tag}"
-                f"_p{psize_swa if pool_tag == 'swa' else psize_ful}-l{n_layers}-b{max_num_seqs}"
-            ),
-        )(dst_flat, slot_flat, src_2d, cache_ref)
-        return jax.freeze(cache_ref).reshape(cache_arr.shape)
+            rcps.append((rmw, cp))
 
-    out_s = _run_pool_sc(
-        c_swa, d_base_s, src_rows_1d[:n_swa_i], layer_ids_1d[:n_swa_i], n_swa_i, phys_swa, "swa"
+            @pl.when(rmw)
+            def _(_cp=cp):
+                _cp.start()
+
+        for rmw, cp in rcps:
+
+            @pl.when(rmw)
+            def _(_cp=cp):
+                _cp.wait()
+
+        ocps = []
+        for r in range(chunk):
+            d = dv[r]
+            act_r = (d >= 0) & (d < num_c)
+            sd = jnp.clip(d, 0, num_c - 1)
+            s = sv[r].astype(jnp.uint32)
+            if kv_pack_bd4:
+                is_odd = s & jnp.uint32(1)
+                is_hi = (s >> jnp.uint32(1)) & jnp.uint32(1)
+                s3 = is_odd & is_hi
+                shf = is_hi << jnp.uint32(4)
+                m_lo = (jnp.minimum(s, jnp.uint32(1)) * jnp.uint32(0xFFFF)) | (
+                    s3 * jnp.uint32(0xFFFF0000)
+                )
+                m_hi = is_hi * jnp.uint32(0xFFFF)
+                ins_lo_m = (jnp.uint32(1) - is_odd) * jnp.uint32(0xFFFFFFFF)
+                ins_hi_m = is_odd * jnp.uint32(0xFFFFFFFF)
+                v_c = (
+                    src_r[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
+                    & jnp.uint32(0xFFFF)
+                ) << shf
+                o_lo = rmw_v[pl.ds(r, 1), pl.ds(0, 64)].astype(jnp.uint32)
+                o_hi = rmw_v[pl.ds(r, 1), pl.ds(64, 64)].astype(jnp.uint32)
+                w_v[pl.ds(r, 1), pl.ds(0, 64)] = (
+                    (o_lo & m_lo) | (v_c & ins_lo_m)
+                ).astype(jnp.int32)
+                w_v[pl.ds(r, 1), pl.ds(64, 64)] = (
+                    (o_hi & m_hi) | (v_c & ins_hi_m)
+                ).astype(jnp.int32)
+            else:
+                shf = s << jnp.uint32(4)
+                m = s * jnp.uint32(0x0000FFFF)
+                for c_off in (0, 64):
+                    v_c = (
+                        src_r[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
+                        & jnp.uint32(0xFFFF)
+                    ) << shf
+                    o_c = rmw_v[pl.ds(r, 1), pl.ds(c_off, 64)].astype(jnp.uint32)
+                    w_v[pl.ds(r, 1), pl.ds(c_off, 64)] = ((o_c & m) | v_c).astype(
+                        jnp.int32
+                    )
+
+            cp = pltpu.make_async_copy(
+                w_v.at[pl.ds(r, 1)], c_i32.at[pl.ds(sd, 1)], osem.at[r]
+            )
+            ocps.append((act_r, cp))
+
+            @pl.when(act_r)
+            def _(_cp=cp):
+                _cp.start()
+
+        for act_r, cp in ocps:
+
+            @pl.when(act_r)
+            def _(_cp=cp):
+                _cp.wait()
+
+    def _kern(d_hbm, s_hbm, src_hbm, cs_hbm, cf_hbm, *scratches):
+        cid = lax.axis_index(("c", "s"))
+        src_i32 = src_hbm.bitcast(jnp.int32)
+        cs_i32, cf_i32 = cs_hbm.bitcast(jnp.int32), cf_hbm.bitcast(jnp.int32)
+        num_cs, num_cf = cs_i32.shape[0], cf_i32.shape[0]
+
+        def _body(dr, sr, src_r):
+            is_swa = (pl.program_id(0) * n_sub + cid) < n_swa_tiles
+
+            @pl.when(is_swa)
+            def _do_swa():
+                _emit_pool_body(dr, sr, src_r, cs_i32, num_cs, scratches)
+
+            @pl.when(~is_swa)
+            def _do_ful():
+                _emit_pool_body(dr, sr, src_r, cf_i32, num_cf, scratches)
+
+        pltpu.emit_pipeline(
+            _body,
+            grid=(n_steps,),
+            tiling=pltpu.Tiling.SPARSE_CORE,
+            in_specs=(
+                pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
+                pl.BlockSpec((chunk,), lambda s: (s * n_sub + cid,)),
+                pl.BlockSpec((chunk, 128), lambda s: (jnp.minimum(s * n_sub + cid, n_tiles - 1), 0)),
+            ),
+        )(d_hbm, s_hbm, src_i32)
+
+    scratches = (
+        (pltpu.SemaphoreType.DMA((chunk,)),)
+        if pack == 1
+        else (
+            pltpu.VMEM((chunk, 128), jnp.int32),
+            pltpu.VMEM((chunk, 128), jnp.int32),
+            pltpu.SemaphoreType.DMA((chunk,)),
+            pltpu.SemaphoreType.DMA((chunk,)),
+        )
     )
-    out_f = _run_pool_sc(
-        c_ful, d_base_f, src_rows_1d[n_swa_i:], layer_ids_1d[n_swa_i:], n_ful_i, phys_ful, "ful"
-    )
+    pl.kernel(
+        _kern,
+        out_type=(),
+        scratch_types=scratches,
+        cost_estimate=pl.CostEstimate(
+            flops=0,
+            transcendentals=0,
+            bytes_accessed=n_tot * seq_pad * (1536 if pack > 1 else 1024),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=True,
+            needs_layout_passes=True,
+            disable_bounds_checks=True,
+        ),
+        mesh=vm,
+        name=(
+            f"StepC_write_kv_unified_6d_stack_sc_{mode_tag}"
+            f"_p{psize_swa}_{psize_ful}-s{n_swa_i}-f{n_ful_i}-b{max_num_seqs}"
+        ),
+    )(dst_tiles.reshape(-1), slot_tiles.reshape(-1), src_2d, cs_ref, cf_ref)
+    out_s = jax.freeze(cs_ref).reshape(c_swa.shape)
+    out_f = jax.freeze(cf_ref).reshape(c_ful.shape)
     if k_summary_root is None:
         return out_s, out_f
     ksum_toks = ((max_num_seqs + 7) // 8) * 8
@@ -2455,7 +2451,7 @@ def write_decode_kv_unified_6d_stack_jax(
         and not has_ksum
         and tpu_version >= 7
         and assume_decode_q1
-        and max_num_seqs >= 96
+        and max_num_seqs >= 64
         and n_tot <= n_stack_layers + n_extra
         and kv_tail_shape == (1, 4, 128)
         and cache_dtype == jnp.float8_e4m3fn
