@@ -232,6 +232,15 @@ class PallasForwardMetadata:
         return None
 
 
+# Wrap the @dataclass-generated __init__ so callers can pass `kv_lens=` /
+# `dcp_kv_lens_global=` while the dataclass fields stay `_kv_lens` /
+# `_dcp_kv_lens_global`:
+# - Defining `__init__` inside the class would suppress @dataclass's generated
+#   __init__ across all ~40 fields.
+# - Using `@property` + `@setter` on a same-named dataclass field breaks
+#   direct_compile pytree flattening, which calls `getattr(md, f.name)` on
+#   every dataclass field and would evaluate the deferred properties eagerly on
+#   the host.
 _orig_pallas_md_init = PallasForwardMetadata.__init__
 
 

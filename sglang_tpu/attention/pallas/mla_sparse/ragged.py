@@ -16,6 +16,7 @@ by one f32 rounding.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -31,13 +32,35 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     prepare_q_inputs,
 )
 
-# Gather subchunks per subcore (multiples of 4 = the gather's streams): 4 spreads a
-# packed live prefix of a few thousand rows over all subcores. Read at trace time.
-GATHER_SUBCHUNKS = 4
 _F32_MIN = float(jnp.finfo(jnp.float32).min)
-# Rows whose block DMAs are in flight ahead of the row being attended: one row's
-# compute (~0.3 us) is shorter than a DMA's latency.
-ROW_PREFETCH = 7
+def _infer_row_prefetch(
+    *, width: int, block: int, dcp_size: int, num_rows: int
+) -> int:
+    """Infer HBM->VMEM row prefetch depth via Little's Law: ceil(L_dma / T_compute).
+
+    Estimates loaded HBM->VMEM DMA cycles for one light row (half the average
+    owned blocks per rank, floor 1) divided by per-row TensorCore attention
+    cycles (~300 * b cycles for 64 heads), capped by num_rows - 1 and VMEM
+    ring headroom (max 7 rows ahead = 8 VMEM slots).
+    """
+    max_row_prefetch = 7
+    kv_bytes_per_slot = 640  # fp8 nope (512 B) + rope (128 B)
+    q_bytes_per_row = 64 * 576 * 2  # 64 heads * 576 bf16
+    estimated_hbm2vmem_overhead_cycles = (
+        1522  # under loaded HBM + multi-semaphore contention
+    )
+    hbm2vmem_bandwidth = 1688  # bytes/cycle
+    compute_cycles_per_block = 300  # ~9 MXU 128x128 tiles + VPU fp8 unpack & softmax
+
+    avg_blocks = max(1, math.ceil((width // max(1, dcp_size)) / block))
+    light_blocks = max(1, avg_blocks // 2)
+    dma_bytes = light_blocks * block * kv_bytes_per_slot + q_bytes_per_row
+    dma_cycles = estimated_hbm2vmem_overhead_cycles + math.ceil(
+        dma_bytes / hbm2vmem_bandwidth
+    )
+    compute_cycles = compute_cycles_per_block * light_blocks
+    needed = math.ceil(dma_cycles / compute_cycles)
+    return max(1, min(needed, max(1, num_rows - 1), max_row_prefetch))
 # Softmax widths in blocks, plus the row's full width: one static code path each.
 BUCKETS = (1, 2, 3, 4, 6, 8, 12, 16)
 # Rows per schedule, gather and kernel call: the packed gather buffer holds every
@@ -250,15 +273,24 @@ def bucket_attention_kernel(
     max_blocks: int,
     sm_scale: float,
     k_scale: float,
+    row_prefetch: int,
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
 ) -> tuple[jax.Array, jax.Array]:
     """``(out [T, H, D], lse f32[T, H, 1])``: one softmax per table row over a
     bucket of its blocks; rows with no block are left unwritten (the caller masks
-    them)."""
+    them).
+
+    Uses static width buckets (single-pass softmax per row) rather than an
+    online-softmax ``fori_loop`` over 128-slot slices: under split DCP decode
+    (~2 blocks / 256 slots per row), all owned blocks fit in one VMEM tile, so
+    single-pass attention avoids per-block loop overhead, online-softmax
+    rescaling (``exp`` + ``acc * alpha`` over ``[H, 512]`` f32), and narrow
+    128-wide MXU tiles.
+    """
     num_rows, num_heads, head_dim = q.shape
     buckets = tuple(b for b in BUCKETS if b < max_blocks) + (max_blocks,)
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
-    slots = ROW_PREFETCH + 1
+    slots = row_prefetch + 1
     scratch = [
         pltpu.VMEM((slots, max_blocks * nope.shape[1], nope.shape[2]), nope.dtype),
         pltpu.VMEM((slots, max_blocks * rope.shape[1], rope.shape[2]), rope.dtype),
@@ -305,6 +337,7 @@ def gather_ragged_blocks(
     total: jax.Array,
     *,
     block: int,
+    dcp_size: int = 1,
     gather_rope: bool = True,
 ) -> tuple[jax.Array, jax.Array]:
     """The scheduled blocks' rows, packed: (u8[C, block * 4, 128], u8[C, block, 128])."""
@@ -319,7 +352,7 @@ def gather_ragged_blocks(
         cache_rope,
         rows.reshape(-1),
         num_valid_indices=total * block,
-        num_row_subchunks=GATHER_SUBCHUNKS,
+        num_row_subchunks=dsa_gather.NUM_STREAMS,
         gather_rope=gather_rope,
     )
     return (
@@ -329,7 +362,7 @@ def gather_ragged_blocks(
 
 
 def _attend_chunk(q, kv_lens, physical, token_end, cache_nope, cache_rope, *,
-                  block, sm_scale, k_scale, gather_rope):  # fmt: skip
+                  block, sm_scale, k_scale, gather_rope, row_prefetch):  # fmt: skip
     """One chunk of rows: schedule, gather and attend its live blocks."""
     width = physical.shape[1]
     block_row, block_index, blocks, total = ragged_schedule(
@@ -356,6 +389,7 @@ def _attend_chunk(q, kv_lens, physical, token_end, cache_nope, cache_rope, *,
         max_blocks=width // block,
         sm_scale=sm_scale,
         k_scale=k_scale,
+        row_prefetch=row_prefetch,
     )
     out = jnp.where(attended[:, None, None], out, 0)
     lse = jnp.where(attended[:, None], lse[..., 0], _F32_MIN)
@@ -403,10 +437,14 @@ def sparse_attention_ragged(
     outs, lses = [], []
     for start in range(0, num_rows, CHUNK_ROWS):
         end = min(start + CHUNK_ROWS, num_rows)
+        chunk_prefetch = _infer_row_prefetch(
+            width=width, block=block, dcp_size=dcp_size, num_rows=end - start
+        )
         out, lse = _attend_chunk(
             qp[start:end], kv_lens[start:end], physical[start:end],
             jnp.clip(token_end - start, 0, end - start), cache_nope, cache_rope,
-            block=block, sm_scale=sm_scale, k_scale=k_scale, gather_rope=gather_rope,
+            block=block, sm_scale=sm_scale, k_scale=k_scale,
+            gather_rope=gather_rope, row_prefetch=chunk_prefetch,
         )  # fmt: skip
         outs.append(out)
         lses.append(lse)
