@@ -253,7 +253,9 @@ def _clear_compilation_caches():
                 pass
 
     tier3_root = os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
-    if tier3_root and os.path.exists(tier3_root):
+    # TORCH_TPU_TIER3_ROOT is the launchers' persistent root; it outlives the run.
+    persistent = tier3_root == os.environ.get("TORCH_TPU_TIER3_ROOT")
+    if tier3_root and not persistent and os.path.exists(tier3_root):
         try:
             shutil.rmtree(tier3_root, ignore_errors=True)
             os.makedirs(tier3_root, exist_ok=True)

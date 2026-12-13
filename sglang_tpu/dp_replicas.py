@@ -66,7 +66,6 @@ def prepare_host_session(
         # Loading an executable from the host's shared tier-2 cache can crash libtpu
         # (IdForLogicalDevice) in this session. Remove when TorchTPU fixes that.
         os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] = "disabled"
-        os.environ["TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"] = "disabled"
         return
     world_size = dp_size * tp_size * pp_size
     addresses = os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES")
@@ -322,9 +321,9 @@ def _default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
     device group.
     Remove when: those kernels pass their TP group.
     """
-    from torch_tpu._internal import pallas
+    import torch_tpu  # noqa: F401
 
-    original = pallas.get_pallas_mesh
+    original = torch.tpu.pallas.get_pallas_mesh
 
     @functools.wraps(original)
     def get_pallas_mesh(axis_names, mesh_shape=None, process_group=None):
@@ -334,4 +333,4 @@ def _default_pallas_mesh_to_engine(tp_group, tp_size: int) -> None:
             process_group = tp_group
         return original(axis_names, mesh_shape, process_group)
 
-    pallas.get_pallas_mesh = get_pallas_mesh
+    torch.tpu.pallas.get_pallas_mesh = get_pallas_mesh

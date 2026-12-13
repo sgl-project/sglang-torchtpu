@@ -18,7 +18,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_schedule
@@ -1924,12 +1924,10 @@ class TestPromptLogprobRejection(CustomTestCase):
                 "DP attention", CompiledForwardShim._prompt_logprob_rejection(True)
             )
 
-    def test_flag_on_pipeline_parallel_rejects(self):
+    def test_flag_on_pipeline_parallel_serves(self):
+        # The last stage gathers; the scheduler hands its logprobs back.
         with get_context().override_server_args(pp_size=2):
-            self.assertIn(
-                "pipeline parallelism",
-                CompiledForwardShim._prompt_logprob_rejection(True),
-            )
+            self.assertIsNone(CompiledForwardShim._prompt_logprob_rejection(True))
 
 
 class TestPromptLogprobIntakeGate(CustomTestCase):
@@ -2292,12 +2290,33 @@ class TestShimInputLogprobPath(CustomTestCase):
             shim(None, None, self._fb())
         self.assertEqual(model.calls, 0)
 
-    def test_pipeline_parallelism_rejects_prompt_logprobs(self):
-        # Non-final PP stages return PPProxyTensors, which carries no hidden
-        # states, so the gather would fail on an attribute that isn't there.
+    def test_the_last_pipeline_stage_gathers_prompt_logprobs(self):
+        seen, model = {}, _StubModel()
+        shim = self._shim(seen, model=model, pp_size=2)
+        shim.policy.model_runner.pp_group = SimpleNamespace(
+            is_first_rank=False, is_last_rank=True
+        )
+        out = shim(None, None, self._fb())
+        self.assertIs(seen["capture_hidden_mode"], CaptureHiddenMode.FULL)
+        self.assertEqual(model.calls, 1)
+        self.assertTrue(torch.equal(out.input_token_logprobs, _StubModel.LOGPROBS))
+
+    def test_an_earlier_pipeline_stage_hands_on_its_proxy_without_gathering(self):
+        # A non-final stage returns the PPProxyTensors it hands on, which
+        # carries no hidden states to gather from.
         model = _StubModel()
-        with self.assertRaisesRegex(NotImplementedError, "pipeline"):
-            self._shim({}, model=model, pp_size=2)(None, None, self._fb())
+        proxy = PPProxyTensors({"hidden_states": torch.zeros(8, 5)})
+        with envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.override(True):
+            self._publish_topology(pp_size=2)
+            shim = CompiledForwardShim(
+                lambda input_ids, positions, forward_batch, *a, **kw: proxy,
+                policy=_policy(model),
+            )
+        shim.policy.model_runner.pp_group = SimpleNamespace(
+            is_first_rank=True, is_last_rank=False
+        )
+        shim.policy.finalize_forward_batch = lambda out, batch: out
+        self.assertIs(shim(None, None, self._fb()), proxy)
         self.assertEqual(model.calls, 0)
 
     def test_single_rank_config_is_not_rejected(self):

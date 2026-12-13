@@ -14,7 +14,7 @@ from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.kernels.index_selection.fp8.pages import (
     TOKENS_PER_ROW,
-    page_rows,
+    cache_layout,
 )
 from sglang_tpu.models.deepseek_v41.kernels.index_candidates.tuned import (
     PAGED_MQA_GATHER_CONFIG,
@@ -73,11 +73,13 @@ def prepare_candidates(
     width: int,
     *,
     ascending: bool = True,
+    page_stride: int | None = None,
 ) -> PreparedCandidates:
     """Gather packed FP8 K for candidate unions shared by query groups.
 
     Args:
-        cache: Packed FP8 cache, uint8 [pages, 33, 4, page_size].
+        cache: Packed FP8 cache, ``uint8 [pages, 33, 4, page_size]`` or
+            word-row-padded ``int32 [..., 128]``.
         pages: Dense [requests, max_pages_per_request] physical page table;
             valid page counts vary by request, bounded by sequence lengths.
         candidates: [queries, candidate_count] logical block IDs; -1 is padding.
@@ -85,12 +87,16 @@ def prepare_candidates(
         block: Tokens per candidate block; one of SPARSE_CANDIDATE_BLOCK_SIZES.
         width: Logical token range upper bound.
         ascending: Whether candidate rows already ascend with -1 suffix padding.
+        page_stride: Word rows between consecutive physical index pages for
+            padded ``int32`` caches (defaults to tightly packed page rows).
 
     Returns:
         PreparedCandidates with gathered K, logical block mappings, query group
         offsets, validity and the start/split of each query window.
     """
-    cache_pages, _, _, page_size = cache.shape
+    cache_pages, _, page_size, _, _ = cache_layout(
+        cache.shape, cache.dtype, page_stride=page_stride
+    )
     metadata = prepare_candidate_metadata(
         pages,
         candidates,
@@ -102,7 +108,11 @@ def prepare_candidates(
         ascending=ascending,
     )
     keys = gather_candidate_keys(
-        cache, metadata.physical_block_ids, metadata.offsets, block=block
+        cache,
+        metadata.physical_block_ids,
+        metadata.offsets,
+        block=block,
+        page_stride=page_stride,
     )
     return PreparedCandidates(keys, *metadata[1:])
 
@@ -593,22 +603,27 @@ def gather_candidate_keys(
     offsets: jax.Array,
     *,
     block: int,
+    page_stride: int | None = None,
 ) -> jax.Array:
     """Gather compact pages, skipping empty tiles inside SparseCore.
 
     Args:
-        cache: Packed FP8 cache, uint8 [pages, 33, 4, page_size].
+        cache: Packed FP8 cache, ``uint8 [pages, 33, 4, page_size]`` or
+            word-row-padded ``int32 [..., 128]``.
         physical_block_ids: [groups, blocks] cache block IDs; -1 is padding.
         offsets: Query boundaries identifying live group rows.
         block: Tokens per physical block; one of SPARSE_CANDIDATE_BLOCK_SIZES.
+        page_stride: Word rows between consecutive physical index pages for
+            padded ``int32`` caches (defaults to tightly packed page rows).
 
     Returns:
         Packed int32 K of shape [packed_rows, TOKENS_PER_ROW], with equal-sized
         contiguous regions per group; skipped tiles remain uninitialized.
     """
-    cache_pages, fields, _, page_size = cache.shape
+    cache_pages, fields, page_size, _, rows_per_page = cache_layout(
+        cache.shape, cache.dtype, page_stride=page_stride
+    )
     source_per_page = _blocks_per_page(page_size, block)
-    rows_per_page = page_rows(cache.shape)
     info = plsc.get_sparse_core_info()
     lanes, units = info.num_lanes, info.num_cores * info.num_subcores
     group, buffers = PAGED_MQA_GATHER_CONFIG[block]
@@ -768,10 +783,9 @@ def gather_candidate_keys(
             @pl.when(live(step))
             def transfer():
                 ids = read_ids.at[pl.ds(slot * span, span)]
+                raw = pool if pool.dtype == jnp.int32 else pool.bitcast(jnp.int32)
                 copy = pltpu.make_async_copy(
-                    pool.bitcast(jnp.int32)
-                    .reshape(-1, block)
-                    .at[plsc.Indices(ids, ignored_value=-1)],
+                    raw.reshape(-1, block).at[plsc.Indices(ids, ignored_value=-1)],
                     words.at[slot].reshape(span, block),
                     read_sem.at[slot],
                 )

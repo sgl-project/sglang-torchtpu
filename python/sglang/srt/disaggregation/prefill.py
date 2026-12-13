@@ -1903,15 +1903,16 @@ class SchedulerDisaggregationPrefillMixin:
                 state_ids = self.token_to_kv_pool_allocator.state_ids(
                     self.req_to_token_pool.state_sub_pool
                 )
-                return [
-                    state_ids.ids(
-                        self.req_to_token_pool.req_index_to_mamba_index_mapping[
-                            req.kv.req_pool_idx
-                        ]
+                mapping = self.req_to_token_pool.req_index_to_mamba_index_mapping
+                if mapping.device.type != "cpu" and state_ids.read_v2p is None:
+                    mapping_cpu = getattr(
+                        self.req_to_token_pool,
+                        "req_index_to_mamba_index_mapping_cpu",
+                        None,
                     )
-                    .cpu()
-                    .numpy()
-                ]
+                    if isinstance(mapping_cpu, torch.Tensor):
+                        mapping = mapping_cpu
+                return [state_ids.ids(mapping[req.kv.req_pool_idx]).cpu().numpy()]
 
             def _swa_payload(sub_pool=None):
                 storage = kv_storage_of(

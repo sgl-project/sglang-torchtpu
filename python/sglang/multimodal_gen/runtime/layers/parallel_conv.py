@@ -838,15 +838,9 @@ class SpatialParallelCausalConv3d(nn.Conv3d):
 
         if spatial_parallel_decode_disabled():
             x = _match_conv3d_input_format(x, self.weight)
-            return F.conv3d(
-                x,
-                self.weight,
-                self.bias,
-                self.stride,
-                (0, 0, 0),
-                self.dilation,
-                self.groups,
-            )
+            # nn.Conv3d's F.conv3d call (self.padding is (0, 0, 0), zeros
+            # mode), through the hook the sharded path's forward calls too.
+            return self._conv_forward(x, self.weight, self.bias)
 
         # Bind ``super().forward`` lazily: doing it unconditionally costs two
         # extra Dynamo frames per conv when the ROCm hook is what runs.  The

@@ -18,7 +18,7 @@ from sglang._lazy_import import LazyImport
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.environ import envs
 from sglang.srt.platforms.device_mixin import PlatformEnum
-from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
 
 # By module: importing dp_replicas first runs platform discovery from its own
 # sglang import, which loads this module before dp_replicas defines its names.
@@ -805,15 +805,12 @@ def _resolve_unified_kv_pool(server_args) -> None:
     )
 
 
-def _validate_dsa(server_args) -> None:
-    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
-    from sglang.srt.arg_groups.overrides import resolving_view
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+def _load_hf_config(cfg):
+    """The model's HF config, or None when it cannot be loaded here."""
     from sglang.srt.hf_transformers.config import get_config
 
-    cfg = resolving_view(server_args)
     try:
-        hf_config = get_config(
+        return get_config(
             cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=cfg.revision,
@@ -821,7 +818,17 @@ def _validate_dsa(server_args) -> None:
         )
     except Exception:
         # A model that cannot be loaded here fails later with its real error.
+        return None
+
+
+def _validate_dsa(server_args, hf_config) -> None:
+    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
+    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if hf_config is None:
         return
+    cfg = resolving_view(server_args)
     _validate_mtp_index_share(cfg, hf_config)
     if not is_deepseek_dsa(hf_config):
         return
@@ -954,6 +961,32 @@ def _register_attention_backends() -> None:
             runner, topk, speculative_num_steps, TpuPallasSparseMlaAttnBackend
         )
 
+    @register_attention_backend("pallas_tpu_flash")
+    def create_pallas_tpu_flash_backend(runner):
+        from sglang_tpu.attention_pallas import TpuPallasAttnBackend
+
+        return TpuPallasAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_v3")
+    def create_pallas_tpu_rpa_v3_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+
+        return TpuPallasRpaV3AttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_batched")
+    def create_pallas_tpu_rpa_batched_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_batched import (
+            TpuPallasRpaBatchedAttnBackend,
+        )
+
+        return TpuPallasRpaBatchedAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_mla")
+    def create_pallas_tpu_mla_backend(runner):
+        from sglang_tpu.attention_pallas_mla import TpuPallasMlaAttnBackend
+
+        return TpuPallasMlaAttnBackend(runner)
+
     @register_attention_backend("pallas_tpu_mla_sparse")
     def create_pallas_tpu_mla_sparse_backend(runner):
         from sglang_tpu.attention_pallas_mla_sparse import (
@@ -996,14 +1029,18 @@ def _register_attention_backends() -> None:
 
         return TpuFlywheelAttnBackend(runner)
 
-    # Vision: opt in to block-skipping splash for the "tpu" backend.
+    # Vision: the "tpu" backend is the segment-id flash op, or block-skipping
+    # splash when opted in.
+    from sglang.srt.layers.attention.vision import register_vision_attention_backend
+    from sglang_tpu.attention.vision import VisionTpuAttention
     from sglang_tpu.envs import envs as tpu_envs
 
+    vision_attention_cls = VisionTpuAttention
     if tpu_envs.SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION.get():
-        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
         from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
 
-        QKV_BACKEND_IMPL["tpu"] = VisionTpuSplashAttention
+        vision_attention_cls = VisionTpuSplashAttention
+    register_vision_attention_backend("tpu", vision_attention_cls)
 
 
 def _register_models() -> None:
@@ -1043,6 +1080,12 @@ _DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 _UNSET_CHUNKED_PREFILL_SIZE = 4096
 
 
+def _dcp_hicache_supported(cfg) -> bool:
+    """HiCache under DCP: TpuDMAHostKVPool pages the sparse MLA target per
+    widened page and an unsharded MTP draft per dcp_size token pages."""
+    return getattr(cfg, "attention_backend", None) == _DCP_SPARSE_MLA_BACKEND
+
+
 def _validate_decode_context_parallel(server_args) -> None:
     """Refuse the server-arg combinations TPU decode context parallelism does
     not implement.
@@ -1080,11 +1123,7 @@ def _validate_decode_context_parallel(server_args) -> None:
             f"--decode-context-parallel-size > 1 on TPU (got pp_size={cfg.pp_size})."
         )
     if cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--speculative-algorithm is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.speculative_algorithm!r})."
-        )
+        _validate_speculative_decode_context_parallel(cfg)
     if cfg.attn_dp_size > 1:
         raise ValueError(
             "DP attention (--attn-dp-size > 1) is not supported with "
@@ -1117,10 +1156,11 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--decode-context-parallel-size > 1 on TPU (got "
             f"{cfg.disaggregation_mode!r})."
         )
-    if cfg.enable_hierarchical_cache:
+    if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
-            "--enable-hierarchical-cache is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
+            f"on TPU needs --attention-backend {_DCP_SPARSE_MLA_BACKEND}, got "
+            f"{getattr(cfg, 'attention_backend', None)!r}."
         )
     if cfg.dcp_comm_backend != "ag_rs":
         raise ValueError(
@@ -1188,8 +1228,9 @@ def _validate_decode_context_parallel(server_args) -> None:
 
 def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
     """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
-    stripes the latent cache by page and keeps the indexer replicated; refuse
-    what it does not implement on top of the checks shared with batched RPA."""
+    stripes the latent cache by page and keeps the indexer replicated (or
+    striped too, with SGLANG_TPU_DCP_SHARDED_INDEX); refuse what it does not
+    implement on top of the checks shared with batched RPA."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
@@ -1216,6 +1257,29 @@ def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
         )
 
 
+def _validate_speculative_decode_context_parallel(cfg) -> None:
+    """Speculative decoding under DCP: DFLASH and NEXTN/EAGLE (MTP) on the
+    experimental spec worker over the sparse MLA backend, behind
+    SGLANG_TPU_DCP_SPEC_VERIFY. Target verify runs on the sparse MLA DCP
+    forward; the draft runs without DCP."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        and cfg.speculative_algorithm in ("DFLASH", "NEXTN", "EAGLE")
+        and _experimental_spec_enabled()
+        and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
+    ):
+        return
+    raise ValueError(
+        "--speculative-algorithm is not supported with "
+        "--decode-context-parallel-size > 1 on TPU (got "
+        f"{cfg.speculative_algorithm!r}), except DFLASH / NEXTN / EAGLE on "
+        f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
+        "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
+    )
+
+
 def _experimental_spec_enabled() -> bool:
     # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
     from sglang_tpu.experimental import experimental_spec_enabled
@@ -1231,6 +1295,17 @@ class TpuSRTPlatform(SRTPlatform):
     device_type: str = "tpu"
 
     supported_quantization: list[str] = []
+    # The upstream fields (Triton, graph capture, HiCache kernels, PyNccl) stay False.
+    capabilities = PlatformCapabilities(
+        uniform_dp_padding=True,
+        rank_uniform_graphs=True,
+        device_p2p=False,
+        traces_raw_collectives=False,
+        # Every maybe_compile site was @torch.compile(dynamic=True,
+        # disable=... _is_tpu): torch_tpu has no dynamic-shape compile, and
+        # inside a compiled model graph a helper is traced inline anyway.
+        eager_helpers=True,
+    )
 
     def get_traced_rank(
         self, rank: int, *, group_size: int | None = None
@@ -1245,6 +1320,14 @@ class TpuSRTPlatform(SRTPlatform):
     # ------------------------------------------------------------------
     # Configuration lifecycle
     # ------------------------------------------------------------------
+
+    def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
+        if server_args.nnodes <= 1:
+            return False
+        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang_tpu.node_normalization import rewrites_host_order
+
+        return rewrites_host_order(resolving_view(server_args))
 
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
@@ -1262,6 +1345,7 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.kimi_k3 import static_fp8_parts
         from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
+        from sglang_tpu.qsa_dense import apply_dense_qsa_policy
 
         register_tpu_dsv4_resolution_hooks()
 
@@ -1320,7 +1404,10 @@ class TpuSRTPlatform(SRTPlatform):
             max_total_tokens=cfg.max_total_tokens,
             num_hidden_layers=_resolve_num_hidden_layers(cfg),
         )
-        apply_decode_cp_sparse_core_override(dcp_size=cfg.dcp_size)
+        apply_decode_cp_sparse_core_override(
+            dcp_size=cfg.dcp_size,
+            use_spmd_compile=bool(getattr(cfg, "use_spmd_compile", False)),
+        )
 
         if cfg.dtype is None or cfg.dtype == "auto":
             declare_resolution(
@@ -1329,8 +1416,12 @@ class TpuSRTPlatform(SRTPlatform):
 
         _validate_prefill_context_parallel(server_args)
         apply_prefill_cp_sparse_core_override(attn_cp_size=cfg.attn_cp_size)
+        hf_config = _load_hf_config(cfg)
         # Before the default backend below, so the error names what was passed.
-        _validate_dsa(server_args)
+        _validate_dsa(server_args, hf_config)
+        if hf_config is not None:
+            # Before the KV dtype default below: it pins bf16 for its models.
+            apply_dense_qsa_policy(server_args, hf_config)
 
         # Decode context parallelism runs on one backend only, so an unset
         # backend resolves to it instead of the platform default.
@@ -1502,11 +1593,13 @@ class TpuSRTPlatform(SRTPlatform):
         #     Original implementation from PR #5, works against the flat
         #     `MHATokenToKVPool` layout (no fused-pool swap required).
         # All are listed in `server_args.ATTENTION_BACKEND_CHOICES` and
-        # registered in `layers.attention.attention_registry` (same place as
-        # `ascend` / `intel_xpu`). Factories use lazy imports so non-TPU runs
-        # don't pull in jax/torch_tpu.
+        # registered by `_register_attention_backends()` from `init_backend()`.
         # Override to the reference path with `--attention-backend torch_native`.
         return "pallas_tpu_rpa_v3"
+
+    def get_default_vision_attention_backend(self) -> str:
+        # Registered by _register_attention_backends().
+        return "tpu"
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
@@ -1516,14 +1609,18 @@ class TpuSRTPlatform(SRTPlatform):
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
+        if quantization == "compressed-tensors":
+            from sglang_tpu.quantization.moe import TpuCompressedTensorsConfig
+
+            return TpuCompressedTensorsConfig
         if quantization == "modelopt_fp4":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptCompatibleFp4Config,
             )
 
             return TpuModelOptCompatibleFp4Config
         if quantization == "modelopt_mixed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptMixedPrecisionConfig,
             )
 
@@ -1611,6 +1708,11 @@ class TpuSRTPlatform(SRTPlatform):
             assert getattr(text_config, "mamba_chunk_size", 64) == 64, (
                 "TPU GDN/KDA prefix caching requires mamba_chunk_size=64."
             )
+
+    def get_weight_update_handlers(self) -> dict:
+        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
+
+        return WEIGHT_UPDATE_HANDLERS
 
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
         from sglang_tpu import shared_slice
@@ -1873,6 +1975,11 @@ class TpuSRTPlatform(SRTPlatform):
         # location space and replicates K/V heads within a DCP group.
         return True
 
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        # The DFlash draft KV writer holds a whole pool page in VMEM; at
+        # page_size * dcp_size it exceeds the 64 MiB scoped limit.
+        return True
+
     def dcp_replicates_q_heads(self) -> bool:
         return True
 
@@ -2045,6 +2152,9 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
+
+            register_dense_fp8_methods()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():
@@ -2057,6 +2167,11 @@ class TpuSRTPlatform(SRTPlatform):
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
             _register_models()
+            # After the model registry has imported the core models: their own
+            # subclasses of the replaced MoE methods get replacements too.
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:

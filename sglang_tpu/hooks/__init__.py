@@ -46,6 +46,8 @@ from sglang_tpu.hooks.encoder import (
     reject_encoder_dp,
 )
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.expert_location import hook_specs as expert_location_hooks
+from sglang_tpu.hooks.fp4_kv_exact import hook_specs as fp4_kv_exact_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
     attach_glm5_next_vision_runner,
@@ -58,6 +60,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
+from sglang_tpu.hooks.hyperconnection import eager_gated_residual
 from sglang_tpu.hooks.k3_megakernel import (
     attach_k3_megakernel,
     k3_megakernel_forward,
@@ -105,9 +108,15 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
+from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
+from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
+from sglang_tpu.hooks.routed_experts_capture import (
+    device_cache_on_every_rank,
+    skip_readback_without_host_cache,
+)
 from sglang_tpu.hooks.row_select import concat_rows as concat_merged_rows
 from sglang_tpu.hooks.row_select import select_rows as select_kept_rows
-from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
 from sglang_tpu.hooks.spec_tp_sync import broadcast_undeferred, sampler_sync_undeferred
 from sglang_tpu.hooks.spec_worker import select_experimental_spec_worker
 from sglang_tpu.hooks.swa_miss_metrics import hook_specs as swa_miss_metrics_hooks
@@ -140,6 +149,16 @@ def _select_tpu_ep_local_runai_loader(result, load_config, model_config=None):
 
 HOOKS: list[tuple] = [
     (
+        "sglang.srt.state_capturer.base.BaseTopkCapturer.__init__",
+        device_cache_on_every_rank,
+        HookType.BEFORE,
+    ),
+    (
+        "sglang.srt.state_capturer.routed_experts.RoutedExpertsCapturer.on_forward_end",
+        skip_readback_without_host_cache,
+        HookType.AROUND,
+    ),
+    (
         "sglang.srt.layers.attention.attention_registry.attn_backend_wrapper",
         inkling2_attn_backend,
         HookType.AROUND,
@@ -150,6 +169,11 @@ HOOKS: list[tuple] = [
         HookType.AROUND,
     ),
     (
+        "sglang.srt.layers.hyperconnection.GatedResidual.__init__",
+        eager_gated_residual,
+        HookType.AFTER,
+    ),
+    (
         "sglang.srt.utils.process.set_gpu_proc_affinity",
         bind_rank_cpu_set,
         HookType.AROUND,
@@ -158,16 +182,6 @@ HOOKS: list[tuple] = [
         "sglang.srt.managers.scheduler.Scheduler.run_event_loop",
         pin_scheduler_main_thread,
         HookType.BEFORE,
-    ),
-    (
-        "sglang.srt.managers.scheduler.Scheduler.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
-    ),
-    (
-        "sglang.srt.disaggregation.encoder.server.MMEncoder.init_moe_gemm_config",
-        initialize_dense_moe_config,
-        HookType.AFTER,
     ),
     (
         "sglang.srt.disaggregation.encoder.server.MMEncoder.__init__",
@@ -516,6 +530,14 @@ HOOKS.extend(dsv4_hooks())
 
 HOOKS.extend(host_padding_hooks())
 
+HOOKS.extend(qsa_dense_hooks())
+
+HOOKS.extend(fp4_kv_exact_hooks())
+
+HOOKS.extend(qwen4_ngram_shift_hooks())
+
+HOOKS.extend(qwen4_ple_batch_hooks())
+
 HOOKS.extend(hicache_swa_metrics_hooks())
 
 HOOKS.extend(swa_miss_metrics_hooks())
@@ -538,6 +560,8 @@ if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
 HOOKS.extend(dsv41_hooks())
 
 HOOKS.extend(moe_fused_ep_hooks())
+
+HOOKS.extend(expert_location_hooks())
 
 _registered = False
 

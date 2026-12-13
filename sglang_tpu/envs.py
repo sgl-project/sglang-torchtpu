@@ -41,6 +41,10 @@ class TpuEnvs:
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
     SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC = EnvFloat(0.0)
+    # Warn once per cpu_export_jax_op op when one input shape exports more than
+    # this many static-arg variants (for example one per layer). 0 disables.
+    # Diagnostic only (see pallas_export_stats.py).
+    SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD = EnvInt(16)
     # Kimi-K3: run these RMSNorm-fed dense decode GEMVs as fp8 W8A8 with a static
     # input scale (see kimi_k3/static_fp8.py). Comma-separated subset of
     # moe_front, latent_up, kda_qkvg, mla_qkv_a, or "all" (every validated part:
@@ -134,6 +138,17 @@ class TpuEnvs:
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # Wan VAE decode: output channels the decoder's last convolution (96 -> 3)
+    # computes, with zero-padded weights; the real channels are kept, each the
+    # same sum of products. tpu7x ran the 3-channel convolution ~9x slower per
+    # pixel than the 96-channel ones beside it. Unset: the stock convolution.
+    SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS = EnvInt(None)
+    # Wan VAE decode (multimodal_gen/wan_vae.py): XLA compiler options for the
+    # decode's programs only, comma-separated "name=value"
+    # (torch.tpu.compiler.custom_compiler_options), e.g.
+    # "xla_tpu_enable_offloading_copy_to_sparsecore=false": the relayout copies
+    # around each convolution on the TensorCores (bitwise, faster). Unset: none.
+    SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS = EnvStr(None)
     # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.
@@ -219,6 +234,25 @@ class TpuEnvs:
     # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
     # change rounding; a tiling over VMEM fails at compile. Unset: none.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
+    # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
+    # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.
+    SGLANG_TPU_ENABLE_WAN_MEGAKERNEL = EnvBool(False)
+    # Wan megakernel code layout, each the same bits (wan/megakernel/tiling.py):
+    # PIPELINED_EPILOGUES runs each phase C projection tile's and MLP up tile's
+    # epilogue in the next tile's step; SKIP_BOUNDS_CHECKS and
+    # SKIP_SEMAPHORE_CHECKS compile without Mosaic's DMA bounds and semaphore
+    # checks; MASK_SCORES has the key tile holding the last real row subtract a
+    # per-key column (0 or +inf) on the fixed path instead of selecting its
+    # scores; ZERO_AHEAD zeroes each attention item's sum and output in the item
+    # before's epilogue; UP_ROW_CHUNKS (with PIPELINED_EPILOGUES, else the kernel
+    # is refused at startup) runs each MLP up-projection step's matmul as that
+    # many row chunks (8 at 832x480's 1,024-row tiles).
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_SEMAPHORE_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS = EnvInt(1)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.
@@ -384,6 +418,11 @@ class TpuEnvs:
     # TpuBlockSpecWorker's candidate acceptance by block verification (Sun et al.
     # 2024, Algorithm 2) instead of token-wise rejection; lossless either way.
     SGLANG_TPU_SPEC_BLOCK_VERIFICATION = EnvBool(False)
+    # TpuChainSpecWorker draft steps by running requests, "R:K,..." (from R running
+    # draft K; e.g. "1:7,5:3"); launch speculative_num_steps = largest K. Unset: fixed.
+    SGLANG_TPU_SPEC_STEPS_BY_RUNNING = EnvStr(None)
+    # SGLANG_SIMULATE_ACC_LEN per draft-step count of that schedule, "K:AL,...".
+    SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS = EnvStr(None)
     # PD on the experimental spec worker: the prefill ships the target's draft-input
     # hidden states (pd_hidden_pool.py) and the decode builds the draft KV and carry,
     # instead of the prefill running the draft over the prompt.
@@ -395,6 +434,15 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
+    # experimental spec worker): target verify runs on the sparse MLA DCP
+    # path, and the draft runs without DCP over an unsharded KV pool. Off
+    # refuses the combination at startup.
+    SGLANG_TPU_DCP_SPEC_VERIFY = EnvBool(False)
+    # pallas_tpu_mla_sparse under decode context parallelism: shard the DSA
+    # index keys like the latents (each rank stores the keys of the positions
+    # it owns) instead of replicating them on every DCP rank.
+    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(True)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
@@ -444,6 +492,9 @@ class TpuEnvs:
     # same set of indices, but their order (and so the sparse-MLA summation order
     # downstream) can differ from the partitioned path.
     SGLANG_TPU_SCTOPK_SHORT_ROWS = EnvBool(True)
+    # SparseCore top-k: rows longer than one slice scan the narrowest long-row
+    # bucket that holds the longest row, not the full padded width. Same selection.
+    SGLANG_TPU_SCTOPK_LONG_ROWS = EnvBool(True)
     # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).

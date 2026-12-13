@@ -58,6 +58,24 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestDecodeOffersItsPrefix(DecodeOffersItsPrefixFixture, CustomTestCase):
+    def test_transport_can_publish_a_snapshot_then_bind_the_reply_endpoint(self):
+        mgr = decode_manager()
+        channel = mgr.dram_offload_channel
+        self.assertEqual(channel.resident_prefix(ROOM), ([], []))
+        channel.offer_resident_prefix(ROOM, [3, 4, 5])
+        pages, swa = channel.resident_prefix(ROOM)
+        self.assertEqual((pages, swa), ([3, 4, 5], []))
+        pages.clear()
+        mgr._dispatch(PrefixPull(room=ROOM, first_page=1, num_pages=2).to_frames())
+        host_transfer_of(mgr).register_read.assert_not_called()
+        self.assertEqual(sent_frames(mgr), [])
+        channel.set_prefill_endpoint(ROOM, PREFILL_ADDR)
+        ready = self._served(mgr, 1, 2)
+        self.assertGreater(ready.uuid, 0)
+        self.assertEqual(host_transfer_of(mgr).register_read.call_args.args[2], [4, 5])
+        channel.release_prefix_offer(ROOM)
+        self.assertEqual(channel.resident_prefix(ROOM), ([], []))
+
     def test_pull_req_names_the_offered_pages(self):
         mgr = decode_manager()
         register_decode(mgr, offered=[3, 4])

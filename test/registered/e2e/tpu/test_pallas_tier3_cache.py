@@ -168,7 +168,6 @@ class TestPallasTier3Cache(CustomTestCase):
                         "OMP_NUM_THREADS": "4",
                         "PYTHONHASHSEED": "0",
                         "TF_CPP_VMODULE": _CACHE_LOGGING,
-                        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK": "1",
                         "TORCH_TPU_TIER2_COMPILATION_CACHE": f"{Path(tier2_directory).name}/{stage}",
                         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": str(tier3_root),
                     }

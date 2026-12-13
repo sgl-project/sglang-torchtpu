@@ -230,6 +230,8 @@ class PrefillDramVictimPusher:
                 if push.stored is None and now - push.sent_at > _ACK_TIMEOUT_S:
                     push.stored = False
                     push.no_reply = True
+            if push.stored is False:
+                self._channel.cancel_unposted_sources(push.read_ids)
             # Accepted registrations drain even when another one was refused.
             sent = self._channel.poll_host_reads(push.read_ids)
             if sent is not None and not push.registered:

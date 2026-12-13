@@ -674,7 +674,10 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         ):
             with self.subTest(prefill=prefill_layout, decode=decode_layout):
                 prefill, decode = self._prefill(), self._decode()
-                prefill.kv_layout, decode.kv_layout = prefill_layout, decode_layout
+                prefill.raiden_kv_layout, decode.raiden_kv_layout = (
+                    prefill_layout,
+                    decode_layout,
+                )
                 room = 7210
                 decode.request_status[room] = KVPoll.WaitingForInput
                 decode.register_decode_request(
@@ -704,7 +707,7 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         checked on the first CHUNK, before any read is queued."""
         room = 7211
         prefill, decode = self._prefill(), self._decode()
-        prefill.kv_layout = "block-major"
+        prefill.raiden_kv_layout = "block-major"
         decode.chunked_transfer = True
         decode.request_status[room] = KVPoll.WaitingForInput
         decode.register_decode_request(

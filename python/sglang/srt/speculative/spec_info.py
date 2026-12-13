@@ -20,6 +20,10 @@ from sglang.srt.speculative.spec_registry import get_spec as _get_registered_spe
 from sglang.srt.speculative.spec_registry import (
     register_algorithm as _register_algorithm,
 )
+from sglang.srt.speculative.spec_registry import (
+    supports_hicache_dcp,
+    supports_pd_decode_radix_cache,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -174,10 +178,18 @@ class SpeculativeAlgorithm(Enum):
         """Whether this algorithm supports TPU direct compilation."""
         return self.is_eagle3() or self.is_dflash_family()
 
+    def supports_pd_decode_radix_cache(self, config) -> bool:
+        return supports_pd_decode_radix_cache(
+            None if self.is_none() else self.name, config
+        )
+
     def supports_pd_decode_swa_hicache(self) -> bool:
         """Whether the TPU PD decode HiCache for sliding-window models accepts
         this algorithm. Plugin algorithms opt in by overriding this."""
         return self.is_none() or self.is_eagle3() or self.is_dflash()
+
+    def supports_hicache_dcp(self, config) -> bool:
+        return supports_hicache_dcp(None if self.is_none() else self.name, config)
 
     def supports_tpu_unified_kv_pool(self) -> bool:
         """Whether the TPU unified KV pool accepts this plugin algorithm.
