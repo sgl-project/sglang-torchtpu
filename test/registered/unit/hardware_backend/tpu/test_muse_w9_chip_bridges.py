@@ -12747,3 +12747,116 @@ def test_k_pre_a3_1_xor_smem_single_ssem_0ulp():
     finally:
         jax.clear_caches()
         py_gc.collect()
+
+
+def test_k_pre_a3_1_w2_gate_fuse_ck1536_tm512_0ulp():
+    """Verify pallas_ulysses_gate_fuse ck=1536 tm=512 routing, race-detected 0-ULP, and TPU7x AOT."""
+    import contextlib
+    import gc as py_gc
+    from unittest import mock
+
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a3
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    eager_interp = pltpu.InterpretParams(
+        dma_execution_mode="eager",
+        detect_races=True,
+        uninitialized_memory="nan",
+    )
+    real_pc = pl.pallas_call
+    seen_names: list[str] = []
+
+    @contextlib.contextmanager
+    def _race_interp_ctx():
+        def _wrapped(*a, **kw):
+            seen_names.append(kw.get("name", ""))
+            kw["interpret"] = eager_interp
+            return real_pc(*a, **kw)
+
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            mock.patch.object(pl, "pallas_call", _wrapped),
+            jax.default_device(jax.devices("cpu")[0]),
+        ):
+            yield
+
+    rng = np.random.default_rng(202612132)
+    try:
+        with _race_interp_ctx():
+            for prescaled, dt_a, suffix in (
+                (True, jnp.float8_e4m3fn, ""),
+                (False, jnp.bfloat16, "_bf16in"),
+            ):
+                seen_names.clear()
+                a3_in = jnp.asarray((rng.standard_normal((8, 1536, 128)) * 0.4).astype(np.float32), dt_a)
+                g2_in = jnp.asarray((rng.standard_normal((1536, 1024)) * 0.25).astype(np.float32), jnp.bfloat16)
+                ref = jax.block_until_ready(
+                    kernel_a3.pallas_ulysses_gate_fuse(
+                        a3_in, g2_in, input_is_prescaled=prescaled, tm=256, vmem_limit_mb=32
+                    )
+                )
+                cand = jax.block_until_ready(
+                    kernel_a3.pallas_ulysses_gate_fuse(a3_in, g2_in, input_is_prescaled=prescaled)
+                )
+                np.testing.assert_array_equal(
+                    np.asarray(lax.bitcast_convert_type(cand, jnp.uint8)),
+                    np.asarray(lax.bitcast_convert_type(ref, jnp.uint8)),
+                )
+                assert f"pallas_ulysses_gate_fuse_tp8_c1536_q128_tm512{suffix}" in seen_names, seen_names
+
+        f8 = getattr(torch, "float8_e4m3fn")
+        for topo_name, tp_aot, q_loc_aot in (("tpu7x=2x2x2", 16, 512), ("tpu7x=2x2x1", 8, 1024)):
+            topo_aot = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+            mesh_aot = Mesh(np.array(topo_aot.devices).reshape(tp_aot), ("model",))
+            sh_tok_aot = NamedSharding(mesh_aot, P("model", None))
+            integration._ops.cache_clear()
+            with (
+                mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_aot),
+                mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+                tpu_info_for_cpu_export(),
+            ):
+                ops_aot = integration._ops(
+                    tp_aot, 1, "v10_sp", "v16", True, 1e-5, a1_rpa_layout=True, causal_chunk_stream=True
+                )
+                fn_aot = ops_aot.a3_ulysses_full._init_fn
+                for ck_val, exp_tm in ((1536, 512), (1024, 256)):
+                    fake_args = (
+                        torch.empty((tp_aot * ck_val, q_loc_aot), dtype=f8),
+                        torch.empty((ck_val, 8192), dtype=torch.bfloat16),
+                        torch.empty((8192, 8192), dtype=f8),
+                        torch.empty((1, 8192), dtype=torch.float32),
+                    )
+                    jargs = _jax_placeholders(fake_args, mesh=fn_aot.mesh, partition_specs=fn_aot.input_partition_specs)
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        mlir = fn_aot.exported(*jargs).mlir_module()
+                    assert f"pallas_ulysses_gate_fuse_tp{tp_aot}_c{ck_val}_q{q_loc_aot}_tm{exp_tm}" in mlir
+                    comp = (
+                        fn_aot.jit_fn.trace(
+                            jax.ShapeDtypeStruct((tp_aot * tp_aot * ck_val, q_loc_aot), jnp.float8_e4m3fn, sharding=sh_tok_aot),
+                            jax.ShapeDtypeStruct((tp_aot * ck_val, 8192), jnp.bfloat16, sharding=sh_tok_aot),
+                            jax.ShapeDtypeStruct((tp_aot * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok_aot),
+                            jax.ShapeDtypeStruct((tp_aot * 1, 8192), jnp.float32, sharding=sh_tok_aot),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                    imem = int(comp.memory_analysis().generated_code_size_in_bytes)
+                    assert 0 < imem < 3_000_000, f"tp={tp_aot} ck={ck_val} imem={imem}"
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
