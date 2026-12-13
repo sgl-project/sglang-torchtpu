@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import inspect
 import io
@@ -413,3 +414,63 @@ def test_kdm53_interpret_0ulp_and_fp8_act_parity():
     assert cos >= 0.99, f"Expected FP8 activation GMM cos >= 0.99, got {cos}"
     jax.clear_caches()
     gc.collect()
+
+
+def test_kdm53_lhs_fp8_min_batch_guard_0ulp():
+    """Verify LHS_FP8=1 with MIN_BATCH > B preserves BF16 2-bucket (16, 64) on TP=8 B=128/384 (0-ULP)."""
+    from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        default_sparse_decode_config,
+    )
+
+    env_w4a8_b256 = {
+        **_base_kn_env(8),
+        "SGLANG_TPU_MUSE_DECODE_MOE_FP8_ACT": "0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "256",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+    }
+    env_bf16 = {
+        **_base_kn_env(8),
+        "SGLANG_TPU_MUSE_DECODE_MOE_FP8_ACT": "0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "0",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "256",
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "",
+    }
+    with mock.patch.dict(os.environ, env_w4a8_b256, clear=False):
+        c128_w = default_sparse_decode_config(128, 8, 512)
+        c384_w = default_sparse_decode_config(384, 8, 512)
+    with mock.patch.dict(os.environ, env_bf16, clear=False):
+        c128_b = default_sparse_decode_config(128, 8, 512)
+    assert dataclasses.replace(c128_w, lhs_fp8_mode="") == c128_b
+    assert c128_w.lhs_fp8 is False and c128_w.tile_m == 64 and c128_w.m_buckets == (16, 64)
+    assert c384_w.lhs_fp8 is True and c384_w.tile_m == 128
+
+    env_w4a8_b512 = {
+        **env_w4a8_b256,
+        "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "512",
+    }
+    with mock.patch.dict(os.environ, env_w4a8_b512, clear=False):
+        c256_512 = default_sparse_decode_config(256, 8, 512)
+        c384_512 = default_sparse_decode_config(384, 8, 512)
+    assert c256_512.lhs_fp8 is False and c256_512.m_buckets == (16, 64, 128)
+    assert c384_512.lhs_fp8 is False and c384_512.tile_m == 64 and c384_512.m_buckets == (16, 64)
+
+    rm8_8k = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
+    kw8_128, im8_128 = _run_kn_case(
+        8,
+        128,
+        20,
+        rm_s=rm8_8k,
+        rm_f=rm8_8k,
+        env_overrides={
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_TILE_M128": "1",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MIN_BATCH": "256",
+            "SGLANG_TPU_MUSE_KERNEL_DECODE_LHS_FP8_MODE": "statx",
+        },
+        compile_aot=True,
+    )
+    assert kw8_128["cfg"].m_buckets == (16, 64) and kw8_128["cfg"].lhs_fp8 is False
+    assert 0.0 < im8_128 <= 3500.0, f"TP8 B128 8K IMEM={im8_128:.1f}KB"

@@ -721,7 +721,7 @@ def default_sparse_decode_config(
     use_v_tm128 = (
         (
             w4a8_eligible
-            or (ep == 8 and (batch_size != 384 or use_verify_lhs_fp8))
+            or (ep == 8 and batch_size != 384)
             or (ep == 16 and batch_size >= 512)
         )
         and (use_verify_tm128 or (moe_fp8_act and batch_size >= 512))
@@ -807,7 +807,7 @@ def default_sparse_decode_config(
                     and batch_size < 512
                     and (lhs_fp8_mode_eff in ("statx", "perrow") or batch_size >= 384)
                 )
-                or (ep == 8 and batch_size >= (256 if not use_verify_lhs_fp8 else 384))
+                or (ep == 8 and batch_size >= (256 if not w4a8_eligible else 384))
             )
             else (16, 32, 64, 128)
         )
@@ -819,7 +819,7 @@ def default_sparse_decode_config(
                 (16, 64)
                 if (
                     (ep == 16 and not w4a8_eligible and batch_size >= 128)
-                    or (ep == 8 and (not use_verify_lhs_fp8) and batch_size in (128, 384))
+                    or (ep == 8 and (not w4a8_eligible) and batch_size in (128, 384))
                 )
                 else (16, 32, 64)
             )
