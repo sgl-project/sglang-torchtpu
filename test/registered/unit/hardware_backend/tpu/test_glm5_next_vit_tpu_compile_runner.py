@@ -19,12 +19,10 @@ if importlib.util.find_spec("torch_tpu") is None:
     _sync_pkg = types.ModuleType("torch_tpu._internal.sync")
     _sync_mod = types.ModuleType("torch_tpu._internal.sync.sync")
     _sync_mod.synchronize = lambda: None
-    _compile_mod = types.ModuleType("torch_tpu._internal.compile")
     sys.modules.setdefault("torch_tpu", _torch_tpu)
     sys.modules.setdefault("torch_tpu._internal", _internal)
     sys.modules.setdefault("torch_tpu._internal.sync", _sync_pkg)
     sys.modules.setdefault("torch_tpu._internal.sync.sync", _sync_mod)
-    sys.modules.setdefault("torch_tpu._internal.compile", _compile_mod)
 
 from sglang.srt.environ import envs as sglang_envs
 from sglang.srt.model_loader.utils import set_default_torch_dtype

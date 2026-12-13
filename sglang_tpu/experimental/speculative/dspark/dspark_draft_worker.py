@@ -5,7 +5,8 @@ draft: z_j = l_j + bias(d_{j-1}, h_j), d_0 = r, d_j ~ softmax(z_j / T), so
 
 As core DSparkWorkerV2, one drafter serves the dense DSparkDraftModel and the
 DeepSeek-V4 MoE DeepseekV4ForCausalLMDSpark; the MoE draft keeps the target's
-placement (draft_uses_compressed_kv_attention).
+placement (draft_uses_compressed_kv_attention). A SeededDsparkDraft keeps
+per-request state, seeded after extend and commit.
 
 Sampled drafts walk the whole block in one compiled program per batch bucket,
 on hash_uniforms, so every TP rank draws the same drafts without a sync.
@@ -25,15 +26,18 @@ from transformers import PretrainedConfig
 
 from sglang.srt.configs.draft_parallel import DraftTPExecution
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
+from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
 from sglang.srt.models.deepseek_v4_dspark import DeepseekV4ForCausalLMDSpark
 from sglang.srt.models.dspark import DSparkDraftModel
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_disagg, get_spec
 from sglang.srt.speculative.dspark_components.dspark_config import (
     draft_uses_compressed_kv_attention,
     resolve_runtime_config,
 )
-from sglang_tpu.experimental.models.dspark import markov_walk
+from sglang_tpu.experimental.models.dspark import SeededDsparkDraft, markov_walk
 from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
     DraftSampler,
@@ -77,6 +81,11 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         self._dspark_model = draft_model
         # Compiled on first use: the draft's tensors are complete once the target vocab is attached.
         self._sample_block: Callable | None = None
+        self.seeds_draft_state = isinstance(draft_model, SeededDsparkDraft)
+        if self.seeds_draft_state and get_disagg().disaggregation_mode != "null":
+            raise NotImplementedError(
+                "Per-request DSpark draft state does not cross the P/D handoff."
+            )
         _attach_target_vocab(
             draft_model=draft_model,
             target_model=cast(nn.Module, target_runner.model),
@@ -90,6 +99,38 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
             return DraftTPExecution.TARGET_LAYOUT
         return super()._draft_tp_execution()
 
+    def alloc_memory_pool(
+        self,
+        memory_pool_config: MemoryPoolConfig | None = None,
+        req_to_token_pool: ReqToTokenPool | None = None,
+        token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator | None = None,
+    ) -> None:
+        super().alloc_memory_pool(
+            memory_pool_config=memory_pool_config,
+            req_to_token_pool=req_to_token_pool,
+            token_to_kv_pool_allocator=token_to_kv_pool_allocator,
+        )
+        if self.seeds_draft_state:
+            assert req_to_token_pool is not None
+            self._dspark_model.ensure_propose_staging(
+                req_to_token_pool.req_to_token.shape[0]
+            )
+
+    def seed_draft_state(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        last_rows: torch.Tensor,
+        stride: int,
+        req_pool_indices: torch.Tensor,
+    ) -> None:
+        self._dspark_model.seed_propose_state(
+            target_hidden=target_hidden,
+            last_rows=last_rows,
+            stride=stride,
+            req_pool_indices=req_pool_indices,
+        )
+
     def sample_drafts(
         self,
         *,
@@ -97,29 +138,43 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         bonus_tokens: torch.Tensor,
         draft_lattice: DraftLattice | None,
         sampler: DraftSampler,
+        req_pool_indices: torch.Tensor,
     ) -> SampledDrafts:
         del draft_lattice
         if not isinstance(sampler, DraftSampling):
             raise TypeError("DSpark walks its block in one program; pass DraftSampling")
         if self._sample_block is None:
             model, width = self._dspark_model, self.block_width
+            seeded = self.seeds_draft_state
 
             def sample_block(
-                block_hidden, bonus_tokens, temperatures, top_ks, rng_step
+                block_hidden,
+                bonus_tokens,
+                req_pool_indices,
+                temperatures,
+                top_ks,
+                rng_step,
             ):
-                return sample_block_drafts(
-                    model,
-                    block_hidden.view(-1, width, block_hidden.shape[-1]),
-                    bonus_tokens,
-                    temperatures,
-                    top_ks,
-                    rng_step,
-                )
+                if seeded:
+                    model.stage_propose_rows(req_pool_indices)
+                try:
+                    return sample_block_drafts(
+                        model,
+                        block_hidden.view(-1, width, block_hidden.shape[-1]),
+                        bonus_tokens,
+                        temperatures,
+                        top_ks,
+                        rng_step,
+                    )
+                finally:
+                    if seeded:
+                        model.stage_propose_rows(None)
 
             self._sample_block = self._compile_policy().compile_draft_op(sample_block)
         draft_tokens, draft_logits, verify_tokens = self._sample_block(
             block_hidden,
             bonus_tokens,
+            req_pool_indices,
             sampler.temperatures,
             sampler.top_ks,
             sampler.rng_step,

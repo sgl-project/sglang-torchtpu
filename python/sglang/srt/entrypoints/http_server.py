@@ -202,6 +202,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.watermarking.core import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -3003,8 +3004,12 @@ def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     connect() never picks an explicitly bound port as its source port, so the
     load cannot take it; until uvicorn listens, clients are refused at once.
     """
-    if server_args.node_rank >= 1 or envs.SGLANG_RUST_SERVER.get():
-        # Those serve host:port from another process.
+    if (
+        server_args.node_rank >= 1
+        or envs.SGLANG_RUST_SERVER.get()
+        or current_platform.may_reassign_node_rank(server_args)
+    ):
+        # Those serve host:port from another process or may reassign rank 0.
         return None
     try:
         version = ipaddress.ip_address(server_args.host).version

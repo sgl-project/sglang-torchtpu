@@ -351,6 +351,7 @@ class ServerArgs:
         "Cosmos3EdgeForConditionalGeneration",
         "Glm5NextForConditionalGeneration",
         "Gemma4ForConditionalGeneration",
+        "Qwen4ExpForConditionalGeneration",
     )
 
     # The attention-backend allow-list is enforced via
