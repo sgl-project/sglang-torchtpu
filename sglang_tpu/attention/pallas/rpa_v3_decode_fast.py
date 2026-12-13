@@ -46,6 +46,7 @@ _ENABLE_W122_LEAN_CORE = True
 _ENABLE_W123_DMA_BD4_LEAN = True
 _ENABLE_W124_PG1_TAIL_PIPE = True
 _ENABLE_W125_PG1_QUAD_SH_LEAN = True
+_ENABLE_W126_DF_FOLD_SWA_LEAN = True
 
 
 @dataclass(frozen=True)
@@ -1376,6 +1377,29 @@ def _exp2_fold_col(
 ) -> tuple[jax.Array, jax.Array]:
     """Computes ``exp2((scores - ref_m) * exp2_sc)`` & ``[q, 128]`` sum without wide concats."""
     n_cols = scores.shape[1] // 128
+    if _ENABLE_W126_DF_FOLD_SWA_LEAN and (scale_fp8 is not None) and n_cols >= 2:
+        sc_f = jnp.float32(scale_fp8)
+        p_out: list[jax.Array | None] = [None] * n_cols
+
+        def _leaf(lo: int) -> jax.Array:
+            s_c = scores[:, lo * 128 : (lo + 1) * 128]
+            p_c = (
+                jnp.exp2(s_c - ref_m_128)
+                if pre_scaled_q
+                else jnp.exp2((s_c - ref_m_128) * exp2_sc)
+            )
+            p_out[lo] = (p_c * sc_f).astype(jnp.float8_e4m3fn)
+            return p_c
+
+        def _rec(lo: int, hi: int) -> jax.Array:
+            n = hi - lo
+            if n == 1:
+                return _leaf(lo)
+            mid = lo + (1 << ((n - 1).bit_length() - 1))
+            return _rec(lo, mid) + _rec(mid, hi)
+
+        l_tot = _rec(0, n_cols)
+        return jnp.concatenate(p_out, axis=1), l_tot
     if pre_scaled_q:
         p_cols = [
             jnp.exp2(scores[:, j * 128 : (j + 1) * 128] - ref_m_128)
@@ -9657,7 +9681,13 @@ def _run_rpad_vmem_core(
 
                 def _softmax_fm(s_sub, sc_t, cm):
                     blk_m_s = _broadcast_minor_128(
-                        jnp.max(_fold128_op(s_sub, jnp.maximum), axis=1, keepdims=True)
+                        jnp.max(
+                            _fold128_max_df(s_sub)
+                            if _ENABLE_W126_DF_FOLD_SWA_LEAN
+                            else _fold128_op(s_sub, jnp.maximum),
+                            axis=1,
+                            keepdims=True,
+                        )
                     )
                     m_s = jnp.maximum(cm, blk_m_s)
                     al_s = jnp.exp2((cm - m_s) * sc_t)
@@ -10002,7 +10032,13 @@ def _run_rpad_vmem_core(
 
                 def _softmax_f(s_sub, sc_t, cm):
                     blk_m_s = _broadcast_minor_128(
-                        jnp.max(_fold128_op(s_sub, jnp.maximum), axis=1, keepdims=True)
+                        jnp.max(
+                            _fold128_max_df(s_sub)
+                            if _ENABLE_W126_DF_FOLD_SWA_LEAN
+                            else _fold128_op(s_sub, jnp.maximum),
+                            axis=1,
+                            keepdims=True,
+                        )
                     )
                     m_s = jnp.maximum(cm, blk_m_s)
                     al_s = jnp.exp2((cm - m_s) * sc_t)
@@ -11580,14 +11616,18 @@ def _run_rpad_vmem_core(
                                 # lax.fori_loop + compact pair-first partial guard (strict 0-ULP,
                                 # avoids B=256 sub=2048 VMEM spill: -1.72ms BF128 B=256, -0.58ms
                                 # BF256 B=256, -2.38ms BF128 B=384 SH480P over w115; preserves B=128).
-                                def _step_b4_q4(sl_sh, ro, seqs, ls4):
+                                def _step_b4_q4(sl_sh, ro, seqs, ls4, q_hoist=None):
                                     kp = _load_bkv_bd4_kv(
                                         bkv_vmem_ref, sl_sh, ro, _sw, kind="k",
                                         page_size=page_size, interpret_mode=interpret_mode,
                                     )
-                                    se0, so0 = _bd4_logits_split(_load_bd4_qm(seqs[0]), kp, _seqs_per_qt, _ws_h)
+                                    se0, so0 = _bd4_logits_split(
+                                        _load_bd4_qm(seqs[0]) if q_hoist is None else q_hoist[0], kp, _seqs_per_qt, _ws_h
+                                    )
                                     m0, al0, l0, p0 = _sm_h1_bd4m(se0, so0, state_vmem_ref[0, ls4[0], :])
-                                    se1, so1 = _bd4_logits_split(_load_bd4_qm(seqs[1]), kp, _seqs_per_qt, _ws_h)
+                                    se1, so1 = _bd4_logits_split(
+                                        _load_bd4_qm(seqs[1]) if q_hoist is None else q_hoist[1], kp, _seqs_per_qt, _ws_h
+                                    )
                                     vp = _load_bkv_bd4_kv(
                                         bkv_vmem_ref, sl_sh, ro, _sw, kind="v",
                                         page_size=page_size, interpret_mode=interpret_mode,
@@ -11599,7 +11639,9 @@ def _run_rpad_vmem_core(
                                         pv0 * _v_sc_f32 if _use_v_sc else pv0
                                     )
                                     m1, al1, l1, p1 = _sm_h1_bd4m(se1, so1, state_vmem_ref[0, ls4[1], :])
-                                    se2, so2 = _bd4_logits_split(_load_bd4_qm(seqs[2]), kp, _seqs_per_qt, _ws_h)
+                                    se2, so2 = _bd4_logits_split(
+                                        _load_bd4_qm(seqs[2]) if q_hoist is None else q_hoist[2], kp, _seqs_per_qt, _ws_h
+                                    )
                                     pv1 = _pv_h1_bd4m(p1, vp)
                                     state_vmem_ref[0, ls4[1], :] = m1
                                     state_vmem_ref[1, ls4[1], :] = state_vmem_ref[1, ls4[1], :] * al1 + l1
@@ -11607,7 +11649,9 @@ def _run_rpad_vmem_core(
                                         pv1 * _v_sc_f32 if _use_v_sc else pv1
                                     )
                                     m2, al2, l2, p2 = _sm_h1_bd4m(se2, so2, state_vmem_ref[0, ls4[2], :])
-                                    se3, so3 = _bd4_logits_split(_load_bd4_qm(seqs[3]), kp, _seqs_per_qt, _ws_h)
+                                    se3, so3 = _bd4_logits_split(
+                                        _load_bd4_qm(seqs[3]) if q_hoist is None else q_hoist[3], kp, _seqs_per_qt, _ws_h
+                                    )
                                     pv2 = _pv_h1_bd4m(p2, vp)
                                     state_vmem_ref[0, ls4[2], :] = m2
                                     state_vmem_ref[1, ls4[2], :] = state_vmem_ref[1, ls4[2], :] * al2 + l2
@@ -11653,8 +11697,18 @@ def _run_rpad_vmem_core(
 
                                             @pl.when(size > s3_q)
                                             def _f4_b4():
+                                                _qh_bd4 = (
+                                                    tuple(_load_bd4_qm(s_) for s_ in seqs)
+                                                    if (
+                                                        _ENABLE_W126_DF_FOLD_SWA_LEAN
+                                                        and _pre_qsc
+                                                        and (max_num_tokens == 256)
+                                                    )
+                                                    else None
+                                                )
+
                                                 def _f4_s(si, _):
-                                                    _step_b4_q4(sl_sh, si * _sw, seqs, ls4)
+                                                    _step_b4_q4(sl_sh, si * _sw, seqs, ls4, q_hoist=_qh_bd4)
                                                     return None
 
                                                 lax.fori_loop(0, _ns_b4, _f4_s, None)
@@ -13543,24 +13597,10 @@ def _run_rpad_vmem_core(
                     if kv_pack_bd4:
                         n_u32 = w_tok // 4
                         half_w = w_tok // 2
-                        k0_g, k1_g = _load_bkv_bd4_pair_parts(
-                            bkv_vmem_ref,
-                            sl,
-                            0,
-                            grp_sz * w_tok,
-                            kind="k",
-                            page_size=page_size,
-                            interpret_mode=interpret_mode,
-                        )
-                        k0_g = k0_g.reshape(grp_sz, n_u32, 128)
-                        k1_g = k1_g.reshape(grp_sz, n_u32, 128)
                         col_sub_e = _sw_col_e_bd4
                         col_sub_o = _sw_col_o_bd4
-                        se_list, so_list = [], []
-                        for sub in range(grp_sz):
-                            k_sub = jnp.concatenate([k0_g[sub], k1_g[sub]], axis=0)
-                            q_sub_bd = _to_bd4_q(q_g[sub])
-                            se_s, so_s = _bd4_logits_split(q_sub_bd, k_sub, 1, half_w)
+
+                        def _mask_bd4_sub(se_s, so_s, sub):
                             if duo_sink_tok > 0:
                                 se_s = jnp.where(
                                     (col_sub_e < sk_list[sub]) | ((col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub])),
@@ -13592,6 +13632,112 @@ def _run_rpad_vmem_core(
                             else:
                                 se_s = jnp.where(col_sub_e < re_list[sub], se_s, _MASK_LOGIT)
                                 so_s = jnp.where(col_sub_o < re_list[sub], so_s, _MASK_LOGIT)
+                            return se_s, so_s
+
+                        if _ENABLE_W126_DF_FOLD_SWA_LEAN and (grp_sz >= 2) and ((grp_sz % 2) == 0):
+                            h_g = grp_sz // 2
+                            h_r = h_g * q_out_rows
+                            k0_a, k1_a = _load_bkv_bd4_pair_parts(
+                                bkv_vmem_ref, sl, 0, h_g * w_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode,
+                            )
+                            k0_a = k0_a.reshape(h_g, n_u32, 128)
+                            k1_a = k1_a.reshape(h_g, n_u32, 128)
+                            se_0, so_0 = [], []
+                            for sub in range(h_g):
+                                k_sub = jnp.concatenate([k0_a[sub], k1_a[sub]], axis=0)
+                                se_s, so_s = _bd4_logits_split(_to_bd4_q(q_g[sub]), k_sub, 1, half_w)
+                                se_s, so_s = _mask_bd4_sub(se_s, so_s, sub)
+                                se_0.append(se_s)
+                                so_0.append(so_s)
+                            m0_g, _, pe0_f, po0_f, l0_a = _bd4_softmax_reduce(
+                                jnp.concatenate(se_0, axis=0),
+                                jnp.concatenate(so_0, axis=0),
+                                s_new_g[:h_r],
+                                exp2_scale,
+                                half_w,
+                                h_r,
+                                use_page_reduce=True,
+                                cast_bf16=cast_pv_bf16,
+                            )
+                            k0_b, k1_b = _load_bkv_bd4_pair_parts(
+                                bkv_vmem_ref, sl, h_g * w_tok, h_g * w_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode,
+                            )
+                            k0_b = k0_b.reshape(h_g, n_u32, 128)
+                            k1_b = k1_b.reshape(h_g, n_u32, 128)
+                            se_1, so_1 = [], []
+                            for i_s in range(h_g):
+                                sub = h_g + i_s
+                                k_sub = jnp.concatenate([k0_b[i_s], k1_b[i_s]], axis=0)
+                                se_s, so_s = _bd4_logits_split(_to_bd4_q(q_g[sub]), k_sub, 1, half_w)
+                                se_s, so_s = _mask_bd4_sub(se_s, so_s, sub)
+                                se_1.append(se_s)
+                                so_1.append(so_s)
+                            o_e_list, o_o_list = [], []
+                            for i_s in range(h_g):
+                                v0_s, v1_s = _load_bkv_bd4_pair_parts(
+                                    bkv_vmem_ref, sl, i_s * w_tok, w_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode,
+                                )
+                                p_bd_s = jnp.concatenate(
+                                    [pe0_f[i_s * 8 : (i_s + 1) * 8], po0_f[i_s * 8 : (i_s + 1) * 8]],
+                                    axis=0,
+                                )
+                                if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                                    p_bd_s = p_bd_s.astype(jnp.bfloat16)
+                                o_bd_s = jnp.matmul(
+                                    p_bd_s, jnp.concatenate([v0_s, v1_s], axis=0), preferred_element_type=jnp.float32,
+                                )
+                                o_e_list.append(o_bd_s[:8])
+                                o_o_list.append(o_bd_s[8:])
+                            m1_g, _, pe1_f, po1_f, l1_a = _bd4_softmax_reduce(
+                                jnp.concatenate(se_1, axis=0),
+                                jnp.concatenate(so_1, axis=0),
+                                s_new_g[h_r:],
+                                exp2_scale,
+                                half_w,
+                                h_r,
+                                use_page_reduce=True,
+                                cast_bf16=cast_pv_bf16,
+                            )
+                            for i_s in range(h_g):
+                                sub = h_g + i_s
+                                v0_s, v1_s = _load_bkv_bd4_pair_parts(
+                                    bkv_vmem_ref, sl, sub * w_tok, w_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode,
+                                )
+                                p_bd_s = jnp.concatenate(
+                                    [pe1_f[i_s * 8 : (i_s + 1) * 8], po1_f[i_s * 8 : (i_s + 1) * 8]],
+                                    axis=0,
+                                )
+                                if cast_pv_bf16 and p_bd_s.dtype != jnp.bfloat16:
+                                    p_bd_s = p_bd_s.astype(jnp.bfloat16)
+                                o_bd_s = jnp.matmul(
+                                    p_bd_s, jnp.concatenate([v0_s, v1_s], axis=0), preferred_element_type=jnp.float32,
+                                )
+                                o_e_list.append(o_bd_s[:8])
+                                o_o_list.append(o_bd_s[8:])
+                            m_flat = jnp.concatenate([m0_g, m1_g], axis=0)
+                            l_flat = jnp.concatenate([l0_a, l1_a], axis=0)
+                            pv_g = jnp.concatenate(o_e_list, axis=0) + _roll_lanes_fast(
+                                jnp.concatenate(o_o_list, axis=0), 64, interpret_mode=interpret_mode,
+                            )
+                            _finish_grp_out(pv_g, l_flat, m_flat)
+                            return wr_cnt
+                        k0_g, k1_g = _load_bkv_bd4_pair_parts(
+                            bkv_vmem_ref,
+                            sl,
+                            0,
+                            grp_sz * w_tok,
+                            kind="k",
+                            page_size=page_size,
+                            interpret_mode=interpret_mode,
+                        )
+                        k0_g = k0_g.reshape(grp_sz, n_u32, 128)
+                        k1_g = k1_g.reshape(grp_sz, n_u32, 128)
+                        se_list, so_list = [], []
+                        for sub in range(grp_sz):
+                            k_sub = jnp.concatenate([k0_g[sub], k1_g[sub]], axis=0)
+                            q_sub_bd = _to_bd4_q(q_g[sub])
+                            se_s, so_s = _bd4_logits_split(q_sub_bd, k_sub, 1, half_w)
+                            se_s, so_s = _mask_bd4_sub(se_s, so_s, sub)
                             se_list.append(se_s)
                             so_list.append(so_s)
                         se_flat = jnp.concatenate(se_list, axis=0)
@@ -13639,33 +13785,12 @@ def _run_rpad_vmem_core(
                         return wr_cnt
                     if kv_pack_dense2:
                         half_w = w_tok // 2
-                        k_e_g, k_o_g = _load_bkv_fp8_split(
-                            bkv_vmem_ref,
-                            sl,
-                            0,
-                            grp_sz * w_tok,
-                            kind="k",
-                            page_size=page_size,
-                            interpret_mode=interpret_mode,
-                        )
-                        k_e_g = k_e_g.reshape(grp_sz, half_w, 128)
-                        k_o_g = k_o_g.reshape(grp_sz, half_w, 128)
                         col_sub_e = 2 * lax.broadcasted_iota(
                             jnp.int32, (q_out_rows, half_w), 1
                         )
                         col_sub_o = col_sub_e + 1
-                        se_list, so_list = [], []
-                        for sub in range(grp_sz):
-                            se_s = jnp.matmul(
-                                q_g[sub],
-                                k_e_g[sub].T,
-                                preferred_element_type=jnp.float32,
-                            )
-                            so_s = jnp.matmul(
-                                q_g[sub],
-                                k_o_g[sub].T,
-                                preferred_element_type=jnp.float32,
-                            )
+
+                        def _mask_d2_sub(se_s, so_s, sub):
                             if duo_sink_tok > 0:
                                 se_s = jnp.where(
                                     (col_sub_e < sk_list[sub]) | ((col_sub_e >= rf_list[sub]) & (col_sub_e < re_list[sub])),
@@ -13697,6 +13822,107 @@ def _run_rpad_vmem_core(
                             else:
                                 se_s = jnp.where(col_sub_e < re_list[sub], se_s, _MASK_LOGIT)
                                 so_s = jnp.where(col_sub_o < re_list[sub], so_s, _MASK_LOGIT)
+                            return se_s, so_s
+
+                        if _ENABLE_W126_DF_FOLD_SWA_LEAN and (grp_sz >= 2) and ((grp_sz % 2) == 0):
+                            h_g = grp_sz // 2
+                            h_r = h_g * q_out_rows
+                            k_e_a, k_o_a = _load_bkv_fp8_split(
+                                bkv_vmem_ref, sl, 0, h_g * w_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode,
+                            )
+                            k_e_a = k_e_a.reshape(h_g, half_w, 128)
+                            k_o_a = k_o_a.reshape(h_g, half_w, 128)
+                            se_0, so_0 = [], []
+                            for sub in range(h_g):
+                                se_s = jnp.matmul(q_g[sub], k_e_a[sub].T, preferred_element_type=jnp.float32)
+                                so_s = jnp.matmul(q_g[sub], k_o_a[sub].T, preferred_element_type=jnp.float32)
+                                se_s, so_s = _mask_d2_sub(se_s, so_s, sub)
+                                se_0.append(se_s)
+                                so_0.append(so_s)
+                            m0_g, _, pe0_f, po0_f, l0_a = _bd4_softmax_reduce(
+                                jnp.concatenate(se_0, axis=0),
+                                jnp.concatenate(so_0, axis=0),
+                                s_new_g[:h_r],
+                                exp2_scale,
+                                half_w,
+                                h_r,
+                                use_page_reduce=True,
+                                cast_bf16=cast_pv_bf16,
+                            )
+                            k_e_b, k_o_b = _load_bkv_fp8_split(
+                                bkv_vmem_ref, sl, h_g * w_tok, h_g * w_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode,
+                            )
+                            k_e_b = k_e_b.reshape(h_g, half_w, 128)
+                            k_o_b = k_o_b.reshape(h_g, half_w, 128)
+                            se_1, so_1 = [], []
+                            for i_s in range(h_g):
+                                sub = h_g + i_s
+                                se_s = jnp.matmul(q_g[sub], k_e_b[i_s].T, preferred_element_type=jnp.float32)
+                                so_s = jnp.matmul(q_g[sub], k_o_b[i_s].T, preferred_element_type=jnp.float32)
+                                se_s, so_s = _mask_d2_sub(se_s, so_s, sub)
+                                se_1.append(se_s)
+                                so_1.append(so_s)
+                            pe0_d = pe0_f.astype(jnp.bfloat16) if (cast_pv_bf16 and pe0_f.dtype != jnp.bfloat16) else pe0_f
+                            po0_d = po0_f.astype(jnp.bfloat16) if (cast_pv_bf16 and po0_f.dtype != jnp.bfloat16) else po0_f
+                            pv_list = []
+                            for i_s in range(h_g):
+                                v_e_s, v_o_s = _load_bkv_fp8_split(
+                                    bkv_vmem_ref, sl, i_s * w_tok, w_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode,
+                                )
+                                pv_list.append(
+                                    jnp.matmul(pe0_d[i_s * q_out_rows : (i_s + 1) * q_out_rows], v_e_s, preferred_element_type=jnp.float32)
+                                    + jnp.matmul(po0_d[i_s * q_out_rows : (i_s + 1) * q_out_rows], v_o_s, preferred_element_type=jnp.float32)
+                                )
+                            m1_g, _, pe1_f, po1_f, l1_a = _bd4_softmax_reduce(
+                                jnp.concatenate(se_1, axis=0),
+                                jnp.concatenate(so_1, axis=0),
+                                s_new_g[h_r:],
+                                exp2_scale,
+                                half_w,
+                                h_r,
+                                use_page_reduce=True,
+                                cast_bf16=cast_pv_bf16,
+                            )
+                            pe1_d = pe1_f.astype(jnp.bfloat16) if (cast_pv_bf16 and pe1_f.dtype != jnp.bfloat16) else pe1_f
+                            po1_d = po1_f.astype(jnp.bfloat16) if (cast_pv_bf16 and po1_f.dtype != jnp.bfloat16) else po1_f
+                            for i_s in range(h_g):
+                                sub = h_g + i_s
+                                v_e_s, v_o_s = _load_bkv_fp8_split(
+                                    bkv_vmem_ref, sl, sub * w_tok, w_tok, kind="v", page_size=page_size, interpret_mode=interpret_mode,
+                                )
+                                pv_list.append(
+                                    jnp.matmul(pe1_d[i_s * q_out_rows : (i_s + 1) * q_out_rows], v_e_s, preferred_element_type=jnp.float32)
+                                    + jnp.matmul(po1_d[i_s * q_out_rows : (i_s + 1) * q_out_rows], v_o_s, preferred_element_type=jnp.float32)
+                                )
+                            m_flat = jnp.concatenate([m0_g, m1_g], axis=0)
+                            l_flat = jnp.concatenate([l0_a, l1_a], axis=0)
+                            pv_g = jnp.concatenate(pv_list, axis=0)
+                            _finish_grp_out(pv_g, l_flat, m_flat)
+                            return wr_cnt
+                        k_e_g, k_o_g = _load_bkv_fp8_split(
+                            bkv_vmem_ref,
+                            sl,
+                            0,
+                            grp_sz * w_tok,
+                            kind="k",
+                            page_size=page_size,
+                            interpret_mode=interpret_mode,
+                        )
+                        k_e_g = k_e_g.reshape(grp_sz, half_w, 128)
+                        k_o_g = k_o_g.reshape(grp_sz, half_w, 128)
+                        se_list, so_list = [], []
+                        for sub in range(grp_sz):
+                            se_s = jnp.matmul(
+                                q_g[sub],
+                                k_e_g[sub].T,
+                                preferred_element_type=jnp.float32,
+                            )
+                            so_s = jnp.matmul(
+                                q_g[sub],
+                                k_o_g[sub].T,
+                                preferred_element_type=jnp.float32,
+                            )
+                            se_s, so_s = _mask_d2_sub(se_s, so_s, sub)
                             se_list.append(se_s)
                             so_list.append(so_s)
                         m_flat, _, pe_flat, po_flat, l_flat = _bd4_softmax_reduce(
