@@ -330,6 +330,7 @@ def _kn_chip_sharded_impl(
     lmh_prefetch: bool = False,
     lmh_compact_imem: bool = True,
     l0_attn_first: bool = False,
+    l0_bypass_swa_gears: bool = False,
 ) -> None:
     """Fused K-layer Step (c) chip-sharded kernel body inside ``@pl.loop(0, k_layers)``."""
     from jax import lax
@@ -1970,33 +1971,68 @@ def _kn_chip_sharded_impl(
                 _prestart_nxt_b3_dmas()
             q_for_rpa = _prep_q_for_rpa_b3(rpad_q_vmem, roll_bd4=(not hoisted_dma_sync))
 
-            _run_rpad_vmem_maybe_short(
-                kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
-                cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
-                distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
-                kv_merged_vmem_ref=eff_kv_stage, gate_vmem_ref=rpad_gate_vmem,
-                kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
-                updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
-                state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
-                kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
-                written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
-                cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
-                k_scale=k_scale, v_scale=v_scale, cfg=rpa_cfg,
-                one_block_per_seq=rpa_one_blk, out_norm_eps=rpa_norm_eps,
-                kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
-                interpret_mode=interpret_mode, prestarted_bkv_state=pre_st,
-                use_grp_vec=rpa_grp_vec, skip_kv_write=True,
-                short_cfg=rpa_short_cfg, short_meta_smem=short_meta_smem,
-                k_summary_hbm_ref=k_sum_ref,
-                quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
-                quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
-                quest_smem_base=rpa_q_smem_base,
-                swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
-                **_pg_hbm_call_kw(
-                    eff_pg_ful_stride if is_full else eff_pg_swa_stride,
-                    pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
-                ),
-            )
+            if (
+                skip_post_ff
+                and l0_bypass_swa_gears
+                and (not is_full)
+                and (rpa_cfg.loop_kind == "swabatch")
+                and (rpa_cfg.max_ring_pages >= 4)
+                and (rpa_short_cfg is None)
+                and (not interpret_mode)
+            ):
+                from sglang_tpu.attention.pallas.rpa_v3_decode_fast import _run_rpad_vmem_core
+
+                _run_rpad_vmem_core(
+                    kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                    cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                    distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
+                    kv_merged_vmem_ref=eff_kv_stage, gate_vmem_ref=rpad_gate_vmem,
+                    kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
+                    updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
+                    state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
+                    kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
+                    written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
+                    cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
+                    k_scale=k_scale, v_scale=v_scale, decode_query_size=1,
+                    in_kernel_pack2=True, has_gate=True, out_norm_eps=rpa_norm_eps,
+                    kv_pack_dense2=rpa_kv_pack_dense2, interpret_mode=interpret_mode,
+                    skip_kv_write=True, kv_pack_bd4=rpa_kv_pack_bd4, cfg=rpa_cfg,
+                    one_block_per_seq=rpa_one_blk, prestarted_bkv_state=pre_st,
+                    use_grp_vec=rpa_grp_vec, swabatch_thresh=(1 << 30,),
+                    swa_compact_w_pg=swa_compact_w_pg,
+                    **_pg_hbm_call_kw(
+                        eff_pg_swa_stride,
+                        pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
+                    ),
+                )
+            else:
+                _run_rpad_vmem_maybe_short(
+                    kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                    cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                    distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
+                    kv_merged_vmem_ref=eff_kv_stage, gate_vmem_ref=rpad_gate_vmem,
+                    kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
+                    updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
+                    state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
+                    kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
+                    written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
+                    cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
+                    k_scale=k_scale, v_scale=v_scale, cfg=rpa_cfg,
+                    one_block_per_seq=rpa_one_blk, out_norm_eps=rpa_norm_eps,
+                    kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
+                    interpret_mode=interpret_mode, prestarted_bkv_state=pre_st,
+                    use_grp_vec=rpa_grp_vec, skip_kv_write=True,
+                    short_cfg=rpa_short_cfg, short_meta_smem=short_meta_smem,
+                    k_summary_hbm_ref=k_sum_ref,
+                    quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
+                    quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
+                    quest_smem_base=rpa_q_smem_base,
+                    swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                    **_pg_hbm_call_kw(
+                        eff_pg_ful_stride if is_full else eff_pg_swa_stride,
+                        pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
+                    ),
+                )
             if not hoisted_dma_sync:
                 pltpu.make_async_copy(eff_kv_stage, out_kv_merged_hbm.at[_kv_out_li], kv_out_sem.at[0]).wait()
                 _wait_nxt_vecs_b3_dmas()
@@ -2078,7 +2114,9 @@ def _kn_chip_sharded_impl(
                 if scoped_b3_w1_active
                 else w_post_outer
             )
-            if step_b3_hoist_w_pre and (w_pre_cur is not None):
+            hoist_wpre_cur = bool(step_b3_hoist_w_pre and (w_pre_cur is not None))
+            hoist_wgate_cur = bool(step_b3_hoist_w_gate and (w_pre_cur is not None))
+            if hoist_wpre_cur:
                 w_qkv_cur = (
                     w_pre_cur
                     if qkv_cols == w_pre_cur.shape[1]
@@ -2086,7 +2124,7 @@ def _kn_chip_sharded_impl(
                 )
                 w_gate_cur = (
                     w_pre_cur.at[:, pl.ds(qkv_cols, gate_cols)]
-                    if step_b3_hoist_w_gate
+                    if hoist_wgate_cur
                     else None
                 )
             else:
@@ -2447,6 +2485,20 @@ def _kn_chip_sharded_impl(
 
                 def _unpack_b3_s3_refs(b2_r):
                     b2_it = iter(b2_r)
+                    if skip_post_ff:
+                        next_in_b2 = next(b2_it)
+                        qkv_b2 = next(b2_it)
+                        ffn_p_b2 = next(b2_it)
+                        w_qkv_b2 = w_qkv_cur if hoist_wpre_cur else next(b2_it)
+                        w_gate_b2 = w_gate_cur if hoist_wgate_cur else next(b2_it)
+                        moe_full_b2 = next_in_b2.at[:, pl.ds(0, half)]
+                        mate_tok_b2 = next_in_b2
+                        my_p_b2 = ffn_p_b2.at[:, pl.ds(0, half)]
+                        rec_p_b2 = ffn_p_b2.at[:, pl.ds(half, half)]
+                        return (
+                            next_in_b2, qkv_b2, moe_full_b2, mate_tok_b2,
+                            my_p_b2, rec_p_b2, ffn_p_b2, w_qkv_b2, w_gate_b2,
+                        )
                     if outer_b2_nobar:
                         next_in_b2 = outer_b2_next_in
                         qkv_b2 = next(b2_it)
@@ -2473,8 +2525,8 @@ def _kn_chip_sharded_impl(
                         my_p_b2 = next(b2_it)
                         rec_p_b2 = next(b2_it)
                         ffn_p_b2 = next(b2_it)
-                    w_qkv_b2 = w_qkv_cur if step_b3_hoist_w_pre else next(b2_it)
-                    w_gate_b2 = w_gate_cur if step_b3_hoist_w_gate else next(b2_it)
+                    w_qkv_b2 = w_qkv_cur if hoist_wpre_cur else next(b2_it)
+                    w_gate_b2 = w_gate_cur if hoist_wgate_cur else next(b2_it)
                     return (
                         next_in_b2, qkv_b2, moe_full_b2, mate_tok_b2,
                         my_p_b2, rec_p_b2, ffn_p_b2, w_qkv_b2, w_gate_b2,
@@ -2885,7 +2937,25 @@ def _kn_chip_sharded_impl(
                     )
                     return
 
-                eff_b3_s3_shapes = (*step_b3_scope3_shapes, pltpu.VMEM((rows, hidden), jnp.bfloat16)) if skip_post_ff else step_b3_scope3_shapes
+                eff_b3_s3_shapes = (
+                    (
+                        pltpu.VMEM((rows, hidden), jnp.bfloat16),
+                        pltpu.VMEM((rows, qkv_cols), jnp.bfloat16),
+                        pltpu.VMEM((r_pair, hidden), jnp.bfloat16),
+                        *(
+                            ()
+                            if hoist_wpre_cur
+                            else (pltpu.VMEM((hidden, qkv_cols), w_qkv_stack.dtype),)
+                        ),
+                        *(
+                            ()
+                            if hoist_wgate_cur
+                            else (pltpu.VMEM((hidden, gate_cols), w_gate_stack.dtype),)
+                        ),
+                    )
+                    if skip_post_ff
+                    else step_b3_scope3_shapes
+                )
 
                 def _b3_b2_exec(
                     rpad_q_vmem,
@@ -2900,16 +2970,14 @@ def _kn_chip_sharded_impl(
                     kv_stage_ref=None,
                 ):
                     eff_kv_stage = kv_stage_vmem if kv_stage_ref is None else kv_stage_ref
-                    _eff_b2_r = b2_refs[:-1] if skip_post_ff else b2_refs
                     (
-                        _raw_ni_b2, qkv_b2, moe_full_b2, mate_tok_b2,
+                        next_in_b2, qkv_b2, moe_full_b2, mate_tok_b2,
                         my_p_b2, rec_p_b2, ffn_p_b2, w_qkv_b2, w_gate_b2,
-                    ) = _unpack_b3_s3_refs(_eff_b2_r)
-                    next_in_b2 = b2_refs[-1] if skip_post_ff else _raw_ni_b2
+                    ) = _unpack_b3_s3_refs(b2_refs)
                     if skip_post_ff:
-                        if step_b3_hoist_w_pre:
+                        if hoist_wpre_cur:
                             pltpu.make_async_copy(lay["w_qkv_hbm"], w_qkv_b2, sems["w_qkv_sem"].at[0]).start()
-                        if step_b3_hoist_w_gate:
+                        if hoist_wgate_cur:
                             pltpu.make_async_copy(lay["w_gate_hbm"], w_gate_b2, sems["w_gate_sem"].at[0]).start()
                     b2_core_fn(
                         stream_chip_hbm, moe_dst_vmem, lay["w_post_hbm"], v["s_post"],
@@ -2936,8 +3004,8 @@ def _kn_chip_sharded_impl(
                         skip_barrier_signal=outer_b2_nobar,
                         skip_barrier_wait=outer_b2_nobar,
                         skip_stream_load=True, skip_stream_store=True,
-                        prestarted_w_post_dma=True, prestarted_w_qkv_dma=step_b3_hoist_w_pre,
-                        prestarted_w_gate_dma=step_b3_hoist_w_gate, gate_dst_ref=rpad_gate_vmem,
+                        prestarted_w_post_dma=True, prestarted_w_qkv_dma=hoist_wpre_cur,
+                        prestarted_w_gate_dma=hoist_wgate_cur, gate_dst_ref=rpad_gate_vmem,
                         after_qkv_epi_fn=(None if (not with_bkv or use_bkv_in_ici) else start_bkv_fn),
                         defer_stream_store_wait=True,
                         during_in_ici_fn=(start_bkv_fn if (with_bkv and use_bkv_in_ici) else None),
@@ -3138,19 +3206,45 @@ def _kn_chip_sharded_impl(
                                 o_vmem_ref = next(r_it)
                                 init_sv_vmem_ref = next(r_it) if has_isv else None
                                 quest_refs = _unpack_rpad_quest_refs(r_it, has_quest=rpa_has_quest)
-                                pre_st = _prepare_rpad_dmas_maybe_short(
-                                    kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
-                                    cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
-                                    distribution_ref=dist_ref, kv_cache_hbm_ref=kv_hbm_ref,
-                                    bkv_vmem_ref=bkv_vmem_ref, bkv_sems=bkv_sems,
-                                    sliding_window=rpa_sw, cfg=rpa_cfg, one_block_per_seq=rpa_one_blk,
-                                    kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
-                                    interpret_mode=interpret_mode, b_tokens=rows,
-                                    init_sv_vmem_ref=init_sv_vmem_ref, use_grp_vec=rpa_grp_vec,
-                                    short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
-                                    short_meta_smem=short_meta_smem, skip_kv_write=True,
-                                    swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
-                                )
+                                if (
+                                    l0_bypass_swa_gears
+                                    and (not is_full)
+                                    and (rpa_cfg.loop_kind == "swabatch")
+                                    and (rpa_cfg.max_ring_pages >= 4)
+                                    and (rpa_short_cfg is None)
+                                    and (not interpret_mode)
+                                ):
+                                    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+                                        prepare_and_start_rpad_dmas,
+                                    )
+
+                                    pre_st = prepare_and_start_rpad_dmas(
+                                        kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                                        cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                                        distribution_ref=dist_ref, kv_cache_hbm_ref=kv_hbm_ref,
+                                        bkv_vmem_ref=bkv_vmem_ref, bkv_sems=bkv_sems,
+                                        sliding_window=rpa_sw, cfg=rpa_cfg, one_block_per_seq=rpa_one_blk,
+                                        decode_query_size=1, kv_pack_dense2=rpa_kv_pack_dense2,
+                                        interpret_mode=interpret_mode, b_tokens=rows,
+                                        init_sv_vmem_ref=init_sv_vmem_ref, use_grp_vec=rpa_grp_vec,
+                                        kv_pack_bd4=rpa_kv_pack_bd4,
+                                        swabatch_thresh=(1 << 30,),
+                                        swa_compact_w_pg=swa_compact_w_pg,
+                                    )
+                                else:
+                                    pre_st = _prepare_rpad_dmas_maybe_short(
+                                        kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                                        cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                                        distribution_ref=dist_ref, kv_cache_hbm_ref=kv_hbm_ref,
+                                        bkv_vmem_ref=bkv_vmem_ref, bkv_sems=bkv_sems,
+                                        sliding_window=rpa_sw, cfg=rpa_cfg, one_block_per_seq=rpa_one_blk,
+                                        kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
+                                        interpret_mode=interpret_mode, b_tokens=rows,
+                                        init_sv_vmem_ref=init_sv_vmem_ref, use_grp_vec=rpa_grp_vec,
+                                        short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
+                                        short_meta_smem=short_meta_smem, skip_kv_write=True,
+                                        swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                    )
                                 _b3_rpad_tail(
                                     is_full=is_full,
                                     rpad_q_vmem=rq_ref,
@@ -3301,7 +3395,9 @@ def _kn_chip_sharded_impl(
             else:
                 _run_b3_post_s12()
 
-        if scoped_b3_body_active:
+        if scoped_b3_body_active and not (
+            skip_post_ff and (static_is_full is False) and (not split_b2_rpad_swa)
+        ):
             if scoped_b3_wpre_active and scoped_b3_w1_active:
                 pl.run_scoped(
                     lambda wp, w1: _exec_b3_body(wp, w1),
@@ -5921,6 +6017,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         lmh_prefetch=bool(lmh_prefetch),
         lmh_compact_imem=bool(lmh_compact_imem),
         l0_attn_first=bool(l0_attn_first),
+        l0_bypass_swa_gears=bool(
+            l0_attn_first and (world_size == 16) and use_3scope and (pps_swa >= 16)
+        ),
     )
 
     pallas_kwargs = {

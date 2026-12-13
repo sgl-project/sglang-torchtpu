@@ -670,7 +670,7 @@ def _embed_l0_rpad_chip_sharded_kernel(
             oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
 
             # Half-col XOR=1 pre-D2D -> Half-col ICI RS (-50% ICI bytes) -> Half-col post-D2D.
-            col_s1_blk = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
+            col_s1_blk = 1024 if (half_h_s1 % 1024 == 0 and r_pair <= 16) else 512
             if r_pair == 8:
                 c_pre = pltpu.make_async_remote_copy(
                     partial_emb_buf.at[:, pl.ds(oth_h0_s1, half_h_s1)],
@@ -2106,7 +2106,7 @@ def _embed_gather_chip_sharded_kernel(
         other_side_s1 = jnp.int32(1) - side_s1
         side_h0_s1 = pl.multiple_of(side_s1 * half_h_s1, 128)
         oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
-        col_s1_blk = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
+        col_s1_blk = 1024 if (half_h_s1 % 1024 == 0 and r_pair <= 16) else 512
         if r_pair == 8:
             c_pre = pltpu.make_async_remote_copy(
                 partial_emb_buf.at[:, pl.ds(oth_h0_s1, half_h_s1)],
@@ -2187,14 +2187,15 @@ def _embed_gather_chip_sharded_kernel(
             c_pre_far.wait()
 
             chip_r0 = pl.multiple_of(chip * r_pair, 16)
-            bm_sum = _pick_strip(r_pair, 32)
+            bm_sum = 16 if r_pair >= 32 else _pick_strip(r_pair, 32)
+            col_sum = 1024 if (half_h_s1 % 1024 == 0 and bm_sum <= 16) else 512
 
             def _sum_chip_rows(base_r0) -> None:
                 for r0_s in range(0, r_pair, bm_sum):
                     rs_s = pl.ds(pl.multiple_of(base_r0 + r0_s, 16), bm_sum)
-                    for c0 in range(0, half_h_s1, 512):
-                        c_l = pl.ds(c0, 512)
-                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), 512)
+                    for c0 in range(0, half_h_s1, col_sum):
+                        c_l = pl.ds(c0, col_sum)
+                        cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_sum)
                         partial_emb_buf[rs_s, cs_s] = (
                             partial_emb_buf[rs_s, cs_s].astype(jnp.float32)
                             + attn_in_scratch[rs_s, c_l].astype(jnp.float32)
@@ -2227,13 +2228,20 @@ def _embed_gather_chip_sharded_kernel(
             _sum_chip_rows(chip_r0)
             for op in c_ici:
                 op.wait()
-            for c0 in range(0, half_h_s1, col_s1_blk):
-                c_l = pl.ds(c0, col_s1_blk)
-                c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_s1_blk)
-                tot_pair = partial_emb_buf[pl.ds(chip_r0, r_pair), c_g].astype(jnp.float32)
-                for slot in range(n_chips - 1):
-                    tot_pair = tot_pair + ici_pair_recv[slot, :, c_l].astype(jnp.float32)
-                my_pair_bf16[:, c_l] = tot_pair.astype(jnp.bfloat16)
+            bm_red = 16 if r_pair >= 32 else r_pair
+            col_red = 1024 if (half_h_s1 % 1024 == 0 and bm_red <= 16) else 512
+            for r0_red in range(0, r_pair, bm_red):
+                rs_loc = pl.ds(r0_red, bm_red)
+                rs_g = pl.ds(pl.multiple_of(chip_r0 + r0_red, 16), bm_red)
+                for c0 in range(0, half_h_s1, col_red):
+                    c_l = pl.ds(c0, col_red)
+                    c_g = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_red)
+                    tot_pair = partial_emb_buf[rs_g, c_g].astype(jnp.float32)
+                    for slot in range(n_chips - 1):
+                        tot_pair = tot_pair + ici_pair_recv[slot, rs_loc, c_l].astype(jnp.float32)
+                    bf = tot_pair.astype(jnp.bfloat16)
+                    my_pair_bf16[rs_loc, c_l] = bf
+                    s_out_buf[rs_loc, c_g] = bf.astype(jnp.float32)
 
         c_d2d = pltpu.make_async_remote_copy(
             my_pair_bf16.at[:, pl.ds(0, half_h_s1)],
@@ -2262,12 +2270,18 @@ def _embed_gather_chip_sharded_kernel(
             oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
             col_blk_h = 1024 if (r_pair <= 16 and half_h_s1 % 1024 == 0) else 512
             sq0 = jnp.zeros((r_pair, 128), dtype=jnp.float32)
-            for c0 in range(0, half_h_s1, col_blk_h):
-                c_l = pl.ds(c0, col_blk_h)
-                cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_blk_h)
-                vs = my_pair_bf16[:, c_l].astype(jnp.float32)
-                s_out_buf[:, cs_s] = vs
-                sq0 = sq0 + _fold_cols_to_128(vs * vs)
+            if r_pair == 8:
+                for c0 in range(0, half_h_s1, col_blk_h):
+                    c_l = pl.ds(c0, col_blk_h)
+                    cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_blk_h)
+                    vs = my_pair_bf16[:, c_l].astype(jnp.float32)
+                    s_out_buf[:, cs_s] = vs
+                    sq0 = sq0 + _fold_cols_to_128(vs * vs)
+            else:
+                for c0 in range(0, half_h_s1, col_blk_h):
+                    cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_blk_h)
+                    vs = s_out_buf[:, cs_s]
+                    sq0 = sq0 + _fold_cols_to_128(vs * vs)
             c_d2d.wait()
             for c0 in range(0, half_h_s1, col_blk_h):
                 c_l = pl.ds(c0, col_blk_h)
@@ -2289,33 +2303,36 @@ def _embed_gather_chip_sharded_kernel(
         other_side_s1 = jnp.int32(1) - side_s1
         side_h0_s1 = pl.multiple_of(side_s1 * half_h_s1, 128)
         oth_h0_s1 = pl.multiple_of(other_side_s1 * half_h_s1, 128)
-        bm = _pick_strip(r_pair, 32)
-        n_half_512 = half_h_s1 // 512
-        for r0_loc in range(0, r_pair, bm):
-            rs_loc = pl.ds(r0_loc, bm)
-            for c0_idx in range(n_half_512):
-                c_l = pl.ds(c0_idx * 512, 512)
-                cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0_idx * 512, 128), 512)
-                s_out_buf[rs_loc, cs_s] = my_pair_bf16[rs_loc, c_l].astype(jnp.float32)
+        bm = 16
+        col_norm = 1024 if (half_h_s1 % 1024 == 0) else 512
+
+        def _pre_lo_sq(r0):
+            rs = pl.ds(r0, bm)
+            sq_l = jnp.zeros((bm, 128), dtype=jnp.float32)
+            for c0 in range(0, half_h_s1, col_norm):
+                cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0, 128), col_norm)
+                vs = s_out_buf[rs, cs_s]
+                sq_l = sq_l + _fold_cols_to_128(vs * vs)
+            emb_3d_buf[rs, :] = sq_l
+
+        _fori_strips(r_pair, bm, _pre_lo_sq)
         c_d2d.wait()
 
         def _norm_only(r0):
             rs = pl.ds(r0, bm)
-            sq0 = jnp.zeros((bm, 128), dtype=jnp.float32)
-            for c0_idx in range(n_half_512):
-                c_l = pl.ds(c0_idx * 512, 512)
-                cs_s = pl.ds(pl.multiple_of(side_h0_s1 + c0_idx * 512, 128), 512)
-                cs_o = pl.ds(pl.multiple_of(oth_h0_s1 + c0_idx * 512, 128), 512)
-                vs = s_out_buf[rs, cs_s]
+            sq0 = emb_3d_buf[rs, :]
+            for c0 in range(0, half_h_s1, col_norm):
+                c_l = pl.ds(c0, col_norm)
+                cs_o = pl.ds(pl.multiple_of(oth_h0_s1 + c0, 128), col_norm)
                 vo = mate_pair_bf16[rs, c_l].astype(jnp.float32)
                 s_out_buf[rs, cs_o] = vo
-                sq0 = sq0 + _fold_cols_to_128(vs * vs) + _fold_cols_to_128(vo * vo)
+                sq0 = sq0 + _fold_cols_to_128(vo * vo)
             inv0 = lax.rsqrt(
                 jnp.sum(sq0, axis=-1, keepdims=True) * jnp.float32(1.0 / hidden)
                 + jnp.float32(embed_eps)
             )
-            for c0 in range(0, hidden, 512):
-                c_sl = pl.ds(c0, 512)
+            for c0 in range(0, hidden, col_norm):
+                c_sl = pl.ds(c0, col_norm)
                 st = (s_out_buf[rs, c_sl] * inv0).astype(jnp.bfloat16).astype(jnp.float32)
                 s_out_buf[rs, c_sl] = st
 
@@ -2370,7 +2387,15 @@ def embed_gather_chip_sharded_jax(
         vmem((n_chips - 1, r_pair, hidden), jnp.bfloat16),  # ici_pair_recv
         vmem((r_pair, hidden), jnp.bfloat16),  # my_pair_bf16
         vmem((r_pair, hidden), jnp.bfloat16),  # mate_pair_bf16
-        vmem((n_chips, 8, half_h) if r_pair == 8 else (8, 128), jnp.bfloat16),  # emb_3d_buf
+        (
+            vmem((n_chips, 8, half_h), jnp.bfloat16)
+            if r_pair == 8
+            else (
+                vmem((r_pair, 128), jnp.float32)
+                if r_pair > 32
+                else vmem((8, 128), jnp.bfloat16)
+            )
+        ),  # emb_3d_buf (3D pack at r_pair==8; lo_sq_buf f32 at r_pair>32)
         vmem((r_pair, hidden), jnp.float32),  # s_out_buf
         vmem((rows, hidden), jnp.bfloat16),  # attn_in_scratch
         smem((rows * 2,), jnp.int32),  # hit_smem
