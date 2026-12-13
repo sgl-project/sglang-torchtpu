@@ -323,8 +323,10 @@ def parse_writer(value: Optional[str]) -> str:
 # by default: mk_rec_bufs gathered-record rows in flight (default 3; V-264
 # runs 12), mk_shared_after_dedup / mk_router_dots / mk_dedup_vec (v11 cuts),
 # mk_combine1 (1-level MoE combine, v10), mk_ar_prefetch (v6), mk_k9_derep
-# (v7), mk_entry_prefetch (v9). Each moves DMA issue points or the dedup's
-# vector form only: bit-identical outputs to the knob off.
+# (v7), mk_entry_prefetch (v9); OPT-56's mk_gates_late (V-325, bitmask: 1 K-9,
+# 2 K-10), mk_att_pipe (V-327) and mk_no_bounds (V-328, Mosaic DMA bounds
+# checks off on HBM-pinned operands). Each moves DMA issue points, gate writes
+# or the dedup's vector form only: bit-identical outputs to the knob off.
 KNOBS = (
     "expert_loop_depth",
     "mk_prefetch",
@@ -339,6 +341,9 @@ KNOBS = (
     "mk_ar_prefetch",
     "mk_k9_derep",
     "mk_entry_prefetch",
+    "mk_gates_late",
+    "mk_att_pipe",
+    "mk_no_bounds",
 )
 
 

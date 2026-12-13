@@ -168,7 +168,7 @@ _SMALL = (
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
 DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
                    mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
-                   mk_router_dots=0, mk_dedup_vec=0)  # fmt: skip
+                   mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0)  # fmt: skip
 SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
 DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
 WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
@@ -358,7 +358,12 @@ def _scratch(d):
         ("dv_meta", V((8, LANE), i32)),  # row 0: unique local experts in close order; row 1: blk_end; row 2: n_u
         ("dv_meta_s", S((8, LANE), i32)),
         ("dv_w", V((tp, LANE), f32)),  # routed weight of (row, local expert on lanes)
-    ] if d.get("dedup_vec") else [])
+    ] if d.get("dedup_vec") else []) + ([  # mk_gates_late bit 1: K-9's mix projection, gated in the o-proj RS round
+        ("k9p_s", V((g, LANE), f32)),  # K-9's proj
+        ("k9sq_s", V((g, 1), f32)),  # K-9's sum of squared residual
+    ] if int(d.get("gates_late", 0)) & 1 else []) + ([  # mk_att_pipe (only then, so the knob off keeps v11's program)
+        ("dec2", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # odd rows' records unpacked (even rows: dec)
+    ] if d.get("att_pipe") else [])
 
 
 def _padded_bytes(shape, itemsize) -> int:
@@ -391,13 +396,18 @@ def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
 
 def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
                 rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
-                sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y") -> dict:  # fmt: skip
+                sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y", gates_late: int = 0,
+                att_pipe: int = 0) -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
     d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
     if combine1:
         d["combine1"] = 1
     if dedup_vec:
         d["dedup_vec"] = 1
+    if gates_late:
+        d["gates_late"] = int(gates_late)
+    if att_pipe:
+        d["att_pipe"] = 1
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -601,6 +611,27 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError(f"mk_dedup_vec {dedup_vec}: 0 or 1")
     if bool(dedup_vec) != bool(d.get("dedup_vec")):
         raise ValueError("mk_dedup_vec: dims() must carry dedup_vec (build_call sets it) for its buffers")
+    # mk_gates_late (K-25 V-325): bit 1 K-9's write_gates runs in oproj after the last wo_b send (under the RS round,
+    # before its first reader, compute_rmix there), from proj / sq_res stored by K-9; a layer that runs no K-9 (an
+    # entered call's layer 0) skips it. Bit 2 K-10's rsq / proj chunk sums and write_gates run in moe, right before the
+    # next K-9's compute_rmix (under the first slab DMAs), on every layer. Same function on the same f32 values, gl
+    # written before its first reader: outputs should be bit-identical to 0.
+    gates_late = int(cfg.get("mk_gates_late", 0) or 0)
+    if gates_late not in (0, 1, 2, 3):
+        raise ValueError(f"mk_gates_late {gates_late}: a bitmask 0..3 (1 K-9, 2 K-10)")
+    if gates_late != int(d.get("gates_late", 0)):
+        raise ValueError("mk_gates_late: dims() must carry gates_late (build_call sets it) for its buffers")
+    gl_k9, gl_k10 = bool(gates_late & 1), bool(gates_late & 2)
+    # mk_att_pipe (K-25 V-327): 1 attention's rows unpack their records into two decode buffers (dec for even rows of a
+    # tile, dec2 for odd), so row i+1's unpack and QK need not wait for row i's PV dot (write-after-read on one buffer),
+    # and with rec_bufs >= t (every record row issued at the attention start) the tile's record waits are hoisted to the
+    # tile start, so no DMA wait sits between rows. Same per-row ops on the same data: bit-identical to 0.
+    att_pipe = int(cfg.get("mk_att_pipe", 0) or 0)
+    if att_pipe not in (0, 1):
+        raise ValueError(f"mk_att_pipe {att_pipe}: 0 or 1")
+    if bool(att_pipe) != bool(d.get("att_pipe")):
+        raise ValueError("mk_att_pipe: dims() must carry att_pipe (build_call sets it) for the second decode buffer")
+    rec_hoist = bool(att_pipe) and rec_bufs >= t  # every row's record DMA is in flight from the attention start
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
     ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode)
@@ -1111,7 +1142,11 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 proj = part if proj is None else proj + part
             if not exit_layer:
                 issue(lx, lambda li: [cp_mix(li, "ffn_mix", k) for k in range(MIX_CHUNKS)])
-            write_gates(proj, sq_res, lx, "attn_scale", "attn_base")
+            if gl_k9 and not exit_layer:  # mk_gates_late: oproj gates them under the RS round (gl's first reader)
+                R["k9p_s"][...] = proj
+                R["k9sq_s"][...] = sq_res
+            else:  # the exit layer has no oproj after it
+                write_gates(proj, sq_res, lx, "attn_scale", "attn_base")
             if derep:  # the qy gather landed under the mix projection: the peers' chunks, then the norms and RoPE
                 for c in range(N_QA):
                     pl.when(me != c)(lambda c=c: qa_gather(c, 1).wait_recv())
@@ -1138,9 +1173,9 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 heads_store(R["q3"], h, jnp.concatenate([qh[:, : HEAD_DIM - LANE], rot], axis=1))
             issue(lx, lambda li: [cp for h in range(2) for cp in cp_shw13(li, h)])
 
-        def unpack_records(buf):
+        def unpack_records(buf, dec):
             """csa2 main_unpack of one row: byte g of word w at record k -> dec[k, g * 128 + w] (FP8)."""
-            src, dec = R["rec"].at[buf], R["dec"]
+            src = R["rec"].at[buf]
             unpack_rows = 64
             for row in range(0, MAX_SELECTED, unpack_rows):
                 words = src[pl.ds(row, unpack_rows), :]
@@ -1183,15 +1218,23 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 key_lane = anchor + jax.lax.broadcasted_iota(i32, (1, SWA_KEYS), 1)
                 key512 = jax.lax.broadcasted_iota(i32, (1, MAX_SELECTED), 1)
                 pv_main, inv, swa_p = [], [], []
+                if rec_hoist:  # mk_att_pipe: every row's DMA started at the attention start; no wait between rows
+                    for i in range(ROWS_PER_REQUEST):
+                        row = k * ROWS_PER_REQUEST + i
+                        cp_rec(row, jax.lax.rem(row, rec_bufs)).wait()
                 for i in range(ROWS_PER_REQUEST):
                     row = k * ROWS_PER_REQUEST + i
                     buf = jax.lax.rem(row, rec_bufs)
-                    cp_rec(row, buf).wait()
-                    unpack_records(buf)
+                    dec_ref = R["dec2"] if att_pipe and i % 2 else R["dec"]  # mk_att_pipe: alternate decode buffers
+                    if not rec_hoist:
+                        cp_rec(row, buf).wait()
+                    unpack_records(buf, dec_ref)
 
-                    @pl.when(row + rec_bufs < t)
-                    def _():
-                        cp_rec(row + rec_bufs, buf).start()
+                    if not rec_hoist:  # (hoisted: row + rec_bufs < t never holds)
+
+                        @pl.when(row + rec_bufs < t)
+                        def _():
+                            cp_rec(row + rec_bufs, buf).start()
 
                     pos_i = pos0 + i
                     lo = jnp.maximum(left, pos_i - (SWA_WINDOW - 1))
@@ -1200,7 +1243,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     s_i = jnp.where((key_lane >= lo) & (key_lane < hi), s_i * scale2, -jnp.inf)
                     q_i = blocks_load(R["q3"], pl.ds(pl.multiple_of(row * HEADS_LOCAL, 8), HEADS_LOCAL))
                     q_i = jnp.concatenate([q_i, jnp.zeros_like(q_i)], axis=0).astype(bf16)  # 16 rows, csa2's mxu_heads
-                    dec = R["dec"][...]
+                    dec = dec_ref[...]
                     s_m = jax.lax.dot_general(q_i, dec, (((1,), (1,)), ((), ())), preferred_element_type=f32)
                     s_m = s_m[:HEADS_LOCAL]
                     kv_scales = R["mscale"][pl.ds(row, 1), :]
@@ -1246,7 +1289,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             for r in range(rec_bufs):
                 cp_rec(r, r).start()
 
-        def oproj(lx, first_layer):
+        def oproj(lx, first_layer, skip_k9=False):
             """Rung 1a: wo_a -> wo_b streamed by owner chunk (reduce-scatter as each partial is ready) -> all-gather
             folded into the K-10 seam (+ gates, value norm) -> val = the MoE input x."""
             send_t, rs_pad, xg, part_g = R["send_t"], R["rs_pad"], R["xg"], R["part_g"]
@@ -1292,6 +1335,9 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                         if not barrier_in_k9:  # mk_k9_derep took the entry barrier at layer 0's qy gather
                             _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
                     rs_copy(k).start()
+            if gl_k9:  # mk_gates_late: this layer's K-9 gates, under the RS round (none when no K-9 ran)
+                _when(_not(skip_k9),
+                      lambda: write_gates(R["k9p_s"][...], R["k9sq_s"][...], lx, "attn_scale", "attn_base"))  # fmt: skip
             # under the reduce-scatter round: K-10's rmix from this layer's residual and K-9's gates
             post_c, _, pre_c = gate_cols()
             compute_rmix()
@@ -1344,12 +1390,17 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 R["rsq_s"][c] = rsq
                 R["vsq_s"][c] = vsq
                 R["proj_s"][c] = proj
-            rsq = vsq = proj = None
-            for c in range(WORLD):  # chunk order on every rank: replicated outputs bit-identical
-                rsq = R["rsq_s"][c] if rsq is None else rsq + R["rsq_s"][c]
-                vsq = R["vsq_s"][c] if vsq is None else vsq + R["vsq_s"][c]
-                proj = R["proj_s"][c] if proj is None else proj + R["proj_s"][c]
-            write_gates(proj, jnp.sum(rsq, axis=1, keepdims=True), lx, "ffn_scale", "ffn_base")
+            if gl_k10:  # mk_gates_late bit 2: only the value norm's sum here, moe() gates rsq / proj
+                vsq = None
+                for c in range(WORLD):
+                    vsq = R["vsq_s"][c] if vsq is None else vsq + R["vsq_s"][c]
+            else:
+                rsq = vsq = proj = None
+                for c in range(WORLD):  # chunk order on every rank: replicated outputs bit-identical
+                    rsq = R["rsq_s"][c] if rsq is None else rsq + R["rsq_s"][c]
+                    vsq = R["vsq_s"][c] if vsq is None else vsq + R["vsq_s"][c]
+                    proj = R["proj_s"][c] if proj is None else proj + R["proj_s"][c]
+                write_gates(proj, jnp.sum(rsq, axis=1, keepdims=True), lx, "ffn_scale", "ffn_base")
             value_norm(jnp.sum(vsq, axis=1, keepdims=True), lx, "ffn_norm")
             for k in range(1, WORLD):
                 rs_copy(k).wait_send()
@@ -1562,6 +1613,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 for s in range(slots):  # slots no expert of this layer uses: the next layer's weights now
                     _when(has_next, lambda s=s: pl.when(n_u <= s)(lambda: issue_slot(next_layer, s)))
             R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
+            if gl_k10:  # mk_gates_late: K-10's gates (oproj's chunk-order sums), every layer (the exit reads gl too)
+                rsq = proj = None
+                for c in range(WORLD):  # chunk order on every rank: replicated outputs bit-identical
+                    rsq = R["rsq_s"][c] if rsq is None else rsq + R["rsq_s"][c]
+                    proj = R["proj_s"][c] if proj is None else proj + R["proj_s"][c]
+                write_gates(proj, jnp.sum(rsq, axis=1, keepdims=True), lx, "ffn_scale", "ffn_base")
             # the next layer's K-9 rmix (needs only the residual and K-10's gates) under the first slab DMAs
             _when(_or(has_next, has_exit), compute_rmix)
             # ---- block closes (y-block sends)
@@ -1838,7 +1895,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             tap("q3", R["q3"])
             attention(lx)
             tap("o3", R["q3"])  # the attention output overwrote q in place
-            oproj(lx, first)
+            oproj(lx, first, skip_k9)
             tap("x", val)
             tap("res_k10", res)
             moe(lx, lx + 1)
@@ -1912,6 +1969,12 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     dedup_vec = int(cfg.get("mk_dedup_vec", 0) or 0)
     if dedup_vec:
         d["dedup_vec"] = 1  # _scratch adds the vector dedup's result buffers
+    gates_late = int(cfg.get("mk_gates_late", 0) or 0)
+    if gates_late:
+        d["gates_late"] = gates_late  # _scratch adds K-9's stored proj / sq_res (bit 1)
+    att_pipe = int(cfg.get("mk_att_pipe", 0) or 0)
+    if att_pipe:
+        d["att_pipe"] = 1  # _scratch adds the second decode buffer (dec2)
     if enter not in ENTER_MODES:
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     if exit_mode not in EXIT_MODES:
@@ -1933,10 +1996,11 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         "qlr_out": ((g, Q_RANK), jnp.bfloat16),
         "kvx_out": ((g, KV_DIM), jnp.bfloat16),
     }
-    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode)
+    budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
+                         gates_late, att_pipe)  # fmt: skip
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
         base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
-                           sh13_cols=sh13_cols, exit_mode=exit_mode)  # fmt: skip
+                           sh13_cols=sh13_cols, exit_mode=exit_mode, gates_late=gates_late)  # fmt: skip
         if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
             raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
                              f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
@@ -1944,19 +2008,33 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     extra = {"interpret": True} if interpret else {}
     # The kernel DMAs its HBM outputs as HBM: pin them, or XLA may place one in VMEM (as segment_call pins inputs).
     pinned = pltpu.HBM if not interpret else jax.ShapeDtypeStruct
+    in_specs = [hbm_spec if n in hbm else vmem_spec for n in ins]
+    out_specs = [hbm_spec if n in hbm else vmem_spec for n in outs]
+    # mk_no_bounds (K-25 V-328): Mosaic's DMA bounds checks off (the checked DMA issue's scalar bundles, F-0237). The
+    # check is the only thing that catches an HBM DMA on an operand XLA placed elsewhere (LF-0022), so only with every
+    # HBM-spec operand pinned: inputs by segment_call (with_hbm_pins), outputs by their HBM out_shape here.
+    no_bounds = bool(int(cfg.get("mk_no_bounds", 0) or 0)) and not interpret
+    params = dict(collective_id=COLLECTIVE_ID, vmem_limit_bytes=limit)
+    if no_bounds:
+        unpinned = [n for n, s in (*zip(ins, in_specs), *zip(outs, out_specs))
+                    if s.memory_space == pltpu.HBM and n not in hbm]  # fmt: skip
+        if unpinned:
+            raise ValueError(f"mk_no_bounds: HBM-spec operands {unpinned} are not pinned to HBM")
+        params["disable_bounds_checks"] = True
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(),
-            in_specs=[hbm_spec if n in hbm else vmem_spec for n in ins],
-            out_specs=[hbm_spec if n in hbm else vmem_spec for n in outs],
+            in_specs=in_specs,
+            out_specs=out_specs,
             scratch_shapes=[s for _, s in _scratch(d)],
         ),
         out_shape=[(pinned if n in hbm else jax.ShapeDtypeStruct)(*out_shapes[n]) for n in outs],
-        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID, vmem_limit_bytes=limit),
+        compiler_params=pltpu.CompilerParams(**params),
         name=(f"dsv41_l2_mk_segment_L{n_layers}_t{rows}{_ENTER_SUFFIX[enter]}"
-              + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")),
+              + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")
+              + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2151,7 +2229,10 @@ def segment_call(
                    copies), mk_vmem_mib (scoped VMEM limit; default declared + 12 MiB, cap 62), mk_shared_after_dedup
                    (0 default; 1: the shared expert runs after the dedup, under the first slabs' DMAs), mk_router_dots
                    (0 default; 1: every router chunk is waited first, then the dots back to back), mk_dedup_vec (0 default;
-                   1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic.
+                   1: the dedup on the VPU, then the first slabs at once); all three keep the arithmetic. mk_gates_late
+                   (0 default; bitmask 1: K-9's gates written under the o-proj RS round, 2: K-10's under the first
+                   slabs), mk_att_pipe (0 default; 1: two record-decode buffers, the tile's record waits hoisted),
+                   mk_no_bounds (0 default; 1: DMA bounds checks off, HBM operands pinned); also bit-exact.
       capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
                    [T, n * 5120] bf16, capture_layers[k] at lanes k * 5120): the 4-stream mean of the layer's
                    attention-input residual (after its K-9),
@@ -2223,6 +2304,9 @@ def segment_call(
         # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
         # Pinned inside one jit with the call (pallas_hbm_pin): jax refuses a pinned value under any other op.
         hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode)[2]
+        if int(cfg.get("mk_no_bounds", 0) or 0):  # bounds checks off: every HBM-spec input must be pinned
+            spec_hbm = _names(n_layers, tuple(taps), enter, len(capture_layers), exit_mode)[2]
+            assert {n for n in ins if n in hbm} == {n for n in ins if n in spec_hbm}, (hbm, spec_hbm)
         call = with_hbm_pins(call, [3 + i for i, n in enumerate(ins) if n in hbm])
     kinds_op = jnp.asarray(kinds, i32)
     res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
