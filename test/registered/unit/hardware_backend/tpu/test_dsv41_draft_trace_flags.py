@@ -4,7 +4,8 @@
 Perf Lab T-316: with SGLANG_TPU_DSV41_IDX_MAIN_Q_FENCE on, the shared compile tracing
 of the draft failed at boot: the backend's prepare_mqa_qkv, which the draft attention
 also runs, read ``layer.indexer`` on the draft's DSparkAttention, which has none. The
-CPU tests had only run that path on target-shaped layers.
+CPU tests had only run that path on target-shaped layers. A verify flag read in a
+kernel the draft could share (the dense index scorer, K-8 V-382) gets the same check.
 
 Here the draft runs the real DSparkAttention (its own __init__, a small config)
 through the serving hooks, as the block draft's trace does: tpu_dsv41_dspark_forward
@@ -13,8 +14,8 @@ dspark_attention_forward -> the V4.1 backend's prepare_mqa_qkv) -> greedy_markov
 -> the sharded Markov drafts. CSA2 (TPU only) and the Markov op are stubbed. With every
 flag the tree defines on, at the draft block's 5 / 10 / 20 rows (1 / 2 / 4 requests x
 block 5) and the verify buckets' 6 / 12 / 24:
-- the draft traces, never reaches the fence, and its attention is the flags-off
-  program (the same aten graph) with the same bits;
+- the draft traces, never reaches the fence or the dense index scorer, and its
+  attention is the flags-off program (the same aten graph) with the same bits;
 - the target's index layers still fence, and the draft's log lines (its stage ids
   restart at 0) do not shadow theirs."""
 
@@ -30,19 +31,22 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
-# r6 + r5 (b4-mk2-cov-r7) and r8 (b4-mk2-cov-r9), at the trials' values; each tree
-# sets the ones it defines and must define the r7 four.
+# r6 + r5 (b4-mk2-cov-r7), K-8 V-382 (b4-mk2-cov-r4k) with r4's own indexer flag,
+# and r8 (b4-mk2-cov-r9), at the trials' values; each tree sets the ones it defines
+# and must define the r7 four and V-382's flag.
 FLAGS = {
     "SGLANG_TPU_DSV41_IDX_MAIN_Q_FENCE": True,
     "SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED": True,
     "SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS": True,
     "SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT": True,
+    "SGLANG_TPU_DSV41_IDX_SCORER_V382": True,
+    "SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS": 6,
     "SGLANG_TPU_DSV41_ENGRAM_HBM_DMA_GATHER": True,
     "SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_ALL_GATHER": True,
     "SGLANG_TPU_DSV41_IDX_PUBLISH_ASYNC_MAX_ROWS": 24,
     "SGLANG_TPU_DSV41_IDX_PUBLISH_ASYNC_WIDTH": 24576,
 }
-R7_FLAGS = tuple(list(FLAGS)[:4])
+REQUIRED_FLAGS = tuple(list(FLAGS)[:5])
 BLOCK = 5  # DSpark block 5: the draft block forward runs 5 rows per request
 REQUESTS = (1, 2, 4)
 DRAFT_ROWS = tuple(n * BLOCK for n in REQUESTS)
@@ -108,7 +112,7 @@ def _flags_on():
             if env is not None:
                 stack.enter_context(env.override(value))
                 applied.append(name)
-        assert set(R7_FLAGS) <= set(applied), applied
+        assert set(REQUIRED_FLAGS) <= set(applied), applied
         yield applied
 
 
@@ -136,19 +140,26 @@ class DraftTraceFlagsTest(unittest.TestCase):
 
     def setUp(self):
         import sglang.srt.model_executor.forward_context as fc
+        from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import dense_logits
         from sglang_tpu.models.deepseek_v41 import main_q_fence
 
         self.backend = _Backend()
         self.fenced = []
+        self.scored = []
 
         def fence(x):
             self.fenced.append(x)
             return x.clone()
 
+        def scorer(*args, **kwargs):
+            self.scored.append(kwargs)
+            raise AssertionError("the draft reached the dense index scorer")
+
         for patch in (
             mock.patch.object(fc, "get_attn_backend", return_value=self.backend.impl),
             mock.patch.object(main_q_fence, "fence", side_effect=fence),
             mock.patch.object(main_q_fence, "_LOGGED", set()),
+            mock.patch.object(dense_logits, "_scorer_v382", side_effect=scorer),
         ):
             patch.start()
             self.addCleanup(patch.stop)
@@ -211,7 +222,9 @@ class DraftTraceFlagsTest(unittest.TestCase):
                     )
         self.assertTrue(self.backend.calls)
         for kw in self.backend.calls:
-            self.assertEqual(kw["compress_ratio"], 0)  # SWA only: no main records
+            # SWA only: no main records, no index layer
+            self.assertEqual(kw["compress_ratio"], 0)
+        self.assertEqual(self.scored, [])
 
     # -- the whole draft forward ----------------------------------------------
 
@@ -292,6 +305,7 @@ class DraftTraceFlagsTest(unittest.TestCase):
                     out, built = self._draft_forward(requests)
                 self.assertEqual(tuple(out.next_draft_tokens.shape), (requests, BLOCK))
                 self.assertEqual(self.fenced, [])
+                self.assertEqual(self.scored, [])
                 # MARKOV_REPLICATED_ROWS reached the draft's Markov op.
                 self.assertEqual(built, [{"replicated_rows": True}])
                 text = "\n".join(logs.output)

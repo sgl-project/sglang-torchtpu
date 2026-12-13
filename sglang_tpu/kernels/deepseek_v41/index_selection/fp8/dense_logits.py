@@ -29,6 +29,64 @@ from .tuned import PACKED_FP8_MQA_CONFIG, paged_mqa_key_tile, paged_mqa_query_ti
 # MXU fragments issued ahead of the one being reduced; measured on v7 (8 beats
 # the tuned table's 10), whose depth still keys the fragment schedule below.
 _ISSUE_DEPTH = 8
+# Tiles of SGLANG_TPU_DSV41_IDX_SCORER_V382: Perf Lab K-8 V-354's, measured on
+# tpu7x at 6-48 verify rows (~140K context).
+_V382_CONFIG = replace(PACKED_FP8_MQA_CONFIG, key_tile=32768, key_buffers=6)
+_V382_ISSUE_DEPTH = 12
+# Layout-2 c4 verify programs: decode buckets 1/2/4 x 6 DSpark rows.
+_V382_MAX_ROWS = 24
+
+_LOGGED_V382 = set()
+
+
+def _path_half(path_tile, mxu_size):
+    """Keys a path tile scores when its rows all end in its first half."""
+    fragments = path_tile // mxu_size
+    return min(pl.cdiv(pl.cdiv(fragments, 2), 4) * 4, fragments) * mxu_size
+
+
+def _scorer_v382(rows, width, block, resident, page_size, path_tile, mxu_size):
+    """SGLANG_TPU_DSV41_IDX_SCORER_V382's key tile for this call, or 0 (off).
+
+    Read at trace time. Only calls with block maxima (verify-sized programs) of
+    at most _V382_MAX_ROWS rows take it, and only when the smaller tiles divide
+    today's `path_tile` and its half run in whole four-fragment groups: then
+    every fragment keeps today's head-sum path, so scores and maxima stay
+    bitwise.
+    """
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_SCORER_V382.get():
+        return 0
+    key_tile = paged_mqa_key_tile(width, page_size, _V382_CONFIG.key_tile)
+    half = _path_half(path_tile, mxu_size)
+    why = ""
+    if not block:
+        why = "not_verify"
+    elif rows > _V382_MAX_ROWS:
+        why = "rows"
+    elif resident:
+        why = "resident_keys"
+    elif not (
+        key_tile < path_tile
+        and path_tile % key_tile == half % key_tile == 0
+        # The steady path is every fourth fragment (_reduce_on_mxu every=4).
+        and key_tile // mxu_size % 4 == 0
+    ):
+        why = "tile"
+    key = (int(rows), int(width), int(block), why)
+    if key not in _LOGGED_V382:
+        # Engagement, once per traced shape.
+        _LOGGED_V382.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=idx_scorer_v382 rows=%d width=%d maxima=%d used=%s%s",
+            *key[:3],
+            not why,
+            f" why={why}" if why else "",
+        )
+    return 0 if why else key_tile
 
 
 def _encode_page_table(page_ids, layout, first_bank_rows):
@@ -52,6 +110,19 @@ def _block_maxima(values, block):
     return jnp.take_along_axis(values, ends, axis=1)
 
 
+def _block_maxima_lanes(values, block):
+    """`_block_maxima`, repeated across the full lane width of `values`.
+
+    So `block` parts' maxima compact into one vreg with selects, without lane
+    shifts.
+    """
+    for bit in range(block.bit_length() - 1):
+        values = jnp.maximum(values, pltpu.roll(values, 1 << bit, axis=1))
+    lanes = lax.broadcasted_iota(jnp.int32, values.shape, 1)
+    ends = lanes % (values.shape[1] // block) * block + block - 1
+    return jnp.take_along_axis(values, ends, axis=1)
+
+
 def _pick(future, ends, values):
     """values[g] belongs to the tile group ending at ends[g]; the last is open."""
     picked = values[-1]
@@ -63,11 +134,16 @@ def _pick(future, ends, values):
 class _DenseKernel:
     """Refs and static tiling of one call."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, reuse_keys, block):
+    def __init__(
+        self, smem, inputs, refs, config, info, layout, reuse_keys, block, path_tile
+    ):
         *outputs, scratch = refs
         self.out = outputs[0]
         # Optional per-row maxima of each `block` keys, written beside scores.
         self.block, self.maxima_out = block, outputs[1] if block else None
+        # IDX_SCORER_V382: today's key tile, whose fragment grid keys the
+        # head-sum paths of these smaller tiles (0: off); maxima fold in vregs.
+        self.path_tile, self.fold = path_tile, bool(path_tile)
         self.offsets, self.lengths, query_start = smem
         self.config, self.layout, self.reuse_keys = config, layout, reuse_keys
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
@@ -96,10 +172,21 @@ class _DenseKernel:
         self.half_pages = half_pages if self.half < self.fragments else self.tile_pages
         self.rest_pages = self.tile_pages - self.half_pages
         self.rest_chunk = next(c for c in (8, 6, 4, 2, 1) if self.rest_pages % c == 0)
+        if path_tile:
+            self.path_half = _path_half(path_tile, self.mxu_size)
         owners = jnp.repeat(jnp.arange(self.q_tile), self.heads)[:, None]
         owners = _head_order(owners, self.q_tile, self.sublanes)[:, 0]
         selector = jnp.arange(self.q_tile)[:, None] == owners[None, :]
         self.selector = selector.astype(jnp.bfloat16)
+
+    def on_mxu(self, fragment, end):
+        """Head-sum path of a fragment; `end` closes the scored run, None if open.
+
+        Keyed to the tuned depth, so another issue depth keeps each
+        fragment's head-sum arithmetic.
+        """
+        tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
+        return _reduce_on_mxu(fragment, tuned, end or tuned + 1, every=4, drain=4)
 
     def page_record(self, i, slot):
         # Keep SMEM flat: 2D indexing adds scalar address work in masked tiles.
@@ -291,13 +378,44 @@ class _QueryBlock:
             bound = jnp.where(valid, column, jnp.iinfo(jnp.int32).max)
             scaled = jnp.where(remaining > bound, scaled, -jnp.inf)
             k.scores[self.output_slot(tile), :, pl.ds(column, PAGE_RECORDS)] = scaled
-            if k.block:
+            if k.block and k.fold:
+                self.fold_maxima(tile, local_page, scaled)
+            elif k.block:
                 window = pl.ds(column // k.block, PAGE_RECORDS // k.block)
                 maxima = _block_maxima(scaled, k.block)
                 k.maxima[self.output_slot(tile), :, window] = maxima
 
-    def emit_tile(self, tile, prefetch, count):
-        """Score the first `count` fragments of `tile`; the rest are -inf."""
+    def fold_maxima(self, tile, local_page, scaled):
+        """Select a part's maxima into its lanes of the group's maxima vreg.
+
+        A group of `block` parts fills one full-width maxima store, instead of
+        one narrow store at a lane offset per part.
+        """
+        k = self.k
+        chunk, lanes = local_page % k.block, PAGE_RECORDS // k.block
+        maxima = _block_maxima_lanes(scaled, k.block)
+        if chunk:
+            group = lax.broadcasted_iota(jnp.int32, maxima.shape, 1) // lanes
+            maxima = jnp.where(group == chunk, maxima, self.maxima_group)
+        self.maxima_group = maxima
+        if chunk == k.block - 1:
+            self.flush_maxima(tile, local_page + 1)
+
+    def flush_maxima(self, tile, parts):
+        """Store the maxima of the group holding the first `parts` parts."""
+        k = self.k
+        lanes = PAGE_RECORDS // k.block
+        first = (parts - 1) // k.block * k.block
+        window = pl.ds(first * lanes, (parts - first) * lanes)
+        values = self.maxima_group[:, : (parts - first) * lanes]
+        k.maxima[self.output_slot(tile), :, window] = values
+        self.maxima_group = None
+
+    def emit_tile(self, tile, prefetch, count, end):
+        """Score the first `count` fragments of `tile`; the rest are -inf.
+
+        Fragments drain toward `end` (None: the run stays open past the tile).
+        """
         k = self.k
         metadata, following = self.page_slot(tile + 2), self.key_slot(tile + 2)
         if prefetch:
@@ -305,6 +423,7 @@ class _QueryBlock:
         base = tile * k.key_tile + jnp.arange(PAGE_RECORDS)
         remaining = jnp.maximum(self.lengths_vector, 0)[:, None] - base[None, :]
         pending, depth = {}, k.config.issue_depth
+        self.maxima_group = None
         # Half tiles interleave only the first half of the next tile's
         # pages and drop the issue-only stages; the rest follow in a loop.
         split = count < k.fragments
@@ -321,10 +440,7 @@ class _QueryBlock:
                 pending[stage] = self.qk(tile, stage)
             if depth <= stage < count + depth:
                 fragment = stage - depth
-                # Keyed to the tuned depth, so another issue depth keeps each
-                # fragment's head-sum arithmetic.
-                tuned = fragment + PACKED_FP8_MQA_CONFIG.issue_depth
-                mxu = _reduce_on_mxu(fragment, tuned, count, every=4, drain=4)
+                mxu = k.on_mxu(fragment, end)
                 products = pending.pop(fragment)
                 values = _reduce_heads(
                     products, *self.reduction, sublanes=k.sublanes, use_mxu=mxu
@@ -332,6 +448,8 @@ class _QueryBlock:
                 self.store(tile, fragment, values, remaining)
             if prefetch:
                 k.load_pages(middle, last, metadata, following)
+        if self.maxima_group is not None:
+            self.flush_maxima(tile, count * k.mxu_size // PAGE_RECORDS)
         if split:
             start, width = count * k.mxu_size, k.key_tile - count * k.mxu_size
             fill = jnp.full((k.q_tile, width), -jnp.inf, jnp.float32)
@@ -347,12 +465,45 @@ class _QueryBlock:
         # Every tile takes the masked path: the extra selects are free next
         # to the MXU/VPOP bound, and one emit family halves code.
         k = self.k
-        if k.half >= k.fragments:
-            self.emit_tile(tile, prefetch, k.fragments)
+        if k.path_tile:
+            self.score_anchored(tile, prefetch)
+        elif k.half >= k.fragments:
+            self.emit_tile(tile, prefetch, k.fragments, k.fragments)
         else:
             short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
             emit = partial(self.emit_tile, tile, prefetch)
-            lax.cond(short, partial(emit, k.half), partial(emit, k.fragments))
+            lax.cond(
+                short,
+                partial(emit, k.half, k.half),
+                partial(emit, k.fragments, k.fragments),
+            )
+
+    def score_anchored(self, tile, prefetch):
+        """`score_tile` on tiles dividing the path tile (IDX_SCORER_V382).
+
+        Only the tile ending the path tile's scored run (its half when the
+        rows end there, else all of it) drains; every other fragment keeps the
+        steady every-fourth MXU pattern, as in the path tile itself.
+        """
+        k = self.k
+        emit = partial(self.emit_tile, tile, prefetch)
+        base = lax.div(tile, jnp.int32(k.path_tile // k.key_tile)) * k.path_tile
+        half_run = self.maximum_length - base <= k.path_half
+        run = jnp.where(half_run, k.path_half, k.path_tile)
+        closes = base + run == (tile + 1) * k.key_tile
+
+        def scored(count):
+            fragments = range(count)
+            if all(k.on_mxu(f, k.fragments) == k.on_mxu(f, None) for f in fragments):
+                return partial(emit, count, None)
+            closing = partial(emit, count, k.fragments)
+            return lambda: lax.cond(closes, closing, partial(emit, count, None))
+
+        if k.half >= k.fragments:
+            scored(k.fragments)()
+        else:
+            short = self.maximum_length - tile * k.key_tile <= k.half * k.mxu_size
+            lax.cond(short, scored(k.half), scored(k.fragments))
 
     def step_tile(self, tile, _):
         # Four slots retain the current mask while prefetching metadata
@@ -508,6 +659,26 @@ def fp8_paged_mqa_logits(
             return scores, maxima
         return scores
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
+    resident = reuse_keys and width == config.key_tile
+    v382_tile = _scorer_v382(
+        tokens,
+        max_model_len,
+        block,
+        resident,
+        layout.page_size,
+        key_tile,
+        info.mxu_column_size,
+    )
+    # Today's key tile keys the head-sum paths of V382's smaller tiles.
+    path_tile = key_tile if v382_tile else 0
+    if v382_tile:
+        config = replace(
+            _V382_CONFIG,
+            query_tile=tile,
+            key_tile=v382_tile,
+            issue_depth=_V382_ISSUE_DEPTH,
+        )
+        width = pl.cdiv(max_model_len, v382_tile) * v382_tile
     page_count = width // layout.page_size
     tile_pages = config.key_tile // layout.page_size
     page_ids = block_table[:, :page_count]
@@ -540,7 +711,7 @@ def fp8_paged_mqa_logits(
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, banks, table)
     reuse_keys = reuse_keys and width == config.key_tile
-    kernel = partial(_kernel, (config, info, layout, reuse_keys, block))
+    kernel = partial(_kernel, (config, info, layout, reuse_keys, block, path_tile))
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     if block:
         out_shape = (
