@@ -1481,6 +1481,97 @@ def test_xor1_eager_pipe_and_dst_hbm_race_0ulp():
                 np.testing.assert_array_equal(out_p[r], x_np)
 
 
+def test_xor1_1stage_u8_extended_shapes_race_0ulp():
+    """Verify extended uint8 1-stage AG shapes (tp=8 32/96/128/192, tp=16 192/256, cols<=128) are race-free 0-ULP."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.kernels.xor1_bridge_all_gather import xor1_bridge_all_gather
+
+    devs = jax.devices()
+    assert len(devs) >= 16, f"Requires >=16 JAX devices, got {len(devs)}"
+
+    orig_pc = pl.pallas_call
+    seen_names = []
+
+    def _nan_interp(*args, **kwargs):
+        seen_names.append(kwargs.get("name", ""))
+        kwargs["interpret"] = pltpu.InterpretParams(
+            detect_races=True, uninitialized_memory="nan"
+        )
+        return orig_pc(*args, **kwargs)
+
+    rng = np.random.default_rng(7177)
+    for tp_d, rows_list in ((8, (32, 96, 128, 192)), (16, (192, 256))):
+        mesh = Mesh(np.array(devs[:tp_d]), ("model",))
+        for rows in rows_list:
+            seen_names.clear()
+            x_np = rng.integers(0, 255, size=(tp_d, rows, 128), dtype=np.uint8)
+            x_j = jax.device_put(
+                jnp.asarray(x_np, dtype=jnp.uint8),
+                NamedSharding(mesh, P("model", None, None)),
+            )
+            with (
+                mock.patch(
+                    "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                    return_value="TPU v7",
+                ),
+                tpu_info_for_cpu_export(),
+                mock.patch.object(pl, "pallas_call", _nan_interp),
+            ):
+                out = np.asarray(
+                    jax.jit(
+                        jax.shard_map(
+                            lambda s: xor1_bridge_all_gather(
+                                s[0], axis_name="model", tiled=False
+                            )[None],
+                            mesh=mesh,
+                            in_specs=(P("model", None, None),),
+                            out_specs=P("model", None, None, None),
+                            check_vma=False,
+                        )
+                    )(x_j)
+                )
+            assert any(n.startswith("ag_1stage_hh_") for n in seen_names), (tp_d, rows, seen_names)
+            for r in range(tp_d):
+                np.testing.assert_array_equal(out[r], x_np)
+
+    # Guard: cols > 128 on newly added rows must NOT dispatch 1-stage AG
+    seen_names.clear()
+    mesh8 = Mesh(np.array(devs[:8]), ("model",))
+    x_wide = jax.device_put(
+        jnp.asarray(rng.integers(0, 255, size=(8, 128, 256), dtype=jnp.uint8)),
+        NamedSharding(mesh8, P("model", None, None)),
+    )
+    with (
+        mock.patch(
+            "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+            return_value="TPU v7",
+        ),
+        tpu_info_for_cpu_export(),
+        mock.patch.object(pl, "pallas_call", _nan_interp),
+    ):
+        out_w = np.asarray(
+            jax.jit(
+                jax.shard_map(
+                    lambda s: xor1_bridge_all_gather(
+                        s[0], axis_name="model", tiled=False, xy_torus=True
+                    )[None],
+                    mesh=mesh8,
+                    in_specs=(P("model", None, None),),
+                    out_specs=P("model", None, None, None),
+                    check_vma=False,
+                )
+            )(x_wide)
+        )
+    assert all(not n.startswith("ag_1stage_") for n in seen_names), seen_names
+    for r in range(8):
+        np.testing.assert_array_equal(out_w[r], np.asarray(x_wide))
+
+
 def test_muse_nan_trap_optin_stage_and_pad_isolation():
     """Verify SGLANG_TPU_MUSE_NAN_TRAP is default-OFF (0-cost), ignores pad NaNs, and traps real-token NaNs."""
     import types
