@@ -5033,15 +5033,60 @@ def fused_moe_full_bridge_and_ffn(
                         lhs_fp4_scale=_eff_lhs_fp4_scale,
                         lhs_fp4_pew=_eff_lhs_fp4_pew,
                     )
-                    _gmm_scrubbed_head = bool(
-                        envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
-                        and (ep_size * ob.shape[0] < 262_144)
-                        and (
-                            envs.SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META.get()
-                            or envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS.get()
-                            or envs.SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS.get()
-                            or bool(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get())
+                    _ob_size_m = ep_size * ob.shape[0]
+                    _u16_env_g = int(
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS.get() or 0
+                    )
+                    _i32_env_g = int(
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS.get() or 0
+                    )
+                    _rot_env_g = int(
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS.get() or 0
+                    )
+                    _eo_env_g = int(
+                        envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0
+                    )
+                    _smem_cap_g = (
+                        (73_728 if ep_size >= 16 else 98_304)
+                        if hs_sc_in is not None
+                        else (98_304 if ep_size >= 16 else 131_072)
+                    )
+                    _cf_bs_no_inter32 = (
+                        _i32_env_g <= 0
+                        or _rot_env_g < 2
+                        or _eo_env_g > 0
+                        or (
+                            _u16_env_g < 0
+                            and (
+                                hs_sc_in is not None
+                                or hs_in.shape[0] > 65_536
+                                or fused_rs_smem_rows(_ob_size_m, ep_size, False)
+                                <= _smem_cap_g
+                            )
                         )
+                    )
+                    _cf_bs_scrubbed = bool(
+                        _ob_size_m >= 262_144
+                        and precomp_rt_in is not None
+                        and len(precomp_rt_in) >= 3
+                        and precomp_rt_in[2].shape[0]
+                        >= 2 + ep_size + _eff_n_loc_p * ep_size
+                        and _cf_bs_no_inter32
+                    )
+                    _gmm_scrubbed_head = bool(
+                        (
+                            envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA.get()
+                            and (_ob_size_m < 262_144)
+                            and (
+                                envs.SGLANG_TPU_MUSE_KERNEL_FLATTEN_BS_META.get()
+                                or envs.SGLANG_TPU_MUSE_KERNEL_SKIP_PAD_MOE_TOKENS.get()
+                                or envs.SGLANG_TPU_MUSE_KERNEL_FP8_LAYERS.get()
+                                or bool(
+                                    envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_FP8_GMM_TILES.get()
+                                )
+                            )
+                        )
+                        or _cf_bs_scrubbed
                     )
                     if act_cnt_in is not None and (
                         ((not uses_4slab_scrub) and not _gmm_scrubbed_head)
