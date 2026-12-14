@@ -287,6 +287,37 @@ class TestFusionBarrierOnDevice(CustomTestCase):
         )
         self.assertTrue(any("optimization_barrier" in t for t in targets), targets)
 
+    def test_swiglu_with_barrier_matches_eager_and_emits_optimization_barrier(self):
+        import torch_tpu  # noqa: F401
+        from torch._dynamo.backends.registry import lookup_backend
+
+        TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())
+        torch.manual_seed(0)
+        x = torch.randn(256, 256).bfloat16().to("tpu")
+        w1 = (torch.randn(512, 256) * 0.05).bfloat16().to("tpu")
+        w2 = (torch.randn(256, 256) * 0.05).bfloat16().to("tpu")
+
+        targets = []
+        tpu_backend = lookup_backend("tpu")
+
+        def recording_backend(gm, example_inputs):
+            targets.extend(str(node.target) for node in gm.graph.nodes)
+            return tpu_backend(gm, example_inputs)
+
+        def swiglu(t):
+            h = torch.nn.functional.linear(t, w1)
+            gate, up = h.chunk(2, dim=-1)
+            act = TpuOOTPlatform.fusion_barrier(torch.nn.functional.silu(gate) * up)
+            return torch.nn.functional.linear(act, w2)
+
+        compiled = torch.compile(
+            swiglu, backend=recording_backend, dynamic=False, fullgraph=True
+        )
+        torch.testing.assert_close(
+            compiled(x).cpu(), swiglu(x).cpu(), rtol=1.6e-2, atol=1e-2
+        )
+        self.assertTrue(any("optimization_barrier" in t for t in targets), targets)
+
 
 class TestWorkerRuntimePatches(CustomTestCase):
     def test_worker_registers_the_aten_fallbacks_and_patches(self):
