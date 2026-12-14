@@ -54,6 +54,7 @@ _ENABLE_W130_4QT_B128_TAIL_DF = True
 _ENABLE_W131_D2_8QT_BD4_SH256 = True
 _ENABLE_W132_H1_DFMAX = True
 _ENABLE_W133_D2M_CASTBF16 = True
+_ENABLE_W134_8QT_DFMAX = True
 
 
 @dataclass(frozen=True)
@@ -11007,7 +11008,17 @@ def _run_rpad_vmem_core(
                                 blk_m = _broadcast_minor_128(
                                     jnp.max(
                                         _fold128_max_df(s_mat)
-                                        if (bool(_ENABLE_W132_H1_DFMAX) and (_n_qt == 4))
+                                        if (
+                                            bool(_ENABLE_W132_H1_DFMAX)
+                                            and (
+                                                _n_qt == 4
+                                                or (
+                                                    bool(_ENABLE_W134_8QT_DFMAX)
+                                                    and bool(_ENABLE_W131_D2_8QT_BD4_SH256)
+                                                    and (_n_qt == 8)
+                                                )
+                                            )
+                                        )
                                         else _fold128_op(s_mat, jnp.maximum),
                                         axis=1,
                                         keepdims=True,

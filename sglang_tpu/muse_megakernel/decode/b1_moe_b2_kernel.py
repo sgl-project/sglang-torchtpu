@@ -5077,13 +5077,12 @@ def resolve_step_c_rpa_plan(
             and (not explicit_ring_c4k)
             and not (raw_toks & {"c8192", "c8k", "ring4k", "ring8k", "s3", "s4"})
         )
-        # Wave-30/101 (w46/w101): BD4 8K/1K (16 <= pps < 64, B>=64) promotes c8k s=3 -> s=4 g=4
-        # (16 MiB unsplit: -1.25..-1.47 us on B=256 & -0.40..-0.61 us on B=64 at k=8704/9216, 0-ULP),
-        # while TP=16 BD4 B=128 K>2 (not k2_fused) keeps c8k s=3 g=4 (-195.9 us / -615.5 KB w/ SWA b4s3).
+        # Wave-30/101/134 (w46/w101/dec-rpa-w134): BD4 8K/1K..16K (16 <= pps < 64, B>=64) promotes
+        # c8k s=3 -> s=4 g=4 (16 MiB unsplit: -1.25..-1.47 us B=256, -0.40..-0.61 us B=64,
+        # -70..-377 us B=128 8K/16K 12-13/13 +0.0KB IMEM 0-ULP).
         bd4_8k_s4 = (
             kv_pack_bd4
             and eff_b >= 64
-            and (eff_b != 128 or k2_fused)
             and 16 <= pages_per_seq < 64
             and cfg_rpa.num_slots >= 3
             and (not explicit_ring_c4k)
@@ -5107,16 +5106,16 @@ def resolve_step_c_rpa_plan(
             and (not explicit_ring_c4k)
             and not (raw_toks & {"ring4k", "s3", "s4"})
         )
-        # Wave-95 (dec-rpa-w95): on K>2 (not k2_fused) TP=8 D2 ring4k B=128 LC (pps>=64),
-        # promote c4k s=4 g=4 (8 MiB <= 12 MiB; wins -555/-441/-1,486 us at 64K/128K/256K, 0-ULP),
-        # preserving 8K/1K (pps<64), K=2, TP=16, B!=128, and explicit c8192/c8k/ring8k/s2/s3 opt-outs.
+        # Wave-95/134 (dec-rpa-w95/w134): on K>2 (not k2_fused) TP=8 D2 ring4k B=128 (pps>=16),
+        # promote c4k s=4 g=4 (16 MiB: wins -340/-297 us 8K/1K, -555/-441/-1,486 us at 64K/128K/256K,
+        # +0.0KB IMEM, 0-ULP), preserving 1K (pps<16), K=2, TP=16, B!=128, and explicit opt-outs.
         d2_kn_b128_lc_c4k_s4 = (
             (not k2_fused)
             and kv_pack_dense2
             and (world_size is None or int(world_size) == 8)
             and eff_b == 128
             and bool(allow_large_b)
-            and pages_per_seq >= 64
+            and pages_per_seq >= 16
             and cfg_rpa.num_slots >= 3
             and not (raw_toks & {"c8192", "c8k", "ring8k", "s2", "s3"})
         )
@@ -5144,10 +5143,10 @@ def resolve_step_c_rpa_plan(
             and (not explicit_ring_c4k)
             and not (raw_toks & {"c16384", "c16k", "ring4k", "s2", "s3"})
         )
-        # Wave-133 (dec-rpa-w133): promote K>2 (not k2_fused) TP=16 BD4 non-shared (sh_grp==0)
-        # ring4k c=8192 B in (128, 256) LC (pps>=64) from s=3->4 g=4 (64*512 = 16 MiB:
-        # B=128 64K -0.543ms -3.53%, B=128 256K -1.571ms -4.55%, B=256 256K -3.201ms -4.92%,
-        # +0.0..-0.5KB IMEM, 0-ULP), preserving bd4_lc_c16k, B=384, K=2, 8K/1K, and c16k/c4k/s2/s3 opt-outs.
+        # Wave-133/134 (dec-rpa-w133/w134): promote K>2 (not k2_fused) TP=16 BD4 non-shared (sh_grp==0)
+        # ring4k c=8192 B in (128, 256) (B=128 pps>=16, B=256 pps>=64) from s=3->4 g=4 (64*512 = 16 MiB:
+        # B=128 8K -0.073ms, 16K -0.382ms, 64K -0.430ms, 128K -0.723ms, 256K -1.575ms; B=256 256K -3.181ms,
+        # +0.0..-0.5KB IMEM, 0-ULP), preserving bd4_lc_c16k, B=384, K=2, 1K, and opt-outs.
         bd4_kn_lrg_c8k_s4 = (
             (not k2_fused)
             and kv_pack_bd4
@@ -5155,7 +5154,7 @@ def resolve_step_c_rpa_plan(
             and sh_grp == 0
             and eff_b in (128, 256)
             and bool(allow_large_b)
-            and pages_per_seq >= 64
+            and pages_per_seq >= (16 if eff_b == 128 else 64)
             and cfg_rpa.num_slots >= 3
             and (not explicit_ring_c4k)
             and (not bd4_lc_c16k)
