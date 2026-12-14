@@ -342,6 +342,9 @@ class TpuEnvs:
     # With VOCAB_PARALLEL_FP8 under simulated real-draft-token acceptance, the target
     # verify returns only each row's top-1 token. False returns the full logits.
     SGLANG_TPU_DSV41_VERIFY_TOP1 = EnvBool(True)
+    # The DSpark draft's base logits (compute_base_logits) score against the LM head's
+    # BF16 vocab slice even when VOCAB_PARALLEL_FP8 gives the target the FP8 copy.
+    SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS = EnvBool(False)
     # DSV4.1 FP8 vocab-parallel head: score each row group with one 3-D
     # dot_general straight into [groups, rows, V/W] instead of a 2-D dot plus a
     # reshape, whose vocab-major output XLA copies. Same contraction and scale

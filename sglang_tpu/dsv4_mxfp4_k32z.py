@@ -190,6 +190,12 @@ def check_expert_format_env() -> None:
             "SGLANG_TPU_DSV41_EXPERT_FORMAT=k32z needs SGLANG_TPU_DSV41_FUSED_EP=1 "
             "(gmm_v2 has no K32Z path)."
         )
+    if draft_expert_format() == K512 and selected_expert_format() == K32Z:
+        # No K512-draft / K32Z-target split exists: refuse rather than ignore it.
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT=k512 with "
+            "SGLANG_TPU_DSV41_EXPERT_FORMAT=k32z is not supported."
+        )
 
 
 def defer_to_fused_ep(layer: torch.nn.Module) -> bool:

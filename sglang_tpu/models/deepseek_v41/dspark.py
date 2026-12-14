@@ -101,6 +101,10 @@ def tpu_compute_base_logits(
                 "SGLANG_DSPARK_FP32_LM_HEAD needs the whole LM head; unset "
                 "SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD"
             )
+        from sglang_tpu.envs import envs as tpu_envs
+
+        bf16 = tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get()
+        return vocab_parallel_logits(lm_head, x, bf16=bf16), x_post_hc
     weight = lm_head.weight
     # As core _logits_from_x_post_hc: SGLANG_DSPARK_FP32_LM_HEAD projects in fp32.
     if model._use_fp32_lm_head and weight.is_floating_point():

@@ -2018,6 +2018,11 @@ def test_draft_switch_prepares_draft_stages_with_their_own_config(monkeypatch, c
     op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
 
 
+    # An explicit K512 draft under a K32Z target has no path: refused too.
+    monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", "k32z")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k512")
+    with pytest.raises(ValueError, match="not supported"):
+        k32z.check_expert_format_env()
 @pytest.mark.parametrize(
     "breakage, unmet",
     [

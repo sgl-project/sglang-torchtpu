@@ -429,6 +429,37 @@ class TestShardAndRoute(CustomTestCase):
         with self.assertRaises(ValueError):
             tpu_compute_base_logits(draft, hidden)
 
+    def test_draft_bf16_logits_switch(self):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41.dspark import tpu_compute_base_logits
+
+        model, _, op = self._shard()
+        head = model.lm_head
+        fp8_calls = []
+        head.head_op_fp8 = lambda x, w, s: (
+            fp8_calls.append(x) or torch.zeros(x.shape[0], VOCAB, dtype=torch.bfloat16)
+        )
+        head.weight_fp8 = torch.zeros(1)
+        head.weight_fp8_scale = torch.ones(1)
+        draft = SimpleNamespace(
+            lm_head=head,
+            collapse_hc_head=lambda x: x,
+            stages=[SimpleNamespace(norm=lambda x: x)],
+            _use_fp32_lm_head=False,
+        )
+        hidden = torch.randn(4, WIDTH, dtype=torch.bfloat16)
+        bf16_before = len(op.calls)
+        with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(False):
+            tpu_compute_base_logits(draft, hidden)
+        self.assertEqual(len(fp8_calls), 1)  # default: the FP8 copy
+        self.assertEqual(len(op.calls), bf16_before)
+        with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(True):
+            logits, _ = tpu_compute_base_logits(draft, hidden)
+        self.assertEqual(len(fp8_calls), 1)  # never reached
+        self.assertEqual(len(op.calls), bf16_before + 1)
+        self.assertIs(op.calls[-1][1], head.weight)
+        self.assertEqual(tuple(logits.shape), (4, VOCAB))
+
     def test_reload_is_refused(self):
         from sglang_tpu.models.deepseek_v41.hooks import (
             tpu_dsv41_vocab_parallel_load_weights,

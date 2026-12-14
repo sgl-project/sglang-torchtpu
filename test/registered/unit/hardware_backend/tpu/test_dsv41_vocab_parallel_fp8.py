@@ -193,6 +193,21 @@ class TestVocabParallelFp8(CustomTestCase):
             else:
                 self.assertIsNone(reason)
 
+    def test_drop_bf16_refused_with_draft_bf16_logits(self):
+        """DRAFT_BF16_LOGITS reads the BF16 slice: dropping it is refused."""
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import vocab_parallel_head as vph
+
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.override(True),
+        ):
+            with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(False):
+                self.assertTrue(vph._drop_bf16_slice())
+            with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(True):
+                with self.assertRaisesRegex(ValueError, "DRAFT_BF16_LOGITS"):
+                    vph._drop_bf16_slice()
+
     def test_drop_bf16_slice_only_with_the_markov_fp8_head(self):
         """VOCAB_PARALLEL_FP8_DROP_BF16 frees the BF16 slice (1-row placeholder, width kept)
         only when MARKOV_FP8_HEAD moves its last reader to the FP8 slice; the FP8

@@ -461,6 +461,12 @@ def _drop_bf16_slice() -> bool:
     flag = tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16.get()
     markov = tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
     used = bool(flag and markov)
+    if used and tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS=1 reads the LM head's BF16 vocab "
+            "slice, which SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 frees: unset "
+            "one of them."
+        )
     why = (
         "flag_off"
         if not flag
