@@ -1127,6 +1127,15 @@ class TpuEnvs:
     # (experimental/speculative/packed_result.py). Same host values. Other
     # workers, non-DSpark and no async copy worker fall back (logged once).
     SGLANG_TPU_DSV41_PACKED_RESULT_D2H = EnvBool(False)
+    # Under simulated acceptance (SGLANG_SIMULATE_ACC_LEN > 0) with
+    # SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token, the TPU spec worker skips the
+    # sampled accept and commits the real draft tokens plus the target's greedy bonus;
+    # the FP8 vocab-parallel head then returns only each verify row's top-1
+    # (SGLANG_TPU_DSV41_VERIFY_TOP1). On eligible DSpark steps (compiled simulation,
+    # packed results) ACCEPT_IN_WRITER fuses this accept into the draft KV writer, and
+    # WRITER_IN_TAIL runs that writer in the verify tail. Without simulation only
+    # greedy accepts fuse; sampled accepts keep their own op.
+    #
     # DSpark block spec worker, with SGLANG_TPU_DSV41_PACKED_RESULT_D2H: a busy
     # decode step's deterministic accept (compiled real-draft-token simulation,
     # or greedy acceptance; logits or top-k verify) runs inside commit's compiled

@@ -552,6 +552,9 @@ class Envs:
     # ===================================================================
     # Runtime simulations
     # ===================================================================
+    # Benchmark mode: forces the acceptance length; the target verify forward still runs.
+    # Platform plugins may skip work that only feeds the real accept (see their env
+    # docs), so timings are not those of production serving.
     SGLANG_SIMULATE_ACC_LEN = EnvFloat(-1)
     SGLANG_SIMULATE_ACC_METHOD = EnvStr("match-expected")
     SGLANG_SIMULATE_ACC_TOKEN_MODE = EnvStr("fixed")
