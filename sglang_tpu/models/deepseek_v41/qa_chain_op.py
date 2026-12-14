@@ -43,6 +43,33 @@ def padded_rows(rows: int) -> int:
     return -(-rows // 16) * 16
 
 
+# Wide single tiles checked on tpu7x (bitwise vs the shipped kernel on row splits,
+# VMEM within the fused call's limit). The boundary's gate loads cover <= 256 rows
+# and larger tiles overrun VMEM, so other entries are ignored.
+WIDE_VALIDATED_ROWS = frozenset({144, 192})
+_WIDE_IGNORED_LOGGED: set = set()
+
+
+def wide_rows() -> frozenset:
+    """SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS: padded row counts past MAX_ROWS that run
+    the boundary + qa chain as one wide token tile (static per bucket); only
+    WIDE_VALIDATED_ROWS entries count, the rest are logged once and ignored."""
+    rows = set()
+    for item in tpu_envs.SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS.get():
+        text = str(item).strip()
+        value = int(text) if text.isdigit() else None
+        if value in WIDE_VALIDATED_ROWS:
+            rows.add(value)
+        elif text and text not in _WIDE_IGNORED_LOGGED:
+            _WIDE_IGNORED_LOGGED.add(text)
+            logger.warning(
+                "[dsv41] site=mhc_boundary_qa wide_rows ignores %r (validated: %s)",
+                text,
+                sorted(WIDE_VALIDATED_ROWS),
+            )
+    return frozenset(rows)
+
+
 def _log_engagement(rows: int, used: bool, why: str = "") -> None:
     """Once per (rows, used, why): a shape gate falling back silently has
     hidden a kernel arm before."""
@@ -103,6 +130,8 @@ def _boundary_qa_body(
     path = "boundary_qa_rope" if rope_table is not None else "boundary_qa"
     six_rows = mhc.six_rows_mode(t, path)
     unpinned = mhc.vmem_seam_mode(t if six_rows else rows, path)
+    # Only admitted wide rows reach here past MAX_ROWS (try_boundary_qa).
+    wide = rows > MAX_ROWS
     overlap = _qa_overlap_mode(qa_weight.shape[1] // CHUNK_N)
     if rows != t and not six_rows:
         # Zero rows stay finite (rsqrt(0 + eps) * 0) and are sliced off.
@@ -149,6 +178,7 @@ def _boundary_qa_body(
         epilogue=epilogue,
         logical_rows=t if six_rows else None,
         unpinned_seam_inputs=unpinned,
+        single_tile=wide,
     )
     if six_rows:
         # The mHC outputs come back unpadded; the epilogue's at the padded tile.
@@ -378,10 +408,11 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
 
     packed = getattr(next_hc.norm, shifted._PACKED, None)
     padded = padded_rows(rows)
+    wide = padded > MAX_ROWS and padded in wide_rows()
     if (
         rows == 0
-        or padded > MAX_ROWS
-        or _token_tile(padded) != padded
+        or (padded > MAX_ROWS and not wide)
+        or (not wide and _token_tile(padded) != padded)
         or packed is None
         or y.device.type != "tpu"
         or y.dtype != torch.bfloat16
@@ -398,6 +429,7 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
             weight.shape[1],
             attn.q_lora_rank,
             attn.rope_head_dim,
+            wide=wide,
         )
     ):
         _log_engagement(rows, False, "shape")
@@ -438,7 +470,13 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
         int(attn.q_lora_rank),
         float(attn.eps),
     )
-    _log_engagement(rows, True, "kv_rope" if rope is not None else "")
+    _log_engagement(
+        rows,
+        True,
+        ",".join(
+            w for w, on in (("kv_rope", rope is not None), ("wide_tile", wide)) if on
+        ),
+    )
     # The bucket-0 loop stops before this attention: nobody takes the entry.
     if not shifted.stops_before(next_boundary):
         stash(normalized, q_lora, kv, roped=rope is not None)

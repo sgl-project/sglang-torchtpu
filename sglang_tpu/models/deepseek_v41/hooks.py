@@ -54,7 +54,6 @@ tpu_dsv41_hc_combine
   How: AROUND sglang.kernels.ops.layernorm.mhc.mhc_combine computes the same
        fp32 weighted sum of the hc_mult copies in torch for non-CUDA tensors;
        under SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE it sums the column slices in
-       XLA's reduce order instead of reducing a [T,4,D] fp32 view.
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: hc_combine dispatches on device like the other mHC kernels.
 
@@ -213,11 +212,9 @@ check_tpu_dsv41_decoder_replay (in allow_tpu_dsv41_encoder_replay)
   Upstream PR or issue: not filed (decoder CED prefill on TPU).
   Remove when: the core validator asks the platform about DP decoder tails.
 
-decoder_replay_sync.hook_specs (decoder SWA bounded replay scheduler state)
   Why: the TPU backend needs each extend request's full fill length (the
        "prompt" row rule) and every DP rank's decoder row count (the shared
        decoder row bucket); core's ScheduleBatch, ForwardBatch and MLP sync
-       carry neither.
   How: AFTER prepare_for_extend / convert_decode_to_extend / copy keep
        ScheduleBatch.decoder_fill_lens; AFTER ForwardBatch.init_new copies it
        and global_decoder_rows, and AFTER EagerRunner.load_batch carries them
@@ -795,7 +792,6 @@ def drop_tpu_dsv41_folded_rows(original, *, logits_output, folded, tail_lens=Non
     index = torch.full((rows,), rows - 1, dtype=torch.int64)
     index[: keep_rows.shape[0]] = keep_rows
     index = index.to(hidden.device, non_blocking=True)
-    logits_output.hidden_states = hidden[index]
     # Core drops the same rows from last_hidden_states (aux hidden capture).
     # It may still be bucket-padded when the hidden was trimmed to the live
     # folded rows; the index only reads rows both hold.
@@ -1013,8 +1009,13 @@ def tpu_dsv41_shifted_mhc(original, hc, y, residual, coefficients, next):
     for its row range, else the original."""
     if next is not None and y.device.type == "tpu":
         from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41.qa_chain_op import padded_rows, wide_rows
 
-        if int(y.shape[0]) <= tpu_envs.SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS.get():
+        rows = int(y.shape[0])
+        if (
+            rows <= tpu_envs.SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS.get()
+            or padded_rows(rows) in wide_rows()
+        ):
             from sglang_tpu.models.deepseek_v41.qa_chain_op import try_boundary_qa
 
             state = try_boundary_qa(hc, y, residual, coefficients, next)

@@ -74,6 +74,34 @@ class TryBoundaryQaTest(unittest.TestCase):
                     kwargs,
                 )
 
+    def _takes(self, rows):
+        layer, hc, y, residual, coeff, boundary = _seam(rows)
+        fake = mock.MagicMock(
+            return_value=(
+                residual.flatten(1),
+                coeff[1],
+                coeff[2],
+                y,
+                coeff[0],
+                None,
+                None,
+            )
+        )
+        with (
+            mock.patch.object(qa_chain_op, "_op", return_value=fake),
+            mock.patch.object(
+                torch.Tensor,
+                "device",
+                new_callable=mock.PropertyMock,
+                return_value=torch.device("tpu", 0)
+                if hasattr(torch, "tpu")
+                else SimpleNamespace(type="tpu"),
+            ),
+        ):
+            got = qa_chain_op.try_boundary_qa(hc, y, residual, coeff, boundary)
+        self.assertEqual(got is not None, fake.called, rows)
+        return fake.called
+
     def test_row_gate(self):
         with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_EPILOGUE.override(True):
             for rows, takes in (
@@ -81,34 +109,37 @@ class TryBoundaryQaTest(unittest.TestCase):
                 (48, True),
                 (128, True),
                 (64, False),
+                (144, False),
                 (192, False),
             ):
-                layer, hc, y, residual, coeff, boundary = _seam(rows)
-                fake = mock.MagicMock(
-                    return_value=(
-                        residual.flatten(1),
-                        coeff[1],
-                        coeff[2],
-                        y,
-                        coeff[0],
-                        None,
-                        None,
-                    )
-                )
-                with (
-                    mock.patch.object(qa_chain_op, "_op", return_value=fake),
-                    mock.patch.object(
-                        torch.Tensor,
-                        "device",
-                        new_callable=mock.PropertyMock,
-                        return_value=torch.device("tpu", 0)
-                        if hasattr(torch, "tpu")
-                        else SimpleNamespace(type="tpu"),
-                    ),
-                ):
-                    got = qa_chain_op.try_boundary_qa(hc, y, residual, coeff, boundary)
-                self.assertEqual(got is not None, takes, rows)
-                self.assertEqual(fake.called, takes, rows)
+                self.assertEqual(self._takes(rows), takes, rows)
+
+    def test_wide_rows_gate(self):
+        """SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS admits exactly its padded row counts
+        past 128 (one wide tile); rows <= 128 keep the single-tile rule."""
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_MHC_QA_EPILOGUE.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS.override("144,192"),
+        ):
+            for rows, takes in (
+                (144, True),
+                (140, True),  # padded to 144
+                (192, True),
+                (160, False),
+                (256, False),
+                (64, False),
+                (128, True),
+            ):
+                self.assertEqual(self._takes(rows), takes, rows)
+
+
+class WideRowsTest(unittest.TestCase):
+    def test_only_validated_counts(self):
+        with tpu_envs.SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS.override(
+            "128,144, 192,272,512,x"
+        ):
+            self.assertEqual(qa_chain_op.wide_rows(), frozenset({144, 192}))
+        self.assertEqual(qa_chain_op.wide_rows(), frozenset())
 
 
 class StashTest(unittest.TestCase):

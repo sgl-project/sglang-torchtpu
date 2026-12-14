@@ -49,6 +49,14 @@ class MhcDispatchTest(CustomTestCase):
         self.assertEqual(self.run_dispatch(192, "gb", "sh"), ("sh", 0, 1))
         self.assertEqual(self.run_dispatch(128, "gb", "sh", max_rows=96), ("sh", 0, 1))
 
+    def test_wide_rows_take_gblite_past_the_threshold(self):
+        with mock.patch.dict(
+            os.environ, {"SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS": "144,192"}
+        ):
+            self.assertEqual(self.run_dispatch(192, "gb", "sh"), ("gb", 1, 0))
+            self.assertEqual(self.run_dispatch(140, "gb", "sh"), ("gb", 1, 0))
+            self.assertEqual(self.run_dispatch(160, "gb", "sh"), ("sh", 0, 1))
+
     def test_both_decline_runs_original(self):
         self.assertEqual(self.run_dispatch(48, None, None), ("original", 1, 1))
 
@@ -93,7 +101,6 @@ class FlatCollapseTest(CustomTestCase):
                     (pre[:, :3, None] * x3.reshape(6, 3, 8).float()).sum(1),
                 )
             )
-        # Bitwise on TPU (XLA's reduce order); CPU reduces in another order.
         torch.testing.assert_close(flat, view, rtol=2**-7, atol=1e-6)
 
 

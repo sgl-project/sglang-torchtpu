@@ -1106,6 +1106,9 @@ class TpuEnvs:
     # mHC boundary dispatch: rows up to this go to the G-B-lite chain (when it
     # applies), larger rows to the shifted mHC kernel (96..8192), else the original.
     SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS = EnvInt(128)
+    # buckets) also run the boundary + qa chain, as ONE wide boundary token tile
+    # (qa_chain_op.wide_rows). Same numerics as the 128-row tile; empty = off.
+    SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS = EnvTuple(())
     # Shifted mHC boundary kernel (ops/mhc.py) for 96..8192-row seams, target and
     # DSpark draft. On by default; a recipe can turn it off per concurrency. The
     # packed mix weight is still built at load (the G-B-lite chain reads it).

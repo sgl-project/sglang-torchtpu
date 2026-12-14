@@ -130,6 +130,7 @@ def shifted_post_pre_rms(
     early_prep: bool = False,
     epilogue: PostPreEpilogue | None = None,
     logical_rows: int | None = None,
+    single_tile: bool = False,
 ) -> tuple[jax.Array, ...]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
@@ -159,6 +160,8 @@ def shifted_post_pre_rms(
         ``unpinned_seam_inputs`` leaves ``x`` and the HBM-mode gates unconstrained,
         so XLA can hand over a producer's VMEM output instead of evicting it
         to HBM right before the call (an exposed copy at decode sizes).
+        ``single_tile`` runs all rows as one token tile (no pipelining), past
+        ``_token_tile``'s 128 rows, for an epilogue at wide decode buckets.
     """
     rows_in, d = x.shape
     logical = logical_rows is not None
@@ -167,6 +170,8 @@ def shifted_post_pre_rms(
         t = -(-rows_in // 16) * 16
     else:
         t = rows_in
+    # single_tile (SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS): the whole batch as one
+    # token tile past _token_tile's 128, so an epilogue can follow it.
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)

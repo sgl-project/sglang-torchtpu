@@ -44,11 +44,15 @@ DMA_DEPTH = 8
 _VMEM_LIMIT_BYTES = 48 * 1024 * 1024
 
 
-def supports(tokens: int, k: int, n: int, q_rank: int, rotary_dim: int) -> bool:
-    """Whether the kernel takes x [tokens, k] @ w [k, n] with q = [:, :q_rank]."""
+def supports(
+    tokens: int, k: int, n: int, q_rank: int, rotary_dim: int, *, wide: bool = False
+) -> bool:
+    """Whether the kernel takes x [tokens, k] @ w [k, n] with q = [:, :q_rank];
+    ``wide`` (SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS): past MAX_TOKENS, within VMEM."""
     kv_dim = n - q_rank
     return (
-        0 < tokens <= MAX_TOKENS
+        0 < tokens
+        and (tokens <= MAX_TOKENS or (wide and tokens % 16 == 0))
         and k % 128 == 0
         and n % CHUNK_N == 0
         and q_rank % LANE == 0
