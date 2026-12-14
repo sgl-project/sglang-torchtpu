@@ -327,7 +327,7 @@ class TestMuseDecRpaW115(unittest.TestCase):
             ("p1_tp8_sh128_b384_p544", False, 384, 544, 128, True,  5300.0),
             # Part 2: TP=8 D2 BF16 shared128/256 (-60KB IMEM!)
             ("p2_tp8_bf128_b128_p544", False, 128, 544, 128, False, 5450.0),
-            ("p2_tp8_bf256_b256_p544", False, 256, 544, 256, False, 4900.0),
+            ("p2_tp8_bf256_b256_p544", False, 256, 544, 256, False, 5950.0),
             ("p2_tp8_bf128_b384_p544", False, 384, 544, 128, False, 5100.0),
             # Part 3: TP=16 BD4 BF16 shared128/256
             ("p3_tp16_bf128_b128_p544", True, 128, 544, 128, False, 4550.0),
@@ -341,7 +341,7 @@ class TestMuseDecRpaW115(unittest.TestCase):
             ("p4b_tp16_sh128_b128_p544", True, 128, 544, 128, True, 4800.0),
             ("p4b_tp16_sh128_b256_p544", True, 256, 544, 128, True, 5200.0),
             ("p4b_tp16_sh128_b384_p544", True, 384, 544, 128, True, 5400.0),
-            ("p4b_guard_sh256_b256",     True, 256, 544, 256, True, 4950.0),
+            ("p4b_guard_sh256_b256",     True, 256, 544, 256, True, 5500.0),
         ):
             _aot(lbl, is_tp16, B_a, pps_a, sh_g, fp8, im_cap)
 

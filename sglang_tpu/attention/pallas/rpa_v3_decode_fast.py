@@ -51,6 +51,7 @@ _ENABLE_W127_PK2_T64_SWA_G8 = True
 _ENABLE_W128_PK2_RSQRT_B256_S4 = True
 _ENABLE_W129_EXP2_DF_TP8_PK2_T64 = True
 _ENABLE_W130_4QT_B128_TAIL_DF = True
+_ENABLE_W131_D2_8QT_BD4_SH256 = True
 
 
 @dataclass(frozen=True)
@@ -9667,7 +9668,7 @@ def _run_rpad_vmem_core(
                 and (q_head_rows in (8, 16))
                 and (head_offset == 0)
                 and (q_heads is not None)
-                and ((q_heads // q_head_rows) == 128)
+                and ((q_heads // q_head_rows) in ((128, 256) if bool(_ENABLE_W131_D2_8QT_BD4_SH256) else (128,)))
                 and ((_bd4_sub_w // 2) >= 128)
                 and (((_bd4_sub_w // 2) % 128) == 0)
             )
@@ -10570,7 +10571,7 @@ def _run_rpad_vmem_core(
 
                     wait_fetch_pages(jnp.int32(max_ring_pages), slot)
 
-                    @pl.loop(0, 2)
+                    @pl.loop(0, (q_heads // q_head_rows) // 64)
                     def _t64_lp(ti):
                         q0_h = (2 * ti) * q_step_q
                         q1_h = (2 * ti + 1) * q_step_q
@@ -10656,7 +10657,7 @@ def _run_rpad_vmem_core(
                             ce_r = _bd4_c_even_iota(ro_r, width_s_sm, o_step_q)
                             co_r = ce_r + 1
 
-                            @pl.loop(0, 4)
+                            @pl.loop(0, (q_heads // q_head_rows) // 32)
                             def _tr_bd4_lp(qi_r):
                                 qh_r = qi_r * q_step_q
                                 oh_r = qi_r * o_step_q
@@ -11018,7 +11019,11 @@ def _run_rpad_vmem_core(
                             if (
                                 max_num_tokens
                                 >= (128 if bool(_ENABLE_W130_4QT_B128_TAIL_DF) else 256)
-                            ) and (_n_qt == 4):
+                            ) and (
+                                (_n_qt in (4, 8))
+                                if bool(_ENABLE_W131_D2_8QT_BD4_SH256)
+                                else (_n_qt == 4)
+                            ):
                                 # Wave-116 (dec-rpa-w116): On TP=8 D2 BF16 shared128 (_n_qt==4, B in {256, 384}),
                                 # fuse all 4 Q-tiles per K/V unpack (4-QT lazy-state pipeline + lazy
                                 # pair-first partial guard, strict 0-ULP: -1.46..-2.41ms SH480P over
@@ -11135,6 +11140,35 @@ def _run_rpad_vmem_core(
                                         pv0 * _v_sc_f32 if _use_v_sc else pv0
                                     )
 
+                                def _step_bf8_kv(sl_sh, ro, seqs, ls):
+                                    k_sub = _load_bkv_fp8_chunk(
+                                        bkv_vmem_ref, sl_sh, ro, _sw, kind="k", page_size=page_size,
+                                        kv_pack_dense2=kv_pack_dense2, interpret_mode=interpret_mode,
+                                    )
+                                    s0 = jnp.matmul(_load_d2m_q(seqs[0]), k_sub.T, preferred_element_type=jnp.float32)
+                                    m_cur, al_cur, l_cur, p_cur = _sm_h1_d2m(s0, state_vmem_ref[0, ls[0], :])
+                                    s_next = jnp.matmul(_load_d2m_q(seqs[1]), k_sub.T, preferred_element_type=jnp.float32)
+                                    v_sub = _load_bkv_fp8_chunk(
+                                        bkv_vmem_ref, sl_sh, ro, _sw, kind="v", page_size=page_size,
+                                        kv_pack_dense2=kv_pack_dense2, interpret_mode=interpret_mode,
+                                    )
+                                    for k in range(7):
+                                        pv_cur = jnp.matmul(p_cur, v_sub, preferred_element_type=jnp.float32)
+                                        state_vmem_ref[0, ls[k], :] = m_cur
+                                        state_vmem_ref[1, ls[k], :] = state_vmem_ref[1, ls[k], :] * al_cur + l_cur
+                                        state_vmem_ref[2, ls[k], :] = state_vmem_ref[2, ls[k], :] * al_cur + (
+                                            pv_cur * _v_sc_f32 if _use_v_sc else pv_cur
+                                        )
+                                        m_cur, al_cur, l_cur, p_cur = _sm_h1_d2m(s_next, state_vmem_ref[0, ls[k + 1], :])
+                                        if k < 6:
+                                            s_next = jnp.matmul(_load_d2m_q(seqs[k + 2]), k_sub.T, preferred_element_type=jnp.float32)
+                                    pv_last = jnp.matmul(p_cur, v_sub, preferred_element_type=jnp.float32)
+                                    state_vmem_ref[0, ls[7], :] = m_cur
+                                    state_vmem_ref[1, ls[7], :] = state_vmem_ref[1, ls[7], :] * al_cur + l_cur
+                                    state_vmem_ref[2, ls[7], :] = state_vmem_ref[2, ls[7], :] * al_cur + (
+                                        pv_last * _v_sc_f32 if _use_v_sc else pv_last
+                                    )
+
                                 _ft_d2m4 = bool(_w119_sh_c16k_h1 and (_sw == 4 * page_size))
 
                                 @pl.loop(0, n_blocks_sh if _ft_d2m4 else n_full_sh)
@@ -11154,6 +11188,7 @@ def _run_rpad_vmem_core(
                                         _ns_c = jnp.int32(_n_sub)
 
                                     def _run_d2m4_body():
+                                      if _n_qt == 4:
                                         s3_q = 3 * _seqs_per_qt
                                         seqs4 = [k * _seqs_per_qt for k in range(4)]
                                         ls4 = [pl.ds(pl.multiple_of(k * _qt_out, _qt_out), _qt_out) for k in range(4)]
@@ -11199,6 +11234,34 @@ def _run_rpad_vmem_core(
                                                     @pl.loop(0, _ns_c)
                                                     def _s1_lp(si):
                                                         _step_bf1_kv(sl_sh, si * _sw, q0_v, l0_p)
+                                      else:
+                                        s7_q = 7 * _seqs_per_qt
+                                        seqs8 = [k * _seqs_per_qt for k in range(8)]
+                                        ls8 = [pl.ds(pl.multiple_of(k * _qt_out, _qt_out), _qt_out) for k in range(8)]
+
+                                        @pl.when(size > s7_q)
+                                        def _f8_bf():
+                                            @pl.loop(0, _ns_c)
+                                            def _sub_q8(si):
+                                                _step_bf8_kv(sl_sh, si * _sw, seqs8, ls8)
+
+                                        @pl.when(size <= s7_q)
+                                        def _p8_bf():
+                                            def _p1_step(qi_s, _):
+                                                s0_p = qi_s * _seqs_per_qt
+                                                l0_p = pl.ds(pl.multiple_of(qi_s * _qt_out, _qt_out), _qt_out)
+
+                                                @pl.when(size > s0_p)
+                                                def _p1_b():
+                                                    q0_v = _load_d2m_q(s0_p)
+
+                                                    @pl.loop(0, _ns_c)
+                                                    def _s1_lp(si):
+                                                        _step_bf1_kv(sl_sh, si * _sw, q0_v, l0_p)
+
+                                                return None
+
+                                            lax.fori_loop(0, 8, _p1_step, None)
 
                                     if _ft_d2m4:
 
