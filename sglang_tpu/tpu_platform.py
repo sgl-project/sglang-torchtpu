@@ -1703,6 +1703,11 @@ class TpuSRTPlatform(SRTPlatform):
         # Registered by _register_attention_backends().
         return "tpu"
 
+    def get_mm_embed_policy_cls(self, *, default: type) -> type:
+        from sglang_tpu.mm_embed_policy import TpuMultimodalEmbedPolicy
+
+        return TpuMultimodalEmbedPolicy
+
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
 

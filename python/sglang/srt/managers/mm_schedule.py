@@ -396,12 +396,6 @@ def _encode_vision_items(
 ) -> torch.Tensor | List[torch.Tensor] | EVSEmbeddingResult:
     """Encode a batch of vision items, one encoder call unless the platform's
     multimodal embed policy splits it."""
-    if _is_tpu:
-        # Imported here, not at module scope: mm_schedule_tpu imports
-        # DataEmbeddingFunc back from this module.
-        from sglang_tpu.mm_schedule_tpu import encode_vision_items
-
-        return encode_vision_items(data_embedding_func, items)
     return mm_embed_policy.encode_items(data_embedding_func, items)
 
 
