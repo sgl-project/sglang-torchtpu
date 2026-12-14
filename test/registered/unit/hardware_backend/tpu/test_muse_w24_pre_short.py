@@ -5628,7 +5628,7 @@ class TestMuseW24PreShort(unittest.TestCase):
             topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
             mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
             sh16 = NamedSharding(mesh16, P("model"))
-            for c_tok, exp_tm in ((8192, 512), (24576, 1024), (32768, 4096)):
+            for c_tok, exp_tm in ((8192, 2048), (24576, 4096), (32768, 4096)):
                 c_pack = jax.jit(
                     jax.shard_map(
                         lambda q2, kv2: tuple(
