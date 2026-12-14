@@ -42,5 +42,4 @@ def _can_stage_forward_metadata(batch, *, allow_pipeline_parallel: bool = False)
             batch.model_config, allow_pipeline_parallel=allow_pipeline_parallel
         )
         and batch.mix_running_indices is None
-        and batch.dllm_config is None
     )

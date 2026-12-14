@@ -463,6 +463,10 @@ class Qwen3_5GatedDeltaNet(nn.Module):
                 )
             )
         )
+        if not _is_cpu:
+            # Resolve before the first Dynamo trace so LazyValue._creator does
+            # not clear mid-trace and invalidate the first compiled bucket.
+            _ = self._fused_input_proj_cpu_enabled.value
 
         # Conv1d weight loader setup
         query_key_settings = (self.key_dim, 0, False)
@@ -1716,6 +1720,10 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
         start = get_parallel().attn_dcp_rank * self.num_heads
         return gate[:, start : start + self.num_heads]
 
+    def _attention_module(self, forward_batch: ForwardBatch) -> nn.Module:
+        """The attention self_attention runs. Subclasses may switch it per mode."""
+        return self.attn
+
     def self_attention(
         self,
         positions: torch.Tensor,
@@ -1729,7 +1737,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             forward_batch=forward_batch,
         )
 
-        attn_output = self.attn(q, k, v, forward_batch)
+        attn_output = self._attention_module(forward_batch)(q, k, v, forward_batch)
 
         if self.attn_output_gate:
             if hasattr(self, "_own_heads_gate"):

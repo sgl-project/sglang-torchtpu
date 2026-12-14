@@ -93,11 +93,10 @@ class _ForwardModeMock:
         return self._mode == "idle"
 
     def is_extend(self):
-        # Real ForwardMode.is_extend() is True for TARGET_VERIFY too (it is an
-        # extend-family mode), so mirror that here; otherwise the shim guard's
-        # `is_extend() and not is_target_verify()` short-circuit isn't tested
-        # faithfully.
-        return self._mode in ("extend", "mixed", "target_verify")
+        # Real ForwardMode.is_extend() is also True for TARGET_VERIFY and
+        # DLLM_EXTEND. Mirror that, or the shim's `is_extend() and not
+        # is_target_verify()` guard is not tested faithfully.
+        return self._mode in ("extend", "mixed", "target_verify", "dllm_extend")
 
     def is_mixed(self):
         return self._mode == "mixed"
@@ -108,10 +107,13 @@ class _ForwardModeMock:
     def is_draft_extend_v2(self):
         return self._mode == "draft_extend_v2"
 
+    def is_dllm_extend(self):
+        return self._mode == "dllm_extend"
+
 
 def _forward_batch(real_t, real_b, mode="extend", return_logprob=False):
     """Synthetic ForwardBatch carrying the fields the padder touches."""
-    extend = mode in ("extend", "mixed", "draft_extend_v2")
+    extend = mode in ("extend", "mixed", "draft_extend_v2", "dllm_extend")
     return SimpleNamespace(
         input_ids=torch.arange(real_t, dtype=torch.int32),
         positions=torch.arange(real_t, dtype=torch.int32),
@@ -153,6 +155,23 @@ class TestDummyFieldPadCoverage(CustomTestCase):
             bs=4,
             is_extend=True,
             tokens_per_req=2,
+            device="cpu",
+            slot=0,
+            out_cache_loc_dtype=torch.int32,
+        )
+        device_tensor_fields = {
+            name
+            for name in dummy.__struct_fields__
+            if isinstance(getattr(dummy, name), torch.Tensor)
+            and not name.endswith("_cpu")
+        }
+        self.assertLessEqual(device_tensor_fields, set(_TOKEN_FIELDS) | set(_BS_FIELDS))
+
+    def test_dllm_extend_dummy_device_tensors_are_padded(self):
+        dummy = _DummyForwardBatchFields.dllm_extend(
+            num_tokens=64,
+            bs=2,
+            tokens_per_req=32,
             device="cpu",
             slot=0,
             out_cache_loc_dtype=torch.int32,
@@ -2556,6 +2575,49 @@ class _StubModel:
     @property
     def flag_during_call(self):
         return self.logits_processor.flag_during_call
+
+
+class TestDllmExtendBucketing(CustomTestCase):
+    """DLLM_EXTEND buckets whole requests via b_bucketer (pad_t = pad_b * block_size)."""
+
+    def test_dllm_extend_pads_to_bs_bucket_times_block_size_and_restores(self):
+        fb = _forward_batch(real_t=96, real_b=3, mode="dllm_extend")
+        orig_ids = fb.input_ids.clone()
+        orig_pos = fb.positions.clone()
+
+        real_q, real_b = _pad_forward_batch_inputs(
+            fb,
+            t_bucketer=_bucketer("Token", [64, 256]),
+            b_bucketer=_bucketer("Bs", [1, 2, 4, 8]),
+        )
+        self.assertEqual((real_q, real_b), (96, 3))
+        self.assertEqual(fb.batch_size, 4)
+        self.assertEqual(fb.input_ids.shape, (128,))
+        self.assertEqual(fb.positions.shape, (128,))
+        self.assertEqual(fb.seq_lens.shape, (4,))
+        self.assertEqual(fb.extend_seq_lens.tolist(), [32, 32, 32, 0])
+
+        _restore_forward_batch_inputs(fb, real_q, real_b)
+        self.assertEqual(fb.batch_size, 3)
+        self.assertTrue(torch.equal(fb.input_ids, orig_ids))
+        self.assertTrue(torch.equal(fb.positions, orig_pos))
+        self.assertEqual(fb.extend_seq_lens_cpu, [32, 32, 32])
+
+    def test_dllm_extend_rejects_non_uniform_block_width(self):
+        fb = SimpleNamespace(
+            input_ids=torch.arange(35, dtype=torch.int32),
+            seq_lens=torch.full((2,), 35, dtype=torch.int32),
+            forward_mode=_ForwardModeMock("dllm_extend"),
+            dp_padding_mode=None,
+            global_num_tokens_cpu=None,
+            spec_info=None,
+        )
+        with self.assertRaisesRegex(ValueError, "uniform block width"):
+            _pad_forward_batch_inputs(
+                fb,
+                t_bucketer=_bucketer("Token", [64]),
+                b_bucketer=_bucketer("Bs", [1, 2, 4]),
+            )
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ import sys
 from typing import Callable, NamedTuple
 
 from sglang.srt.compilation.support_torch_compile import (
+    _COMPILE_POLICY_ATTR,
     CompilePolicy,
     get_torch_compile_policy,
     support_torch_compile,
@@ -25,6 +26,11 @@ class _CoreCompileBoundary(NamedTuple):
     class_name: str
     # Imported lazily: the policy modules pull in TorchTPU.
     policy: Callable[[], type[CompilePolicy]]
+
+
+class _CoreCompileOptOut(NamedTuple):
+    module: str
+    class_name: str
 
 
 def _qwen3_vl_decoder_policy() -> type[CompilePolicy]:
@@ -65,6 +71,12 @@ def _glm5_next_vision_policy() -> type[CompilePolicy]:
     )
 
     return Glm5NextVisionTpuCompilePolicy
+
+
+def _decoder_tpu_policy() -> type[CompilePolicy]:
+    from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+
+    return DecoderTpuCompilePolicy
 
 
 CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
@@ -127,6 +139,23 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
         class_name="Glm5NextVisionModel",
         policy=_glm5_next_vision_policy,
     ),
+    # Clover-35B-A3B-Preview. The boundary is the LM rather than the decoder
+    # stack, so the full-vocab logits of every DLLM_EXTEND step compile with it.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.clover_moe",
+        class_name="CloverMoeModelLM",
+        policy=_decoder_tpu_policy,
+    ),
+)
+
+# Classes that inherit a core policy but sit inside a boundary above, which must
+# own the only compiled graph.
+CORE_COMPILE_OPT_OUTS: tuple[_CoreCompileOptOut, ...] = (
+    # Inherits Qwen3.5's decoder policy, inside CloverMoeModelLM.
+    _CoreCompileOptOut(
+        module="sglang.srt.models.clover_moe",
+        class_name="CloverMoeModel",
+    ),
 )
 
 
@@ -134,7 +163,8 @@ def annotate_core_compile_boundaries() -> None:
     """Attach each boundary's policy to its class, if the class is loaded.
 
     A class that already carries a policy keeps it, so a boundary that core
-    later annotates itself wins over this table.
+    later annotates itself wins over this table. Opted-out classes get a policy
+    of None that shadows the inherited one.
     """
     for boundary in CORE_COMPILE_BOUNDARIES:
         module = sys.modules.get(boundary.module)
@@ -143,3 +173,7 @@ def annotate_core_compile_boundaries() -> None:
         cls = getattr(module, boundary.class_name)
         if get_torch_compile_policy(cls) is None:
             support_torch_compile(cls, policy=boundary.policy())
+    for opt_out in CORE_COMPILE_OPT_OUTS:
+        module = sys.modules.get(opt_out.module)
+        if module is not None:
+            setattr(getattr(module, opt_out.class_name), _COMPILE_POLICY_ATTR, None)

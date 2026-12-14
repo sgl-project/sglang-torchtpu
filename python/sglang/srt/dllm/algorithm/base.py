@@ -72,6 +72,12 @@ class DllmAlgorithm:
     def max_steps(self, block_size: int) -> int:
         return block_size + 1
 
+    def _block_logits(
+        self, forward_batch: ForwardBatch, full_logits: torch.Tensor
+    ) -> torch.Tensor:
+        """The batch's rows of full_logits. A runner may pad rows after them."""
+        return full_logits[: forward_batch.batch_size * self.block_size]
+
     def step(
         self,
         forward_batch: ForwardBatch,
@@ -126,7 +132,10 @@ class DllmAlgorithm:
         if _is_npu or (self.reuse_forward_metadata and out.can_run_graph):
             forward_batch.mark_forward_metadata_ready(replan_equivalent=not _is_npu)
         for _ in range(self.max_steps(self.block_size)):
-            done = self.step(forward_batch, out.logits_output.full_logits, states)
+            full_logits = self._block_logits(
+                forward_batch, out.logits_output.full_logits
+            )
+            done = self.step(forward_batch, full_logits, states)
             if all(done):
                 break
             self.prepare_inputs(model_runner, forward_batch, states)
@@ -160,7 +169,8 @@ class DllmAlgorithm:
 
         self.prepare_inputs(model_runner, forward_batch, states)
         out = model_runner.forward(forward_batch, pp_proxy_tensors=None)
-        done = self.step(forward_batch, out.logits_output.full_logits, states)
+        full_logits = self._block_logits(forward_batch, out.logits_output.full_logits)
+        done = self.step(forward_batch, full_logits, states)
 
         accept_length_per_req_cpu = [self.block_size if d else 0 for d in done]
         next_token_ids_list = forward_batch.input_ids.view(

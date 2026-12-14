@@ -100,6 +100,7 @@ class TestTpuGatedRMSNorm(CustomTestCase):
                     attn=lambda *args: x,
                     o_proj=lambda value: (value, None),
                 )
+                layer._attention_module = lambda forward_batch: layer.attn
                 with (
                     patch.object(qwen3_5, "_is_tpu", True),
                     patch.object(qwen3_5, "_is_npu", False),
