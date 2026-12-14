@@ -2776,6 +2776,31 @@ def quant_a1_dyn_fp8_packed(x_bf16: jax.Array) -> jax.Array:
     return jnp.concatenate([x_f8, s_pack], axis=1)
 
 
+def _scatter_a1_outs(
+    outs: tuple[jax.Array, ...],
+    vals: tuple[jax.Array, ...],
+    row_off: int,
+    h_sub: int,
+    mode: str,
+    tp_deg: int,
+    tp_axis: str,
+) -> tuple[jax.Array, ...]:
+    """Updates pre-allocated `outs` chunk slice, preserving rank `me` when `mode == 'remote'`."""
+    if mode == "remote":
+        m_peer = (jnp.arange(tp_deg) != lax.axis_index(tp_axis))[:, None, None]
+        return tuple(
+            o.at[:, row_off : row_off + h_sub].set(
+                jnp.where(
+                    jnp.expand_dims(m_peer, axis=tuple(range(3, o.ndim))),
+                    v,
+                    o[:, row_off : row_off + h_sub],
+                )
+            )
+            for o, v in zip(outs, vals)
+        )
+    return tuple(o.at[:, row_off : row_off + h_sub].set(v) for o, v in zip(outs, vals))
+
+
 def pallas_a1_chunk_1way(
     x_chunk_3d: jax.Array,
     wqkvg_fp8: jax.Array,
@@ -3483,34 +3508,63 @@ def pallas_a1_chunk_1way(
         )
     if (
         _allow_pad
-        and outs is None
-        and not q_gate_only
         and x_elem_b == 1
         and k_dim <= 8192
         and eff_sub_n == 0
         and tm >= 128
         and (
             (
-                mode == "all"
-                and row_off == 0
-                and h_sub == t_shard
-                and (has_packed_f8_sc or ag_spec is not None)
+                not q_gate_only
+                and (
+                    (
+                        outs is None
+                        and mode == "all"
+                        and row_off == 0
+                        and h_sub == t_shard
+                        and (has_packed_f8_sc or ag_spec is not None)
+                    )
+                    or (
+                        outs is not None
+                        and ag_spec is None
+                        and mode in ("all", "remote")
+                        and row_off >= 0
+                        and row_off + h_sub <= t_shard
+                    )
+                    or (
+                        outs is None
+                        and mode == "remote"
+                        and ag_spec is None
+                        and row_off >= 0
+                        and row_off + h_sub <= t_shard
+                    )
+                )
+                and tm_eff < 192
+                and h_sub % 192 != 0
+                and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
             )
             or (
-                mode == "remote"
+                q_gate_only
+                and outs is None
                 and ag_spec is None
+                and mode == "remote"
                 and row_off >= 0
                 and row_off + h_sub <= t_shard
+                and (
+                    h_sub in (288, 704)
+                    or (h_sub >= 1088 and h_sub % 128 == 64)
+                )
+                and tm_eff < 192
             )
         )
-        and tm_eff < 192
-        and h_sub % 192 != 0
-        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
     ):
         c_pad = (
             ((h_sub + 255) // 256) * 256
             if ag_spec is not None
-            else _next_chunk_pad(h_sub, (512, 384, 320, 256))
+            else (
+                (384 if h_sub == 288 else ((h_sub + 255) // 256) * 256)
+                if q_gate_only
+                else _next_chunk_pad(h_sub, (512, 384, 320, 256))
+            )
         )
         pad_rows = c_pad - h_sub
         cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
@@ -3529,7 +3583,7 @@ def pallas_a1_chunk_1way(
             rpa_layout=rpa_layout,
             mode=mode,
             tp_axis=tp_axis,
-            q_gate_only=False,
+            q_gate_only=q_gate_only,
             k_scale=k_scale,
             v_scale=v_scale,
             fold_q_scale=fold_q_scale,
@@ -3542,15 +3596,20 @@ def pallas_a1_chunk_1way(
         )
         if ag_spec is not None:
             return (*tuple(arr[:, :h_sub] for arr in res_p[:-1]), res_p[-1])
+        res_h = tuple(arr[:, :h_sub] for arr in res_p)
+        if outs is not None:
+            return _scatter_a1_outs(
+                outs[: len(res_h)], res_h, row_off, h_sub, mode, tp_deg, tp_axis
+            )
         if row_off == 0 and h_sub == t_shard:
-            return tuple(arr[:, :h_sub] for arr in res_p)
+            return res_h
         pad_after = t_shard - row_off - h_sub
         return tuple(
             jnp.pad(
-                arr[:, :h_sub],
+                arr,
                 ((0, 0), (row_off, pad_after)) + ((0, 0),) * (arr.ndim - 2),
             )
-            for arr in res_p
+            for arr in res_h
         )
     num_m = h_sub // tm_eff
     n_ranks = 1 if mode == "local" else (tp_deg - 1 if mode == "remote" else tp_deg)
@@ -4373,9 +4432,8 @@ def pallas_a1_qg_1way_fkv(
         _allow_pad
         and not s8_packed
         and kv_local is None
-        and outs is None
         and (
-            (mode == "all" and row_off == 0 and h_sub == t_shard)
+            (mode == "all" and ((outs is None and row_off == 0 and h_sub == t_shard) or (outs is not None and row_off >= 0 and row_off + h_sub <= t_shard)))
             or (mode == "remote" and row_off >= 0 and row_off + h_sub <= t_shard)
         )
         and vmem_limit_mb >= 64
@@ -4415,6 +4473,8 @@ def pallas_a1_qg_1way_fkv(
             _allow_pad=False,
         )
         q_h, g_h = q_p[:, :h_sub], g_p[:, :h_sub]
+        if outs is not None:
+            return _scatter_a1_outs(outs[:2], (q_h, g_h), row_off, h_sub, mode, tp_deg, tp_axis), None
         if row_off != 0 or h_sub != t_shard:
             pad_after = t_shard - row_off - h_sub
             q_h = jnp.pad(
