@@ -3782,6 +3782,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     qkv_cols = int(w_qkv_stack.shape[2])
     gate_cols = int(w_gate_stack.shape[2])
 
+    if rpa_mode_str_swa is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        rpa_mode_str_swa = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
+    if rpa_mode_str_ful is None:
+        rpa_mode_str_ful = rpa_mode_str_swa
     eff_cfg = config
     if eff_cfg is None:
         # In K=N @pl.loop(0, K), nc1024_small_m=True keeps nc=1024 at small M and
@@ -3862,8 +3868,26 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and hasattr(base_cfg, "unroll_m16_gmm2")
         ):
             kn_kw["unroll_m16_gmm2"] = True
+        _ful_toks_cfg = set(
+            (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+        )
+        _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
+        _is_sh128_shfp8_kn = bool(
+            (not is_non_shared_kn) and (_sh_grp_cfg >= 128) and ("shfp8" in _ful_toks_cfg)
+        )
+        _tp16_b128_32k_or_sh128 = bool(
+            world_size == 16
+            and rows == 128
+            and (
+                (is_non_shared_kn and (60 <= pps_chk_nc < 100))
+                or _is_sh128_shfp8_kn
+            )
+        )
         if hasattr(base_cfg, "unroll_strips"):
             is_w4a8_us = bool(getattr(base_cfg, "lhs_fp8", False))
+            # Wave-140: enable unroll_strips=True on TP=16 B=128 1K BF16 (pps<=5: -115.7us 25/25),
+            # and disable unroll_strips=False on TP=16 B=128 BF16 32K (-421.8us, -223KB, 21/25)
+            # and SH128 shfp8 (-259..-457us, -223KB, 19-24/25).
             kn_kw["unroll_strips"] = bool(
                 rows == 128
                 and (
@@ -3871,19 +3895,19 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     or (
                         world_size == 16
                         and (
-                            ((not is_w4a8_us) and pps_chk_nc > 5)
+                            ((not is_w4a8_us) and (not _tp16_b128_32k_or_sh128))
                             or (is_w4a8_us and pps_chk_nc <= 5)
                         )
                     )
                 )
             )
         if hasattr(base_cfg, "strip_unroll_2x"):
-            # Enable strip_unroll_2x=True ONLY on:
-            # - B in {128,256,384} TP in {8,16} BF16 (K>=256) with tile_m==64 and <=2 m_buckets
-            #   (saving -0.81..-2.43 ms/step, keeping B=384 IMEM <= ~4053 KB < 4096 KB), OR
-            # - TP=8 B=128 W4A8 (lhs_fp8=True, K>=256, tile_m==64, <=2 m_buckets) (Wave-113:
-            #   paired with defer_b2_weights=False saves -428..-475 us across 1K/8K/128K/256K).
-            # B<=64, B>=512, TP=16 W4A8, B>=256 W4A8, tile_m!=64, and >=3-bucket configs stay False.
+            # Enable strip_unroll_2x=True on:
+            # - B in {128,256,384} TP in {8,16} BF16 (K>=256) with tile_m==64 and <=2 m_buckets, OR
+            # - TP=8 B=128 (W4A8 & BF16, K>=256, tile_m==64, non-shared or shfp8 shared; Wave-140:
+            #   extends su2=True to 16K & >=128K/SH64/SH128 saving -253..-691us 19-25/25 0-ULP), OR
+            # - TP=16 B=128 W4A8 excluding 32K & SH128 shfp8 (Wave-140: su2=False saves -171..-340us
+            #   and -316KB IMEM 19-25/25 0-ULP).
             is_w4a8_su2 = bool(getattr(base_cfg, "lhs_fp8", False))
             kn_kw["strip_unroll_2x"] = (
                 scale_block_kn >= 256
@@ -3901,15 +3925,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             (
                                 world_size == 8
                                 and (
-                                    pps_chk_nc <= 24
-                                    or (60 <= pps_chk_nc < 200)
+                                    is_non_shared_kn
+                                    or ("shfp8" in _ful_toks_cfg)
                                 )
                             )
                             or (
                                 world_size == 16
                                 and (
-                                    is_w4a8_su2
-                                    or len(getattr(base_cfg, "m_buckets", ())) <= 2
+                                    (is_w4a8_su2 and (not _tp16_b128_32k_or_sh128))
+                                    or ((not is_w4a8_su2) and len(getattr(base_cfg, "m_buckets", ())) <= 2)
                                 )
                             )
                         )
@@ -4082,12 +4106,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         **_f3s_kw,
     )
 
-    if rpa_mode_str_swa is None:
-        from sglang_tpu.envs import envs as tpu_envs
-
-        rpa_mode_str_swa = str(tpu_envs.SGLANG_TPU_RPA_V3_DECODE_FAST.get()).strip()
-    if rpa_mode_str_ful is None:
-        rpa_mode_str_ful = rpa_mode_str_swa
     eff_sw_swa = None if (rpa_sliding_window_swa is None or rpa_sliding_window_swa <= 0) else int(rpa_sliding_window_swa)
     max_num_seqs = int(kv_lens.shape[0])
     pps_swa = int(page_indices_swa.shape[0]) // max(1, max_num_seqs)

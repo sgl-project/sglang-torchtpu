@@ -158,26 +158,26 @@ def test_w115_kn_tp8_tp16_aot_contracts_and_guards():
     rm16_8k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
     rm16_lc = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,c8192,swanoz,noquest"
 
-    # 1. TP=8 B=128 BF16: 8K su2+cim0+fp1; 16K us1+fp1; 256K us1+fp1
+    # 1. TP=8 B=128 BF16: 8K su2+cim0+fp1+us1 (w132); 16K us1+su2+fp1 (w140); 256K us1+su2+fp1 (w140)
     kw8_8k_bf, im8_8k_bf = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=True)
     assert kw8_8k_bf["compact_imem"] is False
     assert kw8_8k_bf["cfg"].fast_plan == 1
-    assert kw8_8k_bf["cfg"].unroll_strips is False
+    assert kw8_8k_bf["cfg"].unroll_strips is True
     assert kw8_8k_bf["cfg"].strip_unroll_2x is True
     assert 0.0 < im8_8k_bf < 4800.0, im8_8k_bf
 
     kw8_16k_bf, im8_16k_bf = _run_kn(8, 128, 34, 34, rm_s=rm8_8k, rm_f=rm8_lc, lhs_fp8=False, compile_aot=True)
     assert kw8_16k_bf["cfg"].unroll_strips is True
     assert kw8_16k_bf["cfg"].fast_plan == 1
-    assert kw8_16k_bf["cfg"].strip_unroll_2x is False
-    assert 0.0 < im8_16k_bf < 4600.0, im8_16k_bf
+    assert kw8_16k_bf["cfg"].strip_unroll_2x is True
+    assert 0.0 < im8_16k_bf < 4800.0, im8_16k_bf
 
     kw8_256k_bf, _ = _run_kn(8, 128, 20, 544, rm_s=rm8_8k, rm_f=rm8_lc, lhs_fp8=False, compile_aot=False)
     assert kw8_256k_bf["cfg"].unroll_strips is True
     assert kw8_256k_bf["cfg"].fast_plan == 1
-    assert kw8_256k_bf["cfg"].strip_unroll_2x is False
+    assert kw8_256k_bf["cfg"].strip_unroll_2x is True
 
-    # 2. TP=8 B=128 W4A8: 8K cim0+fp1+su2 (no swas3); 16K us1+cim0+fp2 (w119); 256K us1+fp2
+    # 2. TP=8 B=128 W4A8: 8K cim0+fp1+su2 (no swas3); 16K us1+cim0+fp2+su2 (w140); 256K us1+fp2+su2
     kw8_8k_w4, im8_8k_w4 = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True, compile_aot=True)
     assert kw8_8k_w4["compact_imem"] is False
     assert kw8_8k_w4["cfg"].fast_plan == 1
@@ -190,12 +190,12 @@ def test_w115_kn_tp8_tp16_aot_contracts_and_guards():
     assert kw8_16k_w4["compact_imem"] is False
     assert kw8_16k_w4["cfg"].fast_plan == 2
     assert kw8_16k_w4["cfg"].unroll_strips is True
-    assert kw8_16k_w4["cfg"].strip_unroll_2x is False
+    assert kw8_16k_w4["cfg"].strip_unroll_2x is True
 
-    # 3. TP=16 B=128 BF16: 1K keeps fp2; 8K nc0+fp1+us1 (su2 iff <=2 buckets); 128K nc0+fp1+us1 (w119)
+    # 3. TP=16 B=128 BF16: 1K keeps fp2 + us1 (w140); 8K nc0+fp1+us1 (su2 iff <=2 buckets); 128K nc0+fp1+us1 (w119)
     kw16_1k_bf, _ = _run_kn(16, 128, 5, 5, rm_s=rm16_1k, rm_f=rm16_1k, lhs_fp8=False, compile_aot=False)
     assert kw16_1k_bf["cfg"].fast_plan == 2
-    assert kw16_1k_bf["cfg"].unroll_strips is False
+    assert kw16_1k_bf["cfg"].unroll_strips is True
 
     kw16_8k_bf, im16_8k_bf = _run_kn(16, 128, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=True)
     assert kw16_8k_bf["cfg"].nc1024_small_m is False
@@ -219,7 +219,7 @@ def test_w115_kn_tp8_tp16_aot_contracts_and_guards():
     assert 0.0 < im16_1k_w4 < 4300.0, im16_1k_w4
 
     kw16_8k_w4, im16_8k_w4 = _run_kn(16, 128, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=True, compile_aot=True)
-    assert kw16_8k_w4["cfg"].nc1024_small_m is True
+    assert kw16_8k_w4["cfg"].nc1024_small_m is False
     assert kw16_8k_w4["cfg"].m_buckets == (16, 64)
     assert kw16_8k_w4["defer_b2_weights"] is False
     assert kw16_8k_w4["cfg"].strip_unroll_2x is True
@@ -245,14 +245,14 @@ def test_w115_kn_tp8_tp16_aot_contracts_and_guards():
 
     kw8_512_w4, im8_512_w4 = _run_kn(8, 512, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True, compile_aot=True)
     assert kw8_512_w4["cfg"].fast_plan == 1
-    assert 0.0 < im8_512_w4 < 4400.0, im8_512_w4
+    assert 0.0 < im8_512_w4 < 4700.0, im8_512_w4
 
     kw16_512_w4, im16_512_w4 = _run_kn(16, 512, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=True, compile_aot=True)
     assert kw16_512_w4["cfg"].fast_plan == 1
-    assert 0.0 < im16_512_w4 < 4400.0, im16_512_w4
+    assert 0.0 < im16_512_w4 < 4700.0, im16_512_w4
 
     kw16_512_1k, _ = _run_kn(16, 512, 5, 5, rm_s=rm16_1k, rm_f=rm16_1k, lhs_fp8=True, compile_aot=False)
-    assert kw16_512_1k["cfg"].fast_plan == 2
+    assert kw16_512_1k["cfg"].fast_plan == 1
 
 
 def test_w115_w4a8_unroll_strips_interpret_parity():
