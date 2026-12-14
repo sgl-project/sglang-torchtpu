@@ -4283,6 +4283,7 @@ def pallas_sp_kv_local_bf16_rpal(
     rope_mode: str = "interleaved_roll",
     tm: int = 256,
     vmem_limit_mb: int = 60,
+    _allow_pad: bool = True,
 ) -> jax.Array:
     """Local `BF16 × FP8` `K + V` kernel on token owner (`[t_shard, 8192] @ [tp_deg, 8192, 256]`).
 
@@ -4304,6 +4305,35 @@ def pallas_sp_kv_local_bf16_rpal(
     else:
         tm_eff = next(t for t in (256, 128, 64, 32) if t <= tm and t_shard % t == 0)
         eff_rpal_vmem_mb = vmem_limit_mb
+    if (
+        _allow_pad
+        and vmem_limit_mb == 60
+        and tp_deg <= 8
+        and k_dim <= 8192
+        and tm >= 128
+        and tm_eff < 128
+        and t_shard >= 288
+        and t_shard % 64 == 32
+        and cos_shard.shape[0] == t_shard
+        and sin_shard.shape[0] == t_shard
+    ):
+        t_pad = _pad32_chunk(t_shard, (128,))
+        pad_rows = t_pad - t_shard
+        return pallas_sp_kv_local_bf16_rpal(
+            jnp.pad(x_bf16_shard, ((0, pad_rows), (0, 0))),
+            w_kv_3d,
+            w_kv_sc_3d,
+            jnp.pad(cos_shard, ((0, pad_rows), (0, 0))),
+            jnp.pad(sin_shard, ((0, pad_rows), (0, 0))),
+            h_kv_local=h_kv_local,
+            rpa_layout=rpa_layout,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            rope_mode=rope_mode,
+            tm=tm,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )[:, :t_shard]
     inv_k_scale = 1.0 / k_scale
     inv_v_scale = 1.0 / v_scale
     kv_cols = (4, 128) if rpa_layout else (two_kv_size,)
@@ -5689,6 +5719,7 @@ def pallas_sp_kv_local_bf16_fkvq(
     rope_mode: str = "interleaved_roll",
     tm: int = 128,
     vmem_limit_mb: int = 60,
+    _allow_pad: bool = True,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Single-pass local `BF16 × FP8` `KV` (`(tp_deg, t_shard, 1, 4, 128)`) + optional `s8` pre-quantization of `x_bf16_shard`."""
     assert h_kv_local == 2
@@ -5705,6 +5736,46 @@ def pallas_sp_kv_local_bf16_fkvq(
             tm_eff = next(t for t in (256, 128, 64, 32) if t <= tm and t_shard % t == 0)
     else:
         tm_eff = next(t for t in (256, 128, 64, 32) if t <= tm and t_shard % t == 0)
+    if (
+        _allow_pad
+        and vmem_limit_mb == 60
+        and tp_deg <= 8
+        and k_dim <= 8192
+        and tm >= 128
+        and tm_eff < 128
+        and t_shard >= 352
+        and t_shard % 64 == 32
+        and cos_2d.shape[0] == tp_deg * t_shard
+        and sin_2d.shape[0] == tp_deg * t_shard
+    ):
+        t_pad = _pad32_chunk(t_shard, (128,))
+        pad_rows = t_pad - t_shard
+        cos_pad = jnp.pad(
+            cos_2d.reshape(tp_deg, t_shard, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * t_pad, 128)
+        sin_pad = jnp.pad(
+            sin_2d.reshape(tp_deg, t_shard, 128), ((0, 0), (0, pad_rows), (0, 0))
+        ).reshape(tp_deg * t_pad, 128)
+        kv_out, s8_out = pallas_sp_kv_local_bf16_fkvq(
+            jnp.pad(x_bf16_shard, ((0, pad_rows), (0, 0))),
+            w_kv_3d,
+            w_kv_sc_3d,
+            cos_pad,
+            sin_pad,
+            inv_gain_2d,
+            quant_s8=quant_s8,
+            strided_128=strided_128,
+            h_kv_local=h_kv_local,
+            rpa_layout=rpa_layout,
+            tp_axis=tp_axis,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            rope_mode=rope_mode,
+            tm=tm,
+            vmem_limit_mb=vmem_limit_mb,
+            _allow_pad=False,
+        )
+        return kv_out[:, :t_shard], (s8_out[:t_shard] if s8_out is not None else None)
     if vmem_limit_mb == 60 and tp_deg <= 8 and k_dim <= 8192:
         if quant_s8:
             eff_fkvq_vmem_mb = (
