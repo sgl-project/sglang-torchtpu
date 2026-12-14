@@ -16,10 +16,11 @@ from unittest.mock import patch
 import torch
 
 from sglang.srt.environ import envs
+from sglang.srt.managers.req_types import FINISH_LENGTH
 from sglang.srt.managers.schedule_batch import Req
 from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
-from sglang.srt.mem_cache.common import checkpoint_kv_cache
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, release_kv_cache
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
@@ -60,12 +61,13 @@ def _with(**changes) -> DraftKvRetention:
         "window": SERVED.window,
         "page_size": SERVED.page_size,
         "chunk_insert_stride": 16384,
+        "max_chunk_tokens": 4096,
     }
     fields.update(changes)
     return DraftKvRetention(**fields)
 
 
-class TestRetainedRanges(unittest.TestCase):
+class TestRetainedRanges(CustomTestCase):
     def test_chunk_shorter_than_window_keeps_every_row(self):
         self.assertEqual(
             _ranges(_with(), prefix_len=0, extend_len=1000, prefill_end=1000),
@@ -81,13 +83,16 @@ class TestRetainedRanges(unittest.TestCase):
             for start in range(0, end, 4096)
         }
         # 16384 - 2048 - 256: retire_window_rows keeps retained_window_tokens
-        # below the page-floored pre_len.
+        # below the page-floored pre_len. The final chunk (and the window before
+        # it) stay intact so a request finishing right after prefill cannot
+        # publish unwritten SWA pages.
         self.assertEqual(kept[12288], [(14080, 16384)])
-        self.assertEqual(kept[61440], [(63232, 65536)])
+        self.assertEqual(kept[57344], [(59136, 61440)])
+        self.assertEqual(kept[61440], [(61440, 65536)])
         self.assertEqual(kept[16384], [])
         self.assertEqual(kept[8192], [])
         written = sum(hi - lo for ranges in kept.values() for lo, hi in ranges)
-        self.assertEqual(written, 4 * 2304)
+        self.assertEqual(written, 4 * 2304 + 4096)
 
     def test_prompt_end_window_spans_two_chunks(self):
         retention = _with(publishing=CachePublishing.PREFILL_END)
@@ -234,9 +239,13 @@ class _World:
     """A real hybrid-SWA UnifiedRadixCache driven like the scheduler drives
     chunked prefills; tracks which SWA slots hold valid draft KV."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, chunked_prefill_size: int | None = None) -> None:
         set_global_server_args_for_scheduler(
-            ServerArgs(model_path="dummy", page_size=PAGE)
+            ServerArgs(
+                model_path="dummy",
+                page_size=PAGE,
+                chunked_prefill_size=chunked_prefill_size,
+            )
         )
         size = 16384
         self.req_to_token_pool = ReqToTokenPool(
@@ -300,12 +309,15 @@ class _World:
         chunk: int,
         retention: DraftKvRetention,
         mid_prefill: bool,
+        finish_after_prefill: bool = False,
     ) -> Req:
         req = Req(
             rid=f"r{self.rid}",
             origin_input_text="",
             origin_input_ids=array("q", tokens),
-            sampling_params=SamplingParams(temperature=0, max_new_tokens=1 << 20),
+            sampling_params=SamplingParams(
+                temperature=0, max_new_tokens=1 if finish_after_prefill else 1 << 20
+            ),
         )
         self.rid += 1
         self.req_to_token_pool.alloc([req])
@@ -329,7 +341,12 @@ class _World:
                 checkpoint_kv_cache(req, self.cache, mid_prefill=mid_prefill)
                 req.init_next_round_input()
         req.output_ids.append(1)
-        checkpoint_kv_cache(req, self.cache)
+        if finish_after_prefill:
+            req.finished_reason = FINISH_LENGTH(length=1)
+            assert req.finished()
+            release_kv_cache(req, self.cache, checkpoint=True)
+        else:
+            checkpoint_kv_cache(req, self.cache)
         return req
 
     def _extend(
@@ -382,7 +399,7 @@ class TestRetainedSlotsInRadixWorld(CustomTestCase):
         disagg_mode: str = "null",
         publishing: CachePublishing | None = None,
     ) -> _World:
-        world = _World()
+        world = _World(chunked_prefill_size=chunk)
         a = _tokens(0, 1500)
         prompts = [
             a,
@@ -438,8 +455,44 @@ class TestRetainedSlotsInRadixWorld(CustomTestCase):
         )
         self.assertNotEqual(world.live_unwritten(), set())
 
+    def test_finished_after_prefill_leaves_no_unwritten_slots(self):
+        """Requests finishing right after prefill bypass free_out_of_window_slots in
+        release_kv_cache(..., checkpoint=True); every published SWA slot must hold
+        written draft KV across single-chunk and chunked (chunk, stride) configs."""
+        a = _tokens(0, 1500)
+        for chunk, stride in (
+            (2048, 512),
+            (512, 512),
+            (128, 512),
+            (128, 0),
+            (48, 512),
+        ):
+            with self.subTest(chunk=chunk, stride=stride):
+                world = _World(chunked_prefill_size=chunk)
+                with envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.override(stride):
+                    retention = retention_for_cache(
+                        world.cache, draft_window=DRAFT_WINDOW, disagg_mode="null"
+                    )
+                    world.prefill(
+                        a,
+                        chunk=chunk,
+                        retention=retention,
+                        mid_prefill=True,
+                        finish_after_prefill=True,
+                    )
+                    self.assertEqual(world.live_unwritten(), set())
+                    # A follow-up prefix hit must also see zero unwritten live SWA slots.
+                    world.prefill(
+                        a[:512] + _tokens(9, 64),
+                        chunk=chunk,
+                        retention=retention,
+                        mid_prefill=True,
+                        finish_after_prefill=True,
+                    )
+                    self.assertEqual(world.live_unwritten(), set())
 
-class TestRetentionForCache(unittest.TestCase):
+
+class TestRetentionForCache(CustomTestCase):
     def test_cache_kinds(self):
         world = _World()
         retention = retention_for_cache(
@@ -493,7 +546,7 @@ class TestExtendDraftKvWrite(CustomTestCase):
         return worker, writes
 
     def _batch(self, *, prefix_len: int, extend_len: int, prefill_end: int):
-        world = _World()
+        world = _World(chunked_prefill_size=extend_len)
         req = SimpleNamespace(
             full_untruncated_fill_ids=array("q", range(prefill_end)),
             swa_branching_seqlen=None,

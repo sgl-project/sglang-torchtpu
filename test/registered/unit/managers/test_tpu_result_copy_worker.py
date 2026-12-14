@@ -440,3 +440,33 @@ def test_shared_accept_lens_copy_once(monkeypatch):
         worker.close()
     assert copied == ["accept_lens"]
     assert result.block_accept_lens is host_lens
+
+    # Negative branch: distinct tensors are both copied and never aliased.
+    other_lens = torch.full((2,), 3, dtype=torch.int32)
+    host_other = torch.full((2,), 3, dtype=torch.int32)
+    copied.clear()
+
+    def copy_distinct(*args):
+        for name in ("accept_lens", "block_accept_lens"):
+            if getattr(distinct, name) is not None:
+                copied.append(name)
+        distinct.accept_lens = host_lens
+        distinct.block_accept_lens = host_other
+        distinct.copy_done.record()
+
+    distinct = SimpleNamespace(
+        copy_done=Mock(),
+        next_draft_input=None,
+        accept_lens=lens,
+        block_accept_lens=other_lens,
+    )
+    distinct.copy_to_cpu = copy_distinct
+    worker2 = TPUAsyncCopyWorker(copy_draft_tail=False)
+    try:
+        worker2.submit(distinct, return_logprob=False, return_hidden_states=False)
+        distinct.copy_done.submitted.result(timeout=5)
+    finally:
+        worker2.close()
+    assert copied == ["accept_lens", "block_accept_lens"]
+    assert distinct.accept_lens is host_lens
+    assert distinct.block_accept_lens is host_other

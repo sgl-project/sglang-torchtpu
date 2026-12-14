@@ -1943,14 +1943,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
             events.append(name)
             yield
 
-        for pp_size, expected in ((1, ["tp"]), (2, ["pp", "tp"])):
+        for has_pp, expected in ((False, ["tp"]), (True, ["pp", "tp"])):
             events.clear()
             worker = object.__new__(TpuDflashDraftWorker)
+            worker._has_pp = has_pp
             worker.parallel_layout = object()
             with (
-                patch.object(
-                    dw, "get_parallel", return_value=SimpleNamespace(pp_size=pp_size)
-                ),
                 patch.object(dw, "draft_tp_context", side_effect=lambda _: rec("tp")),
                 patch.object(dw, "draft_pp_context", side_effect=lambda: rec("pp")),
             ):
@@ -1999,6 +1997,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
         )
 
     def test_block_worker_advances_rng_step_under_real_draft_token_simulation(self):
+        """Real-draft-token simulation skips verifier.accept; commit must still
+        advance _rng_step so sampled block drafts vary across decode steps."""
         from contextlib import nullcontext
 
         from sglang_tpu.experimental.speculative.spec_types import (
@@ -2007,14 +2007,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
             SpecState,
         )
 
-        # Bug regression: #2840's real-draft-token accept skips verifier.accept,
-        # so TpuBlockSpecWorker must advance _rng_step via select_block_step + commit
-        # to prevent sampled block drafts from repeating rng_step=0 every step.
-        for sim_len, sim_real, expected_step in (
-            (3, True, 1),
-            (0, False, 0),
+        for sim_len, sim_real, use_kv_ring, expected_step in (
+            (3, True, False, 1),
+            (3, True, True, 1),
+            (0, False, False, 0),
         ):
-            with self.subTest(sim_len=sim_len, sim_real=sim_real):
+            with self.subTest(
+                sim_len=sim_len, sim_real=sim_real, use_kv_ring=use_kv_ring
+            ):
                 worker = object.__new__(TpuBlockSpecWorker)
                 worker.num_verify_rows = 4
                 worker._draft_block_width = 4
@@ -2025,7 +2025,7 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 worker._block_draft_worker = SimpleNamespace(
                     full_to_swa=None,
                     swa_ring_pool=None,
-                    kv_ring=None,
+                    kv_ring=object() if use_kv_ring else None,
                     seeds_draft_state=False,
                     draft_context=nullcontext,
                     write_draft_kv=lambda **kw: torch.zeros(1),
@@ -2061,6 +2061,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
                 rows = worker.select_step_rows(bucket, verify_input)
                 # Before commit (during draft), _rng_step stays at 0 so step 0 uses 0.
                 self.assertEqual(int(worker._rng_step.item()), 0)
+                if use_kv_ring:
+                    worker._draft_kv_rows = lambda r, _vi, _sl: r
                 accept = AcceptResult(
                     num_correct_drafts=torch.tensor([2, 0]),
                     bonus_tokens=torch.tensor([6, 0]),

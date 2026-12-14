@@ -302,14 +302,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 req_pool_indices=state.req_pool_indices,
                 commit_lens=accept.accept_lens,
             )
-        # real-draft-token accept skips verifier.accept; advance rng_step from
-        # select_block_step so sampled block drafts vary across decode steps.
-        if (
-            self._simulate_acc_len > 0
-            and self._simulate_real_tokens
-            and self._step_next_rng_step is not None
-        ):
-            self._rng_step = self._step_next_rng_step
+        # real-draft-token accept skips verifier.accept; advance rng_step so
+        # sampled block drafts vary across decode steps (kv_ring falls back to +1).
+        if self._simulate_acc_len > 0 and self._simulate_real_tokens:
+            self._rng_step = (
+                self._step_next_rng_step
+                if self._step_next_rng_step is not None
+                else self._rng_step + 1
+            )
         self._step_next_rng_step = None
         # Verify rows past the new seq_lens become dead target KV; freeing them is the allocator's job.
         next_state = SpecState(
@@ -768,6 +768,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                     seq_lens - padded_h2d(
                         torch.zeros((1,), dtype=torch.int64), padded_bs, self.device
                     )
+                if self._simulate_acc_len > 0 and self._simulate_real_tokens:
+                    (self._rng_step + 1).cpu()
                 return
             maps = self._verify_plan_maps()
             plan_cols = maps * 2 * self.verify_window_rows + 1

@@ -20,6 +20,7 @@ from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
 from sglang.srt.mem_cache.kv.alloc.demand import retained_window_tokens
 from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+from sglang.srt.runtime_context import get_schedule
 from sglang_tpu.experimental import runs_draft_prompt_pass
 
 
@@ -45,6 +46,9 @@ class DraftKvRetention(msgspec.Struct, frozen=True):
     chunk_insert_stride: int = 0
     # A PD prefill checkpoints every chunk (never mid_prefill), whatever the stride.
     publishes_every_chunk: bool = False
+    # Upper bound on one extend chunk (chunked_prefill_size when fixed); None
+    # means one chunk may span the whole prompt.
+    max_chunk_tokens: int | None = None
 
     def window_floor(self, point: int) -> int:
         """Lowest position whose SWA slot survives a publish (or decode) at point.
@@ -108,6 +112,14 @@ def retention_for_cache(
                 window=draft_window,
                 page_size=page_size,
             )
+        schedule = get_schedule()
+        max_chunk = (
+            schedule.chunked_prefill_size
+            if not schedule.enable_dynamic_chunking
+            and schedule.chunked_prefill_size is not None
+            and schedule.chunked_prefill_size > 0
+            else None
+        )
         return DraftKvRetention(
             publishing=(
                 CachePublishing.PREFILL_END
@@ -119,6 +131,7 @@ def retention_for_cache(
             bigram_shift=int(tree_cache.tree_core.is_eagle),
             chunk_insert_stride=envs.SGLANG_OPT_UNIFIED_CACHE_CHUNK_INSERT_STRIDE.get(),
             publishes_every_chunk=disagg_mode == "prefill",
+            max_chunk_tokens=max_chunk,
         )
     # Caches that do not share prefixes only need each request's prefill-end window.
     publishing = (
@@ -191,10 +204,25 @@ def retained_position_ranges(
     start, end = req.prefix_len, req.prefix_len + req.extend_len
     if retention.publishing is CachePublishing.EVERY_ROW or req.keeps_every_row:
         return [(start, end)] if end > start else []
-    ranges = sorted(
+    raw_ranges = [
         (max(start, retention.window_floor(point)), min(end, point))
         for point in retention_points(req, retention)
-    )
+    ]
+    if retention.publishing is CachePublishing.UNIFIED_RADIX and req.publishes:
+        # release_kv_cache(..., checkpoint=True) skips free_out_of_window_slots
+        # when is_finished=True (max_new_tokens=1, first-token EOS/stop, or
+        # Raiden pages_exposed_before_result), publishing every SWA page from
+        # the prior mid-prefill chunk's evicted_seqlen through page_floor(prefill_end).
+        if end >= req.prefill_end:
+            return [(start, end)] if end > start else []
+        max_chunk = retention.max_chunk_tokens
+        finish_floor = (
+            0
+            if max_chunk is None or max_chunk <= 0
+            else retention.window_floor(max(0, req.prefill_end - max_chunk))
+        )
+        raw_ranges.append((max(start, finish_floor), min(end, req.prefill_end)))
+    ranges = sorted(raw_ranges)
     merged: list[tuple[int, int]] = []
     for lo, hi in ranges:
         if hi <= lo:
