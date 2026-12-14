@@ -443,6 +443,10 @@ class TpuEnvs:
     # index keys like the latents (each rank stores the keys of the positions
     # it owns) instead of replicating them on every DCP rank.
     SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(True)
+    # Upstream only shards draft KV for ROCm for unclear reason, so we're
+    # conservative here and introduce an env flag so each model can A/B test
+    # easily. Default enable DCP sharding on draft model (DSA NEXTN).
+    SGLANG_TPU_DCP_SHARD_DRAFT = EnvBool(True)
     # Multiplier applied to max_running_requests * sliding_window when sizing the
     # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
     SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
