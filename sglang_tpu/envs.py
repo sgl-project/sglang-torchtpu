@@ -1626,6 +1626,8 @@ class TpuEnvs:
     # before the call (a separate XLA op per call). Bitwise.
     SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD = EnvBool(False)
     # With it: the most rows per rank the chip pair runs at (a multiple of 16, up
+    # to 144; past 112 the kernel takes a 56 MiB VMEM limit instead of the 48 MiB
+    # decode one: c256 T144). Unset = 64. Bitwise. Startup
     # configuration: programs already compiled keep the cap they were traced with.
     SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS = EnvInt(None)
     # With the chip pair: stream each wo_b window as this many K-row chunks (2, 4

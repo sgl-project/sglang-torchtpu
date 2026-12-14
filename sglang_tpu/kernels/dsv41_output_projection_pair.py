@@ -608,8 +608,23 @@ def token_tiles(total: int) -> tuple[int, int, int]:
 # per call replicated -> split: T48 29.5 -> 18.4, T64 28.9 -> 18.0). Above 64 it
 # still wins, by less (microbenchmark, 4 distinct layers, served fused -> split:
 # T96 28.7 -> 20.5, T112 29.1 -> 22.7), and 112 is the most that fits the 48 MiB
-# decode VMEM limit (T128 needs 48.06 MiB). The caller picks its cap below this.
-PAIR_MAX_ROWS = 112
+# decode VMEM limit (T128 needs 48.06 MiB). Up to 144 rows it takes
+# PAIR_WIDE_VMEM_LIMIT_BYTES instead (the T144 bucket).
+# The caller picks its cap below this (SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS).
+PAIR_MAX_ROWS = 144
+# Rows per core that fit the 48 MiB decode VMEM limit.
+PAIR_DECODE_MAX_ROWS = 112
+PAIR_WIDE_VMEM_LIMIT_BYTES = 56 * 1024**2
+
+
+def pair_vmem_limit(tokens: int) -> int:
+    """The pair kernel's VMEM limit for ``tokens`` rows per core: the decode
+    limit up to PAIR_DECODE_MAX_ROWS (as before), else PAIR_WIDE_VMEM_LIMIT_BYTES."""
+    if tokens <= PAIR_DECODE_MAX_ROWS:
+        return DECODE_VMEM_LIMIT_BYTES
+    return PAIR_WIDE_VMEM_LIMIT_BYTES
+
+
 # wo_b output columns per weight window; a core's 2560 columns are 5 of them.
 PAIR_WINDOW = 512
 # wo_a step (the group's index in this core's half) at which each wo_b window
@@ -874,7 +889,6 @@ def _pair_kernel(
             r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
             block = (block_pairs * mx + p) * MXU_TILE
             scale = sbv[_aligned(col0 + i * window + block, MXU_TILE)][None, :]
-            ob[i, r, pl.ds(block, MXU_TILE)] = ((z * xs[r]) * scale).astype(out.dtype)
 
         rhs_ready = None
         if wb_chunks > 1:
@@ -951,6 +965,7 @@ def fused_output_projection_pair(
     ids: jax.Array,  # [2] i32: the chip-mate's mesh index, this core's half
     rows: int | None = None,  # padded rows when x holds fewer
     wb_chunks: int = 1,  # PAIR_WB_CHUNK_CHOICES; 1 = one copy per window
+    valid: jax.Array | None = None,  # [rows or T] i32: rows with 0 store +0
 ) -> jax.Array:
     """``fused_output_projection(x, ...)``, bit for bit, with the work split
     between this core and its chip-mate, which runs the same call on its own
@@ -973,14 +988,20 @@ def fused_output_projection_pair(
     assert groups > 1
     assert wb_chunks in PAIR_WB_CHUNK_CHOICES and k % (wb_chunks * MXU_TILE) == 0
     hbm = pltpu.HBM
+    masked = valid is not None
     inputs = (x, wa, sa.reshape(1, features), wb, sb)
+    if masked:
+        if valid.shape != (tokens,):
+            raise ValueError(f"row validity {valid.shape} != ({tokens},)")
+        inputs = inputs + (valid.astype(jnp.int32).reshape(tokens, 1),)
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8, dma = jnp.float32, wa.dtype, pltpu.SemaphoreType.DMA
     group_depth = min(GROUP_DEPTH, groups)
+    kernel = _pair_kernel
+    if wb_chunks != 1 or masked:
+        kernel = functools.partial(_pair_kernel, wb_chunks=wb_chunks, masked=masked)
     return pl.pallas_call(
-        _pair_kernel
-        if wb_chunks == 1
-        else functools.partial(_pair_kernel, wb_chunks=wb_chunks),
+        kernel,
         out_shape=jax.ShapeDtypeStruct((tokens, n), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
@@ -1008,12 +1029,15 @@ def fused_output_projection_pair(
                 dma,
                 dma,
                 dma,
-            ),
+            )
+            + ((pltpu.VMEM((rows, 1), jnp.int32), dma, dma) if masked else ()),
             grid=(),
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=PAIR_COLLECTIVE_ID,
-            vmem_limit_bytes=DECODE_VMEM_LIMIT_BYTES,
+            vmem_limit_bytes=pair_vmem_limit(tokens),
         ),
-        name="fused_output_projection_pair",
+        name="fused_output_projection_pair_masked"
+        if masked
+        else "fused_output_projection_pair",
     )(ids.astype(jnp.int32).reshape(2), *inputs)

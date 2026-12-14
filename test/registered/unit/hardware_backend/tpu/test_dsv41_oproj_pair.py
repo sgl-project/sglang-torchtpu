@@ -487,9 +487,13 @@ def test_pair_supported_with_padded_rows():
         assert not kp.is_pair_supported(
             N(shape=(20, 64, 512)), None, None, None, None, rows=16
         )
-        # The kernel's cap: 112 rows (the most that fits the decode VMEM limit).
+        # The kernel's cap: 144 rows; past 112 (the decode VMEM limit's) it takes
+        # the wide limit.
         assert kp.is_pair_supported(x, None, None, None, None, rows=112)
-        assert not kp.is_pair_supported(x, None, None, None, None, rows=128)
+        assert kp.is_pair_supported(x, None, None, None, None, rows=144)
+        assert not kp.is_pair_supported(x, None, None, None, None, rows=160)
+        assert kp.pair_vmem_limit(112) == kp.DECODE_VMEM_LIMIT_BYTES
+        assert kp.pair_vmem_limit(144) == kp.PAIR_WIDE_VMEM_LIMIT_BYTES
         assert not kp.is_pair_supported(x, None, None, None, None, rows=12)  # % 16
         assert not kp.is_pair_supported(
             N(shape=(0, 64, 512)), None, None, None, None, rows=16
