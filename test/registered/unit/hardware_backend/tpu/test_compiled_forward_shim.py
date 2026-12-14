@@ -34,6 +34,7 @@ from sglang_tpu.compilation.bucketer import (
 )
 from sglang_tpu.compilation.compiled_forward_shim import (
     _BS_FIELDS,
+    _NO_STATIC_DEFAULT,
     _PINNED_LOGPROB_FIELDS,
     _TOKEN_FIELDS,
     DEFAULT_TPU_COMPILE_MAX_BS,
@@ -48,6 +49,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
     _restore_fields,
     _restore_forward_batch_inputs,
     _static_default_kwargs,
+    _static_default_positional_args,
     _zero_pad_dim0,
     build_bucketers,
     needs_input_logprob,
@@ -842,6 +844,28 @@ class TestDefaultKwargHelpers(CustomTestCase):
         self.assertFalse(_matches_default(False, 0))
         self.assertFalse(_matches_default(3.0, 3))
 
+    def test_static_default_positional_args_extracts_extra_positional_defaults(self):
+        def forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=None,
+            pp_proxy_tensors=None,
+            count=0,
+            dynamic=torch.zeros(1),
+            *,
+            kw_only=False,
+        ):
+            pass
+
+        compiled = MagicMock()
+        compiled.__signature__ = inspect.signature(forward)
+        self.assertEqual(
+            _static_default_positional_args(compiled),
+            (None, None, 0, _NO_STATIC_DEFAULT),
+        )
+        self.assertEqual(_static_default_positional_args(MagicMock()), ())
+
 
 class TestCompiledForwardShim(CustomTestCase):
     """Adapts compiled forward calls and outputs."""
@@ -1178,6 +1202,55 @@ class TestCompiledForwardShim(CustomTestCase):
         fb = self._forward_batch(_tpu_real_q=4, _tpu_real_b=2)
         shim("ids", "pos", fb, get_embedding=True)
         compiled.assert_called_once_with("ids", "pos", fb, get_embedding=True)
+
+    def test_drops_trailing_positional_defaults_before_compiled_call(self):
+        def forward(
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=None,
+            pp_proxy_tensors=None,
+            count=0,
+        ):
+            pass
+
+        compiled = MagicMock(return_value=SimpleNamespace())
+        compiled.__signature__ = inspect.signature(forward)
+        policy = DecoderTpuCompilePolicy()
+        policy.model_runner = SimpleNamespace(
+            pp_group=SimpleNamespace(is_first_rank=False, is_last_rank=True),
+            token_to_kv_pool=SimpleNamespace(layer_transfer_counter=None),
+        )
+        shim = CompiledForwardShim(compiled, policy=policy)
+        fb = self._forward_batch(_tpu_real_q=4, _tpu_real_b=2)
+
+        # Wrapper passing positional input_embeds=None and kwarg pp_proxy_tensors=None
+        # (matching qwen3_5_text.Qwen3_5ForCausalLM.forward at PP=1).
+        shim("ids", "pos", fb, None, pp_proxy_tensors=None)
+        compiled.assert_called_with("ids", "pos", fb)
+
+        # PP>1: drop trailing positional input_embeds=None while keeping non-default kwarg.
+        from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
+
+        ids = torch.zeros(4, dtype=torch.int64)
+        pos = torch.arange(4, dtype=torch.int64)
+        proxy = PPProxyTensors({"hidden_states": torch.zeros(4, 2)})
+        shim(ids, pos, fb, None, pp_proxy_tensors=proxy)
+        compiled.assert_called_with(ids, pos, fb, pp_proxy_tensors=proxy)
+
+        # Multiple trailing defaults dropped, non-default leading arg preserved.
+        embeds = object()
+        shim("ids", "pos", fb, embeds, None, 0)
+        compiled.assert_called_with("ids", "pos", fb, embeds)
+
+        # Interior default before a non-default positional arg MUST NOT be dropped.
+        sentinel = object()
+        shim("ids", "pos", fb, None, sentinel)
+        compiled.assert_called_with("ids", "pos", fb, None, sentinel)
+
+        # Type-strict: False does not match int default 0.
+        shim("ids", "pos", fb, embeds, None, False)
+        compiled.assert_called_with("ids", "pos", fb, embeds, None, False)
 
     def test_syncs_input_embeds_kwarg_with_padded_forward_batch(self):
         def forward(input_ids, positions, forward_batch, input_embeds=None):
