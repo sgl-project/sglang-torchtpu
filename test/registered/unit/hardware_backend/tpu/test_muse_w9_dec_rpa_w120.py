@@ -392,7 +392,7 @@ class TestMuseDecRpaW120(unittest.TestCase):
             ("tp8_sh128_b256_p544",  False, 256, 544, 128, True,  5450.0),
             ("tp8_sh128_b384_p544",  False, 384, 544, 128, True,  5050.0),
             ("tp8_sh64_b384_p544",   False, 384, 544, 64,  True,  5150.0),
-            ("tp8_bf256_b256_p544",  False, 256, 544, 256, False, 4800.0),
+            ("tp8_bf256_b256_p544",  False, 256, 544, 256, False, 5950.0),
             ("tp8_bf64_b64_p544",    False, 64,  544, 64,  False, 6000.0),
             ("tp16_bf128_b256_p544", True,  256, 544, 128, False, 4800.0),
             ("tp16_bf128_b384_p544", True,  384, 544, 128, False, 4650.0),
