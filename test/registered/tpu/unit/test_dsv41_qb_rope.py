@@ -387,6 +387,13 @@ def test_head_shards_are_not_admitted():
         # SGLANG_TPU_DSV41_DRAFT_QB_ROPE: the DSpark draft forwards (5 / 10 rows).
         (5, False, 137, False),
         (10, True, 7, False),
+        # SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS: the wider draft forwards the chip
+        # pair takes (20 / 40 / 80 rows per rank); the pair equals this per-rank op
+        # bit for bit (test_dsv41_qb_rope_pair_jax.py), and this test compares the
+        # per-rank op with the draft's unfused path under the served torch_tpu compile.
+        (20, True, 137, True),
+        (40, True, 7, False),
+        (80, True, 137, False),
         # SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS: exact rows for ragged counts, incl.
         # a partial tile alone (6), whole + partial (12, 13), and over a block (45).
         (6, False, 137, True),

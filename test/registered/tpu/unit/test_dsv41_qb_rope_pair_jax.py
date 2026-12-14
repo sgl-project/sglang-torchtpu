@@ -1,0 +1,182 @@
+# SPDX-License-Identifier: Apache-2.0
+"""DSV4.1 Q-B chip-pair numerics on TPU (JAX): the pair on the forward's shared
+RoPE rows (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS) equals the pair on positions + table;
+the draft's wide-row pair (SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS) equals the
+JAX on TPU in its own module: test_dsv41_qb_rope.py pins JAX to CPU for its torch-TPU
+tests, so a JAX-on-TPU test there always skips."""
+
+import os
+import sys
+
+from sglang.test.ci.ci_register import register_tpu_ci
+
+register_tpu_ci(
+    est_time=120,
+    suite="stage-a-test-tpu-unit",
+    chips=1,
+    labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],
+)
+
+os.environ.setdefault("JAX_PLATFORMS", "tpu")
+
+import pytest  # noqa: E402
+
+pytest.importorskip("torch_tpu", reason="requires TorchTPU")
+pytest.importorskip("jax")
+
+
+@pytest.mark.parametrize(
+    ("tokens", "fused", "head"),
+    [(6, False, False), (16, False, True), (16, True, False), (48, True, True)],
+)
+def test_pair_from_shared_rope_rows_is_bitwise(tokens, fused, head):
+    """SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the chip pair on the forward's shared
+    rows (make_projection(from_rows=True)) equals the pair on positions + the
+    lane-packed table bit for bit, out-of-range positions included; rows of other
+    positions change it (positive control)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding
+
+    from sglang_tpu.dsv4.rope import cos_sin_rows
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels.chip_pair import pair_ids
+    from sglang_tpu.models.deepseek_v41 import qb_rope_pair as qp
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    if get_pallas_tpu_device_kind() != "TPU7x" or jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU7x JAX backend")
+    if len(jax.devices()) < 2:
+        pytest.skip("requires one chip's two cores")
+    W = 2
+    mesh = Mesh(np.array(jax.devices()[:W]), (qp.AXIS,))
+    rng = np.random.default_rng(tokens)
+    x = jnp.asarray(rng.standard_normal((W * tokens, 1280)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(-400, 400, (1280, 32768)), jnp.float8_e4m3fn)
+    s = jnp.asarray(rng.uniform(1e-4, 1e-2, (32768,)), jnp.float32)
+    ang = rng.uniform(0, 6.28, (4097, 32))
+    plain = np.concatenate([np.cos(ang), np.sin(ang)], 1).astype(np.float32)
+    table = jnp.asarray(np.concatenate([plain, plain[-1:]]).reshape(-1, 128))
+    pos = rng.integers(0, 4097, (W * tokens,))
+    pos[:4] = (-1, 4097, 4096, 0)
+    pos = jnp.asarray(pos, jnp.int32)
+    ids = jnp.asarray([pair_ids(((0, 1),), r) for r in range(W)], jnp.int32).reshape(-1)
+    head_copy = w[:, :4096] if head else None
+    bits = lambda a: np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint16))  # noqa: E731
+    put = lambda a, spec: jax.device_put(a, NamedSharding(mesh, spec))  # noqa: E731
+
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(fused),
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.override(max(16, tokens)),
+    ):
+        today, specs, _ = qp.make_projection(mesh, 1, head, fused=fused)
+        shared, rspecs, _ = qp.make_projection(
+            mesh, 1, head, fused=fused, from_rows=True
+        )
+        common = (
+            put(x, specs[0]),
+            put(jnp.tile(w, (W, 1)), specs[1]),
+            put(jnp.tile(s, W), specs[2]),
+        )
+        extra = (
+            () if head_copy is None else (put(jnp.tile(head_copy, (W, 1)), specs[-1]),)
+        )
+        ref = jax.jit(today)(
+            *common,
+            put(pos, specs[3]),
+            put(jnp.tile(table, (W, 1)), specs[4]),
+            put(ids, specs[5]),
+            *extra,
+        )
+
+        def run(p):
+            return jax.jit(shared)(
+                *common,
+                put(cos_sin_rows(table, p), rspecs[3]),
+                put(ids, rspecs[4]),
+                *extra,
+            )
+
+        out = run(pos)
+        control = run((pos + 1) % 4097)
+    assert (bits(out) == bits(ref)).all()
+    assert not (bits(control) == bits(ref)).all()
+
+
+@pytest.mark.parametrize("tokens", [20, 40, 80])
+def test_draft_wide_rows_pair_matches_per_rank(tokens):
+    """SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS: the fused flat chip pair over one
+    chip's two cores (QB_ROPE_PAIR_FUSED + PAIR_FLAT, PAIR_MAX_ROWS 80) at the draft's
+    20 / 40 / 80 rows per rank equals the per-rank fused op on each core's rows bit
+    for bit (exact rows; 20 rows, not a multiple of 8, through any_rows). The
+    per-rank op equals the draft's unfused wq_b + RoPE bit for bit
+    (test_dsv41_qb_rope.test_qb_rope_matches_channelwise_linear_and_rope). A flipped
+    input bit on one core changes that core's output (positive control)."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, NamedSharding
+
+    from sglang_tpu.dsv4.rope import cos_sin_rows
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels.chip_pair import pair_ids
+    from sglang_tpu.models.deepseek_v41 import qb_rope_pair as qp
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    if get_pallas_tpu_device_kind() != "TPU7x" or jax.default_backend() != "tpu":
+        pytest.skip("requires a TPU7x JAX backend")
+    if len(jax.devices()) < 2:
+        pytest.skip("requires one chip's two cores")
+    W = 2
+    mesh = Mesh(np.array(jax.devices()[:W]), (qp.AXIS,))
+    rng = np.random.default_rng(23 + tokens)
+    x = jnp.asarray(rng.standard_normal((W * tokens, 1280)), jnp.bfloat16)
+    w = jnp.asarray(rng.uniform(-400, 400, (1280, 32768)), jnp.float8_e4m3fn)
+    s = jnp.asarray(rng.uniform(1e-4, 1e-2, (32768,)), jnp.float32)
+    ang = rng.uniform(0, 6.28, (4097, 32))
+    plain = np.concatenate([np.cos(ang), np.sin(ang)], 1).astype(np.float32)
+    table = jnp.asarray(np.concatenate([plain, plain[-1:]]).reshape(-1, 128))
+    pos = jnp.asarray(rng.integers(0, 4097, (W * tokens,)), jnp.int32)
+    ids = jnp.asarray([pair_ids(((0, 1),), r) for r in range(W)], jnp.int32).reshape(-1)
+    bits = lambda a: np.asarray(jax.lax.bitcast_convert_type(a, jnp.uint16))  # noqa: E731
+    put = lambda a, spec: jax.device_put(a, NamedSharding(mesh, spec))  # noqa: E731
+
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.override(80),
+    ):
+        assert qp.padded_rows(tokens) == -(-tokens // 16) * 16
+        project, specs, _ = qp.make_projection(mesh, 1, fused=True, flat=True)
+
+        def pair(xin):
+            return jax.jit(project)(
+                put(xin, specs[0]),
+                put(jnp.tile(w, (W, 1)), specs[1]),
+                put(jnp.tile(s, W), specs[2]),
+                put(pos, specs[3]),
+                put(jnp.tile(table, (W, 1)), specs[4]),
+                put(ids, specs[5]),
+            )
+
+        out = pair(x)
+        out_flipped = pair(x.at[3, 5].set(-x[3, 5] + jnp.bfloat16(1.0)))
+    assert out.shape == (W * tokens, 64, 512)
+    for r in range(W):
+        rows = slice(r * tokens, (r + 1) * tokens)
+        per_rank = qb_rope.fused_qb_rope(
+            x[rows],
+            w,
+            s,
+            cos_sin_rows(table, pos[rows]),
+            exact_rows=True,
+            any_rows=tokens % 8 != 0,
+        )
+        assert (bits(out[rows]) == bits(per_rank)).all(), f"core {r} differs"
+    assert not (bits(out_flipped[:tokens]) == bits(out[:tokens])).all()
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

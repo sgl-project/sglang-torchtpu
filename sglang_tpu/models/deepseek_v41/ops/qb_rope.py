@@ -190,6 +190,7 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
         _log_small_rows(int(x.shape[0]), bool(ok))
     if x.ndim == 2 and x.shape[0] in _MID_ROW_TOKENS:
         _log_mid_rows(int(x.shape[0]), bool(ok))
+    if x.ndim == 2 and is_draft_attention(layer) and x.shape[0] in _draft_row_tokens():
         _log_draft_rows(int(x.shape[0]), bool(ok))
     return ok
 
@@ -213,6 +214,7 @@ _LOGGED_MID_ROWS: set = set()
 
 
 def _log_mid_rows(tokens: int, used: bool) -> None:
+    # Once per traced bucket: whether a 48/144/240/4096-row bucket took the fused path.
     key = (tokens, used)
     if key not in _LOGGED_MID_ROWS:
         _LOGGED_MID_ROWS.add(key)
@@ -227,6 +229,7 @@ _LOGGED_DRAFT_ROWS: set = set()
 
 
 def _log_draft_rows(tokens: int, used: bool) -> None:
+    # Once per traced bucket: whether a draft block forward took the fused path.
     key = (tokens, used)
     if key not in _LOGGED_DRAFT_ROWS:
         _LOGGED_DRAFT_ROWS.add(key)

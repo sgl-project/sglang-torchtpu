@@ -734,6 +734,12 @@ class TpuEnvs:
     # (test_dsv41_qb_rope). Engagement: site=qb_rope_draft_rows (gate) and the pair's
     # own line (the pair ran).
     SGLANG_TPU_DSV41_DRAFT_QB_ROPE = EnvBool(False)
+    # With SGLANG_TPU_DSV41_DRAFT_QB_ROPE and QB_ROPE_PAIR_FUSED: the draft's 20-, 40-
+    # and 80-row block forwards (4 / 8 / 16 requests x the 5-token block per rank)
+    # pair too, through the fused chip pair only, each one at most
+    # QB_ROPE_PAIR_MAX_ROWS (48: 20 / 40; 80: all three). Off: the draft pairs at
+    # 5 / 10 rows.
+    SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS = EnvBool(False)
     # With the fused qb_rope path: keep a load-time copy of each layer's first 4 wq_b
     # head pairs ([1280, 4096] FP8, +0.21 GB per rank) that XLA stages into VMEM
     # ahead of a decode call (<= 64 rows, one tile), so the kernel does not wait on

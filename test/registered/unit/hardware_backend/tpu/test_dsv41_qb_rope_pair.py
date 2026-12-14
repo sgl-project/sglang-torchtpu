@@ -574,6 +574,132 @@ def test_fused_pair_kernel_row_contract():
         rope = jnp.zeros((own, 64), jnp.float32)
         with pytest.raises(ValueError, match="multiple of 16 rows per core up to 112"):
             qb_rope._fused_pair(qr, w, s, rope, (1, 0), own - 1, 512, None)
+
+
+def _wide_envs(*, wide=True, split=True, draft=True, fused=True, max_rows=80):
+    from contextlib import ExitStack
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    stack = ExitStack()
+    for env, value in (
+        (tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS, wide),
+        (tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT, split),
+        (tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE, draft),
+        (tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED, fused),
+        (tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS, max_rows),
+    ):
+        stack.enter_context(env.override(value))
+    return stack
+
+
+def test_draft_wide_rows_gating():
+    """SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS adds each of 20 / 40 / 80 up to
+    PAIR_MAX_ROWS, only with the chip split, the draft pair and the fused pair;
+    otherwise {5, 10}."""
+    base = frozenset({5, 10})
+    assert qb_rope_pair.DRAFT_WIDE_TOKENS == frozenset({20, 40, 80})
+    assert qb_rope_pair.draft_pair_tokens() == base  # defaults
+    for missing in (
+        {"wide": False},
+        {"split": False},
+        {"draft": False},
+        {"fused": False},
+    ):
+        with _wide_envs(**missing):
+            assert qb_rope_pair.draft_pair_tokens() == base, missing
+    for max_rows, extra in (
+        (16, set()),
+        (32, {20}),
+        (48, {20, 40}),
+        (64, {20, 40}),
+        (80, {20, 40, 80}),
+        (112, {20, 40, 80}),
+    ):
+        with _wide_envs(max_rows=max_rows):
+            assert qb_rope_pair.draft_pair_tokens() == base | extra, max_rows
+
+
+def test_draft_wide_rows_padded_rows():
+    """The wide draft forwards exchange at the next multiple of 16 rows per core."""
+    with _wide_envs():
+        assert {t: qb_rope_pair.padded_rows(t) for t in (20, 40, 80)} == {
+            20: 32,
+            40: 48,
+            80: 80,
+        }
+
+
+def test_draft_wide_rows_routing(monkeypatch):
+    """A prepared draft stage pairs at 20 / 40 / 80 rows only with the widening (each
+    up to PAIR_MAX_ROWS); the target layer's routing does not change."""
+    monkeypatch.setattr(qb_rope_pair, "register_op", lambda *a: lambda *ar: "pair")
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda: 8)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    ids = torch.tensor([1, 0], dtype=torch.int32)
+    draft = type("DSparkAttention", (N,), {})()
+    target = type("MQALayer", (N,), {})()
+    for layer in (draft, target):
+        setattr(layer, qb_rope_pair.IDS_ATTR, ids)
+    scale = torch.zeros(32768)
+    rows = (5, 10, 20, 24, 40, 48, 80)
+
+    def route(layer):
+        return {
+            t: qb_rope_pair.maybe_project(
+                layer, torch.zeros(t, 1280), None, scale, None, None, True
+            )
+            for t in rows
+        }
+
+    def paired(*ts):
+        return {t: ("pair" if t in ts else None) for t in rows}
+
+    with _wide_envs(wide=False):
+        assert route(draft) == paired(5, 10)
+        off_target = route(target)
+    with _wide_envs():
+        assert route(draft) == paired(5, 10, 20, 40, 80)
+        assert route(target) == off_target
+    with _wide_envs(max_rows=48):
+        assert route(draft) == paired(5, 10, 20, 40)
+    with _wide_envs(wide=False, max_rows=48):
+        off_target_48 = route(target)
+    with _wide_envs(max_rows=48):
+        assert route(target) == off_target_48
+    # The target pairs by row count alone (up to PAIR_MAX_ROWS), with or without
+    # the widening.
+    assert off_target == paired(5, 10, 20, 24, 40, 48, 80)
+    assert off_target_48 == paired(5, 10, 20, 24, 40, 48)
+
+
+def test_draft_wide_rows_admission():
+    """ops/qb_rope admits 20 / 40 / 80-row draft forwards only on paired layers with
+    the widening (each up to PAIR_MAX_ROWS); never for target layers; flag off keeps
+    the draft set at {5, 10}."""
+    from sglang_tpu.models.deepseek_v41.ops import qb_rope as qb_ops
+
+    assert qb_ops._DRAFT_ROW_TOKENS == frozenset({5, 10})
+
+    def admitted(**kw):
+        return {
+            t
+            for t in (5, 10, 20, 40, 80)
+            if qb_ops._admits_tokens(t, draft=True, paired=kw.get("paired", True))
+        }
+
+    with _wide_envs(wide=False):
+        assert admitted() == {5, 10}
+    with _wide_envs():
+        assert admitted() == {5, 10, 20, 40, 80}
+        assert admitted(paired=False) == set()
+        assert not any(qb_ops._admits_tokens(t) for t in (20, 40, 80))
+    with _wide_envs(max_rows=48):
+        assert admitted() == {5, 10, 20, 40}
+    with _wide_envs(fused=False):
+        assert admitted() == {5, 10}
+
+
 if __name__ == "__main__":
     import sys
 
