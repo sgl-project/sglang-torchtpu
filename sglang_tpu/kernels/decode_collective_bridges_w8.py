@@ -10196,6 +10196,7 @@ def _run_chip_b2_vmem_core(
     force_tp8_during_ici_early: bool = True,
     next_in_fp8_act_scale: float | None = None,
     compact_imem: bool = False,
+    qkv_gate_compact_imem: bool | None = None,
     rope_active=None,
     skip_post_ff: bool = False,
 ) -> None:
@@ -10214,6 +10215,11 @@ def _run_chip_b2_vmem_core(
     rows = (world_size // 2) * r_pair
     qkv_cols = w_qkv_buf.shape[1]
     gate_cols = w_gate_buf.shape[1]
+    _qg_cim = (
+        (compact_imem or r_pair in (64, 128))
+        if qkv_gate_compact_imem is None
+        else bool(qkv_gate_compact_imem)
+    )
 
     me = lax.axis_index("model").astype(jnp.int32)
     if not skip_barrier_signal:
@@ -10433,7 +10439,7 @@ def _run_chip_b2_vmem_core(
                     rem_rows,
                     bm_qkv_b2,
                     lambda r_off: _row_fn(pl.multiple_of(dz_rows + r_off, 16)),
-                    compact_imem=(compact_imem or r_pair in (64, 128)),
+                    compact_imem=_qg_cim,
                     align=16,
                 )
 
@@ -10444,7 +10450,7 @@ def _run_chip_b2_vmem_core(
                 _dma_wait(w_qkv_buf, w_qkv_sem.at[0])
                 if can_ov_gate:
                     _dma_wait(w_gate_buf, w_gate_sem.at[0])
-                _fori_range_step(rows, bm_qkv_b2, _make_d2d2_row(), compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
+                _fori_range_step(rows, bm_qkv_b2, _make_d2d2_row(), compact_imem=_qg_cim, align=16)
 
             dz_cb = None
             d2d2_cb = _during_d2d2_qkv
@@ -10627,7 +10633,7 @@ def _run_chip_b2_vmem_core(
                     qkv_dst[rs, c_sl] = (acc * _col_scale_2d(next_s_qkv_ref, c_sl, cw)).astype(qkv_dst.dtype)
                     cn += cw
 
-        _fori_range_step(rows, bm_trail_b2, _trail_qkv_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
+        _fori_range_step(rows, bm_trail_b2, _trail_qkv_row, compact_imem=_qg_cim, align=16)
     elif use_xk_pair:
         _dma_wait(w_gate_buf, w_gate_sem.at[0])
         if rows <= 64 or (rows == 128 and world_size != 8):
@@ -10734,7 +10740,7 @@ def _run_chip_b2_vmem_core(
             _trail_gate_half(mps_f32, 0)
             _trail_gate_half(ccb_f32, half_gate)
 
-        _fori_range_step(rows, bm_trail_g, _trail_gate_row, compact_imem=(compact_imem or r_pair in (64, 128)), align=16)
+        _fori_range_step(rows, bm_trail_g, _trail_gate_row, compact_imem=_qg_cim, align=16)
     elif use_xk_cache and gate_cols >= 1024 and gate_cols % 128 == 0:
         xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g = _unpack_xk_chunks()
         _dot_with_xk_chunks(xk_chunks_g, n_t3d_g, kt3d_g, k_st3d_g, w_gate_buf, next_s_gate_ref, gate_dst, gate_cols)
