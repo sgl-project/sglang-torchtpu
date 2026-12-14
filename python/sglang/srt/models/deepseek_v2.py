@@ -122,6 +122,7 @@ from sglang.srt.layers.moe.ep_moe.layer import get_moe_impl_class
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.hash_topk import HashTopK
 from sglang.srt.layers.moe.kt_ep_wrapper import KTEPWrapperMethod
+from sglang.srt.layers.moe.summed_forward import get_summed_moe_forward
 from sglang.srt.layers.moe.token_dispatcher.base import (
     BaseDispatcher,
     CombineInput,
@@ -1079,43 +1080,36 @@ class DeepseekV2MoE(nn.Module):
             and get_exec().moe.ep_dispatch_algorithm not in ("fake", "lp")
         )
 
-    # Set by decoder layers that pass `use_tpu_fused_moe_decode()` to their FFN
-    # boundary as `summed_by_compute`. The TPU fused MoE decode kernel
-    # all-reduces in-kernel, so under any other decoder layer the boundary would
-    # sum its output a second time; those layers leave this False.
-    allow_tpu_fused_moe_decode: bool = False
+    # Set by decoder layers that pass `output_summed_by_compute()` to their FFN
+    # boundary as `summed_by_compute`. A registered SummedMoEForward sums the
+    # output over the TP/EP group itself, so under any other decoder layer the
+    # boundary would sum it a second time; those layers leave this False.
+    allow_summed_by_compute: bool = False
 
-    def use_tpu_fused_moe_decode(
+    def output_summed_by_compute(
         self,
         hidden_states: torch.Tensor,
         forward_batch: Optional[ForwardBatch],
         skip_shared_experts: bool = False,
     ) -> bool:
-        """Whether `forward` runs the TPU fused MoE decode kernel, whose output
-        is already summed over the TP/EP group.
+        """Whether `forward` runs the platform's registered SummedMoEForward,
+        whose output is already summed over the TP/EP group.
 
         The single eligibility predicate for that path: `forward` dispatches on
         it, and the decoder layer passes it to the FFN boundary as
         `summed_by_compute`, so the two cannot diverge.
         """
-        if not _is_tpu or skip_shared_experts:
+        summed_forward = get_summed_moe_forward()
+        if summed_forward is None or skip_shared_experts:
             return False
-        from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
-            should_use_fused_moe_decode,
-        )
+        return summed_forward.applies(self, hidden_states, forward_batch)
 
-        return should_use_fused_moe_decode(self, hidden_states, forward_batch)
-
-    def _forward_tpu_fused_moe_decode(
+    def _forward_summed_by_compute(
         self,
         hidden_states: torch.Tensor,
         forward_batch: ForwardBatch,
         gemm_output_zero_allocator: BumpAllocator = None,
     ) -> torch.Tensor:
-        from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
-            apply_fused_moe_decode,
-        )
-
         dispatch_info = (
             ExpertLocationDispatchInfo.init_new(layer_id=self.layer_id)
             if get_exec().moe.enable_eplb and not self.is_nextn
@@ -1128,7 +1122,7 @@ class DeepseekV2MoE(nn.Module):
             num_token_non_padded=forward_batch.moe_num_token_non_padded(),
             expert_location_dispatch_info=dispatch_info,
         )
-        return apply_fused_moe_decode(self, hidden_states, topk_output)
+        return get_summed_moe_forward().forward(self, hidden_states, topk_output)
 
     def forward(
         self,
@@ -1146,10 +1140,10 @@ class DeepseekV2MoE(nn.Module):
         the V2/V3 layer-boundary handoff. ``leave_output_sum`` returns those
         pieces with the selected finalize kernel, for
         a boundary that owns reduction and the replicated shared add."""
-        if self.use_tpu_fused_moe_decode(
+        if self.output_summed_by_compute(
             hidden_states, forward_batch, skip_shared_experts
         ):
-            return self._forward_tpu_fused_moe_decode(
+            return self._forward_summed_by_compute(
                 hidden_states, forward_batch, gemm_output_zero_allocator
             )
 
@@ -2847,8 +2841,8 @@ class DeepseekV2DecoderLayer(nn.Module):
                 is_nextn=is_nextn,
                 reduce_results=False,
             )
-            # forward() passes use_tpu_fused_moe_decode() as summed_by_compute.
-            self.mlp.allow_tpu_fused_moe_decode = True
+            # forward() passes output_summed_by_compute() as summed_by_compute.
+            self.mlp.allow_summed_by_compute = True
         else:
             mlp_parallel_group = "replicated" if is_dense_ffn_fully_dp() else "tp"
             self.mlp = DeepseekV2MLP(
@@ -3059,10 +3053,10 @@ class DeepseekV2DecoderLayer(nn.Module):
         else:
             _mlp_ctx = nullcontext()
 
-        # The TPU fused MoE decode kernel returns an already-summed output.
+        # A registered SummedMoEForward returns an already-summed output.
         summed_by_compute = isinstance(
             self.mlp, DeepseekV2MoE
-        ) and self.mlp.use_tpu_fused_moe_decode(hidden_states, forward_batch)
+        ) and self.mlp.output_summed_by_compute(hidden_states, forward_batch)
 
         with (
             self.ffn_boundary.exit(
