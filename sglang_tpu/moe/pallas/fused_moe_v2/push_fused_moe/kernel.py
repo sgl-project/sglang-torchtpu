@@ -3716,3 +3716,233 @@ def ladder_with_small_rung(tile_m, override=0):
     if 0 < small < ladder[0] and small % ROWBLK == 0:
         return (small,) + ladder
     return ladder
+
+
+# SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM: the decode buckets the staging combine
+# serves (the served receive buffer is
+# align_up(t * topk + (ROWBLK - 1) * e_total, ROWBLK) rows).
+DECODE_VMEM_TOKENS = (48, 64)
+# SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD: the buckets the fused-fold staging
+# combine serves (t 96), rounded as the served (torch_tpu) program rounds the XLA
+# epilogue + _fold: no excess precision, every bf16 cast kept.
+DECODE_VMEM_FOLD_TOKENS = (96,)
+_DECODE_VMEM_CACHE = {}
+_DECODE_VMEM_LOCK = threading.Lock()
+
+
+# VMEM the staging combine may claim (of the core's 64 MiB): above it the step
+# keeps the one-pass combine.
+DECODE_VMEM_MAX_BYTES = 40 << 20
+
+
+def decode_vmem_bytes(
+    *,
+    t_local,
+    recv_rows,
+    lane_blocks,
+    sublanes,
+    mirror_lanes,
+    wire_dtype,
+    out_dtype,
+    fold=False,
+):
+    """The staging combine's VMEM limit, a conservative bound: its three buffers
+    with the lane-block axis padded to the dtype's (32 / itemsize, 128) tile and
+    the f32 mirror in (8, 128) tiles, plus 4 MiB of compiler scratch. Mosaic
+    may lay a lane-block count that the large tile does not divide (40) out in
+    compact (8, 128) tiles, which needs less, so the bound only ever rejects in
+    excess."""
+
+    def up(x, m):
+        return -(-x // m) * m
+
+    def rows_bytes(rows, dtype):
+        item = jnp.dtype(dtype).itemsize
+        return rows * up(lane_blocks, 32 // item) * HIDDEN_LANE_BLOCK * item
+
+    # fold: the addend and the keep mask in VMEM too.
+    extra = rows_bytes(t_local, out_dtype) + t_local * 128 * 4 if fold else 0
+    return (
+        rows_bytes(recv_rows, wire_dtype)
+        + up(sublanes, 8) * up(mirror_lanes, 128) * 4
+        + 2 * rows_bytes(t_local, out_dtype)
+        + extra
+        + (4 << 20)
+    )
+
+
+def _build_combine_decode_vmem_kernel(
+    *,
+    t_local,
+    topk,
+    mirror_lanes,
+    lane_blocks,
+    wire_dtype,
+    out_dtype,
+    fold=False,
+    interpret=False,
+):
+    """The one-pass decode combine's result with the arrivals staged whole:
+    out[i] = sum over k, in k order, of f32(arrivals[rows[i, k]]) *
+    (scales[scl[i, k]] * w[i, k]), one cast to out_dtype.
+
+    One DMA brings the whole receive buffer into VMEM and another the scale
+    mirror; each (token, k) is then a leading-axis VMEM row load instead of a
+    row DMA. The coefficient is the one-pass kernel's: the mirror element is
+    picked from its VMEM row by an int32 bit select (one value plus exact zeros,
+    so NaN payloads, -0.0 and denormals come back intact), times the router
+    weight in f32. Same operands and result as build_combine_decode_kernel.
+
+    ``fold`` (SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD): also takes (keep
+    [t_local] bool, addend [t_local, hidden], scale) and returns _fold's result as
+    the served program computes it: torch_tpu compiles without excess precision,
+    so every bf16 cast of the XLA epilogue + _fold is kept: the k-ordered sum
+    rounded to out_dtype, zeroed where not keep, times the out_dtype-rounded
+    scale rounded to out_dtype, plus the addend, rounded."""
+    hl = HIDDEN_LANE_BLOCK
+    hidden = lane_blocks * hl
+    gt = COMBINE_GROUP
+    shift = mirror_lanes.bit_length() - 1
+    if (1 << shift) != mirror_lanes:
+        raise ValueError(
+            f"decode VMEM combine: mirror lanes {mirror_lanes} not a power of two"
+        )
+    if t_local % gt:
+        raise ValueError(
+            f"decode VMEM combine: t_local {t_local} not a multiple of {gt}"
+        )
+
+    tile_dtype = out_dtype
+
+    def kernel(*refs):
+        if fold:
+            (pos_sm, scl_sm, w_sm, s_sm, arr_hbm, mir_hbm, keep_ref, add_ref) = refs[:8]
+            out_ref, arr_vm, mir_vm, tile_vm, sem = refs[8:]
+        else:
+            pos_sm, scl_sm, w_sm, arr_hbm, mir_hbm = refs[:5]
+            out_ref, arr_vm, mir_vm, tile_vm, sem = refs[5:]
+        arrivals = pltpu.make_async_copy(arr_hbm, arr_vm, sem.at[0])
+        mirror = pltpu.make_async_copy(mir_hbm, mir_vm, sem.at[1])
+        arrivals.start()
+        mirror.start()
+        mirror.wait()
+        arrivals.wait()
+        lane = lax.broadcasted_iota(jnp.int32, (1, mirror_lanes), 1)
+
+        def token(i, carry):
+            acc = None
+            for k in range(topk):
+                j = i * topk + k
+                s = scl_sm[j]
+                row = mir_vm[pl.ds(s >> shift, 1), :]
+                bits = lax.bitcast_convert_type(row, jnp.int32)
+                word = jnp.sum(jnp.where(lane == (s & (mirror_lanes - 1)), bits, 0))
+                coef = lax.bitcast_convert_type(word, jnp.float32) * w_sm[j]
+                term = arr_vm[pos_sm[j]].astype(jnp.float32) * coef
+                acc = term if acc is None else acc + term
+            tile_vm[i] = acc.astype(tile_dtype)
+            return carry
+
+        # Tokens are independent: unrolled, the scheduler keeps several tokens'
+        # row loads and converts in flight.
+        lax.fori_loop(0, t_local, token, jnp.int32(0), unroll=16)
+        for g in range(t_local // gt):
+            rows_g = tile_vm[pl.ds(g * gt, gt)].reshape(gt, hidden)
+            if fold:
+                kept = jnp.where(
+                    keep_ref[pl.ds(g * gt, gt), 0:1] != 0,
+                    rows_g,
+                    jnp.zeros_like(rows_g),
+                )
+                # The rounded sum times the rounded scale, rounded (a bf16 multiply).
+                product = (kept.astype(jnp.float32) * s_sm[0]).astype(out_dtype)
+                product = product.astype(jnp.float32)
+                addend = add_ref[pl.ds(g * gt, gt), :].astype(jnp.float32)
+                rows_g = (addend + product).astype(out_dtype)
+            out_ref[pl.ds(g * gt, gt)] = rows_g
+
+    @jax.jit
+    def pinned_call(
+        arrivals,
+        arrival_scales,
+        scl,
+        topk_weights,
+        rows,
+        keep=None,
+        addend=None,
+        scale=None,
+    ):
+        # The HBM pins are only for the pallas_call to read: inside this jit an
+        # eager shard_map never hands them to other primitives (as the one-pass
+        # combine's pinned_call). The pallas_call is built at trace time, once
+        # per (receive rows, mirror rows), which jit caches.
+        recv_rows = arrivals.shape[0]
+        sublanes = arrival_scales.shape[0]
+        fn = pl.pallas_call(
+            kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=4 if fold else 3,
+                in_specs=[
+                    pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                    pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM),
+                ]
+                + [pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)]
+                * (2 if fold else 0),
+                out_specs=pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM),
+                scratch_shapes=(
+                    pltpu.VMEM((recv_rows, lane_blocks, hl), wire_dtype),
+                    pltpu.VMEM((sublanes, mirror_lanes), jnp.float32),
+                    pltpu.VMEM((t_local, lane_blocks, hl), tile_dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ),
+                grid=(),
+            ),
+            out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
+            compiler_params=pltpu.CompilerParams(
+                vmem_limit_bytes=decode_vmem_bytes(
+                    t_local=t_local,
+                    recv_rows=recv_rows,
+                    lane_blocks=lane_blocks,
+                    sublanes=sublanes,
+                    mirror_lanes=mirror_lanes,
+                    wire_dtype=wire_dtype,
+                    out_dtype=out_dtype,
+                    fold=fold,
+                ),
+                disable_bounds_checks=True,
+            ),
+            interpret=pltpu.InterpretParams() if interpret else False,
+            name=f"moe_combine_decode_vmem{'_fold' if fold else ''}_t{t_local}_k{topk}",
+        )
+        hbm = (
+            (lambda a: a)
+            if interpret
+            else (lambda a: pltpu.with_memory_space_constraint(a, pltpu.HBM))
+        )
+        scalars = (
+            rows.astype(jnp.int32).reshape(-1),
+            scl.astype(jnp.int32).reshape(-1),
+            topk_weights.astype(jnp.float32).reshape(-1),
+        )
+        tables = (hbm(arrivals), hbm(arrival_scales.astype(jnp.float32)))
+        if not fold:
+            return fn(*scalars, *tables)
+        # fold_scaled_add's scale, rounded to out_dtype as it applies it.
+        s = jnp.asarray(scale, out_dtype).astype(jnp.float32).reshape(1)
+        mask = jnp.broadcast_to(keep.astype(jnp.int32)[:, None], (t_local, 128))
+        return fn(*scalars, s, *tables, mask, addend.astype(out_dtype))
+
+    return pinned_call
+
+
+def build_combine_decode_vmem_kernel(**kwargs):
+    """Memoizing front door for _build_combine_decode_vmem_kernel."""
+    key = tuple(sorted((k, str(v)) for k, v in kwargs.items()))
+    fn = _DECODE_VMEM_CACHE.get(key)
+    if fn is None:
+        with _DECODE_VMEM_LOCK:
+            fn = _DECODE_VMEM_CACHE.get(key)
+            if fn is None:
+                fn = _build_combine_decode_vmem_kernel(**kwargs)
+                _DECODE_VMEM_CACHE[key] = fn
+    return fn

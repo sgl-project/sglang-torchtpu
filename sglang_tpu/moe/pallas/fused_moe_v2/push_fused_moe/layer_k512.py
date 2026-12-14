@@ -88,13 +88,17 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.host import (
     run_tables,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+    DECODE_VMEM_MAX_BYTES,
+    DECODE_VMEM_TOKENS,
     SMALL_RUNG_UNIT,
     build_combine_decode_chunked_kernel,
     build_combine_decode_kernel,
+    build_combine_decode_vmem_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
     decode_chunk_tokens,
     decode_combine_applies,
+    decode_vmem_bytes,
     fold_scaled_add,
     fs_combine_chunk,
     ladder_with_small_rung,
@@ -355,6 +359,34 @@ def w1_trim_columns(weight_format, inter, logical_intermediate_size) -> int:
     return int(logical_intermediate_size)
 
 
+def decode_vmem_applies(t_local: int, arrivals, arrival_scales, out_dtype) -> bool:
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM serves this decode step: env on, a
+    bucket in kernel.DECODE_VMEM_TOKENS, the served 128-lane mirror row, and the
+    staged buffers within DECODE_VMEM_MAX_BYTES. Logged once per t_local."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM.get():
+        return False
+    recv_rows, lane_blocks, _ = arrivals.shape
+    sublanes, mirror_lanes = arrival_scales.shape
+    used = (
+        t_local in DECODE_VMEM_TOKENS
+        and mirror_lanes == HIDDEN_LANE_BLOCK
+        and decode_vmem_bytes(
+            t_local=t_local,
+            recv_rows=recv_rows,
+            lane_blocks=lane_blocks,
+            sublanes=sublanes,
+            mirror_lanes=mirror_lanes,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+        )
+        <= DECODE_VMEM_MAX_BYTES
+    )
+    _log_path(t_local, "decode_combine_vmem", used)
+    return used
+
+
 def decode_chunked_min_rows() -> int:
     """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS: the fewest rows a
     shard for which the chunked combine is used (default 128)."""
@@ -426,6 +458,19 @@ def _combine_arrivals_fs(
             **trims,
         )
         operands = (arrivals, arrival_scales, scl, topk_weights, rows)
+        if not trims and decode_vmem_applies(
+            t_local, arrivals, arrival_scales, out_dtype
+        ):
+            # SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM: the same result, rows read
+            # from the receive buffer staged whole in VMEM.
+            combine = build_combine_decode_vmem_kernel(
+                t_local=t_local,
+                topk=topk,
+                mirror_lanes=tile_m,
+                lane_blocks=lane_blocks,
+                wire_dtype=arrivals.dtype,
+                out_dtype=out_dtype,
+            )
         if not trims:
             combined = combine(*operands)
             return combined if fold is None else _fold(combined, *fold)

@@ -752,6 +752,26 @@ def test_decode_combine_matches_xla_epilogue(t_local, topk):
     _assert_combine_matches_xla(args, weights)
 
 
+@pytest.mark.parametrize("t_local,topk", [(48, 6), (64, 6), (48, 3)])
+def test_decode_vmem_combine_matches_xla_epilogue(t_local, topk):
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM: at the decode buckets it serves the
+    receive buffer is staged whole in VMEM; it gives v2's XLA epilogue bit for
+    bit (the one-pass kernel's result), unwritten (NaN) mirror entries, repeated
+    arrival rows and the served receive-buffer size included."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        DECODE_VMEM_TOKENS,
+    )
+
+    assert t_local in DECODE_VMEM_TOKENS
+    recv_rows = -(-(t_local * topk + 384) // 2) * 2
+    args, weights = _combine_case(
+        t_local, topk, recv_rows, 40, 773, 128, t_local * 10 + topk + 1
+    )
+    with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM.override(True):
+        _assert_combine_matches_xla(args, weights)
+
+
 @pytest.mark.parametrize(
     "t_local,topk", [(96, 6), (80, 6), (128, 6), (144, 6), (240, 6), (96, 3)]
 )
@@ -1035,6 +1055,66 @@ def test_decode_trims_layer_is_bit_exact(shape):
     want, got = outs
     assert np.isfinite(got.astype(np.float32)).all()
     np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+@pytest.mark.parametrize("rows", [48, 64])
+def test_decode_vmem_layer_is_bit_exact_as_served(rows):
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM in its served context: the served
+    push layer at t_local 48 / 64 (48 local experts, a shared expert), compiled
+    as the server compiles (_AS_SERVED: no excess precision). Env on vs off:
+    the layer output bitwise, and the VMEM staging combine engaged (spy).
+    Negative control: one flipped input bit changes the output."""
+    from unittest import mock
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512
+
+    g_local, topk = 48, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 311, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 312, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    common = _served_push_common(
+        mesh,
+        topk,
+        routed_scaling_factor=1.5,
+        shared_expert=_shared_expert_weights(mesh, 313),
+        shared_output_scale=1.0,
+        split_exchange=True,
+        early_scale_scatter=2,
+        onehot_scale_slab=True,
+        pair_kernel=True,
+        decode_skip_rows=(16, 32),
+    )
+    built = []
+    real = layer_k512.build_combine_decode_vmem_kernel
+
+    def spy(**kw):
+        built.append(kw.get("fold", False))
+        return real(**kw)
+
+    def run(env, x_in):
+        with (
+            tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM.override(env),
+            mock.patch.object(layer_k512, "build_combine_decode_vmem_kernel", spy),
+        ):
+            fn = jax.jit(
+                lambda *a: fused_ep_moe_push(
+                    a[0], *a[2], a[1], decode_trims=True, **common
+                ),
+                compiler_options=_AS_SERVED,
+            )
+            return np.asarray(fn(x_in, gating, weights)).view(np.uint16)
+
+    want = run(False, x)
+    assert False not in built
+    got = run(True, x)
+    assert False in built, f"the VMEM staging combine did not engage at t_local {rows}"
+    np.testing.assert_array_equal(got, want)
+    flipped = x.at[0, 0].set(x[0, 0] + jnp.asarray(1.0, x.dtype))
+    assert not np.array_equal(run(True, flipped), got)
 
 
 # --------------------------------------------------------------------------- #

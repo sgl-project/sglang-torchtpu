@@ -1470,6 +1470,11 @@ class TpuEnvs:
     # take the chunked combine (TPU microbenchmark: slower than the XLA epilogue at 96 rows,
     # faster at 128 and 240).
     SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS = EnvInt(128)
+    # Push fused EP MoE (K512): at the decode buckets kernel.DECODE_VMEM_TOKENS (48, 64),
+    # without the unrouted-row skip, the one-pass decode combine stages the whole
+    # receive buffer and the scale mirror in VMEM and reads rows from there. Same
+    # coefficient and k-ordered sum, bit for bit.
+    SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM = EnvBool(False)
     # SparseCore ragged_gather_reduce (the TP fused_moe_op combine, e.g. the DSpark
     # draft MoE): inputs with size(x)*bytes*2 below this many bytes take the
     # TensorCore XLA fallback, the rest the SparseCore kernel. Unset keeps the
