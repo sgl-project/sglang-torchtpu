@@ -74,8 +74,6 @@
     "python/sglang/srt/managers/mm_schedule.py": 1,
     "python/sglang/srt/managers/mm_utils.py": 1,
     "python/sglang/srt/managers/scheduler_components/profiler_manager.py": 2,
-    "python/sglang/srt/mem_cache/registry.py": 1,
-    "python/sglang/srt/model_executor/pool_configurator.py": 3,
     "python/sglang/srt/model_loader/loader.py": 2,
     "python/sglang/srt/model_loader/weight_utils.py": 2,
     "python/sglang/srt/models/deepseek_v2.py": 2,
