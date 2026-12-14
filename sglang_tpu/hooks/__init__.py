@@ -45,6 +45,7 @@ from sglang_tpu.hooks.dsv4 import hook_specs as dsv4_hooks
 from sglang_tpu.hooks.dsv4 import (
     register_tpu_dsv4_resolution_hooks,
 )
+from sglang_tpu.hooks.early_admit import hook_specs as early_admit_hooks
 from sglang_tpu.hooks.encoder import (
     bootstrap_encoder_worker,
     encode_indices_within_patch_budget,
@@ -587,6 +588,8 @@ HOOKS.extend(lean_forward_isolation_hooks())
 # Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
 HOOKS.extend(pysample_hooks())
 HOOKS.extend(engram_split_guard_hooks())
+# wait (opt-in SGLANG_TPU_EARLY_ADMIT_PREMATCH, needs the held matches).
+HOOKS.extend(early_admit_hooks())
 
 _registered = False
 

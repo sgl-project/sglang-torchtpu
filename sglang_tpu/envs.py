@@ -780,6 +780,18 @@ class TpuEnvs:
     # Exact. Needs an extension with touch_match_path (else inactive, logged).
     SGLANG_TPU_CALC_PRIORITY_HELD_MATCH = EnvBool(False)
     # Early admission (sglang_tpu/early_admit.py): in the scheduler's
+    # idle result wait after a launch, take the radix walks the next prefill pass
+    # will need (calc_priority's and the admission loop's) through the held
+    # matches above, so the pass reuses them. Needs the held matches; the pass's
+    # decisions are unchanged (exact). Default off.
+    SGLANG_TPU_EARLY_ADMIT_PREMATCH = EnvBool(False)
+    # Prime only when the prefill-decode countdown is below this many rounds
+    # (the next prefill pass is that close); 0 primes every round.
+    SGLANG_TPU_EARLY_ADMIT_SLOTS = EnvInt(3)
+    # Time budget of a priming slot: stop before a walk that would likely end past
+    # this fraction of the recent slot lengths' q25 (0 = stop only when the result is
+    # ready).
+    SGLANG_TPU_EARLY_ADMIT_BUDGET_FRAC = EnvFloat(0.75)
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)
