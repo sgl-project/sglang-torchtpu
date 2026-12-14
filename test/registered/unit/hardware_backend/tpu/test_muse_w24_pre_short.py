@@ -9163,6 +9163,223 @@ class TestMuseW24PreShort(unittest.TestCase):
         finally:
             pl.pallas_call = orig_pc
 
+    def test_w53_a1_w26_remote_pad_aot_and_interpret(self):
+        """Verify w26 mode='remote' outs=None padding for chunk_1way, qg_1way_fkv, qg_1way_fkv_zc + guards (0-ULP)."""
+        from unittest import mock
+
+        import jax
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sh16_rep = NamedSharding(mesh16, P())
+            c1w_aot = (
+                (704, False, "pallas_a1_1way_remote_off0_h768_tm"),
+                (1088, False, "pallas_a1_1way_remote_off0_h1152_tm"),
+                (1472, False, "pallas_a1_1way_remote_off0_h1536_tm"),
+                (3008, False, "pallas_a1_1way_remote_off0_h3072_tm"),
+                (576, False, "pallas_a1_1way_remote_off576_h576_tm"),
+                (960, False, "pallas_a1_1way_remote_off960_h960_tm"),
+                (2112, False, "pallas_a1_1way_remote_off2112_h2112_tm"),
+                (1088, True, "pallas_a1_1way_remote_off1088_h1088_tm"),
+            )
+            for h_sub, use_outs, exp_tag in c1w_aot:
+                with self.subTest(w26_c1w_rem=(h_sub, use_outs)):
+                    def _call(x, w, ws, cs, sn, *o, _h=h_sub, _uo=use_outs):
+                        return kernel_a1.pallas_a1_chunk_1way(
+                            x, w, ws, cs, sn, o if _uo else None,
+                            t_shard=2 * _h, row_off=_h, h_q_local=8, h_kv_local=1,
+                            rpa_layout=True, mode="remote",
+                        )
+                    in_s = (
+                        jax.ShapeDtypeStruct((16, h_sub, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((8192, 1152), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((1, 1152), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                    )
+                    if use_outs:
+                        in_s = in_s + (
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 4, 2, 128), jnp.bfloat16, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 512), jnp.bfloat16, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 4, 128), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        )
+                    low = jax.jit(
+                        jax.shard_map(
+                            _call, mesh=mesh16, in_specs=(P(),) * len(in_s), out_specs=(P(),) * 3, check_vma=False,
+                        )
+                    ).trace(*in_s).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_tag, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            qg_aot = (
+                (704, False, "pallas_a1_fp8_remote_off0_h768_tm", "pallas_a1_zc_fp8_remote_off0_h768_tm"),
+                (1472, False, "pallas_a1_fp8_remote_off0_h1536_tm", "pallas_a1_zc_fp8_remote_off0_h1536_tm"),
+                (3008, False, "pallas_a1_fp8_remote_off0_h3072_tm", "pallas_a1_zc_fp8_remote_off0_h3072_tm"),
+                (576, False, "pallas_a1_fp8_remote_off576_h576_tm", "pallas_a1_zc_fp8_remote_off576_h576_tm"),
+                (960, False, "pallas_a1_fp8_remote_off960_h960_tm", "pallas_a1_zc_fp8_remote_off960_h960_tm"),
+                (2112, False, "pallas_a1_fp8_remote_off2112_h2112_tm", "pallas_a1_zc_fp8_remote_off2112_h2112_tm"),
+                (1472, True, "pallas_a1_s8row_remote_off1472_h1472_tm", "pallas_a1_zc_s8str128_remote_off1472_h1472_tm"),
+            )
+            for h_sub, is_s8, exp_qgf, exp_qgz in qg_aot:
+                in_c = 8320 if is_s8 else 8192
+                x_dt = jnp.int8 if is_s8 else jnp.float8_e4m3fn
+                with self.subTest(w26_qg_rem=(h_sub, is_s8)):
+                    low_f = jax.jit(
+                        jax.shard_map(
+                            lambda x, w, ws, cs, sn, _h=h_sub, _s=is_s8: kernel_a1.pallas_a1_qg_1way_fkv(
+                                x, None, w, ws, cs, sn, None, s8_packed=_s,
+                                t_shard=2 * _h, row_off=_h, h_q_local=8, rpa_layout=True, mode="remote",
+                            )[0],
+                            mesh=mesh16, in_specs=(P(),) * 5, out_specs=(P(),) * 2, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((16, h_sub, in_c), x_dt, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((8192, 1024), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((1, 1024), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_qgf, low_f.as_text("stablehlo"))
+                    self.assertGreater(low_f.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+                    low_z = jax.jit(
+                        jax.shard_map(
+                            lambda x, w, ws, cs, sn, _h=h_sub, _s=is_s8: kernel_a1.pallas_a1_qg_1way_fkv_zc(
+                                x, None, w, ws, cs, sn, None, s8_packed=_s, tp_deg=16,
+                                t_shard=_h, row_off=0, h_q_local=8, rpa_layout=True, mode="remote",
+                            )[0],
+                            mesh=mesh16, in_specs=(P(),) * 5, out_specs=(P(),) * 2, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((16 * h_sub, in_c), x_dt, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((8192, 1024), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((1, 1024), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_qgz.replace(f"_off{h_sub}_", "_off0_"), low_z.as_text("stablehlo"))
+                    self.assertGreater(low_z.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            low_z2x = jax.jit(
+                jax.shard_map(
+                    lambda x, w, ws, cs, sn: kernel_a1.pallas_a1_qg_1way_fkv_zc(
+                        x, None, w, ws, cs, sn, None, s8_packed=False, tp_deg=16,
+                        t_shard=2 * 704, row_off=704, h_q_local=8, rpa_layout=True, mode="remote",
+                    )[0],
+                    mesh=mesh16, in_specs=(P(),) * 5, out_specs=(P(),) * 2, check_vma=False,
+                )
+            ).trace(
+                jax.ShapeDtypeStruct((16 * 704, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                jax.ShapeDtypeStruct((8192, 1024), jnp.float8_e4m3fn, sharding=sh16_rep),
+                jax.ShapeDtypeStruct((1, 1024), jnp.float32, sharding=sh16_rep),
+                jax.ShapeDtypeStruct((16 * 2 * 704, 128), jnp.float32, sharding=sh16_rep),
+                jax.ShapeDtypeStruct((16 * 2 * 704, 128), jnp.float32, sharding=sh16_rep),
+            ).lower(lowering_platforms=("tpu",))
+            self.assertIn("pallas_a1_zc_fp8_remote_off704_h704_tm", low_z2x.as_text("stablehlo"))
+
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 2)
+        orig_pc = pl.pallas_call
+        interp_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20265301)
+        try:
+            with mock.patch(
+                "jax.experimental.pallas.tpu.roll",
+                side_effect=lambda a, shift, axis: jnp.roll(a, shift=shift, axis=axis),
+            ):
+                pl.pallas_call = lambda *a, **kw: orig_pc(*a, **{**kw, "interpret": interp_race})
+                tp, k_dim, h_q, h_kv, h_sub = 2, 128, 2, 2, 704
+                mesh_cpu = Mesh(np.array(devs[:tp]), ("model",))
+                sh_cpu_rep = NamedSharding(mesh_cpu, P())
+                q_size = h_q * 64
+                n_full, n_qg = 2 * q_size + 256, 2 * q_size
+                x3 = jax.device_put(jnp.asarray((rng.standard_normal((tp, h_sub, k_dim)) * 0.45).astype(np.float32), dtype=jnp.float8_e4m3fn), sh_cpu_rep)
+                w_full = jax.device_put(jnp.asarray((rng.standard_normal((k_dim, n_full)) * 0.08).astype(np.float32), dtype=jnp.float8_e4m3fn), sh_cpu_rep)
+                ws_full = jax.device_put(jnp.asarray(rng.uniform(0.02, 0.08, (1, n_full)).astype(np.float32)), sh_cpu_rep)
+                w_qg, ws_qg = jax.device_put(w_full[:, :n_qg], sh_cpu_rep), jax.device_put(ws_full[:, :n_qg], sh_cpu_rep)
+                for two_x in (True, False):
+                    t_sh = 2 * h_sub if two_x else h_sub
+                    r_off = h_sub if two_x else 0
+                    ang = rng.uniform(0.0, 3.14159, (tp, t_sh, 128)).astype(np.float32)
+                    c3, s3 = jax.device_put(jnp.cos(ang), sh_cpu_rep), jax.device_put(jnp.sin(ang), sh_cpu_rep)
+
+                    def _mask_remote(arr, _r=r_off):
+                        me = jax.lax.axis_index("model")
+                        m = (jnp.arange(tp) != me)[:, None, None]
+                        sl = arr[:, _r : _r + h_sub]
+                        return jnp.where(m, sl, jnp.zeros_like(sl))
+
+                    def _run_c1w(pad_on: bool):
+                        return jax.shard_map(
+                            lambda x, w, ws, c, s, _p=pad_on: tuple(
+                                _mask_remote(a) for a in kernel_a1.pallas_a1_chunk_1way(
+                                    x, w, ws, c, s, None, t_shard=t_sh, row_off=r_off,
+                                    h_q_local=h_q, h_kv_local=h_kv, rpa_layout=False, mode="remote", _allow_pad=_p,
+                                )
+                            ),
+                            mesh=mesh_cpu, in_specs=(P(),) * 5, out_specs=(P(),) * 3, check_vma=False,
+                        )(x3, w_full, ws_full, c3, s3)
+
+                    qp, gp, kvp = _run_c1w(True)
+                    qr, gr, kvr = _run_c1w(False)
+                    self.assertEqual(int(jnp.sum(qp.view(jnp.uint16) != qr.view(jnp.uint16))), 0)
+                    self.assertEqual(int(jnp.sum(gp.view(jnp.uint16) != gr.view(jnp.uint16))), 0)
+                    self.assertEqual(int(jnp.sum(kvp.view(jnp.uint8) != kvr.view(jnp.uint8))), 0)
+
+                    def _run_qgf(pad_on: bool):
+                        return jax.shard_map(
+                            lambda x, w, ws, c, s, _p=pad_on: tuple(
+                                _mask_remote(a) for a in kernel_a1.pallas_a1_qg_1way_fkv(
+                                    x, None, w, ws, c, s, None, s8_packed=False,
+                                    t_shard=t_sh, row_off=r_off, h_q_local=h_q, rpa_layout=False, mode="remote", _allow_pad=_p,
+                                )[0]
+                            ),
+                            mesh=mesh_cpu, in_specs=(P(),) * 5, out_specs=(P(),) * 2, check_vma=False,
+                        )(x3, w_qg, ws_qg, c3, s3)
+
+                    qfp, gfp = _run_qgf(True)
+                    qfr, gfr = _run_qgf(False)
+                    self.assertEqual(int(jnp.sum(qfp.view(jnp.uint16) != qfr.view(jnp.uint16))), 0)
+                    self.assertEqual(int(jnp.sum(gfp.view(jnp.uint16) != gfr.view(jnp.uint16))), 0)
+
+                    def _run_qgz(pad_on: bool):
+                        return jax.shard_map(
+                            lambda x, w, ws, c, s, _p=pad_on: tuple(
+                                _mask_remote(a.reshape(tp, t_sh, q_size)) for a in kernel_a1.pallas_a1_qg_1way_fkv_zc(
+                                    x.reshape(tp * h_sub, k_dim), None, w, ws,
+                                    c.reshape(tp * t_sh, 128), s.reshape(tp * t_sh, 128), None,
+                                    s8_packed=False, tp_deg=tp, t_shard=t_sh, row_off=r_off,
+                                    h_q_local=h_q, rpa_layout=False, mode="remote", _allow_pad=_p,
+                                )[0]
+                            ),
+                            mesh=mesh_cpu, in_specs=(P(),) * 5, out_specs=(P(),) * 2, check_vma=False,
+                        )(x3, w_qg, ws_qg, c3, s3)
+
+                    qzp, gzp = _run_qgz(True)
+                    qzr, gzr = _run_qgz(False)
+                    self.assertEqual(int(jnp.sum(qzp.view(jnp.uint16) != qzr.view(jnp.uint16))), 0)
+                    self.assertEqual(int(jnp.sum(gzp.view(jnp.uint16) != gzr.view(jnp.uint16))), 0)
+        finally:
+            pl.pallas_call = orig_pc
+
 
 if __name__ == "__main__":
     unittest.main()
