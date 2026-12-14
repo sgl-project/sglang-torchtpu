@@ -9,13 +9,14 @@ Runtime patch, tracked debt:
   blocks at ~1250 GB/s).
 - How: :func:`install` rebinds ``_modulate_scale_shift``, ``_modulate_gate``,
   and ``_modulate_rmsnorm_scale_shift`` in the H3 DiT module to dispatch
-  eligible TPU calls to :mod:`sglang_tpu.multimodal_gen.indexed_adaln`:
-  - B1 (always enabled): fused Pallas ``indexed_scale_shift`` + ``indexed_gate``,
-    bit-exact against ``index_select``.
-  - ``SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM=1`` (opt-in, B2): also fuses
-    pre-modulation ``RMSNorm`` into ``rmsnorm_indexed_scale_shift`` to drop
-    the ``norm -> modulate`` HBM round-trip.
-  Ineligible calls keep the original functions.
+  eligible TPU calls to :mod:`sglang_tpu.multimodal_gen.indexed_adaln`
+  (gated by ``SGLANG_TPU_OPT_H3_INDEXED_ADALN``, default ``1``):
+  - ``fused=True`` (``MINIMAX_H3_NORM_MODULATE``, default ``quality="lossless"``):
+    fused Pallas ``rmsnorm_indexed_scale_shift`` + ``indexed_gate``.
+  - ``fused=False`` (``quality="exact"``, output head, direct calls):
+    fused Pallas ``indexed_scale_shift`` + ``indexed_gate``.
+  Setting ``SGLANG_TPU_OPT_H3_INDEXED_ADALN=0`` or ineligible inputs keep the
+  original ``index_select`` functions.
 - Upstream PR or issue: none yet (tracked as a follow-up to expose indexed
   AdaLN modulation through a platform-dispatchable ``CustomOp`` or
   ``sglang.kernels`` seam).
@@ -63,8 +64,10 @@ def install() -> None:
         *,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        if indexed_adaln.can_use_indexed_scale_shift(
-            x, shift, scale, indices, dtype=dtype
+        if tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get() and (
+            indexed_adaln.can_use_indexed_scale_shift(
+                x, shift, scale, indices, dtype=dtype
+            )
         ):
             return indexed_adaln.indexed_scale_shift(x, shift, scale, indices)
         return orig_scale_shift(x, shift, scale, indices, dtype=dtype)
@@ -78,7 +81,9 @@ def install() -> None:
         dtype: torch.dtype,
         allow_inplace: bool = True,
     ) -> torch.Tensor:
-        if indexed_adaln.can_use_indexed_gate(x, gate, other, indices, dtype=dtype):
+        if tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get() and (
+            indexed_adaln.can_use_indexed_gate(x, gate, other, indices, dtype=dtype)
+        ):
             return indexed_adaln.indexed_gate(x, gate, other, indices)
         return orig_gate(
             x, gate, other, indices, dtype=dtype, allow_inplace=allow_inplace
@@ -94,7 +99,7 @@ def install() -> None:
         dtype: torch.dtype,
         fused: bool = False,
     ) -> torch.Tensor:
-        if tpu_envs.SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM.get():
+        if fused and tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get():
             eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
             if indexed_adaln.can_use_rmsnorm_indexed_scale_shift(
                 x, norm.weight, shift, scale, indices, eps=eps, dtype=dtype
