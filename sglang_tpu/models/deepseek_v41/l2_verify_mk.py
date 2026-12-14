@@ -90,6 +90,7 @@ import torch
 from sglang_tpu.compilation import trace_notes
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
+from sglang_tpu.models.deepseek_v41 import topk_fill
 
 logger = logging.getLogger(__name__)
 
@@ -783,7 +784,11 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
             exit_layer = None
     if _leads(plan, segment):
         enter = "attention"
-        residual, entry = _index_entry(layer, state, positions, forward_batch)
+        fill = _topk_fill(plan, segment)
+        with topk_fill.armed(fill):
+            residual, entry = _index_entry(layer, state, positions, forward_batch)
+        if fill is not None:
+            _log_fill(segment, rows, fill.why)
     else:
         enter, entry = _entry(state)
         residual = state.residual
@@ -1673,7 +1678,7 @@ def _defer(layer_ids: tuple, rows: torch.Tensor, records: torch.Tensor, pool) ->
 def flush_after_layers(original, model, *args, **kwargs):
     """AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev (the deferred
     writer): after the layer loop, still in the verify program, one flush op
-    writes every engaged call's rows."""
+    writes every engaged call's rows (those no consumer's top-k flushed)."""
     _DEFERRED.clear()  # what a forward that raised left behind
     out = original(model, *args, **kwargs)
     if _DEFERRED:
@@ -1681,11 +1686,47 @@ def flush_after_layers(original, model, *args, **kwargs):
     return out
 
 
-def _flush(deferred: _Deferred) -> None:
+def _topk_fill(plan: Plan, segment: tuple) -> Optional[topk_fill.Fill]:
+    """SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL: the pending calls' flush, for a
+    consumer's SparseCore top-k in the leading index layer's selection; None
+    unless the flag lists the layer, the writer is deferred and calls pend."""
+    layers = topk_fill.parse_layers(
+        tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL.get()
+    )
+    if layers is None or (layers != "all" and segment[0] not in layers):
+        return None
+    if plan.writer not in prog.DEFERRED_WRITERS or not _DEFERRED:
+        return None
+    # The direct tracer only: the fenced op's log lines would break a Dynamo
+    # fullgraph capture.
+    if torch.compiler.is_dynamo_compiling():
+        return None
+    return topk_fill.Fill(lambda fence: _flush(_DEFERRED.pop(), fence))
+
+
+def _log_fill(segment: tuple, rows: int, why: Optional[str]) -> None:
+    key = (topk_fill.SITE, segment, rows, why)
+    if key not in _LOGGED:
+        _LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=%s segment=%s rows=%d used=%s%s",
+            topk_fill.SITE,
+            prog.segment_name(segment),
+            rows,
+            why is None,
+            "" if why is None else f" why={why}",
+        )
+
+
+def _flush(deferred: _Deferred, fence=None) -> None:
+    """Writes ``deferred``'s calls' rows; ``fence(pool) -> pool`` (a consumer's
+    fenced selection, topk_fill) takes the first new pool on its way back."""
     layer_ids = tuple(i for ids, _ in deferred.calls for i in ids)
     blocks = tuple(len(ids) for ids, _ in deferred.calls)
     pages = [deferred.pool.get_swa_pages(i) for i in layer_ids]
     new = _flush_op()(deferred.records, [rows for _, rows in deferred.calls], pages)
+    if fence is not None:
+        new = [fence(new[0]), *new[1:]]
     for page, value in zip(pages, new, strict=True):
         page.copy_(value)
     rows = int(deferred.records.shape[0])

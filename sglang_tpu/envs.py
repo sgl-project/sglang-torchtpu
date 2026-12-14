@@ -1559,6 +1559,15 @@ class TpuEnvs:
     # "pallas_rmw_once" (the same writer once per verify, after the layer stack,
     # over every engaged call's layers; the calls donate no pool; Perf Lab A-812).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER = EnvStr("xla")
+    # With the "pallas_rmw_once" writer: a call led by a candidate consumer (24,
+    # 28, 32, 36) whose selection runs the SparseCore top-k flushes the calls
+    # before it there, the first new pool and the raw top-k IDs through one
+    # optimization barrier, so XLA runs the flush inside the top-k wait (Perf Lab
+    # LF-0094; models/deepseek_v41/topk_fill.py). Later calls flush after the
+    # layer stack. "" = off; "all" = every consumer; else the consumers' layer
+    # ids ("36": one flush of 2-35 there; each flush call costs ~2.6 us fixed,
+    # LF-0063). Same values; logs site=l2_verify_mk_topk_fill.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL = EnvStr("")
     # The segment kernel's knobs (kernels/l2_mk_segment.DEFAULT_CFG) as
     # "name=int,...", e.g. "mk_strided=0,mk_vmem_mib=62": the Mosaic-compile
     # fallbacks (mk_strided=0 row copies, mk_layer_loop=0 unrolled layers,

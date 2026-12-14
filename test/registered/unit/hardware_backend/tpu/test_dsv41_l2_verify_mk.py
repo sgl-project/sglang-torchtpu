@@ -2108,6 +2108,108 @@ class TestHookFlow(_Isolated):
         with self.assertRaisesRegex(RuntimeError, r"rows=1 calls=1 flushed=0"):
             l2.check_writer()
 
+    def _drive_fill(self, rows, value, sparsecore=True):
+        """Layers 2-39 (INDEX=post, writer pallas_rmw_once) at ``rows`` verify
+        rows, TOPK_FILL=``value``. Each consumer's (24, 28, 32, 36) selection
+        takes the armed fill as the attention backend does: on the SparseCore
+        top-k it runs the fill with a fenced select that records the pool it
+        fences, on the fused top-k it refuses. The fake flush adds each layer's
+        id (its rows) to its pool."""
+        from sglang_tpu.models.deepseek_v41 import topk_fill
+
+        self.T = rows
+        plan = msgspec.structs.replace(_index_plan("post"), writer="pallas_rmw_once")
+        flushed, fenced = [], []
+
+        def flush(records, row_blocks, pools):
+            ids = [r[i, 0, 0] for r in row_blocks for i in range(r.shape[0])]
+            flushed.append([int(i) for i in ids])
+            return [p + i for p, i in zip(pools, ids, strict=True)]
+
+        def consumer(layer_id, prepare):
+            def run(x, positions, forward_batch, backend):
+                fill = topk_fill.take()
+                if fill is not None and sparsecore:
+                    fill.run(lambda p: fenced.append((layer_id, p)) or ("ids", p))
+                elif fill is not None:
+                    fill.refuse("fused_topk")
+                return prepare(x, positions, forward_batch, backend)
+
+            return run
+
+        def setup(layers):
+            for i in INDEX_LAYERS:
+                q, kv = torch.rand(rows, 8, 512), torch.rand(rows, 512)
+                self._index_layer(layers, i, q, kv, [])
+                if i >= 24:
+                    attn = layers[i].self_attn
+                    attn._forward_prepare = consumer(i, attn._forward_prepare)
+
+        stats = (torch.rand(rows, 4), torch.rand(rows, 4, 1), torch.rand(rows, 4, 4))
+        backend = SimpleNamespace(
+            decoder_stop_layer=None, gather_main_group=lambda **kw: None
+        )
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL.override(value),
+            mock.patch.object(mhc, "combine", return_value=torch.rand(rows, 5120)),
+            mock.patch.object(mhc, "mix_stats", return_value=stats),
+        ):
+            run = self._drive(
+                None, 2, 40, plan=plan, setup=setup, backend=backend, flush=flush
+            )
+        l2.check_writer()  # every deferred call flushed once
+        l2._FLUSHED.clear()
+        return run, flushed, fenced
+
+    def test_topk_fill_flushes_the_pending_calls_under_each_consumers_top_k(self):
+        """TOPK_FILL=all: each consumer-led call (24, 28, 32, 36) whose selection
+        runs the SparseCore top-k flushes the calls before it there, its first
+        new pool through the fenced select; the last call flushes after the
+        loop. A layer list fills only there ("36": 2-35 in one flush). Every
+        pool ends as with the one flush after the loop. The fused TensorCore
+        top-k (6 rows) refuses: one flush, as with the flag off."""
+        layers = list(range(2, 40))
+        want = {i: (i if i in layers else 0) for i in range(40)}
+        off, off_flushed, _ = self._drive_fill(12, "")
+        self.assertEqual(off_flushed, [layers])
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            on, on_flushed, fenced = self._drive_fill(12, "all")
+        self.assertEqual(
+            on_flushed,
+            [list(range(2, 24)), [24, 25, 26, 27], [28, 29, 30, 31], [32, 33, 34, 35],
+             [36, 37, 38, 39]],
+        )  # fmt: skip
+        # The fenced pool is each partial flush's first new pool.
+        self.assertEqual([(i, int(p.flatten()[0])) for i, p in fenced],
+                         [(24, 2), (28, 24), (32, 28), (36, 32)])  # fmt: skip
+        fused, fused_flushed, fused_fenced = self._drive_fill(
+            6, "all", sparsecore=False
+        )
+        self.assertEqual((fused_flushed, fused_fenced), ([layers], []))
+        one, one_flushed, one_fenced = self._drive_fill(12, "36")
+        self.assertEqual(one_flushed, [list(range(2, 36)), [36, 37, 38, 39]])
+        self.assertEqual([(i, int(p.flatten()[0])) for i, p in one_fenced], [(36, 2)])
+        two, two_flushed, _ = self._drive_fill(12, "24,36")
+        self.assertEqual(
+            two_flushed, [list(range(2, 24)), list(range(24, 36)), [36, 37, 38, 39]]
+        )
+        with self.assertRaisesRegex(ValueError, "comma-separated layer ids"):
+            self._drive_fill(12, "24;36")
+        for table in (l2._DEFERRED, l2._FLUSHED, l2._STAND_INS):
+            table.clear()
+        for run in (off, on, fused, one, two):
+            for i in range(40):
+                self.assertTrue((run.pages[i] == want[i]).all(), i)
+        lines = [m.split("[dsv41] ", 1)[1] for m in logs.output if "topk_fill" in m]
+        self.assertIn(
+            "site=l2_verify_mk_topk_fill segment=24-27 rows=12 used=True", lines
+        )
+        self.assertIn(
+            "site=l2_verify_mk_topk_fill segment=8-13 rows=12 used=False"
+            " why=no_prepared_select",
+            lines,
+        )
+
     def test_without_a_plan_every_layer_runs_the_original(self):
         original = mock.Mock(return_value="unfused")
         layer = SimpleNamespace(layer_id=3)
@@ -2585,6 +2687,56 @@ class TestPallasRmwWriter(CustomTestCase):
                     _bits(got[layer]), _bits(want[layer]),
                     err_msg=f"blocks={blocks} rows={rows} call={i} layer={layer} {records}",
                 )  # fmt: skip
+
+    def test_topk_fill_split_flushes_match_the_one_flush(self):
+        """TOPK_FILL writes the c4 stack as 2-23 (under L24's top-k), 24-27,
+        28-31, 32-35 (under L28-36's) and 36-39 (after the loop), each first
+        new pool through a barrier with stand-in top-k IDs: the pools the one
+        flush writes, bit for bit, at 6/12/24 rows over serving's verify records
+        (page and tile crossings, null-page padding, -1 rows, random contexts)."""
+        blocks = (6, 6, 6, 4, 4, 4, 4, 4)
+        splits = ((0, 4), (4, 5), (5, 6), (6, 7), (7, 8))
+        n, num_pages = sum(blocks), 20
+        bounds = [sum(blocks[:b]) for b in range(len(blocks) + 1)]
+
+        @jax.jit
+        def one(p, r, v, ids):
+            rows = [v[a:b] for a, b in zip(bounds[:-1], bounds[1:])]
+            return l2_mk_writer.write_stack_rows(p, r, rows, interpret=True)
+
+        @jax.jit
+        def split(p, r, v, ids):
+            out = []
+            for first, last in splits:
+                lo, hi = bounds[first], bounds[last]
+                ends = zip(bounds[first:last], bounds[first + 1 : last + 1])
+                rows = [v[a:b] for a, b in ends]
+                new = l2_mk_writer.write_stack_rows(p[lo:hi], r, rows, interpret=True)
+                ids, new[0] = jax.lax.optimization_barrier((ids + 1, new[0]))
+                out += new
+            return out
+
+        for rows in (6, 12, 24):
+            b = rows // 6
+            rng = np.random.default_rng(rows + 7)
+            pools = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(n)]
+            ids = jnp.zeros((rows, 512), jnp.int32)
+            records = [
+                _verify_records(rng, rows, num_pages, starts=[61 + 64 * i for i in range(b)]),
+                _verify_records(rng, rows, num_pages, starts=[11 + 16 * i for i in range(b)],
+                                pad_rows=2),
+                _verify_records(rng, rows, num_pages, pad_requests=b - 1, pad_rows=3),
+                _verify_records(rng, rows, num_pages),
+            ]  # fmt: skip
+            got, want = pools, pools
+            for i, r in enumerate(records):
+                values = _random_bf16(rng, (n, rows, 512))
+                got, want = split(got, r, values, ids), one(want, r, values, ids)
+                for layer in range(n):
+                    np.testing.assert_array_equal(
+                        _bits(got[layer]), _bits(want[layer]),
+                        err_msg=f"rows={rows} call={i} layer={layer}",
+                    )  # fmt: skip
 
     def test_stack_writer_matches_the_per_call_writers(self):
         """The stack writer (rows of every call as their own operand, one Mosaic

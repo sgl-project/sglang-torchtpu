@@ -349,6 +349,21 @@ def _prepare_candidates(
     )
 
 
+def _prepared_ids(q, weights, lengths, prepared, width, topk, block_size):
+    """The SparseCore top-k's raw (unordered, -1 padded) consumer IDs."""
+    q8, q_scales, _ = quantize_index_rows(q)
+    return select_fp8_prepared(
+        q8,
+        weights.astype(jnp.float32) * q_scales,
+        jnp.clip(lengths, 0, width),
+        prepared,
+        topk,
+        block_size,
+        True,
+        width,
+    )
+
+
 def _select_prepared(
     q: jax.Array,
     weights: jax.Array,
@@ -362,18 +377,33 @@ def _select_prepared(
     topk: int,
     block_size: int,
 ) -> jax.Array:
-    q8, q_scales, _ = quantize_index_rows(q)
-    selected = select_fp8_prepared(
-        q8,
-        weights.astype(jnp.float32) * q_scales,
-        jnp.clip(lengths, 0, width),
-        (keys, block_ids, offsets, valid, spans),
-        topk,
-        block_size,
-        True,
-        width,
-    )
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
     return _compact(selected[:, : min(topk, width)])
+
+
+def _select_prepared_fenced(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    fence: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`_select_prepared` with ``fence`` (independent TensorCore work's output)
+    and the raw top-k IDs through one optimization barrier before the sort, so
+    XLA schedules that work inside the top-k's wait (Perf Lab LF-0094). Both
+    pass through unchanged."""
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
+    selected, fence = jax.lax.optimization_barrier((selected, fence))
+    return _compact(selected[:, : min(topk, width)]), fence
 
 
 def _select_prepared_topk(
@@ -460,6 +490,10 @@ def _fake_select_prepared(q, *args):
     return q.new_empty((q.shape[0], min(topk, width)), dtype=torch.int32)
 
 
+def _fake_select_prepared_fenced(q, *args):
+    return _fake_select_prepared(q, *args), torch.empty_like(args[-4])
+
+
 # name -> (JAX function, fake, donated argument positions); a None fake keeps
 # cpu_export_jax_op's exported shapes (the candidate gather pads its rows).
 _DEFINITIONS = {
@@ -468,6 +502,11 @@ _DEFINITIONS = {
     "prepare_candidates": (_prepare_candidates, None, ()),
     "select_prepared": (_select_prepared, _fake_select_prepared, ()),
     "select_prepared_topk": (_select_prepared_topk, _fake_select_prepared, ()),
+    "select_prepared_fenced": (
+        _select_prepared_fenced,
+        _fake_select_prepared_fenced,
+        (),
+    ),
 }
 
 
@@ -640,6 +679,39 @@ def select_prepared(
         weights,
         _i32(lengths).reshape(-1),
         *prepared,
+        width,
+        topk,
+        block_size,
+    )
+
+
+def select_prepared_fenced(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    lengths: torch.Tensor,
+    prepared: tuple[torch.Tensor, ...],
+    fence: torch.Tensor,
+    *,
+    width: int,
+    topk: int = INDEX_TOPK,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``select_prepared``'s SparseCore path, with ``fence`` and the raw top-k IDs
+    through one barrier (`_select_prepared_fenced`): ``(selected, fence)``."""
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why is None:
+        raise ValueError("the fused TensorCore top-k has no SparseCore wait to fence")
+    if why != "off":
+        _log_fused_topk(rows, why)
+    return _op("select_prepared_fenced")(
+        q,
+        weights,
+        _i32(lengths).reshape(-1),
+        *prepared,
+        fence,
         width,
         topk,
         block_size,

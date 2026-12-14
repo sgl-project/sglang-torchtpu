@@ -63,7 +63,7 @@ from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
-from sglang_tpu.models.deepseek_v41 import draft_fb_memo
+from sglang_tpu.models.deepseek_v41 import draft_fb_memo, topk_fill
 from sglang_tpu.models.deepseek_v41.attention_tp import check_local_heads
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
@@ -4011,15 +4011,40 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 block_size=block_size,
             )
             metadata.prepared_candidates[key] = prepared
-        selected = self.indexer_ops.select_prepared(
-            q,
-            weights,
-            low.lengths,
-            prepared,
+        fill = topk_fill.take()
+        if fill is not None and self.indexer_ops.fused_topk_reason(
+            rows=q.shape[0],
+            count=prepared[1].shape[1],
+            block_size=block_size,
             width=width,
             topk=self.index_topk,
-            block_size=block_size,
-        )
+        ) is None:
+            fill.refuse("fused_topk")
+            fill = None
+        if fill is not None:
+            # The deferred SWA writer's pending calls, under this top-k's wait.
+            selected = fill.run(
+                lambda fence: self.indexer_ops.select_prepared_fenced(
+                    q,
+                    weights,
+                    low.lengths,
+                    prepared,
+                    fence,
+                    width=width,
+                    topk=self.index_topk,
+                    block_size=block_size,
+                )
+            )
+        else:
+            selected = self.indexer_ops.select_prepared(
+                q,
+                weights,
+                low.lengths,
+                prepared,
+                width=width,
+                topk=self.index_topk,
+                block_size=block_size,
+            )
         # Drop the gathered K after its last reader, as the epic's per-stage
         # scope does; kept on the metadata it outlives the forward (8.86 GB at
         # 2048 tokens) and the next program fails to load.

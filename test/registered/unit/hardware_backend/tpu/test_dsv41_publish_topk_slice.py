@@ -113,7 +113,7 @@ class TestPublishTopkSlice(CustomTestCase):
 
 class TestPublishSite(CustomTestCase):
     def test_flags_are_off_by_default_and_keyed(self):
-        """The flag changes the lowered verify program: compile_cache must
+        """Both A-1172 flags change the lowered verify program: compile_cache must
         key them, or a boot replays the other arm's programs (F-0086)."""
         from sglang_tpu import compile_cache
         from sglang_tpu.envs import envs as tpu_envs
@@ -121,7 +121,10 @@ class TestPublishSite(CustomTestCase):
         _, fields = compile_cache._scan_kernel_sources(
             compile_cache.kernel_source_roots()
         )
-        for flag in (tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE,):
+        for flag in (
+            tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE,
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL,
+        ):
             self.assertFalse(flag.default, flag.name)
             self.assertIn(flag.name, fields)
             self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
