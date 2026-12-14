@@ -61,6 +61,10 @@ VMEM_LIMIT_BYTES = 64 * 1024**2
 DECODE_TILE = 64
 DECODE_VMEM_LIMIT_BYTES = 48 * 1024**2
 MAX_TILE = 320
+# SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352: the tile cap for inputs of at least
+# TWO_TILE_MIN rows. The largest QUANT_ROWS multiple whose scratch fits
+# VMEM_LIMIT_BYTES (384 exceeds it); fewer tiles, so fewer full weight reads.
+EXTEND_MAX_TILE = 352
 # Just past MAX_TILE, two tiles each read the full weights, so the two-kernel
 # chain is faster until the chain's own cost catches up. v7, 50 calls each,
 # fused vs chain: T330 62.4 vs 58.0 us, T384 64.3 vs 63.3 us, T416 65.3 vs
@@ -120,7 +124,6 @@ def _kernel(
         start = pl.multiple_of(pl.program_id(0) * tokens, QUANT_ROWS)
     elif start:
         refs = refs[1:]
-    _tile(x, wa, sa, wb, sb, *refs, start=start, tokens=tokens, valid=valid)
 
 
 def _tile(
@@ -197,7 +200,6 @@ def _tile(
 
     def out_copy(i):
         return pltpu.make_async_copy(
-            ob.at[i % 2, pl.ds(0, stored)],
             out.at[pl.ds(start, stored), pl.ds(i * WINDOW, WINDOW)],
             osem.at[i % 2],
         )
@@ -446,7 +448,6 @@ def _tile(
             if vv is not None:
                 # Padded rows store +0, as a masked_fill of the output does.
                 val = jnp.where(vv[r] != 0, val, jnp.zeros_like(val))
-            ob[i % 2, r, pl.ds(block, MXU_TILE)] = val
 
         mxu_matmul(
             lambda r, k: qb[r, k],
@@ -550,7 +551,6 @@ def _call(
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
     f32, fp8 = jnp.float32, wa.dtype
     return pl.pallas_call(
-        functools.partial(_kernel, tokens=tokens, start=start, masked=masked),
         out_shape=jax.ShapeDtypeStruct((padded, n), x.dtype),
         grid=(count,),
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
@@ -567,7 +567,6 @@ def _call(
             pltpu.VMEM((window_depth, k, WINDOW), fp8),
             pltpu.VMEM((1, features), f32),
             pltpu.VMEM((n,), f32),
-            pltpu.VMEM((2, rows, WINDOW), x.dtype),
             pltpu.SemaphoreType.DMA((group_depth,)),
             pltpu.SemaphoreType.DMA((group_depth,)),
             pltpu.SemaphoreType.DMA((window_depth,)),
@@ -606,27 +605,64 @@ def fused_output_projection(
     # Ordinary JAX primitives cannot consume Pallas memory-space annotations.
     # Reshape before constraining the array at the custom-call boundary.
     sa = sa.reshape(1, wa.shape[1])
-    count, tokens, rest = token_tiles(total)
+    ob_in_y = _tile_384(total)
+    count, tokens, rest = token_tiles(total, tile_384=ob_in_y)
     # At most two kernels for any token count: the full tiles as grid steps
     # of one, a shorter remainder tile as a second, static call.
     out = None
     if count:
-        out = _call(x, wa, sa, wb, sb, None, tokens=tokens, count=count, start=None)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            None,
+            tokens=tokens,
+            count=count,
+            start=None,
+            ob_in_y=ob_in_y,
+        )
     if rest:
         start = count * tokens
-        out = _call(x, wa, sa, wb, sb, out, tokens=rest, count=1, start=start)
+        out = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=rest,
+            count=1,
+            start=start,
+            ob_in_y=ob_in_y,
+        )
     assert out is not None
     # A no-op on the serving buckets, which are STORE_ROWS multiples.
     return out[:total] if out.shape[0] != total else out
 
 
-def token_tiles(total: int) -> tuple[int, int, int]:
+def token_tiles(total: int, tile_384: bool = False) -> tuple[int, int, int]:
     """(count, tokens, rest): ``count`` full tiles of ``tokens`` rows, a
     QUANT_ROWS multiple of at most MAX_TILE, then a shorter last tile of
     ``rest`` rows (0 if none). One tile up to MAX_TILE is the whole input."""
     if total <= MAX_TILE:
         return 0, 0, total
-    tiles = -(-total // MAX_TILE)
+    if tile_384:
+        cap = OB_IN_Y_MAX_TILE
+    else:
+        cap = EXTEND_MAX_TILE if _extend_tile_352(total) else MAX_TILE
+    tiles = -(-total // cap)
     tokens = -(-total // tiles // QUANT_ROWS) * QUANT_ROWS
     count = total // tokens
     return count, tokens, total - count * tokens
+
+
+def _extend_tile_352(total: int) -> bool:
+    """SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352, for the fused range past the chain
+    (total >= TWO_TILE_MIN). Read at trace time; the env is fixed per process."""
+    if total < TWO_TILE_MIN:
+        return False
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352.get())

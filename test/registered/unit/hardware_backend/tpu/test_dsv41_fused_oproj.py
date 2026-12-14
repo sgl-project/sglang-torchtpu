@@ -397,6 +397,40 @@ def test_decode_vmem_seam_t64_compiles_and_is_bitwise():
     np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
 
 
+@pytest.mark.parametrize("total", [1024, 2048])
+def test_extend_tile_352_with_row_mask_compiles_and_is_bitwise(total):
+    """TPU7x: 352-row extend tiles (SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352) with
+    the in-kernel row mask (one more VMEM input) fit the 64 MiB claim and return
+    the same bits as the 320-row tiling, masked rows zero."""
+    jax = _jax_tpu7x()
+    import jax.numpy as jnp
+    import numpy as np
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    keys = jax.random.split(jax.random.key(1), 5)
+    x = (jax.random.normal(keys[0], (total, H, HD), jnp.float32) * 0.5).astype(
+        jnp.bfloat16
+    )
+    wa = (jax.random.normal(keys[1], (D, G * R)) * 8).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(keys[2], (G * R,), minval=1e-4, maxval=1e-3)
+    wb = (jax.random.normal(keys[3], (G * R, N)) * 8).astype(jnp.float8_e4m3fn)
+    sb = jax.random.uniform(keys[4], (N,), minval=1e-4, maxval=1e-3)
+    valid = (jnp.arange(total) % 7 != 3).astype(jnp.int32)
+    outs = []
+    for on in (False, True):
+        with tpu_envs.SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352.override(on):
+            fn = jax.jit(lambda *a: oproj.fused_any_tokens(*a))
+            outs.append(np.asarray(fn(x, wa, sa, wb, sb, valid)))
+    assert np.isfinite(outs[0].astype(np.float32)).all()
+    assert not outs[1][np.asarray(valid) == 0].view(np.uint16).any()
+    assert outs[1][np.asarray(valid) != 0].view(np.uint16).any()
+    np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
+
+
+    np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
+
+
 def test_hook_specs_only_with_env(monkeypatch):
     from sglang.srt.plugins.hook_registry import HookType
     from sglang_tpu.models.deepseek_v41 import hooks as dsv41_hooks

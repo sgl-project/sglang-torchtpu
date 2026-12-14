@@ -1451,6 +1451,11 @@ class TpuEnvs:
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: the fused kernel's epilogue stores zeros
     # for the padded rows (a row-validity input) instead of a masked_fill pass over
     SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL = EnvBool(False)
+    # With SGLANG_TPU_DSV41_FUSED_OPROJ: inputs of at least TWO_TILE_MIN rows (extends)
+    # are cut into tiles of up to 352 rows instead of 320, the largest QUANT_ROWS
+    # multiple that fits v7's 64 MiB VMEM, so a T1024 / T2048 chunk reads the
+    # weights one tile fewer. Same per-row quantization and matmuls (bitwise).
+    SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352 = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
     # two ranks on a chip split the fused output projection (each streams half of
     # wo_a's groups and half of wo_b's columns for both cores' rows;
