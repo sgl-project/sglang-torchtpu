@@ -166,6 +166,9 @@ class TestInstall(CustomTestCase):
         self.assertFalse(ok)
         self.assertNotIn(m.TABLE, emb._buffers)
         self.assertEqual(emb.forward(None), "original")
+        # A gather that misplaces this rank's rows fails the boot, on no rank alone.
+        with self.assertRaisesRegex(RuntimeError, "does not hold rank 0's shard"):
+            self._install(_embedding(), _table().roll(1, dims=0))
 
     def test_prepare_takes_the_target_only(self):
         from sglang_tpu.models.deepseek_v41 import embed_replicated as m

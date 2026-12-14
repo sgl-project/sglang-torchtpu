@@ -85,7 +85,9 @@ def install(embedding) -> bool:
 
     # Rank r holds global rows [r * per_rank, (r + 1) * per_rank): the
     # concatenation is the table, row = token id (its padding rows are never read).
-    table = tensor_model_parallel_all_gather(embedding.weight.detach().contiguous(), 0)
+    shard = embedding.weight.detach().contiguous()
+    table = tensor_model_parallel_all_gather(shard, 0)
+    _check_own_rows(table, shard, embedding.tp_rank)
     # Same table on every rank, so every rank takes the same decision.
     counts = element_counts(table)
     if counts["subnormal"] or counts["nonfinite"]:
@@ -111,6 +113,21 @@ def install(embedding) -> bool:
         counts["neg_zero"],
     )
     return True
+
+
+def _check_own_rows(table: torch.Tensor, shard: torch.Tensor, rank: int) -> None:
+    """This rank's rows of the gathered table, bit for bit. A wrong gather fails
+    the boot: falling back on one rank only would leave it in an all-reduce the
+    others skip."""
+    rows = shard.shape[0]
+    own = table[rank * rows : (rank + 1) * rows]
+    if table.shape[1:] != shard.shape[1:] or not torch.equal(
+        own.view(torch.int16), shard.view(torch.int16)
+    ):
+        raise RuntimeError(
+            f"SGLANG_TPU_DSV41_EMBED_REPLICATED: the all-gathered table "
+            f"{tuple(table.shape)} does not hold rank {rank}'s shard at its rows"
+        )
 
 
 def element_counts(table: torch.Tensor, chunks: int = 8) -> dict:
