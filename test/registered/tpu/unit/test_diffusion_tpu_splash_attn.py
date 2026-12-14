@@ -899,7 +899,7 @@ class TestTpuSplashDispatch(CustomTestCase):
         # Pinned choices: a change here changes the compiled kernels.
         self.assertEqual(tsa._autotune_block_sizes(880, 3520), (512, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(4128, 4128), (2304, 2048, 2048))
-        self.assertEqual(tsa._autotune_block_sizes(8191, 8191), (4096, 2048, 2048))
+        self.assertEqual(tsa._autotune_block_sizes(8191, 8191), (4352, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(12800, 12800), (6400, 2048, 2048))
         self.assertEqual(tsa._autotune_block_sizes(75600, 75600), (6400, 2048, 2048))
         # The budget scales with the capacity it is given.
@@ -911,7 +911,7 @@ class TestTpuSplashDispatch(CustomTestCase):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
         # The Wan2.2-TI2V-5B 1280x704x121 ring resume step, where a sweep on
-        # device beat the model's (4608, 2048, 2048). The same shard on the
+        # device beat the model's (4864, 2048, 2048). The same shard on the
         # first ring step or outside a ring keeps the model's pick.
         self.assertEqual(
             tsa._autotune_block_sizes(13640, 13640, 128, carry_bytes_per_q_row=2176),
@@ -922,8 +922,33 @@ class TestTpuSplashDispatch(CustomTestCase):
                 tsa._autotune_block_sizes(
                     13640, 13640, 128, carry_bytes_per_q_row=carry_bytes_per_q_row
                 ),
-                (4608, 2048, 2048),
+                (4864, 2048, 2048),
             )
+
+    def test_autotune_mxu_lockstep_prefers_odd_block_q(self):
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        budget = int(tsa._V7X_VMEM_CAPACITY_BYTES * tsa._VMEM_BUDGET_FRACTION)
+        for seq, odd_bq, even_bq in (
+            (4096, 2304, 2048),
+            (16384, 3328, 4096),
+            (32760, 4864, 4096),
+        ):
+            with self.subTest(seq=seq):
+                got = tsa._autotune_block_sizes(seq, seq)
+                self.assertEqual(got, (odd_bq, 2048, 2048))
+                self.assertEqual((got[0] // 256) % 2, 1)
+                self.assertLessEqual(
+                    tsa._score_tile_bytes(got[0], got[2], 128, got[1]), budget
+                )
+                self.assertEqual(
+                    tsa._autotune_block_sizes(seq, seq, mxu_lockstep_penalty=0.0),
+                    (even_bq, 2048, 2048),
+                )
+                self.assertEqual(
+                    tsa._autotune_block_sizes(seq, seq, mxus_per_core=1),
+                    (even_bq, 2048, 2048),
+                )
 
     def test_live_length_kernel_selection(self):
         from sglang_tpu.multimodal_gen.tpu_splash_attn import _live_length_kernel
