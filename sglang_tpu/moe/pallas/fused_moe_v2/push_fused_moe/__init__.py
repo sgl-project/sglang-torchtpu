@@ -68,6 +68,7 @@ PUSH_OPTIONS = (
     "shared_absmax_reuse",
     "small_rung",
     "small_rung_max_rows",
+    "tables_ep_major",
 )
 # K32Z builds take these options as K512 does, with no per-bucket settings of
 # their own (their FFN bodies loop as host.k32z_push_roll_plan chooses).

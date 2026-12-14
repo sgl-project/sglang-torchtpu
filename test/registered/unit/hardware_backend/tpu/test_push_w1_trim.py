@@ -416,6 +416,60 @@ def test_small_rung_max_rows_refuses_negative(monkeypatch):
         _op_jaxpr(16, False, monkeypatch, extra={SMALL: 16, MAX_ROWS: -1})
 
 
+EP_MAJOR = "SGLANG_TPU_DSV41_FUSED_EP_PUSH_TABLES_EP_MAJOR"
+
+
+@pytest.mark.parametrize("rows", [16, 48, 96])
+def test_tables_ep_major_reaches_the_build(rows, monkeypatch):
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_TABLES_EP_MAJOR: every push build gets
+    tables_ep_major=True and the layer key says so, and the table kernel stores
+    the tables ep-major (no XLA transpose); off (the default), no build
+    sees the option and no key carries it, so default builds are unchanged."""
+    off_jx, off_keys, off = _op_jaxpr(rows, False, monkeypatch)
+    off = [dict(kw) for kw in off]
+    on_jx, keys, on = _op_jaxpr(rows, False, monkeypatch, extra={EP_MAJOR: True})
+    on = [dict(kw) for kw in on]
+    # The kernel name carries the build: "_em" only on the ep-major builds.
+    assert not re.search(r"push_fused_moe[^\"]*_em\b", off_jx)
+    assert re.search(r"push_fused_moe[^\"]*_em\b", on_jx)
+    # The table kernel stores them ep-major: no transpose added after it.
+    table_em = r"(moe_push_tables|moe_tc_routing_exchange)\w*_em\b"
+    assert not re.search(table_em, off_jx) and re.search(table_em, on_jx)
+    # (_ep_major_tables' XLA form: i32[ep, g] = transpose of a [g, ep] table.)
+    assert not re.search(rf"i32\[{EP},{G}\] = transpose", on_jx)
+    assert off and off_keys and all("tables_ep_major" not in kw for kw in off)
+    assert all(
+        not any(k[0] == "tables_ep_major" for k in key if isinstance(k, tuple))
+        for key in off_keys
+    )
+    assert on and all(kw.get("tables_ep_major") is True for kw in on)
+    assert keys and all(("tables_ep_major", True) in k for k in keys)
+
+
+def test_ep_major_tables_are_the_transpose():
+    """_ep_major_tables hands the kernel t.T of each [g_local, ep] table, and the
+    kernel's _EpMajor view reads it back as t[e, d]."""
+    g, ep = 48, 8
+    tabs = tuple(
+        jnp.arange(g * ep, dtype=jnp.int32).reshape(g, ep) * (i + 1) for i in range(5)
+    )
+    out = layer_k512._ep_major_tables(tabs, g, ep, 16)
+    assert len(out) == 5
+    for t, o in zip(tabs, out, strict=True):
+        assert o.shape == (ep, g)
+        view = push_kernel._EpMajor(o)
+        for e, d in ((0, 0), (5, 3), (47, 7)):
+            assert int(view[e, d]) == int(t[e, d])
+    with pytest.raises(ValueError, match="ep-major transport tables"):
+        layer_k512._ep_major_tables(tuple(t.T for t in tabs), g, ep, 16)
+    # Positive control for test_tables_ep_major_reaches_the_build's regex: the
+    # XLA form of this transpose prints as it expects.
+    jx = str(
+        jax.make_jaxpr(lambda *t: layer_k512._ep_major_tables(t, g, ep, 16))(*tabs)
+    )
+    assert re.search(rf"i32\[{ep},{g}\] = transpose", jx)
+
+
 def test_small_rung_refuses_negative_values(monkeypatch):
     """A negative SMALL_RUNG (or override) would encode a negative tile height."""
     with pytest.raises(ValueError, match="small_rung must be >= 0"):
@@ -459,3 +513,34 @@ def test_small_rung_is_off_for_k32z_builds():
         )
         jax.make_jaxpr(op)(*args)
         layer_k512._LAYER_SM_CACHE.clear()
+
+
+@pytest.mark.parametrize("ep_major", [False, True])
+def test_table_kernel_lowers_for_tpu(ep_major):
+    """build_push_tables lowers to Mosaic for TPU with ep_major on and off: the
+    ep-major store must not emit what interpret mode accepts but Mosaic rejects
+    (a zero-row pad did, on the first in-kernel form)."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import plan_kernel_k512
+
+    kw = {"ep_major": True} if ep_major else {}
+
+    def build(rows_by_dest, seg_start, me):
+        return plan_kernel_k512.build_push_tables(
+            rows_by_dest, seg_start, me, ep=EP, n_pre=2, tile_m=128,
+            light_prepush=2, **kw,
+        )  # fmt: skip
+
+    sds = jax.ShapeDtypeStruct
+    with _tpu7x():
+        lowered = (
+            jax.jit(build)
+            .trace(
+                sds((EP, EP * G), jnp.int32),
+                sds((EP * G,), jnp.int32),
+                sds((), jnp.int32),
+            )
+            .lower(lowering_platforms=("tpu",))
+        )
+    assert ("_em" in lowered.as_text()) == ep_major
+
+

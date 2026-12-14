@@ -212,6 +212,29 @@ def _resolve_hbm_staging(hbm_staging, t_local: int) -> bool:
             _STAGING_LOGGED.add(int(t_local))
             logger.info("[moe] site=push_hbm_staging t=%d staged=False", int(t_local))
     return staged
+_EP_MAJOR_LOGGED: set = set()
+
+
+def _log_ep_major(t_local: int) -> None:
+    if int(t_local) not in _EP_MAJOR_LOGGED:
+        _EP_MAJOR_LOGGED.add(int(t_local))
+        logger.info("[moe] site=push_tables_ep_major t=%d used=True", int(t_local))
+
+
+def _ep_major_tables(tables, g_local: int, ep: int, t_local: int):
+    """The kernel's five [g_local, ep] transport tables as [ep, g_local]
+    (tables_ep_major): same values, transposed for SMEM's lane padding, for
+    the routing paths without a table kernel (which stores them so itself)."""
+    _log_ep_major(t_local)
+    if len(tables) != 5 or any(
+        t.size != g_local * ep or (t.ndim == 2 and t.shape != (g_local, ep))
+        for t in tables
+    ):
+        raise ValueError(
+            f"ep-major transport tables: expected five [{g_local}, {ep}] tables, got "
+            f"{[tuple(t.shape) for t in tables]}"
+        )
+    return tuple(t.reshape(g_local, ep).T for t in tables)
 
 
 def _log_decode_trims(t_local: int, parts: dict) -> None:
@@ -592,6 +615,7 @@ def fused_ep_moe_push(
     height_rungs_override=0,
     small_rung=0,
     small_rung_max_rows=SMALL_RUNG_MAX_ROWS,
+    tables_ep_major=False,
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
@@ -983,6 +1007,8 @@ def fused_ep_moe_push(
         **large_schedule_options(t_local, large_schedule_min_rows, ep),
         # Only when on, so every default build keeps its memo key and name.
         **({"w1_trim": w1_trim} if w1_trim else {}),
+        # Only when on, so every default build keeps its memo key and name.
+        **({"tables_ep_major": True} if tables_ep_major else {}),
         # K32Z's FFN body; passed only for K32Z, so other builds keep their key.
         **(
             {}
@@ -1154,7 +1180,6 @@ def fused_ep_moe_push(
             # (counts, seg_start, row map, payload words); the payload carries
             # each pair's rank with its expert, for build_pair_rows.
             local_ranks = build_local_ranks(
-                pairs, e_total=e_total, topk=topk, block=block
             )
             block_hist, counts, pairs = None, local_ranks[0], local_ranks[3]
         else:
@@ -1230,6 +1255,7 @@ def fused_ep_moe_push(
                     n_pre=n_pre,
                     tile_m=capacity,
                     light_prepush=light_prepush,
+                    **({"ep_major": True} if tables_ep_major else {}),
                 )
             elif fused_dispatch_meta:
                 seg, dmeta, _, visit, counts_sc = push_dispatch_tables(
@@ -1493,6 +1519,16 @@ def fused_ep_moe_push(
                 routing, expert_rows, me, e_total=e_total, ep=ep
             )
             kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
+        if tables_ep_major and shard_tables is None:
+            # The table kernels already stored them ep-major (no XLA copies).
+            kernel_tables = _ep_major_tables(kernel_tables, g_local, ep, t_local)
+        elif tables_ep_major:
+            if any(t.shape != (ep, g_local) for t in kernel_tables):
+                raise ValueError(
+                    "ep-major transport tables: the table kernel stored "
+                    f"{[tuple(t.shape) for t in kernel_tables]}, not [{ep}, {g_local}]"
+                )
+            _log_ep_major(t_local)
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
@@ -1699,6 +1735,9 @@ def fused_ep_moe_push(
                 single_barrier=bool(single_barrier),
                 scatter_rows=wide_pairs,
             )
+            if tables_ep_major:
+                # The table kernel stores the transport tables ep-major itself.
+                table_kw["ep_major"] = True
             if split_shared:
                 if trims is not None and trims["payload_rows"]:
                     table_kw["pair_rows_out"] = True
@@ -1891,6 +1930,8 @@ def fused_ep_moe_push(
         key += (("shared_absmax_reuse", True),)
     if w1_trim:
         key += (("w1_trim", True),)
+    if tables_ep_major:
+        key += (("tables_ep_major", True),)
     # The large schedule changes the kernel's arguments (early ship, deferred
     # push, run semaphores), so a cached closure must not cross it.
     large = large_schedule_options(t_local, large_schedule_min_rows, ep)

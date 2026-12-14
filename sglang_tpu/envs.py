@@ -1551,6 +1551,12 @@ class TpuEnvs:
     # 64 keeps the decode-only gate; larger values extend it to larger decode
     # buckets (e.g. 96 / 192 rows).
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SMALL_RUNG_MAX_ROWS = EnvInt(64)
+    # K512 push (K32Z included): hand the kernel its five per-(expert, destination)
+    # transport tables [ep, g_local] instead of [g_local, ep]. A scalar-prefetched
+    # table pads every SMEM row to a full 128-lane tile, so the long axis on the
+    # lanes cuts the kernel's entry DMA. Same values, same reads, bitwise. Default
+    # off.
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_TABLES_EP_MAJOR = EnvBool(False)
     # One all-pairs barrier phase opening the expert kernel and exchange, not two.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SINGLE_BARRIER = EnvBool(True)
     # 0, 1 or 2: how early the scale-slab scatter may run (2: not behind the

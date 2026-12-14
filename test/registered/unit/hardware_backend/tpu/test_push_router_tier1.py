@@ -229,6 +229,38 @@ def test_flat_seg_tables_are_the_same_words(
             np.testing.assert_array_equal(a, b)
 
 
+@pytest.mark.parametrize("skew", [False, True], ids=["uniform", "skewed"])
+@pytest.mark.parametrize("light_prepush", [0, 2])
+def test_ep_major_store_is_the_transpose(skew, light_prepush):
+    """build_push_tables (interpret mode) with ep_major: the five kernel tables
+    are the default store's transposed ([ep, g]), every other output equal, so
+    the layer's tables_ep_major needs no XLA transpose after the kernel."""
+    counts = _routing(32, 6, skew, seed=32 * 7 + 6 + skew)
+    for me in (0, 5, EP - 1):
+        seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
+        outs = [
+            plan_kernel_k512.build_push_tables(
+                jnp.asarray(counts),
+                seg_start,
+                jnp.int32(me),
+                ep=EP,
+                n_pre=2,
+                tile_m=128,
+                interpret=True,
+                light_prepush=light_prepush,
+                **kw,
+            )  # fmt: skip
+            for kw in ({}, {"ep_major": True})
+        ]
+        base, em = outs
+        for a, b in zip(base[4], em[4], strict=True):
+            assert a.shape == (G, EP) and b.shape == (EP, G)
+            np.testing.assert_array_equal(np.asarray(a).T, np.asarray(b))
+        rest = lambda o: _flatten(o[:4] + o[5:])  # noqa: E731
+        for a, b in zip(rest(base), rest(em), strict=True):
+            np.testing.assert_array_equal(a, b)
+
+
 def test_flat_seg_needs_lane_aligned_words():
     """g * ep not a multiple of 128: the [3, g, ep] store stays."""
     assert plan_kernel_k512.flat_seg_tables(8, 48)

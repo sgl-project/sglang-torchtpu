@@ -104,6 +104,19 @@ def tile_height_rungs(tile_m, override=0):
     return tuple(range(step, tile_m + 1, step))
 
 
+class _EpMajor:
+    """A [ep, g_local] scalar-prefetched table read as t[e, d] (tables_ep_major)."""
+
+    __slots__ = ("ref",)
+
+    def __init__(self, ref):
+        self.ref = ref
+
+    def __getitem__(self, idx):
+        e, d = idx
+        return self.ref[d, e]
+
+
 def _entry_barrier_first_phase(ep):
     """_all_pairs_barrier's first phase: every shard signals every shard."""
     barrier_sem = pltpu.get_barrier_semaphore()
@@ -149,6 +162,7 @@ def _build_push_moe_kernel(
     run_sems=0,
     self_direct=False,
     w1_trim=0,
+    tables_ep_major=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -602,6 +616,14 @@ def _build_push_moe_kernel(
         )
         # Row-unit push tables, from shard_push_tables_in_rows.
         (true_rows_sm,) = (next(it) for _ in range(N_PUSH_TABLES))
+        if tables_ep_major:
+            # The five arrive [ep, g_local] (the long axis on SMEM's lanes);
+            # every read below stays t[e, d].
+            commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm = (
+                _EpMajor(t)
+                for t in (commit_start_sm, commit_len_sm, contrib_off_sm, push_dst_sm)
+            )
+            true_rows_sm = _EpMajor(true_rows_sm)
         # (rows, base) i32 [G] row-unit tables from shard_expert_slabs.
         (expert_rows_sm, expert_base_sm) = (next(it) for _ in range(N_SLAB_TABLES))
         # visit_sm[visit_i] is the real expert at compacted step visit_i.
@@ -2323,6 +2345,7 @@ def _build_push_moe_kernel(
             f"{f'_rs{run_sems}' if run_sems else ''}"
             f"{'_sd' if self_direct else ''}"
             f"{'_w1t' if w1_trim else ''}"
+            f"{'_em' if tables_ep_major else ''}"
         )
         return pl.pallas_call(
             kernel,

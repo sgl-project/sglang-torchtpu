@@ -311,11 +311,13 @@ def _tables(r3, seg3, me, *, ep, g, n_pre, tile_m, light_prepush=0):
 
 
 @functools.cache
-def _build(ep, g, n_pre, tile_m, interpret, light_prepush=0, flat_seg=False):
+def _build(
+    ep, g, n_pre, tile_m, interpret, light_prepush=0, flat_seg=False, ep_major=False
+):
     def kernel(me_sm, r3_ref, seg3_ref, *outs):
         t = _tables(r3_ref[...], seg3_ref[...], me_sm[0], ep=ep, g=g, n_pre=n_pre,
                     tile_m=tile_m, light_prepush=light_prepush)  # fmt: skip
-        _store_tables(t, outs, ep=ep, g=g, flat_seg=flat_seg)
+        _store_tables(t, outs, ep=ep, g=g, flat_seg=flat_seg, ep_major=ep_major)
 
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     return pl.pallas_call(
@@ -326,15 +328,16 @@ def _build(ep, g, n_pre, tile_m, interpret, light_prepush=0, flat_seg=False):
             out_specs=[vmem] * N_TABLE_OUTS,
             grid=(),
         ),
-        out_shape=_table_out_shapes(ep, g, flat_seg),
+        out_shape=_table_out_shapes(ep, g, flat_seg, ep_major),
         interpret=interpret,
         name=f"moe_push_tables_ep{ep}_g{g}"
-        + (f"_lp{light_prepush}" if light_prepush else ""),
+        + (f"_lp{light_prepush}" if light_prepush else "")
+        + ("_em" if ep_major else ""),
     )
 
 
 def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
-                      interpret=False, light_prepush=0):  # fmt: skip
+                      interpret=False, light_prepush=0, ep_major=False):  # fmt: skip
     """The push layer's dispatch and shard tables in one kernel.
 
     Returns (seg, dmeta, visit, counts_sc, kernel_tables, expert_rows,
@@ -345,7 +348,8 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
     shard_count_vector; plan_tables = (arrival base [e_total], mirror base
     [e_total], run slab base [ep, g_local]) for
     host.routing_pairs_from_tables. `light_prepush` (1 or 2) reorders the
-    visits (see _tables) and then has no host equivalent.
+    visits (see _tables) and then has no host equivalent. `ep_major`: the
+    five kernel tables come out [ep, g_local] (tables_ep_major).
     """
     e_total = rows_by_dest.shape[1]
     g = e_total // ep
@@ -358,7 +362,14 @@ def build_push_tables(rows_by_dest, seg_start_local, me, *, ep, n_pre, tile_m,
     me_arr = jnp.asarray(me, jnp.int32).reshape(1)
     flat_seg = flat_seg_tables(ep, g)
     outs = _build(
-        ep, g, int(n_pre), int(tile_m), bool(interpret), int(light_prepush), flat_seg
+        ep,
+        g,
+        int(n_pre),
+        int(tile_m),
+        bool(interpret),
+        int(light_prepush),
+        flat_seg,
+        bool(ep_major),
     )(me_arr, r3, _seg3(seg_start_local, ep, g))
     return _unpack_tables(outs, flat_seg)
 
@@ -376,7 +387,9 @@ def _small_sizes(g):
 N_TABLE_OUTS = 1 + 5 + 5 + 1 + 3
 
 
-def _store_tables(t, outs, *, ep, g, flat_seg=False):
+def _store_tables(t, outs, *, ep, g, flat_seg=False, ep_major=False):
+    """`ep_major`: the five kernel tables stored [ep, g] (tables_ep_major's
+    layout, transposed here in VMEM rather than by XLA after the kernel)."""
     seg_o, small_o, kt_o, counts_o = outs[0], outs[1:6], outs[6:11], outs[11]
     if flat_seg:
         # seg[k, e, d] at word (k * g + e) * ep + d: each [e, d] part laid
@@ -399,7 +412,10 @@ def _store_tables(t, outs, *, ep, g, flat_seg=False):
             w = min(LANES, n - r * LANES)
             o[pl.ds(r * LANES, w)] = part[r, :w]
     for o, part in zip(kt_o, t["kernel_tables"]):
-        o[...] = part[:g, :ep]
+        assert part.shape == (LANES, LANES), part.shape
+        # part is a whole [128, 128] tile: transpose it as is (Mosaic
+        # rejects _pad_rows' zero-row pad).
+        o[...] = part.T[:ep, :g] if ep_major else part[:g, :ep]
     counts_o[...] = t["counts"][:8, :ep]
     pos_o, mir_o, run_o = outs[12:15]
     n = ep * g
@@ -410,14 +426,17 @@ def _store_tables(t, outs, *, ep, g, flat_seg=False):
     run_o[...] = t["plan"][2][:ep, :g]
 
 
-def _table_out_shapes(ep, g, flat_seg=False):
+def _table_out_shapes(ep, g, flat_seg=False, ep_major=False):
     i32 = jnp.int32
     if flat_seg and (g * ep) % LANES:
         raise ValueError(f"flat seg needs g * ep % {LANES} == 0, got {g * ep}")
     return (
         jax.ShapeDtypeStruct((3 * g * ep,) if flat_seg else (3, g, ep), i32),
         *(jax.ShapeDtypeStruct((n,), i32) for n in _small_sizes(g)),
-        *(jax.ShapeDtypeStruct((g, ep), i32) for _ in range(5)),
+        *(
+            jax.ShapeDtypeStruct((ep, g) if ep_major else (g, ep), i32)
+            for _ in range(5)
+        ),
         jax.ShapeDtypeStruct((8, ep), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),
         jax.ShapeDtypeStruct((ep * g,), i32),
@@ -501,7 +520,7 @@ def _issue_row_copies(src_hbm, dst_hbm, idx_sm, gsem, n_rows, scatter=False):
 
 def _tables_after_exchange(
     me, out_hbm, dst_hbm, seg3_vm, outs, csem, gsem, cnt_vm, r3_vm, *, g,
-    flat_seg=False, **kw
+    flat_seg=False, ep_major=False, **kw
 ):  # fmt: skip
     """Every peer's row has landed in out_hbm; the row copies may still be in
     flight, and the tables are built meanwhile from the exchanged counts.
@@ -518,6 +537,7 @@ def _tables_after_exchange(
         ep=kw["ep"],
         g=g,
         flat_seg=flat_seg,
+        ep_major=ep_major,
     )
     pltpu.make_async_copy(dst_hbm, dst_hbm, gsem).wait()
 
@@ -543,6 +563,7 @@ def _build_exchange_rows_tables(
     single_barrier=False,
     scatter_rows=False,
     flat_seg=False,
+    ep_major=False,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -554,6 +575,7 @@ def _build_exchange_rows_tables(
         tile_m=tile_m,
         light_prepush=light_prepush,
         flat_seg=flat_seg,
+        ep_major=ep_major,
     )
 
     def kernel(rank_sm, idx_sm, x_hbm, src_hbm, seg3_vm, out_hbm, dst_hbm, *rest):
@@ -595,7 +617,7 @@ def _build_exchange_rows_tables(
                 jax.ShapeDtypeStruct((ep, slab_rows, LANES), jnp.int32),
                 jax.ShapeDtypeStruct((n_rows, *rows.shape[1:]), rows.dtype),
             )
-            + _table_out_shapes(ep, g, flat_seg),
+            + _table_out_shapes(ep, g, flat_seg, ep_major),
             compiler_params=tx._compiler_params(),
             name=_exchange_name(
                 ep,
@@ -604,7 +626,8 @@ def _build_exchange_rows_tables(
                 light_prepush,
                 single_barrier,
                 scatter_rows=scatter_rows,
-            ),
+            )
+            + ("_em" if ep_major else ""),
         )(r, idx, slab, rows, _seg3(seg_start_local, ep, g))
         # The raw [ep, rows, 128] payload last, for build_pair_tables.
         return (
@@ -628,6 +651,7 @@ def build_exchange_rows_tables(
     light_prepush=0,
     single_barrier=False,
     scatter_rows=False,
+    ep_major=False,
 ):
     """tc_exchange_k512.build_tc_exchange_all_gather_rows' kernel that also builds
     build_push_tables' tables from the exchanged counts (words
@@ -650,6 +674,7 @@ def build_exchange_rows_tables(
         bool(single_barrier),
         bool(scatter_rows),
         flat_seg_tables(ep, g),
+        bool(ep_major),
     )
 
 
@@ -672,6 +697,7 @@ def _build_exchange_rows_tables_split(
     scatter_rows=False,
     pair_rows_out=False,
     flat_seg=False,
+    ep_major=False,
 ):
     slab_rows = tx._slab_rows(width)
     n_cnt = _count_rows(count_at, ep, g)[1]
@@ -683,6 +709,7 @@ def _build_exchange_rows_tables_split(
         tile_m=tile_m,
         light_prepush=light_prepush,
         flat_seg=flat_seg,
+        ep_major=ep_major,
     )
     # build_pair_tables reads only payload rows 0..1; the wide path's
     # build_pair_rows reads every row.
@@ -774,7 +801,7 @@ def _build_exchange_rows_tables_split(
                 jax.ShapeDtypeStruct(out.shape, out.dtype),
                 jax.ShapeDtypeStruct(gathered.shape, gathered.dtype),
             )
-            + _table_out_shapes(ep, g, flat_seg)
+            + _table_out_shapes(ep, g, flat_seg, ep_major)
             + ((jax.ShapeDtypeStruct((ep, 2, LANES), jnp.int32),) if pair_rows else ()),
             input_output_aliases={3: 0, 4: 1},
             compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
@@ -786,7 +813,8 @@ def _build_exchange_rows_tables_split(
                 single_barrier,
                 "_done_pairrows" if pair_rows else "_done",
                 scatter_rows,
-            ),
+            )
+            + ("_em" if ep_major else ""),
         )(r, slab, rows, out, gathered, sems, _seg3(seg_start_local, ep, g))
         # The payload last: build_pair_tables' [ep, 2, 128] rows with
         # `pair_rows`, else the raw [ep, rows, 128].
@@ -813,6 +841,7 @@ def build_exchange_rows_tables_split(
     single_barrier=False,
     scatter_rows=False,
     pair_rows_out=False,
+    ep_major=False,
 ):
     """build_exchange_rows_tables' kernel as two calls, so independent work
     can run while its rows are in flight: start(packed, rank, rows, idx) ->
@@ -842,6 +871,7 @@ def build_exchange_rows_tables_split(
         bool(scatter_rows),
         bool(pair_rows_out),
         flat_seg_tables(ep, g),
+        bool(ep_major),
     )
 
 
