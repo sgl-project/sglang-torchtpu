@@ -119,6 +119,9 @@ from sglang_tpu.hooks.profiler_options import (
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
+from sglang_tpu.hooks.qwen3_moe_qk_norm_rope import (
+    hook_specs as qwen3_moe_qk_norm_rope_hooks,
+)
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.raiden_trace_request_ids import (
@@ -604,6 +607,8 @@ HOOKS.extend(qwen3_5_hooks())
 HOOKS.extend(gpt_oss_bf16_ep_hooks())
 
 HOOKS.extend(compile_boundary_hooks())
+
+HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
 
 _registered = False
 
