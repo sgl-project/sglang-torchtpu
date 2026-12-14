@@ -21,6 +21,7 @@ def install_runtime_patches() -> None:
         rope,
         wan_animate_2,
     )
+    from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
     from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
     from sglang_tpu.multimodal_gen.minimax_h3 import (
         ulysses_overlap as minimax_h3_ulysses_overlap,
@@ -38,6 +39,7 @@ def install_runtime_patches() -> None:
     torch.set_float32_matmul_precision("highest")
     rope.install()
     minimax_h3.install()
+    minimax_h3_image.install()
     noise.install()
     minimax_h3_qk_norm_rope.install()
     minimax_h3_ulysses_overlap.install()
