@@ -204,7 +204,12 @@ class TestTpuDMAKVTransfer(CustomTestCase):
             ("", None, None),
         ):
             with self.subTest(io_backend=io_backend):
-                self.assertIs(platform.get_hicache_controller_cls(io_backend), single)
+                self.assertIs(
+                    platform.get_hicache_controller_cls(
+                        io_backend, default=HiCacheController
+                    ),
+                    single,
+                )
                 self.assertIs(
                     platform.get_hybrid_cache_controller_cls(io_backend), hybrid
                 )

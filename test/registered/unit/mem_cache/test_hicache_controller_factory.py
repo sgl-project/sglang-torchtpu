@@ -45,7 +45,10 @@ class TestCreateForBackend(CustomTestCase):
                 self.assertIs(type(ctrl), platform_cls)
                 self.assertEqual(ctrl.args, ("pool", 64))
                 self.assertEqual(ctrl.kwargs, {"io_backend": "dma"})
-                getattr(platform, seam).assert_called_once_with("dma")
+                if seam == "get_hicache_controller_cls":
+                    getattr(platform, seam).assert_called_once_with("dma", default=base)
+                else:
+                    getattr(platform, seam).assert_called_once_with("dma")
 
     def test_no_platform_class_keeps_the_called_class(self):
         for base, seam in self._CASES:
@@ -58,6 +61,11 @@ class TestCreateForBackend(CustomTestCase):
 
                 self.assertIs(type(ctrl), own_cls)
                 self.assertEqual(ctrl.kwargs, {"io_backend": "kernel"})
+                if seam == "get_hicache_controller_cls":
+                    # The platform sees the called class as its default.
+                    getattr(platform, seam).assert_called_once_with(
+                        "kernel", default=own_cls
+                    )
 
 
 if __name__ == "__main__":
