@@ -65,8 +65,12 @@ def collect(
     return {
         "is_tpu references in core": sum(debt.branches.values()),
         "core files with is_tpu": len(debt.branches),
+        "is_tpu references outside srt": sum(debt.branches_outside_srt.values()),
+        "TPU string-compare branches in core": sum(debt.string_branches.values()),
         "sglang_tpu imports in core": sum(debt.imports.values()),
         "core files importing sglang_tpu": len(debt.imports),
+        "sglang_tpu modules named in core strings": sum(debt.string_imports.values()),
+        "torch_tpu imports in core": sum(debt.torch_tpu_imports.values()),
         "TPU-named modules in core": len(debt.modules),
         "is_out_of_tree() gates": len(gate_tool.audit_tree(repo_root)),
         "hooks": len(inventory_tool.collect_hooks(repo_root)),

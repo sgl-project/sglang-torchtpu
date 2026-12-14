@@ -157,8 +157,9 @@ repos:
         files: ^python/sglang/.*\.py$
         pass_filenames: false
       - id: check-tpu-branches
-        name: TPU debt ratchet (is_tpu branches and sglang_tpu imports in core)
-        # Per-file ceilings in tools/plugin/tpu_debt_baseline.json; --write-baseline to raise them.
+        name: TPU debt ratchet and import contract (is_tpu, TPU strings, sglang_tpu / torch_tpu imports in core)
+        # Per-file ceilings and the contract's known imports in tools/plugin/tpu_debt_baseline.json;
+        # --write-baseline to move them.
         entry: python3 tools/plugin/check_tpu_branches.py --files
         language: system
         files: ^python/sglang/.*\.py$

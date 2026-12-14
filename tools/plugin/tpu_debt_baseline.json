@@ -136,5 +136,239 @@
     "python/sglang/test/tpu/utils/launcher_test_case.py",
     "python/sglang/test/tpu/utils/pd_singlehost_base.py",
     "python/sglang/test/tpu/utils/server_test_suite.py"
-  ]
+  ],
+  "branches_outside_srt": {
+    "python/sglang/kernels/fused_op.py": 1,
+    "python/sglang/kernels/ops/attention/fla/fused_norm_gate.py": 3,
+    "python/sglang/kernels/ops/speculative/dflash.py": 1,
+    "python/sglang/multimodal_gen/configs/pipeline_configs/minimax_h3_vdn.py": 1,
+    "python/sglang/multimodal_gen/runtime/layers/custom_op.py": 1,
+    "python/sglang/multimodal_gen/runtime/layers/layernorm.py": 6,
+    "python/sglang/multimodal_gen/runtime/layers/vocab_parallel_embedding.py": 1,
+    "python/sglang/multimodal_gen/runtime/models/dits/hunyuan_image3.py": 1,
+    "python/sglang/multimodal_gen/runtime/pipelines_core/stages/model_specific_stages/minimax_h3/stages/denoising.py": 1,
+    "python/sglang/multimodal_gen/runtime/server_args/server_args.py": 2
+  },
+  "string_branches": {
+    "python/sglang/srt/arg_groups/hicache_hook.py": 2,
+    "python/sglang/srt/arg_groups/kv_cache_hook.py": 2,
+    "python/sglang/srt/arg_groups/memory_hook.py": 1,
+    "python/sglang/srt/arg_groups/overrides.py": 3,
+    "python/sglang/srt/arg_groups/platform_hook.py": 2,
+    "python/sglang/srt/arg_groups/speculative_hook.py": 3,
+    "python/sglang/srt/arg_groups/validation_hook.py": 1,
+    "python/sglang/srt/constrained/xgrammar_backend.py": 2,
+    "python/sglang/srt/disaggregation/decode.py": 1,
+    "python/sglang/srt/distributed/bootstrap.py": 1,
+    "python/sglang/srt/distributed/parallel_state.py": 2,
+    "python/sglang/srt/entrypoints/engine.py": 2,
+    "python/sglang/srt/layers/logits_processor.py": 1,
+    "python/sglang/srt/layers/sampler.py": 1,
+    "python/sglang/srt/managers/cache_controller.py": 3,
+    "python/sglang/srt/managers/mm_utils.py": 1,
+    "python/sglang/srt/managers/scheduler.py": 2,
+    "python/sglang/srt/managers/scheduler_components/profiler_manager.py": 1,
+    "python/sglang/srt/managers/scheduler_pp_mixin.py": 1,
+    "python/sglang/srt/mem_cache/allocation.py": 1,
+    "python/sglang/srt/mem_cache/kv_cache_configurator.py": 1,
+    "python/sglang/srt/mem_cache/memory_pool.py": 1,
+    "python/sglang/srt/mem_cache/registry.py": 1,
+    "python/sglang/srt/model_executor/model_runner.py": 1,
+    "python/sglang/srt/model_executor/model_runner_components/cuda_graph_setup.py": 5,
+    "python/sglang/srt/model_executor/runner/base_runner.py": 1,
+    "python/sglang/srt/model_loader/loader.py": 2,
+    "python/sglang/srt/models/bailing_mm_v3.py": 1,
+    "python/sglang/srt/models/deepseek_v2.py": 1,
+    "python/sglang/srt/ray/engine.py": 5,
+    "python/sglang/srt/utils/patch_torch.py": 2,
+    "python/sglang/test/ci/ci_utils.py": 1,
+    "python/sglang/test/test_utils.py": 1
+  },
+  "string_imports": {
+    "python/sglang/multimodal_gen/test/unit/test_server_args.py": 1,
+    "python/sglang/srt/compilation/compiled_op.py": 2
+  },
+  "torch_tpu_imports": {
+    "python/sglang/multimodal_gen/runtime/platforms/tpu.py": 3,
+    "python/sglang/srt/utils/patch_torch.py": 1,
+    "python/sglang/test/cpu_test_utils.py": 1
+  },
+  "import_edges": {
+    "python/sglang/kernels/ops/speculative/dflash.py": [
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/multimodal_gen/runtime/platforms/tpu.py": [
+      "sglang_tpu.patches",
+      "torch_tpu"
+    ],
+    "python/sglang/multimodal_gen/runtime/server_args/server_args.py": [
+      "sglang_tpu.patches"
+    ],
+    "python/sglang/multimodal_gen/test/unit/test_server_args.py": [
+      "sglang_tpu.patches._prepare_tpu_env"
+    ],
+    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py": [
+      "sglang_tpu",
+      "sglang_tpu.patches"
+    ],
+    "python/sglang/srt/arg_groups/hicache_hook.py": [
+      "sglang_tpu",
+      "sglang_tpu.tpu_dma_hicache"
+    ],
+    "python/sglang/srt/arg_groups/kv_cache_hook.py": [
+      "sglang_tpu.tpu_dma_hicache"
+    ],
+    "python/sglang/srt/arg_groups/memory_hook.py": [
+      "sglang_tpu.compilation.compiled_forward_shim"
+    ],
+    "python/sglang/srt/compilation/compiled_op.py": [
+      "sglang_tpu.compilation.direct_compile",
+      "sglang_tpu.compilation.warmup_queue"
+    ],
+    "python/sglang/srt/disaggregation/decode.py": [
+      "sglang_tpu.disaggregation.raiden.conn"
+    ],
+    "python/sglang/srt/disaggregation/prefill.py": [
+      "sglang_tpu.disaggregation.raiden.conn",
+      "sglang_tpu.prefill_early_send"
+    ],
+    "python/sglang/srt/disaggregation/utils.py": [
+      "sglang_tpu.disaggregation.raiden"
+    ],
+    "python/sglang/srt/entrypoints/engine.py": [
+      "sglang_tpu.leader_forwarding",
+      "sglang_tpu.node_normalization"
+    ],
+    "python/sglang/srt/layers/attention/attention_registry.py": [
+      "sglang_tpu.attention_gdn_pallas",
+      "sglang_tpu.attention_kda_pallas"
+    ],
+    "python/sglang/srt/layers/logits_processor.py": [
+      "sglang_tpu.row_pad",
+      "sglang_tpu.sampler",
+      "sglang_tpu.top_k"
+    ],
+    "python/sglang/srt/layers/quantization/fp8_utils.py": [
+      "sglang_tpu.fp8_linear"
+    ],
+    "python/sglang/srt/managers/cache_controller.py": [
+      "sglang_tpu.kv_copy_worker",
+      "sglang_tpu.tpu_dma_cache_controller",
+      "sglang_tpu.tpu_dma_hicache"
+    ],
+    "python/sglang/srt/managers/mm_schedule.py": [
+      "sglang_tpu.mm_schedule_tpu"
+    ],
+    "python/sglang/srt/managers/mm_utils.py": [
+      "sglang_tpu.mm_embed_tpu"
+    ],
+    "python/sglang/srt/managers/overlap_utils.py": [
+      "sglang_tpu.overlap_utils_tpu"
+    ],
+    "python/sglang/srt/managers/scheduler.py": [
+      "sglang_tpu.compilation.spec_decode_compile_policy",
+      "sglang_tpu.compilation.warmup_queue",
+      "sglang_tpu.kv_free_fence",
+      "sglang_tpu.pp_chunk_scheduler",
+      "sglang_tpu.prefill_early_send",
+      "sglang_tpu.result_copy_worker",
+      "sglang_tpu.spec_op_precompile",
+      "sglang_tpu.tpu_dma_hicache"
+    ],
+    "python/sglang/srt/managers/scheduler_components/profiler_manager.py": [
+      "sglang_tpu.profiler"
+    ],
+    "python/sglang/srt/managers/scheduler_pp_mixin.py": [
+      "sglang_tpu.pp_scheduler"
+    ],
+    "python/sglang/srt/managers/utils.py": [
+      "sglang_tpu.result_copy_worker"
+    ],
+    "python/sglang/srt/mem_cache/allocator/base.py": [
+      "sglang_tpu.kv_free_fence"
+    ],
+    "python/sglang/srt/mem_cache/allocator/swa.py": [
+      "sglang_tpu.allocator_tpu"
+    ],
+    "python/sglang/srt/mem_cache/hybrid_cache/hybrid_cache_controller.py": [
+      "sglang_tpu.tpu_dma_hicache",
+      "sglang_tpu.tpu_dma_hybrid_cache_controller"
+    ],
+    "python/sglang/srt/mem_cache/registry.py": [
+      "sglang_tpu.hiradix_cache"
+    ],
+    "python/sglang/srt/model_executor/pool_configurator.py": [
+      "sglang_tpu.kv_mxint8"
+    ],
+    "python/sglang/srt/model_executor/runner/eager_runner.py": [
+      "sglang_tpu.sampler"
+    ],
+    "python/sglang/srt/model_loader/loader.py": [
+      "sglang_tpu.ep_local_expert_reader",
+      "sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op"
+    ],
+    "python/sglang/srt/model_loader/weight_utils.py": [
+      "sglang_tpu.ep_local_expert_reader"
+    ],
+    "python/sglang/srt/models/deepseek_v2.py": [
+      "sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op"
+    ],
+    "python/sglang/srt/models/dflash.py": [
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/models/gemma4_mm.py": [
+      "sglang_tpu.compilation.decoder_compile_policy"
+    ],
+    "python/sglang/srt/models/gemma4_vision.py": [
+      "sglang_tpu.graph_runner.gemma4_vision_tpu_compile_runner"
+    ],
+    "python/sglang/srt/models/kimi_k25.py": [
+      "sglang_tpu.compilation.decoder_compile_policy",
+      "sglang_tpu.graph_runner.moonvit_tpu_compile_runner"
+    ],
+    "python/sglang/srt/models/kimi_k3.py": [
+      "sglang_tpu.compilation.decoder_compile_policy",
+      "sglang_tpu.kda_layout"
+    ],
+    "python/sglang/srt/models/qwen3_5.py": [
+      "sglang_tpu.compilation.decoder_compile_policy"
+    ],
+    "python/sglang/srt/models/qwen3_moe.py": [
+      "sglang_tpu.qk_norm_rope"
+    ],
+    "python/sglang/srt/models/qwen3_vl.py": [
+      "sglang_tpu.compilation.decoder_compile_policy",
+      "sglang_tpu.graph_runner.vit_tpu_compile_runner"
+    ],
+    "python/sglang/srt/ray/engine.py": [
+      "sglang_tpu.patches",
+      "sglang_tpu.ray_utils"
+    ],
+    "python/sglang/srt/speculative/dflash_info_v2.py": [
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/dflash_worker_v2.py": [
+      "sglang_tpu.dflash_draft_kv_write",
+      "sglang_tpu.dflash_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/eagle_info.py": [
+      "sglang_tpu.eagle_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/eagle_utils.py": [
+      "sglang_tpu.eagle_utils_tpu",
+      "sglang_tpu.spec_op_warmup"
+    ],
+    "python/sglang/srt/speculative/eagle_worker_common.py": [
+      "sglang_tpu.eagle_utils_tpu"
+    ],
+    "python/sglang/srt/speculative/eagle_worker_v2.py": [
+      "sglang_tpu.eagle_utils_tpu"
+    ],
+    "python/sglang/srt/utils/patch_torch.py": [
+      "torch_tpu._internal.compile._backend"
+    ],
+    "python/sglang/test/cpu_test_utils.py": [
+      "torch_tpu._internal.pallas"
+    ]
+  }
 }
