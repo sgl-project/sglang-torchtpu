@@ -64,6 +64,37 @@ register_cuda_ci(est_time=11, stage="base-b", runner_config="1-gpu-small")
 register_amd_ci(est_time=11, suite="stage-b-test-1-gpu-small-amd")
 
 
+class TestHostDuplicateReclaimGate(CustomTestCase):
+    """Under write-back, FULL host pressure reclaims host duplicates first,
+    unless the core keeps them or the override skips the reclaim."""
+
+    @staticmethod
+    def evict(*, keeps, override):
+        core = mock.MagicMock()
+        core.is_write_back = True
+        core.keeps_full_host_duplicates = keeps
+        core.skips_host_duplicate_reclaim = (
+            lambda: UnifiedTreeCore.skips_host_duplicate_reclaim(core)
+        )
+        comp = mock.MagicMock()
+        core.components_by_type = {ComponentType.FULL: comp}
+        from sglang.srt.environ import envs
+
+        with envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.override(override):
+            UnifiedTreeCore.drive_host_eviction(core, ComponentType.FULL, 4)
+        comp.drive_host_eviction.assert_called_once()
+        return core._reclaim_full_host_duplicates.called
+
+    def test_default_core_reclaims_duplicates_first(self):
+        self.assertTrue(self.evict(keeps=False, override=False))
+
+    def test_core_that_keeps_duplicates_skips_the_reclaim(self):
+        self.assertFalse(self.evict(keeps=True, override=False))
+
+    def test_override_still_skips_the_reclaim(self):
+        self.assertFalse(self.evict(keeps=False, override=True))
+
+
 class TestUnifiedTreeCoreLoadBackPending(
     UnifiedTreeCoreLoadBackPendingFixtures, CustomTestCase
 ):
