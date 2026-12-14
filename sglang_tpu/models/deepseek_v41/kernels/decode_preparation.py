@@ -51,6 +51,36 @@ def swa_pack_tokens() -> frozenset:
     return SWA_PACK_TOKENS
 
 
+_SC_PACK_BUCKETS_LOGGED: set = set()
+
+
+def sc_pack_takes_bucket(tokens: int) -> bool:
+    """SGLANG_TPU_DSV41_SWA_SC_PACK_BUCKETS: whether a publish of ``tokens`` rows
+    at a swa_pack_tokens() bucket takes the planned SparseCore pack instead of the
+    fused sort + pack: the flag, and the SC pack taking this count (SWA_SC_PACK;
+    paged_swa's row limit, raised by SWA_SC_PACK_EXTEND). Flag off it reads
+    nothing else. Logged once per (rows, used)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_BUCKETS.get():
+        return False
+    from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
+        SC_PACK_EXTEND_MAX_ROWS,
+        SC_PACK_MAX_ROWS,
+    )
+
+    limit = (
+        SC_PACK_EXTEND_MAX_ROWS
+        if tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_EXTEND.get()
+        else SC_PACK_MAX_ROWS
+    )
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get()) and tokens <= limit
+    if (tokens, used) not in _SC_PACK_BUCKETS_LOGGED:
+        _SC_PACK_BUCKETS_LOGGED.add((tokens, used))
+        logger.info("[dsv41] site=swa_sc_pack_buckets rows=%d used=%s", tokens, used)
+    return used
+
+
 # The main-record kernel's one-hot gather costs O(T * requests * columns);
 # smaller page tables than the largest measured one are strictly cheaper.
 MAIN_RECORD_MAX_COLUMNS = 772

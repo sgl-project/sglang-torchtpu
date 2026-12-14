@@ -3,7 +3,10 @@ publish once for all draft stages and publishes every stage through the planned
 path (the same csa2 ops the forwards use under SWA_PUBLISH_PLAN, whose pool
 contents equal the native publish); flag off, and at the fused swa_pack buckets,
 every stage keeps the native publish. Checked through the public entry
-(dspark.write_target_hidden_kv) with the csa2 ops recorded."""
+(dspark.write_target_hidden_kv) with the csa2 ops recorded; the published pages
+with the plan on equal those with it off, with the SparseCore writers emulated
+(DraftKvSwaPlanOutputTest; the kernels themselves on TPU in
+test/registered/tpu/unit/test_dsv41_draft_kv_swa_plan_tpu.py)."""
 
 import unittest
 from unittest import mock
@@ -35,7 +38,15 @@ class _Pool:
 
 
 class DraftKvSwaPlanTest(unittest.TestCase):
-    def _run(self, flag, tokens, shape=(4, 2, 8), last_shape=None, sc_pack=True):
+    def _run(
+        self,
+        flag,
+        tokens,
+        shape=(4, 2, 8),
+        last_shape=None,
+        sc_pack=True,
+        buckets=False,
+    ):
         from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.models.deepseek_v41 import dspark
         from sglang_tpu.models.deepseek_v41.ops import csa2
@@ -67,6 +78,7 @@ class DraftKvSwaPlanTest(unittest.TestCase):
         with (
             tpu_envs.SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN.override(flag),
             tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.override(sc_pack),
+            tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_BUCKETS.override(buckets),
             mock.patch.object(csa2, "publish_swa", side_effect=publish),
             mock.patch.object(csa2, "swa_plan", side_effect=swa_plan),
             mock.patch.object(csa2, "publish_swa_planned", side_effect=planned),
@@ -106,6 +118,21 @@ class DraftKvSwaPlanTest(unittest.TestCase):
         for tokens in sorted(SWA_PACK_TOKENS):
             calls = self._run(True, tokens, shape=(400, 2, 8))
             self.assertEqual([c[0] for c in calls], ["native"] * 3, tokens)
+
+    def test_swa_sc_pack_buckets_plan_the_decode_sized_buckets(self):
+        from sglang_tpu.models.deepseek_v41.kernels.decode_preparation import (
+            SWA_PACK_TOKENS,
+        )
+        from sglang_tpu.models.deepseek_v41.kernels.paged_swa import SC_PACK_MAX_ROWS
+
+        for tokens in sorted(SWA_PACK_TOKENS):
+            calls = self._run(True, tokens, shape=(400, 2, 8), buckets=True)
+            # The draft keeps its own row limit: 192 / 288 stay native.
+            want = "plan" if tokens <= SC_PACK_MAX_ROWS else "native"
+            self.assertEqual(calls[0][0], want, tokens)
+        # Without the SparseCore pack the buckets keep the native publish.
+        calls = self._run(True, 96, shape=(400, 2, 8), sc_pack=False, buckets=True)
+        self.assertEqual([c[0] for c in calls], ["native"] * 3)
 
     def test_needs_sc_pack_and_decode_sized_publishes(self):
         from sglang_tpu.models.deepseek_v41.kernels.paged_swa import SC_PACK_MAX_ROWS

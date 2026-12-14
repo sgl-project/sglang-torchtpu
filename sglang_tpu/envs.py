@@ -720,6 +720,13 @@ class TpuEnvs:
     # SWA sort + pack (decode_preparation.swa_pack), which otherwise runs the native
     # prepare per layer. Bitwise equal to it (test_dsv41_swa_pack_144).
     SGLANG_TPU_DSV41_SWA_PACK_144 = EnvBool(False)
+    # DeepSeek-V4.1: a decode publish at a fused sort + pack bucket (96 / 192 / 288,
+    # 144 with SWA_PACK_144) takes the planned SparseCore pack instead, wherever the
+    # SC pack takes that count (SWA_SC_PACK on, <= SC_PACK_MAX_ROWS, or <= 4096 with
+    # SWA_SC_PACK_EXTEND): the verify's per-layer publish (attention_backend
+    # _publish_swa, needs SWA_PUBLISH_PLAN) and the draft-KV write
+    # (dspark._draft_kv_swa_plan). Bitwise.
+    SGLANG_TPU_DSV41_SWA_SC_PACK_BUCKETS = EnvBool(False)
     # DeepSeek-V4.1 fused qb_rope: also admit the 48-row decode bucket. NOT bitwise:
     # the unfused FP8 GEMM lowers differently at 48 rows, so query values move at
     # rounding level. With QB_ROPE_RESIDENT_HEAD the 48-row bucket takes the head op
