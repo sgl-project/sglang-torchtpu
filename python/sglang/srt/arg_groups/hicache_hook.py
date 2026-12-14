@@ -14,6 +14,7 @@ from sglang.srt.arg_groups.model_override_base import (
     use_mla_backend,
 )
 from sglang.srt.arg_groups.overrides import declare_resolution
+from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.platforms import current_platform
 from sglang.srt.speculative.spec_registry import supports_hicache_dcp
@@ -94,8 +95,9 @@ def handle_hicache(server_args: Any):
     # The key scheme pins the layout and I/O backend before compatibility checks.
     resolve_hicache_key_scheme(server_args)
 
-    # Step 1: Initial layout-io compatibility normalization.
-    resolve_layout_io_compatibility(server_args)
+    # Step 1: Initial layout-io compatibility normalization. Through the
+    # registry, so a plugin can check the io backends it adds first.
+    run_hook(resolve_layout_io_compatibility, server_args)
 
     # Step 2: Storage-layout normalization without changing io backend.
     resolve_storage_layout_compatibility(server_args)
