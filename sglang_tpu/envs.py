@@ -2008,6 +2008,19 @@ class TpuEnvs:
     # KV pool (it records dispatches, not cache contents; larger keeps stale
     # holders longer).
     SGLANG_TPU_DP_PROMPT_BACKLOG_INDEX_POOL_MULT = EnvFloat(4.0)
+    # Cold placement (dp_prompt_backlog.py; needs MARGIN > 0): a new prompt with no
+    # cache on its hint moves off a rank scoring >= this many live requests
+    # (running + min(2, pending)) to one at least 1 lower. 0 disables.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_LIVE = EnvInt(0)
+    # Cold placement: a target's backlog may exceed the chosen rank's by at most
+    # this many uncached prompt tokens.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_SLACK_TOKENS = EnvInt(1024)
+    # Cold placement: at most this many pending prompts (waiting + sends since the
+    # snapshot) count toward a rank's live score; -1 counts them all.
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_PENDING_CAP = EnvInt(2)
+    # Cold placement: move only to a rank with no more pending prompts than the
+    # chosen rank (keeps short new prompts off deeper queues).
+    SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_QUEUE_GUARD = EnvBool(False)
     # Exchange the per-step DP MLP-sync rows through shared memory instead of
     # gloo when every DP rank runs on one x86 host (dp_sync_shm.py).
     SGLANG_TPU_DP_SYNC_SHM = EnvBool(False)

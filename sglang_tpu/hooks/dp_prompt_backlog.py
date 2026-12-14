@@ -101,6 +101,10 @@ def make_router(controller: Any) -> Optional[PromptBacklogRouter]:
         min_affinity_tokens=max(
             MIN_AFFINITY_TOKENS, int(getattr(controller, "page_size", 0) or 0)
         ),
+        cold_live=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_LIVE.get(),
+        cold_slack_tokens=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_SLACK_TOKENS.get(),
+        cold_pending_cap=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_PENDING_CAP.get(),
+        cold_queue_guard=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_QUEUE_GUARD.get(),
     )
     logger.info(
         "DP prompt backlog routing: margin %.2f x prompt tokens, routed ranks are "
@@ -114,6 +118,16 @@ def make_router(controller: Any) -> Optional[PromptBacklogRouter]:
             else "off"
         ),
     )
+    if router.cold_live:
+        logger.info(
+            "DP prompt backlog cold placement: new prompts with no cache at stake "
+            "move off a rank scoring >= %d live (running + pending, pending cap %s) "
+            "to one at least 1 lower within %d backlog tokens, queue guard %s",
+            router.cold_live,
+            router.cold_pending_cap if router.cold_pending_cap >= 0 else "none",
+            router.cold_slack_tokens,
+            "on" if router.cold_queue_guard else "off",
+        )
     return router
 
 

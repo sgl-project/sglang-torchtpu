@@ -52,6 +52,16 @@ included, so prefix affinity holds without a front end setting ranks. Shorter
 prompts (boot warmup, health checks) and embedding requests keep the unrouted
 rule above.
 
+``SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_LIVE = L > 0`` (default off) places cold
+sessions by live width: a new prompt whose hint rank holds none of it (no cache at
+stake) and whose chosen rank scores >= L (running requests + min(2, waiting +
+sends since the snapshot)) moves to the active rank with the lowest score, if that
+is at least 1 lower and its backlog at most COLD_SLACK_TOKENS above the chosen
+rank's. With it on, short prompts (< 4096 tokens) are looked up too instead of
+kept up front, so a short continuation follows its holder (a moved session's next
+turn does not bounce back) and a short new prompt can be placed; they still take
+no backlog-margin move. Continuations never take a cold move.
+
 Known limits: the index records dispatches, not cache contents. An eviction on a
 holder is not seen, so such a prompt is pinned like a continuation (the
 conservative error). Subagents and branches sharing at least half of a parent's
@@ -124,10 +134,35 @@ class BacklogStats:
         )
 
 
+# Cold placement: waiting + sends since the snapshot count at most this many
+# toward a rank's live score, and a target must score at least COLD_MIN_GAP lower.
+COLD_PENDING_CAP = 2
+COLD_MIN_GAP = 1
+# Cold placement looks every short prompt up, and prompts under one block all share
+# one (rank, 0) tail set that each lookup scans: keep at most this many per key.
+COLD_TAILS_PER_KEY = 64
 # With unrouted affinity (and no cold placement) the same set grows with every
 # short unrouted prompt; bound it, oldest first, so a long run's per-miss scan
 # stays bounded.
 UNROUTED_TAILS_PER_KEY = 512
+
+
+@dataclass
+class ColdStats:
+    """Cold placement counters (SGLANG_TPU_DP_PROMPT_BACKLOG_COLD_LIVE)."""
+
+    at_boundary: int = 0
+    moved: int = 0
+    moved_short: int = 0
+    moved_tokens: int = 0
+    no_candidate: int = 0
+    held_skip: int = 0
+    # Per move, summed: the target's pending prompts and backlog minus the
+    # chosen rank's (a mid-chunk target shows up as a positive backlog gap).
+    moved_target_pending: int = 0
+    moved_backlog_gap: float = 0.0
+
+
 class PromptBacklogRouter:
     """Overrides a stock DP rank choice when its uncached prompt backlog is
     too far above the least backlogged rank's (see the module docstring)."""
@@ -145,6 +180,10 @@ class PromptBacklogRouter:
         log_interval: int = 100,
         route_unrouted: bool = False,
         min_affinity_tokens: int = MIN_AFFINITY_TOKENS,
+        cold_live: int = 0,
+        cold_slack_tokens: int = 1024,
+        cold_pending_cap: int = COLD_PENDING_CAP,
+        cold_queue_guard: bool = False,
     ):
         if margin <= 0:
             raise ValueError(f"margin must be positive, got {margin}")
@@ -172,6 +211,18 @@ class PromptBacklogRouter:
         self._tail_order: dict[tuple[int, int], deque] = {}
         self._digests: dict[tuple[int, int], int] = {}
         self.stats = BacklogStats()
+        # Cold placement by live width; 0 = off (no state, no log).
+        self.cold_live = max(0, int(cold_live))
+        if self.cold_live:
+            self.cold_slack_tokens = cold_slack_tokens
+            # < 0: every pending request counts toward the live score.
+            self.cold_pending_cap = cold_pending_cap
+            # Move only to a rank with no more pending prompts than the chosen one.
+            self.cold_queue_guard = cold_queue_guard
+            self.running = [0] * num_ranks
+            self.waiting = [0] * num_ranks
+            self.sent_since = [0] * num_ranks
+            self.cold = ColdStats()
 
     def update(self, loads) -> None:
         """Take each rank's latest load snapshot (skipping unchanged ones)."""
@@ -183,6 +234,10 @@ class PromptBacklogRouter:
             self.backlog[r] = float(load.num_waiting_uncached_tokens)
             self.requests[r] = load.num_running_reqs + load.num_waiting_reqs
             self.hit_rate[r] = min(max(load.cache_hit_rate, 0.0), 1.0)
+            if self.cold_live:
+                self.running[r] = load.num_running_reqs
+                self.waiting[r] = load.num_waiting_reqs
+                self.sent_since[r] = 0
 
     def _least(self, active: Sequence[int]) -> int:
         return min(active, key=lambda r: (self.backlog[r], self.requests[r], r))
@@ -350,6 +405,18 @@ class PromptBacklogRouter:
                 moved = False
                 followed = continuation and stock != hint
                 chosen = stock
+            if not continuation and chosen in active:
+                target = self._cold_target(
+                    hint, chosen, active, held_blocks, keys, input_ids
+                )
+                if target is not None:
+                    chosen = target
+                    # A margin move then cold-placed back on the stock rank is
+                    # no move.
+                    moved = chosen != stock
+                    self.cold.moved += 1
+                    self.cold.moved_short += int(n < self.min_moved_tokens)
+                    self.cold.moved_tokens += n
         self._count(
             moved,
             gap,
@@ -362,6 +429,48 @@ class PromptBacklogRouter:
         uncached = n if moved or not continuation else max(0, n - held)
         self._account(chosen, float(uncached))
         return chosen
+
+    def _cold_pending(self, r: int) -> int:
+        return self.waiting[r] + self.sent_since[r]
+
+    def _cold_score(self, r: int) -> int:
+        pending = self._cold_pending(r)
+        if self.cold_pending_cap >= 0:
+            pending = min(self.cold_pending_cap, pending)
+        return self.running[r] + pending
+
+    def _cold_target(self, hint, chosen, active, held_blocks, keys, input_ids):
+        """The rank a cold new prompt moves to from ``chosen``, or None."""
+        score = self._cold_score(chosen)
+        if score < self.cold_live:
+            return None
+        self.cold.at_boundary += 1
+        if 0 <= hint < self.num_ranks and (
+            held_blocks[hint] > 0 or self._extends(hint, input_ids, keys, 0)
+        ):
+            self.cold.held_skip += 1  # cache at stake on the hint: keep it
+            return None
+        bound = self.backlog[chosen] + self.cold_slack_tokens
+        candidates = [
+            r
+            for r in active
+            if r != chosen
+            and self.backlog[r] <= bound
+            and self._cold_score(r) <= score - COLD_MIN_GAP
+            and (
+                not self.cold_queue_guard
+                or self._cold_pending(r) <= self._cold_pending(chosen)
+            )
+        ]
+        if not candidates:
+            self.cold.no_candidate += 1
+            return None
+        target = min(
+            candidates, key=lambda r: (self._cold_score(r), self.backlog[r], r)
+        )
+        self.cold.moved_target_pending += self._cold_pending(target)
+        self.cold.moved_backlog_gap += self.backlog[target] - self.backlog[chosen]
+        return target
 
     def _count(self, moved, gap, new, followed, continuation) -> None:
         s = self.stats
@@ -380,3 +489,5 @@ class PromptBacklogRouter:
         if 0 <= rank < self.num_ranks:
             self.backlog[rank] += estimate
             self.requests[rank] += 1
+            if self.cold_live:
+                self.sent_since[rank] += 1
