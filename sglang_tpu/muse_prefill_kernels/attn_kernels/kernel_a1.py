@@ -3542,19 +3542,33 @@ def pallas_a1_chunk_1way(
             )
             or (
                 q_gate_only
-                and ag_spec is None
-                and mode in ("all", "remote")
                 and (
-                    outs is not None
-                    or mode == "remote"
-                    or row_off != 0
-                    or h_sub != t_shard
-                )
-                and row_off >= 0
-                and row_off + h_sub <= t_shard
-                and (
-                    h_sub in (288, 704)
-                    or (h_sub >= 1088 and h_sub % 128 == 64)
+                    (
+                        ag_spec is not None
+                        and outs is None
+                        and mode == "all"
+                        and row_off == 0
+                        and h_sub == t_shard
+                        and h_sub >= 1216
+                        and h_sub % 256 == 192
+                    )
+                    or (
+                        ag_spec is None
+                        and mode in ("all", "remote")
+                        and (
+                            outs is not None
+                            or mode == "remote"
+                            or row_off != 0
+                            or h_sub != t_shard
+                            or has_packed_f8_sc
+                        )
+                        and row_off >= 0
+                        and row_off + h_sub <= t_shard
+                        and (
+                            h_sub in (288, 704)
+                            or (h_sub >= 1088 and h_sub % 128 == 64)
+                        )
+                    )
                 )
                 and tm_eff < 192
             )
@@ -6657,8 +6671,8 @@ def pallas_a1_chunk_1way_zc(
         _allow_pad
         and outs is None
         and valid_tokens_1d is None
-        and row_off == 0
-        and h_sub == t_shard
+        and row_off >= 0
+        and row_off + h_sub <= t_shard
         and tm >= 128
         and k_dim <= 8192
         and n_dim <= 2560
@@ -6672,11 +6686,17 @@ def pallas_a1_chunk_1way_zc(
         ag_pad = jnp.pad(
             ag_2d.reshape(tp_deg, h_sub, k_dim), ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, k_dim)
+        if cos_2d.shape[0] == tp_deg * h_sub:
+            cos_3s = cos_2d.reshape(tp_deg, h_sub, 128)
+            sin_3s = sin_2d.reshape(tp_deg, h_sub, 128)
+        else:
+            cos_3s = cos_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :]
+            sin_3s = sin_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :]
         cos_pad = jnp.pad(
-            cos_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+            cos_3s, ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, 128)
         sin_pad = jnp.pad(
-            sin_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+            sin_3s, ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, 128)
         q_p, g_p, kv_p = pallas_a1_chunk_1way_zc(
             ag_pad,
@@ -6700,10 +6720,18 @@ def pallas_a1_chunk_1way_zc(
             vmem_limit_mb=vmem_limit_mb,
             _allow_pad=False,
         )
+        q_h = q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub]
+        g_h = g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub]
+        kv_h = kv_p.reshape(tp_deg, c_pad, *kv_cols)[:, :h_sub]
+        if row_off != 0 or h_sub != t_shard:
+            pad_after = t_shard - row_off - h_sub
+            q_h = jnp.pad(q_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (q_h.ndim - 2))
+            g_h = jnp.pad(g_h, ((0, 0), (row_off, pad_after), (0, 0)))
+            kv_h = jnp.pad(kv_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (kv_h.ndim - 2))
         return (
-            q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub].reshape(tp_deg * h_sub, *q_cols),
-            g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub].reshape(tp_deg * h_sub, q_size),
-            kv_p.reshape(tp_deg, c_pad, *kv_cols)[:, :h_sub].reshape(tp_deg * h_sub, *kv_cols),
+            q_h.reshape(tp_deg * t_shard, *q_cols),
+            g_h.reshape(tp_deg * t_shard, q_size),
+            kv_h.reshape(tp_deg * t_shard, *kv_cols),
         )
     has_skip = valid_tokens_1d is not None
 
