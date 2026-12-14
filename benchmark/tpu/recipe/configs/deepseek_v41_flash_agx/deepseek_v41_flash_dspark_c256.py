@@ -203,8 +203,9 @@ CONFIG["runtime_env"]["SGLANG_TPU_PDI_LIVE_HYSTERESIS"] = "3"
 # request older than 200 s is promoted ahead of the shortest-prefill order on its rank.
 CONFIG["runtime_env"]["SGLANG_TPU_SPF_AGE_GUARD_S"] = "200"
 # Gated giant-prompt deadline: a waiting request with >= 150K uncached tokens
-# (SGLANG_TPU_SPF_AGE_GUARD_BIG_TOKENS default) is promoted at 120 s instead of 200 s, but only when the
-# rank's chunked request will not finish this pass (no-holder condition).
+# (SGLANG_TPU_SPF_AGE_GUARD_BIG_TOKENS default) is promoted after 120 s instead of 200 s, unless the rank's
+# chunked request has more than one chunk budget left (no-holder gate). While gated, the giant keeps its
+# shortest-prefill place until the general 200 s guard applies.
 CONFIG["runtime_env"]["SGLANG_TPU_SPF_AGE_GUARD_BIG_S"] = "120"
 
 # c128's exact host/device keys at c256 + wide-pairs cap (WIDE_PAIRS_MAX 24576; the 4096-row extend takes the rowmap
