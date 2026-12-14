@@ -5946,7 +5946,6 @@ def pallas_a1_qg_1way_fkv_zc(
         and mode in ("all", "remote")
         and row_off == 0
         and h_sub == t_shard
-        and not fuse_kv
         and tm_eff < 192
         and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
     ):
@@ -5962,7 +5961,7 @@ def pallas_a1_qg_1way_fkv_zc(
         sin_pad = jnp.pad(
             sin_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, 128)
-        (q_p, g_p), _ = pallas_a1_qg_1way_fkv_zc(
+        (q_p, g_p), kv_out = pallas_a1_qg_1way_fkv_zc(
             ag_pad,
             gain_2d,
             wqg_fp8,
@@ -5970,7 +5969,7 @@ def pallas_a1_qg_1way_fkv_zc(
             cos_pad,
             sin_pad,
             None,
-            kv_local=None,
+            kv_local=kv_local,
             s8_packed=s8_packed,
             strided_128=strided_128,
             valid_tokens_1d=None,
@@ -5994,7 +5993,7 @@ def pallas_a1_qg_1way_fkv_zc(
                 q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub].reshape(tp_deg * h_sub, *q_cols),
                 g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub].reshape(tp_deg * h_sub, q_size),
             ),
-            None,
+            kv_out,
         )
     if _qg1_slice_rope and (row_off % tm_eff != 0 or t_shard % tm_eff != 0):
         cos_2d = cos_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :].reshape(
