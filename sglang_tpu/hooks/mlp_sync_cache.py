@@ -16,6 +16,13 @@ How: registered only with the env set; off, nothing is registered and every path
         (attention DP on, no mixed plan, no extend in the batch) opens a scope.
         After it returns, the scope checks that set_bucket_dp_metadata replaced both
         host-built count tensors, and raises otherwise.
+        With SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED as well, a MIXED step's verify
+        half (batch.mixed_verify set) opens the scope too (event scope_mixed). Its
+        build is the same: the worker runs it inside verify_sync_fields(plan)
+        (is_extend_in_batch False, every rank's verify count), at the decode bucket
+        _decode_bucket picks from those counts, and set_bucket_dp_metadata replaces
+        the DP fields as on a plain verify. The flag is read once per process, so
+        every DP rank takes the same path.
      2. AROUND ForwardBatch.init_mlp_sync_metadata: inside the scope, the counts are
         built with device "cpu" (the same code on the host: identical lists, no
         upload).
@@ -73,8 +80,11 @@ _scalars: OrderedDict[tuple, tuple[torch.Tensor, int]] = OrderedDict()
 _host_counts: OrderedDict[tuple, tuple[torch.Tensor, int]] = OrderedDict()
 # Devices whose bucket scalars were uploaded (piece 3).
 _prefilled: set[str] = set()
+# SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED, read once per process (_scope_mixed).
+_scope_mixed_flag: bool | None = None
 _counts = {
     "scope": 0,
+    "scope_mixed": 0,
     "skip_no_dp": 0,
     "skip_mixed": 0,
     "skip_extend": 0,
@@ -97,6 +107,16 @@ def _count(kind: str) -> None:
             not kind.startswith("skip") and kind != "host_bypass",
             " ".join(f"{k}={v}" for k, v in _counts.items()),
         )
+
+
+def _scope_mixed() -> bool:
+    """Whether MIXED verify builds open the scope (read once, then fixed)."""
+    global _scope_mixed_flag
+    if _scope_mixed_flag is None:
+        from sglang_tpu.envs import envs as tpu_envs
+
+        _scope_mixed_flag = bool(tpu_envs.SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED.get())
+    return _scope_mixed_flag
 
 
 def _active() -> bool:
@@ -166,13 +186,14 @@ def prepare_verify_forward_batch(original, worker, batch, spec_info, *args, **kw
         # No set_bucket_dp_metadata: init_new's device counts are the real ones.
         _count("skip_no_dp")
         return original(worker, batch, spec_info, *args, **kwargs)
-    if getattr(batch, "mixed_verify", None) is not None:
+    mixed = getattr(batch, "mixed_verify", None) is not None
+    if mixed and not _scope_mixed():
         _count("skip_mixed")
         return original(worker, batch, spec_info, *args, **kwargs)
     if getattr(batch, "is_extend_in_batch", False):
         _count("skip_extend")
         return original(worker, batch, spec_info, *args, **kwargs)
-    _count("scope")
+    _count("scope_mixed" if mixed else "scope")
     _state.worker = worker
     _state.dead = []
     try:
@@ -252,6 +273,8 @@ def reset() -> None:
     _scalars.clear()
     _host_counts.clear()
     _prefilled.clear()
+    global _scope_mixed_flag
+    _scope_mixed_flag = None
     _state.worker = None
     for key in _counts:
         _counts[key] = 0

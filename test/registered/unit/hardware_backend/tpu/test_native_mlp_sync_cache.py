@@ -181,10 +181,12 @@ class _Step:
     seq_lens: list  # this rank's committed lengths
     extend_in_batch: bool = False
     mixed: bool = False
+    # A MIXED step's gathered verify counts (upper bounds) when they differ from live.
+    global_bs: list | None = None
 
     @property
     def bucket(self) -> int:
-        need = max(max(self.live), 1)
+        need = max(max(self.global_bs or self.live), 1)
         return next(b for b in BUCKETS if b >= need)
 
 
@@ -256,6 +258,10 @@ def _run_step(rank: _Rank, step: _Step):
     then each forward's prepare_mlp_sync_batch and local count, draft and verify."""
     batch, spec = _verify_view(step, rank.device)
     verify = TpuSpecWorker._prepare_verify_forward_batch(rank.worker, batch, spec)
+    return (batch, *_finish_step(rank, step, verify))
+
+
+def _finish_step(rank: _Rank, step: _Step, verify: ForwardBatch):
     # _build_verify_batch's fused-EP live-rows tag (SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS).
     set_live_verify_rows(verify, step.live[RANK] * ROWS)
     draft = _draft_batch(rank, step)
@@ -266,7 +272,7 @@ def _run_step(rank: _Rank, step: _Step):
             lower_local_count(
                 ForwardBatch.set_local_num_token_non_padded, fb, sharded=False
             )
-    return batch, verify, draft
+    return verify, draft
 
 
 def _describe(value):
@@ -608,6 +614,237 @@ def test_registration_is_gated_and_targets_resolve():
             break
         else:
             raise AssertionError(target)
+
+
+# --- MIXED verify half (SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED) ----------------
+
+
+@contextlib.contextmanager
+def _mixed_flag(on: bool):
+    """SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED, read afresh (it is read once per
+    process: reset() drops the cached read)."""
+    mlp_sync_cache.reset()
+    with tpu_envs.SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED.override(on):
+        yield
+
+
+@dataclasses.dataclass
+class _MixedStep:
+    """One MIXED step as this rank's verify half sees it.
+
+    role "prompt": a prompt + verify rank; the verify part is the running batch
+    hung on the prompt batch (scheduler: its own MLP-sync counts cleared).
+    role "verify_only": the running batch is the step's batch, with the
+    container's MLP-sync counts (prompt tokens) and is_extend_in_batch."""
+
+    global_verify_bs: list  # gathered verify bounds per rank
+    n_verify: int  # this rank's verify requests (<= its bound)
+    seq_lens: list
+    role: str
+    global_prompt_rows: tuple = (0, 512, 0, 0, 0, 0, 0, 0)
+
+    def step(self) -> _Step:
+        live = list(self.global_verify_bs)
+        live[RANK] = self.n_verify
+        return _Step(live, self.seq_lens, global_bs=list(self.global_verify_bs))
+
+    def plan(self):
+        from sglang.srt.speculative.mixed_verify import MixedVerifyPlan
+
+        return MixedVerifyPlan(
+            n_prompt_rows=self.global_prompt_rows[RANK],
+            n_verify=self.n_verify,
+            num_verify_rows=ROWS,
+            global_prompt_rows=tuple(self.global_prompt_rows),
+            global_verify_bs=tuple(self.global_verify_bs),
+        )
+
+
+def _mixed_verify_view(ms: _MixedStep, device):
+    batch, spec = _verify_view(ms.step(), device)
+    batch.mixed_verify = ms.plan()
+    if ms.role == "prompt":
+        batch.global_num_tokens = None
+        batch.global_num_tokens_for_logprob = None
+        batch.is_extend_in_batch = False
+    else:
+        assert ms.role == "verify_only"
+        batch.global_num_tokens = list(ms.global_prompt_rows)
+        batch.global_num_tokens_for_logprob = list(ms.global_prompt_rows)
+        batch.is_extend_in_batch = True
+    return batch, spec
+
+
+def _run_mixed_step(rank: _Rank, ms: _MixedStep):
+    """_forward_mixed's verify half up to the forward: the build inside
+    overridden_fields(verify, **verify_sync_fields(plan)) at _decode_bucket's
+    bucket, then the cycle's MLP-sync prep as on a plain verify."""
+    from sglang_tpu.experimental.speculative.mixed_step import verify_sync_fields
+    from sglang_tpu.experimental.speculative.spec_utils import overridden_fields
+
+    step = ms.step()
+    batch, spec = _mixed_verify_view(ms, rank.device)
+    bucketer = SimpleNamespace(
+        next_bucket=lambda n: next(b for b in BUCKETS if b >= max(n, 1))
+    )
+    worker = SimpleNamespace(
+        _dp_attention=True, _attn_tp_size=1, _pad_bs=bucketer.next_bucket
+    )
+    with overridden_fields(batch, **verify_sync_fields(batch.mixed_verify)) as view:
+        # The verify bucket is a decode bucket (warmed scalar keys).
+        assert TpuSpecWorker._decode_bucket(worker, view, ms.n_verify) == step.bucket
+        assert step.bucket in BUCKETS
+        verify = TpuSpecWorker._prepare_verify_forward_batch(rank.worker, view, spec)
+    return (batch, *_finish_step(rank, step, verify))
+
+
+MIXED_CASES = {
+    "prompt_rank_1live": _MixedStep([1, 0, 0, 0, 1, 0, 0, 0], 1, [100], "prompt"),
+    "verify_only_1live": _MixedStep([1, 0, 0, 0, 1, 0, 0, 0], 1, [100], "verify_only"),
+    "prompt_rank_peer_bucket": _MixedStep(
+        [0, 3, 0, 0, 2, 0, 0, 0], 2, [100, 40], "prompt"
+    ),
+    "verify_only_bound_above_live": _MixedStep(
+        [0, 0, 0, 0, 5, 0, 1, 0], 4, [7, 8, 9, 10], "verify_only"
+    ),
+    "prompt_rank_bucket16": _MixedStep([9, 0, 0, 0, 2, 0, 0, 0], 2, [5, 6], "prompt"),
+}
+
+
+def _run_mixed_sequence(cases, *, on: bool, mixed: bool, device="cpu"):
+    rank = _Rank(torch.device(device))
+    snaps = []
+    with _serving(), _mixed_flag(mixed), _hooks(on):
+        for ms in cases:
+            if isinstance(ms, _Step):
+                batch, verify, draft = _run_step(rank, ms)
+            else:
+                batch, verify, draft = _run_mixed_step(rank, ms)
+            snaps.append((_snapshot(verify), _snapshot(draft), _snapshot(batch)))
+            if on:
+                _assert_cache_invariants(verify, draft)
+        counts = dict(mlp_sync_cache._counts)
+    return snaps, counts
+
+
+@pytest.mark.parametrize("device", ["cpu", "meta"])
+@pytest.mark.parametrize("name", sorted(MIXED_CASES))
+def test_mixed_verify_fields_match_with_flag(name, device):
+    """Every ForwardBatch field reaching the verify forward (DP counts, logprob
+    counts, num_token_non_padded, DP metadata) and the view: bitwise the same
+    with no hooks, hooks with MIXED skipped, and hooks with MIXED in scope."""
+    cases = [MIXED_CASES[name]] * 2
+    off, _ = _run_mixed_sequence(cases, on=False, mixed=False, device=device)
+    skip, c_skip = _run_mixed_sequence(cases, on=True, mixed=False, device=device)
+    scoped, c_on = _run_mixed_sequence(cases, on=True, mixed=True, device=device)
+    _assert_same(off, skip)
+    _assert_same(off, scoped)
+    assert c_skip["skip_mixed"] == 2 and c_skip["scope_mixed"] == 0
+    assert c_on["scope_mixed"] == 2 and c_on["skip_mixed"] == 0
+    assert c_on["scope"] == 0 and c_on["skip_extend"] == 0
+
+
+def _all_mixed_with_plain():
+    """MIXED verifies between plain verifies and an extend-in-batch step."""
+    plain = TRANSITIONS["composition_change"]
+    seq = []
+    for i, ms in enumerate(sorted(MIXED_CASES)):
+        seq += [plain[i % len(plain)], MIXED_CASES[ms]]
+    return seq + TRANSITIONS["extend_in_batch"]
+
+
+def test_mixed_in_sequence_matches_and_hits_warm_scalars():
+    seq = _all_mixed_with_plain()
+    off, _ = _run_mixed_sequence(seq, on=False, mixed=False)
+    on, c = _run_mixed_sequence(seq, on=True, mixed=True)
+    _assert_same(off, on)
+    n_mixed = sum(isinstance(ms, _MixedStep) for ms in seq)
+    assert c["scope_mixed"] == n_mixed and c["skip_mixed"] == 0
+    assert c["skip_extend"] == 1
+    # The only scalar misses are the startup prefill of every bucket; every MIXED
+    # verify's count (bucket x rows) is one of them.
+    assert c["scalar_miss"] == len(BUCKETS)
+    assert c["scalar_hit"] == c["scope"] + c["scope_mixed"]
+    assert {k[0] for k in mlp_sync_cache._scalars} == {b * ROWS for b in BUCKETS}
+    assert {ms.step().bucket * ROWS for ms in seq if isinstance(ms, _MixedStep)} <= {
+        b * ROWS for b in BUCKETS
+    }
+    assert c["rebuilt"] == 0
+
+
+def test_mixed_flag_off_keeps_skipping():
+    seq = _all_mixed_with_plain()
+    off, _ = _run_mixed_sequence(seq, on=False, mixed=False)
+    on, c = _run_mixed_sequence(seq, on=True, mixed=False)
+    _assert_same(off, on)
+    n_mixed = sum(isinstance(ms, _MixedStep) for ms in seq)
+    assert c["skip_mixed"] == n_mixed and c["scope_mixed"] == 0
+    assert c["scope"] == len(seq) - n_mixed - 1
+
+
+@pytest.mark.parametrize("role", ["prompt", "verify_only"])
+def test_mixed_dead_count_reaching_the_forward_raises(role):
+    rank = _Rank(torch.device("meta"))
+    ms = dataclasses.replace(MIXED_CASES["prompt_rank_1live"], role=role)
+    with (
+        _serving(),
+        _mixed_flag(True),
+        _hooks(True),
+        patch(
+            "sglang_tpu.experimental.speculative.base_spec_worker.set_bucket_dp_metadata",
+            lambda *a, **k: None,
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="host-built DP count"):
+            _run_mixed_step(rank, ms)
+    assert mlp_sync_cache._state.dead is None
+
+
+def test_mixed_flag_is_read_once_per_process():
+    with tpu_envs.SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED.override(True):
+        assert mlp_sync_cache._scope_mixed() is True
+    with tpu_envs.SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED.override(False):
+        assert mlp_sync_cache._scope_mixed() is True  # fixed after the first read
+        mlp_sync_cache.reset()
+        assert mlp_sync_cache._scope_mixed() is False
+    assert tpu_envs.SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED.get() is False  # default
+
+
+def test_mixed_engagement_line(caplog):
+    with caplog.at_level(logging.INFO, logger=mlp_sync_cache.__name__):
+        _run_mixed_sequence([MIXED_CASES["verify_only_1live"]], on=True, mixed=True)
+    lines = [
+        r.getMessage() for r in caplog.records if "event=scope_mixed" in r.getMessage()
+    ]
+    assert lines and lines[0].startswith(
+        "[TPU] site=native_mlp_sync_cache event=scope_mixed used=True"
+    )
+
+
+def _mixed_device_ops(cases, *, on: bool, mixed: bool):
+    rank = _Rank(torch.device("meta"))
+    per_step = []
+    with _serving(), _mixed_flag(mixed), _hooks(on):
+        for ms in cases:
+            with _DeviceOps() as rec:
+                _run_mixed_step(rank, ms)
+            per_step.append(rec.ops)
+    return per_step
+
+
+@pytest.mark.parametrize("name", sorted(MIXED_CASES))
+def test_mixed_device_ops_drop_three_uploads(name):
+    """A MIXED verify half in scope: the same eager device ops except the two dead
+    count uploads and the scalar upload (cached after the first build)."""
+    cases = [MIXED_CASES[name]] * 3
+    off = _mixed_device_ops(cases, on=False, mixed=False)
+    skip = _mixed_device_ops(cases, on=True, mixed=False)
+    on = _mixed_device_ops(cases, on=True, mixed=True)
+    strip = lambda ops: [op for op in ops if not _is_upload(op)]
+    assert [strip(a) for a in off] == [strip(b) for b in on]
+    n = lambda run: [sum(map(_is_upload, ops)) for ops in run]
+    assert n(skip) == n(off)  # flag off: MIXED unchanged
+    assert [a - b for a, b in zip(n(off), n(on))] == [2 + 1 - len(BUCKETS), 3, 3]
 
 
 # --- compile census proxy ----------------------------------------------------

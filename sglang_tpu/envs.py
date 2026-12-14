@@ -1107,6 +1107,10 @@ class TpuEnvs:
     # With the above: one device copy per verify bucket's global
     # num_token_non_padded instead of an upload per verify (hooks/mlp_sync_cache.py).
     SGLANG_TPU_NATIVE_MLP_SYNC_SCALAR_CACHE = EnvBool(False)
+    # With SGLANG_TPU_NATIVE_MLP_SYNC_CACHE: a MIXED step's verify half takes the same
+    # path as a plain verify (no dead DP-count uploads; the cached bucket scalar with
+    # the scalar cache) instead of skipping it (hooks/mlp_sync_cache.py).
+    SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
@@ -1138,6 +1142,7 @@ class TpuEnvs:
     # mHC boundary dispatch: rows up to this go to the G-B-lite chain (when it
     # applies), larger rows to the shifted mHC kernel (96..8192), else the original.
     SGLANG_TPU_DSV41_MHC_GBLITE_MAX_ROWS = EnvInt(128)
+    # Past 128 rows: these padded row counts (e.g. 144,192; c256 decode
     # buckets) also run the boundary + qa chain, as ONE wide boundary token tile
     # (qa_chain_op.wide_rows). Same numerics as the 128-row tile; empty = off.
     SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS = EnvTuple(())
