@@ -475,12 +475,70 @@ def test_a_prefill_rank_holding_half_an_fp8_pack_is_refused_at_startup():
     assert t.head_shard == (0, 8)
 
 
-def test_overlap_modes_are_refused_on_a_head_sharded_prefill(monkeypatch):
-    monkeypatch.setenv("SGLANG_RAIDEN_PIPELINE_EARLY_PARTS", "1")
+@pytest.mark.parametrize(
+    "env", ["SGLANG_RAIDEN_PIPELINE_STAGE_PARTS", "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE"]
+)
+def test_stage_overlap_modes_are_refused_on_a_head_sharded_prefill(monkeypatch, env):
+    monkeypatch.setenv(env, "1")
     t = object.__new__(pl.RaidenPoolTransfer)
     t.producer, t.head_shard = True, (0, 8)
-    with pytest.raises(ValueError, match="EARLY_PARTS"):
+    with pytest.raises(ValueError, match=env.removeprefix("SGLANG_RAIDEN_PIPELINE_")):
         t._init_overlap_state()
+
+
+def run_request_with_early_part(w, src_pages, dst_pages, split):
+    """Offers src_pages[:split] as an early part from every prefill rank, then
+    closes with all pages; returns the early transfers the decode registered."""
+    for t in w.decode:
+        t.register_decode(ROOM, list(dst_pages), [], None, w.infos)
+    w.pump()
+    for t in w.prefill:
+        t.early_parts, t.part_min_pages = True, 1
+        with t.manager._state_lock:
+            t.manager._prefill.send_blocks[ROOM] = list(src_pages[:split])
+        t.offer_part(ROOM, 0, list(src_pages[:split]))
+    w.pump()
+    for _ in range(3):
+        for t in w.decode:
+            t.maybe_start_pull(ROOM)
+        w.pump()
+    early = sorted({r for r in w.kv.registered if r != str(ROOM)})
+    for t in w.prefill:
+        with t.manager._state_lock:
+            t.manager._prefill.send_blocks[ROOM] = list(src_pages)
+        assert t.finalize_send(ROOM, None)
+    w.pump()
+    for _ in range(4):
+        for t in w.decode:
+            t.maybe_start_pull(ROOM)
+        for t in (*w.prefill, *w.decode):
+            harness.poll(t)
+        w.pump()
+    return early
+
+
+@pytest.mark.parametrize(
+    "src_tp,dst_tp,total",
+    [(8, 8, 2), (8, 1, 2), (8, 1, 4), (8, 1, 8), (8, 4, 8)],
+)
+def test_an_early_part_from_a_tensor_parallel_prefill_lands_byte_exact(
+    src_tp, dst_tp, total
+):
+    """Pages a head-sharded prefill sends before it finishes, then the rest in
+    the closing transfer, land on every decode rank as one transfer would."""
+    dtype = torch.bfloat16
+    w = make_world(src_tp, dst_tp, total, dtype)
+    src_pages, dst_pages = [3, 11, 6, 9, 2, 14], [9, 1, 14, 4, 7, 0]
+    assert run_request_with_early_part(w, src_pages, dst_pages, split=4)
+    for rank, t in enumerate(w.decode):
+        for layer, landed in zip(LAYERS, t.tensors):
+            whole = fused_pages(w.refs[layer], heads_of(rank, dst_tp, total), dtype)
+            expected = torch.zeros_like(landed)
+            for s, d in zip(src_pages, dst_pages):
+                page_bytes(expected)[d] = page_bytes(whole)[s]
+            assert torch.equal(page_bytes(landed), page_bytes(expected)), (rank, layer)
+        assert str(ROOM) in t.manager._completed_recv
+    assert not any(t.manager._failed for t in (*w.prefill, *w.decode))
 
 
 if __name__ == "__main__":

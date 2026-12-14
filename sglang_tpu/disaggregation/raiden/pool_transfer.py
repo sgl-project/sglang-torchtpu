@@ -720,12 +720,21 @@ class RaidenPoolTransfer:
                 "closing transfer, which stage groups replace; unset "
                 "SGLANG_RAIDEN_PIPELINE_STAGE_PARTS"
             )
-        if (self.stripe is not None or self.head_shard is not None) and (
+        if self.stripe is not None and (
             self.early_parts or self.stage_parts or self.early_close
         ):
             raise ValueError(
                 "SGLANG_RAIDEN_PIPELINE_EARLY_PARTS, SGLANG_RAIDEN_PIPELINE_STAGE_PARTS "
                 "and SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE overlap the transfer with a "
+                "pipeline-parallel prefill only; unset them on a tensor-parallel "
+                "prefill"
+            )
+        # A head-sharded prefill offers each finished chunk as an early part;
+        # stage groups and the early close split the transfer by pipeline stage.
+        if self.head_shard is not None and (self.stage_parts or self.early_close):
+            raise ValueError(
+                "SGLANG_RAIDEN_PIPELINE_STAGE_PARTS and "
+                "SGLANG_RAIDEN_PIPELINE_EARLY_CLOSE overlap the transfer with a "
                 "pipeline-parallel prefill only; unset them on a tensor-parallel "
                 "prefill"
             )
