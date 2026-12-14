@@ -30,6 +30,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
     from sglang.srt.mem_cache.registry import RadixCacheFactory, TreeCacheBuildContext
     from sglang.srt.model_executor.pool_configurator import MemoryPoolConfigurator
+    from sglang.srt.observability.profiling_session import VendorProfileContext
 
 # Re-export for convenience
 __all__ = [
@@ -248,6 +249,16 @@ class SRTPlatform(DeviceMixin):
     # ------------------------------------------------------------------
     # Subsystem factory methods
     # ------------------------------------------------------------------
+
+    def get_vendor_profiler(self, activity: str, context: VendorProfileContext):
+        """Build an optional vendor profiler, with no work until start().
+
+        The profiler owns its artifacts and implements stop(export=...) so
+        rollback can release vendor resources without exporting a trace.
+        Set `replaces_torch_profiler = True` on the returned profiler when it
+        must run in place of the Torch collector.
+        """
+        return None
 
     def get_default_attention_backend(self) -> str:
         """Return the default attention backend name for this platform."""
