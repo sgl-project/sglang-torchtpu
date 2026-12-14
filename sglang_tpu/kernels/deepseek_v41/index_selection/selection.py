@@ -699,6 +699,30 @@ def _log_even_rows(tokens: int, limit: int, chunk: int, rows, reason: str) -> No
     )
 
 
+def _skip_past_pages(tokens: int) -> bool:
+    """SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES, capped by ..._MAX_ROWS when set."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES.get():
+        return False
+    cap = tpu_envs.SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES_MAX_ROWS.get()
+    return cap is None or tokens <= cap
+
+
+@functools.cache
+def _log_skip_past_pages(tokens: int, used: bool, reuse_keys: bool) -> None:
+    """One line per traced (rows, used, reuse); with reuse_keys the kernel
+    ignores the skip (reuse_bypass=True)."""
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[indexer] site=idx_skip_past_pages tokens=%d used=%s reuse_bypass=%s",
+        tokens,
+        used and not reuse_keys,
+        used and reuse_keys,
+    )
+
+
 def _query_start_loc(requests: jax.Array, num_requests: int) -> jax.Array:
     """[num_requests + 1] row boundaries; padding (-1) rows join the last request."""
     last = num_requests - 1
@@ -946,6 +970,14 @@ def _select_fp8_indexer_jax(
         and block_topk.is_supported(chunk_rows, capacity, topk, select_block)
     )
     pool = banks[0] if len(banks) == 1 else banks
+    # SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES: key tiles load only the pages up to
+    # their query group's longest row, bitwise. ..._MAX_ROWS (unset: every row
+    # count) limits it to calls of at most that many rows (decode / verify /
+    # decoder-tail buckets).
+    skip_past_pages = _skip_past_pages(tokens)
+    _log_skip_past_pages(
+        tokens, skip_past_pages, prefill_chunk_rows is not None and capacity == key_tile
+    )
 
     def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
         """Scores of `rows` queries from `start`; decode tiles share the inputs.
@@ -979,6 +1011,7 @@ def _select_fp8_indexer_jax(
             query_start=start if shared else 0,
             query_count=rows,
             reuse_keys=prefill_chunk_rows is not None and capacity == key_tile,
+            skip_past_pages=skip_past_pages,
             **({"block_maxima": select_block} if maxima else {}),
         )
         if group is None:

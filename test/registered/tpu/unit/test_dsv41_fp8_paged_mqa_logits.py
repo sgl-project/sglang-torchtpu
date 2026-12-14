@@ -253,5 +253,57 @@ def test_score_readers_ignore_positions_past_lengths(poison):
     same_sets(fallback(clean, n), fallback(poisoned, n))
 
 
+# SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES: loading only the pages up to each query
+# group's longest row writes the same scores bitwise; ragged groups, a partial
+# query tile, multi-tile rows and an invalid page inside a live range.
+def test_skip_past_pages_is_bitwise():
+    if jax.default_backend() != "tpu":
+        pytest.skip("Packed FP8 scoring requires TPU")
+    rng = np.random.default_rng(11)
+    page_size, max_model_len = 128, 196608
+    counts = np.array([6, 6, 5, 6])
+    ends = np.array([max_model_len - 3, 3000, 70000, 140000])
+    lengths = np.concatenate([e - (c - 1) + np.arange(c) for e, c in zip(ends, counts)])
+    per_request = -(-max_model_len // page_size)
+    layout = PackedFP8Layout(len(counts) * per_request, page_size=page_size)
+    table = rng.permutation(layout.pages).reshape(len(counts), per_request)
+    table[2, 100] = -1
+    keys = jnp.asarray(rng.normal(size=(layout.pages * page_size, 128)), jnp.bfloat16)
+    pool, _ = _pack(keys, layout)
+    tokens = len(lengths)
+    q = jnp.asarray(rng.normal(size=(tokens, 32, 128)), jnp.float8_e4m3fn)
+    weights = jnp.asarray(rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32)
+
+    def score(skip):
+        return np.asarray(
+            fp8_paged_mqa_logits(
+                q,
+                jnp.asarray(pool),
+                weights,
+                jnp.asarray(lengths, jnp.int32),
+                jnp.asarray(table, jnp.int32),
+                query_start_loc=jnp.asarray(
+                    np.concatenate(([0], np.cumsum(counts))), jnp.int32
+                ),
+                max_model_len=max_model_len,
+                q_scale=jnp.ones_like(weights),
+                query_size=6,
+                cache_layout=layout,
+                skip_past_pages=skip,
+            )
+        )
+
+    key_tile = paged_mqa_key_tile(
+        max_model_len, page_size, PACKED_FP8_MQA_CONFIG.key_tile
+    )
+    defined = np.arange(max_model_len)[None] < (
+        -(-lengths[:, None] // key_tile) * key_tile
+    )
+    served, skipped = score(False), score(True)
+    np.testing.assert_array_equal(
+        served.view(np.uint32)[defined], skipped.view(np.uint32)[defined]
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))

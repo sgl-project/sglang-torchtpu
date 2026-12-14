@@ -832,6 +832,16 @@ class TpuEnvs:
     # EMBED_ROWS applies to graphs of at most this many (padded) tokens: decode /
     # verify buckets; larger extends keep the eager lookup.
     SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS = EnvInt(384)
+    # DSV4.1 dense indexer logits: each key tile loads (and waits for) only the
+    # pages its query group's longest row reaches, instead of the whole tile.
+    # Same scores bitwise (the skipped columns are past every row, masked to -inf
+    # either way); fewer K page DMAs for short rows. Ignored with reuse_keys.
+    SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES = EnvBool(False)
+    # With IDX_SKIP_PAST_PAGES: apply the skip only to indexer calls of at most this
+    # many rows (e.g. 384: decode / verify / decoder-tail buckets, where it never
+    # loses; the 2048-row extend's sign depends on the key distribution). Unset:
+    # every row count (the plain IDX_SKIP_PAST_PAGES behaviour).
+    SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES_MAX_ROWS = EnvInt(None)
     # With the device Engram history: cast a forward's device-resident request
     # slots, token ids and positions to int32 as one fused program
     # (fused_eager_ops) instead of one program per cast. Same ids.
