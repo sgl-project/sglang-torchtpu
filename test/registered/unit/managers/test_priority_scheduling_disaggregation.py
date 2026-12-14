@@ -765,6 +765,72 @@ class TestDecodePreallocQueuePriority(CustomTestCase):
         )
         self.assertEqual(failed, [])
 
+    def _sized_decode_req(self, rid: str, slot: int, prompt_tokens: int):
+        decode_req = self._new_decode_req(rid, slot)
+        decode_req.req.origin_input_ids = list(range(prompt_tokens))
+        return decode_req
+
+    def test_prealloc_queue_follows_longest_prompt_first(self):
+        reqs = [
+            self._sized_decode_req("short", 1, 2),
+            self._sized_decode_req("mid-a", 2, 5),
+            self._sized_decode_req("long", 3, 9),
+            self._sized_decode_req("mid-b", 4, 5),
+        ]
+        queue = self._new_queue(reqs)
+        queue.scheduler.enable_priority_scheduling = False
+
+        with (
+            patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096),
+            get_context().override_server_args(schedule_policy="lpf"),
+        ):
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+
+        self.assertEqual(
+            [decode_req.req.rid for decode_req in preallocated],
+            ["long", "mid-a", "mid-b", "short"],
+        )
+        self.assertEqual(failed, [])
+
+    def test_prealloc_queue_keeps_arrival_order_without_an_ordering_policy(self):
+        reqs = [
+            self._sized_decode_req("short", 1, 2),
+            self._sized_decode_req("long", 2, 9),
+            self._sized_decode_req("mid", 3, 5),
+        ]
+        queue = self._new_queue(reqs)
+        queue.scheduler.enable_priority_scheduling = False
+
+        with patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096):
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+
+        self.assertEqual(
+            [decode_req.req.rid for decode_req in preallocated],
+            ["short", "long", "mid"],
+        )
+        self.assertEqual(failed, [])
+
+    def test_failed_request_indices_stay_valid_after_longest_prompt_sort(self):
+        failed_short = self._sized_decode_req("failed-short", 1, 2)
+        failed_short.req.finished_reason = FINISH_ABORT("failed")
+        healthy_long = self._sized_decode_req("healthy-long", 2, 9)
+        queue = self._new_queue([failed_short, healthy_long])
+        queue.scheduler.enable_priority_scheduling = False
+
+        with (
+            patch("sglang.srt.disaggregation.decode.CLIP_MAX_NEW_TOKEN", 4096),
+            get_context().override_server_args(schedule_policy="lpf"),
+        ):
+            preallocated, failed = queue.move_preallocated(queue.transfer_queue.queue)
+
+        self.assertEqual(
+            [decode_req.req.rid for decode_req in preallocated], ["healthy-long"]
+        )
+        self.assertEqual(
+            [decode_req.req.rid for decode_req in failed], ["failed-short"]
+        )
+        self.assertEqual(list(queue.queue.items()), [])
+
     def test_failed_request_indices_stay_valid_after_priority_sort(self):
         failed_low = self._new_decode_req("failed-low", 1, failed=True)
         healthy_high = self._new_decode_req("healthy-high", 10)
@@ -1108,6 +1174,45 @@ class TestDecodePrebuilt(unittest.TestCase):
         selected_reqs = init_new.call_args.args[0]
         self.assertEqual([req.rid for req in selected_reqs], ["high"])
         self.assertEqual([req.rid for req in scheduler.waiting_queue], ["low"])
+
+    def test_waiting_queue_follows_an_admission_ordering_policy(self):
+        """Without priority scheduling the waiting queue keeps arrival order,
+        unless the configured policy orders a decode's admission."""
+        for schedule_policy, sorts in (("lpf", True), ("fcfs", False)):
+            with self.subTest(policy=schedule_policy):
+                scheduler = self._new_scheduler(enable_overlap=False)
+                move(
+                    [
+                        MagicMock(rid="short", owner_list=None),
+                        MagicMock(rid="long", owner_list=None),
+                    ],
+                    scheduler.waiting_queue,
+                )
+                scheduler.enable_priority_scheduling = False
+                scheduler.policy.calc_priority.side_effect = (
+                    lambda waiting_queue, _: list(reversed(list(waiting_queue)))
+                )
+                new_batch = MagicMock()
+                new_batch.is_empty.return_value = False
+                with (
+                    patch(
+                        "sglang.srt.disaggregation.decode.ScheduleBatch.init_new",
+                        return_value=new_batch,
+                    ) as init_new,
+                    get_context().override_server_args(
+                        disaggregation_decode_enable_radix_cache=False,
+                        schedule_policy=schedule_policy,
+                    ),
+                ):
+                    SchedulerDisaggregationDecodeMixin.get_new_prebuilt_batch(
+                        scheduler, scheduler.running_batch
+                    )
+
+                self.assertEqual(scheduler.policy.calc_priority.called, sorts)
+                selected_reqs = init_new.call_args.args[0]
+                self.assertEqual(
+                    [req.rid for req in selected_reqs], ["long" if sorts else "short"]
+                )
 
     def test_overlap_waits_for_forward_before_processing_prebuilt(self):
         scheduler = self._new_scheduler(enable_overlap=True)

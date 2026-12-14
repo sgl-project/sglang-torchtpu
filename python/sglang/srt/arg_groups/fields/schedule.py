@@ -107,6 +107,7 @@ class Schedule(msgspec.Struct):
                 "fcfs",
                 "dfs-weight",
                 "lof",
+                "lpf",
                 "priority",
                 "routing-key",
                 "hrrn",

@@ -3,10 +3,13 @@ from array import array
 from unittest.mock import patch
 
 from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.constants import HEALTH_CHECK_RID_PREFIX
 from sglang.srt.managers.schedule_policy import (
     CacheAgnosticPolicy,
     CacheAwarePolicy,
     SchedulePolicy,
+    decode_admission_key,
+    longest_prompt_key,
 )
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
@@ -453,6 +456,59 @@ class TestShortestPrefillFirst(CustomTestCase):
                         schedule_low_priority_values_first=False,
                         shortest_prefill_aging_factor=factor,
                     )
+
+
+class TestSchedulePolicyLongestPromptFirst(CustomTestCase):
+    def make_policy(self):
+        return SchedulePolicy(
+            policy="lpf",
+            tree_cache=RadixCache.create_simulated(),
+            enable_hierarchical_cache=False,
+            enable_priority_scheduling=False,
+            schedule_low_priority_values_first=False,
+        )
+
+    def test_longest_prompt_runs_first_and_equals_keep_arrival_order(self):
+        policy = self.make_policy()
+        self.assertEqual(policy.policy, CacheAgnosticPolicy.LPF)
+        waiting = [
+            _make_req("short", "", [1]),
+            _make_req("mid-a", "", [1, 2, 3]),
+            _make_req("long", "", list(range(10))),
+            _make_req("mid-b", "", [4, 5, 6]),
+        ]
+        with get_context().override_server_args(schedule_policy="lpf"):
+            ordered = policy.calc_priority(waiting)
+        self.assertEqual([r.rid for r in ordered], ["long", "mid-a", "mid-b", "short"])
+
+    def test_health_probe_is_not_held_back(self):
+        policy = self.make_policy()
+        probe = _make_req(HEALTH_CHECK_RID_PREFIX + "_0", "", [1])
+        waiting = [_make_req("long", "", list(range(10))), probe]
+        with get_context().override_server_args(schedule_policy="lpf"):
+            ordered = policy.calc_priority(waiting)
+        self.assertEqual(ordered[0].rid, probe.rid)
+
+    def test_rank_reads_only_the_request(self):
+        """Ranks of a TP group must order a shared queue the same: the key is a
+        function of the request alone, not of any cache state."""
+        req = _make_req("r", "", list(range(7)))
+        req.num_matched_prefix_tokens = 5
+        req.prefix_len = 5
+        self.assertEqual(longest_prompt_key(req), (True, -7))
+
+    def test_decode_admission_follows_the_configured_policy(self):
+        for schedule_policy, expected in [
+            ("lpf", longest_prompt_key),
+            ("fcfs", None),
+            ("lpm", None),
+            ("lof", None),
+        ]:
+            with self.subTest(policy=schedule_policy):
+                with get_context().override_server_args(
+                    schedule_policy=schedule_policy
+                ):
+                    self.assertIs(decode_admission_key(), expected)
 
 
 if __name__ == "__main__":

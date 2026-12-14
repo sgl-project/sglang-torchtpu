@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import math
 
+from sglang.srt.constants import is_health_check_request
 from sglang.srt.environ import envs
 from sglang.srt.layers.cp.base import get_cp_strategy, is_cp_sharded_padded
 from sglang.srt.layers.cp.utils import (
@@ -46,7 +47,17 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 from functools import lru_cache
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Set, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Set,
+    Union,
+)
 
 import torch
 
@@ -206,8 +217,31 @@ class CacheAgnosticPolicy(Enum):
 
     FCFS = "fcfs"  # first come first serve
     LOF = "lof"  # longest output first
+    LPF = "lpf"  # longest prompt first
     RANDOM = "random"
     ROUTING_KEY = "routing-key"  # prioritize by routing key frequency in running batch
+
+
+def longest_prompt_key(req: Req) -> tuple:
+    """Rank of a request under longest prompt first; a stable sort keeps arrival order among equals.
+
+    The rank reads only the request, so every rank of a TP group orders a
+    shared queue the same. Health probes stay ahead: the policy must not hold
+    back a liveness check.
+    """
+    return (not is_health_check_request(req.rid), -len(req.origin_input_ids))
+
+
+def decode_admission_key() -> Optional[Callable[[Req], tuple]]:
+    """Sort key for the queues a decode admits from, or None for arrival order.
+
+    A decode has no prefill queue: its requests wait for preallocation and,
+    once their KV has arrived, for a running slot. Only a policy whose rank
+    is independent of this engine's cache state can order those queues.
+    """
+    if get_schedule().schedule_policy == CacheAgnosticPolicy.LPF.value:
+        return longest_prompt_key
+    return None
 
 
 class SchedulePolicy:
@@ -406,6 +440,8 @@ class SchedulePolicy:
                     self.enable_priority_scheduling,
                     self.priority_sign,
                 )
+            elif policy == CacheAgnosticPolicy.LPF:
+                waiting_queue.sort(key=longest_prompt_key)
             elif policy == CacheAgnosticPolicy.RANDOM:
                 SchedulePolicy._sort_randomly(waiting_queue)
             elif policy == CacheAgnosticPolicy.ROUTING_KEY:
