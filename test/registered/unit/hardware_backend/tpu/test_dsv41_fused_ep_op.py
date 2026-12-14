@@ -2078,8 +2078,32 @@ def test_draft_k32z_only_keeps_the_target_k512(monkeypatch):
     assert seen[1:] == [(stage, True) for stage in stages]
 
 
+def test_draft_fused_ep_off_leaves_the_draft_experts_k512(monkeypatch):
+    """K32Z for the model with the draft switch off: the drafter's MoE stages keep
+    gmm_v2, so their deferred experts take the K512 layout (and a draft-only K32Z
+    is refused without the draft switch)."""
+    import sglang_tpu.dsv4_mxfp4_moe as mxfp4_moe
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+    _prepare_env(monkeypatch)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", "k32z")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP")
+    k512 = []
+    monkeypatch.setattr(
+        mxfp4_moe, "prepare_tpu_dsv4_mxfp4_moe_weights", lambda m: k512.append(m)
+    )
+    monkeypatch.setattr(op_mod, "_build_op", lambda *key: pytest.fail("op built"))
+    gate, shared = _parts(torch.bfloat16)
+    gmm = _gmm_prepared(E, H, I)
+    stages = [_draft_stage(gmm, gate, shared, layer_id=i) for i in range(2)]
+    for stage in stages:
+        assert k32z.defer_to_fused_ep(stage.experts)
+    assert op_mod.prepare_model_for_dsv41_fused_ep(_dspark_model(stages)) == 0
+    assert k512 == [stage.experts for stage in stages]
+    assert not any(k32z.is_deferred(stage.experts) for stage in stages)
     # A draft K32Z request without the draft switch is refused whatever the
     # target's format (with a K32Z target it would otherwise be ignored).
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k32z")
     for target in ("k32z", "k512"):
         monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", target)
         with pytest.raises(ValueError, match="DRAFT_FUSED_EP"):
@@ -2089,6 +2113,8 @@ def test_draft_k32z_only_keeps_the_target_k512(monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k512")
     with pytest.raises(ValueError, match="not supported"):
         k32z.check_expert_format_env()
+
+
 @pytest.mark.parametrize(
     "breakage, unmet",
     [
