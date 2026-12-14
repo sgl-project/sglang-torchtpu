@@ -61,13 +61,19 @@ class TestUniversalRecipes(unittest.TestCase):
         self.assertEqual(found, expected)
 
     def test_draft_runs_at_stored_precision(self):
+        for name, allowed in universal.DRAFT_PRECISION_EXCEPTIONS.items():
+            for key, reason in allowed.items():
+                self.assertIn(key, universal.DRAFT_PRECISION_KEYS, name)
+                self.assertTrue(reason.strip(), (name, key))
         for name in ("c1", "c4", "c8", "c16", "c32", "c64", "c128", "c256"):
             with self.subTest(recipe=name):
                 env = importlib.import_module(
                     f"{PACKAGE}.deepseek_v41_flash_dspark_{name}"
                 ).CONFIG["runtime_env"]
+                allowed = universal.DRAFT_PRECISION_EXCEPTIONS.get(name, {})
                 for key in universal.DRAFT_PRECISION_KEYS:
-                    self.assertNotIn(env.get(key), ("1", "true", "True"), key)
+                    if key not in allowed:
+                        self.assertNotIn(env.get(key), ("1", "true", "True"), key)
                 # The target LM head stays FP8.
                 self.assertEqual(env.get("SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8"), "1")
 

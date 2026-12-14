@@ -175,13 +175,23 @@ UNIVERSAL_RUNTIME_ENV.update(THINKING_RUNTIME_ENV)
 
 # The draft runs at its stored precision: no recipe lowers the DSpark draft's
 # weights or scoring below the checkpoint's own handling (the draft wo_a stays
-# BF16; the Markov head scores against the BF16 vocab slice, which is kept).
+# BF16; the Markov head scores against the BF16 vocab slice, which is kept),
+# except where DRAFT_PRECISION_EXCEPTIONS names the recipe and key.
 DRAFT_PRECISION_KEYS: tuple[str, ...] = (
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ",
     "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
     "SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER",
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
 )
+# Recipe name -> {draft precision key: why that recipe may run it}.
+DRAFT_PRECISION_EXCEPTIONS: dict[str, dict[str, str]] = {
+    "c4": {
+        "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD": (
+            "user decision 2026-12-14: the FP8 Markov head may run at c4, "
+            "gated on real accept length and GSM8K-1319"
+        ),
+    },
+}
 UNIVERSAL_SERVER_ARGS.update(THINKING_SERVER_ARGS)
 
 # Coupled to shortest-prefill-first (SGLANG_PREFILL_SPF=1): set by apply_universal
