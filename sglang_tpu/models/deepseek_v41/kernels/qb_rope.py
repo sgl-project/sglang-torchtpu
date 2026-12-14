@@ -1206,6 +1206,13 @@ def head_columns(rank: int, heads: int, head_dim: int = 512) -> int:
     return min(window, QB_RESIDENT_HEAD_PAIRS * 2 * head_dim)
 
 
+def _vmem_row_pad() -> bool:
+    """SGLANG_TPU_DSV41_QB_ROPE_VMEM_ROW_PAD, read when the call traces."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_VMEM_ROW_PAD.get())
+
+
 def _check_head(head, weight, width, head_dim):
     """``width``: the projected heads' columns (heads * head_dim)."""
     if (

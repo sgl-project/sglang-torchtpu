@@ -915,6 +915,11 @@ class TpuEnvs:
     # count (the ragged last tile copies its whole 8-row tiles, then the rest),
     # not only multiples of 8, so T=6/12 skip the [32] -> [T] slice of Q.
     SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS = EnvBool(False)
+    # DSV4.1 fused Q-B + RoPE: a one-tile call whose rows are 16-row aligned but not
+    # tile-aligned (T144 -> a 160-row tile) zero-pads its rows in VMEM, as the
+    # resident-head call does, instead of two XLA pads of qr and the rope rows.
+    # Same values (zeros either way).
+    SGLANG_TPU_DSV41_QB_ROPE_VMEM_ROW_PAD = EnvBool(False)
     # DSV4.1 CSA2 kernel: queue the first tiles' DMAs in the order they are
     # waited for (tile 0's query, SWA pages and metadata, its KV, then tile 1's
     # SWA pages ahead of tile 1's query and KV), and wait tile 0's KV only before

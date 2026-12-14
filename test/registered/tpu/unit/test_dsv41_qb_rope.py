@@ -586,3 +586,43 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+
+def _count_prims(jaxpr, name):
+    """Equations named `name` in a jaxpr and every sub-jaxpr (pjit, cond, ...)."""
+    total = 0
+    for eqn in jaxpr.eqns:
+        total += eqn.primitive.name == name
+        for v in eqn.params.values():
+            for sub in v if isinstance(v, (list, tuple)) else [v]:
+                inner = getattr(sub, "jaxpr", sub)
+                if hasattr(inner, "eqns"):
+                    total += _count_prims(inner, name)
+    return total
+
+
+@pytest.mark.parametrize("vmem_pad", [False, True])
+def test_vmem_row_pad_drops_the_xla_pads_at_144(vmem_pad, monkeypatch):
+    """SGLANG_TPU_DSV41_QB_ROPE_VMEM_ROW_PAD: a one-tile 144-row call (a 160-row
+    tile) pads its rows in VMEM, so the traced program has no XLA pad of qr or the
+    rope rows; off, both pads stay (today's program)."""
+    import jax
+    import jax.numpy as jnp
+
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope as kernel
+
+    monkeypatch.setattr(kernel, "get_tpu_generation", lambda: 7)
+    monkeypatch.setenv(
+        "SGLANG_TPU_DSV41_QB_ROPE_VMEM_ROW_PAD", "1" if vmem_pad else "0"
+    )
+    t, rank, width = 144, 1280, 32768
+    sds = jax.ShapeDtypeStruct
+    jaxpr = jax.make_jaxpr(
+        lambda q, w, s, r: kernel.fused_qb_rope(q, w, s, r, exact_rows=True)
+    )(
+        sds((t, rank), jnp.bfloat16),
+        sds((rank, width), jnp.float8_e4m3fn),
+        sds((width,), jnp.float32),
+        sds((t, 64), jnp.float32),
+    )
+    assert _count_prims(jaxpr.jaxpr, "pad") == (0 if vmem_pad else 2)
