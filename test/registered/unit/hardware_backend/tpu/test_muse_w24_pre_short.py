@@ -10974,6 +10974,63 @@ class TestMuseW24PreShort(unittest.TestCase):
                     self.assertIn(exp_tag, low.as_text("stablehlo"))
                     self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
 
+    def test_w66_a1_w39_lgate_pad32_aot(self):
+        """Verify w39 pallas_ulysses_local_gate %64==32 padding across n_dim=4096/8192 + guards."""
+        from unittest import mock
+
+        import jax
+        from jax.experimental import topologies
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sh16_rep = NamedSharding(mesh16, P())
+            cases = (
+                (8192, 96, "_c128_"),
+                (8192, 160, "_c256_"),
+                (8192, 288, "_c384_"),
+                (8192, 736, "_c768_"),
+                (8192, 992, "_c1024_"),
+                (8192, 1056, "_c1280_"),
+                (8192, 1312, "_c1536_"),
+                (8192, 1504, "_c1536_"),
+                (8192, 1568, "_c1920_"),
+                (8192, 2144, "_c2304_"),
+                (8192, 2400, "_c2560_"),
+                (8192, 4896, "_c5120_"),
+                (4096, 160, "_c256_"),
+                (4096, 1056, "_c1280_"),
+                (4096, 4896, "_c5120_"),
+                (8192, 64, "_c64_"),
+                (8192, 1280, "_c1280_"),
+            )
+            for n_dim, c_k, exp_tag in cases:
+                with self.subTest(w39_lgate=(n_dim, c_k)):
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda x, wg, wgs: kernel_a1.pallas_ulysses_local_gate(x, wg, wgs),
+                            mesh=mesh16, in_specs=(P(),) * 3, out_specs=P(), check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((c_k, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((8192, n_dim), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((1, n_dim), jnp.float32, sharding=sh16_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_tag, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

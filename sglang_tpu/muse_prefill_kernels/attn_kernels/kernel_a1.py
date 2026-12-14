@@ -8139,23 +8139,27 @@ def pallas_ulysses_local_gate(
         and k_dim <= 8192
         and n_dim >= 4096
         and n_dim % 4096 == 0
-        and ((c_k >= 192 and c_k % 128 == 64) or c_k in (1408, 1664, 3456))
+        and (
+            (c_k >= 192 and c_k % 128 == 64)
+            or (c_k >= 96 and c_k % 64 == 32)
+            or c_k in (1408, 1664, 3456)
+        )
     ):
         _gate_cpad_pre = None
-        if c_k >= 192 and c_k % 128 == 64:
+        if (c_k >= 192 and c_k % 128 == 64) or (c_k >= 96 and c_k % 64 == 32):
+            _g_next = ((c_k + 127) // 128) * 128
             if c_k <= 1088:
-                _gate_cpad_pre = c_k + 64
-            elif c_k == 1344:
+                _gate_cpad_pre = 1280 if c_k == 1056 else _g_next
+            elif 1280 < c_k <= 1376:
                 _gate_cpad_pre = 1536
-            elif c_k == 1600:
+            elif 1568 <= c_k <= 1632:
                 _gate_cpad_pre = 1920
             else:
-                _g64 = c_k + 64
                 _g_divs = _gate_divs + ((384,) if c_k < 3072 else ())
-                if any(_g64 % d == 0 for d in _g_divs):
-                    _gate_cpad_pre = _g64
+                if any(_g_next % d == 0 for d in _g_divs):
+                    _gate_cpad_pre = _g_next
                 else:
-                    _gate_cpad_pre = _find_prime_pad(c_k - 64, _gate_divs) or _g64
+                    _gate_cpad_pre = _find_prime_pad(_g_next - 128, _gate_divs) or _g_next
         elif c_k in (1408, 1664):
             _gate_cpad_pre = _find_prime_pad(c_k, _gate_divs)
         elif c_k == 3456:
