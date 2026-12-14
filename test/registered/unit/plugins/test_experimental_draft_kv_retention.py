@@ -482,6 +482,7 @@ class TestExtendDraftKvWrite(CustomTestCase):
             draft_window=64,
             kv_ring=None,
             swa_ring_pool=None,
+            seeds_draft_state=False,
             extend_row_bucket=lambda n: min(b for b in self.BUCKETS if b >= n),
             gather_extend_rows=lambda hidden, index: torch.index_select(
                 hidden, 0, index

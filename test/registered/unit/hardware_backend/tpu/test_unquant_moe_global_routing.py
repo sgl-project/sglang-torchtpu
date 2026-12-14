@@ -22,22 +22,7 @@ class TestUnquantGlobalRouting(CustomTestCase):
         test_fused_moe_dense_route.py), the SparseCore permute gathers the full
         sorted range."""
         module_name = "sglang_tpu.moe.pallas.fused_moe_op"
-        torch_tpu = ModuleType("torch_tpu")
-        torch_tpu_internal = ModuleType("torch_tpu._internal")
-        torch_tpu_pallas = ModuleType("torch_tpu._internal.pallas")
-        torch_tpu_pallas.jax_op = Mock()
-        torch_tpu._internal = torch_tpu_internal
-        torch_tpu_internal.pallas = torch_tpu_pallas
-
-        with patch.dict(
-            sys.modules,
-            {
-                "torch_tpu": torch_tpu,
-                "torch_tpu._internal": torch_tpu_internal,
-                "torch_tpu._internal.pallas": torch_tpu_pallas,
-            },
-        ):
-            fused_moe_op = importlib.import_module(module_name)
+        fused_moe_op = importlib.import_module(module_name)
 
         jax = ModuleType("jax")
         jnp = ModuleType("jax.numpy")

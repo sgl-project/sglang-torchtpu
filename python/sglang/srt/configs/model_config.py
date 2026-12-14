@@ -229,10 +229,15 @@ def is_deepseek_dsa(config) -> bool:
 def dsa_draft_shards_under_dcp(config, dcp_size: int) -> bool:
     """Whether a DSA EAGLE/NEXTN draft shards its KV like the DCP target.
 
-    Only on ROCm; elsewhere the draft keeps a replicated pool and attends it
-    with dcp_size 1.
+    Upstream only shards draft KV for ROCm for unclear reason, so platforms
+    such as TPU opt in via ``current_platform.dcp_shards_dsa_draft()`` (backed
+    by an env flag so each model can A/B test easily).
     """
-    return dcp_size > 1 and is_hip() and is_deepseek_dsa(config)
+    return (
+        dcp_size > 1
+        and (is_hip() or current_platform.dcp_shards_dsa_draft())
+        and is_deepseek_dsa(config)
+    )
 
 
 def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
@@ -240,14 +245,11 @@ def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
 
     KV planning must use this same width before the attention module is built.
     """
-    # Ascend and TPU draft backends use allocator-global slots and non-DCP attention.
+    if is_nextn and is_deepseek_dsa(config):
+        return dcp_size if dsa_draft_shards_under_dcp(config, dcp_size) else 1
+    # Ascend and TPU non-DSA/DFlash draft backends use allocator-global slots
+    # and non-DCP attention.
     if is_nextn and (is_npu() or current_platform.dcp_draft_pool_uses_token_pages()):
-        return 1
-    if (
-        is_nextn
-        and is_deepseek_dsa(config)
-        and not dsa_draft_shards_under_dcp(config, dcp_size)
-    ):
         return 1
     return dcp_size
 

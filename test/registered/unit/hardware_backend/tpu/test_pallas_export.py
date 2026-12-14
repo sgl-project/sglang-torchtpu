@@ -50,7 +50,7 @@ class TestPallasExportEnvironment(CustomTestCase):
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
             patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
-            patch("torch_tpu._internal.pallas.jax_op") as register,
+            patch.object(torch.tpu.pallas, "jax_op") as register,
         ):
             pp_wave.build_pp_wave(
                 group,
@@ -99,7 +99,7 @@ class TestPallasExportEnvironment(CustomTestCase):
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
             patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
-            patch("torch_tpu._internal.pallas.jax_op") as register,
+            patch.object(torch.tpu.pallas, "jax_op") as register,
         ):
             wave = pp_wave.build_pp_wave(
                 group,

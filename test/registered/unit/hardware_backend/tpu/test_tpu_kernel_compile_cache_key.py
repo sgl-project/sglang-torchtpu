@@ -354,8 +354,10 @@ _PYTREE_MODULES = frozenset({"jax.tree", "jax.tree_util"})
 
 def _is_kernel_module(module: str) -> bool:
     return (
-        module.split(".")[0] == "jax" and module not in _PYTREE_MODULES
-    ) or module.startswith("torch_tpu._internal.pallas")
+        (module.split(".")[0] == "jax" and module not in _PYTREE_MODULES)
+        or module.startswith("torch_tpu._internal.pallas")
+        or module.startswith("torch.tpu.pallas")
+    )
 
 
 def _uses_kernel_api(tree: ast.AST) -> bool:
@@ -368,7 +370,7 @@ def _uses_kernel_api(tree: ast.AST) -> bool:
                 return True
         elif isinstance(node, ast.ImportFrom) and node.module:
             if _is_kernel_module(node.module) or (
-                node.module == "torch_tpu._internal"
+                node.module in ("torch_tpu._internal", "torch.tpu")
                 and any(alias.name == "pallas" for alias in node.names)
             ):
                 return True
@@ -400,6 +402,8 @@ class TestKernelSourcesAreHashed(CustomTestCase):
             ("from jax import lax", True),
             ("out = pallas_call(kernel)", True),
             ("from torch_tpu._internal import pallas", True),
+            ("from torch.tpu.pallas import jax_op", True),
+            ("out = torch.tpu.pallas.jax_op('op', fn)", True),
             # Host-side pytree handling, as in srt/compilation/compiled_op.py.
             ("from jax import tree_util", False),
             ("import jax.tree_util", False),

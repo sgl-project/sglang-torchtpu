@@ -23,7 +23,6 @@ capture and every draft step reuses. Under PD, prefill ships it along with g.
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Sequence
 
 import torch
@@ -70,7 +69,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     commit_carry,
     seed_pd_carry_and_checkpoints,
     seed_pd_carry_checkpoints_and_dsa,
-    select_window_rows,
+    select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
     AcceptResult,
@@ -104,6 +103,9 @@ def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
 
 
 class TpuChainSpecWorker(TpuSpecWorker):
+    # The fused draft and commit rows take their draft count from the verify rows.
+    supports_draft_step_schedule = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -210,7 +212,9 @@ class TpuChainSpecWorker(TpuSpecWorker):
         return DraftResult(
             draft_tokens=draft_tokens,
             draft_logits=draft_logits,
-            num_verify_drafts=self._all_drafts[padded_bs],
+            num_verify_drafts=self._num_verify_drafts(
+                padded_bs, rows.positions.shape[1] - 1
+            ),
         )
 
     def _run_fused_draft(
@@ -223,7 +227,6 @@ class TpuChainSpecWorker(TpuSpecWorker):
         temperatures: torch.Tensor | None,
         top_ks: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        padded_bs = state.seq_lens.shape[0]
         drafter = self._chain_draft_worker
         forward_batch = drafter.fused_draft_batch(
             spec_algorithm=self._spec_algorithm,
@@ -232,19 +235,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             req_pool_indices_cpu=req_pool_indices_cpu,
             seq_lens=state.seq_lens,
             seq_lens_cpu=seq_lens_cpu,
-            out_cache_loc=rows.cache_locs[:, 0].contiguous(),
+            out_cache_loc=rows.first_cache_locs,
         )
         sampled = temperatures is not None and top_ks is not None
-        uniforms = (
-            # Ranks draw alike from rank 0's uniforms, so the fused chain needs no sync.
-            self._tp_sync.sync(
-                SpecTpSyncSite.SPEC_DRAFT_SAMPLE,
-                torch.rand((padded_bs, self.num_drafts), device=self.device),
-            )
-            if sampled
-            else None
-        )
-        draft_tokens, draft_logits = drafter.run_fused_draft(
+        draft_tokens, draft_logits, rng_step = drafter.run_fused_draft(
             forward_batch,
             req_pool_indices=state.req_pool_indices,
             positions=rows.positions,
@@ -252,8 +246,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             seq_lens=state.seq_lens,
             temperatures=temperatures if sampled else None,
             top_ks=top_ks if sampled else None,
-            uniforms=uniforms,
+            rng_step=self._rng_step if sampled else None,
         )
+        if rng_step is not None:
+            self._rng_step = rng_step
         if not sampled:
             draft_tokens = self._tp_sync.sync(
                 SpecTpSyncSite.SPEC_DRAFT_GREEDY, draft_tokens
@@ -710,9 +706,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
         """Eager draft/commit ops around the compiled draft programs, per batch bucket."""
         drafter = self._chain_draft_worker
         with torch.no_grad():
-            for width, pbs in itertools.product(
-                self.verify_widths(), self._b_bucketer().buckets
-            ):
+            for width, pbs in self._bucket_widths(self._b_bucketer().buckets):
                 self._warmup_draft_chain(pbs, width)
                 rows = _dummy_verify_rows(pbs, width, self.device)
                 accept_tokens = torch.zeros(
@@ -749,18 +743,15 @@ class TpuChainSpecWorker(TpuSpecWorker):
                 )
 
     def _warmup_draft_chain(self, pbs: int, width: int) -> None:
-        """draft's eager prelude fuses with select_window_rows' layout, so replay both."""
+        """draft's eager prelude fuses with select_verify_rows' layout, so replay both."""
 
         def upload(*shape: int, dtype: torch.dtype = torch.int64) -> torch.Tensor:
             return torch.zeros(shape, dtype=dtype).to(self.device, non_blocking=True)
 
         seq_lens = upload(pbs)
-        (rows,) = select_window_rows(
-            self._zero_window(pbs), self._window_maps(), seq_lens, width
+        rows = select_verify_rows(
+            upload(pbs, 2 * self.verify_window_rows + 1), seq_lens, width
         )
-        # The fused draft batch takes this slice eagerly. A later blocking H2D
-        # can materialize it independently of the compiled draft's consumers.
-        rows.cache_locs[:, 0].contiguous().cpu()
         state = SpecState(
             bonus_tokens=upload(pbs), seq_lens=seq_lens, req_pool_indices=upload(pbs)
         )
@@ -827,13 +818,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             return torch.zeros(shape, dtype=torch.int64).to(self.device)
 
         with torch.no_grad():
-            for width, padded_bs in itertools.product(
-                self.verify_widths(), self._b_bucketer().buckets
-            ):
-                # make_verify_input hands over select_window_rows' flat positions.
-                (rows,) = select_window_rows(
-                    self._zero_window(padded_bs),
-                    self._window_maps(),
+            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
+                # make_verify_input hands over select_verify_rows' flat positions.
+                rows = select_verify_rows(
+                    upload(padded_bs, 2 * self.verify_window_rows + 1),
                     upload(padded_bs),
                     width,
                 )
@@ -993,7 +981,7 @@ def _draft_logits_and_hidden(
 
 
 def _dummy_verify_rows(pbs: int, width: int, device: torch.device) -> VerifyRows:
-    """Distinct tensors, as select_window_rows returns: Dynamo guards on aliased inputs."""
+    """Distinct tensors, as select_verify_rows returns: Dynamo guards on aliased inputs."""
 
     def zeros(*shape: int) -> torch.Tensor:
         return torch.zeros(shape, dtype=torch.int64, device=device)
@@ -1003,4 +991,5 @@ def _dummy_verify_rows(pbs: int, width: int, device: torch.device) -> VerifyRows
         cache_locs=zeros(pbs, width),
         flat_positions=zeros(pbs * width),
         flat_cache_locs=zeros(pbs * width),
+        first_cache_locs=zeros(pbs),
     )
