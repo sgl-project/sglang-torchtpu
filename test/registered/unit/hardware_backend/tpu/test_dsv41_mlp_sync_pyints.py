@@ -20,6 +20,7 @@ processes) and their gloo fallback.
 import contextlib
 import dataclasses
 import logging
+import os
 import random
 import threading
 from types import SimpleNamespace
@@ -375,9 +376,12 @@ def _stack(
     record=None,
     decoder_hooks=True,
     decoder_replay=True,
+    exchange_extra=(),
 ):
     """The served hook stack, in registration order (later AROUND hooks wrap
-    earlier ones), around the scheduler-side DP attention seams."""
+    earlier ones), around the scheduler-side DP attention seams. ``exchange_extra``:
+    more AROUND hooks on exchange_sync_rows (outside the shared-memory one), not
+    added to the list-safe set."""
     info_cls = dp_attn.MLPSyncBatchInfo
     exchange_hooks = [
         (
@@ -386,7 +390,7 @@ def _stack(
             dp_sync_shm_hook.exchange_sync_rows,
             HookType.AROUND,
         ),
-    ]
+    ] + [(dp_attn, "exchange_sync_rows", h, HookType.AROUND) for h in exchange_extra]
     decoder = [
         (
             dp_attn,
@@ -859,7 +863,105 @@ def test_exchange_chain_must_take_list_rows(caplog, why, hooks):
     with _direct(caplog, exchange_hooks=hooks) as ex:
         mlp_sync_pyints.all_gather(original, _info(), "cpu", _GROUP)
     assert len(calls) == 1 and ex.calls == 0
-    assert _lines(caplog) == [f"[dsv41] site=mlp_sync_pyints used=False why={why}"]
+    lines = _lines(caplog)
+    assert lines[-1] == f"[dsv41] site=mlp_sync_pyints used=False why={why}"
+    if why == "unknown_exchange_hook":  # the unknown wrapper is named once
+        assert lines[:-1] == [
+            f"[dsv41] site=mlp_sync_pyints unknown_exchange_hooks={__name__}.<lambda>"
+        ]
+    else:
+        assert lines[:-1] == []
+
+
+def _served_cycle_spans_exchange_hooks():
+    """The AROUND hooks cycle_spans registers on dp_attn.exchange_sync_rows at
+    CYCLE_SPANS=3 with the glue stamps on, read from its own hook specs in a fresh
+    interpreter (its glue fields are fixed at import), returned as this process's
+    module functions of the same names."""
+    import json
+    import subprocess
+    import sys
+
+    cycle_spans = pytest.importorskip("sglang_tpu.hooks.cycle_spans")
+    code = (
+        "import json\n"
+        "from unittest.mock import patch\n"
+        "from sglang_tpu.hooks import cycle_spans as cs\n"
+        "assert cs.GLUE_ON\n"
+        "t = 'sglang.srt.managers.scheduler_components.dp_attn.exchange_sync_rows'\n"
+        "with patch.object(cs, '_install_gc_callback', lambda: None):\n"
+        "    specs = cs.hook_specs()\n"
+        "print(json.dumps([(h.__module__, h.__qualname__) for x, h, k in specs"
+        " if x == t and k.name == 'AROUND']))\n"
+    )
+    env = dict(
+        os.environ,
+        SGLANG_TPU_DSV41_CYCLE_SPANS="3",
+        SGLANG_TPU_DSV41_CYCLE_SPANS_GLUE="1",
+    )
+    out = (
+        subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=300,
+            check=True,
+        )
+        .stdout.strip()
+        .splitlines()[-1]
+    )
+    hooks = []
+    for module, qualname in json.loads(out):
+        assert module == cycle_spans.__name__, module
+        hooks.append(getattr(cycle_spans, qualname))
+    return hooks
+
+
+def test_cycle_spans_timers_pass_list_rows_through_when_active():
+    """Active (scheduler-thread) timers: one call of the original with the same
+    arguments, and its result returned as is."""
+    cycle_spans = pytest.importorskip("sglang_tpu.hooks.cycle_spans")
+    state = SimpleNamespace(
+        thread_id=1,
+        cur=[0] * len(cycle_spans.FIELDS),
+        t_window_perf=0,
+        _disable=Mock(side_effect=AssertionError("timer disabled itself")),
+    )
+    gap = dict(cycle_spans._GAP, ge_row=None, in_gather=0)
+    for hook in _served_cycle_spans_exchange_hooks():
+        row, result, calls = [1, 2, 3], [[1, 2, 3]] * DP, []
+
+        def original(*args, **kwargs):
+            calls.append((args, kwargs))
+            return result
+
+        with (
+            patch.object(cycle_spans, "_STATE", state),
+            patch.object(cycle_spans, "_get_ident", lambda: 1),
+            patch.dict(cycle_spans._GAP, gap),
+        ):
+            got = hook(original, None, row, group=_GROUP)
+        assert got is result and len(calls) == 1
+        assert calls[0][0][1] is row and calls[0][1] == {"group": _GROUP}
+
+
+def test_served_cycle_spans_exchange_hooks_are_named_and_keep_the_stock_path(caplog):
+    """CYCLE_SPANS-instrumented runs wrap exchange_sync_rows in cycle_spans' timers:
+    the hook keeps the stock path and logs the hooks it does not know by name."""
+    timers = _served_cycle_spans_exchange_hooks()
+    names = sorted(f"{h.__module__}.{h.__qualname__}" for h in timers)
+    original, calls = _original_calls()
+    hooks = (dp_sync_shm_hook.exchange_sync_rows, *timers)
+    with _direct(caplog, exchange_hooks=hooks) as ex:
+        mlp_sync_pyints.all_gather(original, _info(), "cpu", _GROUP)
+        assert len(calls) == 1 and ex.calls == 0
+    lines = _lines(caplog)
+    assert "[dsv41] site=mlp_sync_pyints used=False why=unknown_exchange_hook" in lines
+    unknown = [ln for ln in lines if "unknown_exchange_hooks=" in ln]
+    assert len(unknown) == 1
+    assert sorted(unknown[0].split("unknown_exchange_hooks=", 1)[1].split(",")) == names
 
 
 def test_cpu_device_object_engages(caplog):

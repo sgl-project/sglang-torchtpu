@@ -34,6 +34,8 @@ How: registered only with the env set; off, nothing is registered.
        decoder_replay_sync's AFTER hook (this hook skips the original, so any other
        would be skipped too: why=unknown_all_gather_hook); exchange_sync_rows must
        carry hooks/dp_sync_shm.py (why=no_shm_hook) and only wrappers that pass
+       list rows through (why=unknown_exchange_hook; the unknown wrappers are
+       named once in "site=mlp_sync_pyints unknown_exchange_hooks=...");
      - the group: shared memory must serve it (why=shm_ineligible);
      - the rows: the first gather of each row kind (width, forward mode, extend,
        drain state) and every _CHECK_EVERY-th gather compare the list rows with
@@ -168,6 +170,22 @@ def _chain_hooks(fn) -> list:
         fn = inner
 
 
+def _unknown_exchange_hooks(exchange_hooks) -> list:
+    return [h for h in exchange_hooks if h not in _LIST_SAFE_EXCHANGE_HOOKS]
+
+
+def _log_unknown_exchange_hooks(unknown) -> None:
+    key = ("unknown_exchange_hooks", tuple(unknown))
+    with _lock:
+        if key in _logged:
+            return
+        _logged.add(key)
+    logger.info(
+        "[dsv41] site=mlp_sync_pyints unknown_exchange_hooks=%s",
+        ",".join(str(h) for h in unknown),
+    )
+
+
 def _chain_reason(original, exchange):
     """(why or None, whether decoder_replay_sync's AFTER hook is inside this one)."""
     key = (original, exchange)
@@ -182,6 +200,7 @@ def _chain_reason(original, exchange):
         found = ("no_shm_hook", False)
     elif unknown := _unknown_exchange_hooks(exchange_hooks):
         found = ("unknown_exchange_hook", False)
+        _log_unknown_exchange_hooks(unknown)
     else:
         found = (None, _DECODER_ROWS_HOOK in inner)
     _chains[key] = found
