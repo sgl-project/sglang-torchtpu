@@ -1231,6 +1231,8 @@ class TpuEnvs:
     # (c4 verify: 6/12/18/24) run unpadded: the kernel stages the rows in VMEM
     # instead of wrapper row pads, 128-lane gate pads and output slices.
     SGLANG_TPU_DSV41_MHC_SIX_ROWS = EnvBool(False)
+    # With MHC_SIX_ROWS: also serve the 40-row DSpark draft seams unpadded.
+    SGLANG_TPU_DSV41_MHC_SIX_ROWS_40 = EnvBool(False)
     # The TPU mhc_combine (hc_mult 4, BF16 streams) sums the four D-wide column
     # slices in XLA's reduce order instead of reducing an FP32 [T,4,D] view, which
     # costs a relayout of the whole residual. Not bitwise vs the view combine: the

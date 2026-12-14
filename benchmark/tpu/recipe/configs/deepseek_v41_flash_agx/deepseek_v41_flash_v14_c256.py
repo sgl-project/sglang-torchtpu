@@ -179,5 +179,8 @@ V14_DRAFT_FP8_ENV: dict[str, str] = {
 }
 CONFIG["runtime_env"].update(V14_DRAFT_FP8_ENV)
 
+# mHC six-row seams also serve the 40-row DSpark draft seams unpadded.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MHC_SIX_ROWS_40"] = "1"
+
 # The chip-pair o-proj op takes the in-kernel row mask too.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK"] = "1"

@@ -25,9 +25,14 @@ class SixRowsModeTest(CustomTestCase):
             self.assertEqual(k.SIX_ROWS_VALIDATED, frozenset({6, 12, 18, 24}))
             for rows in (6, 12, 18, 24):
                 self.assertTrue(k.six_rows_mode(rows), rows)
+            # 40 rows only with its own switch.
+            with tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.override(False):
+                self.assertFalse(k.six_rows_mode(40))
+            with tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.override(True):
+                self.assertTrue(k.six_rows_mode(40))
             # Only the device-validated counts run unpadded; the rest (other
             # eligible-looking evens included) keep the padded path.
-            for rows in (0, 2, 5, 8, 14, 16, 30, 32, 40, 48, 96, 126, 128, 130):
+            for rows in (0, 2, 5, 8, 14, 16, 30, 32, 38, 42, 48, 80, 96, 126, 128, 130):
                 self.assertFalse(k.six_rows_mode(rows), rows)
 
     def test_engagement_logged_once_per_path_and_rows(self):
@@ -104,10 +109,11 @@ class SixRowsTraceTest(CustomTestCase):
     def _check(self, make_fn, qa):
         # A fresh callable per trace: JAX caches traces by function identity,
         # and the env flag is read at trace time.
-        for t in (6, 12, 18, 24):
+        for t in (6, 12, 18, 24, 40):
             padded = -(-t // 16) * 16
-            off = str(_traced(make_fn(), self._args(t, qa), False))
-            on = str(_traced(make_fn(), self._args(t, qa), True))
+            with tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.override(True):
+                off = str(_traced(make_fn(), self._args(t, qa), False))
+                on = str(_traced(make_fn(), self._args(t, qa), True))
             # Off: the kernel reads 16-padded activations; on: the unpadded rows.
             self.assertIn(f"Ref<hbm>{{bf16[{padded},5120]}}", off, t)
             self.assertNotIn(f"Ref<hbm>{{bf16[{t},5120]}}", off, t)
