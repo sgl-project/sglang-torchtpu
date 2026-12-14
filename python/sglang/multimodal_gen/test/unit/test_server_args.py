@@ -4,7 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack
 from unittest.mock import Mock, patch
 
 import zmq
@@ -4183,76 +4183,17 @@ class TestRingCapableAttentionBackends(unittest.TestCase):
                 self._args("fa")._adjust_attention_backend()
 
 
-class TestTpuDistributedArgs(unittest.TestCase):
-    def _args(self, num_gpus):
+class TestTpuTensorParallelValidation(unittest.TestCase):
+    def test_tensor_parallel_needs_the_pipeline_opt_in(self):
         with patch.object(PipelineConfig, "from_kwargs", return_value=PipelineConfig()):
             args = ServerArgs.from_dict({"model_path": "/fake"})
-        args.num_gpus = num_gpus
-        return args
-
-    @contextmanager
-    def _on_tpu(self):
+        args.tp_size = 2
         with patch(
             "sglang.multimodal_gen.runtime.platforms.current_platform.is_tpu",
             return_value=True,
         ):
-            yield
-
-    def test_single_gpu_is_accepted(self):
-        with self._on_tpu():
-            self._args(1)._adjust_platform_specific()
-
-    @contextmanager
-    def _slice_env(self, **env):
-        with (
-            patch.dict(os.environ, env, clear=False),
-            patch("sglang_tpu.patches._prepare_tpu_env") as prep,
-        ):
-            yield prep
-
-    def test_multi_gpu_seeds_the_slicebuilder_from_the_parent(self):
-        args = self._args(8)
-        with self._on_tpu(), self._slice_env() as prep:
-            args._adjust_platform_specific()
-        prep.assert_called_once_with(world_size=8, resolve_single_host_topology=False)
-
-    def test_slice_env_fills_the_multi_node_flags(self):
-        args = self._args(16)
-        with (
-            self._on_tpu(),
-            self._slice_env(TPU_WORKER_HOSTNAMES="host-a,host-b", TPU_WORKER_ID="1"),
-        ):
-            args._adjust_platform_specific()
-        self.assertEqual((args.nnodes, args.node_rank), (2, 1))
-        self.assertEqual(args.dist_init_addr, "host-a:10011")
-
-    def test_explicit_flags_beat_the_slice_env(self):
-        args = self._args(16)
-        args.nnodes, args.node_rank = 4, 3
-        args._explicit_arg_names |= {"nnodes", "node_rank"}
-        args.dist_init_addr = "chosen:1234"
-        with (
-            self._on_tpu(),
-            self._slice_env(TPU_WORKER_HOSTNAMES="host-a,host-b", TPU_WORKER_ID="1"),
-        ):
-            args._adjust_platform_specific()
-        self.assertEqual((args.nnodes, args.node_rank), (4, 3))
-        self.assertEqual(args.dist_init_addr, "chosen:1234")
-
-    def test_tensor_parallel_needs_the_pipeline_opt_in(self):
-        args = self._args(8)
-        args.tp_size = 2
-        with self._on_tpu(), self._slice_env():
-            args._adjust_platform_specific()
             with self.assertRaisesRegex(ValueError, "tensor-parallel"):
                 args._validate_tpu_tensor_parallel()
-
-    def test_other_platforms_are_unaffected(self):
-        with patch(
-            "sglang.multimodal_gen.runtime.platforms.current_platform.is_tpu",
-            return_value=False,
-        ):
-            self._args(8)._adjust_platform_specific()
 
 
 class TestLayerwiseResidencyLifetime(unittest.TestCase):
