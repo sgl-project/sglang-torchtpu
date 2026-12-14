@@ -637,6 +637,14 @@ class TpuEnvs:
     # chunk tail out) as whole 64-token page copies instead of per-row records in
     # every layer's SWA publish.
     SGLANG_TPU_DSV41_SWA_PAGE_MOVES = EnvBool(False)
+    # DeepSeek-V4.1 extend host metadata (models/deepseek_v41/extend_host_rows.py),
+    # each bitwise the plain build: an extend's full / indexer page rows from a
+    # per-slot row cache checked against req_to_token on every lookup (A); its
+    # token, request-window and compressor rows as NumPy twins (B); a serving
+    # extend row set with no row (DP peer dummy, zero-row tail) from a memo (C).
+    SGLANG_TPU_DSV41_EXTEND_SLOT_ROW_CACHE = EnvBool(False)
+    SGLANG_TPU_DSV41_EXTEND_HOST_ROWS = EnvBool(False)
+    SGLANG_TPU_DSV41_IDLE_EXTEND_METADATA = EnvBool(False)
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
