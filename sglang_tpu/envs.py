@@ -679,6 +679,12 @@ class TpuEnvs:
     # issues each head pair's dot products beside the previous pair's epilogue.
     # Bitwise.
     SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT = EnvBool(False)
+    # With QB_ROPE_PAIR_FUSED: the largest rows per rank the fused chip pair takes,
+    # padded to the next multiple of 16 (16..112: the pair tile is twice that, one
+    # token tile in VMEM). Above 16 the forward exchanges up to 112 rows per core
+    # with its chip-mate instead of each rank streaming the whole wq_b. Bitwise the
+    # same as the per-rank op. The unfused chip pair stays at 16 rows.
+    SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS = EnvInt(16)
     # DeepSeek-V4.1 DSpark draft stages: their 5- and 10-row block forwards run the
     # Q-B + RoPE through the qb_rope chip pair (each core streams half the heads).
     # Needs SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT and a chip-pair topology: draft rows

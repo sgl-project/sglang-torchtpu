@@ -775,10 +775,12 @@ def fused_qb_rope(
         _log_resident_head(tokens, heads, resident)
         if not resident:
             head = None
-    # A resident-head call pads its one tile's rows in VMEM (BF16 tiles: 16 rows).
+    # A resident-head call pads its one tile's rows in VMEM (BF16 tiles: 16 rows);
+    # with QB_ROPE_VMEM_ROW_PAD any one-tile call does (T144: no XLA pads to 160).
     real_rows = None
     if padded != tokens:
-        if head is not None and tokens % _BF16_ROW_TILE == 0:
+        in_vmem = head is not None or (one_tile and _vmem_row_pad())
+        if in_vmem and tokens % _BF16_ROW_TILE == 0:
             real_rows = tokens
         else:
             qr = jnp.pad(qr, ((0, padded - tokens), (0, 0)))
@@ -811,7 +813,10 @@ def fused_qb_rope(
     return out if out_tokens == tokens else out[:tokens]
 
 
+# Rows per core of the fused chip pair: a multiple of PAIR_OWN_ROWS up to
+# PAIR_OWN_ROWS_MAX (the pair tile, twice that, stays one token tile in VMEM).
 PAIR_OWN_ROWS = 16
+PAIR_OWN_ROWS_MAX = 112
 
 
 def _fused_pair(
@@ -837,9 +842,15 @@ def _fused_pair(
     all_heads = width // head_dim
     if isinstance(real, bool) or not isinstance(real, int):
         raise ValueError("the fused chip pair needs pair_real, the real row count")
-    if tokens != PAIR_OWN_ROWS or not 0 < real <= tokens or all_heads % 4:
+    if (
+        tokens % PAIR_OWN_ROWS
+        or not PAIR_OWN_ROWS <= tokens <= PAIR_OWN_ROWS_MAX
+        or not 0 < real <= tokens
+        or all_heads % 4
+    ):
         raise ValueError(
-            "the fused chip pair takes 16 rows per core, an even head half"
+            f"the fused chip pair takes a multiple of {PAIR_OWN_ROWS} rows per core "
+            f"up to {PAIR_OWN_ROWS_MAX}, an even head half"
         )
     if rope_rows.shape != (tokens, 64) or rope_rows.dtype != jnp.float32:
         raise ValueError("Expected one FP32 row of 64 rotary coefficients per token")

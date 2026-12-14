@@ -49,12 +49,29 @@ def enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT.get())
 
 
+def max_rows() -> int:
+    """The largest rows per rank the pair takes: ``MAX_ROWS``, or with the fused
+    pair SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS (16..112)."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.kernels.qb_rope import PAIR_OWN_ROWS_MAX
+
+    if not fused_enabled():
+        return MAX_ROWS
+    rows = int(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.get())
+    if not MAX_ROWS <= rows <= PAIR_OWN_ROWS_MAX:
+        raise ValueError(
+            f"SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS={rows}: "
+            f"must be in [{MAX_ROWS}, {PAIR_OWN_ROWS_MAX}]"
+        )
+    return rows
+
+
 def padded_rows(tokens: int) -> Optional[int]:
     """Rows per core the exchange runs at (a multiple of 16), or None above
-    ``MAX_ROWS`` (the per-rank op)."""
+    ``max_rows()`` (the per-rank op)."""
     from sglang_tpu.kernels.chip_pair import PAIR_ROW_STEP
 
-    if tokens <= 0 or tokens > MAX_ROWS:
+    if tokens <= 0 or tokens > max_rows():
         return None
     return -(-tokens // PAIR_ROW_STEP) * PAIR_ROW_STEP
 
@@ -78,8 +95,7 @@ def project_q_pair_local(
     assert rows is not None, tokens
     rope = cos_sin_rows(table, positions)
     if fused:
-        own = qb_rope.PAIR_OWN_ROWS
-        assert tokens <= own, (tokens, own)  # MAX_ROWS == 16
+        own = rows  # a multiple of qb_rope.PAIR_OWN_ROWS
         return qb_rope.fused_qb_rope(
             chip_pair.pad_rows(x, own),
             weight,
@@ -90,6 +106,7 @@ def project_q_pair_local(
             **({} if head is None else {"head": head}),
             **({"pair_flat": True} if flat else {}),
         )
+    assert rows <= MAX_ROWS, (tokens, rows)  # the unfused pair stays at 16 rows
     xp = chip_pair.pad_rows(x, rows)
     rp = chip_pair.pad_rows(rope, rows)
     x2, r2 = chip_pair.pair_gather_rows((xp, rp), ids)
@@ -317,7 +334,7 @@ def prepare_model(model) -> int:
         "SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT: Q-B + RoPE split over chip pairs %s "
         "for forwards of <= %d rows per rank (%d %s layers)",
         groups,
-        MAX_ROWS,
+        max_rows(),
         len(layers),
         "draft" if draft else "target",
     )

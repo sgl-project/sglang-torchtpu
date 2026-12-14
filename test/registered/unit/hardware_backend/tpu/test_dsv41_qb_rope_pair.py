@@ -498,6 +498,82 @@ def test_fused_pair_validation():
             )
 
 
+def test_fused_pair_max_rows():
+    """SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS: with the fused pair, forwards up to
+    the setting pad to 16-row multiples; the unfused pair and the default stay at
+    16 rows; values outside 16..112 are refused."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    ts = (1, 16, 17, 24, 48, 96, 97)
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.override(96):
+        assert [qb_rope_pair.padded_rows(t) for t in ts] == [16] * 2 + [None] * 5
+        with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True):
+            assert qb_rope_pair.max_rows() == 96
+            assert [qb_rope_pair.padded_rows(t) for t in ts] == [
+                16,
+                16,
+                32,
+                32,
+                48,
+                96,
+                None,
+            ]
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True):
+        assert qb_rope_pair.max_rows() == 16
+        for bad in (8, 128):
+            with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.override(bad):
+                with pytest.raises(ValueError, match="QB_ROPE_PAIR_MAX_ROWS"):
+                    qb_rope_pair.max_rows()
+
+
+def test_fused_pair_pads_to_the_row_multiple(monkeypatch):
+    """A 96-row fused pair forward pads each core's rows to 96 (a multiple of 16)
+    and passes the real row count."""
+    jnp = pytest.importorskip("jax.numpy")
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels import chip_pair
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    seen, pads = [], []
+
+    def fake(qr, weight, scale, rope, **kw):
+        seen.append((qr.shape[0], kw["pair_real"]))
+        return jnp.zeros((kw["pair_real"], 64, 512), jnp.bfloat16)
+
+    monkeypatch.setattr(qb_rope, "fused_qb_rope", fake)
+    monkeypatch.setattr(chip_pair, "pad_rows", lambda x, rows: pads.append(rows) or x)
+    import sglang_tpu.dsv4.rope as rope_mod
+
+    monkeypatch.setattr(
+        rope_mod, "cos_sin_rows", lambda t, p: jnp.zeros((p.shape[0], 64))
+    )
+    ids = jnp.asarray([1, 0], jnp.int32)
+    with (
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_FUSED.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS.override(96),
+    ):
+        for t in (90, 96):
+            x = jnp.zeros((t, 1280), jnp.bfloat16)
+            pos = jnp.zeros((t,), jnp.int32)
+            qb_rope_pair.project_q_pair_local(
+                x, None, jnp.zeros(4), pos, None, ids, fused=True
+            )
+    assert pads == [96, 96, 96, 96]  # x and the rope rows, per call
+    assert [real for _, real in seen] == [90, 96]
+
+
+def test_fused_pair_kernel_row_contract():
+    """The fused pair kernel takes 16-row multiples per core up to 112."""
+    jnp = pytest.importorskip("jax.numpy")
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope
+
+    w = jnp.zeros((1280, 32768), jnp.float8_e4m3fn)
+    s = jnp.zeros((32768,), jnp.float32)
+    for own in (24, 128):
+        qr = jnp.zeros((own, 1280), jnp.bfloat16)
+        rope = jnp.zeros((own, 64), jnp.float32)
+        with pytest.raises(ValueError, match="multiple of 16 rows per core up to 112"):
+            qb_rope._fused_pair(qr, w, s, rope, (1, 0), own - 1, 512, None)
 if __name__ == "__main__":
     import sys
 
