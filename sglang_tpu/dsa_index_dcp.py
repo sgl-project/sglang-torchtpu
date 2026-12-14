@@ -126,6 +126,7 @@ def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):
         weight_scale: float,
         topk: int,
         segments: str,
+        decode_query_size: int,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
         return dsa_indexer_step_dcp(
             query,
@@ -142,13 +143,16 @@ def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             segments=segments,
+            decode_query_size=decode_query_size,
         )
 
     (cache_argnum,) = argnums(_wrapped, "cache_k")
     jax_kernel = _torch_pallas.custom_jax_kernel(
         _wrapped,
         name=f"jax_{op_name}",
-        static_argnums=argnums(_wrapped, "weight_scale", "topk", "segments"),
+        static_argnums=argnums(
+            _wrapped, "weight_scale", "topk", "segments", "decode_query_size"
+        ),
         donate_argnums=(cache_argnum,),
         input_output_aliases={cache_argnum: 2},
         warn_deprecated=False,
@@ -168,6 +172,7 @@ def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):
         weight_scale: float,
         topk: int,
         segments: str = "all",
+        decode_query_size: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         with tpu_info_for_cpu_export():
             indices, scores, _updated_cache = jax_kernel(
@@ -183,6 +188,7 @@ def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):
                 weight_scale,
                 topk,
                 segments,
+                decode_query_size,
             )
         return indices, scores
 
@@ -199,6 +205,7 @@ def build_dsa_index_topk_dcp_op(dcp_size: int, interleave_size: int):
         weight_scale: float,
         topk: int,
         segments: str = "all",
+        decode_query_size: int = 1,
     ):
         shape = (query.shape[0], topk)
         return (
@@ -388,6 +395,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
         topk: int,
         kpool: int,
         segments: str,
+        decode_query_size: int,
         max_query_length: int,
         raw_ring_pages_cnt: int,
     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
@@ -410,6 +418,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
             dcp_size=dcp_size,
             interleave_size=interleave_size,
             segments=segments,
+            decode_query_size=decode_query_size,
             max_query_length=max_query_length or None,
             raw_page_base=raw_page_base,
             raw_ring_pages_cnt=raw_ring_pages_cnt,
@@ -425,6 +434,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
             "topk",
             "kpool",
             "segments",
+            "decode_query_size",
             "max_query_length",
             "raw_ring_pages_cnt",
         ),
@@ -454,6 +464,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
         topk: int,
         kpool: int,
         segments: str = "all",
+        decode_query_size: int = 1,
         max_query_length: int = 0,
         raw_ring_pages_cnt: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -476,6 +487,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
                 topk,
                 kpool,
                 segments,
+                decode_query_size,
                 max_query_length,
                 raw_ring_pages_cnt,
             )
@@ -499,6 +511,7 @@ def build_dsa_kpool_topk_dcp_op(dcp_size: int, interleave_size: int):
         topk: int,
         kpool: int,
         segments: str = "all",
+        decode_query_size: int = 1,
         max_query_length: int = 0,
         raw_ring_pages_cnt: int = 0,
     ):
