@@ -740,6 +740,9 @@ class TpuEnvs:
     # QB_ROPE_PAIR_MAX_ROWS (48: 20 / 40; 80: all three). Off: the draft pairs at
     # 5 / 10 rows.
     SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS = EnvBool(False)
+    # With QB_ROPE_CHIP_SPLIT + DRAFT_QB_ROPE: only the DSpark draft stages pair;
+    # target MQALayers keep the per-rank qb_rope op and its resident head.
+    SGLANG_TPU_DSV41_QB_ROPE_PAIR_DRAFT_ONLY = EnvBool(False)
     # With the fused qb_rope path: keep a load-time copy of each layer's first 4 wq_b
     # head pairs ([1280, 4096] FP8, +0.21 GB per rank) that XLA stages into VMEM
     # ahead of a decode call (<= 64 rows, one tile), so the kernel does not wait on
@@ -776,6 +779,7 @@ class TpuEnvs:
     # core applies only the match's side effects (sglang_tpu/calc_priority_held_match.py).
     # Exact. Needs an extension with touch_match_path (else inactive, logged).
     SGLANG_TPU_CALC_PRIORITY_HELD_MATCH = EnvBool(False)
+    # Early admission (sglang_tpu/early_admit.py): in the scheduler's
     # DSV4.1 spec device rows: build the verify SWA ring table on the device
     # instead of on the host plus an upload ([B, context / 64] int32).
     SGLANG_TPU_DSV41_DEVICE_RING_TABLE = EnvBool(False)

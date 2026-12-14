@@ -342,6 +342,24 @@ def test_prepare_draft_model(monkeypatch):
     assert off2[:2] == (0, [])
 
 
+def test_prepare_draft_only(monkeypatch):
+    """SGLANG_TPU_DSV41_QB_ROPE_PAIR_DRAFT_ONLY: the target model gets no ids (its
+    layers keep the per-rank op); the draft model still pairs."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    dp8 = N(attn_dp_size=8, attn_tp_size=1, pp_size=1)
+    pairs = [((0, (c // 2,)), c % 2) for c in range(8)]
+    with tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_DRAFT_ONLY.override(True):
+        n, built, model = _prepare(monkeypatch, parallel=dp8, locations=pairs)
+        assert (n, built) == (0, [])
+        assert not hasattr(model.layers[0], qb_rope_pair.IDS_ATTR)
+        n, built, model = _prepare(
+            monkeypatch, parallel=dp8, locations=pairs, draft=True
+        )
+        assert n == 2 and len(built) == 2
+        assert hasattr(model.stages[0], qb_rope_pair.IDS_ATTR)
+
+
 def test_draft_pairs_only_at_its_block_rows(monkeypatch):
     """A prepared draft stage pairs at 5 / 10 rows only; 6 / 12 keep the per-rank op."""
     monkeypatch.setattr(qb_rope_pair, "register_op", lambda *a: lambda *ar: "pair")

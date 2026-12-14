@@ -40,6 +40,10 @@ HEAD_DIM = 512
 IDS_ATTR = "dsv41_qb_pair_ids"
 # SGLANG_TPU_DSV41_DRAFT_QB_ROPE: the draft forwards (rows per rank) that may pair.
 DRAFT_PAIR_TOKENS = frozenset({5, 10})
+# SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS: the wider draft forwards that may pair
+# (4 / 8 / 16 requests x the 5-token block per rank; fused chip pair only, each
+# up to QB_ROPE_PAIR_MAX_ROWS).
+DRAFT_WIDE_TOKENS = frozenset({20, 40, 80})
 _LOGGED: set = set()
 
 
@@ -66,6 +70,23 @@ def max_rows() -> int:
     return rows
 
 
+def draft_pair_tokens() -> frozenset:
+    """The draft forwards (rows per rank) that may pair: ``DRAFT_PAIR_TOKENS``, plus
+    with SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS on the fused chip pair each of
+    ``DRAFT_WIDE_TOKENS`` up to QB_ROPE_PAIR_MAX_ROWS."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS.get()
+        and enabled()
+        and _draft_enabled()
+        and fused_enabled()
+    ):
+        limit = max_rows()
+        return DRAFT_PAIR_TOKENS | {t for t in DRAFT_WIDE_TOKENS if t <= limit}
+    return DRAFT_PAIR_TOKENS
+
+
 def padded_rows(tokens: int) -> Optional[int]:
     """Rows per core the exchange runs at (a multiple of 16), or None above
     ``max_rows()`` (the per-rank op)."""
@@ -76,8 +97,27 @@ def padded_rows(tokens: int) -> Optional[int]:
     return -(-tokens // PAIR_ROW_STEP) * PAIR_ROW_STEP
 
 
+def project_q_pair_local_from_rows(
+    x, weight, scale, rows, ids, head=None, fused=False, flat=False
+):
+    """``project_q_pair_local`` on this rank's shared RoPE rows [T, 64]
+    (``cos_sin_rows(table, positions)``; SGLANG_TPU_DSV41_SHARED_ROPE_ROWS)."""
+    return project_q_pair_local(
+        x, weight, scale, None, None, ids, head, fused, flat, rope=rows
+    )
+
+
 def project_q_pair_local(
-    x, weight, scale, positions, table, ids, head=None, fused=False, flat=False
+    x,
+    weight,
+    scale,
+    positions,
+    table,
+    ids,
+    head=None,
+    fused=False,
+    flat=False,
+    rope=None,
 ):
     """One rank's Q-B + RoPE inside ``shard_map``: gather both cores' rows,
     project this core's half of the heads, swap. ``qb_rope.project_q``'s result.
@@ -93,7 +133,8 @@ def project_q_pair_local(
     tokens = x.shape[0]
     rows = padded_rows(tokens)
     assert rows is not None, tokens
-    rope = cos_sin_rows(table, positions)
+    if rope is None:
+        rope = cos_sin_rows(table, positions)
     if fused:
         own = rows  # a multiple of qb_rope.PAIR_OWN_ROWS
         return qb_rope.fused_qb_rope(
@@ -126,19 +167,43 @@ def project_q_pair_local(
 
 
 def make_projection(
-    mesh, scale_ndim: int, head: bool = False, fused: bool = False, flat: bool = False
+    mesh,
+    scale_ndim: int,
+    head: bool = False,
+    fused: bool = False,
+    flat: bool = False,
+    from_rows: bool = False,
 ):
     """The SPMD op body over ``mesh``: per-rank x [T, 1280], wq_b [1280, 32768],
     its scale ([32768] or [32768, 1]), positions [T], RoPE table, ids [2] and,
     with ``head``, this half's head copy [1280, C]; all sharded on axis 0 ->
-    [W*T, 64, 512]."""
+    [W*T, 64, 512]. ``from_rows`` (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS): the RoPE
+    rows [T, 64] instead of positions and table (one input fewer)."""
     import jax
     from jax.sharding import PartitionSpec as P
 
     rows2, rows1 = P(AXIS, None), P(AXIS)
     scale_spec = rows1 if scale_ndim == 1 else rows2
-    specs = (rows2, rows2, scale_spec, rows1, rows2, rows1)
     out_spec = P(AXIS, None, None)
+    if from_rows:
+        specs = (rows2, rows2, scale_spec, rows2, rows1)
+        local = functools.partial(
+            project_q_pair_local_from_rows, fused=fused, flat=flat
+        )
+        if head:
+            specs = (*specs, rows2)
+
+        def project_rows(*args):
+            return jax.shard_map(
+                local,
+                mesh=mesh,
+                in_specs=specs,
+                out_specs=out_spec,
+                check_vma=False,
+            )(*args)
+
+        return project_rows, specs, out_spec
+    specs = (rows2, rows2, scale_spec, rows1, rows2, rows1)
     local = functools.partial(project_q_pair_local, fused=fused, flat=flat)
     if head:
         specs = (*specs, rows2)
@@ -180,12 +245,64 @@ def flat_enabled() -> bool:
 
 
 def register_op(
-    world: int, scale_ndim: int, head: bool = False, fused: bool = False
+    world: int,
+    scale_ndim: int,
+    head: bool = False,
+    fused: bool = False,
+    from_rows: bool = False,
 ) -> Callable:
     """The SPMD torch op (with ``head``: a seventh input, the resident-head copy);
     builds the mesh, so call it at load on every rank. The flat kernel
-    (SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT) is part of the cache key."""
+    (SGLANG_TPU_DSV41_QB_ROPE_PAIR_FLAT) is part of the cache key. ``from_rows``
+    (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS): the op on RoPE rows instead of positions
+    and table."""
+    if from_rows:
+        return _register_rows_op(
+            world, scale_ndim, head, fused, fused and flat_enabled()
+        )
     return _register_op(world, scale_ndim, head, fused, fused and flat_enabled())
+
+
+@functools.cache
+def _register_rows_op(
+    world: int, scale_ndim: int, head: bool, fused: bool, flat: bool
+) -> Callable:
+    import jax
+    from torch_tpu._internal.pallas import get_pallas_mesh
+
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    mesh = get_pallas_mesh((AXIS,), (world,))
+    project, specs, out_spec = make_projection(
+        mesh, scale_ndim, head, fused, flat, from_rows=True
+    )
+    if head:
+
+        def _op(x, weight, scale, rows, ids, head):
+            return project(x, weight, scale, rows, ids, head)
+
+    else:
+
+        def _op(x, weight, scale, rows, ids):
+            return project(x, weight, scale, rows, ids)
+
+    names = ("x", "weight", "scale", "rows", "ids") + (("head",) if head else ())
+    _op.__annotations__ = {
+        **{name: jax.Array for name in names},
+        "return": jax.Array,
+    }
+    suffix = ("_h" if head else "") + ("_f" if fused else "") + ("l" if flat else "")
+    op = cpu_export_jax_op(
+        f"sglang_tpu_pallas::dsv41_qb_rope_pair_w{world}_s{scale_ndim}{suffix}_rows",
+        _op,
+        mesh=mesh,
+        input_partition_specs=specs,
+        output_partition_specs=(out_spec,),
+    )
+    op.register_fake(
+        lambda x, *_: x.new_empty((x.shape[0], HEADS, HEAD_DIM), dtype=torch.bfloat16)
+    )
+    return op
 
 
 @functools.cache
@@ -249,20 +366,25 @@ def _log(rows: int, used: bool, padded: int) -> None:
         logger.info("[dsv41] site=qb_rope_pair_flat used=%s rows=%d", used, rows)
 
 
-def maybe_project(layer, q_lora, weight, scale, positions, table, uniform):
+def maybe_project(
+    layer, q_lora, weight, scale, positions, table, uniform, rope_rows=None
+):
     """The pair op's result for an eligible forward, else None (the caller runs
     the per-rank qb_rope op). The caller has checked ``supports_qb_rope``;
     ``uniform`` is ``output_projection.dp_rows_uniform`` of this forward (rank-global
-    info, so both chip-mates take the same branch)."""
+    info, so both chip-mates take the same branch). ``rope_rows``
+    (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS): the forward's shared ``cos_sin_rows(table,
+    positions)``; the pair then runs on them (bitwise the same)."""
     ids = getattr(layer, IDS_ATTR, None)
     if ids is None:
         return None
     from sglang_tpu.models.deepseek_v41.output_projection import pair_allowed
 
     tokens = int(q_lora.shape[0])
-    if type(layer).__name__ == "DSparkAttention" and tokens not in DRAFT_PAIR_TOKENS:
+    if type(layer).__name__ == "DSparkAttention" and tokens not in draft_pair_tokens():
         # Draft stages pair only at their 5 / 10-row block forwards (the lockstep
-        # bucketed draft decode); other draft row counts keep the per-rank op.
+        # bucketed draft decode; 20 / 40 / 80 too with DRAFT_QB_ROPE_WIDE_ROWS); other
+        # draft row counts keep the per-rank op.
         return None
     rows = padded_rows(tokens) if pair_allowed(uniform) else None
     _log(tokens, rows is not None, rows or 0)
@@ -273,11 +395,22 @@ def maybe_project(layer, q_lora, weight, scale, positions, table, uniform):
     from sglang_tpu.models.deepseek_v41.qb_rope_head import PAIR_HEAD_ATTR
 
     head = getattr(layer, PAIR_HEAD_ATTR, None)
+    world, fused = dist.get_world_size(), fused_enabled()
+    if rope_rows is not None:
+        op = register_op(world, scale.dim(), head is not None, fused, from_rows=True)
+        extra = () if head is None else (head,)
+        return op(q_lora, weight, scale, rope_rows, ids, *extra)
     if head is None:
-        op = register_op(dist.get_world_size(), scale.dim(), False, fused_enabled())
+        op = register_op(world, scale.dim(), False, fused)
         return op(q_lora, weight, scale, positions, table, ids)
-    op = register_op(dist.get_world_size(), scale.dim(), True, fused_enabled())
+    op = register_op(world, scale.dim(), True, fused)
     return op(q_lora, weight, scale, positions, table, ids, head)
+
+
+def _draft_only() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_PAIR_DRAFT_ONLY.get())
 
 
 def _draft_enabled() -> bool:
@@ -294,6 +427,13 @@ def prepare_model(model) -> int:
         return 0
     draft = _draft_enabled() and type(model).__name__ == "DeepseekV4ForCausalLMDSpark"
     if not draft and type(model).__name__ != "DeepseekV4ForCausalLM":
+        return 0
+    if not draft and _draft_only():
+        # SGLANG_TPU_DSV41_QB_ROPE_PAIR_DRAFT_ONLY: target layers get no ids, so they
+        # keep the per-rank op (and its resident head copy); only the draft pairs.
+        logger.info(
+            "[dsv41] qb_rope pair: draft only, target layers keep the per-rank op"
+        )
         return 0
     import torch.distributed as dist
 
@@ -324,12 +464,18 @@ def prepare_model(model) -> int:
     if reason is not None:
         logger.info("SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT off: %s", reason)
         return 0
+    from sglang_tpu.envs import envs as tpu_envs
+
+    shared_rows = bool(tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get())
     device = layers[0].wq_b.weight.device
     ids = torch.tensor(row, dtype=torch.int32).to(device)
     for layer in layers:
         layer.register_buffer(IDS_ATTR, ids, persistent=False)
         scale = layer.wq_b.weight_scale
         register_op(world, scale.dim(), False, fused_enabled())
+        if shared_rows:
+            # SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the variant on the shared rows.
+            register_op(world, scale.dim(), False, fused_enabled(), from_rows=True)
     logger.info(
         "SGLANG_TPU_DSV41_QB_ROPE_CHIP_SPLIT: Q-B + RoPE split over chip pairs %s "
         "for forwards of <= %d rows per rank (%d %s layers)",
