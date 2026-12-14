@@ -2,7 +2,9 @@
 
 Core model modules must not import ``sglang_tpu`` (the ratchet in
 ``tools/plugin/check_tpu_branches.py``), so a TPU compile boundary that core does
-not declare itself with ``support_torch_compile`` is declared here instead.
+not declare itself with ``support_torch_compile`` is declared here instead: a
+class in ``CORE_COMPILE_BOUNDARIES``, or a submodule of each instance of a class
+in ``CORE_INSTANCE_COMPILE_BOUNDARIES``.
 
 ``TpuGraphRunner`` calls :func:`annotate_core_compile_boundaries` right before it
 discovers policies, and the vision runner factories (``vision_graph_runners``)
@@ -60,6 +62,27 @@ def _qwen3_vl_decoder_policy() -> type[CompilePolicy]:
     return Qwen3VLDecoderTpuCompilePolicy
 
 
+def _kimi_k3_vl_decoder_policy() -> type[CompilePolicy]:
+    from sglang.srt.runtime_context import get_exec, get_parallel
+
+    graph = get_exec().graph
+    if graph.enable_torch_compile and (
+        graph.tpu_compile_tracer == "direct" or get_parallel().pp_size > 1
+    ):
+        # Fail before the weight load: the shared VL policy has no later-stage
+        # warmup and no input_ids-only direct-tracer key.
+        raise ValueError(
+            "Kimi-K3's multimodal model does not support pipeline "
+            "parallelism or --tpu-compile-tracer direct with "
+            "--enable-torch-compile on TPU yet."
+        )
+    from sglang_tpu.compilation.decoder_compile_policy import (
+        KimiK3VLDecoderTpuCompilePolicy,
+    )
+
+    return KimiK3VLDecoderTpuCompilePolicy
+
+
 def _bailing_vl_decoder_policy() -> type[CompilePolicy]:
     from sglang_tpu.compilation.decoder_compile_policy import (
         BailingVLDecoderTpuCompilePolicy,
@@ -112,8 +135,26 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
         class_name="Gemma4VisionEncoder",
         policy=_gemma4_vision_policy,
     ),
-    # The Qwen3-VL MoE decoder (Qwen3-VL-30B-A3B, 235B-A22B). qwen3_vl annotates
-    # only the dense Qwen3LLMModel, and the vision tower's annotation (above)
+    # The Qwen3-VL dense decoder.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.qwen3_vl",
+        class_name="Qwen3LLMModel",
+        policy=_qwen3_vl_decoder_policy,
+    ),
+    # The Qwen3.5 decoder. Both serving paths hold this same module --
+    # Qwen3_5TextForCausalLM as `self.model`, the multimodal wrapper as
+    # `language_model_cls` -- so annotating it makes both compile, and
+    # Qwen3_5MoeForCausalLM inherits it. Without it the decoder runs eager on
+    # both entries even with --enable-torch-compile. The VL policy only diverges
+    # from the plain decoder policy when the owner exposes the VL input_embeds
+    # path (`_uses_input_embeds`), so it is correct for both.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.qwen3_5",
+        class_name="Qwen3_5ForCausalLM",
+        policy=_qwen3_vl_decoder_policy,
+    ),
+    # The Qwen3-VL MoE decoder (Qwen3-VL-30B-A3B, 235B-A22B). The dense entry
+    # above covers only Qwen3LLMModel, and the vision tower's annotation (above)
     # alone suppresses TpuGraphRunner's whole-model fallback. Without
     # this entry the MoE decoder runs eager under --enable-torch-compile while
     # only the ViT compiles. Annotating Qwen3MoeLLMModel rather than its base
@@ -172,6 +213,55 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
         policy=_glm5_next_vision_policy,
     ),
 )
+
+
+class CoreInstanceCompileBoundary(NamedTuple):
+    module: str
+    class_name: str
+    # The boundary is this submodule of each instance, not a class: the text-only
+    # models that share its class keep TpuGraphRunner's generic fallback.
+    attribute: str
+    policy: Callable[[], type[CompilePolicy]]
+
+
+CORE_INSTANCE_COMPILE_BOUNDARIES: tuple[CoreInstanceCompileBoundary, ...] = (
+    # Compile the language model with its logits processor: eager logits
+    # collectives deadlock under DP attention. Vision and embed merge stay eager.
+    CoreInstanceCompileBoundary(
+        module="sglang.srt.models.kimi_k25",
+        class_name="KimiK25ForConditionalGeneration",
+        attribute="language_model",
+        policy=_qwen3_vl_decoder_policy,
+    ),
+    # Compile the language model with its logits processor; the vision tower
+    # and the multimodal embed merge stay eager. The text-only entry
+    # (KimiK3LinearForCausalLM) keeps the generic decoder policy.
+    CoreInstanceCompileBoundary(
+        module="sglang.srt.models.kimi_k3",
+        class_name="KimiK3ForConditionalGeneration",
+        attribute="language_model",
+        policy=_kimi_k3_vl_decoder_policy,
+    ),
+    CoreInstanceCompileBoundary(
+        module="sglang.srt.models.gemma4_mm",
+        class_name="Gemma4ForConditionalGeneration",
+        attribute="language_model",
+        policy=_qwen3_vl_decoder_policy,
+    ),
+)
+
+
+def annotate_instance_compile_boundary(
+    boundary: CoreInstanceCompileBoundary, owner: object
+) -> None:
+    """Attach the boundary's policy to ``owner``'s submodule, unless it has none.
+
+    Runs right after the owner class's ``__init__`` (sglang_tpu.hooks.
+    compile_boundaries). The instance's policy overrides any its class carries.
+    """
+    submodule = getattr(owner, boundary.attribute)
+    if submodule is not None:
+        support_torch_compile(submodule, policy=boundary.policy())
 
 
 def annotate_core_compile_boundaries(only_module: str | None = None) -> None:

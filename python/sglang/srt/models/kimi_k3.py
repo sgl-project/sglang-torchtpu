@@ -4304,32 +4304,6 @@ class KimiK3ForConditionalGeneration(nn.Module):
                 prefix=language_prefix,
             )
 
-        # Compile the language model with its logits processor; the vision
-        # tower and the multimodal embed merge stay eager. The text-only entry
-        # (KimiK3LinearForCausalLM) keeps the generic decoder policy.
-        if _is_tpu and self.language_model is not None:
-            graph = get_exec().graph
-            if graph.enable_torch_compile and (
-                graph.tpu_compile_tracer == "direct" or get_parallel().pp_size > 1
-            ):
-                # Fail before the weight load: the shared VL policy has no
-                # later-stage warmup and no input_ids-only direct-tracer key.
-                raise ValueError(
-                    "Kimi-K3's multimodal model does not support pipeline "
-                    "parallelism or --tpu-compile-tracer direct with "
-                    "--enable-torch-compile on TPU yet."
-                )
-            from sglang.srt.compilation.support_torch_compile import (
-                support_torch_compile,
-            )
-            from sglang_tpu.compilation.decoder_compile_policy import (
-                KimiK3VLDecoderTpuCompilePolicy,
-            )
-
-            support_torch_compile(
-                self.language_model, policy=KimiK3VLDecoderTpuCompilePolicy
-            )
-
     @property
     def model(self):
         return self.language_model

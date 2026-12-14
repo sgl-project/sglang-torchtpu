@@ -20,6 +20,7 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 )
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
+from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
@@ -562,6 +563,8 @@ HOOKS.extend(dsv41_hooks())
 HOOKS.extend(moe_fused_ep_hooks())
 
 HOOKS.extend(expert_location_hooks())
+
+HOOKS.extend(compile_boundary_hooks())
 
 _registered = False
 
