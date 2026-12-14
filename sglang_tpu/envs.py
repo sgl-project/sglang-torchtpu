@@ -2003,7 +2003,12 @@ class TpuEnvs:
     # Bill every prefill admission's compute budget (the per-rank chunk budget) by
     # the raw rows it runs and admit a request whole when its raw extend fits,
     # not only encoder-replay hits (hooks/replay_chunk_fit.py). KV reservations
+    # stay page-ceiled and chunk cuts stay on the cut grid (SGLANG_TPU_CHUNK_GRID).
     SGLANG_TPU_RAW_CHUNK_BILLING = EnvBool(False)
+    # Grid (tokens) that chunked-prefill cuts land on: 0 = the KV page (core).
+    # An even divisor of the page (e.g. 128) recovers the sub-page cut floor; the
+    # next chunk then resumes mid-page in its own KV page (sglang_tpu/chunk_grid.py).
+    SGLANG_TPU_CHUNK_GRID = EnvInt(0)
 
     @classmethod
     def names(cls) -> list[str]:

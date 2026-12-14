@@ -12,7 +12,7 @@ How: the exact-chunk-fill path already compares and bills the raw extend.
      one call when a replay hit's raw extend fits the reduced limit (and any
      per-request chunk_tokens_cap) but its ceiled extend does not, and keeps the
      result only if it admits the request whole (a tighter budget cap that still
-     splits it falls back to core's page-floored chunk). AROUND PrefillAdder._update_prefill_budget turns it on
+     splits it falls back to core's chunk on the cut grid). AROUND PrefillAdder._update_prefill_budget turns it on
      while billing a replay hit, so the compute budgets (rem_chunk_tokens,
      rem_input_tokens, rem_dllm_tokens) take the rows the step runs; the KV
      budgets still reserve page-ceiled tokens. Without replay rows both hooks
@@ -20,9 +20,9 @@ How: the exact-chunk-fill path already compares and bills the raw extend.
 With SGLANG_TPU_RAW_CHUNK_BILLING=1 both hooks apply to every admission, not only
 replay hits: TPU bills the compute budget page-ceiled (exact_chunk_fill is gfx95
 only), so a pass runs out of chunk budget with up to a page per request unexecuted. The
-chunk cut itself stays core's page-floored one (the exact-fill cut is only kept when
-it admits the request whole), so continuation boundaries stay page-aligned; KV
-reservations are page-ceiled either way.
+chunk cut itself stays core's, on the page or SGLANG_TPU_CHUNK_GRID (the exact-fill
+cut is only kept when it admits the request whole), so continuation boundaries stay
+on that grid; KV reservations are page-ceiled either way.
 Upstream PR or issue: none.
 Remove when: core compares and bills the raw extend beside replay rows.
 """
@@ -88,7 +88,7 @@ def admit_fitting_replay_hit_whole(original, adder, req, **kwargs):
     with _exact_chunk_fill(adder):
         admission = original(adder, req, **kwargs)
     if getattr(admission, "is_chunked", False):
-        # A budget cap below the chunk limit splits it: keep the page-floored chunk.
+        # A budget cap below the chunk limit splits it: keep core's grid-floored chunk.
         return original(adder, req, **kwargs)
     return admission
 
@@ -103,7 +103,7 @@ def bill_replay_hit_raw_extend(original, adder, *args, **kwargs):
         result = original(adder, *args, **kwargs)
     if all_requests and adder.new_chunked_req is not None:
         # Core sets new_chunked_req before billing it. Page-ceiled billing leaves
-        # less than a page after a page-floored cut; raw billing can leave more
+        # less than a grid step after a grid-floored cut; raw billing can leave more
         # when a lower budget limit cut the chunk, and the scheduler tracks one
         # partial request, so the pass ends here (as with chunk_tokens_cap).
         adder.rem_chunk_tokens = 0

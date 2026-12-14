@@ -63,6 +63,7 @@ import weakref
 from typing import Optional
 
 from sglang_tpu.attn_work_cap import capped_chunk_tokens
+from sglang_tpu.chunk_grid import chunk_grid
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -250,7 +251,7 @@ def unheld_chunk(chunked_req, budget: int, page_size: int, cap: int) -> int:
             work=0.0,
             ctx=chunked_req.prefix_len,
             remaining=remaining,
-            grid=page_size,
+            grid=chunk_grid(page_size),
             first=True,
         )
         if capped is not None:

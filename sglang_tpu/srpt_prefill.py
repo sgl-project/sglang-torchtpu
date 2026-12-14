@@ -129,6 +129,7 @@ def plan_pass(
     allow_page_park: bool = True,
     now: float = 0.0,
     aged_tau_s: float = 0.0,
+    grid: Optional[int] = None,
 ) -> Plan:
     """The admission plan of one prefill pass: waiting prompts in order of
     remaining work (order_key); the holder takes what the shorter whole-fit
@@ -141,8 +142,16 @@ def plan_pass(
     plan says what to release; whether the release can happen this pass is the
     caller's (Req.inflight_steps, the retain bound). ``allow_page_park``
     False: no prompt may take the holder's page (the last such park admitted
-    nobody, e.g. for memory), so the holder advances."""
+    nobody, e.g. for memory), so the holder advances. ``grid``: the holder's cut
+    grid (sglang_tpu.chunk_grid.reserve_grid), a divisor of the page; None: the
+    page. The page hold-back and park checks assume a cut no coarser than the
+    page."""
     pmr = pmr or 10**9
+    cut = page if grid is None else grid
+    if cut <= 0 or page % cut:
+        raise ValueError(
+            f"SRPT holder grid {cut} must be a positive divisor of page {page}"
+        )
 
     def key(item: Item) -> float:
         return order_key(item, now=now, aged_tau_s=aged_tau_s)[0]
@@ -178,7 +187,7 @@ def plan_pass(
             # It fits whole beside a shortened (or parked) holder: no release.
             # The holder runs first and takes a request slot: park it when the
             # pass has fewer than two.
-            rest = _floor_page(budget - overdue.charge, page)
+            rest = _floor_page(budget - overdue.charge, cut)
             plan.holder_limit = rest if rest >= page and pmr >= 2 else 0
             plan.holder_shortened = True
         else:
@@ -201,7 +210,7 @@ def plan_pass(
         w = order_items[i]
         if not holder_done and key(w) >= key(holder):
             # The holder's turn: everything the shorter prompts left.
-            plan.holder_limit = _floor_page(budget - used, page) if used else None
+            plan.holder_limit = _floor_page(budget - used, cut) if used else None
             plan.holder_shortened = bool(used) and plan.holder_limit < min(
                 holder.rem, budget
             )
@@ -251,7 +260,7 @@ def plan_pass(
             plan.holder_limit = 0
             plan.holder_shortened = True
         elif used:
-            plan.holder_limit = _floor_page(budget - used, page)
+            plan.holder_limit = _floor_page(budget - used, cut)
             plan.holder_shortened = plan.holder_limit < min(holder.rem, budget)
     if plan.holder_limit is not None and plan.holder_limit >= holder.rem:
         plan.holder_limit = None  # it finishes: no cut

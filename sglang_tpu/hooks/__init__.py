@@ -20,6 +20,7 @@ from sglang_tpu.hooks.all_gather_via_all_reduce import (
 from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.attn_work_cap import hook_specs as attn_work_cap_hooks
+from sglang_tpu.hooks.chunk_grid import hook_specs as chunk_grid_hooks
 from sglang_tpu.hooks.compiled_op_fast_call import (
     hook_specs as compiled_op_fast_call_hooks,
 )
@@ -536,6 +537,8 @@ HOOKS.extend(padded_logits_sampling_hooks())
 HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(replay_chunk_fit_hooks())
+# Chunk cuts on SGLANG_TPU_CHUNK_GRID instead of the page (no hooks when unset).
+HOOKS.extend(chunk_grid_hooks())
 HOOKS.extend(inbatch_prefix_trim_hooks())
 # DP routing by pending uncached prompt tokens (pass-through unless
 # SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN > 0).
@@ -588,6 +591,7 @@ HOOKS.extend(lean_forward_isolation_hooks())
 # Run_batch stack sampler (opt-in diagnostic, SGLANG_TPU_DSV41_PYSAMPLE_HZ).
 HOOKS.extend(pysample_hooks())
 HOOKS.extend(engram_split_guard_hooks())
+# Early admission: prime the next prefill pass's radix walks in the result
 # wait (opt-in SGLANG_TPU_EARLY_ADMIT_PREMATCH, needs the held matches).
 HOOKS.extend(early_admit_hooks())
 

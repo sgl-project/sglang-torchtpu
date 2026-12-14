@@ -804,6 +804,36 @@ class UnifiedRadixCacheCoreSuite(UnifiedRadixCacheCoreFixtures):
         self.assertEqual(m.device_prefix_len, len(aligned))
         cache.sanity_check()
 
+    def test_offset_chunk_checkpoints_keep_the_mid_page_tail_private(self):
+        """Chunks cut on a sub-page grid: each checkpoint inserts only whole
+        pages, the request keeps its mid-page tail slots, and the next chunk's
+        checkpoint extends the same path with them."""
+        ps = self.cfg.page_size
+        if ps < 4 or self.cfg.has_mamba:
+            self.skipTest("needs a page of at least 4 and no recurrent state")
+        cache, allocator, req_to_token_pool = build_fixture(self.cfg)
+        eagle = 1 if self.cfg.is_eagle else 0
+        tokens = self._make_seq(1, 3)
+        req, kv_indices = self._make_inflight_req(
+            cache, allocator, req_to_token_pool, tokens
+        )
+        avail = allocator.available_size()
+        for end in (ps + ps // 2, 2 * ps + ps // 2, 3 * ps):
+            req.extend_end = req.kv.kv_committed_len = end
+            cache.checkpoint(req, up_to=end)
+            whole = (end - eagle) // ps * ps
+            self.assertEqual(req.kv.cache_protected_len, whole, end)
+            self.assertEqual(match_prefix(cache, tokens).device_prefix_len, whole)
+            torch.testing.assert_close(
+                req_to_token_pool.req_to_token[req.kv.req_pool_idx, : len(tokens)],
+                kv_indices,
+                check_dtype=False,
+            )
+            self.assertEqual(allocator.available_size(), avail)
+        finish_req(cache, req, len(tokens))
+        req.kv.mark_kv_released()
+        cache.sanity_check()
+
     @requires_mamba
     def test_mamba_evict_breaks_match(self):
         cache, allocator, req_to_token_pool = build_fixture(self.cfg)

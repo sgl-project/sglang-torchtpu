@@ -25,6 +25,7 @@ from sglang_tpu.envs import envs
 from sglang_tpu.hooks import HOOKS
 from sglang_tpu.hooks import attn_work_cap as hooks
 from sglang_tpu.hooks.attn_work_cap import hook_specs
+from sglang_tpu.hooks.chunk_grid import hook_specs as chunk_grid_hooks
 from sglang_tpu.hooks.replay_chunk_fit import hook_specs as replay_chunk_fit_hooks
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -341,6 +342,24 @@ class TestCappedAdder(TestPrefillAdder):
             self._add(adder, req)
         self.assertEqual(req.extend_len, PAGE)
         self.assertEqual(adder.can_run_list, [req])
+
+    def test_capped_cuts_land_on_the_chunk_grid(self):
+        """SGLANG_TPU_CHUNK_GRID=128: the first prefill's minimum is one grid
+        step and a clipped chunk is a grid multiple, not a page multiple."""
+        with envs.SGLANG_TPU_CHUNK_GRID.override(128), ExitStack() as stack:
+            _apply(stack, chunk_grid_hooks())
+            with hooks.capped_pass(1_000_000):
+                adder = self._adder()
+                req = self._req("very-deep", 4096, prefix_len=DEEP)
+                self._add(adder, req)
+            self.assertEqual(req.extend_len, 128)
+            with hooks.capped_pass(W):
+                adder = self._adder()
+                req = self._req("deep", 4096, prefix_len=DEEP)
+                self._add(adder, req)
+            self.assertEqual(req.extend_len % 128, 0)
+            self.assertGreaterEqual(req.extend_len, 3840)
+            self.assertIs(adder.new_chunked_req, req)
 
     def test_later_request_waits_without_a_page_of_room(self):
         with hooks.capped_pass(1_000_000):

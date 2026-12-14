@@ -36,6 +36,7 @@ from sglang.srt.plugins.hook_registry import HookType
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang_tpu import spf_admission_reserve, spf_holdback
 from sglang_tpu import srpt_prefill as sp
+from sglang_tpu.chunk_grid import reserve_grid
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -194,6 +195,7 @@ def plan_prefill_pass(original, policy, waiting_queue, running_batch, *args, **k
     plan_kwargs = dict(
         budget=_pass_budget(scheduler, running_batch),
         page=page,
+        grid=reserve_grid(page),
         pmr=get_schedule().prefill_max_requests,
         displace_max_frac=cfg.displace_max_frac,
         now=now,

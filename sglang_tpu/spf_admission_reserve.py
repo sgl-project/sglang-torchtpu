@@ -23,6 +23,7 @@ from typing import Optional
 
 from sglang.srt.model_executor import encoder_swa_replay
 from sglang.srt.runtime_context import get_exec, get_schedule
+from sglang_tpu.chunk_grid import reserve_grid
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -142,5 +143,6 @@ def chunk_limit(
     )
     if not reserved:
         return None
-    # Page alignment keeps continuation boundaries allocator-compatible.
-    return (budget - reserved) // page_size * page_size
+    # The cut grid keeps continuation boundaries allocator-compatible.
+    grid = reserve_grid(page_size)
+    return (budget - reserved) // grid * grid

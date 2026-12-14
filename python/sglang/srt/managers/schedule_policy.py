@@ -245,6 +245,9 @@ class SchedulePolicy:
                 "shortest_prefill_aging_factor requires schedule_policy=shortest-prefill-first"
             )
         self.tree_cache = tree_cache
+        # Grid of the chunk ends a hold-back limit lands on; None: the page.
+        # A platform may set a page divisor, so continuations resume mid-page.
+        self.chunk_cut_grid: Optional[int] = None
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
         self.schedule_low_priority_values_first = schedule_low_priority_values_first
@@ -686,8 +689,9 @@ class SchedulePolicy:
             reserved += charge
         if not reserved:
             return None
-        # Page alignment keeps continuation boundaries allocator-compatible.
-        return (budget - reserved) // page_size * page_size
+        # The grid keeps continuation boundaries allocator-compatible.
+        grid = self.chunk_cut_grid or page_size
+        return (budget - reserved) // grid * grid
 
     @staticmethod
     def _sort_by_longest_prefix(
@@ -908,6 +912,9 @@ class PrefillAdder:
         kv_awaiting_transfer: bool = False,
     ):
         self.page_size = page_size
+        # Grid of a new request's chunk end: the page, or a page divisor a
+        # platform sets (the next chunk then resumes mid-page).
+        self.chunk_cut_grid = page_size
         # DCP donates a checkpoint only on the kernel chunk grid. A cut off
         # that grid costs the request every later donation, so keep it there.
         # Without DCP the prefix-relative depth rule already donates, and
@@ -2257,13 +2264,19 @@ class PrefillAdder:
                         extend_len // truncation_align_size * truncation_align_size
                     )
             else:
-                extend_len = chunk_tokens_limit // self.page_size * self.page_size
+                grid = self.chunk_cut_grid
+                if truncation_align_size is not None and grid != self.page_size:
+                    # A sub-page grid must not break the truncation alignment.
+                    grid = math.lcm(grid, truncation_align_size)
+                cut = chunk_tokens_limit // grid * grid
                 if truncation_align_size is not None:
-                    extend_len = (
-                        extend_len // truncation_align_size * truncation_align_size
-                    )
-                end = (prefix_len + extend_len) // self.page_size * self.page_size
-                extend_len = end - prefix_len
+                    cut = cut // truncation_align_size * truncation_align_size
+                cut = (prefix_len + cut) // grid * grid - prefix_len
+                if cut >= extend_len:
+                    # A sub-page grid can reach the prompt's end while the
+                    # page-ceiled extend still overruns the limit: no cut.
+                    return AddReqResult.OTHER
+                extend_len = cut
             if extend_len <= 0:
                 return AddReqResult.OTHER
             is_chunked = True

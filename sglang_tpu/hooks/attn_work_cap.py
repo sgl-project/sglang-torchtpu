@@ -57,6 +57,7 @@ from sglang_tpu.attn_work_cap import (
     capped_chunk_tokens,
     pass_attn_work,
 )
+from sglang_tpu.chunk_grid import chunk_grid
 
 logger = logging.getLogger(__name__)
 
@@ -163,13 +164,13 @@ def cap_resumed_chunk(
         )
     if not _Pass.cap:
         return limit
-    # The resumed request is the pass's first prefill: at least one page.
+    # The resumed request is the pass's first prefill: at least one grid step.
     capped = capped_chunk_tokens(
         cap=_Pass.cap,
         work=0.0,
         ctx=chunked_req.prefix_len,
         remaining=len(chunked_req.full_untruncated_fill_ids) - chunked_req.prefix_len,
-        grid=page_size,
+        grid=chunk_grid(page_size),
         first=True,
     )
     if capped is None or (limit is not None and limit <= capped):
@@ -187,10 +188,10 @@ def _truncation_align(args, kwargs):
 def cap_new_request(original, adder, req, *args, **kwargs):
     if not _Pass.cap or adder.dllm_config is not None or adder.rem_chunk_tokens is None:
         return original(adder, req, *args, **kwargs)
-    # A cut must land on the page and on the scheduler's truncation alignment,
+    # A cut must land on the chunk grid and on the scheduler's truncation alignment,
     # or core rounds the minimum chunk down to nothing.
     align = _truncation_align(args, kwargs)
-    grid = math.lcm(adder.page_size, align) if align else adder.page_size
+    grid = math.lcm(adder.chunk_cut_grid, align) if align else adder.chunk_cut_grid
     work = pass_attn_work((r.prefix_len, r.extend_len) for r in adder.can_run_list)
     first = not adder.can_run_list
     total = len(req.full_untruncated_fill_ids)

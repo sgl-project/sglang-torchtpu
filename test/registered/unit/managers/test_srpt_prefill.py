@@ -37,7 +37,7 @@ def item(rid, rem, *, charge=None, arrival=0.0, released=False, replay=0):
     return sp.Item(rid, rem, charge, arrival, replay=replay, released=released)
 
 
-def plan(holder, waiters, *, budget=2048, pmr=None, frac=0.5, overdue=None):
+def plan(holder, waiters, *, budget=2048, pmr=None, frac=0.5, overdue=None, grid=None):
     return sp.plan_pass(
         holder,
         waiters,
@@ -46,6 +46,7 @@ def plan(holder, waiters, *, budget=2048, pmr=None, frac=0.5, overdue=None):
         pmr=pmr,
         displace_max_frac=frac,
         overdue=overdue,
+        grid=grid,
     )
 
 
@@ -56,6 +57,26 @@ class TestPlan(CustomTestCase):
         self.assertEqual(p.holder_limit, 2048 - 512 - 768)
         self.assertTrue(p.holder_shortened)
         self.assertFalse(p.release_holder)
+
+    def test_holder_limit_floors_to_the_chunk_grid(self):
+        """Raw-billed waiters leave an off-page remainder: the holder's cut keeps
+        it down to the chunk grid, not the page; an overdue waiter's rest too."""
+        waiters = [item("a", 300, charge=300)]
+        self.assertEqual(plan(item("h", 100_000), waiters).holder_limit, 1536)
+        self.assertEqual(plan(item("h", 100_000), waiters, grid=128).holder_limit, 1664)
+        over = item("o", 300, charge=300)
+        p = plan(item("h", 100_000), [over], overdue=over, grid=128)
+        self.assertEqual(p.holder_limit, 1664)
+
+    def test_holder_grid_must_divide_the_page(self):
+        with self.assertRaises(ValueError):
+            plan(item("h", 100_000), [], grid=2 * PAGE)
+        with self.assertRaises(ValueError):
+            plan(item("h", 100_000), [], grid=PAGE // 2 + 2)
+        with self.assertRaises(ValueError):
+            plan(item("h", 100_000), [], grid=-(PAGE // 2))
+        with self.assertRaises(ValueError):
+            plan(item("h", 100_000), [], grid=0)
 
     def test_holder_keeps_a_page(self):
         # minpage: a waiter that fits beside the holder's page leaves it one page;

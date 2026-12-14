@@ -12,6 +12,7 @@ hooks change nothing for requests without replay.
 import pkgutil
 from contextlib import ExitStack
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import test_prefill_adder as _adder_tests
 
@@ -19,7 +20,9 @@ from sglang.srt.managers.schedule_policy import AddReqResult
 from sglang.srt.plugins.hook_registry import HookRegistry, _propagate_patch
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.chunk_grid import chunk_grid, reserve_grid
 from sglang_tpu.envs import envs
+from sglang_tpu.hooks import chunk_grid as chunk_grid_hooks
 from sglang_tpu.hooks.replay_chunk_fit import _all_requests, hook_specs
 
 register_cpu_ci(est_time=4, suite="base-a-test-cpu")
@@ -85,6 +88,7 @@ class TestRawChunkBilling(_adder_tests.TestPrefillAdder):
         limit_cap=None,
         ignore_eos=False,
         chunk_cap=None,
+        grid=PAGE,
     ):
         """One scheduler-shaped pass over ``specs`` = [(rid, new tokens, prefix)].
 
@@ -94,13 +98,16 @@ class TestRawChunkBilling(_adder_tests.TestPrefillAdder):
         request, as a memory / SWA / window budget below the chunk budget does.
         ``chunk_cap`` is the per-request chunk_tokens_cap (the attention-work cap
         and dynamic chunking pass it). Checks that every unfinished request ends
-        on a page and at most one is unfinished, and that executed rows stay
+        on the chunk grid (``grid``, SGLANG_TPU_CHUNK_GRID) and at most one is unfinished, and that executed rows stay
         within the budget. Returns (admitted [(rid, extend)], rows executed, rem
         chunk tokens, new chunked rid)."""
         with ExitStack() as stack:
             if hooked:
                 _apply(stack, hook_specs())
             stack.enter_context(envs.SGLANG_TPU_RAW_CHUNK_BILLING.override(on))
+            if grid != PAGE:
+                stack.enter_context(envs.SGLANG_TPU_CHUNK_GRID.override(grid))
+                _apply(stack, chunk_grid_hooks.hook_specs())
             adder = self.create_adder(
                 self.create_running_batch(),
                 page_size=PAGE,
@@ -144,10 +151,82 @@ class TestRawChunkBilling(_adder_tests.TestPrefillAdder):
             ]
             self.assertLessEqual(len(unfinished), 1)
             for r in unfinished:
-                self.assertEqual((r.prefix_len + r.extend_len) % PAGE, 0, r.rid)
+                self.assertEqual((r.prefix_len + r.extend_len) % grid, 0, r.rid)
             self.assertLessEqual(rows + replay, BUDGET)
             chunked = adder.new_chunked_req
             return admitted, rows, adder.rem_chunk_tokens, chunked and chunked.rid
+
+    def test_chunk_grid_cuts_on_the_grid_from_any_prefix(self):
+        """With a 128 grid a cut keeps the rows a page floor drops, and its end
+        lands on the grid off the page; a mid-page continuation stays on it."""
+        specs = [("a", 1300, 0), ("b", 749, 0)]
+        self.assertEqual(self._pass(specs, on=True)[0][-1], ("b", 512))
+        self.assertEqual(self._pass(specs, on=True, grid=128)[0][-1], ("b", 640))
+        # A replay hit at a page-aligned prefix: limit 2048 - 128 replay rows.
+        hit = self._pass([("hit", 3000, 4096)], on=True, grid=128)
+        self.assertEqual(hit[0], [("hit", 1920)])
+        # A continuation resuming mid-page (2176 done) runs the whole budget.
+        cont = self._continuation("c", 3000, 2176)
+        res = self._pass([], on=True, grid=128, continuation=cont)
+        self.assertEqual(res[0], [("c", 2048)])
+
+    def test_chunk_grid_never_cuts_at_or_past_the_prompt_end(self):
+        """Page billing, a replay hit leaving 128 rows: a request of 100 or 128
+        tokens bills a page, so it waits; a 128 cut would overrun or finish it
+        while marking it unfinished."""
+        for fill in (100, 128):
+            specs = [("hit", 1792, 256), ("b", fill, 0)]
+            rows = self._pass(specs, on=False, grid=128)[0]
+            self.assertEqual(rows, [("hit", 1792)], fill)
+
+    def test_chunk_grid_must_be_an_even_page_divisor(self):
+        for grid, want in ((0, PAGE), (PAGE, PAGE), (128, 128), (2, 2)):
+            with envs.SGLANG_TPU_CHUNK_GRID.override(grid):
+                self.assertEqual(chunk_grid(PAGE), want)
+        for grid in (3, 96, 512):
+            with envs.SGLANG_TPU_CHUNK_GRID.override(grid):
+                with self.assertRaises(ValueError):
+                    chunk_grid(PAGE)
+
+    def test_policy_grid_is_validated_at_init_and_refuses_mamba(self):
+        policy = SimpleNamespace(chunk_cut_grid=None)
+        sched = SimpleNamespace(
+            page_size=PAGE, policy=policy, tree_cache=Mock(supports_mamba=lambda: False)
+        )
+        with envs.SGLANG_TPU_CHUNK_GRID.override(128):
+            with envs.SGLANG_TPU_RAW_CHUNK_BILLING.override(True):
+                chunk_grid_hooks.set_policy_grid(None, sched)
+                self.assertEqual(policy.chunk_cut_grid, 128)
+            sched.tree_cache = Mock(supports_mamba=lambda: True)
+            with self.assertRaises(ValueError):
+                chunk_grid_hooks.set_policy_grid(None, sched)
+        with envs.SGLANG_TPU_CHUNK_GRID.override(96), self.assertRaises(ValueError):
+            chunk_grid_hooks.set_policy_grid(None, sched)
+
+    def test_chunk_grid_keeps_the_truncation_alignment(self):
+        """Grid 128 with a 192-token truncation alignment: the cut lands on both."""
+        with ExitStack() as stack:
+            stack.enter_context(envs.SGLANG_TPU_CHUNK_GRID.override(128))
+            _apply(stack, chunk_grid_hooks.hook_specs())
+            for budget, want in ((300, None), (700, 384)):
+                adder = self.create_adder(
+                    self.create_running_batch(),
+                    page_size=PAGE,
+                    rem_chunk_tokens=budget,
+                    rem_input_tokens=1 << 20,
+                )
+                req = self._req("t", 1000, 0)
+                adder.add_one_req(req, has_chunked_req=False, truncation_align_size=192)
+                got = req.extend_len if adder.can_run_list else None
+                self.assertEqual(got, want, budget)
+
+    def test_reservations_keep_the_page_under_page_billing(self):
+        """A page-billed continuation is charged its page-ceiled extend, so a
+        limit that keeps room for others stays on the page."""
+        with envs.SGLANG_TPU_CHUNK_GRID.override(128):
+            for raw, want in ((False, PAGE), (True, 128)):
+                with envs.SGLANG_TPU_RAW_CHUNK_BILLING.override(raw):
+                    self.assertEqual(reserve_grid(PAGE), want)
 
     def test_fresh_then_waiter_runs_whole(self):
         specs = [("a", 1300, 0), ("b", 600, 0)]
