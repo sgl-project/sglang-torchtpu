@@ -813,6 +813,13 @@ class TpuEnvs:
     # EMBED_ROWS applies to graphs of at most this many (padded) tokens: decode /
     # verify buckets; larger extends keep the eager lookup.
     SGLANG_TPU_DSV41_EMBED_ROWS_MAX_TOKENS = EnvInt(384)
+    # DeepSeek-V4.1 with a vocab-parallel embedding (attention TP > 1): keep the
+    # whole table on every rank (+1.32 GB HBM, gathered at load before the KV pool
+    # is sized) and gather rows inside compiled graphs with the EMBED_ROWS kernel,
+    # so the target and the shared DSpark draft drop the embedding all-reduce.
+    # Bitwise: ids outside the vocab give zero rows and -0.0 becomes +0.0, as the
+    # all-reduce returns them. Logs site=embed_replicated.
+    SGLANG_TPU_DSV41_EMBED_REPLICATED = EnvBool(False)
     # With the device Engram history: cast a forward's device-resident request
     # slots, token ids and positions to int32 as one fused program
     # (fused_eager_ops) instead of one program per cast. Same ids.

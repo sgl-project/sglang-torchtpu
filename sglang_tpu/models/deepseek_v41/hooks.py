@@ -100,6 +100,22 @@ tpu_dsv41_shifted_mhc, tpu_dsv41_shifted_draft_forward
   Remove when: the target boundary and draft stage runner dispatch through
        upstream platform interfaces.
 
+embed_replicated.prepare
+  (registered only with SGLANG_TPU_DSV41_EMBED_REPLICATED=1, see
+  _embed_replicated_hook_specs)
+  Why: under a vocab-parallel layout every compiled target and draft forward
+       all-reduces the token embedding; core builds the sharded table and has
+       no seam to hold a replicated copy next to it.
+  How: AFTER DefaultModelLoader.postprocess_weights (target only) all-gathers
+       the shards into a non-persistent buffer on embed_tokens and wraps its
+       forward: compiled graphs of at most EMBED_ROWS_MAX_TOKENS tokens read
+       rows with the EMBED_ROWS kernel and no all-reduce (bitwise); eager and
+       larger calls keep the original.
+  Upstream PR or issue: not filed (core's SGLANG_ENABLE_EMBED_REPLICATION covers
+       only the DeepSeek-V2 family's loader).
+  Remove when: DeepseekV4Model builds its embedding through
+       get_embedding_tp_kwargs and the TPU gather of the whole table is exact.
+
 l2_verify_mk.prepare, l2_verify_mk.forward_layer
   (registered only with SGLANG_TPU_DSV41_L2_VERIFY_MK != off, see
   _l2_verify_mk_hook_specs)
@@ -1599,6 +1615,12 @@ def _layer_split_hook_specs():
     return hook_specs()
 
 
+def _embed_replicated_hook_specs():
+    from sglang_tpu.models.deepseek_v41.embed_replicated import hook_specs
+
+    return hook_specs()
+
+
 def _l2_verify_mk_hook_specs():
     from sglang_tpu.models.deepseek_v41.l2_verify_mk import hook_specs
 
@@ -2091,6 +2113,7 @@ def hook_specs():
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
+        *_embed_replicated_hook_specs(),
         # Last: AFTER hooks run in registration order, and its prepare copies
         # weights (router bias, sink rows, scales) that the hooks above rewrite
         # after postprocess_weights (the expert-layout router permutation).
