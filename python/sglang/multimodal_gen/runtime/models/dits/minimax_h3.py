@@ -1752,8 +1752,6 @@ class MiniMaxH3MLP(nn.Module):
             out, _ = self.fc2(silu_mul_mxfp8(hidden))
             return out
         hidden = _silu_mul(hidden, reuse_input=self.reuse_fc1_activation)
-        # Keep the activation out of fc2's matmul prologue under a graph compiler.
-        hidden = current_platform.fusion_barrier(hidden)
         out, _ = self.fc2(hidden)
         return out
 
