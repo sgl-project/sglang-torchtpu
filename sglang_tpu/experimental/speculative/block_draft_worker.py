@@ -13,6 +13,7 @@ import msgspec
 import torch
 from torch import nn
 
+from sglang.srt.configs.model_config import ModelConfig
 from sglang.srt.layers.utils.common import PPMissingLayer
 from sglang.srt.lora.layers import unwrap_lora_layer
 from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
@@ -96,6 +97,17 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # Set by alloc_memory_pool when the draft KV lives in a per-request ring.
     kv_ring: DraftKvRing | None = None
     kv_ring_floors: DraftKvRingFloors | None = None
+    # Whether the worker seeds per-request draft state after extend and commit.
+    seeds_draft_state = False
+
+    def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
+        # The KV writer fills one pool: a draft mixing window and full layers keeps
+        # every layer in the full pool, its window layers masking by position.
+        if model_config.is_hybrid_swa and model_config.full_attention_layer_ids:
+            model_config.is_hybrid_swa = model_config.is_layer_types_hybrid_swa = False
+            model_config.swa_attention_layer_ids = None
+            model_config.full_attention_layer_ids = None
+        return model_config
 
     def alloc_memory_pool(
         self,
@@ -193,12 +205,24 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         bonus_tokens: torch.Tensor,
         draft_lattice: DraftLattice | None,
         sampler: DraftSampler,
+        req_pool_indices: torch.Tensor,
     ) -> SampledDrafts:
         """Sampled [pbs, gamma] drafts and the [pbs, gamma, V] logits q was drawn from.
 
         block_hidden is the flat [pbs * block_width, H] draft block output. The greedy
         drafts come from the draft graph itself (sample_draft_tokens_tpu).
         """
+
+    def seed_draft_state(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        last_rows: torch.Tensor,
+        stride: int,
+        req_pool_indices: torch.Tensor,
+    ) -> None:
+        """Seed request i's draft state from target_hidden row i * stride + last_rows[i]."""
+        raise NotImplementedError(f"{type(self).__name__} keeps no draft state.")
 
     def warmup_draft_lattice(
         self, *, block_hidden: torch.Tensor, bonus_tokens: torch.Tensor

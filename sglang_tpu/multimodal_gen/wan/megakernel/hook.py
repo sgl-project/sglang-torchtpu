@@ -227,11 +227,11 @@ def _check_op_machinery(cfg_ranks: int, sp: int) -> None:
     """What every op needs besides its tiling, before packing frees the blocks:
     JAX and the kernel's modules, and torch_tpu's ("cfg", "sp") device mesh. A
     shape's op is built at its first forward (and compiles at its first call)."""
-    from torch_tpu._internal.pallas import get_pallas_mesh
+    import torch_tpu  # noqa: F401
 
     from sglang_tpu.multimodal_gen.wan.megakernel import op as stack_op
 
-    get_pallas_mesh(stack_op.AXES, (cfg_ranks, sp))
+    torch.tpu.pallas.get_pallas_mesh(stack_op.AXES, (cfg_ranks, sp))
 
 
 def enable(model) -> bool:

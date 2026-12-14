@@ -790,15 +790,12 @@ def _resolve_unified_kv_pool(server_args) -> None:
     )
 
 
-def _validate_dsa(server_args) -> None:
-    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
-    from sglang.srt.arg_groups.overrides import resolving_view
-    from sglang.srt.configs.model_config import is_deepseek_dsa
+def _load_hf_config(cfg):
+    """The model's HF config, or None when it cannot be loaded here."""
     from sglang.srt.hf_transformers.config import get_config
 
-    cfg = resolving_view(server_args)
     try:
-        hf_config = get_config(
+        return get_config(
             cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=cfg.revision,
@@ -806,7 +803,17 @@ def _validate_dsa(server_args) -> None:
         )
     except Exception:
         # A model that cannot be loaded here fails later with its real error.
+        return None
+
+
+def _validate_dsa(server_args, hf_config) -> None:
+    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
+    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if hf_config is None:
         return
+    cfg = resolving_view(server_args)
     _validate_mtp_index_share(cfg, hf_config)
     if not is_deepseek_dsa(hf_config):
         return
@@ -1292,6 +1299,14 @@ class TpuSRTPlatform(SRTPlatform):
     # Configuration lifecycle
     # ------------------------------------------------------------------
 
+    def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
+        if server_args.nnodes <= 1:
+            return False
+        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang_tpu.node_normalization import rewrites_host_order
+
+        return rewrites_host_order(resolving_view(server_args))
+
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
@@ -1308,6 +1323,7 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.kimi_k3 import static_fp8_parts
         from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
+        from sglang_tpu.qsa_dense import apply_dense_qsa_policy
 
         register_tpu_dsv4_resolution_hooks()
 
@@ -1366,7 +1382,10 @@ class TpuSRTPlatform(SRTPlatform):
             max_total_tokens=cfg.max_total_tokens,
             num_hidden_layers=_resolve_num_hidden_layers(cfg),
         )
-        apply_decode_cp_sparse_core_override(dcp_size=cfg.dcp_size)
+        apply_decode_cp_sparse_core_override(
+            dcp_size=cfg.dcp_size,
+            use_spmd_compile=bool(getattr(cfg, "use_spmd_compile", False)),
+        )
 
         if cfg.dtype is None or cfg.dtype == "auto":
             declare_resolution(
@@ -1375,8 +1394,12 @@ class TpuSRTPlatform(SRTPlatform):
 
         _validate_prefill_context_parallel(server_args)
         apply_prefill_cp_sparse_core_override(attn_cp_size=cfg.attn_cp_size)
+        hf_config = _load_hf_config(cfg)
         # Before the default backend below, so the error names what was passed.
-        _validate_dsa(server_args)
+        _validate_dsa(server_args, hf_config)
+        if hf_config is not None:
+            # Before the KV dtype default below: it pins bf16 for its models.
+            apply_dense_qsa_policy(server_args, hf_config)
 
         # Decode context parallelism runs on one backend only, so an unset
         # backend resolves to it instead of the platform default.
@@ -1663,6 +1686,11 @@ class TpuSRTPlatform(SRTPlatform):
             assert getattr(text_config, "mamba_chunk_size", 64) == 64, (
                 "TPU GDN/KDA prefix caching requires mamba_chunk_size=64."
             )
+
+    def get_weight_update_handlers(self) -> dict:
+        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
+
+        return WEIGHT_UPDATE_HANDLERS
 
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
         from sglang_tpu import shared_slice

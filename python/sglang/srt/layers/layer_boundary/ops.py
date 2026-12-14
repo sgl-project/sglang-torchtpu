@@ -36,6 +36,7 @@ from sglang.srt.layers.dp_attention import (
     attn_cp_reduce_scatter_tensor,
     attn_tp_all_gather_into_tensor,
     attn_tp_reduce_scatter_tensor,
+    attn_tp_rows,
     dp_gather_partial,
     dp_gather_replicate,
     dp_reduce_scatter_tensor,
@@ -81,18 +82,18 @@ def tp_reduce_scatter(
     output = hidden_states.new_empty(local_tokens, *hidden_states.shape[1:])
     parallel.tp_group.reduce_scatter_tensor(output, hidden_states)
     if residual is not None:
-        residual = residual.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        residual = attn_tp_rows(residual, parallel.tp_size, parallel.tp_rank)
     return output, residual
 
 
 def tp_slice(hidden_states, residual):
     """The rows reduce-scatter would return, when the sum is already complete."""
     parallel = get_parallel()
-    hidden_states = hidden_states.tensor_split(parallel.tp_size)[
-        parallel.tp_rank
-    ].clone()
+    hidden_states = attn_tp_rows(
+        hidden_states, parallel.tp_size, parallel.tp_rank
+    ).clone()
     if residual is not None:
-        residual = residual.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        residual = attn_tp_rows(residual, parallel.tp_size, parallel.tp_rank)
     return hidden_states, residual
 
 
@@ -405,7 +406,7 @@ def residual_slice_output(
     if sums:
         hidden_states, _ = tp_reduce_scatter(hidden_states, None)
     else:
-        hidden_states = hidden_states.tensor_split(parallel.tp_size)[parallel.tp_rank]
+        hidden_states = attn_tp_rows(hidden_states, parallel.tp_size, parallel.tp_rank)
     if not gathers_back:
         return hidden_states, residual
     local_states = update.update(hidden_states, residual)

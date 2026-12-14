@@ -32,7 +32,7 @@ import threading
 import time
 import traceback
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from functools import partial
 from http import HTTPStatus
 from typing import (
@@ -202,6 +202,7 @@ from sglang.srt.observability.trace import (
 )
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.parser.template_manager import TemplateManager
+from sglang.srt.platforms import current_platform
 from sglang.srt.sampling.watermarking.core import redact_watermark_secrets
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
@@ -823,63 +824,86 @@ async def health_generate(request: Request) -> Response:
         "temperature": 0.0,
         "ignore_eos": True,
     }
-    # uuid keeps rids unique across tokenizer workers (a bare time.time() can
-    # collide, and colliding rids overwrite each other's detokenize state).
-    rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+    tokenizer_manager = _global_state.tokenizer_manager
+    # For engine-level DP the engines run out of lockstep, so probe every DP rank for its
+    # health. With attention DP, an unhealthy rank eventually blocks the main one too, so
+    # one probe suffices. Each probe is pinned: an unpinned P/D probe (bootstrap_room 0)
+    # only reaches DP0.
+    parallel = get_parallel()
+    per_rank = tokenizer_manager.is_generation and not parallel.attn_dp_enabled
+    targets = range(parallel.dp_size) if per_rank and parallel.dp_size > 1 else [None]
 
-    if _global_state.tokenizer_manager.is_generation:
-        gri = GenerateReqInput(
-            rid=rid,
-            input_ids=[0],
-            sampling_params=sampling_params,
-            log_metrics=False,
-        )
-        if disaggregation_mode != DisaggregationMode.NULL.value:
-            gri.bootstrap_host = FAKE_BOOTSTRAP_HOST
-            gri.bootstrap_room = 0
-    else:
-        gri = EmbeddingReqInput(
-            rid=rid, input_ids=[0], sampling_params=sampling_params, log_metrics=False
-        )
-
-    async def gen():
+    async def gen(gri):
         async for _ in _global_state.tokenizer_manager.generate_request(
             gri, request, is_health_check=True
         ):
             break
 
-    # Registered before dispatch so the acknowledgement cannot arrive first.
-    probe = _global_state.tokenizer_manager.register_health_probe(rid)
+    probes = {}  # rid -> (dp_rank, probe state, probe task)
     tic = time.time()
-    task = asyncio.create_task(gen())
-    # A done callback, not an await: if the cancel below loses its race, the
-    # task runs until the next SGLANG_REQUEST_STATE_WAIT_TIMEOUT tick, and
-    # awaiting it would add that to the probe's latency.
-    task.add_done_callback(_retrieve_health_probe_outcome)
-
     try:
-        await asyncio.wait_for(probe.event.wait(), HEALTH_CHECK_TIMEOUT)
-        _global_state.tokenizer_manager.server_status = ServerStatus.Up
-        return Response(status_code=200)
-    except asyncio.TimeoutError:
+        for dp_rank in targets:
+            # uuid keeps rids unique across tokenizer workers (a bare time.time()
+            # can collide, and colliding rids overwrite each other's detokenize state).
+            rid = f"{HEALTH_CHECK_RID_PREFIX}_{uuid.uuid4().hex}"
+            if tokenizer_manager.is_generation:
+                gri = GenerateReqInput(
+                    rid=rid,
+                    input_ids=[0],
+                    sampling_params=sampling_params,
+                    log_metrics=False,
+                    routed_dp_rank=dp_rank,
+                )
+                if disaggregation_mode != DisaggregationMode.NULL.value:
+                    gri.bootstrap_host = FAKE_BOOTSTRAP_HOST
+                    # Like the P/D warmup requests, keep room % dp_size == the rank.
+                    gri.bootstrap_room = dp_rank or 0
+            else:
+                gri = EmbeddingReqInput(
+                    rid=rid,
+                    input_ids=[0],
+                    sampling_params=sampling_params,
+                    log_metrics=False,
+                )
+            # Registered before dispatch so the acknowledgement cannot arrive first.
+            probe = tokenizer_manager.register_health_probe(rid)
+            task = asyncio.create_task(gen(gri))
+            # A done callback, not an await: if the cancel below loses its race,
+            # the task runs until the next SGLANG_REQUEST_STATE_WAIT_TIMEOUT tick,
+            # and awaiting it would add that to the probe's latency.
+            task.add_done_callback(_retrieve_health_probe_outcome)
+            probes[rid] = (dp_rank, probe, task)
+
+        events = [probe.event.wait() for _, probe, _ in probes.values()]
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.gather(*events), HEALTH_CHECK_TIMEOUT)
+        missed = [
+            (rid, dp_rank)
+            for rid, (dp_rank, probe, _) in probes.items()
+            if not probe.event.is_set()
+        ]
+        if not missed:
+            tokenizer_manager.server_status = ServerStatus.Up
+            return Response(status_code=200)
         tic_time = time.strftime("%H:%M:%S", time.localtime(tic))
         last_receive_time = time.strftime(
-            "%H:%M:%S",
-            time.localtime(_global_state.tokenizer_manager.last_receive_tstamp),
+            "%H:%M:%S", time.localtime(tokenizer_manager.last_receive_tstamp)
         )
         logger.error(
-            f"Health check failed. No batch completed inference for probe {rid} within "
+            f"Health check failed. No batch completed inference for probe(s) "
+            f"{', '.join(f'{rid} (dp_rank {r})' for rid, r in missed)} within "
             f"{HEALTH_CHECK_TIMEOUT} seconds. tic start time: {tic_time}. "
             f"last completion per dp_rank (incarnation, seq): "
-            f"{_global_state.tokenizer_manager.health_progress}. "
+            f"{tokenizer_manager.health_progress}. "
             f"last message from scheduler/detokenizer: {last_receive_time}"
         )
-        _global_state.tokenizer_manager.server_status = ServerStatus.UnHealthy
+        tokenizer_manager.server_status = ServerStatus.UnHealthy
         return Response(status_code=503)
     finally:
-        task.cancel()
-        _global_state.tokenizer_manager.discard_health_probe(rid)
-        _global_state.tokenizer_manager.rid_to_state.pop(rid, None)
+        for rid, (_, _, task) in probes.items():
+            task.cancel()
+            tokenizer_manager.discard_health_probe(rid)
+            tokenizer_manager.rid_to_state.pop(rid, None)
 
 
 @app.get("/get_model_info")
@@ -2980,8 +3004,12 @@ def _reserve_http_socket(server_args: ServerArgs) -> Optional[socket.socket]:
     connect() never picks an explicitly bound port as its source port, so the
     load cannot take it; until uvicorn listens, clients are refused at once.
     """
-    if server_args.node_rank >= 1 or envs.SGLANG_RUST_SERVER.get():
-        # Those serve host:port from another process.
+    if (
+        server_args.node_rank >= 1
+        or envs.SGLANG_RUST_SERVER.get()
+        or current_platform.may_reassign_node_rank(server_args)
+    ):
+        # Those serve host:port from another process or may reassign rank 0.
         return None
     try:
         version = ipaddress.ip_address(server_args.host).version
