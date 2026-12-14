@@ -100,9 +100,15 @@ class TestTpuMambaPool(CustomTestCase):
         self.assertEqual(pool.mamba_cache.temporal[0].shape[0], 20)
         pool.select_checkpoints(torch.tensor([1, 3]), torch.tensor([2, 0]))
         self.assertEqual(pool.checkpoint_read_offsets.tolist(), [-1, 2, -1, 0])
-        # Reordered batch, null padding, and inactive rows do not change another request.
-        pool.select_checkpoints(torch.tensor([3, 1, 0]), torch.tensor([3, -1, 2]))
+        # Reordered batch, null and DP-pad (-1) padding, and inactive rows do not
+        # change another request.
+        offsets = pool.checkpoint_read_offsets
+        pool.select_checkpoints(
+            torch.tensor([3, 1, 0, -1]), torch.tensor([3, -1, 2, 1])
+        )
         self.assertEqual(pool.checkpoint_read_offsets.tolist(), [-1, 2, -1, 3])
+        # Holders of the offsets (the GDN backend's read view) see the commit.
+        self.assertIs(pool.checkpoint_read_offsets, offsets)
         pool.clear_slots(torch.tensor([1]))
         self.assertEqual(pool.checkpoint_read_offsets.tolist(), [-1, -1, -1, 3])
         # fp32 accounting covers all allocated slot and window rows.
@@ -304,6 +310,44 @@ class TestTpuMambaPool(CustomTestCase):
         # Kernel handles fresh-slot masking; pool must not touch the buffer.
         self.assertTrue(all(torch.all(t == 7.0) for t in pool.mamba_cache.temporal))
 
+    def _pool_with_ple_siblings(self):
+        from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
+
+        pool = self._pool()
+        short_conv = ShortConvPool(
+            size=self.SIZE,
+            state_shape=(8, 3),
+            layer_ids=[2],
+            dtype=torch.float32,
+            device="cpu",
+        )
+        ngram = NGramPool(size=self.SIZE, context_len=2, eos_token_id=99, device="cpu")
+        pool.register_slot_state(short_conv)
+        pool.register_slot_state(ngram)
+        return pool, short_conv, ngram
+
+    def test_clear_slots_resets_ple_side_states(self):
+        """The Qwen4-Exp PLE layer reads its slot unmasked, so a reused slot
+        must not carry the previous request's short-conv state or n-gram
+        context, unlike GDN state, which the kernel masks."""
+        pool, short_conv, ngram = self._pool_with_ple_siblings()
+        short_conv.conv_state.fill_(5.0)
+        ngram.context.fill_(7)
+        pool.clear_slots(torch.tensor([1, 2]))
+        self.assertTrue(torch.all(short_conv.conv_state[:, 1:3] == 0))
+        self.assertTrue(torch.all(short_conv.conv_state[:, 3:] == 5.0))
+        self.assertTrue(torch.all(ngram.context[1:3] == 99))
+        self.assertTrue(torch.all(ngram.context[3:] == 7))
+
+    def test_copy_from_copies_ple_side_states(self):
+        pool, short_conv, ngram = self._pool_with_ple_siblings()
+        short_conv.conv_state[:, 1].fill_(3.0)
+        ngram.context[1] = torch.tensor([11, 12])
+        pool.copy_from(torch.tensor([1]), torch.tensor([4]))
+        self.assertTrue(torch.all(short_conv.conv_state[:, 4] == 3.0))
+        self.assertTrue(torch.equal(ngram.context[4], torch.tensor([11, 12])))
+        self.assertTrue(torch.all(short_conv.conv_state[:, 5] == 0))
+
     def test_copy_from_preserves_sources_and_other_slots(self):
         pool = self._pool()
         states = [*pool.mamba_cache.conv[0], *pool.mamba_cache.temporal]
@@ -366,10 +410,15 @@ class TestTpuMambaPool(CustomTestCase):
                 buffers[0][1] = 8
                 reqs[0].kv.mamba_next_track_idx = None
                 reqs[0].kv.mamba_ping_pong_track_buffer = None
+                # No slot: the host-ID path marks it -1; the device gather
+                # sends it to the reserved slot 0, which nothing reads.
+                no_slot = -1 if allocator_device == "cpu" else 0
                 with patch("torch.tensor", side_effect=unpinned_tensor):
                     for positions in (None, [1, 1]):
                         set_mamba_track_indices_from_reqs(batch, positions)
-                        self.assertEqual(batch.mamba_track_indices.tolist(), [-1, 10])
+                        self.assertEqual(
+                            batch.mamba_track_indices.tolist(), [no_slot, 10]
+                        )
                 reqs[0].kv.mamba_next_track_idx = 0
                 reqs[0].kv.mamba_ping_pong_track_buffer = buffers[0]
 

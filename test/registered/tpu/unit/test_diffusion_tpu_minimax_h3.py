@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for sglang_tpu's MiniMax H3 patches (sglang_tpu.multimodal_gen.minimax_h3)."""
+"""Tests for sglang_tpu's MiniMax H3 patches (sglang_tpu.multimodal_gen.minimax_h3.patches)."""
 
 import contextlib
+import tempfile
 import unittest
 from unittest.mock import DEFAULT, Mock, patch
 
@@ -12,6 +13,9 @@ from sglang.multimodal_gen.configs.models.dits.minimax_h3 import (
     MINIMAX_H3_ADALN_MODALITY_NUM,
     MiniMaxH3DiTArchConfig,
     MiniMaxH3DiTConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs import (
+    minimax_h3_image as image_config,
 )
 from sglang.multimodal_gen.runtime.distributed.parallel_state import (
     maybe_init_distributed_environment_and_model_parallel,
@@ -32,6 +36,10 @@ from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.m
     denoising,
 )
 from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+from sglang.multimodal_gen.runtime.platforms.cpu import CpuPlatform
+from sglang.multimodal_gen.runtime.server_args import ServerArgs
+from sglang.multimodal_gen.runtime.server_args import auto_tune as auto_tune_module
+from sglang.multimodal_gen.runtime.server_args import server_args as args_module
 from sglang.multimodal_gen.runtime.utils import torch_compile
 from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import (
     ensure_distributed_env_defaults,
@@ -39,9 +47,15 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 from sglang.multimodal_gen.test.unit.test_minimax_h3_encoder_device import (  # noqa: F401
     TestMiniMaxH3EncoderTextPositions,
 )
+from sglang.multimodal_gen.test.unit.test_minimax_h3_packed_sequence import (  # noqa: F401
+    TestMiniMaxH3PackedSequence as TestMiniMaxH3PackedSequenceLayouts,
+)
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import minimax_h3, worker
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
+from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 from sglang_tpu.multimodal_gen.tpu_splash_attn import TpuSplashAttentionImpl
 
@@ -65,15 +79,28 @@ def _installed():
     """Run install() with every patched name restored afterwards."""
     with contextlib.ExitStack() as stack:
         for target, name in (
-            (packed_sequence, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
-            (comfyui_step, "MINIMAX_H3_PACKED_SEQUENCE_ALIGNMENT"),
+            (packed_sequence, "minimax_h3_padded_seq_len"),
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
+            (dit.MiniMaxH3DiTModel, "_embed"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
         minimax_h3.install()  # idempotent
         yield
+
+
+class TestShardEmbedding(CustomTestCase):
+    def test_full_row_embedding_unless_each_rank_embeds_its_shard(self):
+        stock = dit.MiniMaxH3DiTModel.__dict__["_embed"]
+        for shard in (False, True):
+            with (
+                tpu_envs.SGLANG_TPU_OPT_H3_SHARD_EMBEDDING.override(shard),
+                _installed(),
+            ):
+                embed = dit.MiniMaxH3DiTModel.__dict__["_embed"]
+                self.assertEqual(embed is stock, shard)
+        self.assertIs(dit.MiniMaxH3DiTModel.__dict__["_embed"], stock)
 
 
 def _packed(text_len):
@@ -142,6 +169,8 @@ class TestMiniMaxH3PackedSequence(CustomTestCase):
         empty = torch.zeros(0, dtype=torch.long)
         comfyui_layout = {
             "seq_len": 600,
+            # (text, T, H, W, audio_t), as serialize_comfyui_layout exports it.
+            "signature": (600, 1, 2, 2, 0),
             "position_ids": torch.ones(600, 3),
             "segments": [(0, 600, "text")],
             "img_pos": empty,
@@ -180,6 +209,27 @@ class TestMiniMaxH3PackedSequence(CustomTestCase):
             self.assertTrue((packed["token_tags"][used:] == -1).all())
             for key in ("img_pos", "audio_pos", "text_pos", "update_mask"):
                 torch.testing.assert_close(packed[key], ref[key])
+
+    def test_install_keeps_a_function_set_before_it(self):
+        # A hook applied around the padding before the install (the
+        # HookRegistry runs before the worker's runtime patches) still runs,
+        # and gets the TPU alignment.
+        stock = packed_sequence.minimax_h3_padded_seq_len
+        calls = []
+
+        def hooked(used, alignment=64):
+            calls.append((used, alignment))
+            return stock(used, alignment)
+
+        with (
+            patch.object(packed_sequence, "minimax_h3_padded_seq_len", hooked),
+            _installed(),
+        ):
+            packed = _packed(60)
+        used = int(packed["cu_seqlens"][1])
+        self.assertEqual(calls, [(used, 512)])
+        self.assertEqual(packed["seq_len"], 512)
+        self.assertIs(packed_sequence.minimax_h3_padded_seq_len, stock)
 
 
 class TestMiniMaxH3LiveLength(CustomTestCase):
@@ -420,9 +470,201 @@ class TestMiniMaxH3CompiledBlock(CustomTestCase):
         )
 
 
+class _HostTpuPlatform(TpuOOTPlatform):
+    """The TPU platform with the device queries answered on the host, so the
+    server-process argument checks run without a TPU."""
+
+    @classmethod
+    def get_device_total_memory(cls, device_id: int = 0) -> int:
+        return 96 << 30
+
+    @classmethod
+    def get_available_gpu_memory(cls, *args, **kwargs) -> float:
+        return 90.0
+
+
+@contextlib.contextmanager
+def _image_installed():
+    """minimax_h3.install() and image.install() with every patched name restored."""
+    with contextlib.ExitStack() as stack:
+        for target, name in (
+            (image_config, "_dense_attention_backend"),
+            (image_config.MiniMaxH3ImagePipelineConfig, "validate_server_args"),
+            (denoising, "_image_packed_seq_len"),
+        ):
+            stack.enter_context(patch.object(target, name, getattr(target, name)))
+        stack.enter_context(_installed())
+        minimax_h3_image.install()
+        minimax_h3_image.install()  # idempotent
+        yield
+
+
+class TestMiniMaxH3Image(CustomTestCase):
+    def _server_args(self, tmp, **kwargs):
+        platform = _HostTpuPlatform()
+        with contextlib.ExitStack() as stack:
+            for module in (args_module, auto_tune_module, image_config):
+                stack.enter_context(patch.object(module, "current_platform", platform))
+            # The config patches the platform installs, restored afterwards.
+            for target, name in (
+                (image_config, "_dense_attention_backend"),
+                (image_config.MiniMaxH3ImagePipelineConfig, "validate_server_args"),
+            ):
+                stack.enter_context(patch.object(target, name, getattr(target, name)))
+            return ServerArgs(
+                model_path=f"{tmp}/MiniMax-H3-Image",
+                pipeline_config=image_config.MiniMaxH3ImagePipelineConfig(),
+                log_level="error",
+                output_path=f"{tmp}/outputs",
+                input_save_path=f"{tmp}/inputs",
+                **kwargs,
+            )
+
+    def test_server_args_take_the_splash_backend(self):
+        # The TPU platform serves no FA: the image config must accept the splash
+        # backend, and pick it for the transformer when none is given.
+        ulysses = dict(num_gpus=8, sp_degree=8, ulysses_degree=8)
+        with tempfile.TemporaryDirectory() as tmp:
+            for kwargs in (
+                {},
+                {"attention_backend": "tpu_splash_attn"},
+                {
+                    **ulysses,
+                    "attention_backend": "tpu_splash_attn",
+                    "enable_torch_compile": True,
+                    "regional_compile": True,
+                    "encoder_parallel": "fold",
+                },
+            ):
+                with self.subTest(**kwargs):
+                    args = self._server_args(tmp, **kwargs)
+                    self.assertEqual(
+                        args.requested_component_attention_backend("transformer"),
+                        "oot",
+                    )
+            # Other dense backends and ring stay refused, with advice that works
+            # on TPU (it serves no FlashAttention and refuses --tp-size).
+            for kwargs, error in (
+                ({"attention_backend": "fa"}, "tpu_splash_attn.*; got fa$"),
+                (
+                    {"attention_backend": "torch_sdpa"},
+                    "tpu_splash_attn.*; got torch_sdpa$",
+                ),
+                (
+                    {"num_gpus": 2, "sp_degree": 2, "ring_degree": 2},
+                    "no ring parallelism on TPU; use --ulysses-degree$",
+                ),
+            ):
+                with self.subTest(**kwargs), self.assertRaisesRegex(ValueError, error):
+                    self._server_args(tmp, **kwargs)
+
+    def test_other_platforms_keep_the_stock_backend(self):
+        # Pinned: on a TPU CI host this process's own platform is the TPU one.
+        cpu = CpuPlatform()
+        with patch.object(image_config, "current_platform", cpu):
+            stock = image_config._dense_attention_backend()
+        with _image_installed():
+            self.assertIsNot(
+                image_config._dense_attention_backend,
+                minimax_h3_image._STOCK["_dense_attention_backend"],
+            )
+            with patch.object(image_config, "current_platform", cpu):
+                self.assertEqual(image_config._dense_attention_backend(), stock)
+                # The stock refusal, word for word, off TPU.
+                config = image_config.MiniMaxH3ImagePipelineConfig()
+                args = Mock(
+                    backend="auto", attention_backend="torch_sdpa", ring_degree=1
+                )
+                args.resolve_component_attention_backend.return_value = (None, None)
+                with self.assertRaisesRegex(
+                    ValueError, "requires dense FlashAttention .*--attention-backend fa"
+                ):
+                    config.validate_server_args(args)
+            with patch.object(image_config, "current_platform", _HostTpuPlatform()):
+                self.assertIs(
+                    image_config._dense_attention_backend(), AttentionBackendEnum.OOT
+                )
+
+    def test_image_rows_pad_to_512_row_buckets(self):
+        # 2048x2048 canvas (64x64 tokens) with a 300-token prompt, and an edit
+        # with one 1024x1024 reference near a bucket edge.
+        cases = (
+            (300, 128, 128, []),
+            (480, 128, 128, []),
+            (497, 128, 128, []),
+            (1500, 128, 128, [{"kind": "image", "latent_h": 64, "latent_w": 64}]),
+        )
+        stock = {}
+        for text_len, h, w, blocks in cases:
+            stock[text_len] = _image_branch(text_len, h, w, blocks)
+        with _image_installed():
+            padded = {
+                text_len: _image_branch(text_len, h, w, blocks)
+                for text_len, h, w, blocks in cases
+            }
+        self.assertEqual(
+            {t: p.packed["seq_len"] for t, p in padded.items()},
+            {300: 4608, 480: 4608, 497: 5120, 1500: 6656},
+        )
+        for text_len, branch in padded.items():
+            ref = stock[text_len].packed
+            packed = branch.packed
+            used = int(ref["cu_seqlens"][1])
+            # The stock length keeps at least 16 padding rows; the buckets keep it.
+            self.assertGreaterEqual(packed["seq_len"], ref["seq_len"])
+            self.assertEqual(packed["seq_len"] // 8 % 16, 0)
+            self.assertEqual(
+                packed["cu_seqlens"].tolist(), [0, used, packed["seq_len"]]
+            )
+            torch.testing.assert_close(
+                packed["img_position_ids"][:used], ref["img_position_ids"][:used]
+            )
+            self.assertTrue((packed["img_position_ids"][used:] == 0).all())
+            self.assertTrue((packed["token_tags"][used:] == -1).all())
+            torch.testing.assert_close(
+                branch.token_tags[:used], stock[text_len].token_tags[:used]
+            )
+            for key in ("img_pos", "text_pos", "update_mask"):
+                torch.testing.assert_close(packed[key], ref[key])
+
+    def test_image_rows_take_a_padding_hook(self):
+        # The megakernel's HookRegistry hook wraps minimax_h3_padded_seq_len;
+        # the image stage reaches it as the other builders do.
+        calls = []
+
+        def hooked(used, alignment=64):
+            calls.append(used)
+            return 8 * 1024
+
+        with (
+            patch.object(packed_sequence, "minimax_h3_padded_seq_len", hooked),
+            _image_installed(),
+        ):
+            branch = _image_branch(300, 128, 128, [])
+        self.assertEqual(calls, [4416])
+        self.assertEqual(branch.packed["seq_len"], 8 * 1024)
+
+
+def _image_branch(text_len, latent_h, latent_w, blocks):
+    embedding = {
+        "text_len": text_len,
+        "hidden_states": torch.zeros(text_len, 8),
+        "text_token_tags": torch.ones(text_len, dtype=torch.long),
+    }
+    return denoising._image_branch_inputs(embedding, blocks, latent_h, latent_w)
+
+
 class TestMiniMaxH3FullLoopPlatform(CustomTestCase):
     def test_full_loop_admits_tpu_and_rejects_an_unlisted_platform(self):
-        listed = ("is_cuda", "is_hip", "is_cpu", "is_mps", "is_npu", "is_xpu")
+        listed = (
+            "is_cuda",
+            "is_hip",
+            "is_cpu",
+            "is_mps",
+            "is_npu",
+            "is_xpu",
+            "is_out_of_tree",
+        )
         past_gate = RuntimeError("past the platform gate")
         for is_tpu, error in ((True, "past the platform gate"), (False, "requires")):
             platform = Mock(**{f"{name}.return_value": False for name in listed})

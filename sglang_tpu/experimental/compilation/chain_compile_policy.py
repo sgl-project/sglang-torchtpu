@@ -54,6 +54,18 @@ from sglang_tpu.experimental.speculative.chain_draft_input import (
 logger = get_logger(__name__)
 
 
+def _publishes_dsa_topk(forward_batch: ForwardBatch | None) -> bool:
+    """Whether forward_draft_rows expects IndexTopKShareState.publish to populate spec_info."""
+    if forward_batch is None or not forward_batch.forward_mode.is_target_verify():
+        return False
+    spec_info = forward_batch.spec_info
+    return bool(
+        forward_batch.reuse_dsa_topk_indices
+        and spec_info is not None
+        and spec_info.dsa_topk_indices is None
+    )
+
+
 class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
     """The draft warms its chain forwards per batch bucket.
 
@@ -78,11 +90,18 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             self._eager_model_forward = self.owner.forward
             self._eager_logits_forward = self.owner.logits_processor.forward
         installed = super().install()
-        if installed and self.is_draft_worker and self.tracer == "direct":
-            # The shim's eager coordinator would launch the embedding, norms and fc
-            # op by op on every draft-rows and prompt-extend forward.
-            assert self.compiled_forward_shim is not None
-            self.compiled_forward_shim.fn = self._direct_compile_draft_forward()
+        if installed and self.is_draft_worker:
+            if self.tracer == "direct":
+                # The shim's eager coordinator would launch the embedding, norms and fc
+                # op by op on every draft-rows and prompt-extend forward.
+                assert self.compiled_forward_shim is not None
+                self.compiled_forward_shim.fn = self._direct_compile_draft_forward()
+            else:
+                # Commit's draft rows only read hidden_states; skip the compiled lm_head
+                # and vocabulary gather on TARGET_VERIFY, matching the direct tracer.
+                self.owner.logits_processor.forward = _skip_target_verify_logits(
+                    self.owner.logits_processor.forward
+                )
         return installed
 
     @property
@@ -143,9 +162,10 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             trace,
             specialization_key=specialization_key,
             model=self.model_runner.model,
-            model_extra_tensor_attrs=(
-                *self.get_model_extra_tensor_attrs(),
-                *model_extra_tensor_attrs,
+            model_extra_tensor_attrs=tuple(
+                dict.fromkeys(
+                    (*self.get_model_extra_tensor_attrs(), *model_extra_tensor_attrs)
+                )
             ),
             kv_pool=self.get_direct_compile_kv_pool(),
             ignored_argnames=self._ignored_argnames(),
@@ -188,18 +208,53 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
                 # hidden; skip the lm_head and its full-vocab all-gather over every row.
                 logits_processor = self.owner.logits_processor
                 logits_processor.forward = _hidden_only_logits
-                return eager_model(input_ids, positions, forward_batch, *args, **kwargs)
+                publishes_topk = _publishes_dsa_topk(forward_batch)
+                out = eager_model(input_ids, positions, forward_batch, *args, **kwargs)
+                if publishes_topk:
+                    # IndexTopKShareState.publish writes onto the traced copy of
+                    # spec_info; return it so direct_compile keeps it live.
+                    return out, forward_batch.spec_info.dsa_topk_indices
+                return out
 
-        return self._direct_compile_draft(
+        compiled = self._direct_compile_draft(
             trace, specialization_key=self._draft_forward_specialization_key
         )
 
+        def call(
+            input_ids: torch.Tensor,
+            positions: torch.Tensor,
+            forward_batch: ForwardBatch,
+            *args: Any,
+            **kwargs: Any,
+        ) -> Any:
+            publishes_topk = _publishes_dsa_topk(forward_batch)
+            result = compiled(input_ids, positions, forward_batch, *args, **kwargs)
+            if not publishes_topk:
+                return result
+            out, dsa_topk = result
+            assert forward_batch.spec_info is not None
+            forward_batch.spec_info.dsa_topk_indices = dsa_topk
+            return out
+
+        return call
+
     def _draft_forward_specialization_key(
-        self, *args: Any, **kwargs: Any
+        self,
+        attention_metadata: Any,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        forward_batch: ForwardBatch,
+        *args: Any,
+        **kwargs: Any,
     ) -> tuple[Any, ...]:
+        # Same arguments as trace(): (attention_metadata, input_ids, positions,
+        # forward_batch, ...).
         return (
-            *self._direct_compile_specialization_key(*args, **kwargs),
+            *self._direct_compile_specialization_key(
+                attention_metadata, input_ids, positions, forward_batch, *args, **kwargs
+            ),
             kwargs.get("input_embeds") is not None,
+            _publishes_dsa_topk(forward_batch),
         )
 
     def compile_fused_draft(
@@ -208,7 +263,7 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         *,
         model_extra_tensor_attrs: tuple[str, ...] = (),
     ) -> Callable[..., Any]:
-        """One program per (batch bucket, sampled) for the whole draft chain."""
+        """One program per (batch bucket, sampled, draft count) for the whole draft chain."""
         if self.tracer != "direct":
             return torch.compile(
                 fn,
@@ -232,8 +287,8 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         def specialization_key(
             _attention_metadata: Any, forward_batch: ForwardBatch, *args: Any, **_: Any
         ) -> tuple[Any, ...]:
-            # args[5] is temperatures: None for an all-greedy batch.
-            return (forward_batch.batch_size, args[5] is None)
+            # args[2] is positions [pbs, N + 1]; args[5] is temperatures, None if all greedy.
+            return (forward_batch.batch_size, args[5] is None, args[2].shape[1])
 
         call = self._direct_compile_draft(
             trace,
@@ -281,7 +336,7 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         *,
         target_feature_size: int,
         dsa_seed_topk_width: int | None,
-        fused_draft_warmup: Callable[[int, bool], None],
+        fused_draft_warmup: Callable[[int, bool, int], None],
     ) -> None:
         """Compile the fused draft, commit's draft rows and the draft prompt extend.
 
@@ -317,23 +372,27 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         )
 
     def _precompile_fused_draft(
-        self, fused_draft_warmup: Callable[[int, bool], None]
+        self, fused_draft_warmup: Callable[[int, bool, int], None]
     ) -> None:
         assert self.b_bucketer is not None
         shapes = [
-            (bs, sampled) for bs in self.b_bucketer.buckets for sampled in (False, True)
+            (bs, sampled, width)
+            for width, bs in self.verify_bucket_widths()
+            for sampled in (False, True)
         ]
         logger.info(
-            "[spec compile policy] %s FUSED DRAFT: %d shapes (bs=%s, greedy and sampled)",
+            "[spec compile policy] %s FUSED DRAFT: %d shapes (bs=%s, verify rows=%s, "
+            "greedy and sampled)",
             self.algo_label,
             len(shapes),
             list(self.b_bucketer.buckets),
+            sorted({width for _, _, width in shapes}),
         )
 
-        def run(shape: tuple[int, bool]) -> str:
-            bs, sampled = shape
-            fused_draft_warmup(bs, sampled)
-            return f"bs={bs}, sampled={sampled}"
+        def run(shape: tuple[int, bool, int]) -> str:
+            bs, sampled, width = shape
+            fused_draft_warmup(bs, sampled, width)
+            return f"bs={bs}, sampled={sampled}, rows={width}"
 
         self._precompile_shapes(f"{self.algo_label} FUSED DRAFT", shapes, run)
 
@@ -346,17 +405,17 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
     ) -> None:
         """commit's draft forward over the N + 1 verify rows on target features."""
         assert self.b_bucketer is not None
-        width = self.draft_token_num
-        buckets = list(self.b_bucketer.buckets)
+        shapes = self.verify_bucket_widths()
         logger.info(
-            "[spec compile policy] %s DRAFT ROWS: %d shapes (bs=%s, verify rows=%d)",
+            "[spec compile policy] %s DRAFT ROWS: %d shapes (bs=%s, verify rows=%s)",
             self.algo_label,
-            len(buckets),
-            buckets,
-            width,
+            len(shapes),
+            list(self.b_bucketer.buckets),
+            sorted({width for width, _ in shapes}),
         )
 
-        def run(bs: int) -> str:
+        def run(shape: tuple[int, int]) -> str:
+            width, bs = shape
             self._run_one(
                 num_tokens=bs * width,
                 bs=bs,
@@ -371,7 +430,7 @@ class TpuChainSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             )
             return f"bs={bs}, rows={width}"
 
-        self._precompile_shapes(f"{self.algo_label} DRAFT ROWS", buckets, run)
+        self._precompile_shapes(f"{self.algo_label} DRAFT ROWS", shapes, run)
 
     def _precompile_draft_prompt_extend(
         self, target_feature_size: int, *, dsa_seed_topk_width: int | None
@@ -492,3 +551,46 @@ def _hidden_only_logits(
     if aux_hidden_states is not None:
         hidden_states = pack_aux_hidden_states(aux_hidden_states)
     return LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden_states)
+
+
+def _skip_target_verify_logits(
+    logits_forward: Callable[..., LogitsProcessorOutput],
+) -> Callable[..., LogitsProcessorOutput]:
+    """Wrap a draft logits_processor.forward to skip logits on TARGET_VERIFY.
+
+    Args:
+      logits_forward: Compiled logits_processor.forward used by DECODE and EXTEND.
+
+    Returns:
+      Wrapper returning only hidden states for TARGET_VERIFY (commit's draft rows)
+      and delegating all other modes to logits_forward.
+    """
+
+    # Skip __dict__ (_torchdynamo_orig_callable) so compiled callers keep the skip.
+    @functools.wraps(logits_forward, updated=())
+    def forward(
+        input_ids: torch.Tensor,
+        hidden_states: torch.Tensor,
+        lm_head: torch.nn.Module,
+        logits_metadata: Any,
+        aux_hidden_states: AuxHiddenStates | None = None,
+        *args: Any,
+        **kwargs: Any,
+    ) -> LogitsProcessorOutput:
+        forward_mode = getattr(logits_metadata, "forward_mode", None)
+        fn = (
+            _hidden_only_logits
+            if forward_mode is not None and forward_mode.is_target_verify()
+            else logits_forward
+        )
+        return fn(
+            input_ids,
+            hidden_states,
+            lm_head,
+            logits_metadata,
+            aux_hidden_states,
+            *args,
+            **kwargs,
+        )
+
+    return forward

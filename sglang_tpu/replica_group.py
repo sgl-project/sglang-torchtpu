@@ -13,7 +13,7 @@ class ReplicaGroupCoordinator(GroupCoordinator):
         session = get_replica_session()
         if session is None:
             raise RuntimeError("No active TPU replica session")
-        return session.tp_size
+        return session.engine_size
 
     def __init__(self, group_ranks, *args, **kwargs):
         session = get_replica_session()
@@ -23,7 +23,7 @@ class ReplicaGroupCoordinator(GroupCoordinator):
             raise ValueError("TPU engine replicas do not support elastic group joins")
         self._replica_session = session
         self._owns_session = kwargs.get("group_name") == "world"
-        rank_base = session.dp_rank * session.tp_size
+        rank_base = session.dp_rank * session.engine_size
         engine_rank = dist.get_rank() - rank_base
         group_ranks = [ranks for ranks in group_ranks if engine_rank in ranks]
         if not group_ranks:

@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import logging
 from typing import Callable, Optional
 
 import torch
@@ -22,22 +21,20 @@ from sglang.srt.layers.quantization.compressed_tensors.schemes import (
 from sglang.srt.layers.quantization.fp8_utils import (
     apply_fp8_linear,
     apply_fp8_ptpc_linear,
-    block_quant_dequant,
     deepgemm_w8a8_block_fp8_linear_with_fallback,
     dispatch_w8a8_block_fp8_linear,
     normalize_e4m3fn_to_e4m3fnuz,
+    prepare_xpu_block_scale_for_scaled_mm,
     requant_block_scale_ue8m0_for_deepgemm,
     validate_fp8_block_shape,
 )
 from sglang.srt.layers.quantization.utils import requantize_with_max_scale
-from sglang.srt.runtime_context import get_exec
-from sglang.srt.utils import get_bool_env_var, is_hip, is_tpu
+from sglang.srt.utils import get_bool_env_var, is_hip, is_xpu
 
 __all__ = ["CompressedTensorsW8A8Fp8"]
 
-logger = logging.getLogger(__name__)
 _is_hip = is_hip()
-_is_tpu = is_tpu()
+_is_xpu = is_xpu()
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
 if _use_aiter:
     from aiter.ops.shuffle import shuffle_weight
@@ -48,35 +45,6 @@ strategy_to_parameter_type = {
     QuantizationStrategy.CHANNEL: ChannelQuantScaleParameter,
     QuantizationStrategy.TENSOR: PerTensorScaleParameter,
 }
-
-
-def _get_tpu_fp8_runtime() -> str:
-    return get_exec().kernel.tpu_fp8_runtime
-
-
-def _requantize_tpu_block_fp8_to_channelwise(layer: torch.nn.Module) -> None:
-    assert layer.weight_block_size is not None
-    weight = layer.weight.data
-    weight_dequant = block_quant_dequant(
-        weight,
-        layer.weight_scale.data,
-        layer.weight_block_size,
-        torch.float32,
-    )
-    dtype_max = torch.finfo(weight.dtype).max
-    weight_scale = torch.clamp(
-        weight_dequant.abs().amax(dim=1, keepdim=True) / dtype_max,
-        min=1e-12,
-    )
-    weight = torch.clamp(
-        weight_dequant / weight_scale,
-        min=-dtype_max,
-        max=dtype_max,
-    ).to(weight.dtype)
-
-    layer.weight = Parameter(weight.t().contiguous(), requires_grad=False)
-    layer.weight_scale = Parameter(weight_scale, requires_grad=False)
-    layer.weight_block_size = None
 
 
 class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
@@ -90,6 +58,9 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
 
     @classmethod
     def get_min_capability(cls) -> int:
+        # TODO: torch.xpu.get_device_capability
+        if _is_xpu:
+            return 20
         # lovelace and up
         return 89
 
@@ -249,16 +220,15 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 output_dtype=getattr(layer, "orig_dtype", None),
                 weight_shape=layer.weight.shape,
             )
-
-            if _is_tpu and _get_tpu_fp8_runtime() == "channelwise":
-                logger.warning_once(
-                    "TPU dense FP8 linear is converting block-FP8 checkpoint "
-                    "weights to channelwise runtime scales by default for "
-                    "performance. Use --tpu-fp8-runtime=channelwise to make "
-                    "this explicit, or --tpu-fp8-runtime=blockwise to preserve "
-                    "blockwise runtime scales."
+            if _is_xpu:
+                scale_reordered = prepare_xpu_block_scale_for_scaled_mm(
+                    layer.weight_scale.data,
+                    self.weight_block_size,
+                    self.w8a8_block_fp8_linear,
                 )
-                _requantize_tpu_block_fp8_to_channelwise(layer)
+                if scale_reordered is not layer.weight_scale.data:
+                    with torch.no_grad():
+                        layer.weight_scale.set_(scale_reordered)
 
         else:
             raise ValueError(f"Unknown quantization strategy {self.strategy}")
@@ -275,6 +245,52 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
         x: torch.Tensor,
         bias: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        return self._apply_weights(layer, x, bias)
+
+    def apply_weights_into(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        output: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """``apply_weights`` into the caller-owned ``output`` (RowParallelLinear's
+        ``output_tensor``). The DeepGEMM block-FP8 linear writes it directly;
+        every other path computes normally and copies."""
+        return self._apply_weights(layer, x, bias, output)
+
+    def _block_fp8_linear_into(self, output: Optional[torch.Tensor], **kwargs):
+        if output is None:
+            return self.w8a8_block_fp8_linear(**kwargs)
+        fn = self.w8a8_block_fp8_linear
+        # only the DeepGEMM linear takes the storage (and copies when its own
+        # fallbacks run); the dispatcher may hand it back as a partial
+        if getattr(fn, "func", fn) is deepgemm_w8a8_block_fp8_linear_with_fallback:
+            return fn(**kwargs, output=output)
+        return output.copy_(fn(**kwargs))
+
+    def _apply_weights(
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor,
+        bias: Optional[torch.Tensor] = None,
+        output: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        if layer.weight_block_size is None and output is not None:
+            return output.copy_(self._apply_weights(layer, x, bias))
+        if isinstance(x, tuple) and self.weight_block_size is not None:
+            # Pre-quantized per-token-group activation (fp8 [M, K], fp32 scales
+            # [M, K / block_k]) from the fused all-reduce epilogue
+            # (layers/communication/gemma4_ar_fusion.py).
+            return self._block_fp8_linear_into(
+                output,
+                input=x[0],
+                weight=layer.weight,
+                block_size=self.weight_block_size,
+                weight_scale=layer.weight_scale,
+                input_scale=x[1],
+                bias=bias,
+            )
         if isinstance(x, tuple):
             # Pre-quantized activation from a fused RMSNorm+FP8 quant kernel:
             # x = (fp8_input, per_tensor_input_scale[, orig_dtype]).
@@ -293,7 +309,8 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 pre_quant_output_dtype=out_dtype,
             )
         if layer.weight_block_size is not None:
-            return self.w8a8_block_fp8_linear(
+            return self._block_fp8_linear_into(
+                output,
                 input=x,
                 weight=layer.weight,
                 block_size=layer.weight_block_size,
@@ -311,17 +328,6 @@ class CompressedTensorsW8A8Fp8(CompressedTensorsLinearScheme):
                 bias=bias,
                 use_per_token_if_dynamic=True,
                 compressed_tensor_quant=True,
-            )
-        elif _is_tpu:
-            from sglang_tpu.fp8_linear import (
-                apply_tpu_fp8_linear,
-            )
-
-            return apply_tpu_fp8_linear(
-                x=x,
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                bias=bias,
             )
         else:
             return apply_fp8_linear(

@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
-from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.entrypoints import http_server
 from sglang.srt.entrypoints.http_server import (
     _send_disaggregation_warmup_requests,
@@ -14,7 +14,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import enter_scope
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=13, suite="base-a-test-cpu")
 
 
 class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
@@ -85,6 +85,114 @@ class TestDisaggregationServerWarmup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(kwargs["json"]["bootstrap_host"], FAKE_BOOTSTRAP_HOST)
             self.assertEqual(kwargs["json"]["bootstrap_room"], dp_rank)
             self.assertFalse(kwargs["ssl"])
+
+
+class TestDisaggregationVlmWarmup(unittest.IsolatedAsyncioTestCase):
+    """A VLM prefill server warms its vision encoder with the image request,
+    one per DP rank with the fake bootstrap; decode keeps the text warmup."""
+
+    VLM_WARMUP = {
+        "text": "<image> Describe the image.",
+        "image_data": ["data:image/png;base64,AAAA"],
+        "sampling_params": {"temperature": 0, "max_new_tokens": 8},
+    }
+
+    def _warmup(self, mode):
+        model_info = {"is_generation": True, "has_image_understanding": True}
+        with (
+            get_context().override_server_args(
+                skip_tokenizer_init=False,
+                disaggregation_mode=mode,
+                dp_size=2,
+                host="127.0.0.1",
+                port=30000,
+            ) as server_args,
+            patch.object(
+                http_server.requests,
+                "get",
+                return_value=SimpleNamespace(status_code=200, json=lambda: model_info),
+            ),
+            patch.object(http_server.time, "sleep"),
+            patch.object(
+                http_server,
+                "_vlm_warmup_generate_request",
+                return_value=self.VLM_WARMUP,
+            ) as render,
+            patch.object(
+                http_server,
+                "_send_disaggregation_warmup_requests",
+                new_callable=AsyncMock,
+                return_value=[200, 200],
+            ) as warmup,
+            # A warmup error kills the process tree, here pytest's.
+            patch.object(http_server, "kill_process_tree"),
+        ):
+            self.assertTrue(http_server._execute_server_warmup(server_args))
+        warmup.assert_awaited_once()
+        return render, warmup.await_args.kwargs["vlm_warmup"]
+
+    def test_prefill_sends_the_image_request(self):
+        render, vlm_warmup = self._warmup("prefill")
+        render.assert_called_once()
+        self.assertIs(vlm_warmup, self.VLM_WARMUP)
+
+    def test_decode_keeps_the_text_request(self):
+        render, vlm_warmup = self._warmup("decode")
+        render.assert_not_called()
+        self.assertIsNone(vlm_warmup)
+
+    async def test_image_request_goes_to_each_dp_rank_with_its_bootstrap(self):
+        enter_scope(self, get_context().override_server_args(dp_size=2))
+        calls = []
+
+        class Response:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            async def read(self):
+                return b""
+
+        class Session:
+            def __init__(self, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                pass
+
+            def post(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return Response()
+
+        with patch("sglang.srt.entrypoints.http_server.aiohttp.ClientSession", Session):
+            await _send_disaggregation_warmup_requests(
+                url="http://localhost:30000",
+                headers={},
+                ssl_verify=False,
+                timeout=1,
+                vlm_warmup=self.VLM_WARMUP,
+            )
+
+        self.assertEqual({kw["json"]["routed_dp_rank"] for _, kw in calls}, {0, 1})
+        for args, kwargs in calls:
+            dp_rank = kwargs["json"]["routed_dp_rank"]
+            self.assertEqual(args, ("http://localhost:30000/generate",))
+            self.assertEqual(
+                kwargs["json"],
+                {
+                    **self.VLM_WARMUP,
+                    "bootstrap_host": FAKE_BOOTSTRAP_HOST,
+                    "bootstrap_room": dp_rank,
+                    "routed_dp_rank": dp_rank,
+                },
+            )
 
 
 class TestFreezeGcAfterWarmup(unittest.IsolatedAsyncioTestCase):
@@ -211,6 +319,10 @@ class TestFreezeGcAfterWarmup(unittest.IsolatedAsyncioTestCase):
 
 
 class TestFreezeCompletion(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        # freeze_gc reads the published gc_threshold.
+        enter_scope(self, get_context().override_server_args())
+
     async def test_waits_for_every_scheduler_reply_before_local_freeze(self):
         events = []
         communicator = FanOutCommunicator(lambda _: events.append("sent"), 2)
@@ -219,7 +331,8 @@ class TestFreezeCompletion(unittest.IsolatedAsyncioTestCase):
             freeze_gc_communicator=communicator,
         )
         with patch(
-            "sglang.srt.managers.tokenizer_manager.freeze_gc", side_effect=events.append
+            "sglang.srt.managers.tokenizer_manager.freeze_gc",
+            side_effect=lambda name, *_: events.append(name),
         ):
             task = asyncio.create_task(http_server.TokenizerManager.freeze_gc(manager))
             await asyncio.sleep(0)

@@ -1,10 +1,11 @@
 import unittest
-from unittest.mock import Mock, patch, sentinel
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
-from sglang.kernels.ops.speculative.cache_locs import assign_extend_cache_locs_func
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.speculative_hook import (
     _handle_dflash,
+    _publish_dspark_mla_draft_backend,
     _resolve_dflash_draft_attention_backend,
 )
 from sglang.srt.platforms.interface import SRTPlatform
@@ -12,7 +13,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 HOOK_MODULE = "sglang.srt.arg_groups.speculative_hook"
 
@@ -20,7 +21,6 @@ HOOK_MODULE = "sglang.srt.arg_groups.speculative_hook"
 def _platform(
     default_backend: str = "custom_backend",
     supported_backends: set[str] | None = None,
-    cache_result=None,
 ) -> Mock:
     supported_backends = supported_backends or {"custom_backend"}
     platform = Mock(spec=SRTPlatform)
@@ -33,9 +33,6 @@ def _platform(
     )
     platform.get_default_speculative_draft_attention_backend.return_value = (
         default_backend
-    )
-    platform.get_speculative_cache_locs_fn.return_value = (
-        None if cache_result is None else lambda **_: cache_result
     )
     return platform
 
@@ -112,7 +109,7 @@ class TestOOTDFlashHooks(CustomTestCase):
 
     def test_dp_attention_needs_npu_or_a_platform_opt_in(self):
         for device, opts_in, error in (
-            ("custom", False, "does not support dp attention"),
+            ("custom", False, "dp attention requires CUDA or NPU"),
             ("custom", True, "requires setting --speculative-draft-model-path"),
             ("npu", False, "requires setting --speculative-draft-model-path"),
         ):
@@ -130,16 +127,68 @@ class TestOOTDFlashHooks(CustomTestCase):
             ):
                 _handle_dflash(args)
 
-    def test_cache_location_dispatch_tracks_platform_changes(self):
-        for expected in (sentinel.first, sentinel.second):
-            with patch(
-                "sglang.srt.platforms.current_platform",
-                _platform(cache_result=expected),
-            ):
-                result = assign_extend_cache_locs_func(
-                    None, None, None, None, 0, 0, None
-                )
-            self.assertIs(result, expected)
+
+class TestDFlashDraftBackendResolution(CustomTestCase):
+    """MLA drafts fall back to the default MLA draft backend."""
+
+    def _resolve(
+        self,
+        draft_backend,
+        *,
+        mla,
+        target_backend="fa3",
+        resolver=_resolve_dflash_draft_attention_backend,
+    ):
+        args = _make_dflash_args(draft_backend)
+        platform = Mock(spec=SRTPlatform)
+        platform.is_out_of_tree.return_value = False
+        config = SimpleNamespace(
+            num_hidden_layers=1,
+            is_causal=True,
+            dflash_config={"attention_mode": "mla" if mla else "gqa"},
+        )
+        with (
+            patch(f"{HOOK_MODULE}.current_platform", platform),
+            patch(
+                f"{HOOK_MODULE}.get_platform",
+                return_value=SimpleNamespace(is_xpu=False, is_hip=False, is_sm100=True),
+            ),
+            patch(
+                f"{HOOK_MODULE}.attention_backends_of",
+                return_value=(target_backend, target_backend),
+            ),
+            patch(
+                "sglang.srt.hf_transformers.get_config",
+                return_value=config,
+            ),
+        ):
+            resolver(args)
+        return resolution_result(args, "speculative_draft_attention_backend")
+
+    def test_mla_drafts_take_the_default_mla_backend(self):
+        # On SM100 a non-MLA draft leaving trtllm_mha goes to fa4 instead.
+        self.assertEqual(self._resolve("trtllm_mha", mla=True), "flashinfer")
+        # The trtllm-gen MLA decode kernel has no bidirectional mask.
+        self.assertEqual(
+            self._resolve(None, mla=True, target_backend="trtllm_mla"), "flashinfer"
+        )
+        self.assertEqual(self._resolve("trtllm_mha", mla=False), "trtllm_mha")
+
+    def test_mla_dspark_draft_publishes_its_fallback(self):
+        """The KV planners read the published draft backend, so an MLA DSpark
+        draft that would inherit trtllm_mha must publish flashinfer."""
+        for mla, expected in ((True, "flashinfer"), (False, None)):
+            self.assertEqual(
+                self._resolve(
+                    None,
+                    mla=mla,
+                    target_backend="trtllm_mha",
+                    resolver=lambda args, mla=mla: _publish_dspark_mla_draft_backend(
+                        args, SimpleNamespace(is_mla=mla)
+                    ),
+                ),
+                expected,
+            )
 
 
 if __name__ == "__main__":

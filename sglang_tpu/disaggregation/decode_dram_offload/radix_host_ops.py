@@ -58,6 +58,15 @@ def path_tokens(cache: Any, leaf: Any) -> List[int]:
     return [t for node in reversed(path) for t in node.key.token_ids]
 
 
+def path_token_count(cache: Any, leaf: Any) -> int:
+    """Count the raw tokens ``path_tokens`` would concatenate, without copying.
+
+    RadixKey's logical length can differ for bigrams or capped views; use its
+    raw token-array length to preserve the existing path_tokens contract.
+    """
+    return sum(len(node.key.token_ids) for node in _path_to_root(cache, leaf))
+
+
 def host_page_ids(host_pool: Any, indices: Any) -> List[int]:
     """The host page ids of the host KV ``indices``."""
     return [int(p) for p in host_pool._to_page_ids(indices)]
@@ -308,6 +317,7 @@ def reclaim_full_host_duplicates(cache: Any, num_tokens: int) -> int:
     tracker: dict = defaultdict(int)
     device_frees: dict = defaultdict(list)
     host_frees: dict = defaultdict(list)
+    cache_actions: list = []
     taken = set()
     # Taking a tip makes its parent eligible: repeat the LRU pass until the
     # target is met or a pass takes nothing.
@@ -328,14 +338,19 @@ def reclaim_full_host_duplicates(cache: Any, num_tokens: int) -> int:
                 )
             ):
                 continue
-            core._release_full_host_duplicate(node, tracker, device_frees, host_frees)
+            core._release_full_host_duplicate(
+                node, tracker, device_frees, host_frees, cache_actions=cache_actions
+            )
             taken.add(node.id)
             progress = True
         if not progress:
             break
     for node_id in taken:
         core.full_host_duplicates.pop(node_id, None)
-    cache._free_values(device_frees, host_frees)
+    try:
+        cache._free_values(device_frees, host_frees)
+    finally:
+        cache._apply_cache_actions(cache_actions)
     return int(tracker[_FULL])
 
 

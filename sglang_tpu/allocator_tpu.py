@@ -33,7 +33,7 @@ from __future__ import annotations
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
-from sglang.srt.utils import get_num_new_pages
+from sglang.srt.mem_cache.utils import get_num_new_pages
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_free_fence import HeldPages
 
@@ -129,6 +129,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     # Set by the non-spec host-padding policy; wrapped allocators retain
     # their existing device-return contract.
     defer_decode_upload: bool = False
+    extend_indices_on_host = True
 
     def clear(self) -> None:
         # Slot 0 is reserved as the dummy-padding page, so page IDs start at 1.
@@ -140,6 +141,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self.free_page_ids_group = []
         self.staged_pages: list[torch.Tensor] = []
         self.num_staged_pages = 0
+        # The parent's PD reuse guard (set_reuse_guard_event) over staged pages.
+        self._reuse_guard_event = None
+        self._staged_guard_event = None
         # Pages freed while a forward was in flight; see kv_free_fence.py.
         self.held_pages = HeldPages()
         # True while a page sits in free_pages, staged_pages or held_pages; a
@@ -178,8 +182,9 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
-    def alloc(self, need_size: int):
-        # Page-aligned bulk allocation, returns contiguous device indices.
+    def alloc(self, need_size: int, *, return_host: bool = False):
+        # DMA consumers can keep the indices on the host; forward allocations
+        # retain the device-return contract. Both paths share ownership/fences.
         assert need_size % self.page_size == 0, (
             "The allocation size should be page-aligned"
         )
@@ -191,12 +196,16 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         self.free_pages = self.free_pages[num_pages:]
         self._mark_handed_out(out_pages)
 
-        # Expand to per-token indices on CPU, then one async H2D.
+        # Expand to per-token indices on CPU, uploading only for device consumers.
         out_indices = (
             out_pages[:, None] * self.page_size
             + torch.arange(self.page_size, dtype=torch.int32)
         ).reshape(-1)
-        return out_indices.to(self.device, non_blocking=True)
+        return (
+            out_indices
+            if return_host
+            else out_indices.to(self.device, non_blocking=True)
+        )
 
     def alloc_extend(
         self,

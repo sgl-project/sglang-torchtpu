@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import msgspec
 import torch
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.runtime_context import get_spec as get_spec_config
 from sglang.srt.speculative.spec_registry import (
     _RESERVED_ALIASES,
@@ -20,6 +20,10 @@ from sglang.srt.speculative.spec_registry import get_spec as _get_registered_spe
 from sglang.srt.speculative.spec_registry import (
     register_algorithm as _register_algorithm,
 )
+from sglang.srt.speculative.spec_registry import (
+    supports_hicache_dcp,
+    supports_pd_decode_radix_cache,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.managers.overlap_utils import FutureMap
@@ -28,7 +32,6 @@ if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
     from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
     from sglang.srt.speculative.ngram_worker import NGRAMWorker
-    from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
 
 class SpeculativeAlgorithm(Enum):
@@ -138,9 +141,10 @@ class SpeculativeAlgorithm(Enum):
     def supports_prefill_shared_read_done(self) -> bool:
         """Whether target EXTEND has no later speculative shared-buffer reader.
 
-        The backend must still declare a pre-replay read end. Other algorithms
-        must stage their draft's shared reads before publishing the target event.
+        The backend must still declare a pre-replay read end.
         """
+        # DSPARK's draft KV inject runs after the target prefill, but on write
+        # locations it computes before the target forward.
         return self.is_none() or self.is_dflash_family()
 
     def supports_mixed_chunk(self) -> bool:
@@ -174,10 +178,23 @@ class SpeculativeAlgorithm(Enum):
         """Whether this algorithm supports TPU direct compilation."""
         return self.is_eagle3() or self.is_dflash_family()
 
+    def supports_pd_decode_radix_cache(self, config) -> bool:
+        return supports_pd_decode_radix_cache(
+            None if self.is_none() else self.name, config
+        )
+
     def supports_pd_decode_swa_hicache(self) -> bool:
         """Whether the TPU PD decode HiCache for sliding-window models accepts
         this algorithm. Plugin algorithms opt in by overriding this."""
         return self.is_none() or self.is_eagle3() or self.is_dflash()
+
+    def supports_hicache_dcp(self, config) -> bool:
+        return supports_hicache_dcp(None if self.is_none() else self.name, config)
+
+    def supports_tpu_unified_kv_pool(self) -> bool:
+        """Whether the TPU unified KV pool accepts this plugin algorithm.
+        Plugin algorithms opt in by overriding this."""
+        return False
 
     def supports_kv_free_fence(self, *, copies_draft_tail: bool) -> bool:
         """Whether some tensor a forward's result copies to host is computed
@@ -295,7 +312,7 @@ class SpeculativeAlgorithm(Enum):
         self, server_args: ServerArgs
     ) -> Optional[int]:
         """Return the largest draft-token width this algorithm may use."""
-        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang.srt.arg_groups.model_override_base import resolving_view
 
         cfg = resolving_view(server_args)
         if cfg.speculative_num_draft_tokens is None:
@@ -326,6 +343,14 @@ class SpeculativeAlgorithm(Enum):
             return num_draft_tokens - 1
         return num_draft_tokens
 
+    def get_platform_worker_cls(self) -> Optional[type]:
+        """Out-of-tree platform's replacement worker, or None for the built-in one."""
+        from sglang.srt.platforms import current_platform
+
+        if not current_platform.is_out_of_tree():
+            return None
+        return current_platform.get_speculative_worker_cls(algorithm=self.name)
+
     def create_worker(
         self, server_args: ServerArgs
     ) -> type[BaseSpecWorker | TpModelWorker | NGRAMWorker] | None:
@@ -334,6 +359,10 @@ class SpeculativeAlgorithm(Enum):
         assert not self.is_none(), (
             "Cannot create worker for NONE speculative algorithm."
         )
+
+        platform_worker_cls = self.get_platform_worker_cls()
+        if platform_worker_cls is not None:
+            return platform_worker_cls
 
         if self.is_dflash():
             # V2 worker drives both overlap and non-overlap (scheduler runs it
@@ -422,14 +451,6 @@ class SpecInput(ABC):
     # Algorithm-specific dataclass subclasses can override this per input.
     cuda_graph_compatible: bool = True
 
-    # Per-request verify lengths for the ragged-verify graphs (see
-    # sglang.srt.speculative.ragged_verify); verify inputs of algorithms with
-    # supports_ragged_verify() override it per step. Must stay a class-level
-    # default, not an __init__ assignment: dataclass subclasses declare it as
-    # a field and run __post_init__ -> super().__init__ *after* field
-    # assignment, so an init-time default would clobber the passed layout.
-    ragged_verify_layout: RaggedVerifyLayout | None = None
-
     # Uniform per-request token width of this forward (and its logits-row
     # counterpart). Doubles as the DP-attention global_num_tokens multiplier
     # (ragged forwards carry 1 there). -1 = not set by this flow.
@@ -440,12 +461,17 @@ class SpecInput(ABC):
     # assigning None there would overwrite the constructor's custom_mask.
     custom_mask: Optional[torch.Tensor] = None
 
-    # DSA MTP IndexShare seed relay. Class-level defaults (same rationale as
-    # ragged_verify_layout) so scheduler/relay/attention code reads them
-    # uniformly on any SpecInput; only the EAGLE-family inputs override them.
-    dsa_topk_indices: torch.Tensor | None = None
+    # DSA MTP IndexShare seed relay: readable on any SpecInput; only the
+    # EAGLE-family inputs override them. Class-level defaults, same rationale
+    # as custom_mask.
+    dsa_topk_indices: Optional[torch.Tensor] = None
     future_dsa_topk_indices_available: bool = False
     dsa_seed_topk_capture: torch.Tensor | None = None
+
+    # A multi-step draft's per-step sliding-window read rail; only the
+    # multi-step draft backend of a sliding-window KV pool builds it.
+    window_kv_indptr: Optional[torch.Tensor] = None
+    window_kv_indices: Optional[torch.Tensor] = None
 
     def __init__(self, spec_input_type: SpecInputType):
         self.spec_input_type = spec_input_type
@@ -525,9 +551,14 @@ def create_dummy_verify_input(
     custom_mask: torch.Tensor,
     num_tokens_per_req: int,
     is_draft_worker: bool,
-) -> SpecInput | None:
-    """Dummy verify SpecInput for CUDA-graph capture (per-algorithm dispatch)."""
-    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+) -> Optional[SpecInput]:
+    """Dummy verify ``SpecInput`` for CUDA-graph capture (per-algorithm dispatch).
+
+    The tree shape comes from the bags so the dummy matches the step config
+    being captured; adaptive spec captures each candidate with that config's
+    leaves overridden.
+    """
+    from sglang.srt.model_executor.forward_mode import CaptureHiddenMode
 
     spec = get_spec_config()
 

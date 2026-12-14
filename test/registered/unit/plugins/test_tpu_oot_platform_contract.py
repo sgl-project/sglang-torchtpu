@@ -307,17 +307,17 @@ class TestTpuOOTPlatformContract(CustomTestCase):
     def test_device_memory_capacity_matches_mode_a(self):
         """Mode B reported HBM here; above 60 GiB that floors the mamba/GDN
         pre-capture activation reserve at 10 GiB, shrinking the KV pool."""
-        from sglang.srt.utils import common
+        from sglang.srt.utils import device
 
         for platform in (self.TpuSRTPlatform(), self.platform):
             with (
                 self.subTest(platform=type(platform).__name__),
-                patch.object(common, "current_platform", platform),
+                patch.object(device, "current_platform", platform),
                 patch.object(
                     type(platform), "get_device_total_memory", return_value=96 << 30
                 ),
             ):
-                self.assertIsNone(common.get_device_memory_capacity("tpu"))
+                self.assertIsNone(device.get_device_memory_capacity("tpu"))
 
     # -- profiler ----------------------------------------------------------
 
@@ -365,7 +365,7 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             content = f.read()
         self.assertIn('tpu = "sglang.srt.hardware_backend.tpu:activate"', content)
 
-    def test_scheduler_initialization_hook_is_declared(self):
+    def test_worker_hooks_are_declared(self):
         from sglang.srt.plugins.hook_registry import HookType
         from sglang_tpu.hooks import HOOKS
         from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
@@ -379,7 +379,6 @@ class TestTpuOOTPlatformContract(CustomTestCase):
             check_pipeline_parallel_compat,
             skip_spec_op_precompile_without_draft,
         )
-        from sglang_tpu.hooks.scheduler import initialize_dense_moe_config
         from sglang_tpu.hooks.twolevel_allreduce import (
             all_reduce as twolevel_all_reduce,
         )
@@ -393,14 +392,6 @@ class TestTpuOOTPlatformContract(CustomTestCase):
                 "_device_supports_input_scattered",
                 device_supports_input_scattered,
                 HookType.AROUND,
-            ),
-            HOOKS,
-        )
-        self.assertIn(
-            (
-                "sglang.srt.managers.scheduler.Scheduler.init_moe_gemm_config",
-                initialize_dense_moe_config,
-                HookType.AFTER,
             ),
             HOOKS,
         )
@@ -580,7 +571,7 @@ class TestTpuPluginHooksLoad(CustomTestCase):
         from sglang.srt.plugins.hook_registry import HookRegistry, HookType
         from sglang_tpu import hooks
 
-        target = "sglang.srt.utils.common.get_device_name"
+        target = "sglang.srt.utils.device.get_device_name"
         fake_hook = (target, lambda result, *a, **k: result, HookType.AFTER)
         for is_tpu, expected in ((True, 1), (False, 0)):
             with self.subTest(is_tpu=is_tpu):
@@ -706,7 +697,9 @@ class TestTpuDebtRatchet(CustomTestCase):
 
 # Attributes a patch creates on a core class rather than replaces.
 ADDED_BY_PATCHES = {
+    "sglang.srt.managers.overlap_utils.FutureMap.tpu_defer_seq_lens_store",
     "sglang.srt.managers.overlap_utils.FutureMap.tpu_direct_handoff",
+    "sglang.srt.managers.overlap_utils.FutureMap.tpu_handed_off_draft",
     "sglang.srt.managers.overlap_utils.FutureMap.tpu_published_seq_lens",
     "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache._write_back_copy_ahead",
 }

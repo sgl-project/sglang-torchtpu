@@ -34,8 +34,8 @@ from google.protobuf.wrappers_pb2 import Int64Value
 
 from sglang.srt.disaggregation.base.conn import BaseKVSender, KVArgs, StateType
 from sglang.srt.disaggregation.decode import DecodePreallocQueue, DecodeReqToTokenPool
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.utils import (
-    DisaggregationMode,
     KVClassType,
     TransferBackend,
 )
@@ -307,12 +307,16 @@ class TestRaidenHostPoolPaging(CustomTestCase):
     def test_decode_kv_args_include_raiden_metadata(self):
         captured = {}
 
+        # Plain pools: one token KV view each, the pool itself.
+        plain_router = SimpleNamespace(wrapped_view=lambda: None)
+
         class _KVPool:
             page_size = 128
             head_num = 4
             start_layer = 0
             layer_num = 1
             buffers = [torch.empty(3, 4)]
+            layer_router = plain_router
 
             def get_contiguous_buf_infos(self):
                 return [11], [22], [33]
@@ -324,6 +328,8 @@ class TestRaidenHostPoolPaging(CustomTestCase):
             start_layer = 0
             layer_num = 1
             buffers = [torch.empty(3, 4)]
+            layer_router = plain_router
+            rows_are_dcp_collapsed = False
 
             def get_contiguous_buf_infos(self):
                 return [44], [55], [66]
@@ -362,6 +368,16 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         )
         queue.token_to_kv_pool = _KVPool()
         queue.draft_token_to_kv_pool = _DraftKVPool()
+        # PD registers through the static storage over the request table and
+        # allocator (`kv_storage_of`).
+        queue.req_to_token_pool = SimpleNamespace()
+        queue.token_to_kv_pool_allocator = SimpleNamespace(
+            storage=None,
+            state=None,
+            get_kvcache=lambda: queue.token_to_kv_pool,
+            window_pool_names=lambda: (),
+        )
+        queue.draft_kv_ring = None
         queue.metadata_buffers = SimpleNamespace(
             get_buf_infos=Mock(return_value=([], [], []))
         )
@@ -570,6 +586,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
                 mgr.failure_lock = threading.Lock()
                 mgr.request_status = {}
                 mgr._state_lock = threading.Lock()
+                mgr._drain_lock = threading.Lock()
                 mgr._status_lock = threading.Lock()
                 mgr._announce_lock = threading.Lock()
                 mgr._read_leases = {}
@@ -624,6 +641,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         mgr.request_status = {}
         mgr.kv_args = Mock(state_types=[StateType.SWA])
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._announce_lock = threading.Lock()
         mgr._read_leases = {}
@@ -678,6 +696,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         mgr.failure_lock = threading.Lock()
         mgr.request_status = {}
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._engine = Mock()
         mgr._swa_engine = Mock()
@@ -719,6 +738,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         mgr.attn_tp_rank = 0
         mgr.chunked_transfer = False
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._engine = Mock()
         mgr._swa_engine = Mock()
         mgr._dynamic_host_staging = True
@@ -809,6 +829,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         mgr.request_status = {}
         mgr.chunked_transfer = False
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._engine = Mock()
         mgr._swa_engine = None
@@ -846,6 +867,7 @@ class TestRaidenHostPoolPaging(CustomTestCase):
         mgr.request_status = {}
         mgr.chunked_transfer = False
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._engine = Mock()
         mgr._swa_engine = Mock() if swa_limit is not None else None
@@ -1154,6 +1176,7 @@ class TestRaidenChunkedTransfer(CustomTestCase):
         mgr.failure_lock = threading.Lock()
         mgr.request_status = {}
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._announce_lock = threading.Lock()
         mgr._engine = Mock()
@@ -1242,6 +1265,7 @@ class TestRaidenChunkedTransfer(CustomTestCase):
         mgr.failure_lock = threading.Lock()
         mgr.request_status = {}
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._engine = Mock()
         mgr._engine.start_read = Mock(return_value=0)
@@ -1950,6 +1974,7 @@ class TestRaidenChunkedResharding(CustomTestCase):
         mgr.request_status = {}
         mgr.chunked_transfer = True
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._announce_lock = threading.Lock()
         mgr._reshard_push_lock = threading.Lock()
@@ -2121,6 +2146,7 @@ class TestRaidenChunkedResharding(CustomTestCase):
         mgr.request_status = {}
         mgr.chunked_transfer = True
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._announce_lock = threading.Lock()
         mgr._engine = Mock(transfer_address="10.0.0.2:31000")
@@ -2790,6 +2816,7 @@ class TestDecodeRadixPullRegistration(CustomTestCase):
         mgr._decode = None
         mgr.attn_tp_rank = 0
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._announce_lock = threading.Lock()
         mgr._aborted = {}
         mgr._send_reads = {}
@@ -2827,6 +2854,7 @@ class TestDecodeRadixPullRegistration(CustomTestCase):
         mgr._decode = DecodeState()
         mgr.chunked_transfer = False
         mgr._state_lock = threading.Lock()
+        mgr._drain_lock = threading.Lock()
         mgr._status_lock = threading.Lock()
         mgr._aborted = {}
         mgr._send_reads = {}
@@ -2981,6 +3009,107 @@ class TestDecodeRadixPullRegistration(CustomTestCase):
             f"swa:{self.ROOM}", self.ROOM, "127.0.0.1:31022", self.SWA_BLOCKS[-1:], [2]
         )
         self.assertFalse(mgr.is_recv_done(self.ROOM))
+
+
+class TestDcpDraftHostPoolPartitioning(unittest.TestCase):
+    """TpuDMAHostKVPool partitions sharded vs unsharded DCP draft pools."""
+
+    def _make_pool(self, *, num_pages: int, page_size: int, layers: int):
+        bufs = [
+            torch.zeros((num_pages, page_size, 4), dtype=torch.uint8)
+            for _ in range(layers)
+        ]
+        return SimpleNamespace(
+            size=(num_pages - 1) * page_size,
+            page_size=page_size,
+            store_dtype=torch.uint8,
+            start_layer=0,
+            end_layer=layers,
+            layer_num=layers,
+            page_buffers=lambda: bufs,
+        )
+
+    def _build_host_pool(self, *, draft_pages: int):
+        from unittest.mock import MagicMock, patch
+
+        from sglang_tpu.kv_pool_host import TpuDMAHostKVPool
+
+        dcp = 8
+        device_page = 16
+        widened_page = device_page * dcp
+        target_pages = 33  # 32 usable pages + 1 pad
+        target = self._make_pool(
+            num_pages=target_pages, page_size=device_page, layers=2
+        )
+        draft = self._make_pool(num_pages=draft_pages, page_size=device_page, layers=1)
+        created = []
+
+        def fake_create(io_backend, dev_pool, page_num, *, draft_pools=()):
+            tr = MagicMock()
+            created.append((dev_pool, page_num, tuple(draft_pools), tr))
+            return tr
+
+        with (
+            patch(
+                "sglang_tpu.kv_pool_host.create_tpu_dma_kv_transfer",
+                side_effect=fake_create,
+            ),
+            patch(
+                "sglang_tpu.kv_pool_host.host_memory_preflight",
+                return_value=(0, 10**12),
+            ),
+        ):
+            host = TpuDMAHostKVPool(
+                device_pool=target,
+                host_to_device_ratio=2.0,
+                host_size=0,
+                page_size=widened_page,
+                layout="page_first_fused",
+                pin_memory=False,
+                device="cpu",
+                mtp_draft_device_pools=(draft,),
+            )
+        return host, target, draft, created
+
+    def test_sharded_dcp_draft_shares_target_transfer_and_counts_1x(self):
+        host, target, draft, created = self._build_host_pool(draft_pages=33)
+        self.assertIsNone(host.draft_transfer)
+        self.assertEqual(len(created), 1)
+        dev_pool, page_num, draft_pools, tr = created[0]
+        self.assertIs(dev_pool, target)
+        self.assertEqual(page_num, host.page_num)
+        self.assertEqual(draft_pools, (draft,))
+        # 2 target layers + 1 sharded draft layer (1x, not 8x) = 3 * 16 * 4 / 128
+        # = 192 / 128 = 1 byte per widened token.
+        self.assertEqual(host.size_per_token, (3 * 16 * 4) // 128)
+        dev_idx = torch.arange(20 * 128, 22 * 128)
+        host_idx = torch.arange(5 * 128, 7 * 128)
+        host.backup_from_device_all_layer(target, host_idx, dev_idx, "raiden")
+        tr.backup.assert_called_once_with([20, 21], [5, 6])
+        host.load_all_layer(target, host_idx, dev_idx)
+        tr.load.assert_called_once_with([5, 6], [20, 21])
+
+    def test_unsharded_dcp_draft_uses_separate_transfer_and_counts_dcp_x(self):
+        host, target, draft, created = self._build_host_pool(draft_pages=33 * 8)
+        self.assertIsNotNone(host.draft_transfer)
+        self.assertEqual(len(created), 2)
+        draft_dev, draft_pages, draft_extra, draft_tr = created[0]
+        target_dev, target_pages, target_drafts, target_tr = created[1]
+        self.assertIs(draft_dev, draft)
+        self.assertEqual(draft_pages, host.page_num * 8)
+        self.assertEqual(draft_extra, ())
+        self.assertIs(target_dev, target)
+        self.assertEqual(target_pages, host.page_num)
+        self.assertEqual(target_drafts, ())
+        # 2 target layers + 8x * 1 unsharded draft layer = 10 * 16 * 4 / 128 = 5.
+        self.assertEqual(host.size_per_token, (10 * 16 * 4) // 128)
+        dev_idx = torch.arange(2 * 128, 3 * 128)
+        host_idx = torch.arange(3 * 128, 4 * 128)
+        host.backup_from_device_all_layer(target, host_idx, dev_idx, "raiden")
+        target_tr.backup.assert_called_once_with([2], [3])
+        draft_tr.backup.assert_called_once_with(
+            list(range(16, 24)), list(range(24, 32))
+        )
 
 
 if __name__ == "__main__":

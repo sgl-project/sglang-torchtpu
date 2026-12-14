@@ -108,9 +108,8 @@ class TestFp8MoeFusedRs(CustomTestCase):
 
     def test_rejects_unvalidated_layouts_and_runner_modes(self):
         unsupported = (
-            # The routing collective converts IDs to BF16, which represents
-            # every supported expert index 0..255 exactly.
-            {"num_experts": 257},
+            # The f32 routing collective represents expert IDs exactly up to 2**24.
+            {"num_experts": (1 << 24) + 1},
             {"ep_size": 1, "tp_size": 1, "world_size": 1},
             {"ep_size": 4},
             {"world_size": 16},

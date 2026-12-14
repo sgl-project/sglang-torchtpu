@@ -37,13 +37,17 @@ class StagingAdmission:
         capacity: int,
         swa_capacity: Optional[int] = None,
         state_capacity: Optional[int] = None,
+        draft_capacity: Optional[int] = None,
     ):
         self.capacity = max(1, int(capacity))
         self.swa_capacity = None if swa_capacity is None else max(1, int(swa_capacity))
         self.state_capacity = (
             None if state_capacity is None else max(1, int(state_capacity))
         )
-        self._in_flight: Dict[Any, Tuple[int, int, int]] = {}
+        self.draft_capacity = (
+            None if draft_capacity is None else max(1, int(draft_capacity))
+        )
+        self._in_flight: Dict[Any, Tuple[int, int, int, int]] = {}
         self._waiting: Optional[Any] = None
 
     def __len__(self) -> int:
@@ -58,32 +62,45 @@ class StagingAdmission:
         return self._waiting
 
     def pages(self) -> int:
-        return sum(pages for pages, _, _ in self._in_flight.values())
+        return sum(pages for pages, _, _, _ in self._in_flight.values())
 
     def swa_pages(self) -> int:
-        return sum(swa_pages for _, swa_pages, _ in self._in_flight.values())
+        return sum(swa_pages for _, swa_pages, _, _ in self._in_flight.values())
 
     def state_pages(self) -> int:
-        return sum(state_pages for _, _, state_pages in self._in_flight.values())
+        return sum(state_pages for _, _, state_pages, _ in self._in_flight.values())
+
+    def draft_pages(self) -> int:
+        return sum(draft_pages for _, _, _, draft_pages in self._in_flight.values())
 
     def admit(
-        self, key: Any, pages: int, swa_pages: int = 0, state_pages: int = 0
+        self,
+        key: Any,
+        pages: int,
+        swa_pages: int = 0,
+        state_pages: int = 0,
+        draft_pages: int = 0,
     ) -> bool:
         """Reserves ``pages`` of the pool (``swa_pages`` of the sliding-window
-        pool, ``state_pages`` of the GDN state pool) for ``key``. False means
-        try again later."""
+        pool, ``state_pages`` of the GDN state pool, plus any draft pool) for
+        ``key``. False means try again later."""
         if key in self._in_flight:
             return True
-        pages, swa_pages, state_pages = int(pages), int(swa_pages), int(state_pages)
+        pages = int(pages)
+        swa_pages = int(swa_pages)
+        state_pages = int(state_pages)
+        draft_pages = int(draft_pages)
         if (
             pages > self.capacity
             or _exceeds(swa_pages, self.swa_capacity)
             or _exceeds(state_pages, self.state_capacity)
+            or _exceeds(draft_pages, self.draft_capacity)
         ):
             raise ValueError(
                 f"read {key!r} needs {pages} pages, {swa_pages} sliding-window "
-                f"pages and {state_pages} state rows, more than the pool holds "
-                f"({self.capacity}, {self.swa_capacity} and {self.state_capacity})"
+                f"pages, {state_pages} state rows and {draft_pages} draft pages, "
+                f"more than the pool holds ({self.capacity}, {self.swa_capacity}, "
+                f"{self.state_capacity} and {self.draft_capacity})"
             )
         if self._waiting is not None and self._waiting != key:
             return False
@@ -94,11 +111,15 @@ class StagingAdmission:
                 state_pages > 0
                 and self.state_pages() + state_pages > self.state_capacity
             )
+            or (
+                draft_pages > 0
+                and self.draft_pages() + draft_pages > self.draft_capacity
+            )
         ):
             self._waiting = key
             return False
         self._waiting = None
-        self._in_flight[key] = (pages, swa_pages, state_pages)
+        self._in_flight[key] = (pages, swa_pages, state_pages, draft_pages)
         return True
 
     def release(self, key: Any) -> None:
@@ -117,22 +138,54 @@ def _exceeds(pages: int, capacity: Optional[int]) -> bool:
     return pages > 0 and (capacity is None or pages > capacity)
 
 
+def _buffer_page_bytes(buf: Any) -> int:
+    page_bytes = buf.element_size()
+    for dim in buf.shape[1:]:
+        page_bytes *= int(dim)
+    return page_bytes
+
+
+def has_heterogeneous_page_layouts(kv_caches: Sequence[Any]) -> bool:
+    """Whether ``kv_caches`` mix buffers with different per-page shapes or element sizes.
+
+    ``tpu_sync``'s bounded shared-layer staging (``num_staging_layers <
+    len(kv_caches)``) uses a per-session ``StagingLayerManager`` while striding
+    each shared host buffer by ``host_block_id * layer_block_byte_size(layer)``.
+    Two concurrent sessions sharing the same host buffer on layers with
+    different page byte sizes (or different XLA-tiled physical sizes) overwrite
+    each other even when their ``host_block_id`` ranges are disjoint. Engines
+    with heterogeneous per-page layouts must therefore keep full per-layer host
+    mirrors.
+    """
+    if len(kv_caches) <= 1:
+        return False
+    layouts = set()
+    for buf in kv_caches:
+        shape = getattr(buf, "shape", None)
+        element_size = getattr(buf, "element_size", None)
+        if shape is None or not callable(element_size):
+            return False
+        layouts.add((tuple(int(dim) for dim in shape[1:]), int(element_size())))
+    return len(layouts) > 1
+
+
 def slot_host_bytes(
     kv_caches: List[Any], max_blocks: int, layers: Optional[int] = None
 ) -> int:
     """Host staging bytes one transfer slot reserves.
 
-    Raiden allocates ``max_blocks`` pages of host memory for each of ``layers``
-    host buffers, every layer by default, so a slot costs the widest layer's
-    page times the buffer count times the per-slot block budget.
+    When Raiden allocates fewer host buffers than device layers
+    (``layers < len(kv_caches)``), each shared buffer is sized for the widest
+    layer's page. When every layer has its own host buffer (``layers is None``
+    or ``layers >= len(kv_caches)``), Raiden sizes each host buffer to that
+    layer's own page size.
     """
-    page_bytes = 0
-    for buf in kv_caches:
-        layer_bytes = buf.element_size()
-        for dim in buf.shape[1:]:
-            layer_bytes *= int(dim)
-        page_bytes = max(page_bytes, layer_bytes)
-    return page_bytes * (len(kv_caches) if layers is None else layers) * max_blocks
+    page_sizes = [_buffer_page_bytes(buf) for buf in kv_caches]
+    if not page_sizes:
+        return 0
+    if layers is None or layers >= len(kv_caches):
+        return sum(page_sizes) * max_blocks
+    return max(page_sizes) * layers * max_blocks
 
 
 # SWA and state slots per full-attention slot, for dynamic staging only (fixed

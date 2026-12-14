@@ -19,6 +19,7 @@ from typing import Callable, Optional
 import torch
 
 from sglang.kernels.ops.layernorm.mhc import hc_contract, hc_expand
+from sglang.srt.layers.layer_boundary.facts import ReadFacts, UpdateFacts
 from sglang.srt.layers.layer_boundary.residual import LayerResidualOps
 from sglang.srt.runtime_context import get_parallel
 
@@ -102,9 +103,11 @@ class MHCState:
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
-        self.h_res = self.h_res.tensor_split(size)[rank]
-        self.h_post = self.h_post.tensor_split(size)[rank]
-        return residual.tensor_split(size)[rank]
+        from sglang.srt.layers.dp_attention import attn_tp_rows
+
+        self.h_res = attn_tp_rows(self.h_res, size, rank)
+        self.h_post = attn_tp_rows(self.h_post, size, rank)
+        return attn_tp_rows(residual, size, rank)
 
     def gather_residual_attn_tp(self, residual):
         raise NotImplementedError(
@@ -119,13 +122,32 @@ class MHCState:
             ffn_update=_FfnUpdate(self),
         )
 
+    @staticmethod
+    def facts() -> LayerResidualOps:
+        """What residual_ops() declares (see facts_of): the class constants
+        of its reads and updates, the same for every layer whatever
+        parameters it holds, so the stages of a layer that is not built
+        declare them too."""
+        return LayerResidualOps(
+            attn_readout=ReadFacts.of(_AttnReadout),
+            attn_update=UpdateFacts.of(_AttnUpdate),
+            ffn_readout=ReadFacts.of(_FfnReadout),
+            ffn_update=UpdateFacts.of(_FfnUpdate),
+        )
+
 
 class _AttnReadout:
     """hc_pre and the input norm, from streams that already hold the previous
-    layer's output: an MHC layer takes its input written back."""
+    layer's output: an MHC layer takes its input written back. A
+    ``post_residual_addition`` is not applied."""
+
+    bind = None
 
     is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
 
     def __init__(self, state: MHCState):
         self.state = state
@@ -146,9 +168,14 @@ class _AttnUpdate:
     """hc_post with the coefficients the attention's read produced. It is not a
     plain add, so it runs only once the sum it writes in is complete."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = False
     outlives_layer = False
+    writes_stream = False
+    quantized_sum = False
 
     def __init__(self, state: MHCState):
         self.state = state
@@ -167,8 +194,13 @@ class _FfnReadout:
     """The attention output's hc_post and the FFN input's hc_pre and norm, fused
     in hc_ffn_post_pre when it takes the batch."""
 
+    bind = None
+
     is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
 
     def __init__(self, state: MHCState):
         self.state = state
@@ -192,9 +224,14 @@ class _FfnUpdate:
     layer runs itself; the last layer also contracts the streams into the
     hidden states the layer stack hands on."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = True
     outlives_layer = False
+    writes_stream = False
+    quantized_sum = False
 
     def __init__(self, state: MHCState):
         self.state = state

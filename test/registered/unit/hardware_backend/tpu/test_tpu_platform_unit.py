@@ -3,22 +3,29 @@
 These tests mock torch_tpu so they can run on any machine without TPU hardware.
 """
 
+import argparse
 import builtins
+import logging
 import os
 import sys
 import unittest
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
 import torch.compiler.config as compiler_config
 
-from sglang.srt.arg_groups.overrides import resolving_view
+from sglang.srt.arg_groups.model_override_base import resolving_view
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.arg_groups.parallel_hook import handle_elastic_ep
+from sglang.srt.arg_groups.pd_disaggregation_hook import handle_pd_disaggregation
 from sglang.srt.arg_groups.resolution_hooks import run_hook
 from sglang.srt.arg_groups.serving_hook import handle_other_validations
+from sglang.srt.disaggregation.utils import KVClassType, TransferBackend, get_kv_class
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -26,21 +33,47 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.plugins import oot_classes
+from sglang.srt.plugins.oot_classes import clear_oot_replacements, oot_base_class
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import (
+    LOAD_WEIGHT_SYNC_BYTES,
+    LOAD_WEIGHT_SYNC_TENSORS,
     TpuSRTPlatform,
+    WeightSyncBudget,
     _validate_decode_context_parallel,
 )
 
 # CPU suite: mocks torch_tpu, so it runs on the CPU runners -- never a TPU node.
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@contextmanager
+def _module_entry(name, module):
+    """Bind one sys.modules entry for the block.
+
+    Unlike patch.dict(sys.modules, ...), modules first imported inside the block
+    stay loaded: re-importing a native extension aborts the process, and a fresh
+    plugin import would redefine registered classes.
+    """
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 
 class TestTpuStartupCleanupValidation(CustomTestCase):
@@ -143,13 +176,27 @@ class TestTpuPlatformIdentity(CustomTestCase):
     def test_pin_memory_unavailable(self):
         self.assertFalse(self.platform.is_pin_memory_available())
 
+    def test_async_d2h_stays_non_blocking_without_pinned_memory(self):
+        """With no pinned memory, async_d2h must still enqueue a non-blocking copy;
+        a blocking one stalls the host until all queued device work finishes."""
+        from sglang.srt.utils import device as device_utils
+
+        tensor = MagicMock()
+        tensor.device = torch.device("meta")
+        with patch.object(device_utils, "current_platform", self.platform):
+            host = device_utils.async_d2h(tensor)
+        tensor.to.assert_called_once_with("cpu", non_blocking=True)
+        self.assertIs(host, tensor.to.return_value)
+
     def test_cuda_graph_disabled(self):
-        self.assertFalse(self.platform.support_cuda_graph())
-        self.assertFalse(self.platform.support_piecewise_cuda_graph())
+        self.assertFalse(self.platform.capabilities.graph_capture)
+        self.assertFalse(self.platform.capabilities.piecewise_graph)
 
     def test_decode_context_parallel_shards_every_kv_pool(self):
         self.assertTrue(self.platform.supports_decode_context_parallel())
         self.assertTrue(self.platform.dcp_shards_every_kv_pool())
+        self.assertFalse(self.platform.runs_mla_dcp_in_model())
+        self.assertTrue(self.platform.dcp_draft_pool_uses_token_pages())
 
     def test_dispatch_key(self):
         self.assertEqual(self.platform.get_dispatch_key_name(), "tpu")
@@ -169,6 +216,12 @@ class TestTpuPlatformIdentity(CustomTestCase):
 class TestTpuPlatformInitialization(CustomTestCase):
     def setUp(self):
         self.platform = TpuSRTPlatform()
+        # init_backend registers class replacements process-wide; each test runs on
+        # an empty registry and puts back what was registered before.
+        for registry in (oot_classes._OOT_REPLACEMENTS, oot_classes._OOT_BASES):
+            patcher = patch.dict(registry, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_rejects_backend_initialization_without_worker_world_size(self):
         with (
@@ -197,7 +250,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 {"WORLD_SIZE": "16", "LIBTPU_INIT_ARGS": "--xla_user=1"},
                 clear=False,
             ),
-            patch.dict(sys.modules, {"torch_tpu": fake_torch_tpu}),
+            _module_entry("torch_tpu", fake_torch_tpu),
             compiler_config.patch(cache_key_tag=""),
             patch(
                 "sglang_tpu.patches._prepare_tpu_env",
@@ -222,6 +275,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 side_effect=lambda: calls.append(("traced_rank", None)),
             ),
             patch("sglang_tpu.tpu_platform._register_models"),
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 
@@ -241,15 +295,9 @@ class TestTpuPlatformInitialization(CustomTestCase):
             ],
         )
 
-    def test_reentry_during_model_registration_registers_once(self):
-        """init_backend re-entered while registering models (model_runner's OOT import
-        hook does this) must not register the TPU models a second time."""
-        session = MagicMock()
-        self.platform._dp_replica_session = session
-
-        def register():
-            self.platform.init_backend()
-
+    def _init_backend_steps(self, platform):
+        """Run the real init_backend with native setup stubbed; return the registrations."""
+        steps = []
         with (
             patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
             patch.dict(sys.modules, {"torch_tpu": ModuleType("torch_tpu")}),
@@ -262,8 +310,54 @@ class TestTpuPlatformInitialization(CustomTestCase):
             patch("sglang_tpu.tpu_platform.traced_rank._load"),
             patch(
                 "sglang_tpu.tpu_platform._register_models",
+                side_effect=lambda: steps.append("models"),
+            ),
+            patch(
+                "sglang_tpu.quantization.moe.register_moe_quantization_methods",
+                side_effect=lambda: steps.append("moe_methods"),
+            ),
+        ):
+            platform.init_backend()
+        return steps
+
+    def test_both_identities_register_the_tpu_moe_methods(self):
+        """Without the registration TPU builds the core MoE methods, which lost their TPU path."""
+        from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
+
+        # After the model registry has imported the core models (their subclasses).
+        expected = ["models", "moe_methods"]
+        self.assertEqual(self._init_backend_steps(TpuSRTPlatform()), expected)
+        with patch.dict(os.environ, {_WORKER_BOOTSTRAP_MARKER: "dp1_dprank0_tp1"}):
+            self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), expected)
+        # Outside the worker bootstrap the OOT identity defers the whole init.
+        with patch.dict(os.environ):
+            os.environ.pop(_WORKER_BOOTSTRAP_MARKER, None)
+            self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), [])
+
+    def test_reentry_during_model_registration_registers_once(self):
+        """init_backend re-entered while registering models (model_runner's OOT import
+        hook does this) must not register the TPU models a second time."""
+        session = MagicMock()
+        self.platform._dp_replica_session = session
+
+        def register():
+            self.platform.init_backend()
+
+        with (
+            patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
+            _module_entry("torch_tpu", ModuleType("torch_tpu")),
+            patch("sglang_tpu.patches._prepare_tpu_env"),
+            patch(
+                "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
+            ),
+            patch("sglang_tpu.patches.apply_tpu_patches"),
+            patch("sglang_tpu.tpu_platform.rank_slice._load"),
+            patch("sglang_tpu.tpu_platform.traced_rank._load"),
+            patch(
+                "sglang_tpu.tpu_platform._register_models",
                 side_effect=register,
             ) as register_models,
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 
@@ -274,6 +368,40 @@ class TestTpuPlatformInitialization(CustomTestCase):
             None, None, None
         )
         self.assertIsNone(self.platform._dp_replica_session)
+
+    def test_both_identities_register_the_dense_fp8_replacements(self):
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        )
+        with patch.dict(os.environ, clear=False):
+            os.environ.pop(_WORKER_BOOTSTRAP_MARKER, None)
+            # model_runner's import-time call under tpu_oot defers to the worker.
+            TpuOOTPlatform().init_backend()
+        self.assertIs(type(Fp8LinearMethod(config)), Fp8LinearMethod)
+
+        for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+            with self.subTest(platform=type(platform).__name__):
+                clear_oot_replacements()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"WORLD_SIZE": "1", _WORKER_BOOTSTRAP_MARKER: "0"},
+                        clear=False,
+                    ),
+                    _module_entry("torch_tpu", ModuleType("torch_tpu")),
+                    patch("sglang_tpu.patches._prepare_tpu_env"),
+                    patch(
+                        "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
+                    ),
+                    patch("sglang_tpu.patches.apply_tpu_patches"),
+                    patch("sglang_tpu.tpu_platform.rank_slice._load"),
+                    patch("sglang_tpu.tpu_platform.traced_rank._load"),
+                    patch("sglang_tpu.tpu_platform._register_models"),
+                ):
+                    platform.init_backend()
+                method = Fp8LinearMethod(config)
+                self.assertEqual(type(method).__name__, "TpuDenseFp8LinearMethod")
+                self.assertIs(oot_base_class(type(method)), Fp8LinearMethod)
 
     def test_replicas_reject_a_shared_trainer_slice_before_native_setup(self):
         self.platform._dp_replica_session = ReplicaSession(1, 2, 4, 2, device=4)
@@ -293,6 +421,62 @@ class TestTpuPlatformInitialization(CustomTestCase):
             self.assertEqual(os.environ["WORLD_SIZE"], "4")
         enter_slice.assert_not_called()
         prepare.assert_not_called()
+
+    def test_registers_every_pallas_attention_backend_choice(self):
+        """Core does not register the pallas_tpu_* backends; a CLI choice the
+        plugin forgets to register, or maps to the wrong class, fails only when
+        a worker builds it."""
+        from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
+        from sglang.srt.layers.attention.attention_registry import (
+            ATTENTION_BACKENDS,
+        )
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        # Stand-in modules: the real backends import jax, which the CPU gate lacks.
+        backend_classes = {
+            "pallas_tpu_flash": ("attention_pallas", "TpuPallasAttnBackend"),
+            "pallas_tpu_rpa_v3": (
+                "attention_pallas_rpa_v3",
+                "TpuPallasRpaV3AttnBackend",
+            ),
+            "pallas_tpu_rpa_batched": (
+                "attention_pallas_rpa_batched",
+                "TpuPallasRpaBatchedAttnBackend",
+            ),
+            "pallas_tpu_mla": ("attention_pallas_mla", "TpuPallasMlaAttnBackend"),
+            "pallas_tpu_mla_sparse": (
+                "attention_pallas_mla_sparse",
+                "TpuPallasSparseMlaAttnBackend",
+            ),
+        }
+        modules, expected = {}, {}
+        for name, (module_name, class_name) in backend_classes.items():
+            module = ModuleType(f"sglang_tpu.{module_name}")
+            backend_cls = type(class_name, (), {"__init__": lambda self, runner: None})
+            setattr(module, class_name, backend_cls)
+            modules[module.__name__] = module
+            expected[name] = backend_cls
+        pallas_choices = {
+            name for name in ATTENTION_BACKEND_CHOICES if name.startswith("pallas_tpu_")
+        }
+        self.assertEqual(pallas_choices, expected.keys())
+        with patch.dict(ATTENTION_BACKENDS), patch.dict(sys.modules, modules):
+            _register_attention_backends()
+            for name, backend_cls in expected.items():
+                with self.subTest(backend=name):
+                    self.assertIs(type(ATTENTION_BACKENDS[name]("runner")), backend_cls)
+
+    def test_default_vision_attention_backend_is_registered(self):
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention.vision import VisionTpuAttention
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with patch.dict(QKV_BACKEND_IMPL):
+            _register_attention_backends()
+            self.assertIs(
+                QKV_BACKEND_IMPL[self.platform.get_default_vision_attention_backend()],
+                VisionTpuAttention,
+            )
 
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
@@ -449,14 +633,20 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
 
         return resolution_result(args, field)
 
-    def test_rejects_optimistic_prefill_on_raiden_pd(self):
-        """Optimistic prefill on raiden parks KV for requests the decode has
+    def test_rejects_optimistic_prefill_on_tpu_sync_pd(self):
+        """Optimistic prefill on tpu-sync parks KV for requests the decode has
         no pages for, and deadlocked the PD pools under burst load."""
-        for mode in ("prefill", "decode"):
-            with self.subTest(mode=mode):
+        for mode, backend in (
+            ("prefill", "tpu-sync"),
+            ("decode", "tpu-sync"),
+            ("prefill", "raiden"),
+            ("decode", "raiden"),
+            ("prefill", "mooncake"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
                 args = self._args(
                     disaggregation_mode=mode,
-                    disaggregation_transfer_backend="raiden",
+                    disaggregation_transfer_backend=backend,
                     optimistic_prefill_attempts=1,
                 )
                 with self.assertRaisesRegex(
@@ -484,23 +674,255 @@ class TestTpuPlatformServerDefaults(CustomTestCase):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
 
-    def test_optimistic_prefill_allowed_outside_raiden_pd(self):
+    def test_optimistic_prefill_allowed_outside_tpu_sync_pd(self):
         for overrides in (
-            dict(disaggregation_mode="prefill", optimistic_prefill_attempts=1),
+            dict(
+                disaggregation_mode="decode",
+                disaggregation_transfer_backend="fake",
+                optimistic_prefill_attempts=1,
+            ),
             dict(
                 disaggregation_mode="prefill",
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=0,
                 max_queued_requests=None,
                 enable_priority_scheduling=False,
             ),
             dict(
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 optimistic_prefill_attempts=1,
             ),
         ):
             with self.subTest(**overrides):
                 self._apply(self._args(**overrides))
+
+    def test_tpu_sync_transfer_backend_is_silent(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu-sync",
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_deprecated_raiden_and_default_mooncake_warn_and_resolve_to_tpu_sync(self):
+        for mode, backend, expected_warning in (
+            ("prefill", "raiden", "deprecated"),
+            ("null", "raiden", "deprecated"),
+            ("prefill", "mooncake", "defaulting to 'tpu-sync'"),
+            ("decode", "mooncake", "defaulting to 'tpu-sync'"),
+        ):
+            with self.subTest(mode=mode, backend=backend):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ) as logs:
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+                joined = "\n".join(logs.output)
+                self.assertIn(expected_warning, joined)
+                self.assertIn("tpu-sync", joined)
+
+    def test_retired_tpu_transfer_backend_is_rejected(self):
+        for mode in ("prefill", "decode", "null"):
+            with self.subTest(mode=mode):
+                args = self._args(
+                    disaggregation_mode=mode,
+                    disaggregation_transfer_backend="tpu",
+                )
+                with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+                    self._apply(args)
+
+    def test_custom_transfer_backend_is_preserved(self):
+        for backend in ("custom_kv_backend", "nixl"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with self.assertNoLogs(
+                    "sglang_tpu.tpu_platform", level=logging.WARNING
+                ):
+                    self._apply(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), backend
+                )
+
+    def test_oot_platform_matches_tpu_sync_transfer_backend_resolution(self):
+        from sglang_tpu.platform import TpuOOTPlatform
+
+        platform = TpuOOTPlatform()
+        for backend in ("tpu-sync", "raiden", "mooncake"):
+            with self.subTest(backend=backend):
+                args = self._args(
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                with patch("sglang_tpu.patches._prepare_tpu_env"):
+                    platform.apply_server_args_defaults(args)
+                self.assertEqual(
+                    self._resolved(args, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_colocated_default_mooncake_does_not_warn_or_override(self):
+        args = self._args(
+            disaggregation_mode="null",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            self._apply(args)
+        self.assertEqual(
+            self._resolved(args, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_fake_backend_on_tpu_warns_once_and_stays_fake(self):
+        from sglang.srt.arg_groups.overrides import record_foreign_defaults
+
+        sa = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="fake",
+            cuda_graph_config=default_cuda_graph_config(),
+        )
+        with (
+            patch("sglang_tpu.patches._prepare_tpu_env"),
+            self.assertLogs("sglang_tpu.tpu_platform", level=logging.WARNING) as logs,
+        ):
+            run_hook(handle_pd_disaggregation, sa)
+            record_foreign_defaults(
+                sa, "platform:tpu", TpuSRTPlatform().apply_server_args_defaults
+            )
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "fake"
+        )
+        fake_warnings = [m for m in logs.output if "'fake'" in m]
+        self.assertEqual(len(fake_warnings), 1)
+
+    def test_pd_disaggregation_hook_resolves_tpu_backend_before_core_checks(self):
+        for backend, expect_warning in (
+            ("tpu-sync", False),
+            ("raiden", True),
+            ("mooncake", True),
+        ):
+            with self.subTest(backend=backend):
+                sa = ServerArgs(
+                    model_path="dummy",
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_transfer_backend=backend,
+                )
+                if expect_warning:
+                    with self.assertLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ) as logs:
+                        run_hook(handle_pd_disaggregation, sa)
+                    self.assertIn("tpu-sync", "\n".join(logs.output))
+                else:
+                    with self.assertNoLogs(
+                        "sglang_tpu.tpu_platform", level=logging.WARNING
+                    ):
+                        run_hook(handle_pd_disaggregation, sa)
+                self.assertEqual(
+                    resolution_result(sa, "disaggregation_transfer_backend"), "tpu-sync"
+                )
+
+    def test_pd_disaggregation_hook_preserves_custom_backend_and_rejects_tpu(self):
+        sa_custom = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="custom_kv_backend",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa_custom)
+        self.assertEqual(
+            resolution_result(sa_custom, "disaggregation_transfer_backend"),
+            "custom_kv_backend",
+        )
+
+        sa_tpu = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="tpu",
+        )
+        with self.assertRaisesRegex(ValueError, "retired.*tpu-sync"):
+            run_hook(handle_pd_disaggregation, sa_tpu)
+
+    def test_pd_disaggregation_hook_leaves_non_tpu_untouched(self):
+        sa = ServerArgs(
+            model_path="dummy",
+            device="cuda",
+            disaggregation_mode="decode",
+            disaggregation_transfer_backend="mooncake",
+        )
+        with self.assertNoLogs("sglang_tpu.tpu_platform", level=logging.WARNING):
+            run_hook(handle_pd_disaggregation, sa)
+        self.assertEqual(
+            resolution_result(sa, "disaggregation_transfer_backend"), "mooncake"
+        )
+
+    def test_cli_accepts_tpu_sync_and_raiden_and_rejects_tpu(self):
+        from sglang_tpu.disaggregation.raiden import (
+            RaidenKVBootstrapServer,
+            RaidenKVManager,
+            RaidenKVReceiver,
+            RaidenKVSender,
+        )
+
+        parser = argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        for backend in ("tpu-sync", "raiden"):
+            with self.subTest(backend=backend):
+                parsed = parser.parse_args(
+                    [
+                        "--model-path",
+                        "dummy",
+                        "--disaggregation-transfer-backend",
+                        backend,
+                    ]
+                )
+                self.assertEqual(parsed.disaggregation_transfer_backend, backend)
+                self.assertIs(TransferBackend(backend), TransferBackend.TPU_SYNC)
+
+        with self.assertRaises(SystemExit):
+            parser.parse_args(
+                ["--model-path", "dummy", "--disaggregation-transfer-backend", "tpu"]
+            )
+        with self.assertRaises(ValueError):
+            TransferBackend("tpu")
+
+        self.assertFalse(hasattr(TransferBackend, "TPU"))
+        self.assertIs(TransferBackend.RAIDEN, TransferBackend.TPU_SYNC)
+        self.assertEqual(TransferBackend.TPU_SYNC.value, "tpu-sync")
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.MANAGER),
+            RaidenKVManager,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.SENDER),
+            RaidenKVSender,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.RECEIVER),
+            RaidenKVReceiver,
+        )
+        self.assertIs(
+            get_kv_class(TransferBackend.TPU_SYNC, KVClassType.BOOTSTRAP_SERVER),
+            RaidenKVBootstrapServer,
+        )
 
     def test_rejects_kv_checksum(self):
         """The KV checksum is CUDA-only. On TPU the prefill passed its health
@@ -749,7 +1171,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
         args = self._args(**fields)
         hf_config = SimpleNamespace(architectures=list(architectures))
         with patch(
-            "sglang.srt.utils.hf_transformers.config.get_config",
+            "sglang.srt.hf_transformers.config.get_config",
             return_value=hf_config,
         ):
             self._apply(args)
@@ -757,7 +1179,8 @@ class TestPrefillContextParallelValidation(CustomTestCase):
 
     def test_resolves_the_cp_backend_and_turns_off_sparse_core_gathers(self):
         """On the current libtpu the context-parallel forward returns wrong tokens
-        or halts with SparseCore gathers; a user's own libtpu flag value stays."""
+        or halts with the XLA SparseCore offloads; a user's own libtpu flag value
+        stays. The fused MoE's SparseCore gather stays on."""
         user_flag = "--xla_tpu_offload_gather_to_sparsecore=true"
         env = {
             "SGLANG_TPU_REQ_TO_TOKEN_ON_HOST": "0",
@@ -771,7 +1194,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             )
             self.assertEqual(self._resolved(args, "sampling_backend"), "pytorch")
             self.assertTrue(envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get())
-            self.assertFalse(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
+            self.assertTrue(tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get())
             libtpu_args = os.environ["LIBTPU_INIT_ARGS"].split()
         self.assertIn(user_flag, libtpu_args)
         self.assertNotIn("--xla_tpu_offload_gather_to_sparsecore=false", libtpu_args)
@@ -814,7 +1237,7 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             ),
             (dict(speculative_algorithm="EAGLE3"), {}, "speculative decoding"),
             (dict(attn_dp_size=8), {}, "DP attention"),
-            (dict(moe_dp_size=1), {}, "requires --moe-dp-size 8"),
+            (dict(moe_dp_size=2, ep_size=4), {}, "requires --moe-dp-size 8"),
             (dict(enable_torch_compile=False), {}, "requires --enable-torch-compile"),
             (dict(tpu_compile_tracer="direct"), {}, "requires --tpu-compile-tracer"),
             (dict(sampling_backend="tpu"), {}, "requires --sampling-backend pytorch"),
@@ -829,6 +1252,10 @@ class TestPrefillContextParallelValidation(CustomTestCase):
                 with self.assertRaisesRegex(NotImplementedError, message):
                     self._apply_cp(**overrides)
 
+    def test_moe_dp_one_is_admitted(self):
+        """--moe-dp-size 1 shards the experts over all ranks."""
+        self._apply_cp(attn_cp_size=4, moe_dp_size=1, ep_size=8)
+
     def test_gpt_oss_bf16_kv_runs_at_cp_two(self):
         """The bf16 refusal covers only the CP sizes that fail."""
         self._apply_cp(
@@ -838,6 +1265,166 @@ class TestPrefillContextParallelValidation(CustomTestCase):
             attn_cp_size=2,
             moe_dp_size=2,
         )
+
+
+class TestPrefillContextParallelRingValidation(CustomTestCase):
+    """SGLANG_TPU_PCP_MODE=ring: prefill CP over a page-striped KV cache, with
+    decode on the DCP path over the attention-CP group (--dcp-size ==
+    --attn-cp-size, any attention TP)."""
+
+    _args = TestTpuPlatformServerDefaults._args
+    _apply = TestTpuPlatformServerDefaults._apply
+    _resolved = TestTpuPlatformServerDefaults._resolved
+
+    def _apply_ring(
+        self,
+        architectures=("Qwen3MoeForCausalLM",),
+        env=None,
+        apply=None,
+        **overrides,
+    ):
+        fields = dict(
+            tp_size=8,
+            attn_cp_size=8,
+            enable_prefill_cp=True,
+            cp_strategy="zigzag",
+            moe_dp_size=8,
+            enable_torch_compile=True,
+            tpu_compile_tracer="dynamo",
+            model_path="model",
+            trust_remote_code=False,
+            revision=None,
+            dcp_comm_backend="ag_rs",
+            dcp_replicate_q_proj=False,
+            chunked_prefill_size=None,
+            enable_mixed_chunk=False,
+            nnodes=1,
+        )
+        fields.update(overrides)
+        args = self._args(**fields)
+        hf_config = SimpleNamespace(architectures=list(architectures))
+        environment = {"SGLANG_TPU_PCP_MODE": "ring", "LIBTPU_INIT_ARGS": ""}
+        environment.update(env or {})
+        with (
+            patch.dict(os.environ, environment),
+            patch(
+                "sglang.srt.hf_transformers.config.get_config",
+                return_value=hf_config,
+            ),
+        ):
+            (apply or self._apply)(args)
+        return args
+
+    def test_sets_dcp_size_and_keeps_the_fp8_kv_default(self):
+        """The KV cache is striped like DCP's, so an unset --dcp-size becomes
+        the CP size; unlike plain DCP the pool keeps the fp8 default, because
+        the chunk K/V are gathered in bf16 and quantized afterwards."""
+        args = self._apply_ring()
+        self.assertEqual(self._resolved(args, "dcp_size"), 8)
+        self.assertEqual(
+            self._resolved(args, "attention_backend"), "pallas_tpu_rpa_batched"
+        )
+        self.assertEqual(self._resolved(args, "kv_cache_dtype"), "fp8_e4m3")
+        self.assertEqual(self._resolved(args, "sampling_backend"), "pytorch")
+
+    def test_accepts_an_explicit_matching_dcp_size_and_smaller_groups(self):
+        self.assertEqual(self._resolved(self._apply_ring(dcp_size=8), "dcp_size"), 8)
+        for cp in (2, 4):
+            with self.subTest(cp=cp):
+                args = self._apply_ring(tp_size=cp, attn_cp_size=cp, moe_dp_size=cp)
+                self.assertEqual(self._resolved(args, "dcp_size"), cp)
+
+    def test_gather_mode_is_untouched_and_still_refuses_dcp(self):
+        """Without the env the same flags are today's all-gather PCP: no DCP,
+        and DCP together with prefill CP stays refused."""
+        for mode in ({}, {"SGLANG_TPU_PCP_MODE": "gather"}):
+            with self.subTest(mode=mode):
+                env = {"SGLANG_TPU_PCP_MODE": "gather", **mode}
+                args = self._apply_ring(env=env)
+                self.assertEqual(self._resolved(args, "dcp_size"), 1)
+                with self.assertRaisesRegex(ValueError, "except as ring-mode"):
+                    self._apply_ring(env=env, dcp_size=8)
+
+    def test_rejections_name_the_missing_piece(self):
+        cases = [
+            (
+                dict(architectures=("GptOssForCausalLM",)),
+                {},
+                "no attention sink and no sliding window",
+            ),
+            (
+                dict(tp_size=6, attn_cp_size=6, moe_dp_size=6),
+                {},
+                "power-of-two --attn-cp-size",
+            ),
+            (dict(nnodes=2), {}, "runs on one host"),
+            (dict(enable_mixed_chunk=True), {}, "--enable-mixed-chunk"),
+            (dict(dcp_size=4), {}, "requires --dcp-size 8"),
+            (dict(dcp_replicate_q_proj=True), {}, "--dcp-replicate-q-proj"),
+            (
+                {},
+                {"SGLANG_TPU_USE_SEQ_ALONG_LANE_KV": "1"},
+                "token-major fused layout",
+            ),
+            (dict(speculative_algorithm="EAGLE3"), {}, "speculative decoding"),
+            (dict(attn_dp_size=8), {}, "DP attention"),
+        ]
+        for overrides, env, message in cases:
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(NotImplementedError, message):
+                    self._apply_ring(env=env, **overrides)
+        # The DCP gate, which ring mode passes through, refuses these.
+        for overrides, message in (
+            (dict(enable_hierarchical_cache=True), "--enable-hierarchical-cache"),
+            (dict(disaggregation_mode="prefill"), "--disaggregation-mode"),
+        ):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(ValueError, message):
+                    self._apply_ring(**overrides)
+
+    def test_ring_without_prefill_cp_is_refused(self):
+        with self.assertRaisesRegex(NotImplementedError, "needs prefill context"):
+            self._apply_ring(attn_cp_size=1, moe_dp_size=1, enable_prefill_cp=False)
+
+    def test_attention_tp_above_one_is_admitted(self):
+        """PCP4 x TP2: the stripe and decode-merge group is the attention-CP
+        group, so --dcp-size resolves to the CP size, not the TP size."""
+        args = self._apply_ring(tp_size=8, attn_cp_size=4, moe_dp_size=4)
+        self.assertEqual(self._resolved(args, "dcp_size"), 4)
+        self.assertEqual(self._resolved(args, "kv_cache_dtype"), "fp8_e4m3")
+        with self.assertRaisesRegex(NotImplementedError, "requires --dcp-size 4"):
+            self._apply_ring(tp_size=8, attn_cp_size=4, moe_dp_size=4, dcp_size=8)
+
+    def test_inherits_the_dcp_chunk_rule(self):
+        """Chunks are cut at logical pages of page_size * cp tokens."""
+        with self.assertRaisesRegex(ValueError, "--chunked-prefill-size"):
+            self._apply_ring(page_size=256, chunked_prefill_size=1024)
+        self._apply_ring(page_size=256, chunked_prefill_size=2048)
+
+    def test_dcp_validation_admits_only_the_ring_topology(self):
+        """The DCP gate lets prefill CP through in ring mode (dcp == cp); a ring
+        config without that topology is refused earlier on the real path."""
+
+        def dcp_args(**overrides):
+            fields = dict(tp_size=8, dcp_size=8, attn_cp_size=8, enable_prefill_cp=True)
+            fields.update(overrides)
+            return TestTpuPlatformDecodeContextParallel._args(None, **fields)
+
+        env = {"SGLANG_TPU_REQ_TO_TOKEN_ON_HOST": "1", "SGLANG_TPU_PCP_MODE": "ring"}
+        with patch.dict(os.environ, env):
+            _validate_decode_context_parallel(dcp_args())
+            _validate_decode_context_parallel(dcp_args(dcp_size=4, attn_cp_size=4))
+        for overrides, message in (
+            (dict(dcp_size=4), "requires --dcp-size 8"),
+            (dict(attn_cp_size=4, moe_dp_size=4, dcp_size=8), "requires --dcp-size 4"),
+            (dict(enable_prefill_cp=False), "requires --enable-prefill-cp"),
+        ):
+            with self.subTest(overrides=overrides):
+                with self.assertRaisesRegex(NotImplementedError, message):
+                    self._apply_ring(**overrides)
+        with patch.dict(os.environ, {**env, "SGLANG_TPU_PCP_MODE": "gather"}):
+            with self.assertRaisesRegex(ValueError, "ring-mode"):
+                _validate_decode_context_parallel(dcp_args())
 
 
 class TestDsaValidation(CustomTestCase):
@@ -871,7 +1458,7 @@ class TestDsaValidation(CustomTestCase):
             **config_fields,
         )
         with patch(
-            "sglang.srt.utils.hf_transformers.config.get_config",
+            "sglang.srt.hf_transformers.config.get_config",
             return_value=hf_config,
         ):
             self._apply(args)
@@ -890,15 +1477,13 @@ class TestDsaValidation(CustomTestCase):
                         attention_backend="pallas_tpu_mla_sparse", **{field: 4}
                     )
 
-    def test_dsa_needs_the_dynamo_tracer(self):
-        """The direct tracer reads the KV cache through the pool's get_state,
-        which the split MLA pool does not implement. The launch must say so
-        instead of failing at the first compile."""
-        with self.assertRaisesRegex(ValueError, "tpu-compile-tracer dynamo"):
-            self._apply_dsa(
-                attention_backend="pallas_tpu_mla_sparse",
-                tpu_compile_tracer="direct",
-            )
+    def test_dsa_accepts_the_direct_tracer(self):
+        """TpuSplitMLATokenToKVPool implements get_state/set_state, so DSA runs
+        under both the dynamo and direct compile tracers."""
+        self._apply_dsa(
+            attention_backend="pallas_tpu_mla_sparse",
+            tpu_compile_tracer="direct",
+        )
 
     def test_mtp_index_share_runs_only_on_the_chain_worker(self):
         """Only the experimental chain worker reuses the MTP draft's DSA top-k
@@ -1008,11 +1593,49 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
         )
 
     def test_refuses_another_attention_backend(self):
-        for backend in ("pallas_tpu_rpa_v3", "pallas_tpu_flash", "torch_native"):
+        for backend in (
+            "pallas_tpu_rpa_v3",
+            "pallas_tpu_flash",
+            "torch_native",
+            "pallas_tpu_mla",
+        ):
             with self.subTest(backend=backend):
                 self._assert_refused(
                     "(?i)attention[-_ ]backend", attention_backend=backend
                 )
+
+    def test_sparse_mla_admits_only_what_its_dcp_path_implements(self):
+        """The sparse MLA DCP path stripes the latent cache and gathers the query
+        heads itself; a feature that reads the unsharded cache or the heads
+        differently must stop the launch instead of attending the wrong keys."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
+        )
+        self._validate(self._args(**sparse))
+        self._validate(self._args(**sparse, dcp_replicate_q_proj=True))
+        self._assert_refused(
+            "(?i)kv[-_ ]cache[-_ ]dtype", **{**sparse, "kv_cache_dtype": "bfloat16"}
+        )
+        self._assert_refused("(?i)mixed[-_ ]chunk", **sparse, enable_mixed_chunk=True)
+        for flag in (
+            "SGLANG_TPU_GLM_FLASH_MEGAKERNEL",
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT",
+        ):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, flag):
+                self._validate(self._args(**sparse), env={flag: "1"})
+
+    def test_sharded_dsa_index_validation(self):
+        """SGLANG_TPU_DCP_SHARDED_INDEX admits both plain and pooled (kpool)
+        indexers including SGLANG_TPU_DSA_KPOOL_RAW_RING."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse", kv_cache_dtype="fp8_e4m3"
+        )
+        on = {"SGLANG_TPU_DCP_SHARDED_INDEX": "1"}
+        self._validate(self._args(**sparse), env=on)
+        self._validate(
+            self._args(**sparse, chunked_prefill_size=4096),
+            env={**on, "SGLANG_TPU_DSA_KPOOL_RAW_RING": "1"},
+        )
 
     def test_refuses_a_tp_size_the_dcp_group_does_not_divide(self):
         self._assert_refused(
@@ -1024,6 +1647,37 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
 
     def test_refuses_speculative_decoding(self):
         self._assert_refused("(?i)specul", speculative_algorithm="EAGLE3")
+
+    def test_dflash_runs_under_sparse_mla_dcp_only_when_opted_in(self):
+        """SGLANG_TPU_DCP_SPEC_VERIFY admits DFLASH on the sparse MLA backend,
+        whose DCP forward runs target verify. Batched RPA has no DCP verify,
+        other algorithms draft over a pool the draft backend does not model,
+        and the core spec worker is not the one validated here."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse",
+            kv_cache_dtype="fp8_e4m3",
+            speculative_algorithm="DFLASH",
+        )
+        opt_in = {"SGLANG_TPU_DCP_SPEC_VERIFY": "1"}
+        with tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            self._validate(self._args(**sparse), env=opt_in)
+            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SPEC_VERIFY"):
+                self._validate(self._args(**sparse))
+            for overrides in (
+                dict(attention_backend="pallas_tpu_rpa_batched"),
+                dict(speculative_algorithm="EAGLE3"),
+            ):
+                with (
+                    self.subTest(**overrides),
+                    self.assertRaisesRegex(ValueError, "(?i)specul"),
+                ):
+                    self._validate(self._args(**{**sparse, **overrides}), env=opt_in)
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            self.assertRaisesRegex(ValueError, "experimental spec worker"),
+        ):
+            self._validate(self._args(**sparse), env=opt_in)
 
     def test_accepts_a_bf16_or_fp8_kv_cache_and_refuses_the_rest(self):
         # The batched kernel dequantizes an fp8 cache on read under DCP as it
@@ -1063,8 +1717,17 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
     def test_refuses_eager_mode(self):
         self._assert_refused("(?i)torch[-_ ]compile", enable_torch_compile=False)
 
-    def test_refuses_the_direct_tracer(self):
-        self._assert_refused("(?i)tracer", tpu_compile_tracer="direct")
+    def test_direct_tracer_admitted_only_for_sparse_mla(self):
+        self._assert_refused(
+            "(?i)tpu[-_ ]compile[-_ ]tracer", tpu_compile_tracer="direct"
+        )
+        self._validate(
+            self._args(
+                attention_backend="pallas_tpu_mla_sparse",
+                kv_cache_dtype="fp8_e4m3",
+                tpu_compile_tracer="direct",
+            )
+        )
 
     def test_refuses_a_device_resident_req_to_token(self):
         with self.assertRaisesRegex(ValueError, "SGLANG_TPU_REQ_TO_TOKEN_ON_HOST"):
@@ -1182,8 +1845,89 @@ class TestTpuPlatformFactoryMethods(CustomTestCase):
         self.assertEqual(cls.__name__, "TpuFusedMHATokenToKVPool")
 
     def test_dsa_pool_is_the_split_pool(self):
-        cls = self.platform.get_dsa_kv_pool_cls()
-        self.assertEqual(cls.__name__, "TpuSplitMLATokenToKVPool")
+        """Under DCP with sharded index (default), index_dcp_size is 1; when
+        replicated (SGLANG_TPU_DCP_SHARDED_INDEX=0), the index-key buffers span
+        dcp slots per latent slot."""
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
+
+        cases = ((1, TpuSplitMLATokenToKVPool), (8, TpuDcpSplitMLATokenToKVPool))
+        for dcp, want in cases:
+            with self.subTest(dcp=dcp), published_topology(tp_size=8, dcp_size=dcp):
+                cls = self.platform.get_dsa_kv_pool_cls()
+                self.assertIs(cls, want)
+                self.assertEqual(cls.index_dcp_size(), 1)
+                with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False):
+                    self.assertEqual(cls.index_dcp_size(), dcp)
+
+    def test_sharded_dcp_index_counts_index_bytes_once(self):
+        """SGLANG_TPU_DCP_SHARDED_INDEX stripes the index keys with the
+        latents: a local token's index record is counted once, not dcp times
+        (Kimi-K3.1 at DCP8: 512 + 128 + 256 bytes per layer, not 640 + 8 * 256)."""
+        from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+
+        def per_layer_bytes(cls):
+            return cls.bytes_per_token(
+                index_head_dim=128,
+                index_key_layers=[True],
+                index_kpool=1,
+                index_dcp=cls.index_dcp_size(),
+            )
+
+        with published_topology(tp_size=8, dcp_size=8):
+            cls = self.platform.get_dsa_kv_pool_cls()
+            self.assertIs(cls, TpuDcpSplitMLATokenToKVPool)
+            with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False):
+                self.assertEqual(cls.index_dcp_size(), 8)
+                self.assertEqual(per_layer_bytes(cls), 640 + 8 * 256)
+            with tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True):
+                self.assertEqual(cls.index_dcp_size(), 1)
+                self.assertEqual(per_layer_bytes(cls), 640 + 256)
+
+    def test_hybrid_linear_dsa_leaf_is_the_split_pool(self):
+        # get_kv_pool_cls(kind="dsa") is None on TPU; the hybrid-linear leaf
+        # must still build the split pool with its index_key_layers.
+        from sglang.srt.mem_cache import memory_pool
+
+        class _Stop(Exception):
+            pass
+
+        built = {}
+
+        class _SplitPool:
+            def __init__(self, **kwargs):
+                built.update(kwargs)
+                raise _Stop
+
+        platform = SimpleNamespace(
+            is_out_of_tree=lambda: False,
+            is_tpu=lambda: True,
+            get_kv_pool_cls=lambda *, kind: None,
+            get_dsa_kv_pool_cls=lambda: _SplitPool,
+        )
+        with patch.object(memory_pool, "current_platform", platform):
+            with self.assertRaises(_Stop):
+                memory_pool.HybridLinearKVPool(
+                    size=64,
+                    dtype=torch.bfloat16,
+                    page_size=16,
+                    head_num=1,
+                    head_dim=576,
+                    full_attention_layer_ids=[1, 3],
+                    device="cpu",
+                    mamba_pool=None,
+                    use_mla=True,
+                    kv_lora_rank=512,
+                    qk_rope_head_dim=64,
+                    use_dsa=True,
+                    index_head_dim=128,
+                    kv_cache_dim=576,
+                    skip_topk_layers=[False, True],
+                )
+        self.assertEqual(built["index_key_layers"], [True, False])
+        self.assertEqual(built["layer_num"], 2)
 
     def test_draft_backends_run_their_target_backend_per_step(self):
         from sglang.srt.layers.attention import attention_registry as registry
@@ -1313,6 +2057,34 @@ class TestTpuKvPoolBytesPerToken(CustomTestCase):
             self.assertIsNone(platform.get_mha_kv_bytes_per_token(**shape))
         with get_context().override_server_args(attention_backend="pallas_tpu_rpa_v3"):
             self.assertEqual(platform.get_mha_kv_bytes_per_token(**shape), 4096)
+
+
+class TestWeightSyncBudget(CustomTestCase):
+    def test_defaults_to_the_platform_bounds(self):
+        budget = WeightSyncBudget(lambda: None)
+        self.assertEqual(budget.max_bytes, LOAD_WEIGHT_SYNC_BYTES)
+        self.assertEqual(budget.max_tensors, LOAD_WEIGHT_SYNC_TENSORS)
+
+    def test_syncs_when_either_bound_is_reached(self):
+        syncs = []
+        budget = WeightSyncBudget(
+            lambda: syncs.append(None), max_bytes=10, max_tensors=3
+        )
+        for nbytes, expected in ((9, 0), (1, 1), (1, 1), (1, 1), (1, 2)):
+            budget.add(nbytes)
+            self.assertEqual(len(syncs), expected)
+
+    def test_flush_syncs_only_pending_copies(self):
+        syncs = []
+        budget = WeightSyncBudget(
+            lambda: syncs.append(None), max_bytes=10, max_tensors=3
+        )
+        budget.flush()
+        self.assertEqual(len(syncs), 0)
+        budget.add(0)
+        budget.flush()
+        budget.flush()
+        self.assertEqual(len(syncs), 1)
 
 
 if __name__ == "__main__":

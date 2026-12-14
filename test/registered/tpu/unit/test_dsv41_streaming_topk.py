@@ -1,5 +1,4 @@
 # Adapted from vllm-project/vllm-torchtpu (Apache-2.0).
-# Source: tests/kernels/test_dsv41_streaming_topk.py
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Full-row prefill streaming top-k: stable ties and finite padding contract."""
@@ -24,7 +23,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from sglang_tpu.kernels.deepseek_v41.index_selection.streaming_topk import (
+from sglang_tpu.kernels.index_selection.streaming_topk import (
     _block_visit_order,
     streaming_topk,
 )
@@ -152,6 +151,33 @@ def test_streaming_topk_inside_fori_loop(mode):
         np.testing.assert_array_equal(np.sort(looped, axis=1), np.sort(direct, axis=1))
     else:
         np.testing.assert_array_equal(looped, direct)
+
+
+def test_streaming_topk_large_k_publication():
+    if jax.default_backend() != "tpu":
+        pytest.skip("SparseCore selection requires TPU")
+    rows, width, k = 16, 131072, 2048
+    rng = np.random.default_rng(31)
+    scores = rng.normal(size=(rows, width)).astype(np.float32)
+    lengths = rng.integers(k // 2, width + 1, size=(rows,), dtype=np.int32)
+    lengths[0] = 0
+    actual = np.asarray(
+        streaming_topk(
+            jnp.asarray(scores),
+            valid_lengths=jnp.asarray(lengths),
+            k=k,
+            exclude_neg_inf=True,
+            unordered=False,
+        )
+    )
+    for row, length in enumerate(lengths):
+        eligible = np.flatnonzero((np.arange(width) < length) & (scores[row] > -np.inf))
+        bits = scores[row, eligible].view(np.uint32)
+        keys = bits ^ np.where(bits >> 31, np.uint32(0xFFFFFFFF), np.uint32(0x80000000))
+        order = np.lexsort((eligible, ~keys))[:k]
+        expected = np.full(k, -1, np.int32)
+        expected[: order.size] = np.sort(eligible[order])
+        np.testing.assert_array_equal(actual[row], expected)
 
 
 if __name__ == "__main__":

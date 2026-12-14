@@ -8,11 +8,6 @@ sidecar, and what gets registered with the engine -- with the engine faked, so
 they need no TPU and no tpu_raiden. The on-device transfer itself is covered by
 ``test/manual/tpu/test_tpu_raiden_roundtrip_ondevice.py``.
 
-The companion file ``test_disagg_tpu_transfer.py`` covers the ZMQ (tpu)
-connector, which raiden is replacing. The two share very little: that one drives
-a push protocol whose frames carry the KV bytes, this one a pull handshake whose
-frames only carry block ids.
-
 Deliberately not duplicated here, because they already have dedicated tests:
 reshard geometry and placement (``test/manual/kv_transfer/test_reshard_schedule``),
 the byte-level wire helpers (``test_raiden_serde``), and host staging admission
@@ -39,7 +34,7 @@ from google.protobuf.wrappers_pb2 import Int64Value
 
 from sglang.srt.disaggregation.base.conn import KVPoll, StateType
 from sglang.srt.disaggregation.common.conn import CommonKVManager
-from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.disaggregation.raiden.common import (
@@ -48,6 +43,7 @@ from sglang_tpu.disaggregation.raiden.common import (
 )
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.disaggregation.raiden.host_pool import StagingAdmission
+from sglang_tpu.disaggregation.raiden.pool_spans import StateShard
 from sglang_tpu.disaggregation.raiden.serde import (
     Blocks,
     Chunk,
@@ -59,7 +55,7 @@ from sglang_tpu.disaggregation.raiden.serde import (
     ReshardReady,
     ReshardReq,
 )
-from sglang_tpu.mamba_pool import TpuMambaPool
+from sglang_tpu.mamba_pool import TpuMambaPool, TpuPerLayerState
 
 
 def _polled(sent=(), received=(), failed=(), completed_ns=None):
@@ -673,7 +669,10 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         ):
             with self.subTest(prefill=prefill_layout, decode=decode_layout):
                 prefill, decode = self._prefill(), self._decode()
-                prefill.kv_layout, decode.kv_layout = prefill_layout, decode_layout
+                prefill.raiden_kv_layout, decode.raiden_kv_layout = (
+                    prefill_layout,
+                    decode_layout,
+                )
                 room = 7210
                 decode.request_status[room] = KVPoll.WaitingForInput
                 decode.register_decode_request(
@@ -703,7 +702,7 @@ class TestRaidenDecodeBookkeeping(RaidenRendezvousTestCase):
         checked on the first CHUNK, before any read is queued."""
         room = 7211
         prefill, decode = self._prefill(), self._decode()
-        prefill.kv_layout = "block-major"
+        prefill.raiden_kv_layout = "block-major"
         decode.chunked_transfer = True
         decode.request_status[room] = KVPoll.WaitingForInput
         decode.register_decode_request(
@@ -1043,15 +1042,15 @@ class TestRaidenStateEngine(RaidenRendezvousTestCase):
         self.assertEqual(m._pulling.state_capacity, 20)
 
     def test_each_rank_reserves_six_ports(self):
-        """Full, SWA and state engines at +0/+2/+4 of base + 6*local_rank."""
+        """Full, SWA, state, draft, and ring engines reserve PORTS_PER_RANK (10) ports per rank."""
         m, built = self._build(attn_tp_rank=1, swa=True, state=True)
-        self.assertEqual(m._control_port, 32006)
+        self.assertEqual(m._control_port, 32010)
         self.assertEqual(
-            [kw["local_control_port"] for kw in built], [32006, 32008, 32010]
+            [kw["local_control_port"] for kw in built], [32010, 32012, 32014]
         )
-        self.assertEqual(m.raiden_endpoint, "127.0.0.1:32006")
-        self.assertEqual(m.swa_raiden_endpoint, "127.0.0.1:32008")
-        self.assertEqual(m.state_raiden_endpoint, "127.0.0.1:32010")
+        self.assertEqual(m.raiden_endpoint, "127.0.0.1:32010")
+        self.assertEqual(m.swa_raiden_endpoint, "127.0.0.1:32012")
+        self.assertEqual(m.state_raiden_endpoint, "127.0.0.1:32014")
 
 
 class TestRaidenBlockMajorEngine(RaidenRendezvousTestCase):
@@ -1130,11 +1129,17 @@ class TestRaidenStateGroups(CustomTestCase):
         pool.mamba_pool = mamba_pool
         return pool, kv
 
-    def test_linear_attention_pool_contributes_its_state(self):
+    def _mamba_pool(self, conv, temporal, *, checkpoint_width):
         mamba = TpuMambaPool.__new__(TpuMambaPool)
-        mamba.checkpoint_width = 3
+        mamba.checkpoint_width = checkpoint_width
+        mamba.mamba_cache = TpuPerLayerState(conv=[[conv]], temporal=[temporal])
+        mamba.mamba_layer_ids = [5]
+        mamba.conv_shard_groups = [2, 1, 1]
+        return mamba
+
+    def test_linear_attention_pool_contributes_its_state(self):
         state = [torch.zeros(12, 2, 1, 4), torch.zeros(12, 4, 2, 2)]
-        mamba.get_state = lambda: state
+        mamba = self._mamba_pool(*state, checkpoint_width=3)
         pool, kv = self._hybrid_pool(mamba_pool=mamba)
 
         groups = get_raiden_kv_caches(pool)
@@ -1143,6 +1148,12 @@ class TestRaidenStateGroups(CustomTestCase):
         self.assertEqual(groups.full_layer_ids, [3, 7])
         self.assertEqual(groups.state, state)
         self.assertEqual(groups.committed_state_row(2), 2)
+        # A conv row shards its last axis sub-block by sub-block, a recurrent
+        # row its heads.
+        self.assertEqual(
+            groups.state_shards,
+            [StateShard("conv", 5, 2, [2, 1, 1]), StateShard("ssm", 5, 0, None)],
+        )
 
     def test_non_tpu_mamba_pool_contributes_no_state(self):
         pool, _ = self._hybrid_pool(mamba_pool=object())
@@ -1153,9 +1164,9 @@ class TestRaidenStateGroups(CustomTestCase):
         self.assertIsNone(groups.committed_state_row)
 
     def test_state_tensors_must_share_one_row_count(self):
-        mamba = TpuMambaPool.__new__(TpuMambaPool)
-        mamba.checkpoint_width = 1
-        mamba.get_state = lambda: [torch.zeros(4, 2), torch.zeros(5, 2)]
+        mamba = self._mamba_pool(
+            torch.zeros(4, 2, 1, 4), torch.zeros(5, 4, 2, 2), checkpoint_width=1
+        )
         pool, _ = self._hybrid_pool(mamba_pool=mamba)
 
         with self.assertRaisesRegex(RuntimeError, "uniform GDN state"):

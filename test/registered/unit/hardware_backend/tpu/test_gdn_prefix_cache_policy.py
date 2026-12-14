@@ -10,7 +10,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 from sglang.srt.arg_groups import mamba_hook, overrides
-from sglang.srt.configs import KimiLinearConfig, Qwen3NextConfig
+from sglang.srt.configs.kimi_linear import KimiLinearConfig
+from sglang.srt.configs.qwen3_next import Qwen3NextConfig
 from sglang.srt.mem_cache import kv_cache_builder as builder
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.test.test_utils import CustomTestCase
@@ -123,6 +124,25 @@ class TestTpuPrefixCachePolicy(CustomTestCase):
         for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
             for model, expected in cases:
                 with self.subTest(platform=platform_cls.__name__, model=model):
+                    self.assertEqual(
+                        platform_cls().supports_mamba_prefix_cache(model), expected
+                    )
+
+    def test_inkling2_sconv_writes_checkpoints(self):
+        """The sconv backend takes the same snapshot plan; other conv-state models
+        have no TPU backend that writes it, so their prefix cache stays rejected."""
+        from sglang.srt.configs.inkling2 import Inkling2MMConfig
+        from sglang.srt.configs.nemotron_h import NemotronHConfig
+
+        for hf_config, expected in (
+            (Inkling2MMConfig(), True),
+            (NemotronHConfig(), False),
+        ):
+            model = SimpleNamespace(hf_config=hf_config, is_draft_model=False)
+            for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+                with self.subTest(
+                    platform=platform_cls.__name__, model=type(hf_config).__name__
+                ):
                     self.assertEqual(
                         platform_cls().supports_mamba_prefix_cache(model), expected
                     )

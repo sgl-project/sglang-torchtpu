@@ -1,10 +1,17 @@
+import itertools
+import os
+import tempfile
 import threading
 import unittest
 from contextlib import contextmanager
+from datetime import timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 from sglang.multimodal_gen.configs.models.vaes.base import (
     VAEConfig,
@@ -23,7 +30,11 @@ from sglang.multimodal_gen.configs.models.vaes.sana import SanaVAEConfig
 from sglang.multimodal_gen.configs.models.vaes.stablediffusion3 import (
     StableDiffusion3VAEConfig,
 )
-from sglang.multimodal_gen.configs.models.vaes.wanvae import WanVAEConfig
+from sglang.multimodal_gen.configs.models.vaes.wanvae import (
+    WanVAEArchConfig,
+    WanVAEConfig,
+)
+from sglang.multimodal_gen.configs.pipeline_configs.wan import WanT2V480PConfig
 from sglang.multimodal_gen.configs.utils import update_config_from_args
 from sglang.multimodal_gen.runtime.distributed import parallel_state
 from sglang.multimodal_gen.runtime.distributed.utils import RankGenerator
@@ -34,6 +45,9 @@ from sglang.multimodal_gen.runtime.layers.parallel_conv import (
     SpatialParallelConv3d,
     chunk_height_by_sizes,
     disable_spatial_parallel_decode,
+    fill_halo_rows_,
+    gather_height_sizes,
+    halo_exchange,
     split_for_parallel_decode,
 )
 from sglang.multimodal_gen.runtime.models.vaes import wanvae
@@ -50,19 +64,26 @@ from sglang.multimodal_gen.runtime.models.vaes.hunyuanvae import (
     _enable_hunyuan_decoder_spatial_parallel,
 )
 from sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae import (
+    AutoencoderKLLTX2Video,
     LTX2VideoCausalConv3d,
     LTX2VideoDecoder3d,
     _enable_ltx_decoder_spatial_parallel,
 )
 from sglang.multimodal_gen.runtime.models.vaes.wanvae import (
+    AutoencoderKLWan,
     WanCausalConv3d,
     WanDecoder3d,
     WanDistAttentionBlock,
     WanEncoder3d,
+    decode_chunk_bounds,
     feat_idx,
     first_chunk,
     forward_context,
     split_for_parallel_encode,
+)
+from sglang.multimodal_gen.runtime.pipelines_core.stages.decoding import DecodingStage
+from sglang.multimodal_gen.runtime.pipelines_core.stages.encode_while_decoding import (
+    EncodeWhileDecoding,
 )
 from sglang.multimodal_gen.runtime.utils.argparse import FlexibleArgumentParser
 
@@ -108,11 +129,15 @@ class _ThreadedDecodeGroup:
         self.barrier.wait()
         return gathered
 
+    @property
+    def rank_in_group(self) -> int:
+        return _thread_rank.value
+
     def all_gather(self, input_, dim=0, separate_tensors=False):
         gathered = self._exchange(input_)
         return gathered if separate_tensors else torch.cat(gathered, dim=dim)
 
-    def gather_height_sizes(self, x):
+    def gather_height_sizes(self, x, parallel_group=None):
         return [int(h) for h in self._exchange(torch.tensor(x.shape[-2]))]
 
 
@@ -207,6 +232,266 @@ def _decode_wan_latents(decoder, z: torch.Tensor) -> torch.Tensor:
     return torch.cat(outputs, dim=2)
 
 
+def _fill_halo_rows_on_two_ranks(rank: int, rendezvous: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        group = SimpleNamespace(
+            rank_in_group=rank,
+            world_size=2,
+            ranks=[0, 1],
+            device_group=dist.group.WORLD,
+        )
+        height = (3, 2)[rank]
+        # gloo only sends default-contiguous tensors, so the shards stay NCDHW
+        x = torch.randn(
+            1, 5, 2, height, 4, generator=torch.Generator().manual_seed(rank)
+        )
+        # Both are the p2p exchanges, which gloo provides; a platform without
+        # p2p (TPU) would route the reference through the all-gather path.
+        with patch.object(
+            parallel_conv.current_platform,
+            "supports_distributed_p2p",
+            return_value=True,
+        ):
+            reference, _, _ = halo_exchange(x, 1, parallel_group=group)
+        padded = torch.zeros(1, 5, 2, height + 2, 4)
+        padded[..., 1:-1, :] = x
+        fill_halo_rows_(padded, 1, parallel_group=group)
+        assert torch.equal(padded, reference)
+    finally:
+        dist.destroy_process_group()
+
+
+def _gather_heights_on_two_ranks(rank: int, rendezvous: str) -> None:
+    dist.init_process_group(
+        "gloo",
+        init_method=rendezvous,
+        rank=rank,
+        world_size=2,
+        timeout=timedelta(seconds=60),
+    )
+    try:
+        # meta tensors carry no data: any device collective on them would fail
+        group = SimpleNamespace(
+            world_size=2, cpu_group=dist.group.WORLD, device_group=None
+        )
+        x = torch.empty(1, 2, (3, 2)[rank], 4, device="meta")
+        assert gather_height_sizes(x, parallel_group=group) == [3, 2]
+    finally:
+        dist.destroy_process_group()
+
+
+def _decode_wan_latents_chunked(
+    decoder, z: torch.Tensor, chunk_frames=1
+) -> torch.Tensor:
+    """The decode loop of AutoencoderKLWan.decode over ``decoder``: frame 0 alone, then
+    ``chunk_frames`` latent frames a call."""
+    num_convs = sum(isinstance(m, WanCausalConv3d) for m in decoder.modules())
+    outputs = []
+    with forward_context(feat_cache_arg=[None] * num_convs, feat_idx_arg=0):
+        for i, (start, end) in enumerate(decode_chunk_bounds(z.shape[2], chunk_frames)):
+            feat_idx.set(0)
+            first_chunk.set(i == 0)
+            outputs.append(decoder(z[:, :, start:end]))
+    return torch.cat(outputs, dim=2)
+
+
+def _tiny_wan_decoder(is_residual, temperal_upsample=(True, False)):
+    return WanDecoder3d(
+        dim=8,
+        z_dim=4,
+        dim_mult=(1,) + (2,) * len(temperal_upsample),
+        num_res_blocks=1,
+        attn_scales=(),
+        temperal_upsample=temperal_upsample,
+        out_channels=3,
+        is_residual=is_residual,
+    ).eval()
+
+
+_CHUNK_ENV = "SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES"
+
+
+class _FrameRuns(list):
+    """An on_frames consumer that keeps each run it gets."""
+
+    takes_multi_frame_chunks = True
+
+    def __call__(self, frames):
+        self.append(frames)
+
+
+def _tiny_wan_vae_with_stats():
+    """A tiny Wan VAE (4 frames a latent frame) whose latent stats match z_dim."""
+    config = WanVAEConfig(
+        arch_config=WanVAEArchConfig(
+            base_dim=8,
+            z_dim=4,
+            dim_mult=(1, 2, 2, 2),
+            num_res_blocks=1,
+            latents_mean=(0.0,) * 4,
+            latents_std=(0.5,) * 4,
+        ),
+        load_encoder=False,
+    )
+    torch.manual_seed(0)
+    return AutoencoderKLWan(config).eval()
+
+
+# (temperal_upsample, is_residual) of the chunked-decode decoders.
+_CHUNKED_DECODE_CASES = tuple(
+    itertools.product(((True, False), (True, True, False)), (False, True))
+)
+
+
+class TestWanChunkedDecode(unittest.TestCase):
+    def test_chunk_bounds_keep_frame_zero_alone(self):
+        self.assertEqual(decode_chunk_bounds(4, 1), [(0, 1), (1, 2), (2, 3), (3, 4)])
+        for chunk_frames in (0, -1):
+            with (
+                self.subTest(chunk_frames=chunk_frames),
+                self.assertRaisesRegex(ValueError, _CHUNK_ENV),
+            ):
+                decode_chunk_bounds(4, chunk_frames)
+        self.assertEqual(
+            decode_chunk_bounds(21, 5), [(0, 1), (1, 6), (6, 11), (11, 16), (16, 21)]
+        )
+        self.assertEqual(decode_chunk_bounds(7, 4), [(0, 1), (1, 5), (5, 7)])
+        self.assertEqual(decode_chunk_bounds(1, 5), [(0, 1)])
+
+    def test_chunked_decode_matches_per_frame_decode(self):
+        """Wan2.1 and Wan2.2 (residual up blocks) decoders, with one temporal
+        upsample and with the two of the Wan VAEs: chunks of 2, 4 and 5 latent
+        frames decode the per-frame video up to f32 rounding (at most 3.2e-6
+        here)."""
+        z = torch.randn(1, 4, 6, 10, 6, generator=torch.Generator().manual_seed(3))
+        with torch.no_grad():
+            per_frame = {
+                case: self._decoder_and_per_frame_video(z, *case)
+                for case in _CHUNKED_DECODE_CASES
+            }
+            for case, chunk in itertools.product(_CHUNKED_DECODE_CASES, (2, 4, 5)):
+                temperal_upsample, is_residual = case
+                decoder, expected = per_frame[case]
+                with self.subTest(
+                    temperal_upsample=temperal_upsample,
+                    is_residual=is_residual,
+                    chunk=chunk,
+                ):
+                    actual = _decode_wan_latents_chunked(decoder, z, chunk)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+
+    def _decoder_and_per_frame_video(self, z, temperal_upsample, is_residual):
+        torch.manual_seed(0)
+        decoder = _tiny_wan_decoder(is_residual, temperal_upsample)
+        expected = _decode_wan_latents_chunked(decoder, z)
+        self.assertEqual(expected.shape[2], 1 + 5 * 2 ** sum(temperal_upsample))
+        return decoder, expected
+
+    def test_vae_decode_reads_the_chunk_env(self):
+        config = WanVAEConfig()
+        arch = config.arch_config
+        arch.base_dim, arch.z_dim, arch.dim_mult = 8, 4, (1, 2, 2)
+        arch.num_res_blocks, arch.temperal_downsample = 1, (False, True)
+        config.load_encoder = False
+        torch.manual_seed(0)
+        vae = AutoencoderKLWan(config).eval()
+        z = torch.randn(1, 4, 6, 4, 4, generator=torch.Generator().manual_seed(4))
+        calls = []
+        decoder_forward = vae.decoder.forward
+
+        def counting_forward(x):
+            calls.append(x.shape[2])
+            return decoder_forward(x)
+
+        outputs = {}
+        with patch.object(vae.decoder, "forward", counting_forward), torch.no_grad():
+            for chunk in ("1", "5"):
+                env = {"SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES": chunk}
+                with patch.dict(os.environ, env):
+                    outputs[chunk] = vae.decode(z)
+        self.assertEqual(calls, [1] * 6 + [1, 5])
+        # One temporal and two spatial 2x upsamples: 1 + 5 * 2 frames.
+        self.assertEqual(outputs["5"].shape, (1, 3, 11, 16, 16))
+        torch.testing.assert_close(outputs["5"], outputs["1"])
+
+    def test_on_frames_gets_each_decoder_call_as_one_run(self):
+        vae = _tiny_wan_vae_with_stats()
+        z = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(5))
+        for chunk, run_frames in (("1", [1, 4, 4, 4, 4, 4]), ("3", [1, 12, 8])):
+            runs = _FrameRuns()
+            with patch.dict(os.environ, {_CHUNK_ENV: chunk}), torch.no_grad():
+                video = vae.decode(z, on_frames=runs)
+            with self.subTest(chunk=chunk):
+                self.assertEqual([run.shape[2] for run in runs], run_frames)
+                self.assertTrue(torch.equal(torch.cat(runs, dim=2), video))
+
+    def test_on_frames_must_declare_multi_frame_chunks(self):
+        # A consumer that has not declared it takes runs of several latent
+        # frames is refused before the decode, once a call covers several.
+        vae = _tiny_wan_vae_with_stats()
+        z = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(6))
+        frames = []
+        with (
+            patch.dict(os.environ, {_CHUNK_ENV: "3"}),
+            torch.no_grad(),
+            self.assertRaisesRegex(ValueError, "takes_multi_frame_chunks"),
+        ):
+            vae.decode(z, on_frames=frames.append)
+        self.assertEqual(frames, [])
+        # Calls of one latent frame each, as without the option, still take it.
+        with patch.dict(os.environ, {_CHUNK_ENV: "1"}), torch.no_grad():
+            vae.decode(z, on_frames=frames.append)
+        self.assertEqual([run.shape[2] for run in frames], [1, 4, 4, 4, 4, 4])
+        self.assertTrue(EncodeWhileDecoding.takes_multi_frame_chunks)
+
+    def test_decoding_stage_passes_the_consumer_declaration_on(self):
+        # DecodingStage.decode maps each run to [0, 1] before the consumer; the
+        # VAE checks the consumer's declaration through that step.
+        vae = _tiny_wan_vae_with_stats()
+        server_args = SimpleNamespace(
+            pipeline_config=WanT2V480PConfig(vae_config=vae.config),
+            disable_autocast=False,
+            enable_torch_compile=False,
+        )
+        with patch(
+            "sglang.multimodal_gen.runtime.pipelines_core.stages.base.get_global_server_args",
+            return_value=server_args,
+        ):
+            stage = DecodingStage(vae)
+        latents = torch.randn(1, 4, 6, 2, 3, generator=torch.Generator().manual_seed(7))
+        runs = _FrameRuns()
+        with (
+            patch.dict(os.environ, {_CHUNK_ENV: "3"}),
+            # decode_raw moves the latents to the local device; the tiny VAE is
+            # on the host CPU, also on a TPU host.
+            patch(
+                "sglang.multimodal_gen.runtime.pipelines_core.stages.decoding."
+                "get_local_torch_device",
+                return_value=torch.device("cpu"),
+            ),
+            torch.no_grad(),
+        ):
+            video = stage.decode(
+                latents, server_args, vae_dtype=torch.float32, on_frames=runs
+            )
+            self.assertEqual([run.shape[2] for run in runs], [1, 12, 8])
+            self.assertTrue(torch.equal(torch.cat(runs, dim=2), video))
+            with self.assertRaisesRegex(ValueError, "takes_multi_frame_chunks"):
+                stage.decode(
+                    latents,
+                    server_args,
+                    vae_dtype=torch.float32,
+                    on_frames=lambda frames: None,
+                )
+
+
 class TestVAESpatialParallelDecode(unittest.TestCase):
     def test_image_video_vae_configs_default_to_auto_parallel_decode(self):
         configs = (
@@ -235,7 +520,11 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         self.assertFalse(should_use_spatial_shard_parallel_decode(VAEConfig()))
         self.assertFalse(should_use_spatial_shard_parallel_decode(QwenImageVAEConfig()))
         self.assertTrue(should_use_spatial_shard_parallel_decode(LTXVideoVAEConfig()))
-        self.assertTrue(should_use_spatial_shard_parallel_decode(WanVAEConfig()))
+        with patch(
+            "sglang.multimodal_gen.configs.models.vaes.wanvae.is_gfx1250_supported",
+            return_value=False,
+        ):
+            self.assertTrue(should_use_spatial_shard_parallel_decode(WanVAEConfig()))
 
         ltx23_config = LTXVideoVAEConfig()
         ltx23_config.arch_config.video_decoder_variant = "ltx_2_3"
@@ -264,6 +553,49 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
                 hunyuan_config, torch.empty(1, 16, 9, 96, 96), 2
             )
         )
+
+    def test_wan_auto_parallel_decode_keeps_gfx1250_fast_path(self):
+        # gfx1250's single-rank Wan VAE fast path beats spatial-shard decode;
+        # auto must not shard there, while an explicit spatial_shard still does.
+        with patch(
+            "sglang.multimodal_gen.configs.models.vaes.wanvae.is_gfx1250_supported",
+            return_value=True,
+        ):
+            config = WanVAEConfig()
+            self.assertFalse(
+                should_use_spatial_shard_parallel_decode(
+                    config, torch.empty(1, 16, 25, 90, 160), 2
+                )
+            )
+            config.parallel_decode_mode = "spatial_shard"
+            self.assertTrue(should_use_spatial_shard_parallel_decode(config))
+
+    def test_wan_vae_reports_parallel_decode_only_when_it_shards(self):
+        # DecodingStage replicates decode across cfg-parallel ranks when this is True;
+        # only auto mode on gfx1250 may turn it off, explicit modes keep the flag.
+        def wan_vae(mode: str) -> AutoencoderKLWan:
+            config = WanVAEConfig(
+                arch_config=WanVAEArchConfig(
+                    base_dim=8,
+                    z_dim=4,
+                    dim_mult=(1, 2, 2, 2),
+                    num_res_blocks=1,
+                    latents_mean=(0.0,) * 4,
+                    latents_std=(1.0,) * 4,
+                ),
+                load_encoder=False,
+                load_decoder=False,
+            )
+            config.parallel_decode_mode = mode
+            return AutoencoderKLWan(config)
+
+        target = "sglang.multimodal_gen.configs.models.vaes.wanvae.is_gfx1250_supported"
+        with patch(target, return_value=True):
+            self.assertFalse(wan_vae("auto").use_parallel_decode)
+            self.assertTrue(wan_vae("spatial_shard").use_parallel_decode)
+            self.assertTrue(wan_vae("patch").use_parallel_decode)
+        with patch(target, return_value=False):
+            self.assertTrue(wan_vae("auto").use_parallel_decode)
 
     def test_unsupported_vae_configs_opt_out_of_spatial_parallel_decode(self):
         configs = (Hunyuan3DVAEConfig(), LTXAudioVAEConfig())
@@ -400,6 +732,16 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         self.assertEqual(rank1.shape[-2], 2)
         torch.testing.assert_close(torch.cat([rank0, rank1], dim=-2), x)
 
+    def test_halo_rows_filled_in_place_match_the_concatenated_halo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rendezvous = (Path(tmp) / "rendezvous").as_uri()
+            mp.spawn(_fill_halo_rows_on_two_ranks, args=(rendezvous,), nprocs=2)
+
+    def test_height_sizes_are_gathered_on_the_host(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rendezvous = (Path(tmp) / "rendezvous").as_uri()
+            mp.spawn(_gather_heights_on_two_ranks, args=(rendezvous,), nprocs=2)
+
     def test_chunk_height_by_sizes_keeps_original_partition(self):
         x = torch.arange(10).view(1, 1, 10, 1)
 
@@ -484,7 +826,7 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
 
     def _encode_on_thread_ranks(self, is_residual, x, world_size=3):
         """The unsharded Wan encoder's output, and each thread rank's when the
-        encoder shards over a collectives-only decode group."""
+        encoder shards over a collectives-only SP group."""
 
         def build(use_parallel_encode):
             return WanEncoder3d(
@@ -506,10 +848,8 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
             _collectives_only_decode_group(world_size) as group,
             patch.object(wanvae.dist, "is_initialized", return_value=True),
             patch.object(wanvae, "get_sp_world_size", lambda: world_size),
-            patch.object(wanvae, "get_decode_parallel_world_size", lambda: world_size),
-            patch.object(
-                wanvae, "get_decode_parallel_rank", lambda: _thread_rank.value
-            ),
+            patch.object(wanvae, "get_sp_group", lambda: group),
+            patch.object(wanvae, "get_sp_parallel_rank", lambda: _thread_rank.value),
         ):
             encoders = []
             for rank in range(world_size):
@@ -557,13 +897,11 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         def build(sp_world_size, decode_world_size):
             _thread_rank.value = 0
             with (
-                _collectives_only_decode_group(decode_world_size),
+                _collectives_only_decode_group(decode_world_size) as group,
                 patch.object(wanvae.dist, "is_initialized", return_value=True),
                 patch.object(wanvae, "get_sp_world_size", lambda: sp_world_size),
-                patch.object(
-                    wanvae, "get_decode_parallel_world_size", lambda: decode_world_size
-                ),
-                patch.object(wanvae, "get_decode_parallel_rank", lambda: 0),
+                patch.object(wanvae, "get_sp_group", lambda: group),
+                patch.object(wanvae, "get_sp_parallel_rank", lambda: 0),
             ):
                 return WanEncoder3d(
                     dim=8,
@@ -579,9 +917,10 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         encoder = build(sp_world_size=1, decode_world_size=2)
         self.assertEqual(encoder.world_size, 1)
         self.assertNotIsInstance(encoder.conv_in, SpatialParallelCausalConv3d)
-        # SP 2 x CFG 2: the input splits over the 4-rank decode group.
+        # SP 2 x CFG 2: the input splits over the 2-rank SP group, not the
+        # 4-rank decode group.
         encoder = build(sp_world_size=2, decode_world_size=4)
-        self.assertEqual(encoder.world_size, 4)
+        self.assertEqual(encoder.world_size, 2)
         self.assertIsInstance(encoder.conv_in, SpatialParallelCausalConv3d)
 
     def test_explicit_spatial_shard_needs_a_latent_row_per_rank(self):
@@ -803,6 +1142,31 @@ class TestVAESpatialParallelDecode(unittest.TestCase):
         self.assertTrue(
             all(isinstance(m.conv, SpatialParallelConv3d) for m in causal_convs)
         )
+
+    def test_ltx_tile_shards_gather_back_in_tile_order(self):
+        # 3 x 5 tiles with partial last row and column, as 1088x1920 decodes
+        sizes = [(h, w) for h in (16, 16, 6) for w in (16, 16, 16, 16, 4)]
+        tiles = [
+            torch.full((1, 3, 9, h, w), float(idx)) for idx, (h, w) in enumerate(sizes)
+        ]
+        world_size = 2
+        sends = []
+
+        class _Coordinator:
+            def all_gather(self, send, dim=0):
+                sends.append(send)
+                return torch.cat(sends if len(sends) == world_size else [send] * 2)
+
+        target = "sglang.multimodal_gen.runtime.models.vaes.ltx_2_vae.get_decode_parallel_group_coordinator"
+        with patch(target, return_value=_Coordinator()):
+            for rank in range(world_size):
+                gathered = AutoencoderKLLTX2Video._gather_tiles(
+                    tiles[rank::world_size], sizes, world_size
+                )
+
+        self.assertEqual(len(gathered), len(tiles))
+        for got, want in zip(gathered, tiles):
+            self.assertTrue(torch.equal(got, want))
 
     def test_hunyuan_decoder_uses_spatial_parallel_components(self):
         with (

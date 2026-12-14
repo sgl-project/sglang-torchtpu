@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 import torch
 
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.hooks import HOOKS
@@ -143,7 +143,7 @@ class TestK3MegakernelHooks(CustomTestCase):
     def test_k31_kv_len_bound_leaves_real_lengths_alone(self):
         """Kernel-owned pools bound only lengths no real request has: past the pools (warmup
         dummies carry sglang's page-table length) or shorter than the step's rows."""
-        from sglang_tpu.k3_megakernel.ops import K3MegakernelRuntime
+        from sglang_tpu.megakernels.k3_megakernel.ops import K3MegakernelRuntime
 
         bound = lambda capacity, kv, lo: int(  # noqa: E731
             K3MegakernelRuntime._bound_kv_len(
@@ -176,14 +176,16 @@ class TestK3MegakernelHooks(CustomTestCase):
     def test_verify_rows_use_the_decode_down_projection(self):
         """Verify variants default to moe_down_dequant=False (a row's MoE output must not depend
         on later draft rows); an explicit KERNEL_OPTS value still wins."""
-        from sglang_tpu.k3_megakernel.ops import K3MegakernelRuntime
+        from sglang_tpu.megakernels.k3_megakernel.ops import K3MegakernelRuntime
 
         built = []
         stack = SimpleNamespace(StackKernel=lambda spec, **kw: built.append(kw))
         runtime = SimpleNamespace(
             spec=None, opts={}, verify_mode="rows", variants=[], _variant_index={}
         )
-        with patch.dict(sys.modules, {"sglang_tpu.k3_megakernel.kernel.stack": stack}):
+        with patch.dict(
+            sys.modules, {"sglang_tpu.megakernels.k3_megakernel.kernel.stack": stack}
+        ):
             K3MegakernelRuntime._add_variant(runtime, "verify", (7,), 8)
             runtime.opts = {"moe_down_dequant": True}
             K3MegakernelRuntime._add_variant(runtime, "verify", (7,), 4)
@@ -193,7 +195,10 @@ class TestK3MegakernelHooks(CustomTestCase):
         importlib.util.find_spec("jax"), "kernel_options checks StackKernel's signature"
     )
     def test_serving_refuses_debug_and_broken_kernel_options(self):
-        from sglang_tpu.k3_megakernel.ops import SERVING_KERNEL_OPTIONS, kernel_options
+        from sglang_tpu.megakernels.k3_megakernel.ops import (
+            SERVING_KERNEL_OPTIONS,
+            kernel_options,
+        )
 
         serving = dict(allowed=SERVING_KERNEL_OPTIONS)
         self.assertEqual(kernel_options("moe_ring=6", **serving), {"moe_ring": 6})
@@ -206,7 +211,10 @@ class TestK3MegakernelHooks(CustomTestCase):
         row count whose default torch_tpu layout is the row-major one the kernel reads."""
         import numpy as np
 
-        from sglang_tpu.k3_megakernel.ops import _down_scale_rows, _pad_down_scale
+        from sglang_tpu.megakernels.k3_megakernel.ops import (
+            _down_scale_rows,
+            _pad_down_scale,
+        )
 
         self.assertEqual((_down_scale_rows(12), _down_scale_rows(16)), (16, 16))
         scale = np.arange(2 * 12 * 4, dtype=np.uint8).reshape(2, 12, 4)
@@ -218,7 +226,7 @@ class TestK3MegakernelHooks(CustomTestCase):
         self.assertIs(out["expert_gu"], other)
 
     def test_prefill_rows_cover_every_extend(self):
-        from sglang_tpu.k3_megakernel.ops import prefill_rows
+        from sglang_tpu.megakernels.k3_megakernel.ops import prefill_rows
 
         self.assertEqual(prefill_rows(1024, "auto"), 1024)
         for size, mode in ((-1, "auto"), (None, "auto"), (1020, "rows")):
@@ -227,7 +235,7 @@ class TestK3MegakernelHooks(CustomTestCase):
 
     def test_prefill_block(self):
         """Rows mode needs whole prefill blocks; the block is a positive multiple of 8."""
-        from sglang_tpu.k3_megakernel.ops import _dsa_capacity, prefill_rows
+        from sglang_tpu.megakernels.k3_megakernel.ops import _dsa_capacity, prefill_rows
 
         block = tpu_envs.SGLANG_TPU_K3_MEGAKERNEL_PREFILL_BLOCK
         with block.override(8):
@@ -254,8 +262,8 @@ class TestK3MegakernelHooks(CustomTestCase):
             Mamba2StateDType,
             Mamba2StateShape,
         )
-        from sglang_tpu.k3_megakernel.ops import kda_state_rows
         from sglang_tpu.mamba_pool import TpuMambaPool
+        from sglang_tpu.megakernels.k3_megakernel.ops import kda_state_rows
 
         shape = Mamba2StateShape.create(
             tp_world_size=1, intermediate_size=1024, n_groups=2, num_heads=8,

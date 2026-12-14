@@ -26,7 +26,8 @@ from sglang.srt.layers.quantization.marlin_utils import (
     moe_awq_to_marlin_zero_points,
 )
 from sglang.srt.layers.quantization.utils import replace_parameter
-from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip, set_weight_attrs
+from sglang.srt.layers.utils.common import set_weight_attrs
+from sglang.srt.utils import get_bool_env_var, is_cuda, is_hip
 
 if TYPE_CHECKING:
     from compressed_tensors.quantization import QuantizationArgs
@@ -155,6 +156,18 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             num_groups_w2 = num_groups_w13 = 1
             self.group_size = -1
         else:
+            if (
+                not load_full_w2
+                and intermediate_size_per_partition % self.group_size != 0
+            ):
+                # Each rank narrows whole scale groups, so a shard that starts
+                # or ends mid-group would pair its K range with the wrong scales.
+                raise ValueError(
+                    "Compressed-tensors WNA16 MoE needs the per-rank intermediate "
+                    f"size ({intermediate_size_per_partition}) to be divisible by "
+                    f"group_size ({self.group_size}). Use a tensor parallel size "
+                    "that keeps whole groups per rank, or enable expert parallelism."
+                )
             num_groups_w2 = w2_scales_size // self.group_size
             num_groups_w13 = hidden_size // self.group_size
 
@@ -215,6 +228,7 @@ class CompressedTensorsWNA16MoE(CompressedTensorsMoEScheme):
             )
             layer.register_parameter("w2_weight_zero_point", w2_qzeros)
             set_weight_attrs(w2_qzeros, extra_weight_attrs)
+            set_weight_attrs(w2_qzeros, {"load_full_w2": load_full_w2})
 
         w13_g_idx = torch.nn.Parameter(
             torch.empty(
@@ -727,44 +741,3 @@ class NPUCompressedTensorsW4A16Int4DynamicMoE(CompressedTensorsMoEScheme):
             w2_scale_bias=getattr(layer, "w2_scale_bias", None),
         )
         return self.runner.run(dispatch_output, quant_info)
-
-
-class TpuCompressedTensorsWNA16MoE(CompressedTensorsWNA16MoE):
-    """TPU W4A16 MoE via the Pallas fused grouped-GEMM (gmm_v2) backend.
-
-    Inherits pack-quantized weight creation (packed int32 + group scales)
-    from CompressedTensorsWNA16MoE; replaces the Marlin repack with the TPU
-    relayout (nibble sign flip + scale reshape) and dispatches apply
-    straight to the Pallas bridge — same idiom as the fp8 TPU MoE path.
-    """
-
-    def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
-        from sglang_tpu.w4a16_moe import (
-            prepare_tpu_w4a16_moe_weights,
-        )
-
-        prepare_tpu_w4a16_moe_weights(layer, group_size=self.group_size)
-
-    def create_moe_runner(
-        self, layer: torch.nn.Module, moe_runner_config: MoeRunnerConfig
-    ):
-        # No MoeRunner backend: apply_weights dispatches directly to the
-        # Pallas fused grouped-GEMM bridge.
-        self.moe_runner_config = moe_runner_config
-        self.runner = None
-
-    def apply_weights(
-        self,
-        layer: torch.nn.Module,
-        dispatch_output: StandardDispatchOutput,
-    ) -> CombineInput:
-        cfg = self.moe_runner_config
-        from sglang_tpu.w4a16_moe import apply_tpu_w4a16_moe
-
-        return apply_tpu_w4a16_moe(
-            layer=layer,
-            dispatch_output=dispatch_output,
-            activation=cfg.activation,
-            apply_router_weight_on_input=cfg.apply_router_weight_on_input,
-            no_combine=cfg.no_combine,
-        )

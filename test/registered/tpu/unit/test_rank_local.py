@@ -27,9 +27,10 @@ class TestRankLocal(CustomTestCase):
     def test_every_rank_masks_experts_with_its_traced_ep_rank(self):
         """Under rank lifting each rank must trace the MoE expert mask with its own
         EP rank, derived from the traced TP rank, for EP == TP and EP < TP."""
-        from torch_tpu._internal.utils import hardware
+        import torch
+        import torch_tpu  # noqa: F401
 
-        world_size = hardware.get_tpu_device_count()
+        world_size = torch.accelerator.device_count()
         repo_root = Path(__file__).resolve().parents[4]
         worker = repo_root / "test/manual/tpu/test_rank_local.py"
         command = "\n".join(

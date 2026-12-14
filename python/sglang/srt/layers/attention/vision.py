@@ -3,20 +3,21 @@ from __future__ import annotations
 import dataclasses
 import functools
 import math
-import warnings
 from functools import lru_cache, partial
-from typing import Any, Callable, Optional, Tuple
+from typing import Any, Callable, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from einops import rearrange
 
+from sglang._lazy_import import LazyImport
 from sglang.kernels.ops.layernorm.norm import (
     can_use_fused_inplace_qknorm as can_use_jit_qk_norm,
 )
 from sglang.srt.environ import envs
 from sglang.srt.models.utils import apply_qk_norm
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_context,
     get_exec,
@@ -33,7 +34,6 @@ from sglang.srt.utils import (
     is_hip,
     is_musa,
     is_npu,
-    is_tpu,
     is_xpu,
     print_info_once,
 )
@@ -47,17 +47,17 @@ _is_cuda = is_cuda()
 _is_musa = is_musa()
 _is_npu = is_npu()
 _is_hip = is_hip()
-_is_tpu = is_tpu()
 _is_cpu_amx_available = cpu_has_amx_support()
 _is_xpu = is_xpu()
 
-if _is_tpu:
-    from sglang_tpu.attention_pallas import _get_vision_flash_op
-
 if _is_cuda:
-    from flashinfer.prefill import cudnn_batch_prefill_with_kv_cache
-
     from sglang.kernels.ops.attention.flash_attention import flash_attn_varlen_func
+
+    # Resolved on first call: CUDA builds without FlashInfer must still import
+    # this module.
+    cudnn_batch_prefill_with_kv_cache = LazyImport(
+        "flashinfer.prefill", "cudnn_batch_prefill_with_kv_cache"
+    )
 
     def flash_attn_func(*args, ver: int = 3, **kwargs):
         if ver == 4:
@@ -98,13 +98,9 @@ from sglang.srt.layers.linear import (
 from sglang.srt.layers.quantization import QuantizationConfig
 from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_pos_emb_native_eager
-from sglang.srt.utils import add_prefix
+from sglang.srt.layers.utils.common import add_prefix
 
 _use_aiter = get_bool_env_var("SGLANG_USE_AITER") and _is_hip
-
-ROTARY_EMBED_CLASSES = {
-    "normal": apply_rotary_pos_emb,
-}
 
 # === Vision Encoder === #
 FLASHINFER_WORKSPACE_SIZE_BYTES = 128 * 1024 * 1024
@@ -147,6 +143,11 @@ class VisionAttentionMetadata:
     seq_lens: torch.Tensor
     max_seqlen: int
 
+    # Cumulative sequence ends for Ascend FIA; excludes the leading zero.
+    # Read-only by convention; prepared once per vision forward on the CPU
+    # so per-block NPU->CPU copies of the same metadata can be skipped.
+    actual_seq_lengths_cpu: Optional[list[int]] = None
+
     # flashinfer_cudnn specific (optional)
     packed_indptrs: Optional[torch.Tensor] = None
     sequence_lengths: Optional[torch.Tensor] = None
@@ -158,6 +159,7 @@ def prepare_vision_attention_metadata(
     device: torch.device,
     *,
     max_seqlen: Optional[int] = None,
+    actual_seq_lengths_cpu: Optional[list[int]] = None,
     packed_indptrs: Optional[torch.Tensor] = None,
     sequence_lengths: Optional[torch.Tensor] = None,
     flashinfer_max_seqlen: Optional[int] = None,
@@ -172,6 +174,7 @@ def prepare_vision_attention_metadata(
         cu_seqlens=cu_seqlens,
         seq_lens=seq_lens,
         max_seqlen=max_seqlen,
+        actual_seq_lengths_cpu=actual_seq_lengths_cpu,
         packed_indptrs=packed_indptrs,
         sequence_lengths=sequence_lengths,
         flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -375,6 +378,54 @@ class VisionSdpaAttention(nn.Module):
 
         return self._generate_mask_cache(s, flatten_batch, cu_seqlens_tuple)
 
+    def _maskless_seq_lens(
+        self, s: int, bsz: int, cu_seqlens: Optional[torch.Tensor]
+    ) -> Optional[List[int]]:
+        """Per-sequence lengths when the patch mask would be all-True or block-diagonal,
+        so one unmasked SDPA per sequence is equivalent; None when the mask is needed.
+        """
+        if (
+            cu_seqlens is None
+            or bsz != 1
+            or self.softmax_in_single_precision
+            or self.num_kv_heads != self.num_heads
+        ):
+            return None
+        cu = cu_seqlens.tolist()
+        if cu[0] != 0 or cu[-1] != s or (len(cu) > 2 and not self.flatten_batch):
+            return None
+        seq_lens = [end - start for start, end in zip(cu[:-1], cu[1:]) if end > start]
+        return seq_lens or None
+
+    def _sdpa_per_sequence(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, seq_lens: List[int]
+    ) -> torch.Tensor:
+        # [s, h, head_size] --> [1, h, s, head_size]
+        q, k, v = (
+            x.reshape(-1, self.num_heads, self.head_size).transpose(0, 1)[None]
+            for x in (q, k, v)
+        )
+        output = torch.cat(
+            [
+                F.scaled_dot_product_attention(
+                    qi,
+                    ki,
+                    vi,
+                    dropout_p=self.dropout,
+                    is_causal=False,
+                    scale=self.scale,
+                )
+                for qi, ki, vi in zip(
+                    q.split(seq_lens, dim=2),
+                    k.split(seq_lens, dim=2),
+                    v.split(seq_lens, dim=2),
+                )
+            ],
+            dim=2,
+        )
+        # [1, h, s, head_size] --> [s, h, head_size]
+        return output[0].transpose(0, 1).reshape(-1, self.num_heads, self.head_size)
+
     def forward(
         self,
         q: torch.Tensor,
@@ -397,6 +448,12 @@ class VisionSdpaAttention(nn.Module):
         assert q.dim() == 3, q.shape
 
         s = q.shape[0] // bsz
+
+        # A mask, even an all-True one, keeps SDPA off its flash kernels.
+        if attention_mask is None:
+            seq_lens = self._maskless_seq_lens(s=s, bsz=bsz, cu_seqlens=cu_seqlens)
+            if seq_lens is not None:
+                return self._sdpa_per_sequence(q=q, k=k, v=v, seq_lens=seq_lens)
 
         # [b, 1, s, s]
         if attention_mask is None:
@@ -868,9 +925,14 @@ class VisionAscendAttention(nn.Module):
         if forward_metadata is not None:
             # TND fused attention expects cumulative seqlens (cu_seqlens[1:]),
             # not per-sequence lengths in forward_metadata.seq_lens.
-            cu = forward_metadata.cu_seqlens.to("cpu")
             output = torch.empty_like(q)
-            seq_len_arg = cu[1:].to(torch.int32)
+            if forward_metadata.actual_seq_lengths_cpu is not None:
+                # Prepared once per vision forward on the CPU; reuse it in
+                # every block instead of copying cu_seqlens back per block.
+                seq_len_arg = forward_metadata.actual_seq_lengths_cpu
+            else:
+                cu = forward_metadata.cu_seqlens.to("cpu")
+                seq_len_arg = cu[1:].to(torch.int32)
         elif envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get():
             if "output_ws" not in kwargs:
                 raise RuntimeError("output_ws should be prepared for npu-graph mode")
@@ -886,7 +948,8 @@ class VisionAscendAttention(nn.Module):
 
         scale_value = softmax_scale if softmax_scale is not None else head_size**-0.5
 
-        seq_len_arg = seq_len_arg.tolist()
+        if isinstance(seq_len_arg, torch.Tensor):
+            seq_len_arg = seq_len_arg.tolist()
 
         total_tokens = int(seq_len_arg[-1])
 
@@ -965,6 +1028,7 @@ class VisionAMXAttention(nn.Module):
         cu_seqlens: torch.Tensor | SingletonCache | None,
         bsz: int,
         seq_len: int,
+        softmax_scale: Optional[float] = None,
         **kwargs,
     ) -> torch.Tensor:
         r"""
@@ -995,6 +1059,7 @@ class VisionAMXAttention(nn.Module):
             max_seqlen_q=max_seqlen,
             max_seqlen_k=max_seqlen,
             causal=False,
+            sm_scale=softmax_scale,
         )
 
         return output
@@ -1049,138 +1114,6 @@ class VisionIntelXPUAttention(nn.Module):
         return output
 
 
-def _build_tpu_segment_ids(
-    cu_seqlens: torch.Tensor | SingletonCache | None,
-    bsz: int,
-    seq_len: int,
-    *,
-    flatten_batch: bool,
-    device: torch.device,
-) -> torch.Tensor:
-    cu_seqlens = resolve_seqlens(cu_seqlens, bsz, seq_len, device=device).to(
-        device=device, dtype=torch.int32
-    )
-    seq_lens = cu_seqlens[1:] - cu_seqlens[:-1]
-
-    if flatten_batch and bsz == 1:
-        starts = cu_seqlens[:-1].to(torch.int64)
-        markers = torch.zeros(seq_len + 1, device=device, dtype=torch.int32)
-        markers = markers.scatter_add(
-            0,
-            starts,
-            torch.ones(starts.shape, device=device, dtype=torch.int32),
-        )
-        return (markers.cumsum(0, dtype=torch.int32)[:seq_len] - 1).unsqueeze(0)
-
-    if seq_lens.shape[0] != bsz:
-        raise ValueError(
-            f"Expected {bsz} sequence lengths for a dense batch, got "
-            f"{seq_lens.shape[0]}"
-        )
-    positions = torch.arange(seq_len, device=device, dtype=torch.int32)
-    return (positions.unsqueeze(0) >= seq_lens.unsqueeze(1)).to(torch.int32)
-
-
-class VisionTpuAttention(nn.Module):
-    _BLOCK_SIZE = 128
-    supports_segment_ids = True
-
-    def __init__(
-        self,
-        head_dim,
-        num_heads,
-        num_kv_heads,
-        dropout=0.0,
-        flatten_batch=False,
-        softmax_in_single_precision=False,
-        softmax_scale=None,
-        **kwargs,
-    ):
-        super().__init__()
-        if not _is_tpu:
-            raise RuntimeError("VisionTpuAttention requires the TPU platform.")
-        self.head_size = head_dim
-        self.num_heads = num_heads
-        self.num_kv_heads = num_kv_heads
-        self.flatten_batch = flatten_batch
-        self.scale = (
-            softmax_scale if softmax_scale is not None else 1.0 / math.sqrt(head_dim)
-        )
-        self._flash_op = _get_vision_flash_op(float(self.scale))
-        self._sdpa_fallback = VisionSdpaAttention(
-            head_dim=head_dim,
-            num_heads=num_heads,
-            num_kv_heads=num_kv_heads,
-            dropout=dropout,
-            flatten_batch=False,
-            softmax_in_single_precision=softmax_in_single_precision,
-            softmax_scale=softmax_scale,
-        )
-
-    def forward(
-        self,
-        q,
-        k,
-        v,
-        bsz,
-        cu_seqlens=None,
-        attention_mask=None,
-        segment_ids=None,
-        **kwargs,
-    ):
-        if attention_mask is not None and segment_ids is not None:
-            raise ValueError(
-                "TPU vision attention cannot combine attention_mask and segment_ids"
-            )
-
-        if k.shape[1] != v.shape[1] or k.shape[1] != q.shape[1]:
-            if k.shape[1] != v.shape[1] or q.shape[1] % k.shape[1] != 0:
-                raise ValueError(
-                    "TPU vision attention requires matching KV heads and an "
-                    "integer query-to-KV head ratio"
-                )
-            repeats = q.shape[1] // k.shape[1]
-            k = k.repeat_interleave(repeats, dim=1)
-            v = v.repeat_interleave(repeats, dim=1)
-
-        if attention_mask is not None:
-            return self._sdpa_fallback(
-                q,
-                k,
-                v,
-                bsz,
-                cu_seqlens=cu_seqlens,
-                attention_mask=attention_mask,
-            )
-
-        s = q.shape[0] // bsz
-        if segment_ids is None:
-            segment_ids = _build_tpu_segment_ids(
-                cu_seqlens,
-                bsz,
-                s,
-                flatten_batch=self.flatten_batch,
-                device=q.device,
-            )
-        else:
-            segment_ids = segment_ids.to(device=q.device, dtype=torch.int32)
-        q, k, v = [rearrange(x, "(b s) h d -> b h s d", b=bsz) for x in [q, k, v]]
-        pad = (-s) % self._BLOCK_SIZE
-        if pad > 0:
-            q = F.pad(q, (0, 0, 0, pad))
-            k = F.pad(k, (0, 0, 0, pad))
-            v = F.pad(v, (0, 0, 0, pad))
-            num_segs = segment_ids.max() + 1
-            pad_ids = num_segs.expand(bsz, pad)
-            segment_ids = torch.cat([segment_ids, pad_ids], dim=1)
-        output = self._flash_op(q, k, v, segment_ids)
-        if pad > 0:
-            output = output[:, :, :s, :]
-        output = output.contiguous()
-        output = rearrange(output, "b h s d -> (b s) h d")
-        return output
-
-
 QKV_BACKEND_IMPL = {
     "triton_attn": VisionTritonAttention,
     "sdpa": VisionSdpaAttention,
@@ -1189,10 +1122,31 @@ QKV_BACKEND_IMPL = {
     "flashinfer_cudnn": VisionFlashInferAttention,
     "ascend_attn": VisionAscendAttention,
     "aiter_attn": VisionAiterAttention,
-    "tpu": VisionTpuAttention,
     "amx_attn": VisionAMXAttention,
     "xpu_attn": VisionIntelXPUAttention,
 }
+
+
+def register_vision_attention_backend(name: str, impl: type[nn.Module]) -> None:
+    """Make ``impl`` selectable as the ViT attention backend ``name``.
+
+    Platform plugins call this from ``init_backend()``; pair it with
+    ``SRTPlatform.get_default_vision_attention_backend()`` to make it the default.
+    """
+    QKV_BACKEND_IMPL[name] = impl
+
+
+def _vision_attention_backend_cls(name: str) -> type[nn.Module]:
+    impl = QKV_BACKEND_IMPL.get(name)
+    if impl is None:
+        raise ValueError(
+            f"Vision attention backend {name!r} is not registered (registered: "
+            f"{', '.join(sorted(QKV_BACKEND_IMPL))}). A platform plugin registers "
+            "its backends with register_vision_attention_backend() from "
+            "init_backend(), which must run before the model is built."
+        )
+    return impl
+
 
 # backends that read q/k/v through explicit per-dim strides, and so accept the
 # strided views of the packed qkv projection output instead of dense copies
@@ -1246,13 +1200,6 @@ class VisionAttention(nn.Module):
         **kwargs,
     ):
         super().__init__()
-        if head_dim is None and "head_size" in kwargs:
-            head_dim = kwargs.pop("head_size")
-            warnings.warn(
-                "VisionAttention(head_size=...) is deprecated; use head_dim=...",
-                DeprecationWarning,
-                stacklevel=2,
-            )
         self.tp_size = 1 if use_data_parallel else get_parallel().attn_tp_size
         self.tp_rank = 0 if use_data_parallel else get_parallel().attn_tp_rank
         self.dropout = dropout
@@ -1300,7 +1247,7 @@ class VisionAttention(nn.Module):
         self.customized_position_embedding_applier = (
             customized_position_embedding_applier
         )
-        self.qkv_backend = QKV_BACKEND_IMPL[qkv_backend](
+        self.qkv_backend = _vision_attention_backend_cls(qkv_backend)(
             head_dim=self.head_size,
             num_heads=self.num_attention_heads_per_partition,
             num_kv_heads=self.num_attention_kv_heads_per_partition,
@@ -1334,8 +1281,7 @@ class VisionAttention(nn.Module):
                 total_num_kv_heads=num_dummy_heads + num_kv_heads,
                 bias=qkv_bias,
                 quant_config=quant_config,
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group="replicated" if use_data_parallel else "attn_tp",
                 prefix=add_prefix("qkv_proj", prefix),
             )
         else:
@@ -1344,8 +1290,7 @@ class VisionAttention(nn.Module):
                 output_size=3 * self.dummy_dim,
                 bias=qkv_bias,
                 quant_config=quant_config,
-                tp_rank=self.tp_rank,
-                tp_size=self.tp_size,
+                parallel_group="replicated" if use_data_parallel else "attn_tp",
                 prefix=add_prefix("qkv_proj", prefix),
             )
         # TODO: this layer shards over attention TP but reduces over the full TP
@@ -1364,8 +1309,7 @@ class VisionAttention(nn.Module):
             output_size=embed_dim,
             bias=proj_bias,
             quant_config=quant_config,
-            tp_rank=self.tp_rank,
-            tp_size=self.tp_size,
+            parallel_group="replicated" if use_data_parallel else "attn_tp",
             prefix=add_prefix("proj", prefix),
             use_dp_attention_reduce=use_dp_attention_reduce,
         )
@@ -1419,7 +1363,7 @@ class VisionAttention(nn.Module):
         Priority: server args override > constructor arg > platform default.
 
         Platform defaults:
-        - TPU: "tpu"
+        - ``current_platform.get_default_vision_attention_backend()`` if not None
         - CUDA (Hopper SM90): "fa3"
         - CUDA (Blackwell SM100/SM103): "fa4"
         - CUDA (other): "triton_attn"
@@ -1438,8 +1382,10 @@ class VisionAttention(nn.Module):
             backend = override_backend
         elif passed_backend is not None:
             backend = passed_backend
-        elif _is_tpu:
-            backend = "tpu"
+        elif (
+            platform_default := current_platform.get_default_vision_attention_backend()
+        ) is not None:
+            backend = platform_default
         elif is_cuda():
             major, _ = get_device_capability()
             if major == 9:

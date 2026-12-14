@@ -8,15 +8,18 @@ bazel_dep(name = "rules_cc", version = "0.2.18")
 bazel_dep(name = "rules_uv", version = "0.89.2")
 bazel_dep(name = "rules_multitool", version = "0.11.0")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "torch_tpu", version = "0.1.1")
+bazel_dep(name = "torch_tpu", version = "0.2.1")
 
+# Matches the Python sources and XLA revision shipped in the pinned
+# torch_tpu==0.2.1.dev20261028201649 wheel. Keep python/pyproject_tpu.toml
+# and the version suffix in .bazelrc aligned with this source snapshot.
 # Build torch_tpu itself, including its native extension, from source. Pinning
 # a commit makes the dependency reproducible while retaining the requested SSH
 # transport. Developers can use --override_module=torch_tpu=../torch_tpu for a
 # neighboring checkout without changing this source-of-truth.
 git_override(
     module_name = "torch_tpu",
-    commit = "caab3f95fb657540be716c81136322f8de45c056",
+    commit = "c9f8160ef670f8f00de62e416475a6e0c1281572",
     remote = "git@github.com:google-pytorch/torch_tpu.git",
 )
 
@@ -60,14 +63,14 @@ single_version_override(
 
 archive_override(
     module_name = "xla",
-    integrity = "sha256-4tVV9h5ob4q2vh571ofIbJFFwiH82ShQjEoSzKIi9d8=",
+    integrity = "sha256-WPQm/g/B85zwHWOjEBumT6Z9AXRUHrkFgM2p+IKaJtI=",
     patch_strip = 1,
     patches = [
         "//bazel/patches/torch_tpu:remove_stablehlo_source_location.patch",
     ],
-    strip_prefix = "xla-cc39fef7cae080ae61fc66bfe283bb80abcf409b",
+    strip_prefix = "xla-d5229a92b1d15d30ba87f68c42e44cae0e77f54c",
     urls = [
-        "https://github.com/openxla/xla/archive/cc39fef7cae080ae61fc66bfe283bb80abcf409b.tar.gz",
+        "https://github.com/openxla/xla/archive/d5229a92b1d15d30ba87f68c42e44cae0e77f54c.tar.gz",
     ],
 )
 
@@ -157,7 +160,7 @@ pip.parse(
 # xgrammar discovers its adjacent extension from wheel RECORD metadata. Point
 # its loader at the package directory because Bazel's wheel import omits RECORD.
 pip.override(
-    file = "xgrammar-0.2.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+    file = "xgrammar-0.2.7-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
     patch_strip = 1,
     patches = [
         "//bazel/patches/xgrammar:bazel_runfiles.patch",
@@ -185,4 +188,8 @@ override_repo(
     # build_defs.bzl LD_LIBRARY_PATH) -> our hub's spokes.
     torch_tpu_pypi_312_libtpu = "sglang_pypi_312_libtpu",
     torch_tpu_pypi_312_torch = "sglang_pypi_312_torch",
+    # TorchTPU source builds default to its 3.14 native-library aliases. Our
+    # Python 3.12 toolchain must link the same 3.12 wheel it imports at runtime.
+    torch_tpu_pypi_314_libtpu = "sglang_pypi_312_libtpu",
+    torch_tpu_pypi_314_torch = "sglang_pypi_312_torch",
 )

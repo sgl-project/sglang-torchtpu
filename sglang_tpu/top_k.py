@@ -361,16 +361,20 @@ def _get_tpu_top_k_op() -> Callable:
     return op
 
 
-def tpu_top_k(values: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Select exact descending TopK values from a two-dimensional TPU tensor.
-    Indices are int32 positions in the input's final dimension."""
-
+def _validate_tpu_top_k_inputs(values: torch.Tensor, k: int) -> None:
     if values.device.type != "tpu":
         raise ValueError(f"tpu_top_k requires a TPU tensor, got {values.device}")
     if values.ndim != 2:
         raise ValueError(f"tpu_top_k expects a 2D tensor, got shape {values.shape}")
     if not 0 < k <= values.shape[-1]:
         raise ValueError(f"k must be in [1, {values.shape[-1]}], got {k}")
+
+
+def tpu_top_k(values: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select exact descending TopK values from a two-dimensional TPU tensor.
+    Indices are int32 positions in the input's final dimension."""
+
+    _validate_tpu_top_k_inputs(values, k)
     # The exported op compiles once per argument shape: bucket rows to a power of two.
     rows = values.shape[0]
     bucket = row_bucket(rows)
@@ -385,6 +389,84 @@ def register_tpu_top_k_ops() -> None:
     _get_tpu_top_k_op()
 
 
+def output_logprob_topk(
+    op, values: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bucket native TopK widths and return the requested output-logprob width."""
+    if values.device.type != "tpu":
+        return op.forward_native(values, k)
+    _validate_tpu_top_k_inputs(values, k)
+    bucket_k = min(1 << (k - 1).bit_length(), values.shape[-1])
+    top_values, top_ids = tpu_top_k(values, bucket_k)
+    # Share the native kernel and index conversion across nearby requested widths.
+    top_ids = top_ids.to(torch.int64)
+    return top_values[:, :k], top_ids[:, :k]
+
+
+def distributed_argmax_layout(shard: TpuVocabShard, rank: int, world_size: int) -> bool:
+    """Whether rank r owns exactly ids [r * width, (r + 1) * width): no padding, no added vocab."""
+    return (
+        shard.added_vocab_count == 0
+        and shard.org_vocab_count == shard.org_vocab_padded_count == shard.width
+        and shard.org_vocab_start == rank * shard.width
+        and shard.org_vocab_size == shard.global_vocab_size == world_size * shard.width
+    )
+
+
+def local_argmax_pairs(local_logits: torch.Tensor) -> torch.Tensor:
+    """[rows, 2] float32 (row max, its lowest column) of one vocab shard."""
+    column = torch.argmax(local_logits, dim=-1, keepdim=True)
+    value = local_logits.amax(dim=-1, keepdim=True)
+    # Exact: shard columns stay below 2**24.
+    return torch.cat([value.float(), column.float()], dim=-1)
+
+
+def merge_argmax_pairs(
+    pairs: torch.Tensor, width: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Global top-1 (logit [rows, 1] float32, id [rows, 1] int32) of rank-ordered [world, rows, 2] pairs.
+
+    Rank r owns ids from r * width, so the lowest rank among tied maxima holds the
+    lowest id: ties resolve as torch.argmax over the gathered row does.
+    """
+    values, columns = pairs[..., 0], pairs[..., 1]
+    best = torch.argmax(values, dim=0)
+    ranks = torch.arange(pairs.shape[0], dtype=best.dtype, device=pairs.device)
+    onehot = ranks[:, None] == best[None, :]
+    value = torch.where(onehot, values, 0).sum(dim=0)
+    column = torch.where(onehot, columns, 0).sum(dim=0)
+    ids = best.to(torch.int32) * width + column.to(torch.int32)
+    return value[:, None], ids[:, None]
+
+
+def distributed_argmax(
+    local_logits: torch.Tensor, shard: TpuVocabShard, *, group
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact global top-1 over vocab shards with no sort and no logits gather.
+
+    Each rank reduces its shard to (max, lowest column); the group gathers only
+    those pairs, [world, rows, 2] float32.
+    """
+    world_size = int(group.world_size)
+    if not distributed_argmax_layout(shard, int(group.rank_in_group), world_size):
+        raise RuntimeError("distributed argmax needs an unpadded canonical vocab shard")
+    if local_logits.shape[0] == 0:
+        return (
+            local_logits.new_empty((0, 1), dtype=torch.float32),
+            local_logits.new_empty((0, 1), dtype=torch.int32),
+        )
+    pairs = local_argmax_pairs(local_logits)
+    if world_size == 1:
+        gathered = pairs
+    elif torch.compiler.is_dynamo_compiling():
+        from sglang_tpu.all_gather_via_all_reduce import gather_blocks_via_all_reduce
+
+        gathered = gather_blocks_via_all_reduce(group, pairs)
+    else:
+        gathered = group.all_gather(pairs, dim=0)
+    return merge_argmax_pairs(gathered.view(world_size, *pairs.shape), shard.width)
+
+
 def distributed_tpu_top_k(
     local_logits: torch.Tensor,
     shard: TpuVocabShard,
@@ -392,7 +474,12 @@ def distributed_tpu_top_k(
     *,
     group,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run exact distributed TopK through the direct-HBM Pallas ring."""
+    """Run exact distributed TopK through the direct-HBM Pallas ring; top-1 needs no sort."""
+
+    if k == 1 and distributed_argmax_layout(
+        shard, int(group.rank_in_group), int(group.world_size)
+    ):
+        return distributed_argmax(local_logits, shard, group=group)
 
     from sglang_tpu.kernels.distributed_topk import (
         MAX_DISTRIBUTED_TOP_K,

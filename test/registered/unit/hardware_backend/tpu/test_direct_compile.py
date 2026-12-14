@@ -8,25 +8,24 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+import torch_tpu  # noqa: F401
 from jax import tree_util
-from torch_tpu._internal.device_utils.annotations import LayoutContext, TpuLayout
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from sglang.srt.compilation.compiled_op import compiled_op, warmup_compiled_op
 from sglang.srt.environ import envs
 from sglang.srt.layers import dp_attention
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
-from sglang.srt.model_executor.forward_batch_info import (
-    ForwardBatch,
-    ForwardMode,
-    PPProxyTensors,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
 from sglang.srt.speculative.eagle_info import (
     EagleDraftExtendInput,
     EagleDraftInput,
 )
+from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import decoder_compile_policy, direct_compile
@@ -38,6 +37,7 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 )
 from sglang_tpu.compilation.graph_identity import _key_value, canonical
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.compilation.warmup_queue import collect_warmups
 
 register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
@@ -417,10 +417,11 @@ class TestDirectCompile(CustomTestCase):
                     artifact.pending_compile = future
 
                 def compile_helper(
-                    args, kwargs, *, async_compile, spmd_compiler, graph
+                    args, kwargs, *, async_compile, spmd_compiler, graph, store
                 ):
                     self.assertEqual(async_compile, asynchronous)
                     self.assertIsNone(spmd_compiler)
+                    self.assertIsNone(store)
                     self.assertIsNone(graph)
                     return artifact
 
@@ -728,9 +729,9 @@ class TestDirectCompile(CustomTestCase):
                             compiler, "execute", wraps=compiler.execute
                         ) as execute,
                         patch.object(
-                            compiler,
+                            torch.tpu,
                             "get_device_layout_if_materialized",
-                            wraps=compiler.get_device_layout_if_materialized,
+                            wraps=torch.tpu.get_device_layout_if_materialized,
                         ) as layout,
                     ):
                         with collect_warmups():
@@ -834,7 +835,7 @@ class TestDirectCompile(CustomTestCase):
 
         def execute_with_layout_check(executable, inputs):
             input_layouts = [
-                compiler.get_device_layout_if_materialized(tensor) for tensor in inputs
+                torch.tpu.get_device_layout_if_materialized(tensor) for tensor in inputs
             ]
             self.assertTrue(all(layout is not None for layout in input_layouts))
             # Inspect the real executable before launching it: a silently ignored
@@ -849,12 +850,16 @@ class TestDirectCompile(CustomTestCase):
         # cannot accidentally choose the required layouts for both cases.
         for cache_order, values_order in (([1, 0], [0, 1]), ([0, 1], [1, 0])):
             with self.subTest(cache_order=cache_order, values_order=values_order):
-                with LayoutContext(TpuLayout(minor_to_major=cache_order)):
+                with torch.tpu.LayoutContext(
+                    torch.tpu.TpuLayout(minor_to_major=cache_order)
+                ):
                     cache = cache_cpu.to("tpu")
-                with LayoutContext(TpuLayout(minor_to_major=values_order)):
+                with torch.tpu.LayoutContext(
+                    torch.tpu.TpuLayout(minor_to_major=values_order)
+                ):
                     values = values_cpu.to("tpu")
                 for tensor, order in ((cache, cache_order), (values, values_order)):
-                    layout = compiler.get_device_layout_if_materialized(tensor)
+                    layout = torch.tpu.get_device_layout_if_materialized(tensor)
                     self.assertIsNotNone(layout)
                     self.assertEqual(layout[0], order)
                 model = torch.nn.Module()
@@ -948,6 +953,7 @@ class TestDirectCompile(CustomTestCase):
         self.assertIs(runtime_inputs[0], model.weight)
         self.assertIs(runtime_inputs[1], original_value)
         self.assertIs(runtime_inputs[2], value)
+        self.assertIn("Online weight updates", model._derived_weight_cache_error)
 
     def test_model_extra_tensor_attrs_require_model_and_tensor_values(self):
         with self.assertRaisesRegex(ValueError, "requires model"):
@@ -1017,6 +1023,76 @@ class TestDirectCompile(CustomTestCase):
 
         compile_fn.assert_called_once()
         self.assertEqual(execute.call_count, len(routing_inputs))
+
+    def test_published_moe_bound_traces_from_the_batch_input(self):
+        """The forward context's MoE bound getter is bound to the live batch;
+        tracing must read it from the traced batch, or the live int32 scalar
+        becomes an argument the executable is never given."""
+        from sglang.srt.model_executor.forward_context import get_forward_context
+
+        bound = torch.tensor(3, dtype=torch.int32)
+        batch = ForwardBatch(
+            forward_mode=ForwardMode.EXTEND,
+            batch_size=2,
+            input_ids=torch.zeros(4, dtype=torch.int64),
+            req_pool_indices=torch.zeros(2, dtype=torch.int64),
+            seq_lens=torch.ones(2, dtype=torch.int64),
+            out_cache_loc=torch.zeros(4, dtype=torch.int64),
+            seq_lens_sum=2,
+            num_token_non_padded=bound,
+        )
+        seen = []
+
+        def forward(forward_batch):
+            seen.append(get_forward_context().moe_num_token_non_padded())
+            return forward_batch.input_ids + 1
+
+        compiler = direct_compile.tpu_torch_compile
+        # precompile/warmup_async may compile a tree_map copy of the bound batch.
+        for name, called in (("same", batch), ("copy", replace(batch))):
+            seen.clear()
+            with (
+                self.subTest(batch=name),
+                patch.object(
+                    ForwardBatch,
+                    "moe_num_token_non_padded",
+                    lambda self: self.num_token_non_padded,
+                ),
+                patch.object(
+                    direct_compile,
+                    "_is_tpu_tensor",
+                    side_effect=lambda item: isinstance(item, torch.Tensor),
+                ),
+                patch.object(
+                    direct_compile.execution_mode,
+                    "set_eager_mode",
+                    return_value=nullcontext(),
+                ),
+                patch.object(
+                    compiler,
+                    "placeholder_like",
+                    side_effect=lambda tensor: tensor.clone(),
+                ),
+                patch.object(
+                    compiler, "traverse_and_compile", return_value=_COMPILE_RESULT
+                ) as compile_fn,
+                forward_context(
+                    ForwardContext(attn_backend=MagicMock(spec=AttentionBackend)),
+                    forward_batch=batch,
+                ),
+            ):
+                compiled = direct_compile.direct_compile(
+                    forward, specialization_key=lambda forward_batch: 0
+                )
+                compiled._compile((called,), {})
+                # Serving's binding is restored after the trace.
+                getter = get_forward_context().moe_num_token_non_padded
+                self.assertIs(getter.__self__, batch)
+
+                graph_inputs = compile_fn.call_args.args[1]
+                (traced_bound,) = seen
+                self.assertIsNot(traced_bound, bound)
+                self.assertTrue(any(t is traced_bound for t in graph_inputs))
 
     def test_registered_tensor_aliases_are_traced(self):
         model = _ModelWithRegisteredAlias()
@@ -1616,6 +1692,50 @@ class TestDirectCompile(CustomTestCase):
         self.assertTrue(torch.equal(kv_pool.value, pool_output))
         self.assertEqual(len(traverse.call_args.args[0]), 1)
 
+    @unittest.skipUnless(_TPU_AVAILABLE, "requires TPU")
+    def test_policy_kv_pool_keeps_topk_capture_buffer_readable(self):
+        """Bug regression: a capture buffer written inside the forward must stay
+        readable after a direct-traced forward, on the trace call and on replay."""
+        cache = BaseDeviceCache(
+            max_batch_size=4, num_layers=2, topk_size=3, device="tpu", name="test"
+        )
+        buffer = cache.buffer
+        model = torch.nn.Identity()
+        policy = DecoderTpuCompilePolicy(
+            model_runner=SimpleNamespace(
+                model=model, token_to_kv_pool=_KVPool(torch.zeros(2, device="tpu"))
+            ),
+            owner=model,
+        )
+        # The TPU configuration: routed-experts capture on, no indexer capturer.
+        with (
+            patch.object(
+                decoder_compile_policy,
+                "get_global_experts_capturer",
+                return_value=SimpleNamespace(device_cache=cache),
+            ),
+            patch.object(
+                decoder_compile_policy, "get_global_indexer_capturer", return_value=None
+            ),
+        ):
+            kv_pool = policy.get_direct_compile_kv_pool()
+
+        def fn(topk):
+            cache.capture(layer_id=1, topk_indices=topk)
+
+        compiled = direct_compile.direct_compile(
+            fn,
+            specialization_key=lambda topk: tuple(topk.shape),
+            kv_pool=kv_pool,
+        )
+        for rows in ([[1, 2, 3], [4, 5, 6]], [[7, 8, 9], [10, 11, 12]]):
+            expected = torch.zeros((4, 2, 3), dtype=torch.int32)
+            expected[:2, 1] = torch.tensor(rows, dtype=torch.int32)
+            with torch.no_grad():
+                compiled(torch.tensor(rows, dtype=torch.int32, device="tpu"))
+            self.assertIs(cache.buffer, buffer)
+            self.assertTrue(torch.equal(cache.buffer.cpu(), expected))
+
     def test_rejects_function_with_neither_outputs_nor_mutations(self):
         """Negative branch: without a KV pool, a fn returning None traces an
         empty graph and must still be rejected."""
@@ -1819,6 +1939,70 @@ class TestDirectCompileDpRanks(unittest.TestCase):
                 actual = compiled(*inputs).cpu()
                 torch.testing.assert_close(actual, expected)
                 self.assertIs(dp_attention._RANK_TENSORS, cache)
+
+
+class _DispatchCount(TorchDispatchMode):
+    def __init__(self):
+        super().__init__()
+        self.ops = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        self.ops.append(func.overloadpacket.__name__)
+        return func(*args, **(kwargs or {}))
+
+
+class TestRebindKVState(unittest.TestCase):
+    def test_base_tensor_takes_the_update_without_a_dispatch(self):
+        live = torch.zeros(4)
+        holder = [live]
+        update = torch.arange(4.0)
+        with _DispatchCount() as count:
+            rebind_tensor(live, update)
+        self.assertEqual(count.ops, [])
+        self.assertIs(holder[0], live)
+        self.assertEqual(live.data_ptr(), update.data_ptr())
+        torch.testing.assert_close(live, torch.arange(4.0))
+
+    def test_view_copies_into_its_base(self):
+        base = torch.zeros(6)
+        view = base[2:]
+        rebind_tensor(view, torch.ones(4))
+        torch.testing.assert_close(base, torch.tensor([0.0, 0, 1, 1, 1, 1]))
+
+    def test_inference_flag_is_kept(self):
+        live = torch.zeros(3)
+        with torch.inference_mode():
+            update = torch.ones(3)
+        rebind_tensor(live, update)
+        self.assertFalse(live.is_inference())
+        self.assertNotEqual(live.data_ptr(), update.data_ptr())
+        torch.testing.assert_close(live, torch.ones(3))
+
+    def test_artifact_rebinds_pool_tensors_in_place(self):
+        kv_pool = _KVPool(torch.zeros(2))
+        pool_input = kv_pool.value
+        holder = kv_pool.get_state()
+        artifact = direct_compile._CompiledArtifact(
+            executable=object(),
+            model_inputs=(),
+            kv_pool=kv_pool,
+            tensor_inputs_key_paths=(),
+            tensor_inputs_traced_shapes=(),
+            output_treespec=tree_util.tree_structure(()),
+            output_count=0,
+        )
+        update = torch.full((2,), 3.0)
+        with (
+            patch.object(
+                direct_compile.tpu_torch_compile, "execute", return_value=[update]
+            ),
+            _DispatchCount() as count,
+        ):
+            artifact(((), {}))
+        self.assertEqual(count.ops, [])
+        self.assertIs(kv_pool.value, pool_input)
+        self.assertIs(holder[0], pool_input)
+        torch.testing.assert_close(pool_input, update)
 
 
 if __name__ == "__main__":

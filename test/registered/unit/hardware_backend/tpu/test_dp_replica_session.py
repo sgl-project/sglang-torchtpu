@@ -28,9 +28,15 @@ def reset_session(monkeypatch):
     monkeypatch.setattr(dp_replicas, "_active_session", None)
     monkeypatch.setenv("SGLANG_USE_MESSAGE_QUEUE_BROADCASTER", "0")
     monkeypatch.delenv("TPU_VISIBLE_DEVICES", raising=False)
+    monkeypatch.delenv("TPU_WORKER_HOSTNAMES", raising=False)
 
 
-@pytest.mark.parametrize("first_module", ["sglang_tpu.envs", "sglang.srt.platforms"])
+# dp_replicas first: its own sglang import discovers the platform, which imports
+# it back half-initialized unless the platform reads its names at call time.
+@pytest.mark.parametrize(
+    "first_module",
+    ["sglang_tpu.envs", "sglang.srt.platforms", "sglang_tpu.dp_replicas"],
+)
 def test_platform_discovery_without_portpicker(first_module):
     result = subprocess.run(
         [
@@ -98,6 +104,38 @@ def test_ep_and_expert_tp_groups_stay_inside_engine():
     assert len(groups) == len(set(groups))
 
 
+def test_pipeline_engines_add_stage_and_world_groups():
+    # DP2 x PP2 x TP2/EP2: engine k is ranks 4k..4k+3, stage-major.
+    groups = dp_replicas.device_group_ranks(2, 2, 2, pp_size=2)
+    assert {(0, 1), (2, 3), (4, 5), (6, 7)} <= set(groups)
+    assert {(0, 2), (1, 3), (4, 6), (5, 7)} <= set(groups)
+    assert {(0, 1, 2, 3), (4, 5, 6, 7)} <= set(groups)
+    assert all(len({rank // 4 for rank in group}) == 1 for group in groups)
+    assert len(groups) == len(set(groups))
+    assert dp_replicas.device_group_ranks(4, 2, 2, pp_size=1) == (
+        dp_replicas.device_group_ranks(4, 2, 2)
+    )
+
+
+def test_replica_boxes_tile_a_4x4x4(monkeypatch):
+    order = list(range(16))
+    # Host rank r sits at host (x, y, z) = (r % 2, r // 2 % 2, r // 4).
+    tile = lambda: dp_replicas.order_hosts_by_replica(order, (4, 4, 4, 2), (2, 2, 1), 4)
+    monkeypatch.setenv("SGLANG_TPU_DP_REPLICA_SHAPE", "2x2x4")
+    assert tile() == [0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15]
+    monkeypatch.setenv("SGLANG_TPU_DP_REPLICA_SHAPE", "4x4x1")
+    assert tile() == order
+    monkeypatch.setenv("SGLANG_TPU_DP_REPLICA_SHAPE", "2x2x2")
+    with pytest.raises(ValueError, match="must tile"):
+        tile()
+
+
+def test_dcp_pairs_stay_inside_engine():
+    groups = dp_replicas.device_group_ranks(2, 4, 4, dcp_size=2)
+    assert {(0, 1), (2, 3), (4, 5), (6, 7)} <= set(groups)
+    assert all(len({rank // 4 for rank in group}) == 1 for group in groups)
+
+
 def test_session_restores_engine_rank_even_when_backend_fails(monkeypatch):
     monkeypatch.setenv("RANK", "2")
     monkeypatch.setenv("WORLD_SIZE", "4")
@@ -127,15 +165,76 @@ def test_parent_preserves_ports_and_libtpu_args(monkeypatch, tp_size):
         }
     )
     monkeypatch.setattr(dp_replicas, "compute_single_host_tpu_env", slicebuilder)
-    pick = Mock(side_effect=[12348, 12349])
+    # Free ports can repeat a slicebuilder port (not bound yet) or each other.
+    pick = Mock(side_effect=[12343, 12348, 12340, 12348, 12349])
     monkeypatch.setattr(dp_replicas, "get_free_port", pick)
     dp_replicas.prepare_host_session(8 // tp_size, tp_size)
     dp_replicas.prepare_host_session(8 // tp_size, tp_size)
     slicebuilder.assert_called_once_with(8)
-    assert pick.call_count == 2
+    assert pick.call_count == 5
     assert len(os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"].split(",")) == 8
+    assert os.environ["TORCH_TPU_INTERNAL_HANDSHAKE_PORT"] == "12348"
     assert os.environ["SGLANG_TPU_DP_SESSION_PORT"] == "12349"
     assert os.environ["LIBTPU_INIT_ARGS"] == "--unrelated=false"
+
+
+def test_parent_picks_handshake_port_off_an_inherited_session_port(monkeypatch):
+    monkeypatch.setenv(
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        ",".join(f"localhost:{port}" for port in range(12340, 12348)),
+    )
+    monkeypatch.delenv("TORCH_TPU_INTERNAL_HANDSHAKE_PORT", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_DP_SESSION_PORT", "12348")
+    monkeypatch.setattr(dp_replicas, "get_free_port", Mock(side_effect=[12348, 12349]))
+    dp_replicas.prepare_host_session(2, 4)
+    assert os.environ["TORCH_TPU_INTERNAL_HANDSHAKE_PORT"] == "12349"
+    assert os.environ["SGLANG_TPU_DP_SESSION_PORT"] == "12348"
+
+
+def test_multi_host_parent_derives_session_port_and_disables_tier2_cache(monkeypatch):
+    for name in (
+        "SGLANG_TPU_DP_SESSION_PORT",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+        "TORCH_TPU_TIER2_COMPILATION_CACHE",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    dp_replicas.prepare_host_session(4, 32, "h0:29500")
+    # Every host computes the same port from --dist-init-addr's.
+    assert os.environ["SGLANG_TPU_DP_SESSION_PORT"] == "29520"
+    assert os.environ["TORCH_TPU_TIER2_COMPILATION_CACHE"] == "disabled"
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+
+
+def test_multi_host_session_binds_local_devices_and_meets_on_first_host(monkeypatch):
+    # DP2 x TP4 on four two-device hosts: engine 1 owns hosts h2 and h3.
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "h0,h1,h2,h3")
+    monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "2")
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("SGLANG_TPU_DP_SESSION_PORT", "29520")
+    monkeypatch.setattr(
+        dp_replicas,
+        "_resolve_single_host_tpu_topology",
+        Mock(side_effect=AssertionError("multi-host topology comes from the launcher")),
+    )
+    monkeypatch.setattr(dp_replicas.torch, "ones", Mock())
+    monkeypatch.setattr(dp_replicas.dist, "is_initialized", lambda: False)
+    initialize = Mock()
+    monkeypatch.setattr(dp_replicas.dist, "init_process_group", initialize)
+    monkeypatch.setattr(
+        dp_replicas.dist,
+        "new_group",
+        Mock(side_effect=lambda ranks, **kw: tuple(ranks)),
+    )
+    default_mesh = Mock()
+    monkeypatch.setattr(dp_replicas, "_default_pallas_mesh_to_engine", default_mesh)
+
+    session = dp_replicas.ReplicaSession(1, 2, 4, 4, device=7)
+    with session.initialize():
+        assert os.environ["RANK"] == "7"
+        assert os.environ["LOCAL_RANK"] == "1"
+        assert os.environ["LOCAL_WORLD_SIZE"] == "2"
+    assert initialize.call_args.kwargs["init_method"] == "tcp://h0:29520"
+    default_mesh.assert_called_once_with((4, 5, 6, 7), 4)
 
 
 def test_session_applies_timeout_to_borrowed_groups(monkeypatch):
@@ -152,6 +251,7 @@ def test_session_applies_timeout_to_borrowed_groups(monkeypatch):
     create_group = Mock(side_effect=lambda ranks, **kwargs: tuple(ranks))
     monkeypatch.setattr(dp_replicas.dist, "init_process_group", initialize)
     monkeypatch.setattr(dp_replicas.dist, "new_group", create_group)
+    monkeypatch.setattr(dp_replicas, "_default_pallas_mesh_to_engine", Mock())
 
     session = dp_replicas.ReplicaSession(1, 2, 4, 4, 6, timeout_seconds=17)
     with session.initialize():
@@ -179,7 +279,10 @@ def test_tp4_ep2_initialization_stays_inside_replica(monkeypatch, rank):
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
     monkeypatch.setattr(dist, "get_rank", lambda: rank)
     monkeypatch.setattr(dist, "get_world_size", lambda: 8)
-    create_group = Mock(side_effect=lambda *args, **kwargs: object())
+    # CPU groups: teardown releases symmetric workspaces by group name.
+    create_group = Mock(
+        side_effect=lambda ranks, **kwargs: SimpleNamespace(group_name=f"cpu{ranks}")
+    )
     destroy_group = Mock()
     monkeypatch.setattr(dist, "new_group", create_group)
     monkeypatch.setattr(dist, "destroy_process_group", destroy_group)
@@ -350,9 +453,52 @@ def test_worker_prepares_replicas_at_every_tp_size(
     platform.prepare_worker(cfg, tp_rank=0, pp_rank=0, dp_rank=1)
     session = platform._dp_replica_session
     assert (session.dp_rank, session.tp_size, session.device) == (1, tp_size, tp_size)
+    assert (session.pp_size, session.engine_size) == (1, tp_size)
     assert session.timeout_seconds == 17
     assert "TPU_VISIBLE_DEVICES" not in os.environ
     assert "SGLANG_TPU_PD_COLOCATED" not in os.environ
+
+
+def _pp2_replicas_cfg():
+    return SimpleNamespace(
+        dp_size=2,
+        tp_size=2,
+        ep_size=2,
+        pp_size=2,
+        nnodes=1,
+        use_ray=False,
+        base_gpu_id=0,
+        gpu_id_step=1,
+        attn_dp_size=1,
+        attn_cp_size=1,
+        dcp_size=1,
+        moe_dp_size=1,
+        shared_experts_tp_size=None,
+        dist_timeout=17,
+    )
+
+
+def test_pipeline_replicas_need_the_buffered_hand_off(monkeypatch):
+    """The lockstep wave routes by session rank over one engine's mesh, which
+    the second replica's ranks lie outside."""
+    monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", raising=False)
+    with pytest.raises(ValueError, match="SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"):
+        dp_replicas.validate_dp_replicas(_pp2_replicas_cfg())
+    monkeypatch.setenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1")
+    dp_replicas.validate_dp_replicas(_pp2_replicas_cfg())
+
+
+def test_worker_binds_pipeline_stage_devices_engine_by_engine(monkeypatch):
+    cfg = _pp2_replicas_cfg()
+    monkeypatch.delenv("SGLANG_PLATFORM", raising=False)
+    monkeypatch.setenv("SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF", "1")
+    monkeypatch.setattr("sglang_tpu.tpu_platform._resolving_view", lambda args: cfg)
+    platform = TpuSRTPlatform()
+    platform.prepare_worker(cfg, tp_rank=1, pp_rank=1, dp_rank=1)
+    session = platform._dp_replica_session
+    # Engine 1 is devices 4..7; stage 1, TP rank 1 is its last.
+    assert (session.device, session.engine_size) == (7, 4)
 
 
 if __name__ == "__main__":

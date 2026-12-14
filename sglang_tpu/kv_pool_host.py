@@ -30,12 +30,13 @@ import sys
 import threading
 from collections import deque
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Optional, Sequence
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence
 
 import numpy as np
 import torch
 
 from sglang.srt.mem_cache.base_prefix_cache import EvictParams
+from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
 from sglang.srt.mem_cache.hicache_auto_size import register_sizeable_pool
 from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
@@ -50,15 +51,21 @@ from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
 )
 from sglang.srt.mem_cache.memory_pool_host import HostKVCache
 from sglang.srt.mem_cache.pool_host.base import (
-    host_memory_budget_bytes,
+    host_memory_preflight,
     sync_fixed_hicache_size,
 )
 from sglang.srt.mem_cache.pool_host.common import ALLOC_MEMORY_FUNCS
 from sglang.srt.mem_cache.unified_cache.components import ComponentType
-from sglang.srt.runtime_context import get_memory
+from sglang.srt.runtime_context import get_memory, get_schedule
 from sglang.srt.utils import next_power_of_2
+from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
+    discard_host_page_metadata,
+)
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
+    CombinedFutureEvent,
+    TpuDMAKVTransfer,
     TransferEvent,
     create_tpu_dma_kv_transfer,
     is_tpu_dma_hicache_backend,
@@ -133,12 +140,25 @@ class TpuFusedMHATokenToKVPoolHost(HostKVCache):
         # (layer_num = target + draft); TPU has no packed draft pools, so the
         # target layer count is the whole pool.
         self.target_layer_num = device_pool.layer_num
+        # Upstream HostKVCache takes explicit geometry instead of the device
+        # pool; derive it from the live fused pool (get_size_per_token reads
+        # self.device_pool / self.page_size and sets self.layer_num).
+        self.device_pool = device_pool
+        self.page_size = page_size
+        self._transfer_device = device_pool.device
+        device_capacity = getattr(device_pool, "host_capacity_tokens", None)
+        if device_capacity is None:
+            device_capacity = device_pool.size
         super().__init__(
-            device_pool,
-            host_to_device_ratio,
-            host_size,
-            page_size,
-            layout,
+            dtype=device_pool.store_dtype,
+            device_capacity_tokens=device_capacity,
+            size_per_token=self.get_size_per_token(),
+            start_layer=device_pool.start_layer,
+            end_layer=device_pool.end_layer,
+            host_to_device_ratio=host_to_device_ratio,
+            host_size=host_size,
+            page_size=page_size,
+            layout=layout,
             pin_memory=pin_memory,
             device=device,
             allocator_type=allocator_type,
@@ -379,6 +399,12 @@ class TpuDMAHostKVPool(HostKVCache):
     # The hybrid HostPoolGroup reads this directly off every entry; the JIT
     # write-back path is a CUDA kernel feature.
     can_use_write_back_jit = False
+    _device_page_translator: Optional[Callable[[List[int]], List[int]]] = None
+    _host_page_translator: Optional[Callable[[List[int]], List[int]]] = None
+    # Widened controller pages per device page (decode context parallelism),
+    # and the packed drafts' own engine when their pages differ from the target's.
+    _dcp_pages: int = 1
+    draft_transfer: Optional[TpuDMAKVTransfer] = None
 
     def __init__(
         self,
@@ -396,11 +422,22 @@ class TpuDMAHostKVPool(HostKVCache):
         # MLA flat-layout row width; the engine copies the device pages as they
         # are, so the width comes from page_major_tensors.
         override_kv_cache_dim: Optional[int] = None,
+        # True when --hicache-size (fixed GB budget) is active across PP ranks.
+        # A PP stage with 0 full-attention layers gets host_size=0 and
+        # size_per_token=0 while other stages have host_size > 0; this flag
+        # ensures the empty stage still joins the sync_fixed_hicache_size
+        # collective (contributing sys.maxsize) instead of deadlocking PP.
+        sync_fixed_size: bool = False,
     ):
         del override_kv_cache_dim
         # Packed MTP draft pools share the target's page ids, so one engine
-        # moves a page of the target and of every draft together.
+        # moves a page of the target and of every draft together. Under decode
+        # context parallelism the controller's page is widened by dcp_size: a
+        # target page is the rank's share of one widened page (same page id),
+        # while an unsharded draft pages the widened locs at the physical page
+        # size, dcp_size draft pages per widened page (_draft_pages).
         self.draft_pools = tuple(mtp_draft_device_pools)
+        self._dcp_pages = self._dcp_page_factor(device_pool, page_size)
         self.dtype = device_pool.store_dtype
         self.start_layer = device_pool.start_layer
         self.end_layer = device_pool.end_layer
@@ -413,7 +450,45 @@ class TpuDMAHostKVPool(HostKVCache):
             pin_memory=pin_memory,
             device=device,
             pool_label=pool_label,
+            sync_fixed_size=sync_fixed_size,
         )
+
+    @staticmethod
+    def _dcp_page_factor(device_pool, page_size: int) -> int:
+        """Widened controller pages per device page: dcp_size when the device
+        pool pages at page_size // dcp_size, else 1."""
+        device_page = getattr(device_pool, "page_size", page_size) or page_size
+        if device_page >= page_size:
+            return 1
+        assert page_size % device_page == 0, (page_size, device_page)
+        return page_size // device_page
+
+    def _partition_draft_pools(self, device_pool) -> tuple[tuple, tuple]:
+        """Split draft pools into those sharing device_pool's widened page
+        indexing (same dim-0 page count, or non-DCP) vs unsharded DCP draft
+        pools that hold dcp_size token pages per widened page."""
+        if self._dcp_pages <= 1 or not self.draft_pools:
+            return self.draft_pools, ()
+        target_tensors = page_major_tensors(device_pool)
+        target_pages = target_tensors[0].shape[0] if target_tensors else None
+        sharded = []
+        unsharded = []
+        for pool in self.draft_pools:
+            tensors = page_major_tensors(pool)
+            if (
+                target_pages is not None
+                and tensors
+                and tensors[0].shape[0] == target_pages
+            ):
+                sharded.append(pool)
+            else:
+                unsharded.append(pool)
+        return tuple(sharded), tuple(unsharded)
+
+    def _draft_pages(self, pages: List[int]) -> List[int]:
+        """Widened page ids -> the draft's token page ids, in order."""
+        f = self._dcp_pages
+        return [page * f + j for page in pages for j in range(f)]
 
     def _init_pages(
         self,
@@ -425,6 +500,7 @@ class TpuDMAHostKVPool(HostKVCache):
         pin_memory: bool,
         device: str,
         pool_label: str,
+        sync_fixed_size: bool = False,
     ) -> None:
         # The engine owns the host storage, so skip the base allocator setup
         # but retain its sizing and host-memory admission check.
@@ -436,17 +512,27 @@ class TpuDMAHostKVPool(HostKVCache):
         self.device = device
 
         self.size_per_token = self.get_size_per_token()
-        if host_size > 0:
-            self.size = sync_fixed_hicache_size(
-                int(host_size * 1e9 // self.size_per_token), host_size
+        # Controller (widened) tokens the device pool holds.
+        device_tokens = device_pool.size * self._dcp_pages
+        if host_size > 0 or sync_fixed_size:
+            local_tokens = (
+                int(host_size * 1e9 // self.size_per_token)
+                if self.size_per_token > 0 and host_size > 0
+                else sys.maxsize
             )
+            synced = sync_fixed_hicache_size(local_tokens, max(host_size, 1))
+            if synced == sys.maxsize:
+                synced = int(round(device_tokens * host_to_device_ratio))
+            self.size = synced
         else:
-            self.size = int(device_pool.size * host_to_device_ratio)
+            self.size = int(round(device_tokens * host_to_device_ratio))
         # Align the pool up to a whole number of pages.
         self.page_num = self.size // self.page_size + 1
         self.size = self.page_num * self.page_size
+        self._device_page_translator: Optional[Callable[[List[int]], List[int]]] = None
+        self._host_page_translator: Optional[Callable[[List[int]], List[int]]] = None
 
-        if self.size <= device_pool.size:
+        if self.size <= device_tokens:
             logger.warning(
                 "HiCache %s host pool (%d tokens) is smaller than the device "
                 "pool (%d tokens); L2 cache effectiveness is reduced. "
@@ -454,11 +540,11 @@ class TpuDMAHostKVPool(HostKVCache):
                 "higher L2 cache hit rate.",
                 pool_label,
                 self.size,
-                device_pool.size,
+                device_tokens,
             )
 
         requested_bytes = self.size * self.size_per_token
-        available_bytes = host_memory_budget_bytes(requested_bytes)
+        _, available_bytes = host_memory_preflight([requested_bytes])
         if requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
@@ -473,12 +559,37 @@ class TpuDMAHostKVPool(HostKVCache):
             requested_bytes / 1e9,
         )
 
+        sharded_drafts, unsharded_drafts = self._partition_draft_pools(device_pool)
+        self.draft_transfer = None
+        if unsharded_drafts:
+            # An unsharded draft page is not the target's widened page: give it
+            # an engine of its own over dcp_size host pages per target host page.
+            self.draft_transfer = create_tpu_dma_kv_transfer(
+                self.io_backend,
+                unsharded_drafts[0],
+                self.page_num * self._dcp_pages,
+                draft_pools=unsharded_drafts[1:],
+            )
         self.transfer = create_tpu_dma_kv_transfer(
-            self.io_backend, device_pool, self.page_num, draft_pools=self.draft_pools
+            self.io_backend,
+            device_pool,
+            self.page_num,
+            draft_pools=sharded_drafts,
         )
 
         self.lock = threading.RLock()
         self.clear()
+
+    def set_page_translators(
+        self,
+        *,
+        host: Optional[Callable[[List[int]], List[int]]] = None,
+        device: Optional[Callable[[List[int]], List[int]]] = None,
+    ) -> None:
+        if host is not None:
+            self._host_page_translator = host
+        if device is not None:
+            self._device_page_translator = device
 
     # ------------------------------------------------------------------ #
     # Sizing
@@ -491,12 +602,20 @@ class TpuDMAHostKVPool(HostKVCache):
         the host_size GB budget matches the engine's actual per-page allocation,
         not the logical ``2 * head_num * head_dim`` lower bound.
         """
-        tensors = [
-            t
-            for pool in (self.device_pool, *self.draft_pools)
-            for t in page_major_tensors(pool)
-        ]
-        page_bytes = sum(int(np.prod(t.shape[1:])) * t.element_size() for t in tensors)
+
+        def pool_page_bytes(pool) -> int:
+            return sum(
+                int(np.prod(t.shape[1:])) * t.element_size()
+                for t in page_major_tensors(pool)
+            )
+
+        sharded_drafts, unsharded_drafts = self._partition_draft_pools(self.device_pool)
+        f = self._dcp_pages
+        page_bytes = (
+            pool_page_bytes(self.device_pool)
+            + sum(pool_page_bytes(pool) for pool in sharded_drafts)
+            + f * sum(pool_page_bytes(pool) for pool in unsharded_drafts)
+        )
         return page_bytes // self.page_size
 
     def init_kv_buffer(self):
@@ -509,6 +628,7 @@ class TpuDMAHostKVPool(HostKVCache):
 
     def clear(self) -> None:
         with self.lock:
+            discard_host_page_metadata(self)
             # Free list of host *pages*. Page 0..page_num-1.
             self.free_pages = deque(range(self.page_num))
 
@@ -538,6 +658,7 @@ class TpuDMAHostKVPool(HostKVCache):
     def free(self, indices: torch.Tensor) -> int:
         page_ids = torch.unique(indices.cpu() // self.page_size).tolist()
         with self.lock:
+            discard_host_page_metadata(self, page_ids)
             self.free_pages.extend(page_ids)
         return len(indices)
 
@@ -558,17 +679,42 @@ class TpuDMAHostKVPool(HostKVCache):
         self, device_pool, host_indices, device_indices, io_backend
     ) -> TransferEvent:
         """D2H for all layers in one engine call; returns its future-event."""
+        if host_indices.numel() == 0 or device_indices.numel() == 0:
+            return NOOP_EVENT
         device_pages = self._to_page_ids(device_indices)
         host_pages = self._to_page_ids(host_indices)
-        return self.transfer.backup(device_pages, host_pages)
+        discard_host_page_metadata(self, host_pages)
+        if self._device_page_translator is not None:
+            device_pages = self._device_page_translator(device_pages)
+        if self._host_page_translator is not None:
+            host_pages = self._host_page_translator(host_pages)
+        event = self.transfer.backup(device_pages, host_pages)
+        if self.draft_transfer is None:
+            return event
+        draft = self.draft_transfer.backup(
+            self._draft_pages(device_pages), self._draft_pages(host_pages)
+        )
+        return CombinedFutureEvent((event, draft))
 
     def load_all_layer(
         self, device_pool, host_indices, device_indices
     ) -> TransferEvent:
         """H2D for all layers in one engine call; returns its future-event."""
+        if host_indices.numel() == 0 or device_indices.numel() == 0:
+            return NOOP_EVENT
         host_pages = self._to_page_ids(host_indices)
         device_pages = self._to_page_ids(device_indices)
-        return self.transfer.load(host_pages, device_pages)
+        if self._host_page_translator is not None:
+            host_pages = self._host_page_translator(host_pages)
+        if self._device_page_translator is not None:
+            device_pages = self._device_page_translator(device_pages)
+        event = self.transfer.load(host_pages, device_pages)
+        if self.draft_transfer is None:
+            return event
+        draft = self.draft_transfer.load(
+            self._draft_pages(host_pages), self._draft_pages(device_pages)
+        )
+        return CombinedFutureEvent((event, draft))
 
     def load_to_device_per_layer(
         self,
@@ -634,6 +780,7 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
         *,
         allocator_type: str = "default",
         layout: str = TPU_DMA_LAYOUT,
+        sync_fixed_size: bool = False,
     ):
         del allocator_type, layout
         self.num_mamba_layers = device_pool.num_mamba_layers
@@ -646,6 +793,7 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
             pin_memory=False,
             device="cpu",
             pool_label="mamba",
+            sync_fixed_size=sync_fixed_size,
         )
 
 
@@ -660,9 +808,27 @@ def tpu_dma_mamba_pool_host_cls(io_backend: str) -> type[TpuDMAMambaPoolHost]:
     )
 
 
+def unified_hicache_swa_share(num_swa_groups: int) -> float:
+    """SWA's share of the unified host arena: the env override, or the share that
+    keeps the device's window-to-full token ratio.
+
+    An SWA logical page takes ``num_swa_groups`` physical pages and a full one
+    takes one, so holding ``r`` window tokens per full token needs the byte share
+    ``g * r / (1 + g * r)``; the split native host pools keep ``r`` by sizing
+    each pool from its device bytes.
+    """
+    share = tpu_envs.SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE.get()
+    if share is not None:
+        return share
+    ratio = get_schedule().swa_full_tokens_ratio
+    return num_swa_groups * ratio / (1 + num_swa_groups * ratio)
+
+
 @dataclass
 class _UnifiedHostSide:
     pages_per_logical: int
+    reclaim_priority: int = 0
+    max_share: Optional[float] = None
     live_pages: set[int] = field(default_factory=set)
 
 
@@ -715,7 +881,7 @@ class _SharedUnifiedDMAHostState:
             )
 
         requested_bytes = self.page_num * self.bytes_per_page
-        available_bytes = host_memory_budget_bytes(requested_bytes)
+        _, available_bytes = host_memory_preflight([requested_bytes])
         if requested_bytes > available_bytes:
             raise ValueError(
                 f"Not enough host memory available. Requesting "
@@ -735,6 +901,10 @@ class _SharedUnifiedDMAHostState:
         self.transfer = create_tpu_dma_kv_transfer(io_backend, backing, self.page_num)
         self.lock = threading.RLock()
         self.free_pages: deque[int] = deque(range(self.page_num))
+        self._compact_swa_free: deque[int] = deque(
+            range(self.page_num // self.num_swa_groups)
+        )
+        self._host_to_compact_swa: dict[int, int] = {}
         self.swa_group_pages = torch.zeros(
             (max(0, self.num_swa_groups - 1), self.page_num), dtype=torch.int32
         )
@@ -742,9 +912,20 @@ class _SharedUnifiedDMAHostState:
         self.users = 0
         self.destroyed = False
 
-    def register_side(self, label: str, pages_per_logical: int) -> None:
+    def register_side(
+        self,
+        label: str,
+        pages_per_logical: int,
+        *,
+        reclaim_priority: int = 0,
+        max_share: Optional[float] = None,
+    ) -> None:
         with self.lock:
-            self.sides[label] = _UnifiedHostSide(pages_per_logical=pages_per_logical)
+            self.sides[label] = _UnifiedHostSide(
+                pages_per_logical=pages_per_logical,
+                reclaim_priority=reclaim_priority,
+                max_share=max_share,
+            )
             self.users += 1
 
     def release(self) -> None:
@@ -763,9 +944,17 @@ class _SharedUnifiedDMAHostState:
     def release_layout(self, finish_event=None, transfer_key=None) -> None:
         return None
 
+    def total_bytes(self) -> int:
+        return self.page_num * self.bytes_per_page
+
     def free_bytes(self) -> int:
         with self.lock:
             return len(self.free_pages) * self.bytes_per_page
+
+    def used_bytes(self, label: str) -> int:
+        with self.lock:
+            side = self.sides[label]
+            return len(side.live_pages) * side.pages_per_logical * self.bytes_per_page
 
     def available_tokens(self, label: str) -> int:
         with self.lock:
@@ -829,10 +1018,18 @@ class _SharedUnifiedDMAHostState:
                         .T
                     )
                     self.swa_group_pages[:, primaries] = comp_tensor
+                    for pid in primaries:
+                        self._host_to_compact_swa[pid] = (
+                            self._compact_swa_free.popleft()
+                        )
                 side.live_pages.update(primaries)
                 page_ids = torch.tensor(primaries, dtype=torch.int64)
                 out.append((page_ids[:, None] * self.page_size + offsets).reshape(-1))
             return out
+
+    def translate_swa_host_pages(self, page_ids: List[int]) -> List[int]:
+        with self.lock:
+            return [self._host_to_compact_swa[pid] for pid in page_ids]
 
     def alloc(self, label: str, need_size: int) -> Optional[torch.Tensor]:
         res = self.alloc_many(((label, need_size),))
@@ -850,6 +1047,9 @@ class _SharedUnifiedDMAHostState:
                 if side.pages_per_logical > 1:
                     self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
+                    cid = self._host_to_compact_swa.pop(pid, None)
+                    if cid is not None:
+                        self._compact_swa_free.append(cid)
         return len(indices)
 
     def clear(self, label: str) -> None:
@@ -860,9 +1060,16 @@ class _SharedUnifiedDMAHostState:
                 if side.pages_per_logical > 1:
                     self.free_pages.extend(self.swa_group_pages[:, pid].tolist())
                     self.swa_group_pages[:, pid] = 0
+                    cid = self._host_to_compact_swa.pop(pid, None)
+                    if cid is not None:
+                        self._compact_swa_free.append(cid)
             side.live_pages.clear()
             if all(not s.live_pages for s in self.sides.values()):
                 self.free_pages = deque(range(self.page_num))
+                self._host_to_compact_swa.clear()
+                self._compact_swa_free = deque(
+                    range(self.page_num // self.num_swa_groups)
+                )
 
 
 class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
@@ -894,7 +1101,15 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
         )
         self.end_layer = self.layer_num
 
-        state.register_side(pool_label, self._pages_per_logical)
+        swa_share = (
+            unified_hicache_swa_share(self._pages_per_logical) if is_swa else 0.0
+        )
+        state.register_side(
+            pool_label,
+            self._pages_per_logical,
+            reclaim_priority=1 if swa_share > 0.0 else 0,
+            max_share=swa_share if 0.0 < swa_share < 1.0 else None,
+        )
         self._state = state
         self.transfer = state.transfer
         self.lock = state.lock
@@ -939,19 +1154,40 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
         return self._state.available_tokens(self.pool_label)
 
     def clear(self) -> None:
-        self._state.clear(self.pool_label)
+        with self.lock:
+            discard_host_page_metadata(self)
+            self._state.clear(self.pool_label)
 
     def alloc(self, need_size: int) -> Optional[torch.Tensor]:
         return self._state.alloc(self.pool_label, need_size)
 
     def free(self, indices: torch.Tensor) -> int:
-        return self._state.free(self.pool_label, indices)
+        with self.lock:
+            discard_host_page_metadata(self, self._to_page_ids(indices))
+            return self._state.free(self.pool_label, indices)
 
     def destroy(self) -> None:
         if not self._released:
             self._released = True
             self._state.release()
         super().destroy()
+
+    def bind_draft_swa_sidecar(self, draft_swa_host_pool: HostKVCache) -> None:
+        if not self._is_swa:
+            return
+        if not isinstance(draft_swa_host_pool, TpuDMAHostKVPool):
+            raise TypeError(
+                "Unified SWA draft sidecar host pool must be a TpuDMAHostKVPool, "
+                f"got {type(draft_swa_host_pool).__name__}."
+            )
+        host_tr = (
+            self._state.translate_swa_host_pages
+            if self._pages_per_logical > 1
+            else None
+        )
+        sidecar = self._unified_pool.draft_swa_sidecar
+        dev_tr = sidecar.translate_page_list if sidecar is not None else None
+        draft_swa_host_pool.set_page_translators(host=host_tr, device=dev_tr)
 
     def _expand_pages(
         self, token_indices: torch.Tensor, group_pages: Optional[torch.Tensor]
@@ -974,6 +1210,7 @@ class TpuDMAUnifiedHostKVPool(TpuDMAHostKVPool):
             device_indices, self._unified_pool.swa_group_pages
         )
         host_pages = self._expand_pages(host_indices, self._state.swa_group_pages)
+        discard_host_page_metadata(self, self._to_page_ids(host_indices))
         return self.transfer.backup(device_pages, host_pages)
 
     def load_all_layer(
@@ -1008,7 +1245,9 @@ def _evict_swa_for_device_alloc(cache, required_size: int) -> None:
     available_size = cache.token_to_kv_pool_allocator.swa_available_size()
     shortfall = max(0, required_size - available_size)
     if shortfall > 0:
-        cache.evict_for_alloc(EvictParams(swa_num_tokens=shortfall))
+        cache.evict(
+            EvictParams(window_num_tokens={BaseSWAKVPool.WINDOW_SUB_POOL: shortfall})
+        )
 
 
 class _TpuUnifiedSwaStrategy(StackStrategy):

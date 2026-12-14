@@ -12,8 +12,8 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
+from sglang._lazy_import import LazyImport
 from sglang.srt.runtime_context import get_model, get_parallel, get_spec
-from sglang.utils import LazyImport
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -149,13 +149,7 @@ def _release_tmpfs_cache(root: Path, *, native_tier2_cache: bool = False) -> Non
 
 def _release_native_cache() -> None:
     started = time.monotonic()
-    cache_name = (
-        os.environ.get(
-            "TORCH_TPU_TIER2_COMPILATION_CACHE",
-            os.environ.get("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"),
-        )
-        or "default"
-    )
+    cache_name = os.environ.get("TORCH_TPU_TIER2_COMPILATION_CACHE") or "default"
     if cache_name == "disabled":
         return
     root = (_CACHE_ROOT / cache_name).resolve()

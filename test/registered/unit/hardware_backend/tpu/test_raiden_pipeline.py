@@ -10,6 +10,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import torch
+
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -137,6 +139,7 @@ def transfer(producer=False, pp_size=1, pp_rank=0, attn_tp_size=1, attn_tp_rank=
     pipe = RaidenPoolTransfer.__new__(RaidenPoolTransfer)
     pipe.manager = SimpleNamespace(
         _state_lock=threading.Lock(),
+        _drain_lock=threading.Lock(),
         _aborted={},
         _norm_req_id=lambda value: value.removeprefix("resharded_transfer_"),
         _require_frames=Mock(),
@@ -793,6 +796,7 @@ class TestPipelineLifetimes(unittest.TestCase):
                 manager._pipeline_init_lock = threading.Lock()
                 manager._pipeline = pipe
                 manager._state_lock = threading.Lock()
+                manager._drain_lock = threading.Lock()
                 manager._status_lock = threading.Lock()
                 manager._aborted = {}
                 manager._failed = set()
@@ -1118,11 +1122,6 @@ class TestPipelineInitialization(unittest.TestCase):
         )
         native = {
             "torch_tpu._internal.sync.sync": SimpleNamespace(synchronize=synchronize),
-            "torch_tpu._internal.compile": SimpleNamespace(
-                tpu_torch_compile=SimpleNamespace(
-                    get_device_layout_if_materialized=layout
-                )
-            ),
             "tpu_sync.api.torch.kv_cache_manager": SimpleNamespace(
                 KVCacheManager=engine
             ),
@@ -1147,7 +1146,12 @@ class TestPipelineInitialization(unittest.TestCase):
                 )
             ),
         }
-        with patch.dict(sys.modules, native):
+        # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+        fake_tpu = SimpleNamespace(get_device_layout_if_materialized=layout)
+        with (
+            patch.dict(sys.modules, native),
+            patch.object(torch, "tpu", fake_tpu, create=True),
+        ):
             pipe = RaidenPoolTransfer(manager, buffers)
         expected = ["engine", "pools", "layout", "work_unit"]
         if legacy:

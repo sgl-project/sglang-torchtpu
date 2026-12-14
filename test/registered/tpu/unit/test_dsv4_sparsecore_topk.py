@@ -34,8 +34,8 @@ resolves to P=8 with 16640-word slices and 16384 candidates.
 Two properties of the kernel shape these tests, and both rule out the obvious
 assertion:
 
-* **Compare selected SCORES as a multiset, never the indices.** The kernel
-  returns indices *unsorted* and its own docstring concedes that equal boundary
+* **Compare selected SCORES as a multiset, never the indices.** The kernel's
+  docstring concedes that equal boundary
   scores "may be broken differently". Real score rows carry hundreds of exact
   ties, so asserting on the index set asserts something the kernel never
   promised, and would fail on a correct implementation.
@@ -49,6 +49,7 @@ so the comparison helper is run a second time against deliberately corrupted
 output and is required to reject it.
 """
 
+import functools
 import os
 import sys
 
@@ -84,6 +85,7 @@ pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
 # `align_to(pages_per_seq, bkv_p) * page_size // 128 * 128` with page_size=1024
 # and bkv_p=2 on the GLM path.
 N_SHORT = 10240  # --max-model-len 9216
+N_64K = 65536  # --max-model-len 1048576 over DCP 16, one rank's share
 N_128K = 133120  # --max-model-len 132096
 N_1M = 1048576  # --max-model-len 1048576, the GLM-5.2 DCP=16 shape
 
@@ -203,21 +205,23 @@ def _run(scores: np.ndarray, k: int, row_lengths: np.ndarray) -> np.ndarray:
 # production can reach. The expected `P` is asserted separately, not assumed --
 # see
 # `test_partition_factor_is_what_these_tests_assume`. `P` at the 128K shape is
-# 8 rather than 4 because `MAX_SLICE_WORDS` is the *single-buffer* budget and
-# the resident slice is now double-buffered by `emit_pipeline`, so `p_min`
-# doubled.
+# 4: rows are split by their own length into parts of up to two
+# `MAX_SLICE_WORDS`, which a subcore holds single-buffered.
 SHAPES = [
     pytest.param(64, N_SHORT, 2048, 1, id="p1-b64-n10240"),
+    # GLM-5.2 at --max-model-len 1M over DCP 16: one subcore per row, whose
+    # parts past MAX_SLICE_WORDS fill the whole slice buffer.
+    pytest.param(64, N_64K, 2048, 1, id="p1-b64-n65536"),
     pytest.param(16, N_SHORT, 2048, 1, id="p1-b16-n10240"),
-    pytest.param(16, N_128K, 2048, 8, id="p8-b16-n133120"),
-    pytest.param(64, N_128K, 2048, 8, id="p8-b64-n133120"),
-    pytest.param(16, N_128K, 512, 8, id="p8-b16-n133120-k512"),
+    pytest.param(16, N_128K, 2048, 4, id="p4-b16-n133120"),
+    pytest.param(64, N_128K, 2048, 4, id="p4-b64-n133120"),
+    pytest.param(16, N_128K, 512, 4, id="p4-b16-n133120-k512"),
     # The other end of the production bucket ladder. `_dp_coordinated_step`
     # all-reduce-MAXes the token count across the 16 DP ranks, so a step in
     # which any one rank prefills drags every rank to the top bucket -- 1024 at
     # `--max-num-batched-tokens=1024`. It is as much a production shape as 16
     # is, and it is the one that needs 64x as many stage-1 waves as `b=16`.
-    pytest.param(1024, N_128K, 2048, 8, id="p8-b1024-n133120"),
+    pytest.param(1024, N_128K, 2048, 4, id="p4-b1024-n133120"),
 ]
 
 
@@ -306,6 +310,39 @@ def test_exact_topk_ragged_rows_straddle_partition_boundaries(b, n, k, expected_
     assert _mismatch(scores, _run(scores, k, row_lengths), k, row_lengths) is None
 
 
+def test_every_slice_buffer_handoff_between_waves():
+    """Each subcore's parts move through its slice buffer by length.
+
+    A subcore fetches only its row's first `row_length` words. While a wave
+    is selected, the next wave's part lands in the other half of the buffer
+    if both fit a half (MAX_SLICE_WORDS); otherwise the next part waits and
+    starts at 0. Row `f + 32 * w` is subcore f's wave w, so the pattern below
+    walks every handoff: short then exactly half (flip halves), half then
+    long (wait), long then short, short then empty (flip with no fetch),
+    empty then long (wait). A part read from the wrong half, or fetched over
+    one still being selected, selects the wrong scores.
+    """
+    n, k = N_64K, 2048
+    pattern = [
+        lambda f: 5000 + 16 * f,
+        lambda f: MAX_SLICE_WORDS,
+        lambda f: 40000 + 16 * f,
+        lambda f: 7 + f,
+        lambda f: 0,
+        lambda f: n - f,
+    ]
+    b = 32 * len(pattern)
+    assert _pick_partition(b, n, k) == 1
+    row_lengths = np.array(
+        [pattern[w](f) for w in range(len(pattern)) for f in range(32)], np.int32
+    )
+    rng = np.random.default_rng(SEED)
+    for kind in ("random", "heavy_ties"):
+        scores = _scores(kind, b, n, rng)
+        idx = _run(scores, k, row_lengths)
+        assert _mismatch(scores, idx, k, row_lengths) is None, kind
+
+
 @pytest.mark.parametrize("b,n,k,expected_p", SHAPES)
 def test_all_neg_inf_rows_return_no_selection(b, n, k, expected_p):
     """`-inf` is never eligible, so every output slot must be `-1`."""
@@ -324,7 +361,7 @@ def test_topk_concentrated_in_the_last_partition():
     candidate blocks are pure padding and stage 2 has to discard them without
     letting a padded entry outrank a real one.
     """
-    b, n, k, p = 16, N_128K, 2048, 8
+    b, n, k, p = 16, N_128K, 2048, 4
     assert _pick_partition(b, n, k) == p
     rng = np.random.default_rng(SEED)
     scores = np.full((b, n), -1e30, np.float32)
@@ -442,8 +479,9 @@ def _stage_group_ids(monkeypatch, b, n, k, **kwargs) -> list[int | None]:
         return out, out
 
     monkeypatch.setattr(sc_module, "_sc_topk_direct", _stub)
-    # Only the partitioned path: the short-row branches would add their own calls.
+    # Only the partitioned path: the width branches would add their own calls.
     monkeypatch.setattr(sc_module, "_short_rows_fast_path", lambda: False)
+    monkeypatch.setattr(sc_module, "_long_rows_fast_path", lambda: False)
     sc_module.sparsecore_topk.__wrapped__(jnp.zeros((b, n), jnp.float32), k, **kwargs)
     return seen
 
@@ -453,10 +491,10 @@ def _stage_group_ids(monkeypatch, b, n, k, **kwargs) -> list[int | None]:
     [
         (SINGLE_STAGE, 1, dict(scheduling_group_id=3), [3]),
         (SINGLE_STAGE, 1, {}, [None]),
-        (COOPERATIVE, 8, dict(scheduling_group_id=3), [3]),
-        (COOPERATIVE, 8, {}, [None]),
+        (COOPERATIVE, 4, dict(scheduling_group_id=3), [3]),
+        (COOPERATIVE, 4, {}, [None]),
     ],
-    ids=["p1", "p1_none", "p8", "p8_none"],
+    ids=["p1", "p1_none", "p4", "p4_none"],
 )
 def test_each_stage_gets_the_group_id_it_was_given(
     monkeypatch, shape, expected_p, kwargs, expected
@@ -471,7 +509,7 @@ def test_scheduling_group_ids_reach_the_lowered_hlo():
     something. The id has to survive as a frontend attribute, or the call is
     annotated only in the source."""
     b, n, k = COOPERATIVE
-    assert _pick_partition(b, n, k) == 8
+    assert _pick_partition(b, n, k) == 4
     scores = jnp.zeros((b, n), jnp.float32)
     row_lengths = jnp.full((b,), n, jnp.int32)
 
@@ -562,3 +600,109 @@ def test_short_rows_take_one_slice_with_the_same_selection(max_len):
     slow = _run_short_rows(scores, k, row_lengths, False)
     assert _mismatch(scores, fast, k, row_lengths) is None
     np.testing.assert_array_equal(np.sort(fast, axis=1), np.sort(slow, axis=1))
+
+
+# --------------------------------------------------------------------------- #
+# Long-row width buckets (pooled DSA indexer: 512 rows per rank, 1M-context pools).
+# --------------------------------------------------------------------------- #
+
+N_POOLS_1M = 263168
+LONG_EDGES = [32769] + [
+    w + d for w in (49152, 65536, 98304, 131072, 196608) for d in (-1, 0, 1)
+]
+_LONG_ROWS_FNS = {}
+
+
+def _run_long_rows(scores, k, row_lengths, enabled: bool, **kwargs):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # One jit per setting, traced under it: the env is read at trace time.
+    key = (enabled, k, tuple(sorted(kwargs)))
+    if key not in _LONG_ROWS_FNS:
+        _LONG_ROWS_FNS[key] = jax.jit(
+            sc_module.sparsecore_topk.__wrapped__,
+            static_argnames=("k", "return_scores"),
+        )
+    with tpu_envs.SGLANG_TPU_SCTOPK_LONG_ROWS.override(enabled):
+        out = _LONG_ROWS_FNS[key](
+            jnp.asarray(scores), k=k, row_lengths=jnp.asarray(row_lengths), **kwargs
+        )
+    return jax.tree.map(np.asarray, jax.block_until_ready(out))
+
+
+def _long_scores(kind, b, n, rng):
+    if kind == "neg_inf":
+        s = rng.standard_normal((b, n), dtype=np.float32)
+        s[rng.random((b, n)) < 0.7] = -np.inf
+        return s
+    return _scores(kind, b, n, rng)
+
+
+def _ragged_to(max_len, b):
+    lengths = np.array([max_len - (i * 7919) % max_len for i in range(b)], np.int32)
+    lengths[0] = max_len
+    lengths[1] = 0
+    return lengths
+
+
+@pytest.mark.parametrize("kind", ["random", "heavy_ties", "strict_desc", "neg_inf"])
+def test_long_row_buckets_return_the_full_width_result(kind):
+    """The narrowest bucket holding the longest row returns the same array as
+    the full-width scan: same set, same order, -1 suffix. Lengths sit at and
+    around every bucket edge; columns past a row's length hold 1e30."""
+    b, n, k = 64, N_POOLS_1M, 512
+    rng = np.random.default_rng(SEED)
+    for max_len in LONG_EDGES:
+        scores = _long_scores(kind, b, n, rng)
+        lengths = _ragged_to(max_len, b)
+        scores[np.arange(n)[None, :] >= lengths[:, None]] = 1e30
+        bucketed = _run_long_rows(scores, k, lengths, True)
+        full = _run_long_rows(scores, k, lengths, False)
+        np.testing.assert_array_equal(bucketed, full, err_msg=f"{max_len=}")
+        assert _mismatch(scores, bucketed, k, lengths) is None, max_len
+
+
+@pytest.mark.parametrize("max_len", [66560, 132096])
+@pytest.mark.parametrize("kind", ["random", "heavy_ties"])
+def test_long_row_buckets_at_the_indexer_shape(kind, max_len):
+    """512 rows of a 4096-token chunk on 8 shards at 256k and 512k context."""
+    b, n, k = 512, N_POOLS_1M, 512
+    rng = np.random.default_rng(SEED)
+    scores = _scores(kind, b, n, rng)
+    lengths = _ragged_to(max_len, b)
+    bucketed = _run_long_rows(scores, k, lengths, True)
+    np.testing.assert_array_equal(bucketed, _run_long_rows(scores, k, lengths, False))
+    assert _mismatch(scores, bucketed, k, lengths) is None
+
+
+@pytest.mark.parametrize("max_len", [49153, 131073])
+def test_long_row_buckets_return_the_same_scores(max_len):
+    b, n, k = 64, N_POOLS_1M, 2048
+    rng = np.random.default_rng(SEED)
+    scores = _scores("heavy_ties", b, n, rng)
+    lengths = _ragged_to(max_len, b)
+    on = _run_long_rows(scores, k, lengths, True, return_scores=True)
+    off = _run_long_rows(scores, k, lengths, False, return_scores=True)
+    np.testing.assert_array_equal(on[0], off[0])
+    np.testing.assert_array_equal(on[1], off[1])
+    assert _mismatch(scores, on[0], k, lengths) is None
+
+
+@pytest.mark.parametrize(
+    "b,width", [(3, 65536), (16, 8192), (16, 98304), (64, 49152), (128, 196608)]
+)
+def test_in_place_rows_equal_sliced_rows(b, width):
+    """A width bucket reads each row's first ``width`` words in place at the full
+    row stride: the same indices and scores as the kernel on the sliced rows."""
+    n, k = N_POOLS_1M, 512
+    p = _pick_partition(b, width, k)
+    assert sc_module.strided_reads_fit(n, width, p), (b, width, p)
+    rng = np.random.default_rng(SEED)
+    scores = _scores("heavy_ties", b, n, rng)
+    scores[:, width:] = 1e30  # never read: past every row's length
+    lengths = jnp.asarray(_ragged_to(width, b))
+    run = functools.partial(sc_module._sc_topk_direct, k=k, p=p, return_scores=True)
+    in_place = jax.jit(lambda s, l: run(s, row_lengths=l, width=width))(scores, lengths)
+    sliced = jax.jit(lambda s, l: run(s[:, :width], row_lengths=l))(scores, lengths)
+    for got, want in zip(in_place, sliced):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))

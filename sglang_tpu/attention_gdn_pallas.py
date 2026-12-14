@@ -29,6 +29,7 @@ Sibling to :mod:`sglang_tpu.attention_pallas_rpa_v3`
 # jax.Array``); under PEP 563 those would be plain strings and validation would
 # reject them.
 
+import dataclasses
 import logging
 import weakref
 from collections.abc import Iterator
@@ -47,6 +48,10 @@ from sglang.srt.runtime_context import (
     get_memory,
     mamba_cache_chunk_size,
 )
+from sglang_tpu.attention_flywheel import FLYWHEEL_BACKEND
+from sglang_tpu.attention_flywheel_gdn import build_flywheel_gdn_op
+from sglang_tpu.host_metadata_cache import HostMetadataCache
+from sglang_tpu.host_upload import device_scalar
 from sglang_tpu.mamba_pool import AT_SLOT
 
 if TYPE_CHECKING:
@@ -429,6 +434,8 @@ class GdnTracedMetadata(NamedTuple):
     read_offsets: Optional[torch.Tensor]
     # A verify's request pool rows, which select its checkpoint windows.
     req_pool_indices: Optional[torch.Tensor] = None
+    # i32 scalar added to the cast seq_lens where read; None when seq_lens is final.
+    seq_lens_bump: Optional[torch.Tensor] = None
 
 
 class TpuGDNAttnBackend(MambaAttnBackendBase):
@@ -448,12 +455,21 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
     is irrelevant here (state is always updated).
     """
 
+    # Every extend is padded to a compile bucket; trimming inside the compiled
+    # graph would specialize on the real token count and trace data_ptr(),
+    # which Dynamo rejects. TpuKDAAttnBackend inherits this; any other linear
+    # backend that runs on TPU must opt out too (the base default trims).
+    linear_extend_trims_padding = False
+
     def __init__(self, model_runner: "ModelRunner"):
         super().__init__(model_runner)
         # Build (and JAX-export) the custom op eagerly at construction time so
         # the heavyweight export does not happen inside a torch.compile trace.
-        self._op = build_gdn_pallas_op()
         self._extra_buffer_enabled = get_exec().mamba.enable_mamba_extra_buffer
+        if model_runner.decode_attention_backend_str == FLYWHEEL_BACKEND:
+            self._op = build_flywheel_gdn_op(self)
+        else:
+            self._op = build_gdn_pallas_op()
         mamba_pool = self.req_to_token_pool.mamba_pool
         if mamba_pool.checkpoint_width > 1:
             # Verify windows are indexed by request pool row; a larger request
@@ -474,6 +490,7 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         # carried by the shared ForwardMetadata dataclass.
         self._distribution: Optional[torch.Tensor] = None
         self._seq_lens: Optional[torch.Tensor] = None
+        self._seq_lens_bump: Optional[torch.Tensor] = None
         self._state_indices: Optional[torch.Tensor] = None
         self._query_start_loc: Optional[torch.Tensor] = None
         self._track_indices: Optional[torch.Tensor] = None
@@ -492,19 +509,59 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         self._distribution_cache: dict = {}
         self._query_start_loc_cache: dict = {}
         self._slot_memo: Optional[tuple] = None
+        self._slot_h2d_cache = HostMetadataCache()
 
     def _slot_indices(
-        self, req_pool_indices: torch.Tensor
+        self,
+        req_pool_indices: torch.Tensor,
+        req_pool_indices_cpu: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(int64 slot ids, int32 slot ids) of the batch's requests.
 
-        An unchanged batch reuses the last result: the gather and the cast are
-        two launches per round otherwise. Valid only while every write to the
-        request-to-slot table is an eager in-place op (it is written when a
-        request is allocated), which bumps ``_version``; a write from inside a
-        compiled graph would not, and must clear ``_slot_memo``.
+        When the pool keeps a CPU mirror of ``req_index_to_mamba_index_mapping``
+        and CPU ``req_pool_indices`` are available, index on the host and upload
+        via ``HostMetadataCache`` to avoid eager TPU gather/cast launches on
+        batch changes. An unchanged batch reuses the last result in O(1).
         """
         pool = self.req_to_token_pool
+        table = pool.req_index_to_mamba_index_mapping
+        table_cpu = (
+            table
+            if table.device.type == "cpu"
+            else getattr(pool, "req_index_to_mamba_index_mapping_cpu", None)
+        )
+        if (
+            table_cpu is not None
+            and req_pool_indices_cpu is not None
+            and req_pool_indices_cpu.device.type == "cpu"
+            and req_pool_indices_cpu.shape[0] == req_pool_indices.shape[0]
+            and self._state_ids.read_v2p is None
+        ):
+            memo = self._slot_memo
+            if (
+                memo is not None
+                and memo[0]() is req_pool_indices_cpu
+                and memo[1] == req_pool_indices_cpu._version
+                and memo[2] == table_cpu._version
+            ):
+                return memo[3], memo[4]
+            slots_i32_cpu = table_cpu[req_pool_indices_cpu.to(torch.int64)]
+            device = req_pool_indices.device
+            slots_i32 = self._slot_h2d_cache.get_by_value(
+                "gdn_slots_i32", slots_i32_cpu, device
+            )
+            slots = self._slot_h2d_cache.get_by_value(
+                "gdn_slots_i64", slots_i32_cpu.to(torch.int64), device
+            )
+            self._slot_memo = (
+                weakref.ref(req_pool_indices_cpu),
+                req_pool_indices_cpu._version,
+                table_cpu._version,
+                slots,
+                slots_i32,
+            )
+            return slots, slots_i32
+
         table = pool.req_index_to_mamba_index_mapping
         memo = self._slot_memo
         if (
@@ -519,7 +576,7 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         # int64 for the verify commit's index_copy_ (the table itself is int32).
         if slots.dtype != torch.int64:
             slots = slots.long()
-        if pool.mamba_v2p_table is None:
+        if self._state_ids.read_v2p is None:
             self._slot_memo = (
                 weakref.ref(req_pool_indices),
                 req_pool_indices._version,
@@ -543,9 +600,12 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
                 )
                 pool.mamba_pool.clear_slots(slots)
             mapping[0:1].cpu()
-            if get_disagg().disaggregation_mode != "null":
-                # The P/D state payload reads one row by Python int, a constant
-                # baked into each program, so every row is a separate program.
+            if get_disagg().disaggregation_mode != "null" and not isinstance(
+                getattr(pool, "req_index_to_mamba_index_mapping_cpu", None),
+                torch.Tensor,
+            ):
+                # Without a CPU mirror, the P/D state payload reads one row by
+                # Python int, a constant baked into each program.
                 for row in range(mapping.shape[0]):
                     mapping[row].cpu()
 
@@ -596,18 +656,25 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         self._is_decode = is_decode
         # Full per-request sequence length including this forward's tokens (the
         # verify window too); the kernel derives has_initial_state from it.
-        self._seq_lens = forward_batch.seq_lens.to(torch.int32)
-        if is_verify:
-            self._seq_lens = self._seq_lens + self._spec_window
+        # _kernel_seq_lens casts and bumps it inside the compiled forward.
+        self._seq_lens = forward_batch.seq_lens
+        # A draft-step schedule verifies fewer rows than the checkpoint window.
+        verify_width = forward_batch.spec_info.num_tokens_per_req if is_verify else 1
+        self._seq_lens_bump = device_scalar(
+            verify_width if is_verify else 0, torch.int32, device
+        )
         # Build only TPU metadata. The GPU base constructs variable-length
         # tracked-row selections and reads device masks on the host. Here every
         # row retains its bucket slot and disabled snapshots use end=-1.
         # Slot ids; the op clamps the -1 pad in-graph (see build_gdn_pallas_op).
-        slots, self._state_indices = self._slot_indices(forward_batch.req_pool_indices)
+        slots, self._state_indices = self._slot_indices(
+            forward_batch.req_pool_indices,
+            req_pool_indices_cpu=getattr(forward_batch, "req_pool_indices_cpu", None),
+        )
         padded_bs = forward_batch.seq_lens.shape[0]
         if is_decode:
             # One token per request, or the verify window per request.
-            step = self._spec_window if is_verify else 1
+            step = verify_width
             self._query_start_loc = self._uniform_query_start_loc(
                 padded_bs, step, device
             )
@@ -641,10 +708,26 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
             # tensor signature as live requests to precompile the cache path.
             self._track_indices = torch.zeros_like(self._state_indices)
             self._track_end = torch.full_like(self._state_indices, -1)
+        metadata_track = self._track_indices
+        if is_verify and metadata_track is None:
+            # The kernel takes no snapshot during verify, but the commit after
+            # acceptance reads its checkpoint slots from this metadata
+            # (forward_state_slots), as upstream's metadata always carries them.
+            # Keep the scheduler's live-length host ids: commit_verified_states
+            # pads them on the host and uploads at the bucket, as warmup does. A
+            # TPU-side op on the uploaded copy would be an eager program per
+            # bucket that no warmup compiles.
+            host_tracking = getattr(forward_batch, "_tpu_mamba_tracking_cpu", None)
+            verify_track = (host_tracking or {}).get(
+                "mamba_track_indices",
+                getattr(forward_batch, "mamba_track_indices", None),
+            )
+            if verify_track is not None:
+                metadata_track = self._translate_mamba_indices(verify_track)
         self.forward_metadata = ForwardMetadata(
             query_start_loc=self._query_start_loc,
             mamba_cache_indices=self._state_indices,
-            mamba_track_indices=self._track_indices,
+            mamba_track_indices=metadata_track,
         )
         self._init_spec_metadata(forward_batch)
 
@@ -656,12 +739,12 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
             return
         mode = forward_batch.forward_mode
         if mode.is_target_verify():
-            # Checkpoint rows are laid out per pool window; a different verify
-            # width (adaptive spec) would read and commit the wrong rows.
-            assert forward_batch.spec_info.num_tokens_per_req == self._spec_window
+            # Windows keep their pool stride; a narrower verify writes its first rows.
+            width = forward_batch.spec_info.num_tokens_per_req
+            assert 1 < width <= self._spec_window, (width, self._spec_window)
             self._read_offsets = self._read_offsets_pool
             self._req_pool_indices = forward_batch.req_pool_indices
-            self._num_spec_tokens = self._spec_window - 1
+            self._num_spec_tokens = width - 1
         elif mode.is_extend():
             # Extend reads and writes the slot row, so that row is committed.
             self._read_offsets_pool.index_fill_(
@@ -702,17 +785,39 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
             track_end=self._track_end,
             read_offsets=self._read_offsets,
             req_pool_indices=self._req_pool_indices,
+            seq_lens_bump=self._seq_lens_bump,
         )
 
     @contextmanager
     def bind_traced_metadata(self, metadata: GdnTracedMetadata) -> Iterator[None]:
         """Install graph inputs in place of the eager metadata while tracing."""
         previous = self.traced_metadata()
+        previous_forward_metadata = self.forward_metadata
         self._set_traced_metadata(metadata)
+        self.forward_metadata = self._traced_forward_metadata(previous, metadata)
         try:
             yield
         finally:
             self._set_traced_metadata(previous)
+            self.forward_metadata = previous_forward_metadata
+
+    def _traced_forward_metadata(
+        self, eager: GdnTracedMetadata, traced: GdnTracedMetadata
+    ) -> Optional[ForwardMetadata]:
+        """forward_metadata with the graph inputs for the eager tensors it shares;
+        forward_state_slots and state_tracking_indices read it in the forward."""
+        if self.forward_metadata is None:
+            return None
+        track = self.forward_metadata.mamba_track_indices
+        return dataclasses.replace(
+            self.forward_metadata,
+            query_start_loc=traced.query_start_loc,
+            mamba_cache_indices=traced.state_indices,
+            # A verify's host-derived track slots are no graph input; keep them.
+            mamba_track_indices=(
+                traced.track_indices if track is eager.track_indices else track
+            ),
+        )
 
     def _set_traced_metadata(self, metadata: GdnTracedMetadata) -> None:
         self._distribution = metadata.distribution
@@ -723,6 +828,14 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         self._track_end = metadata.track_end
         self._read_offsets = metadata.read_offsets
         self._req_pool_indices = metadata.req_pool_indices
+        self._seq_lens_bump = metadata.seq_lens_bump
+
+    def _kernel_seq_lens(self) -> torch.Tensor:
+        """i32 lengths including this forward's tokens."""
+        bump = getattr(self, "_seq_lens_bump", None)
+        if bump is None:
+            return self._seq_lens
+        return self._seq_lens.to(torch.int32) + bump
 
     def commit_verified_states(
         self,
@@ -736,9 +849,7 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
         """Point each verified slot's next read at its last accepted checkpoint,
         and snapshot boundary checkpoints into radix track slots."""
         mamba_pool = self.req_to_token_pool.mamba_pool
-        mamba_pool.select_checkpoints(
-            state_indices_tensor.clamp(min=0), last_correct_step_indices
-        )
+        mamba_pool.select_checkpoints(state_indices_tensor, last_correct_step_indices)
         if mamba_track_indices is None:
             return
         # As core's PLE commit, the caller resolves the boundary steps.
@@ -789,7 +900,7 @@ class TpuGDNAttnBackend(MambaAttnBackendBase):
             query_start_loc,
             state_rows,
             self._distribution,
-            self._seq_lens,
+            self._kernel_seq_lens(),
             layer.num_k_heads,
             layer.num_v_heads,
             layer.head_k_dim,

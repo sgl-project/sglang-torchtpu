@@ -28,6 +28,9 @@ EnvField._allow_set_name = True
 class TpuEnvs:
     # Parent-selected rendezvous port for the host-wide DP replica process group.
     SGLANG_TPU_DP_SESSION_PORT = EnvInt(None)
+    # Chip box (XxYxZ) of each --dp-size replica of a multi-host launch, e.g. 2x2x4 for
+    # one replica per z column of a 4x4x4 (node_normalization.order_hosts_by_replica).
+    SGLANG_TPU_DP_REPLICA_SHAPE = EnvStr(None)
     # Opt-in, request-tagged benchmark admission (benchmark_batch_gate.py).
     # Zero preserves ordinary scheduling, including continuous batching.
     SGLANG_TPU_BENCHMARK_BATCH_SIZE = EnvInt(0)
@@ -38,6 +41,10 @@ class TpuEnvs:
     SGLANG_TPU_MALLOC_TRIM_AFTER_WARMUP_ENABLED = EnvBool(True)
     # Seconds between periodic trims. 0 turns the periodic trim off.
     SGLANG_TPU_MALLOC_TRIM_INTERVAL_SEC = EnvFloat(0.0)
+    # Warn once per cpu_export_jax_op op when one input shape exports more than
+    # this many static-arg variants (for example one per layer). 0 disables.
+    # Diagnostic only (see pallas_export_stats.py).
+    SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD = EnvInt(16)
     # Kimi-K3: run these RMSNorm-fed dense decode GEMVs as fp8 W8A8 with a static
     # input scale (see kimi_k3/static_fp8.py). Comma-separated subset of
     # moe_front, latent_up, kda_qkvg, mla_qkv_a, or "all" (every validated part:
@@ -89,6 +96,11 @@ class TpuEnvs:
     # MoE: one fused kernel for single-token packed-MXFP4 decode
     # (moe/pallas/single_token_moe.py); False keeps the gmm_v2 path.
     SGLANG_TPU_ENABLE_SINGLE_TOKEN_MOE_KERNEL = EnvBool(True)
+    # MoE: the same fused packed-MXFP4 kernel for 2..N tokens (speculative verify),
+    # one step per distinct local hit expert over every row
+    # (single_token_moe.few_token_moe); 0 keeps the gmm_v2 path. At most 32
+    # (FEW_TOKENS_MAX; larger batches take gmm_v2, which is faster at 64).
+    SGLANG_TPU_FEW_TOKEN_MOE_MAX_TOKENS = EnvInt(0)
     # MoE: one kernel streaming the selected FP8 experts' weights for 1..8 tokens
     # (moe/pallas/moe_stream.py); False keeps the gmm_v2 path.
     SGLANG_TPU_ENABLE_STREAMING_MOE_KERNEL = EnvBool(False)
@@ -117,14 +129,189 @@ class TpuEnvs:
     # all-reduce buffer, [attn_tp, rows, topk] int32 per DSA layer, grows with
     # the chunk); decode and verify keep the replicated path.
     SGLANG_TPU_DSA_INDEXER_TOKEN_SPLIT_MIN_TOKENS = EnvInt(1024)
+    # Sparse MLA, on top of the indexer token split: each rank attends only the
+    # rows it selected, with every head, so each selected cache row is gathered
+    # by one rank instead of all; a Pallas all-to-all (kernels/oneshot_all_to_all.py)
+    # moves queries and outputs, and the rows' all-reduce is skipped. Plain DSA
+    # prefill batches of the per-query kernel; attention TP must span the world.
+    SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT = EnvBool(False)
     # Vision: run single-sequence "tpu" vision attention through block-skipping splash
     # (attention/vision_splash.py); False keeps the segment-id flash op.
     SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION = EnvBool(False)
+    # Wan VAE decode: output channels the decoder's last convolution (96 -> 3)
+    # computes, with zero-padded weights; the real channels are kept, each the
+    # same sum of products. tpu7x ran the 3-channel convolution ~9x slower per
+    # pixel than the 96-channel ones beside it. Unset: the stock convolution.
+    SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS = EnvInt(None)
+    # Wan VAE decode (multimodal_gen/wan_vae.py): XLA compiler options for the
+    # decode's programs only, comma-separated "name=value"
+    # (torch.tpu.compiler.custom_compiler_options), e.g.
+    # "xla_tpu_enable_offloading_copy_to_sparsecore=false": the relayout copies
+    # around each convolution on the TensorCores (bitwise, faster). Unset: none.
+    SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS = EnvStr(None)
+    # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
+    # embeds only its own video and audio rows on each DiT forward, the stock
+    # _embed, instead of projecting every row into one padded-length buffer.
+    # The full-row form keeps prompt lengths on shared compiled shapes; for a
+    # deployment that compiles its prompt lengths at startup, the per-shard
+    # form runs requests faster, and the server takes longer to start.
+    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
+    # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
+    # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
+    # blocks (no FSDP, DiT offload, LoRA, Cache-DiT, Spectrum, AdaLN cache or
+    # torch.compile); otherwise sglang's blocks run. The kernel takes over the
+    # blocks' projection weights at load. On tpu7x: 1, 2 and 4 chips (Ulysses
+    # 2, 4 and 8) split the 56 heads; 8 chips (Ulysses 16, a 2x2x2 slice over
+    # two hosts) run them padded to 64 with zero-weight heads
+    # (minimax_h3/megakernel/pack.py padded_heads); sglang's blocks cannot
+    # split them 16 ways, so there a refused kernel fails startup. The launch
+    # recipe with each layout's options: benchmark/tpu/diffusion/minimax_h3.sh.
+    # MiniMax-H3-Image runs the same blocks. At Ulysses 8 give it
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=640, never the video recipe's rows: it
+    # fits 1K/2K text-to-image up to about 1,000 prompt tokens (padded_rows
+    # alone gives 768). Larger requests (expanded prompts, references, 4K) pad
+    # by padded_rows; each new row count compiles at its first request.
+    SGLANG_TPU_ENABLE_H3_MEGAKERNEL = EnvBool(False)
+    # H3 megakernel: rows a device the packed sequence pads to, one count or
+    # several separated by commas (multiples of 128), e.g. "4224,4864": a
+    # request pads to the fewest listed rows it fits, one program each, so a
+    # smaller canvas does not run a larger one's padding. A request no count
+    # holds pads by the kernel's padded_rows rule; unset: that rule for all.
+    # With SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE, 19200 at 2 devices
+    # runs the 4 x 9,600 query and phase tiles with 2 x 19,456's key tiles
+    # (minimax_h3/megakernel/op.py STRUCTURED_TILINGS).
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS = EnvTuple(())
+    # H3 megakernel: shape the kernel's loops from each request's live length
+    # on the host (kernel.stack static_structure): the narrowed last query tile
+    # and cut key tile, and with no query tile of padding the dense walk. One
+    # program serves every live length of a loop structure, at the row counts
+    # it was timed at (minimax_h3/megakernel/op.py structured_tiling); other row
+    # counts keep the generic walk. Also pads to 19,456 rows a device at 2 devices where
+    # padded_rows gives 18,944 (512-row query tiles) and drops the phase C
+    # down-weight prefetch at 4 devices (VMEM headroom at 9,600 rows). Unset:
+    # a traced live length takes the generic walk.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE = EnvBool(False)
+    # H3 megakernel: from a request's second denoise step on, also run at a
+    # fixed max the heads of the layers the norm weights leave online whose
+    # q/k peaks in that request's previous step clear the fixed-max bound by a
+    # margin of 1.1 (minimax_h3/megakernel/hook.py VOUCH_MARGIN). The op checks each
+    # step's own peaks on device and recomputes a step whose tried heads exceed
+    # the bound with the proven layers only, so every step's result is the
+    # fixed-max softmax inside its bound or the proven-only one. The heads are
+    # kept per request only; a request's first step runs the proven layers.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH = EnvBool(False)
+    # H3 megakernel: each rank keeps the AdaLN projections (adaln_proj) of a
+    # contiguous ceil(blocks / ranks) of the blocks and frees the other blocks'
+    # at load. Each step a rank projects its own blocks' tables exactly as the
+    # replicated path does, and one all-gather over the sequence-parallel
+    # group (every rank) puts all of them in block order: the same tables, bit
+    # for bit, as every rank computes the same AdaLN input (each rank checks
+    # the all-gather on the device at startup). On by default; off keeps every
+    # block's projections on every rank. Every rank must agree (on some ranks
+    # only, the kernel stays off).
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN = EnvBool(True)
+    # H3 megakernel: the static-structure calls (with
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE) always take the kernel
+    # levers that keep the bits (minimax_h3/megakernel/hook.py DEFAULT_LEVERS),
+    # each where minimax_h3/megakernel/op.py lever_applies to the call. The key
+    # grouping goes with the tiling, so it is a choice: at most one of
+    # WIDE_KV: phase B moves and walks the keys two 2,048-key tiles at a time
+    # (4,096-key DMAs and key steps, each run as the same 2,048- and 1,024-key
+    # sub-blocks) at 16 x 2,432, 8 x 4,864, 2 x 19,456 and 2 x 19,200 rows:
+    # half the key steps, the same bits.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV = EnvBool(False)
+    # WIDE_KV_ONLINE: the same for the online softmax only, also at 4 x 9,600
+    # rows.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE = EnvBool(False)
+    # SUM_VOUCH (with SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH): the vouched op
+    # certifies each head it tries at a fixed max by that head's own softmax
+    # row sums, exp2(s - 17) summed over the keys, each real row's in
+    # [2^-60, 2^104] (no weight can overflow; weights that flush to zero move a
+    # row by under 2^-50 of its sum), instead of by its q/k norm peaks, and
+    # tries next the heads whose sums stay 2^8 inside that; phase A then
+    # computes no peaks. Heads the norm bound leaves out can run at a fixed
+    # max: rounding moves with them (a failed step still recomputes with the
+    # proven layers only). Without SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH: a no-op.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH = EnvBool(False)
+    # H3 megakernel, MiniMax-H3-Image servers only (a video server warns and
+    # ignores it): phase B query tiles of 2, 4 or 8 devices' rows when a
+    # request's rows a device are few (1K and 2K: 2,560 for 640 a device; 4K's
+    # 2,304 stay one device's). Changes rounding, and so the image of a seed.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES = EnvBool(False)
+    # H3 megakernel tiling of the static-structure calls (with
+    # SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE): Tiling bounds over each
+    # call's own tiling (minimax_h3/megakernel/op.py structured_tiling), name=value
+    # pairs separated by commas, spaces or "+", e.g. "block_q=4864+
+    # block_kv_compute=1024+block_kv_compute_online=512". Fields in op.py
+    # TILING_FIELDS. Bounds that change the key sub-blocks or the query tiles
+    # change rounding. Row counts where they change the timed query tiles or
+    # would be over VMEM keep their own tiling (op.py structured_tiling; the
+    # startup line lists them). Unset: none.
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING = EnvStr(None)
+    # Wan2.2-A14B: every transformer block of a DiT forward in one Pallas kernel
+    # (multimodal_gen/wan/megakernel); False keeps sglang's blocks.
+    SGLANG_TPU_ENABLE_WAN_MEGAKERNEL = EnvBool(False)
+    # Wan megakernel code layout, each the same bits (wan/megakernel/tiling.py):
+    # PIPELINED_EPILOGUES runs each phase C projection tile's and MLP up tile's
+    # epilogue in the next tile's step; SKIP_BOUNDS_CHECKS and
+    # SKIP_SEMAPHORE_CHECKS compile without Mosaic's DMA bounds and semaphore
+    # checks; MASK_SCORES has the key tile holding the last real row subtract a
+    # per-key column (0 or +inf) on the fixed path instead of selecting its
+    # scores; ZERO_AHEAD zeroes each attention item's sum and output in the item
+    # before's epilogue; UP_ROW_CHUNKS (with PIPELINED_EPILOGUES, else the kernel
+    # is refused at startup) runs each MLP up-projection step's matmul as that
+    # many row chunks (8 at 832x480's 1,024-row tiles).
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_PIPELINED_EPILOGUES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_BOUNDS_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_SKIP_SEMAPHORE_CHECKS = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_MASK_SCORES = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_ZERO_AHEAD = EnvBool(False)
+    SGLANG_TPU_OPT_WAN_MEGAKERNEL_UP_ROW_CHUNKS = EnvInt(1)
     # Launch-time xprof capture (see profile_auto.py): each stage once, without
     # /start_profile. Keep the step count small: each chip's trace is hundreds
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
+    # off by default; taken by requests whose quality tier allows the VAE fast
+    # path ("lossless", the default, and "high"; "exact" keeps the module
+    # path). Each moves rounding, at least as precise as the path it replaces.
+    # The ViT decoder's x_embedder and proj_out in fp32 outside autocast, as
+    # the released decoder runs them.
+    SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS = EnvBool(False)
+    # Each ViT decoder block as five Pallas calls (minimax_h3/kernels/vae_fused.py
+    # and the flash kernel of minimax_h3/kernels/vae_attention.py), f32 inside
+    # with one fp16 rounding where the stock block has 13; holds int16 (and,
+    # where memory allows, exact bf16 hi + lo) copies of the block weights.
+    SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS = EnvBool(False)
+    # torch.compile each ViT decoder block (static shapes, one graph; eager
+    # again if a compiled call raises).
+    SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE = EnvBool(False)
+    # Units (a latent tile of a clip) a rank decodes in one decoder call: its
+    # units of a gather wave (minimax_h3/decode.py) in near-equal calls of at
+    # most this many, as far as free device memory covers; a call that raises,
+    # or whose output raises when waited on, is redone unit by unit and ends
+    # batching for the process. 0 or 1: one unit a call.
+    SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
+    # Qwen-Image 2.1: the target attention's prefix and target steps on kernels
+    # with a lazily moved softmax offset (multimodal_gen/qwen_image21_lazy_attention.py).
+    # Not bit-identical to the running-max ring steps of tpu_splash_attn.py
+    # (other rounding); False keeps those.
+    SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX = EnvBool(True)
+    # Qwen-Image 2.1 under Ulysses 8: one kernel exchanges q, k, v and the output
+    # by remote DMA and attends with those same steps meanwhile
+    # (multimodal_gen/qwen_image21_ulysses_attention.py). Its query blocks are
+    # whole ranks' rows, so a few rows can round differently; False keeps the
+    # all-to-alls and the two steps, as does
+    # SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0.
+    SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION = EnvBool(True)
+    # MiniMax-H3: prompt token counts whose length-shaped programs every rank
+    # compiles at startup (multimodal_gen/minimax_h3/text_warmup.py), e.g.
+    # "24-64" or "36-47,64": one synthetic t2va warmup request a length (a
+    # generated prompt of that many tokens, the synthetic-warmup canvas, the
+    # stages before decoding, one denoise step), results dropped. Unset: off.
+    SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS = EnvStr(None)
     # Kimi-K3: run attention-residual aggregation for decode-sized batches as
     # one Pallas kernel (pending add + mix + out norm) instead of the torch
     # reference (see kimi_attn_residual.py and hooks/attn_residual.py). Not
@@ -183,8 +370,8 @@ class TpuEnvs:
     # layer also runs the MLP-side aggregation (kimi_attn_res_decode with the
     # pending add) in the same kernel. Same ops in the same order (exact).
     SGLANG_TPU_TWOLEVEL_ALLREDUCE_FUSE_ATTN_RES = EnvBool(True)
-    # MoE router: one Pallas kernel for the biased sigmoid top-k of decode-sized
-    # batches (kernels/router_topk.py); False keeps the generic top-k.
+    # MoE router: one Pallas kernel for the biased sigmoid top-k at every batch
+    # size (kernels/router_topk.py); False keeps the generic top-k.
     SGLANG_TPU_ENABLE_ROUTER_TOPK_KERNEL = EnvBool(True)
     # GLM-5.3-Flash: target steps (the MTP verify, or decode without speculation)
     # as one Pallas call per device (glm_flash_megakernel/); other steps run the
@@ -201,6 +388,12 @@ class TpuEnvs:
     # Experimental: the kpool indexer's StreamIndex page table stays in HBM with
     # one row per sequence in SMEM, so a context past ~262k fits the 1 MiB SMEM.
     SGLANG_TPU_GLM_FLASH_PAGE_TABLE_HBM = EnvBool(False)
+    # Pooled DSA indexer: keep each request's raw key|gate rows in a ring of pages per
+    # request slot instead of one row per pool token; only the open pool is read back.
+    SGLANG_TPU_DSA_KPOOL_RAW_RING = EnvBool(False)
+    # Wire dtype for DCP LSE-weighted attention reduce-scatter ("bf16" or "fp32").
+    # LSE all-gather and weighting always stay in fp32.
+    SGLANG_TPU_DCP_REDUCE_SCATTER_DTYPE = EnvStr("bf16")
     # Pin each scheduler's main thread to one CPU of its rank's set and keep its
     # other threads off that physical core (hooks/cpu_pinning.py).
     SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING = EnvBool(False)
@@ -252,6 +445,11 @@ class TpuEnvs:
     # TpuBlockSpecWorker's candidate acceptance by block verification (Sun et al.
     # 2024, Algorithm 2) instead of token-wise rejection; lossless either way.
     SGLANG_TPU_SPEC_BLOCK_VERIFICATION = EnvBool(False)
+    # TpuChainSpecWorker draft steps by running requests, "R:K,..." (from R running
+    # draft K; e.g. "1:7,5:3"); launch speculative_num_steps = largest K. Unset: fixed.
+    SGLANG_TPU_SPEC_STEPS_BY_RUNNING = EnvStr(None)
+    # SGLANG_SIMULATE_ACC_LEN per draft-step count of that schedule, "K:AL,...".
+    SGLANG_TPU_SPEC_SIMULATE_ACC_LEN_BY_STEPS = EnvStr(None)
     # PD on the experimental spec worker: the prefill ships the target's draft-input
     # hidden states (pd_hidden_pool.py) and the decode builds the draft KV and carry,
     # instead of the prefill running the draft over the prompt.
@@ -260,6 +458,25 @@ class TpuEnvs:
     # weight-only (fp8_weight_linear.py) for decode-sized calls; prefill-sized calls
     # keep the bf16 weights. Changes the draft's proposals, not verification.
     SGLANG_TPU_DFLASH_FP8_DRAFT = EnvBool(False)
+    # A DFlash draft whose layers all use a sliding window keeps its KV in a
+    # per-request ring instead of one slot per target token.
+    SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
+    # experimental spec worker): target verify runs on the sparse MLA DCP
+    # path, and the draft runs without DCP over an unsharded KV pool. Off
+    # refuses the combination at startup.
+    SGLANG_TPU_DCP_SPEC_VERIFY = EnvBool(False)
+    # pallas_tpu_mla_sparse under decode context parallelism: shard the DSA
+    # index keys like the latents (each rank stores the keys of the positions
+    # it owns) instead of replicating them on every DCP rank.
+    SGLANG_TPU_DCP_SHARDED_INDEX = EnvBool(True)
+    # Upstream only shards draft KV for ROCm for unclear reason, so we're
+    # conservative here and introduce an env flag so each model can A/B test
+    # easily. Default enable DCP sharding on draft model (DSA NEXTN).
+    SGLANG_TPU_DCP_SHARD_DRAFT = EnvBool(True)
+    # Multiplier applied to max_running_requests * sliding_window when sizing the
+    # compact SWA draft KV pool on TpuUnifiedSWAKVPool under hierarchical cache.
+    SGLANG_TPU_SPEC_DRAFT_SWA_WINDOW_MULTIPLIER = EnvFloat(4.0)
 
     # Muse Spark: whole-decoder Pallas megakernel for decode and DFlash target-verify
     # steps, with fp8 dense weight copies and an fp8 weight-only LM head.
@@ -306,6 +523,13 @@ class TpuEnvs:
     # same set of indices, but their order (and so the sparse-MLA summation order
     # downstream) can differ from the partitioned path.
     SGLANG_TPU_SCTOPK_SHORT_ROWS = EnvBool(True)
+    # SparseCore top-k: rows longer than one slice scan the narrowest long-row
+    # bucket that holds the longest row, not the full padded width. Same selection.
+    SGLANG_TPU_SCTOPK_LONG_ROWS = EnvBool(True)
+    # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
+    # partials on-chip, then send one chip sum per row to another chip's owner, halving
+    # off-chip bytes (one extra bf16 rounding).
+    SGLANG_TPU_ENABLE_FUSED_RS_ETP_TWOLEVEL = EnvBool(False)
 
     # Raiden PD disaggregation
     # Base control port. Each local rank reserves consecutive control/data
@@ -334,7 +558,8 @@ class TpuEnvs:
     # Pinned-host budget for retraction backup. 0 keeps the row-copy path.
     SGLANG_RAIDEN_RETRACT_HOST_GB = EnvFloat(0.0)
 
-    # Raiden: a DP or TP decode receives KV from a pipeline-parallel prefill.
+    # Raiden: a DP or TP decode receives KV from a pipeline-parallel prefill;
+    # on both engines, a tensor-parallel prefill feeds an attention-DP decode.
     SGLANG_RAIDEN_PIPELINE_TRANSFER = EnvBool(False)
     # Raiden: stage each transfer (and reshard plan) in its own host-pool pages
     # instead of fixed max-length slots; asymmetric attention TP needs it.
@@ -344,6 +569,10 @@ class TpuEnvs:
     # Raiden: a decode starts a room's next read as soon as the prefill
     # announces it; 0 starts reads only on the next scheduler poll.
     SGLANG_RAIDEN_LISTENER_START_READ = EnvBool(True)
+    # Raiden: seconds between the decode listener's sweeps, which settle reads
+    # and start queued chunks while the scheduler is not draining. Must be
+    # > 0 and below SGLANG_RAIDEN_CHUNK_TRANSFER_TIMEOUT_S.
+    SGLANG_RAIDEN_LISTENER_SWEEP_INTERVAL_S = EnvFloat(1.0)
     # Raiden: deadline of each KV chunk transfer, not of the whole request; the
     # closing read counts as a chunk, and a non-chunked transfer is one chunk.
     # Counted from registration on the prefill and from start_read on the
@@ -381,14 +610,10 @@ class TpuEnvs:
     # of the next eviction victims kept copied to host. Unset: four chunked-prefill
     # chunks. 0: evictions back up their victims synchronously, as upstream does.
     SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS = EnvInt(None)
-
-    # TPU PD KV transfer (disaggregation/tpu/conn.py)
-    # Transfers between logged latency summaries; 0 disables.
-    SGLANG_DEBUG_TPU_KV_STATS_EVERY = EnvInt(100)
-    # Issue the prefill D2H asynchronously; 0 keeps the synchronous batched D2H.
-    SGLANG_TPU_KV_ASYNC = EnvBool(True)
-    # Parallel PUSH streams per transfer on each TP rank; values below 1 mean 1.
-    SGLANG_TPU_KV_CHANNELS = EnvInt(2)
+    # Separate copy-ahead token budget for the SWA eviction order under write_back
+    # (independent of the Full leaf window when set). Unset: 131072 on the unified
+    # KV pool, else 1/4 of SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.
+    SGLANG_TPU_HICACHE_WRITE_BACK_SWA_COPY_AHEAD_TOKENS = EnvInt(None)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
@@ -397,11 +622,14 @@ class TpuEnvs:
     # Pipeline-parallel prefill chunking
     SGLANG_TPU_PP_DYNAMIC_CHUNKS = EnvBool(True)
     SGLANG_TPU_PP_CHUNK_SLACK = EnvFloat(0.1)
-
-    # PD disaggregation tracing
-    SGLANG_TPU_ENABLE_DISAGGREGATION_PERFETTO_TRACING = EnvBoolWithAlias(
-        False, deprecated_name="SGLANG_ENABLE_PERFETTO_TRACING"
-    )
+    # Divisor multiplier for the per-step prefill share while the pending work is under
+    # one full step per stage; 1 spreads it over one step per stage, 2 over two.
+    SGLANG_TPU_PP_CHUNK_SPREAD = EnvFloat(2.0)
+    # A fixed step target in ms, raised to the prefix-free top-bucket step when
+    # that is slower; unset sizes it from the top bucket plus the slack. A fixed
+    # target also makes the quarter-step chunk floor count the tokens already in
+    # the step.
+    SGLANG_TPU_PP_CHUNK_TARGET_MS = EnvFloat(None)
 
     # Compilation, kernels, sampling and profiling
     SGLANG_TPU_CHECK_RECOMPILATION = EnvBool(False)
@@ -420,6 +648,8 @@ class TpuEnvs:
     # so a prefill chunk larger than the grid hands the epilogue the same row sets as
     # grid-sized chunks. 0 registers no hook.
     SGLANG_TPU_LOGPROB_GRID_ROWS = EnvInt(0)
+    # True on-policy RL: serve with the batch-invariant kernels (rl/true_on_policy/hooks.py).
+    SGLANG_TPU_ENABLE_TRUE_ON_POLICY = EnvBool(False)
     # Put each request's logit row on ForwardBatch.logit_rows before every plain
     # EXTEND forward (compilation/logit_rows.py), for models that run their last
     # layer on those rows only. Off leaves the field None.
@@ -464,11 +694,19 @@ class TpuEnvs:
     # 100 GB of host RAM per host to compile them). Compilation is frozen after warmup, so
     # scheduler intake rejects multimodal requests with a 400 (sglang_tpu/patches.py).
     SGLANG_TPU_VL_TEXT_ONLY_EXTEND = EnvBool(False)
+    # Prefill context parallelism mode (TpuSRTPlatform.pcp_ring_enabled): "gather" replicates the
+    # KV pool on every CP rank; "ring" page-stripes it like decode context
+    # parallelism and prefills through the fused ring kernel (needs
+    # --dcp-size == --attn-cp-size; validation sets an unset --dcp-size).
+    SGLANG_TPU_PCP_MODE = EnvStr("gather")
     # MoE: offload the gather in permute and unpermute to SparseCore.
     SGLANG_TPU_FUSED_MOE_SC_GATHER = EnvBool(True)
     # MoE: gather on the TensorCore below this many routed rows (tokens x topk);
     # 0 = SparseCore always. Measured crossover is 1024 (Kimi, R1, Qwen3-480B).
     SGLANG_TPU_FUSED_MOE_SC_GATHER_MIN_ROWS = EnvInt(0)
+    # MoE under EP, off the dense permute, with the SparseCore gather and combine:
+    # route on local expert ids (counting sort) and gather only this rank's rows.
+    SGLANG_TPU_FUSED_MOE_EP_COUNTING_ROUTE = EnvBool(True)
     # MoE: use onehot dense matmul for small permute and unpermute/combine
     # paths instead of gather. When set to 0, this is disabled. When set
     # to a positive integer, the permute is dense below this many tokens per
@@ -483,7 +721,7 @@ class TpuEnvs:
     # one-hot permute feeding the SparseCore combine gave wrong tokens.
     SGLANG_TPU_FORCE_MOE_GATHER_PERMUTE_WITH_SC_COMBINE = EnvBool(False)
     # Turn off EP-local expert reads (models that opt in read only their EP
-    # rank's routed experts with --weight-loader-disable-mmap).
+    # rank's routed experts with --weight-loader-disable-mmap or Run:AI).
     SGLANG_TPU_DISABLE_EP_LOCAL_EXPERT_READS = EnvBool(False)
     # xprof scope per task. Values <= 0 trace all chips or SparseCores.
     SGLANG_TPU_PROFILE_NUM_CHIPS = EnvInt(1)
@@ -510,6 +748,14 @@ class TpuEnvs:
     # Share one page pool between full-attention and sliding-window KV on TPU
     # (equivalent to --enable-unified-memory; see unified_kv_pool.py).
     SGLANG_TPU_UNIFIED_KV_POOL = EnvBool(False)
+    # Cap SWA resident host usage at this share of the TPU unified HiCache host
+    # arena and reclaim Full KV before SWA below the cap (<= 0 disables the
+    # policy and restores request-order reclaim; >= 1 disables the cap while
+    # keeping Full-first reclaim). Unset, the share keeps the device's
+    # window-to-full token ratio r (--swa-full-tokens-ratio), as the split
+    # native host pools do: g * r / (1 + g * r) for g SWA groups. A host hit
+    # needs the window at its match point, so a smaller share caps reuse.
+    SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(None)
 
     # Sampling
     # Keep the repetition-penalty state padded to the power-of-two logits row
@@ -528,7 +774,7 @@ class TpuEnvs:
     # (disaggregation/decode_dram_offload/startup_validation.py).
     SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM = EnvBool(False)
     # Muse expert layout for the megakernel: tp | ep | auto
-    # (auto: ep when the server's EP size > 1). muse_megakernel/moe_mode.py.
+    # (auto: ep when the server's EP size > 1). muse_megakernel/common/moe_mode.py.
     SGLANG_TPU_MUSE_MOE_MODE = EnvStr("auto")
     # Largest megakernel step in rows (running requests x verify tokens, padded to the
     # TP size); larger steps run the native decoder. Steps above 32 rows run the
@@ -555,8 +801,10 @@ class TpuEnvs:
     # 128k / 256k / 512k and nothing at q = 8.
     SGLANG_TPU_MK_SAL_FP8_DOT = EnvInt(0)
     # Profiling only: name the megakernel's in-kernel regions for xprof (needs libtpu
-    # --xla_enable_custom_call_region_trace=true and a device tracer level above 1);
-    # 2 also names the per-chunk / per-expert regions, which distort the timing they show.
+    # --xla_enable_custom_call_region_trace=true and a device tracer level above 1): 1 per
+    # phase; 2 also per chunk / expert, which distorts the timing they show. The H3
+    # megakernel (multimodal_gen/minimax_h3/megakernel, kernel.stack trace) takes the same levels: 1
+    # per layer phase and its waits, 2 per row tile and stream, 3 phase C's stream leads.
     SGLANG_TPU_MK_TRACE_REGIONS = EnvInt(0)
     # Megakernel attention: fold a power-of-two attn_scale into the bf16 queries instead of
     # scaling every score (exact).
@@ -565,15 +813,45 @@ class TpuEnvs:
     # matvecs (not bit-exact: the matvec input rounding moves; verify steps only).
     SGLANG_TPU_MUSE_MK_FOLD = EnvBool(True)
     # Muse megakernel Wave 1-4 optimizations (hoisted SAL refill, stack2 QK/PV, all-VMEM
-    # collective/expert scratch on row-tiled steps, 2D PairColl collectives, vectorized routing).
+    # collective/expert scratch on row-tiled steps, pair-route collectives, vectorized routing).
     SGLANG_TPU_MUSE_MK_OPT = EnvBool(True)
-    # Decode megakernel (TP): fp4 experts requantized at load to one bf16 scale per this many K
-    # rows (0 off, 256), shared with the native fused-RS MoE (W4A16); the expert dots push raw
-    # e2m1 codes to the MXU (MKConfig.qblock).
+    # Muse megakernels (decode, prefill): fp4 experts requantized at load to one bf16 scale per
+    # this many K rows (0 off, 256), shared with the native fused-RS MoE (W4A16); the expert
+    # dots push raw e2m1 codes to the MXU (MKConfig.qblock).
     SGLANG_TPU_MUSE_MK_QBLOCK = EnvInt(0)
+    # Muse megakernel: extend and mixed steps run the prefill program (muse_megakernel/prefill/)
+    # on the kernel's weights. Needs TP 8, fp8 SEQ_ALONG_LANE pools, pallas_tpu_rpa_batched
+    # and tpu_compile_tokens in multiples of 128: the model load refuses anything else (the
+    # pool dtype on the first extend step).
+    SGLANG_TPU_MUSE_MK_PREFILL = EnvBool(False)
+    # Prefill program: the expert-input and post-expert-projection all-gathers in e4m3, one
+    # scale per block: half their ICI bytes, ~2^-4 relative error per element.
+    SGLANG_TPU_MUSE_MK_PREFILL_FP8_GATHER = EnvBool(False)
+    # Prefill program in the sequence-parallel layout (prefill/spep): each rank owns rows / tp of
+    # the chunk between layers, instead of every rank holding every row (prefill/tp).
+    SGLANG_TPU_MUSE_MK_PREFILL_SP = EnvBool(False)
+    # SP program reads decode EP's weight layout, so prefill SP and decode EP share one copy of
+    # the weights (w13 then runs unfused: silu * up after the gmm).
+    SGLANG_TPU_MUSE_MK_SP_EP_LAYOUT = EnvBool(False)
     # Kernel-level weight layouts (anvil / numerics only); serving raises on them.
     SGLANG_TPU_MUSE_MK_KPERM = EnvBool(False)
     SGLANG_TPU_NVFP4_E4M3_SCALES = EnvBool(False)
+    # Batched RPA prefill tiles (P/D prefill; the Muse Spark recipe sets all four).
+    # Softmax exp2 with log2e folded into the q scale, one VALU op per score fewer.
+    # Off with an attention sink or an LSE output, which would see base-2 m and l;
+    # the folded scale rounds q in bf16, so the output is not bit-identical.
+    SGLANG_TPU_RPA_EXP2_SOFTMAX = EnvBool(False)
+    # Row sums from the PV matmul: V tiles get ones rows in the lanes head_dim 64
+    # leaves idle on the MXU, so the accumulator carries l and the vector row-sum
+    # reduce and the separate l rescale go away. SEQ_ALONG_LANE, head_dim <= 64.
+    SGLANG_TPU_RPA_ONES_V = EnvBool(False)
+    # Tiles whose keys all precede their queries skip the causal (and sliding-window)
+    # mask, and a power-of-two sm_scale is folded into q. Exact.
+    SGLANG_TPU_RPA_SKIP_FULL_TILE_MASK = EnvBool(False)
+    # Prefill attention tiles with transposed scores (keys along sublanes) and
+    # fp8 q; not bit-exact with the default tile. Mixed/prefill, SEQ_ALONG_LANE,
+    # head_dim <= 64, no sink / LSE / soft cap / q scale / DCP attention scopes.
+    SGLANG_TPU_RPA_TRANSPOSED = EnvBool(False)
     # Kernel-sweep knobs (anvil --env), read here so the compile cache keys them; unset = the
     # tuned default (dev_int). Muse megakernel tile / plan knobs (ops.py).
     SGLANG_TPU_MUSE_MK_DEV_ROW_TILE = EnvInt(None)
@@ -583,21 +861,35 @@ class TpuEnvs:
     SGLANG_TPU_MUSE_MK_DEV_YSEND_PLAN = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_SLOTS = EnvInt(None)
     SGLANG_TPU_MUSE_MK_DEV_TILED_VY_MIN_DEPTH = EnvInt(None)
-    # EP megakernel arm: auto | a2a | gather; auto takes a2a from EP_MIN_ROWS rows up.
-    SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("auto")
-    SGLANG_TPU_MUSE_MK_EP_MIN_ROWS = EnvInt(None)
-    # EP fp4 experts requantized to one scale per this many K rows (0 off).
-    SGLANG_TPU_EP_QBLOCK = EnvInt(0)
-    # Largest EP block-diagonal arm in rows (ep_mk/experts.BD_ARMS).
-    SGLANG_TPU_EP_BD_MAX = EnvInt(None)
-    # Rows from which EP all-gathers relay through the partner core (gather.PAIR_AG_MIN_ROWS).
-    SGLANG_TPU_EP_GATHER_PAIR_MIN_ROWS = EnvInt(None)
+    # EP decode paradigm: gather (EP, rows replicated) | a2a (SP + EP, rows sharded) |
+    # mixed (gather up to 128 rows, a2a above).
+    SGLANG_TPU_MUSE_MK_EP_ARM = EnvStr("gather")
+    # a2a arm: up to this many rows, pool / unpool read a 1/tp column slice of the weights for
+    # every row (8 instead of 64 MiB per layer); above it, gathering every row costs more. 0: off.
+    SGLANG_TPU_MUSE_MK_EP_COL_POOL_MAX_ROWS = EnvInt(16)
     # EP megakernel without Pallas bounds checks.
     SGLANG_TPU_EP_NO_BOUNDS = EnvBool(False)
-    # Timing only (wrong results): comma-separated EP phases every rank skips (ep_mk/layer.py).
-    SGLANG_TPU_EP_DEV_SKIP = EnvStr("")
-    # EP in-kernel xprof regions: 1 per phase, 2 per expert chunk / arm too.
-    SGLANG_TPU_EP_TRACE = EnvInt(0)
+    # Decode megakernels (TP and EP): rows up to which global-layer chunk loops are hoisted
+    # per global layer. 0 (default): one shared loop with tree-walk KV refill, which keeps
+    # the loops in IMEM overlays (q8 32k: TP -3 to -6.5%); 64 restores the previous hoisting.
+    SGLANG_TPU_MUSE_MK_ATTN_HOIST_MAX_ROWS = EnvInt(0)
+    # Fused expert-parallel MoE (sglang_tpu/moe/fused_ep.py) for the MoE layers a
+    # model provider admits (attention DP == EP == world): unset keeps every layer
+    # on its --moe-runner-backend; v2 runs fused_ep_moe_v2 with all-gather
+    # dispatch; push runs it with dispatch="push"; auto runs push up to 1024 rows
+    # per EP rank and all-gather above (per compiled bucket shape). Needs
+    # SGLANG_SHARED_EXPERT_TP1=1 (checked at startup). push and auto also need
+    # two XLA flags in LIBTPU_INIT_ARGS:
+    # --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=0 and
+    # --xla_mosaic_unsafe_allow_multicore_remote_dma=true (push_fused_moe).
+    # Read when the plugin hooks are built.
+    SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL = EnvStr(None)
+    # Push-dispatch knobs (fused_ep.PUSH_OPTIONS), forwarded under
+    # SGLANG_TPU_MOE_FUSED_EP_KERNEL_IMPL=push or auto. Unset keeps
+    # fused_ep.PUSH_DEFAULTS (all push optimizations enabled, including
+    # sc_prepush=2, tc_exchange=True).
+    SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
+    SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
 
     # Diffusion ring attention
     # Run ring attention on the Pallas paths (ICI-DMA kernel, short-shard 2D ring);

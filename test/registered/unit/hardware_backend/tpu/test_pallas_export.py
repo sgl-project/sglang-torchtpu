@@ -14,8 +14,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import pallas_export
+from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=20, suite="base-a-test-cpu")
 register_tpu_ci(est_time=20, suite="stage-a-test-tpu-unit", chips=1)
@@ -48,8 +49,8 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
-            patch("torch_tpu._internal.pallas.jax_op") as register,
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "jax_op") as register,
         ):
             pp_wave.build_pp_wave(
                 group,
@@ -97,8 +98,8 @@ class TestPallasExportEnvironment(CustomTestCase):
             patch.object(
                 torch.distributed, "all_gather_object", side_effect=gather_verdicts
             ),
-            patch("torch_tpu._internal.pallas.get_pallas_mesh", return_value=mesh),
-            patch("torch_tpu._internal.pallas.jax_op") as register,
+            patch.object(torch.tpu.pallas, "get_pallas_mesh", return_value=mesh),
+            patch.object(torch.tpu.pallas, "jax_op") as register,
         ):
             wave = pp_wave.build_pp_wave(
                 group,
@@ -123,6 +124,9 @@ class TestPallasExportEnvironment(CustomTestCase):
 
     @unittest.skipUnless(importlib.util.find_spec("torch_tpu"), "requires TorchTPU")
     def test_mesh_builders_use_native_mesh_unchanged(self):
+        import torch
+        import torch_tpu  # noqa: F401
+
         from sglang_tpu import distributed_topk_pallas
         from sglang_tpu.moe.pallas import fused_moe_rs_op
 
@@ -135,14 +139,7 @@ class TestPallasExportEnvironment(CustomTestCase):
             with (
                 self.subTest(axes=axes),
                 patch.dict(os.environ, {"WORLD_SIZE": "8"}),
-                patch.dict(
-                    sys.modules,
-                    {
-                        "torch_tpu._internal.pallas": SimpleNamespace(
-                            get_pallas_mesh=get_mesh
-                        )
-                    },
-                ),
+                patch.object(torch.tpu.pallas, "get_pallas_mesh", get_mesh),
             ):
                 builder.cache_clear()
                 try:
@@ -361,6 +358,80 @@ class TestPallasExportEnvironment(CustomTestCase):
         self.assertEqual(native_keys[2], native_keys[3])
         self.assertNotEqual(native_keys[3], native_keys[4])
         self.assertEqual(len(registered), 3)
+
+    @unittest.skipUnless(
+        importlib.util.find_spec("jax") and importlib.util.find_spec("torch_tpu"),
+        "requires JAX and TorchTPU",
+    )
+    def test_export_stats_match_real_exports(self):
+        import jax
+        import torch
+
+        from sglang_tpu import pallas_export_stats, pallas_jax_op
+
+        def add_offset(value: jax.Array, offset: int) -> jax.Array:
+            return value + offset
+
+        def make_op(name):
+            # Built by cpu_export_jax_op, so the static arg's name reaches the
+            # stats from the function's signature.
+            with patch.object(pallas_jax_op.torch.library, "custom_op") as custom_op:
+                pallas_jax_op.cpu_export_jax_op(name, add_offset)
+            return custom_op.call_args.args[1]
+
+        enter_scope(
+            self, tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.override(4)
+        )
+        pallas_export_stats.reset_export_stats()
+        self.addCleanup(pallas_export_stats.reset_export_stats)
+        logger_name = pallas_export_stats.logger.name
+        registered = set()
+        value = torch.ones((8, 128), dtype=torch.float32)
+        native = pallas_jax_op.pallas_impl.tpu_torch_pallas
+        per_layer = make_op("sglang_tpu_test::per_layer_offset")
+        bounded = make_op("sglang_tpu_test::bounded_offset")
+        with (
+            patch.object(
+                pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+            ),
+            patch.object(pallas_jax_op, "_torch_placeholder", return_value=value),
+            patch.object(
+                native,
+                "lookup_custom_kernel",
+                side_effect=lambda name, key: (name, key) in registered,
+            ),
+            patch.object(
+                native,
+                "register_custom_kernel",
+                side_effect=lambda name, key, **_: registered.add((name, key)),
+            ),
+            patch.object(native, "call_custom_kernel", return_value=[value]),
+            patch.object(
+                per_layer, "exported", wraps=per_layer.exported
+            ) as per_layer_export,
+            patch.object(bounded, "exported", wraps=bounded.exported) as bounded_export,
+        ):
+            # A layer-derived static: one export per layer, then hits.
+            with self.assertLogs(logger_name, level="WARNING") as logs:
+                for _ in range(2):
+                    for layer_index in range(6):
+                        per_layer(value, layer_index)
+            # A bounded schedule ID: the true variant count, then hits.
+            with self.assertNoLogs(logger_name, level="WARNING"):
+                for layer_index in range(6):
+                    bounded(value, layer_index % 2)
+
+        per_layer_stats = pallas_export_stats.get_export_stats(per_layer.name)
+        self.assertEqual((per_layer_stats.misses, per_layer_stats.hits), (6, 6))
+        self.assertEqual(per_layer_export.call_count, per_layer_stats.misses)
+        self.assertEqual(per_layer_stats.varying_static_args, {"offset": 6})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("offset=5", logs.output[0])
+
+        bounded_stats = pallas_export_stats.get_export_stats(bounded.name)
+        self.assertEqual((bounded_stats.misses, bounded_stats.hits), (2, 4))
+        self.assertEqual(bounded_export.call_count, bounded_stats.misses)
+        self.assertEqual(bounded_stats.varying_static_args, {"offset": 2})
 
     @unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
     def test_cpu_export_context_reports_and_restores_tpu_target(self):
@@ -669,6 +740,218 @@ class TestPallasExportEnvironment(CustomTestCase):
             ),
             (16, 32),
         )
+
+
+_PCP_RING_TENSOR_ARGS = (
+    "queries",
+    "keys",
+    "values",
+    "kv_cache_fused",
+    "cache_kv_lens",
+    "cache_page_indices",
+    "cache_cu_q_lens",
+    "cache_distribution",
+    "new_kv_lens",
+    "new_page_indices",
+    "new_cu_q_lens",
+    "new_distribution",
+    "new_kv_page_indices",
+    "q_positions",
+    "kv_cache_lens",
+    "cp_rank",
+)
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("jax") and importlib.util.find_spec("torch_tpu"),
+    "requires JAX and TorchTPU",
+)
+class TestPcpRingOpExport(CustomTestCase):
+    """The ring-mode prefill-CP op (``attention_pallas_rpa_pcp``): the torch op,
+    the exported JAX function and the kernel agree only by position and by
+    partition spec, which no CPU test exercises otherwise."""
+
+    def test_kernel_gets_every_operand_by_its_contract_name(self):
+        from sglang_tpu import attention_pallas_rpa_pcp as pcp
+        from sglang_tpu.attention.pallas.batched_rpa_pcp import configs
+
+        self.assertEqual(pcp._TENSOR_ARGS, _PCP_RING_TENSOR_ARGS)
+        operands = {name: object() for name in _PCP_RING_TENSOR_ARGS}
+        calls = []
+
+        def kernel(*args, **kwargs):
+            calls.append((args, kwargs))
+
+        with patch.dict(os.environ, {"SGLANG_TPU_USE_SEQ_ALONG_LANE_KV": "0"}):
+            pcp._invoke_pcp_kernel(
+                kernel, cp_size=8, sm_scale=0.25, k_scale=0.5, v_scale=2.0, **operands
+            )
+        args, kwargs = calls[0]
+        self.assertEqual(
+            args, tuple(operands[name] for name in _PCP_RING_TENSOR_ARGS[:4])
+        )
+        for name in _PCP_RING_TENSOR_ARGS[4:]:
+            self.assertIs(kwargs.pop(name), operands[name], name)
+        self.assertEqual(
+            kwargs,
+            dict(
+                cp_group_size=8,
+                ring_axis_name="model",
+                ring_mesh_axis_names=("model",),
+                sm_scale=0.25,
+                k_scale=0.5,
+                v_scale=2.0,
+                kv_layout=configs.KVLayout.HEAD_ALONG_SUBLANE,
+                # The pool is read-only: the caller writes the owned pages.
+                update_kv_cache=False,
+                # Cached prefixes are whole stripes in ring mode.
+                cache_lens_cp_page_aligned=True,
+            ),
+        )
+
+    def test_ring_schedule_chunk_holds_whole_slot_rotations(self):
+        """The ring's slot rotation restarts at every schedule chunk while its
+        credits carry over, so the ring phase's ``max_steps_ub`` must be a
+        multiple of the 3 input slots (and stays a multiple of the lanes)."""
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu import pallas_export
+        from sglang_tpu.attention.pallas.batched_rpa_pcp import configs, wrapper
+
+        for cp in (2, 4, 8):
+            with (
+                self.subTest(cp=cp),
+                patch.object(
+                    pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+                ),
+                pallas_export.tpu_info_for_cpu_export(),
+            ):
+                fused = wrapper.pcp_fused_configs(
+                    num_q_heads=4,
+                    num_kv_heads=1,
+                    head_dim=128,
+                    dtype_q=jnp.bfloat16,
+                    dtype_kv=jnp.float8_e4m3fn,
+                    page_size=256,
+                    cp_group_size=cp,
+                    total_q_tokens=4096,
+                    num_cache_rows=8,
+                    cache_pages_per_row=64,
+                    num_new_rows=16,
+                    new_pages_per_row=64,
+                    cache_lens_cp_page_aligned=True,
+                )
+                ring = fused.cfgs_cache
+                self.assertTrue(ring.ring_enabled)
+                align = configs.NUM_INPUT_SLOTS * pltpu.get_tpu_info().num_lanes
+                self.assertEqual(ring.max_steps_ub % align, 0)
+                self.assertEqual(ring.max_steps_ub % cp, 0)
+
+    def test_each_rank_passes_and_gets_its_own_shard(self):
+        """PCP4 on a 1-D mesh and PCP4 x attention TP 2 on a ``(pcp, model)``
+        mesh ringing along ``pcp``; nothing is donated or aliased (a remote-DMA
+        kernel would make XLA copy an aliased pool)."""
+        for attn_tp in (1, 2):
+            with self.subTest(attn_tp=attn_tp):
+                self._check_export(cp=4, attn_tp=attn_tp)
+
+    def _check_export(self, *, cp, attn_tp):
+        import jax
+        import torch
+
+        from sglang.test.cpu_test_utils import get_cpu_export_mesh
+        from sglang_tpu import attention_pallas_rpa_pcp as pcp
+        from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+        tokens, q_heads, kv_heads, dim, page, pad_b, pages_per_seq = (
+            64, 8, 2, 128, 16, 2, 3
+        )  # fmt: skip
+        axes = pcp.pcp_ring_mesh_axes(attn_tp)
+        mesh = get_cpu_export_mesh(axes, (cp,) if attn_tp == 1 else (cp, attn_tp))
+        seen = {}
+
+        def kernel(queries, keys, values, kv_cache, **kwargs):
+            seen["shapes"] = dict(
+                queries=queries.shape,
+                keys=keys.shape,
+                values=values.shape,
+                kv_cache_fused=kv_cache.shape,
+            )
+            seen["shapes"].update(
+                (k, v.shape) for k, v in kwargs.items() if hasattr(v, "shape")
+            )
+            seen["ring_axis_name"] = kwargs["ring_axis_name"]
+            # Depends on the ring axis, as the real kernel's neighbour ids do.
+            rank = jax.lax.axis_index(axes[0]) + kwargs["cp_rank"][0]
+            return queries + rank.astype(queries.dtype)
+
+        captured = {}
+        with (
+            patch.object(pcp, "_OP_CACHE", {}),
+            patch.object(
+                pcp,
+                "_register_torch_op",
+                side_effect=lambda fn: captured.setdefault("fn", fn),
+            ),
+        ):
+            pcp.build_pcp_ring_op(cp, attn_tp_size=attn_tp, mesh=mesh, kernel=kernel)
+        jax_kernel = captured["fn"]
+
+        fp8 = torch.float8_e4m3fn
+
+        def tensor(*shape, dtype=torch.int32):
+            return torch.zeros(*shape, dtype=dtype)
+
+        local = dict(
+            queries=tensor(tokens, q_heads, dim, dtype=torch.bfloat16),
+            keys=tensor(cp * tokens, kv_heads, dim, dtype=fp8),
+            values=tensor(cp * tokens, kv_heads, dim, dtype=fp8),
+            kv_cache_fused=tensor(5, page, 1, 4, 128, dtype=fp8),
+            cache_kv_lens=tensor(pad_b),
+            cache_page_indices=tensor(pad_b * pages_per_seq),
+            cache_cu_q_lens=tensor(pad_b + 1),
+            cache_distribution=tensor(3),
+            new_kv_lens=tensor(2 * pad_b),
+            new_page_indices=tensor(2 * pad_b * pages_per_seq),
+            new_cu_q_lens=tensor(2 * pad_b + 1),
+            new_distribution=tensor(3),
+            new_kv_page_indices=tensor(2 * pad_b * cp * tokens // page),
+            q_positions=tensor(2 * pad_b),
+            kv_cache_lens=tensor(2 * pad_b),
+            cp_rank=tensor(1),
+        )
+        args = tuple(local[name] for name in _PCP_RING_TENSOR_ARGS) + (0.125, 0.5, 0.25)
+        in_specs, _ = pcp.pcp_ring_partition_specs(attn_tp)
+        placeholders = _jax_placeholders(args, mesh=mesh, partition_specs=in_specs)
+        with (
+            pallas_export.tpu_info_for_cpu_export(),
+            jax._src.config.export_ignore_forward_compatibility(True),
+        ):
+            lowered = jax_kernel.exported(*placeholders)
+
+        # Inside shard_map the kernel sees exactly the tensors each rank passed,
+        # and the ring runs along the CP axis.
+        for name in _PCP_RING_TENSOR_ARGS:
+            self.assertEqual(
+                tuple(seen["shapes"][name]), tuple(local[name].shape), name
+            )
+        self.assertEqual(seen["ring_axis_name"], axes[0])
+        # The exported program takes one shard per rank along dim 0 and returns
+        # this rank's attention rows only.
+        world = cp * attn_tp
+        for name, aval in zip(_PCP_RING_TENSOR_ARGS, lowered.in_avals):
+            shape = tuple(local[name].shape)
+            self.assertEqual(tuple(aval.shape), (world * shape[0], *shape[1:]), name)
+        self.assertEqual(
+            [tuple(aval.shape) for aval in lowered.out_avals],
+            [(world * tokens, q_heads, dim)],
+        )
+        self.assertEqual(list(jax_kernel.donate_argnums), [])
+        self.assertEqual(dict(jax_kernel.input_output_aliases), {})
+        mlir = lowered.mlir_module()
+        self.assertNotIn("jax.buffer_donor", mlir)
+        self.assertNotIn("tf.aliasing_output", mlir)
 
 
 if __name__ == "__main__":

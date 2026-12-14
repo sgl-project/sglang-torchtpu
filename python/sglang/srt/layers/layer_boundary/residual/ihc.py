@@ -81,8 +81,10 @@ class IHCState:
     def slice_residual_attn_tp(self, residual):
         parallel = get_parallel()
         rank, size = parallel.attn_tp_rank, parallel.attn_tp_size
-        self.post_gate = self.post_gate.tensor_split(size)[rank]
-        return residual.tensor_split(size)[rank]
+        from sglang.srt.layers.dp_attention import attn_tp_rows
+
+        self.post_gate = attn_tp_rows(self.post_gate, size, rank)
+        return attn_tp_rows(residual, size, rank)
 
     def gather_residual_attn_tp(self, residual):
         raise NotImplementedError(
@@ -101,10 +103,15 @@ class IHCState:
 class _AttnReadout:
     """The gated mix of the streams and the input norm, from streams that
     already hold the previous layer's output: an iHC layer takes its input
-    written back."""
+    written back. A ``post_residual_addition`` is not applied."""
+
+    bind = None
 
     is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
 
     def __init__(self, state: IHCState):
         self.state = state
@@ -126,9 +133,14 @@ class _AttnUpdate:
     It is not a plain add, so it runs only once the sum it writes in is
     complete."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = False
     outlives_layer = False
+    writes_stream = False
+    quantized_sum = False
 
     def __init__(self, state: IHCState):
         self.state = state
@@ -147,8 +159,13 @@ class _FfnReadout:
     """The attention output's write-back and the FFN input's gated mix and
     norm, fused in post_pre when the layer provides it."""
 
+    bind = None
+
     is_plain_norm = False
+    completing_fusions = ()
+    gathering_reads = ()
     reads_before_dp_gather = False
+    reads_after_attn_tp_gather = False
 
     def __init__(self, state: IHCState):
         self.state = state
@@ -173,9 +190,14 @@ class _FfnUpdate:
     layer stack's terminal read is a learned head rather than a contraction,
     so it belongs to the final norm."""
 
+    bind = None
+    replay_update = None
+
     is_plain_add = False
     applied_at_exit = True
     outlives_layer = False
+    writes_stream = False
+    quantized_sum = False
 
     def __init__(self, state: IHCState):
         self.state = state

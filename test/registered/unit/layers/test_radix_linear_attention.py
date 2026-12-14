@@ -7,7 +7,9 @@ import torch
 from torch._dynamo.testing import CompileCounter
 
 import sglang.srt.layers.radix_linear_attention as radix_linear_attention
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import prefill_graph_scope
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -15,6 +17,8 @@ register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 
 
 class _FakeAttentionBackend:
+    linear_extend_trims_padding = True
+
     def forward(
         self,
         *,
@@ -37,6 +41,8 @@ class _FakeAttentionBackend:
 
 
 class _FailingAttentionBackend:
+    linear_extend_trims_padding = True
+
     def forward(self, **kwargs):
         del kwargs
         raise RuntimeError("backend failure")
@@ -59,6 +65,8 @@ class _TargetVerifyMode:
 
 
 class _PhysicalAttentionBackend:
+    linear_extend_trims_padding = True
+
     def forward(self, *, layer, forward_batch, mixed_qkv, a, b):
         del layer, forward_batch
         assert mixed_qkv.shape[0] == 5
@@ -68,13 +76,16 @@ class _PhysicalAttentionBackend:
 
 
 class _BucketAttentionBackend:
+    linear_extend_trims_padding = False
+
     def forward(self, *, mixed_qkv, **kwargs):
         return mixed_qkv.reshape(1, -1, 2, 4)
 
 
 class TestRadixLinearAttentionPadding(CustomTestCase):
-    def test_tpu_compiled_prefill_keeps_bucket_shape(self):
-        """Changing logical prompt length must reuse the padded TPU graph."""
+    def test_non_trimming_backend_keeps_bucket_shape_in_compiled_prefill(self):
+        """Changing logical prompt length must reuse the padded graph when the
+        backend declares it does not trim DP-padded extend rows (TPU GDN)."""
         layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
         batch = ForwardBatch(
             forward_mode=ForwardMode.EXTEND,
@@ -89,12 +100,6 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         counter = CompileCounter()
         compiled = torch.compile(layer.forward, backend=counter, fullgraph=True)
         with (
-            patch.object(radix_linear_attention, "_is_tpu", True),
-            patch.object(
-                radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                new=lambda: None,
-            ),
             patch.object(
                 radix_linear_attention, "get_attn_backend", new=lambda: backend
             ),
@@ -109,6 +114,125 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                 )
                 torch.testing.assert_close(output, torch.zeros((1, 5, 2, 4)))
         self.assertEqual(counter.frame_count, 1)
+
+    def test_graph_dispatch_distinguishes_prefill_decode_and_verify(self):
+        layer = radix_linear_attention.RadixLinearAttention(
+            layer_id=0,
+            num_q_heads=1,
+            num_k_heads=1,
+            num_v_heads=2,
+            head_q_dim=4,
+            head_k_dim=4,
+            head_v_dim=4,
+        )
+        for mode, extend, verify in (
+            ("prefill", True, False),
+            ("decode", False, False),
+            ("verify", True, True),
+        ):
+            for breakable, full in ((False, False), (True, False), (False, True)):
+                batch = SimpleNamespace(
+                    forward_mode=SimpleNamespace(
+                        is_extend=lambda: extend,
+                        is_target_verify=lambda: verify,
+                        is_extend_without_speculative=lambda: extend and not verify,
+                    ),
+                    global_num_token_non_padded_cpu=3,
+                    out_cache_loc=torch.arange(3),
+                )
+                with (
+                    self.subTest(mode=mode, breakable=breakable, full=full),
+                    prefill_graph_scope(full_graph=full),
+                    patch.object(
+                        radix_linear_attention,
+                        "is_in_breakable_cuda_graph",
+                        return_value=breakable,
+                    ),
+                    patch.object(
+                        radix_linear_attention,
+                        "is_in_full_prefill_graph",
+                        return_value=full,
+                    ),
+                    patch.object(
+                        radix_linear_attention,
+                        "get_attn_backend",
+                        return_value=_FakeAttentionBackend(),
+                    ),
+                    patch.object(
+                        radix_linear_attention,
+                        "_linear_extend_in_graph",
+                        return_value=False,
+                    ),
+                    patch.object(layer, "_eager_linear_attention") as eager,
+                ):
+                    layer.forward(
+                        batch, torch.zeros(3, 8), torch.zeros(3, 2), torch.zeros(3, 2)
+                    )
+                    self.assertEqual(
+                        eager.called, extend and (full or (breakable and not verify))
+                    )
+
+    def test_decode_bcg_without_prefill_scope_uses_backend(self):
+
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        for mode in (
+            ForwardMode.DECODE,
+            ForwardMode.TARGET_VERIFY,
+            ForwardMode.DLLM_EXTEND,
+        ):
+            batch = SimpleNamespace(
+                forward_mode=mode,
+                global_num_token_non_padded_cpu=3,
+                out_cache_loc=torch.arange(3),
+            )
+            with (
+                self.subTest(mode=mode),
+                patch.object(
+                    radix_linear_attention,
+                    "is_in_breakable_cuda_graph",
+                    return_value=True,
+                ),
+                patch.object(
+                    radix_linear_attention,
+                    "get_attn_backend",
+                    return_value=_FakeAttentionBackend(),
+                ),
+                patch.object(layer, "_eager_linear_attention") as eager,
+            ):
+                out = layer(
+                    batch, torch.zeros(3, 8), torch.zeros(3, 2), torch.zeros(3, 2)
+                )
+                eager.assert_not_called()
+                torch.testing.assert_close(out, torch.full((1, 3, 2, 4), 5.0))
+
+    def test_linear_extend_in_graph_does_not_create_an_eager_break(self):
+        layer = radix_linear_attention.RadixLinearAttention(0, 1, 1, 2, 4, 4, 4)
+        batch = SimpleNamespace(
+            forward_mode=SimpleNamespace(
+                is_extend=lambda: True,
+                is_extend_without_speculative=lambda: True,
+            ),
+            global_num_token_non_padded_cpu=3,
+            out_cache_loc=torch.arange(3),
+        )
+        with (
+            prefill_graph_scope(full_graph=False),
+            patch.object(
+                radix_linear_attention, "is_in_breakable_cuda_graph", return_value=True
+            ),
+            patch.object(
+                radix_linear_attention, "_linear_extend_in_graph", return_value=True
+            ),
+            patch.object(
+                radix_linear_attention,
+                "get_attn_backend",
+                return_value=_FakeAttentionBackend(),
+            ),
+            patch.object(layer, "_eager_linear_attention") as eager,
+        ):
+            out = layer(batch, torch.zeros(3, 8), torch.zeros(3, 2), torch.zeros(3, 2))
+        eager.assert_not_called()
+        torch.testing.assert_close(out, torch.full((1, 3, 2, 4), 5.0))
 
     def test_eager_padded_input_is_sliced_and_output_shape_is_restored(self):
         layer = radix_linear_attention.RadixLinearAttention(
@@ -130,8 +254,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -170,8 +294,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -209,8 +333,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
         with (
             patch.object(
                 radix_linear_attention,
-                "get_tc_piecewise_forward_context",
-                return_value=None,
+                "is_in_full_prefill_graph",
+                return_value=False,
             ),
             patch.object(
                 radix_linear_attention,
@@ -245,8 +369,8 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                 with (
                     patch.object(
                         radix_linear_attention,
-                        "get_tc_piecewise_forward_context",
-                        return_value=context,
+                        "is_in_full_prefill_graph",
+                        return_value=True,
                     ),
                     patch.object(
                         radix_linear_attention,
@@ -254,12 +378,13 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                         return_value=_FakeAttentionBackend(),
                     ),
                 ):
-                    radix_linear_attention._unified_linear_attention_with_output_impl(
+                    radix_linear_attention._linear_attention_with_output_impl(
                         mixed_qkv=torch.zeros((padded_num_tokens, 8)),
                         a=torch.zeros((padded_num_tokens, 2)),
                         b=torch.zeros((padded_num_tokens, 2)),
                         output=output,
-                        layer_id=0,
+                        attention_layer=context.attention_layers[0],
+                        forward_batch=forward_batch,
                     )
 
                 torch.testing.assert_close(output[:, :3], torch.full((1, 3, 2, 4), 5.0))
@@ -268,6 +393,22 @@ class TestRadixLinearAttentionPadding(CustomTestCase):
                     torch.zeros((1, padded_num_tokens - 3, 2, 4)),
                 )
                 self.assertIs(forward_batch.out_cache_loc, original_out_cache_loc)
+
+
+class TestLinearExtendTrimsPaddingFlag(CustomTestCase):
+    def test_hybrid_wrapper_answers_for_its_linear_backend(self):
+        """RadixLinearAttention reads the flag off the hybrid wrapper, so the
+        wrapper must report its linear backend's value, not the base default."""
+        from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
+            HybridLinearAttnBackend,
+        )
+
+        for trims in (True, False):
+            hybrid = object.__new__(HybridLinearAttnBackend)
+            hybrid.linear_attn_backend = SimpleNamespace(
+                linear_extend_trims_padding=trims
+            )
+            self.assertIs(hybrid.linear_extend_trims_padding, trims)
 
 
 if __name__ == "__main__":

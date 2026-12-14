@@ -4,12 +4,14 @@ Unsupported sampling features retain the full-vocabulary PyTorch path."""
 
 from __future__ import annotations
 
+import functools
 import logging
 from dataclasses import replace
 from typing import NamedTuple, Optional
 
 import torch
 
+from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.sampler import (
     SYNC_TOKEN_IDS_ACROSS_TP,
@@ -24,6 +26,7 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang_tpu.envs import envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
+from sglang_tpu.fused_eager import fused_eager_ops, submit
 from sglang_tpu.top_k import PallasDistributedTopKConfig
 
 logger = logging.getLogger(__name__)
@@ -186,6 +189,93 @@ def distributed_top_k_candidate_width_for_model(model) -> Optional[int]:
     )
 
 
+def negotiated_distributed_top_k_width(model) -> Optional[int]:
+    """The width a past negotiation fixed for the model's logits processor; never negotiates."""
+    state = _DISTRIBUTED_TOP_K_STATES.get(id(getattr(model, "logits_processor", None)))
+    return (
+        None if state is None or state.config is None else state.config.candidate_width
+    )
+
+
+def negotiate_distributed_argmax(model) -> bool:
+    """Fix the model's DISTRIBUTED_TOP_K width at 1: an exact argmax over vocab shards.
+
+    For a verify that reads only the target's argmax. Collective over the LM-head
+    group, so call it on every rank at init, outside any trace; without a
+    consensus nothing is registered and every rank keeps full-vocabulary logits.
+    """
+    from sglang.srt.distributed import model_parallel_is_initialized
+    from sglang_tpu.top_k import TpuVocabShard
+
+    logits_processor = getattr(model, "logits_processor", None)
+    output_head = _distributed_top_k_output_head(model)
+    if (
+        output_head is None
+        or not getattr(logits_processor, "use_tpu_distributed_top_k", False)
+        or not model_parallel_is_initialized()
+    ):
+        return False
+    if id(logits_processor) in _DISTRIBUTED_TOP_K_STATES:
+        return negotiated_distributed_top_k_width(model) == 1
+    group = (
+        get_parallel().attn_tp_group
+        if logits_processor.use_attn_tp_group
+        else get_parallel().tp_group
+    )
+    reasons = group.all_gather_object(
+        _distributed_argmax_fallback_reason(logits_processor, output_head, group)
+    )
+    reason = next(
+        (f"rank {rank}: {r}" for rank, r in enumerate(reasons) if r is not None), None
+    )
+    if group.rank_in_group == 0:
+        logger.info(
+            "Distributed argmax for the verify %s",
+            "enabled" if reason is None else f"disabled: {reason}",
+        )
+    if reason is not None:
+        return False
+    _DISTRIBUTED_TOP_K_STATES[id(logits_processor)] = _DistributedTopKState(
+        logits_processor=logits_processor,
+        lm_head=output_head,
+        config=PallasDistributedTopKConfig(
+            shard=TpuVocabShard.from_lm_head(output_head),
+            world_size=group.world_size,
+            model_rank=group.rank_in_group,
+            candidate_width=1,
+            output_dtype=torch.float32,
+        ),
+        fallback_reason=None,
+    )
+    return True
+
+
+def _distributed_argmax_fallback_reason(logits_processor, lm_head, group) -> str | None:
+    from sglang_tpu.top_k import TpuVocabShard, distributed_argmax_layout
+
+    if group.world_size == 1:
+        return "a single rank gathers no logits"
+    if (
+        not logits_processor.do_tensor_parallel_all_gather
+        or logits_processor.do_tensor_parallel_all_gather_dp_attn
+    ):
+        return "the logits processor does not use a supported TP gather"
+    if logits_processor.final_logit_softcapping:
+        # Softcap after the merge can round two maxima to a tie the full row breaks by id.
+        return "final logit softcapping"
+    try:
+        shard = TpuVocabShard.from_lm_head(lm_head)
+    except (AttributeError, TypeError, ValueError):
+        return "the LM head lacks an explicit sharded-vocabulary layout"
+    if int(lm_head.tp_size) != group.world_size:
+        return f"LM-head TP size {lm_head.tp_size} != group size {group.world_size}"
+    if logits_processor.vocab_size != shard.org_vocab_size:
+        return "the full-vocabulary path trims the LM-head vocabulary"
+    if not distributed_argmax_layout(shard, group.rank_in_group, group.world_size):
+        return "the vocabulary shard is padded or not canonical"
+    return None
+
+
 def _use_bsearch_filtering(probs: torch.Tensor) -> bool:
     """The sort-free mask is a TPU custom op; CPU tensors (unit tests, other
     devices) keep the generic torch fallback."""
@@ -327,16 +417,47 @@ def sample_from_global_top_k_logits(
     )
 
 
-def sample_exponential_race(probs: torch.Tensor) -> torch.Tensor:
+def _sample_exponential_race(probs: torch.Tensor) -> torch.Tensor:
     """Exact categorical draw per row as argmax(p_i / E_i), E_i ~ Exp(1).
 
     Elementwise ops plus one reduce, so it stays inside the compiled graph;
     ``torch.multinomial`` runs eagerly on TPU. All-zero rows return 0.
+    The compiled boundary keeps pending probability views out of the draw,
+    so warmup and serving reuse the same program.
+
+    Eagerly, the ops after the random draw run as one program (fused_eager.py):
+    every value is that of the per-op programs, as the argmax picks the same
+    index in any reduction order.
     """
+    # The random draw stays outside the fused region: a fused program that
+    # draws gets a different cache key on repeat calls, so it would recompile.
     u = torch.rand_like(probs)
-    # -log(u) ~ Exp(1); clamp keeps u=0 from producing inf/nan.
-    e = torch.log(u.clamp_min(torch.finfo(probs.dtype).tiny)).neg_()
-    return torch.argmax(probs / e, dim=-1).to(torch.int32)
+    with fused_eager_ops(probs.device.type == "tpu") as fused:
+        # -log(u) ~ Exp(1); clamp keeps u=0 from producing inf/nan.
+        e = torch.log(u.clamp_min(torch.finfo(probs.dtype).tiny)).neg_()
+        token_ids = torch.argmax(probs / e, dim=-1).to(torch.int32)
+    if fused:
+        submit((token_ids,))
+    return token_ids
+
+
+_compiled_sample_exponential_race = compiled_op(uses_rng=True)(_sample_exponential_race)
+_warmed_sampling_draws: set[tuple[torch.Size, torch.dtype, torch.device]] = set()
+
+
+@functools.wraps(_sample_exponential_race)
+def sample_exponential_race(probs: torch.Tensor, *, _warmup_async=False):
+    if torch.compiler.is_compiling():
+        return _sample_exponential_race(probs)
+    key = (probs.shape, probs.dtype, probs.device)
+    if _warmup_async:
+        pending = _compiled_sample_exponential_race(probs, _warmup_async=True)
+        _warmed_sampling_draws.add(key)
+        return pending
+    # Live-row decode modes and policies without warmup keep their eager draw.
+    if key not in _warmed_sampling_draws:
+        return _sample_exponential_race(probs)
+    return _compiled_sample_exponential_race(probs)
 
 
 def _capture_sampling_mask(
@@ -575,8 +696,13 @@ class TpuSampler(Sampler):
             tp_group = parallel.attn_tp_group
         else:
             tp_group = parallel.tp_group
-        # Broadcast, not MIN all-reduce: TPU has no MIN all-reduce.
-        tp_group.broadcast(batch_next_token_ids, src=0)
+        # As in SpecTpSync, deferred in-place broadcasts can return corrupted
+        # tokens or hang. Materialize this collective without changing the
+        # surrounding sampling mode, tensor dtype, or caller-owned storage.
+        import torch_tpu  # noqa: F401
+
+        with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
+            tp_group.broadcast(batch_next_token_ids, src=0)
 
     def _sample_from_probs(
         self,

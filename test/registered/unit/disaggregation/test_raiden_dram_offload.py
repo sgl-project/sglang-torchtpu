@@ -16,6 +16,9 @@ import zmq
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
+    register_host_page_metadata,
+)
 from sglang_tpu.disaggregation.raiden.dram_offload_channel import (
     DramOffloadChannel,
     PrefixRegistration,
@@ -40,6 +43,7 @@ from sglang_tpu.testing.decode_dram_offload import (
     ROOM,
     SWITCH,
     DecodeOffersItsPrefixFixture,
+    FakeHostPool,
     PrefillRecallsIntoItsHostPagesFixture,
     decode_manager,
     host_transfer_of,
@@ -54,6 +58,24 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
 class TestDecodeOffersItsPrefix(DecodeOffersItsPrefixFixture, CustomTestCase):
+    def test_transport_can_publish_a_snapshot_then_bind_the_reply_endpoint(self):
+        mgr = decode_manager()
+        channel = mgr.dram_offload_channel
+        self.assertEqual(channel.resident_prefix(ROOM), ([], []))
+        channel.offer_resident_prefix(ROOM, [3, 4, 5])
+        pages, swa = channel.resident_prefix(ROOM)
+        self.assertEqual((pages, swa), ([3, 4, 5], []))
+        pages.clear()
+        mgr._dispatch(PrefixPull(room=ROOM, first_page=1, num_pages=2).to_frames())
+        host_transfer_of(mgr).register_read.assert_not_called()
+        self.assertEqual(sent_frames(mgr), [])
+        channel.set_prefill_endpoint(ROOM, PREFILL_ADDR)
+        ready = self._served(mgr, 1, 2)
+        self.assertGreater(ready.uuid, 0)
+        self.assertEqual(host_transfer_of(mgr).register_read.call_args.args[2], [4, 5])
+        channel.release_prefix_offer(ROOM)
+        self.assertEqual(channel.resident_prefix(ROOM), ([], []))
+
     def test_pull_req_names_the_offered_pages(self):
         mgr = decode_manager()
         register_decode(mgr, offered=[3, 4])
@@ -136,16 +158,18 @@ class TestHybridWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
         mgr = decode_manager()
         swa = Mock()
         swa.host_control_address.side_effect = lambda ip: f"{ip}:7002"
-        mgr.dram_offload_channel.bind_host_pools(
-            SimpleNamespace(transfer=host_transfer_of(mgr)),
-            SimpleNamespace(transfer=swa),
-        )
+        full_pool, swa_pool = FakeHostPool(64), FakeHostPool(16)
+        full_pool.transfer, swa_pool.transfer = host_transfer_of(mgr), swa
+        mgr.dram_offload_channel.bind_host_pools(full_pool, swa_pool)
         mgr.dram_offload_channel.offer_resident_prefix(ROOM, [3, 4, 5, 6], [8, 9])
         mgr.register_decode_request(ROOM, [21, 22, 23], [], None, [PREFILL_INFO])
         return mgr, swa
 
     def test_pull_req_names_the_window_and_a_pull_registers_both_page_sets(self):
         mgr, swa = self._hybrid_decode()
+        channel = mgr.dram_offload_channel
+        channel.restore_host_metadata([3, 4, 5, 6], [b"a", b"b", b"c", b"d"])
+        channel.restore_host_metadata([8, 9], [b"window0", b"window1"], swa=True)
         req = PullReq.from_frames(sent_frames(mgr)[-1][1])
         self.assertEqual(
             (req.prefix_blocks, req.prefix_swa_blocks), ([3, 4, 5, 6], [8, 9])
@@ -163,6 +187,8 @@ class TestHybridWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
                 endpoint=DECODE_RAIDEN,
                 swa_uuid=swa_uuid,
                 swa_endpoint="10.0.0.2:7002",
+                page_metadata=[b"c", b"d"],
+                swa_page_metadata=[b"window0", b"window1"],
             ),
         )
         self.assertNotEqual(uuid, swa_uuid)
@@ -173,6 +199,54 @@ class TestHybridWindowOnTheWire(DecodeOffersItsPrefixFixture, CustomTestCase):
         ready = self._served(mgr, 0, 4)
         self.assertEqual((ready.uuid, ready.swa_uuid), (0, 0))
         self.assertFalse(mgr.is_failed(ROOM))
+
+    def test_metadata_export_failure_refuses_before_registering_either_pool(self):
+        for is_swa in (False, True):
+            for invalid_count in (False, True):
+                with self.subTest(swa=is_swa, invalid_count=invalid_count):
+                    mgr, swa = self._hybrid_decode()
+                    pool = mgr.dram_offload_channel._host_pools[is_swa]
+                    export = (
+                        Mock(return_value=[b"wrong count"])
+                        if invalid_count
+                        else Mock(side_effect=RuntimeError("unsealed page"))
+                    )
+                    register_host_page_metadata(pool, export=export, restore=Mock())
+                    with self.assertLogs(
+                        "sglang_tpu.disaggregation.raiden", level="ERROR"
+                    ):
+                        ready = self._served(mgr, 0, 4)
+                    self.assertEqual(ready, PrefixReady(room=ROOM, uuid=0, endpoint=""))
+                    host_transfer_of(mgr).register_read.assert_not_called()
+                    swa.register_read.assert_not_called()
+                    self.assertFalse(mgr.room_has_active_io(ROOM))
+                    self.assertFalse(mgr.is_failed(ROOM))
+
+    def test_invalid_metadata_page_index_also_refuses_the_pull(self):
+        mgr, swa = self._hybrid_decode()
+        mgr.dram_offload_channel._offers[ROOM].pages = [64]
+        with self.assertLogs("sglang_tpu.disaggregation.raiden", level="ERROR"):
+            ready = self._served(mgr, 0, 1)
+        self.assertEqual(ready, PrefixReady(room=ROOM, uuid=0, endpoint=""))
+        host_transfer_of(mgr).register_read.assert_not_called()
+        swa.register_read.assert_not_called()
+
+    def test_host_read_rewrite_discards_old_tags_before_start(self):
+        for is_swa in (False, True):
+            with self.subTest(swa=is_swa):
+                mgr, swa = self._hybrid_decode()
+                channel = mgr.dram_offload_channel
+                channel.restore_host_metadata([3, 4], [b"old3", b"old4"], swa=is_swa)
+                transfer = swa if is_swa else host_transfer_of(mgr)
+                transfer.start_read.side_effect = lambda *_: self.assertEqual(
+                    channel.export_host_metadata([3, 4], swa=is_swa), []
+                )
+                self.assertTrue(
+                    channel.start_host_read(
+                        PX, 7, DECODE_RAIDEN, [0, 1], [3, 4], swa=is_swa
+                    )
+                )
+                self.assertTrue(channel.host_prefix_pending(ROOM))
 
 
 class TestPrefillWaitsForTheRecall(CustomTestCase):
@@ -197,6 +271,24 @@ class TestPrefillWaitsForTheRecall(CustomTestCase):
 class TestPrefillRecallsIntoItsHostPages(
     PrefillRecallsIntoItsHostPagesFixture, CustomTestCase
 ):
+    def test_offer_within_the_agreed_coverage_opens_no_recall(self):
+        """The listener drops an offer no longer than the room's agreed
+        coverage, so it never holds the room in Bootstrapping."""
+        for covered, kept in ((4, False), (3, True)):
+            with self.subTest(covered=covered):
+                mgr = prefill_manager()
+                sender_on(mgr)
+                channel = mgr.dram_offload_channel
+                channel.note_covered_prefix(ROOM, covered)
+                mgr._dispatch(pull_req())
+                with mgr._state_lock:
+                    self.assertEqual(channel.prefix_pull_open_locked(ROOM), kept)
+                self.assertEqual(channel.take_prefix_offer(ROOM) is not None, kept)
+                self.assertEqual(channel.filtered_offers, int(not kept))
+                with mgr._state_lock:
+                    channel.forget_room_locked(ROOM)
+                self.assertNotIn(ROOM, channel._covered_pages)
+
     def test_ask_sends_prefix_pull_to_the_decode(self):
         mgr = self._armed()
         self.assertTrue(mgr.dram_offload_channel.ask_prefix_pull(ROOM, 1, 2))
@@ -271,6 +363,39 @@ class TestVictimMessages(CustomTestCase):
         )
         prefill._dispatch(sent_frames(decode)[-1][1])
         self.assertTrue(prefill.dram_offload_channel.victim_reply(3))
+
+    def test_tail_push_travels_under_its_own_tag_and_its_decline_says_why(self):
+        """A decode from before tail pushes drops their tag instead of reading
+        the pushed pages as the session's first ones."""
+        prefill, decode = prefill_manager(), decode_manager()
+        self.assertTrue(
+            prefill.dram_offload_channel.send_victim_push(
+                decode=("10.0.0.2", 5555),
+                prefill="ab",
+                seq=4,
+                tokens=[1, 2, 3, 4],
+                blocks=[9],
+                uuid=5,
+                extra_key=None,
+                cache_salt=None,
+                first_page=3,
+            )
+        )
+        ((_, frames),) = sent_frames(prefill)
+        self.assertEqual(bytes(frames[0]), MessageTag.VICTIM_TAIL_PUSH)
+        decode._dispatch(frames)
+        push = decode.dram_offload_channel.take_push(("ab", 4))
+        self.assertEqual(
+            (push.tokens, push.blocks, push.first_page), ([1, 2, 3, 4], [9], 3)
+        )
+        decode.dram_offload_channel.send_victim_ack(
+            endpoint=push.ack_endpoint, seq=4, stored=False, prefix_missing=True
+        )
+        prefill._dispatch(sent_frames(decode)[-1][1])
+        self.assertIs(prefill.dram_offload_channel.victim_reply(4), False)
+        self.assertTrue(prefill.dram_offload_channel.victim_prefix_missing(4))
+        prefill.dram_offload_channel.forget_victim(4)
+        self.assertFalse(prefill.dram_offload_channel.victim_prefix_missing(4))
 
     def test_answer_to_a_push_that_is_no_longer_open_is_dropped(self):
         prefill = prefill_manager()

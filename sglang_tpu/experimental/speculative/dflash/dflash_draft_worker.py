@@ -30,7 +30,6 @@ from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
 )
-from sglang_tpu.experimental.compilation.block_compile_policy import block_draft_width
 from sglang_tpu.experimental.models.dflash2 import (
     build_lattice,
 )
@@ -67,7 +66,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         # The grouped convs and the in-graph argmax index the block at this size.
         draft_model.set_block_size(block_size)
         self.num_drafts = block_size - 1
-        self.block_width = block_draft_width(draft_model, block_size)
+        self.block_width = block_size
         self.mask_token_id = _resolve_mask_token_id(
             draft_config=draft_config,
             target_vocab_size=target_runner.model_config.vocab_size,
@@ -88,7 +87,9 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         bonus_tokens: torch.Tensor,
         draft_lattice: DraftLattice | None,
         sampler: DraftSampler,
+        req_pool_indices: torch.Tensor,
     ) -> SampledDrafts:
+        del req_pool_indices
         # Row 0 is the root; draft_hidden[:, j - 1] predicts d_j at position n + j.
         lm_head = self._dflash_model.lm_head
         assert lm_head is not None
@@ -115,6 +116,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
                     draft_tokens, None, verify_tokens, (candidate_ids, q_logits)
                 )
             return SampledDrafts(draft_tokens, q_logits, verify_tokens)
+        block_hidden = block_hidden.view(-1, self.block_width, block_hidden.shape[-1])
         bs = block_hidden.shape[0]
         draft_hidden = block_hidden[:, 1:].reshape(bs * self.num_drafts, -1)
         with torch.no_grad():
@@ -133,6 +135,9 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             return None
         # Eager, warmup only: the same build_lattice the draft graph traces.
         with torch.no_grad():
+            block_hidden = block_hidden.view(
+                -1, self.block_width, block_hidden.shape[-1]
+            )
             return build_lattice(self._dflash_model, block_hidden[:, 1:], bonus_tokens)
 
 

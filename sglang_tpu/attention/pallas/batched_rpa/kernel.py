@@ -14,6 +14,7 @@
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.experimental.pallas as pl
@@ -28,6 +29,7 @@ from sglang_tpu.attention.pallas.batched_rpa import (
     flash_attention,
     schedule,
     stitch_utils,
+    transposed,
     utils,
 )
 
@@ -40,6 +42,7 @@ def strided_load_bkv(
     kv_in_vref: jax.Ref,
     b_idx: int,
     start: int,
+    valid_mask: jax.Array | None = None,
     *,
     cfgs: configs.RpaConfigs,
 ) -> list[tuple[jax.Array, jax.Array]]:
@@ -63,16 +66,38 @@ def strided_load_bkv(
             cfgs.bkv_stride,
             dtype=cfgs.serve.dtype_kv,
         )
+        if valid_mask is not None:
+            v = jnp.where(valid_mask, v, jnp.zeros_like(v))
         return [(k, v)]
 
     kv = utils.strided_load(
         kv_ref, start, cfgs.bkv_sz * cfgs.bkv_stride, cfgs.bkv_stride
     )
+    if valid_mask is not None:
+        kv = jnp.where(valid_mask, kv, jnp.zeros_like(kv))
     bitwidth = jax.dtypes.itemsize_bits(cfgs.serve.dtype_kv)
 
     return utils.convert_to_target_bitwidth(
         kv, target_bitwidth=bitwidth, kv_dtype=cfgs.serve.dtype_kv
     )
+
+
+def _compute_valid_kv_mask(
+    token: jax.Array,
+    b_idx: int,
+    bkv_sz_valid_list: list[jax.Array],
+    kv_new_start_left: list[jax.Array] | None,
+    kv_len_left: list[jax.Array] | None,
+) -> jax.Array:
+    """Builds a boolean mask for valid token slices before PV."""
+    # PV reduces over the whole tile: zero probabilities do not isolate NaNs
+    # from stale VMEM or another request in a fetched new-KV page.
+    valid = token < bkv_sz_valid_list[b_idx]
+    if kv_new_start_left is not None:
+        valid &= token >= kv_new_start_left[b_idx]
+    if kv_len_left is not None:
+        valid &= token < kv_len_left[b_idx]
+    return valid
 
 
 def add_attention_sink(l: jax.Array, m: jax.Array, sink_ref: jax.Ref) -> jax.Array:
@@ -170,6 +195,11 @@ def calculate_and_store_out(
             )
         if cfgs.model.has_attention_sink:
             batch_l = add_attention_sink(batch_l, batch_m, sink_ref)
+        if cfgs.serve.ones_v:
+            # l rode along in the accumulator lanes above the head.
+            h = cfgs.aligned_kv_head_dim
+            batch_l = batch_acc[..., h : 2 * h]
+            batch_acc = batch_acc[..., :h]
         if cfgs.serve.attention_scope.walks_cache_stripe:
             # A row that attended no key (empty stripe) keeps l == 0 and
             # outputs 0.
@@ -225,8 +255,7 @@ def rpa_body(
     m_scratch_ref: jax.Ref,
     l_scratch_ref: jax.Ref,
     acc_scratch_ref: jax.Ref,
-    lse_stage_ref: jax.Ref | None,
-    *,
+    *rest_scratch_refs: jax.Ref | None,
     # Passed refs
     cu_q_lens_ref: jax.Ref,
     kv_lens_ref: jax.Ref,
@@ -236,6 +265,12 @@ def rpa_body(
     # Configs.
     cfgs: configs.RpaConfigs,
 ):
+    if cfgs.use_transposed:
+        qt_scratch_ref, qkey_scratch_ref, *tok_scratch, lse_stage_ref = (
+            rest_scratch_refs
+        )
+    else:
+        (lse_stage_ref,) = rest_scratch_refs
     step = pl.program_id(0)
 
     # Step 1: Fetch metadata.
@@ -255,8 +290,9 @@ def rpa_body(
         and cfgs.serve.attention_scope.walks_cache_stripe
     ):
         global_q_k_gap = []
-    # Lists to hold the 2 variables needed for stitching
+    # Lists to hold the stitching and valid-key metadata per batch lane.
     bkv_sz_frm_cache_list = []
+    bkv_sz_valid_list = []
     new_kv_len_start_list = []
     for b_idx in range(cfgs.batch_size):
         s_idx = schedule_ref.s_idx[step, b_idx]
@@ -324,29 +360,37 @@ def rpa_body(
         kv_left_frm_new = jnp.maximum(kv_left - kv_left_frm_cache, 0)
 
         bkv_sz_frm_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
+        bkv_sz_frm_new = jnp.minimum(kv_left_frm_new, cfgs.bkv_sz - bkv_sz_frm_cache)
         new_kv_len_start = q_end - kv_left_frm_new
 
         bkv_sz_frm_cache_list.append(bkv_sz_frm_cache)
+        bkv_sz_valid_list.append(bkv_sz_frm_cache + bkv_sz_frm_new)
         new_kv_len_start_list.append(new_kv_len_start)
 
     # Step 2: Fetch inputs.
     q_p = cfgs.aligned_num_q_heads_per_kv_head // cfgs.serve.packing_q
     q_ref = q_vref.bitcast(jnp.uint32).reshape(-1, cfgs.aligned_q_head_dim)
-    q_loaded = utils.strided_load(
-        q_ref,
-        0,
-        cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
-        1,
-        dtype=cfgs.serve.dtype_q,
-    )
-    q = q_loaded.reshape(
-        cfgs.batch_size,
-        cfgs.model.num_kv_heads,
-        cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head,
-        cfgs.aligned_q_head_dim,
-    )
-    if cfgs.aligned_q_head_dim != cfgs.aligned_kv_head_dim:
-        q = q[..., : cfgs.aligned_kv_head_dim]
+
+    # The transposed tile reads q only when it rebuilds Q^T (once per q block),
+    # one KV head at a time.
+    if cfgs.use_transposed:
+        lazy_q = transposed.LazyQ(q_ref, cfgs.bq_sz * q_p, cfgs.serve.dtype_q)
+    else:
+        q_loaded = utils.strided_load(
+            q_ref,
+            0,
+            cfgs.batch_size * cfgs.model.num_kv_heads * cfgs.bq_sz * q_p,
+            1,
+            dtype=cfgs.serve.dtype_q,
+        )
+        q = q_loaded.reshape(
+            cfgs.batch_size,
+            cfgs.model.num_kv_heads,
+            cfgs.bq_sz * cfgs.aligned_num_q_heads_per_kv_head,
+            cfgs.aligned_q_head_dim,
+        )
+        if cfgs.aligned_q_head_dim != cfgs.aligned_kv_head_dim:
+            q = q[..., : cfgs.aligned_kv_head_dim]
 
     # We want to load k, v from (batch, bkv_sz, bkv_stride, kv_packing, d)
     # where bkv_stride ~= num_kv_heads * 2 // kv_packing
@@ -355,9 +399,31 @@ def rpa_body(
     k_b = []
     v_b = []
 
-    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
-        stitch_results = []
+    # guard_new_kv: multi-row q blocks stitch only where their block holds new tokens
+    # (a block read wholly from the cache stitches to itself).
+    guard_stitch = (
+        cfgs.serve.guard_new_kv
+        and cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        and cfgs.bq_sz > 1
+    )
+    if guard_stitch:
         for b_idx in range(cfgs.batch_size):
+
+            @pl.when(bkv_sz_frm_cache_list[b_idx] < cfgs.bkv_sz)
+            def _(b_idx=b_idx):
+                res = stitch_utils.stitch_new_kv_lane(
+                    kv_in_vref,
+                    b_idx,
+                    bkv_sz_frm_cache_list[b_idx],
+                    new_kv_len_start_list[b_idx],
+                    cfgs=cfgs,
+                )
+                stitch_utils.store_new_kv_lane(kv_in_vref, b_idx, res, cfgs=cfgs)
+
+    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        n_unguarded = 0 if guard_stitch else cfgs.batch_size
+        stitch_results = []
+        for b_idx in range(n_unguarded):
             res = stitch_utils.stitch_new_kv_lane(
                 kv_in_vref,
                 b_idx,
@@ -366,14 +432,27 @@ def rpa_body(
                 cfgs=cfgs,
             )
             stitch_results.append(res)
-        for b_idx in range(cfgs.batch_size):
+        for b_idx in range(n_unguarded):
             stitch_utils.store_new_kv_lane(
                 kv_in_vref,
                 b_idx,
                 stitch_results[b_idx],
                 cfgs=cfgs,
             )
+        pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+        token = (
+            lax.broadcasted_iota(jnp.int32, (pack_dim, cfgs.bkv_sz), 1)
+            if cfgs.serve.mask_invalid_v
+            else None
+        )
         for b_idx in range(cfgs.batch_size):
+            valid = (
+                _compute_valid_kv_mask(
+                    token, b_idx, bkv_sz_valid_list, kv_new_start_left, kv_len_left
+                )
+                if token is not None
+                else None
+            )
             ks = []
             vs = []
             for kv_head in range(cfgs.model.num_kv_heads):
@@ -382,24 +461,42 @@ def rpa_body(
                 target_shape = (-1, cfgs.bkv_sz + 2 * cfgs.serve.page_size)
                 k_head_ref = k_slice.reshape(target_shape)
                 v_head_ref = v_slice.reshape(target_shape)
-                pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
 
                 k_head_loaded = utils.strided_load(
                     k_head_ref, 0, pack_dim, 1, dtype=cfgs.serve.dtype_kv
                 )
-                v_head_loaded = utils.strided_load(
-                    v_head_ref, 0, pack_dim, 1, dtype=cfgs.serve.dtype_kv
-                )
+                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)[
+                    :, : cfgs.bkv_sz
+                ]
+                if valid is not None:
+                    # SEQ_ALONG_LANE packs channels of one token together. Mask
+                    # the uint32 words before bitcasting so invalid lanes cannot
+                    # introduce NaNs into PV.
+                    v_head_u32 = jnp.where(
+                        valid, v_head_u32, jnp.zeros_like(v_head_u32)
+                    )
+                v_head = pltpu.bitcast(v_head_u32, cfgs.serve.dtype_kv)
 
                 k_head = k_head_loaded[:, : cfgs.bkv_sz]
-                v_head = v_head_loaded[:, : cfgs.bkv_sz]
 
                 ks.append(k_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
                 vs.append(v_head.reshape(cfgs.aligned_kv_head_dim, cfgs.bkv_sz))
             k_b.append(jnp.stack(ks, axis=0))
             v_b.append(jnp.stack(vs, axis=0))
     else:
+        token = (
+            lax.broadcasted_iota(jnp.int32, (cfgs.bkv_sz, cfgs.aligned_kv_head_dim), 0)
+            if cfgs.serve.mask_invalid_v
+            else None
+        )
         for b_idx in range(cfgs.batch_size):
+            valid = (
+                _compute_valid_kv_mask(
+                    token, b_idx, bkv_sz_valid_list, kv_new_start_left, kv_len_left
+                )
+                if token is not None
+                else None
+            )
             heads_per_load = pl.cdiv(cfgs.serve.packing_kv, 2)
             ks = []
             vs = []
@@ -408,6 +505,7 @@ def rpa_body(
                     kv_in_vref,
                     b_idx,
                     kv_head_start * 2,
+                    valid_mask=valid,
                     cfgs=cfgs,
                 )
                 ks.append(jnp.stack([k for k, _ in bkv_lst], axis=0))
@@ -424,88 +522,251 @@ def rpa_body(
     k = jnp.stack(k_b, axis=0)
     v = jnp.stack(v_b, axis=0)
 
-    # Step 3: Perform compute.
-    m_val = m_scratch_ref[...]
-    l_val = l_scratch_ref[...]
-    acc_val = acc_scratch_ref[...]
-
-    l_new_list = []
-    m_new_list = []
-    acc_new_list = []
-
-    prev_p = prev_alpha_list = prev_q_slice = None
-    for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
-        bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
-        q_start = bq_start * cfgs.aligned_num_q_heads_per_kv_head
-        q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
-        q_slice = slice(q_start, q_end)
-
-        p, alpha_list, m_next, l_next, m_lanes = (
-            flash_attention.flash_attention_qk_softmax(
-                step,
-                q[:, :, q_slice],
-                k,
-                m_val[:, q_slice],
-                l_val[:, q_slice],
-                schedule_ref.is_last_k,
-                processed_q_len=processed_q_len,
-                processed_kv_len=processed_kv_len,
-                cfgs=cfgs,
-                bq_start=bq_start,
-                kv_len_left=kv_len_left,
-                global_q_k_gap=global_q_k_gap,
-                kv_new_start_left=kv_new_start_left,
-            )
+    if cfgs.serve.ones_v and not cfgs.use_transposed:
+        # [B, KV, H, S] -> [B, KV, lanes, S]: the PV matmul then returns
+        # sum(p) in the lanes above the head, for free on an MXU that pads H.
+        assert cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+        ones_rows = cfgs.acc_width - v.shape[-2]
+        assert ones_rows > 0, v.shape
+        v = jnp.concatenate(
+            [v, jnp.ones((*v.shape[:-2], ones_rows, v.shape[-1]), v.dtype)],
+            axis=-2,
         )
-        m_scratch_ref[:, q_slice] = m_next
-        l_scratch_ref[:, q_slice] = l_next[-1]
-        l_new_list.append(l_next)
-        m_new_list.append(m_lanes)
 
-        if prev_p is not None:
-            o_next = flash_attention.flash_attention_pv(
-                prev_p,
-                v,
-                prev_alpha_list,
-                acc_val[:, prev_q_slice],
-                cfgs=cfgs,
+    if cfgs.use_transposed:
+        transposed.refresh_qt(
+            lazy_q,
+            qt_scratch_ref,
+            qkey_scratch_ref,
+            schedule_ref.s_idx[step, 0],
+            schedule_ref.q_idx[step, 0],
+            cfgs=cfgs,
+        )
+        run_tile = functools.partial(
+            transposed.tile,
+            step,
+            k,
+            v,
+            schedule_ref,
+            m_scratch_ref,
+            acc_scratch_ref,
+            qt_scratch_ref,
+            processed_q_len=processed_q_len[0],
+            processed_kv_len=processed_kv_len[0],
+            cfgs=cfgs,
+        )
+        if transposed.skips_pad_q(cfgs):
+            # A partial q block (a sequence's last) skips its padded compute blocks.
+            s_idx = jnp.maximum(0, schedule_ref.s_idx[step, 0])
+            q_len = cu_q_lens_ref[s_idx + 1] - cu_q_lens_ref[s_idx]
+            q_rows = q_len - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
+            # Only when at most half of the block's groups are live (see transposed.py).
+            partial_q = q_rows <= transposed.skip_pad_q_max_rows(cfgs)
+            run_full_q = run_tile
+
+            def run_tile(apply_mask):
+                pl.when(partial_q)(
+                    lambda: run_full_q(apply_mask=apply_mask, q_rows=q_rows)
+                )
+                pl.when(jnp.logical_not(partial_q))(
+                    lambda: run_full_q(apply_mask=apply_mask)
+                )
+
+        if not cfgs.serve.skip_full_tile_mask:
+            run_tile(apply_mask=True)
+        else:
+            full_tile = _full_tile(
+                step, schedule_ref, processed_q_len, processed_kv_len, cfgs
             )
-            acc_scratch_ref[:, prev_q_slice] = o_next[-1]
-            acc_new_list.append(o_next)
+            pl.when(full_tile)(lambda: run_tile(apply_mask=False))
+            masked = jnp.logical_not(full_tile)
+            if cfgs.serve.transposed_tri:
+                # Masked tiles of a whole q block at a static query - key offset.
+                s_tri = jnp.maximum(0, schedule_ref.s_idx[step, 0])
+                q_rows_tri = (
+                    cu_q_lens_ref[s_tri + 1]
+                    - cu_q_lens_ref[s_tri]
+                    - schedule_ref.q_idx[step, 0] * cfgs.bq_sz
+                )
+                tri_ok = jnp.logical_and(
+                    jnp.logical_and(masked, q_rows_tri >= cfgs.bq_sz),
+                    schedule_ref.s_idx[step, 0] != -1,
+                )
+                rel = processed_q_len[0] - processed_kv_len[0]
+                for r in transposed.tri_offsets(cfgs):
+                    hit = jnp.logical_and(tri_ok, rel == r)
+                    pl.when(hit)(
+                        functools.partial(
+                            transposed.tile_tri,
+                            k,
+                            v,
+                            acc_scratch_ref,
+                            qt_scratch_ref,
+                            rel=r,
+                            cfgs=cfgs,
+                        )
+                    )
+                    masked = jnp.logical_and(masked, jnp.logical_not(hit))
+            pl.when(masked)(lambda: run_tile(apply_mask=True))
+        transposed.store_tile(
+            step, schedule_ref, acc_scratch_ref, o_vref, cfgs=cfgs, tok_ref=tok_scratch
+        )
+        return
 
-        prev_p = p
-        prev_alpha_list = alpha_list
-        prev_q_slice = q_slice
-
-    assert prev_p is not None
-    o_next = flash_attention.flash_attention_pv(
-        prev_p,
-        v,
-        prev_alpha_list,
-        acc_val[:, prev_q_slice],
-        cfgs=cfgs,
+    # Step 3: Perform compute, then step 4: write back outputs.
+    fast_tiles = (
+        cfgs.serve.skip_full_tile_mask
+        and cfgs.batch_size == 1
+        and kv_len_left is None
+        and kv_new_start_left is None
+        and global_q_k_gap is None
     )
-    acc_scratch_ref[:, prev_q_slice] = o_next[-1]
-    acc_new_list.append(o_next)
+    # exp2 folds sm_scale * log2e into q, which is not a power of two: bf16 q rounds.
+    fold_sm_scale = (
+        fast_tiles
+        and cfgs.serve.scale_q is None
+        and math.frexp(cfgs.model.sm_scale)[0] == 0.5
+    ) or (cfgs.serve.exp2_softmax and cfgs.serve.scale_q is None)
 
-    l_next = jnp.concatenate(l_new_list, axis=2)
-    acc_next = jnp.concatenate(acc_new_list, axis=2)
-    m_lanes = None
-    if cfgs.model.has_attention_sink or cfgs.serve.return_lse:
-        m_lanes = jnp.concatenate(m_new_list, axis=2)
+    def compute_and_store(apply_mask: bool):
+        m_val = m_scratch_ref[...]
+        l_val = l_scratch_ref[...]
+        acc_val = acc_scratch_ref[...]
 
-    # Step 4: Write back outputs.
-    calculate_and_store_out(
-        step,
-        schedule_ref,
-        acc_next,
-        l_next,
-        o_vref,
-        m_list=m_lanes,
-        sink_ref=sink_ref,
-        lse_vref=lse_vref,
-        lse_stage_ref=lse_stage_ref,
-        cfgs=cfgs,
+        l_new_list = []
+        m_new_list = []
+        acc_new_list = []
+
+        prev_p = prev_alpha_list = prev_q_slice = None
+        for bq_start in range(0, cfgs.bq_sz, cfgs.bq_c_sz):
+            bq_end = min(bq_start + cfgs.bq_c_sz, cfgs.bq_sz)
+            q_start = bq_start * cfgs.aligned_num_q_heads_per_kv_head
+            q_end = bq_end * cfgs.aligned_num_q_heads_per_kv_head
+            q_slice = slice(q_start, q_end)
+
+            p, alpha_list, m_next, l_next, m_lanes, l_carry = (
+                flash_attention.flash_attention_qk_softmax(
+                    step,
+                    q[:, :, q_slice],
+                    k,
+                    m_val[:, q_slice],
+                    l_val[:, q_slice],
+                    schedule_ref.is_last_k,
+                    processed_q_len=processed_q_len,
+                    processed_kv_len=processed_kv_len,
+                    cfgs=cfgs,
+                    bq_start=bq_start,
+                    kv_len_left=kv_len_left,
+                    global_q_k_gap=global_q_k_gap,
+                    kv_new_start_left=kv_new_start_left,
+                    apply_mask=apply_mask,
+                    fold_sm_scale=fold_sm_scale,
+                )
+            )
+            m_scratch_ref[:, q_slice] = m_next
+            if not cfgs.serve.ones_v:
+                l_scratch_ref[:, q_slice] = l_carry
+            l_new_list.append(l_next)
+            m_new_list.append(m_lanes)
+
+            if prev_p is not None:
+                o_next, o_carry = flash_attention.flash_attention_pv(
+                    prev_p,
+                    v,
+                    prev_alpha_list,
+                    acc_val[:, prev_q_slice],
+                    step,
+                    schedule_ref.is_last_k,
+                    cfgs=cfgs,
+                )
+                acc_scratch_ref[:, prev_q_slice] = o_carry
+                acc_new_list.append(o_next)
+
+            prev_p = p
+            prev_alpha_list = alpha_list
+            prev_q_slice = q_slice
+
+        assert prev_p is not None
+        o_next, o_carry = flash_attention.flash_attention_pv(
+            prev_p,
+            v,
+            prev_alpha_list,
+            acc_val[:, prev_q_slice],
+            step,
+            schedule_ref.is_last_k,
+            cfgs=cfgs,
+        )
+        acc_scratch_ref[:, prev_q_slice] = o_carry
+        acc_new_list.append(o_next)
+
+        l_next = jnp.concatenate(l_new_list, axis=2)
+        acc_next = jnp.concatenate(acc_new_list, axis=2)
+        m_lanes = None
+        if cfgs.model.has_attention_sink or cfgs.serve.return_lse:
+            m_lanes = jnp.concatenate(m_new_list, axis=2)
+
+        calculate_and_store_out(
+            step,
+            schedule_ref,
+            acc_next,
+            l_next,
+            o_vref,
+            m_list=m_lanes,
+            sink_ref=sink_ref,
+            lse_vref=lse_vref,
+            lse_stage_ref=lse_stage_ref,
+            cfgs=cfgs,
+        )
+
+    if not fast_tiles:
+        compute_and_store(apply_mask=True)
+        return
+    full_tile = _full_tile(step, schedule_ref, processed_q_len, processed_kv_len, cfgs)
+
+    @pl.when(full_tile)
+    def _():
+        compute_and_store(apply_mask=False)
+
+    @pl.when(jnp.logical_not(full_tile))
+    def _():
+        compute_and_store(apply_mask=True)
+
+
+def _full_tile(step, schedule_ref, processed_q_len, processed_kv_len, cfgs):
+    # The tile needs no mask when its last key precedes its first query and, with
+    # a sliding window, its last query still sees its first key.
+    is_valid = schedule_ref.s_idx[step, 0] != -1
+    first_q, first_k = processed_q_len[0], processed_kv_len[0]
+    full_tile = jnp.logical_and(is_valid, first_q >= first_k + cfgs.bkv_sz - 1)
+    if cfgs.model.sliding_window is not None:
+        full_tile = jnp.logical_and(
+            full_tile,
+            first_q + cfgs.bq_sz - 1 - first_k < cfgs.model.sliding_window,
+        )
+    return full_tile
+
+
+def _carry_scratch_shapes(cfgs: configs.RpaConfigs):
+    if cfgs.use_transposed:
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        return (
+            pltpu.VMEM(cfgs.mt_scratch_shape, dtype=jnp.float32),  # m, base 2
+            pltpu.VMEM((1, 1, num_lanes), dtype=jnp.float32),  # l rides in acc
+            pltpu.VMEM(cfgs.acct_scratch_shape, dtype=jnp.float32),  # O^T and l
+            pltpu.VMEM(cfgs.qt_scratch_shape, dtype=cfgs.serve.dtype_kv),  # Q^T
+            pltpu.SMEM((2,), dtype=jnp.int32),  # (s_idx, q_idx) of the cached Q^T
+        ) + (
+            (pltpu.VMEM(cfgs.tok_scratch_shape, dtype=cfgs.serve.dtype_out),)
+            if cfgs.serve.transposed_out_tok
+            else ()
+        )
+    # ones_v carries l in acc: a bf16 l stops growing once it exceeds ~256x a
+    # tile's row sum.
+    dtype = jnp.float32 if cfgs.serve.ones_v else cfgs.serve.dtype_out
+    return (
+        pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # m
+        pltpu.VMEM(cfgs.lm_scratch_shape, dtype=dtype),  # l
+        pltpu.VMEM(cfgs.acc_scratch_shape, dtype=dtype),  # acc
     )
 
 
@@ -606,6 +867,20 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
         name += "-lse"
     if cfgs.serve.cp_group_size is not None:
         name += f"-cp{cfgs.serve.cp_group_size}"
+    if cfgs.use_transposed:
+        name += "-tr"
+        if cfgs.serve.skip_pad_q:
+            name += "-spq"
+        if cfgs.serve.no_max:
+            name += "-nm"
+        if cfgs.serve.transposed_tri:
+            name += "-tri"
+        if cfgs.serve.transposed_out_tok:
+            name += "-otok"
+    elif cfgs.serve.no_max:
+        name += "-nm"
+    if cfgs.serve.guard_new_kv:
+        name += "-gkv"
     return name
 
 
@@ -616,6 +891,13 @@ def get_kernel_metadata(
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
+        opt_in = key.removeprefix("serve.")
+        if (
+            key.startswith("serve.")
+            and opt_in in configs.OPT_IN_SERVE_DEFAULTS
+            and val == configs.OPT_IN_SERVE_DEFAULTS[opt_in]
+        ):
+            continue  # off keeps the existing callers' kernels unchanged
         if not isinstance(val, str | int | float):
             val = str(val)
         ret[key] = val
@@ -709,20 +991,7 @@ def rpa_kernel(
             final_allocs=(q_alloc, kv_cache_alloc, o_alloc, lse_alloc),
             schedule_ref=schedule.RpaSchedule.create_shape_dtype(cfgs).scratch_shapes(),
             dma_sem=pltpu.SemaphoreType.DMA((1,)),
-            scratches=(
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # m
-                pltpu.VMEM(
-                    cfgs.lm_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # l
-                pltpu.VMEM(
-                    cfgs.acc_scratch_shape,
-                    dtype=cfgs.serve.dtype_out,
-                ),  # acc
-            ),
+            scratches=_carry_scratch_shapes(cfgs),
             lse_stage=(
                 pltpu.VMEM(cfgs.lse_stage_shape, dtype=jnp.float32)
                 if cfgs.serve.return_lse and cfgs.bq_sz > 1
@@ -743,6 +1012,10 @@ def rpa_kernel(
             scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
             scratches[1][...] = jnp.zeros_like(scratches[1])
             scratches[2][...] = jnp.zeros_like(scratches[2])
+            if cfgs.use_transposed:
+                # No (sequence, q block) owns the Q^T scratch yet.
+                scratches[4][0] = -1
+                scratches[4][1] = -1
 
             num_lanes = pltpu.get_tpu_info().num_lanes
             kv_alloc = final_allocs[1]

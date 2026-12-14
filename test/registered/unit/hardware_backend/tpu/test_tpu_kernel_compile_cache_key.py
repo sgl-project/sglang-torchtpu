@@ -52,7 +52,8 @@ class TestKernelInputsDigest(CustomTestCase):
         )
         self.write(
             "sglang_tpu/monitor.py",
-            "CHECK = tpu_envs.SGLANG_TPU_CHECK_RECOMPILATION.get()\n",
+            "CHECK = tpu_envs.SGLANG_TPU_CHECK_RECOMPILATION.get()\n"
+            "LIMIT = tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.get()\n",
         )
         enter_scope(
             self,
@@ -170,6 +171,8 @@ class TestKernelInputsDigest(CustomTestCase):
     def test_env_knobs_that_change_no_program_stay_out_of_the_digest(self):
         # The recompile monitor is read in a hashed file but is not keyed.
         with tpu_envs.SGLANG_TPU_CHECK_RECOMPILATION.override(True):
+            self.assertEqual(self.digest(), self.base)
+        with tpu_envs.SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD.override(0):
             self.assertEqual(self.digest(), self.base)
         # The buffered PP hand-off's send queue depth is read in pp_scheduler.py.
         with tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.override(5):
@@ -351,8 +354,10 @@ _PYTREE_MODULES = frozenset({"jax.tree", "jax.tree_util"})
 
 def _is_kernel_module(module: str) -> bool:
     return (
-        module.split(".")[0] == "jax" and module not in _PYTREE_MODULES
-    ) or module.startswith("torch_tpu._internal.pallas")
+        (module.split(".")[0] == "jax" and module not in _PYTREE_MODULES)
+        or module.startswith("torch_tpu._internal.pallas")
+        or module.startswith("torch.tpu.pallas")
+    )
 
 
 def _uses_kernel_api(tree: ast.AST) -> bool:
@@ -365,7 +370,7 @@ def _uses_kernel_api(tree: ast.AST) -> bool:
                 return True
         elif isinstance(node, ast.ImportFrom) and node.module:
             if _is_kernel_module(node.module) or (
-                node.module == "torch_tpu._internal"
+                node.module in ("torch_tpu._internal", "torch.tpu")
                 and any(alias.name == "pallas" for alias in node.names)
             ):
                 return True
@@ -384,6 +389,12 @@ def _is_kernel_source(path: Path) -> bool:
 
 
 class TestKernelSourcesAreHashed(CustomTestCase):
+    def test_source_roots_resolve_when_sglang_is_a_namespace_package(self):
+        """A namespace `sglang` has no `__file__`; the srt root must still resolve."""
+        with patch.object(sglang, "__file__", None):
+            roots = compile_cache.kernel_source_roots()
+        self.assertEqual(roots[1][1], _SRT_ROOT)
+
     def test_kernel_api_detector(self):
         for source, expected in (
             ("from jax.experimental import pallas as pl", True),
@@ -391,6 +402,8 @@ class TestKernelSourcesAreHashed(CustomTestCase):
             ("from jax import lax", True),
             ("out = pallas_call(kernel)", True),
             ("from torch_tpu._internal import pallas", True),
+            ("from torch.tpu.pallas import jax_op", True),
+            ("out = torch.tpu.pallas.jax_op('op', fn)", True),
             # Host-side pytree handling, as in srt/compilation/compiled_op.py.
             ("from jax import tree_util", False),
             ("import jax.tree_util", False),

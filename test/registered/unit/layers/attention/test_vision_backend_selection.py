@@ -10,7 +10,7 @@ from einops import rearrange
 from sglang.srt.layers.attention import vision
 from sglang.test.ci.ci_register import register_cpu_ci, register_npu_ci
 
-register_cpu_ci(est_time=12, suite="base-a-test-cpu")
+register_cpu_ci(est_time=11, suite="base-a-test-cpu")
 register_npu_ci(est_time=2, suite="base-b-test-1-npu-a3")
 register_npu_ci(est_time=2, suite="nightly-1-npu-a3", nightly=True)
 
@@ -101,6 +101,53 @@ def test_fa4_seqlens_from_vit_cuda_graph_list(monkeypatch, graph_env):
         assert torch.equal(kwargs["cu_seqlens_q"], cu_seqlens)
         assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 4
     assert calls[0]["cu_seqlens_q"] is cu_seqlens
+
+
+@pytest.mark.parametrize(
+    ("server_backend", "passed_backend", "expected"),
+    [
+        (None, None, "plugin_attn"),
+        (None, "sdpa", "sdpa"),
+        ("triton_attn", "sdpa", "triton_attn"),
+    ],
+)
+def test_platform_default_ranks_below_explicit_choices(
+    monkeypatch, server_backend, passed_backend, expected
+):
+    """A platform default must not shadow --mm-attention-backend or a model's
+    explicit backend, and must win over the built-in per-device chain."""
+    monkeypatch.setattr(vision, "is_cuda", lambda: True)
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (9, 0))
+    monkeypatch.setattr(
+        vision,
+        "current_platform",
+        SimpleNamespace(get_default_vision_attention_backend=lambda: "plugin_attn"),
+    )
+    monkeypatch.setattr(
+        vision,
+        "get_mm",
+        lambda: SimpleNamespace(mm_attention_backend=server_backend),
+    )
+
+    backend = vision.VisionAttention._determine_attention_backend(None, passed_backend)
+
+    assert backend == expected
+
+
+def test_registered_backend_is_selectable_and_a_missing_one_names_the_registry(
+    monkeypatch,
+):
+    """A platform backend resolves once registered; before that, the error says
+    which registration is missing instead of a bare KeyError."""
+    monkeypatch.setattr(vision, "QKV_BACKEND_IMPL", dict(vision.QKV_BACKEND_IMPL))
+    with pytest.raises(ValueError, match="'plugin_attn' is not registered"):
+        vision._vision_attention_backend_cls("plugin_attn")
+
+    vision.register_vision_attention_backend("plugin_attn", vision.VisionSdpaAttention)
+
+    assert vision._vision_attention_backend_cls("plugin_attn") is (
+        vision.VisionSdpaAttention
+    )
 
 
 def test_explicit_backend_without_published_mm_context(monkeypatch, npu_platform):
@@ -259,3 +306,64 @@ def test_ascend_attention_unmasked_inputs_keep_fused_path(
 
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__]))
+
+
+SDPA_NUM_HEADS = 2
+SDPA_HEAD_DIM = 8
+
+
+def _sdpa_qkv(s):
+    torch.manual_seed(0)
+    return [torch.randn(s, SDPA_NUM_HEADS, SDPA_HEAD_DIM) for _ in range(3)]
+
+
+def _masked_forward(backend, q, k, v, cu_seqlens):
+    """The original path: an explicit attention_mask bypasses the per-sequence split."""
+    mask = backend.generate_patch_attention_mask(
+        q.shape[0], cu_seqlens, flatten_batch=backend.flatten_batch
+    )
+    return backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens, attention_mask=mask)
+
+
+@pytest.mark.parametrize(
+    ("flatten_batch", "cu"),
+    [
+        (False, [0, 12]),  # one image: the mask is all-True
+        (True, [0, 12]),
+        (True, [0, 5, 12, 20]),  # several images: block-diagonal mask
+        (True, [0, 5, 5, 12]),  # zero-length segment
+    ],
+)
+def test_per_sequence_sdpa_matches_masked(flatten_batch, cu):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=flatten_batch,
+    )
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+    q, k, v = _sdpa_qkv(cu[-1])
+
+    assert backend._maskless_seq_lens(s=cu[-1], bsz=1, cu_seqlens=cu_seqlens)
+    output = backend(q=q, k=k, v=v, bsz=1, cu_seqlens=cu_seqlens)
+
+    torch.testing.assert_close(output, _masked_forward(backend, q, k, v, cu_seqlens))
+
+
+@pytest.mark.parametrize(
+    ("flatten_batch", "cu", "s"),
+    [
+        (True, [0, 6, 10], 12),  # cu_seqlens does not cover the padded tail
+        (False, [0, 6, 12], 12),  # non-flatten masks are padding masks, not blocks
+    ],
+)
+def test_mask_kept_when_not_block_diagonal(flatten_batch, cu, s):
+    backend = vision.VisionSdpaAttention(
+        head_dim=SDPA_HEAD_DIM,
+        num_heads=SDPA_NUM_HEADS,
+        num_kv_heads=SDPA_NUM_HEADS,
+        flatten_batch=flatten_batch,
+    )
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+
+    assert backend._maskless_seq_lens(s=s, bsz=1, cu_seqlens=cu_seqlens) is None

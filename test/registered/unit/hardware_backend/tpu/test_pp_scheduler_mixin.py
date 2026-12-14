@@ -11,6 +11,8 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 maybe_stub_sgl_kernel()
 
 import unittest  # noqa: E402
+from collections import deque  # noqa: E402
+from concurrent.futures import Future  # noqa: E402
 from contextlib import contextmanager, nullcontext  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
 from unittest.mock import MagicMock, patch  # noqa: E402
@@ -22,7 +24,7 @@ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors  # noqa:
 from sglang.srt.model_executor.model_runner_components.spec_aux_hidden_state import (  # noqa: E402
     SpecAuxHiddenStateConfig,
 )
-from sglang.srt.runtime_context import get_context  # noqa: E402
+from sglang.srt.runtime_context import get_context, get_parallel  # noqa: E402
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 from sglang_tpu import pp_scheduler  # noqa: E402
@@ -32,6 +34,8 @@ from sglang_tpu.compilation.bucketer import (  # noqa: E402
 from sglang_tpu.compilation.decoder_compile_policy import (  # noqa: E402
     DecoderTpuCompilePolicy,
 )
+from sglang_tpu.hooks import pp_output_copy  # noqa: E402
+from sglang_tpu.hooks.pp_output_copy import PPOutputCopies  # noqa: E402
 
 
 def _single_queue_scheduler(is_last_rank=False) -> SchedulerPPMixin:
@@ -46,13 +50,28 @@ def _single_queue_scheduler(is_last_rank=False) -> SchedulerPPMixin:
     scheduler.pp_group = SimpleNamespace(is_first_rank=False, is_last_rank=is_last_rank)
     scheduler.run_batch = MagicMock(
         return_value=SimpleNamespace(
-            can_run_cuda_graph=False, spec_verify_out_cache_loc=None
+            can_run_cuda_graph=False,
+            spec_verify_out_cache_loc=None,
+            fpm_timing=None,
+            routed_experts_output=None,
+            forward_launch=None,
+            unified_forward_done=None,
         )
     )
     return scheduler
 
 
-class TestStreamFences(CustomTestCase):
+class _StreamPatchedTestCase(CustomTestCase):
+    """Stub torch.accelerator.current_stream so CPU CI needs no accelerator."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(torch.accelerator, "current_stream")
+        self.current_stream = patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestStreamFences(_StreamPatchedTestCase):
     def test_deferred_prefill_result_copy_waits_on_its_communication_stream(self):
         scheduler = _single_queue_scheduler(is_last_rank=True)
         order = []
@@ -73,7 +92,7 @@ class TestStreamFences(CustomTestCase):
         scheduler.last_rank_comm_queue = [
             (ready, PPProxyTensors({"next_token_ids": source}))
         ]
-        copy_stream = scheduler.device_module.current_stream.return_value
+        copy_stream = self.current_stream.return_value
         copy_stream.wait_event.side_effect = lambda event: order.append(
             "wait-producer-on-stream"
         )
@@ -150,14 +169,16 @@ class TestStreamFences(CustomTestCase):
         self.batch_result = SimpleNamespace(logits_output=None)
         scheduler._pp_prep_batch_result = MagicMock(return_value=self.batch_result)
         scheduler._pp_send_output_to_next_stage = MagicMock(return_value=[])
-        return scheduler._pp_send_recv_and_preprocess_output_tensors(
-            next_first_rank_mb_id=0,
-            next_mb_id=0,
-            mbs=[target],
-            mb_metadata=[None],
-            last_rank_comm_queue=[],
-            pp_outputs=None,
-        )
+        # Send/recv order follows pp_rank parity; an even stage sends first.
+        with get_parallel().override(pp_rank=0, pp_size=2):
+            return scheduler._pp_send_recv_and_preprocess_output_tensors(
+                next_first_rank_mb_id=0,
+                next_mb_id=0,
+                mbs=[target],
+                mb_metadata=[None],
+                last_rank_comm_queue=[],
+                pp_outputs=None,
+            )
 
     def test_output_receive_runs_without_copy_stream(self):
         scheduler = _single_queue_scheduler()
@@ -185,7 +206,140 @@ class TestStreamFences(CustomTestCase):
         )
 
 
-class TestProxyReceive(CustomTestCase):
+class _FakeCopyWorker:
+    """Hands out one unresolved future per copy, so a test decides when it lands."""
+
+    def __init__(self):
+        self.copies = []
+
+    def copy_to_host(self, tensor):
+        future = _UnwaitedFuture()
+        self.copies.append((tensor, future))
+        return future
+
+
+class _UnwaitedFuture(Future):
+    """Fails instead of hanging when waited on before it lands."""
+
+    def result(self, timeout=None):
+        if not self.done():
+            raise AssertionError("waited for a copy that has not landed")
+        return super().result(timeout)
+
+
+class _DeviceTokens(torch.Tensor):
+    """Device tokens whose blocking host copy must not run in the send."""
+
+    @property
+    def is_cpu(self):
+        return False
+
+    def cpu(self, *args, **kwargs):
+        raise AssertionError("the deferred send copied the device tokens itself")
+
+
+class TestLaunchTimeOutputCopy(_StreamPatchedTestCase):
+    """The last stage's deferred send ships the host copies started at the
+    outputs' launch; copying them in the send waits for the forward launched
+    since, and stalls the first stage."""
+
+    def setUp(self):
+        super().setUp()
+        self.worker = _FakeCopyWorker()
+        patcher = patch.object(
+            pp_output_copy, "_copies", PPOutputCopies(self.worker.copy_to_host)
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _launched(self, *, skip=False):
+        scheduler = _single_queue_scheduler(is_last_rank=True)
+        scheduler.device = "tpu"
+        scheduler._pp_output_send_deferred = lambda: True
+        tokens = torch.tensor([5]).as_subclass(_DeviceTokens)
+        scheduler._pp_prepare_tensor_dict = lambda result, batch: {
+            "next_token_ids": tokens
+        }
+        queue = deque()
+        with patch(
+            "sglang.srt.managers.scheduler_pp_mixin._pp_can_skip_output_comm",
+            return_value=skip,
+        ):
+            pp_output_copy.copy_outputs_at_launch(
+                SchedulerPPMixin._pp_launch_batch,
+                scheduler,
+                0,
+                SimpleNamespace(reqs=[], spec_algorithm=SpeculativeAlgorithm.NONE),
+                None,
+                [None],
+                queue,
+            )
+        if skip:
+            return scheduler, queue, None
+        [(source, landed)] = self.worker.copies
+        self.assertIs(source, tokens)
+        return scheduler, queue, landed
+
+    def _target(self):
+        return SimpleNamespace(forward_mode=SimpleNamespace(is_prebuilt=lambda: False))
+
+    def _send(self, scheduler, queue, *, skip):
+        scheduler._pp_send_dict_to_next_stage = MagicMock(return_value=["work"])
+        with patch(
+            "sglang.srt.managers.scheduler_pp_mixin._pp_can_skip_output_comm",
+            return_value=skip,
+        ):
+            return pp_output_copy.send_copied_outputs(
+                SchedulerPPMixin._pp_send_output_to_next_stage,
+                scheduler,
+                0,
+                [self._target()],
+                queue,
+                None,
+            )
+
+    def test_send_ships_the_copy_started_at_launch(self):
+        scheduler, queue, landed = self._launched()
+        host = torch.tensor([5])
+        landed.set_result(host)
+        self.assertEqual(self._send(scheduler, queue, skip=False), ["work"])
+        sent = scheduler._pp_send_dict_to_next_stage.call_args.args[0]
+        self.assertIs(sent["next_token_ids"], host)
+
+    def test_skipped_send_starts_no_copy(self):
+        """A pure-chunk send is skipped; a copy started for it would make that send
+        wait for the forward to end, which the stock send never does."""
+        scheduler, queue, _ = self._launched(skip=True)
+        self.assertEqual(self.worker.copies, [])
+        outputs = queue[0][1]
+        device_tokens = outputs.tensors["next_token_ids"]
+        self.assertEqual(self._send(scheduler, queue, skip=True), [])
+        scheduler._pp_send_dict_to_next_stage.assert_not_called()
+        self.assertIs(outputs.tensors["next_token_ids"], device_tokens)
+
+    def test_prefill_send_hands_the_kv_manager_the_launch_copy(self):
+        scheduler, queue, landed = self._launched()
+        host = torch.tensor([5])
+        landed.set_result(host)
+        scheduler.last_rank_comm_queue = queue
+        scheduler.pp_comm_stream_ctx = nullcontext()
+        scheduler.mbs = [self._target()]
+        scheduler._pp_send_deferred_output = MagicMock()
+        manager = scheduler.disagg_prefill_bootstrap_queue = SimpleNamespace(
+            kv_manager=MagicMock()
+        )
+        with patch(
+            "sglang.srt.managers.scheduler_pp_mixin._pp_can_skip_output_comm",
+            return_value=False,
+        ):
+            pp_output_copy.send_copied_prefill_outputs(
+                SchedulerPPMixin._pp_pd_send_deferred_output, scheduler, 0
+            )
+        manager.kv_manager.on_outputs_copied.assert_called_once_with(0, host)
+        scheduler._pp_send_deferred_output.assert_called_once_with(0)
+
+
+class TestProxyReceive(_StreamPatchedTestCase):
     def _scheduler(self, received):
         scheduler = SchedulerPPMixin()
         scheduler.pp_group = SimpleNamespace(is_first_rank=False)
@@ -200,7 +354,7 @@ class TestProxyReceive(CustomTestCase):
         scheduler._pp_recv_typed_dict.assert_not_called()
 
 
-class TestWaveBuffers(CustomTestCase):
+class TestWaveBuffers(_StreamPatchedTestCase):
     def _wave_args(self, compile_policy, model=None):
         scheduler = SchedulerPPMixin()
         scheduler.pp_group = SimpleNamespace(is_first_rank=False)

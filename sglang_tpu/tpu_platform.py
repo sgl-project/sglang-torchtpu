@@ -10,23 +10,20 @@ from __future__ import annotations
 import json
 import os
 from contextlib import AbstractContextManager, contextmanager, nullcontext
-from typing import TYPE_CHECKING, Any, Optional, Type
+from typing import TYPE_CHECKING, Any, Callable, Optional, Type
 
 import torch
 
+from sglang._lazy_import import LazyImport
 from sglang.srt.arg_groups.resolution_hooks import register_resolution_hook
 from sglang.srt.environ import envs
 from sglang.srt.platforms.device_mixin import PlatformEnum
-from sglang.srt.platforms.interface import SRTPlatform
-from sglang.utils import LazyImport
-from sglang_tpu import shared_slice
+from sglang.srt.platforms.interface import PlatformCapabilities, SRTPlatform
+
+# By module: importing dp_replicas first runs platform discovery from its own
+# sglang import, which loads this module before dp_replicas defines its names.
+from sglang_tpu import dp_replicas, shared_slice
 from sglang_tpu._logging import get_logger
-from sglang_tpu.dp_replicas import (
-    ReplicaSession,
-    get_replica_session,
-    prepare_host_session,
-    validate_dp_replicas,
-)
 from sglang_tpu.tpu_dma_hicache import (
     is_tpu_dma_hicache_backend,
     tpu_dma_hicache_backends,
@@ -48,6 +45,91 @@ _ReplicaGroupCoordinator = LazyImport(
 )
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
+
+_TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
+
+
+def _resolve_tpu_disagg_transfer_backend(server_args: ServerArgs) -> None:
+    """Resolve ``disaggregation_transfer_backend`` on TPU.
+
+    - ``tpu-sync`` runs silently.
+    - ``raiden`` is a deprecated alias that warns and maps to ``tpu-sync``.
+    - ``tpu`` (retired ZMQ connector) raises ``ValueError``.
+    - Under ``--disaggregation-mode prefill|decode``, SGLang's global
+      ``mooncake`` default (when the flag is omitted) warns and defaults to
+      ``tpu-sync``; ``fake`` stays ``fake`` with a one-time warning for
+      synthetic decode benchmarks.
+    - Any other explicit or custom transfer backend is preserved untouched.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+    from sglang_tpu.disaggregation import TPU_DISAGG_TRANSFER_BACKEND
+
+    cfg = resolving_view(server_args)
+    backend = cfg.disaggregation_transfer_backend
+    if backend == TPU_DISAGG_TRANSFER_BACKEND:
+        return
+    if backend == "raiden":
+        logger.warning(
+            "--disaggregation-transfer-backend 'raiden' is deprecated; "
+            "use '--disaggregation-transfer-backend %s' instead.",
+            TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+            disaggregation_transfer_backend=TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        return
+    if backend == "tpu":
+        raise ValueError(
+            "--disaggregation-transfer-backend 'tpu' (ZMQ) has been retired; "
+            f"use '--disaggregation-transfer-backend {TPU_DISAGG_TRANSFER_BACKEND}'."
+        )
+    if cfg.disaggregation_mode == "null":
+        return
+    if backend == "fake":
+        already_resolved = any(
+            src == _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE
+            for src, _ in (getattr(server_args, "_resolved_overrides", None) or ())
+        )
+        if not already_resolved:
+            logger.warning(
+                "--disaggregation-transfer-backend 'fake' is configured on "
+                "TPU; use '--disaggregation-transfer-backend %s' for real "
+                "P/D transfers.",
+                TPU_DISAGG_TRANSFER_BACKEND,
+            )
+            declare_resolution(
+                server_args,
+                _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+                disaggregation_transfer_backend="fake",
+            )
+        return
+    if backend == "mooncake":
+        logger.warning(
+            "--disaggregation-transfer-backend %r is not supported on TPU; "
+            "defaulting to '%s'. Pass '--disaggregation-transfer-backend %s' "
+            "explicitly.",
+            backend,
+            TPU_DISAGG_TRANSFER_BACKEND,
+            TPU_DISAGG_TRANSFER_BACKEND,
+        )
+        declare_resolution(
+            server_args,
+            _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE,
+            disaggregation_transfer_backend=TPU_DISAGG_TRANSFER_BACKEND,
+        )
+
+
+@register_resolution_hook("handle_pd_disaggregation")
+def _resolve_tpu_pd_transfer_backend_hook(server_args, previous):
+    cfg = _resolving_view(server_args)
+    if cfg.device == "tpu":
+        _resolve_tpu_disagg_transfer_backend(server_args)
+    previous(server_args)
 
 
 @register_resolution_hook("handle_other_validations")
@@ -78,8 +160,35 @@ def _validate_startup_cleanup_control(server_args, previous):
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
 # so it materializes in chunks rather than all at once, which may cause HBM OOMs.
-_LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
-_LOAD_WEIGHT_SYNC_TENSORS = 64
+LOAD_WEIGHT_SYNC_BYTES = 2 << 30  # 2 GiB
+LOAD_WEIGHT_SYNC_TENSORS = 64
+
+
+class WeightSyncBudget:
+    """Calls ``sync_func`` once ``max_bytes`` or ``max_tensors`` of copies
+    have been issued since the last call."""
+
+    def __init__(
+        self,
+        sync_func: Callable[[], None],
+        max_bytes: int = LOAD_WEIGHT_SYNC_BYTES,
+        max_tensors: int = LOAD_WEIGHT_SYNC_TENSORS,
+    ) -> None:
+        self.max_bytes = max_bytes
+        self.max_tensors = max_tensors
+        self.sync_func = sync_func
+        self._bytes = self._tensors = 0
+
+    def add(self, nbytes: int) -> None:
+        self._bytes += nbytes
+        self._tensors += 1
+        if self._bytes >= self.max_bytes or self._tensors >= self.max_tensors:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._tensors:
+            self.sync_func()
+            self._bytes = self._tensors = 0
 
 
 def _sync_weight_stream(weights):
@@ -95,19 +204,10 @@ def _sync_weight_stream(weights):
     before any real parameter copy happens, so the periodic syncs cannot bound the
     HBM peak.
     """
-    pending_bytes = 0
-    pending_tensors = 0
+    budget = WeightSyncBudget(torch.accelerator.synchronize)
     for name, tensor in weights:
         yield name, tensor
-        pending_tensors += 1
-        pending_bytes += tensor.numel() * tensor.element_size()
-        if (
-            pending_bytes >= _LOAD_WEIGHT_SYNC_BYTES
-            or pending_tensors >= _LOAD_WEIGHT_SYNC_TENSORS
-        ):
-            torch.accelerator.synchronize()
-            pending_bytes = 0
-            pending_tensors = 0
+        budget.add(tensor.numel() * tensor.element_size())
 
 
 # Page size used when the user does not pick one and the attention backend has
@@ -128,6 +228,8 @@ def _rpa_kernel_spec(backend: str | None):
         from sglang_tpu.attention_pallas_rpa_batched import RPA_BATCHED_SPEC as spec
     elif backend == "pallas_tpu_rpa_v3":
         from sglang_tpu.attention_pallas_rpa_v3 import RPA_V3_SPEC as spec
+    elif backend == "flywheel":
+        from sglang_tpu.attention_flywheel import FLYWHEEL_SPEC as spec
     else:
         return None
     return spec
@@ -183,11 +285,12 @@ def _check_block_major_supported(server_args) -> None:
 
 
 def _check_block_major_disaggregation(cfg) -> None:
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
     from sglang_tpu.envs import envs as tpu_envs
 
-    if cfg.disaggregation_transfer_backend != "raiden":
+    if not is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend):
         raise ValueError(
-            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports P/D over the raiden "
+            "SGLANG_TPU_USE_BLOCK_MAJOR_KV supports P/D over the tpu-sync "
             "transfer backend only; got --disaggregation-transfer-backend "
             f"{cfg.disaggregation_transfer_backend!r}."
         )
@@ -235,6 +338,11 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
     cfg = resolving_view(server_args)
     attn_cp_size = cfg.attn_cp_size
     if attn_cp_size <= 1:
+        if TpuSRTPlatform.pcp_ring_enabled():
+            raise NotImplementedError(
+                "SGLANG_TPU_PCP_MODE=ring needs prefill context parallelism "
+                "(--attn-cp-size > 1 --enable-prefill-cp)."
+            )
         return
     feature = f"Prefill context parallelism on TPU (--attn-cp-size {attn_cp_size})"
     if not cfg.enable_prefill_cp:
@@ -243,7 +351,7 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         raise NotImplementedError(
             f"{feature} requires --cp-strategy zigzag, got {cfg.cp_strategy!r}."
         )
-    from sglang.srt.utils.hf_transformers.config import get_config
+    from sglang.srt.hf_transformers.config import get_config
 
     hf_config = get_config(
         cfg.model_path, trust_remote_code=cfg.trust_remote_code, revision=cfg.revision
@@ -289,11 +397,11 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         raise NotImplementedError(f"{feature} does not support speculative decoding.")
     if cfg.attn_dp_size > 1:
         raise NotImplementedError(f"{feature} does not support DP attention.")
-    if cfg.moe_dp_size != attn_cp_size:
+    # MoE DP 1: experts sharded over all ranks, run on the CP group's gathered tokens.
+    if cfg.moe_dp_size not in (1, attn_cp_size):
         raise NotImplementedError(
-            f"{feature} requires --moe-dp-size {attn_cp_size} (replicated experts "
-            "on each rank's own tokens); expert-parallel MoE over the gathered "
-            f"tokens (--ep-size) is not supported, got {cfg.moe_dp_size}."
+            f"{feature} requires --moe-dp-size {attn_cp_size} or 1, got "
+            f"{cfg.moe_dp_size}."
         )
     if not cfg.enable_torch_compile:
         raise NotImplementedError(f"{feature} requires --enable-torch-compile.")
@@ -320,10 +428,77 @@ def _validate_prefill_context_parallel(server_args: ServerArgs) -> None:
         )
     # The layout and the KV slot table are built from the host req_to_token.
     _pin_req_to_token_on_host("prefill context parallelism")
-    # TODO(yinlin09): drop once libtpu is fixed. Next to the per-layer K/V
-    # all-gathers, the fused MoE's SparseCore gather gives wrong tokens (seen on
-    # libtpu 0.0.47; this forward's SparseCore regressions start with 0.0.46).
-    _pin_fused_moe_tensorcore_gather("prefill context parallelism")
+    if TpuSRTPlatform.pcp_ring_enabled():
+        _validate_prefill_context_parallel_ring(server_args, architectures)
+
+
+# The ring kernel has no attention sink and no sliding window, which gpt-oss
+# needs; Qwen3-MoE is the architecture it is validated for.
+_PREFILL_CP_RING_ARCHITECTURES = ("Qwen3MoeForCausalLM",)
+
+
+def _validate_prefill_context_parallel_ring(
+    server_args: ServerArgs, architectures: list[str]
+) -> None:
+    """Extra checks for ``SGLANG_TPU_PCP_MODE=ring`` on top of the prefill-CP
+    ones.
+
+    Ring mode stripes the KV cache across the CP ranks by page, like decode
+    context parallelism, so it sets ``--dcp-size`` to ``--attn-cp-size`` and
+    inherits the DCP checks (``_validate_decode_context_parallel``). Attention
+    TP may exceed 1. ``--dp-size`` replicas are already refused with any CP
+    by ``validate_dp_replicas``.
+    """
+    from sglang.srt.arg_groups.overrides import (
+        declare_resolution,
+        resolving_view,
+    )
+
+    cfg = resolving_view(server_args)
+    cp = cfg.attn_cp_size
+    feature = (
+        f"Ring-mode prefill context parallelism on TPU (SGLANG_TPU_PCP_MODE=ring, "
+        f"--attn-cp-size {cp})"
+    )
+    if not set(architectures) & set(_PREFILL_CP_RING_ARCHITECTURES):
+        raise NotImplementedError(
+            f"{feature} supports {' and '.join(_PREFILL_CP_RING_ARCHITECTURES)} "
+            f"models, got {architectures}: the ring kernel has no attention sink "
+            "and no sliding window (gpt-oss); use SGLANG_TPU_PCP_MODE=gather."
+        )
+    if cp & (cp - 1):
+        raise NotImplementedError(
+            f"{feature} requires a power-of-two --attn-cp-size (2, 4 or 8): the "
+            "ring's schedule ends on a rotation boundary only then."
+        )
+    if cfg.nnodes > 1:
+        raise NotImplementedError(
+            f"{feature} runs on one host (got --nnodes {cfg.nnodes})."
+        )
+    if cfg.enable_mixed_chunk:
+        raise NotImplementedError(
+            f"{feature} does not support --enable-mixed-chunk: a mixed batch "
+            "runs neither the zigzag ring program nor a warmed striped one."
+        )
+    if cfg.dcp_replicate_q_proj:
+        raise NotImplementedError(
+            f"{feature} does not take --dcp-replicate-q-proj: every rank of an "
+            "attention-CP group already projects the same query heads."
+        )
+    if cfg.dcp_size == 1:
+        logger.info(
+            "%s stripes the KV cache like decode context parallelism; setting "
+            "--dcp-size %d.",
+            feature,
+            cp,
+        )
+        declare_resolution(server_args, "tpu.apply_server_args_defaults", dcp_size=cp)
+    elif cfg.dcp_size != cp:
+        raise NotImplementedError(
+            f"{feature} requires --dcp-size {cp} (or unset): decode runs the "
+            "decode-context-parallel path over the same page stripes, got "
+            f"--dcp-size {cfg.dcp_size}."
+        )
 
 
 def _pin_req_to_token_on_host(reason: str) -> None:
@@ -334,21 +509,6 @@ def _pin_req_to_token_on_host(reason: str) -> None:
             f"{reason} requires host-resident req_to_token."
         )
     envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.set(True)
-
-
-def _pin_fused_moe_tensorcore_gather(reason: str) -> None:
-    """Force SGLANG_TPU_FUSED_MOE_SC_GATHER off, warning if it was turned on."""
-    from sglang_tpu.envs import envs as tpu_envs
-
-    if (
-        tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.is_set()
-        and tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.get()
-    ):
-        logger.warning(
-            "Overriding SGLANG_TPU_FUSED_MOE_SC_GATHER=1 -> 0: "
-            f"{reason} gathers the fused-MoE rows on the TensorCore."
-        )
-    tpu_envs.SGLANG_TPU_FUSED_MOE_SC_GATHER.set(False)
 
 
 def _pin_moe_gather_permute_for_static_fp8(parts: frozenset[str]) -> None:
@@ -382,12 +542,14 @@ def _mha_kv_pool_cls(backend: str | None) -> type:
 
         return TpuSeqAlongLaneKVPool
 
+    if backend == "flywheel":
+        from sglang_tpu.kv_pool import TpuFlywheelKVPool
+
+        return TpuFlywheelKVPool
+
     # RPA v3 and batched use the fused 5D KV layout; pallas_tpu_flash and
     # torch_native read the generic MHA pool.
-    if backend in (
-        "pallas_tpu_rpa_v3",
-        "pallas_tpu_rpa_batched",
-    ):
+    if backend in ("pallas_tpu_rpa_v3", "pallas_tpu_rpa_batched"):
         from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
         return TpuFusedMHATokenToKVPool
@@ -468,14 +630,17 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
     and pin the scheduler order the stage hand-off needs.
 
     Every device is one process, and a stage is one device, a tensor-parallel
-    pair (--tp-size 2 with --attn-cp-size 1) or one prefill context-parallel
-    group (--tp-size equal to --attn-cp-size). Activations move over
+    pair or quad (--tp-size 2 or 4 with --attn-cp-size 1) or one prefill
+    context-parallel group (--tp-size equal to --attn-cp-size). Only the pair
+    has run on TPU; the quad is admitted on the same terms. Activations move over
     ICI as one collective-permute launched by every stage in lockstep, so a
     stage's forward waits on launches the other stages issue at the top of
     their next iteration. The scheduler must therefore receive and forward
     the last stage's outputs before it launches a forward, not after: that is
     the async-batch-depth 1 order (depth 0 does the ring exchange after the
-    forward and the two waits form a cycle). A stage of several devices runs
+    forward and the two waits form a cycle). The buffered hand-off
+    (SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF) pairs no launches and takes any
+    depth of at least 1, defaulting to 1 as well. A stage of several devices runs
     its own collectives over the stage's devices (this needs a torch_tpu that
     compiles a collective for its device group only), while the hand-off
     stays the one collective every stage launches.
@@ -487,12 +652,29 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
 
     cfg = resolving_view(server_args)
     pp = cfg.pp_size
-    if cfg.pp_async_batch_depth > 1:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if pp > 1 and tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        # The buffered hand-off pairs no launches, so any depth of at least 1
+        # works; it runs at depth 1 like the wave unless asked. Deeper
+        # scheduler loops (vllm-torchtpu #2527 keeps stages // 2 extra steps)
+        # measured 2-6% slower on GPT-OSS-120B PP8 prefill.
+        if cfg.pp_async_batch_depth < 1:
+            logger.info(
+                "Pipeline parallelism on TPU with the buffered hand-off runs "
+                "with --pp-async-batch-depth 1 (got %d); set it higher to keep "
+                "more micro-batches in flight.",
+                cfg.pp_async_batch_depth,
+            )
+            declare_resolution(
+                server_args, "tpu.apply_server_args_defaults", pp_async_batch_depth=1
+            )
+    elif cfg.pp_async_batch_depth > 1:
         raise NotImplementedError(
             "Pipeline parallelism on TPU requires --pp-async-batch-depth 1 "
             "so output delivery and activation hand-offs keep the same pace."
         )
-    if cfg.pp_async_batch_depth < 1:
+    elif cfg.pp_async_batch_depth < 1:
         logger.info(
             "Pipeline parallelism on TPU runs with --pp-async-batch-depth 1 "
             "(got %d): the ICI hand-off needs the last stage's outputs "
@@ -502,19 +684,19 @@ def _validate_pipeline_parallel_args(server_args: ServerArgs) -> None:
         declare_resolution(
             server_args, "tpu.apply_server_args_defaults", pp_async_batch_depth=1
         )
-    stage_is_tp_pair = (
-        cfg.tp_size == 2
+    stage_is_tp_group = (
+        cfg.tp_size in (2, 4)
         and cfg.attn_cp_size == 1
         and cfg.attn_dp_size == 1
-        and cfg.ep_size in (1, 2)
+        and cfg.ep_size in (1, cfg.tp_size)
     )
-    if cfg.tp_size > 1 and cfg.attn_cp_size != cfg.tp_size and not stage_is_tp_pair:
+    if cfg.tp_size > 1 and cfg.attn_cp_size != cfg.tp_size and not stage_is_tp_group:
         raise NotImplementedError(
             "Pipeline parallelism on TPU requires --tp-size 1, a tensor-parallel "
-            "pair (--tp-size 2 with --attn-cp-size 1, --ep-size 1 or 2, "
-            "no DP attention) or --attn-cp-size equal to --tp-size (got --tp-size "
-            f"{cfg.tp_size} with --attn-cp-size {cfg.attn_cp_size} and --pp-size "
-            f"{pp})."
+            "pair or quad (--tp-size 2 or 4 with --attn-cp-size 1, --ep-size 1 "
+            "or equal to --tp-size, no DP attention) or --attn-cp-size equal to "
+            f"--tp-size (got --tp-size {cfg.tp_size} with --attn-cp-size "
+            f"{cfg.attn_cp_size}, --ep-size {cfg.ep_size} and --pp-size {pp})."
         )
     if cfg.dcp_size > 1:
         raise NotImplementedError(
@@ -589,16 +771,18 @@ def _validate_raiden_optimistic_prefill(
     transfer_backend: str,
     optimistic_prefill_attempts: int,
 ) -> None:
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+
     if (
         disaggregation_mode == "null"
-        or transfer_backend != "raiden"
+        or not is_tpu_sync_transfer_backend(transfer_backend)
         or optimistic_prefill_attempts == 0
     ):
         return
     raise ValueError(
         "--optimistic-prefill-attempts must be 0 with "
-        "--disaggregation-transfer-backend raiden "
-        f"(got {optimistic_prefill_attempts}). A raiden prefill must not compute "
+        "--disaggregation-transfer-backend tpu-sync "
+        f"(got {optimistic_prefill_attempts}). A tpu-sync prefill must not compute "
         "a request before its decode has reserved the KV pages for it. "
         "Optimistic prefill computes it earlier and parks its KV, which under "
         "load fills the prefill pool with requests the decodes have no pages "
@@ -694,15 +878,12 @@ def _resolve_unified_kv_pool(server_args) -> None:
     )
 
 
-def _validate_dsa(server_args) -> None:
-    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
-    from sglang.srt.arg_groups.overrides import resolving_view
-    from sglang.srt.configs.model_config import is_deepseek_dsa
-    from sglang.srt.utils.hf_transformers.config import get_config
+def _load_hf_config(cfg):
+    """The model's HF config, or None when it cannot be loaded here."""
+    from sglang.srt.hf_transformers.config import get_config
 
-    cfg = resolving_view(server_args)
     try:
-        hf_config = get_config(
+        return get_config(
             cfg.model_path,
             trust_remote_code=cfg.trust_remote_code,
             revision=cfg.revision,
@@ -710,7 +891,17 @@ def _validate_dsa(server_args) -> None:
         )
     except Exception:
         # A model that cannot be loaded here fails later with its real error.
+        return None
+
+
+def _validate_dsa(server_args, hf_config) -> None:
+    """Reject the sparse-attention (DSA) setups that TPU cannot serve correctly."""
+    from sglang.srt.arg_groups.overrides import resolving_view
+    from sglang.srt.configs.model_config import is_deepseek_dsa
+
+    if hf_config is None:
         return
+    cfg = resolving_view(server_args)
     _validate_mtp_index_share(cfg, hf_config)
     if not is_deepseek_dsa(hf_config):
         return
@@ -731,15 +922,39 @@ def _validate_dsa(server_args) -> None:
             "DSA on TPU does not support index_init_tokens or index_local_tokens "
             f"yet; the checkpoint sets them to {init_tokens} and {local_tokens}."
         )
-    # The direct tracer gets the KV cache buffers from the pool's get_state and
-    # set_state. TpuSplitMLATokenToKVPool does not implement them for its own
-    # buffers, so the first compile would fail.
-    # TODO(sglang-torchtpu#1072): implement them and run DSA with the direct
-    # tracer.
-    if cfg.tpu_compile_tracer != "dynamo":
+    _validate_kpool_raw_ring(cfg)
+
+
+def _validate_kpool_raw_ring(cfg) -> None:
+    """The pooled indexer's raw ring (SGLANG_TPU_DSA_KPOOL_RAW_RING) keeps raw
+    rows by request slot, not by page, so nothing that moves pages can carry an
+    open pool's raw rows, and an unchunked prefill would overrun the ring."""
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSA_KPOOL_RAW_RING.get():
+        return
+    # The Raiden pool transfer lands a decode request's open pool in its ring
+    # (pool_spans.last_page_spans); other transfers move pages only.
+    if cfg.disaggregation_mode != "null" and not (
+        cfg.disaggregation_mode == "decode"
+        and is_tpu_sync_transfer_backend(cfg.disaggregation_transfer_backend)
+        and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+    ):
         raise ValueError(
-            "DSA on TPU needs --tpu-compile-tracer dynamo, got "
-            f"{cfg.tpu_compile_tracer!r}."
+            "SGLANG_TPU_DSA_KPOOL_RAW_RING does not support --disaggregation-mode "
+            f"{cfg.disaggregation_mode!r} except a decode with "
+            "SGLANG_RAIDEN_PIPELINE_TRANSFER: a P/D transfer moves pages, and "
+            "the ring's raw rows are not paged."
+        )
+    if cfg.enable_prefill_cp:
+        raise ValueError(
+            "SGLANG_TPU_DSA_KPOOL_RAW_RING does not support --enable-prefill-cp."
+        )
+    if cfg.chunked_prefill_size is None or cfg.chunked_prefill_size <= 0:
+        raise ValueError(
+            "SGLANG_TPU_DSA_KPOOL_RAW_RING needs chunked prefill: the ring is sized "
+            "for one chunk per request per step."
         )
 
 
@@ -820,6 +1035,32 @@ def _register_attention_backends() -> None:
             runner, topk, speculative_num_steps, TpuPallasSparseMlaAttnBackend
         )
 
+    @register_attention_backend("pallas_tpu_flash")
+    def create_pallas_tpu_flash_backend(runner):
+        from sglang_tpu.attention_pallas import TpuPallasAttnBackend
+
+        return TpuPallasAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_v3")
+    def create_pallas_tpu_rpa_v3_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_v3 import TpuPallasRpaV3AttnBackend
+
+        return TpuPallasRpaV3AttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_rpa_batched")
+    def create_pallas_tpu_rpa_batched_backend(runner):
+        from sglang_tpu.attention_pallas_rpa_batched import (
+            TpuPallasRpaBatchedAttnBackend,
+        )
+
+        return TpuPallasRpaBatchedAttnBackend(runner)
+
+    @register_attention_backend("pallas_tpu_mla")
+    def create_pallas_tpu_mla_backend(runner):
+        from sglang_tpu.attention_pallas_mla import TpuPallasMlaAttnBackend
+
+        return TpuPallasMlaAttnBackend(runner)
+
     @register_attention_backend("pallas_tpu_mla_sparse")
     def create_pallas_tpu_mla_sparse_backend(runner):
         from sglang_tpu.attention_pallas_mla_sparse import (
@@ -830,26 +1071,52 @@ def _register_attention_backends() -> None:
 
     @register_attention_backend("dsv4")
     def create_tpu_dsv4_backend(runner):
+        from sglang_tpu.models.deepseek_v41.memory_pool import uses_dsv41_pool
+
+        if uses_dsv41_pool(runner.model_config.compress_ratios):
+            from sglang_tpu.models.deepseek_v41.attention_backend import (
+                DSV41TPUAttnBackend,
+            )
+
+            return DSV41TPUAttnBackend(runner)
         from sglang_tpu.dsv4 import DSV4TPUAttnBackend
 
         return DSV4TPUAttnBackend(runner)
 
-    # Vision: opt in to block-skipping splash for the "tpu" backend.
+    @register_attention_backend("flywheel")
+    def create_flywheel_backend(runner):
+        if runner.use_mla_backend:
+            from sglang_tpu.attention_flywheel import check_flywheel_model
+            from sglang_tpu.attention_flywheel_mla import TpuFlywheelMlaAttnBackend
+
+            check_flywheel_model(runner)
+            return TpuFlywheelMlaAttnBackend(runner)
+
+        from sglang_tpu.attention_flywheel import TpuFlywheelAttnBackend
+
+        return TpuFlywheelAttnBackend(runner)
+
+    # Vision: the "tpu" backend is the segment-id flash op, or block-skipping
+    # splash when opted in.
+    from sglang.srt.layers.attention.vision import register_vision_attention_backend
+    from sglang_tpu.attention.vision import VisionTpuAttention
     from sglang_tpu.envs import envs as tpu_envs
 
+    vision_attention_cls = VisionTpuAttention
     if tpu_envs.SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION.get():
-        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
         from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
 
-        QKV_BACKEND_IMPL["tpu"] = VisionTpuSplashAttention
+        vision_attention_cls = VisionTpuSplashAttention
+    register_vision_attention_backend("tpu", vision_attention_cls)
 
 
 def _register_models() -> None:
-    """Add the model implementations that only this package provides to the registry."""
-    from sglang.srt.models.registry import ModelRegistry
+    """Register this package's models over core's same-named ones (e.g. Muse Spark)."""
+    from sglang.srt.models.registry import ModelRegistry, import_model_classes
 
-    # Preserve the external-model fast path without importing unused catalogs.
-    ModelRegistry.register_lazy("sglang_tpu.models")
+    # Same precedence as SGLANG_EXTERNAL_MODEL_PACKAGE: wins the resolve fast path
+    # and the default-catalog merge, without importing the core catalog.
+    ModelRegistry.models.update(import_model_classes("sglang_tpu.models", strict=True))
 
 
 def _resolve_num_hidden_layers(server_args) -> int:
@@ -857,7 +1124,7 @@ def _resolve_num_hidden_layers(server_args) -> int:
     unresolvable — an unloadable model fails later with its real error, and
     the prefetch containment stays off rather than guessing."""
     try:
-        from sglang.srt.utils.hf_transformers.config import get_config
+        from sglang.srt.hf_transformers.config import get_config
 
         hf_config = get_config(
             server_args.model_path,
@@ -869,12 +1136,21 @@ def _resolve_num_hidden_layers(server_args) -> int:
         return 0
 
 
-# The attention backend TPU decode context parallelism runs on.
+# The attention backend TPU decode context parallelism defaults to, and the
+# backends that implement it (the sparse MLA one for DSA models).
 _DCP_ATTENTION_BACKEND = "pallas_tpu_rpa_batched"
+_DCP_SPARSE_MLA_BACKEND = "pallas_tpu_mla_sparse"
+_DCP_ATTENTION_BACKENDS = (_DCP_ATTENTION_BACKEND, _DCP_SPARSE_MLA_BACKEND)
 
 # The chunk handle_gpu_memory_settings declares later for an unset
 # --chunked-prefill-size on TPU, whose device memory capacity it does not know.
 _UNSET_CHUNKED_PREFILL_SIZE = 4096
+
+
+def _dcp_hicache_supported(cfg) -> bool:
+    """HiCache under DCP: TpuDMAHostKVPool pages the sparse MLA target per
+    widened page and an unsharded MTP draft per dcp_size token pages."""
+    return getattr(cfg, "attention_backend", None) == _DCP_SPARSE_MLA_BACKEND
 
 
 def _validate_decode_context_parallel(server_args) -> None:
@@ -895,12 +1171,14 @@ def _validate_decode_context_parallel(server_args) -> None:
     if dcp_size <= 1:
         return
 
-    if cfg.attention_backend != _DCP_ATTENTION_BACKEND:
+    if cfg.attention_backend not in _DCP_ATTENTION_BACKENDS:
         raise ValueError(
             "--decode-context-parallel-size > 1 on TPU requires "
-            f"--attention-backend {_DCP_ATTENTION_BACKEND}, got "
+            f"--attention-backend {' or '.join(_DCP_ATTENTION_BACKENDS)}, got "
             f"{cfg.attention_backend!r}."
         )
+    if cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND:
+        _validate_sparse_mla_decode_context_parallel(cfg)
     if cfg.tp_size % dcp_size != 0:
         raise ValueError(
             f"--tensor-parallel-size ({cfg.tp_size}) must be divisible by "
@@ -912,37 +1190,78 @@ def _validate_decode_context_parallel(server_args) -> None:
             f"--decode-context-parallel-size > 1 on TPU (got pp_size={cfg.pp_size})."
         )
     if cfg.speculative_algorithm is not None:
-        raise ValueError(
-            "--speculative-algorithm is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.speculative_algorithm!r})."
-        )
+        _validate_speculative_decode_context_parallel(cfg)
     if cfg.attn_dp_size > 1:
         raise ValueError(
             "DP attention (--attn-dp-size > 1) is not supported with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.attn_cp_size > 1:
+    # Ring-mode prefill context parallelism is the one prefill-CP configuration
+    # that runs with DCP: it stripes the KV cache the same way and decodes on
+    # this path (see _validate_prefill_context_parallel_ring).
+    # _validate_prefill_context_parallel ran first: in ring mode prefill CP is
+    # on and --dcp-size == --attn-cp-size.
+    pcp_ring = TpuSRTPlatform.pcp_ring_enabled()
+    if cfg.attn_cp_size > 1 and not pcp_ring:
         raise ValueError(
             "--attention-context-parallel-size > 1 is not supported with "
             "--decode-context-parallel-size > 1 on TPU (got "
-            f"attn_cp_size={cfg.attn_cp_size})."
+            f"attn_cp_size={cfg.attn_cp_size}), except as ring-mode prefill "
+            "context parallelism (SGLANG_TPU_PCP_MODE=ring with --dcp-size == "
+            "--attn-cp-size)."
         )
-    if cfg.enable_prefill_cp:
+    if cfg.enable_prefill_cp and not pcp_ring:
         raise ValueError(
             "--enable-prefill-cp is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--decode-context-parallel-size > 1 on TPU, except as ring-mode "
+            "prefill context parallelism (SGLANG_TPU_PCP_MODE=ring with "
+            "--dcp-size == --attn-cp-size)."
         )
     if cfg.disaggregation_mode != "null":
-        raise ValueError(
-            "--disaggregation-mode is not supported with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.disaggregation_mode!r})."
+        from sglang_tpu.envs import envs as tpu_envs
+
+        sharded_index_pd = (
+            cfg.disaggregation_mode == "decode"
+            and cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+            and cfg.disaggregation_transfer_backend == "raiden"
+            and tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
+            and tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.get()
         )
-    if cfg.enable_hierarchical_cache:
+        if not sharded_index_pd:
+            raise ValueError(
+                "--disaggregation-mode with --decode-context-parallel-size > 1 "
+                "on TPU requires --disaggregation-mode decode, "
+                f"--attention-backend {_DCP_SPARSE_MLA_BACKEND}, "
+                "--disaggregation-transfer-backend raiden, "
+                "SGLANG_RAIDEN_PIPELINE_TRANSFER=1, and "
+                "SGLANG_TPU_DCP_SHARDED_INDEX=1 "
+                f"(got mode={cfg.disaggregation_mode!r}, "
+                f"backend={cfg.attention_backend!r}, "
+                f"transfer={cfg.disaggregation_transfer_backend!r})."
+            )
+        if cfg.speculative_algorithm:
+            from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+
+            algo = SpeculativeAlgorithm.from_string(cfg.speculative_algorithm)
+            if algo.is_dflash():
+                raise ValueError(
+                    "--disaggregation-mode decode with "
+                    "--decode-context-parallel-size > 1 does not support DFLASH on "
+                    "TPU: DFLASH keeps an unsharded draft KV pool whose block count "
+                    "differs from the DCP-sharded target pool."
+                )
+            if not tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get():
+                raise ValueError(
+                    "--disaggregation-mode decode with "
+                    "--decode-context-parallel-size > 1 and speculative decoding on "
+                    "TPU requires SGLANG_TPU_DCP_SHARD_DRAFT=1 so target and draft "
+                    "KV pools share the same widened block layout."
+                )
+    if cfg.enable_hierarchical_cache and not _dcp_hicache_supported(cfg):
         raise ValueError(
-            "--enable-hierarchical-cache is not supported with "
-            "--decode-context-parallel-size > 1 on TPU."
+            "--enable-hierarchical-cache with --decode-context-parallel-size > 1 "
+            f"on TPU needs --attention-backend {_DCP_SPARSE_MLA_BACKEND}, got "
+            f"{getattr(cfg, 'attention_backend', None)!r}."
         )
     if cfg.dcp_comm_backend != "ag_rs":
         raise ValueError(
@@ -956,11 +1275,17 @@ def _validate_decode_context_parallel(server_args) -> None:
             "--enable-torch-compile is required with "
             "--decode-context-parallel-size > 1 on TPU."
         )
-    if cfg.tpu_compile_tracer != "dynamo":
+    allowed_tracers = (
+        ("dynamo", "direct")
+        if cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        else ("dynamo",)
+    )
+    if cfg.tpu_compile_tracer not in allowed_tracers:
         raise ValueError(
-            "--tpu-compile-tracer must be 'dynamo' with "
-            "--decode-context-parallel-size > 1 on TPU (got "
-            f"{cfg.tpu_compile_tracer!r})."
+            "--tpu-compile-tracer must be "
+            f"{' or '.join(repr(t) for t in allowed_tracers)} with "
+            "--decode-context-parallel-size > 1 on TPU "
+            f"(backend={cfg.attention_backend!r}, got {cfg.tpu_compile_tracer!r})."
         )
     if not envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.get():
         raise ValueError(
@@ -1002,6 +1327,60 @@ def _validate_decode_context_parallel(server_args) -> None:
         )
 
 
+def _validate_sparse_mla_decode_context_parallel(cfg) -> None:
+    """The sparse MLA backend's DCP path (attention_pallas_mla_sparse_dcp)
+    stripes the latent cache by page and keeps the indexer replicated (or
+    striped too, with SGLANG_TPU_DCP_SHARDED_INDEX); refuse what it does not
+    implement on top of the checks shared with batched RPA."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_GLM_FLASH_MEGAKERNEL.get():
+        raise ValueError(
+            "SGLANG_TPU_GLM_FLASH_MEGAKERNEL is not supported with "
+            "--decode-context-parallel-size > 1: the decode megakernel reads an "
+            "unsharded latent cache."
+        )
+    if tpu_envs.SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT.get():
+        raise ValueError(
+            "SGLANG_TPU_ENABLE_DSA_ATTENTION_TOKEN_SPLIT is not supported with "
+            "--decode-context-parallel-size > 1: each rank holds a different "
+            "stripe of the latent cache."
+        )
+    if cfg.enable_mixed_chunk:
+        raise ValueError(
+            "--enable-mixed-chunk is not supported with "
+            "--decode-context-parallel-size > 1 and pallas_tpu_mla_sparse."
+        )
+    if cfg.kv_cache_dtype not in ("fp8", "fp8_e4m3"):
+        raise ValueError(
+            "pallas_tpu_mla_sparse needs --kv-cache-dtype fp8_e4m3 with "
+            f"--decode-context-parallel-size > 1, got {cfg.kv_cache_dtype!r}."
+        )
+
+
+def _validate_speculative_decode_context_parallel(cfg) -> None:
+    """Speculative decoding under DCP: DFLASH and NEXTN/EAGLE (MTP) on the
+    experimental spec worker over the sparse MLA backend, behind
+    SGLANG_TPU_DCP_SPEC_VERIFY. Target verify runs on the sparse MLA DCP
+    forward; the draft runs without DCP."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        cfg.attention_backend == _DCP_SPARSE_MLA_BACKEND
+        and cfg.speculative_algorithm in ("DFLASH", "NEXTN", "EAGLE")
+        and _experimental_spec_enabled()
+        and tpu_envs.SGLANG_TPU_DCP_SPEC_VERIFY.get()
+    ):
+        return
+    raise ValueError(
+        "--speculative-algorithm is not supported with "
+        "--decode-context-parallel-size > 1 on TPU (got "
+        f"{cfg.speculative_algorithm!r}), except DFLASH / NEXTN / EAGLE on "
+        f"--attention-backend {_DCP_SPARSE_MLA_BACKEND} with "
+        "SGLANG_TPU_DCP_SPEC_VERIFY=1 and the experimental spec worker."
+    )
+
+
 def _experimental_spec_enabled() -> bool:
     # Lazy: sglang_tpu.experimental imports spec_info, which loads after the platform.
     from sglang_tpu.experimental import experimental_spec_enabled
@@ -1017,6 +1396,17 @@ class TpuSRTPlatform(SRTPlatform):
     device_type: str = "tpu"
 
     supported_quantization: list[str] = []
+    # The upstream fields (Triton, graph capture, HiCache kernels, PyNccl) stay False.
+    capabilities = PlatformCapabilities(
+        uniform_dp_padding=True,
+        rank_uniform_graphs=True,
+        device_p2p=False,
+        all_reduce_via_registered_op=True,
+        # Every maybe_compile site was @torch.compile(dynamic=True,
+        # disable=... _is_tpu): torch_tpu has no dynamic-shape compile, and
+        # inside a compiled model graph a helper is traced inline anyway.
+        eager_helpers=True,
+    )
 
     def get_traced_rank(
         self, rank: int, *, group_size: int | None = None
@@ -1032,6 +1422,14 @@ class TpuSRTPlatform(SRTPlatform):
     # Configuration lifecycle
     # ------------------------------------------------------------------
 
+    def may_reassign_node_rank(self, server_args: ServerArgs) -> bool:
+        if server_args.nnodes <= 1:
+            return False
+        from sglang.srt.arg_groups.overrides import resolving_view
+        from sglang_tpu.node_normalization import rewrites_host_order
+
+        return rewrites_host_order(resolving_view(server_args))
+
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
         # through the live declaration view, this hook's own declarations included.
@@ -1046,13 +1444,16 @@ class TpuSRTPlatform(SRTPlatform):
         )
         from sglang_tpu.hooks.dsv4 import register_tpu_dsv4_resolution_hooks
         from sglang_tpu.kimi_k3 import static_fp8_parts
+        from sglang_tpu.moe.fused_ep import check_fused_ep_env
         from sglang_tpu.patches import _prepare_tpu_env
+        from sglang_tpu.qsa_dense import apply_dense_qsa_policy
 
         register_tpu_dsv4_resolution_hooks()
 
         # Fail on a mistyped SGLANG_TPU_K3_STATIC_FP8 now, not after the
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
+        check_fused_ep_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(
@@ -1061,6 +1462,7 @@ class TpuSRTPlatform(SRTPlatform):
             )
         if cfg.pp_size > 1:
             _validate_pipeline_parallel_args(server_args)
+        _resolve_tpu_disagg_transfer_backend(server_args)
         _validate_raiden_optimistic_prefill(
             disaggregation_mode=cfg.disaggregation_mode,
             transfer_backend=cfg.disaggregation_transfer_backend,
@@ -1082,8 +1484,13 @@ class TpuSRTPlatform(SRTPlatform):
         # torch_tpu.
         # One device per scheduler process across all pipeline stages.
         if cfg.dp_size > 1:
-            validate_dp_replicas(cfg)
-            prepare_host_session(cfg.dp_size, cfg.tp_size)
+            dp_replicas.validate_dp_replicas(cfg)
+            dp_replicas.prepare_host_session(
+                cfg.dp_size,
+                cfg.tp_size,
+                cfg.dist_init_addr if cfg.nnodes > 1 else None,
+                cfg.pp_size,
+            )
         _prepare_tpu_env(
             cfg.dp_size * cfg.tp_size * cfg.pp_size,
             setup_slicebuilder=not cfg.use_ray,
@@ -1099,7 +1506,10 @@ class TpuSRTPlatform(SRTPlatform):
             max_total_tokens=cfg.max_total_tokens,
             num_hidden_layers=_resolve_num_hidden_layers(cfg),
         )
-        apply_decode_cp_sparse_core_override(dcp_size=cfg.dcp_size)
+        apply_decode_cp_sparse_core_override(
+            dcp_size=cfg.dcp_size,
+            use_spmd_compile=bool(getattr(cfg, "use_spmd_compile", False)),
+        )
 
         if cfg.dtype is None or cfg.dtype == "auto":
             declare_resolution(
@@ -1108,8 +1518,12 @@ class TpuSRTPlatform(SRTPlatform):
 
         _validate_prefill_context_parallel(server_args)
         apply_prefill_cp_sparse_core_override(attn_cp_size=cfg.attn_cp_size)
+        hf_config = _load_hf_config(cfg)
         # Before the default backend below, so the error names what was passed.
-        _validate_dsa(server_args)
+        _validate_dsa(server_args, hf_config)
+        if hf_config is not None:
+            # Before the KV dtype default below: it pins bf16 for its models.
+            apply_dense_qsa_policy(server_args, hf_config)
 
         # Decode context parallelism runs on one backend only, so an unset
         # backend resolves to it instead of the platform default.
@@ -1121,7 +1535,13 @@ class TpuSRTPlatform(SRTPlatform):
             )
         # Decode context parallelism supports only a bf16 KV cache, so an unset
         # KV dtype resolves to it instead of the RPA backends' fp8 default.
-        if cfg.dcp_size > 1 and cfg.kv_cache_dtype == "auto":
+        # Ring-mode prefill CP keeps the RPA backends' fp8 default: its chunk
+        # K/V are gathered in bf16 and quantized afterwards, as in gather mode.
+        if (
+            cfg.dcp_size > 1
+            and cfg.kv_cache_dtype == "auto"
+            and not TpuSRTPlatform.pcp_ring_enabled()
+        ):
             declare_resolution(
                 server_args,
                 "tpu.apply_server_args_defaults",
@@ -1245,6 +1665,12 @@ class TpuSRTPlatform(SRTPlatform):
         # After the page-size default: the DCP chunk check reads the page size.
         _validate_decode_context_parallel(server_args)
         _apply_kv_cache_dtype_default(server_args)
+        if cfg.attention_backend == "flywheel":
+            from sglang_tpu.attention_flywheel import validate_flywheel_server_args
+
+            validate_flywheel_server_args(cfg)
+            # The host plans each step's KV writes from the page table.
+            _pin_req_to_token_on_host("--attention-backend flywheel")
         if _uses_block_major_kv():
             _check_block_major_supported(server_args)
         _resolve_unified_kv_pool(server_args)
@@ -1269,32 +1695,48 @@ class TpuSRTPlatform(SRTPlatform):
         #     Original implementation from PR #5, works against the flat
         #     `MHATokenToKVPool` layout (no fused-pool swap required).
         # All are listed in `server_args.ATTENTION_BACKEND_CHOICES` and
-        # registered in `layers.attention.attention_registry` (same place as
-        # `ascend` / `intel_xpu`). Factories use lazy imports so non-TPU runs
-        # don't pull in jax/torch_tpu.
+        # registered by `_register_attention_backends()` from `init_backend()`.
         # Override to the reference path with `--attention-backend torch_native`.
         return "pallas_tpu_rpa_v3"
+
+    def get_default_vision_attention_backend(self) -> str:
+        # Registered by _register_attention_backends().
+        return "tpu"
 
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
 
         return TpuGraphRunner
 
+    def get_speculative_worker_cls(self, algorithm: str) -> Optional[type]:
+        # Lazy: the selection imports spec_info, which loads after the platform.
+        from sglang_tpu.experimental.speculative import worker_selection
+
+        return worker_selection.select_spec_worker_cls(algorithm)
+
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:
+        if quantization == "compressed-tensors":
+            from sglang_tpu.quantization.moe import TpuCompressedTensorsConfig
+
+            return TpuCompressedTensorsConfig
         if quantization == "modelopt_fp4":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptCompatibleFp4Config,
             )
 
             return TpuModelOptCompatibleFp4Config
         if quantization == "modelopt_mixed":
-            from sglang.srt.layers.quantization.modelopt_quant import (
+            from sglang_tpu.quantization.modelopt_fp4 import (
                 TpuModelOptMixedPrecisionConfig,
             )
 
             return TpuModelOptMixedPrecisionConfig
+        if quantization == "inkling2":
+            from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
+
+            return TpuInkling2QuantConfig
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -1323,15 +1765,22 @@ class TpuSRTPlatform(SRTPlatform):
             store_dtype=kv_cache_dtype,
         )
 
+    # In-tree (SGLANG_PLATFORM=tpu) answer; the method is the tpu_oot answer.
     supports_mamba_extra_buffer = True
+
+    def support_mamba_cache_extra_buffer(self) -> bool:
+        return True
 
     def supports_mamba_prefix_cache(self, model_config) -> bool:
         from sglang.srt.configs.hybrid_arch import hybrid_gdn_config, hybrid_kda_config
+        from sglang_tpu.models.inkling2_small.hooks import is_inkling2
 
         # GDN and KDA run the same kernel and pass it the same snapshot plan.
+        # So does the Inkling2 sconv backend (conv-only state).
         return (
             hybrid_gdn_config(model_config) is not None
             or hybrid_kda_config(model_config) is not None
+            or is_inkling2(model_config.hf_config)
         )
 
     def validate_mamba_prefix_cache(self, view, hf_config=None) -> None:
@@ -1368,6 +1817,11 @@ class TpuSRTPlatform(SRTPlatform):
                 "TPU GDN/KDA prefix caching requires mamba_chunk_size=64."
             )
 
+    def get_weight_update_handlers(self) -> dict:
+        from sglang_tpu.rl.weight_sync.handlers import WEIGHT_UPDATE_HANDLERS
+
+        return WEIGHT_UPDATE_HANDLERS
+
     def create_weight_update_receiver(self, backend: str, *, tp_rank: int):
         from sglang_tpu import shared_slice
 
@@ -1384,7 +1838,7 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_hicache_explicit_size_context(self) -> AbstractContextManager[None]:
         from sglang.srt.mem_cache.pool_host.base import (
-            host_memory_budget_bytes,
+            host_memory_budget_plain_hugetlb,
             host_memory_budget_scope,
         )
         from sglang.srt.runtime_context import get_memory
@@ -1392,7 +1846,7 @@ class TpuSRTPlatform(SRTPlatform):
         if not is_tpu_dma_hicache_backend(get_memory().hicache_io_backend):
             return super().get_hicache_explicit_size_context()
         # Full, SWA, and draft pools must fit within one combined RAM budget.
-        return host_memory_budget_scope(host_memory_budget_bytes())
+        return host_memory_budget_scope(host_memory_budget_plain_hugetlb())
 
     def get_mha_kv_pool_host_cls(self, device_pool) -> type:
         from sglang.srt.mem_cache.pool_host.mha import MHATokenToKVPoolHost
@@ -1413,13 +1867,42 @@ class TpuSRTPlatform(SRTPlatform):
             return TpuFusedMHATokenToKVPoolHost
         return MHATokenToKVPoolHost
 
+    def get_device_pool_kv_host_cls(self, device_pool) -> Optional[type]:
+        # The TPU host pools mirror the device pool's fused pages, which no
+        # buffer info describes, so they build from the device pool. MLA pools
+        # keep the upstream MLA host pool.
+        from sglang.srt.mem_cache.memory_pool import MLATokenToKVPool
+        from sglang_tpu.kv_pool_host import (
+            TpuDMAHostKVPool,
+            TpuFusedMHATokenToKVPoolHost,
+        )
+
+        if isinstance(device_pool, MLATokenToKVPool):
+            return None
+        host_cls = self.get_mha_kv_pool_host_cls(device_pool)
+        if issubclass(host_cls, (TpuDMAHostKVPool, TpuFusedMHATokenToKVPoolHost)):
+            return host_cls
+        return None
+
+    def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
+        # A TPU DMA backend has no device streams and drives per-pool
+        # all-layer DMAs, so it needs its own hybrid controller.
+        if not is_tpu_dma_hicache_backend(io_backend):
+            return None
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+            TpuDMAHybridCacheController,
+        )
+
+        return TpuDMAHybridCacheController
+
     def get_mla_kv_pool_cls(self) -> type:
         # pallas_tpu_mla uses the paged fused latent layout the MLA v2 kernel
         # addresses; other backends (torch_native reference) keep the flat
         # upstream pool.
         from sglang.srt.runtime_context import get_exec
 
-        if get_exec().kernel.attention_backend == "pallas_tpu_mla":
+        # flywheel's MLA kernels address the same layout.
+        if get_exec().kernel.attention_backend in ("pallas_tpu_mla", "flywheel"):
             from sglang_tpu.kv_pool import (
                 TpuFusedMLATokenToKVPool,
             )
@@ -1431,9 +1914,24 @@ class TpuSRTPlatform(SRTPlatform):
         return MLATokenToKVPool
 
     def get_dsa_kv_pool_cls(self) -> type:
-        from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
+        from sglang.srt.runtime_context import get_parallel
+        from sglang_tpu.kv_pool import (
+            TpuDcpSplitMLATokenToKVPool,
+            TpuSplitMLATokenToKVPool,
+        )
 
+        if get_parallel().attn_dcp_size > 1:
+            return TpuDcpSplitMLATokenToKVPool
         return TpuSplitMLATokenToKVPool
+
+    def get_kv_pool_cls(self, *, kind):
+        if kind == "mha":
+            return self.get_mha_kv_pool_cls()
+        if kind == "mla":
+            return self.get_mla_kv_pool_cls()
+        # The TPU DSA pool is an MLA pool plus index-key caches, not a
+        # DSATokenToKVPool; the TPU DSA builder asks get_dsa_kv_pool_cls().
+        return None
 
     def get_zigzag_cp_strategy_cls(self) -> type:
         from sglang_tpu.cp_strategy import TpuZigzagCPStrategy
@@ -1501,14 +1999,21 @@ class TpuSRTPlatform(SRTPlatform):
     def get_batch_input_device(self, batch) -> str | None:
         """Keep eligible prefill inputs on CPU until backend padding."""
         from sglang.srt.layers.cp.base import get_cp_strategy
-        from sglang.srt.utils.common import print_warning_once
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.utils.log_utils import print_warning_once
         from sglang_tpu.allocator_tpu import host_return_allocators
         from sglang_tpu.host_padding import _can_stage_forward_metadata
 
         # TBO, hisparse and beam search have no TPU path, so they need no opt-out.
         allocator = batch.token_to_kv_pool_allocator
+        # Pipeline stages pad prefill to the same buckets, so host-pad it too. A
+        # PD decode server's prebuilt first token keeps the device placement.
+        staged = _can_stage_forward_metadata(batch) or (
+            _can_stage_forward_metadata(batch, allow_pipeline_parallel=True)
+            and batch.forward_mode == ForwardMode.EXTEND
+        )
         checks = (
-            ("forward metadata is not staged", _can_stage_forward_metadata(batch)),
+            ("forward metadata is not staged", staged),
             ("context parallelism is on", get_cp_strategy() is None),
             ("the allocator returns device indices", host_return_allocators(allocator)),
             # Page size 1 uses alloc(), which has no host-return contract.
@@ -1531,6 +2036,11 @@ class TpuSRTPlatform(SRTPlatform):
     def supports_torch_compile(self) -> bool:
         return True
 
+    def narrows_padded_extend_attention(self) -> bool:
+        # The compiled forward runs the bucket-padded batch whole; narrowing
+        # would trace data_ptr() and bake each real-row count into a shape.
+        return False
+
     def get_piecewise_backend_cls(self) -> type:
         raise NotImplementedError("TPU piecewise backend not yet implemented.")
 
@@ -1552,11 +2062,10 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
-    def support_cuda_graph(self) -> bool:
-        return False
-
-    def support_piecewise_cuda_graph(self) -> bool:
-        return False
+    def supports_async_d2h_without_pinned_memory(self) -> bool:
+        # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
+        # copy's source and destination alive until the copy completes.
+        return True
 
     def supports_decode_context_parallel(self) -> bool:
         return True
@@ -1566,8 +2075,34 @@ class TpuSRTPlatform(SRTPlatform):
         # location space and replicates K/V heads within a DCP group.
         return True
 
+    def dcp_draft_pool_uses_token_pages(self) -> bool:
+        # The DFlash draft KV writer holds a whole pool page in VMEM; at
+        # page_size * dcp_size it exceeds the 64 MiB scoped limit.
+        return True
+
+    def dcp_shards_dsa_draft(self) -> bool:
+        # Specific to DSA drafts (is_deepseek_dsa, e.g. GLM/DeepSeek NEXTN):
+        # pallas_tpu_mla_sparse is the only TPU backend supporting DCP draft
+        # attention; non-DSA and DFlash drafts remain unsharded.
+        from sglang_tpu.envs import envs as tpu_envs
+
+        return tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.get()
+
     def dcp_replicates_q_heads(self) -> bool:
         return True
+
+    @staticmethod
+    def pcp_ring_enabled() -> bool:
+        # Validation refuses ring mode without prefill context parallelism.
+        from sglang_tpu.envs import envs as tpu_envs
+
+        return tpu_envs.SGLANG_TPU_PCP_MODE.get().lower() == "ring"
+
+    def runs_mla_dcp_in_model(self) -> bool:
+        # The sparse MLA backend gathers the group's query heads, attends its
+        # own KV shard and merges by LSE itself; the core path's Triton merge
+        # and compiled cross-chip all_gather do not run on TPU.
+        return False
 
     def supports_moe_dp_pipeline_stages(self) -> bool:
         return True
@@ -1612,7 +2147,7 @@ class TpuSRTPlatform(SRTPlatform):
     # Initialization
     # ------------------------------------------------------------------
 
-    _dp_replica_session: Optional[ReplicaSession] = None
+    _dp_replica_session: Optional[dp_replicas.ReplicaSession] = None
 
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
@@ -1620,16 +2155,18 @@ class TpuSRTPlatform(SRTPlatform):
         cfg = _resolving_view(server_args)
         if cfg.dp_size <= 1:
             return
-        validate_dp_replicas(cfg)
+        dp_replicas.validate_dp_replicas(cfg)
         if dp_rank is None or not 0 <= dp_rank < cfg.dp_size:
             raise ValueError(f"Invalid TPU engine DP rank: {dp_rank}")
-        self._dp_replica_session = ReplicaSession(
+        self._dp_replica_session = dp_replicas.ReplicaSession(
             dp_rank,
             cfg.dp_size,
             cfg.tp_size,
             cfg.ep_size,
-            dp_rank * cfg.tp_size + tp_rank,
+            (dp_rank * cfg.pp_size + pp_rank) * cfg.tp_size + tp_rank,
             cfg.dist_timeout or 7200,
+            cfg.dcp_size,
+            cfg.pp_size,
         )
         # The session rank chooses the physical device. Engine-local co-location
         # binding would put every replica on the first engine's devices.
@@ -1637,9 +2174,19 @@ class TpuSRTPlatform(SRTPlatform):
         os.environ.pop("TPU_VISIBLE_DEVICES", None)
 
     def get_group_coordinator_cls(self) -> Type[GroupCoordinator]:
-        if get_replica_session() is not None:
+        if dp_replicas.get_replica_session() is not None:
             return _ReplicaGroupCoordinator._load()
         return super().get_group_coordinator_cls()
+
+    def get_group_coordinator_device(self, local_rank: int) -> torch.device:
+        # Collectives run over the tpu_dist backend, not a device module the
+        # coordinator binds; keep the CPU binding the TPU path has always had.
+        return torch.device("cpu")
+
+    def get_moe_expert_executor_cls(self, context) -> Optional[type]:
+        # TPU serves MoE through the built-in FusedMoE with TPU quant methods,
+        # so no executor replaces it.
+        return None
 
     def init_backend(self) -> None:
         if getattr(self, "_backend_initialized", False):
@@ -1713,6 +2260,9 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
+
+            register_dense_fp8_methods()
             from sglang_tpu.envs import envs as tpu_envs
 
             if tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get():
@@ -1725,6 +2275,11 @@ class TpuSRTPlatform(SRTPlatform):
             # which calls init_backend again on the OOT path.
             self._backend_initialized = True
             _register_models()
+            # After the model registry has imported the core models: their own
+            # subclasses of the replaced MoE methods get replacements too.
+            from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+            register_moe_quantization_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:
@@ -1831,9 +2386,9 @@ class TpuSRTPlatform(SRTPlatform):
 
     def get_device_name(self, device_id: int = 0) -> str:
         try:
-            from torch_tpu._internal.utils import hardware
+            import torch_tpu  # noqa: F401
 
-            return hardware.get_tpu_device_name()
+            return torch.tpu.get_device_properties().name
         except Exception:
             return "tpu"
 
