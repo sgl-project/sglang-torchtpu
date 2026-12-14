@@ -54,6 +54,7 @@ tpu_dsv41_hc_combine
   How: AROUND sglang.kernels.ops.layernorm.mhc.mhc_combine computes the same
        fp32 weighted sum of the hc_mult copies in torch for non-CUDA tensors;
        under SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE it sums the column slices in
+       XLA's reduce order instead of reducing a [T,4,D] fp32 view (not bitwise:
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: hc_combine dispatches on device like the other mHC kernels.
 

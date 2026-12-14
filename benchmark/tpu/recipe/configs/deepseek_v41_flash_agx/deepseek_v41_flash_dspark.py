@@ -81,7 +81,9 @@ CONFIG["runtime_env"].update(
         # DSpark verify attends the request-window SWA rings directly (exact).
         "SGLANG_TPU_DSV41_VERIFY_SWA_RING": "1",
         # mHC flat stream collapse: sum the four column slices instead of an FP32
-        # [T, 4, D] reduce (bitwise).
+        # [T, 4, D] reduce. NOT bitwise vs the view combine (the view path rounds
+        # each pre*x product to BF16 before the FP32 sum; this one sums FP32
+        # products).
         "SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE": "1",
     }
 )

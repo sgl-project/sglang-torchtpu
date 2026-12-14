@@ -1140,6 +1140,8 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_MHC_SIX_ROWS = EnvBool(False)
     # The TPU mhc_combine (hc_mult 4, BF16 streams) sums the four D-wide column
     # slices in XLA's reduce order instead of reducing an FP32 [T,4,D] view, which
+    # costs a relayout of the whole residual. Not bitwise vs the view combine: the
+    # view path rounds each weighted product to BF16 before the FP32 sum.
     SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE = EnvBool(False)
     # DSpark greedy Markov drafts with the head, w1 and w2 split over the vocab
     # across the attention-DP ranks (models/deepseek_v41/markov_shard.py): each
