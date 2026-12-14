@@ -249,6 +249,7 @@ def _materialize_out(out: Any, attn_backend: Any, token_to_kv_pool: Any) -> None
     if not tensors:
         for field in (
             "next_token_logits",
+            "full_logits",
             "next_token_global_top_k_logits",
             "next_token_global_top_k_token_ids",
             "next_draft_tokens",
@@ -320,6 +321,8 @@ def _unpad_decoder_outputs(
         return out
 
     if isinstance(out, LogitsProcessorOutput):
+        # full_logits stays padded: slicing on device compiles one TPU program
+        # per real batch size, so TPU dLLM hooks reduce and slice on host.
         out.trim_next_token_outputs(real_b)
         if (
             out.hidden_states is not None
@@ -464,6 +467,43 @@ class _DummyForwardBatchFields(msgspec.Struct, frozen=True):
             seq_lens_sum=context_len * bs,
             # DRAFT_EXTEND_V2 always carries extend metadata (prefix = prefix_len).
             **cls._extend_metadata_fields(True, bs, tokens_per_req, prefix_len, device),
+        )
+
+    @classmethod
+    def dllm_extend(
+        cls,
+        num_tokens: int,
+        bs: int,
+        tokens_per_req: int,
+        *,
+        device: str | torch.device,
+        slot: int,
+        out_cache_loc_dtype: torch.dtype,
+    ) -> _DummyForwardBatchFields:
+        """Reserved-slot layout for DLLM_EXTEND."""
+        input_ids = torch.zeros(num_tokens, dtype=torch.int64, device=device)
+        input_ids[:bs] = 1
+        # ForwardBatch.init_new builds DLLM_EXTEND positions as int32 on TPU.
+        positions = torch.arange(
+            tokens_per_req, dtype=torch.int32, device=device
+        ).repeat(bs)
+        return cls(
+            input_ids=input_ids,
+            positions=positions,
+            out_cache_loc=torch.full(
+                (num_tokens,), slot, dtype=out_cache_loc_dtype, device=device
+            ),
+            seq_lens=torch.full(
+                (bs,), tokens_per_req, dtype=torch.int64, device=device
+            ),
+            orig_seq_lens=torch.full(
+                (bs,), tokens_per_req, dtype=torch.int32, device=device
+            ),
+            seq_lens_cpu=torch.full((bs,), tokens_per_req, dtype=torch.int64),
+            req_pool_indices=torch.full((bs,), slot, dtype=torch.int64, device=device),
+            req_pool_indices_cpu=torch.full((bs,), slot, dtype=torch.int64),
+            seq_lens_sum=tokens_per_req * bs,
+            **cls._extend_metadata_fields(True, bs, tokens_per_req, 0, device),
         )
 
     @classmethod
@@ -729,12 +769,28 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
         return pad_t
 
+    @functools.cached_property
+    def _dllm_config(self):
+        if get_exec().dllm.dllm_algorithm is None:
+            return None
+        from sglang.srt.dllm.config import DllmConfig
+
+        return DllmConfig.from_server_args(self.model_runner.server_args)
+
+    @functools.cached_property
+    def _dllm_block_size(self) -> int | None:
+        cfg = self._dllm_config
+        return None if cfg is None else cfg.block_size
+
     def max_padded_tokens(self) -> int:
         """The most token rows a forward is padded to: the last token bucket,
-        or the last batch bucket for a decode batch."""
+        or the last batch bucket (scaled by block_size for DLLM_EXTEND)."""
         assert self.t_bucketer is not None
         assert self.b_bucketer is not None
-        return max(self.t_bucketer.max_val, self.b_bucketer.max_val)
+        return max(
+            self.t_bucketer.max_val,
+            self.b_bucketer.max_val * (self._dllm_block_size or 1),
+        )
 
     def _extend_compile_cases(self) -> list[tuple[int, int, ForwardMode]]:
         assert self.t_bucketer is not None
@@ -1293,6 +1349,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 batch.forward_mode.is_decode()
                 or batch.forward_mode.is_extend_without_speculative()
             )
+            and not batch.forward_mode.is_dllm_extend()
             and not batch.is_prefill_only
             and not batch.return_logprob
             and batch.capture_hidden_mode == CaptureHiddenMode.NULL
@@ -1499,8 +1556,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         forward_batch.input_ids = torch.zeros(
             num_tokens, dtype=forward_batch.input_ids.dtype, device=device
         )
+        pos_dtype = (
+            torch.int32 if forward_batch.forward_mode.is_dllm_extend() else torch.int64
+        )
         forward_batch.positions = torch.arange(
-            num_tokens, dtype=torch.int64, device=device
+            num_tokens, dtype=pos_dtype, device=device
         )
         if isinstance(forward_batch.out_cache_loc, torch.Tensor):
             forward_batch.out_cache_loc = torch.zeros(
@@ -1530,11 +1590,16 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         overall = time.perf_counter()
         disagg_mode = get_disagg().disaggregation_mode
         pending = []
+        dllm_config = self._dllm_config
         if disagg_mode != "decode":
-            pending += self._precompile_extend()
-            self._assert_cp_family_compiled()
+            if dllm_config is None or dllm_config.requires_separate_context_encoding:
+                pending += self._precompile_extend()
+                self._assert_cp_family_compiled()
         if disagg_mode != "prefill":
-            pending += self._precompile_decode()
+            if dllm_config is not None:
+                pending += self._precompile_dllm_extend(dllm_config.block_size)
+            else:
+                pending += self._precompile_decode()
         spec_algorithm = getattr(self.model_runner, "spec_algorithm", None)
         host_padded_prefill = spec_algorithm is not None and spec_algorithm.is_none()
         if (
@@ -1561,23 +1626,46 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         runner = self.model_runner
         if (
             not ordinary_compiled_forward(runner.model_config)
-            or resolving_view(runner.server_args).dllm_algorithm is not None
             or runner.req_to_token_pool.req_to_token.device.type != "cpu"
         ):
             return
         buckets = sorted(set(self.b_bucketer.buckets) | {self._extend_compile_cap()})
         backends = (runner.attn_backend,)
         max_live = min(runner.max_running_requests, max(buckets))
-        runner.req_to_token_pool._tpu_relay_bucketer = self.b_bucketer
-        from sglang_tpu.allocator_tpu import host_return_allocators
-
-        for allocator in host_return_allocators(runner.token_to_kv_pool_allocator):
-            allocator.defer_decode_upload = True
         warmup_sequence_lengths(runner.device, buckets)
         for backend in {id(value): value for value in backends}.values():
             warmup = getattr(backend, "warmup_distributions", None)
             if warmup is not None:
                 warmup(max_live, runner.device)
+        if resolving_view(runner.server_args).dllm_algorithm is not None:
+            # FutureMap is built after the recompile baseline; warm its CI
+            # debug-poison fill here. dLLM skips the sampler and decode relay.
+            from sglang.srt.managers.overlap_utils import FutureMap
+            from sglang_tpu.dllm_step import warmup_dllm_step
+
+            future_map = FutureMap(
+                runner.device,
+                runner.spec_algorithm,
+                runner.req_to_token_pool,
+                needs_cpu_seq_lens=False,
+            )
+            _materialize_out(
+                (future_map.output_tokens_buf, future_map.new_seq_lens_buf),
+                None,
+                None,
+            )
+            warmup_dllm_step(
+                self.b_bucketer.buckets,
+                self._dllm_block_size,
+                runner.model_config.vocab_size,
+                runner.device,
+            )
+            return
+        runner.req_to_token_pool._tpu_relay_bucketer = self.b_bucketer
+        from sglang_tpu.allocator_tpu import host_return_allocators
+
+        for allocator in host_return_allocators(runner.token_to_kv_pool_allocator):
+            allocator.defer_decode_upload = True
         warmup_host_sampling(
             runner.sampler,
             buckets,
@@ -1759,6 +1847,60 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 status, elapsed, hbm_str = _warmup_progress(warmup, start, hbm_before)
                 compile_range.set_description(
                     f"{status} DECODE (bs={bs}, logits={logits_output_mode.name}) "
+                    f"in {elapsed:.1f}s{hbm_str}"
+                )
+        return pending
+
+    def _precompile_dllm_extend(self, block_size: int) -> list[PendingCall]:
+        """Compile DLLM_EXTEND mode: vary batch size (tokens == bs * block_size)."""
+        assert self.b_bucketer is not None
+
+        bs_buckets = list(self.b_bucketer.buckets)
+        capture_hidden_mode = CaptureHiddenMode.NULL
+        logger.info(
+            "[decoder compile policy] DLLM_EXTEND: %d graph variants "
+            "(bs=%s, block_size=%d)",
+            len(bs_buckets),
+            bs_buckets,
+            block_size,
+        )
+        compile_range = (
+            tqdm.tqdm(
+                bs_buckets,
+                desc="Compiling DLLM_EXTEND",
+                bar_format=_COMPILE_BAR_FORMAT,
+            )
+            if get_parallel().tp_rank == 0
+            else bs_buckets
+        )
+        pending = []
+        for bs in compile_range:
+            num_tokens = bs * block_size
+            hbm_before = _get_hbm_usage_mb()
+            start = time.perf_counter()
+            warmup = self._run_one(
+                num_tokens=num_tokens,
+                bs=bs,
+                mode=ForwardMode.DLLM_EXTEND,
+                logits_output_mode=LogitsOutputMode.FULL_VOCAB,
+                capture_hidden_mode=capture_hidden_mode,
+            )
+            elapsed = time.perf_counter() - start
+            warmup = self._record_compile_step(
+                pending_call=warmup,
+                phase="dllm_extend",
+                duration_seconds=elapsed,
+                batch_size=bs,
+                num_tokens=num_tokens,
+                logits_output_mode=LogitsOutputMode.FULL_VOCAB.name.lower(),
+                capture_hidden_mode=capture_hidden_mode.name.lower(),
+            )
+            if warmup is not None:
+                pending.append(warmup)
+            if get_parallel().tp_rank == 0:
+                status, elapsed, hbm_str = _warmup_progress(warmup, start, hbm_before)
+                compile_range.set_description(
+                    f"{status} DLLM_EXTEND (bs={bs}, tokens={num_tokens}) "
                     f"in {elapsed:.1f}s{hbm_str}"
                 )
         return pending
@@ -2004,6 +2146,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         self, mode: ForwardMode, spec_info: SpecInput | None
     ) -> int:
         """Extend tokens per request in the dummy batch (1 for plain extend)."""
+        if mode.is_dllm_extend():
+            return self._dllm_block_size
         return 1
 
     def _dummy_mm_inputs(self, bs: int) -> Any:
@@ -2225,6 +2369,15 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 tokens_per_req,
                 device=device,
                 page_size=get_schedule().page_size,
+                out_cache_loc_dtype=self._dummy_out_cache_loc_dtype(mode),
+            )
+        if mode.is_dllm_extend():
+            return _DummyForwardBatchFields.dllm_extend(
+                num_tokens,
+                bs,
+                tokens_per_req,
+                device=device,
+                slot=self._dummy_kv_slot(),
                 out_cache_loc_dtype=self._dummy_out_cache_loc_dtype(mode),
             )
         return _DummyForwardBatchFields.default(
