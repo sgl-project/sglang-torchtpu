@@ -49,6 +49,7 @@ _ENABLE_W125_PG1_QUAD_SH_LEAN = True
 _ENABLE_W126_DF_FOLD_SWA_LEAN = True
 _ENABLE_W127_PK2_T64_SWA_G8 = True
 _ENABLE_W128_PK2_RSQRT_B256_S4 = True
+_ENABLE_W129_EXP2_DF_TP8_PK2_T64 = True
 
 
 @dataclass(frozen=True)
@@ -10225,7 +10226,13 @@ def _run_rpad_vmem_core(
                     be_s = jnp.exp2((blk_m - m_s) * sc_t)
                     if _ENABLE_W123_DMA_BD4_LEAN:
                         p_dot, l_tot = _exp2_fold_col_bd4(
-                            s_e, s_o, blk_m, sc_t, n_sq_h, scale_fp8=448.0
+                            s_e,
+                            s_o,
+                            blk_m,
+                            sc_t,
+                            n_sq_h,
+                            scale_fp8=448.0,
+                            depth_first=bool(_ENABLE_W129_EXP2_DF_TP8_PK2_T64),
                         )
                         return m_s, al_s, be_s, l_tot, p_dot
                     p_xe, l_xe = _exp2_fold_col(s_e, blk_m, sc_t)
@@ -10380,7 +10387,13 @@ def _run_rpad_vmem_core(
                     be_s = jnp.exp2((blk_m - m_s) * sc_t)
                     if _ENABLE_W123_DMA_BD4_LEAN:
                         p_dot, l_tot = _exp2_fold_col_bd4(
-                            s_e, s_o, blk_m, sc_t, n_sq_q, scale_fp8=448.0
+                            s_e,
+                            s_o,
+                            blk_m,
+                            sc_t,
+                            n_sq_q,
+                            scale_fp8=448.0,
+                            depth_first=bool(_ENABLE_W129_EXP2_DF_TP8_PK2_T64),
                         )
                         return m_s, al_s, be_s, l_tot, p_dot
                     p_xe, l_xe = _exp2_fold_col(s_e, blk_m, sc_t)
@@ -14187,6 +14200,10 @@ def _run_rpad_vmem_core(
                 _ENABLE_W127_PK2_T64_SWA_G8
                 and (
                     kv_pack_bd4
+                    or (
+                        _ENABLE_W129_EXP2_DF_TP8_PK2_T64
+                        and max_num_tokens >= 384
+                    )
                     or (
                         (not _ENABLE_W128_PK2_RSQRT_B256_S4)
                         and (
