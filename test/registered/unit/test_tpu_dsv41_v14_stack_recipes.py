@@ -98,6 +98,7 @@ STACKS = {
         {
             "SGLANG_TPU_DSV41_MHC_SIX_ROWS_40": "1",
             "SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK": "1",
+            "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT": "dsv41_flash_dp8_c64_visit.json",
             "SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS": "80",
             "SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS": "1",
             "SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL": "1",
@@ -238,6 +239,7 @@ OVERRIDES = {
         "SGLANG_TPU_PDI_LIVE_HIGH": "44",
         "SGLANG_TPU_PDI_LIVE_LOW": "26",
         "SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY": "1",
+        "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT": "dsv41_flash_dp8_c128_visit.json",
     },
     "v14_c256": {
         "SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS": "96",
@@ -350,6 +352,27 @@ class TestV14StackRecipes(unittest.TestCase):
                 env = _module(name).CONFIG["runtime_env"]
                 self.assertEqual(env.get("SGLANG_TPU_DSV41_MARKOV_FP8_HEAD"), "1")
                 self.assertEqual(env.get("SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ"), "1")
+
+    def test_points_above_c256_take_the_c256_recipe(self):
+        base = _module("v14_c256").CONFIG
+        self.assertEqual(_module("v14_c192").CONFIG, base)
+        for name, (high, low) in {
+            "v14_c320": ("16", "12"),
+            "v14_c352": ("12", "8"),
+        }.items():
+            with self.subTest(recipe=name):
+                cfg = _module(name).CONFIG
+                self.assertEqual(cfg["server_args"], base["server_args"])
+                env, base_env = dict(cfg["runtime_env"]), dict(base["runtime_env"])
+                self.assertEqual(env.pop("SGLANG_TPU_PDI_LIVE_HIGH"), high)
+                self.assertEqual(env.pop("SGLANG_TPU_PDI_LIVE_LOW"), low)
+                base_env.pop("SGLANG_TPU_PDI_LIVE_HIGH")
+                base_env.pop("SGLANG_TPU_PDI_LIVE_LOW")
+                self.assertEqual(env, base_env)
+                self.assertEqual(
+                    {k: v for k, v in cfg.items() if k != "runtime_env"},
+                    {k: v for k, v in base.items() if k != "runtime_env"},
+                )
 
 
 if __name__ == "__main__":
