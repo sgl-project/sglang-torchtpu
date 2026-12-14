@@ -9609,7 +9609,7 @@ def _run_rpad_vmem_core(
                 and (
                     (q_heads == 1024)
                     or (
-                        (max_num_tokens <= 384)
+                        (max_num_tokens <= 512)
                         and (head_offset == 0)
                         and (q_heads is not None)
                         and (q_heads > 1024)
@@ -9656,7 +9656,7 @@ def _run_rpad_vmem_core(
                 and cfg.fold_col
                 and cfg.fold_128
                 and (ahead_sh >= 1)
-                and (max_num_tokens <= 384)
+                and (max_num_tokens <= 512)
                 and (dq == 1)
                 and (q is None)
                 and (q_vmem_row is not None)
