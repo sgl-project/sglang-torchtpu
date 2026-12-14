@@ -45,6 +45,8 @@ _ReplicaGroupCoordinator = LazyImport(
 )
 # The resolving view imports the platform registry, which is still discovering us.
 _resolving_view = LazyImport("sglang.srt.arg_groups.overrides", "resolving_view")
+# The published device bag, read by the launch hooks after publish.
+_launch_device = LazyImport("sglang.srt.runtime_context", "get_device")
 
 _TPU_DISAGG_BACKEND_RESOLUTION_SOURCE = "tpu.disaggregation_transfer_backend"
 
@@ -1429,6 +1431,60 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.node_normalization import rewrites_host_order
 
         return rewrites_host_order(resolving_view(server_args))
+
+    # Launch hooks: each keeps the resolved --device gate core applied before
+    # the seam, so a launch whose device is not "tpu" gets the core defaults.
+
+    def prepare_launch(self, server_args: ServerArgs) -> None:
+        if _resolving_view(server_args).device != "tpu":
+            return super().prepare_launch(server_args)
+        from sglang_tpu.node_normalization import prepare_tpu_environment
+
+        prepare_tpu_environment(server_args)
+
+    def get_follower_serving_context(
+        self, server_args: ServerArgs
+    ) -> AbstractContextManager[bool]:
+        if _launch_device().device != "tpu":
+            return super().get_follower_serving_context(server_args)
+        from sglang_tpu.leader_forwarding import forward_normalized_leader
+
+        return forward_normalized_leader(server_args)
+
+    def get_ray_device_key(self) -> str:
+        if _launch_device().device != "tpu":
+            return super().get_ray_device_key()
+        # Ray advertises TPU hosts as the custom resource "TPU" (and 0 GPU).
+        return "TPU"
+
+    def get_ray_actor_options(self, server_args: ServerArgs) -> dict[str, Any]:
+        if _launch_device().device != "tpu":
+            return super().get_ray_actor_options(server_args)
+        from sglang_tpu.ray_utils import tpu_actor_runtime_env
+
+        return tpu_actor_runtime_env(server_args)
+
+    def prepare_ray_launch(
+        self, server_args: ServerArgs, *, nnodes: int
+    ) -> tuple[ServerArgs, int]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu"):
+            return super().prepare_ray_launch(server_args, nnodes=nnodes)
+        from sglang_tpu.ray_utils import prepare_tpu_ray_launch
+
+        return prepare_tpu_ray_launch(server_args, nnodes)
+
+    def get_ray_bundle_order(
+        self, placement_group, nnodes: int
+    ) -> Optional[tuple[list[int], str]]:
+        device = _launch_device()
+        if not (device.use_ray and device.device == "tpu" and nnodes > 1):
+            return super().get_ray_bundle_order(placement_group, nnodes)
+        # Slicebuilder endpoints and MASTER_ADDR follow physical TPU_WORKER_ID
+        # order, which Ray bundle indices do not; probe and order by it.
+        from sglang_tpu.ray_utils import order_tpu_bundles_by_worker_id
+
+        return order_tpu_bundles_by_worker_id(placement_group, nnodes)
 
     def apply_server_args_defaults(self, server_args: ServerArgs) -> None:
         # Pre-publish resolution declares rather than writes, so every read below goes
