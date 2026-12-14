@@ -21,7 +21,7 @@ from sglang.test.test_utils import (
     CustomTestCase,
     popen_launch_server,
 )
-from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
+from sglang_tpu.testing.utils.server_test_suite import resolve_tpu_model_path
 
 # Support the CI runner's `python path/to/test.py` invocation as well as Bazel.
 sys.path.insert(0, str(Path(__file__).resolve().parents[4]))
