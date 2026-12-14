@@ -776,6 +776,13 @@ class _Vouching:
         self.start = start
 
 
+def _tensor_version(tensor: torch.Tensor) -> int | None:
+    """Version counter for mutation detection; ``None`` for inference-mode
+    tensors, which do not track version counters and cannot be mutated outside
+    their creating ``inference_mode`` scope."""
+    return None if tensor.is_inference() else tensor._version
+
+
 class H3MegakernelStack(nn.Module):
     """``model.blocks[0]`` once packed: every block of a step in one op call.
 
@@ -806,6 +813,8 @@ class H3MegakernelStack(nn.Module):
     ) -> None:
         super().__init__()
         self.adaln = nn.ModuleList(adaln_projs)
+        if len(self.adaln) > 1 and self.adaln[0].linear.weight.device.type == "tpu":
+            pack.fuse_adaln_projs(self.adaln)
         self.adaln_shard = adaln_shard
         for name in layout.WEIGHT_ORDER:
             self.register_buffer(name, weights[name], persistent=False)
@@ -827,6 +836,14 @@ class H3MegakernelStack(nn.Module):
         self.__dict__["_structures"] = set()
         self.calls = 0
         self._vouching: _Vouching | None = None
+        # Within-request reuse of step-invariant derived operands (onehot, RoPE
+        # cos/sin, and used). Enabled strictly between begin_request and
+        # end_request (cleared in finally); nothing persists across requests.
+        self.__dict__["_in_request"] = False
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
+        self.__dict__["_cached_used"] = None
+        self.__dict__["_operand_reuse_hits"] = 0
 
     def _fresh_vouching(self, request_id) -> _Vouching:
         """No heads to try yet: the proven layers only."""
@@ -842,6 +859,11 @@ class H3MegakernelStack(nn.Module):
         """A request's denoise loop starts: whatever an earlier one left is
         dropped, and its first step runs the proven layers only."""
         self._vouching = None
+        self.__dict__["_in_request"] = True
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
+        self.__dict__["_cached_used"] = None
+        self.__dict__["_operand_reuse_hits"] = 0
         if self.options.vouch_margin is not None:
             self._vouching = self._fresh_vouching(request_id)
 
@@ -853,6 +875,11 @@ class H3MegakernelStack(nn.Module):
         The op's count has the zero heads of ``pack.padded_heads`` too. Their
         q/k peaks are zero, so every step vouches them: each step after the
         first that kept its try ran as many of them as the last one vouched."""
+        self.__dict__["_in_request"] = False
+        self.__dict__["_cached_onehot"] = None
+        self.__dict__["_cached_rope"] = None
+        self.__dict__["_cached_used"] = None
+        self.__dict__["_operand_reuse_hits"] = 0
         vouching, self._vouching = self._vouching, None
         if vouching is None:
             return None
@@ -910,10 +937,49 @@ class H3MegakernelStack(nn.Module):
                 table_shape=shard.table_shape,
                 gather=_all_gather_tables,
             )
-        onehot = pack.table_onehot(combined_indices)
-        cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
-        # [0, used, total]: rows from used on are trailing padding.
-        used = cu_seqlens[1:2].to(torch.int32)
+        if self._in_request:
+            oh_ver = _tensor_version(combined_indices)
+            cached_oh = self._cached_onehot
+            if (
+                cached_oh is not None
+                and cached_oh[0] is combined_indices
+                and cached_oh[1] == oh_ver
+            ):
+                onehot = cached_oh[2]
+                self.__dict__["_operand_reuse_hits"] += 1
+            else:
+                onehot = pack.table_onehot(combined_indices)
+                self.__dict__["_cached_onehot"] = (combined_indices, oh_ver, onehot)
+            rope_ver = _tensor_version(cos_sin_cache)
+            cached_rope = self._cached_rope
+            if (
+                cached_rope is not None
+                and cached_rope[0] is cos_sin_cache
+                and cached_rope[1] == rope_ver
+            ):
+                cos, sin = cached_rope[2], cached_rope[3]
+                self.__dict__["_operand_reuse_hits"] += 1
+            else:
+                cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
+                self.__dict__["_cached_rope"] = (cos_sin_cache, rope_ver, cos, sin)
+            cu_ver = _tensor_version(cu_seqlens)
+            cached_used = self._cached_used
+            if (
+                cached_used is not None
+                and cached_used[0] is cu_seqlens
+                and cached_used[1] == cu_ver
+            ):
+                used = cached_used[2]
+                self.__dict__["_operand_reuse_hits"] += 1
+            else:
+                # [0, used, total]: rows from used on are trailing padding.
+                used = cu_seqlens[1:2].to(torch.int32)
+                self.__dict__["_cached_used"] = (cu_seqlens, cu_ver, used)
+        else:
+            onehot = pack.table_onehot(combined_indices)
+            cos, sin = pack.rope_tables(cos_sin_cache, self.head_dim)
+            # [0, used, total]: rows from used on are trailing padding.
+            used = cu_seqlens[1:2].to(torch.int32)
         return onehot, cos, sin, tables, used
 
     def structure(self, cu_seqlens_host, rows: int) -> int:

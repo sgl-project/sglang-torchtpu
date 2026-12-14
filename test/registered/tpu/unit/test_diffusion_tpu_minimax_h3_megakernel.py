@@ -3137,6 +3137,113 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
         self.assertEqual(exported.in_avals[5].shape, (1,))
 
 
+class TestFusedAdalnAndOperandReuse(CustomTestCase):
+    def test_fuse_adaln_projs_matches_unfused_and_preserves_modules(self):
+        _init_parallel()
+        torch.manual_seed(0)
+        arch = _arch()
+        for layers in (2, 7):
+            blocks = _blocks(arch, layers)
+            projs = torch.nn.ModuleList([b.adaln_proj for b in blocks])
+            orig_ids = [id(p) for p in projs]
+            orig_numels = [p.linear.weight.numel() for p in projs]
+            for timesteps in (1, 2, 5):
+                adaln_in = torch.randn(
+                    timesteps, arch.time_embed_dim, dtype=torch.bfloat16
+                )
+                with torch.no_grad():
+                    want = pack.adaln_tables(list(projs), adaln_in)
+                    fused = pack.fuse_adaln_projs(projs)
+                    self.assertIsNotNone(fused)
+                    got = pack.adaln_tables(projs, adaln_in)
+                self.assertEqual(got.shape, want.shape)
+                self.assertEqual(got.dtype, want.dtype)
+                torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+            self.assertEqual([id(p) for p in projs], orig_ids)
+            self.assertEqual([p.linear.weight.numel() for p in projs], orig_numels)
+            # Idempotent and shares one backing storage across local weights.
+            self.assertIs(pack.fuse_adaln_projs(projs), fused)
+            self.assertEqual(
+                len({p.linear.weight.untyped_storage().data_ptr() for p in projs}), 1
+            )
+        # Single projection is left unfused.
+        single = torch.nn.ModuleList([_blocks(arch, 1)[0].adaln_proj])
+        self.assertIsNone(pack.fuse_adaln_projs(single))
+
+    def test_operands_reuses_within_request_including_inference_mode(self):
+        _init_parallel()
+        arch = _arch()
+        blocks = _blocks(arch, 2)
+        request = _request(arch, 128, 77)
+        stack = hook.H3MegakernelStack(
+            _bare_model(),
+            [b.adaln_proj for b in blocks],
+            {name: torch.zeros(1) for name in layout.WEIGHT_ORDER},
+            None,
+            _kernel_config(arch, 2),
+            devices=1,
+            options=hook.Options(),
+        )
+        with torch.inference_mode():
+            inf_combined = request["combined"].clone()
+            inf_rope = request["cos_sin_cache"].clone()
+            inf_cu = request["cu_seqlens"].clone()
+            inf_adaln = request["adaln_input"].clone()
+            self.assertTrue(inf_rope.is_inference())
+            stack.begin_request("req-1")
+            try:
+                oh1, c1, s1, _, u1 = stack.operands(
+                    inf_adaln, inf_combined, inf_rope, inf_cu
+                )
+                self.assertEqual(stack._operand_reuse_hits, 0)
+                oh2, c2, s2, _, u2 = stack.operands(
+                    inf_adaln, inf_combined, inf_rope, inf_cu
+                )
+                self.assertIs(oh1, oh2)
+                self.assertIs(c1, c2)
+                self.assertIs(s1, s2)
+                self.assertIs(u1, u2)
+                self.assertEqual(stack._operand_reuse_hits, 3)
+            finally:
+                stack.end_request()
+            # Cleared on end_request: no cross-request reuse.
+            self.assertIsNone(stack._cached_onehot)
+            self.assertIsNone(stack._cached_rope)
+            self.assertIsNone(stack._cached_used)
+            stack.begin_request("req-2")
+            try:
+                oh3, _, _, _, _ = stack.operands(
+                    inf_adaln, inf_combined, inf_rope, inf_cu
+                )
+                self.assertIsNot(oh1, oh3)
+                self.assertEqual(stack._operand_reuse_hits, 0)
+            finally:
+                stack.end_request()
+
+        # In-place mutation of a normal (non-inference) tensor invalidates reuse.
+        mut_combined = request["combined"].clone()
+        stack.begin_request("req-3")
+        try:
+            with torch.no_grad():
+                oh_a, *_ = stack.operands(
+                    request["adaln_input"],
+                    mut_combined,
+                    request["cos_sin_cache"],
+                    request["cu_seqlens"],
+                )
+                mut_combined[0] = (mut_combined[0] + 1) % 3
+                oh_b, *_ = stack.operands(
+                    request["adaln_input"],
+                    mut_combined,
+                    request["cos_sin_cache"],
+                    request["cu_seqlens"],
+                )
+            self.assertIsNot(oh_a, oh_b)
+            self.assertFalse(torch.equal(oh_a[0], oh_b[0]))
+        finally:
+            stack.end_request()
+
+
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--small-errors"]:
         bugs = [bug for bug in sys.argv[4].split(",") if bug]

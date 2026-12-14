@@ -24,14 +24,14 @@ nnodes=1
 node_args=()
 case "${NUM_GPUS}" in
   2) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=19200
-       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=0+block_q=3840+epilogue_rows=160
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=key_tile=4096+block_q=3840+block_kv_compute=1024+block_kv_compute_online=512+epilogue_rows=160+qkv_rows=480+mlp_rows=480
        SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
        SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
-  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+split_q_tiles=1+epilogue_rows=160
+  4) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=3840+key_tile=4096+block_kv_compute=1024+block_kv_compute_online=512+split_q_tiles=1+epilogue_rows=160+qkv_rows=480+mlp_rows=480
        SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1
        SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH=4) ;;
   8) layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=1792,2048,2304,2560,3072,3584,3840,4352,4864
-       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=4864+block_kv_compute=1024+block_kv_compute_online=512
+       SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=block_q=4864+key_tile=4608+block_kv_compute=512+block_kv_compute_online=512
        SGLANG_TPU_OPT_H3_MEGAKERNEL_SUM_VOUCH=1) ;;
   16)
     layout=(SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=2432 SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV=1)
@@ -44,18 +44,26 @@ esac
 # - STATIC_STRUCTURE: the kernel's loops shaped from each request's live length, with the levers that keep the bits;
 # - VOUCH: from a request's second step, heads whose previous-step q/k peaks bound their scores also run at a fixed
 #   max; each step checks its own peaks on the device and recomputes with the proven layers if a head is out;
-# - TEXT_WARMUP_LENGTHS: startup compiles every prompt length of 1-128 tokens at the 1344x768, 5 s canvas;
-#   SHARD_EMBEDDING: each rank then embeds only its own rows;
+# - TEXT_WARMUP_LENGTHS: with padded text-path bucketing (patches.py), startup compiles one prompt per
+#   text-encoder bucket (128, 256, 512), the 512-row token-refiner bucket, and every 128-row static_structure
+#   bin for 1-434 tokens at the 1344x768, 5 s canvas (including singleton bins 50 at 2/4 TCs and 178 at 8 TCs);
+#   each rank embeds only its own fixed-shape row shard (patches._embed_static_shard);
 # - the video VAE's TPU decode (multimodal_gen/minimax_h3/vae_opt.py): x_embedder and proj_out in fp32, each ViT
 #   block as five Pallas calls, each block torch.compiled;
 # - TORCH_TPU_DEVICES_PER_HOST: the TensorCores each host runs ranks on;
 # - IMAGEIO_FFMPEG_NO_PREVENT_SIGINT: imageio spawns ffmpeg without forking the multi-GB worker.
 for knob in SGLANG_TPU_ENABLE_H3_MEGAKERNEL=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE=1 \
-    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1 "${layout[@]}" SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS=1-128 \
-    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING=1 SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=1 \
+    SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH=1 "${layout[@]}" \
+    SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS=49,50,128,178,256,384 \
+    SGLANG_TPU_ENABLE_H3_VAE_FP32_PROJECTIONS=1 \
     SGLANG_TPU_OPT_H3_VAE_FUSED_LINEARS=1 SGLANG_TPU_ENABLE_H3_VAE_BLOCK_COMPILE=1 \
     TORCH_TPU_DEVICES_PER_HOST=$((NUM_GPUS / nnodes)) IMAGEIO_FFMPEG_NO_PREVENT_SIGINT=1; do
   [[ -v "${knob%%=*}" ]] || export "${knob}"
 done
+# Enable per-entry MRB ready-cadence latency arcs and disable HLO call
+# deduplication on the 2-, 4-, and 8-core layouts (pure scheduling and
+# overlay-size accuracy, zero math change; single line so recipe parsers
+# can eval it).
+case "${NUM_GPUS:-}" in 2|4|8) export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }--xla_tpu_mrb_entry_ready_cadence_latency=true --xla_tpu_enable_deduplicated_calls=false" ;; esac
 # torch.compile off (after launch.sh's --enable-torch-compile): the kernel replaces the blocks it compiles.
 exec bash "$(dirname "$0")/launch.sh" --enable-torch-compile false ${node_args[@]+"${node_args[@]}"} "$@"

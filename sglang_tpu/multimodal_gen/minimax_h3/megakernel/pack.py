@@ -202,6 +202,64 @@ def pack_blocks(
     return packed
 
 
+@torch.no_grad()
+def fuse_adaln_projs(
+    adaln_projs: nn.ModuleList,
+) -> tuple[torch.Tensor, torch.Tensor, tuple[int, int, int]] | None:
+    """Pack a rank's local ``adaln_proj`` linears into one contiguous weight and
+    bias along the output dimension, so :func:`adaln_tables` executes one
+    ``F.linear`` instead of ``len(adaln_projs)`` separate dispatches.
+
+    Each ``proj.linear.weight`` and ``bias`` is rebound to a slice view of the
+    packed buffer so module identities, parameter counts, and ``state_dict``
+    keys stay unchanged without keeping duplicate storage. Returns the packed
+    tuple (also attached to ``adaln_projs._fused_adaln``), or ``None`` when
+    fewer than two projections are given or their layouts differ.
+    """
+    existing = getattr(adaln_projs, "_fused_adaln", None)
+    if existing is not None:
+        return existing
+    if not isinstance(adaln_projs, nn.ModuleList) or len(adaln_projs) < 2:
+        return None
+    first = adaln_projs[0]
+    first_lin = getattr(first, "linear", None)
+    if first_lin is None or first_lin.bias is None:
+        return None
+    w0, b0 = first_lin.weight, first_lin.bias
+    if w0.ndim != 2 or w0.dtype != torch.bfloat16 or b0.dtype != w0.dtype:
+        return None
+    table_shape = (first.expand_ratio, first.modality_num, first.hidden_size)
+    out_f, in_f = int(w0.shape[0]), int(w0.shape[1])
+    if out_f != table_shape[0] * table_shape[1] * table_shape[2]:
+        return None
+    for proj in adaln_projs:
+        lin = getattr(proj, "linear", None)
+        if (
+            lin is None
+            or lin.bias is None
+            or tuple(lin.weight.shape) != (out_f, in_f)
+            or tuple(lin.bias.shape) != (out_f,)
+            or lin.weight.dtype != w0.dtype
+            or lin.bias.dtype != b0.dtype
+            or lin.weight.device != w0.device
+            or (proj.expand_ratio, proj.modality_num, proj.hidden_size) != table_shape
+        ):
+            return None
+    layers = len(adaln_projs)
+    fused_w = torch.empty((layers * out_f, in_f), dtype=w0.dtype, device=w0.device)
+    fused_b = torch.empty((layers * out_f,), dtype=b0.dtype, device=b0.device)
+    for index, proj in enumerate(adaln_projs):
+        sl = slice(index * out_f, (index + 1) * out_f)
+        fused_w[sl].copy_(proj.linear.weight.detach())
+        fused_b[sl].copy_(proj.linear.bias.detach())
+        _sync(w0.device)
+        proj.linear.weight.data = fused_w[sl]
+        proj.linear.bias.data = fused_b[sl]
+    fused = (fused_w, fused_b, table_shape)
+    adaln_projs.__dict__["_fused_adaln"] = fused
+    return fused
+
+
 def adaln_tables(adaln_projs, adaln_input: torch.Tensor) -> torch.Tensor:
     """``[L, 6, R, H]`` bf16: table ``k`` row ``3 m + modality`` of each block.
 
@@ -211,9 +269,22 @@ def adaln_tables(adaln_projs, adaln_input: torch.Tensor) -> torch.Tensor:
     of 16. Each call runs every block's projection on this forward's
     ``adaln_input``: nothing carries over between steps or requests.
     """
-    tables = torch.stack([torch.stack(proj(adaln_input)) for proj in adaln_projs]).to(
-        torch.bfloat16
-    )
+    fused = getattr(adaln_projs, "_fused_adaln", None)
+    if fused is not None:
+        fused_w, fused_b, (expand, modalities, hidden) = fused
+        m = int(adaln_input.shape[0])
+        layers = len(adaln_projs)
+        out = nn.functional.linear(adaln_input, fused_w, fused_b)
+        tables = (
+            out.view(m, layers, modalities, expand, hidden)
+            .permute(1, 3, 0, 2, 4)
+            .reshape(layers, expand, m * modalities, hidden)
+            .to(torch.bfloat16)
+        )
+    else:
+        tables = torch.stack(
+            [torch.stack(proj(adaln_input)) for proj in adaln_projs]
+        ).to(torch.bfloat16)
     rows = tables.shape[2]
     pad = -rows % TABLE_ROW_TILE
     if rows + pad > TABLE_LANES:
