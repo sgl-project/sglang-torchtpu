@@ -528,7 +528,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
         from sglang.srt.utils import (
             is_blackwell,
             is_npu,
-            is_tpu,
         )
 
         if not is_npu():
@@ -585,22 +584,10 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                 ), (
                     "ascend backend is the only supported backend on NPU for hybrid GDN models, use --attention-backend ascend to specify the backend."
                 )
-            if is_tpu():
-                from sglang_tpu.attention_gdn_pallas import (
-                    TpuGDNAttnBackend,
-                )
-
-                logger.info(
-                    "Using TPU Pallas GDN linear-attention backend for hybrid GDN models."
-                )
-                linear_attn_backend = TpuGDNAttnBackend(runner)
-            else:
-                logger.info(
-                    "Using hybrid linear attention backend for hybrid GDN models."
-                )
-                linear_attn_backend = _create_linear_attention_backend(
-                    runner, GDNAttnBackend
-                )
+            logger.info("Using hybrid linear attention backend for hybrid GDN models.")
+            linear_attn_backend = _create_linear_attention_backend(
+                runner, GDNAttnBackend
+            )
             from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
 
             if is_qwen_qsa(runner.model_config.hf_config):
@@ -666,13 +653,6 @@ def attn_backend_wrapper(runner: "ModelRunner", full_attn_backend: "AttentionBac
                     runner, AscendKDAAttnBackend
                 )
                 hybrid_backend_cls = AscendKDAHybridLinearAttnBackend
-            elif is_tpu():
-                from sglang_tpu.attention_kda_pallas import (
-                    TpuKDAAttnBackend,
-                )
-
-                logger.info("Using TPU KDA linear-attention backend.")
-                linear_attn_backend = TpuKDAAttnBackend(runner)
             else:
                 linear_attn_backend = _create_linear_attention_backend(
                     runner, KDAAttnBackend
