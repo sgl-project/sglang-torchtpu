@@ -4760,11 +4760,13 @@ def resolve_step_c_rpa_plan(
             and cfg_rpa.num_slots >= 3
             and not (raw_toks & {"batch8", "b8", "s4"})
         )
-        # Wave-93 (dec-rpa-w93): on K>2 (not k2_fused) TP=16 BD4 B=256 SWA (pps>5),
-        # g=8 s=3 cuts -108.5 KB IMEM and wins -201/-279/-175 us across SH 64K/128K/256K
-        # (11..13/13, 0-ULP), preserving 1K (pps<=5), B!=256, k2_fused=True, TP=8, and explicit opt-outs.
+        # Wave-93/128: on K>2 (not k2_fused) TP=16 BD4 B=256 SWA (pps>5), w128 promotes
+        # g=8 s=3 -> g=8 s=4 (same 0 extra VMEM inside FUL bkv, -0.056..-0.073ms / -0.20..-0.26%
+        # across SH128/BF128/SH64 256K 11..13/13 at 0-ULP; paired w/ PK2 single-rsqrt -0.5KB IMEM),
+        # preserving 1K (pps<=5), B!=256, k2_fused=True, TP=8, and explicit opt-outs.
         bd4_kn_b256_swa_s3 = (
-            (not k2_fused)
+            (not bool(getattr(_rpa_mod, "_ENABLE_W128_PK2_RSQRT_B256_S4", False)))
+            and (not k2_fused)
             and kv_pack_bd4
             and int(world_size or 0) == 16
             and eff_b == 256

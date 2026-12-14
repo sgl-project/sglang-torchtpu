@@ -62,7 +62,7 @@ class TestMuseW9DecRpaW127(unittest.TestCase):
             )
         self.assertEqual((c_off.swabatch_group_size, c_off.num_slots, spg_off), (4, 3, 20))
 
-        # Guards: nobatch8 opt-out, B=256 K>2 (g=8, s=3), TP=8 B=128 (g=4, s=4) preserved.
+        # Guards: nobatch8 opt-out, B=256 K>2 (w128: g=8, s=4), TP=8 B=128 (g=4, s=4) preserved.
         c_nb8, _, spg_nb8, _, _ = mk_b2.resolve_step_c_rpa_plan(
             f"{rm16},nobatch8",
             sliding_window=2047,
@@ -96,7 +96,7 @@ class TestMuseW9DecRpaW127(unittest.TestCase):
             k2_fused=False,
             pg_in_hbm=True,
         )
-        self.assertEqual((c_b256.swabatch_group_size, c_b256.num_slots, spg_b256), (8, 3, 40))
+        self.assertEqual((c_b256.swabatch_group_size, c_b256.num_slots, spg_b256), (8, 4, 40))
 
     def test_w127_interpret_race_and_0ulp_parity(self):
         """Race-detected Interpret parity across in_kernel_pack2 tile_r=64 and TP=16 B=128 SWA g=8 s=4."""
