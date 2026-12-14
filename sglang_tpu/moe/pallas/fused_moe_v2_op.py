@@ -311,9 +311,7 @@ def _op_name(
 
 @functools.cache
 def _get_mesh(ep: int, axis_name: str = DEFAULT_MESH_AXIS):
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
-    return get_pallas_mesh((axis_name,), (ep,))
+    return torch.tpu.pallas.get_pallas_mesh((axis_name,), (ep,))
 
 
 def _export_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):
