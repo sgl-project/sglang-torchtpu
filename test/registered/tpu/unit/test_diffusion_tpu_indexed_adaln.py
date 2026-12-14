@@ -421,14 +421,20 @@ class TestIndexedAdalnTpu(unittest.TestCase):
             torch._dynamo.reset()
             with (
                 self.subTest(fused_rmsnorm=fused_rmsnorm),
-                tpu_envs.SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM.override(fused_rmsnorm),
+                tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.override(True),
                 _installed(),
                 torch.no_grad(),
             ):
 
-                def step(inp, oth):
+                def step(inp, oth, _fused=fused_rmsnorm):
                     h = dit._modulate_rmsnorm_scale_shift(
-                        inp, norm, shift, scale, indices, dtype=torch.bfloat16
+                        inp,
+                        norm,
+                        shift,
+                        scale,
+                        indices,
+                        dtype=torch.bfloat16,
+                        fused=_fused,
                     )
                     return dit._modulate_gate(
                         inp, gate, h + oth, indices, dtype=torch.bfloat16
@@ -442,7 +448,7 @@ class TestIndexedAdalnTpu(unittest.TestCase):
                     f"compiled != eager (fused_rmsnorm={fused_rmsnorm})",
                 )
 
-    def test_dispatch_b1_and_b2_toggle(self):
+    def test_dispatch_kill_switch_and_fused_gate(self):
         x, other, shift, scale, gate, indices, norm = _make_inputs(
             37, 256, 6, torch.bfloat16, "tpu"
         )
@@ -451,7 +457,38 @@ class TestIndexedAdalnTpu(unittest.TestCase):
         orig_gt = Mock(return_value=sentinel)
         orig_rn = Mock(return_value=sentinel)
         with _installed(orig_ss, orig_gt, orig_rn) as (ss, gt, rn):
-            with tpu_envs.SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM.override(False):
+            with tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.override(False):
+                self.assertIs(
+                    ss(x, shift, scale, indices, dtype=torch.bfloat16), sentinel
+                )
+                self.assertIs(
+                    gt(x, gate, other, indices, dtype=torch.bfloat16), sentinel
+                )
+                self.assertIs(
+                    rn(
+                        x,
+                        norm,
+                        shift,
+                        scale,
+                        indices,
+                        dtype=torch.bfloat16,
+                        fused=False,
+                    ),
+                    sentinel,
+                )
+                self.assertIs(
+                    rn(
+                        x,
+                        norm,
+                        shift,
+                        scale,
+                        indices,
+                        dtype=torch.bfloat16,
+                        fused=True,
+                    ),
+                    sentinel,
+                )
+            with tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.override(True):
                 self.assertIsNot(
                     ss(x, shift, scale, indices, dtype=torch.bfloat16), sentinel
                 )
@@ -459,12 +496,27 @@ class TestIndexedAdalnTpu(unittest.TestCase):
                     gt(x, gate, other, indices, dtype=torch.bfloat16), sentinel
                 )
                 self.assertIs(
-                    rn(x, norm, shift, scale, indices, dtype=torch.bfloat16),
+                    rn(
+                        x,
+                        norm,
+                        shift,
+                        scale,
+                        indices,
+                        dtype=torch.bfloat16,
+                        fused=False,
+                    ),
                     sentinel,
                 )
-            with tpu_envs.SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM.override(True):
                 self.assertIsNot(
-                    rn(x, norm, shift, scale, indices, dtype=torch.bfloat16),
+                    rn(
+                        x,
+                        norm,
+                        shift,
+                        scale,
+                        indices,
+                        dtype=torch.bfloat16,
+                        fused=True,
+                    ),
                     sentinel,
                 )
 
