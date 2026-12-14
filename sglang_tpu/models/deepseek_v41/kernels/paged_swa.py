@@ -194,6 +194,15 @@ _SC_PACK_LOGGED: set = set()
 # records. An extend publish (thousands of consecutive tokens) activates every
 # block and is unmeasured, so it keeps the TensorCore pack.
 SC_PACK_MAX_ROWS = 128
+# SGLANG_TPU_DSV41_SWA_SC_PACK_EXTEND: extend-sized planned publishes up to this many
+# rows take the SC pack too, in the rolled body at any grid (bitwise).
+SC_PACK_EXTEND_MAX_ROWS = 4096
+
+
+def _sc_pack_extend() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK_EXTEND.get())
 
 
 def _sc_pack(tokens: int) -> bool:
@@ -201,6 +210,8 @@ def _sc_pack(tokens: int) -> bool:
     rows only); logs once per rows."""
     from sglang_tpu.envs import envs as tpu_envs
 
+    limit = SC_PACK_EXTEND_MAX_ROWS if _sc_pack_extend() else SC_PACK_MAX_ROWS
+    used = bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get()) and tokens <= limit
     if (tokens, used) not in _SC_PACK_LOGGED:
         _SC_PACK_LOGGED.add((tokens, used))
         import logging
@@ -275,6 +286,11 @@ def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
     owner = jax.new_ref(bank)
     # One writer block per subcore (grid 1), the only shape the SC pack serves
     # (<= SC_PACK_MAX_ROWS records); a multi-step pipeline keeps the unrolled body.
+    # SGLANG_TPU_DSV41_SWA_SC_PACK_EXTEND lifts the grid-1 condition: the rolled body
+    # serves every block of a multi-step pipeline (bitwise).
+    rolled = (
+        destinations.shape[0] == lanes * cores or _sc_pack_extend()
+    ) and _sc_pack_rolled(destinations.shape[0])
 
     def kernel(dst_ref, mask_ref, low_ref, high_ref, wide_ref, owner_ref, *scratch):
         old_ref, low_buf, high_buf, sem = scratch

@@ -630,6 +630,10 @@ class TpuEnvs:
     # and launches faster. Same rows written (bitwise): the
     # plan gives every pair row to one slot, so the per-lane write order can't matter.
     SGLANG_TPU_DSV41_SWA_SC_PACK_ROLLED = EnvBool(False)
+    # With SWA_SC_PACK + SWA_SC_PACK_ROLLED: extend-sized planned SWA publishes (up to
+    # 4096 rows) also pack on the SparseCore, in the rolled body at any pipeline grid,
+    # instead of the TensorCore gather / pack. Same words in the same rows.
+    SGLANG_TPU_DSV41_SWA_SC_PACK_EXTEND = EnvBool(False)
     # The DSpark draft-KV write (write_target_hidden_kv) plans its SWA publish once
     # for all draft stages and publishes each stage through the planned path, so
     # the SparseCore packs its rows as in the forwards (same words in the same
