@@ -26,6 +26,46 @@ def _measured_tokens(tokens: int) -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_B24_FUSED_PATHS.get())
 
 
+def one_bank_admitted() -> bool:
+    """SGLANG_TPU_DSV41_FP8_SORTED_ONEBANK: the served one-bank index cache
+    (ops/indexer.py) may take the fused write; else only two banks."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_FP8_SORTED_ONEBANK.get())
+
+
+def sorted_fp8_rows_admitted(rows: int, page_size: int) -> bool:
+    """The backend, row-count and page clauses of supports_sorted_fp8."""
+    return (
+        jax.default_backend() == "tpu"
+        and _measured_tokens(rows)
+        # 128-record pages (block-outer layouts at --block-size 256) make each
+        # page one owner row wide; the write is bitwise the native writer's.
+        and page_size in (128, 256)
+    )
+
+
+def _shape_admitted(banks, records, keys, page_size: int) -> bool:
+    return (
+        len(keys.shape) == 2
+        and sorted_fp8_rows_admitted(keys.shape[0], page_size)
+        and keys.shape[1] == 128
+        and keys.dtype == jnp.bfloat16
+        and tuple(records.shape) == (keys.shape[0],)
+        and records.dtype == jnp.int32
+        and all(
+            len(bank.shape) == 2 and bank.shape[1] == 128 and bank.dtype == jnp.int32
+            for bank in banks
+        )
+    )
+
+
+def sorted_fp8_write_admitted(banks, records, keys, page_size: int) -> bool:
+    """Every clause write_fp8_records checks before it takes the fused write."""
+    one_bank = len(banks) == 1 and one_bank_admitted()
+    return _shape_admitted(banks, records, keys, page_size) and (
+        one_bank or len(banks) == 2
+    )
 
 
 def supports_sorted_fp8(

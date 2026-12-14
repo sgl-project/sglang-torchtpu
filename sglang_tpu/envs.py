@@ -724,6 +724,10 @@ class TpuEnvs:
     # indexer's fused sorted FP8 K write and (144 tokens, 24 requests) for the fused
     # CSA2 main-record resolution. Bitwise equal to the native paths there.
     SGLANG_TPU_DSV41_B24_FUSED_PATHS = EnvBool(False)
+    # DeepSeek-V4.1: the indexer's fused sorted FP8 K write also admits the served
+    # one-bank index cache (ops/indexer.py), else only two banks. Bitwise equal to
+    # the native writer (test_dsv41_b24_fused_paths).
+    SGLANG_TPU_DSV41_FP8_SORTED_ONEBANK = EnvBool(False)
     # DeepSeek-V4.1: also admit the c256 144-row (bs 24) decode bucket to the fused
     # SWA sort + pack (decode_preparation.swa_pack), which otherwise runs the native
     # prepare per layer. Bitwise equal to it (test_dsv41_swa_pack_144).
