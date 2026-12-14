@@ -177,6 +177,27 @@ def selected_expert_format() -> str:
     return value
 
 
+def draft_expert_format() -> str:
+    """``SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT``, validated: "" (follow
+    EXPERT_FORMAT), "k512" or "k32z"."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    value = str(tpu_envs.SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT.get() or "")
+    value = value.strip().lower()
+    if value not in ("",) + EXPERT_FORMATS:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT must be empty or one of "
+            f"{EXPERT_FORMATS}, got {value!r}"
+        )
+    return value
+
+
+def draft_k32z_only() -> bool:
+    """``SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT=k32z`` with a K512 target: only the
+    draft's fused-EP experts take K32Z. "" (default) follows EXPERT_FORMAT."""
+    return draft_expert_format() == K32Z and selected_expert_format() != K32Z
+
+
 def check_expert_format_env() -> None:
     """Startup check: K32Z exists only as the fused EP kernel's format, and its
     conversion runs in the fused EP preparation."""
@@ -196,14 +217,40 @@ def check_expert_format_env() -> None:
             "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT=k512 with "
             "SGLANG_TPU_DSV41_EXPERT_FORMAT=k32z is not supported."
         )
+    if draft_expert_format() == K32Z and not (
+        tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get()
+        and tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get()
+    ):
+        # Without the draft's fused EP its MoE keeps gmm_v2, whose experts take
+        # K512 whatever this asks for: refuse rather than ignore it.
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT=k32z needs "
+            "SGLANG_TPU_DSV41_FUSED_EP=1 and SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1."
+        )
+    if draft_k32z_only():
+        from sglang_tpu.models.deepseek_v41 import local_expert_moe
+
+        if (
+            not (
+                tpu_envs.SGLANG_TPU_DSV41_FUSED_EP.get()
+                and tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get()
+            )
+            or local_expert_moe.is_enabled()
+        ):
+            raise ValueError(
+                "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT=k32z needs "
+                "SGLANG_TPU_DSV41_FUSED_EP=1 and SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1, "
+                "without the local expert loop."
+            )
 
 
 def defer_to_fused_ep(layer: torch.nn.Module) -> bool:
-    """Called where the gmm preparation would run. With K32Z selected, leave the
-    checkpoint experts in place and mark the layer: the fused EP preparation
-    converts it to K32Z, or to the gmm layout where the layer keeps gmm_v2
-    (hash-routed, NextN). Returns whether the gmm preparation is deferred."""
-    if selected_expert_format() != K32Z:
+    """Called where the gmm preparation would run. With K32Z selected (for the
+    model or only the draft), leave the checkpoint experts in place and mark the
+    layer: the fused EP preparation converts it to K32Z, or to the gmm layout
+    where the layer keeps gmm_v2 (hash-routed, NextN, or a K512 target under a
+    draft-only K32Z). Returns whether the gmm preparation is deferred."""
+    if selected_expert_format() != K32Z and not draft_k32z_only():
         return False
     check_expert_format_env()
     setattr(layer, PENDING_ATTR, True)

@@ -1236,6 +1236,9 @@ def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
     # draft switch off) never reads the process-wide requirements, which its
     # scope may not meet.
     dspark_draft = _is_dspark_draft_model(model)
+    if not dspark_draft and k32z.draft_k32z_only():
+        # Draft-only K32Z: the target's deferred experts take their K512 layout.
+        k32z.finish_deferred_as_k512(model)
     eligible = []
     for m in layers:
         reason = layer_skip_reason(m, dspark_draft=dspark_draft)

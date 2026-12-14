@@ -1951,6 +1951,10 @@ class TpuEnvs:
     # the fused EP preparation. k32z needs SGLANG_TPU_DSV41_FUSED_EP=1 (checked
     # at startup); layers that keep gmm_v2 (hash-routed, NextN) still get k512.
     SGLANG_TPU_DSV41_EXPERT_FORMAT = EnvStr("k512")
+    # The DSpark draft's expert format: "" follows EXPERT_FORMAT; "k32z" converts the
+    # draft's fused-EP experts to K32Z while the target keeps EXPERT_FORMAT. Needs
+    # SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 (checked at startup).
+    SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT = EnvStr("")
     # DeepSeek-V4.1 fused EP token dispatch: "all_gather" (default), "push"
     # (fused_moe_v2's push dispatch, fused_ep.tuned_push_options) or "auto",
     # which pushes a compiled token bucket of at most fused_ep.PUSH_MAX_ROWS

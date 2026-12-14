@@ -2018,6 +2018,72 @@ def test_draft_switch_prepares_draft_stages_with_their_own_config(monkeypatch, c
     op_mod.check_draft_fused_ep_engaged(_dspark_model(stages))
 
 
+def test_draft_expert_format_default_follows_the_target(monkeypatch):
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+    monkeypatch.delenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", raising=False)
+    monkeypatch.delenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", raising=False)
+    layer = torch.nn.Module()
+    assert not k32z.draft_k32z_only()
+    assert not k32z.defer_to_fused_ep(layer)
+    assert not k32z.is_deferred(layer)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "bogus")
+    with pytest.raises(ValueError, match="DRAFT_EXPERT_FORMAT"):
+        k32z.draft_k32z_only()
+
+
+def test_draft_k32z_only_needs_the_draft_switch(monkeypatch):
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k32z")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP", "1")
+    monkeypatch.delenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", raising=False)
+    assert k32z.draft_k32z_only()
+    with pytest.raises(ValueError, match="DRAFT_FUSED_EP"):
+        k32z.check_expert_format_env()
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP", "1")
+    layer = torch.nn.Module()
+    assert k32z.defer_to_fused_ep(layer) and k32z.is_deferred(layer)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", "k32z")
+    assert not k32z.draft_k32z_only()  # the whole model is K32Z already
+
+
+def test_draft_k32z_only_keeps_the_target_k512(monkeypatch):
+    """Draft-only K32Z: the target's deferred experts take the K512 layout before
+    its preparation; the draft's stay deferred into theirs (the K32Z operands)."""
+    import sglang_tpu.dsv4_mxfp4_moe as mxfp4_moe
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+    _prepare_env(monkeypatch)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k32z")
+    k512 = []
+    monkeypatch.setattr(
+        mxfp4_moe, "prepare_tpu_dsv4_mxfp4_moe_weights", lambda m: k512.append(m)
+    )
+    seen = []
+    monkeypatch.setattr(
+        op_mod,
+        "prepare_moe_layer_for_fused_ep",
+        lambda m, **kw: seen.append((m, k32z.is_deferred(m.experts))) or False,
+    )
+    gate, shared = _parts(torch.bfloat16)
+    gmm = _gmm_prepared(E, H, I)
+    target = _moe(gmm, gate, shared, count=2, layer_id=0)
+    stages = [_draft_stage(gmm, gate, shared, layer_id=i) for i in range(2)]
+    for m in [target, *stages]:
+        assert k32z.defer_to_fused_ep(m.experts)
+    op_mod.prepare_model_for_dsv41_fused_ep(target)
+    assert seen == [(target, False)] and k512 == [target.experts]
+    op_mod.prepare_model_for_dsv41_fused_ep(_dspark_model(stages))
+    assert seen[1:] == [(stage, True) for stage in stages]
+
+
+    # A draft K32Z request without the draft switch is refused whatever the
+    # target's format (with a K32Z target it would otherwise be ignored).
+    for target in ("k32z", "k512"):
+        monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", target)
+        with pytest.raises(ValueError, match="DRAFT_FUSED_EP"):
+            k32z.check_expert_format_env()
     # An explicit K512 draft under a K32Z target has no path: refused too.
     monkeypatch.setenv("SGLANG_TPU_DSV41_EXPERT_FORMAT", "k32z")
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", "k512")
