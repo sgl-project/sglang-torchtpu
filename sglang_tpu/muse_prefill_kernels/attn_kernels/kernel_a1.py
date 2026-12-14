@@ -3538,7 +3538,7 @@ def pallas_a1_chunk_1way(
                 )
                 and tm_eff < 192
                 and h_sub % 192 != 0
-                and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+                and (h_sub in (288, 704) or (h_sub >= 1088 and h_sub % 128 == 64))
             )
             or (
                 q_gate_only
@@ -3549,8 +3549,7 @@ def pallas_a1_chunk_1way(
                         and mode == "all"
                         and row_off == 0
                         and h_sub == t_shard
-                        and h_sub >= 1216
-                        and h_sub % 256 == 192
+                        and (h_sub == 288 or (h_sub >= 1216 and h_sub % 256 == 192))
                     )
                     or (
                         ag_spec is None
@@ -3575,13 +3574,9 @@ def pallas_a1_chunk_1way(
         )
     ):
         c_pad = (
-            ((h_sub + 255) // 256) * 256
-            if ag_spec is not None
-            else (
-                (384 if h_sub == 288 else ((h_sub + 255) // 256) * 256)
-                if q_gate_only
-                else _next_chunk_pad(h_sub, (512, 384, 320, 256))
-            )
+            (384 if h_sub == 288 else ((h_sub + 255) // 256) * 256)
+            if (ag_spec is not None or q_gate_only)
+            else (384 if h_sub == 288 else _next_chunk_pad(h_sub, (512, 384, 320, 256)))
         )
         pad_rows = c_pad - h_sub
         cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
@@ -4456,10 +4451,10 @@ def pallas_a1_qg_1way_fkv(
         and n_dim <= 2048
         and tm >= 128
         and tm_eff < 192
-        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+        and (h_sub in (288, 448, 704) or (h_sub >= 1088 and h_sub % 128 == 64))
     ):
         _qgf_divs = (512, 384, 320, 256)
-        c_pad = _next_chunk_pad(h_sub, _qgf_divs)
+        c_pad = 384 if h_sub == 288 else _next_chunk_pad(h_sub, _qgf_divs)
         pad_rows = c_pad - h_sub
         cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
         sin_c = sin_3d if cos_is_chunk else sin_3d[:, row_off : row_off + h_sub, :]
@@ -5963,10 +5958,10 @@ def pallas_a1_qg_1way_fkv_zc(
         and row_off == 0
         and h_sub == t_shard
         and tm_eff < 192
-        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+        and (h_sub in (288, 704) or (h_sub >= 1088 and h_sub % 128 == 64))
     ):
         _qg1_divs = (896, 768, 640, 512, 448, 384, 320, 256)
-        c_pad = _next_chunk_pad(h_sub, _qg1_divs)
+        c_pad = 384 if h_sub == 288 else _next_chunk_pad(h_sub, _qg1_divs)
         pad_rows = c_pad - h_sub
         ag_pad = jnp.pad(
             ag_2d.reshape(tp_deg, h_sub, in_cols), ((0, 0), (0, pad_rows), (0, 0))
