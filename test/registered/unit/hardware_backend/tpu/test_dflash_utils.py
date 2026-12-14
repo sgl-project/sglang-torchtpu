@@ -4,6 +4,8 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
+import inspect
+import pkgutil
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -552,3 +554,82 @@ def test_sharded_draft_argmax_outside_pallas_sizes_takes_the_global_best():
             lm_head=lm_head, hidden_states=hidden, block_size=3
         )
     assert tokens.tolist() == [[1, 7]]
+
+
+def test_draft_tokens_hook_follows_dflash_draft_forward():
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.hooks import HOOKS
+    from sglang_tpu.hooks.dflash_draft_tokens import attach_draft_tokens
+
+    target = "sglang.srt.models.dflash.DFlashDraftModel.forward"
+    assert [(t, k) for t, h, k in HOOKS if h is attach_draft_tokens] == [
+        (target, HookType.AFTER)
+    ]
+    # attach_draft_tokens binds input_ids from the forward's arguments.
+    forward = pkgutil.resolve_name(target)
+    assert list(inspect.signature(forward).parameters)[:2] == ["self", "input_ids"]
+
+
+@pytest.mark.parametrize("experimental", [False, True])
+def test_draft_sampler_follows_the_model_class(experimental):
+    from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
+    from sglang.srt.models.dspark import DSparkDraftModel
+    from sglang_tpu.hooks import dflash_draft_tokens
+
+    hidden, input_ids = torch.zeros(2, 4), torch.zeros(2, dtype=torch.long)
+    expected = {
+        DFlashDraftModel: "greedy",
+        DFlash2DraftModel: "dflash2" if experimental else "greedy",
+        DSparkDraftModel: "dspark" if experimental else "greedy",
+    }
+    with (
+        patch(
+            "sglang_tpu.experimental.experimental_spec_enabled",
+            return_value=experimental,
+        ),
+        patch.object(
+            dflash_draft_tokens,
+            "sample_greedy_draft_tokens",
+            return_value=("greedy", None),
+        ),
+        patch(
+            "sglang_tpu.experimental.models.dflash2.sample_draft_tokens",
+            return_value=("dflash2", "lattice"),
+        ),
+        patch(
+            "sglang_tpu.experimental.models.dspark.sample_draft_tokens",
+            return_value=("dspark", None),
+        ),
+    ):
+        for cls, sampler in expected.items():
+            model = cls.__new__(cls)
+            tokens, _ = dflash_draft_tokens.sample_draft_tokens(
+                model, hidden, input_ids
+            )
+            assert tokens == sampler, cls.__name__
+
+
+def test_draft_tokens_attach_only_to_non_empty_hidden_states():
+    from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+    from sglang_tpu.hooks import dflash_draft_tokens
+
+    model, input_ids = object(), torch.arange(4)
+    lattice = (torch.zeros(1), torch.ones(1))
+    sample = Mock(return_value=(torch.tensor([[7]]), lattice))
+    with patch.object(dflash_draft_tokens, "sample_draft_tokens", sample):
+        empty = LogitsProcessorOutput(
+            next_token_logits=None, hidden_states=torch.zeros(0, 4)
+        )
+        assert dflash_draft_tokens.attach_draft_tokens(empty, model, input_ids) is empty
+        assert empty.next_draft_tokens is None and empty.next_draft_lattice is None
+        sample.assert_not_called()
+
+        hidden = torch.ones(4, 4)
+        result = LogitsProcessorOutput(next_token_logits=None, hidden_states=hidden)
+        out = dflash_draft_tokens.attach_draft_tokens(
+            result, model, input_ids=input_ids, positions=None, forward_batch=None
+        )
+    assert out is result
+    assert result.next_draft_tokens.tolist() == [[7]]
+    assert result.next_draft_lattice is lattice
+    sample.assert_called_once_with(model, hidden, input_ids)
