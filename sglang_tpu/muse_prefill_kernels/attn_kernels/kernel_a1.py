@@ -3353,7 +3353,7 @@ def pallas_a1_chunk_1way(
             cos_is_chunk = True
         est_nos_mb = math.ceil(est_nos_bytes / (1 << 20))
         eff_nos_vmem_mb = min(vmem_limit_mb, max(28 if h_kv_local == 1 else 32, est_nos_mb + 8))
-        use_nos_vpu_u32 = bool(rpa_layout)
+        use_nos_vpu_u32 = True
     else:
         use_h384_tm192 = bool(
             h_sub == 384
@@ -3494,7 +3494,7 @@ def pallas_a1_chunk_1way(
                 eff_nos_vmem_mb = 28 if h_sub == 256 else 32
             elif tp_deg == 8 and h_sub == 512 and row_off == 512:
                 eff_nos_vmem_mb = 44
-        use_nos_vpu_u32 = bool(
+        use_nos_vpu_u32 = (eff_sub_n == 0 and not rpa_layout) or bool(
             rpa_layout
             and eff_sub_n == 0
             and (
@@ -3544,9 +3544,11 @@ def pallas_a1_chunk_1way(
             )
             or (
                 q_gate_only
-                and outs is None
                 and ag_spec is None
-                and mode == "remote"
+                and (
+                    (outs is None and mode == "remote")
+                    or (outs is not None and mode in ("all", "remote"))
+                )
                 and row_off >= 0
                 and row_off + h_sub <= t_shard
                 and (
