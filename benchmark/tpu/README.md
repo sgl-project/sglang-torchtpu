@@ -27,8 +27,8 @@ recompilation logging, and online Hugging Face defaults. Override them with
 
 When `enable_torch_compile` is enabled, the Python launcher defaults the tier-2
 cache to `torchtpu_<model-slug>` and tier-3 to
-`$HOME/.cache/torch_tpu_compile_cache`, with local backup enabled. Explicit
-`TORCH_TPU_INTERNAL_TIER*` settings take precedence; `runtime_envs` entries set
+`$HOME/.cache/torch_tpu_compile_cache`. Explicit `TORCH_TPU_TIER*` settings
+take precedence; `runtime_envs` entries set
 to `null` remove those variables. `ENABLE_COMPILE_CACHE=0` suppresses the cache
 defaults and sets `TORCH_TPU_TIER2_COMPILATION_CACHE=disabled` (unless already
 set): with no tier-2 name, torch_tpu otherwise falls back to an implicit

@@ -1,0 +1,72 @@
+"""Unit tests for the P/D decode batch-change eager storm fixes."""
+
+from __future__ import annotations
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import torch
+
+from sglang.srt.mem_cache.kv.state_storage import write_mamba_index_mapping
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+from sglang_tpu.host_metadata_cache import HostMetadataCache
+
+register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+
+class TestMambaMappingCpuMirror(CustomTestCase):
+    def test_mamba_mapping_cpu_mirror_and_gdn_host_slot_indices(self):
+        dev_map = torch.zeros(16, dtype=torch.int32)
+        cpu_map = torch.zeros(16, dtype=torch.int32)
+        write_mamba_index_mapping(
+            dev_map,
+            [2, 5, 7],
+            torch.tensor([10, 11, 12], dtype=torch.int64),
+            cpu_mapping=cpu_map,
+        )
+        self.assertEqual(dev_map.tolist(), cpu_map.tolist())
+        self.assertEqual(cpu_map[[0, 2, 5, 7]].tolist(), [0, 10, 11, 12])
+
+        backend = object.__new__(TpuGDNAttnBackend)
+        backend.req_to_token_pool = SimpleNamespace(
+            req_index_to_mamba_index_mapping=dev_map,
+            req_index_to_mamba_index_mapping_cpu=cpu_map,
+            get_mamba_indices=MagicMock(
+                side_effect=AssertionError("should use CPU mirror, not device gather")
+            ),
+        )
+        backend._state_ids = SimpleNamespace(read_v2p=None)
+        backend._slot_memo = None
+        backend._slot_h2d_cache = HostMetadataCache()
+
+        req_rows = torch.tensor([2, 7, 0, 0], dtype=torch.int64)
+        slots_i64, slots_i32 = backend._slot_indices(
+            req_rows, req_pool_indices_cpu=req_rows
+        )
+        self.assertEqual(slots_i64.dtype, torch.int64)
+        self.assertEqual(slots_i32.dtype, torch.int32)
+        self.assertEqual(slots_i32.tolist(), [10, 12, 0, 0])
+
+        # Second call with unchanged versions hits _slot_memo in O(1).
+        slots_i64_2, slots_i32_2 = backend._slot_indices(
+            req_rows, req_pool_indices_cpu=req_rows
+        )
+        self.assertIs(slots_i64, slots_i64_2)
+        self.assertIs(slots_i32, slots_i32_2)
+
+        # Updating the CPU mirror invalidates _slot_memo.
+        write_mamba_index_mapping(
+            dev_map,
+            [7],
+            torch.tensor([15], dtype=torch.int64),
+            cpu_mapping=cpu_map,
+        )
+        _, slots_i32_3 = backend._slot_indices(req_rows, req_pool_indices_cpu=req_rows)
+        self.assertEqual(slots_i32_3.tolist(), [10, 15, 0, 0])
+
+
+if __name__ == "__main__":
+    unittest.main()

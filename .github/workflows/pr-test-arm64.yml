@@ -80,13 +80,22 @@ jobs:
 
       - name: Build container
         run: |
-          PR_REPO=${{ github.event.pull_request.head.repo.clone_url }}
-          PR_HEAD_REF=${{ github.head_ref }}
+          # Build the image from this checkout, not upstream sglang main: the
+          # unit tests run from the checkout, so a different installed package
+          # makes them fail on version skew. Mirrors pr-test-xeon.yml.
+          CHECKOUT_SHA=$(git rev-parse HEAD)
+          echo "Building Arm64 image from checkout ${CHECKOUT_SHA}"
 
           docker build \
-            ${PR_REPO:+--build-arg SGLANG_REPO=$PR_REPO} \
-            ${PR_HEAD_REF:+--build-arg VER_SGLANG=$PR_HEAD_REF} \
+            --build-arg "SGLANG_REPO=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" \
+            --build-arg "VER_SGLANG=${CHECKOUT_SHA}" \
             . -f docker/arm64.Dockerfile -t sglang_arm64 --no-cache
+
+          IMAGE_SHA=$(docker run --rm -w /sgl-workspace/sglang --entrypoint git sglang_arm64 rev-parse HEAD)
+          if [[ "$IMAGE_SHA" != "$CHECKOUT_SHA" ]]; then
+            echo "::error::Arm64 image source ${IMAGE_SHA} does not match checkout ${CHECKOUT_SHA}"
+            exit 1
+          fi
 
       - name: Run container
         run: |

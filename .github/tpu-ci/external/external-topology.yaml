@@ -105,6 +105,7 @@ suites:
       # MMMU-Pro vision datasets; fronts the pair with the Rust router, capped to shed with 429s.
       - files: test/registered/tpu/e2e/test_tpu_muse_spark_pd_singlehost_overload.py
         cmd: python3 test/registered/tpu/e2e/test_tpu_muse_spark_pd_singlehost_overload.py integration
+        pd: {prefill_hosts: 1, decode_hosts: 1}
       - files: test/registered/tpu/e2e/test_tpu_muse_spark_pd_singlehost_pp8_dflash.py
         cmd: python3 test/registered/tpu/e2e/test_tpu_muse_spark_pd_singlehost_pp8_dflash.py
         pd: {prefill_hosts: 1, decode_hosts: 1}

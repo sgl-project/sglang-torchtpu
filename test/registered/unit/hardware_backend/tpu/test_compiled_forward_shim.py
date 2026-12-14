@@ -18,7 +18,7 @@ from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.tp_worker import TpModelWorker
-from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
 from sglang.srt.model_executor.forward_mode import CaptureHiddenMode, ForwardMode
 from sglang.srt.platforms.interface import SRTPlatform
 from sglang.srt.runtime_context import get_context, get_exec, get_parallel, get_schedule
@@ -1924,12 +1924,10 @@ class TestPromptLogprobRejection(CustomTestCase):
                 "DP attention", CompiledForwardShim._prompt_logprob_rejection(True)
             )
 
-    def test_flag_on_pipeline_parallel_rejects(self):
+    def test_flag_on_pipeline_parallel_serves(self):
+        # The last stage gathers; the scheduler hands its logprobs back.
         with get_context().override_server_args(pp_size=2):
-            self.assertIn(
-                "pipeline parallelism",
-                CompiledForwardShim._prompt_logprob_rejection(True),
-            )
+            self.assertIsNone(CompiledForwardShim._prompt_logprob_rejection(True))
 
 
 class TestPromptLogprobIntakeGate(CustomTestCase):
@@ -2292,12 +2290,33 @@ class TestShimInputLogprobPath(CustomTestCase):
             shim(None, None, self._fb())
         self.assertEqual(model.calls, 0)
 
-    def test_pipeline_parallelism_rejects_prompt_logprobs(self):
-        # Non-final PP stages return PPProxyTensors, which carries no hidden
-        # states, so the gather would fail on an attribute that isn't there.
+    def test_the_last_pipeline_stage_gathers_prompt_logprobs(self):
+        seen, model = {}, _StubModel()
+        shim = self._shim(seen, model=model, pp_size=2)
+        shim.policy.model_runner.pp_group = SimpleNamespace(
+            is_first_rank=False, is_last_rank=True
+        )
+        out = shim(None, None, self._fb())
+        self.assertIs(seen["capture_hidden_mode"], CaptureHiddenMode.FULL)
+        self.assertEqual(model.calls, 1)
+        self.assertTrue(torch.equal(out.input_token_logprobs, _StubModel.LOGPROBS))
+
+    def test_an_earlier_pipeline_stage_hands_on_its_proxy_without_gathering(self):
+        # A non-final stage returns the PPProxyTensors it hands on, which
+        # carries no hidden states to gather from.
         model = _StubModel()
-        with self.assertRaisesRegex(NotImplementedError, "pipeline"):
-            self._shim({}, model=model, pp_size=2)(None, None, self._fb())
+        proxy = PPProxyTensors({"hidden_states": torch.zeros(8, 5)})
+        with envs.SGLANG_TPU_ENABLE_PROMPT_LOGPROB.override(True):
+            self._publish_topology(pp_size=2)
+            shim = CompiledForwardShim(
+                lambda input_ids, positions, forward_batch, *a, **kw: proxy,
+                policy=_policy(model),
+            )
+        shim.policy.model_runner.pp_group = SimpleNamespace(
+            is_first_rank=True, is_last_rank=False
+        )
+        shim.policy.finalize_forward_batch = lambda out, batch: out
+        self.assertIs(shim(None, None, self._fb()), proxy)
         self.assertEqual(model.calls, 0)
 
     def test_single_rank_config_is_not_rejected(self):
@@ -2537,6 +2556,117 @@ class _StubModel:
     @property
     def flag_during_call(self):
         return self.logits_processor.flag_during_call
+
+
+class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
+    """Bug regression: already-padded decode/verify batches must skip
+    fused_eager_ops and submit so no redundant eager-mode toggle or
+    TorchTPU synchronize runs per step."""
+
+    @staticmethod
+    def _make_batch(mode: ForwardMode, *, pad_t: int, pad_b: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            forward_mode=mode,
+            input_ids=torch.zeros((pad_t,), dtype=torch.int64),
+            positions=torch.zeros((pad_t,), dtype=torch.int64),
+            out_cache_loc=torch.zeros((pad_t,), dtype=torch.int64),
+            seq_lens=torch.ones((pad_b,), dtype=torch.int64),
+            req_pool_indices=torch.zeros((pad_b,), dtype=torch.int64),
+            spec_info=SimpleNamespace(
+                hidden_states=torch.zeros((pad_t, 4), dtype=torch.bfloat16)
+            ),
+            mm_inputs=None,
+            batch_size=pad_b,
+        )
+
+    def test_already_padded_skips_fused_eager_and_submit(self):
+        from sglang_tpu.compilation import compiled_forward_shim as mod
+
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
+            with self.subTest(mode=mode.name):
+                batch = self._make_batch(mode, pad_t=8, pad_b=2)
+                with (
+                    patch.object(
+                        mod,
+                        "fused_eager_ops",
+                        side_effect=AssertionError("fused_eager_ops called"),
+                    ),
+                    patch.object(
+                        mod,
+                        "submit",
+                        side_effect=AssertionError("submit called"),
+                    ),
+                ):
+                    mod._pad_batch_fields(
+                        batch,
+                        pad_t=8,
+                        pad_b=2,
+                        real_b=1,
+                        is_draft_extend_v2=False,
+                    )
+                self.assertEqual(batch.batch_size, 2)
+                self.assertEqual(len(batch.mm_inputs), 2)
+
+    def test_unpadded_field_enters_fused_eager_and_submits(self):
+        import contextlib
+
+        from sglang_tpu.compilation import compiled_forward_shim as mod
+
+        cases = (
+            (
+                "token_input_ids",
+                lambda b: setattr(b, "input_ids", torch.zeros((4,), dtype=torch.int64)),
+            ),
+            (
+                "mrope_positions",
+                lambda b: setattr(
+                    b, "mrope_positions", torch.zeros((3, 4), dtype=torch.int64)
+                ),
+            ),
+            (
+                "spec_hidden_states",
+                lambda b: setattr(
+                    b.spec_info,
+                    "hidden_states",
+                    torch.zeros((4, 4), dtype=torch.bfloat16),
+                ),
+            ),
+            (
+                "bs_seq_lens",
+                lambda b: setattr(b, "seq_lens", torch.ones((1,), dtype=torch.int64)),
+            ),
+        )
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
+            for name, mutate in cases:
+                with self.subTest(mode=mode.name, field=name):
+                    batch = self._make_batch(mode, pad_t=8, pad_b=2)
+                    mutate(batch)
+                    fuse_args: list[bool] = []
+                    submit_calls: list[tuple] = []
+
+                    @contextlib.contextmanager
+                    def fake_fused_eager_ops(enabled: bool = True):
+                        fuse_args.append(enabled)
+                        yield True
+
+                    with (
+                        patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
+                        patch.object(mod, "submit", side_effect=submit_calls.append),
+                    ):
+                        mod._pad_batch_fields(
+                            batch,
+                            pad_t=8,
+                            pad_b=2,
+                            real_b=1,
+                            is_draft_extend_v2=False,
+                        )
+                    self.assertEqual(fuse_args, [True])
+                    self.assertEqual(len(submit_calls), 1)
+                    self.assertEqual(batch.input_ids.shape[0], 8)
+                    self.assertEqual(batch.seq_lens.shape[0], 2)
+                    self.assertEqual(batch.spec_info.hidden_states.shape[0], 8)
+                    if name == "mrope_positions":
+                        self.assertEqual(batch.mrope_positions.shape, (3, 8))
 
 
 if __name__ == "__main__":

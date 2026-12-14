@@ -1,3 +1,18 @@
+## Dependency pin updates
+
+- Whenever changing `torch_tpu` or any other dependency pin, update the
+  corresponding Bazel dependencies in the same change if Bazel uses that
+  dependency. Keep Python manifests, `MODULE.bazel` pins/overrides, and generated
+  lockfiles aligned.
+- For `torch_tpu`, verify that the Bazel source revision corresponds to the
+  selected Python wheel. Re-sync affected root overrides and copied files under
+  `bazel/patches/torch_tpu/`, and update affected BUILD labels as needed. Follow
+  the existing stack compatibility guidance in `python/pyproject_tpu.toml` and
+  patch synchronization guidance in `MODULE.bazel`.
+- Regenerate affected locks (see `requirements/BUILD.bazel`) and validate
+  affected Bazel targets. Report any validation that could not be run; Python
+  CI alone does not verify Bazel.
+
 ## Code Review Rules
 
 SGLang runs on Google TPUs through `torch_tpu`: PyTorch PrivateUse1

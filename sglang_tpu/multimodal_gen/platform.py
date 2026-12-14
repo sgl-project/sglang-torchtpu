@@ -108,6 +108,15 @@ class TpuOOTPlatform(TpuPlatform):
             return _HYBRID_WINDOW_ATTN_H3_BACKEND_CLS
         return super().get_attn_backend_cls_str(selected_backend, head_size, dtype)
 
+    def init_backend(self) -> None:
+        super().init_backend()
+        # Diffusion models build srt's MoE layers too (HunyuanImage-3's AR
+        # backbone), and a diffusion worker never runs the srt platform's
+        # init_backend: register the TPU MoE methods here as well.
+        from sglang_tpu.quantization.moe import register_moe_quantization_methods
+
+        register_moe_quantization_methods()
+
     @classmethod
     def _init_worker_process(cls) -> None:
         # Before the base class initializes the device, when libtpu reads
@@ -160,8 +169,10 @@ class TpuOOTPlatform(TpuPlatform):
         # Pipeline configs validate the parallel layout here, in the launcher,
         # before any worker installs its runtime patches.
         from sglang_tpu.multimodal_gen import wan_animate_2
+        from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
 
         wan_animate_2.install_config()
+        minimax_h3_image.install_config()
         # The compile warmup layerwise-offloads the DiT, which TPU cannot run.
         if (
             server_args.is_arg_explicitly_set("offload_during_compile")
@@ -215,6 +226,28 @@ class TpuOOTPlatform(TpuPlatform):
 
             minimax_h3_decode.install(vae)
             minimax_h3_vae_opt.install(vae)
+        elif h3 is not None and type(vae) is h3.MiniMaxH3ImageVAE:
+            # The image VAE's tile split and row-batched tile assembly.
+            from sglang_tpu.multimodal_gen.minimax_h3 import (
+                image_vae as minimax_h3_image_vae,
+            )
+
+            minimax_h3_image_vae.install(vae)
+        # The Wan VAE's full-frame mid-block attention and opt-in decode options
+        # (wan_vae.py), as the CUDA platform's maybe_optimize_wan_vae selects it.
+        wan = sys.modules.get("sglang.multimodal_gen.runtime.models.vaes.wanvae")
+        if wan is not None and isinstance(vae, wan.AutoencoderKLWan):
+            from sglang_tpu.multimodal_gen import wan_vae
+
+            wan_vae.install(vae)
+        # The Qwen-Image 2.1 VAE's DupUp3D shortcuts (qwen_image21_vae.py).
+        qwen21 = sys.modules.get(
+            "sglang.multimodal_gen.runtime.models.vaes.autoencoder_kl_qwenimage21"
+        )
+        if qwen21 is not None and isinstance(vae, qwen21.AutoencoderKLQwenImage21):
+            from sglang_tpu.multimodal_gen import qwen_image21_vae
+
+            qwen_image21_vae.install(vae)
         return vae
 
     @classmethod

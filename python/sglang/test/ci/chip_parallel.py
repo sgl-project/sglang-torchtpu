@@ -9,13 +9,11 @@ Only `chips=1` registrations are pinned; everything else keeps the whole node
 to itself and runs through the usual sequential path. The two groups never
 overlap, so a whole-node test never shares a host.
 
-Pinning sets both `TPU_VISIBLE_CHIPS` (for libtpu/JAX) and `TPU_VISIBLE_DEVICES`
-(for torch_tpu >= 0.3.0, which otherwise defaults `TPU_VISIBLE_DEVICES` to "0"
-and overwrites `TPU_VISIBLE_CHIPS"). On multi-device-per-chip TPUs (e.g. v7x,
-2 TensorNodes per chip), each worker is pinned to `chip * devices_per_chip`
-with 4D `1,1,1,1` bounds so two workers never share one physical chip and pure
-JAX tests agree with torch_tpu's single-device bounds. Each worker also gets
-private TMPDIR and compilation-cache roots, since the shared ones would race.
+Pinning needs `TPU_VISIBLE_CHIPS` -- `TPU_VISIBLE_DEVICES` is not honoured by
+libtpu here, and without a pin every process opens every chip and they collide
+on /dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
+compilation-cache roots, since the shared ones would race. A persistent tier-3
+root is shared instead: torch_tpu renames each entry into place.
 """
 
 import json
@@ -89,6 +87,13 @@ def default_root_dir() -> str:
     return os.path.join(tempfile.gettempdir(), "sglang-chip-workers")
 
 
+def _persistent_tier3_root() -> Optional[str]:
+    """The run's tier-3 root when it is the launchers' persistent one, which
+    ci_utils._clear_compilation_caches() leaves in place."""
+    root = os.environ.get("TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT")
+    return root if root and root == os.environ.get("TORCH_TPU_TIER3_ROOT") else None
+
+
 def _worker_env(
     chip: int,
     workdir: str,
@@ -109,7 +114,9 @@ def _worker_env(
     env["TPU_VISIBLE_CHIPS"] = device_id
     env["TPU_VISIBLE_DEVICES"] = device_id
     env["TMPDIR"] = workdir
-    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = os.path.join(workdir, "tier3")
+    env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"] = (
+        _persistent_tier3_root() or os.path.join(workdir, "tier3")
+    )
     env["TORCHINDUCTOR_CACHE_DIR"] = os.path.join(workdir, "inductor")
     return env
 

@@ -95,6 +95,9 @@ _BS_FIELDS = (
     "encoder_lens",
     *_MAMBA_TRACK_FIELDS,
 )
+_NON_MAMBA_BS_FIELDS = tuple(
+    field for field in _BS_FIELDS if field not in _MAMBA_TRACK_FIELDS
+)
 
 # Python-list batch metadata can become Dynamo guards; pad to bucket length.
 _BS_CPU_LIST_FIELDS = (
@@ -686,6 +689,26 @@ def _pad_forward_batch_inputs(
     return real_q_out, real_b_out
 
 
+def _needs_tensor_padding(forward_batch: Any, *, pad_t: int | None, pad_b: int) -> bool:
+    """Whether any token-indexed, spec hidden-state, or non-Mamba bs tensor is shorter than its bucket."""
+    if pad_t is not None:
+        for field in _TOKEN_FIELDS:
+            val = getattr(forward_batch, field, None)
+            dim = _TOKEN_FIELD_DIM.get(field, 0)
+            if isinstance(val, torch.Tensor) and val.shape[dim] < pad_t:
+                return True
+        spec_info = forward_batch.spec_info
+        if spec_info is not None:
+            hs = getattr(spec_info, "hidden_states", None)
+            if isinstance(hs, torch.Tensor) and hs.ndim >= 1 and hs.shape[0] < pad_t:
+                return True
+    for field in _NON_MAMBA_BS_FIELDS:
+        val = getattr(forward_batch, field, None)
+        if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
+            return True
+    return False
+
+
 def _pad_batch_fields(
     forward_batch: Any,
     *,
@@ -702,35 +725,43 @@ def _pad_batch_fields(
     """
     # Uploads first: they stay out of the deferred padding program below.
     _pad_mamba_tracking(forward_batch, pad_b)
-    # The pads of the device fields run as one program, not one per field
-    # (fused_eager.py: a decode step's eager ops between two graphs must stay
-    # under PJRT's 32 executions in flight). Only modes with a fixed token count
-    # per request fuse: a fused program is keyed by every field's live shape, and
-    # prompt lengths would make one per combination, which warm-up cannot cover.
-    mode = forward_batch.forward_mode
-    fuse = (
-        mode.is_decode()
-        or mode.is_idle()
-        or mode.is_target_verify()
-        or mode.is_draft_extend_v2()
-    )
-    with fused_eager_ops(fuse) as fused:
-        if pad_t is not None:
-            _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
-        for field in _BS_FIELDS:
-            if field in _MAMBA_TRACK_FIELDS:
-                continue
-            val = getattr(forward_batch, field, None)
-            if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
-                setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
-    if fused:
-        spec_info = forward_batch.spec_info
-        submit(
-            (
-                *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
-                *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
-                getattr(spec_info, "hidden_states", None),
+    if _needs_tensor_padding(forward_batch, pad_t=pad_t, pad_b=pad_b):
+        # The pads of the device fields run as one program, not one per field
+        # (fused_eager.py: a decode step's eager ops between two graphs must stay
+        # under PJRT's 32 executions in flight). Only modes with a fixed token count
+        # per request fuse: a fused program is keyed by every field's live shape, and
+        # prompt lengths would make one per combination, which warm-up cannot cover.
+        mode = forward_batch.forward_mode
+        fuse = (
+            mode.is_decode()
+            or mode.is_idle()
+            or mode.is_target_verify()
+            or mode.is_draft_extend_v2()
+        )
+        with fused_eager_ops(fuse) as fused:
+            if pad_t is not None:
+                _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
+            for field in _NON_MAMBA_BS_FIELDS:
+                val = getattr(forward_batch, field, None)
+                if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
+                    setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
+        if fused:
+            spec_info = forward_batch.spec_info
+            submit(
+                (
+                    *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
+                    *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
+                    getattr(spec_info, "hidden_states", None),
+                )
             )
+    elif (
+        pad_t is not None
+        and forward_batch.forward_mode == ForwardMode.EXTEND
+        and forward_batch.input_ids.device.type != "cpu"
+    ):
+        print_warning_once(
+            "Prefill tokens reached padding on the device instead of the host, "
+            "which may compile a program per prompt length."
         )
 
     # Normalize tensor/None values to padded lists so every extend batch
@@ -1037,15 +1068,10 @@ class CompiledForwardShim:
                 "would reach. TODO: reduce the request flag across the DP "
                 "group and have every rank run the gather."
             )
-        # Non-final pipeline stages return PPProxyTensors, which carries no
-        # hidden states for the gather to read.
-        if parallel.pp_size > 1:
-            return (
-                "input/prompt logprobs are not supported with pipeline "
-                "parallelism (pp_size > 1): non-final stages return "
-                "PPProxyTensors, which carries no hidden states. TODO: run "
-                "the gather on the last stage only."
-            )
+        # Under pipeline parallelism only the last stage gathers
+        # (_finish_forward): the earlier stages return PPProxyTensors, which
+        # carries no hidden states, and the scheduler hands the last stage's
+        # input logprobs back to the first (get_logprob_dict_from_result).
         return None
 
     def set_recompilation_checker(self, checker: Any, model_label: str = "") -> None:
@@ -1056,6 +1082,10 @@ class CompiledForwardShim:
     def _is_first_pp_stage(self) -> bool:
         pp_group = self.policy.model_runner.pp_group
         return pp_group is not None and bool(pp_group.is_first_rank)
+
+    def _is_last_pp_stage(self) -> bool:
+        pp_group = self.policy.model_runner.pp_group
+        return pp_group is None or bool(pp_group.is_last_rank)
 
     def wait_for_hicache_reload(self) -> None:
         """Wait for the current HiCache reload outside compiled regions."""
@@ -1377,7 +1407,9 @@ class CompiledForwardShim:
     ) -> Any:
         # After the restore: LogitsMetadata.from_forward_batch branches on
         # capture_hidden_mode, so the gather must see the caller's value.
-        if wants_input_logprob:
+        # Only the last pipeline stage has the hidden states to gather from;
+        # an earlier stage returns the PPProxyTensors it hands on.
+        if wants_input_logprob and self._is_last_pp_stage():
             _attach_input_logprobs(
                 logits_output=out,
                 forward_batch=forward_batch,

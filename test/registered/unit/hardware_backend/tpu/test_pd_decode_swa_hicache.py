@@ -367,6 +367,39 @@ class TestCacheConstruction(CustomTestCase):
         register_draft.assert_called_once_with(tree_cache=cache, draft_plan=draft_plan)
         self.assertIsNone(tpu._building_draft_plan)
 
+    def test_empty_draft_plan_needs_an_opted_in_transport_and_algorithm(self):
+        from sglang_tpu.disaggregation.decode_dram_offload import startup_validation
+
+        config = disagg()
+        with (
+            patch.dict(startup_validation._host_transports),
+            patch(TPU + ".get_disagg", return_value=config),
+            patch(TPU + ".get_memory", return_value=memory()),
+            tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM.override(True),
+        ):
+            startup_validation.register_host_transport(
+                "test-transport",
+                startup_validation.HostTransport(
+                    "raiden", shared_target_algorithms=("PLUGIN",)
+                ),
+            )
+            for backend in ("raiden", "test-transport"):
+                with self.subTest(backend=backend):
+                    config.disaggregation_transfer_backend = backend
+                    check = (
+                        contextlib.nullcontext()
+                        if backend == "test-transport"
+                        else self.assertRaisesRegex(ValueError, "draft sidecars")
+                    )
+                    with check:
+                        tpu._validate_full_only_host_cache_config(
+                            page_size=64,
+                            spec_algorithm=plugin_spec(opted_in=True),
+                            hicache_draft_plan=SimpleNamespace(
+                                mode=HiCacheDraftMode.NONE
+                            ),
+                        )
+
     def test_draft_sidecar_is_refused_while_the_offload_is_on(self):
         # The push and the recall move FULL and SWA pages only; load-back would
         # feed untransferred draft bytes to the draft model.

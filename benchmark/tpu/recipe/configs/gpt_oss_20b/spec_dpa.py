@@ -12,6 +12,7 @@ from copy import deepcopy
 from benchmark.tpu.recipe.configs.gpt_oss_20b.spec import CONFIG as SPEC_CONFIG
 
 DP_SIZE = 2
+ATTN_TP_SIZE = SPEC_CONFIG["server_args"]["tp_size"] // DP_SIZE
 
 CONFIG = deepcopy(SPEC_CONFIG)
 CONFIG["server_args"].update(
@@ -21,5 +22,8 @@ CONFIG["server_args"].update(
         # attention_tp = tp_size / dp_size = 4 > 1, which TPU requires the LM
         # head to follow.
         "enable_dp_lm_head": True,
+        # DP attention pads decode, verify and draft rows to a multiple of
+        # attention TP, also the per-rank cap, so spec.py's buckets 1 and 2 never run.
+        "tpu_compile_bs": [ATTN_TP_SIZE],
     }
 )
