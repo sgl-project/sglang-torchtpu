@@ -260,7 +260,7 @@ class TestTpuFusionBarrier(CustomTestCase):
 
 class TestFusionBarrierOnDevice(CustomTestCase):
     def test_values_pass_through_eager_and_a_compiled_graph(self):
-        import torch_tpu._internal.compile  # noqa: F401
+        import torch_tpu  # noqa: F401
         from torch._dynamo.backends.registry import lookup_backend
 
         TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())

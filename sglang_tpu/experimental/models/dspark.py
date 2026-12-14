@@ -1,8 +1,33 @@
 """Dense DSpark markov walk: traced into the TPU draft forward, or run eagerly when sampling."""
 
+from abc import ABC, abstractmethod
 from collections.abc import Callable
 
 import torch
+
+
+class SeededDsparkDraft(ABC):
+    """A DSpark draft with per-request state, seeded from the target features
+    of each request's last prompt or committed token."""
+
+    @abstractmethod
+    def ensure_propose_staging(self, req_pool_size: int) -> None:
+        """Allocate the state of req_pool_size request pool rows."""
+
+    @abstractmethod
+    def seed_propose_state(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        last_rows: torch.Tensor,
+        stride: int,
+        req_pool_indices: torch.Tensor,
+    ) -> None:
+        """Seed request i from target_hidden row i * stride + last_rows[i] (clamped at 0)."""
+
+    @abstractmethod
+    def stage_propose_rows(self, req_pool_indices: torch.Tensor | None) -> None:
+        """Stage the rows a markov walk outside the draft forward reads; None clears them."""
 
 
 def markov_walk(

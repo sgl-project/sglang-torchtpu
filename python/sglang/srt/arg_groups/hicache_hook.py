@@ -157,7 +157,7 @@ def resolve_hicache_dcp_compatibility(server_args: Any):
     draft_supported = supports_hicache_dcp(cfg.speculative_algorithm, cfg)
     if not draft_supported and not _dsa_mtp_packs_into_dcp_host(server_args):
         raise NotImplementedError(
-            "HiCache with --dcp-size > 1 only supports DSPARK and DFLASH "
+            "HiCache with --dcp-size > 1 only supports DSPARK, DFLASH and NEXTN "
             "speculative decoding, or DSA MTP on ROCm; other draft-model host "
             "pools have no DCP index translation."
         )

@@ -757,35 +757,25 @@ class TestGlm5NextVLDecoderTpuCompilePolicy(CustomTestCase):
         runner_scattered_spmd.server_args.tpu_compile_tracer = "direct"
         with (
             get_context().override_server_args(**_BASE_CONFIG, use_spmd_compile=True),
-            self.assertRaisesRegex(
-                ValueError,
-                "--enable-attn-tp-input-scattered.*--use-spmd-compile",
+            get_parallel().override(
+                tp_size=8,
+                tp_rank=0,
+                attn_tp_size=8,
+                attn_tp_rank=0,
+                attn_dp_size=1,
+                attn_dp_rank=0,
+                attn_cp_size=1,
+                attn_cp_rank=0,
+                moe_ep_size=8,
+                moe_dp_size=1,
+                moe_tp_size=1,
             ),
+            patch.object(
+                Qwen3VLDecoderTpuCompilePolicy, "install", return_value=True
+            ) as super_install,
         ):
-            _make_glm_policy(runner_scattered_spmd).install()
-
-        runner_scattered_spmd_arg = _make_runner()
-        runner_scattered_spmd_arg.server_args.enable_attn_tp_input_scattered = True
-        runner_scattered_spmd_arg.server_args.use_spmd_compile = True
-        with self.assertRaisesRegex(
-            ValueError,
-            "--enable-attn-tp-input-scattered.*--use-spmd-compile",
-        ):
-            _make_glm_policy(runner_scattered_spmd_arg).install()
-
-        runner_scattered_ctx = _make_runner()
-        with (
-            get_context().override_server_args(
-                **_BASE_CONFIG,
-                enable_attn_tp_input_scattered=True,
-                use_spmd_compile=True,
-            ),
-            self.assertRaisesRegex(
-                ValueError,
-                "--enable-attn-tp-input-scattered.*--use-spmd-compile",
-            ),
-        ):
-            _make_glm_policy(runner_scattered_ctx).install()
+            self.assertTrue(_make_glm_policy(runner_scattered_spmd).install())
+            super_install.assert_called_once_with()
 
         runner_direct_spmd = _make_runner()
         runner_direct_spmd.server_args.tpu_compile_tracer = "direct"

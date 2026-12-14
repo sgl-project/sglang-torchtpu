@@ -145,8 +145,6 @@ class TestMiniMaxH3QkNormRopeTpu(unittest.TestCase):
 
     def test_compiled_matches_eager(self):
         # The DiT blocks call the op inside torch.compile.
-        import torch_tpu._internal.compile  # noqa: F401
-
         q_norm, k_norm = _norms("tpu")
         q, k, cache, pos = _inputs(37, 56, 56, "tpu")
         original = Mock(side_effect=AssertionError("fell back to the unfused path"))
