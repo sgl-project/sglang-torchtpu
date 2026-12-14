@@ -381,6 +381,7 @@ class TestDefaultConfigurator(CustomTestCase):
             SimpleNamespace(
                 get_mha_kv_bytes_per_token=padded_bytes,
                 create_memory_pool_configurator=lambda *_: None,
+                get_pool_configurator_cls=lambda kvc, *, default: None,
             ),
         ):
             mr, _, config = self._run(available)
@@ -740,6 +741,7 @@ class TestHybridSWAConfigurator(CustomTestCase):
                     get_mha_kv_bytes_per_token=padded_bytes,
                     dcp_shards_every_kv_pool=lambda: False,
                     create_memory_pool_configurator=lambda *_: None,
+                    get_pool_configurator_cls=lambda kvc, *, default: None,
                 ),
             ),
         ):
