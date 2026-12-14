@@ -1,0 +1,296 @@
+"""The offline wire-table derivation (sglang_tpu/tools/derive_pp_wire_tiles.py)
+on optimized-HLO snippets shaped like the ones libtpu emits for a stage forward."""
+
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+import hashlib  # noqa: E402
+import json  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from parameterized import parameterized  # noqa: E402
+
+from sglang_tpu import pp_wire  # noqa: E402
+from sglang_tpu.tools import derive_pp_wire_tiles as derive  # noqa: E402
+from sglang_tpu.tools.derive_pp_wire_tiles import (  # noqa: E402
+    ModuleReading,
+    Reading,
+)
+
+WIDTH = 8192
+COL, ROW = pp_wire.COL, pp_wire.ROW
+
+# 8192 rows: the forward holds the activation token-minor. The received hidden
+# state and residual go through SparseCore data-format calls ({1,0} -> {0,1}),
+# and the output comes back through one ({0,1} -> {1,0}).
+HLO_8192 = """\
+HloModule jit_forward, entry_computation_layout={(f32[8192,8192]{1,0}, f32[8192,8192]{1,0})->(f32[8192,8192]{1,0}, f32[8192,8192]{1,0}, s8[24592,8448,128]{2,1,0})}
+
+%fused_computation.175 (param_0.1: f32[8192,8192]) -> f32[8192,8192] {
+  %param_0.1 = f32[8192,8192]{0,1:T(8,128)} parameter(0)
+  ROOT %add.1 = f32[8192,8192]{0,1:T(8,128)} add(%param_0.1, %param_0.1)
+}
+
+ENTRY %main.102 (Arg_137.1: s64[], Arg_138.1: f32[8192,8192], Arg_139.1: f32[8192,8192]) -> (f32[8192,8192], f32[8192,8192], s8[24592,8448,128]) {
+  %Arg_139.1 = f32[8192,8192]{1,0:T(8,128)} parameter(139), backend_config={"flag_configs":[],"scoped_memory_configs":[{"memory_space":"1","offset":"0","size":"0"}],"used_scoped_memory_configs":[]}
+  %Arg_138.1 = f32[8192,8192]{1,0:T(8,128)} parameter(138), backend_config={"flag_configs":[],"scoped_memory_configs":[{"memory_space":"1","offset":"0","size":"0"}],"used_scoped_memory_configs":[]}
+  %sparse-core-data-format-call.19.cloned.1.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation.19, backend_config={"flag_configs":[],"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING","core_type":"CORE_TYPE_SC"}}
+  %sparse-core-data-format-call.19.cloned.1.call-update = ((f32[8192,8192]{1,0:T(8,128)}), f32[8192,8192]{0,1:T(8,128)}) call-update(%sparse-core-data-format-call.19.cloned.1.call-start, %Arg_139.1), backend_config={"flag_configs":[],"scoped_memory_configs":[{"memory_space":"1","offset":"0","size":"33554432"}]}
+  %sparse-core-data-format-call.19.cloned.1.call-done = f32[8192,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.19.cloned.1.call-update)
+  %sparse-core-data-format-call.20.cloned.1.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation.20, backend_config={"flag_configs":[],"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING","core_type":"CORE_TYPE_SC"}}
+  %sparse-core-data-format-call.20.cloned.1.call-update = ((f32[8192,8192]{1,0:T(8,128)}), f32[8192,8192]{0,1:T(8,128)}) call-update(%sparse-core-data-format-call.20.cloned.1.call-start, %Arg_138.1)
+  %sparse-core-data-format-call.20.cloned.1.call-done = f32[8192,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.20.cloned.1.call-update)
+  %multiply_reduce_fusion.7 = (f32[8192]{0:T(1024)S(1)}, f32[8192,8192]{0,1:T(8,128)}) fusion(%sparse-core-data-format-call.20.cloned.1.call-done, %sparse-core-data-format-call.19.cloned.1.call-done), kind=kLoop, calls=%fused_computation.194, metadata={source_file="-" source_line=89}
+  %get-tuple-element.515 = f32[8192,8192]{0,1:T(8,128)} get-tuple-element(%multiply_reduce_fusion.7), index=1
+  %multiply_add_fusion = f32[8192,8192]{0,1:T(8,128)} fusion(%get-tuple-element.515, %add_rsqrt_fusion, /*index=2*/%bitcast.587), kind=kLoop, calls=%fused_computation.175, backend_config={"flag_configs":[],"custom_call_config":{"body":"TUzvUgFNTElS
+}}, metadata={source_file="-" source_line=1963}
+  %sparse-core-data-format-call.cloned.1.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation, backend_config={"flag_configs":[],"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING","core_type":"CORE_TYPE_SC"}}
+  %sparse-core-data-format-call.cloned.1.call-update = ((f32[8192,8192]{0,1:T(8,128)}), f32[8192,8192]{1,0:T(8,128)}) call-update(%sparse-core-data-format-call.cloned.1.call-start, %multiply_add_fusion), backend_config={"flag_configs":[]}
+  %sparse-core-data-format-call.cloned.1.call-done = f32[8192,8192]{1,0:T(8,128)} call-done(%sparse-core-data-format-call.cloned.1.call-update), backend_config={"flag_configs":[]}
+  %broadcast.311 = f32[8192,8192]{1,0:T(8,128)} broadcast(%constant.2), dimensions={}
+  ROOT %tuple.202 = (f32[8192,8192]{1,0:T(8,128)}, f32[8192,8192]{1,0:T(8,128)}, s8[24592,8448,128]{2,1,0:T(32,128)(4,1)}) tuple(%sparse-core-data-format-call.cloned.1.call-done, %broadcast.311, /*index=2*/%get-tuple-element.788)
+}
+"""
+
+# Another libtpu release runs the same data-format calls as custom-call
+# start/update/done pairs whose update carries a scratch tuple.
+HLO_8192_CUSTOM_CALL = HLO_8192.replace(" call-", " custom-call-").replace(
+    "f32[8192,8192]{0,1:T(8,128)}) custom-call-update",
+    "f32[8192,8192]{0,1:T(8,128)}, (s32[16384]{0:T(1024)})) custom-call-update",
+)
+
+# 4096 rows: the forward holds the activation row-major. The received tensors
+# feed a fusion directly and a fusion writes the output; an internal transpose
+# elsewhere is not the boundary.
+HLO_4096 = """\
+HloModule jit_forward
+
+ENTRY %main.102 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %multiply_reduce_fusion.7 = (f32[4096]{0:T(1024)S(1)}, f32[4096,8192]{1,0:T(8,128)}) fusion(%Arg_138.1, %Arg_139.1), kind=kLoop, calls=%fused_computation.194
+  %copy.3 = f32[4096,8192]{0,1:T(8,128)} copy(%get-tuple-element.9)
+  %multiply_add_fusion = f32[4096,8192]{1,0:T(8,128)} fusion(%get-tuple-element.479, %copy.3), kind=kLoop, calls=%fused_computation.175
+  ROOT %tuple.202 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%multiply_add_fusion, %broadcast.311)
+}
+"""
+
+# 512 rows: row-major, with memory-space copies (same {1,0} layout, another
+# memory) on a received tensor and on the output.
+HLO_512 = """\
+HloModule jit_forward
+
+ENTRY %main.102 (Arg_138.1: f32[512,8192], Arg_139.1: f32[512,8192]) -> (f32[512,8192], f32[512,8192]) {
+  %Arg_138.1 = f32[512,8192]{1,0:T(8,128)} parameter(138)
+  %copy-start.18 = (f32[512,8192]{1,0:T(8,128)S(1)}, f32[512,8192]{1,0:T(8,128)}, u32[]{:S(2)}) copy-start(%Arg_138.1), backend_config={"dma_priority":5}
+  %Arg_139.1 = f32[512,8192]{1,0:T(8,128)} parameter(139)
+  %copy-done.18 = f32[512,8192]{1,0:T(8,128)S(1)} copy-done(%copy-start.18)
+  %multiply_reduce_fusion.11 = (f32[512]{0:T(512)S(1)}, f32[512,8192]{1,0:T(8,128)S(1)}) fusion(%copy-done.18, %Arg_139.1), kind=kLoop, calls=%fused_computation.92
+  %multiply_add_fusion = f32[512,8192]{1,0:T(8,128)S(1)} fusion(%multiply_reduce_fusion.11), kind=kLoop, calls=%fused_computation.73
+  %copy-start.20 = (f32[512,8192]{1,0:T(8,128)}, f32[512,8192]{1,0:T(8,128)S(1)}, u32[]{:S(2)}) copy-start(%multiply_add_fusion)
+  %copy-done.20 = f32[512,8192]{1,0:T(8,128)} copy-done(%copy-start.20)
+  ROOT %tuple.9 = (f32[512,8192]{1,0:T(8,128)}, f32[512,8192]{1,0:T(8,128)}) tuple(%copy-done.20, %broadcast.3)
+}
+"""
+
+
+def _entry(hlo):
+    return derive.parse_entry(hlo)
+
+
+SNIPPETS = [
+    ("8192_data_format_call", HLO_8192, 8192, COL),
+    ("8192_data_format_custom_call", HLO_8192_CUSTOM_CALL, 8192, COL),
+    ("4096_fusion", HLO_4096, 4096, ROW),
+    ("512_memory_space_copy", HLO_512, 512, ROW),
+]
+
+
+class TestBoundaryReaders(unittest.TestCase):
+    @parameterized.expand(SNIPPETS)
+    def test_send_reads_the_producer_of_the_output(self, _, hlo, rows, want):
+        reading = derive.read_send(_entry(hlo), output_index=0, rows=rows, width=WIDTH)
+        self.assertEqual(reading.order, want, reading.evidence)
+
+    @parameterized.expand(
+        [
+            (f"{name}_{index}", hlo, rows, want, index)
+            for name, hlo, rows, want in SNIPPETS
+            for index in (138, 139)
+        ]
+    )
+    def test_receive_reads_the_consumers_of_the_parameter(
+        self, _, hlo, rows, want, index
+    ):
+        reading = derive.read_receive(
+            _entry(hlo), input_index=index, rows=rows, width=WIDTH
+        )
+        self.assertEqual(reading.order, want, reading.evidence)
+
+    def test_consumers_that_disagree_read_unknown(self):
+        hlo = HLO_8192.replace(
+            "  %broadcast.311",
+            "  %fusion.9 = f32[8192]{0} fusion(%Arg_139.1), kind=kLoop, "
+            "calls=%fused_computation.9\n  %broadcast.311",
+        )
+        reading = derive.read_receive(
+            _entry(hlo), input_index=139, rows=8192, width=WIDTH
+        )
+        self.assertIsNone(reading.order)
+        self.assertIn("fusion.9", reading.evidence)
+
+
+def _reading(stage, rows, send=None, receive=None, error=None):
+    return ModuleReading(
+        stage,
+        rows,
+        f"stage{stage}/rows{rows}.mlir",
+        None if send is None else Reading(send, ""),
+        None if receive is None else Reading(receive, ""),
+        error,
+    )
+
+
+def _pipeline(rows, orders):
+    """Three stages at ``rows``: stage 0 sends, 1 receives and sends, 2 receives;
+    ``orders`` are the four boundary readings in that order."""
+    s0, r1, s1, r2 = orders
+    return [
+        _reading(0, rows, send=s0),
+        _reading(1, rows, send=s1, receive=r1),
+        _reading(2, rows, receive=r2),
+    ]
+
+
+class TestResolve(unittest.TestCase):
+    def resolve(self, readings, dtype="float32"):
+        return derive.resolve(readings, pp_size=3, width=WIDTH, dtype=dtype)
+
+    def test_a_count_takes_the_order_every_boundary_reads(self):
+        readings = _pipeline(8192, (COL,) * 4) + _pipeline(4096, (ROW,) * 4)
+        resolved = self.resolve(readings)
+        self.assertEqual(resolved[8192][0], COL)
+        self.assertEqual(resolved[4096][0], ROW)
+
+    @parameterized.expand(
+        [
+            ("boundary_disagrees", _pipeline(8192, (COL, COL, COL, ROW))),
+            ("reading_unknown", _pipeline(8192, (COL, COL, None, COL))),
+            ("stage_not_captured", _pipeline(8192, (COL,) * 4)[:2]),
+            (
+                "module_failed",
+                _pipeline(8192, (COL,) * 4)[:2]
+                + [_reading(2, 8192, error="compile failed")],
+            ),
+            # Two modules of one stage at a count (batch-size buckets) both vote.
+            (
+                "second_module_disagrees",
+                _pipeline(8192, (COL,) * 4) + [_reading(1, 8192, ROW, ROW)],
+            ),
+            # 1000 rows are not a multiple of the 128-token col tile.
+            ("count_does_not_tile", _pipeline(1000, (COL,) * 4)),
+        ]
+    )
+    def test_any_doubt_leaves_the_count_off(self, _, readings):
+        ((order, reason),) = self.resolve(readings).values()
+        self.assertIsNone(order, reason)
+
+    def test_a_16_bit_transfer_is_off(self):
+        resolved = self.resolve(_pipeline(4096, (ROW,) * 4), dtype="bfloat16")
+        self.assertIsNone(resolved[4096][0])
+
+    def test_table_carries_the_compiler_and_parses(self):
+        table = derive.emit_table({4096: ROW, 8192: COL, 2048: None}, "0123456789ab")
+        self.assertEqual(table, "compiler=0123456789ab;8192:col,4096:row")
+        self.assertEqual(
+            pp_wire._parse_table(table),
+            ({"compiler": "0123456789ab"}, {8192: COL, 4096: ROW}, None),
+        )
+
+
+class TestCaptureToTable(unittest.TestCase):
+    def test_a_capture_derives_its_table(self):
+        """Capture directory to table, with the deviceless compile stubbed: each
+        module's text names the HLO snippet it compiles to."""
+        snippets = {"m8192": HLO_8192, "m4096": HLO_4096}
+        with tempfile.TemporaryDirectory() as tmp:
+            for stage in range(3):
+                for rows, name in ((8192, "m8192"), (4096, "m4096")):
+                    text = f"module @{name} {{}}"
+                    sidecar = {
+                        "stage": stage,
+                        "pp_size": 3,
+                        "tp_size": 1,
+                        "layers": [stage * 4, stage * 4 + 4],
+                        "width": WIDTH,
+                        "dtype": "float32",
+                        "rows": rows,
+                        "hidden_input": None if stage == 0 else 139,
+                        "hidden_output": None if stage == 2 else 0,
+                        "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
+                    }
+                    directory = Path(tmp, f"stage{stage}")
+                    directory.mkdir(exist_ok=True)
+                    (directory / f"rows{rows}-x.mlir").write_text(text)
+                    (directory / f"rows{rows}-x.json").write_text(json.dumps(sidecar))
+            compiled = []
+
+            def compile_deviceless(text, topology):
+                compiled.append(text)
+                return snippets[text.split("@")[1].split()[0]]
+
+            with (
+                patch.object(derive, "compile_deviceless", compile_deviceless),
+                patch.object(
+                    derive,
+                    "_this_libtpu_fingerprint",
+                    return_value=("0123456789ab", "/lib/libtpu.so"),
+                ),
+            ):
+                report = derive.derive(Path(tmp), topology="tpu7x:2x2x1")
+        self.assertEqual(report["table"], "compiler=0123456789ab;8192:col,4096:row")
+        # Stages with the same module text compile once.
+        self.assertEqual(len(compiled), 2)
+        self.assertEqual(len(report["modules"]), 6)
+
+
+class TestModuleImport(unittest.TestCase):
+    def test_only_empty_result_tilings_are_stripped(self):
+        text = (
+            '%0 = stablehlo.custom_call @tpu_custom_call(%a) {backend_config = "x", '
+            'result_tilings = [[]], xla_shape = "f32[8]"}\n'
+            '%1 = stablehlo.custom_call @tpu_custom_call(%b) {backend_config = "y", '
+            'result_tilings = [[], []], xla_shape = "(f32[8], f32[8])"}\n'
+        )
+        self.assertEqual(
+            derive.strip_empty_result_tilings(text),
+            text.replace(", result_tilings = [[]]", "").replace(
+                ", result_tilings = [[], []]", ""
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "non-empty result_tilings"):
+            derive.strip_empty_result_tilings(
+                text.replace("[[], []]", "[[8, 128], []]")
+            )
+
+    def test_main_signature_lists_argument_and_result_types(self):
+        text = (
+            "module @m {\n  func.func @main(%arg0: tensor<8192xbf16>, "
+            "%arg1: tensor<256x4096x8192xf4E2M1FN> {tf.aliasing_output = 1 : i32}, "
+            "%arg2: tensor<i64>) -> (tensor<8192x8192xf32>, tensor<5185x512xi8>) {\n"
+        )
+        self.assertEqual(
+            derive.main_signature(text),
+            (
+                [((8192,), "bf16"), ((256, 4096, 8192), "f4E2M1FN"), ((), "i64")],
+                [((8192, 8192), "f32"), ((5185, 512), "i8")],
+            ),
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

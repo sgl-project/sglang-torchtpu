@@ -69,6 +69,26 @@ logger = logging.getLogger(__name__)
 CallbackFactory = Callable[[torch.nn.Module | None], Callable[[torch.Tensor], None]]
 
 
+class LoweredTrace(NamedTuple):
+    """A traced specialization just before it compiles, as ``on_lowered`` sees it."""
+
+    # The module's arguments and results, in order.
+    graph_inputs: tuple[torch.Tensor, ...]
+    result_tensors: tuple[torch.Tensor, ...]
+    # ``tree_util.keystr`` of each explicit tensor input's path in (args,
+    # kwargs), and of each output leaf's path, to its argument or result index.
+    input_index: dict[str, int]
+    output_index: dict[str, int]
+
+    def stablehlo_text(self) -> str:
+        """The StableHLO module text this specialization compiles."""
+        return tpu_torch_compile.serialize_mlir_text(
+            tpu_torch_compile.build_mlir(
+                list(self.result_tensors), list(self.graph_inputs)
+            )
+        )
+
+
 @dataclass(frozen=True)
 class _InsertedCallback:
     tensor: torch.Tensor
@@ -197,6 +217,7 @@ def direct_compile(
     ignored_argnames: tuple[str, ...] = (),
     prune_unused_inputs: bool = False,
     uses_rng: bool = False,
+    on_lowered: Callable[[LoweredTrace], None] | None = None,
 ) -> CompiledFunction:
     """Compile and dispatch ``fn`` directly, without torch.compile's
     Dynamo or AOTAutograd.
@@ -272,6 +293,10 @@ def direct_compile(
     ``uses_rng`` lifts the default TPU generator state into an input/output pair.
     Tracing leaves the serving generator unchanged; execution advances it.
 
+    ``on_lowered`` is called with each specialization this rank traces, before
+    it compiles (a diagnostic hook, e.g. to save the module text). A stored or
+    shared executable that this rank does not trace is not reported.
+
     `kv_pool` exposes every KV-cache Tensor through `get_state`; all of
     them are assumed to be mutated during inference. They are donated, and
     after execution each live tensor is rebound to its output, which reuses
@@ -314,6 +339,7 @@ def direct_compile(
         ignored_argnames=ignored_argnames,
         prune_unused_inputs=prune_unused_inputs,
         uses_rng=uses_rng,
+        on_lowered=on_lowered,
     )
     return functools.update_wrapper(compiled, fn)
 
@@ -349,8 +375,10 @@ class CompiledFunction:
         ignored_argnames: tuple[str, ...] = (),
         prune_unused_inputs: bool = False,
         uses_rng: bool = False,
+        on_lowered: Callable[[LoweredTrace], None] | None = None,
     ) -> None:
         self.fn = fn
+        self._on_lowered = on_lowered
         self.specialization_key = specialization_key
         self.cache: dict[Hashable, _CompiledArtifact] = {}
         self._signature = inspect.signature(fn)
@@ -977,6 +1005,25 @@ class CompiledFunction:
                 "[direct_compile] retained %d/%d model inputs",
                 len(model_inputs),
                 model_input_count,
+            )
+
+        if self._on_lowered is not None:
+            explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
+            self._on_lowered(
+                LoweredTrace(
+                    graph_inputs=tuple(graph_inputs),
+                    result_tensors=tuple(result_tensors),
+                    input_index={
+                        tree_util.keystr(path): explicit_input_start + position
+                        for position, path in enumerate(tensor_inputs_key_paths)
+                    },
+                    output_index={
+                        tree_util.keystr(path): position
+                        for position, (path, _) in enumerate(
+                            tree_util.tree_flatten_with_path(outputs)[0]
+                        )
+                    },
+                )
             )
 
         # Step 4: Finish lowering to MLIR, then compile it.

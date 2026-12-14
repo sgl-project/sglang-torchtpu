@@ -977,26 +977,41 @@ def build_pp_buffered_handoff(
     rows_of: Callable[[Any], int],
     wire_tiles: bool = False,
     wire_tiles_error: str | None = None,
+    wire_tiles_off_reason: str | None = None,
 ) -> PPBufferedHandoff:
-    """Create the stage's buffered hand-off on the device and verify the routing."""
+    """Create the stage's buffered hand-off on the device and verify the routing.
+
+    ``wire_tiles_error`` refuses the wire table on every rank; with
+    ``wire_tiles_off_reason`` (a well-formed table this rank turned off) the
+    wire stays off and rank 0 logs why, once every rank agrees it is off."""
     rank = pp_group.rank_in_group
     size = pp_group.world_size
     # The probe's transfers and every bucket's tile order follow the wire table,
     # so every rank must hold the same one, and no rank may have refused it,
-    # before any rank raises or posts a receive.
+    # before any rank raises or posts a receive. A rank's compiled forwards
+    # already follow its own active table, so ranks whose active tables differ
+    # (one turned the wire off, another kept it) cannot be reconciled here.
     table = tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get() if wire_tiles else ""
     states: list = [None] * world_group.world_size
     torch.distributed.all_gather_object(
         states,
-        (tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get(), table, wire_tiles_error),
+        (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get(),
+            table,
+            wire_tiles_error,
+            wire_tiles_off_reason,
+        ),
         group=world_group.cpu_group,
     )
     if len({state[:2] for state in states}) != 1 or any(state[2] for state in states):
         raise RuntimeError(
             f"buffered hand-off stage {rank}: ranks disagree on or refuse the "
-            f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error by "
-            f"rank: {states})"
+            f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error, "
+            f"off reason by rank: {states})"
         )
+    off_reasons = sorted({state[3] for state in states if state[3]})
+    if off_reasons and world_group.rank_in_group == 0:
+        logger.error("buffered hand-off: %s", "; ".join(off_reasons))
     handoff = PPBufferedHandoff(
         rank=rank,
         size=size,

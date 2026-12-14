@@ -833,6 +833,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if self.tracer == "direct":
             compiled, warmup_async = self._direct_compile(compile_fn)
         else:
+            if tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get() and not is_draft_worker:
+                raise ValueError(
+                    "SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs --tpu-compile-tracer direct"
+                )
             compiled = self._compile(compile_fn)
             warmup_async = None
         compiled.__signature__ = inspect.signature(compile_fn)
@@ -1012,6 +1016,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             kv_pool=self.get_direct_compile_kv_pool(),
             ignored_argnames=self._ignored_argnames(),
             prune_unused_inputs=self.direct_compile_prune_unused_inputs,
+            on_lowered=self._pp_wire_capture(),
         )
 
         @functools.wraps(fn)
@@ -1038,6 +1043,28 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
 
         return call, warmup_async
+
+    def _pp_wire_capture(self) -> Callable[..., None] | None:
+        """With SGLANG_TPU_PP_WIRE_TILES_CAPTURE, the writer of this pipeline
+        stage's forward modules for derive_pp_wire_tiles (pp_wire.WireCapture)."""
+        from sglang_tpu import pp_wire
+
+        directory = pp_wire.capture_dir()
+        if directory is None:
+            return None
+        runner = self.model_runner
+        parallel = get_parallel()
+        if runner.is_draft_worker or parallel.pp_size == 1:
+            return None
+        return pp_wire.WireCapture(
+            directory,
+            stage=parallel.pp_rank,
+            pp_size=parallel.pp_size,
+            tp_size=parallel.tp_size,
+            layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
+            width=pp_transfer_hidden_size(runner.model_config),
+            dtype=getattr(runner.model, "pp_transfer_dtype", runner.dtype),
+        )
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()

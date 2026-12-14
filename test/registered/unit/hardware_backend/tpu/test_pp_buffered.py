@@ -2,11 +2,17 @@
 in-process transport."""
 
 import contextlib
+import hashlib
+import json
+import os
+import tempfile
 import threading
 import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
+
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import maybe_stub_sgl_kernel
@@ -1019,11 +1025,12 @@ class TestWireTilesOrder(unittest.TestCase):
             # Row tiles need rows % 8, and any order a width divisible by 128.
             self.assertIsNone(pp_wire.wire_tiles_order(12, 8192))
             self.assertIsNone(pp_wire.wire_tiles_order(64, 100))
-        # With every count up to 512 listed, the default is probed above 512.
+        # With every count up to 512 listed, the default is probed above 512;
+        # "off" entries travel plain like the 512-row bucket probe_rows adds.
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(
             "128:off,256:off,384:off,512:off,*:col"
         ):
-            self.assertEqual(pp_wire.probe_row_counts(1024), (128, 256, 384, 512, 640))
+            self.assertEqual(pp_wire.probe_row_counts(1024), (640,))
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:col"):
             self.assertIsNone(pp_wire.wire_tiles_order(64, 256))  # col needs rows % 128
             self.assertIsNone(pp_wire.wire_tiles_order(128, 256))  # no default
@@ -1041,10 +1048,102 @@ class TestWireTilesOrder(unittest.TestCase):
             "x:row",
             "64:row,064:col",
             "0:row",
+            # Tag fields: the only key is compiler, once, 12 lowercase hex digits.
+            "libtpu=0123456789ab;8192:col",
+            "compiler=0123456789ab;compiler=0123456789ab;8192:col",
+            "compiler=0123456789;8192:col",
+            "compiler=0123456789AB;8192:col",
+            ";8192:col",
+            "compiler=0123456789ab",
         ):
             with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
                 with self.assertRaisesRegex(ValueError, "SGLANG_TPU_PP_WIRE_TILES"):
                     pp_wire.wire_tiles_order(8, 256)
+
+    def test_probe_takes_each_orders_smallest_and_largest_entry(self):
+        table = "8192:col,4096:col,7680:row,7168:row,1024:row,512:off,*:row"
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table):
+            # 504: the largest unlisted multiple of 8 up to 512 for the default.
+            self.assertEqual(
+                pp_wire.probe_row_counts(8192), (504, 1024, 4096, 7680, 8192)
+            )
+            self.assertEqual(pp_wire.probe_row_counts(6000), (504, 1024, 4096))
+
+
+class TestWireTilesCompilerTag(unittest.TestCase):
+    """A table's compiler field against the libtpu this process loads."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.libs = {}
+        for name in ("a", "b"):
+            path = os.path.join(self.tmp.name, f"libtpu_{name}.so")
+            with open(path, "wb") as f:
+                f.write(f"compiler {name}".encode())
+            self.libs[name] = path
+        self.tags = {
+            name: hashlib.sha256(f"compiler {name}".encode()).hexdigest()[:12]
+            for name in self.libs
+        }
+
+    def _loads(self, library):
+        """This process loads ``library`` through TPU_LIBRARY_PATH."""
+        return patch.dict(os.environ, {"TPU_LIBRARY_PATH": library})
+
+    def test_fingerprint_is_the_library_hash_from_env_or_package(self):
+        with (
+            patch.dict(os.environ, {"TPU_LIBRARY_PATH": ""}),
+            patch.object(pp_wire, "_package_library_path", return_value=self.libs["a"]),
+        ):
+            self.assertEqual(pp_wire.libtpu_library_path(), self.libs["a"])
+            with self._loads(self.libs["b"]):
+                self.assertEqual(pp_wire.libtpu_library_path(), self.libs["b"])
+        self.assertEqual(pp_wire.libtpu_fingerprint(self.libs["b"]), self.tags["b"])
+        # A rewritten library (new mtime) is hashed again.
+        with open(self.libs["b"], "wb") as f:
+            f.write(b"compiler a")
+        os.utime(self.libs["b"], ns=(0, 10**9))
+        self.assertEqual(pp_wire.libtpu_fingerprint(self.libs["b"]), self.tags["a"])
+
+    def test_matching_compiler_keeps_the_table(self):
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with self._loads(self.libs["a"]):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+                self.assertIsNone(pp_wire.wire_tiles_off_reason())
+                self.assertEqual(pp_wire.wire_tiles_order(8192, WIDE), pp_wire.COL)
+                self.assertEqual(
+                    pp_scheduler._wire_tiles_status(
+                        SimpleNamespace(pp_wire_tiles=True), WIDE
+                    ),
+                    (True, None, None),
+                )
+
+    @parameterized.expand([("another",), ("unreadable",)])
+    def test_another_or_unreadable_compiler_turns_the_wire_off(self, case):
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        if case == "another":
+            library = self.libs["b"]
+            words = (self.tags["a"], self.tags["b"], library)
+        else:
+            library = os.path.join(self.tmp.name, "missing.so")
+            words = (self.tags["a"], "cannot read", library)
+        with self._loads(library):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+                reason = pp_wire.wire_tiles_off_reason()
+                for word in (*words, "Re-derive"):
+                    self.assertIn(word, reason)
+                # Every consumer of the table sees the plain wire.
+                self.assertTrue(pp_wire.wire_tiles_configured())
+                self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
+                self.assertIsNone(pp_wire.proxy_wire_shape(8192, WIDE))
+                self.assertEqual(pp_wire.probe_row_counts(8192), ())
+                self.assertEqual(
+                    pp_scheduler._wire_tiles_status(
+                        SimpleNamespace(pp_wire_tiles=True), WIDE
+                    ),
+                    (False, None, reason),
+                )
 
 
 def make_wide_handoff(rank, size, net, *, max_rows=256, wire_tiles=True, num_aux=0):
@@ -1236,7 +1335,7 @@ class TestWireTilesHandoff(unittest.TestCase):
         from sglang_tpu import pp_buffered
 
         def gather(out, obj, group):
-            out[:] = [obj, ("*:col", "*:col", None)]
+            out[:] = [obj, ("*:col", "*:col", None, None)]
 
         group = SimpleNamespace(rank_in_group=0, world_size=2, ranks=[0, 1])
         world = SimpleNamespace(world_size=2, cpu_group=None)
@@ -1259,26 +1358,143 @@ class TestWireTilesHandoff(unittest.TestCase):
                     )
                 probe.assert_not_called()
 
+    def _build(self, *, world_rank, peer_state=None):
+        """build_pp_buffered_handoff on world rank ``world_rank`` of two, its
+        peer reporting ``peer_state`` (default: the same as this rank)."""
+        from sglang_tpu import pp_buffered
+
+        def gather(out, obj, group):
+            peer = obj if peer_state is None or isinstance(obj, bool) else peer_state
+            out[:] = [obj, peer] if world_rank == 0 else [peer, obj]
+
+        group = SimpleNamespace(rank_in_group=world_rank, world_size=2, ranks=[0, 1])
+        world = SimpleNamespace(rank_in_group=world_rank, world_size=2, cpu_group=None)
+        with (
+            patch("torch.distributed.all_gather_object", side_effect=gather),
+            patch.object(PPBufferedHandoff, "probe", return_value=True),
+        ):
+            return pp_buffered.build_pp_buffered_handoff(
+                group,
+                world_group=world,
+                max_rows=64,
+                hidden=WIDE,
+                dtype=torch.float32,
+                device=torch.device("cpu"),
+                depth=2,
+                rows_of=lambda batch: 0,
+                wire_tiles=False,
+                wire_tiles_off_reason="derived for compiler 0123456789ab",
+            )
+
+    def test_a_table_off_on_every_rank_logs_one_error(self):
+        spec = "compiler=0123456789ab;*:row"
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+            with self.assertLogs("sglang_tpu.pp_buffered", level="ERROR") as logs:
+                handoff = self._build(world_rank=0)
+            self.assertFalse(handoff.wire_tiles)
+            self.assertEqual(len(logs.records), 1)
+            self.assertIn("0123456789ab", logs.output[0])
+            with self.assertNoLogs("sglang_tpu.pp_buffered", level="ERROR"):
+                self.assertFalse(self._build(world_rank=1).wire_tiles)
+            # A peer that kept the wire compiled its forwards with it.
+            with self.assertRaisesRegex(RuntimeError, "disagree on or refuse"):
+                self._build(world_rank=0, peer_state=(spec, spec, None, None))
+
 
 class TestWireTilesWiring(unittest.TestCase):
     def test_status_names_why_a_rank_refuses_the_table(self):
         supporting = SimpleNamespace(pp_wire_tiles=True)
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
             self.assertEqual(
-                pp_scheduler._wire_tiles_status(supporting, WIDE), (False, None)
+                pp_scheduler._wire_tiles_status(supporting, WIDE), (False, None, None)
             )
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("*:row"):
             self.assertEqual(
-                pp_scheduler._wire_tiles_status(supporting, WIDE), (True, None)
+                pp_scheduler._wire_tiles_status(supporting, WIDE), (True, None, None)
             )
-            ok, error = pp_scheduler._wire_tiles_status(SimpleNamespace(), WIDE)
-            self.assertFalse(ok)
-            self.assertIn("pp_wire_tiles", error)
-            ok, error = pp_scheduler._wire_tiles_status(supporting, 128)
-            self.assertIn("multiple of 128", error)
-        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("0:row"):
-            ok, error = pp_scheduler._wire_tiles_status(supporting, WIDE)
-            self.assertIn("SGLANG_TPU_PP_WIRE_TILES", error)
+            status = pp_scheduler._wire_tiles_status(SimpleNamespace(), WIDE)
+            self.assertFalse(status.enabled)
+            self.assertIn("pp_wire_tiles", status.refusal)
+            status = pp_scheduler._wire_tiles_status(supporting, 128)
+            self.assertIn("multiple of 128", status.refusal)
+
+    @parameterized.expand(
+        [("bad_entry", "0:row"), ("bad_field", "libtpu=0123456789ab;*:row")]
+    )
+    def test_a_malformed_table_is_refused_not_turned_off(self, _, spec):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+            status = pp_scheduler._wire_tiles_status(
+                SimpleNamespace(pp_wire_tiles=True), WIDE
+            )
+        self.assertFalse(status.enabled)
+        self.assertIsNone(status.off_reason)
+        self.assertIn("SGLANG_TPU_PP_WIRE_TILES", status.refusal)
+
+    def test_capture_writes_each_stage_forward_with_its_activation_indices(self):
+        rows = 16
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        capture_root = tmp.name
+        capture = pp_wire.WireCapture(
+            capture_root,
+            stage=1,
+            pp_size=3,
+            tp_size=1,
+            layers=(4, 8),
+            width=WIDE,
+            dtype=torch.float32,
+        )
+        weight = torch.zeros(WIDE, WIDE)
+        plain = torch.zeros(rows, WIDE)
+        trace = SimpleNamespace(
+            # A weight, then the proxy's residual and hidden states.
+            graph_inputs=(weight, plain, plain),
+            result_tensors=(plain, plain, torch.zeros(8, 8)),
+            input_index={
+                "[1]['pp_proxy_tensors']['residual']": 1,
+                "[1]['pp_proxy_tensors']['hidden_states']": 2,
+            },
+            output_index={"['hidden_states']": 0, "['residual']": 1},
+            stablehlo_text=lambda: "module @m {}",
+        )
+        capture(trace)
+        # A forward without the activation (another width) writes nothing.
+        capture(
+            SimpleNamespace(
+                graph_inputs=(weight,),
+                result_tensors=(torch.zeros(rows, 128),),
+                input_index={},
+                output_index={"['hidden_states']": 0},
+                stablehlo_text=lambda: "module @other {}",
+            )
+        )
+        (sidecar_path,) = sorted(
+            os.path.join(root, name)
+            for root, _, names in os.walk(capture_root)
+            for name in names
+            if name.endswith(".json")
+        )
+        self.assertEqual(os.path.basename(os.path.dirname(sidecar_path)), "stage1")
+        with open(sidecar_path) as f:
+            sidecar = json.load(f)
+        with open(sidecar_path[: -len(".json")] + ".mlir") as f:
+            self.assertEqual(f.read(), "module @m {}")
+        self.assertEqual(
+            {k: sidecar[k] for k in ("rows", "hidden_input", "hidden_output")},
+            {"rows": rows, "hidden_input": 2, "hidden_output": 0},
+        )
+        self.assertEqual(
+            (sidecar["width"], sidecar["dtype"], sidecar["layers"]),
+            (WIDE, "float32", [4, 8]),
+        )
+
+    def test_capture_is_refused_while_the_table_names_an_order(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col"):
+                with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
+                    pp_wire.capture_dir()
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
+                self.assertEqual(pp_wire.capture_dir(), "/tmp/capture")
 
     def test_shim_accepts_the_wire_activation_at_the_padded_rows(self):
         wire = PPProxyTensors(
