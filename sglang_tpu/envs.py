@@ -1096,6 +1096,18 @@ class TpuEnvs:
     # last_hidden_states keep the gather. Off: no change (call structure, keys,
     # warmups).
     SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER = EnvBool(False)
+    # TpuSampler: an all-stochastic, temperature-only full-vocabulary sample (no
+    # filter, seed, logprob, mask capture, penalty, bias, processor, grammar or
+    # TP-deterministic draw) runs the temperature softmax and the exponential race
+    # as one compiled program instead of the eager divide / softmax / copy into the
+    # [cap, V] logits plus the compiled race. Needs
+    # SGLANG_TPU_SAMPLE_DRAW_ROW_BUCKETS (the compiled race it
+    # replaces): warmed per extend row bucket by warmup_sample_draw_rows; other
+    # forms keep the existing path. Token ids are bitwise flag off's on CPU; on TPU
+    # the fused softmax may reduce in another order. The
+    # probabilities are no longer written back into the logits (nothing reads
+    # them in this case). Off: no change.
+    SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW = EnvBool(False)
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that
