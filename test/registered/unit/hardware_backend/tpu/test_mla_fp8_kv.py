@@ -515,10 +515,6 @@ class TestPackedIndexCache(CustomTestCase):
 
         def run(hf_config, *, dcp_size=1, k3_mega=False, sharded=True):
             cfg = SimpleNamespace(
-                model_path="m",
-                trust_remote_code=False,
-                revision=None,
-                json_model_override_args=None,
                 attention_backend="pallas_tpu_mla_sparse",
                 page_size=128,
                 speculative_algorithm=None,
@@ -531,15 +527,11 @@ class TestPackedIndexCache(CustomTestCase):
                 patch(
                     "sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True
                 ),
-                patch(
-                    "sglang.srt.hf_transformers.config.get_config",
-                    return_value=hf_config,
-                ),
                 tpu_envs.SGLANG_TPU_DSA_PACKED_INDEX_CACHE.override(True),
                 tpu_envs.SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL.override(k3_mega),
                 tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(sharded),
             ):
-                _validate_dsa(cfg)
+                _validate_dsa(cfg, hf_config)
 
         ok_cfg = SimpleNamespace(index_head_dim=128, index_kpool=1, index_n_heads=32)
         run(ok_cfg)
