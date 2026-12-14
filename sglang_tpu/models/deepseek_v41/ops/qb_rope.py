@@ -16,14 +16,26 @@ _SMALL_ROW_TOKENS = frozenset({6, 12})
 # Large per-rank decode buckets, admitted with SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT
 # (bitwise equal to the unfused path, test_dsv41_qb_rope).
 _MID_EXACT_TOKENS = frozenset({144, 240})
+# The 4096-row extend chunk (c256 prefill), admitted with SGLANG_TPU_DSV41_QB_ROPE_ROWS_4096
+# (same block sizes as 2048, one VMEM segment; bitwise equal to the unfused path,
+# test_dsv41_qb_rope).
+_ROWS_4096_TOKENS = frozenset({4096})
 # The 48-row decode bucket, admitted with SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48:
 # rounding-level different from the unfused path (see above).
 _MID_48_TOKENS = frozenset({48})
-_MID_ROW_TOKENS = _MID_EXACT_TOKENS | _MID_48_TOKENS
+_MID_ROW_TOKENS = _MID_EXACT_TOKENS | _MID_48_TOKENS | _ROWS_4096_TOKENS
 # DSpark draft forwards (one / two requests x the 5-token block per rank), admitted
 # for draft layers only with SGLANG_TPU_DSV41_DRAFT_QB_ROPE (bitwise with the
 # unfused path, test_dsv41_qb_rope).
+# With SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS the 20 / 40 / 80-row forwards join on
+# the fused chip pair (qb_rope_pair.draft_pair_tokens).
 _DRAFT_ROW_TOKENS = frozenset({5, 10})
+
+
+def _draft_row_tokens() -> frozenset:
+    from sglang_tpu.models.deepseek_v41.qb_rope_pair import draft_pair_tokens
+
+    return _DRAFT_ROW_TOKENS | draft_pair_tokens()
 
 
 def is_draft_attention(layer) -> bool:
@@ -42,7 +54,7 @@ def _admits_tokens(tokens: int, draft: bool = False, paired: bool = False) -> bo
         return True
     from sglang_tpu.envs import envs as tpu_envs
 
-    if draft and tokens in _DRAFT_ROW_TOKENS:
+    if draft and tokens in _draft_row_tokens():
         # Only where the chip pair engages: the per-rank fused op alone is slower
         # than the draft's unfused wq_b + RoPE.
         return tpu_envs.SGLANG_TPU_DSV41_DRAFT_QB_ROPE.get() and paired
@@ -51,18 +63,24 @@ def _admits_tokens(tokens: int, draft: bool = False, paired: bool = False) -> bo
         return tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS.get()
     if tokens in _MID_EXACT_TOKENS:
         return tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT.get()
+    if tokens in _ROWS_4096_TOKENS:
+        return tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ROWS_4096.get()
     return (
         tokens in _MID_48_TOKENS and tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_48.get()
     )
 
 
-def register_qb_rope_op():
+def register_qb_rope_op(from_rows: bool = False):
+    """The per-rank op on ``(x, weight, scale, positions, table)``; ``from_rows``
+    (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS): on ``(x, weight, scale, rope_rows)``."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    return _register_qb_rope_op(tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get())
+    return _register_qb_rope_op(
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get(), from_rows=from_rows
+    )
 
 
-def register_qb_rope_head_op():
+def register_qb_rope_head_op(from_rows: bool = False):
     """The per-rank op that also takes the resident head (a sixth input), or None
     without SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD."""
     from sglang_tpu.envs import envs as tpu_envs
@@ -70,17 +88,35 @@ def register_qb_rope_head_op():
     if not tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD.get():
         return None
     return _register_qb_rope_op(
-        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get(), head=True
+        tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ANY_ROWS.get(),
+        head=True,
+        from_rows=from_rows,
     )
 
 
+def _register_qb_rope_op(any_rows: bool, head: bool = False, from_rows: bool = False):
+    # Positional and normalized, so every spelling of a variant hits one cache entry
+    # (a second registration of the same op name raises).
+    return _register_qb_rope_variant(bool(any_rows), bool(head), bool(from_rows))
+
+
 @functools.cache
-def _register_qb_rope_op(any_rows: bool, head: bool = False):
+def _register_qb_rope_variant(any_rows: bool, head: bool, from_rows: bool):
     # One op per variant: the export cache is keyed by the op and its input
     # signature, so a flag read during tracing would reuse the other variant.
     from sglang_tpu.models.deepseek_v41.kernels import qb_rope
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
+    if from_rows:
+        name = "sglang_tpu::dsv41_project_q_rope" + ("_any_rows" if any_rows else "")
+        name += ("_head" if head else "") + "_from_rows"
+        function = {
+            (False, False): qb_rope.project_q_from_rows,
+            (True, False): qb_rope.project_q_any_rows_from_rows,
+            (False, True): qb_rope.project_q_head_from_rows,
+            (True, True): qb_rope.project_q_any_rows_head_from_rows,
+        }[(any_rows, head)]
+        return cpu_export_jax_op(name, function)
     if head:
         if any_rows:
             return cpu_export_jax_op(
@@ -154,7 +190,6 @@ def supports_qb_rope(layer, x, positions, table) -> bool:
         _log_small_rows(int(x.shape[0]), bool(ok))
     if x.ndim == 2 and x.shape[0] in _MID_ROW_TOKENS:
         _log_mid_rows(int(x.shape[0]), bool(ok))
-    if x.ndim == 2 and x.shape[0] in _DRAFT_ROW_TOKENS and is_draft_attention(layer):
         _log_draft_rows(int(x.shape[0]), bool(ok))
     return ok
 
@@ -178,7 +213,6 @@ _LOGGED_MID_ROWS: set = set()
 
 
 def _log_mid_rows(tokens: int, used: bool) -> None:
-    # Once per traced bucket: whether a 48/144/240-row bucket took the fused path.
     key = (tokens, used)
     if key not in _LOGGED_MID_ROWS:
         _LOGGED_MID_ROWS.add(key)
@@ -193,7 +227,6 @@ _LOGGED_DRAFT_ROWS: set = set()
 
 
 def _log_draft_rows(tokens: int, used: bool) -> None:
-    # Once per traced bucket: whether a 5/10-row draft forward took the fused path.
     key = (tokens, used)
     if key not in _LOGGED_DRAFT_ROWS:
         _LOGGED_DRAFT_ROWS.add(key)

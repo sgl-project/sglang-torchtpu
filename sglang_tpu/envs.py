@@ -647,6 +647,10 @@ class TpuEnvs:
     # Bitwise equal to the unfused wq_b + RoPE path there (test_dsv41_qb_rope).
     # Logs one engagement line per traced bucket (site=qb_rope_mid_rows).
     SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT = EnvBool(False)
+    # DeepSeek-V4.1 fused qb_rope: also admit the 4096-row extend chunk (c256
+    # prefill), which otherwise takes the unfused wq_b + RoPE path. Same block sizes
+    # as 2048 in one VMEM segment; bitwise equal to the unfused path (test_dsv41_qb_rope).
+    SGLANG_TPU_DSV41_QB_ROPE_ROWS_4096 = EnvBool(False)
     # DeepSeek-V4.1 c256 144-row (bs 24) decode bucket: also admit 144 rows for the
     # indexer's fused sorted FP8 K write and (144 tokens, 24 requests) for the fused
     # CSA2 main-record resolution. Bitwise equal to the native paths there.

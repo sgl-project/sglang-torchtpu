@@ -142,6 +142,44 @@ def test_mid_rows_need_their_flags():
         assert not admits(6) and not admits(64) and not admits(47)
 
 
+def test_rows_4096_need_their_flag():
+    """SGLANG_TPU_DSV41_QB_ROPE_ROWS_4096 admits exactly 4096 rows; 2048 stays
+    admitted without it."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41.ops import qb_rope
+
+    layer = _module()
+    table = torch.empty(2**19, 128, device="meta")
+
+    def admits(tokens):
+        x = torch.empty(tokens, 1280, device="meta", dtype=torch.bfloat16)
+        pos = torch.empty(tokens, device="meta", dtype=torch.int64)
+        return supports_qb_rope(layer, x, pos, table)
+
+    qb_rope._LOGGED_MID_ROWS.clear()
+    flag = tpu_envs.SGLANG_TPU_DSV41_QB_ROPE_ROWS_4096
+    with flag.override(False):
+        assert [admits(t) for t in (4096, 2048)] == [False, True]
+    with flag.override(True):
+        assert [admits(t) for t in (4096, 2048, 4064, 8192)] == [
+            True,
+            True,
+            False,
+            False,
+        ]
+
+
+def test_rows_4096_fit_one_vmem_segment():
+    """4096 rows use 2048's tuned block sizes and fit one resident segment."""
+    from sglang_tpu.models.deepseek_v41.kernels import qb_rope as kernel
+
+    tuned = kernel.QB_ROPE_TUNING[(7, 2048, 1280, 32768)]
+    config = kernel.default_config(4096, 1280, 64)
+    assert config == tuned
+    assert kernel._segment_tokens(config, 4096, 1280, 64, 512) == 4096
+    kernel.check_config(config, 4096, 64)
+
+
 def test_draft_rows_need_the_flag_and_a_draft_layer():
     """SGLANG_TPU_DSV41_DRAFT_QB_ROPE admits 5/10 rows for DSpark draft stages only,
     and only those prepared for the chip pair."""
@@ -174,6 +212,13 @@ def test_draft_rows_need_the_flag_and_a_draft_layer():
         # No chip-pair ids (CHIP_SPLIT off or no pairs): the slower per-rank op is
         # never chosen for the draft.
         assert not admits(unpaired, 5) and not admits(unpaired, 10)
+
+
+def _p999(t):
+    """The 99.9th percentile (lower); torch.quantile rejects inputs past 2**24
+    elements (4096 rows x 64 heads x 512 is 2**27)."""
+    flat = t.flatten()
+    return flat.kthvalue(max(1, int(0.999 * (flat.numel() - 1)) + 1)).values.item()
 
 
 @pytest.mark.skipif(
@@ -269,6 +314,7 @@ def test_mid_rows_numerics_vs_unfused_and_oracle(tokens):
     print(
         f"qb_rope mid rows tokens={tokens}: fused-vs-unfused differing="
         f"{(bits != 0).float().mean().item():.4f} ulps p99.9="
+        f"{_p999(ulps):.2f} max={ulps.max().item():.2f} "
         f"median rel err fused/unfused nope={stats['nope'][0]:.3e}/{stats['nope'][1]:.3e} "
         f"rope={stats['rope'][0]:.3e}/{stats['rope'][1]:.3e} "
         f"worst head rel err fused/unfused={head_f.max().item():.3e}/{head_u.max().item():.3e}"
@@ -282,6 +328,7 @@ def test_mid_rows_numerics_vs_unfused_and_oracle(tokens):
     # Bounds ~1.5-2x the 48-row distribution observed on this seed (p99.9 3, max 9
     # ulps); bitwise buckets read 0. A structural error is far outside: zeroing one
     # channel in every head (positive control) is ~2^7 ulps on that column.
+    assert _p999(ulps) <= 4.0, _p999(ulps)
     assert ulps.max().item() <= 16.0, ulps.max()
     zeroed = a64.clone()
     zeroed[..., 7] = 0
