@@ -130,6 +130,20 @@ def _quantize_rows_fp8(x):
     return (values / scale[:, None]).astype(jnp.float8_e4m3fn), scale
 
 
+_HEAD_3D_LOGGED: set = set()
+
+
+def _head_3d_dot() -> bool:
+    """SGLANG_TPU_DSV41_VOCAB_HEAD_3D_DOT, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    on = bool(tpu_envs.SGLANG_TPU_DSV41_VOCAB_HEAD_3D_DOT.get())
+    if on and not _HEAD_3D_LOGGED:
+        _HEAD_3D_LOGGED.add(True)
+        logger.info("[dsv41] site=vocab_head_3d_dot used=True")
+    return on
+
+
 def _score_fp8_blocks(x, w, w_scale, *, world: int, tp: int):
     """``make_head_fp8``'s scoring inside the shard map: this rank's head rows
     [T, D] bf16 -> the BF16 logits of every rank's rows over this rank's vocab
@@ -151,14 +165,28 @@ def _score_fp8_blocks(x, w, w_scale, *, world: int, tp: int):
         # One row set per group: its TP rank 0's (a static slice, no rank).
         every = every.reshape(world, rows, width)[::tp].reshape(groups * rows, width)
         every_scale = every_scale.reshape(world, rows)[::tp].reshape(-1)
-    part = jax.lax.dot_general(
-        every,
-        w,
-        (((1,), (1,)), ((), ())),
-        preferred_element_type=jnp.float32,
-    )
-    part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
-    part = part.reshape(groups, rows, w.shape[0])
+    if _head_3d_dot():
+        # One dot per row group straight into [groups, rows, V/W]: the 2-D dot's
+        # vocab-major output needs a layout copy at the reshape; same contraction
+        # and scale order (bitwise).
+        part = jax.lax.dot_general(
+            every.reshape(groups, rows, width),
+            w,
+            (((2,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        part = (
+            part * every_scale.reshape(groups, rows, 1) * w_scale[None, None, :]
+        ).astype(jnp.bfloat16)
+    else:
+        part = jax.lax.dot_general(
+            every,
+            w,
+            (((1,), (1,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+        part = (part * every_scale[:, None] * w_scale[None, :]).astype(jnp.bfloat16)
+        part = part.reshape(groups, rows, w.shape[0])
     if tp > 1:
         # Each group's block to every TP slot of the group, in rank order.
         part = jnp.repeat(part, tp, axis=0)
@@ -316,12 +344,14 @@ def _build_head_op_fp8_top1(world: int, vocab: int, width: int, tp: int) -> Call
 def verify_top1_wanted() -> bool:
     """The FP8 head under simulated real-draft-token acceptance (SGLANG_SIMULATE_ACC_LEN
     > 0, SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token): the only accept that reads
-    nothing but the target's top-1 token, so the verify returns just that."""
+    nothing but the target's top-1 token, so the verify returns just that.
+    SGLANG_TPU_DSV41_VERIFY_TOP1=0 keeps the full logits."""
     from sglang.srt.environ import envs as core_envs
     from sglang_tpu.envs import envs as tpu_envs
 
     return (
         tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
+        and tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.get()
         and core_envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
         and core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.get() == "real-draft-token"
     )
@@ -660,11 +690,13 @@ def check_attn_tp_head_split(model) -> None:
 
 
 def vocab_parallel_logits(
-    lm_head: VocabParallelLMHead, hidden: torch.Tensor
+    lm_head: VocabParallelLMHead, hidden: torch.Tensor, *, bf16: bool = False
 ) -> torch.Tensor:
-    """[T, D] rows of this rank -> [T, V] BF16 logits over the whole vocab."""
+    """[T, D] rows of this rank -> [T, V] BF16 logits over the whole vocab.
+
+    ``bf16`` scores against the BF16 slice even when the FP8 copy exists."""
     op_fp8 = getattr(lm_head, "head_op_fp8", None)
-    if op_fp8 is not None:
+    if op_fp8 is not None and not bf16:
         _log_fp8_rows(int(hidden.shape[0]))
         return op_fp8(
             hidden.to(torch.bfloat16), lm_head.weight_fp8, lm_head.weight_fp8_scale

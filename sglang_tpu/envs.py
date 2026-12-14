@@ -339,6 +339,11 @@ class TpuEnvs:
     # Under the TP8 layout the FP8 head scores the TP group's first rank's rows, as
     # the BF16 head does.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
+    # DSV4.1 FP8 vocab-parallel head: score each row group with one 3-D
+    # dot_general straight into [groups, rows, V/W] instead of a 2-D dot plus a
+    # reshape, whose vocab-major output XLA copies. Same contraction and scale
+    # order (bitwise). Read at trace time.
+    SGLANG_TPU_DSV41_VOCAB_HEAD_3D_DOT = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
