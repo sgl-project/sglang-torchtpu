@@ -106,7 +106,7 @@
     "python/sglang/srt/models/gemma4_mm.py": 1,
     "python/sglang/srt/models/gemma4_vision.py": 2,
     "python/sglang/srt/models/kimi_k25.py": 3,
-    "python/sglang/srt/models/kimi_k3.py": 2,
+    "python/sglang/srt/models/kimi_k3.py": 1,
     "python/sglang/srt/models/qwen3_5.py": 1,
     "python/sglang/srt/models/qwen3_vl.py": 2,
     "python/sglang/srt/ray/engine.py": 4,
