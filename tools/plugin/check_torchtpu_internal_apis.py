@@ -37,6 +37,7 @@ EXCLUDED_PATHS = frozenset(
     {
         ".pre-commit-config.yaml",
         "tools/plugin/check_torchtpu_internal_apis.py",
+        "tools/plugin/plugin_debt_baseline.json",
         "tools/plugin/torchtpu_internal_api_baseline.json",
         "test/registered/unit/plugins/test_check_torchtpu_internal_apis.py",
     }

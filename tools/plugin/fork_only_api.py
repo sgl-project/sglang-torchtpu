@@ -20,6 +20,7 @@ star imports and takes a module-level ``__getattr__`` to define every name.
 Usage:
     python tools/plugin/fork_only_api.py
     python tools/plugin/fork_only_api.py --upstream-root ~/sglang
+    python tools/plugin/fork_only_api.py --set-pin upstream/main  # after a sync merge
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import contextlib
 import gc
 import importlib.util
 import os
+import re
 import subprocess
 import sys
 import warnings
@@ -222,6 +224,48 @@ def read_pin(repo_root: str) -> str:
                 if line and not line.startswith("#"):
                     return line
     raise UpstreamUnavailable(f"{UPSTREAM_PIN_PATH} names no commit")
+
+
+def set_pin(repo_root: str, rev: str) -> str:
+    """Point the pin at ``rev`` (any git revision), keeping the file's comments."""
+    result = subprocess.run(
+        ["git", "-C", repo_root, "rev-parse", "--verify", f"{rev}^{{commit}}"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise UpstreamUnavailable(f"`{rev}` is not a commit: {result.stderr.strip()}")
+    sha = result.stdout.strip()
+    path = os.path.join(repo_root, UPSTREAM_PIN_PATH)
+    with open(path, encoding="utf-8") as handle:
+        comments = [line for line in handle if line.startswith("#")]
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.writelines(comments)
+        handle.write(f"{sha}\n")
+    return sha
+
+
+#: A remote of sgl-project/sglang itself, not of a fork named sglang-*.
+_UPSTREAM_URL = re.compile(r"github\.com[:/]sgl-project/sglang(?:\.git)?/?$")
+
+
+def merged_upstream(repo_root: str, branch: str = "main") -> Optional[str]:
+    """The last upstream commit merged into HEAD, from a local remote of
+    sgl-project/sglang; None when no such remote has ``branch`` fetched."""
+
+    def git(*args: str) -> Optional[str]:
+        result = subprocess.run(
+            ["git", "-C", repo_root, *args], capture_output=True, text=True
+        )
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    for line in (git("remote", "-v") or "").splitlines():
+        name, url, *_ = line.split()
+        if _UPSTREAM_URL.search(url) and git(
+            "rev-parse", "--verify", "-q", f"refs/remotes/{name}/{branch}"
+        ):
+            return git("merge-base", "HEAD", f"refs/remotes/{name}/{branch}")
+    return None
 
 
 def upstream_tree(repo_root: str, upstream_root: Optional[str] = None) -> SourceTree:
@@ -480,7 +524,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         "--upstream-root",
         help="an sgl-project/sglang checkout to compare against instead of the pin",
     )
+    parser.add_argument(
+        "--set-pin",
+        metavar="REV",
+        help="point the pin at REV, the upstream commit a sync just merged, and exit",
+    )
     args = parser.parse_args(argv)
+    if args.set_pin:
+        try:
+            sha = set_pin(args.repo_root, args.set_pin)
+        except UpstreamUnavailable as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
+        print(f"{UPSTREAM_PIN_PATH}: {sha}")
+        return 0
     try:
         api = collect(args.repo_root, upstream_tree(args.repo_root, args.upstream_root))
     except UpstreamUnavailable as exc:
