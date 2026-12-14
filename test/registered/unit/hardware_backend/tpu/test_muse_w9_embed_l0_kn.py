@@ -301,12 +301,12 @@ def test_kn_l0_first_tpu7x_aot_and_guards():
         (8,  64,  64, False, True,  63, 4700.0, False),
         (8,  128, 64, True,  True,  63, 5400.0, False),
         (8,  384, 8,  True,  True,  63, 6650.0, False),
-        (16, 64,  64, False, True,  63, 4950.0, False),
-        (16, 256, 8,  True,  True,  63, 5800.0, False),
+        (16, 64,  64, False, True,  63, 4750.0, True),
+        (16, 256, 8,  True,  True,  63, 5500.0, True),
         (16, 256, 64, True,  True,  63, 5300.0, True),
-        (16, 384, 8,  True,  True,  63, 6200.0, False),
+        (16, 384, 8,  True,  True,  63, 5850.0, True),
         (16, 384, 64, True,  True,  63, 5950.0, True),
-        (16, 512, 8,  True,  True,  63, 6250.0, False),
+        (16, 512, 8,  True,  True,  63, 5950.0, True),
         (8,  384, 8,  True,  False, 62, 6650.0, False),
     ):
         kw, nm, im = _run_kn(tp_i, B_i, pps_i, K_vecs=k_v, l0_first=l0f, lhs_fp8=fp8_v, compile_aot=True)
