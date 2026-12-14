@@ -6754,6 +6754,72 @@ def pallas_a1_ulysses_qkv_local(
     else:
         eff_vmem_mb = max(vmem_limit_mb, 60) if qkv_cols > 768 else vmem_limit_mb
 
+    _qloc_pad_divs = (
+        (2560, 2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
+        if (tp_deg == 16 and is_fp8_q)
+        else (
+            (2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
+            if tp_deg == 16
+            else (
+                (1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
+                if is_fp8_q
+                else (1536, 1408, 1280, 1152, 1024)
+            )
+        )
+    )
+    if (
+        _allow_pad
+        and k_dim <= 8192
+        and vmem_limit_mb == 48
+        and c_k % 128 == 64
+        and ((tp_deg == 16 and h_kv_local == 1) or (tp_deg == 8 and h_kv_local == 2))
+    ):
+        _qloc_cpad64 = None
+        if c_k == 64 or (c_k == 192 and tp_deg == 16):
+            _qloc_cpad64 = None
+        elif (c_k == 192 and tp_deg == 8) or (320 <= c_k <= 2048):
+            _qloc_cpad64 = 1280 if (tp_deg == 8 and c_k == 1088) else (c_k + 64)
+        elif c_k == 2112:
+            _qloc_cpad64 = 2304
+        else:
+            _c64 = c_k + 64
+            _qloc_single_cap = (
+                3712
+                if (tp_deg == 16 and is_fp8_q)
+                else (2944 if (tp_deg == 8 and is_fp8_q) else 2048)
+            )
+            if _c64 <= _qloc_single_cap or any(_c64 % d == 0 for d in _qloc_pad_divs):
+                _qloc_cpad64 = _c64
+            else:
+                _qloc_cpad64 = (
+                    _find_prime_pad(_c64, _qloc_pad_divs)
+                    or _find_prime_pad(c_k - 64, _qloc_pad_divs)
+                    or _c64
+                )
+        if _qloc_cpad64 is not None:
+            x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_qloc_cpad64 - c_k, x_fp8_shard, cos_own, sin_own, use_rope)
+            q_p, kv_p = pallas_a1_ulysses_qkv_local(
+                x_p_in,
+                w_qkv_3d,
+                w_qkv_sc_3d,
+                cs_p_in,
+                sn_p_in,
+                h_q_local=h_q_local,
+                h_kv_local=h_kv_local,
+                k_scale=k_scale,
+                v_scale=v_scale,
+                fold_q_scale=fold_q_scale,
+                q_out_dtype=q_out_dtype,
+                q_exp_scale=q_exp_scale,
+                rope_mode=rope_mode,
+                has_rope=has_rope,
+                tm=tm,
+                sub_n=sub_n,
+                vmem_limit_mb=vmem_limit_mb,
+                _allow_pad=False,
+            )
+            return q_p[:, :c_k, :], kv_p[:, :c_k, :]
+
     if (
         (tp_deg == 16 and h_kv_local == 1 and ((c_k <= 2048 and c_k % 128 == 0) or (is_fp8_q and c_k == 2560)))
         or (tp_deg == 8 and h_kv_local == 2 and c_k in (1280, 1408, 1536, 1664, 1792, 1920, 2048))
@@ -6902,19 +6968,6 @@ def pallas_a1_ulysses_qkv_local(
                 and c_k >= 2176
                 and ((tp_deg == 16 and h_kv_local == 1) or (tp_deg == 8 and h_kv_local == 2))
             ):
-                _qloc_pad_divs = (
-                    (2560, 2304, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
-                    if (tp_deg == 16 and is_fp8_q)
-                    else (
-                        (2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
-                        if tp_deg == 16
-                        else (
-                            (1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024)
-                            if is_fp8_q
-                            else (1536, 1408, 1280, 1152, 1024)
-                        )
-                    )
-                )
                 _qloc_cpad = _find_prime_pad(c_k, _qloc_pad_divs)
                 if _qloc_cpad is not None:
                     x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_qloc_cpad - c_k, x_fp8_shard, cos_own, sin_own, use_rope)
@@ -7622,6 +7675,46 @@ def pallas_ulysses_local_gate(
     if eff_bn != 4096:
         use_w_one_buf = False
 
+    _gate_divs = (1280, 1024, 768, 640, 512)
+    if (
+        _allow_pad
+        and bn == 1024
+        and vmem_limit_mb == 48
+        and k_dim <= 8192
+        and n_dim >= 4096
+        and n_dim % 4096 == 0
+        and ((c_k >= 192 and c_k % 128 == 64) or c_k in (1408, 1664, 3456))
+    ):
+        _gate_cpad_pre = None
+        if c_k >= 192 and c_k % 128 == 64:
+            if c_k <= 1088:
+                _gate_cpad_pre = c_k + 64
+            elif c_k == 1344:
+                _gate_cpad_pre = 1536
+            elif c_k == 1600:
+                _gate_cpad_pre = 1920
+            else:
+                _g64 = c_k + 64
+                _g_divs = _gate_divs + ((384,) if c_k < 3072 else ())
+                if any(_g64 % d == 0 for d in _g_divs):
+                    _gate_cpad_pre = _g64
+                else:
+                    _gate_cpad_pre = _find_prime_pad(c_k - 64, _gate_divs) or _g64
+        elif c_k in (1408, 1664):
+            _gate_cpad_pre = _find_prime_pad(c_k, _gate_divs)
+        elif c_k == 3456:
+            _gate_cpad_pre = 3840
+        if _gate_cpad_pre is not None:
+            return pallas_ulysses_local_gate(
+                jnp.pad(x_fp8_shard, ((0, _gate_cpad_pre - c_k), (0, 0))),
+                w_gate_fp8,
+                w_gate_sc_2d,
+                tm=tm,
+                bn=bn,
+                vmem_limit_mb=vmem_limit_mb,
+                _allow_pad=False,
+            )[:c_k, :]
+
     if use_w_one_buf:
         t_blk = (
             768
@@ -7655,7 +7748,7 @@ def pallas_ulysses_local_gate(
             and c_k >= 2176
             and t_blk < 512
         ):
-            _gate_cpad = _find_prime_pad(c_k, (1280, 1024, 768, 640, 512))
+            _gate_cpad = _find_prime_pad(c_k, _gate_divs)
             if _gate_cpad is not None:
                 return pallas_ulysses_local_gate(
                     jnp.pad(x_fp8_shard, ((0, _gate_cpad - c_k), (0, 0))),
