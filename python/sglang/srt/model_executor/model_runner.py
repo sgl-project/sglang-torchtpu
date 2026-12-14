@@ -1205,7 +1205,14 @@ class ModelRunner:
         self.attn_backend = backends.attn_backend
         self.runner_ids.bind_and_verify_backends([self.attn_backend])
 
-        if get_parallel().dcp_enabled and get_parallel().dcp_replicate_q_proj:
+        if (
+            get_parallel().dcp_enabled
+            and get_parallel().dcp_replicate_q_proj
+            and (
+                current_platform.runs_mla_dcp_in_model()
+                or getattr(self.attn_backend, "_dcp", get_parallel().attn_dcp_size) > 1
+            )
+        ):
             self._prepare_replicated_q_proj()
 
     def _prepare_replicated_q_proj(self) -> None:

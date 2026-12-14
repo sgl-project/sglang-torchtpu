@@ -34,9 +34,9 @@ from unittest.mock import patch
 import torch
 from einops import rearrange
 
-from sglang.srt.layers.attention.vision import VisionTpuAttention
 from sglang.srt.utils import is_tpu
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.attention.vision import VisionTpuAttention
 from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
 
 

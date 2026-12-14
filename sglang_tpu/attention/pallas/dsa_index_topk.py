@@ -14,7 +14,7 @@ The index-key cache is paged like the KV cache and uses the same page table.
 Each token has one record in it: the key's FP8 bytes, then one byte holding
 the key's scale, then zero padding.
 
-Step 2 is an XLA scatter of whole cache rows (see ``_scatter_whole_rows``),
+Step 2 is an XLA scatter of whole cache rows (see ``scatter_whole_rows``),
 or for decode-sized batches the Pallas writer in ``dsa_key_store``.
 """
 
@@ -71,25 +71,9 @@ def _store_keys(
     distribution: jax.Array,
 ) -> jax.Array:
     """Write this step's keys into the index-key cache and return the cache."""
-    num_tokens, index_head_dim = key.shape
-    num_pages, rows_per_page, tokens_per_row, record_bytes = cache_k.shape
-    page_size = rows_per_page * tokens_per_row
-    # The pool allocates this buffer without importing the kernel, so check
-    # here that its shape is the one the kernel reads.
-    expected_shape = index_key_cache_shape(num_pages, page_size, index_head_dim)
-    if cache_k.shape != expected_shape:
-        raise ValueError(
-            f"index-key cache has shape {cache_k.shape}, but the top-k kernel "
-            f"reads {expected_shape}."
-        )
-
-    # Build one record per token: key bytes, padded to whole lanes, then the
-    # scale byte, then zeros up to the record size.
-    key_bytes = jax.lax.bitcast_convert_type(key, jnp.uint8)
-    key_lanes = align_to(index_head_dim, kv_cache_utils.TILE_LANE_BYTES)
-    key_bytes = jnp.pad(key_bytes, ((0, 0), (0, key_lanes - index_head_dim)))
-    records = jnp.concatenate([key_bytes, key_scale_byte], axis=-1)
-    records = jnp.pad(records, ((0, 0), (0, record_bytes - records.shape[-1])))
+    num_tokens = key.shape[0]
+    page_size = cache_k.shape[1] * cache_k.shape[2]
+    records = key_records(cache_k, key, key_scale_byte)
 
     # A batch is padded to a fixed number of rows. A padded row still carries
     # one query token, but it is not a real request, so its key must not be
@@ -101,10 +85,35 @@ def _store_keys(
     page, slot = kv_cache_utils.get_page_and_slot(
         num_tokens, kv_lens, page_indices, active_cu_q_lens, page_size
     )
-    return _scatter_whole_rows(cache_k, records, page, slot)
+    return scatter_whole_rows(cache_k, records, page, slot)
 
 
-def _scatter_whole_rows(
+def key_records(
+    cache_k: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]
+    key: jax.Array,  # fp8[max_num_tokens, index_head_dim]
+    key_scale_byte: jax.Array,  # u8[max_num_tokens, 1]
+) -> jax.Array:  # u8[max_num_tokens, record_bytes]
+    """One cache record per token: the key bytes, padded to whole lanes, then
+    the scale byte, then zeros up to the record size."""
+    index_head_dim = key.shape[1]
+    num_pages, rows_per_page, tokens_per_row, record_bytes = cache_k.shape
+    page_size = rows_per_page * tokens_per_row
+    # The pool allocates this buffer without importing the kernel, so check
+    # here that its shape is the one the kernel reads.
+    expected_shape = index_key_cache_shape(num_pages, page_size, index_head_dim)
+    if cache_k.shape != expected_shape:
+        raise ValueError(
+            f"index-key cache has shape {cache_k.shape}, but the top-k kernel "
+            f"reads {expected_shape}."
+        )
+    key_bytes = jax.lax.bitcast_convert_type(key, jnp.uint8)
+    key_lanes = align_to(index_head_dim, kv_cache_utils.TILE_LANE_BYTES)
+    key_bytes = jnp.pad(key_bytes, ((0, 0), (0, key_lanes - index_head_dim)))
+    records = jnp.concatenate([key_bytes, key_scale_byte], axis=-1)
+    return jnp.pad(records, ((0, 0), (0, record_bytes - records.shape[-1])))
+
+
+def scatter_whole_rows(
     cache_k: jax.Array,  # u8[num_pages, page_size // 4, 4, record_bytes]
     records: jax.Array,  # u8[num_tokens, record_bytes]
     page: jax.Array,  # i32[num_tokens]; out of range for tokens not stored

@@ -57,10 +57,11 @@ def _server_args(speculative_algorithm="EAGLE", hf_config=_DSA, **kw):
 
 
 class TestDsaDcpHiCacheOverride(CustomTestCase):
-    def test_non_hip_rejects_hicache(self):
+    def test_non_hip_accepts_hicache(self):
+        # TPU's DMA host pool translates DCP pages; the backend validator
+        # refuses the combinations it does not.
         with patch(_OVERRIDE_PLATFORM, return_value=_platform(is_hip=False)):
-            with self.assertRaisesRegex(ValueError, "HiCache only on ROCm"):
-                _dsa_dcp_overrides(_override_cfg())
+            _dsa_dcp_overrides(_override_cfg())
 
     def test_hip_accepts_hicache(self):
         with patch(_OVERRIDE_PLATFORM, return_value=_platform(is_hip=True)):
@@ -116,8 +117,8 @@ class TestHiCacheDcpDraftGate(CustomTestCase):
                     ):
                         resolve_hicache_dcp_compatibility(_server_args(**case))
 
-    def test_dspark_and_no_draft_skip_the_dsa_check(self):
-        for algorithm in (None, "DSPARK"):
+    def test_dspark_nextn_and_no_draft_skip_the_dsa_check(self):
+        for algorithm in (None, "DSPARK", "NEXTN"):
             with self.subTest(algorithm=algorithm):
                 with patch(_DRAFT_IS_HIP, return_value=False):
                     resolve_hicache_dcp_compatibility(

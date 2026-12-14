@@ -99,6 +99,7 @@ from sglang.srt.layers.parameter import (
     PerTensorScaleParameter,
 )
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
+from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.srt.layers.quantization.unquant import (
     UnquantizedLinearMethod,
     bf16_gemm_dispatch,
@@ -250,7 +251,15 @@ def _layer_fusions(config: Qwen3_5TextConfig, is_nextn: bool):
 def _qwen3_5_is_moe(config: Qwen3_5TextConfig) -> bool:
     """Whether the model's layers run sparse MoE blocks rather than dense MLPs:
     every layer of either kind alike."""
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is not None
     return config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+
+
+def _qwen3_5_is_dense(config: Qwen3_5TextConfig) -> bool:
+    if config.model_type == "qwen4_exp_text":
+        return config.num_experts is None
+    return config.model_type == "qwen3_5_text"
 
 
 def _qwen3_5_stage_facts(
@@ -302,7 +311,7 @@ if _is_npu:
 
 def _linear_accepts_fp8_tuple(linear: nn.Module) -> bool:
     quant_method = getattr(linear, "quant_method", None)
-    return quant_method.__class__.__name__ == "Fp8LinearMethod" and (
+    return isinstance(quant_method, Fp8LinearMethod) and (
         getattr(quant_method, "block_quant", False)
         or getattr(quant_method, "use_mxfp8", False)
     )
@@ -1182,7 +1191,7 @@ class Qwen3_5LinearDecoderLayer(nn.Module):
                 # The stage boundary completes this stage's sum.
                 reduce_results=False,
             )
-        elif config.model_type == "qwen3_5_text":
+        elif _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1444,7 +1453,7 @@ class Qwen3_5AttentionDecoderLayer(nn.Module):
             quant_config.init_kv_cache(self.attn, prefix, qkv_proj=self.qkv_proj)
 
         # Dense MLP for non-MoE variant
-        if config.model_type == "qwen3_5_text":
+        if _qwen3_5_is_dense(config):
             self.mlp = Qwen2MoeMLP(
                 hidden_size=config.hidden_size,
                 intermediate_size=config.intermediate_size,
@@ -1843,14 +1852,14 @@ class Qwen3_5ForCausalLM(nn.Module):
         elif module_name == "gate_up_proj":
             # MoE: shared expert uses shared_expert_intermediate_size
             # Dense: regular MLP uses intermediate_size
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
                 inter = config.intermediate_size
             return config.hidden_size, inter * 2
         elif module_name == "down_proj":
-            is_moe = config.model_type in _QWEN3_5_MOE_TEXT_MODEL_TYPES
+            is_moe = _qwen3_5_is_moe(config)
             if is_moe:
                 inter = config.shared_expert_intermediate_size
             else:
@@ -3165,7 +3174,7 @@ def _qwen3_5_shared_experts_fusion_disable_reason(hf_config, quant_config):
     if not _is_hip:
         return None
     text_config = getattr(hf_config, "text_config", hf_config)
-    if text_config.model_type not in _QWEN3_5_MOE_TEXT_MODEL_TYPES:
+    if not _qwen3_5_is_moe(text_config):
         return None
     if can_fuse_shared_expert(text_config, quant_config):
         return None

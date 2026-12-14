@@ -8,10 +8,7 @@ from parameterized import parameterized
 
 from sglang.srt.configs.model_config import get_hybrid_layer_ids
 from sglang.srt.configs.muse_spark import MuseSparkConfig
-from sglang.srt.layers.quantization.modelopt_quant import (
-    ModelOptQuantConfig,
-    TpuModelOptCompatibleFp4Config,
-)
+from sglang.srt.layers.quantization.modelopt_quant import ModelOptQuantConfig
 from sglang.srt.runtime_context import SpawnRanks, get_parallel, publish, reset_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -29,6 +26,7 @@ from sglang_tpu.models.muse_spark import (
     _to_interleaved_rope,
     _uses_quantized_experts,
 )
+from sglang_tpu.quantization.modelopt_fp4 import TpuModelOptCompatibleFp4Config
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
@@ -99,15 +97,16 @@ class TestMuseSparkExpertQuantConfig(CustomTestCase):
         the TPU NVFP4 method never set the backend it returns (AttributeError)."""
         from sglang.srt.layers.moe.moe_runner import MoeRunnerConfig
         from sglang.srt.layers.moe.utils import MoeRunnerBackend
-        from sglang.srt.layers.quantization import modelopt_quant
+        from sglang_tpu.quantization import modelopt_fp4
 
         nvfp4 = TpuModelOptCompatibleFp4Config.from_config(
             {"quant_algo": "NVFP4", "group_size": 16}
         )
-        method = modelopt_quant.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
+        method = modelopt_fp4.TpuModelOptNvFp4FusedMoEMethod(nvfp4)
         backend = MoeRunnerBackend.PALLAS_TPU_FUSED_RS
-        with patch.object(
-            modelopt_quant, "get_moe_runner_backend", return_value=backend
+        with (
+            patch.object(modelopt_fp4, "get_moe_runner_backend", return_value=backend),
+            patch("sglang_tpu.moe.pallas.fused_moe_op._build_fused_moe_op"),
         ):
             method.create_moe_runner(torch.nn.Module(), MoeRunnerConfig())
         self.assertIs(method.get_moe_runner_backend(torch.nn.Module()), backend)
@@ -669,7 +668,9 @@ class TestMuseSparkHostFp8ExpertLoad(CustomTestCase):
 
         import sglang_tpu.models.muse_spark as muse_mod
         from sglang.kernels.ops.quantization.fp8_kernel import fp8_dtype
-        from sglang.srt.layers.quantization.fp8 import _scaled_fp8_quant_tpu_weight
+        from sglang_tpu.quantization.moe import (
+            _quantize_fp8_weight as _scaled_fp8_quant_tpu_weight,
+        )
 
         torch.manual_seed(17)
         num_experts, two_inter, hidden = 8, 32, 16

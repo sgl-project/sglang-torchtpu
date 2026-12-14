@@ -32,6 +32,8 @@ from collections.abc import Callable
 from enum import Enum
 from typing import NamedTuple
 
+from sglang.srt.plugins.oot_classes import OotReplaceable, register_oot_replacement
+
 logger = logging.getLogger(__name__)
 
 
@@ -63,7 +65,9 @@ class HookType(Enum):
     BEFORE = "before"  # Execute before original; can modify args
     AFTER = "after"  # Execute after original; can modify return value
     AROUND = "around"  # Wrap original; full control over execution
-    REPLACE = "replace"  # Replace the original function or class entirely
+    # Replace the original function or class entirely. On a class that mixes in
+    # OotReplaceable, only construction is replaced; see HookRegistry.register.
+    REPLACE = "replace"
 
 
 class HookRegistry:
@@ -79,6 +83,8 @@ class HookRegistry:
         list
     )
     _patched: set[str] = set()
+    # Class REPLACE targets applied as OotReplaceable substitutions.
+    _substituted: set[str] = set()
 
     @classmethod
     def register(
@@ -106,6 +112,13 @@ class HookRegistry:
             source: Optional source info. If None, auto-read from context var
                 set by ``load_plugins()``.
 
+        A class REPLACE on a class that mixes in ``OotReplaceable`` replaces
+        construction only: wherever code builds exactly that class it gets
+        ``MyClass`` instead, and the name, ``isinstance`` checks and subclasses
+        defined elsewhere keep meaning the original class (see
+        ``sglang.srt.plugins.oot_classes``). It must be the only kind of hook on
+        that target, and a failure to apply it raises instead of being logged.
+
         Raises:
             TypeError: If a class is passed with a hook_type other than REPLACE.
         """
@@ -117,7 +130,7 @@ class HookRegistry:
             )
         resolved_source = source or _current_plugin_source.get()
         # Warn on duplicate REPLACE for the same target
-        if hook_type == HookType.REPLACE:
+        if hook_type == HookType.REPLACE and not _is_oot_replacement(hook):
             existing_replace = [
                 (h, src) for ht, h, src in cls._hooks[target] if ht == HookType.REPLACE
             ]
@@ -154,16 +167,52 @@ class HookRegistry:
         subsequent method-level hooks (AROUND, BEFORE, AFTER) on child
         attributes resolve against the *replaced* class rather than the
         original.
+
+        A class REPLACE on an ``OotReplaceable`` class registers an OOT
+        substitution instead of patching. Its errors propagate: a substitution
+        that silently failed would run the core implementation on a platform
+        that cannot.
         """
         sorted_items = sorted(cls._hooks.items(), key=cls._target_sort_key)
         for target, hooks in sorted_items:
-            if target in cls._patched:
+            if target in cls._patched or target in cls._substituted:
+                continue
+            if any(_is_oot_replacement(h) for _, h, _ in hooks):
+                cls._apply_oot_replacement(target, hooks)
+                cls._substituted.add(target)
                 continue
             try:
                 cls._apply_target(target, hooks)
                 cls._patched.add(target)
             except Exception:
                 logger.exception("Failed to apply hooks to %s", target)
+
+    @staticmethod
+    def _apply_oot_replacement(target: str, hooks: list):
+        """Register each class REPLACE on ``target`` as an OOT substitution."""
+        not_class_replace = [
+            ht.value
+            for ht, h, _ in hooks
+            if ht != HookType.REPLACE or not isinstance(h, type)
+        ]
+        if not_class_replace:
+            raise TypeError(
+                f"'{target}' has a class REPLACE onto an OotReplaceable class, "
+                f"which must be its only kind of hook (also got "
+                f"{', '.join(not_class_replace)}). Hook '{target}.<method>' instead."
+            )
+        base = pkgutil.resolve_name(target)
+        for _, replacement, _ in hooks:
+            # Raises unless base mixes in OotReplaceable and replacement is a
+            # proper subclass; the same pair again is a no-op.
+            register_oot_replacement(base, replacement)
+        sources = sorted({_format_source(src) for _, _, src in hooks})
+        logger.info(
+            "Substituted %s for %s at construction (from: %s)",
+            hooks[0][1].__qualname__,
+            target,
+            ", ".join(sources),
+        )
 
     @staticmethod
     def _target_sort_key(item):
@@ -315,6 +364,12 @@ class HookRegistry:
         """Reset all hooks and patches. Primarily for testing."""
         cls._hooks.clear()
         cls._patched.clear()
+        cls._substituted.clear()
+
+
+def _is_oot_replacement(hook: object) -> bool:
+    """Whether ``hook`` is a class REPLACE that goes through OotReplaceable."""
+    return isinstance(hook, type) and issubclass(hook, OotReplaceable)
 
 
 def _propagate_patch(original: object, wrapped: object, source_module: object) -> int:

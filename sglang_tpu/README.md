@@ -344,6 +344,10 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 
   Worker init also registers srt's ATen fallbacks
   (`sglang_tpu.patches._register_aten_fallbacks`, e.g. `logaddexp`).
+- `multimodal_gen/wan_vae.py`, installed on each loaded Wan VAE by
+  `TpuOOTPlatform.optimize_vae` (with the debt header): the mid-block attention
+  over the whole gathered frame under a spatial-parallel decode; opt-in, the
+  last convolution at a zero-padded width and XLA options for the decode only.
 
 Gates that take the OOT arm, with the same outcome as the built-in platform:
 
