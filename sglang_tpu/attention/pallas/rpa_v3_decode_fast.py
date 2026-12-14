@@ -50,6 +50,7 @@ _ENABLE_W126_DF_FOLD_SWA_LEAN = True
 _ENABLE_W127_PK2_T64_SWA_G8 = True
 _ENABLE_W128_PK2_RSQRT_B256_S4 = True
 _ENABLE_W129_EXP2_DF_TP8_PK2_T64 = True
+_ENABLE_W130_4QT_B128_TAIL_DF = True
 
 
 @dataclass(frozen=True)
@@ -10889,15 +10890,27 @@ def _run_rpad_vmem_core(
                             blk_m = _broadcast_minor_128(jnp.max(_fold128_op(s_mx, jnp.maximum), axis=1, keepdims=True))
                             m_s = jnp.maximum(cur_m, blk_m)
                             al_s = jnp.exp2(cur_m - m_s) if _pre_qsc else jnp.exp2((cur_m - m_s) * _exp2_f32)
-                            pe, le = _exp2_fold_col(se, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=cast_tree_bf16)
-                            po, lo = _exp2_fold_col(so, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=cast_tree_bf16)
-                            l_s = le + lo
-                            p_bd = jnp.concatenate(
-                                [pe.reshape(n_seqs_q, 8, _ws), po.reshape(n_seqs_q, 8, _ws)],
-                                axis=1,
-                            ).reshape(n_seqs_q * 16, _ws)
-                            if not cast_tree_bf16:
-                                p_bd = p_bd.astype(jnp.bfloat16)
+                            if bool(_ENABLE_W130_4QT_B128_TAIL_DF):
+                                p_bd, l_s = _exp2_fold_col_bd4(
+                                    se,
+                                    so,
+                                    m_s,
+                                    _exp2_f32,
+                                    n_seqs_q,
+                                    pre_scaled_q=_pre_qsc,
+                                    cast_bf16=True,
+                                    depth_first=True,
+                                )
+                            else:
+                                pe, le = _exp2_fold_col(se, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=cast_tree_bf16)
+                                po, lo = _exp2_fold_col(so, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=cast_tree_bf16)
+                                l_s = le + lo
+                                p_bd = jnp.concatenate(
+                                    [pe.reshape(n_seqs_q, 8, _ws), po.reshape(n_seqs_q, 8, _ws)],
+                                    axis=1,
+                                ).reshape(n_seqs_q * 16, _ws)
+                                if not cast_tree_bf16:
+                                    p_bd = p_bd.astype(jnp.bfloat16)
                             v_pair = _load_bkv_bd4_kv(
                                 bkv_vmem_ref, sl_sh, row_off, width_blk, kind="v", page_size=page_size, interpret_mode=interpret_mode
                             )
@@ -11002,7 +11015,10 @@ def _run_rpad_vmem_core(
                                 )
                                 return m_s, al_s, l_s, p_s.astype(jnp.bfloat16)
 
-                            if (max_num_tokens >= 256) and (_n_qt == 4):
+                            if (
+                                max_num_tokens
+                                >= (128 if bool(_ENABLE_W130_4QT_B128_TAIL_DF) else 256)
+                            ) and (_n_qt == 4):
                                 # Wave-116 (dec-rpa-w116): On TP=8 D2 BF16 shared128 (_n_qt==4, B in {256, 384}),
                                 # fuse all 4 Q-tiles per K/V unpack (4-QT lazy-state pipeline + lazy
                                 # pair-first partial guard, strict 0-ULP: -1.46..-2.41ms SH480P over
@@ -12299,13 +12315,25 @@ def _run_rpad_vmem_core(
                                         )
                                         ms = jnp.maximum(cm, blk_m)
                                         al = jnp.exp2(cm - ms) if _pre_qsc else jnp.exp2((cm - ms) * _exp2_f32)
-                                        pe, le = _exp2_fold_col(se, ms, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=True)
-                                        po, lo = _exp2_fold_col(so, ms, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=True)
-                                        ls = le + lo
-                                        p_bd = jnp.concatenate(
-                                            [pe.reshape(_tail_seqs, 8, _ws_p), po.reshape(_tail_seqs, 8, _ws_p)],
-                                            axis=1,
-                                        ).reshape(_tail_seqs * 16, _ws_p)
+                                        if bool(_ENABLE_W130_4QT_B128_TAIL_DF):
+                                            p_bd, ls = _exp2_fold_col_bd4(
+                                                se,
+                                                so,
+                                                ms,
+                                                _exp2_f32,
+                                                _tail_seqs,
+                                                pre_scaled_q=_pre_qsc,
+                                                cast_bf16=True,
+                                                depth_first=True,
+                                            )
+                                        else:
+                                            pe, le = _exp2_fold_col(se, ms, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=True)
+                                            po, lo = _exp2_fold_col(so, ms, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=True)
+                                            ls = le + lo
+                                            p_bd = jnp.concatenate(
+                                                [pe.reshape(_tail_seqs, 8, _ws_p), po.reshape(_tail_seqs, 8, _ws_p)],
+                                                axis=1,
+                                            ).reshape(_tail_seqs * 16, _ws_p)
                                         o_bd = jnp.matmul(p_bd, v_pg, preferred_element_type=jnp.float32).reshape(_tail_seqs, 2, 8, 128)
                                         o_odd = _roll_lanes_fast(
                                             o_bd[:, 1].reshape(_tail_out, 128), 64, interpret_mode=interpret_mode
