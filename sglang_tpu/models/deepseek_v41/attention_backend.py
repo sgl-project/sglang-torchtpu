@@ -40,6 +40,7 @@ import contextlib
 import functools
 import logging
 import os
+import threading
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -2884,6 +2885,8 @@ def _zero_tail_key(
 
     if (
         not _ext.zero_tail_on()
+        # The scheduler's thread only: the memo is unlocked module state.
+        or threading.current_thread() is not threading.main_thread()
         or plan.num_real != 0
         or forward_batch.forward_mode != ForwardMode.EXTEND
         or not _COMPILED_ROWS_STATE[0]
@@ -3483,6 +3486,9 @@ def _idle_leaves_key(
     builds mask them off). ``positions`` is uploaded fresh in the same form."""
     if (
         not _ext.idle_leaves_on()
+        # The scheduler's thread only: the memo and _IDLE_CAPTURE are unlocked
+        # module state.
+        or threading.current_thread() is not threading.main_thread()
         or forward_batch.forward_mode != ForwardMode.EXTEND
         or not _COMPILED_ROWS_STATE[0]
         or getattr(forward_batch, "decoder_replay_warmup", False)

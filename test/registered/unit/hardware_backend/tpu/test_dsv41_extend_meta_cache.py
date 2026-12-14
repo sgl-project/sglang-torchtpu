@@ -1195,6 +1195,67 @@ def test_idle_leaves_check_keeps_the_host_mirror():
     assert int(got.positions[3]) == 17 and ext.STATS["leaves_hit"] == 1
 
 
+def test_memos_with_nonzero_leading_positions():
+    """A memo hit whose positions start past 0 (a mirrored dummy, a mid-prompt
+    chunk) after a fill whose positions started at 0: the zero-row tail's
+    positions are masked to 0 in the plain build, so the memoised tail equals
+    it; the main positions are uploaded fresh."""
+    from sglang_tpu.compilation import host_input_mirror
+
+    sim = Sim(seed=139, max_ctx=1 << 18)
+    window = sim.window()
+
+    def peer(start):
+        fb = _FB(**vars(sim.peer_batch(5, bucket=128)))
+        fb.positions = torch.arange(start, start + 1024, dtype=torch.int64)
+        host_input_mirror.record_upload(
+            fb, "positions", fb.positions.clone(), fb.positions
+        )
+        return fb
+
+    with LEAVES.override(True), TAIL.override(True):
+        _build(sim, peer(0), window)
+        got = _build(sim, peer(8192), window)
+    want = _build(sim, peer(8192), window)  # a build releases the batch's mirror
+    _assert_same(want, got)
+    assert int(got.positions[0]) == 8192 and ext.STATS["leaves_hit"] == 1
+    assert not got.tail.positions.any()
+
+    a = sim.new_request(1, 9000)
+    with TAIL.override(True):
+        for _ in range(3):
+            fb = sim.batch([(a, 900)], peer_bucket=128)
+            got = _build(sim, fb, window)
+            with _flags():
+                want = _build(sim, fb, window)
+            _assert_same(want, got)
+    assert int(got.positions[0]) == 1800 and ext.STATS["tail_hit"] >= 1
+
+
+def test_memos_refused_off_the_scheduler_thread():
+    """The leaves and tail memos are unlocked module state: a build on another
+    thread takes the plain build and leaves them untouched."""
+    sim = Sim(seed=149)
+    window = sim.window()
+    box = {}
+
+    def other():
+        try:
+            with LEAVES.override(True), TAIL.override(True):
+                for n in (5, 6):
+                    box[n] = _build(sim, sim.peer_batch(n, bucket=128), window)
+        except BaseException as e:  # noqa: BLE001 - surfaced by the assert below
+            box["error"] = e
+
+    th = threading.Thread(target=other)
+    th.start()
+    th.join()
+    assert "error" not in box, box.get("error")
+    assert not ext._LEAVES and not ext._TAILS
+    assert ext.STATS["leaves_hit"] == ext.STATS["leaves_miss"] == 0
+    _assert_same(_build(sim, sim.peer_batch(6, bucket=128), window), box[6])
+
+
 # -----------------------------------------------------------------------------
 # Leaves / tail memo: per-hit cost, version guard, retention
 # -----------------------------------------------------------------------------

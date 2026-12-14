@@ -651,6 +651,14 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_EXTEND_SLOT_ROW_CACHE = EnvBool(False)
     SGLANG_TPU_DSV41_EXTEND_HOST_ROWS = EnvBool(False)
     SGLANG_TPU_DSV41_IDLE_EXTEND_METADATA = EnvBool(False)
+    # DeepSeek-V4.1: a serving extend with no row (a DP peer's dummy extend)
+    # reuses the memoised metadata leaves of its key, uploading only its
+    # positions afresh (in the same packed form); bitwise the plain build.
+    SGLANG_TPU_DSV41_IDLE_EXTEND_LEAVES = EnvBool(False)
+    # DeepSeek-V4.1: an extend's decoder-replay tail that keeps no row (a
+    # mid-prompt chunk while a DP peer keeps decoder rows) reuses its memoised
+    # leaves, over this forward's main page tables; bitwise the plain build.
+    SGLANG_TPU_DSV41_ZERO_TAIL_LEAVES = EnvBool(False)
     # ScheduleBatch.prepare_for_extend: slice each request's extend tokens straight
     # out of full_untruncated_fill_ids instead of copying its whole fill
     # (get_fill_ids) and slicing that copy; the same array either way
