@@ -66,7 +66,6 @@
     "python/sglang/srt/disaggregation/prefill.py": 2,
     "python/sglang/srt/disaggregation/utils.py": 1,
     "python/sglang/srt/models/dflash.py": 1,
-    "python/sglang/srt/models/kimi_k3.py": 1,
     "python/sglang/srt/speculative/dflash_info_v2.py": 1,
     "python/sglang/srt/speculative/dflash_worker_v2.py": 2,
     "python/sglang/srt/speculative/eagle_info.py": 1,
