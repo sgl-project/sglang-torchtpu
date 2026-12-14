@@ -696,6 +696,11 @@ class TpuEnvs:
     # request's window pages (one-hot matmul + select) instead of a per-token
     # block-table gather, latency-bound on XLA:TPU (bitwise; read at trace).
     SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS = EnvBool(False)
+    # DeepSeek-V4.1 csa2 SWA metadata: each request's window of block-table
+    # columns read with one DMA per request (Pallas) instead of the [R, columns]
+    # XLA gather, which runs per element from HBM at the 16384-page served table
+    # (bitwise; read at trace).
+    SGLANG_TPU_DSV41_CSA2_DMA_SWA_BLOCKS = EnvBool(False)
     # DeepSeek-V4.1 fused Q-B projection + RoPE (qb_rope): also admit the 6- and
     # 12-row verify buckets (bitwise equal to the unfused XLA wq_b + RoPE path).
     SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS = EnvBool(False)

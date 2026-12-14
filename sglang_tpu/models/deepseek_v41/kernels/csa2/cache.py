@@ -705,6 +705,74 @@ def _onehot_current_blocks(
     return _int32_from_bytes(picked)
 
 
+def _window_lanes(columns: int) -> int:
+    """Lanes of one 128-aligned DMA covering ``columns`` words at any offset."""
+    return -(-(columns + 127) // 128) * 128
+
+
+def _window_blocks_dma(
+    block_table: jax.Array, first_page: jax.Array, columns: int
+) -> jax.Array:
+    """``block_table[r, min(first_page[r] + c, W - 1)]`` for ``c < columns``.
+
+    XLA:TPU runs that [R, columns] gather element by element from HBM when the
+    table stays there (served: [64, 16384]). Here every row is one DMA of
+    ``L = _window_lanes(columns)`` words from the 128-aligned column
+    ``start = min(first_page // 128 * 128, W - L)`` (Mosaic DMAs whole lane
+    tiles), rotated left by ``first_page - start`` in VMEM. A window past the
+    table end has ``start = W - L``, so its clamped columns read the row's last
+    word, lane ``L - 1``. Needs ``W % 128 == 0`` and ``W >= L``."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    requests, width = block_table.shape
+    lanes = _window_lanes(columns)
+
+    def kernel(first_ref, table_ref, out_ref, rows_ref, sem):
+        starts = [
+            pl.multiple_of(jnp.minimum(first_ref[r] // 128 * 128, width - lanes), 128)
+            for r in range(requests)
+        ]
+        copies = [
+            pltpu.make_async_copy(
+                table_ref.at[pl.ds(r, 1), pl.ds(starts[r], lanes)],
+                rows_ref.at[pl.ds(r, 1)],
+                sem.at[0],
+            )
+            for r in range(requests)
+        ]
+        for copy in copies:
+            copy.start()
+        for copy in copies:
+            copy.wait()
+        lane = jax.lax.broadcasted_iota(jnp.int32, (1, lanes), 1)
+        for r in range(requests):
+            row = rows_ref[pl.ds(r, 1), :]
+            shift = (lanes - (first_ref[r] - starts[r])) % lanes
+            rotated = pltpu.roll(row, shift, 1)
+            clamped = lane + first_ref[r] > width - 1
+            out_ref[pl.ds(r, 1), :] = jnp.where(
+                clamped, jnp.broadcast_to(row[:, lanes - 1 :], row.shape), rotated
+            )
+
+    rows = pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((requests, lanes), block_table.dtype),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(1,),
+            in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
+            out_specs=pl.BlockSpec((requests, lanes), lambda i, f: (0, 0)),
+            scratch_shapes=[
+                pltpu.VMEM((requests, lanes), block_table.dtype),
+                pltpu.SemaphoreType.DMA((1,)),
+            ],
+        ),
+        name="csa2_swa_window_blocks",
+    )(first_page, block_table)
+    return rows[:, :columns]
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -714,6 +782,7 @@ def _onehot_current_blocks(
         "non_causal",
         "onehot_requests",
         "onehot_current",
+        "dma_blocks",
     ),
 )
 def prepare_swa_metadata(
@@ -728,6 +797,7 @@ def prepare_swa_metadata(
     non_causal: bool = False,
     onehot_requests: bool = False,
     onehot_current: bool = False,
+    dma_blocks: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return request page metadata, explicit bounds, and physical write records.
 

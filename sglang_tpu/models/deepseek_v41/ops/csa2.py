@@ -94,7 +94,10 @@ def _swa_metadata_for(
         non_causal=non_causal,
         onehot_requests=True,
         onehot_current=_onehot_swa_records(),
+        dma_blocks=_dma_swa_blocks(),
     )
+
+
 def _onehot_swa_records() -> bool:
     """SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS, read when the bridge traces."""
     from sglang_tpu.envs import envs
@@ -102,6 +105,11 @@ def _onehot_swa_records() -> bool:
     return bool(envs.SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS.get())
 
 
+def _dma_swa_blocks() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_DMA_SWA_BLOCKS, read when the bridge traces."""
+    from sglang_tpu.envs import envs
+
+    return bool(envs.SGLANG_TPU_DSV41_CSA2_DMA_SWA_BLOCKS.get())
 
 
 def _swa_metadata(
