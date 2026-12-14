@@ -1,6 +1,6 @@
 name: Fork PR Mirror Notice
-# Posts a one-time notice on fork PRs explaining that TPU CI requires a mirror
-# branch/PR in sgl-project/sglang-torchtpu. Safe under pull_request_target:
+# Posts a one-time notice on fork PRs explaining that TPU CI requires a draft
+# mirror PR in sgl-project/sglang-torchtpu. Safe under pull_request_target:
 # reads only PR metadata via the GitHub API and never checks out PR code.
 
 on:
@@ -42,7 +42,7 @@ jobs:
               marker,
               "> [!NOTE]",
               `> This PR is opened from a fork (\`${headRepo}\`), so \`PR Test (TPU)\` cannot run directly on it.`,
-              "> Before merging, a collaborator needs to mirror this branch into `sgl-project/sglang-torchtpu` and run TPU CI there.",
+              "> Before merging, a collaborator needs to open a **draft** mirror PR in `sgl-project/sglang-torchtpu` with `[DO NOT MERGE]` in the title and run `/tag-and-rerun-ci` there.",
             ].join("\n");
 
             await github.rest.issues.createComment({
