@@ -101,7 +101,65 @@ class FlatCollapseTest(CustomTestCase):
                     (pre[:, :3, None] * x3.reshape(6, 3, 8).float()).sum(1),
                 )
             )
+        # Close, not bitwise: torch_tpu rounds the view's products to BF16 and the
+        # flat form multiplies in f32; CPU also reduces in another order.
         torch.testing.assert_close(flat, view, rtol=2**-7, atol=1e-6)
+
+    def test_flat_collapse_bf16_rounds_each_product(self):
+        """MHC_FLAT_COLLAPSE_BF16: each slice product rounded to BF16, then the
+        (s0 + s2) + (s1 + s3) f32 sum, exactly (CPU computes as written; the TPU
+        test checks it against the view bit for bit)."""
+        import torch
+
+        from sglang_tpu.envs import envs
+
+        g = torch.Generator().manual_seed(1)
+        x = torch.randn(6, 4 * 8, generator=g).bfloat16()
+        pre = torch.rand(6, 4, generator=g) * 2
+        with (
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE.override(True),
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16.override(True),
+        ):
+            got = hooks.tpu_dsv41_hc_combine(None, x, pre, 4, torch.bfloat16)
+        p = [
+            (pre[:, k : k + 1] * x[:, 8 * k : 8 * (k + 1)].float()).bfloat16().float()
+            for k in range(4)
+        ]
+        want = ((p[0] + p[2]) + (p[1] + p[3])).bfloat16()
+        self.assertTrue(torch.equal(got.view(torch.int16), want.view(torch.int16)))
+        # Positive control: the f32-product flat form differs somewhere.
+        with (
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE.override(True),
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16.override(False),
+        ):
+            plain = hooks.tpu_dsv41_hc_combine(None, x, pre, 4, torch.bfloat16)
+        self.assertFalse(torch.equal(plain.view(torch.int16), want.view(torch.int16)))
+
+    def test_flat_collapse_bf16_compiles_fullgraph(self):
+        """Dynamo fullgraph traces the BF16 flat form (no logger graph break)."""
+        import torch
+
+        from sglang_tpu.envs import envs
+
+        torch._dynamo.reset()
+        rows = 10  # a row count no other test logs, so the trace takes the log path
+        hooks._FLAT_BF16_LOGGED.discard(rows)
+        x = torch.randn(rows, 4 * 8).bfloat16()
+        pre = torch.rand(rows, 4)
+        with (
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE.override(True),
+            envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16.override(True),
+        ):
+            fn = torch.compile(
+                lambda a, b: hooks.tpu_dsv41_hc_combine(None, a, b, 4, torch.bfloat16),
+                backend="eager",
+                fullgraph=True,
+            )
+            compiled = fn(x, pre)  # traced cold, before any eager call
+            self.assertNotIn(rows, hooks._FLAT_BF16_LOGGED)  # no log under Dynamo
+            eager = hooks.tpu_dsv41_hc_combine(None, x, pre, 4, torch.bfloat16)
+            self.assertIn(rows, hooks._FLAT_BF16_LOGGED)  # eager still logs
+            self.assertTrue(torch.equal(compiled, eager))
 
 
 if __name__ == "__main__":

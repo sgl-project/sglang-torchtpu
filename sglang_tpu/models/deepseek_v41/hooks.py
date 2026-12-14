@@ -55,6 +55,9 @@ tpu_dsv41_hc_combine
        fp32 weighted sum of the hc_mult copies in torch for non-CUDA tensors;
        under SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE it sums the column slices in
        XLA's reduce order instead of reducing a [T,4,D] fp32 view (not bitwise:
+       the view path rounds each weighted product to bf16 before the sum; with
+       _FLAT_COLLAPSE_BF16 each product is rounded to bf16 first, bitwise vs the
+       view).
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: hc_combine dispatches on device like the other mHC kernels.
 
@@ -917,6 +920,20 @@ def trace_tpu_env_default(original, field):
     return _resolve_env_default(field.name)
 
 
+_FLAT_BF16_LOGGED: set = set()
+
+
+def _log_flat_collapse_bf16(rows: int) -> None:
+    """One engagement line per row count. Under torch.compile (Dynamo) a logger
+    call breaks the graph, so skip only there; the direct tracer reports
+    is_compiling() but runs Python and still logs (engram_glue.log_part)."""
+    if torch.compiler.is_dynamo_compiling():
+        return
+    if rows not in _FLAT_BF16_LOGGED:
+        _FLAT_BF16_LOGGED.add(rows)
+        logger.info("[dsv41] site=mhc_flat_collapse_bf16 used=True rows=%d", rows)
+
+
 def tpu_dsv41_hc_combine(original, x_flat, pre, hc, out_dtype):
     """y[m, h] = sum_k pre[m, k] * x_flat[m, k*H + h], accumulated in fp32."""
     if x_flat.is_cuda:
@@ -936,9 +953,15 @@ def tpu_dsv41_hc_combine(original, x_flat, pre, hc, out_dtype):
             weights[:, k : k + 1] * x_flat[:, k * d : (k + 1) * d].float()
             for k in range(4)
         ]
+        if envs.SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16.get():
+            # The view's rounding: torch_tpu forms its products in BF16.
+            _log_flat_collapse_bf16(m)
+            t = [p.to(torch.bfloat16).float() for p in t]
         return ((t[0] + t[2]) + (t[1] + t[3])).to(out_dtype)
     copies = x_flat.reshape(m, hc, -1).float()
     return (pre.float().unsqueeze(-1) * copies).sum(1).to(out_dtype)
+
+
 
 
 def tpu_dsv41_prepare_shifted_mhc(result, model, is_nextn=False, weight_names=None):

@@ -1158,6 +1158,9 @@ class TpuEnvs:
     # costs a relayout of the whole residual. Not bitwise vs the view combine: the
     # view path rounds each weighted product to BF16 before the FP32 sum.
     SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE = EnvBool(False)
+    # With MHC_FLAT_COLLAPSE: round each slice's pre * x product to BF16 before the
+    # f32 sum, as the view does; bitwise vs the view.
+    SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16 = EnvBool(False)
     # DSpark greedy Markov drafts with the head, w1 and w2 split over the vocab
     # across the attention-DP ranks (models/deepseek_v41/markov_shard.py): each
     # rank reads 1/W of the tables per step instead of all of them. Needs the
