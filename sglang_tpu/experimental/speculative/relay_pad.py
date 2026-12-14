@@ -113,6 +113,13 @@ def land_held() -> None:
         future_map.land_held()
 
 
+def held_relay():
+    """RELAY_AT_STEP_START: the served map's held relay, or None (also before
+    the scheduler's padded map exists)."""
+    future_map = _served() if _served is not None else None
+    return None if future_map is None else future_map.held()
+
+
 def check_mixed_flag(relay_pad_on: bool) -> None:
     """SGLANG_TPU_DSV41_RELAY_PAD_MIXED is a refinement of the relay pad: set
     alone it would be silently ignored (a run believed to relay MIXED steps

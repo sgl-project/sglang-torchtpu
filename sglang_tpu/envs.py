@@ -596,6 +596,13 @@ class TpuEnvs:
     # history first runs the held relay on its own, so every value is the
     # separate ops'. Unwarmed specializations keep the two programs.
     SGLANG_TPU_DSV41_RELAY_AT_STEP_START = EnvBool(False)
+    # With RELAY_AT_STEP_START (ignored without it): a MIXED step's rank with a
+    # verify part (mixed_parts: both halves or verify-only) leaves the held relay
+    # held at the step's entry, so its verify half's step-start op takes it as a
+    # busy decode does, instead of landing it on its own first. Idle-verify MIXED
+    # ranks keep landing it; unwarmed keys keep the two programs. Counted in
+    # [dsv41] site=mixed_relay_at_step_start (merged / fallback / eager / early).
+    SGLANG_TPU_DSV41_MIXED_RELAY_AT_STEP_START = EnvBool(False)
     # With STEP_START_ROWS: the busy step-start op also
     # computes the step's draft and verify row fields (_row_fields_tensors) on a
     # layout predicted from each backend's last served one, and offers them; a
