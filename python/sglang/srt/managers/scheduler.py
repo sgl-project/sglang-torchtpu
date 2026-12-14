@@ -2093,7 +2093,9 @@ class Scheduler(
         else:
             self.kv_free_fence = fence
         if self._uses_tpu_dma_hicache():
-            fence_hicache_backups(self.tree_cache.cache_controller, fence)
+            fence_hicache_backups(
+                self.tree_cache.cache_controller, fence, tree_cache=self.tree_cache
+            )
 
     def precompile_tpu_spec_ops(self) -> None:
         from sglang_tpu.compilation.spec_decode_compile_policy import (
@@ -4935,6 +4937,13 @@ class Scheduler(
         prefill_delayer_single_pass: Optional[PrefillDelayerSinglePassExecutor],
         running_batch: ScheduleBatch,
     ) -> Tuple[Optional[ScheduleBatch], ScheduleBatch]:
+        # TPU P/D prefill, SGLANG_TPU_PREFILL_DEFER_HOST_LOADS: set by the prefill
+        # overlap loop, absent everywhere else (read from the instance, so a
+        # scheduler that never set it has none).
+        host_load_deferral = vars(self).get("host_load_deferral")
+        if host_load_deferral is not None:
+            host_load_deferral.begin_pass()
+
         # Check if the grammar is ready in the grammar queue
         if self.grammar_manager.has_waiting_grammars():
             ready_grammar_requests = self.grammar_manager.get_ready_grammar_requests()
@@ -5067,6 +5076,8 @@ class Scheduler(
             kv_awaiting_transfer=bool(self.disagg_prefill_transfer_queue),
             **adder_kwargs,
         )
+        if host_load_deferral is not None:
+            adder.host_load_deferral = host_load_deferral
 
         # The request between two chunks: in chunked_reqs, not in waiting_queue.
         resumed_req = self.chunked_req
@@ -5131,6 +5142,9 @@ class Scheduler(
             if bounded_active
             else self.waiting_queue
         )
+        if host_load_deferral is not None:
+            # A pass that admits nothing takes the requests it passed over again.
+            candidates = host_load_deferral.with_retry(candidates, adder)
         for req in candidates:
             if bounded_active and not self.policy.allows_admission(req):
                 break
@@ -5241,6 +5255,15 @@ class Scheduler(
                 chunk_tokens_cap=self._dynamic_first_chunk_cap(req),
             )
 
+            if host_load_deferral is not None and host_load_deferral.take_deferred(req):
+                # Passed over, not refused: its host load-back must first make
+                # room, which is being made off this path. The requests behind
+                # it are tried; it stays queued in place.
+                self._drop_unadmitted_match(req)
+                if bounded_active:
+                    self.policy.mark_admission_skipped(req)
+                continue
+
             if self.enable_lora:
                 running_loras.add(req.lora_id)
 
@@ -5282,6 +5305,8 @@ class Scheduler(
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
+        if host_load_deferral is not None:
+            host_load_deferral.end_pass(can_run_list, self.waiting_queue)
         if len(can_run_list) == 0:
             # CAP media anchors (SGLANG_OPT_SWA_CAP_MEDIA_ANCHORS) are
             # cache-owned locks: a pass that admits nothing for lack of memory

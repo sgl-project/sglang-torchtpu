@@ -920,6 +920,24 @@ class SchedulerDisaggregationPrefillMixin:
             )
         return enabled
 
+    def _is_free_ahead_wait_polling_enabled(self: Scheduler) -> bool:
+        """Check once on entry to the prefill overlap loop: the TPU write_back
+        free-ahead reserve (SGLANG_TPU_HICACHE_FREE_AHEAD) reaps copy acks, demotes
+        acked victims and refills the copy-ahead window while a result is pending."""
+        tree_cache = getattr(self, "tree_cache", None)
+        copy_ahead = getattr(tree_cache, "_write_back_copy_ahead", None)
+        free_ahead_tokens = getattr(copy_ahead, "free_ahead_tokens", 0)
+        if not isinstance(free_ahead_tokens, int) or free_ahead_tokens <= 0:
+            return False
+        enabled = self._supports_result_wait_polling()
+        if not enabled:
+            logger.warning(
+                "HiCache free-ahead polling while a forward result is pending requires "
+                "attention CP=1 and non-speculative autoregressive generation; "
+                "victims are demoted between forwards only."
+            )
+        return enabled
+
     def _war_barrier_is_coarse(self: Scheduler) -> bool:
         # Same condition as Scheduler._apply_war_barrier's whole-forward fallback.
         if not self._war_barrier_enabled:
@@ -947,6 +965,13 @@ class SchedulerDisaggregationPrefillMixin:
         )
         poll_transfers_while_waiting = self._is_transfer_wait_polling_enabled()
         poll_hicache_while_waiting = self._is_hicache_wait_polling_enabled()
+        poll_free_ahead_while_waiting = self._is_free_ahead_wait_polling_enabled()
+        if _is_tpu:
+            from sglang_tpu.prefill_defer_host_loads import attach_host_load_deferral
+
+            # None unless SGLANG_TPU_PREFILL_DEFER_HOST_LOADS is on: batch
+            # formation then passes over a host load-back that must make room.
+            self.host_load_deferral = attach_host_load_deferral(self)
         self.result_queue = deque()
         if _is_tpu:
             # KV page ids the in-flight forward may write, None when nothing is
@@ -1048,11 +1073,15 @@ class SchedulerDisaggregationPrefillMixin:
                     and self.enable_hicache_storage
                     and isinstance(self.tree_cache, UnifiedRadixCache)
                 )
+                # Free-ahead keeps device pages free during the forward; its poll
+                # runs the same HiCache step, so it is skipped when that one runs.
+                pump_free_ahead = poll_free_ahead_while_waiting and not pump_hicache
                 # Poll until the oldest result is ready on all shard ranks while there
                 # is input to take, a transfer to retire or L3 I/O; otherwise block.
                 if (
                     self.enable_continuous_input_polling
                     or pump_hicache
+                    or pump_free_ahead
                     or (
                         poll_transfers_while_waiting
                         and self.disagg_prefill_transfer_queue
@@ -1075,6 +1104,9 @@ class SchedulerDisaggregationPrefillMixin:
                             self._process_hicache_events(
                                 should_retry_storage_prefetch=False
                             )
+                        elif pump_free_ahead:
+                            # Every rank is on this pass: readiness above is reduced.
+                            self.tree_cache.poll_free_ahead_while_waiting()
                         self._yield_gil_if_needed()
                         continue
                 # Process the oldest batch result.

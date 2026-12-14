@@ -953,6 +953,11 @@ def windows_retire_behind_checkpoints(tree_cache: Optional[BasePrefixCache]) -> 
 
 
 class PrefillAdder:
+    # TPU P/D prefill (sglang_tpu/prefill_defer_host_loads.py): set by the
+    # scheduler when a host load-back that must first make room is passed over
+    # instead of making it on the admission path. None: admission is unchanged.
+    host_load_deferral = None
+
     def __init__(
         self,
         page_size: int,
@@ -2081,6 +2086,18 @@ class PrefillAdder:
                         window_host_hit_lengths=req.window_host_hit_lengths,
                         chunk_limit=admission.chunk_limit,
                     )
+                    if (
+                        self.host_load_deferral is not None
+                        and self.host_load_deferral.should_defer_load(
+                            self,
+                            req,
+                            load_budget=load_budget,
+                            host_load_tokens=full_load_tokens,
+                        )
+                    ):
+                        # Nothing was reclaimed, allocated or queued for it: the
+                        # scheduler passes it over (take_deferred) and goes on.
+                        return AddReqResult.OTHER
                     if not self.memory_budget.prepare_load_back(**load_budget):
                         self._defer_staged_for_capacity_if_idle(
                             req, pool="load_back_budget"

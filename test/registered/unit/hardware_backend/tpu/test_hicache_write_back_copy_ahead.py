@@ -14,6 +14,7 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
 from array import array
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -45,6 +46,7 @@ from sglang_tpu.hicache_write_back_copy_ahead import (
     WriteBackCopyAhead,
     attach_copy_ahead,
     resolve_copy_ahead_tokens,
+    resolve_free_ahead_tokens,
 )
 from sglang_tpu.raiden_transfer import NOOP_EVENT
 from sglang_tpu.tpu_dma_hybrid_cache_controller import (
@@ -69,6 +71,24 @@ class _FakeFuture:
         if not self.ready:
             self._waits.append(self)
             self.ready = True
+
+
+class _FakeFence:
+    """The KV free fence surface a tree free and free-ahead touch."""
+
+    def __init__(self):
+        self.writes_running = True
+
+    def no_running_forward_writes(self, write_horizon) -> bool:
+        return not self.writes_running
+
+    @contextmanager
+    def freeing_values_written_before(self, write_horizon):
+        yield
+
+    @contextmanager
+    def forward_write_target(self):
+        yield
 
 
 class _FakeHostPool:
@@ -775,6 +795,205 @@ class TestWriteBackCopyAhead(CustomTestCase):
         cache.sanity_check()
 
 
+class TestFreeAhead(CustomTestCase):
+    """SGLANG_TPU_HICACHE_FREE_AHEAD: acked window victims are demoted early, in
+    eviction order, to keep a reserve of free device tokens."""
+
+    setUp = TestWriteBackCopyAhead.setUp
+
+    def _cache(self, *, leaves: int = 6, copy_ahead_tokens: int = 16):
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(
+            cache, host_capacity=64, copy_ahead_tokens=copy_ahead_tokens
+        )
+        nodes = [_insert(cache, allocator, [i + 1] * 8) for i in range(leaves)]
+        return cache, allocator, controller, nodes
+
+    @staticmethod
+    def _evicted(cache, nodes) -> list:
+        return [n for n in nodes if _node(cache, n).evicted]
+
+    def test_reserve_is_kept_across_steps_without_a_blocking_wait(self):
+        cache, allocator, controller, nodes = self._cache()
+        a, b, c, d, e, f = nodes
+        copy_ahead = cache._write_back_copy_ahead
+        reserve = allocator.available_size() + 16
+        copy_ahead.free_ahead_tokens = reserve
+
+        # Nothing is copied yet, so nothing can be demoted.
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(copy_ahead.pending_node_ids, {a, b})
+
+        # The acked victims leave the device and the window moves on.
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [a, b])
+        self.assertEqual(allocator.available_size(), reserve)
+        self.assertEqual(copy_ahead.pending_node_ids, {c, d})
+
+        # The reserve is full: the next acked victims stay on device.
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [a, b])
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+
+        # An allocation takes from the reserve with no eviction; the next step
+        # tops the reserve up from the victims already copied.
+        self.assertIsNotNone(allocator.alloc(16))
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [a, b, c, d])
+        self.assertEqual(allocator.available_size(), reserve)
+        self.assertEqual(copy_ahead.pending_node_ids, {e, f})
+        self.assertEqual(controller.waits, [])
+        for node_id in (a, b, c, d):
+            self.assertTrue(cache.tree_core.is_backuped(node_id))
+
+    def test_nothing_is_demoted_before_the_poll_reaps_the_ack(self):
+        cache, allocator, controller, nodes = self._cache()
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.free_ahead_tokens = allocator.available_size() + 16
+
+        cache.check_hicache_events()
+        cache.check_hicache_events()
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+        # Landed on this rank, but only the poll's reduced count finishes an
+        # ack: the victims stay, and the walk copies nothing itself.
+        controller.land_all()
+        self.assertEqual(copy_ahead.free_ahead(), 0)
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+        self.assertFalse(cache.tree_core.is_backuped(nodes[2]))
+        self.assertEqual(controller.waits, [])
+
+    def test_a_locked_node_is_never_demoted(self):
+        cache, allocator, controller, nodes = self._cache(leaves=2)
+        a, b = nodes
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        lock = cache.inc_lock_ref(a).to_dec_params()
+        copy_ahead.free_ahead_tokens = allocator.available_size() + 16
+
+        self.assertEqual(copy_ahead.free_ahead(), 8)
+        self.assertEqual(self._evicted(cache, nodes), [b])
+
+        cache.dec_lock_ref(a, lock)
+        self.assertEqual(copy_ahead.free_ahead(), 8)
+        self.assertEqual(self._evicted(cache, nodes), [a, b])
+        self.assertEqual(controller.waits, [])
+
+    def test_a_victim_the_fence_would_hold_stays(self):
+        cache, allocator, controller, nodes = self._cache(leaves=2)
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        fence = _FakeFence()
+        allocator.kv_free_fence = fence
+        copy_ahead.free_ahead_tokens = allocator.available_size() + 16
+
+        self.assertEqual(copy_ahead.free_ahead(), 0)
+        self.assertEqual(self._evicted(cache, nodes), [])
+
+        fence.writes_running = False
+        self.assertEqual(copy_ahead.free_ahead(), 16)
+        self.assertEqual(self._evicted(cache, nodes), nodes)
+
+    def test_switch_off_changes_nothing(self):
+        with tpu_envs.SGLANG_TPU_HICACHE_FREE_AHEAD.override(None):
+            self.assertEqual(resolve_free_ahead_tokens(page_size=4), 0)
+        with tpu_envs.SGLANG_TPU_HICACHE_FREE_AHEAD.override(0):
+            self.assertEqual(resolve_free_ahead_tokens(page_size=4), 0)
+        with tpu_envs.SGLANG_TPU_HICACHE_FREE_AHEAD.override(10):
+            self.assertEqual(resolve_free_ahead_tokens(page_size=4), 12)
+
+        cache, allocator, controller, nodes = self._cache()
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertEqual(copy_ahead.free_ahead_tokens, 0)
+        free = allocator.available_size()
+
+        with patch.object(
+            copy_ahead, "free_ahead", wraps=copy_ahead.free_ahead
+        ) as walk:
+            cache.check_hicache_events()
+            controller.land_all()
+            # The result-wait poll does not even reap.
+            cache.poll_free_ahead_while_waiting()
+            self.assertEqual(copy_ahead.pending_node_ids, set(nodes[:2]))
+            cache.check_hicache_events()
+        walk.assert_not_called()
+        self.assertEqual(copy_ahead.free_ahead(), 0)
+        self.assertEqual(self._evicted(cache, nodes), [])
+        self.assertEqual(allocator.available_size(), free)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+
+    def _demote_order(self, *, free_ahead: bool) -> list:
+        """Names of a parent, its child and two more leaves, all copied and acked,
+        in the order they leave the device eight tokens at a time."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, host_capacity=64, copy_ahead_tokens=32)
+        nodes = {"parent": _insert(cache, allocator, [1] * 8)}
+        nodes["child"] = _insert(cache, allocator, [1] * 8 + [2] * 8)
+        nodes["x"] = _insert(cache, allocator, [3] * 8)
+        nodes["y"] = _insert(cache, allocator, [4] * 8)
+        copy_ahead = cache._write_back_copy_ahead
+        for _ in range(4):
+            cache.check_hicache_events()
+            controller.land_all()
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        for node_id in nodes.values():
+            self.assertTrue(cache.tree_core.is_backuped(node_id))
+
+        order = []
+        for _ in nodes:
+            if free_ahead:
+                copy_ahead.free_ahead_tokens = allocator.available_size() + 8
+                copy_ahead.free_ahead()
+            else:
+                cache.evict(EvictParams(num_tokens=8))
+            order.extend(
+                name
+                for name, node_id in nodes.items()
+                if _node(cache, node_id).evicted and name not in order
+            )
+        self.assertEqual(controller.waits, [])
+        return order
+
+    def test_victims_leave_in_the_eviction_order(self):
+        evicted = self._demote_order(free_ahead=False)
+        self.assertEqual(sorted(evicted), ["child", "parent", "x", "y"])
+        self.assertEqual(self._demote_order(free_ahead=True), evicted)
+
+    def test_result_wait_poll_reaps_demotes_and_walks_again_only_after_an_ack(self):
+        cache, allocator, controller, nodes = self._cache()
+        a, b, c, d = nodes[:4]
+        copy_ahead = cache._write_back_copy_ahead
+        copy_ahead.free_ahead_tokens = allocator.available_size() + 16
+        # Batch formation; the copies then land while the forward runs.
+        cache.check_hicache_events()
+        controller.land_all()
+
+        cache.poll_free_ahead_while_waiting()
+
+        self.assertEqual(self._evicted(cache, nodes), [a, b])
+        self.assertEqual(copy_ahead.pending_node_ids, {c, d})
+        with patch.object(copy_ahead, "refill", wraps=copy_ahead.refill) as refill:
+            # Nothing was acked since the last walk: the pass only polls.
+            cache.poll_free_ahead_while_waiting()
+            refill.assert_not_called()
+            controller.land_all()
+            cache.poll_free_ahead_while_waiting()
+            refill.assert_called_once()
+        # The reserve is full, so the newly acked victims stay.
+        self.assertEqual(self._evicted(cache, nodes), [a, b])
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(controller.waits, [])
+
+
 class TestCopyAheadSelection(CustomTestCase):
     def test_copy_ahead_tokens_follow_the_env_var_then_four_chunks(self):
         with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
@@ -827,6 +1046,17 @@ class TestCopyAheadSelection(CustomTestCase):
             cache = self._cache_with(_FakeRaidenController(host_capacity=8))
             attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
             self.assertIsNone(cache._write_back_copy_ahead)
+
+    def test_free_ahead_reserve_is_off_unless_the_env_var_sets_it(self):
+        with tpu_envs.SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.override(None):
+            with tpu_envs.SGLANG_TPU_HICACHE_FREE_AHEAD.override(None):
+                cache = self._cache_with(_FakeRaidenController(host_capacity=8))
+                attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+                self.assertEqual(cache._write_back_copy_ahead.free_ahead_tokens, 0)
+            with tpu_envs.SGLANG_TPU_HICACHE_FREE_AHEAD.override(100):
+                cache = self._cache_with(_FakeRaidenController(host_capacity=8))
+                attach_copy_ahead(cache=cache, chunked_prefill_size=2048)
+                self.assertEqual(cache._write_back_copy_ahead.free_ahead_tokens, 100)
 
 
 if __name__ == "__main__":
