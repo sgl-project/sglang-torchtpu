@@ -66,10 +66,11 @@ compute_replicated_mamba_state_slice_blocks
        ``attn_tp_size`` without accounting for Q/K head replication when
        ``attn_tp_size > num_k_heads``, which mixes channels or overruns slots
        during heterogeneous-TP P/D transfer.
-  How: AROUND ``compute_mamba_state_slice_blocks`` resolves ``(full_dim, head_dim)``
-       sub-blocks with ``resolve_conv_subblock``, deduplicates replicated
-       writers during aggregation, and rejects missing/mismatched metadata when
-       channels are replicated.
+  How: AROUND ``compute_mamba_state_slice_blocks`` delegates to
+       ``sglang_tpu.disaggregation.raiden.state_sharding.compute_state_slice_blocks``,
+       which resolves ``(full_dim, head_dim)`` sub-blocks, deduplicates
+       replicated writers during aggregation, and rejects missing/mismatched
+       metadata when channels are replicated.
   Upstream PR or issue: not filed (Qwen3.8 TPU bring-up).
   Remove when: core ``compute_mamba_state_slice_blocks`` supports replicated
        conv sub-blocks.
@@ -95,15 +96,16 @@ guard_qwen3_5_text_mrope_forward, remap_qwen3_5_text_vl_checkpoint_weights
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Sequence
 from types import SimpleNamespace
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
 import torch
 
 from sglang.srt.distributed.utils import divide, get_group_rank_size
-
-ConvShardGroup = Union[int, Tuple[int, int], Sequence[int]]
+from sglang_tpu.disaggregation.raiden.state_sharding import (
+    ConvShardGroup,
+    compute_state_slice_blocks,
+)
 
 _QWEN3_5_SKIP_PREFIXES = ("model.visual.", "visual.", "mtp.", "model.mtp.")
 
@@ -118,65 +120,6 @@ class _ReplicatedKeyHeadsConfigProxy:
 
     def __getattr__(self, name: str):
         return getattr(self._base_config, name)
-
-
-def resolve_conv_subblock(entry: ConvShardGroup, tp_size: int) -> Tuple[int, int]:
-    """Return ``(local_sub_dim, tp_rep)`` for one conv sub-block at ``tp_size``.
-
-    ``entry`` is either ``(full_dim, head_dim)`` (head-sharded at ``head_dim``
-    granularity and replicated when ``tp_size > full_dim // head_dim``) or a
-    plain ``int`` ``full_dim`` (unreplicated; must divide evenly by ``tp_size``).
-    """
-    if tp_size <= 0:
-        raise ValueError(f"Attention TP size must be positive: tp_size={tp_size}")
-    if isinstance(entry, (tuple, list)):
-        if len(entry) != 2:
-            raise ValueError(
-                f"Expected (full_dim, head_dim) conv_shard_groups entry, got {entry!r}"
-            )
-        full_sd, head_sd = int(entry[0]), int(entry[1])
-        if full_sd <= 0 or head_sd <= 0 or full_sd % head_sd != 0:
-            raise ValueError(
-                f"Invalid conv_shard_groups entry {(full_sd, head_sd)}: "
-                "full_dim must be positive and divisible by head_dim"
-            )
-        num_heads = full_sd // head_sd
-        if num_heads >= tp_size:
-            if num_heads % tp_size != 0:
-                raise ValueError(
-                    f"Conv sub-block num_heads={num_heads} (full_dim={full_sd}, "
-                    f"head_dim={head_sd}) is not divisible by attn_tp_size={tp_size}"
-                )
-            return full_sd // tp_size, 1
-        if tp_size % num_heads != 0:
-            raise ValueError(
-                f"attn_tp_size={tp_size} is not divisible by conv sub-block "
-                f"num_heads={num_heads} (full_dim={full_sd}, head_dim={head_sd})"
-            )
-        return head_sd, tp_size // num_heads
-
-    full_sd = int(entry)
-    if full_sd <= 0:
-        raise ValueError(
-            f"Invalid conv_shard_groups entry {full_sd}: full_dim must be positive"
-        )
-    if full_sd % tp_size != 0:
-        raise ValueError(
-            f"Unreplicated conv sub-block full_dim={full_sd} is not divisible by "
-            f"attn_tp_size={tp_size}"
-        )
-    return full_sd // tp_size, 1
-
-
-def conv_subblock_full_dim(entry: ConvShardGroup) -> int:
-    """Return the unreplicated logical width of one ``conv_shard_groups`` entry."""
-    if isinstance(entry, (tuple, list)):
-        if len(entry) != 2:
-            raise ValueError(
-                f"Expected (full_dim, head_dim) conv_shard_groups entry, got {entry!r}"
-            )
-        return int(entry[0])
-    return int(entry)
 
 
 def _replicated_mamba_v2_loader(
@@ -423,68 +366,16 @@ def compute_replicated_mamba_state_slice_blocks(
     local_tp_rank_in_group: int,
     conv_shard_groups: Optional[List[ConvShardGroup]] = None,
 ) -> List[Tuple[int, int, int]]:
-    if src_attn_tp_size <= 0 or dst_attn_tp_size <= 0:
-        raise ValueError(
-            f"Attention TP sizes must be positive: src={src_attn_tp_size}, "
-            f"dst={dst_attn_tp_size}"
-        )
-    larger_tp = max(src_attn_tp_size, dst_attn_tp_size)
-    smaller_tp = min(src_attn_tp_size, dst_attn_tp_size)
-    if larger_tp % smaller_tp != 0:
-        raise ValueError(
-            "One attention TP size must divide the other for Mamba state slice "
-            f"transfer: src={src_attn_tp_size}, dst={dst_attn_tp_size}"
-        )
-
-    if conv_shard_groups is None:
-        if src_dim * src_attn_tp_size != dst_dim * dst_attn_tp_size:
-            raise ValueError(
-                "Mamba state tensor has replicated channels across attention TP "
-                f"(src_dim={src_dim} * src_tp={src_attn_tp_size} != "
-                f"dst_dim={dst_dim} * dst_tp={dst_attn_tp_size}), which requires "
-                "conv_shard_groups metadata for heterogeneous TP transfer"
-            )
-        return original(
-            src_dim,
-            dst_dim,
-            src_attn_tp_size,
-            dst_attn_tp_size,
-            dst_tp_rank_in_group,
-            local_tp_rank_in_group,
-            conv_shard_groups=None,
-        )
-
-    src_subs = [resolve_conv_subblock(e, src_attn_tp_size) for e in conv_shard_groups]
-    dst_subs = [resolve_conv_subblock(e, dst_attn_tp_size) for e in conv_shard_groups]
-    expected_src_dim = sum(s for s, _ in src_subs)
-    expected_dst_dim = sum(d for d, _ in dst_subs)
-    if expected_src_dim != src_dim or expected_dst_dim != dst_dim:
-        raise ValueError(
-            "Mamba conv_shard_groups does not match per-rank conv dims: "
-            f"conv_shard_groups={conv_shard_groups}, "
-            f"src_dim={src_dim} (expected {expected_src_dim} at tp={src_attn_tp_size}), "
-            f"dst_dim={dst_dim} (expected {expected_dst_dim} at tp={dst_attn_tp_size})"
-        )
-
-    blocks: List[Tuple[int, int, int]] = []
-    src_off = 0
-    dst_off = 0
-    if src_attn_tp_size > dst_attn_tp_size:
-        for (src_sub, src_rep), (dst_sub, dst_rep) in zip(src_subs, dst_subs):
-            dup_writers = max(1, src_rep // dst_rep)
-            if local_tp_rank_in_group % dup_writers == 0:
-                dst_sub_off = ((local_tp_rank_in_group // src_rep) * src_sub) % dst_sub
-                blocks.append((src_off, dst_off + dst_sub_off, src_sub))
-            src_off += src_sub
-            dst_off += dst_sub
-        return blocks
-
-    for (src_sub, _), (dst_sub, dst_rep) in zip(src_subs, dst_subs):
-        src_sub_off = ((dst_tp_rank_in_group // dst_rep) * dst_sub) % src_sub
-        blocks.append((src_off + src_sub_off, dst_off, dst_sub))
-        src_off += src_sub
-        dst_off += dst_sub
-    return blocks
+    del original
+    return compute_state_slice_blocks(
+        src_dim=src_dim,
+        dst_dim=dst_dim,
+        src_attn_tp_size=src_attn_tp_size,
+        dst_attn_tp_size=dst_attn_tp_size,
+        dst_tp_rank_in_group=dst_tp_rank_in_group,
+        local_tp_rank_in_group=local_tp_rank_in_group,
+        conv_shard_groups=conv_shard_groups,
+    )
 
 
 def guard_qwen3_5_text_mrope_forward(

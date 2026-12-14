@@ -57,6 +57,10 @@ from sglang_tpu.disaggregation.raiden.serde import (
     read_aux_blob,
     write_aux_blob,
 )
+from sglang_tpu.disaggregation.raiden.state_sharding import (
+    normalize_conv_shard_groups,
+    resolve_conv_shard_groups,
+)
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -188,17 +192,9 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
         row = [int(n) for n in tensor.shape[1:]]
         dim = row[shard.axis]
         if shard.groups is not None:
-            from sglang_tpu.hooks.qwen3_5 import (
-                conv_subblock_full_dim,
-                resolve_conv_subblock,
-            )
-
             try:
-                expected_dim = sum(
-                    local_sub
-                    for local_sub, _ in (
-                        resolve_conv_subblock(e, attn_tp_size) for e in shard.groups
-                    )
+                _, logical_full_dim = resolve_conv_shard_groups(
+                    shard.groups, attn_tp_size, expected_local_dim=dim
                 )
             except ValueError as exc:
                 raise ValueError(
@@ -207,18 +203,7 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
                     f"{shard.groups} on each of {attn_tp_size} attention-TP "
                     "ranks, so they do not shard evenly"
                 ) from exc
-            logical_full_dim = sum(conv_subblock_full_dim(e) for e in shard.groups)
-            if expected_dim != dim:
-                raise ValueError(
-                    f"Raiden pipeline transfer: {shard.kind} state of layer "
-                    f"{shard.layer_id} holds {dim} of the {logical_full_dim} units "
-                    f"of its sub-blocks {shard.groups} on each of {attn_tp_size} "
-                    "attention-TP ranks, so they do not shard evenly"
-                )
-            norm_groups = [
-                [int(e[0]), int(e[1])] if isinstance(e, (tuple, list)) else int(e)
-                for e in shard.groups
-            ]
+            norm_groups = normalize_conv_shard_groups(shard.groups)
         else:
             logical_full_dim = dim * attn_tp_size
             norm_groups = None

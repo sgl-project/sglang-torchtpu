@@ -251,13 +251,6 @@ def _installed_qwen3_5_hooks():
                 disagg_utils_mod.compute_mamba_state_slice_blocks,
             )
         )
-        stack.enter_context(
-            patch.object(
-                raiden_pool_spans,
-                "compute_mamba_state_slice_blocks",
-                raiden_pool_spans.compute_mamba_state_slice_blocks,
-            )
-        )
         stack.enter_context(patch.object(text_cls, "forward", text_cls.forward))
         stack.enter_context(
             patch.object(text_cls, "load_weights", text_cls.load_weights)
@@ -781,6 +774,45 @@ def test_pd_gdn_conv_state_slice_with_qk_replication(
                     write_counts[b_idx] += 1
         assert all(c == 1 for c in write_counts)
         assert actual == dst_ranks[d][1]
+
+
+def test_raiden_state_sharding_works_without_model_hooks():
+    """Verify Raiden state_sharding, state_pools, and state_shard_spans operate
+    with zero dependency on Qwen3.5 hooks being registered."""
+    from sglang_tpu.disaggregation.raiden import state_sharding
+
+    groups = [(2048, 128), (2048, 128), (16384, 128)]
+    assert state_sharding.resolve_conv_shard_groups(groups, 16) == (1280, 20480)
+    assert state_sharding.resolve_conv_shard_groups(
+        groups, 32, expected_local_dim=768
+    ) == (768, 20480)
+    assert state_sharding.normalize_conv_shard_groups(groups) == [
+        [2048, 128],
+        [2048, 128],
+        [16384, 128],
+    ]
+
+    shard_desc = StateShard(kind="conv", layer_id=0, axis=2, groups=groups)
+    tp32_groups = SimpleNamespace(
+        state=[torch.zeros(4, 3, 1, 768, dtype=torch.bfloat16)],
+        state_shards=[shard_desc],
+    )
+    pools_32 = raiden_pool_transfer.state_pools(tp32_groups, attn_tp_size=32)
+    assert pools_32[0]["shard"]["dim"] == 768
+    assert pools_32[0]["shard"]["full_dim"] == 20480
+
+    # Aggregation TP=32 -> TP=1: even ranks emit all 3 sub-blocks (Q, K, V),
+    # while odd ranks deduplicate replicated Q/K and emit only V.
+    even_spans = raiden_pool_spans.state_shard_spans(
+        pools_32, rows=[0], workers=32, rank=0, dst_attn_tp=1
+    )
+    odd_spans = raiden_pool_spans.state_shard_spans(
+        pools_32, rows=[0], workers=32, rank=1, dst_attn_tp=1
+    )
+    assert len(even_spans[0].spans) == 3
+    assert len(odd_spans[0].spans) == 1
+    assert odd_spans[0].spans[0].src_offset_bytes == 256 * 2
+    assert odd_spans[0].spans[0].size_bytes == 512 * 2
 
 
 if __name__ == "__main__":
