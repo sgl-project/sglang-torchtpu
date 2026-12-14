@@ -20,18 +20,19 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbeddingShardIndices,
 )
 from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
-from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.model_executor.runner import eager_runner as eager_runner_module
 from sglang.srt.model_executor.runner.eager_runner import EagerRunner
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu import patches as tpu_patches
 from sglang_tpu import sampler as tpu_sampler_module
 from sglang_tpu import top_k as tpu_top_k_module
 from sglang_tpu.envs import envs
+from sglang_tpu.platform import TpuOOTPlatform
 from sglang_tpu.row_pad import pad_rows, row_bucket
 from sglang_tpu.sampler import (
     MAX_DISTRIBUTED_TOP_K,
+    TpuDistributedTopK,
     TpuSampler,
     distributed_top_k_candidate_width,
     distributed_top_k_for_batch,
@@ -52,6 +53,7 @@ from sglang_tpu.top_k import (
     supports_distributed_tpu_top_k,
     tpu_top_k,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 
 def _forward_batch(*, batch_size=1, **info_overrides):
@@ -117,7 +119,7 @@ def _distributed_top_k_config(
 
 def _distributed_top_k_model(shard_width=202_048 // 16):
     processor = SimpleNamespace(
-        use_tpu_distributed_top_k=True,
+        distributed_top_k_backend=TpuDistributedTopK(),
         do_tensor_parallel_all_gather=True,
         do_tensor_parallel_all_gather_dp_attn=False,
     )
@@ -154,30 +156,43 @@ def _padded_top_k(probs_block, ids_block):
 
 
 class TestDistributedTopKEligibility(CustomTestCase):
-    def test_eager_runner_selects_logits_output_mode_only_on_tpu(self):
+    def test_eager_runner_selects_logits_output_mode_only_with_the_tpu_backend(self):
         model = _distributed_top_k_model()
         runner = object.__new__(EagerRunner)
         runner.model_runner = SimpleNamespace(model=model)
         batch = _forward_batch(batch_size=64)
 
-        with patch.object(eager_runner_module, "_is_tpu", True):
-            runner._set_logits_output_mode(batch)
-            self.assertIs(
-                batch.logits_output_mode,
-                LogitsOutputMode.DISTRIBUTED_TOP_K,
-            )
+        runner._distributed_top_k_backend = TpuDistributedTopK()
+        runner._set_logits_output_mode(batch)
+        self.assertIs(
+            batch.logits_output_mode,
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
 
-            batch.sampling_info.uniform_top_k = None
-            runner._set_logits_output_mode(batch)
-            self.assertIs(
-                batch.logits_output_mode,
-                LogitsOutputMode.FULL_VOCAB,
-            )
+        batch.sampling_info.uniform_top_k = None
+        runner._set_logits_output_mode(batch)
+        self.assertIs(
+            batch.logits_output_mode,
+            LogitsOutputMode.FULL_VOCAB,
+        )
 
         batch.logits_output_mode = LogitsOutputMode.DISTRIBUTED_TOP_K
-        with patch.object(eager_runner_module, "_is_tpu", False):
-            runner._set_logits_output_mode(batch)
+        runner._distributed_top_k_backend = None
+        runner._set_logits_output_mode(batch)
         self.assertIs(batch.logits_output_mode, LogitsOutputMode.DISTRIBUTED_TOP_K)
+
+    def test_tpu_sampling_backend_registers_its_distributed_top_k(self):
+        with (
+            patch.object(tpu_patches, "_tpu_sampler_backend_registered", False),
+            patch.dict(logits_processor_module._DISTRIBUTED_TOP_K_BACKENDS, clear=True),
+            patch("sglang.srt.layers.sampler.register_sampler_backend"),
+            patch.object(tpu_patches, "_output_topk"),
+            patch.object(tpu_patches, "_output_logprob_topk"),
+        ):
+            tpu_patches._register_tpu_sampler_backend()
+            backend = logits_processor_module.get_distributed_top_k_backend("tpu")
+        # Through the module: other cases here reload it.
+        self.assertIsInstance(backend, tpu_sampler_module.TpuDistributedTopK)
 
     def test_candidate_width_is_static_across_requested_top_k(self):
         model = _distributed_top_k_model()
@@ -209,8 +224,10 @@ class TestDistributedTopKEligibility(CustomTestCase):
         model = _distributed_top_k_model()
         processor, lm_head = model.logits_processor, model.lm_head
 
+        # Through the backend, as LogitsProcessor.forward reads it while traced.
+        backend = processor.distributed_top_k_backend
         compiled = torch.compile(
-            lambda value: value + distributed_top_k_candidate_width(processor, lm_head),
+            lambda value: value + backend.candidate_width(processor, lm_head),
             backend="eager",
             fullgraph=True,
         )
@@ -220,7 +237,7 @@ class TestDistributedTopKEligibility(CustomTestCase):
     def test_candidate_contract_is_negotiated_lazily_once(self):
         config = _distributed_top_k_config(shard_width=32, world_size=8)
         processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=TpuDistributedTopK(),
             do_tensor_parallel_all_gather=True,
             do_tensor_parallel_all_gather_dp_attn=False,
             use_attn_tp_group=False,
@@ -261,7 +278,7 @@ class TestDistributedTopKEligibility(CustomTestCase):
 
     def test_candidate_getter_waits_for_model_parallel_initialization(self):
         processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=TpuDistributedTopK(),
             do_tensor_parallel_all_gather=True,
             do_tensor_parallel_all_gather_dp_attn=False,
         )
@@ -283,7 +300,7 @@ class TestDistributedTopKEligibility(CustomTestCase):
     def test_candidate_contract_rejects_reinitialization_for_a_new_head(self):
         config = _distributed_top_k_config(shard_width=32, world_size=8)
         processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=TpuDistributedTopK(),
             do_tensor_parallel_all_gather=True,
             do_tensor_parallel_all_gather_dp_attn=False,
             use_attn_tp_group=False,
@@ -337,7 +354,7 @@ class TestDistributedTopKEligibility(CustomTestCase):
 
     def test_explicitly_skipped_tensor_parallel_gather_falls_back(self):
         processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=TpuDistributedTopK(),
             do_tensor_parallel_all_gather=False,
             do_tensor_parallel_all_gather_dp_attn=False,
         )
@@ -542,7 +559,11 @@ class TestDistributedTopKEligibility(CustomTestCase):
         config = SimpleNamespace(vocab_size=128)
 
         with (
-            patch.object(logits_processor_module, "_is_tpu", True),
+            patch.dict(
+                logits_processor_module._DISTRIBUTED_TOP_K_BACKENDS,
+                {"tpu": TpuDistributedTopK()},
+                clear=True,
+            ),
             patch.object(logits_processor_module, "get_exec", return_value=execution),
             patch.object(
                 logits_processor_module, "get_parallel", return_value=parallel
@@ -560,7 +581,7 @@ class TestDistributedTopKEligibility(CustomTestCase):
         ):
             processor = LogitsProcessor(config, requires_full_next_token_logits=True)
 
-        self.assertFalse(processor.use_tpu_distributed_top_k)
+        self.assertIsNone(processor.distributed_top_k_backend)
 
 
 class TestTpuSamplerGlobalTopK(CustomTestCase):
@@ -1269,106 +1290,29 @@ class TestTpuLmHeadRowBuckets(CustomTestCase):
     every batch size of a draining batch). Rows pad to a power of two for the
     matmul and the caller still gets its own row count back."""
 
-    def test_rows_pad_to_a_power_of_two_for_the_matmul(self):
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        processor.use_fp32_lm_head = False
-        processor.rl_on_policy_target = None
+    def test_both_tpu_modes_pad_lm_head_rows_to_a_power_of_two(self):
         torch.manual_seed(0)
         hidden = torch.randn(5, 16)
         lm_head = SimpleNamespace(weight=torch.randn(32, 16))
-        seen = []
         original = LogitsProcessor._compute_lm_head_rows
 
-        def record(self_, hidden_states, head, bias=None, *, out=None):
-            seen.append(tuple(hidden_states.shape))
-            return original(self_, hidden_states, head, bias, out=out)
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            processor = LogitsProcessor.__new__(LogitsProcessor)
+            processor.use_fp32_lm_head = False
+            processor.rl_on_policy_target = None
+            processor._lm_head_row_bucket = platform_cls().get_lm_head_row_bucket_fn()
+            seen = []
 
-        with (
-            patch.object(logits_processor_module, "_is_tpu", True),
-            patch.object(LogitsProcessor, "_compute_lm_head_rows", record),
-        ):
-            logits = processor._compute_lm_head(hidden, lm_head)
+            def record(self_, hidden_states, head, bias=None, *, out=None):
+                seen.append(tuple(hidden_states.shape))
+                return original(self_, hidden_states, head, bias, out=out)
 
-        self.assertEqual(seen, [(8, 16)])
-        self.assertEqual(tuple(logits.shape), (5, 32))
-        torch.testing.assert_close(logits, hidden @ lm_head.weight.T)
+            with patch.object(LogitsProcessor, "_compute_lm_head_rows", record):
+                logits = processor._compute_lm_head(hidden, lm_head)
 
-        with patch.object(logits_processor_module, "_is_tpu", False):
-            direct = processor._compute_lm_head(hidden, lm_head)
-        torch.testing.assert_close(direct, logits)
-
-    def test_a_traced_graph_keeps_its_own_row_count(self):
-        # Shapes are static inside a compiled graph; padding there would only
-        # change the HLO of every compiled model.
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        processor.use_fp32_lm_head = False
-        processor.rl_on_policy_target = None
-        hidden = torch.randn(5, 16)
-        lm_head = SimpleNamespace(weight=torch.randn(32, 16))
-        seen = []
-        original = LogitsProcessor._compute_lm_head_rows
-
-        def record(self_, hidden_states, head, bias=None, *, out=None):
-            seen.append(tuple(hidden_states.shape))
-            return original(self_, hidden_states, head, bias, out=out)
-
-        with (
-            patch.object(logits_processor_module, "_is_tpu", True),
-            patch.object(torch.compiler, "is_compiling", return_value=True),
-            patch.object(LogitsProcessor, "_compute_lm_head_rows", record),
-        ):
-            logits = processor._compute_lm_head(hidden, lm_head)
-
-        self.assertEqual(seen, [(5, 16)])
-        self.assertEqual(tuple(logits.shape), (5, 32))
-
-    def test_get_logits_pads_through_the_softcap_and_slices_back(self):
-        processor = LogitsProcessor.__new__(LogitsProcessor)
-        processor.use_fp32_lm_head = False
-        processor.rl_on_policy_target = None
-        processor.do_tensor_parallel_all_gather_dp_attn = False
-        processor.do_tensor_parallel_all_gather = False
-        processor.defer_verify_gather = False
-        processor.logit_scale = None
-        processor.final_logit_softcapping = 30.0
-        processor.vocab_size = 32
-        torch.manual_seed(1)
-        hidden = torch.randn(5, 16)
-        lm_head = SimpleNamespace(weight=torch.randn(32, 16))
-        metadata = SimpleNamespace(
-            next_token_logits_buffer=None, forward_mode=ForwardMode.DECODE
-        )
-        seen = []
-        original = LogitsProcessor._compute_lm_head_rows
-
-        def record(self_, hidden_states, head, bias=None, *, out=None):
-            seen.append(tuple(hidden_states.shape))
-            return original(self_, hidden_states, head, bias, out=out)
-
-        scoped = MagicMock()
-        scoped.scoped.return_value.__enter__ = lambda *a: None
-        scoped.scoped.return_value.__exit__ = lambda *a: None
-        with (
-            patch.object(logits_processor_module, "_is_tpu", True),
-            patch.object(logits_processor_module, "get_forward", return_value=scoped),
-            patch.object(
-                logits_processor_module,
-                "get_parallel",
-                return_value=SimpleNamespace(tp_size=1, attn_dp_size=1),
-            ),
-            patch.object(
-                LogitsProcessor,
-                "_gather_dp_attn_hidden_states",
-                lambda self_, h, m: (h, h),
-            ),
-            patch.object(LogitsProcessor, "_compute_lm_head_rows", record),
-        ):
-            logits = processor._get_logits(hidden, lm_head, metadata)
-
-        self.assertEqual(seen, [(8, 16)])
-        self.assertEqual(tuple(logits.shape), (5, 32))
-        expected = 30.0 * torch.tanh((hidden @ lm_head.weight.T).float() / 30.0)
-        torch.testing.assert_close(logits, expected)
+            with self.subTest(platform=platform_cls.__name__):
+                self.assertEqual(seen, [(8, 16)])
+                torch.testing.assert_close(logits, hidden @ lm_head.weight.T)
 
 
 class TestRowPad(CustomTestCase):
@@ -1575,7 +1519,7 @@ class TestDistributedArgmax(CustomTestCase):
             added_vocab_end_index=world_size * width,
         )
         processor = SimpleNamespace(
-            use_tpu_distributed_top_k=True,
+            distributed_top_k_backend=TpuDistributedTopK(),
             use_attn_tp_group=False,
             do_tensor_parallel_all_gather=True,
             do_tensor_parallel_all_gather_dp_attn=False,

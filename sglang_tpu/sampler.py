@@ -13,6 +13,7 @@ import torch
 
 from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
+from sglang.srt.layers.logits_processor import DistributedTopKBackend
 from sglang.srt.layers.sampler import (
     SYNC_TOKEN_IDS_ACROSS_TP,
     Sampler,
@@ -67,7 +68,7 @@ def distributed_top_k_candidate_width(logits_processor, lm_head) -> Optional[int
     TPU-owned state.
     """
 
-    if not getattr(logits_processor, "use_tpu_distributed_top_k", False):
+    if getattr(logits_processor, "distributed_top_k_backend", None) is None:
         return None
 
     state = _DISTRIBUTED_TOP_K_STATES.get(id(logits_processor))
@@ -211,7 +212,7 @@ def negotiate_distributed_argmax(model) -> bool:
     output_head = _distributed_top_k_output_head(model)
     if (
         output_head is None
-        or not getattr(logits_processor, "use_tpu_distributed_top_k", False)
+        or getattr(logits_processor, "distributed_top_k_backend", None) is None
         or not model_parallel_is_initialized()
     ):
         return False
@@ -392,6 +393,32 @@ def select_logits_output_mode(forward_batch, model) -> LogitsOutputMode:
     if requested_top_k is None or requested_top_k > candidate_width:
         return LogitsOutputMode.FULL_VOCAB
     return LogitsOutputMode.DISTRIBUTED_TOP_K
+
+
+class TpuDistributedTopK(DistributedTopKBackend):
+    """The "tpu" sampling backend's exact top-k over the TP vocabulary shards.
+
+    Registered with ``register_distributed_top_k_backend`` next to TpuSampler.
+    """
+
+    def prepare(self, logits_processor) -> None:
+        # The local TopK schema; StableHLO export itself remains lazy.
+        from sglang_tpu.top_k import register_tpu_top_k_ops
+
+        register_tpu_top_k_ops()
+
+    def select_logits_output_mode(self, forward_batch, model) -> LogitsOutputMode:
+        return select_logits_output_mode(forward_batch, model)
+
+    def candidate_width(self, logits_processor, lm_head) -> Optional[int]:
+        return distributed_top_k_candidate_width(logits_processor, lm_head)
+
+    def top_k(self, local_logits, lm_head, k, *, group):
+        from sglang_tpu.top_k import TpuVocabShard, distributed_tpu_top_k
+
+        return distributed_tpu_top_k(
+            local_logits, TpuVocabShard.from_lm_head(lm_head), k, group=group
+        )
 
 
 def sample_from_global_top_k_logits(
