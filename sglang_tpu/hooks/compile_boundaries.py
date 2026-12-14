@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """TPU compile boundaries on the language model a core multimodal wrapper owns.
 
-hook_specs (one AFTER hook per entry of CORE_INSTANCE_COMPILE_BOUNDARIES)
+hook_specs (one AFTER hook per entry of CORE_INSTANCE_COMPILE_BOUNDARIES, spelled out)
   Why: KimiK25ForConditionalGeneration, KimiK3ForConditionalGeneration and
        Gemma4ForConditionalGeneration compile their language_model (with its
        logits processor) under a VL decoder policy, while the text-only models
@@ -42,12 +42,42 @@ def _annotate_after_init(boundary: CoreInstanceCompileBoundary) -> Callable:
     return annotate
 
 
+def _after_init(module: str, class_name: str) -> Callable:
+    for boundary in CORE_INSTANCE_COMPILE_BOUNDARIES:
+        if (boundary.module, boundary.class_name) == (module, class_name):
+            return _annotate_after_init(boundary)
+    raise KeyError(
+        f"no CORE_INSTANCE_COMPILE_BOUNDARIES entry for {module}.{class_name}"
+    )
+
+
 def hook_specs() -> list[tuple[str, Callable, HookType]]:
-    return [
+    # Targets are spelled out (not derived from the table) so the static hook
+    # inventory (tools/plugin/inventory.py) counts each one.
+    specs = [
         (
-            f"{boundary.module}.{boundary.class_name}.__init__",
-            _annotate_after_init(boundary),
+            "sglang.srt.models.kimi_k25.KimiK25ForConditionalGeneration.__init__",
+            _after_init(
+                "sglang.srt.models.kimi_k25", "KimiK25ForConditionalGeneration"
+            ),
             HookType.AFTER,
-        )
-        for boundary in CORE_INSTANCE_COMPILE_BOUNDARIES
+        ),
+        (
+            "sglang.srt.models.kimi_k3.KimiK3ForConditionalGeneration.__init__",
+            _after_init("sglang.srt.models.kimi_k3", "KimiK3ForConditionalGeneration"),
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.models.gemma4_mm.Gemma4ForConditionalGeneration.__init__",
+            _after_init(
+                "sglang.srt.models.gemma4_mm", "Gemma4ForConditionalGeneration"
+            ),
+            HookType.AFTER,
+        ),
     ]
+    if len(specs) != len(CORE_INSTANCE_COMPILE_BOUNDARIES):
+        raise RuntimeError(
+            "compile_boundaries.hook_specs must list every "
+            "CORE_INSTANCE_COMPILE_BOUNDARIES entry"
+        )
+    return specs
