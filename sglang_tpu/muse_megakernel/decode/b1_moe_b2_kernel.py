@@ -4746,10 +4746,12 @@ def resolve_step_c_rpa_plan(
             and ("batch8" not in raw_toks)
             and ("b8" not in raw_toks)
         )
-        # Wave-101: on TP=16 BD4 B=128 K>2 (not k2_fused), pps>5 SWA g=4 s=3 (cuts 4888->4273 KB
-        # on 8K with Full c8k s=3 for -195.9 us 14/17 and -291.6 us 16/17 on 256K, 0-ULP).
+        # Wave-101/127: on TP=16 BD4 B=128 K>2 (not k2_fused), pps>5 SWA g=8 s=4
+        # (w127 supersedes w101 b4s3 after w102..w126 cut -900KB IMEM & added 2-half SWA:
+        # -0.133..-0.556ms across 8K/256K/BF128/SH64/SH128, 0-ULP).
         bd4_kn_b128_swa_b4s3 = (
-            (not k2_fused)
+            (not bool(getattr(_rpa_mod, "_ENABLE_W127_PK2_T64_SWA_G8", False)))
+            and (not k2_fused)
             and kv_pack_bd4
             and eff_b == 128
             and (sliding_window is not None)
