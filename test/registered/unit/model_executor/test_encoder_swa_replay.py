@@ -33,6 +33,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.model_executor.encoder_swa_replay import (
     _build_replay_batch,
     _fold_batch,
+    _reset_windows_and_collect_hits,
     drop_folded_rows,
     folded_replay_rows,
 )
@@ -265,6 +266,23 @@ class TestFoldedExtendRows(CustomTestCase):
         self.assertEqual(folded_replay_rows(fx.batch), 64)
         fx.batch.forward_mode = ForwardMode.DECODE
         self.assertEqual(folded_replay_rows(fx.batch), 0)
+
+    def test_odd_cached_prefix_is_refused_only_on_a_reset_slot(self):
+        """A reset slot has a cleared ratio-2 pair ring, so a token at an odd
+        prefix would pool with an empty partner; a later chunk keeps its ring."""
+        window = SimpleNamespace(reset=lambda idx: None)
+
+        def collect(prefix_lens, resets):
+            batch = SimpleNamespace(
+                encoder_swa_reset=resets,
+                prefix_lens=prefix_lens,
+                req_pool_indices=torch.arange(len(prefix_lens)),
+            )
+            return _reset_windows_and_collect_hits(batch=batch, window=window)
+
+        with self.assertRaisesRegex(ValueError, "even cached-prefix boundary"):
+            collect([257], [True])
+        self.assertEqual(collect([256, 257], [True, False]), [(0, 128, 256)])
 
 
 class TestFoldWithDecoderSwaTail(CustomTestCase):

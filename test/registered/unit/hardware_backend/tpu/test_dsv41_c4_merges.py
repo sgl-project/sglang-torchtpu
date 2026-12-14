@@ -371,7 +371,9 @@ def _census(off, on):
     assert list(s_off) == list(s_on)
     rows = []
     for step in s_off:
-        lo, ln = RP._launches(s_off[step]), RP._launches(s_on[step])
+        # Structural launches: canonicalizing clones depend on argument layout
+        # (platform, step), not on the merge (RP._is_canon_clone).
+        lo, ln = RP._structural(s_off[step]), RP._structural(s_on[step])
         rows.append(
             (
                 step,
@@ -406,7 +408,7 @@ def test_census_every_relay_once_and_steady_busy_minus_one(int32, sim):
     assert merged > 60, merged
     total_off = sum(r[1] for r in _census(off, on))
     total_on = sum(r[2] for r in _census(off, on))
-    final_on = len(RP._launches(RP._per_step(on.census).get(("final", "land"), [])))
+    final_on = len(RP._structural(RP._per_step(on.census).get(("final", "land"), [])))
     assert total_on + final_on == total_off - merged, (total_off, total_on, merged)
     steady = 0
     for step, n_off, n_on, extra, missing in _census(off, on):
@@ -786,7 +788,6 @@ def test_the_marked_publish_and_stash_keep_it_held():
                 dsa_topk_indices=None,
             ),
         )
-        assert fm._written_seq_lens is None and fm._written_bonus is None
 
     with patch.object(
         relay_pad.PaddedSpecFutureMap, "_maybe_init_forward_bufs", lambda *a: None

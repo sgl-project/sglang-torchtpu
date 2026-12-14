@@ -753,7 +753,7 @@ def test_decode_combine_matches_xla_epilogue(t_local, topk):
 
 
 @pytest.mark.parametrize(
-    "t_local,topk", [(96, 6), (80, 6), (128, 6), (240, 6), (96, 3)]
+    "t_local,topk", [(96, 6), (80, 6), (128, 6), (144, 6), (240, 6), (96, 3)]
 )
 def test_chunked_decode_combine_matches_xla_epilogue(t_local, topk):
     """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED: between the one-pass cap and

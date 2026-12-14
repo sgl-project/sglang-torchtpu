@@ -47,7 +47,7 @@ def _banks(banks):
 
 @pytest.mark.parametrize("deep", [False, True])
 @pytest.mark.parametrize("banks", [1, 2])
-@pytest.mark.parametrize("rows", [6, 12, 24, 48, 96, 33])
+@pytest.mark.parametrize("rows", [6, 12, 24, 48, 96, 33, 120, 144, 240])
 def test_exact_rows_match_the_padded_gather(rows, banks, deep):
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore gather requires TPU")

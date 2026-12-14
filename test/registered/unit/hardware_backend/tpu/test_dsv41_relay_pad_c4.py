@@ -61,7 +61,6 @@ from sglang_tpu import overlap_utils_tpu
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative import base_spec_worker
 from sglang_tpu.experimental.speculative import block_spec_worker as bsw
-from sglang_tpu.experimental.speculative import draft_info, relay_pad
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.experimental.speculative.packed_result import (
     pack_result_device,
@@ -884,10 +883,8 @@ class _World:
         return result
 
     def _process(self):
-        """The previous step's result on the host (the copy worker's D2H)."""
         if self.pending is None:
             return
-        reqs, result, kind = self.pending
         self.pending = None
         with self.census.paused():
             if kind == "extend":
@@ -1266,6 +1263,24 @@ def _per_step(census):
 
 def _launches(events):
     return [e for e in events if e[1] in _LAUNCH_KINDS]
+def _is_canon_clone(event):
+    """compiled_op's _canonical_tensor clone of a non-canonical argument. Whether
+    an argument arrives non-canonical depends on the platform (under TPU an
+    int32 [rows, 2] argument sometimes does) and on the step, not on the ops a
+    flag adds or removes, so structural counts leave these out; they are checked
+    separately (canon_clones)."""
+    return (
+        event[1] == "eager" and event[2] == "clone" and "_canonical_tensor" in event[4]
+    )
+
+
+def _structural(events):
+    """Launches less canonicalizing clones."""
+    return [e for e in _launches(events) if not _is_canon_clone(e)]
+
+
+def canon_clones(events):
+    return sum(1 for e in _launches(events) if _is_canon_clone(e))
 
 
 def _relay_family(events):
@@ -1617,7 +1632,11 @@ def _joint_cycle_counts():
             else:
                 kind = "busy_hit"
         out[kind].append(
-            (len(_launches(off_steps[step])), len(_launches(on_steps[step])), step)
+            (
+                len(_structural(off_steps[step])),
+                len(_structural(on_steps[step])),
+                step,
+            )
         )
     return out
 
@@ -1630,8 +1649,15 @@ def test_joint_busy_and_cached_idle_cycles():
     on_steps = _per_step(on)
     counts = _joint_cycle_counts()
     assert len(counts["busy_hit"]) > 50
+    (_, off, _) = _joint_runs()[0]
+    off_steps = _per_step(off)
     for off_n, on_n, step in counts["busy_hit"]:
         assert on_n == off_n - 7, (step, off_n, on_n)
+        # Canonicalizing clones (platform-dependent, 0 on CPU) are bounded by
+        # the clone-taking compiled ops each arm launches.
+        for steps in (off_steps, on_steps):
+            ev = _launches(steps[step])
+            assert canon_clones(ev) <= sum(1 for e in ev if e[1] == "compiled"), step
     cached = [
         c
         for c in counts["idle"]
