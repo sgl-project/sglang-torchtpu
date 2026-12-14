@@ -22,6 +22,7 @@ from sglang_tpu.hooks.attn_residual import register_attn_residual_ops
 from sglang_tpu.hooks.attn_tp import device_supports_input_scattered
 from sglang_tpu.hooks.compile_boundaries import hook_specs as compile_boundary_hooks
 from sglang_tpu.hooks.cpu_pinning import bind_rank_cpu_set, pin_scheduler_main_thread
+from sglang_tpu.hooks.dflash_draft_tokens import hook_specs as dflash_draft_tokens_hooks
 from sglang_tpu.hooks.dflash_mla import (
     dflash_mla_head_dims,
     select_dflash_mla_attention,
@@ -609,6 +610,8 @@ HOOKS.extend(gpt_oss_bf16_ep_hooks())
 HOOKS.extend(compile_boundary_hooks())
 
 HOOKS.extend(qwen3_moe_qk_norm_rope_hooks())
+
+HOOKS.extend(dflash_draft_tokens_hooks())
 
 _registered = False
 
