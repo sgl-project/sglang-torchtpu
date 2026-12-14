@@ -539,7 +539,7 @@ _TREE = Path(__file__).resolve().parents[5]
 _GMM_PREP_FILES = {
     "fp8_moe": _TREE / "sglang_tpu" / "fp8_moe.py",
     "dsv4_mxfp4_moe": _TREE / "sglang_tpu" / "dsv4_mxfp4_moe.py",
-    "mxfp4_tpu_util": _TREE / "python/sglang/srt/layers/quantization/mxfp4_tpu_util.py",
+    "mxfp4_tpu_util": _TREE / "sglang_tpu" / "moe" / "mxfp4_tpu_util.py",
     "mxfp4_tensor": _TREE / "python/sglang/srt/layers/quantization/mxfp4_tensor.py",
     "layers_utils_common": _TREE / "python/sglang/srt/layers/utils/common.py",
 }
@@ -633,10 +633,10 @@ def load_gmm_mxfp4_prep() -> GmmPrep:
         stubs["sglang.srt.layers.quantization.mxfp4_tensor"] = tensor_mod
     with _modules_installed(stubs):
         util_mod = _load_file(
-            "sglang.srt.layers.quantization.mxfp4_tpu_util",
+            "sglang_tpu.moe.mxfp4_tpu_util",
             _GMM_PREP_FILES["mxfp4_tpu_util"],
         )
-        stubs["sglang.srt.layers.quantization.mxfp4_tpu_util"] = util_mod
+        stubs["sglang_tpu.moe.mxfp4_tpu_util"] = util_mod
         stubs["sglang_tpu.fp8_moe"] = _load_file(
             "_dsv41_gmm_prep_fp8_moe", _GMM_PREP_FILES["fp8_moe"]
         )

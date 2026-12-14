@@ -583,7 +583,8 @@ class TpuEnvs:
     SGLANG_TPU_SCTOPK_SHORT_ROWS = EnvBool(True)
     # SparseCore top-k with the short-rows path: when every row longer than the
     # widest single-subcore slice lies within this many consecutive rows, rank that
-    # window apart (partitioned, full width) and the rest unpartitioned at that
+    # window apart (partitioned, at the narrowest long-row bucket holding its longest
+    # row; full width with SGLANG_TPU_SCTOPK_LONG_ROWS=0) and the rest unpartitioned at that
     # slice, instead of every row at the full width whenever one row is long. Same
     # selected set per row (order may differ).
     # 0 = off. Read at trace time.

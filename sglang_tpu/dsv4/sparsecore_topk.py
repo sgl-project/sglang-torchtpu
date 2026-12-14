@@ -1169,7 +1169,8 @@ def _row_groups_off_reason(b, cap, branch_max_len, row_lengths, n, p_long) -> st
 def _log_row_groups(b: int, n: int, k: int, cap: int, p_long: int, reason: str) -> None:
     """Engagement, once per traced shape: used=True means the grouped branch is
     compiled in (whether a call takes it shows in XProf as the
-    sc_topk_direct_b<cap>_n<n> and b<b>_n<slice>_p1 pair vs b<b>_n<n>_p<p>)."""
+    sc_topk_direct_b<cap>_n<window width> and b<b>_n<slice>_p1 pair vs a
+    single b<b>_n<bucket width> call)."""
     key = (b, n, k, cap, p_long, reason)
     if key not in _LOGGED_ROW_GROUPS:
         _LOGGED_ROW_GROUPS.add(key)
