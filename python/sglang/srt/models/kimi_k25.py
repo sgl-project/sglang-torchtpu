@@ -44,6 +44,10 @@ from sglang.srt.multimodal.mm_utils import (
     run_dp_sharded_mrope_vision_model,
 )
 from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.vision_graph_runner_registry import (
+    create_vision_graph_runner,
+)
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_mm,
@@ -597,17 +601,11 @@ class MoonViT3dEncoder(nn.Module):
         )
         self.final_layernorm = nn.LayerNorm(hidden_dim)
 
-        # TPU: block loop + final_layernorm become a torch.compile boundary;
+        # A platform runner takes over the block loop + final_layernorm; the
         # rope/cu_seqlens preamble and tpool_patch_merger stay eager.
-        self.graph_runners = None
-        if _is_tpu:
-            from sglang_tpu.graph_runner.moonvit_tpu_compile_runner import (
-                MoonVitTpuCompileRunner,
-            )
-
-            runner = MoonVitTpuCompileRunner(self)
-            if runner.supports_segment_ids:
-                self.graph_runners = runner
+        self.graph_runners = create_vision_graph_runner(
+            "kimi_k25", self, device_type=current_platform.device_type
+        )
 
     def forward(
         self,
@@ -676,17 +674,6 @@ class MoonViT3dEncoder(nn.Module):
         hidden_states = self.final_layernorm(hidden_states)
 
         return hidden_states
-
-
-if _is_tpu:
-    # Register MoonViT's encoder as a torch.compile boundary for the TPU graph
-    # runner to discover (inert unless --enable-torch-compile).
-    from sglang.srt.compilation.support_torch_compile import support_torch_compile
-    from sglang_tpu.graph_runner.moonvit_tpu_compile_runner import (
-        MoonVitTpuCompilePolicy,
-    )
-
-    support_torch_compile(MoonViT3dEncoder, policy=MoonVitTpuCompilePolicy)
 
 
 class MoonViT3dPretrainedModel(nn.Module):

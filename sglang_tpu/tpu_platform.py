@@ -2517,6 +2517,11 @@ class TpuSRTPlatform(SRTPlatform):
             rank_slice._load()
             traced_rank._load()
             _register_attention_backends()
+            from sglang_tpu.graph_runner.vision_graph_runners import (
+                register_vision_graph_runners,
+            )
+
+            register_vision_graph_runners()
             from sglang_tpu.quantization.dense_fp8 import register_dense_fp8_methods
 
             register_dense_fp8_methods()
