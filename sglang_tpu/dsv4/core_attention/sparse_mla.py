@@ -71,6 +71,8 @@ def _largest_divisor(x: int, cap: int) -> int:
 
 
 _GATHER_PAGE_CHUNK = 128
+# Token rows per grid step of the bounded page-id gather.
+_BOUNDED_BLOCK_TOKENS = 64
 
 
 def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
@@ -88,6 +90,29 @@ def _gather_page_ids_kernel(windows_ref, logical_ref, out_ref, *, num_chunks):
     out_ref[...] = out
 
 
+def _gather_page_ids_bounded_kernel(
+    block_max_ref, windows_ref, logical_ref, out_ref, *, num_chunks
+):
+    """``_gather_page_ids_kernel`` visiting only the chunks at or below the
+    block's largest logical page: a chunk past it selects nothing (every
+    ``local`` is negative), so the output is the same. The running result stays
+    in registers through a loop whose trip count is the block's chunk count."""
+    top = block_max_ref[pl.program_id(0)]
+    count = jnp.minimum(top // _GATHER_PAGE_CHUNK + 1, num_chunks)
+    logical = logical_ref[...]
+
+    def chunk(c, out):
+        start = pl.multiple_of(c * _GATHER_PAGE_CHUNK, _GATHER_PAGE_CHUNK)
+        window_chunk = windows_ref[:, pl.ds(start, _GATHER_PAGE_CHUNK)]
+        local = logical - c * _GATHER_PAGE_CHUNK
+        gathered = jnp.take_along_axis(
+            window_chunk, jnp.clip(local, 0, _GATHER_PAGE_CHUNK - 1), axis=1
+        )
+        return jnp.where((local >= 0) & (local < _GATHER_PAGE_CHUNK), gathered, out)
+
+    out_ref[...] = jax.lax.fori_loop(0, count, chunk, jnp.zeros_like(logical))
+
+
 def gather_page_ids(
     page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
     seq_page_ids: jax.Array,  # i32[num_tokens, topk]  (logical page within seq)
@@ -95,9 +120,16 @@ def gather_page_ids(
     max_num_seqs: int,
     *,
     block_tokens: int = 8,
+    bounded: bool = False,
 ) -> jax.Array:
-    """Gathers physical page ids for the CSA top-k tokens."""
+    """Gathers physical page ids for the CSA top-k tokens. ``bounded``
+    (SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED): each token block visits only
+    the 128-page table chunks up to its largest logical page (same output)."""
     num_tokens, topk = seq_page_ids.shape
+    if bounded:
+        # Fewer grid steps (the 8-token form is step-overhead bound); the rows
+        # are independent, so the block size does not change the ids.
+        block_tokens = max(block_tokens, _BOUNDED_BLOCK_TOKENS)
     pages_per_seq = page_indices.shape[0] // max_num_seqs
     num_chunks = cdiv(pages_per_seq, _GATHER_PAGE_CHUNK)
     padded_pps = num_chunks * _GATHER_PAGE_CHUNK
@@ -114,6 +146,29 @@ def gather_page_ids(
         pad = padded_tokens - num_tokens
         windows = jnp.pad(windows, ((0, pad), (0, 0)))
         logical = jnp.pad(logical, ((0, pad), (0, 0)))
+
+    if bounded:
+        block_max = jnp.max(
+            logical.reshape(padded_tokens // block_tokens, -1), axis=1
+        ).astype(jnp.int32)
+        return pl.pallas_call(
+            functools.partial(_gather_page_ids_bounded_kernel, num_chunks=num_chunks),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=1,
+                in_specs=[
+                    pl.BlockSpec((block_tokens, padded_pps), lambda t, m: (t, 0)),
+                    pl.BlockSpec((block_tokens, topk), lambda t, m: (t, 0)),
+                ],
+                out_specs=pl.BlockSpec((block_tokens, topk), lambda t, m: (t, 0)),
+                grid=(padded_tokens // block_tokens,),
+            ),
+            out_shape=jax.ShapeDtypeStruct((padded_tokens, topk), jnp.int32),
+            compiler_params=pltpu.CompilerParams(
+                dimension_semantics=("arbitrary",),
+                disable_bounds_checks=True,
+            ),
+            name="gather_page_ids_bounded",
+        )(block_max, windows, logical)[:num_tokens]
 
     out = pl.pallas_call(
         functools.partial(_gather_page_ids_kernel, num_chunks=num_chunks),

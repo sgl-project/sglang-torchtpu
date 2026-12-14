@@ -938,6 +938,17 @@ class TpuEnvs:
     # them unspecified in the KV owner. Request rows run the
     # same tiles, so outputs are bitwise unchanged. Read at trace time.
     SGLANG_TPU_DSV41_CSA2_PADDING_DMA = EnvBool(False)
+    # DeepSeek-V4.1 CSA2 record preparation: the page-id gather (sparse_mla.
+    # gather_page_ids) visits only the 128-page table chunks up to each token
+    # block's largest logical page instead of all of them (short and padded rows
+    # skip most; same output, bitwise). Read at trace time.
+    SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED = EnvBool(False)
+    # With GATHER_PAGE_IDS_BOUNDED: take the bounded gather only for calls of at
+    # least this many rows (unset = every call). At decode sizes (<= 384 rows) the
+    # unbounded form has few grid steps and its unrolled chunk loop is faster at
+    # served context lengths; extend calls (>= 512 rows) keep the bounded gather.
+    # Bitwise either way.
+    SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED_MIN_ROWS = EnvInt(None)
     # DeepSeek-V4.1 CSA2 SWA-only bodies (extend window attention): each query
     # tile's row maxima are taken with the keys on sublanes (fold halves,
     # transpose, elementwise max) instead of one lane reduction per row, the
