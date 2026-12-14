@@ -59,6 +59,27 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
 )
 
 
+def _should_l0_bypass_swa(
+    *,
+    skip_post_ff: bool,
+    l0_bypass_swa_gears: bool,
+    is_full: bool,
+    rpa_cfg,
+    rpa_short_cfg,
+    interpret_mode: bool,
+) -> bool:
+    """Return True when L0 SWA should bypass swabatch gears to cut IMEM."""
+    return bool(
+        skip_post_ff
+        and l0_bypass_swa_gears
+        and (not is_full)
+        and (rpa_cfg.loop_kind == "swabatch")
+        and (rpa_cfg.max_ring_pages >= 4)
+        and (rpa_short_cfg is None)
+        and (not interpret_mode)
+    )
+
+
 def _run_fused_lmh_epilogue(
     out_hidden_vmem,
     lmh_w8k_hbm,
@@ -1144,33 +1165,67 @@ def _kn_chip_sharded_impl(
                         else:
                             q_for_rpa = rpad_q_vmem
 
-                        _run_rpad_vmem_maybe_short(
-                            kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
-                            cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
-                            distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
-                            kv_merged_vmem_ref=kv_stage_vmem, gate_vmem_ref=rpad_gate_vmem,
-                            kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
-                            updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
-                            state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
-                            kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
-                            written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
-                            cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
-                            k_scale=k_scale, v_scale=v_scale, cfg=rpa_cfg,
-                            one_block_per_seq=rpa_one_blk, out_norm_eps=rpa_norm_eps,
-                            kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
-                            interpret_mode=interpret_mode, prestarted_bkv_state=pre_state,
-                            use_grp_vec=rpa_grp_vec, skip_kv_write=True,
-                            short_cfg=rpa_short_cfg, short_meta_smem=short_meta_smem,
-                            k_summary_hbm_ref=k_sum_ref,
-                            quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
-                            quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
-                            quest_smem_base=rpa_q_smem_base,
-                            swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
-                            **_pg_hbm_call_kw(
-                                eff_pg_ful_stride if is_full else eff_pg_swa_stride,
-                                pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
-                            ),
-                        )
+                        if _should_l0_bypass_swa(
+                            skip_post_ff=skip_post_ff,
+                            l0_bypass_swa_gears=l0_bypass_swa_gears,
+                            is_full=is_full,
+                            rpa_cfg=rpa_cfg,
+                            rpa_short_cfg=rpa_short_cfg,
+                            interpret_mode=interpret_mode,
+                        ):
+                            from sglang_tpu.attention.pallas.rpa_v3_decode_fast import _run_rpad_vmem_core
+
+                            _run_rpad_vmem_core(
+                                kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                                cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                                distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
+                                kv_merged_vmem_ref=kv_stage_vmem, gate_vmem_ref=rpad_gate_vmem,
+                                kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
+                                updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
+                                state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
+                                kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
+                                written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
+                                cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
+                                k_scale=k_scale, v_scale=v_scale, decode_query_size=1,
+                                in_kernel_pack2=True, has_gate=True, out_norm_eps=rpa_norm_eps,
+                                kv_pack_dense2=rpa_kv_pack_dense2, interpret_mode=interpret_mode,
+                                skip_kv_write=True, kv_pack_bd4=rpa_kv_pack_bd4, cfg=rpa_cfg,
+                                one_block_per_seq=rpa_one_blk, prestarted_bkv_state=pre_state,
+                                use_grp_vec=rpa_grp_vec, swabatch_thresh=(1 << 30,),
+                                swa_compact_w_pg=swa_compact_w_pg,
+                                **_pg_hbm_call_kw(
+                                    eff_pg_swa_stride,
+                                    pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
+                                ),
+                            )
+                        else:
+                            _run_rpad_vmem_maybe_short(
+                                kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                                cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                                distribution_ref=dist_ref, q_vmem_ref=q_for_rpa,
+                                kv_merged_vmem_ref=kv_stage_vmem, gate_vmem_ref=rpad_gate_vmem,
+                                kv_cache_hbm_ref=kv_hbm_ref, o_out_vmem_ref=out_gated_ref,
+                                updated_kv_cache_hbm_ref=None, bkv_vmem_ref=bkv_vmem_ref,
+                                state_vmem_ref=state_vmem_ref, o_vmem_ref=o_vmem_ref,
+                                kv_write_vmem_ref=None, init_sv_vmem_ref=init_sv_vmem_ref,
+                                written_cnt_smem_ref=written_cnt_smem_ref, bkv_sems=bkv_sems,
+                                cache_write_sem=None, sm_scale=rpa_sm_scale, sliding_window=rpa_sw,
+                                k_scale=k_scale, v_scale=v_scale, cfg=rpa_cfg,
+                                one_block_per_seq=rpa_one_blk, out_norm_eps=rpa_norm_eps,
+                                kv_pack_dense2=rpa_kv_pack_dense2, kv_pack_bd4=rpa_kv_pack_bd4,
+                                interpret_mode=interpret_mode, prestarted_bkv_state=pre_state,
+                                use_grp_vec=rpa_grp_vec, skip_kv_write=True,
+                                short_cfg=rpa_short_cfg, short_meta_smem=short_meta_smem,
+                                k_summary_hbm_ref=k_sum_ref,
+                                quest_kmm_vmem_ref=quest_refs[0], quest_sc_vmem_ref=quest_refs[1],
+                                quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
+                                quest_smem_base=rpa_q_smem_base,
+                                swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                **_pg_hbm_call_kw(
+                                    eff_pg_ful_stride if is_full else eff_pg_swa_stride,
+                                    pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
+                                ),
+                            )
                         pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[_kv_out_li], kv_out_sem.at[0]).wait()
 
                         @pl.when(li + 1 < k_layers)
@@ -1179,6 +1234,31 @@ def _kn_chip_sharded_impl(
                             pltpu.make_async_copy(vecs_stack.at[li + 1].at[pl.ds(1, 1), pl.ds(0, _E_TOTAL)], bias_vmem, sems["w_router_sem"].at[0]).wait()
 
                     def _run_bkv_dma(bkv_ref, init_sv_ref) -> dict | tuple | None:
+                        if _should_l0_bypass_swa(
+                            skip_post_ff=skip_post_ff,
+                            l0_bypass_swa_gears=l0_bypass_swa_gears,
+                            is_full=is_full,
+                            rpa_cfg=rpa_cfg,
+                            rpa_short_cfg=rpa_short_cfg,
+                            interpret_mode=interpret_mode,
+                        ):
+                            from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+                                prepare_and_start_rpad_dmas,
+                            )
+
+                            return prepare_and_start_rpad_dmas(
+                                kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
+                                cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
+                                distribution_ref=dist_ref, kv_cache_hbm_ref=kv_hbm_ref,
+                                bkv_vmem_ref=bkv_ref, bkv_sems=bkv_sems,
+                                sliding_window=rpa_sw, cfg=rpa_cfg, one_block_per_seq=rpa_one_blk,
+                                decode_query_size=1, kv_pack_dense2=rpa_kv_pack_dense2,
+                                interpret_mode=interpret_mode, b_tokens=rows,
+                                init_sv_vmem_ref=init_sv_ref, use_grp_vec=rpa_grp_vec,
+                                kv_pack_bd4=rpa_kv_pack_bd4,
+                                swabatch_thresh=(1 << 30,),
+                                swa_compact_w_pg=swa_compact_w_pg,
+                            )
                         return _prepare_rpad_dmas_maybe_short(
                             kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
                             cu_q_lens_ref=cu_q_lens_ref, cu_kv_lens_ref=cu_kv_lens_ref,
@@ -1985,14 +2065,13 @@ def _kn_chip_sharded_impl(
                 _prestart_nxt_b3_dmas()
             q_for_rpa = _prep_q_for_rpa_b3(rpad_q_vmem, roll_bd4=(not hoisted_dma_sync))
 
-            if (
-                skip_post_ff
-                and l0_bypass_swa_gears
-                and (not is_full)
-                and (rpa_cfg.loop_kind == "swabatch")
-                and (rpa_cfg.max_ring_pages >= 4)
-                and (rpa_short_cfg is None)
-                and (not interpret_mode)
+            if _should_l0_bypass_swa(
+                skip_post_ff=skip_post_ff,
+                l0_bypass_swa_gears=l0_bypass_swa_gears,
+                is_full=is_full,
+                rpa_cfg=rpa_cfg,
+                rpa_short_cfg=rpa_short_cfg,
+                interpret_mode=interpret_mode,
             ):
                 from sglang_tpu.attention.pallas.rpa_v3_decode_fast import _run_rpad_vmem_core
 
@@ -3220,13 +3299,13 @@ def _kn_chip_sharded_impl(
                                 o_vmem_ref = next(r_it)
                                 init_sv_vmem_ref = next(r_it) if has_isv else None
                                 quest_refs = _unpack_rpad_quest_refs(r_it, has_quest=rpa_has_quest)
-                                if (
-                                    l0_bypass_swa_gears
-                                    and (not is_full)
-                                    and (rpa_cfg.loop_kind == "swabatch")
-                                    and (rpa_cfg.max_ring_pages >= 4)
-                                    and (rpa_short_cfg is None)
-                                    and (not interpret_mode)
+                                if _should_l0_bypass_swa(
+                                    skip_post_ff=skip_post_ff,
+                                    l0_bypass_swa_gears=l0_bypass_swa_gears,
+                                    is_full=is_full,
+                                    rpa_cfg=rpa_cfg,
+                                    rpa_short_cfg=rpa_short_cfg,
+                                    interpret_mode=interpret_mode,
                                 ):
                                     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
                                         prepare_and_start_rpad_dmas,
@@ -6108,7 +6187,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         lmh_compact_imem=bool(lmh_compact_imem),
         l0_attn_first=bool(l0_attn_first),
         l0_bypass_swa_gears=bool(
-            l0_attn_first and (world_size == 16) and use_3scope and (pps_swa >= 16)
+            l0_attn_first and (world_size == 16)
         ),
     )
 
