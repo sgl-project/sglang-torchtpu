@@ -1635,6 +1635,14 @@ class TpuEnvs:
     # hooks are built; False registers nothing.
     SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE = EnvBool(False)
     SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE_MIN_ROWS = EnvInt(1024)
+    # DeepSeek-V4.1 Engram prefill gate (above) without its layout copies (default
+    # off): the op returns the kernel's [T, hc * dim] rows and the hook views them
+    # as [T, hc, dim] in torch, so XLA does not relay the rows out into a 3-D
+    # layout (models/deepseek_v41/engram_prefill_gate.py). The gate's rows are the
+    # same bits; at 4096 rows every output is bitwise, at 1024 / 2048 rows the next
+    # combine's RMSNorm differs by 1 BF16 ulp on ~1e-6 of elements (the flag-off
+    # program reduces it on the relayout). Read in the forward and at load.
+    SGLANG_TPU_DSV41_ENGRAM_GATE_NO_RELAYOUT = EnvBool(False)
     # DeepSeek-V4.1 TP8 layout, attention side (default off): attention
     # TP8 over the whole host with no DP attention (tp 8, dp 1, attn_tp 8). Admits
     # attn_tp 8 at the DSV4.1 attention backend, binds the 8-head sink slices,

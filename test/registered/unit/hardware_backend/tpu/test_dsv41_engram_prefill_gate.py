@@ -94,7 +94,7 @@ def _routed(monkeypatch, min_rows=64):
         calls.append(tuple(x.shape))
         return torch.ones_like(x)
 
-    monkeypatch.setattr(epg, "_OPS", {(HC, DIM, EPS, CLAMP): fake_op})
+    monkeypatch.setattr(epg, "_OPS", {(HC, DIM, EPS, CLAMP, False): fake_op})
     return hooks, calls
 
 
@@ -177,3 +177,99 @@ def test_dispatch_survives_dynamo_fullgraph(monkeypatch):
 
     out = f(x, kv, w)
     assert out.shape == x.shape
+
+
+# SGLANG_TPU_DSV41_ENGRAM_GATE_NO_RELAYOUT: the op takes and returns flat rows.
+
+
+def test_flat_kernel_is_the_same_kernel():
+    """prefill_gate_flat on [T, hc * dim] rows is bitwise the 3-D form, reshaped."""
+    jax = pytest.importorskip("jax")
+    import jax.numpy as jnp
+    import numpy as np
+
+    rows = 64
+    x, kv, qw, kw = _inputs(rows, 3)
+    to_j = lambda t: jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)  # noqa: E731
+    w = jnp.asarray((qw * kw).numpy())
+    three_d = epg.prefill_gate(
+        to_j(x), to_j(kv), w, eps=EPS, clamp_value=CLAMP, interpret=True
+    )
+    flat = epg.prefill_gate_flat(
+        to_j(x).reshape(rows, HC * DIM),
+        to_j(kv),
+        w,
+        eps=EPS,
+        clamp_value=CLAMP,
+        interpret=True,
+    )
+    bits = lambda a: np.asarray(jax.device_get(a)).view(np.uint16)  # noqa: E731
+    assert flat.shape == (rows, HC * DIM)
+    np.testing.assert_array_equal(bits(flat), bits(three_d).reshape(rows, HC * DIM))
+
+
+def test_no_relayout_routes_flat_rows_and_views_them(monkeypatch):
+    hooks, calls = _routed(monkeypatch)
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_GATE_NO_RELAYOUT.name, "1")
+    flat_calls = []
+
+    def fake_flat_op(x, kv, weight):
+        flat_calls.append(tuple(x.shape))
+        return torch.arange(x.numel(), dtype=torch.float32).view(x.shape).bfloat16()
+
+    monkeypatch.setitem(epg._OPS, (HC, DIM, EPS, CLAMP, True), fake_flat_op)
+    x, kv, qw, kw = _inputs(64)
+    ids = torch.full((64,), 5)
+    ids[3] = 99
+    out = hooks.tpu_dsv41_engram_gate(None, x, kv, qw, kw, EPS, CLAMP, ids, 99)
+    assert calls == [] and flat_calls == [(64, HC * DIM)]
+    assert out.shape == (64, HC, DIM)
+    want = torch.arange(64 * HC * DIM, dtype=torch.float32).view(64, HC, DIM)
+    want = want.bfloat16()
+    want[3] = x[3]
+    assert torch.equal(out, want)
+
+
+def test_no_relayout_without_the_flat_op_keeps_the_stock_gate(monkeypatch):
+    """Flag on but only the 3-D op prepared (load ran with the flag off)."""
+    hooks, calls = _routed(monkeypatch)
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_GATE_NO_RELAYOUT.name, "1")
+    x, kv, qw, kw = _inputs(64)
+    out = hooks.tpu_dsv41_engram_gate(None, x, kv, qw, kw, EPS, CLAMP)
+    assert calls == []
+    assert torch.equal(out, _stock(x, kv, qw, kw))
+
+
+def test_flat_op_name_differs():
+    flat = epg._op_name(4, 5120, 1e-6, 1e-6, flat=True)
+    assert flat != epg._op_name(4, 5120, 1e-6, 1e-6)
+    assert flat.split("::")[1].isidentifier()
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_prepare_builds_the_form_of_the_flag(monkeypatch, on):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv(
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_GATE_NO_RELAYOUT.name, "1" if on else "0"
+    )
+    built = []
+    monkeypatch.setattr(epg, "_gate_op", lambda *a: built.append(a))
+    monkeypatch.setattr(epg, "_DISABLED", [False])
+
+    class FakeEngram(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_weight = torch.nn.Parameter(torch.ones(HC, DIM))
+            self.eps, self.clamp_value = EPS, CLAMP
+
+    from sglang.srt.layers import engram
+
+    monkeypatch.setattr(engram, "Engram", FakeEngram)
+    model = torch.nn.Sequential(FakeEngram(), FakeEngram())
+    assert epg.prepare_model(model) == 2
+    assert built == [(HC, DIM, EPS, CLAMP, on)]
