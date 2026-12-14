@@ -42,6 +42,9 @@ _LIVE = "_tpu_pdi_live"
 _STATE = "_tpu_pdi_state"  # "high" | "low"; identical on every DP rank (same inputs, same start)
 _LATCH = "_tpu_pdi_latched"  # (live, state, interval) used at the last re-arm
 _STATS = "_tpu_pdi_stats"
+_RANKS = (
+    "_tpu_pdi_prefill_ranks"  # synced prefill-rank counts of the last re-arm passes
+)
 _SENTINEL = -(1 << 30)
 _LOG_EVERY = 256  # re-arms between [pdi-live] lines
 _logged = False
@@ -54,6 +57,77 @@ def settings() -> tuple[int, int, int]:
         max(0, envs.SGLANG_TPU_PDI_LIVE_HIGH.get()),
         max(0, envs.SGLANG_TPU_PDI_LIVE_LOW.get()),
     )
+
+
+def cost_on() -> bool:
+    """SGLANG_TPU_PDI_COST_AWARE (the only read on the off path)."""
+    return bool(envs.SGLANG_TPU_PDI_COST_AWARE.get())
+
+
+def cost_settings() -> tuple[bool, int, int, int, int, int]:
+    """SGLANG_TPU_PDI_COST_AWARE: (on, heavy_ranks, light_ranks, light_live,
+    heavy_rounds, light_rounds). Off keeps the LOW interval as is."""
+    return (
+        bool(envs.SGLANG_TPU_PDI_COST_AWARE.get()),
+        envs.SGLANG_TPU_PDI_COST_HEAVY_RANKS.get(),
+        envs.SGLANG_TPU_PDI_COST_LIGHT_RANKS.get(),
+        envs.SGLANG_TPU_PDI_COST_LIGHT_LIVE.get(),
+        envs.SGLANG_TPU_PDI_COST_HEAVY_ROUNDS.get(),
+        envs.SGLANG_TPU_PDI_COST_LIGHT_ROUNDS.get(),
+    )
+
+
+def prefill_ranks(batch) -> int | None:
+    """DP ranks with prompt rows in this extend pass, from synced counts only.
+
+    A mixed step's plan carries the gathered per-rank prompt rows; a pure extend
+    step (no rank verifies) has only prompt rows in the MLP-synced
+    global_num_tokens, so a rank without a prompt counts 0. None when no synced
+    vector is available (the pass is then not counted)."""
+    plan = getattr(batch, "mixed_verify", None)
+    if plan is not None:
+        # A mixed step's global_num_tokens also holds verify rows: without the
+        # plan's prompt rows the pass is not counted (never a false "heavy").
+        rows = getattr(plan, "global_prompt_rows", None)
+    elif _mixed_verify_enabled():
+        # Mixed steps on: a step without a plan is a pure extend (no rank
+        # verifies), so global_num_tokens holds prompt rows only (idle ranks 0).
+        rows = getattr(batch, "global_num_tokens", None)
+    else:
+        # Without mixed steps a decoding rank's batch size shares the vector
+        # with prompt rows: not attributable, so the pass is not counted.
+        return None
+    if not rows:
+        return None
+    return sum(1 for n in rows if n > 0)
+
+
+def cost_rounds(scheduler, low: int) -> tuple[int, str]:
+    """The LOW interval by the expected next-pass cost: HEAVY_ROUNDS after two
+    passes with >= HEAVY_RANKS prompt ranks, LIGHT_ROUNDS after two passes with
+    <= LIGHT_RANKS while fewer than LIGHT_LIVE decode, else LOW. Inputs are the
+    synced prefill-rank history and live count, identical on every DP rank."""
+    _, heavy_ranks, light_ranks, light_live, heavy_rounds, light_rounds = (
+        cost_settings()
+    )
+    hist = getattr(scheduler, _RANKS, ())
+    live = getattr(scheduler, _LIVE, 0)
+    if len(hist) >= 2:
+        last2 = hist[-2:]
+        if min(last2) >= heavy_ranks and heavy_rounds > 0:
+            return heavy_rounds, "heavy"
+        if max(last2) <= light_ranks and live < light_live and light_rounds > 0:
+            return light_rounds, "light"
+    return low, "normal"
+
+
+def _mixed_verify_enabled() -> bool:
+    from sglang.srt.speculative.mixed_verify import mixed_verify_enabled
+
+    try:
+        return bool(mixed_verify_enabled())
+    except Exception:  # noqa: BLE001 - no runtime context (unit tests): not counted
+        return False
 
 
 def record_live(scheduler, batch) -> None:
@@ -115,6 +189,10 @@ def interval_for(scheduler, base: int) -> int:
     live = getattr(scheduler, _LIVE, 0)
     state = next_state(scheduler, live)
     setattr(scheduler, _STATE, state)
+    if state == "low" and low and cost_on():
+        # SGLANG_TPU_PDI_COST_AWARE: only the LOW interval moves; HIGH, the
+        # hysteresis and core's base stay as they are.
+        low, _ = cost_rounds(scheduler, low)
     chosen = (high if state == "high" else low) or base
     setattr(scheduler, _LATCH, (live, state, chosen))
     return chosen
@@ -180,6 +258,15 @@ def arm(original, scheduler, batch):
         if armed == _SENTINEL:  # core did not re-arm this step
             scheduler._prefill_decode_interval_remaining = saved
     if armed != _SENTINEL:
+        if cost_on():
+            ranks = prefill_ranks(batch)
+            if ranks is None:
+                # An uncounted pass ends the streak: the next decision reads
+                # only passes counted after it.
+                setattr(scheduler, _RANKS, ())
+            else:
+                hist = getattr(scheduler, _RANKS, ())
+                setattr(scheduler, _RANKS, (*hist[-1:], ranks))
         base = scheduler.prefill_decode_interval
         scheduler._prefill_decode_interval_remaining = interval_for(scheduler, base)
         state = getattr(scheduler, _LATCH)[1]
@@ -197,6 +284,12 @@ def arm(original, scheduler, batch):
                 getattr(scheduler, _LIVE, 0),
                 scheduler._prefill_decode_interval_remaining,
             )
+            if cost_on():
+                logger.info(
+                    "pdi cost-aware engaged: %s; counted prompt ranks %s",
+                    cost_settings(),
+                    getattr(scheduler, _RANKS, ()),
+                )
     return result
 
 

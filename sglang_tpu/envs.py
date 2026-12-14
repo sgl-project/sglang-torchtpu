@@ -1929,6 +1929,17 @@ class TpuEnvs:
     # Hysteresis: once HIGH, stay HIGH until the live count drops below THRESHOLD - H
     # (switch up at >= THRESHOLD). 0 = a plain threshold.
     SGLANG_TPU_PDI_LIVE_HYSTERESIS = EnvInt(0)
+    # With PDI_LIVE (LOW state only): pick the decode-only rounds by the expected
+    # next-pass cost, from the synced prompt-rank count of the last two extend
+    # passes: HEAVY_ROUNDS after two passes with >= HEAVY_RANKS prompt ranks,
+    # LIGHT_ROUNDS after two with <= LIGHT_RANKS while fewer than LIGHT_LIVE
+    # decode, else LOW. HIGH and the hysteresis are unchanged. Off by default.
+    SGLANG_TPU_PDI_COST_AWARE = EnvBool(False)
+    SGLANG_TPU_PDI_COST_HEAVY_RANKS = EnvInt(6)
+    SGLANG_TPU_PDI_COST_LIGHT_RANKS = EnvInt(3)
+    SGLANG_TPU_PDI_COST_LIGHT_LIVE = EnvInt(30)
+    SGLANG_TPU_PDI_COST_HEAVY_ROUNDS = EnvInt(16)
+    SGLANG_TPU_PDI_COST_LIGHT_ROUNDS = EnvInt(13)
     # Backlog router's routed-prompt index per rank, in multiples of the rank's
     # KV pool (it records dispatches, not cache contents; larger keeps stale
     # holders longer).
