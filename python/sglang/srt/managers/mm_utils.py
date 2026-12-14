@@ -679,6 +679,21 @@ def embed_mm_inputs(
             other_info["input_deepstack_embeds"] = input_deepstack_embeds
         return input_embeds, other_info
 
+    placed = mm_schedule.mm_embed_policy.place_embeddings(
+        input_embeds,
+        deepstack_shape=deepstack_embedding_shape if use_deepstack else None,
+        modalities=modalities,
+        embeddings=embeddings,
+        masks=masks,
+        deepstack_embeddings=deepstack_embeddings,
+        use_deepstack=use_deepstack,
+    )
+    if placed is not None:
+        input_embeds, input_deepstack_embeds = placed
+        if use_deepstack:
+            other_info["input_deepstack_embeds"] = input_deepstack_embeds
+        return input_embeds, other_info
+
     if use_deepstack:
         # a zero-filled embedding, with the same length of input_embeds, but different hidden_size
         input_deepstack_embeds = torch.zeros(

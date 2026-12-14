@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.managers.req_types import MultimodalDataItem
 from sglang.srt.mem_cache.multimodal_cache import EmbeddingResult, MultiModalStaticCache
+from sglang.srt.multimodal.embed_policy import resolve_mm_embed_policy
 from sglang.srt.multimodal.evs import EVSEmbeddingResult
 from sglang.srt.multimodal.transport.cuda_ipc import BORROW_CUDA_IPC_FEATURE_KEY
 from sglang.srt.runtime_context import get_schedule
@@ -24,6 +25,8 @@ _is_xpu = is_xpu()
 
 embedding_cache: Optional[MultiModalStaticCache] = None
 host_offload_event: Optional[torch.cuda.Event] = None
+# How this platform encodes multimodal items and places their embeddings.
+mm_embed_policy = resolve_mm_embed_policy()
 
 
 def init_mm_embedding_cache(max_size: int = 0):
@@ -391,14 +394,15 @@ def _encode_vision_items(
     data_embedding_func: DataEmbeddingFunc,
     items: List[MultimodalDataItem],
 ) -> torch.Tensor | List[torch.Tensor] | EVSEmbeddingResult:
-    """Encode a batch of vision items, one encoder call unless a backend caps it."""
+    """Encode a batch of vision items, one encoder call unless the platform's
+    multimodal embed policy splits it."""
     if _is_tpu:
         # Imported here, not at module scope: mm_schedule_tpu imports
         # DataEmbeddingFunc back from this module.
         from sglang_tpu.mm_schedule_tpu import encode_vision_items
 
         return encode_vision_items(data_embedding_func, items)
-    return data_embedding_func(items)
+    return mm_embed_policy.encode_items(data_embedding_func, items)
 
 
 def _batch_encode_per_image_misses(
