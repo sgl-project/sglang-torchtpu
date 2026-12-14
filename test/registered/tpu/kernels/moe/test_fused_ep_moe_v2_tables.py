@@ -1064,6 +1064,93 @@ def test_push_pair_rows_kernel_matches_the_xla_plan(
             np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(w_arr))
 
 
+PUSH_PADDED_GEOMETRIES = [
+    pytest.param(8, 96, 48, 6, id="ep8_t96_g48"),
+    pytest.param(8, 144, 48, 6, id="ep8_t144_g48"),
+    pytest.param(8, 48, 48, 6, id="ep8_t48_g48"),
+]
+
+
+@pytest.mark.parametrize("ep,t_local,g_local,topk", PUSH_PADDED_GEOMETRIES)
+@pytest.mark.parametrize("mode", ["uniform", "skewed", "mostly_nowhere"])
+def test_push_padded_wide_pairs_match_the_xla_plan(ep, t_local, g_local, topk, mode):
+    """wide_pad: build_local_ranks / build_pair_rows (interpret mode) on every
+    source's pairs padded with nowhere pairs to wide_pad_pairs' count, in
+    128-pair blocks, give routing_pairs_from_tables' slab_row exactly and its
+    pos / mirror_pos on every routed slot (a slot routed nowhere is only on a
+    row the combine zeroes, and its rank is per routing block, which differs)."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
+        LANES,
+        build_local_ranks,
+        build_pair_rows,
+        build_push_tables,
+        wide_pad_pairs,
+        wide_pair_tables_apply,
+    )
+
+    block = host.routing_block(t_local, topk)
+    assert not wide_pair_tables_apply(t_local, topk, block)
+    n_pad = wide_pad_pairs(t_local, topk)
+    assert n_pad is not None and n_pad % 1024 == 0
+    idx, kw = _push_wide_routing(
+        ep, t_local, g_local, topk, block, mode, seed=5 * t_local
+    )
+    e_total = kw["e_total"]
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    grow = n_pad - layout[0]
+    layout = (n_pad, layout[1] + grow, layout[2] + grow)
+    blocks = idx.reshape(ep, -1)
+    bits = jnp.zeros((t_local,), jnp.int32)
+    payload = []
+    for s in range(ep):
+        local = jnp.pad(jnp.asarray(blocks[s]), (0, n_pad - blocks[s].size),
+                        constant_values=e_total)  # fmt: skip
+        counts, _, row_map, words = build_local_ranks(
+            local, e_total=e_total, topk=topk, block=LANES, interpret=True,
+            t_local=t_local,
+        )  # fmt: skip
+        # The padded pairs' row copies read a real token.
+        assert int((np.asarray(row_map) >> 16).max()) < t_local
+        payload.append(_pack_routing_exchange(words, bits, counts, layout))
+    rows = -(-layout[2] // 1024) * 8
+    out = jnp.pad(jnp.stack(payload), ((0, 0), (0, rows * 128 - layout[2])))
+    out = out.reshape(ep, rows, 128)
+    counts = _push_counts(idx, ep, t_local, e_total)
+    for me in (0, ep - 1):
+        gathered = _push_gathered(idx, me, kw)
+        seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
+        tables = build_push_tables(
+            gathered.rows_by_dest, seg_start, jnp.int32(me), ep=ep, n_pre=2,
+            tile_m=kw["tile_m"], interpret=True,
+        )[8]  # fmt: skip
+        want = push_host.routing_pairs_from_tables(
+            jnp.int32(me),
+            gathered,
+            *tables,
+            e_total=e_total,
+            ep=ep,
+            t_local=t_local,
+            block=block,
+            shard_stride=kw["shard_stride"],
+        )
+        got = build_pair_rows(
+            out, *tables, jnp.int32(me), ep=ep, t_local=t_local, topk=topk,
+            e_total=e_total, shard_stride=kw["shard_stride"], interpret=True,
+            n_pairs=n_pad,
+        )  # fmt: skip
+        routed = idx[me * t_local : (me + 1) * t_local].reshape(t_local, topk) < e_total
+        for g_arr, w_arr in zip(got[:2], want[:2]):
+            assert g_arr.shape == w_arr.shape
+            np.testing.assert_array_equal(
+                np.asarray(g_arr)[routed], np.asarray(w_arr)[routed]
+            )
+        np.testing.assert_array_equal(np.asarray(got[2]), np.asarray(want[2]))
+
+
 def test_push_pair_kernels_admit_only_their_sizes():
     """The decode pair kernel takes a step whose routed pairs fit one payload
     row (DSV4.1 top-6: t_local <= 21, so the c4 verify buckets 6 and 12 but not

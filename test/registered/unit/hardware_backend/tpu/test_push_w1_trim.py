@@ -544,3 +544,29 @@ def test_table_kernel_lowers_for_tpu(ep_major):
     assert ("_em" in lowered.as_text()) == ep_major
 
 
+WIDE_PAD = "SGLANG_TPU_DSV41_FUSED_EP_PUSH_WIDE_PAD"
+
+
+@pytest.mark.parametrize("rows", [48, 96])
+def test_wide_pad_reaches_the_build(rows, monkeypatch):
+    """SGLANG_TPU_DSV41_FUSED_EP_PUSH_WIDE_PAD=<rows>: a listed step of 288 / 576
+    routed pairs (between the pair kernel and whole 1024-pair tiles) runs the
+    wide-path kernels on 1024 padded pairs and the key says so; unlisted or off
+    (the default), the program and keys are unchanged."""
+    off_jx, off_keys, _ = _op_jaxpr(rows, False, monkeypatch)
+    other = 80 if rows != 80 else 96
+    unl_jx, _, _ = _op_jaxpr(rows, False, monkeypatch, extra={WIDE_PAD: str(other)})
+    assert unl_jx == off_jx
+    on_jx, on_keys, _ = _op_jaxpr(
+        rows, False, monkeypatch, extra={WIDE_PAD: f"{other},{rows}"}
+    )
+    assert not re.search(r"moe_push_local_ranks_n\d+", off_jx)
+    assert (
+        "moe_push_local_ranks_n1024" in on_jx
+        and "moe_push_pair_rows_ep8_n1024" in on_jx
+    )
+    assert all(
+        not any(k[0] == "wide_pad" for k in key if isinstance(k, tuple))
+        for key in off_keys
+    )
+    assert all(("wide_pad", 1024) in key for key in on_keys)

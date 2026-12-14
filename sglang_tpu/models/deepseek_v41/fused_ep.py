@@ -200,6 +200,7 @@ PUSH_ENV_OPTIONS = (
     "small_rung",
     "small_rung_max_rows",
     "tables_ep_major",
+    "wide_pad",
     "single_barrier",
     "early_scale_scatter",
     "large_schedule_min_rows",

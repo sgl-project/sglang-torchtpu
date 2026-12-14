@@ -1729,6 +1729,13 @@ class TpuEnvs:
     # lanes cuts the kernel's entry DMA. Same values, same reads, bitwise. Default
     # off.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_TABLES_EP_MAJOR = EnvBool(False)
+    # Comma-separated push buckets (rows per rank) whose routed pairs are more
+    # than the pair kernel takes and not a whole number of 1024-pair tiles
+    # (e.g. 80, 96, 144) that build their per-pair tables in the wide-path
+    # kernels on pairs padded with routed-nowhere pairs, instead of the XLA
+    # routing glue (bitwise; the exchange payload grows to the padded count).
+    # Empty: off (default).
+    SGLANG_TPU_DSV41_FUSED_EP_PUSH_WIDE_PAD = EnvStr("")
     # One all-pairs barrier phase opening the expert kernel and exchange, not two.
     SGLANG_TPU_DSV41_FUSED_EP_PUSH_SINGLE_BARRIER = EnvBool(True)
     # 0, 1 or 2: how early the scale-slab scatter may run (2: not behind the

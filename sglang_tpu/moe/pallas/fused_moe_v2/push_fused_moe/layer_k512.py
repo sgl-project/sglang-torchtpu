@@ -105,6 +105,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
     ladder_with_small_rung,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
+    LANES,
     build_exchange_rows_tables,
     build_exchange_rows_tables_split,
     build_local_ranks,
@@ -113,6 +114,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
     build_push_tables,
     pair_tables_apply,
     pair_tables_v2_on,
+    wide_pad_pairs,
     wide_pair_tables_apply,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing import prepare_routing
@@ -166,6 +168,13 @@ _LOGGED_PATHS: set = set()
 SERVING_ACT_SCALE_FLOOR = 1e-12
 
 
+def _wide_pad_buckets(spec) -> tuple[int, ...]:
+    """wide_pad's buckets: a comma-separated string (the env) or ints."""
+    if isinstance(spec, str):
+        return tuple(int(b) for b in spec.replace(" ", "").split(",") if b)
+    return tuple(int(b) for b in spec or ())
+
+
 def _log_path(t_local: int, path: str, used: bool) -> None:
     """Trace-time record, once per (t_local, path), of which push build serves a
     compiled bucket, so a serving log shows engagement per bucket."""
@@ -217,6 +226,8 @@ def _resolve_hbm_staging(hbm_staging, t_local: int) -> bool:
             _STAGING_LOGGED.add(int(t_local))
             logger.info("[moe] site=push_hbm_staging t=%d staged=False", int(t_local))
     return staged
+
+
 _EP_MAJOR_LOGGED: set = set()
 
 
@@ -712,6 +723,7 @@ def fused_ep_moe_push(
     small_rung=0,
     small_rung_max_rows=SMALL_RUNG_MAX_ROWS,
     tables_ep_major=False,
+    wide_pad="",
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
@@ -974,6 +986,20 @@ def fused_ep_moe_push(
         and kernel_plan_tables
         and wide_pair_tables_apply(t_local, topk, block)
     )
+    # wide_pad: steps between the pair kernel and the wide path's whole-1024
+    # tiles (T96 / T144) run the wide kernels on pairs padded with
+    # nowhere pairs to `wide_n`, in 128-pair blocks; the tables are cut back.
+    wide_n, wide_block = t_local * topk, block
+    if (
+        t_local in _wide_pad_buckets(wide_pad)
+        and wide_pair_kernel
+        and exchange_tables
+        and kernel_plan_tables
+    ):
+        padded = wide_pad_pairs(t_local, topk) if not wide_pairs else None
+        if padded is not None:
+            wide_pairs, wide_n, wide_block = True, padded, LANES
+        _log_path(t_local, "wide_pad_pairs", padded is not None)
     if ragged_stride % capacity != 0 or ragged_stride < stride_bound:
         raise ValueError(
             f"ragged_stride {ragged_stride} must be a multiple of capacity "
@@ -1123,6 +1149,10 @@ def fused_ep_moe_push(
         _log_path(t_local, "w1_trim", bool(w1_trim))
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
+    if wide_n != t_local * topk:
+        # The padded words fill the pair section; scales and counts follow it.
+        grow = wide_n - layout[0]
+        layout = (wide_n, layout[1] + grow, layout[2] + grow)
     # compute_local's pair-kernel branch, given the exchange-table payload.
     pair_kernel_runs = bool(
         not wide_pairs
@@ -1276,6 +1306,17 @@ def fused_ep_moe_push(
             # (counts, seg_start, row map, payload words); the payload carries
             # each pair's rank with its expert, for build_pair_rows.
             local_ranks = build_local_ranks(
+                (
+                    pairs
+                    if wide_n == pairs.size
+                    else jnp.pad(
+                        pairs, (0, wide_n - pairs.size), constant_values=e_total
+                    )
+                ),
+                e_total=e_total,
+                topk=topk,
+                block=wide_block,
+                **({} if wide_n == pairs.size else {"t_local": t_local}),
             )
             block_hist, counts, pairs = None, local_ranks[0], local_ranks[3]
         else:
@@ -1490,6 +1531,7 @@ def fused_ep_moe_push(
                 topk=topk,
                 e_total=e_total,
                 shard_stride=ragged_stride,
+                **({} if wide_n == t_local * topk else {"n_pairs": wide_n}),
             )
             pair_tables = (pos_k, mirror_k)
         elif (
@@ -2028,6 +2070,8 @@ def fused_ep_moe_push(
         key += (("w1_trim", True),)
     if tables_ep_major:
         key += (("tables_ep_major", True),)
+    if wide_n != t_local * topk:
+        key += (("wide_pad", wide_n),)
     # The large schedule changes the kernel's arguments (early ship, deferred
     # push, run semaphores), so a cached closure must not cross it.
     large = large_schedule_options(t_local, large_schedule_min_rows, ep)

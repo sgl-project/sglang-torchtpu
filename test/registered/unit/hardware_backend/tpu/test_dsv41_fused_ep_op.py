@@ -1327,6 +1327,7 @@ def test_push_options_from_envs(monkeypatch):
         "small_rung": 0,
         "small_rung_max_rows": 64,
         "tables_ep_major": False,
+        "wide_pad": "",
     }
     assert options["dispatch_ahead"] == 25
     monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_EARLY_SCALE_SCATTER", "1")

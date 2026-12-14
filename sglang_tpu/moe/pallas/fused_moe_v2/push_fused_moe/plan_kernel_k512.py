@@ -1235,6 +1235,19 @@ def wide_pair_tables_apply(t_local, topk, block):
     )
 
 
+def wide_pad_pairs(t_local, topk):
+    """The padded pair count (a whole number of [8, 128] tiles) at which
+    build_local_ranks / build_pair_rows serve a step with more pairs than
+    build_pair_tables takes and not a whole number of tiles (e.g.
+    T96 / T144 at top-6: 576 / 864 -> 1024), or None where neither is the case."""
+    n = t_local * topk
+    tile = 8 * LANES
+    if n <= LANES or n % tile == 0:
+        return None
+    padded = -(-n // tile) * tile
+    return padded if padded <= WIDE_PAIRS_MAX else None
+
+
 def _align(v, m):
     return -(-v // m) * m
 
@@ -1261,13 +1274,15 @@ def _lookup(table, idx):
 
 
 @functools.cache
-def _build_local_ranks(n, e_total, topk, block, interpret):
+def _build_local_ranks(n, e_total, topk, block, interpret, t_local=None):
     i32, bf16, f32 = jnp.int32, jnp.bfloat16, jnp.float32
     nc = n // LANES  # 128-pair chunks, 8 to a tile
     ncp = _align(nc, LANES)
     kp = _align(e_total + 1, LANES)  # expert bins, nowhere (e_total) included
     cpb = block // LANES
-    t_local = n // topk
+    # `t_local` given: n is padded past t_local * topk with nowhere pairs
+    # (wide_pad_pairs), whose row copies read the shard's last real token.
+    t_local = n // topk if t_local is None else t_local
 
     def kernel(pairs_ref, counts_o, seg_o, rowmap_o, words_o, hist_vm, carry_vm):
         sub = lax.broadcasted_iota(i32, (8, LANES), 0)
@@ -1383,7 +1398,9 @@ def _build_local_ranks(n, e_total, topk, block, interpret):
     )
 
 
-def build_local_ranks(local_pairs, *, e_total, topk, block, interpret=False):
+def build_local_ranks(
+    local_pairs, *, e_total, topk, block, interpret=False, t_local=None
+):
     """This shard's routed pairs ranked in one kernel, for a step
     wide_pair_tables_apply admits. `local_pairs` [t_local * topk] are expert
     ids in [0, e_total], e_total routing nowhere. Returns (counts [e_total],
@@ -1392,10 +1409,12 @@ def build_local_ranks(local_pairs, *, e_total, topk, block, interpret=False):
     the token host.local_sort_tokens puts on that row (the exchange kernel's
     `scatter_rows` map), and words[p] = its expert | its rank << 16, the
     payload word build_pair_rows reads: the rank among this shard's earlier
-    pairs on its expert or, routed nowhere, within its routing block."""
+    pairs on its expert or, routed nowhere, within its routing block.
+    `t_local`: the real rows when local_pairs is padded with nowhere pairs
+    past t_local * topk (wide_pad_pairs)."""
     n = local_pairs.shape[0]
     counts, seg, row_map, words = _build_local_ranks(
-        n, e_total, topk, block, interpret
+        n, e_total, topk, block, interpret, *(() if t_local is None else (t_local,))
     )(local_pairs.astype(jnp.int32).reshape(n // LANES, LANES))
     return counts, seg, row_map.reshape(n), words.reshape(n)
 
@@ -1459,7 +1478,7 @@ def _build_pair_rows(ep, g, n, e_total, off_shard, shard_stride, interpret):
 
 def build_pair_rows(
     exchange_out, recv_base, mirror_base, run_base, me, *, ep, t_local, topk,
-    e_total, shard_stride, interpret=False,
+    e_total, shard_stride, interpret=False, n_pairs=None,
 ):  # fmt: skip
     """host.routing_pairs_from_tables' (pos, mirror_pos, slab_row) for a step
     wide_pair_tables_apply admits, in one kernel: from the exchanged payload
@@ -1468,7 +1487,10 @@ def build_pair_rows(
     kernel's plan tables (`recv_base`/`mirror_base` [e_total], `run_base`
     [ep, g]). Same integers."""
     g = e_total // ep
-    n = t_local * topk
+    # n_pairs: every source's payload words padded past t_local * topk with
+    # nowhere pairs (wide_pad_pairs); the tables are cut back to the real ones.
+    n_real = t_local * topk
+    n = n_real if n_pairs is None else n_pairs
     ke = _align(e_total, LANES)
     call = _build_pair_rows(
         ep, g, n, e_total, off_shard_slab_row(shard_stride, ep), shard_stride,
@@ -1482,4 +1504,7 @@ def build_pair_rows(
         jnp.pad(mirror_base.astype(jnp.int32), pad).reshape(1, ke),
         run_base.astype(jnp.int32),
     )
+    if n != n_real:
+        pos, mir = pos.reshape(-1)[:n_real], mir.reshape(-1)[:n_real]
+        slab_row = slab_row.reshape(ep, n)[:, :n_real]
     return pos.reshape(t_local, topk), mir.reshape(t_local, topk), slab_row.reshape(-1)
