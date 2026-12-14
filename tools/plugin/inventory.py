@@ -15,10 +15,12 @@ import argparse
 import ast
 import os
 import sys
-from typing import NamedTuple, Optional
+from typing import Iterator, NamedTuple, Optional
 
 HOOKS_SOURCE = "sglang_tpu/hooks/__init__.py"
 HOOKS_MODULE = "sglang_tpu.hooks"
+#: The diffusion runtime's hook lists (the ``sglang.multimodal_gen.plugins`` entry point).
+DIFFUSION_HOOKS_SOURCE = "sglang_tpu/multimodal_gen/hooks.py"
 PATCHES_SOURCE = "sglang_tpu/patches.py"
 
 #: The function init_backend() calls; every function it calls is one patch.
@@ -46,11 +48,30 @@ def _summary(func: ast.FunctionDef) -> str:
     return " ".join(doc.split("\n\n", 1)[0].split())
 
 
+def _module_statements(body: list[ast.stmt]) -> Iterator[ast.stmt]:
+    """Module-level statements, with the bodies of ``if`` / ``try`` blocks inlined:
+    a ``HOOKS.extend`` behind an env flag registers hooks all the same."""
+    for stmt in body:
+        if isinstance(stmt, ast.If):
+            yield from _module_statements(stmt.body)
+            yield from _module_statements(stmt.orelse)
+        elif isinstance(stmt, ast.Try):
+            for block in (stmt.body, *(h.body for h in stmt.handlers), stmt.orelse):
+                yield from _module_statements(block)
+            yield from _module_statements(stmt.finalbody)
+        else:
+            yield stmt
+
+
 def _import_aliases(
     scope: ast.AST, base: Optional[dict[str, str]] = None
 ) -> dict[str, str]:
     aliases: dict[str, str] = dict(base or {})
-    nodes = scope.body if isinstance(scope, ast.Module) else ast.walk(scope)
+    nodes = (
+        _module_statements(scope.body)
+        if isinstance(scope, ast.Module)
+        else ast.walk(scope)
+    )
     for node in nodes:
         if isinstance(node, ast.ImportFrom) and node.module and not node.level:
             for alias in node.names:
@@ -334,13 +355,14 @@ def _hooks_addition(node: ast.stmt) -> Optional[ast.expr]:
     return None
 
 
-def collect_hooks(repo_root: str) -> list[Hook]:
+def _srt_hooks(repo_root: str) -> list[Hook]:
     """``HOOKS``: the literal list plus what each ``HOOKS.extend(provider())`` adds."""
     module = _module_tree(repo_root, HOOKS_SOURCE)
+    statements = list(_module_statements(module.body))
     aliases = _import_aliases(module)
-    names = _string_names(module.body, {})
+    names = _string_names(statements, {})
     hooks: Optional[list[Hook]] = None
-    for node in module.body:
+    for node in statements:
         value = _hooks_list_value(node)
         if value is not None:
             hooks = _hook_entries(value, names, HOOKS_SOURCE)
@@ -356,6 +378,25 @@ def collect_hooks(repo_root: str) -> list[Hook]:
     if hooks is None:
         raise ValueError(f"no HOOKS list in {HOOKS_SOURCE}")
     return hooks
+
+
+def _diffusion_hooks(repo_root: str) -> list[Hook]:
+    """Every ``(target, name, HookType.X)`` list of the diffusion hooks module."""
+    if not os.path.exists(os.path.join(repo_root, DIFFUSION_HOOKS_SOURCE)):
+        return []
+    module = _module_tree(repo_root, DIFFUSION_HOOKS_SOURCE)
+    names = _string_names(module.body, {})
+    hooks = []
+    for node in module.body:
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            hooks += _hook_entries(node.value, names, DIFFUSION_HOOKS_SOURCE)
+    return hooks
+
+
+def collect_hooks(repo_root: str) -> list[Hook]:
+    """Every HookRegistry entry the plugin can register: srt's ``HOOKS`` and the
+    diffusion runtime's lists, including those only an env flag turns on."""
+    return _srt_hooks(repo_root) + _diffusion_hooks(repo_root)
 
 
 def render_patches(patches: list[Patch]) -> str:
@@ -375,9 +416,12 @@ def render_patches(patches: list[Patch]) -> str:
 
 
 def render_hooks(hooks: list[Hook]) -> str:
+    diffusion = sum(h.source == DIFFUSION_HOOKS_SOURCE for h in hooks)
     lines = [
         "## HookRegistry hooks\n",
-        f"{len(hooks)} hook(s) in `sglang_tpu.hooks.HOOKS`.\n",
+        f"{len(hooks)} hook(s): {len(hooks) - diffusion} in `sglang_tpu.hooks.HOOKS` "
+        f"and {diffusion} in `{DIFFUSION_HOOKS_SOURCE}`, including those an env flag "
+        "turns on.\n",
     ]
     if hooks:
         lines += ["| Target | Hook | Type |", "|---|---|---|"]

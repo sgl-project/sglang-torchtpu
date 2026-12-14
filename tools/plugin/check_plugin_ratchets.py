@@ -210,6 +210,20 @@ def _summary(debt: PluginDebt) -> str:
     return line
 
 
+def _stale_pin_note(repo_root: str, pin: str) -> str:
+    """A note when HEAD has merged a newer upstream commit than the pin, as far as a
+    local sgl-project/sglang remote tells; "" otherwise."""
+    merged = fork_only_api.merged_upstream(repo_root)
+    if not merged or not pin or merged == pin:
+        return ""
+    return (
+        f"note: {fork_only_api.UPSTREAM_PIN_PATH} pins {pin[:10]}, but the last "
+        f"upstream commit merged into HEAD is {merged[:10]}. A hand-made sync "
+        f"leaves the pin behind: run `python tools/plugin/fork_only_api.py "
+        f"--set-pin {merged[:10]}`, then --write-baseline."
+    )
+
+
 def _repo_root() -> str:
     return os.path.dirname(os.path.dirname(_TOOLS))
 
@@ -244,6 +258,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             return 2
         path = write_baseline(repo_root, debt)
         print(f"wrote {os.path.relpath(path, repo_root)}: {_summary(debt)}")
+        stale = _stale_pin_note(repo_root, debt.upstream)
+        if stale:
+            print(stale)
         return 0
 
     current, skipped = collect(repo_root, args.upstream_root)
@@ -266,6 +283,10 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"{current.upstream[:10]}) since the baseline was written; fork-only "
             f"changes below may come from the sync."
         )
+    if not args.upstream_root:
+        stale = _stale_pin_note(repo_root, current.upstream)
+        if stale:
+            print(stale)
 
     if violations:
         print("Plugin debt increased:\n", file=sys.stderr)

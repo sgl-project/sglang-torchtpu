@@ -9,6 +9,7 @@ grow unchecked, so these tests pin the parsing down on small synthetic trees.
 Runs on CPU; needs no TPU hardware.
 """
 
+import ast
 import collections
 import contextlib
 import importlib.util
@@ -121,6 +122,26 @@ _PLUGIN = {
             ("sglang.srt.a.x", _wrap, HookType.AROUND),
         ]
         HOOKS.extend(extra_hooks())
+
+        if envs.SGLANG_TPU_ENABLE_GATED.get():
+            from sglang_tpu.hooks.gated import hook_specs as gated_hooks
+
+            HOOKS.extend(gated_hooks())
+        """,
+    "sglang_tpu/hooks/gated.py": """
+        def hook_specs():
+            from sglang.srt.plugins.hook_registry import HookType
+
+            return [("sglang.srt.a.fork_only_fn", print, HookType.AROUND)]
+        """,
+    "sglang_tpu/multimodal_gen/hooks.py": """
+        from sglang.multimodal_gen.runtime.platforms.plugins import HookType
+
+        _DIT = "sglang.multimodal_gen.dit.Model"
+        MEGAKERNEL_HOOKS = [
+            (f"{_DIT}.forward", "run_forward", HookType.AROUND),
+            ("sglang.multimodal_gen.stage.Stage.run", "refuse", HookType.BEFORE),
+        ]
         """,
     "sglang_tpu/hooks/extra.py": """
         def hook_specs():
@@ -203,11 +224,69 @@ class TestHookInventory(CustomTestCase):
     def test_provider_targets_resolve_through_local_strings(self):
         with tempfile.TemporaryDirectory() as root:
             _write(root, _PLUGIN)
-            targets = [h.target for h in inventory.collect_hooks(root)]
+            targets = [
+                h.target
+                for h in inventory.collect_hooks(root)
+                if h.source != inventory.DIFFUSION_HOOKS_SOURCE
+            ]
         self.assertEqual(
             targets,
-            ["sglang.srt.a.x", "sglang.srt.pkg.starred", "sglang.srt.pkg.impl.starred"],
+            [
+                "sglang.srt.a.x",
+                "sglang.srt.pkg.starred",
+                "sglang.srt.pkg.impl.starred",
+                "sglang.srt.a.fork_only_fn",
+            ],
         )
+
+    def test_hooks_behind_an_env_flag_and_diffusion_hooks_are_counted(self):
+        """The true-on-policy block and the diffusion hook lists (30 hooks) were
+        invisible to the count, so they could grow unchecked."""
+        with tempfile.TemporaryDirectory() as root:
+            _write(root, _PLUGIN)
+            hooks = inventory.collect_hooks(root)
+        self.assertIn(
+            ("sglang.srt.a.fork_only_fn", "sglang_tpu/hooks/gated.py"),
+            [(h.target, h.source) for h in hooks],
+        )
+        self.assertEqual(
+            [h.target for h in hooks if h.source == inventory.DIFFUSION_HOOKS_SOURCE],
+            [
+                "sglang.multimodal_gen.dit.Model.forward",
+                "sglang.multimodal_gen.stage.Stage.run",
+            ],
+        )
+
+    def test_every_hook_registration_site_is_counted(self):
+        """A new ``HookRegistry.register`` caller, or a ``HOOKS.extend`` nested where
+        the parser does not look, would register hooks the ratchet never sees."""
+        sources = {h.source for h in inventory.collect_hooks(_REPO_ROOT)}
+        registering = set()
+        for dirpath, _, filenames in os.walk(os.path.join(_REPO_ROOT, "sglang_tpu")):
+            for name in filenames:
+                if not name.endswith(".py"):
+                    continue
+                path = os.path.join(dirpath, name)
+                with open(path, encoding="utf-8") as handle:
+                    if "HookRegistry.register(" in handle.read():
+                        registering.add(os.path.relpath(path, _REPO_ROOT))
+        self.assertEqual(
+            registering, {inventory.HOOKS_SOURCE, inventory.DIFFUSION_HOOKS_SOURCE}
+        )
+
+        with open(os.path.join(_REPO_ROOT, inventory.HOOKS_SOURCE)) as handle:
+            module = ast.parse(handle.read())
+        imported = {
+            alias.asname or alias.name: node.module
+            for node in ast.walk(module)
+            if isinstance(node, ast.ImportFrom)
+            for alias in node.names
+        }
+        for node in ast.walk(module):
+            added = inventory._hooks_addition(ast.Expr(node))
+            if isinstance(added, ast.Call) and isinstance(added.func, ast.Name):
+                provider = imported[added.func.id].replace(".", "/") + ".py"
+                self.assertIn(provider, sources, f"line {node.lineno}")
 
     def test_hook_module_is_the_longest_prefix_with_a_source_file(self):
         with tempfile.TemporaryDirectory() as root:
@@ -246,6 +325,55 @@ class TestForkOnlyApi(CustomTestCase):
             self.assertEqual(api, _FORK_ONLY)
             with self.assertRaises(fork_only_api.UpstreamUnavailable):
                 fork_only_api.git_tree(root, "0" * 40)
+
+
+class TestUpstreamPin(CustomTestCase):
+    def test_set_pin_resolves_the_revision_and_keeps_the_comments(self):
+        with tempfile.TemporaryDirectory() as root:
+            upstream = _fork_repo(root)
+            _git(root, "tag", "synced")
+            _write(root, {fork_only_api.UPSTREAM_PIN_PATH: "# pin\n" + "0" * 40 + "\n"})
+            self.assertEqual(fork_only_api.set_pin(root, "synced"), upstream)
+            self.assertEqual(fork_only_api.read_pin(root), upstream)
+            with open(os.path.join(root, fork_only_api.UPSTREAM_PIN_PATH)) as handle:
+                self.assertTrue(handle.read().startswith("# pin\n"))
+            with self.assertRaises(fork_only_api.UpstreamUnavailable):
+                fork_only_api.set_pin(root, "no-such-rev")
+
+    def test_a_hand_made_sync_that_leaves_the_pin_behind_is_reported(self):
+        """Both syncs since the pin was added were merged by hand, not by the bot
+        that bumps it."""
+        with tempfile.TemporaryDirectory() as root:
+            pinned = _fork_repo(root)
+            _git(root, "add", "-A")
+            _git(root, "commit", "-q", "--no-gpg-sign", "-m", "fork")
+            self.assertIsNone(fork_only_api.merged_upstream(root))
+
+            _git(root, "checkout", "-q", "-b", "up", pinned)
+            _write(root, {"python/sglang/srt/new_upstream.py": ""})
+            _git(root, "add", "-A")
+            _git(root, "commit", "-q", "--no-gpg-sign", "-m", "upstream 2")
+            newer = _git(root, "rev-parse", "HEAD")
+            _git(root, "checkout", "-q", "-")
+            _git(root, "merge", "-q", "--no-edit", "--no-gpg-sign", "up")
+            _git(
+                root,
+                "remote",
+                "add",
+                "upstream",
+                "https://github.com/sgl-project/sglang.git",
+            )
+            _git(root, "update-ref", "refs/remotes/upstream/main", newer)
+            self.assertEqual(fork_only_api.merged_upstream(root), newer)
+
+            self.assertEqual(_run("--repo-root", root, "--write-baseline")[0], 0)
+            code, out = _run("--repo-root", root)
+            self.assertEqual(code, 0)
+            self.assertIn(f"--set-pin {newer[:10]}", out)
+
+            fork_only_api.set_pin(root, newer)
+            self.assertEqual(_run("--repo-root", root, "--write-baseline")[0], 0)
+            self.assertNotIn("--set-pin", _run("--repo-root", root)[1])
 
 
 class TestCompare(CustomTestCase):
@@ -312,10 +440,10 @@ class TestCommandLine(CustomTestCase):
                 )
             code, out = _run("--repo-root", root)
             self.assertEqual(code, 1)
-            self.assertIn("sglang.srt.a: 2 hook(s), baseline 1", out)
+            self.assertIn("sglang.srt.a: 3 hook(s), baseline 2", out)
             code, out = _run("--repo-root", root, "--warn-only")
             self.assertEqual(code, 0)
-            self.assertIn("sglang.srt.a: 2 hook(s), baseline 1", out)
+            self.assertIn("sglang.srt.a: 3 hook(s), baseline 2", out)
 
             self.assertEqual(_run("--repo-root", root, "--write-baseline")[0], 0)
             self.assertEqual(_run("--repo-root", root)[0], 0)
