@@ -632,6 +632,26 @@ def _fused_run_spans(
     for run in runs:
         if any(n % heads_per_pack for n in (run.src_head, run.dst_head, run.num_heads)):
             raise ValueError("Partial FP8 head packs are unsupported")
+        if run.num_heads * hp_bytes == src_row == dst_row:
+            # The run is the whole row on both sides, so its page is one
+            # contiguous run of bytes: one span per page instead of one
+            # repeat per token. The same bytes move; the controller checks
+            # coverage per repeat, so this saves it page_tokens-fold work.
+            spans.extend(
+                SimpleNamespace(
+                    src_block_ordinal=index,
+                    src_offset_bytes=0,
+                    dst_block_index=0,
+                    dst_offset_bytes=index * dst_row * page_tokens,
+                    size_bytes=dst_row * page_tokens,
+                    src_stride_bytes=0,
+                    dst_stride_bytes=0,
+                    count=1,
+                    **_routing(run, dst_tp),
+                )
+                for index in range(num_pages)
+            )
+            continue
         spans.extend(
             SimpleNamespace(
                 src_block_ordinal=index,

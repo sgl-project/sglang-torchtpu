@@ -213,6 +213,38 @@ def test_a_replicated_head_is_dealt_among_its_holders():
     assert {r for r, runs in tp2.items() if runs} == {0, 4}
 
 
+def test_a_run_that_is_the_whole_row_moves_as_one_span_per_page():
+    """A rank whose row is exactly the run it sends (one bf16 head per rank on
+    both sides) declares one whole-page span per page, not one per token: the
+    controller expands every repeat when it checks coverage."""
+    ref = reference(2, torch.bfloat16)
+    pages = [5, 2, 9]
+    (entry,) = head_slice_spans(
+        [dict(tag="fa.l0")],
+        [fused_pages(ref, heads_of(3, 8, 2), torch.bfloat16)],
+        pages,
+        [],
+        8,
+        2,
+        src_shard=(3, 8),
+    )
+    page = PAGE_TOKENS * 2 * HEAD_DIM * 2
+    assert [(s.count, s.size_bytes, s.dst_offset_bytes) for s in entry.spans] == [
+        (1, page, index * page) for index in range(len(pages))
+    ]
+    # Fan-in sends part of each destination row, so it still repeats per token.
+    (entry,) = head_slice_spans(
+        [dict(tag="fa.l0")],
+        [fused_pages(ref, heads_of(0, 8, 8), torch.bfloat16)],
+        pages,
+        [],
+        2,
+        8,
+        src_shard=(0, 8),
+    )
+    assert {s.count for s in entry.spans} == {PAGE_TOKENS}
+
+
 def test_fan_in_concatenates_the_ranks_heads():
     """Eight heads from TP8 into TP2: decode rank 1 takes one head from each of
     prefill ranks 4-7, at its local heads 0-3."""
