@@ -2446,3 +2446,10 @@ class TpuSRTPlatform(SRTPlatform):
             np.random.seed(seed)
             torch.manual_seed(seed)
             torch.tpu.manual_seed_all(seed)
+
+    def get_vendor_profiler(self, activity: str, context):
+        if activity == "TPU":
+            from sglang_tpu.profiler import TpuXprofProfiler
+
+            return TpuXprofProfiler(context)
+        return super().get_vendor_profiler(activity, context)
