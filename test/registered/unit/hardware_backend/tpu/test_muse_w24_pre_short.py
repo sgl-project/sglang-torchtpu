@@ -9795,6 +9795,105 @@ class TestMuseW24PreShort(unittest.TestCase):
         finally:
             pl.pallas_call = orig_pc
 
+    def test_w57_a1_w30_c1wqg_outs_aot_and_interpret(self):
+        """Verify w30 chunk_1way q_gate_only=True outs!=None padding (all/remote) + guards (0-ULP)."""
+        from unittest import mock
+
+        import jax
+        from jax.experimental import pallas as pl
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sh16_rep = NamedSharding(mesh16, P())
+
+            for mode_s in ("remote", "all"):
+                for h_sub, exp_tag in (
+                    (288, f"pallas_a1_1way_{mode_s}_off0_h384_tm"),
+                    (704, f"pallas_a1_1way_{mode_s}_off0_h768_tm"),
+                    (1472, f"pallas_a1_1way_{mode_s}_off0_h1536_tm"),
+                    (320, f"pallas_a1_1way_{mode_s}_off320_h320_tm"),
+                    (448, f"pallas_a1_1way_{mode_s}_off448_h448_tm"),
+                    (960, f"pallas_a1_1way_{mode_s}_off960_h960_tm"),
+                    (2112, f"pallas_a1_1way_{mode_s}_off2112_h2112_tm"),
+                ):
+                    with self.subTest(w30_qg_outs=(mode_s, h_sub)):
+                        low = jax.jit(
+                            jax.shard_map(
+                                lambda x, w, ws, c, s, oq, og, _h=h_sub, _m=mode_s: kernel_a1.pallas_a1_chunk_1way(
+                                    x, w, ws, c, s, (oq, og), t_shard=2 * _h, row_off=_h,
+                                    h_q_local=8, h_kv_local=1, rpa_layout=True, q_gate_only=True, mode=_m,
+                                ),
+                                mesh=mesh16, in_specs=(P(),) * 7, out_specs=(P(),) * 2, check_vma=False,
+                            )
+                        ).trace(
+                            jax.ShapeDtypeStruct((16, h_sub, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((8192, 1024), jnp.float8_e4m3fn, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((1, 1024), jnp.float32, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 128), jnp.float32, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 4, 2, 128), jnp.bfloat16, sharding=sh16_rep),
+                            jax.ShapeDtypeStruct((16, 2 * h_sub, 512), jnp.bfloat16, sharding=sh16_rep),
+                        ).lower(lowering_platforms=("tpu",))
+                        self.assertIn(exp_tag, low.as_text("stablehlo"))
+                        self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+        devs = jax.devices("cpu")
+        self.assertGreaterEqual(len(devs), 2)
+        orig_pc = pl.pallas_call
+        interp_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20265701)
+        try:
+            with mock.patch(
+                "jax.experimental.pallas.tpu.roll",
+                side_effect=lambda a, shift, axis: jnp.roll(a, shift=shift, axis=axis),
+            ):
+                pl.pallas_call = lambda *a, **kw: orig_pc(*a, **{**kw, "interpret": interp_race})
+                tp, k_dim, h_q, h_kv, h_sub = 2, 128, 2, 2, 704
+                mesh_cpu = Mesh(np.array(devs[:tp]), ("model",))
+                sh_cpu_rep = NamedSharding(mesh_cpu, P())
+                q_size = h_q * 64
+                n_qg = 2 * q_size
+                x3 = jax.device_put(jnp.asarray((rng.standard_normal((tp, h_sub, k_dim)) * 0.45).astype(np.float32), dtype=jnp.float8_e4m3fn), sh_cpu_rep)
+                w_qg = jax.device_put(jnp.asarray((rng.standard_normal((k_dim, n_qg)) * 0.08).astype(np.float32), dtype=jnp.float8_e4m3fn), sh_cpu_rep)
+                ws_qg = jax.device_put(jnp.asarray(rng.uniform(0.02, 0.08, (1, n_qg)).astype(np.float32)), sh_cpu_rep)
+                ang = rng.uniform(0.0, 3.14159, (tp, 2 * h_sub, 128)).astype(np.float32)
+                c3, s3 = jax.device_put(jnp.cos(ang), sh_cpu_rep), jax.device_put(jnp.sin(ang), sh_cpu_rep)
+                oq_i = jax.device_put(jnp.ones((tp, 2 * h_sub, q_size), jnp.bfloat16) * jnp.bfloat16(0.25), sh_cpu_rep)
+                og_i = jax.device_put(jnp.ones((tp, 2 * h_sub, q_size), jnp.bfloat16) * jnp.bfloat16(0.5), sh_cpu_rep)
+                for mode_s in ("remote", "all"):
+                    def _run_qg(pad_on: bool, _m=mode_s):
+                        return jax.shard_map(
+                            lambda x, w, ws, c, s, oq, og, _p=pad_on: kernel_a1.pallas_a1_chunk_1way(
+                                x, w, ws, c, s, (oq, og), t_shard=2 * h_sub, row_off=h_sub,
+                                h_q_local=h_q, h_kv_local=h_kv, rpa_layout=False, q_gate_only=True, mode=_m, _allow_pad=_p,
+                            ),
+                            mesh=mesh_cpu, in_specs=(P(),) * 7, out_specs=(P(),) * 2, check_vma=False,
+                        )(x3, w_qg, ws_qg, c3, s3, oq_i, og_i)
+
+                    qp, gp = _run_qg(True)
+                    qr, gr = _run_qg(False)
+                    self.assertEqual(int(jnp.sum(qp.view(jnp.uint16) != qr.view(jnp.uint16))), 0)
+                    self.assertEqual(int(jnp.sum(gp.view(jnp.uint16) != gr.view(jnp.uint16))), 0)
+        finally:
+            pl.pallas_call = orig_pc
+
 
 if __name__ == "__main__":
     unittest.main()
