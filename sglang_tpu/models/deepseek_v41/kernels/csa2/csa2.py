@@ -184,6 +184,19 @@ def _swa_window_compact(
     return position, left, jnp.where(active, right, left), anchor
 
 
+def _tile_row_max(scores_ref, bq, heads):
+    """[bq, heads, 1] row maxima of a tile's [bq, heads, 256] SWA scores, with
+    the keys on sublanes: the two 128-key halves folded, transposed to
+    [128, bq * heads], then an elementwise max down the sublanes. The lane
+    reductions of the per-row form are the SWA-only body's critical path; a max
+    is exact in any order, so the maxima are bitwise the per-row ones."""
+    pairs = bq * heads
+    flat = scores_ref[...].reshape(pairs, 256)
+    halves = jnp.maximum(flat[:, :128], flat[:, 128:])
+    column = jnp.max(halves.T, axis=0, keepdims=True)
+    return jnp.broadcast_to(column, (8, pairs)).T[:, :1].reshape(bq, heads, 1)
+
+
 def _csa2_kernel_impl(
     # Scalar prefetch
     plan_ref,  # [B+1], request boundaries
@@ -208,6 +221,7 @@ def _csa2_kernel_impl(
     accumulators,
     ordered_prologue: bool = False,
     padding_dma: bool = False,
+    swa_tile_max: bool = False,
 ) -> None:
     """Persistent attention with one steady tile body and rotating buffers.
 
@@ -750,9 +764,14 @@ def _csa2_kernel_impl(
                 finish(tile - 1, 1 - bank)
             swa_qk_pop(0, bq)
             sink = sink_column() * log2_e
+            tile_max = _tile_row_max(swa_score_ref, bq, heads) if swa_tile_max else None
             for r in indices:
                 swa_logits = swa_score_ref[r]
-                maximum = jnp.maximum(sink, jnp.max(swa_logits, axis=1, keepdims=True))
+                if tile_max is None:
+                    row_max = jnp.max(swa_logits, axis=1, keepdims=True)
+                else:
+                    row_max = tile_max[r]
+                maximum = jnp.maximum(sink, row_max)
                 exponentials = jnp.exp2(swa_logits - maximum)
                 denominator = jnp.exp2(sink - maximum) + jnp.sum(
                     exponentials, axis=1, keepdims=True
@@ -943,6 +962,7 @@ def _csa2_kernel(
     scalar_layout,
     ordered_prologue: bool = False,
     padding_dma: bool = False,
+    swa_tile_max: bool = False,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
     if scalar_layout is None:
@@ -993,6 +1013,7 @@ def _csa2_kernel(
             accumulators=accumulators,
             ordered_prologue=ordered_prologue,
             padding_dma=padding_dma,
+            swa_tile_max=swa_tile_max,
         )
 
     if tokens != batch * bq:
@@ -1027,6 +1048,25 @@ def _log_padding_dma(tokens: int, batch: int, has_main: bool) -> None:
     )
 
 
+def _swa_tile_max() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_SWA_TILE_MAX, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_CSA2_SWA_TILE_MAX.get()
+
+
+@functools.cache
+def _log_swa_tile_max(tokens: int, bq: int, heads: int) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=csa2_swa_tile_max used=True rows=%d bq=%d heads=%d",
+        tokens,
+        bq,
+        heads,
+    )
+
+
 def _padding_dma() -> bool:
     """SGLANG_TPU_DSV41_CSA2_PADDING_DMA, read at trace time."""
     from sglang_tpu.envs import envs as tpu_envs
@@ -1046,6 +1086,7 @@ def _padding_dma() -> bool:
         "ordered_prologue",
         "padding_dma",
         "stream_metadata",
+        "swa_tile_max",
     ),
 )
 def csa2(
@@ -1072,6 +1113,7 @@ def csa2(
     ordered_prologue: bool | None = None,
     padding_dma: bool | None = None,
     stream_metadata: bool = False,
+    swa_tile_max: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1210,6 +1252,11 @@ def csa2(
     padding_dma = _padding_dma() if padding_dma is None else padding_dma
     if padding_dma and not fixed_tiles:
         _log_padding_dma(tokens, batch, has_main)
+    swa_tile_max = _swa_tile_max() if swa_tile_max is None else swa_tile_max
+    # SWA-only bodies whose tile fills whole [8, 128] blocks once transposed.
+    swa_tile_max = bool(swa_tile_max) and not has_main and (bq * heads) % 128 == 0
+    if swa_tile_max:
+        _log_swa_tile_max(tokens, bq, heads)
     tile_capacity = (
         tokens // bq if fixed_tiles else min(tokens, pl.cdiv(tokens, bq) + batch)
     )
@@ -1276,6 +1323,7 @@ def csa2(
         aliases = {first: 0, first + 1: 1}
     # BlockSpec alone does not prevent an upstream whole-owner memory-space copy.
     inputs = jax.tree.map(pltpu.with_memory_space_constraint, inputs, spaces)
+    _ordered = _ordered_prologue() if ordered_prologue is None else ordered_prologue
 
     return pl.pallas_call(
         functools.partial(
@@ -1285,10 +1333,9 @@ def csa2(
             query_offset=query_offset,
             owners=owners,
             scalar_layout=scalar_layout,
-            ordered_prologue=(
-                _ordered_prologue() if ordered_prologue is None else ordered_prologue
-            ),
+            ordered_prologue=_ordered,
             padding_dma=padding_dma,
+            swa_tile_max=swa_tile_max,
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,

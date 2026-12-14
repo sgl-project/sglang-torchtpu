@@ -925,6 +925,12 @@ class TpuEnvs:
     # them unspecified in the KV owner. Request rows run the
     # same tiles, so outputs are bitwise unchanged. Read at trace time.
     SGLANG_TPU_DSV41_CSA2_PADDING_DMA = EnvBool(False)
+    # DeepSeek-V4.1 CSA2 SWA-only bodies (extend window attention): each query
+    # tile's row maxima are taken with the keys on sublanes (fold halves,
+    # transpose, elementwise max) instead of one lane reduction per row, the
+    # body's critical path. A max is order-free, so outputs are bitwise.
+    # Read at trace time.
+    SGLANG_TPU_DSV41_CSA2_SWA_TILE_MAX = EnvBool(False)
     # DeepSeek-V4.1 under attention DP: gather token embeddings inside the compiled
     # target and draft forwards with an exact row-DMA kernel instead of an eager
     # embedding program before each forward. Bitwise. Read at policy init.
