@@ -61,6 +61,7 @@ from sglang_tpu import overlap_utils_tpu
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.speculative import base_spec_worker
 from sglang_tpu.experimental.speculative import block_spec_worker as bsw
+from sglang_tpu.experimental.speculative import draft_info, mixed_step, relay_pad
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.experimental.speculative.packed_result import (
     pack_result_device,
@@ -831,6 +832,7 @@ class _World:
             forward_mode=mode,
             is_extend_in_batch=mode == ForwardMode.EXTEND,
             mixed_verify=None,
+            mixed_verify_batch=None,
             has_grammar=False,
             return_logprob=False,
             device=DEV,
@@ -857,6 +859,7 @@ class _World:
             prefill_input_ids_cpu=None,
             mix_running_indices=None,
             global_num_tokens=None,
+            global_num_tokens_for_logprob=None,
             spec_info=None,
             mm_input_ids_cpu=None,
         )
@@ -883,9 +886,17 @@ class _World:
         return result
 
     def _process(self):
+        """The previous step's result(s) on the host (the copy worker's D2H): a
+        MIXED step leaves two, processed prefill then decode as the scheduler's
+        process_batch_result does."""
         if self.pending is None:
             return
+        pending = self.pending
         self.pending = None
+        for item in pending if isinstance(pending, list) else [pending]:
+            self._process_one(*item)
+
+    def _process_one(self, reqs, result, kind):
         with self.census.paused():
             if kind == "extend":
                 tokens = result.next_token_ids.tolist()
@@ -1017,6 +1028,140 @@ class _World:
         batch.spec_info.future_indices = future_indices
         self._process()
         self.pending = (list(batch.reqs), result, "decode")
+
+    def _idle_like(self, batch, **overrides):
+        """mixed_step.idle_like on the test's batches: an IDLE batch with the
+        container's DP sync fields (and ``overrides``)."""
+        idle = self._batch([], ForwardMode.IDLE)
+        idle.seq_lens = torch.zeros((0,), dtype=torch.int64).to(DEV)
+        idle.seq_lens_cpu = torch.zeros((0,), dtype=torch.int64)
+        idle.seq_lens_sum = 0
+        idle.spec_info = HostPaddedBlockDraftInput(
+            bonus_tokens=torch.zeros((0,), dtype=torch.int64),
+            new_seq_lens=torch.zeros((0,), dtype=torch.int64),
+        )
+        for name in ("global_num_tokens", "is_extend_in_batch"):
+            setattr(idle, name, getattr(batch, name))
+        for name, value in overrides.items():
+            setattr(idle, name, value)
+        return idle
+
+    def mixed(self, prompt_reqs, peer_prompt=0, peer_verify=0, retracted=()):
+        """A MIXED step (Scheduler: the mixed prefill + verify DP step and its
+        run / process paths): this rank's prompt batch (``prompt_reqs``; none: a
+        verify-only rank) carrying its running batch prepared for decode (none:
+        a prompt-only rank; neither: an idle container). ``peer_*``: the DP
+        peer's prompt requests / verify requests from the decision gather."""
+        from sglang.srt.speculative.mixed_verify import MixedVerifyPlan
+
+        self._finish_and_retract(retracted)
+        self.worker.__dict__.setdefault("_mixed_steps", 0)
+        verify = self.running
+        if verify is not None:
+            self.census.phase = "prepare"
+            verify.forward_mode = ForwardMode.DECODE
+            verify.spec_info.prepare_for_decode(verify)
+        prompt = None
+        if prompt_reqs:
+            for req in prompt_reqs:
+                req.row = self.free_rows.pop(0)
+                req.kv.kv_committed_len = req.prompt_len + len(req.output)
+                req.kv.kv_allocated_len = COLS
+            prompt = self._batch(prompt_reqs, ForwardMode.EXTEND)
+            lens = torch.tensor(
+                [r.kv.kv_committed_len for r in prompt_reqs], dtype=torch.int64
+            )
+            pbs = next(b for b in BUCKETS if b >= len(prompt_reqs))
+            padded = torch.zeros((pbs,), dtype=torch.int64)
+            padded[: len(prompt_reqs)] = lens
+            prompt.seq_lens = padded.to(DEV, non_blocking=True)[: len(prompt_reqs)]
+            prompt.seq_lens_cpu = lens
+            prompt.seq_lens_sum = int(lens.sum())
+        n_verify = len(verify.reqs) if verify is not None else 0
+        n_prompt = len(prompt_reqs)
+        assert n_verify or peer_verify, "MIXED needs a verifying rank"
+        assert n_prompt or peer_prompt, "MIXED needs a prefilling rank"
+        plan = MixedVerifyPlan(
+            n_prompt_rows=n_prompt,
+            n_verify=n_verify,
+            num_verify_rows=W,
+            global_prompt_rows=(n_prompt, peer_prompt),
+            global_verify_bs=(n_verify, peer_verify),
+        )
+        if prompt is not None:
+            container = prompt
+            prompt.mixed_verify_batch = verify
+            if verify is not None:
+                verify.mixed_verify = plan
+        elif verify is not None:
+            container = verify
+        else:
+            container = self._idle_like(
+                SimpleNamespace(global_num_tokens=None, is_extend_in_batch=True)
+            )
+        container.mixed_verify = plan
+        container.global_num_tokens = [n_prompt, peer_prompt]
+        container.is_extend_in_batch = True
+        # Resolve: the prompt part as a prefill, the verify part as the decode
+        # batch it is.
+        self.census.phase = "resolve"
+        if prompt is not None:
+            overlap_utils.resolve_forward_inputs(prompt, self.future_map)
+        if verify is not None:
+            self.future_map.resolve_seq_lens_cpu(verify, stream_ordered=True)
+            overlap_utils.resolve_forward_inputs(verify, self.future_map)
+        fm = self.future_map
+        kwargs = {}
+        if container.req_pool_indices is not None:
+            kwargs["on_publish"] = functools.partial(
+                fm.publish, container.req_pool_indices
+            )
+        if prompt is not None and verify is not None:
+            kwargs["on_publish_verify"] = functools.partial(
+                fm.publish, verify.req_pool_indices
+            )
+        self.census.phase = "forward"
+        with (
+            patch.object(base_spec_worker, "is_host_padded", lambda info: True),
+            patch.object(mixed_step, "idle_like", self._idle_like),
+        ):
+            result = self.worker.forward_batch_generation(container, **kwargs)
+        verify_result = None
+        if verify is not None:
+            verify_result = result if prompt is None else result.mixed_verify_result
+        # Stash: the step's payload, then the verify part's under its own rows.
+        self.census.phase = "stash"
+        if prompt is not None:
+            fm.stash(
+                prompt.req_pool_indices,
+                RelayPayload.from_draft_input(result.next_draft_input),
+            )
+        if verify is not None:
+            fm.stash(
+                verify.req_pool_indices,
+                RelayPayload.from_draft_input(verify_result.next_draft_input),
+            )
+        self._process()
+        pending = []
+        if prompt is not None:
+            pending.append((list(prompt_reqs), result, "extend"))
+        if verify is not None:
+            pending.append((list(verify.reqs), verify_result, "decode"))
+            verify.spec_info = verify_result.next_draft_input
+            verify.spec_info.future_indices = verify.req_pool_indices
+            verify.mixed_verify = None
+            # The step's DP sync fields are recomputed every step (the
+            # verify-only container is the running batch itself).
+            verify.is_extend_in_batch = False
+        if prompt is not None:
+            spec = result.next_draft_input
+            spec.future_indices = prompt.req_pool_indices
+            prompt.spec_info = spec
+            prompt.seq_lens = None
+            prompt.mixed_verify = None
+            prompt.mixed_verify_batch = None
+            self._merge(prompt)
+        self.pending = pending or None
 
     def _finish_and_retract(self, retracted):
         if self.running is None:
@@ -1263,6 +1408,8 @@ def _per_step(census):
 
 def _launches(events):
     return [e for e in events if e[1] in _LAUNCH_KINDS]
+
+
 def _is_canon_clone(event):
     """compiled_op's _canonical_tensor clone of a non-canonical argument. Whether
     an argument arrives non-canonical depends on the platform (under TPU an
@@ -1955,6 +2102,154 @@ def test_fresh_relay_rows_off_arm_and_ignored_with_relay_pad():
     world, census, _ = _run(True, flags=flags)
     assert not world.worker._fresh_relay_rows
     assert "live_relay_rows" not in {e[3] for e in census.events if e[2] == "compiled"}
+
+
+# --- SGLANG_TPU_DSV41_RELAY_PAD_MIXED (c128 / c256: mixed prefill + verify steps) ----
+#
+# The relay pad serving MIXED steps (base_spec_worker._forward_mixed: verify half,
+# then prompt half): a rank holding both halves, a verify-only rank, a prompt-only
+# rank and an idle rank, between plain decodes and extends; relay pad (+ the flag)
+# on vs off.
+
+MIXED_KINDS = ("mixed_both", "mixed_verify_only", "mixed_prompt_only", "mixed_idle")
+
+
+def _mixed_script():
+    reqs = {i: _Req(i, prompt_len=36 + 7 * i, max_new=70 + 9 * i) for i in range(1, 11)}
+
+    def gone(*ids):
+        return tuple(reqs[i] for i in ids)
+
+    steps = [
+        ("extend_first", lambda w: w.extend([reqs[1]], peer_max=1)),
+        ("decode", lambda w: w.decode(peer_max=1)),
+        ("decode", lambda w: w.decode(peer_max=1)),
+        ("mixed_both", lambda w: w.mixed([reqs[2]], peer_prompt=1, peer_verify=1)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=2)),
+        ("decode", lambda w: w.decode(peer_max=2)),
+        ("mixed_verify_only", lambda w: w.mixed([], peer_prompt=2, peer_verify=1)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=2)),
+        ("mixed_both", lambda w: w.mixed([reqs[3], reqs[4]], 1, peer_verify=3)),
+        ("mixed_both", lambda w: w.mixed([reqs[5]], peer_prompt=2, peer_verify=5)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=3)),
+    ]
+    steps += [("decode", lambda w: w.decode(peer_max=3))] * 8
+    steps += [
+        ("retract_all", lambda w: w.decode(peer_max=3, retracted=gone(*range(1, 6)))),
+        ("mixed_prompt_only", lambda w: w.mixed([reqs[6]], 1, peer_verify=2)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=2)),
+        ("decode", lambda w: w.decode(peer_max=2)),
+        ("retract_all", lambda w: w.decode(peer_max=2, retracted=gone(6))),
+        ("mixed_idle", lambda w: w.mixed([], peer_prompt=1, peer_verify=2)),
+        ("idle_decode", lambda w: w.decode(peer_max=2)),
+        ("extend", lambda w: w.extend([reqs[7], reqs[8]], peer_max=1)),
+        ("decode", lambda w: w.decode(peer_max=1)),
+        ("mixed_both", lambda w: w.mixed([reqs[9], reqs[10]], 1, peer_verify=1)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=1)),
+        ("mixed_verify_only", lambda w: w.mixed([], peer_prompt=3, peer_verify=8)),
+        ("decode_after_mixed", lambda w: w.decode(peer_max=1)),
+    ]
+    steps += [("decode", lambda w: w.decode(peer_max=2))] * 40
+    return steps
+
+
+def relay_pad_mixed_on():
+    """The flag on (for harnesses that build their own flag set)."""
+    return tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD_MIXED.override(True)
+
+
+def _mixed_flags(relay_on):
+    flags = dict(C4_SET)
+    flags["SGLANG_TPU_DSV41_RELAY_PAD_MIXED"] = relay_on
+    return flags
+
+
+@functools.cache
+def _mixed_runs():
+    return (
+        _run(False, flags=_mixed_flags(False), script=_mixed_script()),
+        _run(True, flags=_mixed_flags(True), script=_mixed_script()),
+    )
+
+
+def test_mixed_steps_outputs_identical():
+    """Tokens, accept lengths, verify / draft inputs, draft KV and the Engram
+    history identical relay on vs off after every step, MIXED steps of every
+    rank kind included; both arms ran every MIXED step through _forward_mixed."""
+    (off_world, _, off_snaps), (on_world, _, on_snaps) = _mixed_runs()
+    assert off_world.log == on_world.log
+    kinds = collections.Counter(e[0] for e in off_world.log)
+    assert kinds["decode_out"] > 50 and kinds["extend_out"] >= 7, kinds
+    n_mixed = sum(1 for label, _ in _mixed_script() if label in MIXED_KINDS)
+    assert off_world.worker._mixed_steps == on_world.worker._mixed_steps == n_mixed
+    for step, ((h_off, kv_off), (h_on, kv_on)) in enumerate(zip(off_snaps, on_snaps)):
+        assert torch.equal(h_off, h_on), step
+        assert torch.equal(kv_off, kv_on), step
+    assert int(off_snaps[-1][0].abs().sum()) > 0
+
+
+def test_mixed_steps_relay_family():
+    """MIXED steps: relay pad off, each half's live-count stores (publish in the
+    forward, stash); on, none: the verify half relays in its compiled decode
+    step and the prompt half in its compiled extend scatter (after the eager pad
+    + cast of its drawn tokens to the cap, as every relay-pad extend). No step
+    launches more relay pad on."""
+    (_, off, _), (_, on, _) = _mixed_runs()
+    off_steps, on_steps = _per_step(off), _per_step(on)
+    rises = _rises(_mixed_runs())
+    assert not rises, rises
+    seen = collections.Counter()
+    for step in off_steps:
+        if step[1] not in MIXED_KINDS:
+            continue
+        f_off, f_on = _relay_family(off_steps[step]), _relay_family(on_steps[step])
+        stores_off = [f for f in f_off if f.startswith("eager:index_copy_")]
+        eager_on = [f for f in f_on if f.startswith("eager:")]
+        # The prompt half's relay extend pads its drawn tokens to the cap (an
+        # idle prompt half too) and casts them when it has prompts, as every
+        # relay-pad extend; no FutureMap store or gather.
+        allowed = ["eager:pad@forward"]
+        if step[1] in ("mixed_both", "mixed_prompt_only"):
+            allowed.append("eager:to@forward")
+        assert eager_on == allowed, (step, f_on)
+        if step[1] != "mixed_idle":
+            assert stores_off, (step, f_off)
+        if step[1] in ("mixed_both", "mixed_verify_only"):
+            assert "decode_relay_step" in f_on, (step, f_on)
+        if step[1] in ("mixed_both", "mixed_prompt_only"):
+            assert "scatter_bucket_rows" in f_on, (step, f_on)
+        seen[step[1]] += 1
+    assert set(seen) == set(MIXED_KINDS), seen
+
+
+def test_mixed_steps_resolve_stays_deferred():
+    """Relay pad on, every resolve (the first decode after a MIXED step and its
+    merge included) is deferred to the worker (defers_resolve): never an eager
+    FutureMap gather; a decode after a MIXED step takes the compiled bucket
+    gather on a composition change (relay pad off: the pad_state_rows miss)."""
+    (_, off, _), (_, on, _) = _mixed_runs()
+    off_steps, on_steps = _per_step(off), _per_step(on)
+    after = 0
+    for step in on_steps:
+        family = _relay_family(on_steps[step])
+        assert not [f for f in family if f.endswith("@resolve")], (step, family)
+        if step[1] == "decode_after_mixed":
+            after += 1
+            if "pad_state_rows" in _relay_family(off_steps[step]):
+                assert "gather_bucket_rows" in family, (step, family)
+    assert after >= 5, after
+
+
+def test_mixed_steps_no_new_specializations_after_warmup():
+    (_, off, _), (_, on, _) = _mixed_runs()
+    for census in (off, on):
+        served = collections.defaultdict(set)
+        for step, phase, kind, name, key, site in census.events:
+            if kind == "compiled" and phase != "warmup" and step is not None:
+                served[name].add(key)
+        for name in RELAY_FAMILY:
+            missing = served.get(name, set()) - census.warm.get(name, set())
+            assert not missing, (name, missing)
 
 
 if __name__ == "__main__":

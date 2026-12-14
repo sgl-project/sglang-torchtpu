@@ -298,6 +298,62 @@ def test_outputs_identical(int32, sim):
     assert int(off.final[0].abs().sum()) > 0
 
 
+# --- MIXED steps (SGLANG_TPU_DSV41_RELAY_PAD_MIXED) -------------------------------------
+
+
+@functools.cache
+def _mixed_pair(int32: bool):
+    def run(**merges):
+        with RP.relay_pad_mixed_on():
+            return _run(int32=int32, script=RP._mixed_script(), **merges)
+
+    return run(), run(relay_at_step_start=True)
+
+
+@pytest.mark.parametrize("int32", [False, True])
+def test_mixed_steps_relay_at_step_start(int32):
+    """test_dsv41_relay_pad_c4's MIXED script (both halves, verify-only,
+    prompt-only and idle ranks), relay pad on in both arms, RELAY_AT_STEP_START
+    off vs on, EAGER_INT32_INPUTS off and on: tokens, inputs, draft KV, the
+    Engram history and relay buffers (held relay applied) identical after every
+    step and after the final landing. A MIXED step's held verify relay lands
+    before its prompt half (block_spec_worker.extend); decode steps keep it."""
+    off, on = _mixed_pair(int32)
+    assert off.world.log == on.world.log
+    n_mixed = sum(1 for label, _ in RP._mixed_script() if label in RP.MIXED_KINDS)
+    assert off.world.worker._mixed_steps == on.world.worker._mixed_steps == n_mixed
+    assert len(off.snaps) == len(on.snaps) > 60
+    for step, (a, b) in enumerate(zip(off.snaps, on.snaps)):
+        for x, y in zip(a, b):
+            assert x.dtype == y.dtype and torch.equal(x, y), step
+    for x, y in zip(off.final, on.final):
+        assert torch.equal(x, y)
+    # Steady decode steps still merge the held relay into the step-start op.
+    on_steps = _steps(on.census)
+    merged = [s for s, ev in on_steps.items() if any(e[2] == MERGED for e in ev)]
+    assert len(merged) > 30, len(merged)
+
+
+@pytest.mark.parametrize("int32", [False, True])
+def test_mixed_steps_no_serving_specialization_unwarmed(int32):
+    """The MIXED script, RELAY_AT_STEP_START on, int32 off / on: every merged-op
+    and relay-family key served (MIXED steps' halves included) was built by the
+    warmup."""
+    _, on = _mixed_pair(int32)
+    for name in (MERGED, *RP.RELAY_FAMILY):
+        keys = {
+            key
+            for step, phase, kind, n, key, site in on.census.events
+            if kind == "compiled"
+            and n == name
+            and step is not None
+            and phase != "warmup"
+        }
+        if name == MERGED:
+            assert keys, name
+        assert not keys - on.census.warm.get(name, set()), (name, int32)
+
+
 # --- the TP8 layout (layout 2 with the Engram device history) ---------------------------
 
 
@@ -788,6 +844,7 @@ def test_the_marked_publish_and_stash_keep_it_held():
                 dsa_topk_indices=None,
             ),
         )
+        assert not fm._written_seq_lens_set and not fm._written_bonus_set
 
     with patch.object(
         relay_pad.PaddedSpecFutureMap, "_maybe_init_forward_bufs", lambda *a: None

@@ -65,7 +65,6 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
-from sglang_tpu.fused_eager import fused_eager_ops, submit, submit_pending
 from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
 
 logger = logging.getLogger(__name__)
@@ -530,7 +529,13 @@ def _deployment_refusals(
         ),
         (parallel.pp_size != 1, "pipeline parallelism is on"),
         (parallel.attn_cp_size != 1, "context parallelism is on"),
-        (get_schedule().enable_mixed_chunk, "mixed chunk (MIXED forwards) is on"),
+        (
+            # SGLANG_TPU_DSV41_RELAY_PAD_MIXED: the relay pad (not the launch-prep
+            # flags) serves MIXED forwards (relay_pad module doc).
+            get_schedule().enable_mixed_chunk
+            and not (relay and tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD_MIXED.get()),
+            "mixed chunk (MIXED forwards) is on",
+        ),
     ]
     return [reason for failed, reason in reasons if failed]
 
@@ -981,7 +986,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         ids = forward_batch.input_ids
         with torch.no_grad():
             # The gather stays a program of its own: only the integer clamp fuses.
-            fuse = _fuses_id_clamp(forward_batch)
             with fused_eager_ops(fuse) as fused:
                 safe_ids = torch.where(
                     (ids < 0) | (ids >= engram_host._MM_PAD_SHIFT_VALUE),
@@ -1547,7 +1551,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.get():
                     _log_guard_inert(self.name)
                 call_head(*args, **kwargs)
-                return call_tail(*args, **kwargs)
             staging, index = staged
             # The cut layer's ids (device-hashed, queued before this call) go to
             # the host now, so the gather overlaps the head program.
@@ -1562,7 +1565,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                     ids,
                     padded,
                     call_head,
-                    call_tail,
                     self.name,
                     args,
                     kwargs,
@@ -1580,7 +1582,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 )  # the tail has not read the rows yet
                 raise
             try:
-                out = _with_cut_rows(index, rows, call_tail, *args, **kwargs)
                 event = staging.make_consumer_event()
                 ticket.record_consumer(event if event is not None else out)
             except BaseException:
@@ -1597,7 +1598,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             if staged is None:
                 # Both submitted now, against this call's metadata; executed in order.
                 head = warm_head(*args, **kwargs)
-                tail = warm_tail(*args, **kwargs)
                 return PendingCall(lambda: (head.wait(), tail.wait())[1])
             staging, index = staged
             # As the first call() does: the guard's null rows, deadline worker and
@@ -1618,7 +1618,6 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 _release_keeping_error(ticket.abort)
                 raise
             try:
-                tail = _with_engram(carried, index, rows, warm_tail, *args, **kwargs)
                 event = staging.make_consumer_event()
                 ticket.record_consumer(event if event is not None else rows)
             except BaseException:

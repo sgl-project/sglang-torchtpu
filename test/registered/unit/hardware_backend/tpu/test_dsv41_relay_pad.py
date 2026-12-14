@@ -286,7 +286,7 @@ def test_bucket_scatter_keeps_every_request_row_and_publish_stash_skip_it(k):
         # The zero row stays 0; padded values only reached the scratch rows.
         assert int(getattr(padded, name)[padded.zero_row]) == 0
         assert int((getattr(padded, name)[:POOL] == SENTINEL).sum()) == 0
-    assert padded._written_seq_lens is None and padded._written_bonus is None
+    assert not padded._written_seq_lens_set and not padded._written_bonus_set
 
 
 @pytest.mark.parametrize("k", [1, 3, BUCKET - 1])
@@ -346,6 +346,7 @@ def test_skip_matches_only_the_marked_tensors_once():
     assert calls == [("index_copy", 2, 2), ("index_copy", 3, 3)]
     # A later step's mark replaces the stale one; the old tensor relays live again.
     _, _, extend_seq, extend_bonus = _decode_step(3)
+    padded.begin_step()
     padded.mark_written(live_seq_lens=extend_seq, live_bonus=extend_bonus)
     with _index_ops() as calls:
         padded.publish(live3, decode_seq)
@@ -1216,3 +1217,67 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+
+def test_mixed_step_keeps_both_halves_pending():
+    """SGLANG_TPU_DSV41_RELAY_PAD_MIXED: a MIXED step marks its verify half and
+    its prompt half; both publishes / stashes skip their store (each consumed
+    once), and the next step's first mark drops any left over."""
+    padded = _padded_map()
+    live3 = _live(3)
+    _, _, v_seq, v_bonus = _decode_step(3)
+    _, _, p_seq, p_bonus = _decode_step(3)
+    padded.begin_step()
+    padded.mark_written(live_seq_lens=v_seq, live_bonus=v_bonus)  # verify half
+    padded.mark_written(live_seq_lens=p_seq, live_bonus=p_bonus)  # prompt half
+    with _index_ops() as calls:
+        padded.publish(live3, v_seq)
+        padded.stash(live3, RelayPayload(bonus_tokens=v_bonus))
+        padded.publish(live3, p_seq)
+        padded.stash(live3, RelayPayload(bonus_tokens=p_bonus))
+    assert calls == []  # all four stores skipped
+    with _index_ops() as calls:
+        padded.publish(live3, p_seq)  # consumed: relays live
+    assert calls == [("index_copy", 3, 3)]
+    # A leftover mark does not survive into the next step.
+    padded.mark_written(live_seq_lens=v_seq, live_bonus=v_bonus)
+    padded.begin_step()
+    _, _, n_seq, n_bonus = _decode_step(3)
+    padded.mark_written(live_seq_lens=n_seq, live_bonus=n_bonus)
+    with _index_ops() as calls:
+        padded.publish(live3, v_seq)
+    assert calls == [("index_copy", 3, 3)]
+    assert len(padded._written_seq_lens_set) == 1
+
+
+@pytest.mark.parametrize(
+    "mixed,relay,raises",
+    [(True, False, True), (True, True, False), (False, False, False)],
+)
+def test_relay_pad_mixed_refuses_without_the_relay_pad(mixed, relay, raises):
+    with tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD_MIXED.override(mixed):
+        if raises:
+            with pytest.raises(ValueError, match="needs SGLANG_TPU_DSV41_RELAY_PAD"):
+                relay_pad.check_mixed_flag(relay)
+        else:
+            relay_pad.check_mixed_flag(relay)
+
+
+def test_begin_step_drops_stale_marks_even_without_a_new_mark():
+    """A mark left over from step K never skips a store in step K + 1, even when
+    step K + 1 marks nothing (an eager fallback step): begin_step drops it."""
+    padded = _padded_map()
+    live3 = _live(3)
+    _, _, seq, bonus = _decode_step(3)
+    padded.begin_step()
+    padded.mark_written(live_seq_lens=seq, live_bonus=bonus)  # never consumed
+    padded.begin_step()  # step K + 1: no mark
+    with _index_ops() as calls:
+        padded.publish(live3, seq)
+    assert calls == [("index_copy", 3, 3)]
+    assert not padded._written_seq_lens_set and not padded._written_bonus_set
+
+
+def test_module_begin_step_is_a_noop_without_a_served_map():
+    relay_pad._reset_for_tests()
+    relay_pad.begin_step()  # no padded map yet (e.g. before the scheduler built it)

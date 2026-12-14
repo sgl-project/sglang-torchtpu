@@ -571,6 +571,12 @@ class TpuEnvs:
     # on the TP8 layout with the Engram device history (SGLANG_TPU_DSV41_ENGRAM_HBM
     # and SGLANG_TPU_DSV41_ENGRAM_HBM_DEVICE_HISTORY); refused elsewhere.
     SGLANG_TPU_DSV41_RELAY_PAD = EnvBool(False)
+    # With RELAY_PAD: the relay pad also serves a mixed prefill + verify server
+    # (enable_mixed_chunk + spec + DP attention). A MIXED step relays its verify
+    # half as a decode step and its prompt half as a plain extend (disjoint request
+    # rows); a held relay (RELAY_AT_STEP_START) lands before the prompt half reads
+    # the Engram history. Off: mixed chunk keeps refusing the relay pad.
+    SGLANG_TPU_DSV41_RELAY_PAD_MIXED = EnvBool(False)
     # TpuSpecWorker without the relay pad: a busy decode (or mixed verify) step
     # hands the FutureMap's publish / stash its [bs] new seq lens and bonus tokens
     # as fresh outputs of the live result rows op (live_relay_rows, the same one

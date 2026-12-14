@@ -98,11 +98,32 @@ def served_map() -> PaddedSpecFutureMap:
     return future_map
 
 
+def begin_step() -> None:
+    """A worker step starts (PaddedSpecFutureMap.begin_step); a no-op until the
+    scheduler's padded map exists."""
+    future_map = _served() if _served is not None else None
+    if future_map is not None:
+        future_map.begin_step()
+
+
 def land_held() -> None:
     """RELAY_AT_STEP_START: run the served map's held relay now, if any."""
     future_map = _served() if _served is not None else None
     if future_map is not None:
         future_map.land_held()
+
+
+def check_mixed_flag(relay_pad_on: bool) -> None:
+    """SGLANG_TPU_DSV41_RELAY_PAD_MIXED is a refinement of the relay pad: set
+    alone it would be silently ignored (a run believed to relay MIXED steps
+    through the pad would serve the eager FutureMap path), so it refuses."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD_MIXED.get() and not relay_pad_on:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_RELAY_PAD_MIXED needs SGLANG_TPU_DSV41_RELAY_PAD. "
+            "Set both, or unset it."
+        )
 
 
 def _reset_for_tests() -> None:
@@ -186,8 +207,16 @@ class PaddedSpecFutureMap(FutureMap):
         self.new_seq_lens_buf = torch.zeros((rows,), dtype=self.int_dtype).to(device)
         # Live tensors whose rows the worker already scattered (strong refs, so an
         # id is never recycled while held); publish / stash skip them once.
-        self._written_seq_lens: torch.Tensor | None = None
-        self._written_bonus: torch.Tensor | None = None
+        # The live tensors the worker's relay already wrote this step, which the
+        # scheduler's publish / stash will pass (mark_written): matched by identity
+        # and consumed once. One step's marks only: the first mark of a later step
+        # (begin_step) drops the earlier ones, whose stores then relay live, as a
+        # single slot did. A MIXED step marks both its halves (verify, prompt;
+        # SGLANG_TPU_DSV41_RELAY_PAD_MIXED), so a step keeps up to two.
+        self._written_seq_lens_set: list[torch.Tensor] = []
+        self._written_bonus_set: list[torch.Tensor] = []
+        self._step_id = 0
+        self._mark_step_id = -1
         if serve:
             global _served
             _served = weakref.ref(self)
@@ -353,7 +382,7 @@ class PaddedSpecFutureMap(FutureMap):
             self._keep_held = prior
 
     def publish(self, future_indices, new_seq_lens, confidence=None) -> None:
-        if self._held is None or new_seq_lens is not self._written_seq_lens:
+        if self._held is None or not _pending(self._written_seq_lens_set, new_seq_lens):
             return super().publish(future_indices, new_seq_lens, confidence)
         # Publishing the rows the held relay writes skips its store (_store):
         # nothing reads the buffers, so the relay stays held.
@@ -363,7 +392,9 @@ class PaddedSpecFutureMap(FutureMap):
     def stash(self, future_indices, payload) -> None:
         if (
             self._held is None
-            or getattr(payload, "bonus_tokens", None) is not self._written_bonus
+            or not _pending(
+                self._written_bonus_set, getattr(payload, "bonus_tokens", None)
+            )
             or self.need_topk
         ):
             return super().stash(future_indices, payload)
@@ -386,18 +417,30 @@ class PaddedSpecFutureMap(FutureMap):
     ) -> None:
         """The scheduler will publish ``live_seq_lens`` / stash ``live_bonus``
         (these very tensors), whose rows scatter_bucket / decode_step wrote."""
-        self._written_seq_lens = live_seq_lens
-        self._written_bonus = live_bonus
+        if self._mark_step_id != self._step_id:
+            # The first mark of this step: earlier steps' marks relay live.
+            self._written_seq_lens_set.clear()
+            self._written_bonus_set.clear()
+            self._mark_step_id = self._step_id
+        _push_pending(self._written_seq_lens_set, live_seq_lens)
+        _push_pending(self._written_bonus_set, live_bonus)
+
+    def begin_step(self) -> None:
+        """A worker step starts: the earlier steps' marks are dropped here, not
+        lazily at this step's first mark, so a step that marks nothing (an eager
+        fallback) cannot skip a store on a stale mark. Safe: the scheduler's
+        publish / stash of the previous step all run before this step's forward."""
+        self._step_id += 1
+        self._written_seq_lens_set.clear()
+        self._written_bonus_set.clear()
 
     def _store(
         self, buf: torch.Tensor, indices: torch.Tensor, values: torch.Tensor
     ) -> None:
         seq_buf, tok_buf = self._seq_buf, self._tok_buf
-        if buf is seq_buf and values is self._written_seq_lens:
-            self._written_seq_lens = None
+        if buf is seq_buf and _consume_pending(self._written_seq_lens_set, values):
             return
-        if buf is tok_buf and values is self._written_bonus:
-            self._written_bonus = None
+        if buf is tok_buf and _consume_pending(self._written_bonus_set, values):
             return
         if self._held is not None and (buf is seq_buf or buf is tok_buf):
             # A real store into a relay buffer: the held relay lands first (its
@@ -439,6 +482,29 @@ class PaddedSpecFutureMap(FutureMap):
             batch.spec_info.bonus_tokens = None
             return
         super()._resolve_spec_extras(batch)
+
+
+# Pending written tensors per buffer: at most this many references are kept
+# (identity-matched, oldest dropped: a dropped one only makes its store real).
+_PENDING_CAP = 4
+
+
+def _pending(pending: list, value) -> bool:
+    return value is not None and any(t is value for t in pending)
+
+
+def _push_pending(pending: list, value: torch.Tensor) -> None:
+    pending.append(value)
+    if len(pending) > _PENDING_CAP:
+        del pending[0]
+
+
+def _consume_pending(pending: list, value) -> bool:
+    for i, t in enumerate(pending):
+        if t is value:
+            del pending[i]
+            return True
+    return False
 
 
 def _scatter(

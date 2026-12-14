@@ -460,6 +460,7 @@ class TpuSpecWorker(BaseSpecWorker):
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
         self._relay_pad = tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get()
+        relay_pad.check_mixed_flag(self._relay_pad)
         self._fresh_relay_rows = (
             tpu_envs.SGLANG_TPU_SPEC_FRESH_RELAY_ROWS.get() and not self._relay_pad
         )

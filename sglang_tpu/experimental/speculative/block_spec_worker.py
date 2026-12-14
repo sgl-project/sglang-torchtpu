@@ -455,6 +455,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._step_start_ring = False
 
     def forward_batch_generation(self, batch: ScheduleBatch, *args, **kwargs):
+        if self._relay_pad:
+            # This step's relay marks supersede the earlier steps' (relay_pad).
+            relay_pad.begin_step()
         if getattr(self, "_relay_at_step_start", False) and not _busy_decode(batch):
             # Only a busy step's step-start op takes the held relay.
             relay_pad.land_held()
@@ -1326,6 +1329,100 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             forms,
         )
 
+    def _warmup_tail_writer(self) -> None:
+        """SGLANG_TPU_DSV41_WRITER_IN_TAIL: the target verify's tail+writer forms,
+        one per (variant, bucket) of the fused writer's warm set
+        (_fused_accept_warm_set): a TARGET_VERIFY warmup (the policy's _run_one,
+        as its precompile runs it) with a pending carry built from the fused
+        writer's own warm inputs (fused_accept_warm_args, the draft policy's
+        verify warm rows). Then the set is frozen (_tail_writer_warm): a form
+        outside it takes the separate writer instead of compiling while serving."""
+        from sglang_tpu.compilation.warmup_queue import current_warmup_queue
+        from sglang_tpu.models.deepseek_v41 import tail_writer
+
+        target_runner = self.target_worker.model_runner
+        if get_disagg().disaggregation_mode == "prefill" or not tail_writer.ready(
+            target_runner
+        ):
+            self._tail_writer_warm_set = frozenset()
+            logger.info("[dsv41] site=writer_in_tail warmed=0 (no tail+writer program)")
+            return
+        forms = self._fused_accept_warm_set()
+        policy = target_runner.compile_policy
+        draft_policy = self._block_draft_worker._compile_policy()
+        # The tail+writer program was built before the draft policy installed: what
+        # it baked of the draft must be what that policy registers now.
+        baked_extras, baked_pool = target_runner._tail_writer_draft_baked
+        missing = set(draft_policy.get_model_extra_tensor_attrs()) - baked_extras
+        if missing or draft_policy.get_direct_compile_kv_pool() is not baked_pool:
+            raise RuntimeError(
+                "WRITER_IN_TAIL: the tail+writer program's draft tensors differ from "
+                f"the draft policy's (extra attrs missing: {sorted(missing)}, pool "
+                f"same: {draft_policy.get_direct_compile_kv_pool() is baked_pool})"
+            )
+        vocab_size = target_runner.model_config.vocab_size
+        warmed = set()
+        with torch.no_grad(), _undeferred():
+            for variant, pbs in forms:
+                accept = fused_accept_warm_args(
+                    variant,
+                    pbs=pbs,
+                    width=self.num_verify_rows,
+                    vocab_size=vocab_size,
+                    device=self.device,
+                    forced_correct=self._simulated_correct.get((pbs, 0)),
+                    num_verify_drafts=self._all_drafts[pbs],
+                    top_k_width=self._top_k_ids_width(),
+                )
+                rows = draft_policy._verify_append_warm_rows(pbs)
+                # Serving's carry always has 2-D rows (VerifyRows.cache_locs).
+                assert rows["cache_loc_2d"] is not None, "warm rows lack 2-D cache locs"
+                carry = tail_writer.TailWriterCarry(
+                    variant=variant,
+                    accept_rest=tuple(accept[1:]),  # the verify output is the target
+                    positions=rows["positions"],
+                    cache_loc=rows["cache_loc"],
+                    cache_loc_2d=rows["cache_loc_2d"],
+                )
+                mode = (
+                    LogitsOutputMode.DISTRIBUTED_TOP_K
+                    if variant.endswith("_top_k")
+                    else LogitsOutputMode.FULL_VOCAB
+                )
+                tail_writer.set_pending(carry)
+                try:
+                    pending = policy._run_one(
+                        num_tokens=pbs * policy.draft_token_num,
+                        bs=pbs,
+                        mode=ForwardMode.TARGET_VERIFY,
+                        logits_output_mode=mode,
+                        capture_hidden_mode=CaptureHiddenMode.FULL,
+                        spec_info=policy.make_verify_spec_info(),
+                    )
+                    if pending is not None:
+                        # Joined with the global warmups (after the shared SPMD
+                        # compile), or at once without a warmup scope.
+                        queue = current_warmup_queue()
+                        if queue is None:
+                            pending.wait()
+                        else:
+                            queue.calls.append(pending)
+                finally:
+                    tail_writer.take_pending()
+                warmed.add((variant, pbs))
+                # The no-commit carry's all-padding live mask for this bucket, built
+                # here so no idle / non-committing step runs an eager op at serving
+                # time (a zeros_like would otherwise compile on idle DP ranks).
+                self._tail_writer_no_rows(
+                    torch.zeros((pbs,), dtype=torch.bool, device=self.device)
+                )
+        self._tail_writer_warm_set = frozenset(warmed)
+        logger.info(
+            "[dsv41] site=writer_in_tail warmed=%d forms=%s",
+            len(warmed),
+            sorted(warmed, key=lambda f: (f[1], f[0])),
+        )
+
     def _draft_swa_candidates(
         self, verify_input: TpuSpecVerifyInput
     ) -> torch.Tensor | None:
@@ -1349,7 +1446,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def extend(
         self, batch: ScheduleBatch, *, pp_proxy_tensors: PPProxyTensors | None
     ) -> GenerationBatchResult:
-        with self.target_draws():
+        if getattr(self, "_relay_at_step_start", False):
+            # A MIXED step's prompt half (SGLANG_TPU_DSV41_RELAY_PAD_MIXED): its
+            # verify half may have held its relay (the Engram commit and both
+            # scatters), and this extend reads the history and stores the relay
+            # buffers, so it lands first. A plain extend holds nothing here
+            # (forward_batch_generation landed any): a no-op.
+            relay_pad.land_held()
+        # SGLANG_TPU_DSV41_SHARED_EXTEND_POSITIONS:
+        # the target forward (only) offers its positions to the draft-KV write.
+        # SGLANG_TPU_DSV41_MID_PROMPT_SAMPLE_SKIP: a mid-prompt chunk's sample.
+        with (
+            self.target_draws(),
+            extend_host_cuts.mid_prompt_extend(batch),
+            extend_host_cuts.extend_positions_window(),
+        ):
             result = self.target_worker.forward_batch_generation(
                 batch,
                 capture_hidden_mode=CaptureHiddenMode.FULL,
@@ -1385,7 +1496,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if target_hidden is None:
             raise RuntimeError("Block-draft extend requires target hidden capture.")
         assert logits_output.hidden_states_token_indices is None
-        kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden)
+        # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: a folded replay extend's row
+        # index (hooks.drop_tpu_dsv41_folded_rows), forwarded only when set.
+        row_index = getattr(logits_output, "hidden_states_row_index", None)
+        extra = {} if row_index is None else {"row_index": row_index}
         logits_output.hidden_states = None
         if not batch.reqs:
             return self._idle_extend_result(result)
