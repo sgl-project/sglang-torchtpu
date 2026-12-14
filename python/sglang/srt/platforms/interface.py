@@ -614,6 +614,20 @@ class SRTPlatform(DeviceMixin):
         """
         return None
 
+    def get_w8a8_block_fp8_linear_fn(
+        self, *, weight_block_size: Optional[list[int]], act_scale_ue8m0: bool
+    ) -> Optional[Callable[..., torch.Tensor]]:
+        """Return this platform's W8A8 block-FP8 dense linear, or None to keep
+        the built-in choice.
+
+        Asked by ``dispatch_w8a8_block_fp8_linear`` once per quantization
+        method, before ``--fp8-gemm-backend`` is read. The function takes the
+        built-in kernels' arguments ``(input, weight, block_size, weight_scale,
+        input_scale=None, bias=None)``. ``weight_block_size`` is None when the
+        caller does not know the layout yet.
+        """
+        return None
+
     # ------------------------------------------------------------------
     # Speculative decoding support (safe conservative defaults)
     # ------------------------------------------------------------------
