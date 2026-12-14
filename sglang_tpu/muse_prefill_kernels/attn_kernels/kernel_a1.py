@@ -3559,6 +3559,7 @@ def pallas_a1_chunk_1way(
                             h_sub == 288
                             or (h_sub >= 352 and h_sub % 64 == 32)
                             or (h_sub >= 1216 and h_sub % 256 == 192)
+                            or (h_sub >= 1600 and h_sub % 256 == 64)
                         )
                         and tm_eff < 192
                     )
@@ -3586,7 +3587,11 @@ def pallas_a1_chunk_1way(
             (
                 _pad32_chunk(h_sub, (128,))
                 if h_sub % 64 == 32
-                else (896 if h_sub == 832 else ((h_sub + 255) // 256) * 256)
+                else (
+                    896
+                    if h_sub == 832
+                    else (1664 if h_sub == 1600 else ((h_sub + 255) // 256) * 256)
+                )
             )
             if ag_spec is not None
             else (
@@ -6619,7 +6624,7 @@ def pallas_a1_chunk_1way_zc(
                 if t_cand == 768 and tp_deg == 16 and h_q_local <= 8:
                     sm_cand = 256
                 else:
-                    sm_cand = t_cand if t_cand <= 192 else _zc_sm_map.get(t_cand, 128)
+                    sm_cand = t_cand if t_cand <= 224 else _zc_sm_map.get(t_cand, 128)
                 num_blk_x = tp_deg * (h_sub // t_cand)
                 est_zc_bytes = (
                     k_dim * n_dim * w_elem_b
@@ -6711,12 +6716,17 @@ def pallas_a1_chunk_1way_zc(
         and tm >= 128
         and k_dim <= 8192
         and n_dim <= 2560
-        and h_sub >= 1088
-        and h_sub % 128 == 64
-        and tm_eff < 192
+        and (
+            (h_sub >= 544 and h_sub % 64 == 32 and tm_eff < 128)
+            or (h_sub >= 1088 and h_sub % 128 == 64 and tm_eff < 192)
+        )
     ):
         _c1wzc_divs = (1024, 896, 768, 640, 576, 512, 448, 384, 320, 256)
-        c_pad = _next_chunk_pad(h_sub, _c1wzc_divs)
+        c_pad = (
+            _pad32_chunk(h_sub, (128, 192))
+            if h_sub % 64 == 32
+            else _next_chunk_pad(h_sub, _c1wzc_divs)
+        )
         pad_rows = c_pad - h_sub
         ag_pad = jnp.pad(
             ag_2d.reshape(tp_deg, h_sub, k_dim), ((0, 0), (0, pad_rows), (0, 0))
