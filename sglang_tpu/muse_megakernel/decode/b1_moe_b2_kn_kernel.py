@@ -298,6 +298,8 @@ def _kn_chip_sharded_impl(
     alias_b3_s1_tp16_b128: bool = False,
     tp2_wo_fp8_a2a: bool = False,
     compact_imem: bool = False,
+    b2_compact_imem: bool | None = None,
+    b2_qkv_gate_compact_imem: bool | None = None,
     pg_ful_in_hbm: bool = False,
     pg_swa_in_hbm: bool = False,
     pg_swa_stride: int = 0,
@@ -365,9 +367,21 @@ def _kn_chip_sharded_impl(
     b1_supports_1shot_nobar = (
         "allow_wors_1shot_nobar" in inspect.signature(b1_core_fn).parameters
     )
+    _eff_b2_cim = compact_imem if b2_compact_imem is None else bool(b2_compact_imem)
+    _b2_qg_kw = (
+        {"qkv_gate_compact_imem": b2_qkv_gate_compact_imem}
+        if (
+            b2_qkv_gate_compact_imem is not None
+            and ("qkv_gate_compact_imem" in inspect.signature(b2_core_fn).parameters)
+        )
+        else {}
+    )
     b2_compact_kw = (
-        {"compact_imem": True}
-        if (compact_imem and ("compact_imem" in inspect.signature(b2_core_fn).parameters))
+        {"compact_imem": _eff_b2_cim, **_b2_qg_kw}
+        if (
+            (_eff_b2_cim or (b2_compact_imem is not None) or _b2_qg_kw)
+            and ("compact_imem" in inspect.signature(b2_core_fn).parameters)
+        )
         else {}
     )
     b2_lhs_fp8_kw = (
@@ -2768,7 +2782,7 @@ def _kn_chip_sharded_impl(
                                 defer_stream_store_wait=True,
                                 during_in_ici_fn=(_start_bkv_y1 if use_bkv_ici_swa else None),
                                 during_in_ici_early=(
-                                    use_bkv_ici_swa and world_size == 16 and r_pair >= 16 and rows < 256
+                                    use_bkv_ici_swa and world_size == 16 and r_pair >= 16 and (rows < 256 or rows == 384)
                                 ),
                                 **(
                                     {"next_in_fp8_act_scale": next_in_fp8_act_scale}
@@ -5885,6 +5899,38 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             )
         )
     )
+    _tp16_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and is_w4a8_cim
+        and (world_size == 16)
+        and (
+            (
+                (rows == 384)
+                and (_max_pps_cim <= 24)
+                and (plan_ful["cfg"].chunk_sz <= 8192)
+                and (not final_norm_only_last)
+            )
+            or (rows == 512)
+        )
+        and (not split_b2_rpad_swa)
+        and (not split_b2_rpad_ful)
+        and (not any_quest)
+        and (_max_pps_cim < 100)
+        and (num_rep <= (4 if rows == 512 else 8))
+    )
+    b2_compact_imem_kn = False if _tp16_b2_nocim else compact_imem_kn
+    b2_qg_cim_kn = (
+        False
+        if (
+            _tp16_b2_nocim
+            and (rows == 512)
+            and (_max_pps_cim <= 24)
+            and (plan_ful["cfg"].chunk_sz <= 8192)
+            and (not final_norm_only_last)
+        )
+        else None
+    )
     kernel_fn = functools.partial(
         _b1_moe_b2_rpad_kn_chip_sharded_kernel,
         k_layers=k_layers,
@@ -5983,6 +6029,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         alias_b3_s1_tp16_b128=alias_b3_s1_tp16_b128,
         tp2_wo_fp8_a2a=eff_tp2_wo_fp8_a2a,
         compact_imem=compact_imem_kn,
+        b2_compact_imem=b2_compact_imem_kn,
+        b2_qkv_gate_compact_imem=b2_qg_cim_kn,
         pg_ful_in_hbm=pg_ful_in_hbm,
         pg_swa_in_hbm=pg_swa_in_hbm,
         pg_swa_input_hbm=pg_swa_input_hbm,
