@@ -29,7 +29,11 @@ from sglang.multimodal_gen.runtime.managers import gpu_worker
 from sglang.multimodal_gen.runtime.managers.forward_context import (
     set_forward_context,
 )
-from sglang.multimodal_gen.runtime.models.dits import wanvideo, zimage
+from sglang.multimodal_gen.runtime.models.dits import (
+    minimax_h3,
+    wanvideo,
+    zimage,
+)
 from sglang.multimodal_gen.runtime.models.dits.base import BaseDiT
 from sglang.multimodal_gen.runtime.pipelines_core.schedule_batch import (
     OutputBatch,
@@ -142,6 +146,37 @@ class TestFusionBarrier(unittest.TestCase):
         self.assertEqual(calls, ["fc_in", "act", "barrier", "fc_out"])
         # A compiler drops a barrier whose result is unused.
         self.assertIs(fc_out_inputs[0], barrier_out)
+
+    def test_minimax_h3_mlp_runs_the_barrier_between_silu_mul_and_fc2(self):
+        calls = []
+        fc2_inputs = []
+        barrier_out = torch.full((2, 4), 7.0)
+
+        def step(name, value):
+            calls.append(name)
+            return value
+
+        mlp = object.__new__(minimax_h3.MiniMaxH3MLP)
+        nn.Module.__init__(mlp)
+        mlp.fc1 = lambda x: (step("fc1", x), None)
+        mlp.fc2 = lambda x: (fc2_inputs.append(x), (step("fc2", x), None))[1]
+        mlp.reuse_fc1_activation = False
+
+        with (
+            patch.object(
+                minimax_h3,
+                "_silu_mul",
+                side_effect=lambda x, reuse_input: step("silu_mul", x),
+            ),
+            patch.object(
+                minimax_h3.current_platform,
+                "fusion_barrier",
+                side_effect=lambda x: (step("barrier", x), barrier_out)[1],
+            ),
+        ):
+            mlp.forward(torch.ones(2, 8))
+        self.assertEqual(calls, ["fc1", "silu_mul", "barrier", "fc2"])
+        self.assertIs(fc2_inputs[0], barrier_out)
 
 
 class _Stop(Exception):
