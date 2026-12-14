@@ -2891,11 +2891,11 @@ def pallas_a1_chunk_1way(
         w_elem_b = jax.dtypes.itemsize_bits(wqkvg_fp8.dtype) // 8
         w_bytes = k_dim * n_dim * w_elem_b
         vmem_cap_bytes = int((vmem_limit_mb - 1.5) * (1 << 20))
-        if h_kv_local in (1, 2) and x_elem_b == 1 and k_dim <= 8192 and not q_gate_only and tm >= 160 and (
+        if h_kv_local in (1, 2) and x_elem_b == 1 and k_dim <= 8192 and not q_gate_only and tm >= 128 and (
             h_sub in (160, 224, 288, 352, 416, 448, 480, 576, 672, 704, 800, 832, 864, 960, 1056, 1120, 1152, 1248, 1408, 1440, 1568, 1600, 1664, 1760, 1920, 2016, 2080, 2240, 2304, 2400, 2464, 2592, 2720, 2880, 2912, 2976, 3040, 3136, 3168, 3200, 3360, 3456, 3680, 3744, 3808, 3872, 4000, 4256, 4320, 4480, 4576, 4640, 4704, 4800, 4896, 4928, 4960, 5152, 5280, 5408, 5472, 5600, 5760, 5824, 5920, 5984, 6048, 6240, 6336, 6496, 6560, 6624, 6688, 6720, 6880, 6912, 6944, 7072, 7200, 7392, 7488, 7520, 7616, 7744, 7776, 7840, 7904, 8064, 8096, 8160, 8288, 8352, 8480, 8512, 8640, 8736, 8800, 8928, 9120, 9152, 9184, 9440, 9504, 9568, 9600, 9632, 9760, 10080, 10208, 10304, 10400, 10528, 10656, 10720, 10816, 10912, 10976, 11040, 11232, 11360, 11424, 11616, 11680, 11808, 11872, 11968, 12000, 12064, 12320, 12384, 12640, 12768, 12896, 12960, 12992, 13024, 13216, 13280, 13376, 13536, 13600, 13664, 13728, 13888, 13920, 14112, 14144, 14240, 14400, 14432, 14560, 14688, 14880, 15008, 15136, 15200, 15264, 15392, 15456, 15488, 15520, 15808, 15840, 15904, 16160, 16192, 16224, 16352, 16416, 16480, 16544, 16576, 16704, 16800, 16992, 17056, 17120, 17248, 17280, 17440, 17568, 17696, 17760, 17888, 17952, 18080, 18144, 18240, 18304, 18368, 18400, 18592, 18656, 18720, 19040, 19136, 19264, 19296, 19360, 19488, 19552, 19680, 19872, 19936, 20000, 20064, 20160, 20320, 20384, 20416, 20448, 20640, 20768, 20832, 20960, 21024, 21056, 21120, 21216, 21280, 21472, 21600, 21632, 21728, 21824, 21920, 21952, 22048, 22080, 22176, 22240, 22400, 22560, 22624, 22752, 22880, 23072, 23200, 23328, 23520, 23584, 23712, 23744, 23840, 23904, 23936, 23968, 24128, 24160, 24288, 24416, 24480, 24544, 24640, 24800, 24864, 24960, 24992, 25056, 25120, 25312, 25376, 25440, 25632, 25696, 25760, 25792, 25920, 26048, 26080, 26208, 26400, 26432, 26656, 26720, 26752, 26784, 27040, 27104, 27328, 27360, 27552, 27680, 27808, 27840, 27872, 27936, 28000, 28288, 28320, 28448, 28512, 28640, 28704, 28800, 28864, 28896, 28960, 29088, 29216, 29280, 29344, 29536, 29600, 29664, 29792, 29920, 30016, 30240, 30272, 30368, 30560, 30624, 30688, 30784, 30816, 30880, 31136, 31200, 31328, 31392, 31520, 31584, 31616, 31808, 31840, 31968, 32032, 32160, 32384, 32480, 32544, 32704, 32736, 32800, 32864, 32928, 33088, 33120, 33376, 33440, 33696, 33760, 33824, 34080, 34112, 34144, 34272, 34400, 34496, 34528, 34720, 34848, 35040, 35168, 35360, 35392, 35424, 35552, 35616, 35680, 35776, 36000, 36064, 36192, 36256, 36320, 36512, 36576, 36640, 36960, 37024, 37152, 37184, 37280, 37312, 37408, 37600, 37664, 37728, 37856, 37920, 38240, 38272, 38304, 38368, 38560, 38688, 38752, 38880, 39072, 39104, 39200, 39456, 39520, 39648, 39776, 39840, 39872, 40032, 40096, 40160, 40352, 40480, 40544, 40608, 40768, 40800, 40832, 40992, 41120, 41184, 41440, 41536, 41760, 41888, 42016, 42080, 42336, 42400, 42592, 42720, 42784, 42848, 42912, 42944, 43040, 43232, 43296, 43360, 43456, 43488, 43648, 43680, 44000, 44064, 44096, 44128, 44320, 44512, 44576, 44640, 44704, 44960, 45024, 45216, 45248, 45280, 45344, 45408, 45472, 45600, 45792, 45920)
         ):
             tm_cands = (1152, 1120, 1056, 960, 864, 832, 800, 704, 672, 640, 576, 480, 448, 416, 352, 320, 288, 256, 224, 192, 160, 128, 64, 32)
-        elif h_kv_local == 1 and x_elem_b == 1 and k_dim <= 8192 and not q_gate_only and tm >= 160 and h_sub in (544, 608, 736, 928, 992, 1088, 1632, 1824):
+        elif h_kv_local == 1 and x_elem_b == 1 and k_dim <= 8192 and not q_gate_only and tm >= 128 and h_sub in (544, 608, 736, 928, 992, 1088, 1632, 1824):
             tm_cands = (1088, 992, 928, 736, 608, 544, 256, 128, 64, 32)
         elif (
             h_kv_local == 1
@@ -2986,18 +2986,32 @@ def pallas_a1_chunk_1way(
             )
         if (
             _allow_pad
-            and not q_gate_only
             and x_elem_b == 1
             and k_dim <= 8192
-            and tm >= 160
-            and h_sub >= 1088
-            and h_sub % 128 == 64
-            and tm_eff < 192
+            and tm >= 128
+            and (
+                (
+                    q_gate_only
+                    and (
+                        h_sub in (288, 448, 704)
+                        or (h_sub >= 1088 and h_sub % 128 == 64 and tm_eff < 192)
+                    )
+                )
+                or (
+                    not q_gate_only
+                    and tm_eff < 192
+                    and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+                )
+            )
         ):
             _c1w_divs = (2048, 1536, 1280, 1024, 960, 896, 768, 640, 576, 512, 448, 384, 320, 256)
-            c_pad = _next_chunk_pad(h_sub, _c1w_divs)
+            c_pad = (
+                384
+                if h_sub in (288, 352)
+                else _next_chunk_pad(h_sub, _c1w_divs)
+            )
             pad_rows = c_pad - h_sub
-            q_p, g_p, kv_p = pallas_a1_chunk_1way(
+            res_p = pallas_a1_chunk_1way(
                 jnp.pad(x_chunk_3d, ((0, 0), (0, pad_rows), (0, 0))),
                 wqkvg_fp8,
                 wqkvg_scale_2d,
@@ -3011,18 +3025,18 @@ def pallas_a1_chunk_1way(
                 rpa_layout=rpa_layout,
                 mode="all",
                 tp_axis=tp_axis,
-                q_gate_only=False,
+                q_gate_only=q_gate_only,
                 k_scale=k_scale,
                 v_scale=v_scale,
                 fold_q_scale=fold_q_scale,
                 rope_mode=rope_mode,
-                tm=tm,
+                tm=max(tm, 256),
                 vmem_limit_mb=vmem_limit_mb,
                 next_ag_in=None,
                 collective_id=collective_id,
                 _allow_pad=False,
             )
-            return (q_p[:, :h_sub], g_p[:, :h_sub], kv_p[:, :h_sub])
+            return tuple(arr[:, :h_sub] for arr in res_p)
         num_m = h_sub // tm_eff
         est_mb = math.ceil(est_chosen / (1 << 20))
         if vmem_limit_mb >= 62:
@@ -3467,6 +3481,56 @@ def pallas_a1_chunk_1way(
                 or (not has_packed_f8_sc and tp_deg == 8 and mode == "all" and outs is not None and h_sub == 512 and row_off == 512 and ag_spec is None)
             )
         )
+    if (
+        _allow_pad
+        and outs is None
+        and mode == "all"
+        and row_off == 0
+        and h_sub == t_shard
+        and not q_gate_only
+        and x_elem_b == 1
+        and k_dim <= 8192
+        and eff_sub_n == 0
+        and tm >= 128
+        and (has_packed_f8_sc or ag_spec is not None)
+        and tm_eff < 192
+        and h_sub % 192 != 0
+        and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
+    ):
+        c_pad = (
+            ((h_sub + 255) // 256) * 256
+            if ag_spec is not None
+            else _next_chunk_pad(h_sub, (512, 384, 320, 256))
+        )
+        pad_rows = c_pad - h_sub
+        res_p = pallas_a1_chunk_1way(
+            jnp.pad(x_chunk_3d, ((0, 0), (0, pad_rows), (0, 0))),
+            wqkvg_fp8,
+            wqkvg_scale_2d,
+            jnp.pad(cos_3d, ((0, 0), (0, c_pad - cos_3d.shape[1]), (0, 0))),
+            jnp.pad(sin_3d, ((0, 0), (0, c_pad - sin_3d.shape[1]), (0, 0))),
+            None,
+            t_shard=c_pad,
+            row_off=0,
+            h_q_local=h_q_local,
+            h_kv_local=h_kv_local,
+            rpa_layout=rpa_layout,
+            mode="all",
+            tp_axis=tp_axis,
+            q_gate_only=False,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            fold_q_scale=fold_q_scale,
+            rope_mode=rope_mode,
+            tm=max(tm, 256),
+            vmem_limit_mb=vmem_limit_mb,
+            next_ag_in=next_ag_in,
+            collective_id=collective_id,
+            _allow_pad=False,
+        )
+        if ag_spec is not None:
+            return (*tuple(arr[:, :h_sub] for arr in res_p[:-1]), res_p[-1])
+        return tuple(arr[:, :h_sub] for arr in res_p)
     num_m = h_sub // tm_eff
     n_ranks = 1 if mode == "local" else (tp_deg - 1 if mode == "remote" else tp_deg)
     total_steps = n_ranks * num_m
