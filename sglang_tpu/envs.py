@@ -668,6 +668,10 @@ class TpuEnvs:
     # indexer's fused sorted FP8 K write and (144 tokens, 24 requests) for the fused
     # CSA2 main-record resolution. Bitwise equal to the native paths there.
     SGLANG_TPU_DSV41_B24_FUSED_PATHS = EnvBool(False)
+    # DeepSeek-V4.1: also admit the c256 144-row (bs 24) decode bucket to the fused
+    # SWA sort + pack (decode_preparation.swa_pack), which otherwise runs the native
+    # prepare per layer. Bitwise equal to it (test_dsv41_swa_pack_144).
+    SGLANG_TPU_DSV41_SWA_PACK_144 = EnvBool(False)
     # DeepSeek-V4.1 fused qb_rope: also admit the 48-row decode bucket. NOT bitwise:
     # the unfused FP8 GEMM lowers differently at 48 rows, so query values move at
     # rounding level. With QB_ROPE_RESIDENT_HEAD the 48-row bucket takes the head op

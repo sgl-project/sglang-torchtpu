@@ -64,7 +64,7 @@ def write_swa_pages(
             "swa_pack",
             None if page_size == 64 else f"SWA page size {page_size}, kernel 64",
             tokens=records.shape[0],
-            buckets=prep.SWA_PACK_TOKENS,
+            buckets=prep.swa_pack_tokens(),
         ):
             prepared = prep.swa_pack(banks, records, values)
     sc_pack = prepared is None and plan is not None and _sc_pack(records.shape[0])
@@ -201,9 +201,6 @@ def _sc_pack(tokens: int) -> bool:
     rows only); logs once per rows."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    used = (
-        bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get()) and tokens <= SC_PACK_MAX_ROWS
-    )
     if (tokens, used) not in _SC_PACK_LOGGED:
         _SC_PACK_LOGGED.add((tokens, used))
         import logging
@@ -278,9 +275,6 @@ def _write_planned_sc(bank, bank_plan, wide, mesh, lanes, cores):
     owner = jax.new_ref(bank)
     # One writer block per subcore (grid 1), the only shape the SC pack serves
     # (<= SC_PACK_MAX_ROWS records); a multi-step pipeline keeps the unrolled body.
-    rolled = destinations.shape[0] == lanes * cores and _sc_pack_rolled(
-        destinations.shape[0]
-    )
 
     def kernel(dst_ref, mask_ref, low_ref, high_ref, wide_ref, owner_ref, *scratch):
         old_ref, low_buf, high_buf, sem = scratch

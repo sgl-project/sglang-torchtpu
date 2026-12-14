@@ -23,6 +23,8 @@ logger = logging.getLogger(__name__)
 # Measured buckets per region. A count above a region's largest bucket is a
 # prefill-sized call and falls back silently.
 SWA_PACK_TOKENS = frozenset({96, 192, 288})
+# The c256 bs-24 bucket, with SGLANG_TPU_DSV41_SWA_PACK_144 (bitwise).
+_SWA_PACK_144_TOKENS = frozenset({144})
 # (tokens, requests): both regions build token x request matrices.
 SWA_BATCHES = frozenset({(96, 16), (192, 32), (288, 32), (288, 48)})
 MAIN_RECORD_BATCHES = SWA_BATCHES
@@ -37,6 +39,16 @@ def main_record_batches() -> frozenset:
     if tpu_envs.SGLANG_TPU_DSV41_B24_FUSED_PATHS.get():
         return MAIN_RECORD_BATCHES | _B24_MAIN_RECORD_BATCHES
     return MAIN_RECORD_BATCHES
+
+
+def swa_pack_tokens() -> frozenset:
+    """SWA_PACK_TOKENS, plus 144 with SGLANG_TPU_DSV41_SWA_PACK_144. Every reader of
+    the swa_pack buckets asks here, so they agree on which counts take the pack."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_SWA_PACK_144.get():
+        return SWA_PACK_TOKENS | _SWA_PACK_144_TOKENS
+    return SWA_PACK_TOKENS
 
 
 # The main-record kernel's one-hot gather costs O(T * requests * columns);

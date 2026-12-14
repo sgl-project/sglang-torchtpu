@@ -101,7 +101,6 @@ def tpu_compute_base_logits(
                 "SGLANG_DSPARK_FP32_LM_HEAD needs the whole LM head; unset "
                 "SGLANG_TPU_ENABLE_DSV41_VOCAB_PARALLEL_HEAD"
             )
-        return vocab_parallel_logits(lm_head, x), x_post_hc
     weight = lm_head.weight
     # As core _logits_from_x_post_hc: SGLANG_DSPARK_FP32_LM_HEAD projects in fp32.
     if model._use_fp32_lm_head and weight.is_floating_point():
@@ -262,19 +261,25 @@ _DRAFT_KV_PLAN_LOGGED: set = set()
 def _draft_kv_swa_plan(records: torch.Tensor) -> bool:
     """SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN where it pays: with SWA_SC_PACK, for
     decode-sized publishes (<= paged_swa.SC_PACK_MAX_ROWS, outside the fused
-    swa_pack buckets). Flag off it reads nothing else."""
+    swa_pack buckets unless SGLANG_TPU_DSV41_SWA_SC_PACK_BUCKETS sends them to the
+    SC pack too). Flag off it reads nothing else."""
     from sglang_tpu.envs import envs as tpu_envs
 
     if not tpu_envs.SGLANG_TPU_DSV41_DRAFT_KV_SWA_PLAN.get():
         return False
     from sglang_tpu.models.deepseek_v41.kernels.decode_preparation import (
-        SWA_PACK_TOKENS,
+        sc_pack_takes_bucket,
+        swa_pack_tokens,
     )
     from sglang_tpu.models.deepseek_v41.kernels.paged_swa import SC_PACK_MAX_ROWS
 
     tokens = int(records.shape[0])
     sc_pack = bool(tpu_envs.SGLANG_TPU_DSV41_SWA_SC_PACK.get())
-    used = sc_pack and tokens <= SC_PACK_MAX_ROWS and tokens not in SWA_PACK_TOKENS
+    used = (
+        sc_pack
+        and tokens <= SC_PACK_MAX_ROWS
+        and (tokens not in swa_pack_tokens() or sc_pack_takes_bucket(tokens))
+    )
     # Logged where the direct tracer builds the program; skipped under Dynamo,
     # where a logger call would break the graph.
     is_dynamo_compiling = getattr(torch.compiler, "is_dynamo_compiling", None)
