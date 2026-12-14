@@ -265,8 +265,10 @@ def materialize_future_map(
         snapshot_recompilation_baseline,
     )
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.experimental.speculative import relay_pad
+    from sglang_tpu.experimental.speculative import int32_future_map, relay_pad
 
+    # Logs its outcome (relay_pad_on with the relay pad); never served with it.
+    int32_map = int32_future_map.serves()
     if tpu_envs.SGLANG_TPU_DSV41_RELAY_PAD.get():
         # The TpuSpecWorker checked the deployment and configured the relay at init.
         if not (is_experimental_spec(algorithm) and relay_pad.enabled()):
@@ -281,6 +283,20 @@ def materialize_future_map(
             needs_cpu_seq_lens=result.needs_cpu_seq_lens,
             needs_confidence_relay=result.needs_confidence_relay,
             scratch=relay_pad.scratch_rows(),
+        )
+    elif int32_map:
+        # SGLANG_TPU_DSV41_INT32_FUTURE_MAP (EAGER_INT32_INPUTS, relay pad off).
+        if not is_experimental_spec(algorithm):
+            raise ValueError(
+                "SGLANG_TPU_DSV41_INT32_FUTURE_MAP needs the TPU spec worker "
+                "(SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER) to serve this map"
+            )
+        result = int32_future_map.Int32SpecFutureMap(
+            result.device,
+            algorithm,
+            _req_to_token_pool(*args, **kwargs),
+            needs_cpu_seq_lens=result.needs_cpu_seq_lens,
+            needs_confidence_relay=result.needs_confidence_relay,
         )
 
     result.output_tokens_buf = _uploaded_zeros_like(result.output_tokens_buf)

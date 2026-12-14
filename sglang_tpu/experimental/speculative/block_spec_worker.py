@@ -24,6 +24,7 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_map
 
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
+from sglang.srt.environ import envs as core_envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
@@ -55,7 +56,6 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
-from sglang_tpu.experimental.speculative import relay_pad, spec_ops
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
     _warm_execute,
@@ -253,6 +253,44 @@ def _busy_decode(batch: ScheduleBatch) -> bool:
     )
 
 
+def _check_eager_int32_support(
+    spec_algorithm, *, relay_pad: bool, sampled_drafts: bool
+) -> None:
+    """Refuse SGLANG_TPU_DSV41_EAGER_INT32_INPUTS where the worker's int32 rows
+    would meet an int64 consumer."""
+    if not eager_int32():
+        return
+    if not spec_algorithm.is_dspark():
+        # Only DSpark's draft producers (greedy_markov_drafts) emit int32.
+        raise NotImplementedError(
+            "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS supports DSpark only, not "
+            f"{spec_algorithm}"
+        )
+    if not relay_pad:
+        if not int32_future_map.serves():
+            # The scheduler's FutureMap keeps int64 buffers: each decode's
+            # publish / stash would cast the int32 rows back, an eager launch.
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs SGLANG_TPU_DSV41_RELAY_PAD"
+            )
+        if get_schedule().disable_overlap_schedule:
+            # Without overlap the draft input carries its rows, not the map.
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_INT32_FUTURE_MAP needs overlap scheduling"
+            )
+        if core_envs.SGLANG_OPT_DSV41_DSPARK_POST_FOLD.get():
+            raise NotImplementedError(
+                "SGLANG_TPU_DSV41_INT32_FUTURE_MAP cannot adopt the int64 "
+                "static-verify relay (SGLANG_OPT_DSV41_DSPARK_POST_FOLD)"
+            )
+    if sampled_drafts:
+        # Only the greedy draft graph emits int32 drafts; the eager sampled
+        # chain keeps the sampler's int64.
+        raise NotImplementedError(
+            "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs greedy drafts (DP attention)"
+        )
+
+
 def _host_seq_lens(batch: ScheduleBatch) -> torch.Tensor | None:
     """The extend's seq lens on the host: the tensor itself, or its host mirror
     when it matches (shape, and sum when the batch records one); else None."""
@@ -369,24 +407,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 f"must equal gamma + 1 = {self.num_verify_rows}."
             )
         self._block_draft_worker = draft_worker
-        if eager_int32() and not self._spec_algorithm.is_dspark():
-            # Only DSpark's draft producers (greedy_markov_drafts) emit int32.
-            raise NotImplementedError(
-                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS supports DSpark only, not "
-                f"{self._spec_algorithm}"
-            )
-        if eager_int32() and not self._relay_pad:
-            # The scheduler's FutureMap keeps int64 buffers: each decode's
-            # publish / stash would cast the int32 rows back, an eager launch.
-            raise NotImplementedError(
-                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs SGLANG_TPU_DSV41_RELAY_PAD"
-            )
-        if eager_int32() and self._sampled_drafts:
-            # Only the greedy draft graph emits int32 drafts; the eager sampled
-            # chain keeps the sampler's int64.
-            raise NotImplementedError(
-                "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS needs greedy drafts (DP attention)"
-            )
+        _check_eager_int32_support(
+            self._spec_algorithm,
+            relay_pad=self._relay_pad,
+            sampled_drafts=self._sampled_drafts,
+        )
         # The base __init__ decided self._packed_result_d2h (from _spec_algorithm,
         # set above). The draft's precompile (init_cuda_graphs) then warms the
         # verify KV append with commit's pack_tokens, the only form serving calls.
@@ -626,72 +651,21 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         assert target_hidden.shape[0] == rows.cache_locs.numel(), (
             "verify hidden must keep the batch bucket rows"
         )
-        if _device_draft_ring_rows(self._block_draft_worker):
-            start = self._step_start
-            if start is not None and start.ring_rows is not None and start.rows is rows:
-                # Built with these rows at step start (select_step_rows_packed).
-                rows = start.ring_rows
-            else:
-                rows = _device_ring_rows(rows, state.req_pool_indices)
-            swa_candidates = None
+        if getattr(self, "_writer_in_tail", False) and isinstance(
+            accept, _tail_writer_accept_cls()
+        ):
+            # SGLANG_TPU_DSV41_WRITER_IN_TAIL: the verify program ran the writer;
+            # like a PendingAccept, the accept was realised in a program.
+            kv_fence_tail, accept = self._writer_in_tail_result(logits_output, accept)
+            realised = accept
         else:
-            swa_candidates = self._draft_swa_candidates(verify_input)
-        if swa_candidates is not None and self._verify_input_pack:
-            # The device committed base rides in the packed upload: re-pack it
-            # from its host copy with the SWA window (still one upload). An idle
-            # step packs its 0-row window and 0 lengths: all padding, as before.
-            rows = select_verify_rows_packed(
-                padded_h2d_with_column(
-                    swa_candidates,
-                    verify_input.committed_lens_cpu,
-                    rows.cache_locs.shape[0],
-                    self.device,
-                    dtype=self._spec_int_dtype,
-                ),
-                state.seq_lens,
-                self.num_verify_rows,
+            rows = self._writer_rows(rows, state, verify_input)
+            kv_fence_tail, accept, realised = self._commit_draft_kv(
+                state=state,
+                rows=rows,
+                logits_output=logits_output,
+                accept=accept,
             )
-        elif swa_candidates is not None:
-            rows = select_verify_rows(
-                padded_h2d(
-                    swa_candidates,
-                    rows.cache_locs.shape[0],
-                    self.device,
-                    self._spec_int_dtype,
-                ),
-                verify_input.committed_lens,
-                state.seq_lens,
-                self.num_verify_rows,
-            )
-        # Padded rows commit 0 tokens, so the writer skips them.
-        realised = None
-        with self._block_draft_worker.draft_context():
-            if isinstance(accept, PendingAccept):
-                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the writer computes the accept
-                # first, in its program; everything below reads the realised one.
-                kv_fence_tail, realised = self._block_draft_worker.write_draft_kv(
-                    target_hidden=target_hidden,
-                    positions=rows.flat_positions,
-                    cache_loc=rows.flat_cache_locs,
-                    cache_loc_2d=rows.cache_locs,
-                    accept_plan=accept,
-                )
-                accept = realised
-            else:
-                kv_fence_tail = self._block_draft_worker.write_draft_kv(
-                    target_hidden=target_hidden,
-                    positions=rows.flat_positions,
-                    cache_loc=rows.flat_cache_locs,
-                    cache_loc_2d=rows.cache_locs,
-                    commit_lens=accept.accept_lens,
-                    # The tail is then the packed result (packed_result.py); idle
-                    # steps pass them too, so the writer keeps one form per bucket.
-                    **(
-                        {"pack_tokens": accept.accept_tokens}
-                        if self._packed_result_d2h
-                        else {}
-                    ),
-                )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
@@ -1671,12 +1645,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # Before the read below, which waits for the whole previous verify: the
         # slot tables of this step's draft and verify need no device value.
         kv_len_bound = self._slot_kv_len_bound(verify_input)
-        for runner in (self._draft_runner, self.target_worker.model_runner):
-            slot_metadata.prepare(
-                runner.attn_backend,
-                verify_input.req_pool_indices_cpu,
-                kv_len_bound=kv_len_bound,
-            )
         # Read here, after the inputs are queued: the read waits for the previous verify.
         host_rows = (
             None
@@ -1905,7 +1873,6 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 )
                 # As drop_tpu_dsv41_folded_rows: a host index of the hidden's rows.
                 index = torch.full((tokens,), tokens - 1, dtype=torch.int64)
-                gathered = hidden[index.to(self.device, non_blocking=True)]
                 positions = torch.zeros((tokens,), dtype=torch.int64).to(
                     self.device, non_blocking=True
                 )

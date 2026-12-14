@@ -45,7 +45,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
 from sglang.srt.layers.dp_attention import get_dp_tp_group, is_dp_attention_enabled
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
-from sglang.srt.managers.overlap_utils import FutureMap, RelayPayload
+from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -100,7 +100,11 @@ from sglang_tpu.experimental.sampling.sampling_batch_info import (
     HostPaddedSamplingInfo,
     is_host_padded,
 )
-from sglang_tpu.experimental.speculative import host_input_memo, relay_pad
+from sglang_tpu.experimental.speculative import (
+    host_input_memo,
+    int32_future_map,
+    relay_pad,
+)
 from sglang_tpu.experimental.speculative.draft_forward import set_bucket_dp_metadata
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
@@ -723,6 +727,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 for pbs in (bucket_sizes if self._verify_input_pack else ())
             ]
         )
+        # The resolve gathers' dtype (SGLANG_TPU_DSV41_INT32_FUTURE_MAP: int32).
+        relay_dtype = int32_future_map.future_map_int_dtype()
         with torch.no_grad(), eager_warmup() as materialize:
             # Relay pad gathers the bucket state instead (_relayed_bucket_rows).
             for bs in () if self._relay_pad else live_sizes:
@@ -730,8 +736,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 for padded_bs in self._decode_buckets_for(bs):
                     _warm_op(
                         pad_state_rows,
-                        torch.zeros((bs,), dtype=torch.int64, device=self.device),
-                        torch.zeros((bs,), dtype=torch.int64, device=self.device),
+                        torch.zeros((bs,), dtype=relay_dtype, device=self.device),
+                        torch.zeros((bs,), dtype=relay_dtype, device=self.device),
                         self.make_dummy_carry(bs),
                         padded_bs,
                     )
@@ -1016,20 +1022,48 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_tokens=verify_tokens,
             rows=rows,
         )
-        logits_output = self._forward_target_verify(
-            batch=batch,
-            bucket_state=bucket.state,
-            verify_tokens=verify_tokens,
-            rows=rows,
-            verify_input=verify_input,
-            spec_info=spec_info,
-            logits_output_mode=self._verify_logits_output_mode(bucket, draft_result),
-            host_rows=(
-                None
-                if self._step_host_rows is None
-                else self._step_host_rows.verify_rows()
-            ),
+        # SGLANG_TPU_DSV41_WRITER_IN_TAIL: the writer's inputs, built before the
+        # launch, for the verify program to run the writer at its end.
+        tail_writer_step = (
+            self._tail_writer_carry(bucket, draft_result, rows, verify_input, batch)
+            if defer_accept and getattr(self, "_writer_in_tail", False)
+            else None
         )
+        if tail_writer_step is not None:
+            from sglang_tpu.models.deepseek_v41 import tail_writer
+
+            tail_writer.set_pending(tail_writer_step[0])
+        try:
+            logits_output = self._forward_target_verify(
+                batch=batch,
+                bucket_state=bucket.state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=self._verify_logits_output_mode(
+                    bucket, draft_result
+                ),
+                host_rows=(
+                    None
+                    if self._step_host_rows is None
+                    else self._step_host_rows.verify_rows()
+                ),
+            )
+        finally:
+            if tail_writer_step is not None:
+                # Taken by the verify policy's call; never left for a later forward.
+                tail_writer.take_pending()
+        if tail_writer_step is not None:
+            carry, merged_accept = tail_writer_step
+            self._check_tail_writer_output(bucket, logits_output, carry.variant)
+            if merged_accept is not None:
+                # Not a rank-check step (a committing carry is built only then):
+                # the check counts this verify as the fused writer's does.
+                self._count_unchecked_verify()
+                return logits_output, merged_accept
+            # A carry committing nothing (attention DP: this rank's step does not
+            # fuse to the program its peers run): its own accept and writer follow.
         if defer_accept:
             variant = self._fused_accept_variant(bucket, draft_result, logits_output)
             if variant is not None and not self._rank_check_due():
@@ -1051,6 +1085,11 @@ class TpuSpecWorker(BaseSpecWorker):
         accept = self._accept(bucket, draft_result, logits_output)
         self._check_rank_agreement(accept)
         return logits_output, accept
+
+    def _tail_writer_carry(self, bucket, draft_result, rows, verify_input, batch=None):
+        """SGLANG_TPU_DSV41_WRITER_IN_TAIL's carry for this verify; workers without
+        the writer-in-tail path never carry (TpuBlockSpecWorker overrides it)."""
+        return None
 
     def _fused_accept_variant(
         self,
@@ -1087,6 +1126,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 f"{has_top_k}) is not the one it requested"
             )
         return variant
+
 
     def _fused_accept_variant_of(
         self, *, padded_bs: int, has_top_k: bool, greedy: bool
@@ -1583,8 +1623,9 @@ class TpuSpecWorker(BaseSpecWorker):
             committed = self.commit(
                 batch, bucket.state, rows, verify_input, logits_output, accept
             )
-            if isinstance(accept, PendingAccept):
-                # Realised by commit's draft KV writer: the step's AcceptResult.
+            if isinstance(accept, PendingAccept) or _is_tail_writer_accept(accept):
+                # Realised by commit's draft KV writer (or, WRITER_IN_TAIL, by the
+                # verify program's): the step's AcceptResult.
                 accept = committed.accept
                 assert accept is not None
         finally:
@@ -2093,13 +2134,32 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_tokens = build_verify_tokens(
                 state.bonus_tokens, draft_result.draft_tokens
             )
-        logits_output = self._forward_idle_verify(
-            batch=batch,
-            state=state,
-            rows=rows,
-            verify_input=verify_input,
-            verify_tokens=verify_tokens,
+        # SGLANG_TPU_DSV41_WRITER_IN_TAIL under attention DP: the idle rank runs the
+        # tail+writer program its busy peers run (the target program carries their
+        # collectives, so every rank launches the same one), committing nothing.
+        idle_carry = self._idle_tail_writer_carry(
+            idle_bucket, draft_result, rows, verify_input, batch
         )
+        if idle_carry is not None:
+            from sglang_tpu.models.deepseek_v41 import tail_writer
+
+            tail_writer.set_pending(idle_carry[0])
+        try:
+            logits_output = self._forward_idle_verify(
+                batch=batch,
+                state=state,
+                rows=rows,
+                verify_input=verify_input,
+                verify_tokens=verify_tokens,
+            )
+        finally:
+            if idle_carry is not None:
+                tail_writer.take_pending()
+        if idle_carry is not None:
+            self._check_tail_writer_output(
+                idle_bucket, logits_output, idle_carry[0].variant
+            )
+        # The carry committed nothing: the idle accept and writer as without it.
         accept = finalize_accept(
             draft_result.draft_tokens,
             inputs.accept_lens,
@@ -2108,6 +2168,13 @@ class TpuSpecWorker(BaseSpecWorker):
             inputs.live_mask,
         )
         self.commit(batch, state, rows, verify_input, logits_output, accept)
+
+    def _idle_tail_writer_carry(
+        self, idle_bucket, draft_result, rows, verify_input, batch=None
+    ):
+        """SGLANG_TPU_DSV41_WRITER_IN_TAIL: an idle DP rank's writer carry (the
+        DSpark block worker builds it); None here, so no other worker changes."""
+        return None
 
     def _forward_idle_verify(
         self,
@@ -2633,9 +2700,12 @@ class TpuSpecWorker(BaseSpecWorker):
         max_bs = min(runner.max_running_requests, self._b_bucketer().max_val)
         cap = self._compile_policy()._extend_compile_cap()
         # A scratch map runs the production publish/stash; live buffers stay untouched.
-        future_map = FutureMap(
+        # The served class (SGLANG_TPU_DSV41_INT32_FUTURE_MAP: int32 buffers), so
+        # its stores, casts and gathers are the served forms.
+        future_map = int32_future_map.future_map_class()(
             self.device, runner.spec_algorithm, runner.req_to_token_pool
         )
+        int32_map = isinstance(future_map, int32_future_map.Int32SpecFutureMap)
         with torch.no_grad():
             for bs in range(1, max_bs + 1):
                 # Relay pad relays buckets instead (_warmup_relay_pad and
@@ -2682,11 +2752,22 @@ class TpuSpecWorker(BaseSpecWorker):
                             )
                         )
                     compact_rows = torch.zeros((bs,), dtype=torch.int64).to(self.device)
-                    # Extend stashes its [:bs] tokens sampled at the cap rows.
-                    cap_tokens = torch.zeros(
-                        (cap,), dtype=torch.int64, device=self.device
-                    )
-                    for bonus_tokens in (compact_rows, cap_tokens[:bs]):
+                    # Extend stashes a [:bs] view of its synced tokens: the cap rows
+                    # under DP attention (_sync_target_tokens_at_cap). With the
+                    # int32 map the store casts that view, so also warm the sampled
+                    # bucket's rows (the TP8 layout syncs those) and int32 tokens.
+                    token_rows = {cap}
+                    if int32_map:
+                        token_rows.add(self._pad_bs(bs))
+                    extend_tokens = [compact_rows]
+                    for dtype in dict.fromkeys((torch.int64, self._spec_int_dtype)):
+                        for rows in sorted(token_rows):
+                            extend_tokens.append(
+                                torch.zeros((rows,), dtype=dtype, device=self.device)[
+                                    :bs
+                                ]
+                            )
+                    for bonus_tokens in extend_tokens:
                         relays.append(
                             (bonus_tokens, compact_rows, self.make_dummy_carry(bs))
                         )

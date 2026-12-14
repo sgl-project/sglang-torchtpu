@@ -918,6 +918,14 @@ class TpuEnvs:
     # custom call each, on every busy cycle of the owner rank. Same values;
     # the worker checks at init that the KV pool and context fit int32.
     SGLANG_TPU_DSV41_EAGER_INT32_INPUTS = EnvBool(False)
+    # With EAGER_INT32_INPUTS and without SGLANG_TPU_DSV41_RELAY_PAD: the scheduler's
+    # spec FutureMap keeps its relay buffers (new seq lens, bonus tokens) int32
+    # (experimental/speculative/int32_future_map.py), so a decode's publish / stash
+    # store the worker's int32 rows without an eager cast each, and the resolve
+    # gathers hand pad_state_rows int32 rows. An extend casts its int64 rows at
+    # the store instead (warmed). Same values. EAGER_INT32_INPUTS without the relay
+    # pad is refused unless this is set; refused with SGLANG_OPT_DSV41_DSPARK_POST_FOLD.
+    SGLANG_TPU_DSV41_INT32_FUTURE_MAP = EnvBool(False)
     # DSpark block spec worker (DeepSeek-V4.1): upload the verify window and the
     # committed base as one [pbs, 2 * cap + 1] int64 tensor (the base as its last
     # column) instead of two, and split it inside the compiled verify-row select
