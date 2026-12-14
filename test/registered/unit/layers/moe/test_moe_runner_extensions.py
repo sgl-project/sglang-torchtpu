@@ -427,5 +427,24 @@ def test_fused_moe_layer_runner_is_none_when_method_builds_no_runner(
     assert layer.down_gemm_overlap_args is None
 
 
+def test_one_summed_moe_forward_per_process(monkeypatch) -> None:
+    from sglang.srt.layers.moe import summed_forward
+
+    monkeypatch.setattr(summed_forward, "_summed_moe_forward", None)
+    assert summed_forward.get_summed_moe_forward() is None
+
+    def applies(block, hidden_states, forward_batch):
+        return True
+
+    first = summed_forward.SummedMoEForward(applies=applies, forward=lambda *a: None)
+    summed_forward.register_summed_moe_forward(first)
+    # init_backend may run twice in a process; the same registration is a no-op.
+    summed_forward.register_summed_moe_forward(first)
+    other = summed_forward.SummedMoEForward(applies=applies, forward=lambda *a: None)
+    with pytest.raises(ValueError, match="already registered"):
+        summed_forward.register_summed_moe_forward(other)
+    assert summed_forward.get_summed_moe_forward() is first
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
