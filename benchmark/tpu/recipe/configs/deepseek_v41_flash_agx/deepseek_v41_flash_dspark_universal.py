@@ -153,7 +153,10 @@ RUST_TREE_CORE_RUNTIME_ENV: dict[str, str] = {
     # must do the same (scripts/tpu/build_rust_tree_core.py). _REQUIRED fails
     # startup instead of falling back to the Python TreeCore (the server logs
     # "Tree Core: RustTpuTreeCore" on each rank). The extension carries the
-    # held-match touch API that SGLANG_TPU_CALC_PRIORITY_HELD_MATCH uses.
+    # held-match touch API that SGLANG_TPU_CALC_PRIORITY_HELD_MATCH uses. A release
+    # image run with a source checkout mapped over it does not load the bundled build
+    # by itself: set SGLANG_TPU_DSV41_RUST_TREE_CORE_EXTENSION and _SHA256 to the
+    # image's .so path and sha256.
     "SGLANG_TPU_DSV41_RUST_TREE_CORE": "1",
     "SGLANG_TPU_DSV41_RUST_TREE_CORE_REQUIRED": "1",
 }
