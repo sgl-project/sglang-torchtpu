@@ -891,21 +891,6 @@ class KimiK25ForConditionalGeneration(nn.Module):
             self.vision_tower = self.vision_tower.to(dtype=target_dtype)
             self.mm_projector = self.mm_projector.to(dtype=target_dtype)
 
-        # Compile the language model with its logits processor: eager logits
-        # collectives deadlock under DP attention. Vision and embed merge stay eager.
-        if _is_tpu and self.language_model is not None:
-            from sglang.srt.compilation.support_torch_compile import (
-                support_torch_compile,
-            )
-            from sglang_tpu.compilation.decoder_compile_policy import (
-                Qwen3VLDecoderTpuCompilePolicy,
-            )
-
-            support_torch_compile(
-                self.language_model,
-                policy=Qwen3VLDecoderTpuCompilePolicy,
-            )
-
     @property
     def model(self):
         # Alias .model to .language_model so this class satisfies the piecewise
