@@ -5101,6 +5101,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if (
             world_size == 8
             and kv_pack_dense2
+            and rows == 256
+            and sh_grp_ful == 256
+            and bool(plan_ful["cfg"].shared_fp8_qkpv)
+            and (st["config"].tile_m < 128)
+        ):
+            # Wave-137 (STRICT 0-ULP): demote promote_tp8_b3_hoist -> promote_tp8_b3_scoped on TP=8
+            # B=256 SH256 (s=3 has 12 MiB bkv <= 15 MiB) so 32 MiB w_pre+w_qkv+w_gate is scoped to
+            # Scope-3 instead of colliding with Scope-2 SH256 RPAd (rescues 78.90M > 63.94M VMEM OOM).
+            split_b2_rpad_ful = True
+        if (
+            world_size == 8
+            and kv_pack_dense2
             and rows == 384
             and split_b2_rpad_ful
             and (not split_b2_rpad_swa)
@@ -5929,23 +5941,25 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not any_quest)
         and (num_rep <= 8)
     )
-    _tp16_b256_bf_b2_nocim = bool(
+    _tp16_bf_b2_nocim = bool(
         (not interpret)
         and use_3scope
         and (not is_w4a8_cim)
         and (world_size == 16)
-        and (rows == 256)
-        and long_kv_kn
-        and (_max_pps_cim <= 24)
+        and (
+            (rows == 256 and long_kv_kn and (_max_pps_cim <= 24))
+            or (rows == 384 and (200 <= _max_pps_cim < 400))
+            or (rows == 512 and (24 < _max_pps_cim < 100))
+        )
         and (not split_b2_rpad_swa)
         and (not split_b2_rpad_ful)
         and (not any_quest)
         and (not final_norm_only_last)
-        and (num_rep <= 8)
+        and (num_rep <= (4 if rows == 512 else 8))
     )
     b2_compact_imem_kn = (
         False
-        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_b256_bf_b2_nocim)
+        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim)
         else compact_imem_kn
     )
     b2_qg_cim_kn = (
