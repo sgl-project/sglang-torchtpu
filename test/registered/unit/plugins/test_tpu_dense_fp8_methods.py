@@ -8,18 +8,22 @@ from unittest.mock import patch
 import torch
 from compressed_tensors.quantization import QuantizationArgs, QuantizationStrategy
 
+from sglang.srt.layers.quantization import fp8_utils
 from sglang.srt.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a8_fp8 import (
     CompressedTensorsW8A8Fp8,
 )
 from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.plugins import oot_classes
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import fp8_linear
+from sglang_tpu.platform import TpuOOTPlatform
 from sglang_tpu.quantization import dense_fp8
 from sglang_tpu.quantization.dense_fp8 import (
     TpuCompressedTensorsW8A8Fp8,
     TpuDenseFp8LinearMethod,
     register_dense_fp8_methods,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -222,6 +226,28 @@ class TestDenseFp8Methods(unittest.TestCase):
             tpu.assert_not_called()
             shared.assert_called_once()
             shared_into.assert_called_once()
+
+
+class TestBlockFp8LinearDispatch(unittest.TestCase):
+    """Block-FP8 dense layers reach the TPU GEMM through the platform in both modes."""
+
+    def test_dispatch_returns_the_tpu_linear_and_registers_its_op_once_known(self):
+        for platform_cls in (TpuSRTPlatform, TpuOOTPlatform):
+            for block_size, registrations in (([128, 128], 1), (None, 0)):
+                with (
+                    patch.object(fp8_utils, "current_platform", platform_cls()),
+                    patch.object(
+                        fp8_linear, "register_tpu_block_fp8_linear"
+                    ) as register,
+                    patch.object(fp8_utils, "get_fp8_gemm_runner_backend") as backend,
+                ):
+                    linear = fp8_utils.dispatch_w8a8_block_fp8_linear(
+                        weight_block_size=block_size
+                    )
+                with self.subTest(platform=platform_cls.__name__, block=block_size):
+                    self.assertIs(linear, fp8_linear.tpu_w8a8_block_fp8_linear)
+                    self.assertEqual(register.call_count, registrations)
+                    backend.assert_not_called()
 
 
 if __name__ == "__main__":

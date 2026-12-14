@@ -2710,6 +2710,17 @@ class TpuSRTPlatform(SRTPlatform):
 
         return row_bucket
 
+    def get_w8a8_block_fp8_linear_fn(self, *, weight_block_size, act_scale_ue8m0):
+        from sglang_tpu.fp8_linear import (
+            register_tpu_block_fp8_linear,
+            tpu_w8a8_block_fp8_linear,
+        )
+
+        if weight_block_size is not None:
+            # Before torch.compile traces a layer that calls it.
+            register_tpu_block_fp8_linear()
+        return tpu_w8a8_block_fp8_linear
+
 
 # Imported for its side effect: registers the TPU server-argument resolution hooks.
 import sglang_tpu.server_args_resolution  # noqa: E402, F401
