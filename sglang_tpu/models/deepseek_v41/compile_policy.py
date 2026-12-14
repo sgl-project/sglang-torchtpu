@@ -65,6 +65,13 @@ from sglang_tpu.compilation.decoder_compile_policy import (
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import is_host_padded
+from sglang_tpu.fused_eager import (
+    _defers_now,
+    fused_eager_ops,
+    pending,
+    submit,
+    submit_pending,
+)
 from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
 
 logger = logging.getLogger(__name__)
@@ -752,6 +759,33 @@ def _fuses_id_clamp(forward_batch: ForwardBatch) -> bool:
     )
 
 
+def _extend_clamp_key(ids: torch.Tensor) -> tuple:
+    """FUSED_ID_CLAMP_EXTEND's warm key: the fused program's input form."""
+    return int(ids.shape[0]), ids.dtype
+
+
+_EXTEND_CLAMP_PENDING_WARNED: list = []
+
+
+def _warn_extend_clamp_pending(rows: int) -> None:
+    if not _EXTEND_CLAMP_PENDING_WARNED:
+        _EXTEND_CLAMP_PENDING_WARNED.append(True)
+        logger.warning(
+            "[dsv41] site=fused_id_clamp_extend rows=%d used=False why=pending_ids "
+            "after warmup: this rank's extend ids were still deferred, so its "
+            "clamp ran per op (same ids; rank-local, no collective)",
+            rows,
+        )
+
+
+def _compilation_frozen() -> bool:
+    """Whether warmup froze compilation (set_stance("fail_on_recompile")), as
+    engram_device_history._serving_frozen reads it."""
+    from torch._dynamo import eval_frame
+
+    return eval_frame._stance.stance == "fail_on_recompile"
+
+
 def _tp8_layout_compiles_per_rank() -> bool:
     """Under the DSV4.1 TP8 layout (SGLANG_TPU_DSV41_TP8_LAYOUT) the graphs are
     not declared spmd_safe: the rank-int audit (test_dsv41_rank_contract) does
@@ -793,6 +827,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     _extend_sample_cut = False
     _extend_stage_cut = False
     _host_pad_prep = False
+    # SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND, read once in __init__.
+    _fused_id_clamp_extend = False
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -821,6 +857,10 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         self._host_pad_prep = tpu_envs.SGLANG_TPU_DSV41_HOST_PAD_PREP.get()
         self._extend_sample_cut = tpu_envs.SGLANG_TPU_DSV41_EXTEND_SAMPLE_CUT.get()
         self._extend_stage_cut = tpu_envs.SGLANG_TPU_DSV41_EXTEND_STAGE_CUT.get()
+        self._fused_id_clamp_extend = (
+            tpu_envs.SGLANG_TPU_DSV41_FUSED_ID_CLAMP.get()
+            and tpu_envs.SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND.get()
+        )
         if (self._extend_sample_cut or self._extend_stage_cut) and not (
             self._launch_prep_cut and self._host_pad_prep
         ):
@@ -986,6 +1026,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         ids = forward_batch.input_ids
         with torch.no_grad():
             # The gather stays a program of its own: only the integer clamp fuses.
+            fuse_extend = self._fuses_extend_id_clamp(forward_batch, ids)
+            fuse = _fuses_id_clamp(forward_batch) or fuse_extend
             with fused_eager_ops(fuse) as fused:
                 safe_ids = torch.where(
                     (ids < 0) | (ids >= engram_host._MM_PAD_SHIFT_VALUE),
@@ -994,11 +1036,60 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 )
             if fused:
                 submit((safe_ids,))
+                if fuse_extend and not _compilation_frozen():
+                    # Warmup: this bucket's fused clamp program now exists.
+                    self.__dict__.setdefault("_extend_clamp_warmed", set()).add(
+                        _extend_clamp_key(ids)
+                    )
             elif self._launch_prep_cut:
                 self._cut_id_clamp(safe_ids)
             if fuse:
                 _log_id_clamp(int(ids.shape[0]), fused)
             forward_batch.input_embeds = self._embed(safe_ids)
+
+    def _fuses_extend_id_clamp(
+        self, forward_batch: ForwardBatch, ids: torch.Tensor
+    ) -> bool:
+        """SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND (with FUSED_ID_CLAMP): an
+        extend's (or MIXED step's) id clamp as one program when its ids are a
+        launched buffer (the padding already ran: per-op mode, or host padding):
+        the program is then keyed by the padded token bucket, never by a prompt
+        length. The EXTEND warmup runs this prep at every extend bucket and
+        records each (bucket, dtype) whose region actually fused and submitted
+        (_embed_outside_graph); once serving froze compilation only those fuse,
+        so serving compiles no clamp program. Same ids and values: one integer
+        ``where``.
+
+        Process-static: the flags (read at init), the mode, the bucket and the
+        eager mode: under a deferring eager mode (a recipe's global
+        DEFER_AND_FUSE, c128 / c256) the region cannot defer, so this declines
+        before looking at the ids and the extend clamp stays as before. Per
+        call: whether the ids are still pending. That decline is rank-local,
+        which is safe: the region holds one elementwise op and no collective,
+        so ranks never wait on each other here, and either program form gives
+        the same ids. It is not expected in serving: in per-op mode (c64) an
+        extend's padding runs as its own program and host padding uploads a
+        buffer, so the ids arrive launched. Should it fire after warmup, a
+        one-time warning names it."""
+        mode = forward_batch.forward_mode
+        if not (
+            self._fused_id_clamp_extend
+            and mode.is_extend()
+            and not mode.is_target_verify()
+        ):
+            return False
+        if not _defers_now():
+            return False
+        frozen = _compilation_frozen()
+        if pending((ids,)):
+            if frozen:
+                _warn_extend_clamp_pending(int(ids.shape[0]))
+            return False
+        if frozen:
+            return _extend_clamp_key(ids) in self.__dict__.get(
+                "_extend_clamp_warmed", ()
+            )
+        return True
 
     def _cut_id_clamp(self, safe_ids: torch.Tensor) -> None:
         """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: launch the id clamp (with the prep

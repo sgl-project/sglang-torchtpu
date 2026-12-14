@@ -199,6 +199,134 @@ def write_history_rows(
     return history.at[slots].set(rows, mode="drop")
 
 
+def _windows_at(
+    rows: jax.Array,
+    input_ids: jax.Array,
+    starts: jax.Array,
+    lens: jax.Array,
+    points: jax.Array,
+) -> jax.Array:
+    """batch_windows' tokens [P, n] at the token indices ``points`` [P] only (the
+    same arithmetic per token, out-of-run tokens included: they take row 0)."""
+    n1 = rows.shape[1]
+    t = points
+    inside = (t[:, None] >= starts[None]) & (t[:, None] < (starts + lens)[None])
+    row = jnp.argmax(inside, axis=1)
+    offset = t - starts[row]
+    shifts = jnp.arange(n1 + 1, dtype=jnp.int32)
+    in_batch = jnp.take(input_ids, jnp.maximum(t[:, None] - shifts, 0))
+    hist_col = jnp.clip(n1 - (shifts[None] - offset[:, None]), 0, n1 - 1)
+    from_hist = jnp.take_along_axis(jnp.take(rows, row, axis=0), hist_col, axis=1)
+    return jnp.where(shifts[None] <= offset[:, None], in_batch, from_hist)
+
+
+def _shifted(values: jax.Array, n1: int) -> jax.Array:
+    """[T] -> [T, n1 + 1], column s = values[max(t - s, 0)]: slices, no gather."""
+    count = values.shape[0]
+    padded = jnp.pad(values, (n1, 0), mode="edge")
+    return jnp.stack([padded[n1 - s : n1 - s + count] for s in range(n1 + 1)], axis=1)
+
+
+def extend_hash_ids_sliced(
+    token_map: jax.Array,
+    limbs: jax.Array,
+    primes: jax.Array,
+    offsets: jax.Array,
+    history: jax.Array,
+    req: jax.Array,
+    rows: jax.Array,
+    input_ids: jax.Array,
+    positions: jax.Array,
+    starts: jax.Array,
+    lens: jax.Array,
+    out_loc: jax.Array,
+    *,
+    pad_row: int,
+    pad_id: int,
+    image_token_id: int | None,
+    mm_pad_shift: int,
+) -> tuple[jax.Array, jax.Array]:
+    """step_hash_ids of an extend, bitwise, at the same shapes
+    (SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS), without its T * n-index
+    gathers: a token's batch predecessors are n shifted slices of the ids; only
+    the first n - 1 tokens of each run take predecessors from its row, scattered
+    in as bs * (n - 1) window rows; whether a run holds a token is a cumulative
+    sum (jnp.cumsum over T) of +1 at run starts and -1 at run ends; token_map is
+    looked up once per token and row value. A token outside every run hashes to
+    -1 either way; the commit reads its window with step_hash_ids' own
+    arithmetic (_windows_at), so the pad row of an all-padding extend gets the
+    same row.
+
+    Preconditions (what extend_start_loc / extend_seq_lens give; the CPU op
+    checks them, check_extend_runs): every length >= 0; every live run (length
+    > 0) has 0 <= start and start + length <= T; live runs are pairwise
+    disjoint; padded runs have length 0 (any start). Outside them the
+    result may differ from step_hash_ids: overlapping runs (step_hash_ids takes
+    the first run holding a token, here a later run's head rows overwrite it)
+    and negative or int32-wrapped indices (JAX wraps them in the gathers and
+    scatters). The T-long cumsum relies on env_override's
+    --xla_tpu_use_associative_scan_emitter=false, as hash_windows' cumsum does."""
+    # Imported here so the decode / verify functions above keep their lines.
+    from sglang_tpu.models.deepseek_v41.kernels.engram_hash import (
+        blocked_windows,
+        hash_mapped_windows,
+    )
+
+    count = input_ids.shape[0]
+    n1 = rows.shape[1]
+    ids = input_ids.astype(jnp.int32)
+    rows = rows.astype(jnp.int32)
+    shifts = jnp.arange(n1 + 1, dtype=jnp.int32)
+    heads = jnp.arange(n1, dtype=jnp.int32)
+    # Head token starts[b] + j (j < n - 1) of run b: shift s > j reads rows[b,
+    # n1 - (s - j)], shift s <= j the batch (as batch_windows).
+    from_batch = shifts[None] <= heads[:, None]  # [n1, n1 + 1]
+    hist_col = jnp.clip(n1 - (shifts[None] - heads[:, None]), 0, n1 - 1)
+    head_t = starts[:, None] + heads[None]  # [bs, n1]
+    dest = jnp.where(heads[None] < lens[:, None], head_t, count).reshape(-1)
+    gather_t = jnp.minimum(head_t, count - 1).reshape(-1)
+
+    def windows(per_token: jax.Array, per_row: jax.Array) -> jax.Array:
+        sliced = _shifted(per_token, n1)
+        head_rows = jnp.where(
+            from_batch[None],
+            jnp.take(sliced, gather_t, axis=0).reshape(-1, n1, n1 + 1),
+            jnp.take(per_row, hist_col, axis=1),
+        )
+        return sliced.at[dest].set(head_rows.reshape(-1, n1 + 1), mode="drop")
+
+    tokens = windows(ids, rows)
+    mapped = windows(
+        jnp.take(token_map, ids, mode="clip"), jnp.take(token_map, rows, mode="clip")
+    )
+    run = lens > 0
+    edges = (
+        jnp.zeros(count, jnp.int32)
+        .at[jnp.where(run, starts, count)]
+        .add(1, mode="drop")
+        .at[jnp.where(run, starts + lens, count)]
+        .add(-1, mode="drop")
+    )
+    inside = jnp.cumsum(edges) > 0
+    live = inside & (out_loc != 0)
+    blocked = blocked_windows(
+        tokens, positions, image_token_id=image_token_id, mm_pad_shift=mm_pad_shift
+    )
+    hashed = hash_mapped_windows(limbs, primes, offsets, mapped, blocked, pad_id=pad_id)
+    hashed = jnp.where(live[:, None, None], hashed, -1)
+    # step_hash_ids' commit, on the last tokens' windows.
+    last = jnp.clip(starts + lens - 1, 0, count - 1)
+    at_last = _windows_at(rows, ids, starts, lens, last)
+    tail_shifts = jnp.arange(n1, dtype=jnp.int32)
+    tail = jnp.where(
+        positions[last][:, None] >= tail_shifts,
+        jnp.minimum(at_last[:, :n1], mm_pad_shift),
+        0,
+    )[:, ::-1]
+    targets = jnp.where((lens > 0) & live[last], req, pad_row)
+    return _layer_words(hashed), history.at[targets].set(tail.astype(jnp.int32))
+
+
 # One op set per process and config; never evicted, since a rebuilt op would
 # re-register the same op name while serving.
 @functools.cache
@@ -329,6 +457,98 @@ def _tpu_ops(
     }
 
 
+# SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS: the extend op in place of
+# _tpu_ops' "extend" (same inputs and outputs, same call site, so the extend
+# warmup compiles it at the same buckets). Own op name, never evicted.
+@functools.cache
+def _tpu_extend_sliced_op(
+    *, pad_row: int, pad_id: int, image_token_id: int | None
+) -> Callable:
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    def _extend_sliced(
+        token_map: jax.Array,
+        limbs: jax.Array,
+        primes: jax.Array,
+        offsets: jax.Array,
+        history: jax.Array,
+        req: jax.Array,
+        rows: jax.Array,
+        input_ids: jax.Array,
+        positions: jax.Array,
+        starts: jax.Array,
+        lens: jax.Array,
+        out_loc: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return extend_hash_ids_sliced(
+            token_map,
+            limbs,
+            primes,
+            offsets,
+            history,
+            req,
+            rows,
+            input_ids,
+            positions,
+            starts,
+            lens,
+            out_loc,
+            pad_row=pad_row,
+            pad_id=pad_id,
+            image_token_id=image_token_id,
+            mm_pad_shift=_MM_PAD_SHIFT_VALUE,
+        )
+
+    image = "none" if image_token_id is None else image_token_id
+    return cpu_export_jax_op(
+        "sglang_tpu_pallas::dsv41_engram_dh_extend_sliced_"
+        f"p{pad_row}_pad{pad_id}_img{image}",
+        _extend_sliced,
+    )
+
+
+def check_extend_runs(starts, lens, num_tokens: int) -> None:
+    """Raise ValueError unless the runs meet extend_hash_ids_sliced's
+    preconditions: lengths >= 0, live runs inside [0, num_tokens) and pairwise
+    disjoint. Host arrays (the CPU op checks every call's runs)."""
+    starts = np.asarray(starts, dtype=np.int64)
+    lens = np.asarray(lens, dtype=np.int64)
+    if (lens < 0).any():
+        raise ValueError(f"extend run lengths must be >= 0: {lens.tolist()}")
+    live = lens > 0
+    begin, end = starts[live], starts[live] + lens[live]
+    if (begin < 0).any() or (end > num_tokens).any():
+        raise ValueError(
+            f"extend runs leave [0, {num_tokens}): starts {starts.tolist()}, "
+            f"lens {lens.tolist()}"
+        )
+    order = np.argsort(begin, kind="stable")
+    if (begin[order][1:] < end[order][:-1]).any():
+        raise ValueError(
+            f"extend runs overlap: starts {starts.tolist()}, lens {lens.tolist()}"
+        )
+
+
+def _cpu_extend_sliced_op(*, pad_row: int, pad_id: int, image_token_id: int | None):
+    op = _cpu_op(
+        functools.partial(
+            extend_hash_ids_sliced,
+            pad_row=pad_row,
+            pad_id=pad_id,
+            image_token_id=image_token_id,
+            mm_pad_shift=_MM_PAD_SHIFT_VALUE,
+        )
+    )
+
+    def call(*tensors: torch.Tensor):
+        # (..., input_ids, positions, starts, lens, out_loc): every run the
+        # callers build is held to the preconditions (no device read on TPU).
+        check_extend_runs(tensors[9], tensors[10], int(tensors[7].shape[0]))
+        return op(*tensors)
+
+    return call
+
+
 def _cpu_ops(*, pad_row: int, pad_id: int, image_token_id: int | None):
     hash_static = dict(
         pad_id=pad_id, image_token_id=image_token_id, mm_pad_shift=_MM_PAD_SHIFT_VALUE
@@ -388,6 +608,22 @@ class EngramDeviceHistory:
         self._ops = (
             _cpu_ops(**static) if self.device.type == "cpu" else _tpu_ops(**static)
         )
+        # SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS: read once per process, so
+        # every rank traces the same extend program; decode, verify and the
+        # in-verify stage keep their ops.
+        self._extend_sliced = (
+            tpu_envs.SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS.get()
+        )
+        if self._extend_sliced:
+            sliced = (
+                _cpu_extend_sliced_op
+                if self.device.type == "cpu"
+                else _tpu_extend_sliced_op
+            )
+            self._ops = {**self._ops, "extend": sliced(**static)}
+            if "extend_sliced" not in _STAGE_COMPILED_LOGGED:
+                _STAGE_COMPILED_LOGGED.add("extend_sliced")
+                logger.info("[dsv41] site=engram_extend_sliced_windows used=True")
         # Device constants, by (name, shape).
         self._constants: dict[tuple, torch.Tensor] = {}
         self._async_upload = tpu_envs.SGLANG_TPU_DSV41_ENGRAM_ASYNC_UPLOAD.get()

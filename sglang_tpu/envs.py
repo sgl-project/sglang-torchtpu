@@ -803,6 +803,12 @@ class TpuEnvs:
     # embedding as one program, not 5, so the eager programs between the verify and
     # the drafter stay under PJRT's 32 in flight. The embedding gather stays apart.
     SGLANG_TPU_DSV41_FUSED_ID_CLAMP = EnvBool(False)
+    # With FUSED_ID_CLAMP: an extend's (or MIXED step's) id clamp runs as one
+    # program too, when its ids are already a padded buffer (per-op mode: the
+    # padding launched), so the program is keyed by the token bucket, not the
+    # prompt length. Each bucket is compiled by the EXTEND warmup; after warmup
+    # only warmed buckets fuse. Same ids. Read at policy init.
+    SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND = EnvBool(False)
     # DSV4.1 DSpark greedy draft: the compiled draft block program also returns the
     # verify tokens [r, d_1..d_N] (its input row 0 is r), so the spec worker skips
     # the separate build_verify_tokens launch (draft_verify_tokens.py).
@@ -906,6 +912,14 @@ class TpuEnvs:
     # bucket, never per call; decode, extend, mixed and declined processes keep
     # the separate stage. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_STAGE_IN_VERIFY = EnvBool(False)
+    # With the device Engram history: an extend's hash + commit op builds each
+    # token's n-gram window from n shifted slices of the ids plus a scatter of
+    # the first n - 1 tokens of each run from its history row, and looks
+    # token_map up once per token, instead of T * n-index gathers over the padded
+    # token bucket. Same op inputs and output shapes (one form per extend
+    # bucket, as before), bitwise the same ids and history. Read once per
+    # process; decode, verify and the in-verify stage are unchanged.
+    SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS = EnvBool(False)
     # With MXFP4 HBM Engram: gather the (packed) shard rows on the SparseCore
     # (ragged_gather_v2) instead of an XLA gather, which the serving flag
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.

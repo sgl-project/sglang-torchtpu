@@ -135,3 +135,55 @@ def hash_windows(
     )
     hashed = rest.reshape(-1, count).T.reshape(count, layers, -1)
     return hashed.astype(jnp.int32) + offsets[None].astype(jnp.int32)
+
+
+def blocked_windows(
+    tokens: jax.Array,
+    positions: jax.Array,
+    *,
+    image_token_id: int | None,
+    mm_pad_shift: int,
+) -> jax.Array:
+    """hash_windows' blocked mask [T, N] of ``tokens`` [T, N] (newest first)."""
+    ngram = tokens.shape[1]
+    tokens = tokens.astype(jnp.int32)
+    sentinel = (tokens < 0) | (tokens >= mm_pad_shift)
+    if image_token_id is not None:
+        sentinel = sentinel | (tokens == image_token_id)
+    start = positions.astype(jnp.int32)[:, None] < jnp.arange(ngram, dtype=jnp.int32)
+    return jnp.cumsum((start | sentinel).astype(jnp.int32), axis=1) > 0
+
+
+def hash_mapped_windows(
+    limbs: jax.Array,
+    primes: jax.Array,
+    offsets: jax.Array,
+    mapped: jax.Array,
+    blocked: jax.Array,
+    *,
+    pad_id: int,
+) -> jax.Array:
+    """hash_windows from the windows' token_map ids ``mapped`` [T, N] (each id
+    looked up once, ``mode="clip"``) and ``blocked_windows``: the same ids, since
+    a blocked shift's lookup is overwritten by ``pad_id`` either way. The
+    arithmetic below is hash_windows' (kept apart so decode and verify trace
+    hash_windows unchanged)."""
+    count = mapped.shape[0]
+    ngram = mapped.shape[1]
+    layers = limbs.shape[0]
+    source = jnp.where(blocked, pad_id, mapped).astype(jnp.uint32)
+    high, low = _product(source.T[None], limbs.astype(jnp.uint32)[:, :, None])
+    roll_high, roll_low = high[:, 0], low[:, 0]
+    highs, lows = [], []
+    for shift in range(1, ngram):
+        roll_high = roll_high ^ high[:, shift]
+        roll_low = roll_low ^ low[:, shift]
+        highs.append(roll_high)
+        lows.append(roll_low)
+    rest = _remainder(
+        jnp.stack(highs, axis=1)[:, :, None],
+        jnp.stack(lows, axis=1)[:, :, None],
+        primes.astype(jnp.uint32)[..., None],
+    )
+    hashed = rest.reshape(-1, count).T.reshape(count, layers, -1)
+    return hashed.astype(jnp.int32) + offsets[None].astype(jnp.int32)
