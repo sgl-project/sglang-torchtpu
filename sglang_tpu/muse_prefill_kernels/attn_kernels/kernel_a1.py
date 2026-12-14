@@ -3543,11 +3543,8 @@ def pallas_a1_chunk_1way(
                 )
                 and tm_eff < 128
                 and h_sub % 192 != 0
-                and (
-                    h_sub in (288, 704)
-                    or (h_sub >= 1088 and h_sub % 128 == 64)
-                    or (ag_spec is None and h_sub >= 352 and (h_sub % 64 == 32 or h_sub % 128 == 64))
-                )
+                and h_sub >= 288
+                and (h_sub % 64 == 32 or h_sub % 128 == 64)
             )
             or (
                 q_gate_only
@@ -3558,7 +3555,11 @@ def pallas_a1_chunk_1way(
                         and mode == "all"
                         and row_off == 0
                         and h_sub == t_shard
-                        and (h_sub == 288 or (h_sub >= 1216 and h_sub % 256 == 192))
+                        and (
+                            h_sub == 288
+                            or (h_sub >= 352 and h_sub % 64 == 32)
+                            or (h_sub >= 1216 and h_sub % 256 == 192)
+                        )
                         and tm_eff < 192
                     )
                     or (
@@ -3582,7 +3583,11 @@ def pallas_a1_chunk_1way(
         )
     ):
         c_pad = (
-            (384 if h_sub == 288 else ((h_sub + 255) // 256) * 256)
+            (
+                _pad32_chunk(h_sub, (128,))
+                if h_sub % 64 == 32
+                else (896 if h_sub == 832 else ((h_sub + 255) // 256) * 256)
+            )
             if ag_spec is not None
             else (
                 (
