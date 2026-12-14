@@ -614,6 +614,9 @@ class TpuEnvs:
     # (independent of the Full leaf window when set). Unset: 131072 on the unified
     # KV pool, else 1/4 of SGLANG_TPU_HICACHE_WRITE_BACK_COPY_AHEAD_TOKENS.
     SGLANG_TPU_HICACHE_WRITE_BACK_SWA_COPY_AHEAD_TOKENS = EnvInt(None)
+    # Back off TP async HiCache ready-count reduces to once every N steps
+    # after a quiet (0, 0) reduce (0/1 polls every step; ignored in buffer_only).
+    SGLANG_HICACHE_QUIET_SYNC_EVERY = EnvInt(0)
 
     # Multi-host node normalization (node_normalization.py)
     # Discovery store port; unset uses the --dist-init-addr port plus one.
