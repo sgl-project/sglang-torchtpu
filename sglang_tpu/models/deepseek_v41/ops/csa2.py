@@ -58,6 +58,9 @@ from sglang_tpu.models.deepseek_v41.kernels.paged_swa import (
 from sglang_tpu.models.deepseek_v41.kernels.swa_page_copy import (
     copy_swa_pages as _jax_copy_swa_pages,
 )
+from sglang_tpu.models.deepseek_v41.kernels.swa_page_copy import (
+    copy_swa_pages_vmem as _jax_copy_swa_pages_vmem,
+)
 from sglang_tpu.models.deepseek_v41.memory_pool import SWA_PAGE_TOKENS as SWA_PAGE_SIZE
 
 SWA_WINDOW = 128
@@ -136,6 +139,10 @@ def _swa_plan(
 
 
 def _copy_swa_pages(pages: jax.Array, src: jax.Array, dst: jax.Array) -> jax.Array:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM.get():
+        return _jax_copy_swa_pages_vmem(pages, src, dst)
     return _jax_copy_swa_pages(pages, src, dst)
 
 

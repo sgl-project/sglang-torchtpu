@@ -659,6 +659,9 @@ class TpuEnvs:
     # chunk tail out) as whole 64-token page copies instead of per-row records in
     # every layer's SWA publish.
     SGLANG_TPU_DSV41_SWA_PAGE_MOVES = EnvBool(False)
+    # DeepSeek-V4.1 request window: run SWA_PAGE_MOVES' page copies through VMEM
+    # (HBM -> VMEM -> HBM) instead of HBM -> HBM DMAs. Bitwise.
+    SGLANG_TPU_DSV41_SWA_PAGE_COPY_VMEM = EnvBool(False)
     # DeepSeek-V4.1 extend host metadata (models/deepseek_v41/extend_host_rows.py),
     # each bitwise the plain build: an extend's full / indexer page rows from a
     # per-slot row cache checked against req_to_token on every lookup (A); its
