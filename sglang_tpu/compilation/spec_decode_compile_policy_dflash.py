@@ -153,6 +153,8 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         self.dflash_target_hidden_size = self._infer_dflash_target_hidden_size()
         self._dflash_worker: DFlashWorkerV2 | None = None
         self._compiled_kv_appender: Callable[..., torch.Tensor | None] | None = None
+        # The appender's direct_compile CompiledFunction (None under dynamo).
+        self.kv_appender_program: Any = None
         self._compiled_block_embedder: Callable[..., torch.Tensor] | None = None
         self._compiled_draft_block: Callable[..., tuple] | None = None
 
@@ -288,9 +290,11 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             from sglang_tpu.twoshot_all_reduce import rank_input_enabled
 
             if not rank_input_enabled():
-                return direct_compile(
+                compiled = direct_compile(
                     fn, specialization_key=_kv_appender_specialization_key, **options
                 )
+                self.kv_appender_program = compiled
+                return compiled
             return self._compile_kv_appender_with_rank_inputs(
                 fn, direct_compile, options
             )
@@ -320,6 +324,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             return _kv_appender_specialization_key(**kwargs)
 
         compiled = direct_compile(traced, specialization_key=key, **options)
+        self.kv_appender_program = compiled
         device = torch.device(self.model_runner.device)
 
         def call(**kwargs):

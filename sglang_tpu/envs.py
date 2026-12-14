@@ -954,6 +954,20 @@ class TpuEnvs:
     # length per step with torch's CPU RNG. Same per-request distribution
     # (floor / ceil of SGLANG_SIMULATE_ACC_LEN); different draws. Simulation only.
     SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE = EnvBool(False)
+    # With SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: a busy step whose accept fuses into
+    # commit's draft KV writer launches the target verify and that writer as one
+    # compiled program, at the verify's call (models/deepseek_v41/commit_in_verify.py):
+    # one launch per cycle fewer, the verify launched no later, the writer earlier.
+    # Each part traced as its own program is, so the outputs are the two programs'
+    # (bitwise; checked at boot). "1" on; "check" also reruns the separate
+    # programs after each fused program's first launches and raises unless every
+    # output is bitwise equal, and raises once fallbacks pass 5% of busy steps.
+    # "" (default) is off. Logs site=commit_in_verify.
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY = EnvStr("")
+    # With SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: the decode buckets (requests) whose
+    # fused programs compile at startup, e.g. "2,4"; "" compiles every bucket.
+    # Each is a verify-sized compile; other buckets keep the separate launches.
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS = EnvStr("")
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that

@@ -1055,6 +1055,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 **kwargs,
             )
 
+        # The compiled function behind both entries (models/deepseek_v41/commit_in_verify.py).
+        call.direct_compiled = compiled
+        warmup_async.direct_compiled = compiled
         return call, warmup_async
 
     def get_direct_compile_kv_pool(self):

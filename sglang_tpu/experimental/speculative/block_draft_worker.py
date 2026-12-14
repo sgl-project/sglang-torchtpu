@@ -222,11 +222,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
             accept_variant=accept_plan.variant,
             accept_inputs=accept_plan.inputs,
         )
-        # (packed, *AcceptResult without live_mask): live_mask passes through the
-        # accept unchanged, so the bucket's tensor is re-attached rather than
-        # returned from the program as an input.
-        assert len(out) == 9, len(out)
-        return out[0], AcceptResult(*out[1:8], accept_plan.live_mask, out[8])
+        return fused_accept_outputs(out, accept_plan.live_mask)
 
     def _write_draft_kv_eager(
         self,
@@ -324,6 +320,17 @@ class TpuBlockDraftWorker(TpuDraftWorker):
                 f"{type(compile_policy).__name__}."
             )
         return compile_policy
+
+
+def fused_accept_outputs(
+    out: tuple[torch.Tensor, ...], live_mask: torch.Tensor
+) -> tuple[torch.Tensor, AcceptResult]:
+    """The fused-accept writer program's outputs as (packed result, AcceptResult)."""
+    # (packed, *AcceptResult without live_mask): live_mask passes through the
+    # accept unchanged, so the bucket's tensor is re-attached rather than
+    # returned from the program as an input.
+    assert len(out) == 9, len(out)
+    return out[0], AcceptResult(*out[1:8], live_mask, out[8])
 
 
 def swa_commit_records(

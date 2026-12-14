@@ -40,6 +40,8 @@ from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
 )
 from sglang_tpu.compilation import baked_constants, trace_notes
+from sglang_tpu.compilation.call_router import NOT_ROUTED
+from sglang_tpu.compilation.call_router import ROUTER as _CALL_ROUTER
 from sglang_tpu.compilation.graph_identity import digest, graph_name
 from sglang_tpu.compilation.kv_handback import KVHandback
 from sglang_tpu.compilation.lowered_graph import (
@@ -453,10 +455,20 @@ class CompiledFunction:
         self._mutated_input_paths: set[tree_util.KeyPath] = set()
 
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        router = _CALL_ROUTER[0]
+        if router is not None:
+            routed = router(self, "call", args, kwargs)
+            if routed is not NOT_ROUTED:
+                return routed
         artifact = self._get_artifact(args, kwargs)
         return artifact((args, kwargs))
 
     def warmup_async(self, *args: Any, **kwargs: Any) -> PendingCall:
+        router = _CALL_ROUTER[0]
+        if router is not None:
+            routed = router(self, "warmup_async", args, kwargs)
+            if routed is not NOT_ROUTED:
+                return routed
         queue = current_warmup_queue()
         if queue is not None and queue.verify and not self._spmd_safe:
             # Verification compares shared model graphs and never runs these helpers.

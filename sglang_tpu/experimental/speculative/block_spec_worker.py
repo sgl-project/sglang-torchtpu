@@ -17,6 +17,7 @@ import functools
 import itertools
 import logging
 import sys
+import time
 from collections.abc import Callable
 from typing import Any
 
@@ -24,7 +25,7 @@ import torch
 from torch.utils._pytree import tree_flatten, tree_map
 
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
-from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.layers.logits_processor import LogitsOutputMode, LogitsProcessorOutput
 from sglang.srt.managers.schedule_batch import ScheduleBatch
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -65,6 +66,7 @@ from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftSampling,
     SampledDrafts,
     TpuBlockDraftWorker,
+    fused_accept_outputs,
 )
 from sglang_tpu.experimental.speculative.block_info import HostPaddedBlockDraftInput
 from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
@@ -347,6 +349,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO (with STEP_START_IN_DRAFT): the step's
     # carry is a draft_step_start.StepCarry, split once. Decided in __init__.
     _carry_memo = False
+    # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step's verify and commit's fused
+    # accept writer run as one program. Not inherited (_commit_in_verify_decision).
+    _supports_commit_in_verify = True
+    _commit_in_verify = False
+    # The buckets SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS selects (its warmup).
+    _commit_in_verify_buckets: frozenset = frozenset()
 
     def __init__(
         self,
@@ -430,6 +438,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # decisions it requires).
         self._step_start_in_draft = _step_start_in_draft_decision(self)
         self._carry_memo = _step_start_carry_memo_decision(self)
+        # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions (fixed per process,
+        # alike on every rank); _warmup_commit_in_verify decides the rest.
+        self._commit_in_verify = _commit_in_verify_decision(self)
         self._step_fields_warm: set = set()
         self._step_fields_frozen = False
         # Whether the step-start op also returns commit's draft ring rows: the
@@ -476,6 +487,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if not is_pp_non_decode and getattr(self, "_step_start_in_draft", False):
             # After the draft / verify precompile (the layouts its forms take).
             self._warmup_step_start_in_draft()
+        if not is_pp_non_decode and self._commit_in_verify:
+            # After the verify forms and the fused accept writer forms it fuses.
+            self._warmup_commit_in_verify()
         # The base snapshot ran before these block-draft warmups.
         self._snapshot_block_warmups()
         # Startup compilation (target verify + draft block) is complete: DSV4.1's
@@ -634,12 +648,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             "verify hidden must keep the batch bucket rows"
         )
         if _device_draft_ring_rows(self._block_draft_worker):
-            start = self._step_start
-            if start is not None and start.ring_rows is not None and start.rows is rows:
-                # Built with these rows at step start (select_step_rows_packed).
-                rows = start.ring_rows
-            else:
-                rows = _device_ring_rows(rows, state.req_pool_indices)
+            ring = self._step_ring_rows(rows)
+            rows = (
+                ring
+                if ring is not None
+                else _device_ring_rows(rows, state.req_pool_indices)
+            )
             swa_candidates = None
         else:
             swa_candidates = self._draft_swa_candidates(verify_input)
@@ -676,12 +690,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             if isinstance(accept, PendingAccept):
                 # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the writer computes the accept
                 # first, in its program; everything below reads the realised one.
-                kv_fence_tail, realised = self._block_draft_worker.write_draft_kv(
-                    target_hidden=target_hidden,
-                    positions=rows.flat_positions,
-                    cache_loc=rows.flat_cache_locs,
-                    cache_loc_2d=rows.cache_locs,
-                    accept_plan=accept,
+                kv_fence_tail, realised = self._fused_accept_writer_outputs(
+                    target_hidden=target_hidden, rows=rows, accept=accept
                 )
                 accept = realised
             else:
@@ -762,6 +772,282 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 state=next_state, kv_fence_tail=kv_fence_tail, accept=realised
             )
         return CommitResult(state=next_state, kv_fence_tail=kv_fence_tail)
+
+    def _step_ring_rows(self, rows: VerifyRows) -> VerifyRows | None:
+        """commit's draft ring rows built with ``rows`` at step start
+        (select_step_rows_packed), or None."""
+        start = self._step_start
+        if start is not None and start.ring_rows is not None and start.rows is rows:
+            return start.ring_rows
+        return None
+
+    def _write_fused_accept_draft_kv(
+        self, *, target_hidden: torch.Tensor, rows: VerifyRows, accept: PendingAccept
+    ) -> tuple[torch.Tensor, AcceptResult]:
+        """commit's draft KV writer with the accept fused in (ACCEPT_IN_WRITER), on
+        its draft ring ``rows``; the caller enters the draft context."""
+        return self._block_draft_worker.write_draft_kv(
+            target_hidden=target_hidden,
+            positions=rows.flat_positions,
+            cache_loc=rows.flat_cache_locs,
+            cache_loc_2d=rows.cache_locs,
+            accept_plan=accept,
+        )
+
+    def _fused_accept_writer_outputs(
+        self, *, target_hidden: torch.Tensor, rows: VerifyRows, accept: PendingAccept
+    ) -> tuple[torch.Tensor, AcceptResult]:
+        """commit's fused accept writer; under COMMIT_IN_VERIFY, after this step's
+        fused launch, that program's writer outputs instead (checked to be this
+        call's: commit_in_verify.take)."""
+        if self._commit_in_verify:
+            from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+            out = commit_in_verify.take(
+                target_hidden=target_hidden, rows=rows, accept=accept
+            )
+            if out is not None:
+                return fused_accept_outputs(out, accept.live_mask)
+        return self._write_fused_accept_draft_kv(
+            target_hidden=target_hidden, rows=rows, accept=accept
+        )
+
+    def _commit_in_verify_window(
+        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+    ):
+        """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step whose accept fuses into
+        commit's writer runs the verify and that writer as one program
+        (commit_in_verify.window); any other step as before."""
+        if not self._commit_in_verify:
+            return super()._commit_in_verify_window(bucket, rows, draft_result)
+        return self._commit_in_verify_scope(bucket, rows, draft_result)
+
+    @contextlib.contextmanager
+    def _commit_in_verify_scope(
+        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+    ):
+        from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+        padded_bs = bucket.state.seq_lens.shape[0]
+        label = f"bs{padded_bs}"
+        if padded_bs not in self._commit_in_verify_buckets:
+            with commit_in_verify.window(label, stand_ins=None, selected=False):
+                yield
+            return
+        variant = self._fused_accept_variant_of(
+            padded_bs=padded_bs,
+            has_top_k=self._verify_logits_output_mode(bucket, draft_result)
+            is LogitsOutputMode.DISTRIBUTED_TOP_K,
+            greedy=bucket.temperatures is None or bucket.top_ks is None,
+        )
+        ring = self._step_ring_rows(rows)
+        stand_ins = None
+        # Every condition below is shared by the TP group (bucket, batch kind,
+        # static config, the verify count, the forms every rank kept).
+        if variant is None:
+            why = "accept_unfused"
+        elif _host_drawn(variant):
+            why = "host_draw"
+        elif self._rank_check_due():
+            why = "rank_check"
+        elif ring is None:
+            why = "ring_rows"
+        else:
+            stand_ins = commit_in_verify.stand_ins(variant, padded_bs)
+            why = "form_unwarmed" if stand_ins is None else None
+        with commit_in_verify.window(label, stand_ins=stand_ins, why=why) as win:
+            if win is not None:
+                self._plan_commit_writer(
+                    win, bucket, ring, draft_result, variant, stand_ins
+                )
+            yield
+
+    def _plan_commit_writer(
+        self, win, bucket, ring, draft_result, variant, stand_ins
+    ) -> None:
+        """COMMIT_IN_VERIFY's planning pass: commit's own writer path over the
+        stand-ins of the verify outputs it reads; the window keeps its compiled
+        call (not launched) and ends the pass (commit_in_verify.Planned)."""
+        from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+        hidden, target, _ = stand_ins
+        accept = self._pending_accept_on(variant, bucket, draft_result, target)
+        win.begin_plan(rows=ring, accept=accept)
+        try:
+            with self._block_draft_worker.draft_context():
+                self._write_fused_accept_draft_kv(
+                    target_hidden=hidden, rows=ring, accept=accept
+                )
+        except commit_in_verify.Planned:
+            pass
+
+    def _warmup_commit_in_verify(self) -> None:
+        """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: per selected bucket and fused accept
+        variant, compile the verify + writer program, run it once and check it
+        bitwise against the separate programs (commit_in_verify.recorder). A form
+        that fails on any TP rank is dropped on every rank; no form left turns
+        the flag off (and uninstalls the router)."""
+        from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+        target_policy = self._compile_policy()
+        draft_policy = self._block_draft_worker._compile_policy()
+        target = _direct_program(target_policy)
+        writer = draft_policy.kv_appender_program
+        if target is None or writer is None:
+            why = "no_direct_program"
+        else:
+            why = commit_in_verify.check_pair(target, writer)
+        failed: set[str] = set()
+        if why is None:
+            commit_in_verify.register_program(target, role="target")
+            commit_in_verify.register_program(
+                writer, role="writer", scope=self._block_draft_worker.draft_context
+            )
+            commit_in_verify.install_router()
+            self._commit_in_verify_buckets = frozenset(
+                commit_in_verify.selected_buckets(self._bucket_sizes())
+            )
+            for variant, padded_bs in self._fused_accept_warm_set():
+                if padded_bs not in self._commit_in_verify_buckets or _host_drawn(
+                    variant
+                ):
+                    continue
+                name = f"bs{padded_bs}/{variant}"
+                if not self._warmup_commit_in_verify_form(
+                    name, variant, padded_bs, target_policy
+                ):
+                    failed.add(name)
+            failed |= self._commit_in_verify_failed_elsewhere(failed)
+            commit_in_verify.forget(failed)
+            if not commit_in_verify.warmed_names():
+                why = "no_form_warmed"
+                commit_in_verify.reset()
+        self._commit_in_verify = why is None
+        commit_in_verify.log_decision(
+            self._commit_in_verify,
+            why
+            or f"forms={sorted(commit_in_verify.warmed_names())} dropped={sorted(failed)}",
+        )
+
+    def _warmup_commit_in_verify_form(
+        self, name: str, variant: str, padded_bs: int, target_policy
+    ) -> bool:
+        """One fused form: the separate verify (probe), the separate writer on its
+        outputs (as commit calls it, live rows so it writes), then the verify
+        again, which compiles the fused program at its own call. False (logged)
+        when it fails."""
+        from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+        field = commit_in_verify.target_field(variant)
+        mode = (
+            LogitsOutputMode.DISTRIBUTED_TOP_K
+            if variant.endswith("_top_k")
+            else LogitsOutputMode.FULL_VOCAB
+        )
+
+        def verify_warmup():
+            return _wait(
+                target_policy._run_one(
+                    num_tokens=padded_bs * target_policy.draft_token_num,
+                    bs=padded_bs,
+                    mode=ForwardMode.TARGET_VERIFY,
+                    logits_output_mode=mode,
+                    capture_hidden_mode=CaptureHiddenMode.FULL,
+                    spec_info=target_policy.make_verify_spec_info(),
+                    batch_attrs=(
+                        {"tpu_rows_in_trace": True}
+                        if getattr(self, "_step_start_in_draft", False)
+                        else None
+                    ),
+                )
+            )
+
+        start = time.perf_counter()
+        try:
+            with (
+                _undeferred(),
+                torch.no_grad(),
+                commit_in_verify.recorder(name, field) as rec,
+            ):
+                verify_warmup()
+                if rec.probe is None or rec.probe.out is None:
+                    raise RuntimeError("the verify warmup reached no direct program")
+                accept = self._commit_in_verify_warm_accept(
+                    variant, padded_bs, getattr(rec.probe.out, field)
+                )
+                ring = self._commit_in_verify_warm_rows(padded_bs)
+                _materialize_warm_args((accept, ring))
+                with self._block_draft_worker.draft_context():
+                    self._write_fused_accept_draft_kv(
+                        target_hidden=getattr(
+                            rec.probe.out, commit_in_verify.HIDDEN_FIELD
+                        ),
+                        rows=ring,
+                        accept=accept,
+                    )
+                if rec.writer is None:
+                    raise RuntimeError("the writer warmup reached no direct program")
+                verify_warmup()
+                rec.register(variant, padded_bs)
+        except Exception as error:  # noqa: BLE001 - a failed form keeps the separate programs
+            logger.warning(
+                "[dsv41] site=commit_in_verify_warm form=%s used=False why=%s: %s",
+                name,
+                type(error).__name__,
+                error,
+            )
+            return False
+        logger.info(
+            "[dsv41] site=commit_in_verify_warm form=%s used=True selfcheck=bitwise "
+            "compile_s=%.1f total_s=%.1f wired=%s",
+            name,
+            rec.compile_s,
+            time.perf_counter() - start,
+            rec.wires_str(),
+        )
+        return True
+
+    def _commit_in_verify_warm_accept(
+        self, variant: str, padded_bs: int, target: torch.Tensor
+    ) -> PendingAccept:
+        """The fused accept's warm inputs (the writer warmup's) on ``target``, with
+        every row live so the warmup writer commits rows and reads the hidden
+        states it is checked on."""
+        inputs = self._fused_accept_warm_inputs(variant, padded_bs)
+        warm_target = inputs[0]
+        if target.shape != warm_target.shape or target.dtype != warm_target.dtype:
+            raise RuntimeError(
+                f"the verify's {variant} target is {tuple(target.shape)} "
+                f"{target.dtype}, the writer warmed {tuple(warm_target.shape)} "
+                f"{warm_target.dtype}"
+            )
+        live_mask = torch.ones_like(inputs[-1])
+        return PendingAccept(variant=variant, inputs=(target, *inputs[1:-1], live_mask))
+
+    def _commit_in_verify_warm_rows(self, padded_bs: int) -> VerifyRows:
+        """commit's draft ring rows at a bucket, as the writer warmup builds them
+        (_verify_append_warm_rows)."""
+        warm = self._block_draft_worker._compile_policy()._verify_append_warm_rows(
+            padded_bs
+        )
+        return VerifyRows(
+            positions=warm["positions"].view(padded_bs, -1),
+            cache_locs=warm["cache_loc_2d"],
+            flat_positions=warm["positions"],
+            flat_cache_locs=warm["cache_loc"],
+        )
+
+    def _commit_in_verify_failed_elsewhere(self, failed: set[str]) -> set[str]:
+        """The forms that failed on any rank of the TP group (all of them agree
+        on the forms they keep: a fused and a separate launch must not meet)."""
+        group = getattr(self, "_tp_group", None)
+        if group is None or group.world_size <= 1:
+            return set()
+        gathered: list = [None] * group.world_size
+        torch.distributed.all_gather_object(
+            gathered, sorted(failed), group=group.cpu_group
+        )
+        return {name for names in gathered for name in names}
 
     def _warmup_device_draft_ring_rows(self) -> None:
         # getattr: init_cuda_graphs calls this on every worker, including doubles
@@ -1338,35 +1624,39 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             # simulation, or SIM_ACCEPT_COMPILED off): serving keeps the op.
             logger.info("[dsv41] site=accept_in_writer warmed=0 forms=[]")
             return
-        vocab_size = self.target_worker.model_runner.model_config.vocab_size
-
-        def build(variant: str, pbs: int) -> tuple[torch.Tensor, ...]:
-            # Built per form inside the precompile loop, so only one bucket's
-            # warm logits ([pbs * W, vocab] float32) is live at a time.
-            return fused_accept_warm_args(
-                variant,
-                pbs=pbs,
-                width=self.num_verify_rows,
-                vocab_size=vocab_size,
-                device=self.device,
-                forced_correct=(
-                    self._sim_draw_params
-                    if variant.startswith("sim_dev_")
-                    else self._simulated_correct.get((pbs, 0))
-                ),
-                num_verify_drafts=self._all_drafts[pbs],
-                top_k_width=self._top_k_ids_width(),
-            )
-
         with torch.no_grad(), _undeferred():
             with self._block_draft_worker.draft_context():
+                # Built per form inside the precompile loop, so only one bucket's
+                # warm logits ([pbs * W, vocab] float32) is live at a time.
                 self._block_draft_worker._compile_policy().precompile_draft_append_kv_fused_accept(
-                    forms, build, materialize=_materialize_warm_args
+                    forms,
+                    self._fused_accept_warm_inputs,
+                    materialize=_materialize_warm_args,
                 )
         logger.info(
             "[dsv41] site=accept_in_writer warmed=%d forms=%s",
             len(forms),
             forms,
+        )
+
+    def _fused_accept_warm_inputs(
+        self, variant: str, pbs: int
+    ) -> tuple[torch.Tensor, ...]:
+        """A fused accept form's warm inputs, as serving's (fused_accept_warm_args
+        with the worker's forced-correct, draw-parameter and verify-cap tensors)."""
+        return fused_accept_warm_args(
+            variant,
+            pbs=pbs,
+            width=self.num_verify_rows,
+            vocab_size=self.target_worker.model_runner.model_config.vocab_size,
+            device=self.device,
+            forced_correct=(
+                self._sim_draw_params
+                if variant.startswith("sim_dev_")
+                else self._simulated_correct.get((pbs, 0))
+            ),
+            num_verify_drafts=self._all_drafts[pbs],
+            top_k_width=self._top_k_ids_width(),
         )
 
     def _draft_swa_candidates(
@@ -2288,6 +2578,60 @@ def _log_step_start_rows(used: bool, why: str) -> None:
     if (used, why) not in _STEP_START_ROWS_LOGGED:
         _STEP_START_ROWS_LOGGED.add((used, why))
         logger.info("[dsv41] site=step_start_rows used=%s why=%s", used, why)
+
+
+def _commit_in_verify_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions for this worker,
+    fixed per process and rank-identical: the flag (read first; off logs
+    nothing), the class's own opt-in, ACCEPT_IN_WRITER (the writer computes the
+    accept, so nothing reads the verify's outputs between it and the writer),
+    the device draft ring rows of the step start (commit's writer rows exist
+    before the verify), no DP attention (an idle rank's separate verify would
+    meet a busy rank's fused one) and no linear attention. The warmup decides
+    the rest (commit_in_verify.log_decision)."""
+    from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+    if not commit_in_verify.mode():
+        return False
+    if not vars(type(worker)).get("_supports_commit_in_verify", False):
+        why = f"unsupported_worker={type(worker).__name__}"
+    elif not worker._accept_in_writer:
+        why = "accept_in_writer_off"
+    elif not worker._step_start_rows:
+        why = "step_start_rows_off"
+    elif not _device_draft_ring_rows(worker._block_draft_worker):
+        why = "device_draft_ring_rows_off"
+    elif worker._dp_attention:
+        why = "dp_attention"
+    elif worker._target_has_linear_attn:
+        why = "linear_attention"
+    else:
+        return True
+    commit_in_verify.log_decision(False, why)
+    return False
+
+
+def _host_drawn(variant: str) -> bool:
+    """A fused accept variant whose inputs the host draws per call (sim_: the
+    simulated sampler): planning the writer would draw twice."""
+    return variant.startswith("sim_") and not variant.startswith("sim_dev_")
+
+
+def _direct_program(target_policy) -> Any:
+    """The target forward's direct-compiled function; only the DSV4.1 policy
+    keeps one (None for others, or under its Engram split cut)."""
+    from sglang_tpu.models.deepseek_v41.compile_policy import (
+        DeepseekV4DecoderTpuCompilePolicy,
+    )
+
+    if not isinstance(target_policy, DeepseekV4DecoderTpuCompilePolicy):
+        return None
+    return target_policy.direct_program
+
+
+def _wait(result):
+    """A warmup call's result, joined if it was deferred."""
+    return result.wait() if isinstance(result, PendingCall) else result
 
 
 def _device_draft_ring_rows(draft_worker) -> bool:

@@ -252,6 +252,10 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
         )
 
 
+# step()'s verify-to-commit span when no worker runs them as one program.
+_NO_WINDOW = contextlib.nullcontext()
+
+
 class _IdleStepInputs(NamedTuple):
     """An idle DP rank's all-padding step inputs at one batch bucket; read only
     downstream, so they are reused across steps."""
@@ -1224,6 +1228,20 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> PendingAccept:
         """The inputs _accept would pass that variant's op, in its order (the same
         tensors; the simulated sampler drawn once, as _accept draws it)."""
+        if variant.endswith("_top_k"):
+            target = logits_output.next_token_global_top_k_token_ids
+        else:
+            target = logits_output.next_token_logits
+        return self._pending_accept_on(variant, bucket, draft_result, target)
+
+    def _pending_accept_on(
+        self,
+        variant: str,
+        bucket: BucketState,
+        draft_result: DraftResult,
+        target: torch.Tensor,
+    ) -> PendingAccept:
+        """_pending_accept with ``target`` as the verify's top-k ids or logits."""
         draft_tokens = draft_result.draft_tokens
         bs, n = draft_tokens.shape
         forced = ()
@@ -1237,10 +1255,8 @@ class TpuSpecWorker(BaseSpecWorker):
         else:
             rows = bs * self.num_verify_rows
         if variant.endswith("_top_k"):
-            target = logits_output.next_token_global_top_k_token_ids
             assert target.shape == (rows, self._top_k_ids_width()), target.shape
         else:
-            target = logits_output.next_token_logits
             assert target.shape[0] == rows, target.shape
         return PendingAccept(
             variant=variant,
@@ -1626,38 +1642,44 @@ class TpuSpecWorker(BaseSpecWorker):
             self._step_host_rows = self._new_step_host_rows(
                 seq_lens=bucket.state.seq_lens, verify_input=verify_input
             )
-            try:
-                with host_input_memo.step_scope(verify_input):
-                    draft_result = self.draft(batch, bucket, rows, verify_input)
-                    if rows is None:
-                        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
-                        # ran the step-start op and returned the rows; the verify
-                        # builds its row fields in its own program.
-                        rows = self._step_start.rows
-                        self._rows_in_trace_step = True
-                    logits_output, accept = self.verify(
-                        batch,
-                        bucket,
-                        rows,
-                        draft_result,
-                        verify_input,
-                        grammar_barrier=grammar_barrier,
-                        # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
-                        **({"defer_accept": True} if self._accept_in_writer else {}),
+            with contextlib.ExitStack() as commit_window:
+                try:
+                    with host_input_memo.step_scope(verify_input):
+                        draft_result = self.draft(batch, bucket, rows, verify_input)
+                        if rows is None:
+                            # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
+                            # ran the step-start op and returned the rows; the verify
+                            # builds its row fields in its own program.
+                            rows = self._step_start.rows
+                            self._rows_in_trace_step = True
+                        commit_window.enter_context(
+                            self._commit_in_verify_window(bucket, rows, draft_result)
+                        )
+                        logits_output, accept = self.verify(
+                            batch,
+                            bucket,
+                            rows,
+                            draft_result,
+                            verify_input,
+                            grammar_barrier=grammar_barrier,
+                            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
+                            **(
+                                {"defer_accept": True} if self._accept_in_writer else {}
+                            ),
+                        )
+                finally:
+                    self._step_host_rows = None
+                    self._rows_in_trace_step = False
+                if self._target_has_linear_attn:
+                    self._commit_linear_attn_states(
+                        batch=batch,
+                        accept=accept,
+                        pre_verify_lens=bucket.state.seq_lens,
+                        verify_input=verify_input,
                     )
-            finally:
-                self._step_host_rows = None
-                self._rows_in_trace_step = False
-            if self._target_has_linear_attn:
-                self._commit_linear_attn_states(
-                    batch=batch,
-                    accept=accept,
-                    pre_verify_lens=bucket.state.seq_lens,
-                    verify_input=verify_input,
+                committed = self.commit(
+                    batch, bucket.state, rows, verify_input, logits_output, accept
                 )
-            committed = self.commit(
-                batch, bucket.state, rows, verify_input, logits_output, accept
-            )
             if isinstance(accept, PendingAccept):
                 # Realised by commit's draft KV writer: the step's AcceptResult.
                 accept = committed.accept
@@ -1665,6 +1687,15 @@ class TpuSpecWorker(BaseSpecWorker):
         finally:
             self._step_start = None
         return committed, logits_output, accept
+
+    def _commit_in_verify_window(
+        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+    ) -> contextlib.AbstractContextManager:
+        """The span from step()'s verify to its commit, in which a worker may run
+        the verify and commit's writer as one program
+        (SGLANG_TPU_DSV41_COMMIT_IN_VERIFY); none by default."""
+        del bucket, rows, draft_result
+        return _NO_WINDOW
 
     def _select_step_start_rows(
         self,

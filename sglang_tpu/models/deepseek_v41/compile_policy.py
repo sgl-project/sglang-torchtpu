@@ -792,6 +792,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     _extend_sample_cut = False
     _extend_stage_cut = False
     _host_pad_prep = False
+    # The direct tracer's CompiledFunction of the forward (_direct_compile).
+    direct_program: Any = None
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1492,8 +1494,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         cut = _split_cut_layer(self)
         if cut is not None:
             call, warmup_async = self._direct_compile_split(fn, cut)
+            # Two programs per forward: nothing to run commit_in_verify in.
+            self.direct_program = None
         else:
             call, warmup_async = super()._direct_compile(fn)
+            # The forward's one CompiledFunction (models/deepseek_v41/commit_in_verify.py).
+            self.direct_program = call.direct_compiled
         if self._engram_hasher is None or not engram_host.shared_host_tables(
             self.model_runner.model
         ):
