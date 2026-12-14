@@ -664,6 +664,14 @@ class TpuEnvs:
     # (get_fill_ids) and slicing that copy; the same array either way
     # (hooks/extend_fill_slice.py).
     SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE = EnvBool(False)
+    # Block-spec extend host cuts (experimental/speculative/extend_host_cuts.py),
+    # each default off. MID_PROMPT_SAMPLE_SKIP: an extend of only the chunked
+    # request (its token is discarded) runs just the sampler's draw on zero
+    # probabilities, so the TPU generator advances as it does with the flag off.
+    # SHARED_EXTEND_POSITIONS: its host positions (ring rows, replay mask, pad)
+    # are the target forward's uploaded host positions, not rebuilt.
+    SGLANG_TPU_DSV41_MID_PROMPT_SAMPLE_SKIP = EnvBool(False)
+    SGLANG_TPU_DSV41_SHARED_EXTEND_POSITIONS = EnvBool(False)
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)

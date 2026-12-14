@@ -440,8 +440,16 @@ def _tp_draw_reads_no_positions(model_runner, forward_batch) -> bool:
 
 def sample_host_padded_grammar(original, model_runner, logits_output, forward_batch):
     from sglang_tpu import sampler as tpu_sampler
+    from sglang_tpu.experimental.speculative import extend_host_cuts
     from sglang_tpu.fused_eager import submit_pending
 
+    # SGLANG_TPU_DSV41_MID_PROMPT_SAMPLE_SKIP: a mid-prompt chunk's discarded
+    # token is drawn on zero probabilities (the same generator advance).
+    skipped = extend_host_cuts.maybe_skip_mid_prompt_sample(
+        model_runner, logits_output, forward_batch
+    )
+    if skipped is not None:
+        return skipped
     if tpu_sampler.extend_sample_cut_enabled() and _cuts_extend_sample(
         model_runner, logits_output, forward_batch
     ):

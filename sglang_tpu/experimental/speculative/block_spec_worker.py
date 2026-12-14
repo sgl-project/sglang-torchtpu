@@ -56,6 +56,12 @@ from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
+from sglang_tpu.experimental.speculative import (
+    extend_host_cuts,
+    int32_future_map,
+    relay_pad,
+    spec_ops,
+)
 from sglang_tpu.experimental.speculative.base_spec_worker import (
     TpuSpecWorker,
     _warm_execute,
@@ -1558,9 +1564,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # finalize keeps HOST_PADDED hidden at the token bucket; pad the host rows to
         # match and upload once. Padded rows write slot 0, like the target forward.
         padded_rows = target_hidden.shape[0]
+        shared = None
+        share_host = False
         if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)
             # still issues the draft KV write; all its rows are padding.
+            extend_host_cuts.drop_extend_positions()
             compile_policy = self.target_worker.model_runner.compile_policy
             assert isinstance(compile_policy, DecoderTpuCompilePolicy)
             positions_cpu = torch.zeros((padded_rows,), dtype=torch.int64)
@@ -1569,9 +1578,22 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 (padded_rows,), dtype=compile_policy.live_cache_loc_dtype()
             )
         else:
-            positions_cpu = prompt_positions(
-                prefix_lens=batch.prefix_lens, extend_lens=batch.extend_lens
+            shared = (
+                extend_host_cuts.take_extend_positions(batch, padded_rows, self.device)
+                if extend_host_cuts.positions_cuts_on()
+                else None
             )
+            share_host = (
+                shared is not None and extend_host_cuts.shared_extend_positions_on()
+            )
+            if share_host:
+                # The live rows of the forward's uploaded host positions: the
+                # values prompt_positions builds (extend_host_cuts).
+                positions_cpu = shared.host[: sum(batch.extend_lens)]
+            else:
+                positions_cpu = prompt_positions(
+                    prefix_lens=batch.prefix_lens, extend_lens=batch.extend_lens
+                )
             cache_loc_cpu = batch.out_cache_loc
             assert cache_loc_cpu.device.type == "cpu", cache_loc_cpu.device
             ring_pool = self._block_draft_worker.swa_ring_pool
@@ -1586,22 +1608,31 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 ).to(batch.out_cache_loc.dtype)
             elif full_to_swa is not None and not self.ships_pd_hidden:
                 cache_loc_cpu = full_to_swa[cache_loc_cpu].to(cache_loc_cpu.dtype)
-        positions = pad_rows(positions_cpu, padded_rows).to(
-            self.device, non_blocking=True
-        )
+        # The forward's padded host positions when shared: pad_rows of the
+        # live rows gives the same values.
+        positions = (
+            shared.host if share_host else pad_rows(positions_cpu, padded_rows)
+        ).to(self.device, non_blocking=True)
+        if shared is not None:
+            extend_host_cuts.note_positions_used(host=share_host)
         cache_loc = pad_rows(cache_loc_cpu, padded_rows).to(
             self.device, non_blocking=True
         )
         # Must inject before returning: the scheduler may update radix afterward,
         # invalidating out_cache_loc.
         if self.ships_pd_hidden:
+            if row_index is not None:
+                # The PD path ships gathered rows (the hook's flag-off gather).
+                target_hidden = target_hidden[row_index]
             # The decode projects these rows into its draft KV.
             return self.write_pd_hidden(batch, target_hidden)
+        extra = {} if row_index is None else {"row_index": row_index}
         with self._block_draft_worker.draft_context():
             return self._block_draft_worker.write_draft_kv(
                 target_hidden=target_hidden,
                 positions=positions,
                 cache_loc=cache_loc,
+                **extra,
             )
 
     def _extend_result(
