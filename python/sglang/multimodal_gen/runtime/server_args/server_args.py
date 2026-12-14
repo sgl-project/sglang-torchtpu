@@ -1892,6 +1892,8 @@ class ServerArgs(DisaggServerArgsMixin):
         if current_platform.is_tpu():
             self._adjust_tpu_distributed()
 
+        current_platform.adjust_server_args(self)
+
     def _adjust_tpu_distributed(self):
         """Resolve the TPU distributed layout before any worker is spawned.
 

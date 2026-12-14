@@ -137,6 +137,23 @@ class TestPlatformLifecycleHooks(unittest.TestCase):
 
         apply_defaults.assert_called_once_with(server_args)
 
+    def test_platform_adjusts_args_once_parallelism_is_resolved(self):
+        seen_tp_sizes = []
+
+        def adjust(server_args):
+            seen_tp_sizes.append(server_args.tp_size)
+
+        with patch.object(
+            current_platform, "adjust_server_args", side_effect=adjust
+        ) as adjust_args:
+            server_args = _from_dict_without_model_resolution(
+                {"model_path": "test/model"}
+            )
+
+        adjust_args.assert_called_once_with(server_args)
+        # An unset --tp-size is resolved to 1 before the platform sees it.
+        self.assertEqual(seen_tp_sizes, [1])
+
 
 class TestExplicitCliArgs(unittest.TestCase):
     def test_prepare_uses_its_argv_not_process_flags(self):
