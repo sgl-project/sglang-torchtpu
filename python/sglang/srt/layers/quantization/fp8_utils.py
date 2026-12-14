@@ -35,6 +35,7 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
 from sglang.srt.layers import deep_gemm_wrapper, offloader
 from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_exec,
     get_platform,
@@ -732,6 +733,7 @@ def dispatch_w8a8_block_fp8_linear(
     Dispatch to the appropriate FP8 block linear implementation.
 
     This function selects the backend based on:
+    0. The platform's own linear (SRTPlatform.get_w8a8_block_fp8_linear_fn)
     1. The --fp8-gemm-backend server argument (preferred)
     2. Auto-detection based on hardware capabilities
     """
@@ -744,6 +746,11 @@ def dispatch_w8a8_block_fp8_linear(
         if weight_block_size is not None:
             register_tpu_block_fp8_linear()
         return tpu_w8a8_block_fp8_linear
+    platform_linear = current_platform.get_w8a8_block_fp8_linear_fn(
+        weight_block_size=weight_block_size, act_scale_ue8m0=act_scale_ue8m0
+    )
+    if platform_linear is not None:
+        return platform_linear
     backend = get_fp8_gemm_runner_backend()
     # Native block32 DeepGEMM is the default on SM90. SM100 DeepGEMM casts the
     # weight scales to UE8M0, so it takes only UE8M0 checkpoints, on request.
