@@ -114,6 +114,10 @@ def prepare_direct_compile(policy) -> None:
     # direct_compile lifts every registered tensor unless told to prune; Dynamo
     # never lifts unused ones. The host Engram tables are read only on the host.
     policy.direct_compile_prune_unused_inputs = True
+    from sglang_tpu.models.deepseek_v41 import bake_small_constants
+
+    if bake_small_constants.enabled():
+        bake_small_constants.enable(policy)
     host = host_resident_tensors(runner.model)
     if host:
         logger.info(

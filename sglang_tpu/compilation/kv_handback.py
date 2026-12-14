@@ -1,0 +1,289 @@
+"""Hand a compiled step's donated KV outputs back to the KV pool.
+
+``copy_`` writes each output into its live pool tensor, so every holder of the
+old tensor object sees the update. On TPU each copy costs a dispatch, and a
+decode cycle hands back dozens of KV tensors. When nothing
+but the pool holds the old tensor, nobody can observe its identity, and
+replacing the pool's own reference (``set_state``) is the same update with no
+tensor op at all.
+
+Only pools that opt in (``supports_kv_swap = True``) take it: ``get_state``
+must return a fresh list and ``set_state`` must only store the given tensors in
+their slots (no aliasing structures rebuilt). The reference count below is
+calibrated on exactly that contract. Per tensor, the swap needs:
+
+- a base tensor whose storage provably no other tensor shares (a view holds
+  the base only on the C++ side, so the storage use count is the view check;
+  storage that cannot be inspected counts as shared);
+- a Python reference count of exactly the pool slot plus this module's own
+  bookkeeping (lower or higher both fall back);
+- a replacement of the same form: base tensor, same shape, dtype, strides,
+  storage offset, device and inference flag, so the pool keeps the layout the
+  executable was traced on.
+
+Anything else falls back to ``copy_`` for that tensor. Either way the pool ends up holding the same values. Holders the
+interpreter cannot see (weak references, C++-side TensorImpl holders) are out of
+scope: DSV4.1's pool has none on today's path (audited for the opt-in).
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+import time
+import weakref
+from collections.abc import Sequence
+
+import torch
+
+logger = logging.getLogger(__name__)
+
+# References to an old tensor while ``_unheld`` inspects it when only the pool
+# holds it: the pool slot, the caller's state list, the loop variable,
+# ``_unheld``'s parameter and getrefcount's own argument. Measured, not assumed:
+# test_kv_handback pins it with a tensor held only by a pool.
+_OWN_REFS = 5
+
+# Fast/fallback counts are logged every this many handbacks per pool.
+_LOG_EVERY = 2000
+
+# Per pool, shared by every handback (one per compiled executable) on it:
+# slot -> (weakref to the output a handback installed, that output's storage).
+# Shared so that one handback's fallback invalidates the entry for all of them. Only a weak
+# reference: no storage or tensor is kept alive, so donation and buffer
+# lifetimes are as without the cache.
+_INSTALLED: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _installed_for(pool) -> dict:
+    table = _INSTALLED.get(pool)
+    if table is None:
+        table = {}
+        _INSTALLED[pool] = table
+    return table
+
+
+def _storage_unshared(tensor: torch.Tensor) -> bool:
+    """Whether only ``tensor`` holds its storage (False when not inspectable)."""
+    try:
+        storage = tensor.untyped_storage()
+    except (RuntimeError, NotImplementedError):
+        return False
+    # ``tensor`` and the Python storage object created here.
+    return torch._C._storage_Use_Count(storage._cdata) <= 2
+
+
+def _unheld(tensor: torch.Tensor, update: torch.Tensor) -> bool:
+    """Whether ``tensor``'s identity is invisible outside the pool and
+    ``update`` can take its slot in the same form."""
+    return (
+        sys.getrefcount(tensor) == _OWN_REFS
+        and tensor._base is None
+        and update._base is None
+        and tensor.shape == update.shape
+        and tensor.dtype == update.dtype
+        and tensor.stride() == update.stride()
+        and tensor.storage_offset() == update.storage_offset()
+        and tensor.device == update.device
+        and tensor.is_inference() == update.is_inference()
+        and _storage_unshared(tensor)
+        and _storage_unshared(update)
+    )
+
+
+def _unheld_installed(tensor: torch.Tensor, update: torch.Tensor) -> bool:
+    """``_unheld`` for a tensor a handback on this pool installed last, given
+    that this handback's own outputs already passed the full check for the
+    slot: every installed tensor and this executable's outputs then have the
+    pool's form, so only the holders are checked: the reference count (same
+    call shape as ``_unheld``) and the storage use count (views)."""
+    return (
+        sys.getrefcount(tensor) == _OWN_REFS
+        and update._base is None
+        and _storage_unshared(tensor)
+    )
+
+
+# Pools whose after_first_kv_swap hook already ran (weakly held).
+_SWAPPED_POOLS: weakref.WeakSet = weakref.WeakSet()
+
+
+def _after_first_swap(pool) -> None:
+    """Run the pool's optional ``after_first_kv_swap`` hook once, after its slots
+    first hold swapped-in executable outputs. Warmup runs compiled steps, so
+    this happens before serving: an eager program the pool compiled on its
+    original buffers (whose form differs from an executable output's) can be
+    compiled again here instead of on first use while serving."""
+    if pool in _SWAPPED_POOLS:
+        return
+    _SWAPPED_POOLS.add(pool)
+    hook = getattr(pool, "after_first_kv_swap", None)
+    if callable(hook):
+        try:
+            hook()
+        except Exception:  # An optimization only: never fail the step for it.
+            logger.warning(
+                "[direct_compile] %s.after_first_kv_swap failed; continuing",
+                type(pool).__name__,
+                exc_info=True,
+            )
+
+
+def _forget(installed: dict, index: int):
+    """Weakref callback: drop the slot's entry when the installed tensor dies,
+    unless a newer install replaced it."""
+
+    def callback(ref) -> None:
+        if installed.get(index) is ref:
+            del installed[index]
+
+    return callback
+
+
+class KVHandback:
+    """Per-pool handback with fast (reference swap) / fallback (copy_) counts.
+
+    A slot's first swap by this handback runs the full ``_unheld`` check (form
+    and holders). The handbacks on a pool share a weak reference to the output
+    last installed per slot; while the slot still holds exactly that tensor and
+    this handback's outputs already passed the full check there, later calls
+    check only its holders (``_unheld_installed``). Anything else (a fallback,
+    a tensor replaced from outside, a new executable) runs the full check.
+    """
+
+    def __init__(self, pool, *, lean: bool | None = None) -> None:
+        self.pool = pool
+        if lean is None:
+            from sglang_tpu.envs import envs as tpu_envs
+
+            lean = tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN.get()
+        # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN: time the whole loop once and
+        # keep plain weak references (a dead one only fails the identity check).
+        self.lean = lean
+        # Per slot: weakref to the output installed last; shared with every
+        # other handback on this pool (see _INSTALLED).
+        self._installed = _installed_for(pool)
+        # Slots where this handback's (this executable's) outputs passed the
+        # full check once: their form matches the pool's.
+        self._form_ok: set[int] = set()
+        # Host time of the per-tensor decisions, reported with the counts.
+        self.guard_ns = 0
+        self.set_state_ns = 0
+        self.fast_checks = 0
+        self.calls = 0
+        # This handback already passed its first swap to _after_first_swap.
+        self._after_swap_done = False
+        self.swapped = 0
+        self.copied = 0
+
+    @staticmethod
+    def supported(pool) -> bool:
+        """Pools audited for the swap contract (see the module docstring)."""
+        return (
+            pool is not None
+            and getattr(pool, "supports_kv_swap", False) is True
+            and callable(getattr(pool, "set_state", None))
+        )
+
+    def __call__(
+        self, state: list[torch.Tensor], updates: Sequence[torch.Tensor]
+    ) -> None:
+        """``state`` is the pool's ``get_state()`` list the step ran on (the
+        caller must hold no other list of it); ``updates`` the KV outputs."""
+        if len(state) != len(updates):
+            raise ValueError(
+                f"KV handback: {len(updates)} outputs for {len(state)} pool tensors"
+            )
+        if self.lean:
+            self._handback_lean(state, updates)
+            return
+        swap = False
+        installed = self._installed
+        for index, update in enumerate(updates):
+            tensor = state[index]
+            start = time.perf_counter_ns()
+            known = installed.get(index)
+            if index in self._form_ok and known is not None and known() is tensor:
+                self.fast_checks += 1
+                ok = _unheld_installed(tensor, update)
+            else:
+                ok = _unheld(tensor, update)
+                if ok:
+                    self._form_ok.add(index)
+            self.guard_ns += time.perf_counter_ns() - start
+            if ok:
+                state[index] = update
+                installed[index] = weakref.ref(update, _forget(installed, index))
+                swap = True
+                self.swapped += 1
+            else:
+                installed.pop(index, None)
+                tensor.copy_(update)
+                self.copied += 1
+            del tensor, known
+        if swap:
+            start = time.perf_counter_ns()
+            self.pool.set_state(state)
+            self.set_state_ns += time.perf_counter_ns() - start
+            if not self._after_swap_done:
+                self._after_swap_done = True
+                _after_first_swap(self.pool)
+        self._finish_call()
+
+    def _handback_lean(
+        self, state: list[torch.Tensor], updates: Sequence[torch.Tensor]
+    ) -> None:
+        """``__call__``'s loop with the same decisions: one timing pair for the
+        whole loop and plain weak references to the installed outputs."""
+        swap = False
+        installed = self._installed
+        form_ok = self._form_ok
+        ref = weakref.ref
+        start = time.perf_counter_ns()
+        for index, update in enumerate(updates):
+            tensor = state[index]
+            known = installed.get(index)
+            if index in form_ok and known is not None and known() is tensor:
+                self.fast_checks += 1
+                ok = _unheld_installed(tensor, update)
+            else:
+                ok = _unheld(tensor, update)
+                if ok:
+                    form_ok.add(index)
+            if ok:
+                state[index] = update
+                installed[index] = ref(update)
+                swap = True
+                self.swapped += 1
+            else:
+                installed.pop(index, None)
+                tensor.copy_(update)
+                self.copied += 1
+            del tensor, known
+        middle = time.perf_counter_ns()
+        self.guard_ns += middle - start
+        if swap:
+            self.pool.set_state(state)
+            self.set_state_ns += time.perf_counter_ns() - middle
+            if not self._after_swap_done:
+                self._after_swap_done = True
+                _after_first_swap(self.pool)
+        self._finish_call()
+
+    def _finish_call(self) -> None:
+        self.calls += 1
+        if self.calls == 1 or self.calls % _LOG_EVERY == 0:
+            logger.info(
+                "[direct_compile] KV handback pool=%s calls=%d swapped=%d "
+                "copied=%d fast_checks=%d guard_us_per_call=%.1f "
+                "set_state_us_per_call=%.1f lean=%s",
+                type(self.pool).__name__,
+                self.calls,
+                self.swapped,
+                self.copied,
+                self.fast_checks,
+                self.guard_ns / 1e3 / self.calls,
+                self.set_state_ns / 1e3 / self.calls,
+                # lean: guard_us covers the whole swap loop (one timing pair).
+                self.lean,
+            )

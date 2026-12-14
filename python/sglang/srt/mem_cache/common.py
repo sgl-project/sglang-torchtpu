@@ -135,6 +135,14 @@ def free_kv_row_segments(
         allocator.free_segments(swa_alive)
 
 
+def req_prefix_token_ids(req: Req) -> array[int]:
+    """origin_input_ids + output_ids, without the copy when there is no output
+    (SGLANG_OPT_PREFIX_MATCH_NO_COPY). The result is read, never mutated."""
+    if not req.output_ids and envs.SGLANG_OPT_PREFIX_MATCH_NO_COPY.get():
+        return req.origin_input_ids
+    return req.origin_input_ids + req.output_ids
+
+
 def _req_radix_key(
     tree_cache: BasePrefixCache,
     req: Req,
@@ -178,9 +186,7 @@ def storage_prefetch_end(
 
 
 def touch_waiting_prefix(req: Req, tree_cache: BasePrefixCache) -> None:
-    tree_cache.touch_prefix(
-        _req_radix_key(tree_cache, req, req.origin_input_ids + req.output_ids)
-    )
+    tree_cache.touch_prefix(_req_radix_key(tree_cache, req, req_prefix_token_ids(req)))
 
 
 def match_kv_cache(
@@ -197,7 +203,7 @@ def match_kv_cache(
     ``ignore_swa_kv_miss`` matches past SWA misses (PD decode, which receives
     the request's SWA window fresh from prefill)."""
     if token_ids is None:
-        token_ids = req.origin_input_ids + req.output_ids
+        token_ids = req_prefix_token_ids(req)
 
     match_result = tree_cache.match_prefix(
         MatchPrefixParams(
@@ -402,6 +408,41 @@ def discard_kv_cache_backup(req: Req, tree_cache: BasePrefixCache) -> None:
     if backup.host_indices is not None:
         cast("UnifiedRadixCache", tree_cache).discard_kv_cache_backup(backup)
     req.kv.retraction_backup = None
+
+
+def retain_prefix_lock(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Publish what a mid-prefill request computed and lock it in the tree,
+    so the prefix survives while the request gives its row back and waits.
+    No-op for a request barred from the tree."""
+    assert req.retained_prefix_lock is None, f"{req.rid} already retains a prefix"
+    if req.skip_radix_cache_insert:
+        return
+    if req.kv.cache_protected_len < req.prefix_len:
+        # A deferred sub-stride checkpoint left the tail unpublished.
+        tree_cache.checkpoint(req, up_to=req.prefix_len)
+    if req.kv.cache_protected_len <= 0 or req.last_node is None:
+        return
+    req.retained_prefix_lock = tree_cache.lock(req.last_node)
+    # What it computed: a tail the tree cannot key (off the page grid) is
+    # recomputed on resume and shows as shortfall.
+    req.retained_prefix_depth = req.prefix_len
+
+
+def release_retained_prefix_lock(req: Req, tree_cache: BasePrefixCache) -> None:
+    """Drop the lock `retain_prefix_lock` took. On re-admission (req.lock
+    already taken), record how far the new match fell short of it."""
+    # Only retain_prefix_lock sets it on the instance (the class default is
+    # None), so every other request returns here.
+    lock = vars(req).get("retained_prefix_lock")
+    if lock is None:
+        return
+    if req.lock is not None:
+        req.retained_prefix_shortfall = max(
+            0, req.retained_prefix_depth - req.prefix_len
+        )
+    req.retained_prefix_lock = None
+    req.retained_prefix_depth = 0
+    tree_cache.unlock(lock)
 
 
 def release_kv_cache(req: Req, tree_cache: BasePrefixCache, *, checkpoint: bool):

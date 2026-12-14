@@ -19,7 +19,7 @@ dependencies = [
   "aiohttp",
   "anthropic>=0.20.0",
   "anyio>=4.13.0",
-  "blake3>=1.0.0",
+  "blake3==1.0.11",
   "blobfile==3.0.0",
   "av",
   # SGLang decodes video with torchcodec or, failing that, decord; this stack

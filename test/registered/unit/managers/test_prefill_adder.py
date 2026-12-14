@@ -2613,6 +2613,76 @@ class TestPrefillAdder(CustomTestCase):
                     self.assertGreater(req.extend_end, req.prefix_len)
                 self.assertLessEqual(peak, committed, chunks)
 
+    def test_policy_parked_chunk_commits_its_rest_and_runs_nothing(self):
+        """A chunk limit of 0 (only a caller's policy sets it) parks the chunked
+        request: no chunk, no compute budget spent, not chunked_req_waits, but
+        the memory budget commits the rest of it as a running chunk does."""
+        adder = self.create_shared_adder(total_bytes=8192)
+        allocator = adder.token_to_kv_pool_allocator
+        req = self.create_shared_req("long", max_new_tokens=4)
+        req.full_untruncated_fill_ids = list(range(40))
+        adder.add_one_req(req, has_chunked_req=False, truncation_align_size=None)
+        self._write_chunk(allocator, req, torch.empty(0, dtype=torch.int64))
+
+        parked = self._next_pass(allocator)
+        rem_chunk = parked.rem_chunk_tokens
+        parked.chunked_req_limit = 0
+        self.assertIs(parked.add_chunked_req(req), req)
+        self.assertNotIn(req, parked.can_run_list)
+        self.assertTrue(parked.chunked_req_policy_parked)
+        self.assertFalse(parked.chunked_req_waits)
+        self.assertEqual(parked.rem_chunk_tokens, rem_chunk)
+        # Pending: the 24 tokens left, the page, and the decode; nothing taken now.
+        self.assertEqual(parked.memory_budget.total_offset, 24 + 4 + 4)
+
+        # Flag off (no limit set), the same pass runs a chunk as before.
+        running = self._next_pass(allocator)
+        self.assertIs(running.add_chunked_req(req), req)
+        self.assertIn(req, running.can_run_list)
+        self.assertFalse(running.chunked_req_policy_parked)
+        self.assertEqual(
+            running.memory_budget.total_offset, parked.memory_budget.total_offset
+        )
+
+    def test_policy_parked_chunk_pends_its_rest_on_a_chunk_budget(self):
+        """A budget that charges chunks only (not ChainPrefillBudget) pends the
+        parked request's rest outright, and its decode stays in the ignore_eos
+        feasibility states."""
+        adder = self._continuation_adder(rem_chunk_tokens=512)
+        self.assertFalse(adder.memory_budget.admits_whole_requests)
+        req = self._continuation_candidate(8192 + 128, rid="long")
+        req.full_untruncated_fill_ids = list(range(8192 + 128))
+        req.prefix_len = 128
+        req.sampling_params = SimpleNamespace(max_new_tokens=64, ignore_eos=False)
+        req.output_ids = []
+        before = adder.memory_budget.total_offset
+        adder.chunked_req_limit = 0
+        self.assertIs(adder.add_chunked_req(req), req)
+        # What its next chunk would pend: the chunk (512) and its rounding page;
+        # no decode (the chunk does not finish the prompt), not the whole rest.
+        self.assertEqual(
+            adder.memory_budget.total_offset - before,
+            512 + adder.per_req_token_overhead,
+        )
+        self.assertEqual(adder.per_req_token_overhead, 128)
+        self.assertIs(adder.policy_parked_req, req)
+
+    def test_self_computed_prefix_is_no_cache_hit(self):
+        """A request requeued mid-prefill matches the prefix it computed: the
+        first re-admission logs only the rest of the match as a hit."""
+        adder = self._continuation_adder(rem_chunk_tokens=1024)
+        adder._update_prefill_budget(4096, 512, 0, False)
+        self.assertEqual(adder.log_hit_tokens, 4096)
+        adder._update_prefill_budget(4096, 512, 0, False, requeued_computed_len=3072)
+        self.assertEqual(adder.log_hit_tokens, 4096 + 1024)
+        self.assertEqual(adder.log_input_tokens, 1024)
+        self.assertEqual(adder.reprocessed_log_input_tokens, 0)
+        # Unaligned: it computed 2040, the tree kept 1792 (whole pages); of a
+        # 768-token resume, 248 are its own tokens again (reprocessed).
+        adder._update_prefill_budget(1792, 768, 0, False, requeued_computed_len=2040)
+        self.assertEqual(adder.log_hit_tokens, 4096 + 1024)
+        self.assertEqual(adder.reprocessed_log_input_tokens, 248)
+
     def test_chunked_request_commits_its_rest_at_admission(self):
         """Each chunk of a chunked request commits the rest of its prompt and
         decode, so a request admitted beside it is priced after that."""

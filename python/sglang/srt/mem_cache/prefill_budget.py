@@ -314,6 +314,26 @@ class PrefillBudget:
         self.total_offset += immediate + max_new_tokens
         self.current_offset += immediate
 
+    def pend_parked_chunk(
+        self,
+        remaining: int,
+        max_new_tokens: int,
+        *,
+        chunk_limit: int | None,
+        cached_tokens: int,
+        extra_tokens: int = 0,
+    ) -> None:
+        """Pend for a chunked request held out of this pass what running its next
+        chunk would: the chunk, its rounding page, and its decode once the chunk
+        finishes the prompt. The requests admitted around it then leave the
+        memory it resumes into, and no more than a running chunk holds."""
+        chunk = remaining if chunk_limit is None else min(remaining, chunk_limit)
+        self.total_offset += (
+            self.ceil_paged_tokens(chunk)
+            + extra_tokens
+            + (max_new_tokens if chunk >= remaining else 0)
+        )
+
 
 class SWAPrefillBudget(PrefillBudget):
     """Separate FULL/SWA partitions, including per-request SWA rings."""
@@ -568,6 +588,31 @@ class SWAPrefillBudget(PrefillBudget):
             self.swa_offset += self.swa_tokens(
                 self.ceil_paged_tokens(extend_input_len),
                 max_new_tokens,
+                chunk_limit=chunk_limit,
+            )
+
+    def pend_parked_chunk(
+        self,
+        remaining: int,
+        max_new_tokens: int,
+        *,
+        chunk_limit: int | None,
+        cached_tokens: int,
+        extra_tokens: int = 0,
+    ) -> None:
+        super().pend_parked_chunk(
+            remaining,
+            max_new_tokens,
+            chunk_limit=chunk_limit,
+            cached_tokens=cached_tokens,
+            extra_tokens=extra_tokens,
+        )
+        # A continuation already owns its ring slot; else its chunk's window rows.
+        if not self.req_ring:
+            chunk = remaining if chunk_limit is None else min(remaining, chunk_limit)
+            self.swa_offset += self.swa_tokens(
+                self.ceil_paged_tokens(chunk),
+                max_new_tokens if chunk >= remaining else 0,
                 chunk_limit=chunk_limit,
             )
 
@@ -1222,6 +1267,27 @@ class ChainPrefillBudget(PrefillBudget):
         for name, _ in self.windows:
             self.window_offsets[name] += committed.window_tokens[name]
             self.window_current_offsets[name] += now.window_tokens[name]
+
+    def pend_parked_chunk(
+        self,
+        remaining: int,
+        max_new_tokens: int,
+        *,
+        chunk_limit: int | None,
+        cached_tokens: int,
+        extra_tokens: int = 0,
+    ) -> None:
+        # Commits the whole rest, as a chunk that does not finish the request
+        # (request_demand pages it; no extra rounding page).
+        self.reserve(
+            0,
+            0,
+            chunk_limit=chunk_limit,
+            is_chunked_continuation=True,
+            unfinished_input_len=remaining,
+            deferred_max_new_tokens=max_new_tokens,
+            cached_tokens=cached_tokens,
+        )
 
     def _load_back_demand(
         self,

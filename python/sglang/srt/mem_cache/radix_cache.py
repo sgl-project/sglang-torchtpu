@@ -151,6 +151,21 @@ class RadixKey:
         aligned_len = len(self) // page_size * page_size
         return self[:aligned_len]
 
+    def page_aligned_view(self, page_size: int) -> RadixKey:
+        """page_aligned without copying token_ids: the same tokens under a raw
+        ``limit``. Only for readers that honor ``limit`` (the match walk)."""
+        aligned_len = len(self) // page_size * page_size
+        if aligned_len == len(self):
+            return self
+        raw = aligned_len + 1 if self.is_bigram and aligned_len else aligned_len
+        return RadixKey(
+            self.token_ids,
+            self.extra_key,
+            is_bigram=self.is_bigram,
+            limit=raw,
+            cache_salt=self.cache_salt,
+        )
+
     def maybe_to_bigram_view(
         self,
         is_eagle: bool,
