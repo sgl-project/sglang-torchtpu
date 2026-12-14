@@ -204,6 +204,7 @@ def test_fused_boundary_matches_unfused_torch(tpu, tokens, check_elements):
     _check_outputs(_outputs(state), ref, check_elements=check_elements)
 
 
+@pytest.mark.parametrize("tokens", [5, 6, 12, 20, 40, 80])
 def test_lower_row_floor_pads_small_seams(tpu, tokens, monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS", "1")
     y, residual, pre, post, comb, fn, scale, base, norm = _case(

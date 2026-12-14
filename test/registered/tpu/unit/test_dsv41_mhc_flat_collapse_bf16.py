@@ -51,6 +51,7 @@ class TestFlatCollapseBf16(CustomTestCase):
             return compiled(x, pre).cpu().view(torch.int16)
 
     def test_bitwise_vs_view(self):
+        for rows in (5, 6, 20, 40, 80, 96, 144, 1024):
             with self.subTest(rows=rows):
                 g = torch.Generator().manual_seed(4100 + rows)
                 x = torch.randn(rows, HC * D, generator=g).to(torch.bfloat16)
