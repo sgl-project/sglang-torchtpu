@@ -858,11 +858,8 @@ class FutureMap:
         publish_confidence = self.needs_confidence_relay and confidence is not None
         if publish_confidence:
             self.confidence_relay.scatter(indices, confidence)
-        # Only spec_v2 needs the event; it gates the seq_lens D2H on the private stream.
-        # Single-queue backends (supports_overlap_streams() == False) run publish and
-        # resolve on the default stream, so a same-stream Event.wait() is redundant and
-        # on torch_tpu 0.3.0 defers subsequent non-blocking H2D copies into the UAF
-        # path fixed by google-pytorch/torch_tpu#7376.
+        # Only spec_v2 on multi-stream backends needs publish_ready for seq_lens D2H;
+        # single-queue backends share one stream, and Event.wait() hits torch_tpu#7376.
         if self.spec_algo.is_some() and self._use_overlap_streams:
             if self.publish_ready is None:
                 self.publish_ready = torch.get_device_module(self.device).Event()

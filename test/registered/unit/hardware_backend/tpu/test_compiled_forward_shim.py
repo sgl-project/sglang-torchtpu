@@ -2572,6 +2572,7 @@ class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
             out_cache_loc=torch.zeros((pad_t,), dtype=torch.int64),
             seq_lens=torch.ones((pad_b,), dtype=torch.int64),
             req_pool_indices=torch.zeros((pad_b,), dtype=torch.int64),
+            mrope_positions=None,
             spec_info=SimpleNamespace(
                 hidden_states=torch.zeros((pad_t, 4), dtype=torch.bfloat16)
             ),
@@ -2606,6 +2607,32 @@ class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
                     )
                 self.assertEqual(batch.batch_size, 2)
                 self.assertEqual(len(batch.mm_inputs), 2)
+
+    def test_already_padded_with_mrope_positions_submits_mrope(self):
+        """Flush mrope_positions on pre-padded batches without fused_eager_ops."""
+        from sglang_tpu.compilation import compiled_forward_shim as mod
+
+        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
+            with self.subTest(mode=mode.name):
+                batch = self._make_batch(mode, pad_t=8, pad_b=2)
+                batch.mrope_positions = torch.zeros((3, 8), dtype=torch.int64)
+                submit_calls: list[tuple] = []
+                with (
+                    patch.object(
+                        mod,
+                        "fused_eager_ops",
+                        side_effect=AssertionError("fused_eager_ops called"),
+                    ),
+                    patch.object(mod, "submit", side_effect=submit_calls.append),
+                ):
+                    mod._pad_batch_fields(
+                        batch,
+                        pad_t=8,
+                        pad_b=2,
+                        real_b=1,
+                        is_draft_extend_v2=False,
+                    )
+                self.assertEqual(submit_calls, [(batch.mrope_positions,)])
 
     def test_unpadded_field_enters_fused_eager_and_submits(self):
         import contextlib

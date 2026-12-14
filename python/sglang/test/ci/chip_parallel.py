@@ -9,9 +9,10 @@ Only `chips=1` registrations are pinned; everything else keeps the whole node
 to itself and runs through the usual sequential path. The two groups never
 overlap, so a whole-node test never shares a host.
 
-Pinning needs `TPU_VISIBLE_CHIPS` -- `TPU_VISIBLE_DEVICES` is not honoured by
-libtpu here, and without a pin every process opens every chip and they collide
-on /dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
+Pinning sets both `TPU_VISIBLE_DEVICES` (honoured by torch_tpu 0.3.0+, which
+overwrites `TPU_VISIBLE_CHIPS`) and `TPU_VISIBLE_CHIPS` (honoured directly by
+libtpu/JAX); without a pin every process opens every chip and they collide on
+/dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
 compilation-cache roots, since the shared ones would race. A persistent tier-3
 root is shared instead: torch_tpu renames each entry into place.
 """
@@ -39,15 +40,15 @@ logger = logging.getLogger(__name__)
 # at 3s: 20/20 processes clean, against 8/20 stalling unspaced.
 _LAUNCH_SPACING_SECONDS = 3.0
 
-# PCI vendor/device IDs matching torch_tpu's TpuSpec (csrc/common/tpu_hardware.cc)
-# for multi-device-per-chip TPUs (2 TensorNodes per physical chip: v7x, v8i).
+# PCI vendor/device IDs for multi-device-per-chip TPUs;
+# v7x (0x0076) and v8i (0x0083) expose 2 TensorNodes per physical chip.
 _GOOGLE_PCI_VENDOR_ID = "0x1ae0"
 _TWO_DEVICE_PER_CHIP_PCI_IDS = frozenset({"0x0076", "0x0083"})
 _PCI_DEVICES_DIR = "/sys/bus/pci/devices"
 
 
+# Read from sysfs without importing torch_tpu so the parent never initializes libtpu.
 def _devices_per_chip(pci_devices_dir: str = _PCI_DEVICES_DIR) -> int:
-    """Devices per physical TPU chip, read from sysfs without importing torch_tpu."""
     try:
         entries = os.listdir(pci_devices_dir)
     except OSError:

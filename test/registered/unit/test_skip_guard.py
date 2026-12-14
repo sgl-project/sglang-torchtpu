@@ -5,6 +5,7 @@ through the suite runners, and checks the exit code.
 """
 
 import importlib.util
+import os
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ import textwrap
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from sglang.test.ci import skip_guard
 from sglang.test.ci.chip_parallel import (
@@ -21,7 +23,8 @@ from sglang.test.ci.chip_parallel import (
 )
 from sglang.test.ci.ci_register import HWBackend, register_cpu_ci
 from sglang.test.ci.ci_utils import TestFile, run_unittest_files
-from sglang.test.test_utils import CustomTestCase
+from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER, CustomTestCase
+from sglang.test.tpu.utils.server_test_suite import chip_pin_for_test, chip_url_for_test
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
 
@@ -306,22 +309,23 @@ class TestSkipGuard(CustomTestCase):
                 self.assertEqual(run_suite.fails_on_all_skipped(hw, suites), expected)
 
     def test_chip_parallel_worker_env_pins_both_tpu_visible_vars(self):
-        env_1 = _worker_env(2, "/tmp/w2", devices_per_chip=1)
-        self.assertEqual(env_1["TPU_VISIBLE_CHIPS"], "2")
-        self.assertEqual(env_1["TPU_VISIBLE_DEVICES"], "2")
-        self.assertEqual(env_1["TPU_PROCESS_BOUNDS"], "1,1,1")
-        self.assertEqual(env_1["TPU_CHIPS_PER_PROCESS_BOUNDS"], "1,1,1")
-        self.assertEqual(env_1["ALLOW_MULTIPLE_LIBTPU_LOAD"], "1")
-
-        env_2 = _worker_env(2, "/tmp/w2", devices_per_chip=2)
-        self.assertEqual(env_2["TPU_VISIBLE_CHIPS"], "4")
-        self.assertEqual(env_2["TPU_VISIBLE_DEVICES"], "4")
-        self.assertEqual(env_2["TPU_HOST_BOUNDS"], "1,1,1,1")
-        self.assertEqual(env_2["TPU_CHIPS_PER_HOST_BOUNDS"], "1,1,1,1")
-        self.assertEqual(env_2["TPU_PROCESS_BOUNDS"], "1,1,1,1")
-        self.assertEqual(env_2["TPU_CHIPS_PER_PROCESS_BOUNDS"], "1,1,1,1")
+        """Pin both TPU_VISIBLE_* vars with matching 3D/4D single-device bounds."""
+        for devices_per_chip, expected_dev, expected_bounds in (
+            (1, "2", "1,1,1"),
+            (2, "4", "1,1,1,1"),
+        ):
+            with self.subTest(devices_per_chip=devices_per_chip):
+                env = _worker_env(2, "/tmp/w2", devices_per_chip=devices_per_chip)
+                self.assertEqual(env["TPU_VISIBLE_CHIPS"], expected_dev)
+                self.assertEqual(env["TPU_VISIBLE_DEVICES"], expected_dev)
+                self.assertEqual(env["TPU_HOST_BOUNDS"], expected_bounds)
+                self.assertEqual(env["TPU_CHIPS_PER_HOST_BOUNDS"], expected_bounds)
+                self.assertEqual(env["TPU_PROCESS_BOUNDS"], expected_bounds)
+                self.assertEqual(env["TPU_CHIPS_PER_PROCESS_BOUNDS"], expected_bounds)
+                self.assertEqual(env["ALLOW_MULTIPLE_LIBTPU_LOAD"], "1")
 
     def test_chip_parallel_devices_per_chip_detects_v7(self):
+        """Detect v7x/v8i 2-device-per-chip TPUs from PCI IDs for 4D bounds."""
         for name, device_id, expected in (
             ("v7x", "0x0076", 2),
             ("v8i", "0x0083", 2),
@@ -335,6 +339,73 @@ class TestSkipGuard(CustomTestCase):
                 (dev / "device").write_text(f"{device_id}\n")
                 self.assertEqual(_devices_per_chip(str(pci_dir)), expected)
         self.assertEqual(_devices_per_chip(str(self._dir / "missing")), 1)
+
+    def test_chip_pin_for_test_preserves_pinned_device_without_widening(self):
+        """Keep pinned TPU device under 4D 1,1,1,1 bounds without resetting to 0."""
+        cases = (
+            (
+                "v7x_chip_parallel",
+                {
+                    "TPU_VISIBLE_DEVICES": "4",
+                    "TPU_VISIBLE_CHIPS": "4",
+                    "TPU_CHIPS_PER_HOST_BOUNDS": "1,1,1,1",
+                    "TPU_HOST_BOUNDS": "1,1,1,1",
+                },
+                (
+                    {
+                        "SGLANG_TPU_PD_COLOCATED": "1",
+                        "TPU_VISIBLE_DEVICES": "4",
+                        "TPU_VISIBLE_CHIPS": "4",
+                    },
+                    ["--base-gpu-id", "4"],
+                ),
+                4,
+            ),
+            (
+                "visible_devices_only",
+                {"TPU_VISIBLE_DEVICES": "6"},
+                (
+                    {
+                        "SGLANG_TPU_PD_COLOCATED": "1",
+                        "TPU_VISIBLE_DEVICES": "6",
+                        "TPU_VISIBLE_CHIPS": "6",
+                    },
+                    ["--base-gpu-id", "6"],
+                ),
+                6,
+            ),
+            (
+                "legacy_visible_chips_only",
+                {"TPU_VISIBLE_CHIPS": "2"},
+                (
+                    {
+                        "SGLANG_TPU_PD_COLOCATED": "1",
+                        "TPU_VISIBLE_DEVICES": "2",
+                        "TPU_VISIBLE_CHIPS": "2",
+                    },
+                    ["--base-gpu-id", "2"],
+                ),
+                2,
+            ),
+            (
+                "multi_device_unpinned",
+                {"TPU_VISIBLE_DEVICES": "0,1", "TPU_VISIBLE_CHIPS": "2"},
+                ({}, []),
+                0,
+            ),
+            ("unset_unpinned", {}, ({}, []), 0),
+        )
+        for name, env_vars, expected_pin, expected_url_chip in cases:
+            with self.subTest(name):
+                with patch.dict(os.environ, env_vars, clear=True):
+                    self.assertEqual(chip_pin_for_test(), expected_pin)
+                    expected_port = DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000 * (
+                        1 + expected_url_chip
+                    )
+                    self.assertEqual(
+                        chip_url_for_test(),
+                        f"http://127.0.0.1:{expected_port}",
+                    )
 
 
 if __name__ == "__main__":
