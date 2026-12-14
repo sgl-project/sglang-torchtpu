@@ -21,6 +21,7 @@ import torch
 from sglang.srt.configs.mamba_utils import KimiLinearCacheParams, KimiLinearStateShape
 from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, HybridReqToTokenPool
+from sglang.srt.mem_cache.ple_state_pool import NGramPool, ShortConvPool
 from sglang.srt.runtime_context import get_context
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
@@ -164,6 +165,49 @@ class TestHybridSplitPoolState(CustomTestCase):
             [id(t) for t in mamba.get_state()],
             [id(t) for t in replacement[num_split:]],
         )
+
+
+class TestHybridPLEState(CustomTestCase):
+    def test_ple_side_states_follow_the_linear_state(self):
+        """The PLE layer reads and writes its short-conv state and the N-gram
+        context in the forward; left out of the state they enter the trace as
+        unprovided tensors, and their writes are lost."""
+        split, mamba = _split_pool(), _mamba_pool()
+        short_conv = ShortConvPool(
+            size=4,
+            state_shape=(8, 2),
+            layer_ids=[2],
+            dtype=torch.bfloat16,
+            device="cpu",
+        )
+        ngram = NGramPool(size=4, context_len=2, eos_token_id=7, device="cpu")
+        kv_pool = object.__new__(HybridLinearKVPool)
+        kv_pool.full_kv_pool = split
+        req_pool = object.__new__(HybridReqToTokenPool)
+        req_pool.state = StateStorage.empty(req_pool.state_sub_pool)
+        req_pool.mamba_pool = mamba
+        req_pool.short_conv_pool = short_conv
+        req_pool.ngram_pool = ngram
+        state = hybrid_linear_kv_pool_state(
+            full_kv_pool=kv_pool.full_kv_pool, req_to_token_pool=req_pool
+        )
+
+        expected = [
+            *split.get_state(),
+            *mamba.get_state(),
+            short_conv.conv_state,
+            ngram.context,
+        ]
+        self.assertEqual([id(t) for t in state.get_state()], [id(t) for t in expected])
+        replacement = [torch.empty_like(t) for t in expected]
+        state.set_state(replacement)
+        num_linear = len(split.get_state()) + len(mamba.get_state())
+        self.assertEqual(
+            [id(t) for t in mamba.get_state()],
+            [id(t) for t in replacement[len(split.get_state()) : num_linear]],
+        )
+        self.assertIs(short_conv.layer_cache(2)._base, replacement[-2])
+        self.assertIs(ngram.context, replacement[-1])
 
 
 class TestGlm5NextDecoderPolicy(CustomTestCase):

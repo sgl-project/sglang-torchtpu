@@ -11,6 +11,7 @@ from sglang.test.tpu.utils.server_test_suite import resolve_tpu_model_path
 register_tpu_ci(
     est_time=600,
     suite="stage-b-test-tpu-4-v7",
+    chips=1,
     labels=["singlehost", "qwen3.8-27b", "accuracy", "logprob", "seq-along-lane"],
 )
 

@@ -143,9 +143,9 @@ _TRACED_RANK: Optional[Callable] = None
 # --------------------------------------------------------------------------- #
 @functools.cache
 def _get_mesh(world_size: int, axis_name: str = _DEFAULT_MESH_AXIS):
-    from torch_tpu._internal.pallas import get_pallas_mesh
+    import torch_tpu  # noqa: F401
 
-    return get_pallas_mesh((axis_name,), (world_size,))
+    return torch.tpu.pallas.get_pallas_mesh((axis_name,), (world_size,))
 
 
 def _export_op(name, fn, *, mesh, input_partition_specs, output_partition_specs):

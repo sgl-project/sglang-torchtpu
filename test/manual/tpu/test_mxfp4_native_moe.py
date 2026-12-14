@@ -15,7 +15,6 @@ import torch
 
 try:
     import torch_tpu  # noqa: F401
-    from torch_tpu._internal import compile as _torch_tpu_compile  # noqa: F401
 
     _HAS_TPU = True
 except Exception:  # pragma: no cover
