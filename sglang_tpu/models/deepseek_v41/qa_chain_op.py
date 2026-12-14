@@ -116,9 +116,12 @@ def _boundary_qa_body(
     qa_eps: float,
     rope_positions=None,
     rope_table=None,
+    rope_rows=None,
 ):
     """``shifted_post_pre_rms._shifted_jax`` plus the qa_chain epilogue, rows padded to 16.
-    With ``rope_positions`` / ``rope_table`` the epilogue also RoPEs kv."""
+    With ``rope_positions`` / ``rope_table`` the epilogue also RoPEs kv; with
+    ``rope_rows`` (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the forward's shared
+    ``cos_sin_rows(table, positions)``) it RoPEs kv on those rows."""
     from sglang_tpu.models.deepseek_v41.kernels.mhc import shifted_post_pre_rms as mhc
     from sglang_tpu.models.deepseek_v41.kernels.qa_chain import (
         CHUNK_N,
@@ -127,7 +130,8 @@ def _boundary_qa_body(
 
     t = residual.shape[0]
     rows = padded_rows(t)
-    path = "boundary_qa_rope" if rope_table is not None else "boundary_qa"
+    roped = rope_table is not None or rope_rows is not None
+    path = "boundary_qa_rope" if roped else "boundary_qa"
     six_rows = mhc.six_rows_mode(t, path)
     unpinned = mhc.vmem_seam_mode(t if six_rows else rows, path)
     # Only admitted wide rows reach here past MAX_ROWS (try_boundary_qa).
@@ -146,6 +150,10 @@ def _boundary_qa_body(
         # Padded rows take position 0's row; they are sliced off.
         positions = jnp.pad(rope_positions.astype(jnp.int32), (0, rows - t))
         cos_sin = cos_sin_rows(rope_table, positions).astype(jnp.float32)
+    elif rope_rows is not None:
+        # Zero rows for the padding instead of position 0's: the epilogue RoPEs
+        # each kv row with its own cos/sin row only, and padded rows are sliced off.
+        cos_sin = jnp.pad(rope_rows.astype(jnp.float32), ((0, rows - t), (0, 0)))
     epilogue = qa_chain_epilogue(
         rows,
         qa_weight,
@@ -308,6 +316,91 @@ def _boundary_qa_rope(
     )
 
 
+def _boundary_qa_rope_rows(
+    y: jax.Array,
+    residual: jax.Array,
+    post: jax.Array,
+    comb: jax.Array,
+    packed: jax.Array,
+    scale: jax.Array,
+    base: jax.Array,
+    pre: jax.Array,
+    norm_weight: jax.Array,
+    qa_weight: jax.Array,
+    qa_weight_scale: jax.Array,
+    q_norm_weight: jax.Array,
+    kv_norm_weight: jax.Array,
+    rope_rows: jax.Array,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_eps: float,
+    q_rank: int,
+    qa_eps: float,
+) -> Tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_boundary_qa_rope`` on the forward's shared RoPE rows [T, 64]
+    (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS)."""
+    return _boundary_qa_body(
+        y,
+        residual,
+        post,
+        comb,
+        packed,
+        scale,
+        base,
+        pre,
+        norm_weight,
+        qa_weight,
+        qa_weight_scale,
+        q_norm_weight,
+        kv_norm_weight,
+        rms_eps,
+        hc_eps,
+        sinkhorn_iters,
+        norm_eps,
+        q_rank,
+        qa_eps,
+        rope_rows=rope_rows,
+    )
+
+
+_ROPE_ROWS_OP = None
+
+
+def _rope_rows_op():
+    global _ROPE_ROWS_OP
+    if _ROPE_ROWS_OP is None:
+        from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+        with _OP_LOCK:
+            if _ROPE_ROWS_OP is None:
+                op = cpu_export_jax_op(
+                    "sglang_tpu_pallas::dsv41_mhc_boundary_qa_rope_rows",
+                    _boundary_qa_rope_rows,
+                )
+                op.register_fake(_boundary_qa_fake)
+                _ROPE_ROWS_OP = op
+    return _ROPE_ROWS_OP
+
+
+def _shared_kv_rope_rows(rope):
+    """SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the forward's shared rows for the
+    epilogue's ``(positions, table)`` (positions are metadata.positions), or None."""
+    from sglang.srt.model_executor.forward_context import get_forward_context
+
+    try:
+        backend = get_forward_context().attn_backend
+    except Exception:
+        return None
+    metadata = getattr(backend, "forward_metadata", None)
+    if not getattr(backend, "_shared_rope_rows_on", False) or metadata is None:
+        return None
+    # rope[0] is this metadata's positions (_kv_rope_inputs); guard the row count.
+    if metadata.positions.shape[0] != rope[0].shape[0]:
+        return None
+    return backend._shared_rope_rows(rope[1], metadata)
+
+
 def _rope_op():
     global _ROPE_OP
     if _ROPE_OP is None:
@@ -363,6 +456,8 @@ def register_boundary_qa_op() -> None:
         _op()
         if tpu_envs.SGLANG_TPU_DSV41_QA_KV_ROPE.get():
             _rope_op()
+            if tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get():
+                _rope_rows_op()
 
 
 def _next_attention(next_boundary):
@@ -447,6 +542,10 @@ def try_boundary_qa(hc, y, residual, coefficients, next_boundary):
     if rope is not None and rope[0].shape[0] != rows:
         rope = None
     op, rope_args = (_op(), ()) if rope is None else (_rope_op(), rope)
+    if rope is not None:
+        shared = _shared_kv_rope_rows(rope)
+        if shared is not None:
+            op, rope_args = _rope_rows_op(), (shared,)
     scale, base = shifted.gate_params(next_boundary, next_hc)
     updated, next_post, next_comb, normalized, next_pre, q_lora, kv = op(
         y,

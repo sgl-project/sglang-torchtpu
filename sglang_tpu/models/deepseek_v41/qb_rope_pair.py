@@ -272,7 +272,13 @@ def _register_rows_op(
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
+    # Rank-aligned, as _register_op's mesh.
     mesh = get_pallas_mesh((AXIS,), (world,))
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+
+    check_pallas_mesh(
+        mesh, site="qb_rope_pair_rows", whole_chips=True
+    )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
     project, specs, out_spec = make_projection(
         mesh, scale_ndim, head, fused, flat, from_rows=True
     )

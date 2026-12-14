@@ -493,3 +493,39 @@ def test_qa_overlap_is_bitwise_identical(tokens, rope, six_rows, seam, monkeypat
             np.ascontiguousarray(ref).view(np.uint8),
             np.ascontiguousarray(got).view(np.uint8),
         )
+
+
+@pytest.mark.parametrize("tokens", [6, 24, 40, 48, 96, 144])
+def test_boundary_qa_rope_from_shared_rows(tokens):
+    """SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the qa-chain epilogue on the forward's
+    shared rows (_boundary_qa_rope_rows) returns _boundary_qa_rope's outputs on
+    the lane-packed table bit for bit (padded rows get zero rows there, and are
+    sliced off), out-of-range positions included; rows of other positions change
+    kv (positive control)."""
+    if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
+        pytest.skip("TPU7x JAX backend (TPU CI)")
+    from sglang_tpu.dsv4.rope import cos_sin_rows
+    from sglang_tpu.models.deepseek_v41 import qa_chain_op
+
+    args = _seam_inputs(tokens, True, seed=13)
+    rng = np.random.default_rng(tokens)
+    ang = rng.uniform(0, 6.28, (4097, 32))
+    plain = np.concatenate([np.cos(ang), np.sin(ang)], 1).astype(np.float32)
+    table = jnp.asarray(np.concatenate([plain, plain[-1:]]).reshape(-1, 128))
+    positions = rng.integers(0, 4097, (tokens,))
+    positions[:4] = (-1, 4097, 4096, 0)
+    positions = jnp.asarray(positions, jnp.int32)
+    tail = (RMS_EPS, HC_EPS, SINKHORN_ITERS, NORM_EPS, 1280, 1e-6)
+    ref = jax.jit(
+        lambda *a: qa_chain_op._boundary_qa_rope(*a, positions, table, *tail)
+    )(*args)
+    shared = jax.jit(
+        lambda rows, *a: qa_chain_op._boundary_qa_rope_rows(*a, rows, *tail)
+    )
+    got = shared(cos_sin_rows(table, positions), *args)
+    bits = lambda a: np.ascontiguousarray(a).view(np.uint8)  # noqa: E731
+    for r, g in zip(ref, got, strict=True):
+        assert r.shape == g.shape and r.dtype == g.dtype
+        np.testing.assert_array_equal(bits(g), bits(r))
+    control = shared(cos_sin_rows(table, (positions + 1) % 4097), *args)
+    assert not np.array_equal(bits(control[6]), bits(ref[6])), "positive control"

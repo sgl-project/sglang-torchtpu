@@ -168,8 +168,14 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
         return cos_sin.astype(jnp.float32)
     clipped = jnp.clip(positions, 0, cos_sin_positions(cos_sin) - 1)
     rows = cos_sin_rows(cos_sin, clipped).astype(jnp.float32)
+    return _rotation(rows)
+
+
+def _rotation(rows: jax.Array) -> jax.Array:
+    """``_inverse_rope``'s ``[T, 2, 128]`` rotation from the ``[T, 64]`` FP32
+    ``[cos | sin]`` rows."""
     half = ROPE_DIM // 2
-    tokens = positions.shape[0]
+    tokens = rows.shape[0]
     cos = jnp.concatenate(
         (jnp.ones((tokens, 128 - ROPE_DIM)), jnp.repeat(rows[:, :half], 2, axis=1)),
         axis=1,
@@ -180,6 +186,20 @@ def _inverse_rope(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
     sin *= jnp.where(jnp.arange(ROPE_DIM) % 2 == 0, 1.0, -1.0)
     sin = jnp.concatenate((jnp.zeros((tokens, 128 - ROPE_DIM)), sin), axis=1)
     return jnp.stack((cos, sin), axis=1).astype(jnp.float32)
+
+
+def _rope_rows(cos_sin: jax.Array, positions: jax.Array) -> jax.Array:
+    """``[T, 64]`` ``cos_sin_rows`` of a lane-packed table, gathered once per
+    forward and table (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS). The same rows the RoPE,
+    qb_rope and ``_inverse_rope`` calls gather: a lane table's ``cos_sin_rows``
+    clips to the table as ``_inverse_rope`` does."""
+    # FP32 as the fake declares (lane tables are FP32 already: a no-op there).
+    return cos_sin_rows(cos_sin, positions).astype(jnp.float32)
+
+
+def _inverse_rope_rows(rows: jax.Array) -> jax.Array:
+    """``_inverse_rope(table, positions)`` from ``_rope_rows(table, positions)``."""
+    return _rotation(rows.astype(jnp.float32))
 
 
 def _bq(tokens: int) -> int:
@@ -515,6 +535,14 @@ def _fake_inverse_rope(cos_sin, positions):
     return cos_sin.new_empty((positions.shape[0], 2, 128), dtype=torch.float32)
 
 
+def _fake_rope_rows(cos_sin, positions):
+    return cos_sin.new_empty((positions.shape[0], ROPE_DIM), dtype=torch.float32)
+
+
+def _fake_inverse_rope_rows(rows):
+    return rows.new_empty((rows.shape[0], 2, 128), dtype=torch.float32)
+
+
 def _fake_attend(q, *args):
     return torch.empty_like(q)
 
@@ -547,6 +575,11 @@ _DEFINITIONS = {
     "gather_attend_main": (_gather_attend_main, _fake_gather_attend, ()),
     "attend_gathered": (_attend_gathered, _fake_attend, ()),
 }
+# SGLANG_TPU_DSV41_SHARED_ROPE_ROWS only (register_shared_rope_rows_ops).
+_ROWS_DEFINITIONS = {
+    "rope_rows": (_rope_rows, _fake_rope_rows, ()),
+    "inverse_rope_rows": (_inverse_rope_rows, _fake_inverse_rope_rows, ()),
+}
 
 
 def _op(name: str):
@@ -558,7 +591,7 @@ def _op(name: str):
     with _OPS_LOCK:
         op = _OPS.get(name)
         if op is None:
-            function, fake, donated = _DEFINITIONS[name]
+            function, fake, donated = (_DEFINITIONS | _ROWS_DEFINITIONS)[name]
             # Donation carries pool ownership through the Torch boundary;
             # without it publication copies the whole pool.
             op = cpu_export_jax_op(_OP_PREFIX + name, function, donate_argnums=donated)
@@ -570,6 +603,12 @@ def _op(name: str):
 def register_csa2_ops() -> None:
     """Register every op; call before torch.compile traces the model."""
     for name in _DEFINITIONS:
+        _op(name)
+
+
+def register_shared_rope_rows_ops() -> None:
+    """Register the SGLANG_TPU_DSV41_SHARED_ROPE_ROWS ops, before tracing."""
+    for name in _ROWS_DEFINITIONS:
         _op(name)
 
 
@@ -670,6 +709,17 @@ def inverse_rope(cos_sin: torch.Tensor, positions: torch.Tensor) -> torch.Tensor
     """CSA2's ``[T, 2, 128]`` inverse-RoPE rotation at ``positions``; passed as
     ``cos_sin`` to the attention ops, which then use it as is."""
     return _op("inverse_rope")(cos_sin, _i32(positions))
+
+
+def rope_rows(cos_sin: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+    """``[T, 64]`` FP32 ``[cos | sin]`` rows of a lane-packed table at
+    ``positions`` (clipped to the table), as every RoPE consumer gathers them."""
+    return _op("rope_rows")(cos_sin, _i32(positions))
+
+
+def inverse_rope_rows(rows: torch.Tensor) -> torch.Tensor:
+    """``inverse_rope(table, positions)`` from ``rope_rows(table, positions)``."""
+    return _op("inverse_rope_rows")(rows)
 
 
 def attention(

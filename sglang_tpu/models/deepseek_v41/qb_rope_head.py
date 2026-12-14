@@ -130,6 +130,16 @@ def prepare_model(model) -> int:
             True,
             fused_enabled(),
         )
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get():
+            register_op(
+                dist.get_world_size(),
+                layers[0].wq_b.weight_scale.dim(),
+                True,
+                fused_enabled(),
+                from_rows=True,
+            )
     logger.info(
         "SGLANG_TPU_DSV41_QB_ROPE_RESIDENT_HEAD: wq_b head copies on %d layers "
         "(%s, +%.1f MB per rank)",

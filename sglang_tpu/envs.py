@@ -679,6 +679,12 @@ class TpuEnvs:
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
+    # DeepSeek-V4.1: gather a forward's [T, 64] RoPE cos/sin rows once per
+    # lane-packed table (on the forward metadata) and pass them to the CSA2 inverse
+    # RoPE, the Pallas kv / indexer / ratio-1 compressor RoPE, qb_rope (per-rank,
+    # resident head, chip pair) and the qa-chain epilogue kv RoPE, instead of each
+    # gathering its own rows. Same rows, so bitwise; read once at backend init.
+    SGLANG_TPU_DSV41_SHARED_ROPE_ROWS = EnvBool(False)
     # DeepSeek-V4.1 fused Q-B projection + RoPE (qb_rope): also admit the 6- and
     # 12-row verify buckets (bitwise equal to the unfused XLA wq_b + RoPE path).
     SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS = EnvBool(False)

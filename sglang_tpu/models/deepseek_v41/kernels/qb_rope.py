@@ -1317,3 +1317,47 @@ def project_q_any_rows_head(
         any_rows=True,
         head=head,
     )
+
+
+# SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the four projections above on the forward's
+# shared ``rope_rows`` ([T, 64] FP32, ``cos_sin_rows(table, positions)``) instead
+# of ``(positions, table)``; each registered as its own op.
+
+
+def project_q_from_rows(
+    x: jax.Array, weight: jax.Array, scale: jax.Array, rows: jax.Array
+) -> jax.Array:
+    """``project_q(x, weight, scale, positions, table)`` given
+    ``rows = cos_sin_rows(table, positions)``."""
+    return fused_qb_rope(x, weight, scale.reshape(-1), rows, exact_rows=True)
+
+
+def project_q_any_rows_from_rows(
+    x: jax.Array, weight: jax.Array, scale: jax.Array, rows: jax.Array
+) -> jax.Array:
+    """``project_q_any_rows`` given the rows."""
+    return fused_qb_rope(
+        x, weight, scale.reshape(-1), rows, exact_rows=True, any_rows=True
+    )
+
+
+def project_q_head_from_rows(
+    x: jax.Array, weight: jax.Array, scale: jax.Array, rows: jax.Array, head: jax.Array
+) -> jax.Array:
+    """``project_q_head`` given the rows."""
+    return fused_qb_rope(x, weight, scale.reshape(-1), rows, exact_rows=True, head=head)
+
+
+def project_q_any_rows_head_from_rows(
+    x: jax.Array, weight: jax.Array, scale: jax.Array, rows: jax.Array, head: jax.Array
+) -> jax.Array:
+    """``project_q_any_rows_head`` given the rows."""
+    return fused_qb_rope(
+        x,
+        weight,
+        scale.reshape(-1),
+        rows,
+        exact_rows=True,
+        any_rows=True,
+        head=head,
+    )

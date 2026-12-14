@@ -60,12 +60,14 @@ _LOGICAL_PAGE_SIZE = 256
 
 _ROPE_OP_NAME = "sglang_tpu_pallas::dsv4_rope"
 _QNORM_ROPE_OP_NAME = "sglang_tpu_pallas::dsv4_qnorm_rope"
+_ROPE_ROWS_OP_NAME = "sglang_tpu_pallas::dsv4_rope_rows"
 _ATTN_SWA_OP_NAME = "sglang_tpu_pallas::dsv4_attention_swa"
 _ATTN_CSA_OP_NAME = "sglang_tpu_pallas::dsv4_attention_csa"
 _ATTN_HCA_OP_NAME = "sglang_tpu_pallas::dsv4_attention_hca"
 
 _rope_custom_op = None
 _qnorm_rope_custom_op = None
+_rope_rows_custom_op = None
 _attn_swa_custom_op = None
 _attn_csa_custom_op = None
 _attn_hca_custom_op = None
@@ -145,6 +147,78 @@ def _register_rope_op():
 
     _rope_custom_op = custom_op
     return _rope_custom_op
+
+
+def _register_rope_rows_op():
+    """The ``dsv4_rope`` op on pre-gathered ``[T, rotary_dim]`` rows
+    (``rope.rope_rows``; SGLANG_TPU_DSV41_SHARED_ROPE_ROWS). Register it before
+    tracing, as ``_register_rope_op``."""
+    global _rope_rows_custom_op
+    if _rope_rows_custom_op is not None:
+        return _rope_rows_custom_op
+
+    import jax
+    from torch_tpu._internal import pallas as _torch_pallas
+
+    from sglang_tpu.dsv4.rope import rope_rows
+
+    _exported_shapes = set()
+
+    def _wrapped_rope_rows(
+        x: jax.Array,
+        rows: jax.Array,
+        inverse: int,
+    ) -> jax.Array:
+        with tpu_info_for_cpu_export():
+            return rope_rows(x, rows, inverse=bool(inverse))
+
+    jax_kernel = _torch_pallas.custom_jax_kernel(
+        _wrapped_rope_rows,
+        name="jax_dsv4_rope_rows",
+        static_argnums=(2,),
+        warn_deprecated=False,
+    )
+
+    @torch.library.custom_op(
+        _ROPE_ROWS_OP_NAME,
+        mutates_args=(),
+        device_types=["tpu"],
+    )
+    def custom_op(x: torch.Tensor, rows: torch.Tensor, inverse: int) -> torch.Tensor:
+        key = (
+            tuple(x.shape),
+            x.dtype,
+            tuple(rows.shape),
+            rows.dtype,
+            inverse,
+        )
+        if key in _exported_shapes:
+            return jax_kernel(x, rows, inverse)
+        with (
+            tpu_info_for_cpu_export(),
+            jax._src.config.export_ignore_forward_compatibility(True),
+        ):
+            out = jax_kernel(x, rows, inverse)
+        _exported_shapes.add(key)
+        return out
+
+    @custom_op.register_fake
+    def _(x: torch.Tensor, rows: torch.Tensor, inverse: int) -> torch.Tensor:
+        return x.new_empty(x.shape)
+
+    _rope_rows_custom_op = custom_op
+    return _rope_rows_custom_op
+
+
+def apply_tpu_dsv4_rope_rows(
+    x: torch.Tensor, rows: torch.Tensor, inverse: bool = False
+) -> torch.Tensor:
+    """``apply_tpu_dsv4_rope(x, positions, table)`` for a lane-packed ``table``,
+    given its rows ``cos_sin_rows(table, positions)`` ([T, 64] FP32)."""
+    if x.shape[0] == 0:
+        return x
+    op = _register_rope_rows_op()
+    return op(x.contiguous(), rows.contiguous(), int(bool(inverse)))
 
 
 def apply_tpu_dsv4_rope(

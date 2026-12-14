@@ -558,12 +558,18 @@ def _rope_call(
     quant_dtype: jnp.dtype | None,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Builds the ``pallas_call``; see the public wrappers for the contract."""
+    """Builds the ``pallas_call``; see the public wrappers for the contract.
+    ``positions`` None: ``cos_sin_cache`` is the batch's own ``[T, rotary_dim]``
+    rows (``rope_rows``), what ``_kernel_cos_sin`` gives for a lane-packed table."""
     if x.ndim not in (2, 3):
         raise ValueError(f"x must be rank 2 or 3, got {x.shape}")
-    assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
     assert cos_sin_cache.ndim == 2
-    positions, cos_sin_cache = _kernel_cos_sin(positions, cos_sin_cache)
+    if positions is None:
+        assert cos_sin_cache.shape[0] == x.shape[0], (cos_sin_cache.shape, x.shape)
+        assert cos_sin_cache.shape[1] != LANE, cos_sin_cache.shape
+    else:
+        assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
+        positions, cos_sin_cache = _kernel_cos_sin(positions, cos_sin_cache)
 
     num_tokens = x.shape[0]
     head_dim = x.shape[-1]
@@ -664,6 +670,31 @@ def rope(
         x,
         positions,
         cos_sin_cache,
+        inverse=inverse,
+        quant_dtype=None,
+        name=name,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("inverse", "name"),
+    donate_argnames=("x",),
+)
+def rope_rows(
+    x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
+    rows: jax.Array,  # [num_tokens, rotary_dim] f32: cos_sin_rows(table, positions)
+    *,
+    inverse: bool = False,
+    name: str = "rope",
+) -> jax.Array:
+    """``rope(x, positions, table, ...)`` for a lane-packed ``table`` given its
+    rows ``cos_sin_rows(table, positions)`` (SGLANG_TPU_DSV41_SHARED_ROPE_ROWS):
+    the same kernel on the same rows, without the gather."""
+    return _rope_call(
+        x,
+        None,
+        rows,
         inverse=inverse,
         quant_dtype=None,
         name=name,
