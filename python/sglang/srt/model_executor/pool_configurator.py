@@ -2208,6 +2208,25 @@ class DSV4PoolConfigurator(MemoryPoolConfigurator):
         return self._to_config(sizes)
 
 
+def _in_tree_pool_configurator_cls(
+    kvc: KVCacheConfigurator,
+) -> type[MemoryPoolConfigurator]:
+    if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
+        if kvc.model_config.mla_layer_ids:
+            from sglang.srt.mem_cache.ernie55_memory_pool import (
+                Ernie5_5PoolConfigurator,
+            )
+
+            return Ernie5_5PoolConfigurator
+        return DSV4PoolConfigurator
+    if kvc.is_hybrid_swa:
+        if SWARequestCapPoolConfigurator.is_applicable(kvc):
+            return SWARequestCapPoolConfigurator
+        return HybridSWAPoolConfigurator
+    # Future: MambaPoolConfigurator
+    return DefaultPoolConfigurator
+
+
 def create_memory_pool_configurator(
     kvc: KVCacheConfigurator,
 ) -> MemoryPoolConfigurator:
@@ -2215,17 +2234,13 @@ def create_memory_pool_configurator(
         configurator := current_platform.create_memory_pool_configurator(kvc)
     ) is not None:
         return configurator
-    if uses_compressed_kv_attention(kvc.model_config.hf_config) and kvc.is_hybrid_swa:
-        if kvc.model_config.mla_layer_ids:
-            from sglang.srt.mem_cache.ernie55_memory_pool import (
-                Ernie5_5PoolConfigurator,
-            )
-
-            return Ernie5_5PoolConfigurator(kvc)
-        return DSV4PoolConfigurator(kvc)
-    if kvc.is_hybrid_swa:
-        if SWARequestCapPoolConfigurator.is_applicable(kvc):
-            return SWARequestCapPoolConfigurator(kvc)
-        return HybridSWAPoolConfigurator(kvc)
-    # Future: MambaPoolConfigurator
-    return DefaultPoolConfigurator(kvc)
+    default = _in_tree_pool_configurator_cls(kvc)
+    cls = current_platform.get_pool_configurator_cls(kvc, default=default)
+    if cls is None:
+        return default(kvc)
+    if not (isinstance(cls, type) and issubclass(cls, MemoryPoolConfigurator)):
+        raise TypeError(
+            f"{type(current_platform).__name__}.get_pool_configurator_cls() returned "
+            f"{cls!r}; expected a MemoryPoolConfigurator subclass"
+        )
+    return cls(kvc)
