@@ -2600,6 +2600,19 @@ def build_forward_metadata(
         low_ratios=low_ratios,
         kv_len_bound=_forward_kv_len_bound(forward_batch, slot_tables, positions),
     )
+    if tables is None:
+        build = dict(
+            req_to_token=req_to_token,
+            req_pool_indices=req_pool_indices,
+            full_to_swa_index_mapping=full_to_swa_index_mapping,
+            request_window=request_window,
+            swa_ring_valid_from=swa_ring_valid_from,
+            max_context_len=max_context_len,
+            low_ratios=low_ratios,
+            device=device,
+            row_cache=pure_extend and _ext.slot_row_cache_on(),
+        )
+        tables = _extend_mirror_tables(**build) or build_slot_tables(**build)
     main_minimum = swa_minimum
     if swa_ring_valid_from is not None:
         # Ring rows before valid_from belong to the slot's previous owner.

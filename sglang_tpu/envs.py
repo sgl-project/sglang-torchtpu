@@ -842,6 +842,13 @@ class TpuEnvs:
     # (a pure function of the slots, never written; individually uploaded
     # tables only) instead of building and uploading it again. Bitwise.
     SGLANG_TPU_DSV41_SLOT_TABLE_DRAFT_LEAN = EnvBool(False)
+    # DSV4.1 extend / mixed forwards: the forward's own slot-table build
+    # (build_forward_metadata, all page columns) from per-slot mirrors of
+    # their own (extend_host_rows.py D, kind "extend": the spec mirrors keep
+    # their gathered width) instead of the slot-row cache / plain build:
+    # vectorized takes, int32 upload sources, a NumPy ring table. Bitwise the
+    # plain build (same uploads; index_host as the slot-row cache sets it).
+    SGLANG_TPU_DSV41_EXTEND_SLOT_MIRROR = EnvBool(False)
     # Spec step: build the slot-only attention metadata of the draft and verify
     # forwards before the blocking length read / draft-token read (slot_metadata.py).
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)
