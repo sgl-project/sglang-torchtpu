@@ -12,6 +12,20 @@ from jax.experimental.pallas import tpu as pltpu
 # Decode token counts whose fused write was measured on TPU v7 to match the
 # native writer bitwise; other counts take the native path.
 _MEASURED_TOKENS = frozenset({128, 256, 288, 384, 512})
+# The c256 144-row decode bucket, with SGLANG_TPU_DSV41_B24_FUSED_PATHS (bitwise).
+_B24_TOKENS = frozenset({144})
+
+
+def _measured_tokens(tokens: int) -> bool:
+    if tokens in _MEASURED_TOKENS:
+        return True
+    if tokens not in _B24_TOKENS:
+        return False
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_B24_FUSED_PATHS.get())
+
+
 
 
 def supports_sorted_fp8(
@@ -20,23 +34,7 @@ def supports_sorted_fp8(
     keys: jax.Array,
     page_size: int,
 ) -> bool:
-    return (
-        jax.default_backend() == "tpu"
-        and keys.ndim == 2
-        and keys.shape[0] in _MEASURED_TOKENS
-        and keys.shape[1] == 128
-        and keys.dtype == jnp.bfloat16
-        and records.shape == (keys.shape[0],)
-        and records.dtype == jnp.int32
-        # 128-record pages (block-outer layouts at --block-size 256) make each
-        # page one owner row wide; the write is bitwise the native writer's.
-        and page_size in (128, 256)
-        and len(banks) == 2
-        and all(
-            bank.ndim == 2 and bank.shape[1] == 128 and bank.dtype == jnp.int32
-            for bank in banks
-        )
-    )
+    return sorted_fp8_write_admitted(banks, records, keys, page_size)
 
 
 def prepare_sorted_fp8(

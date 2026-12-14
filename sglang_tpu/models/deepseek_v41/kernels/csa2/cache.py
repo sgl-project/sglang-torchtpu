@@ -691,9 +691,6 @@ def prepare_swa_metadata(
     # An unaligned first page can add one page to ceil((queries+history)/S).
     columns = (tokens + 128 + page_size - 1) // page_size + 1
     logical_pages = first_page[:, None] + jnp.arange(columns, dtype=jnp.int32)
-    blocks = jnp.take_along_axis(
-        block_table, jnp.minimum(logical_pages, block_table.shape[1] - 1), axis=1
-    )
     physical = blocks * (page_stride // page_size) + row_offset // page_size
     visible = (
         (count[:, None] > 0)
@@ -709,12 +706,26 @@ def prepare_swa_metadata(
         axis=1,
     ).astype(jnp.int32)
     req = _requests(starts, tokens, onehot=onehot_requests)
-    current_blocks = block_table[
-        req, jnp.minimum(positions // page_size, block_table.shape[1] - 1)
-    ]
     records = row_offset + current_blocks * page_stride + positions % page_size
     records = jnp.where(jnp.arange(tokens) < starts[-1], records, -1)
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
+def _main_records_wide() -> bool:
+    """SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE.get())
+
+
+def _gather_page_ids_bounded(tokens: int | None = None) -> bool:
+    """SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED, read at trace time; with
+    SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED_MIN_ROWS set, only for calls of at
+    least that many ``tokens``."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED.get():
+        return False
+    min_rows = tpu_envs.SGLANG_TPU_DSV41_GATHER_PAGE_IDS_BOUNDED_MIN_ROWS.get()
+    return min_rows is None or tokens is None or tokens >= min_rows
 
 
 @functools.partial(jax.jit, static_argnames=("page_size", "onehot_requests"))
@@ -737,7 +748,16 @@ def prepare_main_records(
         raise ValueError("CSA2 main selection width must be at most 512")
     from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
 
-    if prep.admit(
+    if _main_records_wide() and selected.shape[0] <= prep.MAIN_RECORD_WIDE_MAX_TOKENS:
+        admits, why = prep.main_records_wide_admits(
+            selected.shape[0], physical_pages.shape, selected.shape[1]
+        )
+        used = prep.admit("main_records_wide", None if admits else why)
+        prep.note_main_records_wide(selected.shape[0], physical_pages.shape, used)
+        if used:
+            inputs = (selected, physical_pages, starts)
+            return prep.main_records_wide_call(inputs, page_size=page_size)(*inputs)
+    elif prep.admit(
         "main_records",
         prep.first_problem(
             (selected.shape[1] == 512, f"selection width {selected.shape[1]}"),
@@ -749,7 +769,7 @@ def prepare_main_records(
             ),
         ),
         tokens=(selected.shape[0], physical_pages.shape[0]),
-        buckets=prep.MAIN_RECORD_BATCHES,
+        buckets=prep.main_record_batches(),
     ):
         inputs = (selected, physical_pages, starts)
         return prep.main_records_call(inputs, page_size=page_size)(*inputs)
@@ -768,6 +788,7 @@ def prepare_main_records(
             padded // page_size,
             req,
             physical_pages.shape[0],
+            bounded=_gather_page_ids_bounded(tokens),
         )[:, :width]
     else:
         pages = physical_pages[req[:, None], logical // page_size]

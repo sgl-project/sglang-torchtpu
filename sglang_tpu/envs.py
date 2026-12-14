@@ -647,6 +647,10 @@ class TpuEnvs:
     # Bitwise equal to the unfused wq_b + RoPE path there (test_dsv41_qb_rope).
     # Logs one engagement line per traced bucket (site=qb_rope_mid_rows).
     SGLANG_TPU_DSV41_QB_ROPE_MID_ROWS_EXACT = EnvBool(False)
+    # DeepSeek-V4.1 c256 144-row (bs 24) decode bucket: also admit 144 rows for the
+    # indexer's fused sorted FP8 K write and (144 tokens, 24 requests) for the fused
+    # CSA2 main-record resolution. Bitwise equal to the native paths there.
+    SGLANG_TPU_DSV41_B24_FUSED_PATHS = EnvBool(False)
     # DeepSeek-V4.1 fused qb_rope: also admit the 48-row decode bucket. NOT bitwise:
     # the unfused FP8 GEMM lowers differently at 48 rows, so query values move at
     # rounding level. With QB_ROPE_RESIDENT_HEAD the 48-row bucket takes the head op
@@ -1003,7 +1007,6 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_MHC_SIX_ROWS = EnvBool(False)
     # The TPU mhc_combine (hc_mult 4, BF16 streams) sums the four D-wide column
     # slices in XLA's reduce order instead of reducing an FP32 [T,4,D] view, which
-    # costs a relayout of the whole residual.
     SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE = EnvBool(False)
     # DSpark greedy Markov drafts with the head, w1 and w2 split over the vocab
     # across the attention-DP ranks (models/deepseek_v41/markov_shard.py): each
@@ -1437,8 +1440,6 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_FUSED_OPROJ = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: the fused kernel's epilogue stores zeros
     # for the padded rows (a row-validity input) instead of a masked_fill pass over
-    # the [T, 5120] projection result (bitwise). Forwards that take
-    # the chip-pair op keep the masked_fill.
     SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
     # two ranks on a chip split the fused output projection (each streams half of
@@ -1452,8 +1453,6 @@ class TpuEnvs:
     # before the call (a separate XLA op per call). Bitwise.
     SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD = EnvBool(False)
     # With it: the most rows per rank the chip pair runs at (a multiple of 16, up
-    # to 112, the most whose kernel fits the 48 MiB decode VMEM limit). Unset =
-    # 64. Bitwise. Startup
     # configuration: programs already compiled keep the cap they were traced with.
     SGLANG_TPU_DSV41_OPROJ_PAIR_MAX_ROWS = EnvInt(None)
     # With the chip pair: stream each wo_b window as this many K-row chunks (2, 4
@@ -1766,7 +1765,6 @@ class TpuEnvs:
     # Bill every prefill admission's compute budget (the per-rank chunk budget) by
     # the raw rows it runs and admit a request whole when its raw extend fits,
     # not only encoder-replay hits (hooks/replay_chunk_fit.py). KV reservations
-    # stay page-ceiled and chunk cuts stay page-floored.
     SGLANG_TPU_RAW_CHUNK_BILLING = EnvBool(False)
 
     @classmethod
