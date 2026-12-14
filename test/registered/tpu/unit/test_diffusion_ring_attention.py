@@ -655,8 +655,9 @@ class TestRingAttentionDispatch(unittest.TestCase):
             self.assertIs(layer.allgather_kv_ring_attn, wrapped)
 
             obj.attn_impl = SimpleNamespace(
-                forward_ring=lambda qc, kc, vc: calls.append("ring")
-                or torch.ones_like(qc),
+                forward_ring=lambda qc, kc, vc: (
+                    calls.append("ring") or torch.ones_like(qc)
+                ),
                 supports_ring_resume=lambda: True,
             )
             out_fast = obj.forward(q, q, q)
