@@ -292,6 +292,10 @@ class TestWorkerRuntimePatches(CustomTestCase):
     def test_worker_registers_the_aten_fallbacks_and_patches(self):
         # Ring attention merges replicated-token partials with logaddexp, which
         # torch_tpu has no kernel for (test_aten_fallbacks_tpu checks the kernel).
+        from sglang.multimodal_gen.runtime.models.vaes import (
+            autoencoder_kl_qwenimage21,
+            resample,
+        )
         from sglang_tpu import patches
         from sglang_tpu.multimodal_gen import (
             lingbot_video_moe,
@@ -323,6 +327,8 @@ class TestWorkerRuntimePatches(CustomTestCase):
         wan_animate_2_install.assert_called_once_with()
         qwen_image_install.assert_called_once_with()
         lingbot_install.assert_called_once_with()
+        # A VAE is patched when it is loaded (optimize_vae), not for every model.
+        self.assertIs(autoencoder_kl_qwenimage21.DupUp3D, resample.DupUp3D)
 
 
 if __name__ == "__main__":
