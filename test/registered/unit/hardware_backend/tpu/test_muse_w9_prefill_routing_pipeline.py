@@ -1866,8 +1866,8 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     16, "tpu7x=2x2x2", 16, 8, 8192, True,
-                    ["ag_1stage_hh_tp16_128x128_uint8", "xor1_bridge_ag_tp16_pipe_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
-                    ["ag_1stage_hh_tp16_192x128_uint8"],
+                    ["ag_1stage_hh_tp16_128x128_uint8", "ag_1stage_hh_tp16_192x128_uint8", "pallas_fused_qb_sf_tg49152_ep16_el24"],
+                    ["xor1_bridge_ag_tp16_pipe_192x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 6, 1024, False,
@@ -1876,8 +1876,8 @@ def test_w39_omit_omid_q2sb_b3_nospil_wfvec_ag1_and_lazy_rt() -> None:
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 2048, False,
-                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
-                    ["ag_1stage_hh_tp8_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
+                    ["ag_1stage_hh_tp8_128x128_uint8", "pallas_fused_qb_sf_tg16384_ep8_el34"],
+                    ["xor1_bridge_ag_tp8_pipe_128x128_uint8", "xor1_xytorus_ag_tp8_128x128_uint8"],
                 ),
                 (
                     8, "tpu7x=2x2x1", 32, 2, 8192, False,
@@ -2679,6 +2679,194 @@ def test_w48_global_topk_u8_xor1_ag_aot_and_interpret_0ulp() -> None:
                 del comp
                 jax.clear_caches()
                 py_gc.collect()
+    finally:
+        jax.clear_caches()
+        py_gc.collect()
+
+
+def test_w90_ep16_t2048_bitonic_stage_a_dispatch_and_0ulp() -> None:
+    """Verify EP=16 t=2048 uses bitonic_stage_a=False (rk=False & rk=True), t=3072 keeps True, and 0-ULP race-detected parity."""
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental import pallas as pl
+    from jax.experimental import topologies
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+
+    from sglang_tpu.muse_prefill_kernels.moe_bridge_kernels import pipeline, routing_pallas
+
+    base_env = {
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_B1_B2": "4",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_D": "1",
+        "SGLANG_TPU_MUSE_KERNEL_FUSED_GMM_RS": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SORTFREE_PREFILL": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING": "2",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_LOCAL_SORT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_XOR1_BRIDGE_AG": "3",
+        "SGLANG_TPU_MUSE_KERNEL_XOR1_AG_MOE": "2",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_FP8_LHS_QBS": "4096",
+        "SGLANG_TPU_MUSE_KERNEL_COMPACT_FP4_QBLOCK": "512",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SCOPED_W4A8": "8",
+        "SGLANG_TPU_MUSE_KERNEL_FP4_ACC_MODE": "3",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STRIP_N": "256",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_FLQ_ZERO_RMW": "3",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_DIRECT_SILU": "1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_GATHER_2AHEAD": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS": "4",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_ROTATE_RS": "2",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_INTERLEAVE_RS": "12",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PACK_U16_LHS": "-1",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8": "6",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS": "8.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_GMM2_LHS": "4.0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_RS": "6.0",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_WEIGHT_LOOKAHEAD": "2",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_GMM_TILES": "256,4096,4096,4096,4096,2,1",
+        "SGLANG_TPU_MUSE_KERNEL_VECTORIZED_DEQUANT": "1",
+        "SGLANG_TPU_MUSE_KERNEL_SKIP_PRECOMPUTED_METADATA": "1",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_CHIPMATE_REBALANCE": "0",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE": "",
+        "SGLANG_TPU_MUSE_KERNEL_GMM_SMEM_WINDOW_ROWS": "131072",
+        "SGLANG_TPU_MUSE_KERNEL_PREFILL_EPLB_REPLICAS": "8",
+        "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": "auto",
+        "SGLANG_TPU_MUSE_KERNEL_ROUTING_NATIVE_PACK": "0",
+    }
+    ep, e_base, e_rep = 16, 16, 8
+    e_loc = e_base + e_rep
+    sd = lambda shp, dt, sharding: jax.ShapeDtypeStruct(shp, dt, sharding=sharding)
+    in_sp = (
+        P("model", None), P("model", None), *((P(),) * 8),
+        *((P("model"),) * 4), P(), P("model"), *((P(),) * 7),
+    )
+
+    real_qbsf = routing_pallas.pallas_fused_qblock_sortfree_route
+    recorded: list[tuple[int, bool, bool]] = []
+
+    def _spy_qbsf(*args, **kwargs):
+        ug = args[0]
+        recorded.append((
+            int(ug.shape[0]) // int(kwargs["ep_size"]),
+            bool(kwargs.get("return_rank_cnts", False)),
+            bool(kwargs.get("bitonic_stage_a", False)),
+        ))
+        return real_qbsf(*args, **kwargs)
+
+    try:
+        topo = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+        mesh = Mesh(np.array(topo.devices).reshape(ep), ("model",))
+        sh_r, sh_m, sh_m0 = NamedSharding(mesh, P()), NamedSharding(mesh, P("model")), NamedSharding(mesh, P("model", None))
+        with (
+            _tpu7x_cpu_context(interpret=False),
+            mock.patch.object(routing_pallas, "pallas_fused_qblock_sortfree_route", side_effect=_spy_qbsf),
+        ):
+            for t_loc, ccs in ((2048, False), (8192, True)):
+                recorded.clear()
+                specs = (
+                    sd((ep * t_loc, 8192), jnp.bfloat16, sharding=sh_m0),
+                    sd((ep * t_loc, 8192), jnp.float32, sharding=sh_m0),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192, 256), jnp.bfloat16, sharding=sh_r),
+                    sd((256,), jnp.float32, sharding=sh_r),
+                    sd((8192, 4096), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((4096,), jnp.float32, sharding=sh_r),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep * e_loc, 4096, 8192), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 4096, 4096), jnp.float4_e2m1fn, sharding=sh_m),
+                    sd((ep * e_loc, 8, 8192), jnp.bfloat16, sharding=sh_m),
+                    sd((ep * e_loc, 8, 4096), jnp.bfloat16, sharding=sh_m),
+                    sd((4096,), jnp.bfloat16, sharding=sh_r),
+                    sd((ep,), jnp.int32, sharding=sh_m),
+                    sd((4096, 8192), jnp.float8_e4m3fn, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.float32, sharding=sh_r),
+                    sd((8192,), jnp.bfloat16, sharding=sh_r),
+                    sd((1,), jnp.int32, sharding=sh_r),
+                )
+                env = {
+                    **base_env,
+                    "SGLANG_TPU_MUSE_KERNEL_B2_PIPE_CHUNKS": ("auto" if ccs else "fused"),
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": ("1" if ccs else "0"),
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_SPEC": ("1" if ccs else ""),
+                }
+                with mock.patch.dict(os.environ, env):
+                    comp = jax.jit(
+                        jax.shard_map(
+                            lambda *x, _ccs=ccs: pipeline.fused_moe_full_bridge_and_ffn(
+                                *x[:22],
+                                mesh=mesh,
+                                router_mode="bf16_hilo_pre",
+                                b2_layout="nstream",
+                                b2_two_half=True,
+                                b2_deq0_first=True,
+                                hoist_routing=True,
+                                d_layout="4slab",
+                                d_tok_tile=128,
+                                d_fp8_unpool=True,
+                                d_emit_static_fp8_attn_in=True,
+                                in_shard_map=True,
+                                b2_deq0_new_buffer=True,
+                                valid_tokens=x[22],
+                                topk_prune_cfg=None,
+                                eplb_mode="q_block",
+                                causal_chunk_stream=_ccs,
+                                causal_chunk_spec=("1" if _ccs else ""),
+                            ),
+                            mesh=mesh,
+                            in_specs=in_sp,
+                            out_specs=(P("model", None),) * 4,
+                            check_vma=False,
+                        )
+                    ).lower(*specs).compile()
+                del comp
+                if t_loc == 2048:
+                    assert (2048, False, False) in recorded, f"T=2048 recorded={recorded}"
+                else:
+                    assert (2048, True, False) in recorded, f"T=8192 chunk0 recorded={recorded}"
+                    assert (3072, True, True) in recorded, f"T=8192 chunk1 recorded={recorded}"
+                jax.clear_caches()
+                py_gc.collect()
+
+        devs = jax.devices("cpu")
+        assert len(devs) >= 16, f"Need 16 CPU devices, got {len(devs)}"
+        real_pallas = pl.pallas_call
+
+        def _eager_nan_pallas(*args, **kwargs):
+            kwargs["interpret"] = pltpu.InterpretParams(
+                dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+            )
+            return real_pallas(*args, **kwargs)
+
+        rng = np.random.default_rng(9090)
+        t_tok = 2048
+        ug = jnp.asarray(rng.integers(0, ep * e_base, size=(ep * t_tok, 8), dtype=np.uint8), dtype=jnp.uint8)
+        ul = ug[3 * t_tok : 4 * t_tok]
+        go = jnp.int32(3 * e_loc)
+        me = jnp.int32(3)
+        vt = jnp.array([ep * t_tok - 19], jnp.int32)
+        with (
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+            mock.patch.object(pl, "pallas_call", _eager_nan_pallas),
+            jax.default_device(devs[0]),
+        ):
+            for rk in (False, True):
+                kw = dict(
+                    ep_size=ep, num_local_experts=e_loc, num_base_local=e_base, topk=8, quantum=128,
+                    has_pad_sentinel=True, zero_local_start=True, native_pack=True, compact_rotate_rs=True,
+                    skip_sentinel_bucket=True, return_rank_cnts=rk, fast_stage_b=True, omit_omid_on_tier0=True,
+                )
+                o0 = real_qbsf(ug, ul, go, me, vt, **kw, bitonic_stage_a=False)
+                o1 = real_qbsf(ug, ul, go, me, vt, **kw, bitonic_stage_a=True)
+                for idx in (0, 1, 2, 3, 4):
+                    np.testing.assert_array_equal(np.asarray(o0[idx]), np.asarray(o1[idx]))
+                assert int(o0[5][2]) == int(o1[5][2])
+                np.testing.assert_array_equal(np.asarray(o0[5][0]), np.asarray(o1[5][0]))
     finally:
         jax.clear_caches()
         py_gc.collect()
