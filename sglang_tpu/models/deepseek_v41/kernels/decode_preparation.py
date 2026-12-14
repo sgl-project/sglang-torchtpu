@@ -262,6 +262,123 @@ def main_records_call(xs, *, page_size):
     return call
 
 
+# SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE admits every decode-sized call (at most
+# this many tokens, any request count) with a page table up to this width.
+MAIN_RECORD_WIDE_MAX_TOKENS = 384
+MAIN_RECORD_WIDE_MAX_COLUMNS = 4096
+
+
+# CSA2 main selections are [T, 512] (prepare_main_records' fused-path contract).
+MAIN_RECORD_SELECTION_WIDTH = 512
+
+
+def main_records_wide_admits(
+    tokens: int, table_shape: tuple, width: int = MAIN_RECORD_SELECTION_WIDTH
+) -> tuple[bool, str]:
+    """SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE's layout admission (prepare_main_records,
+    trace time): (admitted, why not)."""
+    if tokens > MAIN_RECORD_WIDE_MAX_TOKENS:
+        return False, "extend_rows"
+    if width != MAIN_RECORD_SELECTION_WIDTH:
+        return False, f"selection width {width}"
+    if len(table_shape) != 2 or table_shape[1] > MAIN_RECORD_WIDE_MAX_COLUMNS:
+        return False, (
+            f"page table {list(table_shape)} exceeds "
+            f"{MAIN_RECORD_WIDE_MAX_COLUMNS} columns"
+        )
+    return True, ""
+
+
+_MAIN_RECORDS_WIDE_LOGGED: set[tuple] = set()
+
+
+def note_main_records_wide(tokens: int, table_shape: tuple, used: bool) -> None:
+    """One engagement line per traced (rows, page table, used)."""
+    key = (tokens, tuple(table_shape), used)
+    if key not in _MAIN_RECORDS_WIDE_LOGGED:
+        _MAIN_RECORDS_WIDE_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=main_records_wide rows=%d table=%s used=%s",
+            tokens,
+            list(table_shape),
+            used,
+        )
+
+
+def main_records_wide_call(xs, *, page_size):
+    """``main_records_call`` for wide page tables. The one-hot byte-limb window
+    is built one 128-page chunk at a time (the four limbs in one matmul), and only
+    up to the chunk of the largest selected page, which the kernel reduces and
+    uses as its loop's trip count. Chunks past it select nothing, so the records
+    and counts are the same, and neither the [T, columns] window nor the unused
+    chunks are materialized."""
+    selected, pages, starts = xs
+    t, k = selected.shape
+    requests, pps = pages.shape
+    rows = -(-requests // 8) * 8
+    padded_pps = -(-pps // 128) * 128
+
+    def kernel(sel_ref, table_ref, bounds_ref, records_ref, counts_ref):
+        sel = sel_ref[...]
+        boundaries = bounds_ref[...]
+        token = jnp.arange(t, dtype=jnp.int32)
+        ends = boundaries[1:] - boundaries[0]
+        req = jnp.sum(ends[None, :] <= token[:, None], axis=1, dtype=jnp.int32)
+        req = jnp.minimum(req, requests - 1)
+        onehot = (req[:, None] == jnp.arange(rows)[None, :]).astype(jnp.bfloat16)
+        valid = (sel >= 0) & (token[:, None] < boundaries[-1])
+        logical = jnp.maximum(sel, 0)
+        page = jnp.clip(logical // page_size, 0, pps - 1)
+
+        def chunk(c, physical):
+            start = pl.multiple_of(c * 128, 128)
+            table = table_ref[:, pl.ds(start, 128)]
+            # Four exact byte limbs preserve every INT32 page id, including -1.
+            limbs = jnp.concatenate(
+                [(table >> shift) & 255 for shift in (0, 8, 16, 24)], axis=1
+            ).astype(jnp.bfloat16)
+            gathered = jnp.dot(
+                onehot, limbs, preferred_element_type=jnp.float32
+            ).astype(jnp.int32)
+            window = (
+                gathered[:, 0:128]
+                | (gathered[:, 128:256] << 8)
+                | (gathered[:, 256:384] << 16)
+                | (gathered[:, 384:512] << 24)
+            )
+            local = page - c * 128
+            value = take_along(window, jnp.clip(local, 0, 127), axis=1)
+            return jnp.where((local >= 0) & (local < 128), value, physical)
+
+        trips = jnp.max(page) // 128 + 1
+        physical = lax.fori_loop(0, trips, chunk, jnp.zeros_like(page))
+        records_ref[...] = jnp.where(
+            valid, physical * page_size + logical % page_size, -1
+        )
+        counts_ref[...] = jnp.sum(valid, axis=1, keepdims=True, dtype=jnp.int32).T
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    fused = pl.pallas_call(
+        kernel,
+        out_shape=(
+            jax.ShapeDtypeStruct((t, k), jnp.int32),
+            jax.ShapeDtypeStruct((1, t), jnp.int32),
+        ),
+        in_specs=[vmem, vmem, vmem],
+        out_specs=(vmem, vmem),
+        compiler_params=_half_vmem(),
+        name="dsv41_main_records_wide",
+    )
+
+    def call(selected, pages, starts):
+        if (rows, padded_pps) != (requests, pps):
+            pages = jnp.pad(pages, ((0, rows - requests), (0, padded_pps - pps)))
+        records, counts = fused(selected, pages, starts)
+        return records, counts.reshape(t)
+
+    return call
+
+
 def _swa_capacities(banks):
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None

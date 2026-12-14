@@ -728,6 +728,13 @@ class TpuEnvs:
     # one-bank index cache (ops/indexer.py), else only two banks. Bitwise equal to
     # the native writer (test_dsv41_b24_fused_paths).
     SGLANG_TPU_DSV41_FP8_SORTED_ONEBANK = EnvBool(False)
+    # DeepSeek-V4.1: CSA2 main-record resolution takes the fused kernel at every
+    # decode-sized call (<= 384 tokens, any request count) with page tables up to
+    # 4096 columns, building the one-hot window one 128-page chunk at a time up to
+    # the largest selected page (decode_preparation.main_records_wide_call).
+    # Without it, served 4096-column tables exceed the 772-column cap of the
+    # MAIN_RECORD_BATCHES path and every decode bucket falls back. Bitwise equal.
+    SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE = EnvBool(False)
     # DeepSeek-V4.1: also admit the c256 144-row (bs 24) decode bucket to the fused
     # SWA sort + pack (decode_preparation.swa_pack), which otherwise runs the native
     # prepare per layer. Bitwise equal to it (test_dsv41_swa_pack_144).
