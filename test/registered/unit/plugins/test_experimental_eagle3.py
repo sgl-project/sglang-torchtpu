@@ -503,6 +503,90 @@ class TestExperimentalEagle3(CustomTestCase):
         freq = torch.bincount(first, minlength=4).float() / rows
         torch.testing.assert_close(freq, p0, atol=0.01, rtol=0)
 
+    def test_zero_uniform_never_accepts_a_zero_probability_draft(self):
+        """hash_uniforms are half-open, [0, 1): a draft the filtered target gives no
+        mass (here dropped by top-k 1 of 2 sampled tokens' filter, as a grammar
+        mask or top-p would) is rejected even at a uniform of exactly 0, and a
+        draft with mass is still accepted there."""
+        # Target mass only on token 0 after top-k 2 drops tokens 2 and 3.
+        target = torch.tensor([[4.0, 3.0, -9.0, -9.0], [0.0, 0.0, 0.0, 0.0]])
+        draft_logits = torch.tensor([[[-9.0, -9.0, 4.0, -9.0]]])
+        top_ks = torch.full((1,), 2, dtype=torch.int32)
+        zeros = lambda rng_step, stream, shape: torch.zeros(shape)  # noqa: E731
+        for draft, expected in ((2, 0), (1, 1)):
+            drafts = torch.tensor([[draft]])
+            with (
+                self.subTest(draft=draft),
+                patch.object(spec_ops, "hash_uniforms", zeros),
+                patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter),
+                patch.object(spec_ops, "TARGET_CANDIDATES", 4),
+            ):
+                sampled, _ = accept_drafts_sampled_filtered(
+                    target,
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    draft_logits,
+                    top_ks=top_ks,
+                    rng_step=torch.zeros(1, dtype=torch.int64),
+                    **_unfiltered(1),
+                )
+                candidates, _ = accept_drafts_candidates(
+                    *torch.topk(target, 4),
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    torch.arange(4).expand(1, 1, 4),
+                    draft_logits,
+                    torch.ones(1),
+                    top_ks,
+                    torch.zeros(1, dtype=torch.int64),
+                )
+                target_only, _ = accept_drafts_target_only(
+                    target,
+                    drafts,
+                    torch.ones(1, dtype=torch.int32),
+                    top_ks=top_ks,
+                    threshold_single=1.0,
+                    threshold_acc=1.0,
+                    rng_step=torch.zeros(1, dtype=torch.int64),
+                    **_unfiltered(1),
+                )
+                self.assertEqual(sampled.tolist(), [expected])
+                self.assertEqual(candidates.tolist(), [expected])
+                self.assertEqual(target_only.tolist(), [expected])
+        # A non-positive single threshold must not accept a draft without mass.
+        with (
+            patch.object(spec_ops, "hash_uniforms", zeros),
+            patch.object(spec_ops, "tpu_filter_probs", _cpu_joint_filter),
+        ):
+            relaxed, _ = accept_drafts_target_only(
+                target,
+                torch.tensor([[2]]),
+                torch.ones(1, dtype=torch.int32),
+                top_ks=top_ks,
+                threshold_single=0.0,
+                threshold_acc=1.0,
+                rng_step=torch.zeros(1, dtype=torch.int64),
+                **_unfiltered(1),
+            )
+        self.assertEqual(relaxed.tolist(), [0])
+
+    def test_chain_draft_never_proposes_a_zero_probability_token(self):
+        """At a uniform of exactly 0 (or just below 1) the chain drafter's inverse
+        CDF must not land on a token without draft mass, such as a target token
+        outside the draft vocabulary."""
+        drafter = SimpleNamespace(target_logits=lambda logits: logits)
+        logits = torch.tensor([[float("-inf"), 4.0, float("-inf")]])
+        for uniform in (0.0, 0.5, 1.0 - 2**-24):
+            with self.subTest(uniform=uniform):
+                token, _ = TpuChainDraftWorker._choose_token(
+                    drafter,
+                    logits,
+                    temperatures=torch.ones(1),
+                    top_ks=torch.full((1,), 3, dtype=torch.int32),
+                    uniforms=torch.tensor([uniform]),
+                )
+                self.assertEqual(token.tolist(), [1])
+
     def test_block_verification_is_lossless_and_accepts_more(self):
         """With a context-free target p and draft q, block verification's output
         stream has its first two tokens distributed p x p, and it accepts at least
