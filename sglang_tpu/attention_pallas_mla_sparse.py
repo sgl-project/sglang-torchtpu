@@ -1354,9 +1354,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         self._dcp_seed_topk = picked
 
-    def prepare_mtp_seed_indices(
-        self, src: torch.Tensor, forward_mode
-    ) -> torch.Tensor:
+    def prepare_mtp_seed_indices(self, src: torch.Tensor, forward_mode) -> torch.Tensor:
         seed = getattr(self, "_dcp_seed_topk", None)
         if seed is not None:
             self._dcp_seed_topk = None

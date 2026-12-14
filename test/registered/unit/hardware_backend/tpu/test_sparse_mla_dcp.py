@@ -935,11 +935,10 @@ class TestDcpShardDraftFlag(unittest.TestCase):
         )
         self.assertIs(_dcp_global_kv_lens(backend, fb_draft), draft_lens)
 
-
     def test_dcp_seed_select_only_keeps_prefill_row_slice_and_merges_seed_rows(self):
         from unittest.mock import patch
 
-        from sglang.srt.model_executor.forward_batch_info import ForwardMode
+        from sglang.srt.model_executor.forward_mode import ForwardMode
         from sglang_tpu.attention_pallas_mla_sparse import (
             TpuPallasSparseMlaAttnBackend,
             _dcp_seed_select_only,
@@ -1081,6 +1080,7 @@ class TestDcpShardDraftFlag(unittest.TestCase):
             ),
             fallback,
         )
+
 
 if __name__ == "__main__":
     unittest.main()
