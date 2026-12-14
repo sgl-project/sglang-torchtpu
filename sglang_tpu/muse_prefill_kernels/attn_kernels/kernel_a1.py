@@ -4431,7 +4431,6 @@ def pallas_a1_qg_1way_fkv(
     if (
         _allow_pad
         and not s8_packed
-        and kv_local is None
         and (
             (mode == "all" and ((outs is None and row_off == 0 and h_sub == t_shard) or (outs is not None and row_off >= 0 and row_off + h_sub <= t_shard)))
             or (mode == "remote" and row_off >= 0 and row_off + h_sub <= t_shard)
@@ -4448,7 +4447,7 @@ def pallas_a1_qg_1way_fkv(
         pad_rows = c_pad - h_sub
         cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
         sin_c = sin_3d if cos_is_chunk else sin_3d[:, row_off : row_off + h_sub, :]
-        (q_p, g_p), _ = pallas_a1_qg_1way_fkv(
+        (q_p, g_p), kv_out = pallas_a1_qg_1way_fkv(
             jnp.pad(x_3d, ((0, 0), (0, pad_rows), (0, 0))),
             gain_2d,
             wqg_fp8,
@@ -4456,7 +4455,7 @@ def pallas_a1_qg_1way_fkv(
             jnp.pad(cos_c, ((0, 0), (0, pad_rows), (0, 0))),
             jnp.pad(sin_c, ((0, 0), (0, pad_rows), (0, 0))),
             None,
-            kv_local=None,
+            kv_local=kv_local,
             s8_packed=False,
             per_group_128=per_group_128,
             t_shard=c_pad,
@@ -4474,14 +4473,14 @@ def pallas_a1_qg_1way_fkv(
         )
         q_h, g_h = q_p[:, :h_sub], g_p[:, :h_sub]
         if outs is not None:
-            return _scatter_a1_outs(outs[:2], (q_h, g_h), row_off, h_sub, mode, tp_deg, tp_axis), None
+            return _scatter_a1_outs(outs[:2], (q_h, g_h), row_off, h_sub, mode, tp_deg, tp_axis), kv_out
         if row_off != 0 or h_sub != t_shard:
             pad_after = t_shard - row_off - h_sub
             q_h = jnp.pad(
                 q_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (q_h.ndim - 2)
             )
             g_h = jnp.pad(g_h, ((0, 0), (row_off, pad_after), (0, 0)))
-        return (q_h, g_h), None
+        return (q_h, g_h), kv_out
     num_m = h_sub // tm_eff
     n_ranks = tp_deg - 1 if mode == "remote" else tp_deg
     total_steps = n_ranks * num_m
