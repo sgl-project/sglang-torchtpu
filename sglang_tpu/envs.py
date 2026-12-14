@@ -1582,6 +1582,19 @@ class TpuEnvs:
     # (extend chunks) skip early gate preparation, which only pays at short inputs.
     # Same results (prep order only).
     SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE = EnvBool(False)
+    # DeepSeek-V4.1 mHC post with no seam (before an Engram layer, the last layer):
+    # a VPU Pallas kernel (kernels/mhc/exact_post.py) instead of TorchTPU's XLA
+    # lowering of the torch post, at the row counts whose XLA sum order was
+    # measured (the post's output matches it bitwise; other row counts keep the
+    # torch post). Not end-to-end bitwise: reductions XLA fuses with the torch post
+    # (the next layer's mix_stats) shift by a few f32 ulp.
+    SGLANG_TPU_DSV41_MHC_EXACT_POST = EnvBool(False)
+    # With SGLANG_TPU_DSV41_MHC_EXACT_POST: the fewest rows the exact post engages at
+    # (unset = ops/mhc_exact_post.MIN_ROWS, 96). Below the Engram prefill-gate floor
+    # (1024) the next consumer is the XLA Engram gate, which relayouts the kernel's
+    # flat output, so recipes set 1024.
+    # Fewer engagements only: bitwise to the torch post at the dropped rows.
+    SGLANG_TPU_DSV41_MHC_EXACT_POST_MIN_ROWS = EnvInt(None)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
     # two ranks on a chip split the fused output projection (each streams half of
     # wo_a's groups and half of wo_b's columns for both cores' rows;

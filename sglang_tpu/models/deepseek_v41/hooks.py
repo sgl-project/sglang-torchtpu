@@ -98,6 +98,18 @@ tpu_dsv41_shifted_mhc, tpu_dsv41_shifted_draft_forward
   Upstream PR or issue: https://github.com/sgl-project/sglang-torchtpu/pull/2411
   Remove when: the target boundary and draft stage runner dispatch through
        upstream platform interfaces.
+register_after_load, tpu_dsv41_mhc_exact_post
+  (registered only with SGLANG_TPU_DSV41_MHC_EXACT_POST=1, see exact_post_hook_specs)
+  Why: mHC boundaries with no next sublayer to fuse (before an Engram layer,
+       the last layer) run the torch post, which TorchTPU lowers to two XLA
+       fusions with an FP32 [T, 4, 5120] intermediate in HBM.
+  How: AFTER post_load_weights (target and DSpark) binds the op on TPU7x; AROUND
+       deepseek_v4_mhc.post runs kernels/mhc/exact_post.py at the row counts
+       whose XLA sum order it reproduces bitwise, else original. Bodies in
+       sglang_tpu.models.deepseek_v41.ops.mhc_exact_post.
+  Upstream PR or issue: not filed.
+  Remove when: core's TPU post dispatches through a platform op.
+
 
 tpu_dsv41_engram_gate
   Why: the torch fallback of sglang.srt.layers.engram.engram_gate uses
@@ -1818,6 +1830,35 @@ def bake_small_constants_hook_specs():
     return bake_small_constants.hook_specs()
 
 
+def exact_post_hook_specs():
+    """The exact mHC post, only with SGLANG_TPU_DSV41_MHC_EXACT_POST."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MHC_EXACT_POST.get():
+        return []
+    from sglang_tpu.models.deepseek_v41.ops.mhc_exact_post import (
+        register_after_load,
+        tpu_dsv41_mhc_exact_post,
+    )
+
+    models = (
+        "sglang.srt.models.deepseek_v4.DeepseekV4ForCausalLM",
+        "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark",
+    )
+    return [
+        *(
+            (f"{m}.post_load_weights", register_after_load, HookType.AFTER)
+            for m in models
+        ),
+        (
+            "sglang.srt.models.deepseek_v4_mhc.post",
+            tpu_dsv41_mhc_exact_post,
+            HookType.AROUND,
+        ),
+    ]
+
+
 def engram_hbm_hook_specs():
     """The HBM Engram layers, only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off"."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2059,6 +2100,7 @@ def hook_specs():
         *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *engram_hbm_hook_specs(),
+        *exact_post_hook_specs(),
         *bake_small_constants_hook_specs(),
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),
