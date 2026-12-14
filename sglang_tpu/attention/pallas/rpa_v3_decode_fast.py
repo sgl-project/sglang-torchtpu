@@ -52,6 +52,7 @@ _ENABLE_W128_PK2_RSQRT_B256_S4 = True
 _ENABLE_W129_EXP2_DF_TP8_PK2_T64 = True
 _ENABLE_W130_4QT_B128_TAIL_DF = True
 _ENABLE_W131_D2_8QT_BD4_SH256 = True
+_ENABLE_W132_H1_DFMAX = True
 
 
 @dataclass(frozen=True)
@@ -10888,7 +10889,7 @@ def _run_rpad_vmem_core(
                             )
                             se, so = _bd4_logits_split(q_in, k_pair, n_seqs_q, _ws)
                             s_mx = jnp.maximum(se, so)
-                            blk_m = _broadcast_minor_128(jnp.max(_fold128_op(s_mx, jnp.maximum), axis=1, keepdims=True))
+                            blk_m = _broadcast_minor_128(jnp.max(_fold128_max_df(s_mx) if bool(_ENABLE_W132_H1_DFMAX) else _fold128_op(s_mx, jnp.maximum), axis=1, keepdims=True))
                             m_s = jnp.maximum(cur_m, blk_m)
                             al_s = jnp.exp2(cur_m - m_s) if _pre_qsc else jnp.exp2((cur_m - m_s) * _exp2_f32)
                             if bool(_ENABLE_W130_4QT_B128_TAIL_DF):
@@ -10926,7 +10927,7 @@ def _run_rpad_vmem_core(
                                 bkv_vmem_ref, sl_sh, row_off, width_blk, kind="k", page_size=page_size, kv_pack_dense2=kv_pack_dense2, interpret_mode=interpret_mode
                             )
                             s_mat = jnp.matmul(q_in, k_sub.T, preferred_element_type=jnp.float32)
-                            blk_m = _broadcast_minor_128(jnp.max(_fold128_op(s_mat, jnp.maximum), axis=1, keepdims=True))
+                            blk_m = _broadcast_minor_128(jnp.max(_fold128_max_df(s_mat) if bool(_ENABLE_W132_H1_DFMAX) else _fold128_op(s_mat, jnp.maximum), axis=1, keepdims=True))
                             m_s = jnp.maximum(cur_m, blk_m)
                             al_s = jnp.exp2(cur_m - m_s) if _pre_qsc else jnp.exp2((cur_m - m_s) * _exp2_f32)
                             p_s, l_s = _exp2_fold_col(s_mat, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=cast_tree_bf16)
@@ -11003,7 +11004,13 @@ def _run_rpad_vmem_core(
 
                             def _sm_h1_d2m(s_mat, cm):
                                 blk_m = _broadcast_minor_128(
-                                    jnp.max(_fold128_op(s_mat, jnp.maximum), axis=1, keepdims=True)
+                                    jnp.max(
+                                        _fold128_max_df(s_mat)
+                                        if (bool(_ENABLE_W132_H1_DFMAX) and (_n_qt == 4))
+                                        else _fold128_op(s_mat, jnp.maximum),
+                                        axis=1,
+                                        keepdims=True,
+                                    )
                                 )
                                 m_s = jnp.maximum(cm, blk_m)
                                 al_s = (
@@ -11448,7 +11455,13 @@ def _run_rpad_vmem_core(
 
                             def _sm_h1_d2(s_mat, cm):
                                 blk_m = _broadcast_minor_128(
-                                    jnp.max(_fold128_op(s_mat, jnp.maximum), axis=1, keepdims=True)
+                                    jnp.max(
+                                        _fold128_max_df(s_mat)
+                                        if bool(_ENABLE_W132_H1_DFMAX)
+                                        else _fold128_op(s_mat, jnp.maximum),
+                                        axis=1,
+                                        keepdims=True,
+                                    )
                                 )
                                 m_s = jnp.maximum(cm, blk_m)
                                 al_s = (
@@ -12374,7 +12387,13 @@ def _run_rpad_vmem_core(
                                         _ws_p = width_tok // 2
                                         se, so = _bd4_logits_split(q_bd, k_pg, _tail_seqs, _ws_p)
                                         blk_m = _broadcast_minor_128(
-                                            jnp.max(_fold128_op(jnp.maximum(se, so), jnp.maximum), axis=1, keepdims=True)
+                                            jnp.max(
+                                                _fold128_max_df(jnp.maximum(se, so))
+                                                if bool(_ENABLE_W132_H1_DFMAX)
+                                                else _fold128_op(jnp.maximum(se, so), jnp.maximum),
+                                                axis=1,
+                                                keepdims=True,
+                                            )
                                         )
                                         ms = jnp.maximum(cm, blk_m)
                                         al = jnp.exp2(cm - ms) if _pre_qsc else jnp.exp2((cm - ms) * _exp2_f32)
@@ -12404,7 +12423,7 @@ def _run_rpad_vmem_core(
                                         pvs = (o_bd[:, 0] + o_odd).reshape(_tail_out, 128)
                                     else:
                                         sm = jnp.matmul(qt_use, k_pg.T, preferred_element_type=jnp.float32)
-                                        blk_m = _broadcast_minor_128(jnp.max(_fold128_op(sm, jnp.maximum), axis=1, keepdims=True))
+                                        blk_m = _broadcast_minor_128(jnp.max(_fold128_max_df(sm) if bool(_ENABLE_W132_H1_DFMAX) else _fold128_op(sm, jnp.maximum), axis=1, keepdims=True))
                                         ms = jnp.maximum(cm, blk_m)
                                         al = jnp.exp2(cm - ms) if _pre_qsc else jnp.exp2((cm - ms) * _exp2_f32)
                                         pd, ls = _exp2_fold_col(sm, ms, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=True)
