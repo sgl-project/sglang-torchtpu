@@ -889,6 +889,12 @@ class TpuEnvs:
     # as one compiled program per verify bucket, compiled by the TARGET_VERIFY
     # warmup, instead of four eager casts and an eager custom-op call. Same ids.
     SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED = EnvBool(False)
+    # With ENGRAM_STAGE_COMPILED: the compiled verify stage returns each Engram
+    # layer's staged ids as its own program output instead of one joint [L, T * C]
+    # array that stage() unbinds into views. Views of one buffer cost an eager
+    # program wherever they are read as a whole tensor: the split cut's host copy
+    # of the cut layer's ids and the next compiled program's inputs. Same ids.
+    SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER = EnvBool(False)
     # Needs ENGRAM_STAGE_COMPILED: a TARGET_VERIFY's compiled stage is traced into
     # the verify forward's own program (one launch fewer per verify, every rank)
     # instead of running as a program before it; the forward carries the stage

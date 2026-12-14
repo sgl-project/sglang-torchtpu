@@ -395,7 +395,11 @@ class EngramDeviceHistory:
         # SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED: a verify's casts and hash as one
         # compiled program; None when off.
         self._verify_program = (
-            _verify_stage_program(self._ops["verify"], _device_key(self.device))
+            _verify_stage_program(
+                self._ops["verify"],
+                _device_key(self.device),
+                bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER.get()),
+            )
             if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED.get()
             else None
         )
@@ -511,13 +515,20 @@ class EngramDeviceHistory:
         if mode.is_target_verify() and self._verify_program is not None:
             words = self._stage_verify_compiled(input_ids, forward_batch, num_tokens)
             if words is not None:
-                return tuple(words.unbind(0))
+                # SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER: already one owned
+                # output per layer, not views of the joint array.
+                return words if isinstance(words, tuple) else tuple(words.unbind(0))
         req, ids, positions = self._stage_inputs(input_ids, forward_batch)
         if mode.is_target_verify():
             starts, lens = self._verify_runs(forward_batch, num_tokens)
             words = self._ops["verify"](
                 *self._tables, self.history, req, ids, positions, starts, lens
             )
+            if self._verify_program is not None and self._verify_program.per_layer:
+                # The compiled stage's fallback (ragged, off device, unwarmed):
+                # the same owned per-layer form, so the verify forward's inputs
+                # never mix views and owned buffers within a bucket.
+                return tuple(w.clone() for w in words.unbind(0))
             return tuple(words.unbind(0))
         out_loc = self._int32(forward_batch.out_cache_loc)
         if mode.is_decode():
@@ -674,9 +685,10 @@ class EngramDeviceHistory:
 
     def _stage_verify_compiled(
         self, input_ids: torch.Tensor, forward_batch, num_tokens: int
-    ) -> torch.Tensor | None:
+    ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """A verify's hash ids [L, T * C] from the compiled stage program
-        (SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED), or None for the eager path: a
+        (SGLANG_TPU_DSV41_ENGRAM_STAGE_COMPILED; with ENGRAM_STAGE_PER_LAYER one
+        [T * C] output per layer), or None for the eager path: a
         ragged layout, a source off this device (a compiled op never takes host
         tensors), or, once serving froze compilation, an input signature the
         warmup did not compile: the eager path then serves it without a crash,
@@ -876,11 +888,14 @@ _COMPILED_COMMIT_LOGGED: set = set()
 
 
 @functools.cache
-def _verify_stage_program(verify_op: Callable, device) -> "_VerifyStageProgram":
+def _verify_stage_program(
+    verify_op: Callable, device, per_layer: bool = False
+) -> "_VerifyStageProgram":
     """The compiled verify stage of one "verify" hash op on one device (one per
     process, config and device on TPU, where _tpu_ops is cached), returning the
-    joint [L, T * C] words."""
-    return _VerifyStageProgram(verify_op)
+    joint [L, T * C] words, or one [T * C] output per layer with ``per_layer``
+    (SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER, part of the cache key)."""
+    return _VerifyStageProgram(verify_op, per_layer=per_layer)
 
 
 class _VerifyStageProgram:
@@ -897,7 +912,7 @@ class _VerifyStageProgram:
     runs eagerly, as compiled_op does; on another tracer too (compiled_op would
     use torch.compile there), and stage then keeps its eager path."""
 
-    def __init__(self, verify_op: Callable) -> None:
+    def __init__(self, verify_op: Callable, *, per_layer: bool = False) -> None:
         def verify_stage_hash_ids(
             token_map: torch.Tensor,
             limbs: torch.Tensor,
@@ -929,7 +944,22 @@ class _VerifyStageProgram:
         # The op's qualified custom-op name (cpu_export_jax_op; None for the CPU
         # stand-ins): unique per process and config, the same on every rank.
         self._identity = getattr(verify_op, "name", None)
-        self.fn = verify_stage_hash_ids
+        # SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER, fixed per program (part of
+        # _verify_stage_program's key): the separate program returns one output
+        # per layer.
+        self.per_layer = per_layer
+        if self.per_layer:
+
+            def verify_stage_layer_ids(*args: torch.Tensor) -> tuple[torch.Tensor, ...]:
+                # clone: each output its own buffer, also when run eagerly (a
+                # compiled program's outputs are fresh buffers anyway).
+                words = verify_stage_hash_ids(*args)
+                return tuple(w.clone() for w in words.unbind(0))
+
+            self.fn = verify_stage_layer_ids
+            _log_stage_per_layer()
+        else:
+            self.fn = verify_stage_hash_ids
         self._compiled = None
         # Signatures (history shape; each source's shape, dtype and canonical
         # layout) staged before serving froze compilation.
@@ -956,7 +986,7 @@ class _VerifyStageProgram:
         """Whether calls run the direct_compile program (else ``fn`` eagerly)."""
         return self._compiled is not None or _direct_compile_active()
 
-    def __call__(self, *args: torch.Tensor) -> torch.Tensor:
+    def __call__(self, *args: torch.Tensor) -> torch.Tensor | tuple[torch.Tensor, ...]:
         if torch.compiler.is_compiling():
             return self.fn(*args)
         compiled = self._compiled
@@ -1110,6 +1140,12 @@ def _serving_frozen() -> bool:
 
 
 _STAGE_COMPILED_LOGGED: set = set()
+
+
+def _log_stage_per_layer() -> None:
+    if "per_layer" not in _STAGE_COMPILED_LOGGED:
+        _STAGE_COMPILED_LOGGED.add("per_layer")
+        logger.info("[dsv41] site=engram_stage_per_layer used=True")
 
 
 def _log_stage_compiled(rows: int, used: bool, why: str, key=None) -> None:
