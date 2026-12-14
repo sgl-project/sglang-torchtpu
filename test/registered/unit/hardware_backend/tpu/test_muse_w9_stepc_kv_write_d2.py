@@ -21807,7 +21807,8 @@ def test_w101_tp8_b384_g8s3_and_tp16_b128_kn_b4s3_c8s3():
         rm_tp16, sliding_window=None, pages_per_seq=20, phys_page_rows=128,
         kv_pack_bd4=True, b_tokens=128, max_num_seqs=128, allow_large_b=True, world_size=16, k2_fused=False,
     )
-    assert ok16_s and ob16_s and gv16_s and (c16_s.num_slots, c16_s.swabatch_group_size, spg16_s) == (3, 4, 20)
+    # w127 supersedes w101 b128_b4s3 -> SWA(g=8, s=4, spg=40).
+    assert ok16_s and ob16_s and gv16_s and (c16_s.num_slots, c16_s.swabatch_group_size, spg16_s) == (4, 8, 40)
     assert ok16_f and (not ob16_f) and gv16_f and (c16_f.num_slots, c16_f.chunk_sz, c16_f.ring_group_size, spg16_f) == (3, 8192, 4, 64)
     # 256K Full preserves c=16384 s=2, 1K (pps<=5) preserves g=8 s=4, and k2_fused=True preserves SWA g=8 s=4 + Full s=4.
     c16_lc, _, spg16_lc, _, ok16_lc = mkb.resolve_step_c_rpa_plan(

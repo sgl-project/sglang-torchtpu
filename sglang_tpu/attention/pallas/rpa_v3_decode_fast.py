@@ -47,6 +47,7 @@ _ENABLE_W123_DMA_BD4_LEAN = True
 _ENABLE_W124_PG1_TAIL_PIPE = True
 _ENABLE_W125_PG1_QUAD_SH_LEAN = True
 _ENABLE_W126_DF_FOLD_SWA_LEAN = True
+_ENABLE_W127_PK2_T64_SWA_G8 = True
 
 
 @dataclass(frozen=True)
@@ -14179,7 +14180,19 @@ def _run_rpad_vmem_core(
 
     if in_kernel_pack2:
         tile_r = max_num_tokens
-        for cand_r in (32, 16, 8):
+        _cand_r_pk2 = (
+            (64, 32, 16, 8)
+            if (
+                _ENABLE_W127_PK2_T64_SWA_G8
+                and (
+                    kv_pack_bd4
+                    or max_num_tokens >= 384
+                    or (sliding_window is None and cfg.shared_group_size == 0)
+                )
+            )
+            else (32, 16, 8)
+        )
+        for cand_r in _cand_r_pk2:
             if max_num_tokens >= cand_r and max_num_tokens % cand_r == 0:
                 tile_r = cand_r
                 break

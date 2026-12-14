@@ -6180,7 +6180,8 @@ def test_w93_bd4_kn_b256_swa_s3_and_guards():
         ("1k_pps4", rm_sh, 4, 256, False, True, 16, False, (8, 4, 40)),
         ("1k_pps5", rm_sh, 5, 256, False, True, 16, False, (8, 4, 40)),
         ("b64_s4", rm_sh, 136, 64, False, True, 16, False, (8, 4, 40)),
-        ("b128_b4s3", rm_sh, 136, 128, False, True, 16, False, (4, 3, 20)),
+        # w127 supersedes w101 b128_b4s3 -> SWA(g=8, s=4, spg=40).
+        ("b128_b4s3", rm_sh, 136, 128, False, True, 16, False, (8, 4, 40)),
         ("b384_s4", rm_sh, 136, 384, False, True, 16, False, (8, 4, 40)),
         ("k2_g16s3", rm_sh, 136, 256, False, True, 16, True, (16, 3, 80)),
         ("opt_s4", f"{rm_sh},s4", 136, 256, False, True, 16, False, (8, 4, 40)),
