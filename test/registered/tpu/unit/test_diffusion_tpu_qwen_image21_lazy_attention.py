@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen-Image 2.1's lazy-offset attention steps (qwen_image21_lazy_attention.py).
+"""Qwen-Image 2.1's lazy-offset attention steps (qwen_image21/kernels/lazy_attention.py).
 
 ``TestLazySteps`` runs the kernels in Pallas interpret mode on the host CPU
 against float64 attention, ``TestLazyTargetAttention`` the compiled ops on
@@ -31,9 +31,9 @@ from jax.experimental.pallas import tpu as pltpu
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen import qwen_image21
-from sglang_tpu.multimodal_gen import qwen_image21_lazy_attention as lazy_attention
 from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+from sglang_tpu.multimodal_gen.qwen_image21 import patches as qwen_image21
+from sglang_tpu.multimodal_gen.qwen_image21.kernels import lazy_attention
 
 register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
 

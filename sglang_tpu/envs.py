@@ -295,13 +295,13 @@ class TpuEnvs:
     # batching for the process. 0 or 1: one unit a call.
     SGLANG_TPU_OPT_H3_VAE_DECODE_BATCH = EnvInt(0)
     # Qwen-Image 2.1: the target attention's prefix and target steps on kernels
-    # with a lazily moved softmax offset (multimodal_gen/qwen_image21_lazy_attention.py).
+    # with a lazily moved softmax offset (multimodal_gen/qwen_image21/kernels/lazy_attention.py).
     # Not bit-identical to the running-max ring steps of tpu_splash_attn.py
     # (other rounding); False keeps those.
     SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX = EnvBool(True)
     # Qwen-Image 2.1 under Ulysses 8: one kernel exchanges q, k, v and the output
     # by remote DMA and attends with those same steps meanwhile
-    # (multimodal_gen/qwen_image21_ulysses_attention.py). Its query blocks are
+    # (multimodal_gen/qwen_image21/kernels/ulysses_attention.py). Its query blocks are
     # whole ranks' rows, so a few rows can round differently; False keeps the
     # all-to-alls and the two steps, as does
     # SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0.

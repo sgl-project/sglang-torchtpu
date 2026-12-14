@@ -28,10 +28,10 @@ import torch
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen import qwen_image21
-from sglang_tpu.multimodal_gen import qwen_image21_lazy_attention as lazy_attention
-from sglang_tpu.multimodal_gen import qwen_image21_ulysses_attention as fused
 from sglang_tpu.multimodal_gen import tpu_splash_attn
+from sglang_tpu.multimodal_gen.qwen_image21 import patches as qwen_image21
+from sglang_tpu.multimodal_gen.qwen_image21.kernels import lazy_attention
+from sglang_tpu.multimodal_gen.qwen_image21.kernels import ulysses_attention as fused
 
 register_tpu_ci(est_time=150, suite="stage-a-test-tpu-unit", chips=1)
 

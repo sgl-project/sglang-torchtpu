@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for sglang_tpu's Qwen-Image 2.1 patches (sglang_tpu.multimodal_gen.qwen_image21)."""
+"""Tests for sglang_tpu's Qwen-Image 2.1 patches (sglang_tpu.multimodal_gen.qwen_image21.patches)."""
 
 import contextlib
 import copy
@@ -34,7 +34,8 @@ from sglang.multimodal_gen.test.single_test_file.component_accuracy.utils import
 from sglang.multimodal_gen.test.unit.conftest import _make_unit_server_args
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import qwen_image21, worker
+from sglang_tpu.multimodal_gen import worker
+from sglang_tpu.multimodal_gen.qwen_image21 import patches as qwen_image21
 
 # Whole node, not chips=1: the parallel-state setup runs the TPU worker
 # bootstrap, which opens a chip outside the chip-parallel TPU_VISIBLE_CHIPS pin.
@@ -365,9 +366,9 @@ class TestQwenImage21KernelAttention(_TestBase):
         self.assertLess((got.float() - want).abs().max().item(), 2e-2)
 
     def test_prefix_then_target_kernel_matches_reference(self):
-        from sglang_tpu.multimodal_gen import (
-            qwen_image21_lazy_attention,
-            tpu_splash_attn,
+        from sglang_tpu.multimodal_gen import tpu_splash_attn
+        from sglang_tpu.multimodal_gen.qwen_image21.kernels import (
+            lazy_attention as qwen_image21_lazy_attention,
         )
 
         qwen_image21_lazy_attention.register_ops()

@@ -17,7 +17,6 @@ def install_runtime_patches() -> None:
         lingbot_video_moe,
         noise,
         qwen_image,
-        qwen_image21,
         rope,
         wan_animate_2,
     )
@@ -29,6 +28,7 @@ def install_runtime_patches() -> None:
     from sglang_tpu.multimodal_gen.minimax_h3.kernels import (
         qk_norm_rope as minimax_h3_qk_norm_rope,
     )
+    from sglang_tpu.multimodal_gen.qwen_image21 import patches as qwen_image21
     from sglang_tpu.patches import _register_aten_fallbacks
 
     # sglang_tpu's kernels for ATen ops torch_tpu lacks (e.g. logaddexp).

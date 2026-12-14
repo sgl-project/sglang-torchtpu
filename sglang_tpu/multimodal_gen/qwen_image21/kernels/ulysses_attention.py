@@ -8,7 +8,7 @@ every head's rows to the rank that attends it, by remote DMA, and attends the
 first local heads while the next one arrives; each finished query block goes
 back to its rows' ranks while the next block computes.
 
-The attention is qwen_image21_lazy_attention.py's prefix step and resumed target
+The attention is qwen_image21/kernels/lazy_attention.py's prefix step and resumed target
 step, with that module's arithmetic, constants and K/V blocks, the keys in the same
 order and the carry kept in VMEM. Only the query blocks can differ (whole ranks'
 rows here): a column redone exactly takes its block along, so rows on the other
@@ -31,7 +31,7 @@ import numpy as np
 import torch
 
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
-from sglang_tpu.multimodal_gen.qwen_image21_lazy_attention import (
+from sglang_tpu.multimodal_gen.qwen_image21.kernels.lazy_attention import (
     EDGE_MAX_KEYS,
     HEADROOM,
     MAX_BLOCK_Q,
@@ -327,7 +327,7 @@ def fused_call(
                 pl.when(owner == me)(local.start if start else local.wait)
                 pl.when(owner != me)(remote.start if start else remote.wait_send)
 
-        # ---- the attention (qwen_image21_lazy_attention.py's two steps) -----
+        # ---- the attention (qwen_image21/kernels/lazy_attention.py's two steps) -----
 
         def pv(p, v, keep=full_mask):
             # (probability sum [1, block_q], P^T V [D, block_q]) of P truncated

@@ -17,7 +17,7 @@ import msgspec
 # of kernels/oneshot_all_gather.py and kernels/twoshot_all_reduce.py), 6 Muse megakernel,
 # 3 one-shot all-to-all (kernels/oneshot_all_to_all.py), 9 the megakernel draft's all-reduce
 # (k3_megakernel/server/draft.py), 21 Qwen-Image 2.1's Ulysses attention
-# (multimodal_gen/qwen_image21_ulysses_attention.py).
+# (multimodal_gen/qwen_image21/kernels/ulysses_attention.py).
 K3MK_COLLECTIVE_ID = 4
 
 

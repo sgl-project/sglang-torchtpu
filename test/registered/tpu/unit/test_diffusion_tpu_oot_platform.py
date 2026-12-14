@@ -301,13 +301,13 @@ class TestWorkerRuntimePatches(CustomTestCase):
             lingbot_video_moe,
             noise,
             qwen_image,
-            qwen_image21,
             rope,
             wan_animate_2,
             worker,
         )
         from sglang_tpu.multimodal_gen.minimax_h3 import image as minimax_h3_image
         from sglang_tpu.multimodal_gen.minimax_h3 import patches as minimax_h3
+        from sglang_tpu.multimodal_gen.qwen_image21 import patches as qwen_image21
 
         with (
             patch.object(patches, "_register_aten_fallbacks") as aten_fallbacks,
