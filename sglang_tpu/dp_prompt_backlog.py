@@ -45,6 +45,13 @@ prefill). So the hint is only overridden without losing cache:
 ``SGLANG_TPU_DP_PROMPT_BACKLOG_CONTINUATION_MARGIN = c > 0`` (default off) also
 moves continuations when the backlog gap exceeds ``c`` times the prompt.
 
+``SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED=1`` (default off) gives unrouted prompts of
+at least one radix page (and ``MIN_AFFINITY_TOKENS``) the same rules, hinted at the rank with the fewest
+requests in flight (ties: smaller backlog, then lower index), short prompts
+included, so prefix affinity holds without a front end setting ranks. Shorter
+prompts (boot warmup, health checks) and embedding requests keep the unrouted
+rule above.
+
 Known limits: the index records dispatches, not cache contents. An eviction on a
 holder is not seen, so such a prompt is pinned like a continuation (the
 conservative error). Subagents and branches sharing at least half of a parent's
@@ -55,7 +62,7 @@ them.
 from __future__ import annotations
 
 import logging
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Optional
@@ -74,6 +81,10 @@ DEFAULT_CAPACITY_BLOCKS = 1 << 16
 # Routed prompts shorter than this keep their hint: the index can't see
 # sub-block prompts, and moving a short prompt barely changes any backlog.
 MIN_MOVED_PROMPT_TOKENS = 4 * BLOCK_TOKENS
+# Unrouted prompts shorter than this (and than a radix page) keep the stock
+# rule: the server's boot warmup sends one identical short prompt per rank,
+# which affinity would pile onto one rank, and they hold no reusable page.
+MIN_AFFINITY_TOKENS = 256
 
 
 def backlog_routing_enabled(
@@ -113,6 +124,10 @@ class BacklogStats:
         )
 
 
+# With unrouted affinity (and no cold placement) the same set grows with every
+# short unrouted prompt; bound it, oldest first, so a long run's per-miss scan
+# stays bounded.
+UNROUTED_TAILS_PER_KEY = 512
 class PromptBacklogRouter:
     """Overrides a stock DP rank choice when its uncached prompt backlog is
     too far above the least backlogged rank's (see the module docstring)."""
@@ -128,6 +143,8 @@ class PromptBacklogRouter:
         min_moved_tokens: int = MIN_MOVED_PROMPT_TOKENS,
         capacity_blocks: int = DEFAULT_CAPACITY_BLOCKS,
         log_interval: int = 100,
+        route_unrouted: bool = False,
+        min_affinity_tokens: int = MIN_AFFINITY_TOKENS,
     ):
         if margin <= 0:
             raise ValueError(f"margin must be positive, got {margin}")
@@ -137,18 +154,23 @@ class PromptBacklogRouter:
         self.continuation_margin = continuation_margin
         self.continuation_fraction = continuation_fraction
         self.min_moved_tokens = min_moved_tokens
+        self.route_unrouted = route_unrouted
+        self.min_affinity_tokens = min_affinity_tokens
         self.log_interval = max(1, log_interval)
         self.backlog = [0.0] * num_ranks
         self.requests = [0] * num_ranks
         self.hit_rate = [0.0] * num_ranks
         self._last_timestamp = [None] * num_ranks
         self.index = PrefixAffinityIndex(num_ranks, block_tokens, capacity_blocks)
-        # Where each routed prompt ended exactly: (rank, its last full block key,
+        # Where each indexed prompt ended exactly: (rank, its last full block key,
         # 0 if none) -> {(tail length, hash of the tokens after that block)}.
         # The block index drops a prompt's partial last block, so "extends a
         # whole earlier prompt" needs the tail too.
         self._ends: OrderedDict[tuple[int, int], set[tuple[int, int]]] = OrderedDict()
         self._ends_capacity = capacity_blocks
+        # Insertion order of each key's tails (unrouted affinity, no cold placement).
+        self._tail_order: dict[tuple[int, int], deque] = {}
+        self._digests: dict[tuple[int, int], int] = {}
         self.stats = BacklogStats()
 
     def update(self, loads) -> None:
@@ -184,6 +206,8 @@ class PromptBacklogRouter:
         """
         if prompt_tokens is None:
             prompt_tokens = len(input_ids)
+        # The prompt's tail hashes, shared by this call's lookups on every rank.
+        self._digests = {}
         if not active or pinned or (routed and not self.override_routed):
             if 0 <= stock < self.num_ranks:
                 self._account(stock, prompt_tokens * (1.0 - self.hit_rate[stock]))
@@ -193,6 +217,17 @@ class PromptBacklogRouter:
             return stock
         if routed:
             return self._route_hint(input_ids, stock, active, prompt_tokens)
+        if (
+            self.route_unrouted
+            and input_ids
+            and prompt_tokens >= self.min_affinity_tokens
+        ):
+            # No conversation rank to keep: hint the least busy rank, and look
+            # short prompts up too.
+            hint = min(active, key=lambda r: (self.requests[r], self.backlog[r], r))
+            return self._route_hint(
+                input_ids, hint, active, prompt_tokens, keep_short=False
+            )
 
         least = self._least(active)
         gap = self.backlog[stock] - self.backlog[least]
@@ -214,10 +249,25 @@ class PromptBacklogRouter:
             self.index.insert(rank, keys)
         end = (rank, keys[-1] if keys else 0)
         tails = self._ends.pop(end, set())
-        tails.add(self._tail(input_ids, len(keys)))
+        tail = self._tail(input_ids, len(keys))
+        if self.cold_live:
+            tails.add(tail)
+            while len(tails) > COLD_TAILS_PER_KEY:
+                tails.pop()
+        elif not self.route_unrouted:
+            tails.add(tail)
+        else:
+            # Oldest tail first once the key holds UNROUTED_TAILS_PER_KEY.
+            order = self._tail_order.setdefault(end, deque())
+            if tail not in tails:
+                tails.add(tail)
+                order.append(tail)
+            while len(tails) > UNROUTED_TAILS_PER_KEY:
+                tails.discard(order.popleft())
         self._ends[end] = tails
         while len(self._ends) > self._ends_capacity:
-            self._ends.popitem(last=False)
+            old, _ = self._ends.popitem(last=False)
+            self._tail_order.pop(old, None)
 
     def _extends(self, rank: int, input_ids, keys, held: int) -> bool:
         """Whether this prompt extends, as a whole, an earlier prompt routed to
@@ -226,11 +276,17 @@ class PromptBacklogRouter:
         if not tails:
             return False
         start = held * self.index.block_size
-        return any(
-            start + length <= len(input_ids)
-            and hash(tuple(input_ids[start : start + length])) == digest
-            for length, digest in tails
-        )
+        digests = self._digests  # (start, length) -> this prompt's hash there
+        for length, digest in tails:
+            if start + length > len(input_ids):
+                continue
+            mine = digests.get((start, length))
+            if mine is None:
+                mine = hash(tuple(input_ids[start : start + length]))
+                digests[(start, length)] = mine
+            if mine == digest:
+                return True
+        return False
 
     def _holds(self, held_blocks, keys, input_ids, rank: int, n: int) -> bool:
         """Whether `rank` is known to cache this prompt as a continuation: at
@@ -242,10 +298,16 @@ class PromptBacklogRouter:
         ) or self._extends(rank, input_ids, keys, held)
 
     def _route_hint(
-        self, input_ids: Sequence[int], hint: int, active: Sequence[int], n: int
+        self,
+        input_ids: Sequence[int],
+        hint: int,
+        active: Sequence[int],
+        n: int,
+        keep_short: bool = True,
     ) -> int:
         keys = self.index.block_keys(input_ids) if input_ids else []
-        if n < self.min_moved_tokens and hint in active:
+        short = keep_short and n < self.min_moved_tokens and hint in active
+        if short and not self.cold_live:
             # Recorded, so the conversation keeps this rank once it grows.
             if input_ids:
                 self._record(hint, input_ids, keys)
@@ -281,6 +343,13 @@ class PromptBacklogRouter:
             followed = False
             held = 0
         chosen = least if moved else stock
+        if self.cold_live:
+            if short:
+                # Short prompts: looked up (a continuation follows its holder),
+                # never a backlog-margin move.
+                moved = False
+                followed = continuation and stock != hint
+                chosen = stock
         self._count(
             moved,
             gap,

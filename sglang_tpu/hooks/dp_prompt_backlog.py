@@ -32,7 +32,11 @@ from dataclasses import dataclass, field
 from typing import Any, Optional
 
 from sglang.srt.plugins.hook_registry import HookType
-from sglang_tpu.dp_prompt_backlog import PromptBacklogRouter, backlog_routing_enabled
+from sglang_tpu.dp_prompt_backlog import (
+    MIN_AFFINITY_TOKENS,
+    PromptBacklogRouter,
+    backlog_routing_enabled,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -90,13 +94,25 @@ def make_router(controller: Any) -> Optional[PromptBacklogRouter]:
             int(envs.SGLANG_TPU_DP_PROMPT_BACKLOG_INDEX_POOL_MULT.get() * pool) // 1024,
         ),
         log_interval=get_observability().decode_log_interval,
+        route_unrouted=envs.SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED.get(),
+        # page_size is set before __init__ returns (every launch path records
+        # the schedulers' init infos synchronously); the floor keeps warmup
+        # prompts spread with page_size 1 or a stub controller.
+        min_affinity_tokens=max(
+            MIN_AFFINITY_TOKENS, int(getattr(controller, "page_size", 0) or 0)
+        ),
     )
     logger.info(
         "DP prompt backlog routing: margin %.2f x prompt tokens, routed ranks are "
-        "%s, continuation margin %.2f",
+        "%s, continuation margin %.2f, unrouted prefix affinity %s",
         margin,
         "affinity hints" if router.override_routed else "hard routes",
         router.continuation_margin,
+        (
+            f"on (prompts of >= {router.min_affinity_tokens} tokens)"
+            if router.route_unrouted
+            else "off"
+        ),
     )
     return router
 

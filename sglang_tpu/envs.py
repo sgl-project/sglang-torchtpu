@@ -1629,6 +1629,11 @@ class TpuEnvs:
     # > 0 also moves continuations of routed requests when the backlog gap exceeds
     # this x the prompt (they then recompute it elsewhere). 0 = never.
     SGLANG_TPU_DP_PROMPT_BACKLOG_CONTINUATION_MARGIN = EnvFloat(0.0)
+    # Unrouted prompts of >= one radix page (and >= 256 tokens) take the routed
+    # continuation rules, hinted at the rank with the fewest requests in flight
+    # (prefix affinity without X-Data-Parallel-Rank). Needs MARGIN > 0. False
+    # keeps the existing unrouted rule (stock rank plus the backlog move).
+    SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED = EnvBool(False)
     # pdi keyed on the global live decoder count (hooks/pdi_by_live.py): after an
     # extend, re-arm SGLANG_TPU_PDI_LIVE_HIGH decode-only rounds when the last decode
     # step's global live count >= THRESHOLD, else SGLANG_TPU_PDI_LIVE_LOW (0 keeps

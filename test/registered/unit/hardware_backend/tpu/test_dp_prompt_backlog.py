@@ -2,6 +2,9 @@
 the router's decisions (sglang_tpu/dp_prompt_backlog.py) and the hooks that
 install it on the DP controller (sglang_tpu/hooks/dp_prompt_backlog.py)."""
 
+import dataclasses
+import hashlib
+import random
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -284,6 +287,397 @@ class TestPromptGrowth(CustomTestCase):
 
 
 # ---------------------------------------------------------------------------
+# Unrouted requests (SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED)
+
+PAGE = 2 * B  # radix page tokens in these tests
+ALL = [0, 1, 2, 3]
+
+
+def _unrouted(page=PAGE, **kw):
+    return _router(route_unrouted=True, min_affinity_tokens=page, **kw)
+
+
+def _mixed_stream(seed, n=400, routed_share=0.5, page=PAGE):
+    """A synthetic request stream: routed and unrouted, zero-token, embedding,
+    pinned, sub-page / short / long prompts, conversations that grow, siblings
+    sharing a prefix, identical warmup prompts, load snapshots, inactive ranks."""
+    rng = random.Random(seed)
+    prompts, ops = [], []
+    for i in range(n):
+        if rng.random() < 0.08:
+            ops.append(
+                (
+                    "load",
+                    float(i),
+                    [
+                        (r, rng.randrange(3000), rng.randrange(8), rng.random())
+                        for r in range(4)
+                    ],
+                )
+            )
+            continue
+        kind = rng.random()
+        n_tokens = None
+        if kind < 0.04:
+            ids = []
+        elif kind < 0.07:
+            ids, n_tokens = [], rng.randrange(1, 300)  # embedding request
+        elif kind < 0.12:
+            ids = _ids(99, page - 1)  # identical short (warmup-like) prompts
+        elif prompts and kind < 0.55:
+            ids = rng.choice(prompts) + _ids(rng.randrange(10**6), rng.randrange(1, 90))
+        elif prompts and kind < 0.65:
+            parent = rng.choice(prompts)
+            cut = int(len(parent) * rng.choice([0.3, 0.6, 0.9]))
+            ids = parent[:cut] + _ids(rng.randrange(10**6), rng.randrange(1, 90))
+        else:
+            ids = _ids(
+                rng.randrange(10**6),
+                rng.choice(
+                    [
+                        rng.randrange(1, page),
+                        rng.randrange(page, 4 * B),
+                        rng.randrange(4 * B, 400),
+                    ]
+                ),
+            )
+        if ids:
+            prompts.append(ids)
+        routed = rng.random() < routed_share
+        stock = rng.randrange(4) if routed else i % 4
+        active = ALL if rng.random() < 0.9 else rng.sample(ALL, rng.randrange(1, 4))
+        pinned = rng.random() < 0.03
+        ops.append(("req", ids, stock, active, routed, n_tokens, pinned))
+    return ops
+
+
+def _replay(router, ops):
+    ranks = []
+    for op in ops:
+        if op[0] == "load":
+            _, ts, rows = op
+            router.update(
+                [_load(r, ts=ts, uncached=u, running=k, hit=h) for r, u, k, h in rows]
+            )
+            continue
+        _, ids, stock, active, routed, n_tokens, pinned = op
+        ranks.append(router.route(ids, stock, active, routed, n_tokens, pinned))
+    state = (
+        [list(blocks.items()) for blocks in router.index._blocks],
+        [(end, sorted(tails)) for end, tails in router._ends.items()],
+        router.backlog,
+        router.hit_rate,
+        router._last_timestamp,
+    )
+    return (
+        "".join(map(str, ranks)),
+        dataclasses.astuple(router.stats),
+        [round(b, 6) for b in router.backlog],
+        list(router.requests),
+        # Everything else the router keeps: index and tails (with LRU order),
+        # exact backlog, hit rates, snapshot timestamps.
+        hashlib.sha256(repr(state).encode()).hexdigest()[:16],
+    )
+
+
+# Rank sequence, stats, backlog, request counts and a state digest of _mixed_stream(seed,
+# routed_share) through the router before SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED
+# existed (sglang_tpu/dp_prompt_backlog.py at 594516d6ab).
+_GOLDEN = {
+    (0, 0.5): (
+        (
+            "2133012130210022020002303021103200000313103033232222032212220333"
+            "3031022212132212212332021210221022111230131003033003033331222230"
+            "1333003332133333223333230333023222033332211000223021001212321221"
+            "1322211121213122131222122230003322000000101200200222010121121111"
+            "2121011032333233303210101301133313133130303023222122222202232232"
+            "2220222231021201121212210112112311003033300"
+        ),
+        (339, 132, 20, 0, 22, 120428),
+        [2750.0, 2284.0, 1860.0, 1248.069478],
+        [4, 5, 1, 10],
+        "950a05cbc5cba812",
+    ),
+    (1, 0.0): (
+        (
+            "0123012111101110100123112220000211232111013321232121022101210123"
+            "2120222021123201221111133112302330123022301230120022301200100020"
+            "0000002000333333322222122011111133300030333010331022202222223212"
+            "2330303030123013332333311100101131001130103003000000111111112313"
+            "3000022233111113111331330303013311330000001210311333230333322333"
+            "3231332333323232332301000001002223333302330111"
+        ),
+        (349, 185, 0, 0, 0, 146296),
+        [1563.0, 810.0, 2873.0, 2958.0],
+        [5, 6, 6, 0],
+        "4b5d8b5440de9791",
+    ),
+    (2, 0.3): (
+        (
+            "0121212301030331331333313303311123211200201123112210121220032012"
+            "2013111121112222022022202232002212222220310323212311332000032303"
+            "3330333222000002202230020012202200113010333033302123101223333330"
+            "0000031220122201111110233330133132222222222222311122221132222213"
+            "1211330332213113331301121013311202023012121111031111221212131221"
+            "122212132122212210133020230301100000030000230203232"
+        ),
+        (344, 180, 27, 0, 10, 151088),
+        [1854.0, 1082.0, 428.0, 1332.0],
+        [6, 1, 4, 1],
+        "21c3f45e67d2fec2",
+    ),
+}
+
+
+class TestUnroutedAffinity(CustomTestCase):
+    def test_new_prompt_goes_to_the_fewest_in_flight_rank(self):
+        r = _unrouted()
+        r.update(
+            [
+                _load(0, running=3),
+                _load(1, running=1, uncached=500),
+                _load(2, running=2),
+                _load(3, running=1, uncached=100),
+            ]
+        )
+        # Stock (round robin) says 0; ranks 1 and 3 tie on requests, 3 has
+        # the smaller backlog, and the gap to rank 0 (100) is under the margin.
+        self.assertEqual(r.route(_ids(1, 10 * B), 0, ALL, routed=False), 3)
+        self.assertEqual(r.stats.moved, 0)
+
+    def test_full_ties_go_to_the_lower_rank(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        self.assertEqual(r.route(_ids(1, 10 * B), 2, ALL, routed=False), 0)
+        self.assertEqual(r.route(_ids(2, 10 * B), 2, [2, 3], routed=False), 2)
+
+    def test_new_prompt_moves_to_the_least_backlog_past_the_margin(self):
+        r = _unrouted()
+        r.update(
+            [
+                _load(0, uncached=10_000),
+                _load(1, running=1),
+                _load(2, running=2),
+                _load(3, running=1, uncached=10),
+            ]
+        )
+        self.assertEqual(r.route(_ids(1, 10 * B), 3, ALL, routed=False), 1)
+        self.assertEqual(r.stats.moved_new, 1)
+
+    def test_continuation_follows_its_holder_however_backlogged(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, 40 * B)
+        self.assertEqual(r.route(turn1, 1, ALL, routed=False), 0)
+        r.update(
+            [
+                _load(0, ts=2.0, uncached=10_000_000, running=9),
+                _load(1, ts=2.0),
+                _load(2, ts=2.0),
+                _load(3, ts=2.0),
+            ]
+        )
+        turn2 = turn1 + _ids(2, 4 * B)
+        self.assertEqual(r.route(turn2, 1, ALL, routed=False), 0)
+        turn3 = turn2 + _ids(3, 30 * B)  # extends turn 2 by more than half
+        self.assertEqual(r.route(turn3, 2, ALL, routed=False), 0)
+        self.assertEqual(r.stats.moved, 0)
+        self.assertEqual(r.stats.followed, 2)  # the hint was elsewhere
+        self.assertEqual(r.backlog[0], 10_000_000 + 4 * B + 30 * B)
+
+    def test_short_continuation_follows_its_holder(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, PAGE + 3)  # one page, under the 4-block minimum
+        self.assertEqual(r.route(turn1, 0, ALL, routed=False), 0)
+        r.update(
+            [_load(0, ts=2.0, uncached=100_000)] + [_load(i, ts=2.0) for i in (1, 2, 3)]
+        )
+        turn2 = turn1 + _ids(2, B)
+        self.assertEqual(r.route(turn2, 1, ALL, routed=False), 0)
+        self.assertEqual(r.stats.followed, 1)
+
+    def test_sub_block_continuation_follows_through_its_tail(self):
+        r = _unrouted(page=8)  # a page smaller than a router block
+        r.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, B - 4)  # no full block: recorded by its tail
+        self.assertEqual(r.route(turn1, 0, ALL, routed=False), 0)
+        r.update(
+            [_load(0, ts=2.0, uncached=100_000)] + [_load(i, ts=2.0) for i in (1, 2, 3)]
+        )
+        self.assertEqual(r.route(turn1 + _ids(2, 2), 1, ALL, routed=False), 0)
+
+    def test_short_new_prompt_moves_on_the_margin(self):
+        r = _unrouted()
+        r.update(
+            [_load(0, uncached=100_000)] + [_load(i, running=1) for i in (1, 2, 3)]
+        )
+        self.assertEqual(r.route(_ids(1, PAGE + 3), 0, ALL, routed=False), 1)
+        self.assertEqual(r.stats.moved_new, 1)
+
+    def test_sibling_follows_parent_only_past_half(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        parent = _ids(1, 30 * B)
+        self.assertEqual(r.route(parent + _ids(2, 10 * B), 0, ALL, routed=False), 0)
+        child = parent + _ids(3, 20 * B)  # 60% shared: stays with the parent
+        self.assertEqual(r.route(child, 0, ALL, routed=False), 0)
+        stranger = parent[: 10 * B] + _ids(4, 30 * B)  # 25% shared: new prompt
+        self.assertEqual(r.route(stranger, 0, ALL, routed=False), 1)
+
+    def test_unrouted_turn_of_a_routed_conversation_follows_its_holder(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, 40 * B)
+        self.assertEqual(r.route(turn1, 2, ALL, routed=True), 2)
+        self.assertEqual(r.route(turn1 + _ids(2, 4 * B), 0, ALL, routed=False), 2)
+
+    def test_hard_routes_stay_hard_with_the_flag_on(self):
+        r = _unrouted(routed=False)
+        r.update([_load(0, uncached=100_000), _load(1), _load(2), _load(3)])
+        turn1 = _ids(1, 40 * B)
+        self.assertEqual(r.route(turn1, 0, ALL, routed=True), 0)
+        self.assertEqual(len(r._ends), 0)  # hard routes are not indexed
+        # An unrouted prompt is still placed by the hint rule.
+        self.assertEqual(r.route(_ids(2, 40 * B), 0, ALL, routed=False), 1)
+
+    def test_inactive_stock_rank_is_never_chosen(self):
+        r = _unrouted()
+        r.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, 40 * B)
+        self.assertEqual(r.route(turn1, 0, [1, 2], routed=False), 1)
+        # Its holder went inactive: the continuation goes to an active rank.
+        self.assertEqual(r.route(turn1 + _ids(2, B), 1, [2, 3], routed=False), 2)
+
+    def test_threshold_is_inclusive(self):
+        for n, recorded in ((PAGE - 1, 0), (PAGE, 1)):
+            r = _unrouted()
+            r.update([_load(i) for i in range(4)])
+            self.assertEqual(
+                r.route(_ids(1, n), 2, ALL, routed=False), 0 if recorded else 2
+            )
+            self.assertEqual(len(r._ends), recorded)
+
+    def test_no_active_rank_keeps_the_stock_rank(self):
+        outs = []
+        for r in (_router(), _unrouted()):
+            outs.append((r.route(_ids(1, 10 * B), 1, [], routed=False), r.backlog))
+        self.assertEqual(outs[0], outs[1])
+        self.assertEqual(outs[1][0], 1)
+
+    def test_pinned_unrouted_requests_keep_the_stock_rank(self):
+        r = _unrouted()
+        r.update([_load(0, uncached=100_000), _load(1), _load(2), _load(3)])
+        self.assertEqual(r.route(_ids(1, 10 * B), 0, ALL, routed=False, pinned=True), 0)
+
+
+class TestTailSetBound(CustomTestCase):
+    def test_routed_only_router_keeps_every_tail(self):
+        """Without unrouted affinity the tail set is not capped: a continuation
+        of the first of many short prompts still follows it to its rank."""
+        from unittest import mock
+
+        import sglang_tpu.dp_prompt_backlog as dpb
+
+        r = _router(route_unrouted=False)
+        with mock.patch.object(dpb, "UNROUTED_TAILS_PER_KEY", 8):
+            for seed in range(40):
+                r._record(0, _ids(seed, B // 2), [])
+        self.assertEqual(len(r._ends[(0, 0)]), 40)
+        r._digests = {}
+        self.assertTrue(r._extends(0, _ids(0, B // 2) + _ids(99, B), [], 0))
+
+    def test_sub_block_tails_stay_bounded_without_cold_placement(self):
+        """Prompts under one block share the (rank, 0) tail set; without cold
+        placement it keeps at most UNROUTED_TAILS_PER_KEY tails."""
+        from unittest import mock
+
+        import sglang_tpu.dp_prompt_backlog as dpb
+
+        r = _router(route_unrouted=True)
+        with mock.patch.object(dpb, "UNROUTED_TAILS_PER_KEY", 8):
+            for seed in range(40):
+                r._record(0, _ids(seed, B // 2), [])
+            # A repeat does not take a second slot.
+            r._record(0, _ids(39, B // 2), [])
+        tails = r._ends[(0, 0)]
+        self.assertEqual(len(tails), 8)
+        # Oldest first: the last 8 distinct prompts are the ones kept.
+        self.assertEqual(tails, {r._tail(_ids(s, B // 2), 0) for s in range(32, 40)})
+
+
+class TestUnroutedShortPathsUntouched(CustomTestCase):
+    def test_boot_warmup_spreads_one_per_rank(self):
+        """The server's warmup sends num_dp_ranks identical short prompts."""
+        warm = _ids(5, 7)
+        for page in (PAGE, 256):
+            r = _unrouted(page=page)
+            r.update([_load(i) for i in range(4)])
+            self.assertEqual(
+                [r.route(warm, i, ALL, routed=False) for i in range(4)], ALL
+            )
+            self.assertEqual((len(r._ends), r.index.num_blocks(0)), (0, 0))
+        # Without the page threshold they would all match the first one.
+        r = _unrouted(page=1)
+        r.update([_load(i) for i in range(4)])
+        self.assertEqual(
+            [r.route(warm, i, ALL, routed=False) for i in range(4)], [0] * 4
+        )
+
+    def test_sub_page_zero_token_and_embedding_requests_take_todays_path(self):
+        cases = [
+            (_ids(1, PAGE - 1), None),  # sub-page, e.g. a health check
+            ([], None),  # zero tokens
+            ([], 1000),  # embeddings
+        ]
+        for ids, n_tokens in cases:
+            for loads in (
+                [_load(i) for i in range(4)],
+                [_load(0, uncached=100_000)] + [_load(i) for i in (1, 2, 3)],
+            ):
+                outs = []
+                for r in (_router(), _unrouted()):
+                    r.update(loads)
+                    outs.append(
+                        (
+                            r.route(ids, 0, ALL, False, n_tokens),
+                            r.route(ids, 2, [0, 1], False, n_tokens),
+                            dataclasses.astuple(r.stats),
+                            r.backlog,
+                            r.requests,
+                            len(r._ends),
+                        )
+                    )
+                self.assertEqual(outs[0], outs[1])
+                self.assertEqual(outs[1][-1], 0)  # nothing recorded
+
+
+class TestUnroutedEnvOffIdentity(CustomTestCase):
+    def test_env_off_matches_the_base_router(self):
+        for (seed, share), golden in _GOLDEN.items():
+            with self.subTest(seed=seed, routed_share=share):
+                got = _replay(_router(), _mixed_stream(seed, routed_share=share))
+                self.assertEqual(got, golden)
+                # The page size alone changes nothing while the flag is off.
+                got = _replay(
+                    _router(min_affinity_tokens=PAGE),
+                    _mixed_stream(seed, routed_share=share),
+                )
+                self.assertEqual(got, golden)
+
+    def test_flag_on_changes_unrouted_decisions(self):
+        """Guards the identity test against a stream the flag never reaches."""
+        ops = _mixed_stream(1, routed_share=0.0)
+        self.assertNotEqual(_replay(_unrouted(), ops), _replay(_router(), ops))
+
+    def test_routed_only_stream_is_identical_with_the_flag_on(self):
+        for seed in range(6):
+            ops = _mixed_stream(seed, routed_share=1.0)
+            with self.subTest(seed=seed):
+                self.assertEqual(_replay(_unrouted(), ops), _replay(_router(), ops))
+
+
+# ---------------------------------------------------------------------------
 # Hooks on the DP controller (sglang_tpu/hooks/dp_prompt_backlog.py)
 
 from sglang_tpu.hooks import dp_prompt_backlog as hooks  # noqa: E402
@@ -291,7 +685,16 @@ from sglang_tpu.hooks import dp_prompt_backlog as hooks  # noqa: E402
 _DPC = "sglang.srt.managers.data_parallel_controller"
 
 
-def _controller(n=4, margin=1.0, routed=True, method=None, launch=None, max_dp=None):
+def _controller(
+    n=4,
+    margin=1.0,
+    routed=True,
+    method=None,
+    launch=None,
+    max_dp=None,
+    unrouted=False,
+    page_size=None,
+):
     ctl = DataParallelController.__new__(DataParallelController)
     ctl.workers = [MagicMock(name=f"worker_{i}") for i in range(n)]
     ctl.status = [True] * n
@@ -303,6 +706,8 @@ def _controller(n=4, margin=1.0, routed=True, method=None, launch=None, max_dp=N
     ctl.launch_dp_size = launch or n
     ctl.max_dp_size = max_dp or n
     ctl.refresh_load_budget_on_dispatch = False
+    if page_size is not None:
+        ctl.page_size = page_size
     with (
         patch(
             "sglang.srt.runtime_context.get_disagg",
@@ -317,6 +722,7 @@ def _controller(n=4, margin=1.0, routed=True, method=None, launch=None, max_dp=N
             {
                 "SGLANG_TPU_DP_PROMPT_BACKLOG_MARGIN": str(margin),
                 "SGLANG_TPU_DP_PROMPT_BACKLOG_ROUTED": "1" if routed else "0",
+                "SGLANG_TPU_DP_PROMPT_BACKLOG_UNROUTED": "1" if unrouted else "0",
             },
         ),
     ):
@@ -552,6 +958,68 @@ class TestPrefixAwareEdges(CustomTestCase):
                 )
         index = ctl.prefix_selector.index
         self.assertEqual(index.match(index.block_keys(ids))[:2], [10, 0])
+
+
+class TestUnroutedHooks(CustomTestCase):
+    def test_make_router_reads_the_flag_and_page_size(self):
+        ctl = _controller()
+        self.assertFalse(ctl._tpu_backlog_router.route_unrouted)
+        ctl = _controller(unrouted=True, page_size=512)
+        self.assertTrue(ctl._tpu_backlog_router.route_unrouted)
+        self.assertEqual(ctl._tpu_backlog_router.min_affinity_tokens, 512)
+
+    def test_threshold_floor_when_page_size_is_small_or_unknown(self):
+        """Warmup prompts must stay spread even with page_size 1 or unset."""
+        for page_size in (None, 0, 1, 64, 256):
+            ctl = _controller(unrouted=True, page_size=page_size)
+            if page_size is None:
+                self.assertFalse(hasattr(ctl, "page_size"))
+            router = ctl._tpu_backlog_router
+            self.assertEqual(router.min_affinity_tokens, 256)
+            router.update([_load(i) for i in range(4)])
+            warm = [
+                _dispatch(ctl, ctl.round_robin_scheduler, _req(_ids(5, 7)))
+                for _ in range(4)
+            ]
+            self.assertEqual(warm, ALL)
+            self.assertEqual(len(router._ends), 0)
+
+    def test_round_robin_unrouted_turn_goes_to_its_holder(self):
+        ctl = _controller(unrouted=True, page_size=PAGE)
+        router = ctl._tpu_backlog_router
+        router.update([_load(i) for i in range(4)])
+        turn1 = _ids(1, 40 * B)
+        ctl.round_robin_counter = 2
+        self.assertEqual(_dispatch(ctl, ctl.round_robin_scheduler, _req(turn1)), 0)
+        router.update(
+            [_load(0, ts=2.0, uncached=10_000_000)]
+            + [_load(i, ts=2.0) for i in (1, 2, 3)]
+        )
+        turn2 = turn1 + _ids(2, 4 * B)
+        self.assertEqual(_dispatch(ctl, ctl.round_robin_scheduler, _req(turn2)), 0)
+        self.assertEqual(ctl.dp_budget.total_requests, [0, 0, 0, 0])
+        # Warmup-sized prompts still go round robin.
+        router.update([_load(i, ts=3.0) for i in range(4)])
+        ctl.round_robin_counter = 0
+        warm = [
+            _dispatch(ctl, ctl.round_robin_scheduler, _req(_ids(5, 7)))
+            for _ in range(4)
+        ]
+        self.assertEqual(warm, ALL)
+
+    def test_budget_increments_follow_a_redirected_unrouted_request(self):
+        ctl = _controller(
+            method=LoadBalanceMethod.TOTAL_REQUESTS, unrouted=True, page_size=PAGE
+        )
+        ctl._tpu_backlog_router.update(
+            [_load(0, running=5), _load(1, running=5), _load(2), _load(3, running=5)]
+        )
+        ctl.dp_budget.total_requests = [0, 5, 5, 5]
+        # Stock picks rank 0 (fewest budget requests); the router hints rank 2.
+        self.assertEqual(
+            _dispatch(ctl, ctl.total_requests_scheduler, _req(_ids(1, 20 * B))), 2
+        )
+        self.assertEqual(ctl.dp_budget.total_requests, [0, 5, 6, 5])
 
 
 class TestZmqOwnershipHook(CustomTestCase):
