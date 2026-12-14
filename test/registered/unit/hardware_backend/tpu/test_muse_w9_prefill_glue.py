@@ -10060,7 +10060,7 @@ def test_w69_short_ctx_ulysses_prescale_and_gather_fp8_xor1():
     1. CPU eager+race+NaN Interpret parity for `entry_exit.pallas_ulysses_xor_a2a_gate_wo_ck64` (TP=8 & TP=16).
     2. TPU7x AOT MLIR verification for:
        - `a3_ulysses_full` routing `c_k in (64, 128, 256, 384, 768, 1280)` to fused XOR A2A+gate+Wo (`0` `all_to_all`).
-       - `a1_ulysses_full_2d_fp8` padding `c_k=64` to `async_a2a` on `TP=16` while keeping `bf16` Q unfused.
+       - `a1_ulysses_full_2d_fp8` and `a1_ulysses_full_2d` (bf16 Q) routing `c_k=64` natively to `async_a2a` on `TP=16`.
        - `gather_fp8_stream` auto-enabling `xor1` `xy_torus=True` when `t_sh >= 128` (`TP=16` `t_sh=64` stays `all_gather`).
        - `_LayerWeights` pre-multiplying `wqkvg_scale_3d`/`w_gate_scale_2d` by `STATIC_A1_ACT_SCALE`.
     """
@@ -10206,8 +10206,13 @@ def test_w69_short_ctx_ulysses_prescale_and_gather_fp8_xor1():
                 )
                 with jax._src.config.export_ignore_forward_compatibility(True):
                     m_a3 = fn_a3.exported(*ja3).mlir_module()
-                assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_v}_bn8192" in m_a3
-                assert "stablehlo.all_to_all" not in m_a3
+                if ck_v in (768, 1280):
+                    # w85 routes 128-aligned mid-CK [640, 1792] to unfused wo_local.
+                    assert f"pallas_ulysses_wo_p{ck_v}_k8192_bn1024" in m_a3
+                    assert "stablehlo.all_to_all" in m_a3
+                else:
+                    assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_v}_bn8192" in m_a3
+                    assert "stablehlo.all_to_all" not in m_a3
 
             if tp_sz == 16:
                 a1_args_64 = (
@@ -10236,9 +10241,10 @@ def test_w69_short_ctx_ulysses_prescale_and_gather_fp8_xor1():
                             partition_specs=fn_bf16.input_partition_specs,
                         )
                     ).mlir_module()
-                assert "pallas_a1_ulysses_qkvg_async_a2a_c128_q512" in m_fp8
+                assert "pallas_a1_ulysses_qkvg_async_a2a_c64_q512" in m_fp8
                 assert "stablehlo.all_to_all" not in m_fp8
-                assert "stablehlo.all_to_all" in m_bf16
+                assert "pallas_a1_ulysses_qkvg_async_a2a_c64_q512" in m_bf16
+                assert "stablehlo.all_to_all" not in m_bf16
 
             fn_g = ops_t.gather_fp8_stream._init_fn
             for t_sh_v, expect_xor1 in ((64, tp_sz == 8), (128, True), (512, True)):
@@ -14116,3 +14122,170 @@ def test_k_pre_entry_1_fast_pack_and_f32_vmem48() -> None:
         assert any(v == 32 * (1 << 20) for k, v in seen_vmem.items() if "a2a_tm" in k), seen_vmem
     assert np.all(np.isfinite(np.asarray(out_f32)))
     assert np.all(np.isfinite(np.asarray(out_bf16, np.float32)))
+
+
+def test_w91_a1_ck64_ulysses_full_and_l61_kv_routing() -> None:
+    """Verify w91: A1 ulysses_full & l61_kv_only route c_k >= 64 & c_k % 64 == 0 natively."""
+    from types import SimpleNamespace
+    from unittest import mock
+
+    import jax
+    from jax.experimental import topologies
+    from jax.sharding import Mesh
+    import numpy as np
+    import torch
+
+    from sglang_tpu.muse_prefill_kernels import integration
+    from sglang_tpu.pallas_jax_op import _jax_placeholders
+
+    f8_t = getattr(torch, "float8_e4m3fn")
+    for tp_sz, topo_name, sq_h in (
+        (16, "tpu7x=2x2x2", 1),
+        (8, "tpu7x=2x2x1", 2),
+    ):
+        topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
+        mesh_t = Mesh(np.array(topo.devices).reshape(tp_sz), ("model",))
+        q_cols = 64 * 8 * sq_h
+        kv_cols = 2 * 64 * sq_h
+        integration._ops.cache_clear()
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "SGLANG_TPU_MUSE_KERNEL_A1": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A": "1",
+                    "SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16": "0",
+                    "SGLANG_TPU_MUSE_KERNEL_CAUSAL_CHUNK_STREAM": "1",
+                },
+                clear=False,
+            ),
+            mock.patch("sglang_tpu.moe.pallas.fused_moe_rs_op._get_mesh", return_value=mesh_t),
+            mock.patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            mock.patch("sglang_tpu.attention.pallas.util.get_tpu_version", return_value=7),
+            tpu_info_for_cpu_export(),
+        ):
+            ops_t = integration._ops(
+                8 * sq_h,
+                sq_h,
+                "v10_sp",
+                "v16",
+                True,
+                1e-5,
+                a1_rpa_layout=True,
+                causal_chunk_stream=True,
+                l61_prune=True,
+            )
+            for ck_v in (64, 192):
+                exp_a1_tag = (
+                    f"pallas_a1_ulysses_qkvg_async_a2a_c{128 if (tp_sz == 8 and ck_v == 64) else ck_v}_q{q_cols}"
+                )
+                a1_args = (
+                    torch.empty((ck_v, 8192), dtype=f8_t),
+                    torch.empty((tp_sz, 8192, q_cols + kv_cols), dtype=f8_t),
+                    torch.empty((tp_sz, 1, q_cols + kv_cols), dtype=torch.float32),
+                    torch.empty((8192, 8192), dtype=f8_t),
+                    torch.empty((1, 8192), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                )
+                for fn_op in (
+                    ops_t.a1_ulysses_full._init_fn,
+                    ops_t.a1_ulysses_full_2d._init_fn,
+                    ops_t.a1_ulysses_full_2d_fp8._init_fn,
+                ):
+                    ja1 = _jax_placeholders(
+                        a1_args, mesh=fn_op.mesh, partition_specs=fn_op.input_partition_specs
+                    )
+                    with jax._src.config.export_ignore_forward_compatibility(True):
+                        exp_m = fn_op.exported(*ja1)
+                    mlir = exp_m.mlir_module()
+                    assert exp_a1_tag in mlir, (tp_sz, ck_v, fn_op.name)
+                    assert "stablehlo.all_to_all" not in mlir, (tp_sz, ck_v, fn_op.name)
+
+                fn_kv = ops_t.a1_ulysses_l61_kv_only._init_fn
+                kv_args = (
+                    torch.empty((ck_v, 8192), dtype=f8_t),
+                    torch.empty((tp_sz, 8192, q_cols + kv_cols), dtype=f8_t),
+                    torch.empty((tp_sz, 1, q_cols + kv_cols), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                    torch.empty((tp_sz * ck_v, 128), dtype=torch.float32),
+                )
+                jkv = _jax_placeholders(
+                    kv_args, mesh=fn_kv.mesh, partition_specs=fn_kv.input_partition_specs
+                )
+                with jax._src.config.export_ignore_forward_compatibility(True):
+                    mlir_kv = fn_kv.exported(*jkv).mlir_module()
+                assert f"pallas_a1_l61_kv_only_c{ck_v}_kv{kv_cols}" in mlir_kv
+                assert "stablehlo.all_to_all" not in mlir_kv
+            integration._ops.cache_clear()
+
+    # Multi-chunk & L61 routing checks: c_k % 64 == 0 eligible, non-64 falls back.
+    pk = integration.MusePrefillKernels.__new__(integration.MusePrefillKernels)
+    pk.tp_size = 16
+    pk.tp_rank = 0
+    pk.ulysses_async_a2a = True
+    kv_calls: list[int] = []
+
+    class _FakeL61Ops:
+        a1_ulysses_full = object()
+
+        def a1_ulysses_l61_kv_only(self, x_k, wq, sc, ck, sk):
+            kv_calls.append(x_k.shape[0])
+            return torch.zeros((16 * x_k.shape[0], 1, 4, 128), dtype=f8_t)
+
+        def a1_ulysses_l61_qg_128(self, x_128, wq, sc, wg, wgs, c_128, s_128):
+            return (
+                torch.zeros((1, 128, 4, 2, 128), dtype=torch.bfloat16),
+                torch.zeros((128, 8192), dtype=torch.bfloat16),
+            )
+
+        def sum_stream(self, rows):
+            return rows
+
+        def a1_ulysses_qkv_chunk(self, *a):
+            raise AssertionError("unexpected 3-op qkv fallback for 64-aligned chunk")
+
+    pk.ops = _FakeL61Ops()
+    assert pk._can_use_a1_ulysses_full_chunks((256, 64), None)
+    assert pk._can_use_a1_ulysses_full_chunks((256, 192), None)
+    assert not pk._can_use_a1_ulysses_full_chunks((256, 32), None)
+
+    class _FakeL61Be:
+        def __init__(self):
+            self.kv_writes = 0
+
+        def write_kv_only(self, kv_k, attn_l, fb, chunk_meta=None):
+            self.kv_writes += 1
+
+    be_l61 = _FakeL61Be()
+    weights = SimpleNamespace(
+        wqkvg=torch.zeros((16, 8192, 640), dtype=f8_t),
+        wqkvg_scale_3d=torch.ones((16, 1, 640), dtype=torch.float32),
+        w_gate=torch.zeros((8192, 8192), dtype=f8_t),
+        w_gate_scale_2d=torch.ones((1, 8192), dtype=torch.float32),
+    )
+    ch = (256, 64)
+    t_sh = sum(ch)
+    qp, gp, kvp = pk._l61_pruned_ulysses_v10_attn_inputs(
+        weights=weights,
+        attn_in=torch.zeros((t_sh, 8192), dtype=torch.bfloat16),
+        rope=None,
+        chunks=ch,
+        rope_chunks=tuple((torch.zeros((16 * c, 128)), torch.zeros((16 * c, 128))) for c in ch),
+        chunk_metas=("m0", "m1"),
+        forward_batch="fb",
+        attn=SimpleNamespace(attn="mock"),
+        be=be_l61,
+        idx_128=torch.zeros((128,), dtype=torch.long),
+        eff_idx=torch.tensor([0, 0], dtype=torch.long),
+        active=torch.tensor([True, False]),
+        bs=2,
+        q_size=512,
+        t_shard=t_sh,
+        inv_cm_perm=torch.arange(16 * t_sh, dtype=torch.long),
+    )
+    assert kv_calls == [256, 64]
+    assert be_l61.kv_writes == 2
+    assert qp.shape == (1, 128, 4, 2, 128)
+    assert gp.shape == (128, 8192)
+    assert kvp.shape == (128, 1, 4, 128)

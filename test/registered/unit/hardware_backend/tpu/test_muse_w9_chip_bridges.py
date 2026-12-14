@@ -7250,15 +7250,47 @@ def test_w45_pallas_ulysses_xor_a2a_gate_wo_0ulp_race_and_aot():
                 )
                 with jax._src.config.export_ignore_forward_compatibility(True):
                     mlir = fn_aot.exported(*jargs).mlir_module()
-                assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_val}_bn8192" in mlir
-                assert "stablehlo.all_to_all" not in mlir
-
-                comp = fn_aot.jit_fn.trace(
-                    jax.ShapeDtypeStruct((tp_aot * tp_aot * ck_val, q_loc_aot), jnp.bfloat16, sharding=sh_tok_aot),
-                    jax.ShapeDtypeStruct((tp_aot * ck_val, 8192), jnp.bfloat16, sharding=sh_tok_aot),
-                    jax.ShapeDtypeStruct((tp_aot * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok_aot),
-                    jax.ShapeDtypeStruct((tp_aot * 1, 8192), jnp.float32, sharding=sh_tok_aot),
-                ).lower(lowering_platforms=("tpu",)).compile()
+                if ck_val in (1024, 1536):
+                    # w85 routes 128-aligned mid-CK [640, 1792] in a3_ulysses_full to unfused wo_local.
+                    assert f"pallas_ulysses_wo_p{ck_val}_k8192_bn1024" in mlir
+                    assert "stablehlo.all_to_all" in mlir
+                    sh_3d_aot = NamedSharding(mesh_aot, P("model", None, None))
+                    sh_rep_aot = NamedSharding(mesh_aot, P())
+                    comp = (
+                        jax.jit(
+                            jax.shard_map(
+                                lambda q, g, w, s: pallas_ulysses_xor_a2a_gate_wo(
+                                    q, g, w, s, tp_axis="model"
+                                ),
+                                mesh=mesh_aot,
+                                in_specs=(
+                                    P("model", None, None),
+                                    P("model", None),
+                                    P("model", None),
+                                    P("model", None),
+                                ),
+                                out_specs=P("model", None),
+                                check_vma=False,
+                            )
+                        )
+                        .trace(
+                            jax.ShapeDtypeStruct((tp_aot * tp_aot, ck_val, q_loc_aot), jnp.float8_e4m3fn, sharding=sh_3d_aot),
+                            jax.ShapeDtypeStruct((tp_aot * ck_val, 8192), jnp.bfloat16, sharding=sh_tok_aot),
+                            jax.ShapeDtypeStruct((tp_aot * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok_aot),
+                            jax.ShapeDtypeStruct((tp_aot, 8192), jnp.float32, sharding=sh_rep_aot),
+                        )
+                        .lower(lowering_platforms=("tpu",))
+                        .compile()
+                    )
+                else:
+                    assert f"pallas_ulysses_xor_a2a_gate_wo_ck{ck_val}_bn8192" in mlir
+                    assert "stablehlo.all_to_all" not in mlir
+                    comp = fn_aot.jit_fn.trace(
+                        jax.ShapeDtypeStruct((tp_aot * tp_aot * ck_val, q_loc_aot), jnp.bfloat16, sharding=sh_tok_aot),
+                        jax.ShapeDtypeStruct((tp_aot * ck_val, 8192), jnp.bfloat16, sharding=sh_tok_aot),
+                        jax.ShapeDtypeStruct((tp_aot * 8192, 8192), jnp.float8_e4m3fn, sharding=sh_tok_aot),
+                        jax.ShapeDtypeStruct((tp_aot * 1, 8192), jnp.float32, sharding=sh_tok_aot),
+                    ).lower(lowering_platforms=("tpu",)).compile()
                 hlo_txt = comp.as_text()
                 assert "all-to-all" not in hlo_txt
                 imem = int(getattr(comp.memory_analysis(), "generated_code_size_in_bytes", -1))

@@ -2002,28 +2002,30 @@ def test_w16_v10_sp_multi_chunk_a1_ulysses_full_routing_and_fallbacks():
             )
         return out, ops, be
 
-    # Eligible 2-chunk (256, 512): uses a1_ulysses_full twice and 0 calls to 3-op.
-    out_aa2a, ops_aa2a, be_aa2a = _run_fwd((256, 512), aa2a=True)
-    assert out_aa2a.shape == (768, h_dim)
-    assert ops_aa2a.full_calls == [256, 512]
-    assert ops_aa2a.qkv_calls == []
-    assert ops_aa2a.wo2_calls == [(256, 512)]
-    assert be_aa2a.fwd_chunks == [256, 512]
+    # Eligible 2-chunk (256, 512) and 64-aligned (256, 64): both use a1_ulysses_full.
+    for ch in ((256, 512), (256, 64)):
+        out_aa2a, ops_aa2a, be_aa2a = _run_fwd(ch, aa2a=True)
+        assert out_aa2a.shape == (sum(ch), h_dim)
+        assert ops_aa2a.full_calls == list(ch)
+        assert ops_aa2a.qkv_calls == []
+        assert ops_aa2a.wo2_calls == [ch]
+        assert be_aa2a.fwd_chunks == list(ch)
 
-    # Fallbacks: ulysses_async_a2a=False, non-128 chunk (256, 64), and active trap_ctx.
+    # Fallbacks: ulysses_async_a2a=False, non-64 chunk (256, 32), and active trap_ctx.
     for ch, aa2a, trap in (
         ((256, 512), False, False),
-        ((256, 64), True, False),
+        ((256, 32), True, False),
         ((256, 512), True, True),
     ):
         _, ops_fb, _ = _run_fwd(ch, aa2a=aa2a, with_trap=trap)
         assert ops_fb.full_calls == []
         assert ops_fb.qkv_calls == list(ch)
 
-    # L61 pruned multi-chunk (256, 512) uses a1_ulysses_full vs (256, 64) fallback.
+    # L61 pruned multi-chunk (256, 512) and (256, 64) use a1_ulysses_full vs (256, 32) fallback.
     for ch, exp_full, exp_qkv in (
         ((256, 512), [256, 512], []),
-        ((256, 64), [], [256, 64]),
+        ((256, 64), [256, 64], []),
+        ((256, 32), [], [256, 32]),
     ):
         ops_l61 = _FakeOps()
         pk_l61 = MusePrefillKernels.__new__(MusePrefillKernels)

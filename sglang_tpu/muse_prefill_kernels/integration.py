@@ -2051,7 +2051,6 @@ def _ops(
             has_rope: bool = True,
         ):
             c_k = attn_in_k.shape[0]
-            use_ck64_fp8_pad = c_k == 64 and q_out_dtype == jnp.float8_e4m3fn
             a1_pad_len = 0
             if (
                 q_out_dtype == jnp.float8_e4m3fn
@@ -2062,13 +2061,14 @@ def _ops(
                 align512 = ((c_k + 511) // 512) * 512
                 if align256 % 768 != 0 and align512 != align256:
                     a1_pad_len = align512 - c_k
-            pad_tail = 64 if use_ck64_fp8_pad else a1_pad_len
+            pad_tail = a1_pad_len
             if (
                 ulysses_async_a2a
                 and tp_d_ul >= 8
                 and h_q_local * 64 <= (1024 if tp_d_ul == 8 else 512)
                 and h_kv_local in (1, 2)
-                and ((c_k >= 128 and c_k % 128 == 0) or use_ck64_fp8_pad)
+                and c_k >= 64
+                and c_k % 64 == 0
             ):
                 x_fp8_k = _prep_ul_fp8_slice(attn_in_k)
                 cos_own, sin_own = _resolve_own_rope(
@@ -5917,7 +5917,7 @@ class MusePrefillKernels(torch.nn.Module):
             self, "ulysses_async_a2a", "_aa2a" in getattr(a1_full, "_name", "")
         ):
             return False
-        return all(c_k >= 128 and c_k % 128 == 0 for c_k in eff_chunks)
+        return all(c_k >= 64 and c_k % 64 == 0 for c_k in eff_chunks)
 
     def _can_use_compact_2d_v10(
         self, be, c_tok: int, attn_layer, forward_batch, chunk_meta
@@ -6294,7 +6294,7 @@ class MusePrefillKernels(torch.nn.Module):
             and qg_128_op is not None
             and getattr(self.ops, "sum_stream", None) is not None
             and trap_ctx is None
-            and all(c_k >= 128 and c_k % 128 == 0 for c_k in eff_chunks)
+            and all(c_k >= 64 and c_k % 64 == 0 for c_k in eff_chunks)
         ):
             multi_chunk = len(eff_chunks) > 1
             kv_pruned_u8 = None
