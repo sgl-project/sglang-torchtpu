@@ -359,6 +359,32 @@ def plan_tail_rows(
     )
 
 
+def tail_gather_flat() -> bool:
+    """SGLANG_TPU_DSV41_MHC_TAIL_GATHER_FLAT: gather 3-D tail rows on the flat view."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return tpu_envs.SGLANG_TPU_DSV41_MHC_TAIL_GATHER_FLAT.get()
+
+
+_LOGGED_TAIL_GATHER_FLAT: set = set()
+
+
+def _log_tail_gather_flat(rows: int) -> None:
+    # Once per row count; skipped under Dynamo (traced side effects), as
+    # _log_tail_at_source. The direct tracer runs Python and still logs.
+    is_dynamo_compiling = getattr(torch.compiler, "is_dynamo_compiling", None)
+    if is_dynamo_compiling is not None and is_dynamo_compiling():
+        return
+    if rows in _LOGGED_TAIL_GATHER_FLAT:
+        return
+    _LOGGED_TAIL_GATHER_FLAT.add(rows)
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=mhc_tail_gather_flat used=True rows=%d", rows
+    )
+
+
 class DecoderTail:
     """Core ``LateLayerTail`` for the TPU backend: the decoder rows of the full
     batch, padded to their bucket (core's ``_scatter_tail_rows`` brings them back
@@ -406,7 +432,15 @@ class DecoderTail:
             if self._last_ids is None:
                 raise RuntimeError("the DP-wide ids came before this rank's ids")
             return self.global_ids(self._last_ids, self._backend.tail_forward_batch)
-        out = t.index_select(0, self.token_indices.to(torch.int64))
+        index = self.token_indices.to(torch.int64)
+        if t.dim() > 2 and tail_gather_flat():
+            # The residual [T, 4, D] views a 2-D buffer; gathering the 3-D view
+            # copies the whole residual to a 3-D layout first.
+            _log_tail_gather_flat(index.shape[0])
+            return (
+                t.flatten(1).index_select(0, index).view(index.shape[0], *t.shape[1:])
+            )
+        out = t.index_select(0, index)
         if t.dim() == 1 and not t.is_floating_point():
             self._last_ids = out
         return out

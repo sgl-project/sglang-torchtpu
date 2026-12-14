@@ -60,6 +60,16 @@ tpu_dsv41_hc_combine
        view).
   Upstream PR or issue: not filed (V4.1 TPU bring-up, PR1).
   Remove when: hc_combine dispatches on device like the other mHC kernels.
+tpu_dsv41_mhc_stream_mean
+  Why: off CUDA the DSpark capture mean (mhc_stream_mean) is x.mean(dim=1) on
+       the [T,4,D] residual, a 3-D view of a 2-D buffer; TorchTPU relayouts the
+       whole residual to 3-D before the reduce.
+  How: AROUND sglang.kernels.ops.layernorm.mhc.mhc_stream_mean, under
+       SGLANG_TPU_DSV41_MHC_STREAM_MEAN_FLAT, sums the four D-wide column
+       slices of the flat view in FP32 in the view reduce's order and divides
+       by 4 (bitwise); otherwise the original.
+  Upstream PR or issue: not filed (TPU layout workaround).
+  Remove when: TorchTPU bitcasts 3-D views of 2-D buffers without a relayout.
 
 tpu_dsv41_prepare_shifted_mhc, tpu_dsv41_prepare_dspark_shifted_mhc
   Why: the fused shifted mHC boundary needs a device-resident packed mix weight.
@@ -102,6 +112,7 @@ tpu_dsv41_shifted_mhc, tpu_dsv41_shifted_draft_forward
   Upstream PR or issue: https://github.com/sgl-project/sglang-torchtpu/pull/2411
   Remove when: the target boundary and draft stage runner dispatch through
        upstream platform interfaces.
+
 register_after_load, tpu_dsv41_mhc_exact_post
   (registered only with SGLANG_TPU_DSV41_MHC_EXACT_POST=1, see exact_post_hook_specs)
   Why: mHC boundaries with no next sublayer to fuse (before an Engram layer,
@@ -1004,6 +1015,40 @@ def tpu_dsv41_hc_combine(original, x_flat, pre, hc, out_dtype):
     return (pre.float().unsqueeze(-1) * copies).sum(1).to(out_dtype)
 
 
+_STREAM_MEAN_LOGGED: set = set()
+
+
+def _log_stream_mean_flat(rows: int) -> None:
+    """One engagement line per row count, skipped under Dynamo (as
+    _log_flat_collapse_bf16)."""
+    if torch.compiler.is_dynamo_compiling():
+        return
+    if rows not in _STREAM_MEAN_LOGGED:
+        _STREAM_MEAN_LOGGED.add(rows)
+        logger.info("[dsv41] site=mhc_stream_mean_flat used=True rows=%d", rows)
+
+
+def tpu_dsv41_mhc_stream_mean(original, x, out=None):
+    """AROUND mhc_stream_mean (DSpark capture, y = x.mean(dim=1)): under
+    SGLANG_TPU_DSV41_MHC_STREAM_MEAN_FLAT, the mean of the four D-wide column
+    slices of the flat view in XLA's stream-reduce order, (s0 + s2) + (s1 + s3)
+    in FP32 (as MHC_FLAT_COLLAPSE): the view's reduce relayouts the residual."""
+    from sglang_tpu.envs import envs
+
+    if (
+        x.is_cuda
+        or x.dim() != 3
+        or x.shape[1] != 4
+        or x.dtype != torch.bfloat16
+        or not envs.SGLANG_TPU_DSV41_MHC_STREAM_MEAN_FLAT.get()
+    ):
+        return original(x, out=out)
+    m, hc, d = x.shape
+    _log_stream_mean_flat(m)
+    flat = x.flatten(1)
+    s = [flat[:, k * d : (k + 1) * d].float() for k in range(hc)]
+    y = (((s[0] + s[2]) + (s[1] + s[3])) / hc).to(x.dtype)
+    return y if out is None else out.copy_(y)
 
 
 def tpu_dsv41_prepare_shifted_mhc(result, model, is_nextn=False, weight_names=None):

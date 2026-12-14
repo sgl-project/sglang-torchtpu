@@ -1733,6 +1733,17 @@ class TpuEnvs:
     # chunks: c256 4096, the carved 2112 / 2176 / 4352). Larger calls take the
     # stock chain.
     SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM_MAX_ROWS = EnvInt(4352)
+    # DeepSeek-V4.1 decoder tail (DecoderTail.rows): gather the rows of a 3-D
+    # tensor (the [T, 4, D] residual) on its flat [T, 4 * D] view, then view the
+    # result as [rows, 4, D]. The residual is a 3-D view of a 2-D buffer; gathering
+    # the 3-D view makes TorchTPU copy the whole residual into a 3-D layout first
+    # A row gather: bitwise.
+    SGLANG_TPU_DSV41_MHC_TAIL_GATHER_FLAT = EnvBool(False)
+    # DeepSeek-V4.1 DSpark capture (mhc_stream_mean, BF16 [T, 4, D]): the mean of the
+    # four D-wide column slices of the flat [T, 4 * D] view, in FP32 and in the
+    # order XLA reduces the view's stream axis, instead of x.mean(dim=1), which
+    # relayouts the residual to 3-D before the reduce. Bitwise to the view mean.
+    SGLANG_TPU_DSV41_MHC_STREAM_MEAN_FLAT = EnvBool(False)
     # With SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM: the carried form (identity post, post 0)
     # passes y as zeros instead of materialising residual stream 0 (a strided
     # copy). post is 0, so outputs equal the flag-off ones up to the
