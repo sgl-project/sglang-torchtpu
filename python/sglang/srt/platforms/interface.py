@@ -189,6 +189,12 @@ class SRTPlatform(DeviceMixin):
         per-device choice in ``VisionAttention._determine_attention_backend``."""
         return None
 
+    def get_mm_embed_policy_cls(self, *, default: type) -> type:
+        """Class of the multimodal embed policy (``MultimodalEmbedPolicy``):
+        how prefill encodes multimodal items and places their embeddings.
+        ``default`` is the in-tree policy; a platform may return a subclass."""
+        return default
+
     def get_scheduler_extension_cls(self) -> type:
         """Class of the per-scheduler backend collaborators (SchedulerExtension)."""
         from sglang.srt.managers.scheduler_components.backend_extension import (
