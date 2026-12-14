@@ -425,6 +425,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER, fixed per process (after the packed
         # result decision it needs); _fused_accept_variant_of decides per step.
         self._accept_in_writer = _accept_in_writer_decision(self)
+        # SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER, fixed per process: the fused
+        # writer also commits the Engram history (needs the fused accept and the
+        # compiled-tail owner; the relay pad fuses its own commit).
+        self._engram_commit_in_writer = _engram_commit_in_writer_decision(self)
         # SGLANG_TPU_SPEC_COMPILED_TAIL is fixed for the process: read once here,
         # not in every commit() (off-path inertness).
         from sglang_tpu.envs import envs as tpu_envs
@@ -660,21 +664,101 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         assert target_hidden.shape[0] == rows.cache_locs.numel(), (
             "verify hidden must keep the batch bucket rows"
         )
-        if getattr(self, "_writer_in_tail", False) and isinstance(
-            accept, _tail_writer_accept_cls()
-        ):
-            # SGLANG_TPU_DSV41_WRITER_IN_TAIL: the verify program ran the writer;
-            # like a PendingAccept, the accept was realised in a program.
-            kv_fence_tail, accept = self._writer_in_tail_result(logits_output, accept)
-            realised = accept
+        if _device_draft_ring_rows(self._block_draft_worker):
+            start = self._step_start
+            if start is not None and start.ring_rows is not None and start.rows is rows:
+                # Built with these rows at step start (select_step_rows_packed).
+                rows = start.ring_rows
+            else:
+                rows = _device_ring_rows(rows, state.req_pool_indices)
+            swa_candidates = None
         else:
-            rows = self._writer_rows(rows, state, verify_input)
-            kv_fence_tail, accept, realised = self._commit_draft_kv(
-                state=state,
-                rows=rows,
-                logits_output=logits_output,
-                accept=accept,
+            swa_candidates = self._draft_swa_candidates(verify_input)
+        if swa_candidates is not None and self._verify_input_pack:
+            # The device committed base rides in the packed upload: re-pack it
+            # from its host copy with the SWA window (still one upload). An idle
+            # step packs its 0-row window and 0 lengths: all padding, as before.
+            rows = select_verify_rows_packed(
+                padded_h2d_with_column(
+                    swa_candidates,
+                    verify_input.committed_lens_cpu,
+                    rows.cache_locs.shape[0],
+                    self.device,
+                    dtype=self._spec_int_dtype,
+                ),
+                state.seq_lens,
+                self.num_verify_rows,
             )
+        elif swa_candidates is not None:
+            rows = select_verify_rows(
+                padded_h2d(
+                    swa_candidates,
+                    rows.cache_locs.shape[0],
+                    self.device,
+                    self._spec_int_dtype,
+                ),
+                verify_input.committed_lens,
+                state.seq_lens,
+                self.num_verify_rows,
+            )
+        # Padded rows commit 0 tokens, so the writer skips them.
+        realised = None
+        committed_in_writer = False
+        with self._block_draft_worker.draft_context():
+            if isinstance(accept, PendingAccept):
+                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the writer computes the accept
+                # first, in its program; everything below reads the realised one.
+                engram_owner = (
+                    _compiled_tail_engram_owner(
+                        self.target_worker.model_runner.ngram_embedding_manager.engram_hasher,
+                        getattr(self, "_compiled_tail_flag", None),
+                    )
+                    if getattr(self, "_engram_commit_in_writer", False)
+                    else None
+                )
+                if engram_owner is not None:
+                    # SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER: the writer also
+                    # commits the realised accept to the device history.
+                    kv_fence_tail, realised, history = (
+                        self._block_draft_worker.write_draft_kv(
+                            target_hidden=target_hidden,
+                            positions=rows.flat_positions,
+                            cache_loc=rows.flat_cache_locs,
+                            cache_loc_2d=rows.cache_locs,
+                            accept_plan=accept,
+                            engram_inputs=(
+                                engram_owner.history,
+                                state.bonus_tokens,
+                                state.req_pool_indices,
+                            ),
+                        )
+                    )
+                    engram_owner.history = history
+                    committed_in_writer = True
+                else:
+                    kv_fence_tail, realised = self._block_draft_worker.write_draft_kv(
+                        target_hidden=target_hidden,
+                        positions=rows.flat_positions,
+                        cache_loc=rows.flat_cache_locs,
+                        cache_loc_2d=rows.cache_locs,
+                        accept_plan=accept,
+                    )
+                accept = realised
+            else:
+                kv_fence_tail = self._block_draft_worker.write_draft_kv(
+                    target_hidden=target_hidden,
+                    positions=rows.flat_positions,
+                    cache_loc=rows.flat_cache_locs,
+                    cache_loc_2d=rows.cache_locs,
+                    commit_lens=accept.accept_lens,
+                    # The tail is then the packed result (packed_result.py); idle
+                    # steps pass them too, so the writer keeps one form per bucket.
+                    **(
+                        {"pack_tokens": accept.accept_tokens}
+                        if self._packed_result_d2h
+                        else {}
+                    ),
+                )
         # As core DSparkWorkerV2: a verify forward commits nothing to the target's
         # per-request Engram history.
         ngram = self.target_worker.model_runner.ngram_embedding_manager
@@ -711,6 +795,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                             index=index,
                         )
                     )
+        elif committed_in_writer:
+            pass  # SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER: the writer committed.
         elif owner is not None:
             # The device-owned history is all the deferred-commit hook would touch.
             owner.commit_accepted(
@@ -1324,10 +1410,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 top_k_width=self._top_k_ids_width(),
             )
 
+        engram_build = self._engram_commit_warm_build()
         with torch.no_grad(), _undeferred():
             with self._block_draft_worker.draft_context():
                 self._block_draft_worker._compile_policy().precompile_draft_append_kv_fused_accept(
-                    forms, build, materialize=_materialize_warm_args
+                    forms,
+                    build,
+                    materialize=_materialize_warm_args,
+                    **({} if engram_build is None else {"engram_build": engram_build}),
                 )
         logger.info(
             "[dsv41] site=accept_in_writer warmed=%d forms=%s",
@@ -1335,99 +1425,35 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             forms,
         )
 
-    def _warmup_tail_writer(self) -> None:
-        """SGLANG_TPU_DSV41_WRITER_IN_TAIL: the target verify's tail+writer forms,
-        one per (variant, bucket) of the fused writer's warm set
-        (_fused_accept_warm_set): a TARGET_VERIFY warmup (the policy's _run_one,
-        as its precompile runs it) with a pending carry built from the fused
-        writer's own warm inputs (fused_accept_warm_args, the draft policy's
-        verify warm rows). Then the set is frozen (_tail_writer_warm): a form
-        outside it takes the separate writer instead of compiling while serving."""
-        from sglang_tpu.compilation.warmup_queue import current_warmup_queue
-        from sglang_tpu.models.deepseek_v41 import tail_writer
-
-        target_runner = self.target_worker.model_runner
-        if get_disagg().disaggregation_mode == "prefill" or not tail_writer.ready(
-            target_runner
-        ):
-            self._tail_writer_warm_set = frozenset()
-            logger.info("[dsv41] site=writer_in_tail warmed=0 (no tail+writer program)")
-            return
-        forms = self._fused_accept_warm_set()
-        policy = target_runner.compile_policy
-        draft_policy = self._block_draft_worker._compile_policy()
-        # The tail+writer program was built before the draft policy installed: what
-        # it baked of the draft must be what that policy registers now.
-        baked_extras, baked_pool = target_runner._tail_writer_draft_baked
-        missing = set(draft_policy.get_model_extra_tensor_attrs()) - baked_extras
-        if missing or draft_policy.get_direct_compile_kv_pool() is not baked_pool:
-            raise RuntimeError(
-                "WRITER_IN_TAIL: the tail+writer program's draft tensors differ from "
-                f"the draft policy's (extra attrs missing: {sorted(missing)}, pool "
-                f"same: {draft_policy.get_direct_compile_kv_pool() is baked_pool})"
-            )
-        vocab_size = target_runner.model_config.vocab_size
-        warmed = set()
-        with torch.no_grad(), _undeferred():
-            for variant, pbs in forms:
-                accept = fused_accept_warm_args(
-                    variant,
-                    pbs=pbs,
-                    width=self.num_verify_rows,
-                    vocab_size=vocab_size,
-                    device=self.device,
-                    forced_correct=self._simulated_correct.get((pbs, 0)),
-                    num_verify_drafts=self._all_drafts[pbs],
-                    top_k_width=self._top_k_ids_width(),
-                )
-                rows = draft_policy._verify_append_warm_rows(pbs)
-                # Serving's carry always has 2-D rows (VerifyRows.cache_locs).
-                assert rows["cache_loc_2d"] is not None, "warm rows lack 2-D cache locs"
-                carry = tail_writer.TailWriterCarry(
-                    variant=variant,
-                    accept_rest=tuple(accept[1:]),  # the verify output is the target
-                    positions=rows["positions"],
-                    cache_loc=rows["cache_loc"],
-                    cache_loc_2d=rows["cache_loc_2d"],
-                )
-                mode = (
-                    LogitsOutputMode.DISTRIBUTED_TOP_K
-                    if variant.endswith("_top_k")
-                    else LogitsOutputMode.FULL_VOCAB
-                )
-                tail_writer.set_pending(carry)
-                try:
-                    pending = policy._run_one(
-                        num_tokens=pbs * policy.draft_token_num,
-                        bs=pbs,
-                        mode=ForwardMode.TARGET_VERIFY,
-                        logits_output_mode=mode,
-                        capture_hidden_mode=CaptureHiddenMode.FULL,
-                        spec_info=policy.make_verify_spec_info(),
-                    )
-                    if pending is not None:
-                        # Joined with the global warmups (after the shared SPMD
-                        # compile), or at once without a warmup scope.
-                        queue = current_warmup_queue()
-                        if queue is None:
-                            pending.wait()
-                        else:
-                            queue.calls.append(pending)
-                finally:
-                    tail_writer.take_pending()
-                warmed.add((variant, pbs))
-                # The no-commit carry's all-padding live mask for this bucket, built
-                # here so no idle / non-committing step runs an eager op at serving
-                # time (a zeros_like would otherwise compile on idle DP ranks).
-                self._tail_writer_no_rows(
-                    torch.zeros((pbs,), dtype=torch.bool, device=self.device)
-                )
-        self._tail_writer_warm_set = frozenset(warmed)
-        logger.info(
-            "[dsv41] site=writer_in_tail warmed=%d forms=%s",
-            len(warmed),
-            sorted(warmed, key=lambda f: (f[1], f[0])),
+    def _engram_commit_warm_build(self):
+        """SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER: install the owner's commit op
+        on the draft worker and return the per-bucket warm builder of the
+        commit's inputs (a scratch history of the owner's shape and dtype, so
+        warmup never touches the served one; bonus tokens and slots in serving's
+        dtypes); None when the flag is off for this process."""
+        if not getattr(self, "_engram_commit_in_writer", False):
+            return None
+        owner = _compiled_tail_engram_owner(
+            self.target_worker.model_runner.ngram_embedding_manager.engram_hasher,
+            getattr(self, "_compiled_tail_flag", None),
         )
+        if owner is None:
+            raise ValueError(
+                "SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER needs the compiled-tail "
+                "Engram owner (SGLANG_TPU_SPEC_COMPILED_TAIL with the device Engram "
+                "history). Unset it."
+            )
+        self._block_draft_worker._engram_commit_op = owner.commit_op
+        history = owner.history
+
+        def build(pbs: int) -> tuple[torch.Tensor, ...]:
+            return (
+                torch.zeros_like(history),
+                torch.zeros((pbs,), dtype=self._spec_int_dtype, device=self.device),
+                torch.zeros((pbs,), dtype=torch.int64, device=self.device),
+            )
+
+        return build
 
     def _draft_swa_candidates(
         self, verify_input: TpuSpecVerifyInput
@@ -1459,7 +1485,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             # buffers, so it lands first. A plain extend holds nothing here
             # (forward_batch_generation landed any): a no-op.
             relay_pad.land_held()
-        # SGLANG_TPU_DSV41_SHARED_EXTEND_POSITIONS:
+        # SGLANG_TPU_DSV41_DRAFT_KV_DEVICE_POSITIONS / _SHARED_EXTEND_POSITIONS:
         # the target forward (only) offers its positions to the draft-KV write.
         # SGLANG_TPU_DSV41_MID_PROMPT_SAMPLE_SKIP: a mid-prompt chunk's sample.
         with (
@@ -1502,10 +1528,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if target_hidden is None:
             raise RuntimeError("Block-draft extend requires target hidden capture.")
         assert logits_output.hidden_states_token_indices is None
-        # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: a folded replay extend's row
-        # index (hooks.drop_tpu_dsv41_folded_rows), forwarded only when set.
-        row_index = getattr(logits_output, "hidden_states_row_index", None)
-        extra = {} if row_index is None else {"row_index": row_index}
+        kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden)
         logits_output.hidden_states = None
         if not batch.reqs:
             return self._idle_extend_result(result)
@@ -1566,6 +1589,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         padded_rows = target_hidden.shape[0]
         shared = None
         share_host = False
+        device_positions = None
         if not batch.reqs:
             # A DP-attention rank without prompts (DP padding relabels its batch)
             # still issues the draft KV write; all its rows are padding.
@@ -1585,6 +1609,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             )
             share_host = (
                 shared is not None and extend_host_cuts.shared_extend_positions_on()
+            )
+            device_positions = (
+                shared.device
+                if shared is not None
+                and extend_host_cuts.draft_kv_device_positions_on()
+                else None
             )
             if share_host:
                 # The live rows of the forward's uploaded host positions: the
@@ -1608,31 +1638,32 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 ).to(batch.out_cache_loc.dtype)
             elif full_to_swa is not None and not self.ships_pd_hidden:
                 cache_loc_cpu = full_to_swa[cache_loc_cpu].to(cache_loc_cpu.dtype)
-        # The forward's padded host positions when shared: pad_rows of the
-        # live rows gives the same values.
-        positions = (
-            shared.host if share_host else pad_rows(positions_cpu, padded_rows)
-        ).to(self.device, non_blocking=True)
+        if device_positions is not None:
+            # The target forward's upload of the same padded positions.
+            positions = device_positions
+        else:
+            # The forward's padded host positions when shared: pad_rows of the
+            # live rows gives the same values.
+            positions = (
+                shared.host if share_host else pad_rows(positions_cpu, padded_rows)
+            ).to(self.device, non_blocking=True)
         if shared is not None:
-            extend_host_cuts.note_positions_used(host=share_host)
+            extend_host_cuts.note_positions_used(
+                device=device_positions is not None, host=share_host
+            )
         cache_loc = pad_rows(cache_loc_cpu, padded_rows).to(
             self.device, non_blocking=True
         )
         # Must inject before returning: the scheduler may update radix afterward,
         # invalidating out_cache_loc.
         if self.ships_pd_hidden:
-            if row_index is not None:
-                # The PD path ships gathered rows (the hook's flag-off gather).
-                target_hidden = target_hidden[row_index]
             # The decode projects these rows into its draft KV.
             return self.write_pd_hidden(batch, target_hidden)
-        extra = {} if row_index is None else {"row_index": row_index}
         with self._block_draft_worker.draft_context():
             return self._block_draft_worker.write_draft_kv(
                 target_hidden=target_hidden,
                 positions=positions,
                 cache_loc=cache_loc,
-                **extra,
             )
 
     def _extend_result(
@@ -1790,6 +1821,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # Before the read below, which waits for the whole previous verify: the
         # slot tables of this step's draft and verify need no device value.
         kv_len_bound = self._slot_kv_len_bound(verify_input)
+        # Back to back, nothing writes req_to_token between the two prepares.
+        with slot_metadata.shared_validation():
+            for runner in (self._draft_runner, self.target_worker.model_runner):
+                slot_metadata.prepare(
+                    runner.attn_backend,
+                    verify_input.req_pool_indices_cpu,
+                    kv_len_bound=kv_len_bound,
+                )
         # Read here, after the inputs are queued: the read waits for the previous verify.
         host_rows = (
             None
@@ -2018,6 +2057,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
                 )
                 # As drop_tpu_dsv41_folded_rows: a host index of the hidden's rows.
                 index = torch.full((tokens,), tokens - 1, dtype=torch.int64)
+                gathered = hidden[index.to(self.device, non_blocking=True)]
                 positions = torch.zeros((tokens,), dtype=torch.int64).to(
                     self.device, non_blocking=True
                 )
@@ -2094,6 +2134,33 @@ def _log_relay_at_step_start(used: bool, why: str) -> None:
     if (used, why) not in _RELAY_AT_STEP_START_LOGGED:
         _RELAY_AT_STEP_START_LOGGED.add((used, why))
         logger.info("[dsv41] site=relay_at_step_start used=%s why=%s", used, why)
+
+
+_ENGRAM_COMMIT_IN_WRITER_LOGGED: set = set()
+
+
+def _engram_commit_in_writer_decision(worker) -> bool:
+    """SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER for this worker, fixed per process:
+    on only with the fused-accept writer (ACCEPT_IN_WRITER engaged) and without
+    the relay pad (which fuses its own commit). Logged once."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_COMMIT_IN_WRITER.get():
+        return False
+    if not getattr(worker, "_accept_in_writer", False):
+        used, why = False, "no_accept_in_writer"
+    elif getattr(worker, "_relay_pad", False):
+        used, why = False, "relay_pad"
+    else:
+        used, why = True, ""
+    if (used, why) not in _ENGRAM_COMMIT_IN_WRITER_LOGGED:
+        _ENGRAM_COMMIT_IN_WRITER_LOGGED.add((used, why))
+        logger.info(
+            "[dsv41] site=engram_commit_in_writer used=%s%s",
+            used,
+            f" why={why}" if why else "",
+        )
+    return used
 
 
 _ACCEPT_IN_WRITER_LOGGED: set = set()

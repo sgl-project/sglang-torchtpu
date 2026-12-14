@@ -13,6 +13,7 @@ import random
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import numpy as np
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
@@ -22,8 +23,45 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import attention_backend as ab
+from sglang_tpu.models.deepseek_v41 import extend_host_rows as ext
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
+
+
+def _tensor_form(t):
+    base = t._base
+    return (
+        t.dtype,
+        tuple(t.shape),
+        t.stride(),
+        t.storage_offset(),
+        None if base is None else (base.dtype, tuple(base.shape)),
+    )
+
+
+def _same_tree(name, a, b):
+    """Leaf by leaf equality of two host build results, tensors in the same form."""
+    if isinstance(a, torch.Tensor) or isinstance(b, torch.Tensor):
+        form = lambda t: (t.dtype, tuple(t.shape), t.stride(), t.storage_offset())
+        assert (
+            isinstance(a, torch.Tensor)
+            and isinstance(b, torch.Tensor)
+            and form(a) == form(b)
+            and torch.equal(a, b)
+        ), name
+        return
+    if isinstance(a, dict) or isinstance(b, dict):
+        assert isinstance(a, dict) and isinstance(b, dict) and list(a) == list(b), name
+        for k in a:
+            _same_tree(f"{name}.{k}", a[k], b[k])
+        return
+    if isinstance(a, tuple):
+        assert type(a) is type(b) and len(a) == len(b), name
+        for i, (x, y) in enumerate(zip(a, b)):
+            _same_tree(f"{name}[{i}]", x, y)
+        return
+    assert a == b, name
+
 
 SLOTS = 12
 MAX_CONTEXT = 1 << 16  # 256 page columns
@@ -68,6 +106,7 @@ def _c4_flags(cache: bool, **extra):
 def _fresh():
     host_input_mirror.clear()
     ab._ROW_LAYOUTS.clear()
+    ext.reset_for_tests()
     for k in ab._SLOT_TABLE_CACHE_STATS:
         ab._SLOT_TABLE_CACHE_STATS[k] = 0
     yield
@@ -493,13 +532,13 @@ class _DeviceOps(TorchDispatchMode):
         return out
 
 
-def _census(events, cache, draft):
+def _census(events, cache, draft, **flags):
     """Per step: (prepare-phase ops, metadata-phase ops, tables, metadata)."""
     ab._ROW_LAYOUTS.clear()  # module-wide: each run starts cold
     pool = Pool()
     be = _backend(pool, draft=draft, device="meta")
     per_step = []
-    with _c4_flags(cache):
+    with _c4_flags(cache, **flags):
         for seq_lens, slots in events:
             for s, L in zip(slots, seq_lens):
                 if s:
@@ -747,6 +786,846 @@ def test_window_and_ring_floor_values_are_not_table_inputs(draft):
         fresh = ab.build_slot_tables(req_pool_indices=slots, **kw2)
     assert t2 is t1
     _assert_same_tables(t2, fresh)
+
+
+# --------------------------------------------------------------------------
+# Slot-table mirrors (SLOT_TABLE_MIRROR) + one validation per step
+# (SLOT_TABLE_REVALIDATE_MEMO): both runners, bitwise vs the plain miss build
+# --------------------------------------------------------------------------
+
+MIRROR_ON = dict(
+    SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR=True,
+    SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO=True,
+)
+
+
+class CtxPool(Pool):
+    """Pool over a chosen context length (table width)."""
+
+    def __init__(self, seed=0, context=MAX_CONTEXT):
+        super().__init__(seed)
+        self.context = context
+        self.r2t = torch.zeros(SLOTS, context, dtype=torch.int32)
+
+    def grow(self, slot: int, length: int) -> None:
+        for p in range(min(self.context // PAGE, length // PAGE + 2)):
+            if (slot, p) in self.owned:
+                continue
+            self.owned.add((slot, p))
+            start = self.next_page * PAGE
+            self.next_page += 1 + self.rng.randrange(3)
+            self.r2t[slot, p * PAGE : (p + 1) * PAGE] = torch.arange(
+                start, start + PAGE, dtype=torch.int32
+            )
+
+
+def _capture_uploads(log, raw=None):
+    """Record every _upload_metadata call's fields as uploaded (after its int32
+    cast): key order, form and values; ``raw``: the fields as passed in."""
+    real = ab._upload_metadata
+    raw = [] if raw is None else raw
+
+    def wrapper(host, *, device, pack=True):
+        raw.append([(k, tuple(t.shape), t.stride(), t.dtype) for k, t in host.items()])
+        cast = [
+            (k, t if t.dtype == torch.bool else t.to(torch.int32))
+            for k, t in host.items()
+        ]
+        log.append(
+            (
+                pack,
+                [
+                    (k, _form(t), t.clone() if t.device.type == "cpu" else None)
+                    for k, t in cast
+                ],
+            )
+        )
+        return real(host, device=device, pack=pack)
+
+    return patch.object(ab, "_upload_metadata", wrapper)
+
+
+def _pair_run(
+    events,
+    *,
+    flags,
+    seed=0,
+    context=MAX_CONTEXT,
+    pack_max=None,
+    device="cpu",
+    ops=False,
+):
+    """Replay ``events`` with a draft and a target backend over one pool, as
+    _forward_draft_block runs them: both prepares in one validation scope, then
+    each runner's metadata build. Per step: (draft tables, target tables, draft
+    metadata, target metadata, uploads, device ops)."""
+    ab._ROW_LAYOUTS.clear()
+    for k in ab._SLOT_TABLE_CACHE_STATS:
+        ab._SLOT_TABLE_CACHE_STATS[k] = 0
+    pool = CtxPool(seed, context)
+    draft = _backend(pool, draft=True, device=device)
+    target = _backend(pool, draft=False, device=device)
+    for be in (draft, target):
+        be.max_context_len = context
+        be.token_to_kv_pool.swa_valid_from = (
+            torch.zeros(SLOTS, dtype=torch.int64) if be is draft else None
+        )
+    out = []
+    stack = contextlib.ExitStack()
+    if pack_max is not None:
+        stack.enter_context(patch.object(ab, "_PACK_MAX_NUMEL", pack_max))
+    with stack, _c4_flags(True, **flags):
+        for ev in events:
+            if ev[0] == "free":
+                pool.free(ev[1])
+                continue
+            seq_lens, slots = ev
+            for s, L in zip(slots, seq_lens):
+                if s:
+                    pool.grow(s, L + ROWS)
+            bound = int(max(seq_lens)) + ROWS
+            uploads, raw = [], []
+            recorder = _DeviceOps() if ops else contextlib.nullcontext()
+            with _capture_uploads(uploads, raw), recorder as rec:
+                with slot_metadata.shared_validation():
+                    for be in (draft, target):
+                        slot_metadata.prepare(
+                            be,
+                            torch.tensor(slots, dtype=torch.int64),
+                            kv_len_bound=bound,
+                        )
+                td, tt = draft._slot_tables, target._slot_tables
+                draft.init_forward_metadata(
+                    _verify_batch(pool, seq_lens, slots, device)
+                )
+                md = draft.forward_metadata
+                target.init_forward_metadata(
+                    _verify_batch(pool, seq_lens, slots, device)
+                )
+                mt = target.forward_metadata
+            out.append((td, tt, md, mt, uploads, rec.ops if ops else None, raw))
+    return out, dict(ab._SLOT_TABLE_CACHE_STATS)
+
+
+def _random_events(seed, buckets, context=MAX_CONTEXT, steps=40):
+    """Random join / leave / slot reuse / reorder / page crossing / gathered
+    growth and shrink (the longest request leaving) / bucket moves."""
+    rng = random.Random(seed)
+    live = {3: 500}
+    order = [3]
+    events = []
+    top = context - 8 * PAGE
+    for _ in range(steps):
+        r = rng.random()
+        free = [s for s in range(1, SLOTS) if s not in live]
+        if r < 0.15 and free:
+            s = rng.choice(free)
+            live[s] = rng.randrange(1, top // rng.choice([1, 4, 16]))
+            order.insert(rng.randrange(len(order) + 1), s)
+        elif r < 0.27 and len(live) > 1:
+            # Often the longest: the gathered width shrinks.
+            s = max(live, key=live.get) if rng.random() < 0.5 else rng.choice(order)
+            del live[s]
+            order.remove(s)
+            events.append(("free", s))
+        elif r < 0.35:
+            rng.shuffle(order)
+        elif r < 0.45:
+            # One request crosses a page.
+            s = rng.choice(order)
+            live[s] = min(top, (live[s] // PAGE + 1) * PAGE + rng.randrange(3))
+        else:
+            for s in live:
+                live[s] = min(top, live[s] + rng.randrange(1, ROWS + 1))
+        fits = [b for b in buckets if b >= len(order)]
+        bucket = rng.choice(fits[:2]) if fits else len(order)
+        pad = bucket - len(order)
+        events.append(([live[s] for s in order] + [0] * pad, order + [0] * pad))
+    return events
+
+
+def _assert_same_uploads(a, b):
+    assert len(a) == len(b)
+    for (pa, ua), (pb, ub) in zip(a, b):
+        assert pa == pb
+        assert [k for k, _, _ in ua] == [k for k, _, _ in ub]
+        for (k, fa, va), (_, fb, vb) in zip(ua, ub):
+            assert fa == fb, k
+            if va is not None or vb is not None:
+                assert torch.equal(va, vb), k
+
+
+def _assert_same_pair_runs(off, on):
+    assert len(off) == len(on)
+    for step_off, step_on in zip(off, on):
+        td0, tt0, md0, mt0, up0, ops0, raw0 = step_off
+        td1, tt1, md1, mt1, up1, ops1, raw1 = step_on
+        _assert_same_tables(td0, td1)
+        _assert_same_tables(tt0, tt1)
+        _assert_same_metadata(md0, md1)
+        _assert_same_metadata(mt0, mt1)
+        _assert_same_uploads(up0, up1)
+        assert ops0 == ops1
+        # As passed in: same keys, order, shapes, strides; the mirror hands
+        # full_pages and the ring table over already as the int32 the upload
+        # casts the plain build's int64 to (uploads equal, checked above).
+        assert len(raw0) == len(raw1)
+        for a, b in zip(raw0, raw1):
+            assert [x[:3] for x in a] == [x[:3] for x in b]
+            for (k, _, _, da), (_, _, _, db) in zip(a, b):
+                assert da == db or (
+                    k in ("full_pages", "swa_pages")
+                    and (da, db)
+                    in ((torch.int64, torch.int32), (torch.int32, torch.int32))
+                ), (k, da, db)
+
+
+@pytest.mark.parametrize("pack_max", [None, 0], ids=["packed", "unpacked"])
+@pytest.mark.parametrize(
+    "buckets", [(1, 2, 4, 8, 16), (24, 32)], ids=["small", "large"]
+)
+@pytest.mark.parametrize("seed", range(6))
+def test_mirror_randomized_both_runners_bitwise(seed, buckets, pack_max):
+    """Random sequences: every step's draft and target tables, metadata and
+    upload dicts (key order, form, values) equal the plain miss build's."""
+    events = _random_events(seed, buckets)
+    off, s_off = _pair_run(events, flags={}, seed=seed, pack_max=pack_max)
+    ext.reset_for_tests()
+    on, s_on = _pair_run(events, flags=MIRROR_ON, seed=seed, pack_max=pack_max)
+    _assert_same_pair_runs(off, on)
+    # The memo decides exactly as the page-start check.
+    assert (s_on["hit"], s_on["miss"], s_on["stale"]) == (
+        s_off["hit"],
+        s_off["miss"],
+        s_off["stale"],
+    )
+    st = ext.STATS
+    assert st["mirror_lookups"] > 0 and st["memo_skips"] > 0
+    assert st["mirror_fallback"] == 0 and st["mirror_thread_fallback"] == 0
+
+
+@pytest.mark.parametrize("bucket", [16, 24])
+def test_mirror_real_width_bitwise(bucket):
+    """The c256 table width (1 M context: 4096 columns): at 16 rows the full
+    table packs (16 x 4096 = 65536 elements), at 24 it uploads on its own."""
+    events = _random_events(7, (bucket,), context=1 << 20, steps=12)
+    off, _ = _pair_run(events, flags={}, seed=7, context=1 << 20)
+    ext.reset_for_tests()
+    on, _ = _pair_run(events, flags=MIRROR_ON, seed=7, context=1 << 20)
+    _assert_same_pair_runs(off, on)
+    assert ext.STATS["mirror_columns"] > 0
+
+
+def test_mirror_stale_and_width_paths():
+    """A page crossing (stale: same key) and gathered growth / shrink recompute
+    only the moved columns; each step stays bitwise."""
+    events = [
+        ([1000, 300], [3, 5]),
+        ([1000, 300], [3, 5]),
+        ([PAGE * 4 + 1, 300], [3, 5]),  # slot 3 crosses pages: wider gathered
+        ([PAGE * 4 + 1, 300, 9 * PAGE], [3, 5, 7]),  # a longer join
+        ("free", 7),
+        ([PAGE * 4 + 2, 301], [3, 5]),  # the longest left: narrower
+        ([PAGE * 4 + 2, 301], [5, 3]),  # reorder
+        ([PAGE * 4 + 2, 301, 50], [5, 3, 8]),  # a short join: 5, 3 unchanged
+    ]
+    off, s_off = _pair_run(events, flags={})
+    ext.reset_for_tests()
+    on, s_on = _pair_run(events, flags=MIRROR_ON)
+    _assert_same_pair_runs(off, on)
+    st = ext.STATS
+    assert st["mirror_width_moves"] > 0
+    assert st["mirror_rows_patched"] > 0 and st["mirror_rows_hit"] > 0
+    assert st["mirror_scope_skips"] > 0  # the target reused the draft's lookup
+    decisions = ("hit", "miss", "stale", "written", "bypass")
+    assert [s_on[k] for k in decisions] == [s_off[k] for k in decisions]
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "draft"])
+@pytest.mark.parametrize("name", SCENARIOS)
+def test_mirror_transitions_single_backend(name, draft):
+    """The existing transitions through the public entry, mirror on vs off
+    (no validation scope: every lookup compares)."""
+    events = _scenario(name)
+
+    def run(flags):
+        ab._ROW_LAYOUTS.clear()
+        with patch.dict(globals(), _c4_flags=_flags_with(flags)):
+            return _run(events, cache=True, draft=draft)
+
+    off = run({})
+    on = run({"SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR": True})
+    for (kind, t_off, m_off), (_, t_on, m_on) in zip(off, on, strict=True):
+        if kind == "verify":
+            _assert_same_tables(t_off, t_on)
+        _assert_same_metadata(m_off, m_on)
+
+
+_PLAIN_C4_FLAGS = _c4_flags
+
+
+def _flags_with(flags):
+    def f(cache, **extra):
+        return _PLAIN_C4_FLAGS(cache, **{**flags, **extra})
+
+    return f
+
+
+def test_mirror_off_owner_thread_takes_the_plain_build():
+    import threading
+
+    pool = CtxPool()
+    pool.grow(3, 3000)
+    target = _backend(pool, draft=False)
+    with _c4_flags(True, **MIRROR_ON):
+        t1, _ = _step(target, pool, [3000], [3])
+        assert ext.STATS["mirror_lookups"] == 1
+        pool.grow(5, 100)
+        box = {}
+
+        def other():
+            with _c4_flags(True, **MIRROR_ON):
+                slot_metadata.prepare(
+                    target, torch.tensor([3, 5]), kv_len_bound=3000 + ROWS
+                )
+                box["tables"] = target._slot_tables
+
+        th = threading.Thread(target=other)
+        th.start()
+        th.join()
+        ref = ab.build_slot_tables(
+            req_pool_indices=torch.tensor([3, 5]),
+            **_prep_kw(
+                pool, request_window=target.request_window, kv_len_bound=3000 + ROWS
+            ),
+        )
+    assert ext.STATS["mirror_thread_fallback"] == 1
+    _assert_same_tables(box["tables"], ref)
+
+
+def test_memo_scope_is_closed_outside_shared_validation():
+    with _env("SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO", True):
+        assert slot_metadata.validation_scope() is None
+        with slot_metadata.shared_validation():
+            a = slot_metadata.validation_scope()
+            assert a is not None
+        assert slot_metadata.validation_scope() is None
+        with slot_metadata.shared_validation():
+            assert slot_metadata.validation_scope()["token"] != a["token"]
+    with slot_metadata.shared_validation():
+        assert slot_metadata.validation_scope() is None  # env off
+
+
+@pytest.mark.parametrize("draft", [False, True], ids=["target", "draft"])
+@pytest.mark.parametrize("name", ["steady", "composition", "bucket_change"])
+def test_mirror_census_identical_device_ops(name, draft):
+    """Mirror on vs off on a stand-in device: the prepare and metadata device-op
+    streams are identical (same uploads, same forms, same aliasing)."""
+    events = [e for e in _scenario(name) if isinstance(e, tuple) and e[0] != "free"]
+    off = _census(events, True, draft)
+    on = _census(events, True, draft, SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR=True)
+    for (prep_off, build_off, t_off, m_off), (prep_on, build_on, t_on, m_on) in zip(
+        off, on, strict=True
+    ):
+        assert prep_on == prep_off
+        assert build_on == build_off
+        _assert_same_tables(t_off, t_on, values=False)
+        _assert_same_metadata(m_off, m_on, values=False)
+
+
+@pytest.mark.parametrize("pack_max", [None, 0], ids=["packed", "unpacked"])
+def test_mirror_census_both_runners(pack_max):
+    """Both runners with the memo scope, stand-in device: identical device-op
+    streams and upload dicts, flags on vs off."""
+    events = _random_events(11, (2, 4, 24), steps=14)
+    off, _ = _pair_run(events, flags={}, device="meta", ops=True, pack_max=pack_max)
+    ext.reset_for_tests()
+    on, _ = _pair_run(
+        events, flags=MIRROR_ON, device="meta", ops=True, pack_max=pack_max
+    )
+    for step_off, step_on in zip(off, on, strict=True):
+        assert step_on[5] == step_off[5]
+        _assert_same_uploads(step_off[4], step_on[4])
+        _assert_same_tables(step_off[0], step_on[0], values=False)
+        _assert_same_tables(step_off[1], step_on[1], values=False)
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_mirror_direct_random_widths_and_starts(seed):
+    """slot_mirror_tables alone over random widths (grow / shrink, the grouped
+    path and the per-slot path), page-start edits and slot sets, with and
+    without the caller's starts: equal to the plain host tables, every call."""
+    rng = random.Random(seed)
+    pool = CtxPool(seed)
+    for s in range(1, SLOTS):
+        pool.grow(s, rng.randrange(1, MAX_CONTEXT - 4 * PAGE))
+    columns = MAX_CONTEXT // PAGE
+    for _ in range(60):
+        if rng.random() < 0.3:
+            s = rng.randrange(1, SLOTS)
+            col = rng.randrange(columns)
+            pool.r2t[s, col * PAGE] = rng.randrange(1, 1 << 20) * PAGE
+        n = rng.randrange(1, 9)
+        slots = [rng.randrange(0, SLOTS) for _ in range(n)]
+        gathered = rng.randrange(1, columns + 1)
+        give = rng.random() < 0.5
+        t = torch.tensor(slots, dtype=torch.int64)
+        starts = ab._gather_starts(pool.r2t, t, gathered).numpy() if give else None
+        out = ext.slot_mirror_tables(
+            pool.r2t,
+            slots,
+            gathered=gathered,
+            columns=columns,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=4 * columns,
+            starts=starts,
+        )
+        full = ab._full_page_table(pool.r2t, t, gathered)
+        full = torch.nn.functional.pad(full, (0, columns - gathered))
+        ref = (
+            full,
+            full.to(torch.int32),
+            ab._index_tables(full, t, ab.LOW_RATIOS),
+            ab.decode_window_pages(t, 4 * columns).to(torch.int32),
+        )
+        _same_tree("mirror", out, ref)
+    assert ext.STATS["mirror_width_moves"] > 0
+    assert ext.STATS["mirror_rows_patched"] > 0
+
+
+def test_mirror_cold_worker_thread_never_makes_a_mirror():
+    """The first lookup ever on a worker thread: no mirror is created or used."""
+    import threading
+
+    pool = CtxPool()
+    pool.grow(3, 3000)
+    target = _backend(pool, draft=False)
+    box = {}
+
+    def other():
+        with _c4_flags(True, **MIRROR_ON):
+            with slot_metadata.shared_validation():
+                box["scope"] = slot_metadata.validation_scope()
+                slot_metadata.prepare(target, torch.tensor([3]), kv_len_bound=3006)
+            box["tables"] = target._slot_tables
+
+    th = threading.Thread(target=other)
+    th.start()
+    th.join()
+    assert not ext._MIRRORS and box["scope"] is None
+    assert ext.STATS["mirror_thread_fallback"] == 1
+    with _c4_flags(True):
+        ref = ab.build_slot_tables(
+            req_pool_indices=torch.tensor([3]),
+            **_prep_kw(pool, request_window=target.request_window, kv_len_bound=3006),
+        )
+    _assert_same_tables(box["tables"], ref)
+
+
+def test_memo_scope_not_nested_and_worker_cannot_close_it():
+    import threading
+
+    with _env("SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO", True):
+        with slot_metadata.shared_validation():
+            outer = slot_metadata.validation_scope()
+            with slot_metadata.shared_validation():
+                assert slot_metadata.validation_scope() is outer
+            assert slot_metadata.validation_scope() is outer
+
+            def other():
+                with slot_metadata.shared_validation():
+                    assert slot_metadata.validation_scope() is None
+
+            th = threading.Thread(target=other)
+            th.start()
+            th.join()
+            assert slot_metadata.validation_scope() is outer
+        assert slot_metadata.validation_scope() is None
+
+
+def test_aliased_table_views_never_share_memo_or_mirror():
+    """Two views at one address and shape with other strides read other starts:
+    neither the memo nor the mirror's scope skip may carry one over."""
+    base = torch.zeros(8, 512, dtype=torch.int32)
+    for r in range(8):
+        base[r] = torch.arange(512, dtype=torch.int32) + 1000 * r * PAGE
+    a = base[:4]  # strides (512, 1)
+    b = base.as_strided((4, 512), (1024, 1))  # rows 0, 2, 4, 6
+    assert a.data_ptr() == b.data_ptr() and a.shape == b.shape
+    slots = torch.tensor([1])
+
+    def tables(view, cache):
+        return ab._cached_slot_tables(
+            cache,
+            req_pool_indices=slots,
+            **_prep_kw(
+                SimpleNamespace(r2t=view),
+                max_context_len=512,
+                kv_len_bound=500,
+                request_window=SimpleNamespace(),
+                low_ratios=ab.LOW_RATIOS,
+            ),
+        )
+
+    for flags in ({}, MIRROR_ON):
+        ext.reset_for_tests()
+        ca, cb = collections.OrderedDict(), collections.OrderedDict()
+        with _c4_flags(True, **flags):
+            tables(a, ca), tables(b, cb)  # warm both caches
+            for k in ab._SLOT_TABLE_CACHE_STATS:
+                ab._SLOT_TABLE_CACHE_STATS[k] = 0
+            with slot_metadata.shared_validation():
+                tables(a, ca)
+                tb = tables(b, cb)
+            ref_b = ab.build_slot_tables(
+                req_pool_indices=slots,
+                **_prep_kw(
+                    SimpleNamespace(r2t=b),
+                    max_context_len=512,
+                    kv_len_bound=500,
+                    request_window=SimpleNamespace(),
+                    low_ratios=ab.LOW_RATIOS,
+                ),
+            )
+        _assert_same_tables(tb, ref_b)
+        s = ab._SLOT_TABLE_CACHE_STATS
+        assert (s["hit"], s["miss"], s["stale"]) == (2, 0, 0)
+        ext.reset_for_tests()
+        with _c4_flags(True, **flags), slot_metadata.shared_validation():
+            # Cold caches in one scope: both build, from their own view.
+            ta2 = tables(a, collections.OrderedDict())
+            tb2 = tables(b, collections.OrderedDict())
+        _assert_same_tables(tb2, ref_b)
+        assert not torch.equal(ta2.full_pages, tb2.full_pages)
+
+
+def test_mirror_short_table_width():
+    """A table narrower than gathered * 256: the missing columns are page 0."""
+    ext.reset_for_tests()
+    r2t = torch.zeros(4, 1000, dtype=torch.int32)  # 4 page columns, last partial
+    r2t[1] = torch.arange(1000, dtype=torch.int32) + 7 * PAGE
+    t = torch.tensor([1, 0])
+    for gathered in (2, 4, 6, 3, 8):
+        out = ext.slot_mirror_tables(
+            r2t,
+            t.tolist(),
+            gathered=gathered,
+            columns=8,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=32,
+        )
+        full = torch.nn.functional.pad(
+            ab._full_page_table(r2t, t, gathered), (0, 8 - gathered)
+        )
+        _same_tree(
+            "short",
+            out,
+            (
+                full,
+                full.to(torch.int32),
+                ab._index_tables(full, t, ab.LOW_RATIOS),
+                ab.decode_window_pages(t, 32).to(torch.int32),
+            ),
+        )
+
+
+def test_mirror_outputs_never_alias_and_survive_later_updates():
+    ext.reset_for_tests()
+    pool = CtxPool()
+    for s in (1, 2, 3):
+        pool.grow(s, 4000)
+    first = ext.slot_mirror_tables(
+        pool.r2t,
+        [1, 2, 0],
+        gathered=20,
+        columns=256,
+        ratios=ab.LOW_RATIOS,
+        page_records=ab.PAGE_RECORDS,
+        ring_columns=1024,
+    )
+    keep = ext._clone(first)
+    (mirror,) = ext._MIRRORS.values()
+    arrays = [mirror.starts, mirror.full64, mirror.full32, *mirror.index.values()]
+    flat = [first[0], first[1], *first[2].values(), first[3]]
+    for t in flat:
+        for arr in arrays:
+            assert not np.shares_memory(t.numpy(), arr)
+    for i, x in enumerate(flat):
+        for y in flat[i + 1 :]:
+            assert not np.shares_memory(x.numpy(), y.numpy())
+    # Later lookups rewrite the mirrors (new pages, width moves): the first
+    # outputs keep their values.
+    pool.r2t[1, :PAGE] += 99 * PAGE
+    for g in (40, 5, 30):
+        ext.slot_mirror_tables(
+            pool.r2t,
+            [1, 3],
+            gathered=g,
+            columns=256,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=1024,
+        )
+    _same_tree("retained", first, keep)
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO": True},
+        {"SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR": True},
+    ],
+    ids=["memo_only", "mirror_only"],
+)
+def test_each_flag_alone_bitwise(flags):
+    events = _random_events(4, (2, 4, 24), steps=25)
+    off, s_off = _pair_run(events, flags={})
+    ext.reset_for_tests()
+    on, s_on = _pair_run(events, flags=flags)
+    _assert_same_pair_runs(off, on)
+    decisions = ("hit", "miss", "stale", "written", "bypass")
+    assert [s_on[k] for k in decisions] == [s_off[k] for k in decisions]
+    if "SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR" in flags:
+        assert ext.STATS["mirror_lookups"] > 0 and ext.STATS["memo_skips"] == 0
+    else:
+        assert ext.STATS["mirror_lookups"] == 0 and ext.STATS["memo_skips"] > 0
+
+
+def test_memo_mixed_snapshot_dtypes_keep_decisions():
+    """A cache entry from an older table dtype (equal values) is still a hit with
+    the memo on: the bytes shortcut only compares snapshots of one dtype."""
+    t32 = torch.zeros(4, 1024, dtype=torch.int32)
+    t32[1] = torch.arange(1024, dtype=torch.int32) + 5 * PAGE
+    t64 = t32.to(torch.int64)
+    slots = torch.tensor([1])
+    window = SimpleNamespace()
+
+    def kw(table):
+        return _prep_kw(
+            SimpleNamespace(r2t=table),
+            max_context_len=1024,
+            kv_len_bound=900,
+            request_window=window,
+        )
+
+    for flags in ({}, {"SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO": True}):
+        cd, ct = collections.OrderedDict(), collections.OrderedDict()
+        with _c4_flags(True, **flags):
+            ab._cached_slot_tables(cd, req_pool_indices=slots, **kw(t32))
+            ab._cached_slot_tables(ct, req_pool_indices=slots, **kw(t64))
+            for k in ab._SLOT_TABLE_CACHE_STATS:
+                ab._SLOT_TABLE_CACHE_STATS[k] = 0
+            with slot_metadata.shared_validation():
+                ab._cached_slot_tables(cd, req_pool_indices=slots, **kw(t64))
+                ab._cached_slot_tables(ct, req_pool_indices=slots, **kw(t64))
+        s = ab._SLOT_TABLE_CACHE_STATS
+        got = (s["hit"], s["miss"], s["stale"])
+        if not flags:
+            want = got
+        assert got == want, (flags, got)
+
+
+# -- Mirror / memo edge cases: widths, rings, dtypes --------------------------
+
+
+def _plain_ref(r2t, t, gathered, columns, ring_columns):
+    full = ab._full_page_table(r2t, t, gathered)
+    full = torch.nn.functional.pad(full, (0, columns - gathered))
+    ring = (
+        None
+        if ring_columns is None
+        else ab.decode_window_pages(t, ring_columns).to(torch.int32)
+    )
+    return (full, full.to(torch.int32), ab._index_tables(full, t, ab.LOW_RATIOS), ring)
+
+
+def test_mirror_starts_of_another_width_take_the_plain_build():
+    """Caller starts whose shape is not req_to_token[slots, :gathered*256:256]'s
+    (wider than the table columns, narrower than gathered, other batch): the
+    mirror declines (plain build) without touching any mirror state."""
+    r2t = torch.zeros(4, 8 * PAGE, dtype=torch.int32)
+    r2t[1] = torch.arange(8 * PAGE, dtype=torch.int32) + 3 * PAGE
+    slots = [1, 2]
+    t = torch.tensor(slots)
+    good = ab._gather_starts(r2t, t, 4).numpy()
+    for bad in (
+        np.zeros((2, 9), dtype=np.int32),  # wider than the 8 columns
+        good[:, :3],  # narrower than gathered
+        good[:1],  # another batch
+        good.reshape(-1),  # not 2-D
+    ):
+        before = ext.STATS["mirror_fallback"]
+        out = ext.slot_mirror_tables(
+            r2t,
+            slots,
+            gathered=4,
+            columns=8,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=32,
+            starts=bad,
+        )
+        assert out is None and ext.STATS["mirror_fallback"] == before + 1
+        assert not ext._MIRRORS
+    out = ext.slot_mirror_tables(
+        r2t,
+        slots,
+        gathered=4,
+        columns=8,
+        ratios=ab.LOW_RATIOS,
+        page_records=ab.PAGE_RECORDS,
+        ring_columns=32,
+        starts=good,
+    )
+    _same_tree("good", out, _plain_ref(r2t, t, 4, 8, 32))
+
+
+@pytest.mark.parametrize("ring", [False, True])
+def test_mirror_table_narrower_than_context_matches_plain_build(ring):
+    """A table narrower than the context, end to end: req_to_token 4096 wide
+    (16 page starts), max_context_len 4100 (17 columns, all gathered). The plain build pads the
+    17th column with page 0 ((B, 17) tables); the mirror path gives the same."""
+    r2t = torch.zeros(6, 4096, dtype=torch.int32)
+    for s in (1, 2, 4):
+        r2t[s] = torch.arange(4096, dtype=torch.int32) + (10 * s) * PAGE
+    slots = torch.tensor([1, 2, 4, 0])
+    kw = _prep_kw(
+        SimpleNamespace(r2t=r2t),
+        max_context_len=4100,
+        kv_len_bound=None,
+        request_window=None if ring else SimpleNamespace(),
+        swa_ring_valid_from=torch.zeros(4, dtype=torch.int64) if ring else None,
+    )
+    with _c4_flags(True):
+        plain = ab.build_slot_tables(req_pool_indices=slots, **kw)
+    assert plain.full_pages.shape == (4, 17)
+    with _c4_flags(True, **MIRROR_ON):
+        with slot_metadata.shared_validation():
+            got = ab._cached_slot_tables(
+                collections.OrderedDict(), req_pool_indices=slots, **kw
+            )
+    assert ext.STATS["mirror_lookups"] == 1
+    _assert_same_tables(got, plain)
+
+
+def test_memo_key_none_for_meta_fake_and_device_tables():
+    """The memo keys host tables NumPy can alias only (device type checked
+    before data_ptr()); others fall through to the per-lookup check."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    host = torch.zeros(4, 1024, dtype=torch.int32)
+    key = ab._memo_key(host, (1,), 2)
+    assert key is not None and key[0] == "cpu" and key[1] == host.data_ptr()
+    meta = torch.zeros(4, 1024, dtype=torch.int32, device="meta")
+    assert ab._memo_key(meta, (1,), 2) is None
+    with FakeTensorMode():
+        fake = torch.zeros(4, 1024, dtype=torch.int32)
+    assert fake.device.type == "cpu"
+    assert ab._memo_key(fake, (1,), 2) is None
+
+    class Dev:
+        # A non-CPU tensor stand-in: data_ptr() must never be read.
+        device = torch.device("meta")
+
+        def dim(self):
+            return 2
+
+        def data_ptr(self):
+            raise AssertionError("data_ptr read")
+
+    assert ab._memo_key(Dev(), (1,), 2) is None
+    # A meta table through the cache inside a scope: no data_ptr(), the bypass.
+    calls = []
+    with (
+        _c4_flags(True, **MIRROR_ON),
+        patch.object(ab, "build_slot_tables", lambda **k: calls.append(1)),
+    ):
+        with slot_metadata.shared_validation():
+            ab._cached_slot_tables(
+                collections.OrderedDict(),
+                req_pool_indices=torch.tensor([1]),
+                **_prep_kw(SimpleNamespace(r2t=meta), request_window=SimpleNamespace()),
+            )
+    assert calls == [1] and ab._SLOT_TABLE_CACHE_STATS["bypass"] == 1
+
+
+def test_memo_never_stores_a_stale_dtype_snapshot():
+    """An int64 entry that still hits an int32 table (equal values) must not
+    leave int64 starts under the int32 memo key: the next backend's miss builds
+    its entry from int32 starts."""
+    t32 = torch.zeros(4, 1024, dtype=torch.int32)
+    t32[1] = torch.arange(1024, dtype=torch.int32) + 5 * PAGE
+    t64 = t32.to(torch.int64)
+    slots = torch.tensor([1])
+    kw = lambda table: _prep_kw(  # noqa: E731
+        SimpleNamespace(r2t=table),
+        max_context_len=1024,
+        kv_len_bound=900,
+        request_window=SimpleNamespace(),
+    )
+    cd, ct = collections.OrderedDict(), collections.OrderedDict()
+    with _c4_flags(True, **MIRROR_ON):
+        ab._cached_slot_tables(cd, req_pool_indices=slots, **kw(t64))
+        with slot_metadata.shared_validation():
+            ab._cached_slot_tables(cd, req_pool_indices=slots, **kw(t32))
+            assert ab._SLOT_TABLE_CACHE_STATS["hit"] == 1
+            memo = slot_metadata.validation_scope()
+            stored = [v for k, v in memo.items() if isinstance(k, tuple)]
+            assert stored and all(v[0].dtype == torch.int32 for v in stored)
+            assert all(v[1][0] == np.dtype(np.int32) for v in stored)
+            ab._cached_slot_tables(ct, req_pool_indices=slots, **kw(t32))
+    (entry,) = ct.values()
+    assert entry.starts.dtype == torch.int32
+    assert entry.starts_rows[0] == np.dtype(np.int32)
+
+
+def test_mirror_ring_zero_columns_and_none():
+    """ring_columns 0 is a (B, 0) int32 ring table, as the plain build's
+    decode_window_pages(slots, 0) upload; None is no ring table."""
+    r2t = torch.zeros(4, 4 * PAGE, dtype=torch.int32)
+    t = torch.tensor([2, 1])
+    for ring_columns in (0, None):
+        out = ext.slot_mirror_tables(
+            r2t,
+            t.tolist(),
+            gathered=2,
+            columns=4,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=ring_columns,
+        )
+        _same_tree("ring0", out, _plain_ref(r2t, t, 2, 4, ring_columns))
+    assert out[3] is None
+
+
+def test_mirror_ring_int32_wrap_matches_plain_build():
+    """Ring pages past int32 (here by a huge RING_PAGES): computed in int64 and
+    cast, as decode_window_pages(...).to(torch.int32) does; no NumPy overflow."""
+    from sglang_tpu.models.deepseek_v41 import request_window as rw
+
+    huge = 1 << 28
+    r2t = torch.zeros(SLOTS, 2 * PAGE, dtype=torch.int32)
+    t = torch.tensor([3, 11, 9])
+    with (
+        patch.object(ext, "RING_PAGES", huge),
+        patch.object(rw, "RING_PAGES", huge),
+        patch.object(ext, "_RING_LANES", {}),
+        np.errstate(all="raise"),
+    ):
+        out = ext.slot_mirror_tables(
+            r2t,
+            t.tolist(),
+            gathered=2,
+            columns=2,
+            ratios=ab.LOW_RATIOS,
+            page_records=ab.PAGE_RECORDS,
+            ring_columns=8,
+        )
+        ref = _plain_ref(r2t, t, 2, 2, 8)
+        assert int(ab.decode_window_pages(t, 8).max()) > np.iinfo(np.int32).max
+    _same_tree("wrap", out, ref)
 
 
 if __name__ == "__main__":

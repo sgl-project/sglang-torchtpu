@@ -823,6 +823,17 @@ class TpuEnvs:
     # bound (plus a page); the rest stay the null page. A forward that needs more
     # positions than were gathered rebuilds the tables in full.
     SGLANG_TPU_DSV41_BOUNDED_SLOT_TABLES = EnvBool(False)
+    # DSV4.1 spec slot tables, on a slot-table cache miss: the host tables from
+    # per-slot mirrors (extend_host_rows.py D) that recompute only the page
+    # columns whose req_to_token start changed (or that the gathered width
+    # added / dropped), shared by the draft and target backends, instead of the
+    # whole-batch build; bitwise the plain build (same uploads).
+    SGLANG_TPU_DSV41_SLOT_TABLE_MIRROR = EnvBool(False)
+    # DSV4.1 spec slot tables: the draft and target prepares of one spec step
+    # (back to back, nothing writes req_to_token between them) validate the
+    # slots' page starts once; the second compares the cached starts with the
+    # first's instead of re-reading req_to_token. Bitwise.
+    SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO = EnvBool(False)
     # Spec step: build the slot-only attention metadata of the draft and verify
     # forwards before the blocking length read / draft-token read (slot_metadata.py).
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)

@@ -8,11 +8,17 @@ before that read, while the device is busy. A backend registers how; the spec
 worker calls ``prepare`` right before the forward whose rows it cannot build yet.
 """
 
-from typing import Any, Callable, Dict
+import contextlib
+import itertools
+import threading
+from typing import Any, Callable, Dict, Optional
 
 import torch
 
 _PREPARERS: Dict[type, Callable[..., None]] = {}
+# The open validation scope (SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO), or None.
+_SCOPE: list = [None]
+_SCOPE_TOKENS = itertools.count(1)
 
 
 def register(backend_cls: type, prepare: Callable[..., None]) -> None:
@@ -43,3 +49,38 @@ def prepare(
             extra = {} if kv_len_bound is None else {"kv_len_bound": kv_len_bound}
             preparer(attn_backend, req_pool_indices_cpu, reuse=reuse, **extra)
             return
+
+
+@contextlib.contextmanager
+def shared_validation():
+    """One spec step's back-to-back prepares (draft, then target backend), between
+    which nothing writes the page table: a backend may reuse the page-start
+    validation an earlier prepare in the scope did (validation_scope()).
+
+    No-op unless SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO, off the main thread,
+    or inside an open scope."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if (
+        not tpu_envs.SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO.get()
+        or threading.current_thread() is not threading.main_thread()
+        or _SCOPE[0] is not None
+    ):
+        # Off, off the scheduler's (main) thread, or nested: no scope (each
+        # prepare validates on its own); never touches an open scope.
+        yield
+        return
+    _SCOPE[0] = {"token": next(_SCOPE_TOKENS), "thread": threading.get_ident()}
+    try:
+        yield
+    finally:
+        _SCOPE[0] = None
+
+
+def validation_scope() -> Optional[dict]:
+    """The open shared_validation() scope's memo dict ("token": unique per scope),
+    or None outside one (or on another thread than the one that opened it)."""
+    scope = _SCOPE[0]
+    if scope is None or scope["thread"] != threading.get_ident():
+        return None
+    return scope
