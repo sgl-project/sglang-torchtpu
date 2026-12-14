@@ -1137,11 +1137,11 @@ def _precompute_block_scatter_meta_closed_form(
     is_my_chip = jnp.arange(ep_size, dtype=jnp.int32)[None, :] == my_id
     local_blks_gm = jnp.sum(jnp.where(is_my_chip, has_c, 0), axis=1, keepdims=True)
     send_blks_gm = total_blks_gm - local_blks_gm
-    extra_delta = jnp.sum(counts_gc, axis=0, keepdims=True) - jnp.sum(
-        has_c, axis=0, keepdims=True
-    )
+    sum_counts_gc = jnp.sum(counts_gc, axis=0, keepdims=True)
+    extra_delta = sum_counts_gc - jnp.sum(has_c, axis=0, keepdims=True)
     trailer = jnp.concatenate(
-        [extra_delta, jnp.zeros((1, 2 * ep_size + 2), dtype=jnp.int32)], axis=1
+        [extra_delta, sum_counts_gc, jnp.zeros((1, ep_size + 2), dtype=jnp.int32)],
+        axis=1,
     )
     body = jnp.concatenate(
         [src_off, dst_off, len_c, send_blks_gm, local_blks_gm], axis=1
@@ -1320,6 +1320,7 @@ def kernel_main_fused_rs(
     bs_rotate_rs: bool = False,
     bs_inter32_min_kf: int = 0,
     bs_cand_groups: int = 0,
+    bs_has_cf_sum_counts: bool = False,
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -5086,9 +5087,18 @@ def kernel_main_fused_rs(
         if fp8_direct_write:
             pl.semaphore_wait(scale_recv_sem_ref.at[0], total_recv)
 
-    if in_kernel_bs_meta and in_kernel_post_norm_size > 0 and not fp8_direct_write:
+    _can_scrub_ep = in_kernel_bs_meta or (
+        bs_has_cf_sum_counts and eff_bs_meta_ref.ndim == 1
+    )
+    if _can_scrub_ep and in_kernel_post_norm_size > 0 and not fp8_direct_write:
         _safe_rows_ep = min(1024, chunk_size * top_k)
-        _act_cnt_ep = total_recv + bs_rot_smem_ref[7, my_id]
+        if in_kernel_bs_meta:
+            _act_cnt_ep = total_recv + bs_rot_smem_ref[7, my_id]
+        else:
+            _n_sl_sc = metadata_ref.gm_id_to_group_id.shape[0]
+            _act_cnt_ep = total_recv + eff_bs_meta_ref[
+                _n_sl_sc * (3 * ep_size + 2) + ep_size + my_id
+            ]
 
         @pl.when(_act_cnt_ep < _safe_rows_ep)
         def _zero_unwritten_head_ep():
@@ -6588,6 +6598,15 @@ def gmm_v2_fused_rs(
         and not fp8_direct_write
         and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0) <= 0
     )
+    _has_cf_bs_sum_counts = bool(
+        block_scatter
+        and not use_in_kernel_bs_meta
+        and not expert_tp
+        and not fp8_direct_write
+        and not _use_inter32_cf
+        and flatten_bs_meta
+        and group_start_raw.shape[0] >= 2 + ep_size + size_group * ep_size
+    )
     if block_scatter:
         if use_in_kernel_bs_meta:
             secondary_idx_ref = jnp.zeros((1,), dtype=jnp.int32)
@@ -7350,6 +7369,7 @@ def gmm_v2_fused_rs(
                 bs_rotate_rs=(_rot_rs_val >= 2),
                 bs_inter32_min_kf=(_inter32_val if _use_inter32_cf else 0),
                 bs_cand_groups=size_group_phys,
+                bs_has_cf_sum_counts=_has_cf_bs_sum_counts,
                 **kernel_kwargs,
             )
 
@@ -7379,6 +7399,7 @@ def gmm_v2_fused_rs(
             kernel_main_fused_rs,
             w4a8_k_chain=_w4a8_kc_eff,
             has_fp4_lhs=has_fp4_lhs,
+            bs_has_cf_sum_counts=_has_cf_bs_sum_counts,
             **kernel_kwargs,
         ),
         out_shape=out_buf_init,
