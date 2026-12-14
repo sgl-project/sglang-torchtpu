@@ -56,3 +56,5 @@ if DECODE_DP:
     # Attention TP differs, so the request moves as a pool transfer.
     for _role in (PREFILL_CONFIG, DECODE_CONFIG):
         _role["runtime_env"]["SGLANG_RAIDEN_PIPELINE_TRANSFER"] = "1"
+        # Send each finished prefill chunk's pages while the next one computes.
+        _role["runtime_env"]["SGLANG_RAIDEN_PIPELINE_EARLY_PARTS"] = "1"
