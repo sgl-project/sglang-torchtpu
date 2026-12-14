@@ -504,8 +504,9 @@ class TestRingAttentionDispatch(unittest.TestCase):
         )
         from sglang_tpu.multimodal_gen.tpu_splash_attn import TpuSplashAttentionImpl
 
-        self.assertTrue(TpuSplashAttentionImpl.supports_ring())
-        self.assertFalse(SDPAImpl.supports_ring())
+        self.assertTrue(TpuSplashAttentionImpl.supports_ring_resume())
+        self.assertTrue(callable(getattr(TpuSplashAttentionImpl, "forward_ring", None)))
+        self.assertFalse(hasattr(SDPAImpl, "forward_ring"))
 
     def test_env_switch_disables_ring_kernel(self):
         from unittest.mock import patch
@@ -606,8 +607,10 @@ class TestRingAttentionDispatch(unittest.TestCase):
 
         import torch
 
+        from sglang.multimodal_gen.runtime.layers.attention import layer
         from sglang.multimodal_gen.runtime.layers.attention.layer import USPAttention
         from sglang.multimodal_gen.runtime.platforms import AttentionBackendEnum
+        from sglang_tpu.multimodal_gen import tpu_splash_attn
 
         layer_mod = "sglang.multimodal_gen.runtime.layers.attention.layer"
         obj = USPAttention.__new__(USPAttention)
@@ -623,45 +626,63 @@ class TestRingAttentionDispatch(unittest.TestCase):
         q = torch.randn(1, 8, 2, 8)
         calls = []
 
-        def run_with_ring_return(ring_ret):
+        def fake_allgather(qc, kc, vc, attn_impl, kv_real_len=None):
+            calls.append(("allgather", kv_real_len))
+            return torch.zeros_like(qc)
+
+        with (
+            patch(
+                f"{layer_mod}.get_forward_context",
+                return_value=SimpleNamespace(attn_metadata=None),
+            ),
+            patch(f"{layer_mod}.get_sequence_parallel_world_size", return_value=4),
+            patch(f"{layer_mod}.get_ulysses_parallel_world_size", return_value=1),
+            patch(f"{layer_mod}.get_ring_parallel_world_size", return_value=4),
+            patch(
+                f"{layer_mod}._usp_input_all_to_all_qkv",
+                side_effect=lambda qc, kc, vc: (qc, kc, vc),
+            ),
+            patch(
+                f"{layer_mod}._usp_output_all_to_all",
+                side_effect=lambda t, head_dim: t,
+            ),
+            patch.object(layer, "allgather_kv_ring_attn", fake_allgather),
+        ):
+            tpu_splash_attn.install()
+            wrapped = layer.allgather_kv_ring_attn
+            # Re-installing must not double-wrap.
+            tpu_splash_attn.install()
+            self.assertIs(layer.allgather_kv_ring_attn, wrapped)
+
             obj.attn_impl = SimpleNamespace(
-                supports_ring=lambda: True,
-                forward_ring=lambda qc, kc, vc: calls.append("ring") or ring_ret,
+                forward_ring=lambda qc, kc, vc: calls.append("ring")
+                or torch.ones_like(qc),
                 supports_ring_resume=lambda: True,
             )
-            with (
-                patch(
-                    f"{layer_mod}.get_forward_context",
-                    return_value=SimpleNamespace(attn_metadata=None),
-                ),
-                patch(f"{layer_mod}.get_sequence_parallel_world_size", return_value=4),
-                patch(f"{layer_mod}.get_ulysses_parallel_world_size", return_value=1),
-                patch(f"{layer_mod}.get_ring_parallel_world_size", return_value=4),
-                patch(
-                    f"{layer_mod}._usp_input_all_to_all_qkv",
-                    side_effect=lambda qc, kc, vc: (qc, kc, vc),
-                ),
-                patch(
-                    f"{layer_mod}._usp_output_all_to_all",
-                    side_effect=lambda t, head_dim: t,
-                ),
-                patch(
-                    f"{layer_mod}.allgather_kv_ring_attn",
-                    side_effect=lambda qc, kc, vc, attn_impl: (
-                        calls.append("allgather") or torch.zeros_like(qc)
-                    ),
-                ),
-            ):
-                return obj.forward(q, q, q)
+            out_fast = obj.forward(q, q, q)
+            self.assertEqual(calls, ["ring"])
+            self.assertTrue(torch.all(out_fast == 1))
 
-        out_fast = run_with_ring_return(torch.ones_like(q))
-        self.assertEqual(calls, ["ring"])
-        self.assertTrue(torch.all(out_fast == 1))
+            # Tail-padded shards pass kv_real_len and stay on all-gather.
+            calls.clear()
+            out_padded = obj._forward_allgather_ring_tail_pad(q, q, q, {"pad_start": 5})
+            self.assertEqual(calls, [("allgather", 5)])
+            self.assertTrue(torch.all(out_padded == 0))
 
-        calls.clear()
-        out_fallback = run_with_ring_return(None)
-        self.assertEqual(calls, ["ring", "allgather"])
-        self.assertTrue(torch.all(out_fallback == 0))
+            calls.clear()
+            obj.attn_impl = SimpleNamespace(
+                forward_ring=lambda qc, kc, vc: calls.append("ring") or None,
+                supports_ring_resume=lambda: True,
+            )
+            out_fallback = obj.forward(q, q, q)
+            self.assertEqual(calls, ["ring", ("allgather", None)])
+            self.assertTrue(torch.all(out_fallback == 0))
+
+            calls.clear()
+            obj.attn_impl = SimpleNamespace(supports_ring_resume=lambda: True)
+            out_plain = obj.forward(q, q, q)
+            self.assertEqual(calls, [("allgather", None)])
+            self.assertTrue(torch.all(out_plain == 0))
 
 
 if __name__ == "__main__":

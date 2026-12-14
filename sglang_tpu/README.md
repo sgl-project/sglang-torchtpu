@@ -316,6 +316,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
+  `tpu_splash_attn.py` (unmasked `USPAttention` ring calls routed to
+  `TpuSplashAttentionImpl.forward_ring` for the Pallas ring kernels, falling
+  back to K/V all-gather; off with `SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL=0`),
   `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the

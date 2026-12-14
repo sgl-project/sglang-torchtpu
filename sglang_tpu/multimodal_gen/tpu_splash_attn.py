@@ -2069,3 +2069,44 @@ class TpuSplashAttentionImpl(SDPAImpl):
             max_seqlen=max_seqlen,
             cu_seqlens_host=cu_seqlens_host,
         )
+
+
+def _wrap_allgather_kv_ring_attn(stock: Callable) -> Callable:
+    @functools.wraps(stock)
+    def allgather_kv_ring_attn(query, key, value, attn_impl, kv_real_len=None):
+        if kv_real_len is None:
+            forward_ring = getattr(attn_impl, "forward_ring", None)
+            if forward_ring is not None:
+                out = forward_ring(query, key, value)
+                if out is not None:
+                    return out
+        return stock(query, key, value, attn_impl=attn_impl, kv_real_len=kv_real_len)
+
+    allgather_kv_ring_attn.stock = stock
+    return allgather_kv_ring_attn
+
+
+def install() -> None:
+    """Route unmasked ``USPAttention`` ring calls through ``attn_impl.forward_ring``.
+
+    Runtime patch, tracked debt:
+    - Why: ``USPAttention.forward`` sends every non-causal ring call directly to
+      ``allgather_kv_ring_attn``; keeping dispatch in ``sglang_tpu`` lets
+      ``TpuSplashAttentionImpl.forward_ring`` run the Pallas ring kernels
+      without modifying shared ``attention_backend.py`` or ``layer.py``.
+    - How: :func:`install` wraps ``allgather_kv_ring_attn`` in
+      ``sglang.multimodal_gen.runtime.layers.attention.layer`` to call
+      ``attn_impl.forward_ring(query, key, value)`` when ``kv_real_len is None``,
+      falling back to the stock K/V all-gather ring when ``kv_real_len`` is set
+      (tail-padded shards), ``forward_ring`` is absent, or it returns ``None``.
+    - Upstream PR or issue: none.
+    - Remove when: ``AttentionImpl`` and ``USPAttention.forward`` expose a
+      ``supports_ring`` / ``forward_ring`` hook upstream.
+    """
+    from sglang.multimodal_gen.runtime.layers.attention import layer
+
+    if hasattr(layer.allgather_kv_ring_attn, "stock"):
+        return
+    layer.allgather_kv_ring_attn = _wrap_allgather_kv_ring_attn(
+        layer.allgather_kv_ring_attn
+    )
