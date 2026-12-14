@@ -1408,6 +1408,14 @@ class TpuEnvs:
     # IDX_MAXIMA engages only for programs of at most this many rows (verify
     # buckets); extend programs keep the default selection.
     SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # DSV4.1 candidate publication (the 1M source layer's top-2048 over block
+    # scores), programs of at most IDX_MAXIMA_MAX_ROWS rows: run the SparseCore
+    # top-k on the widest single-subcore slice (32768 blocks, p=1) outside any
+    # conditional, so XLA can overlap it with the next calls, instead of inside
+    # SCTOPK_SHORT_ROWS' lax.switch, which blocks the TensorCore (Perf Lab
+    # LF-0094). Rows past the slice take the partitioned call in a lax.cond.
+    # Same IDs and order; logs site=sctopk_publish_slice.
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE = EnvBool(False)
     # DSV4.1 dense index scorer (fp8_paged_mqa_logits; Perf Lab K-8 V-382), on
     # verify calls (block maxima) of at most 24 rows: 32768-key tiles, 6 K buffers,
     # issue depth 12 and block maxima folded in registers, with each fragment's

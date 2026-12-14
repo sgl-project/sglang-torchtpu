@@ -308,12 +308,14 @@ def _sparsecore_top_k(
     k: int,
     lengths: jax.Array,
     scheduling_group_id: int | None = None,
+    short_slice: bool = False,
 ) -> jax.Array:
     """V4's SparseCore top-k (`sglang_tpu/dsv4/sparsecore_topk.py`).
 
     Same set as ``jax.lax.top_k`` over the finite scores (ties at the k-th
     value by lowest index), unordered, ``-1`` suffix-padded; ``-inf`` and
-    columns ``>= lengths`` are never selected.
+    columns ``>= lengths`` are never selected. ``short_slice``: see
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE.
     """
     from sglang_tpu.dsv4.sparsecore_topk import LANES, sparsecore_topk
 
@@ -325,8 +327,42 @@ def _sparsecore_top_k(
         return jnp.where(values > -jnp.inf, ids, -1)
     # The SGLang ops run unpartitioned on each rank, so no shard_map is needed
     # where the source wraps this call for its SPMD model mesh.
+    if short_slice:
+        return sparsecore_topk(
+            scores,
+            k=k,
+            row_lengths=lengths,
+            scheduling_group_id=scheduling_group_id,
+            short_slice=True,
+        )
     return sparsecore_topk(
         scores, k=k, row_lengths=lengths, scheduling_group_id=scheduling_group_id
+    )
+
+
+def _publish_slice(rows: int) -> bool:
+    """SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE, read at trace time: decode / verify
+    programs only (at most IDX_MAXIMA_MAX_ROWS rows), where a batch with a row
+    past the slice pays one discarded slice call; extend keeps the switch."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE.get():
+        return False
+    max_rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+    used = 0 < rows <= max_rows
+    if not used:
+        _log_publish_slice_rows(rows, max_rows)
+    return used
+
+
+@functools.cache
+def _log_publish_slice_rows(rows: int, max_rows: int) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=sctopk_publish_slice used=False b=%d reason=rows>%d",
+        rows,
+        max_rows,
     )
 
 
@@ -413,6 +449,7 @@ def _publish_candidate_blocks(
             cand_k,
             jnp.minimum(block_lengths, blocks),
             scheduling_group_id,
+            short_slice=_publish_slice(rows),
         ).astype(jnp.int32)
     else:
         values, ids = jax.lax.top_k(block_scores, cand_k)

@@ -810,6 +810,7 @@ def _pick_partition(b: int, n: int, k: int) -> int:
         "scheduling_group_id",
         "stage2_scheduling_group_id",
         "return_scores",
+        "short_slice",
     ),
 )
 def sparsecore_topk(
@@ -822,6 +823,7 @@ def sparsecore_topk(
     stage2_scheduling_group_id: int | None = None,
     return_scores: bool = False,
     branch_max_len: jax.Array | None = None,  # i32 scalar
+    short_slice: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:  # i32[b, k] or (i32[b, k], i32[b, k])
     """Exact top-k indices per row, unsorted, -1 suffix-padded.
 
@@ -834,6 +836,10 @@ def sparsecore_topk(
     short-row width branch. A caller that selects a slice of a larger batch's
     rows passes the larger batch's longest row, so every row runs the same
     branch (same width, same tie-breaking) as in the unsliced call.
+
+    ``short_slice`` (with the short-row branches, no row groups): the widest
+    branch's call runs unconditionally instead of the width switch, see
+    `_short_slice_outside_cond`.
     """
     del stage2_scheduling_group_id
     if scores.ndim != 2:
@@ -852,11 +858,14 @@ def sparsecore_topk(
         row_lengths = row_lengths.astype(jnp.int32)
 
     p = _pick_partition(b, n, k)
+    short_rows = _short_rows_fast_path()
+    if short_slice and not (p > 1 and short_rows):
+        _log_short_slice(b, n, k, p, "p=1" if p == 1 else "short rows off")
 
     # A pool sized for long contexts pads every row to n, but rows whose valid
     # prefix fits one slice (all short sequences) need no multi-subcore
     # partition: pick at run time.
-    if p > 1 and _short_rows_fast_path():
+    if p > 1 and short_rows:
         widths = [
             w
             for w in range(SHORT_ROW_BUCKET, MAX_SLICE_WORDS + 1, SHORT_ROW_BUCKET)
@@ -890,12 +899,28 @@ def sparsecore_topk(
             if branch_max_len is None
             else jnp.asarray(branch_max_len, jnp.int32)
         )
-        branch = jnp.sum(jnp.asarray(widths, jnp.int32) < max_len)
         long_cap = _row_groups_cap(b)
         p_long = _pick_partition(long_cap, n, k) if long_cap else 0
         off = _row_groups_off_reason(
             b, long_cap, branch_max_len, row_lengths, n, p_long
         )
+        if short_slice:
+            _log_short_slice(b, n, k, p, "row groups" if not off else "")
+        if off and short_slice:
+            if off != "flag off":
+                _log_row_groups(b, n, k, long_cap, p_long, off)
+            return _short_slice_outside_cond(
+                scores,
+                k,
+                row_lengths,
+                max_len,
+                width=widths[-1],
+                long=_long,
+                write_empty=write_empty_rows,
+                return_scores=return_scores,
+                scheduling_group_id=scheduling_group_id,
+            )
+        branch = jnp.sum(jnp.asarray(widths, jnp.int32) < max_len)
         if off:
             if off != "flag off":
                 _log_row_groups(b, n, k, long_cap, p_long, off)
@@ -976,6 +1001,56 @@ def sparsecore_topk(
         return_scores=return_scores,
         scheduling_group_id=scheduling_group_id,
     )
+
+
+def _short_slice_outside_cond(
+    scores, k, row_lengths, max_len, *, width, long, **kwargs
+):
+    """The width switch's result with its widest short branch issued outside any
+    conditional: a lax.switch runs synchronously on the TensorCore, a bare
+    SparseCore call can overlap independent TensorCore work (Perf Lab LF-0094).
+
+    The p=1 kernel walks each row only up to its length, so rows that fit
+    ``width`` get the IDs and order of whichever narrower branch the switch takes.
+    A batch with a row past ``width`` takes ``long`` (the partitioned call) in a
+    lax.cond and the short result is discarded."""
+    short = _sc_topk_direct(
+        scores[:, :width], k, jnp.minimum(row_lengths, width), p=1, **kwargs
+    )
+    is_long = max_len > width
+    # The skip branch builds zeros from static shapes: a branch that read
+    # ``short`` would make the cond wait for the SparseCore call.
+    shapes = jax.tree.map(lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype), short)
+    skipped = jax.lax.cond(
+        is_long,
+        long,
+        lambda _: jax.tree.map(lambda s: jnp.zeros(s.shape, s.dtype), shapes),
+        None,
+    )
+    return jax.tree.map(lambda l, s: jnp.where(is_long, l, s), skipped, short)
+
+
+_LOGGED_SHORT_SLICE = set()
+
+
+def _log_short_slice(b: int, n: int, k: int, p: int, reason: str) -> None:
+    """SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE engagement, once per traced shape."""
+    key = (b, n, k, p, reason)
+    if key not in _LOGGED_SHORT_SLICE:
+        _LOGGED_SHORT_SLICE.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_publish_slice used=%s b=%d n=%d k=%d width=%d"
+            " p_long=%d%s",
+            not reason,
+            b,
+            n,
+            k,
+            min(n, MAX_SLICE_WORDS),
+            p,
+            f" reason={reason}" if reason else "",
+        )
 
 
 def _row_groups_cap(b: int) -> int:
