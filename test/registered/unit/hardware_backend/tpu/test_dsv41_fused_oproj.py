@@ -428,6 +428,40 @@ def test_extend_tile_352_with_row_mask_compiles_and_is_bitwise(total):
     np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
 
 
+@pytest.mark.parametrize("total", [2176, 4096])
+@pytest.mark.parametrize("masked", [False, True])
+def test_tile_384_output_windows_in_y_compile_and_are_bitwise(total, masked):
+    """TPU7x: 384-row extend tiles with the wo_b output windows in y's dead
+    columns (SGLANG_TPU_DSV41_OPROJ_TILE_384) fit the unchanged 64 MiB claim
+    and return the same bits as the 352-row tiling with its own output buffer,
+    masked rows zero."""
+    jax = _jax_tpu7x()
+    import jax.numpy as jnp
+    import numpy as np
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kernels import dsv41_output_projection as kernel
+
+    keys = jax.random.split(jax.random.key(2), 5)
+    x = (jax.random.normal(keys[0], (total, H, HD), jnp.float32) * 0.5).astype(
+        jnp.bfloat16
+    )
+    wa = (jax.random.normal(keys[1], (D, G * R)) * 8).astype(jnp.float8_e4m3fn)
+    sa = jax.random.uniform(keys[2], (G * R,), minval=1e-4, maxval=1e-3)
+    wb = (jax.random.normal(keys[3], (G * R, N)) * 8).astype(jnp.float8_e4m3fn)
+    sb = jax.random.uniform(keys[4], (N,), minval=1e-4, maxval=1e-3)
+    valid = (jnp.arange(total) % 7 != 3).astype(jnp.int32)
+    args = (x, wa, sa, wb, sb) + ((valid,) if masked else ())
+    outs = []
+    with tpu_envs.SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352.override(True):
+        for on in (False, True):
+            with tpu_envs.SGLANG_TPU_DSV41_OPROJ_TILE_384.override(on):
+                assert kernel._tile_384(total) is on
+                fn = jax.jit(lambda *a: oproj.fused_any_tokens(*a))
+                outs.append(np.asarray(fn(*args)))
+    assert np.isfinite(outs[0].astype(np.float32)).all()
+    if masked:
+        assert not outs[1][np.asarray(valid) == 0].view(np.uint16).any()
     np.testing.assert_array_equal(outs[0].view(np.uint8), outs[1].view(np.uint8))
 
 

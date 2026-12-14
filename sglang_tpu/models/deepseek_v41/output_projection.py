@@ -125,6 +125,24 @@ def _decode_vmem_headroom(*, count: int, tokens: int, rest: int) -> bool:
     return True
 
 
+def _log_tile_384(rows: int, used: bool, tiles: int, tile: int) -> None:
+    """Once per traced row count with SGLANG_TPU_DSV41_OPROJ_TILE_384 set: whether
+    the 384-row tiling (output windows in y) engaged, and its tiles."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    key = ("oproj_tile_384", rows)
+    if not tpu_envs.SGLANG_TPU_DSV41_OPROJ_TILE_384.get() or key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=oproj_tile_384 used=%s rows=%d tiles=%d tile=%d",
+        used,
+        rows,
+        tiles,
+        tile,
+    )
+
+
 def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
     """``fused_output_projection`` for any token count: the vendored kernel's own
     tiling (``token_tiles`` + ``_call``) without its token-range exclusion.
@@ -152,6 +170,9 @@ def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
         if valid.shape != (total,):
             raise ValueError(f"row validity {valid.shape} != ({total},)")
         valid = valid.astype("int32").reshape(total, 1)
+    ob_in_y = k._tile_384(total)
+    count, tokens, rest = k.token_tiles(total, tile_384=ob_in_y)
+    _log_tile_384(total, ob_in_y, count + int(rest > 0), tokens or rest)
     headroom = _decode_vmem_headroom(count=count, tokens=tokens, rest=rest)
     out = None
     if count:
@@ -167,6 +188,7 @@ def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
             start=None,
             headroom=headroom,
             valid=valid,
+            ob_in_y=ob_in_y,
         )
     if rest:
         start = count * tokens
@@ -182,6 +204,7 @@ def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
             start=start,
             headroom=headroom,
             valid=valid,
+            ob_in_y=ob_in_y,
         )
     return out[:total] if out.shape[0] != total else out
 
