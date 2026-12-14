@@ -384,24 +384,43 @@ def _publish_candidate_blocks(
     unordered,
     *,
     block_scores=None,
+    block_maxima=None,
     scheduling_group_id=None,
 ):
-    """Match vLLM candidate_blocks.py: per-query block maxima and newest block."""
+    """Candidate blocks: per-query block maxima plus the newest block.
+
+    ``block_maxima`` (instead of ``block_scores``): the scorer's raw block maxima;
+    the visibility mask is applied here, as cheaply as the chosen top-k allows."""
+    if block_scores is not None and block_maxima is not None:
+        raise ValueError("block_scores and block_maxima are mutually exclusive")
     rows, width = scores.shape
     lengths = jnp.clip(lengths, 0, width)
-    if block_scores is None:
-        block_scores = publication.candidate_block_scores(
-            scores, lengths, block_size=block_size
-        )
-    blocks = block_scores.shape[1]
+    if block_maxima is not None:
+        blocks = block_maxima.shape[1]
+    else:
+        if block_scores is None:
+            block_scores = publication.candidate_block_scores(
+                scores, lengths, block_size=block_size
+            )
+        blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
-    if (
+    sparse_core = (
         unordered
         and blocks >= 2048
         and blocks % 16 == 0
         and 0 < cand_k <= 4096
         and cand_k % 16 == 0
-    ):
+    )
+    if block_maxima is not None:
+        # The SparseCore top-k excludes columns >= its row lengths from
+        # histogramming and selection (it still DMAs them).
+        mask = (
+            publication.newest_block_forced
+            if sparse_core
+            else publication.visible_block_scores
+        )
+        block_scores = mask(block_maxima, lengths, block_size=block_size)
+    if sparse_core:
         block_lengths = (lengths + block_size - 1) // block_size
         published = _sparsecore_top_k(
             block_scores,
@@ -1038,8 +1057,14 @@ def _select_fp8_indexer_jax(
                 candidates.shape[1],
                 block_size,
                 unordered,
-                block_scores=publication.visible_block_scores(
-                    maxima, row_lengths, block_size=block_size
+                **(
+                    {"block_maxima": maxima}
+                    if tpu_envs.SGLANG_TPU_DSV41_PUBLISH_MASK_IN_CONSUMER.get()
+                    else {
+                        "block_scores": publication.visible_block_scores(
+                            maxima, row_lengths, block_size=block_size
+                        )
+                    }
                 ),
                 scheduling_group_id=group,
             )

@@ -1335,6 +1335,12 @@ class TpuEnvs:
     # tile's score reads at its longest row on the verify tiles (bitwise); this
     # also clamps the prefill publishing tiles.
     SGLANG_TPU_DSV41_PUBLISH_CLAMP_PREFILL = EnvBool(False)
+    # Indexer candidate publication on the SparseCore top-k path: pass the block
+    # maxima with only the newest visible block forced to +inf, instead of a
+    # full-width visibility mask; the kernel excludes columns at or past each row's
+    # block length from histogramming and selection (bitwise). The lax.top_k
+    # fallback keeps the full mask.
+    SGLANG_TPU_DSV41_PUBLISH_MASK_IN_CONSUMER = EnvBool(False)
     # Decode indexer: compact selected ids inside select_fp8_indexer_jax, skipping
     # the sort where block top-k already returns ascending -1-padded ids (bitwise).
     SGLANG_TPU_DSV41_IDX_BLOCK_COMPACT = EnvBool(False)

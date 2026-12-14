@@ -218,6 +218,19 @@ def visible_block_scores(
     return jnp.where(blocks == live - 1, jnp.inf, visible)
 
 
+def newest_block_forced(
+    maxima: jax.Array, lengths: jax.Array, *, block_size: int
+) -> jax.Array:
+    """`visible_block_scores` for a consumer that excludes blocks at or past each
+    row's length from selection: only the newest visible block is forced to win
+    (a row with no visible block is left as is); later blocks keep whatever they hold."""
+    rows, blocks = maxima.shape
+    lengths = jnp.clip(lengths, 0, blocks * block_size)
+    live = pl.cdiv(lengths, block_size)
+    newest = jnp.where(live > 0, live - 1, blocks)  # out of range: dropped
+    return maxima.at[jnp.arange(rows), newest].set(jnp.inf, mode="drop")
+
+
 _LOGGED_BLOCK_MAX = set()
 
 
