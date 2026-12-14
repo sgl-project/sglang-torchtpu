@@ -152,7 +152,6 @@ def fused_any_tokens(x, wa, sa, wb, sb, valid=None):
         if valid.shape != (total,):
             raise ValueError(f"row validity {valid.shape} != ({total},)")
         valid = valid.astype("int32").reshape(total, 1)
-    count, tokens, rest = k.token_tiles(total)
     headroom = _decode_vmem_headroom(count=count, tokens=tokens, rest=rest)
     out = None
     if count:
@@ -230,6 +229,16 @@ def row_mask_in_kernel_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL.get())
 
 
+def pair_row_mask_enabled() -> bool:
+    """SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK (with OPROJ_ROW_MASK_IN_KERNEL): the
+    chip-pair op also takes the in-kernel row mask (its masked variant)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return row_mask_in_kernel_enabled() and bool(
+        tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK.get()
+    )
+
+
 def register_masked_op() -> Callable:
     """The fused op with a [T] int32 row-validity input; build before tracing."""
     global _MASKED_OP
@@ -269,6 +278,7 @@ PAIR_AXIS = "d"
 PAIR_ROW_STEP = 16
 PAIR_MAX_ROWS = 64
 _PAIR_OP: Optional[Callable] = None
+_PAIR_MASKED_OP: Optional[Callable] = None
 
 
 def pair_enabled() -> bool:
@@ -322,7 +332,9 @@ def pair_ids_table(groups) -> tuple[tuple[int, int], ...]:
     return tuple(table[rank] for rank in range(len(table)))
 
 
-def project_pair_local(x, wa, sa, wb, sb, ids, inkernel_pad=False, wb_chunks=1):
+def project_pair_local(
+    x, wa, sa, wb, sb, ids, valid=None, inkernel_pad=False, wb_chunks=1
+):
     """One rank's projection inside ``shard_map`` over ``PAIR_AXIS``: the pair
     kernel for rows ``pair_rows`` accepts (padded, then sliced back), else the
     fused kernel. Every rank runs the same row count (attention DP pads to the
@@ -340,21 +352,28 @@ def project_pair_local(x, wa, sa, wb, sb, ids, inkernel_pad=False, wb_chunks=1):
         used = rows is not None and rows <= WB_CHUNKS_MAX_ROWS
         _log_wb_chunks(tokens, wb_chunks, used)
     if rows is None:
-        return fused_any_tokens(x, wa, sa, wb, sb)
+        if valid is None:
+            return fused_any_tokens(x, wa, sa, wb, sb)
+        return fused_any_tokens(x, wa, sa, wb, sb, valid)
+    # SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL: the pair kernel's epilogue stores
+    # +0 for rows with valid == 0; padding rows past ``tokens`` read 0.
+    mask_kw = {}
+    if valid is not None:
+        mask_kw["valid"] = jnp.pad(valid.astype(jnp.int32), (0, rows - tokens))
     # SGLANG_TPU_DSV41_OPROJ_PAIR_WB_CHUNKS: chunked wo_b waits up to 48 rows.
     chunk_kw = (
         {"wb_chunks": wb_chunks} if wb_chunks > 1 and rows <= WB_CHUNKS_MAX_ROWS else {}
     )
-    if rows != tokens and inkernel_pad:
+    if inkernel_pad_applies(tokens, rows, inkernel_pad):
         # SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD: the kernel copies the real
         # rows and zeroes its padding rows in VMEM (no XLA pad op; bitwise).
         out = kp.fused_output_projection_pair(
-            x, wa, sa, wb, sb, ids, rows=rows, **chunk_kw
+            x, wa, sa, wb, sb, ids, rows=rows, **chunk_kw, **mask_kw
         )
         return out[:tokens]
     if rows != tokens:
         x = jnp.pad(x, ((0, rows - tokens), (0, 0), (0, 0)))
-    out = kp.fused_output_projection_pair(x, wa, sa, wb, sb, ids, **chunk_kw)
+    out = kp.fused_output_projection_pair(x, wa, sa, wb, sb, ids, **chunk_kw, **mask_kw)
     return out[:tokens] if rows != tokens else out
 
 
@@ -393,13 +412,21 @@ def pair_wb_chunks() -> int:
     return chunks
 
 
+def inkernel_pad_applies(tokens: int, rows: Optional[int], enabled: bool) -> bool:
+    """project_pair_local's gate for SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD: the
+    pair kernel runs (``rows`` from pair_rows) at a padded row count."""
+    return bool(enabled) and rows is not None and rows != tokens
+
+
 def pair_inkernel_pad_enabled() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return bool(tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_INKERNEL_PAD.get())
 
 
-def make_pair_projection(mesh, inkernel_pad: bool = False, wb_chunks: int = 1):
+def make_pair_projection(
+    mesh, inkernel_pad: bool = False, wb_chunks: int = 1, masked: bool = False
+):
     """The SPMD projection over ``mesh`` (axis ``PAIR_AXIS``): x [W*T, 64, 512],
     wa [W*4096, 8192], sa [W*8192], wb [W*8192, 5120], sb [W*5120], ids [W*2]
     (``pair_ids_table`` rows), all sharded on axis 0 -> [W*T, 5120].
@@ -415,30 +442,34 @@ def make_pair_projection(mesh, inkernel_pad: bool = False, wb_chunks: int = 1):
         P(PAIR_AXIS),
     )
 
-    specs = (rows3, rows2, rows1, rows2, rows1, rows1)
+    # masked: one more input, valid [W*T] i32 (OPROJ_ROW_MASK_IN_KERNEL).
+    specs = (rows3, rows2, rows1, rows2, rows1, rows1) + ((rows1,) if masked else ())
+    local = functools.partial(
+        project_pair_local,
+        inkernel_pad=inkernel_pad,
+        **({"wb_chunks": wb_chunks} if wb_chunks > 1 else {}),
+    )
 
-    def project(x, wa, sa, wb, sb, ids):
+    def project(*args):
         return jax.shard_map(
-            functools.partial(
-                project_pair_local,
-                inkernel_pad=inkernel_pad,
-                **({"wb_chunks": wb_chunks} if wb_chunks > 1 else {}),
-            ),
-            mesh=mesh,
-            in_specs=specs,
-            out_specs=rows2,
-            check_vma=False,
-        )(x, wa, sa, wb, sb, ids)
+            local, mesh=mesh, in_specs=specs, out_specs=rows2, check_vma=False
+        )(*args)
 
     return project, specs, rows2
 
 
 def register_pair_op(world: int, groups) -> Callable:
-    """Build the SPMD torch op once at load, on every rank (it builds the mesh)."""
-    global _PAIR_OP
-    if _PAIR_OP is not None:
-        return _PAIR_OP
+    """Build the SPMD torch op once at load, on every rank (it builds the mesh);
+    with OPROJ_PAIR_ROW_MASK also its masked variant."""
+    global _PAIR_OP, _PAIR_MASKED_OP
+    if _PAIR_OP is None:
+        _PAIR_OP = _build_pair_op(world, groups, masked=False)
+    if _PAIR_MASKED_OP is None and pair_row_mask_enabled():
+        _PAIR_MASKED_OP = _build_pair_op(world, groups, masked=True)
+    return _PAIR_OP
 
+
+def _build_pair_op(world: int, groups, *, masked: bool) -> Callable:
     import jax
     from torch_tpu._internal.pallas import get_pallas_mesh
 
@@ -458,30 +489,39 @@ def register_pair_op(world: int, groups) -> Callable:
     )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
     inkernel_pad = pair_inkernel_pad_enabled()
     wb_chunks = pair_wb_chunks()
-    project, in_specs, out_spec = make_pair_projection(mesh, inkernel_pad, wb_chunks)
+    project, in_specs, out_spec = make_pair_projection(
+        mesh, inkernel_pad, wb_chunks, masked=masked
+    )
+    names = ("x", "wa", "sa", "wb", "sb", "ids") + (("valid",) if masked else ())
+    if masked:
 
-    def _op(x, wa, sa, wb, sb, ids):
-        return project(x, wa, sa, wb, sb, ids)
+        def _op(x, wa, sa, wb, sb, ids, valid):
+            return project(x, wa, sa, wb, sb, ids, valid)
 
-    _op.__annotations__ = {
-        **{name: jax.Array for name in ("x", "wa", "sa", "wb", "sb", "ids")},
-        "return": jax.Array,
-    }
+    else:
+
+        def _op(x, wa, sa, wb, sb, ids):
+            return project(x, wa, sa, wb, sb, ids)
+
+    _op.__annotations__ = {**{name: jax.Array for name in names}, "return": jax.Array}
     op = cpu_export_jax_op(
         f"sglang_tpu_pallas::dsv41_fused_oproj_pair_w{world}"
         + ("_inpad" if inkernel_pad else "")
-        + (f"_wbc{wb_chunks}" if wb_chunks > 1 else ""),
+        + (f"_wbc{wb_chunks}" if wb_chunks > 1 else "")
+        + ("_masked" if masked else ""),
         _op,
         mesh=mesh,
         input_partition_specs=in_specs,
         output_partition_specs=(out_spec,),
     )
 
-    def _fake(x, wa, sa, wb, sb, ids):
-        del wa, sa, sb, ids
+    def _fake(x, wa, sa, wb, sb, ids, *valid):
+        del wa, sa, sb, ids, valid
         return x.new_empty((x.shape[0], wb.shape[1]))
 
     op.register_fake(_fake)
+    if masked:
+        return op
     logger.info(
         "SGLANG_TPU_DSV41_OPROJ_CHIP_SPLIT: output projection split over chip "
         "pairs %s for forwards of <= %d rows per rank (wo_b chunks %d at <= %d)",
@@ -490,7 +530,6 @@ def register_pair_op(world: int, groups) -> Callable:
         wb_chunks,
         WB_CHUNKS_MAX_ROWS,
     )
-    _PAIR_OP = op
     return op
 
 
@@ -499,6 +538,13 @@ def register_pair_op_cached() -> Callable:
     if _PAIR_OP is None:
         raise RuntimeError("the paired output projection op was not built")
     return _PAIR_OP
+
+
+def register_pair_masked_op_cached() -> Callable:
+    """The masked pair op (OPROJ_PAIR_ROW_MASK), built at load."""
+    if _PAIR_MASKED_OP is None:
+        raise RuntimeError("the masked paired output projection op was not built")
+    return _PAIR_MASKED_OP
 
 
 def pair_split_reason(parallel, world: int) -> Optional[str]:
@@ -973,6 +1019,15 @@ def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
     if ids is not None:
         _log_pair_engagement(int(tokens), rows is not None, rows or 0)
     if rows is not None:
+        if o.valid is not None and pair_row_mask_enabled():
+            # The pair kernel's epilogue stores +0 for the padded rows (each
+            # core sends its validity with its rows): same bits as the masked_fill.
+            _log_once(
+                ("oproj_pair_row_mask_in_kernel", int(tokens)),
+                "[dsv41] site=oproj_pair_row_mask_in_kernel used=True rows=%d",
+                int(tokens),
+            )
+            return register_pair_masked_op_cached()(*args, ids, o.valid.to(torch.int32))
         out = register_pair_op_cached()(*args, ids)
     elif o.valid is not None and row_mask_in_kernel_enabled():
         # The kernel's epilogue stores +0 for the padded rows: the same bits as

@@ -1614,7 +1614,13 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_FUSED_OPROJ = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: the fused kernel's epilogue stores zeros
     # for the padded rows (a row-validity input) instead of a masked_fill pass over
+    # the [T, 5120] projection result (bitwise). The chip-pair op does the
+    # same: each core sends its row validity with its rows to the chip-mate.
     SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL = EnvBool(False)
+    # With OPROJ_ROW_MASK_IN_KERNEL and OPROJ_CHIP_SPLIT: the chip-pair op takes the
+    # row mask in its epilogue too (each core sends its rows' validity); off, the
+    # pair op's output is masked after it.
+    SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: inputs of at least TWO_TILE_MIN rows (extends)
     # are cut into tiles of up to 352 rows instead of 320, the largest QUANT_ROWS
     # multiple that fits v7's 64 MiB VMEM, so a T1024 / T2048 chunk reads the

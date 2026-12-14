@@ -666,6 +666,90 @@ def _pair_kernel(
     sa,  # HBM [1, 8192] f32
     wb,  # HBM [8192, 5120] fp8
     sb,  # HBM [5120] f32
+    *refs,
+    wb_chunks=1,
+    masked=False,
+):
+    # masked (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL on the pair path): one
+    # more HBM input, valid [T, 1] i32 for this core's rows, before out; and
+    # vv [2T, 1] i32 + its local / receive DMA semaphores after the scratch. Each
+    # core sends its validity to the same rows of the mate's vv (as its x rows),
+    # and the wo_b epilogue stores +0 for rows with valid == 0.
+    valid = None
+    if masked:
+        valid, *refs = refs
+    (
+        out,
+        xb,
+        wab,
+        qa,
+        ia,
+        y,
+        ya,
+        qb,
+        xs,
+        wbb,
+        sa_vmem,
+        sbv,
+        ob,
+        xsem,
+        wsem,
+        bsem,
+        osem,
+        ssem,
+        xrecv,
+        yrecv,
+        orecv,
+        send,
+        *mask_refs,
+    ) = refs
+    vv = vsem = vrecv = None
+    if masked:
+        vv, vsem, vrecv = mask_refs
+    _pair_body(
+        ids,
+        x,
+        wa,
+        sa,
+        wb,
+        sb,
+        out,
+        xb,
+        wab,
+        qa,
+        ia,
+        y,
+        ya,
+        qb,
+        xs,
+        wbb,
+        sa_vmem,
+        sbv,
+        ob,
+        xsem,
+        wsem,
+        bsem,
+        osem,
+        ssem,
+        xrecv,
+        yrecv,
+        orecv,
+        send,
+        valid,
+        vv,
+        vsem,
+        vrecv,
+        wb_chunks=wb_chunks,
+    )
+
+
+def _pair_body(
+    ids,
+    x,
+    wa,
+    sa,
+    wb,
+    sb,
     out,  # HBM [T, 5120] bf16
     # VMEM scratch. Rows are both cores' (2T, whole QUANT_ROWS tiles), half
     # h's at rows h * T, in the same place on both cores.
@@ -690,6 +774,10 @@ def _pair_kernel(
     yrecv,  # DMA: the mate's wo_a columns
     orecv,  # DMA: the mate's wo_b columns of this core's rows
     send,  # DMA: every copy to the mate
+    valid,  # HBM [T, 1] i32 or None (masked kernels only)
+    vv,  # VMEM [2T, 1] i32: both cores' validity, half h's at rows h * T
+    vsem,  # DMA: the local validity copy
+    vrecv,  # DMA: the mate's validity
     *,
     wb_chunks=1,
 ):
@@ -768,6 +856,12 @@ def _pair_kernel(
 
     sa_copy = pltpu.make_async_copy(sa, sa_vmem, ssem.at[0])
     sb_copy = pltpu.make_async_copy(sb, sbv, ssem.at[1])
+    v_copy = v_send = None
+    if valid is not None:
+        v_copy = pltpu.make_async_copy(valid, vv.at[pl.ds(mine, tokens)], vsem)
+        v_send = pltpu.make_async_remote_copy(
+            valid, vv.at[pl.ds(mine, tokens)], send, vrecv, **peer
+        )
 
     def quantize_a(j, slot, rows=None):
         # _tile's quantize_a.
@@ -838,7 +932,11 @@ def _pair_kernel(
         for j in range(1, group_depth):
             wa_copy(j, j).start(priority=WEIGHT_PRIORITY)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
+        if v_copy is not None:
+            v_copy.start()
         pl.semaphore_wait(barrier, 1)
+        if v_send is not None:
+            v_send.start()
         for j in range(groups):
             x_send(j).start()
         wait_rows(0)
@@ -889,6 +987,11 @@ def _pair_kernel(
             r = pl.ds(m * QUANT_ROWS, QUANT_ROWS)
             block = (block_pairs * mx + p) * MXU_TILE
             scale = sbv[_aligned(col0 + i * window + block, MXU_TILE)][None, :]
+            val = ((z * xs[r]) * scale).astype(out.dtype)
+            if vv is not None:
+                # Padded rows store +0, as a masked_fill of the output does.
+                val = jnp.where(vv[r] != 0, val, jnp.zeros_like(val))
+            ob[i, r, pl.ds(block, MXU_TILE)] = val
 
         rhs_ready = None
         if wb_chunks > 1:
@@ -928,6 +1031,9 @@ def _pair_kernel(
         if wb_chunks == 1:
             wb_copy(0).wait()
         sb_copy.wait()
+        if v_copy is not None:
+            v_copy.wait()
+            v_send.wait_recv()
         for r in range(0, rows_p, QUANT_ROWS):
             rows = pl.ds(r, QUANT_ROWS)
             scale = xs[rows]
@@ -953,6 +1059,8 @@ def _pair_kernel(
             y_send(j).wait_send()
         for i in range(windows):
             out_send(i).wait_send()
+        if v_send is not None:
+            v_send.wait_send()
 
 
 @functools.partial(jax.jit, static_argnames=("rows", "wb_chunks"))

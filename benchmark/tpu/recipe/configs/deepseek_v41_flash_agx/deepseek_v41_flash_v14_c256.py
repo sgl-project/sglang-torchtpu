@@ -178,3 +178,6 @@ V14_DRAFT_FP8_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
 }
 CONFIG["runtime_env"].update(V14_DRAFT_FP8_ENV)
+
+# The chip-pair o-proj op takes the in-kernel row mask too.
+CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK"] = "1"

@@ -511,3 +511,109 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+
+_MASKED_MESH_SCRIPT = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    import jax, jax.numpy as jnp, numpy as np
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.kernels import dsv41_output_projection_pair as kp
+    from sglang_tpu.models.deepseek_v41 import output_projection as oproj
+
+    W, N = 8, 128
+    groups = ((1, 0), (2, 3), (4, 5), (7, 6))
+    table = oproj.pair_ids_table(groups)
+    calls = []
+    CUR_T = [0]
+
+    def row_fn(x):
+        return jnp.tile(x.reshape(x.shape[0], -1)[:, :8], (1, N // 8))
+
+    def fake_fused(x, wa, sa, wb, sb, valid=None):
+        calls.append(("fused", x.shape[0], valid is not None))
+        out = row_fn(x)
+        return out if valid is None else jnp.where(valid[:, None] != 0, out, 0)
+
+    def fake_pair(x, wa, sa, wb, sb, ids, valid=None):
+        calls.append(("pair", x.shape[0], valid is not None))
+        assert valid is not None and valid.shape == (x.shape[0],), valid
+        # Rows past the forward's real rows are padding: their validity is 0.
+        bad = jnp.any(valid[CUR_T[0]:] != 0)
+        out = jnp.where(valid[:, None] != 0, row_fn(x), 0)
+        return out + jnp.where(bad, 1000, 0).astype(out.dtype)
+
+    oproj.fused_any_tokens = fake_fused
+    kp.fused_output_projection_pair = fake_pair
+    mesh = Mesh(np.array(jax.devices()[:W]), (oproj.PAIR_AXIS,))
+    project, in_specs, out_spec = oproj.make_pair_projection(mesh, masked=True)
+    assert len(in_specs) == 7
+    project = jax.jit(project)
+    ids = jnp.asarray(table, jnp.int32).reshape(-1)
+    put = lambda a, spec: jax.device_put(a, NamedSharding(mesh, spec))
+    rng = np.random.default_rng(1)
+    for t in (6, 16, 48, 96):
+        calls.clear()
+        CUR_T[0] = t
+        x = jnp.asarray(rng.integers(1, 9, (W * t, 4, 8)), jnp.bfloat16)
+        valid = jnp.asarray(rng.integers(0, 2, (W * t,)), jnp.int32)
+        args = (
+            put(x, in_specs[0]),
+            put(jnp.zeros((W * 2, 4)), in_specs[1]),
+            put(jnp.zeros((W * 4,)), in_specs[2]),
+            put(jnp.zeros((W * 2, 4)), in_specs[3]),
+            put(jnp.zeros((W * 4,)), in_specs[4]),
+            put(ids, in_specs[5]),
+            put(valid, in_specs[6]),
+        )
+        out = np.asarray(project(*args).astype(jnp.float32))
+        ref = np.asarray(
+            jnp.where(valid[:, None] != 0, row_fn(x), 0).astype(jnp.float32)
+        )
+        np.testing.assert_array_equal(out, ref)
+        rows = oproj.pair_rows(t)
+        expect = ("pair", rows, True) if rows is not None else ("fused", t, True)
+        assert calls == [expect], (t, calls)
+    print("OK")
+    """
+)
+
+
+def test_pair_row_mask_needs_its_own_switch(monkeypatch):
+    """The masked pair op is built and taken only with OPROJ_PAIR_ROW_MASK on top
+    of OPROJ_ROW_MASK_IN_KERNEL; the row mask alone keeps the unmasked pair op."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import output_projection as oproj
+
+    built = []
+    monkeypatch.setattr(
+        oproj, "_build_pair_op", lambda w, g, *, masked: built.append(masked) or masked
+    )
+    for row_mask, pair_mask, want in (
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
+    ):
+        monkeypatch.setattr(oproj, "_PAIR_OP", None)
+        monkeypatch.setattr(oproj, "_PAIR_MASKED_OP", None)
+        built.clear()
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL.override(row_mask),
+            tpu_envs.SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK.override(pair_mask),
+        ):
+            assert oproj.pair_row_mask_enabled() is want
+            oproj.register_pair_op(2, None)
+        assert built == ([False, True] if want else [False]), (row_mask, pair_mask)
+
+
+def test_masked_spmd_op_passes_row_validity():
+    """OPROJ_ROW_MASK_IN_KERNEL on the pair path: the masked SPMD op hands each
+    core's validity to the pair kernel (zero for the padding rows) and to the
+    fused fallback; the result equals the masked_fill of the unmasked output."""
+    pytest.importorskip("jax")
+    result = subprocess.run(
+        [sys.executable, "-c", _MASKED_MESH_SCRIPT], capture_output=True, text=True
+    )
+    assert result.returncode == 0 and "OK" in result.stdout, result.stderr[-4000:]

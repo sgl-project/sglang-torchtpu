@@ -18,6 +18,7 @@ STACKS = {
     "v14_c128": (
         "fp8e_c128",
         {
+            "SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK": "1",
             "SGLANG_TPU_PDI_LIVE_HIGH": "24",
             "SGLANG_TPU_PDI_LIVE_LOW": "14",
             "SGLANG_TPU_DSV41_SWA_PUBLISH_PLAN": "1",
@@ -94,6 +95,7 @@ STACKS = {
     "v14_c64": (
         "fp8e_c64",
         {
+            "SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK": "1",
             "SGLANG_TPU_DSV41_QB_ROPE_PAIR_MAX_ROWS": "80",
             "SGLANG_TPU_DSV41_DRAFT_QB_ROPE_WIDE_ROWS": "1",
             "SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL": "1",
@@ -156,6 +158,7 @@ STACKS = {
 STACKS["v14_c256"] = (
     "fp8e_c256",
     {
+        "SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK": "1",
         "SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS": "1",
         "SGLANG_TPU_DSV41_B24_FUSED_PATHS": "1",
         "SGLANG_TPU_DSV41_SWA_PACK_144": "1",
