@@ -26,11 +26,18 @@ Runtime patch, tracked debt:
   prompt-length shape. Each row's projection and placement are unchanged.
   ``SGLANG_TPU_OPT_H3_SHARD_EMBEDDING`` keeps the stock per-shard ``_embed``
   for deployments that compile their prompt lengths at startup.
+- (5) XLA TPU bottom-up instruction fusion folds SwiGLU (``slice + silu * mul``)
+  into ``fc2``'s LHS prologue, dropping ``fc2`` throughput (~22%). Wrapping
+  ``MiniMaxH3MLP.forward`` to chunk ``fc1.weight`` in-graph into separate
+  ``gate``/``up`` projections and fence ``silu(gate) * up`` with
+  ``optimization_barrier`` lets XLA fuse SwiGLU into ``up``'s output epilogue
+  with zero standalone ``kLoop`` HBM round-trip.
 - Upstream PR or issue: https://github.com/sgl-project/sglang/pull/54700
   (``minimax_h3_padded_seq_len``, the padding function the install wraps).
 - Remove when: the H3 packed builder takes a platform-provided alignment, the
-  refiner pads to a bucket, the embedding takes shard-independent shapes, and
-  the attention break point is skipped where BCG cannot run.
+  refiner pads to a bucket, the embedding takes shard-independent shapes,
+  the attention break point is skipped where BCG cannot run, and XLA TPU
+  prefers SwiGLU epilogue fusion over ``fc2`` LHS prologue fusion.
 """
 
 from __future__ import annotations
@@ -105,6 +112,50 @@ def _padded_to_tpu_alignment(padded_seq_len):
     return padded
 
 
+def _swiglu_epilogue_forward(forward):
+    """Split compiled MiniMaxH3MLP fc1 and fence SwiGLU before fc2.
+
+    - In-graph ``fc1.weight.chunk(2, dim=0)`` emits separate gate/up dots.
+    - ``optimization_barrier`` blocks fc2 LHS prologue fusion so XLA fuses
+      ``silu(gate) * up`` into the ``up`` dot's output epilogue.
+    - Unwraps merged/disabled LoRA wrappers; delegates to stock ``forward``
+      for eager, non-TPU, quantized, active unmerged LoRA, or hooked ``fc1``.
+    """
+    from sglang.multimodal_gen.runtime.layers.linear import (
+        MergedColumnParallelLinear,
+        UnquantizedLinearMethod,
+    )
+
+    @functools.wraps(forward)
+    def mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
+        fc1 = self.fc1
+        if (
+            type(fc1) is not MergedColumnParallelLinear
+            and type(fc1).__name__ == "MergedColumnParallelLinearWithLoRA"
+            and (fc1.disable_lora or (fc1.merged and not fc1.has_lora_output_offset))
+            and not fc1._forward_pre_hooks
+        ):
+            fc1 = fc1.base_layer
+        if (
+            x.device.type == "tpu"
+            and torch.compiler.is_compiling()
+            and type(fc1) is MergedColumnParallelLinear
+            and type(fc1.quant_method) is UnquantizedLinearMethod
+            and not fc1._forward_pre_hooks
+        ):
+            w_gate, w_up = fc1.weight.chunk(2, dim=0)
+            gate = torch.nn.functional.linear(x, w_gate)
+            up = torch.nn.functional.linear(x, w_up)
+            hidden = torch.nn.functional.silu(gate) * up
+            hidden = torch.tpu.ops.optimization_barrier([hidden])[0]
+            out, _ = self.fc2(hidden)
+            return out
+        return forward(self, x)
+
+    mlp_forward.__wrapped_by_sglang_tpu__ = True
+    return mlp_forward
+
+
 def _is_dit_block(name: str, module: object) -> bool:
     from sglang.multimodal_gen.configs.models.fsdp import is_block
 
@@ -142,3 +193,5 @@ def install() -> None:
         model._embed, "__wrapped_by_sglang_tpu__", False
     ):
         model._embed = _embed_full_rows(model._embed)
+    if not getattr(dit.MiniMaxH3MLP.forward, "__wrapped_by_sglang_tpu__", False):
+        dit.MiniMaxH3MLP.forward = _swiglu_epilogue_forward(dit.MiniMaxH3MLP.forward)

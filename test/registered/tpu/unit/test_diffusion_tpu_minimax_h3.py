@@ -83,6 +83,7 @@ def _installed():
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
+            (dit.MiniMaxH3MLP, "forward"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
@@ -652,6 +653,145 @@ def _image_branch(text_len, latent_h, latent_w, blocks):
         "text_token_tags": torch.ones(text_len, dtype=torch.long),
     }
     return denoising._image_branch_inputs(embedding, blocks, latent_h, latent_w)
+
+
+class TestSwiGLUEpiloguePatch(CustomTestCase):
+    def test_install_wraps_mlp_forward_idempotently(self):
+        stock = dit.MiniMaxH3MLP.__dict__["forward"]
+        with _installed():
+            wrapped = dit.MiniMaxH3MLP.__dict__["forward"]
+            self.assertIsNot(wrapped, stock)
+            self.assertTrue(getattr(wrapped, "__wrapped_by_sglang_tpu__", False))
+        self.assertIs(dit.MiniMaxH3MLP.__dict__["forward"], stock)
+
+    def test_compiled_mlp_splits_fc1_and_emits_optimization_barrier(self):
+        import torch_tpu  # noqa: F401
+        from torch._dynamo.backends.registry import lookup_backend
+
+        _init_parallel_state()
+        TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())
+        torch.manual_seed(0)
+        mlp = dit.MiniMaxH3MLP(_tiny_arch(), quant_config=None, prefix="test.mlp").to(
+            "tpu"
+        )
+        for p in mlp.parameters():
+            p.data.normal_(0.0, 0.05)
+        x = torch.randn(256, 256, dtype=torch.bfloat16, device="tpu")
+
+        targets = []
+        tpu_backend = lookup_backend("tpu")
+
+        def recording_backend(gm, example_inputs):
+            targets.extend(str(node.target) for node in gm.graph.nodes)
+            return tpu_backend(gm, example_inputs)
+
+        with _installed(), torch.no_grad():
+            eager_out = mlp(x)
+            compiled = torch.compile(
+                mlp, backend=recording_backend, dynamic=False, fullgraph=True
+            )
+            compiled_out = compiled(x)
+
+        torch.testing.assert_close(
+            compiled_out.cpu(), eager_out.cpu(), rtol=1.6e-2, atol=1e-2
+        )
+        linear_nodes = [t for t in targets if "linear" in t]
+        self.assertGreaterEqual(len(linear_nodes), 3, targets)
+        self.assertTrue(any("optimization_barrier" in t for t in targets), targets)
+
+    def test_non_unquantized_and_hooked_fc1_fall_back_to_stock_forward(self):
+        import torch_tpu  # noqa: F401
+        from torch._dynamo.backends.registry import lookup_backend
+
+        from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+
+        class _QuantMethodStub(UnquantizedLinearMethod):
+            pass
+
+        _init_parallel_state()
+        TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())
+        torch.manual_seed(0)
+        x = torch.randn(256, 256, dtype=torch.bfloat16, device="tpu")
+
+        for mode in ("quant_method", "pre_hook"):
+            mlp = dit.MiniMaxH3MLP(
+                _tiny_arch(), quant_config=None, prefix="test.mlp"
+            ).to("tpu")
+            for p in mlp.parameters():
+                p.data.normal_(0.0, 0.05)
+            if mode == "quant_method":
+                mlp.fc1.quant_method = _QuantMethodStub()
+            else:
+                mlp.fc1.register_forward_pre_hook(lambda mod, args: args)
+
+            targets = []
+            tpu_backend = lookup_backend("tpu")
+
+            def recording_backend(gm, example_inputs):
+                targets.extend(str(node.target) for node in gm.graph.nodes)
+                return tpu_backend(gm, example_inputs)
+
+            with _installed(), torch.no_grad():
+                eager_out = mlp(x)
+                compiled = torch.compile(
+                    mlp, backend=recording_backend, dynamic=False, fullgraph=True
+                )
+                compiled_out = compiled(x)
+
+            torch.testing.assert_close(
+                compiled_out.cpu(), eager_out.cpu(), rtol=1.6e-2, atol=1e-2
+            )
+            linear_nodes = [t for t in targets if "linear" in t]
+            self.assertEqual(len(linear_nodes), 2, (mode, targets))
+            self.assertFalse(
+                any("optimization_barrier" in t for t in targets), (mode, targets)
+            )
+
+    def test_merged_lora_fc1_unwraps_and_uses_split_path(self):
+        import torch_tpu  # noqa: F401
+        from torch._dynamo.backends.registry import lookup_backend
+
+        from sglang.multimodal_gen.runtime.layers.lora.linear import (
+            MergedColumnParallelLinearWithLoRA,
+        )
+
+        _init_parallel_state()
+        TpuOOTPlatform.set_device(TpuOOTPlatform.get_local_torch_device())
+        torch.manual_seed(0)
+        mlp = dit.MiniMaxH3MLP(_tiny_arch(), quant_config=None, prefix="test.mlp").to(
+            "tpu"
+        )
+        for p in mlp.parameters():
+            p.data.normal_(0.0, 0.05)
+        wrapper = object.__new__(MergedColumnParallelLinearWithLoRA)
+        torch.nn.Module.__init__(wrapper)
+        wrapper.base_layer = mlp.fc1
+        wrapper.merged = True
+        wrapper.disable_lora = False
+        wrapper.has_lora_output_offset = False
+        mlp.fc1 = wrapper
+        x = torch.randn(256, 256, dtype=torch.bfloat16, device="tpu")
+
+        targets = []
+        tpu_backend = lookup_backend("tpu")
+
+        def recording_backend(gm, example_inputs):
+            targets.extend(str(node.target) for node in gm.graph.nodes)
+            return tpu_backend(gm, example_inputs)
+
+        with _installed(), torch.no_grad():
+            eager_out = mlp(x)
+            compiled = torch.compile(
+                mlp, backend=recording_backend, dynamic=False, fullgraph=True
+            )
+            compiled_out = compiled(x)
+
+        torch.testing.assert_close(
+            compiled_out.cpu(), eager_out.cpu(), rtol=1.6e-2, atol=1e-2
+        )
+        linear_nodes = [t for t in targets if "linear" in t]
+        self.assertGreaterEqual(len(linear_nodes), 3, targets)
+        self.assertTrue(any("optimization_barrier" in t for t in targets), targets)
 
 
 class TestMiniMaxH3FullLoopPlatform(CustomTestCase):
