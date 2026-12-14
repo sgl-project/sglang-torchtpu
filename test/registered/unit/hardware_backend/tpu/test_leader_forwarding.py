@@ -13,8 +13,10 @@ from unittest.mock import Mock, patch
 
 import anyio
 
+from sglang.srt.runtime_context import get_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu import leader_forwarding
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
@@ -308,11 +310,8 @@ class TestLeaderForwarding(unittest.TestCase):
                             forward("stop")
 
                     with (
-                        patch.object(
-                            engine,
-                            "get_device",
-                            return_value=SimpleNamespace(device=device),
-                        ),
+                        get_context().override_server_args(device=device),
+                        patch.object(engine, "current_platform", TpuSRTPlatform()),
                         patch.object(
                             engine,
                             "get_serving",

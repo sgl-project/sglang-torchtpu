@@ -38,7 +38,6 @@ from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
 from sglang.srt.platforms import current_platform
 from sglang.srt.ray.scheduler_actor import SchedulerActor
 from sglang.srt.runtime_context import (
-    get_device,
     get_parallel,
 )
 from sglang.srt.server_args import PortArgs, ServerArgs, compute_world_size
@@ -47,19 +46,12 @@ logger = logging.getLogger(__name__)
 
 
 def _accelerator_resource_name() -> str:
-    """Ray resource name for the server's accelerator.
+    """Ray resource that holds one of the platform's accelerators.
 
-    Ray auto-detects NVIDIA GPUs as the built-in ``GPU`` resource, but a TPU
-    cluster advertises ``TPU`` instead (and reports 0 GPU). The placement group
-    and scheduler actors must request the resource that actually exists on the
-    nodes -- otherwise the bundles are never schedulable and the Engine hangs
-    forever at ``pg.ready()``.
-
-    The device is resolved config, so it comes from the ``device`` bag: the
-    driver lays the actors out after ``_launch_subprocesses`` published.
+    The placement group and scheduler actors must request the resource that
+    actually exists on the nodes -- otherwise the bundles are never
+    schedulable and the Engine hangs forever at ``pg.ready()``.
     """
-    if get_device().device == "tpu":
-        return "TPU"
     return current_platform.get_ray_device_key()
 
 
@@ -67,8 +59,8 @@ def _accelerator_actor_options(count: int = 1) -> dict:
     """Ray ``.options()`` kwargs reserving ``count`` accelerators per actor.
 
     Ray only special-cases ``num_gpus`` (which also drives CUDA_VISIBLE_DEVICES);
-    there is no ``num_tpus`` -- TPUs are a custom resource, so they go through the
-    generic ``resources`` dict. This keeps one scheduler actor pinned per chip
+    any other accelerator is a custom resource, so it goes through the generic
+    ``resources`` dict. This keeps one scheduler actor pinned per device
     without touching the GPU machinery.
     """
     key = _accelerator_resource_name()
@@ -79,23 +71,12 @@ def _accelerator_actor_options(count: int = 1) -> dict:
 
 def _actor_options(server_args: ServerArgs) -> dict:
     """Ray ``.options()`` kwargs shared by every scheduler actor: CPU +
-    accelerator resource reservation (GPU or TPU) and, on TPU, the env injected
-    via ``runtime_env``.
-
-    Composes the device-agnostic resource reservation with the TPU-only
-    ``runtime_env`` injection (empty for GPU) so both actor launch sites build
-    identical options from one place. The TPU env vars are read from the
-    launcher-computed fields on ``server_args`` (see ``tpu_actor_runtime_env``).
-    The ``hardware_backend.tpu`` import is lazy and gated on ``device == "tpu"``
-    so the GPU Ray path never imports the TPU package (keeps GPU launch immune to
-    heavy/optional TPU imports; byte-identical GPU options either way).
+    accelerator resource reservation, plus the platform's own options (e.g.
+    the ``runtime_env`` its workers need), so both actor launch sites build
+    identical options from one place.
     """
     options = {"num_cpus": 0}
     options.update(_accelerator_actor_options())
-    if get_device().device == "tpu":
-        from sglang_tpu.ray_utils import tpu_actor_runtime_env
-
-        options.update(tpu_actor_runtime_env(server_args))
     options.update(current_platform.get_ray_actor_options(server_args))
     return options
 
@@ -326,117 +307,11 @@ class RayEngine(Engine):
             Tuple of (RaySchedulerInitResult, None).
             scheduler_procs is None since Ray uses actors instead of mp.Process.
         """
-        # nnodes can still move below (TPU auto-detect). The actors get the replaced
-        # record, the driver's bag does not, so read this local from here on.
-        nnodes = get_parallel().nnodes
-
-        # TPU + Ray: honor the configured nnodes, discovering the pre-ordered host
-        # list from the live cluster. nnodes=0 opts into auto-detecting the count.
-        # The computed TPU env is stashed on server_args (tpu_worker_hostnames /
-        # torch_tpu_slicebuilder_addresses / torch_tpu_topology) and injected into
-        # every scheduler actor via runtime_env -- the only channel Ray propagates,
-        # since it does NOT forward the driver's os.environ. runtime_env also carries
-        # a curated allowlist of the driver's launcher-set config env that the actor
-        # would otherwise lose (see ray_utils._forwarded_driver_env).
-        if get_device().use_ray and get_device().device == "tpu":
-            # Lazy TPU import: keeps the GPU Ray path from importing the TPU
-            # package (see _actor_options).
-            from sglang_tpu.ray_utils import (
-                _forwarded_driver_env,
-                detect_tpu_nnodes,
-                discover_tpu_worker_hostnames,
-                redact_env_for_log,
-            )
-
-            if not ray.is_initialized():
-                ray.init(address="auto", ignore_reinit_error=True)
-
-            # Log (once, here on the driver -- not per actor) the launcher-set config
-            # env we forward to every scheduler actor via runtime_env, since Ray
-            # would otherwise drop it (actors inherit only the raylet env). Values
-            # included so the full LIBTPU_INIT_ARGS / flags are visible in one line.
-            forwarded_env = _forwarded_driver_env()
-            if forwarded_env:
-                logger.info(
-                    "Ray TPU: forwarding %d driver env var(s) to scheduler actors "
-                    "via runtime_env: %s",
-                    len(forwarded_env),
-                    redact_env_for_log(forwarded_env),
-                )
-
-            # Detect nnodes if not specified. This is needed for TPU multihost.
-            if nnodes == 0:
-                detected = detect_tpu_nnodes()
-                nnodes = max(detected, 1)
-                logger.info(
-                    "Ray discovery: nnodes=0 (auto); detected %d TPU node(s), "
-                    "using nnodes=%d",
-                    detected,
-                    nnodes,
-                )
-                server_args = server_args.replace_resolved(
-                    "ray.tpu_nnodes_autodetect", nnodes=nnodes
-                )
-                # Run the (tp_size * pp_size) % nnodes check that
-                # check_server_args deferred for nnodes=0. A non-divisor
-                # under-provisions the placement group and the launch hangs
-                # forever -- fail loud instead.
-                ranks = get_parallel().tp_size * get_parallel().pp_size
-                if ranks % nnodes != 0:
-                    raise ValueError(
-                        f"Auto-detected {nnodes} TPU node(s), but "
-                        f"tp_size * pp_size = {ranks} is not "
-                        f"divisible by {nnodes}. The placement group would be "
-                        "under-provisioned and the launch would hang. Pass "
-                        "--nnodes explicitly to match your TPU slice topology."
-                    )
-
-            # Single vs multi host stay separate (not merged) because the
-            # slicebuilder is built differently. Single-host: nnodes==1 forces a
-            # STRICT_PACK 1-bundle placement group, so all tp actors -- and the
-            # co-located Engine (enforced by _find_engine_bundle) -- live on ONE
-            # node; the endpoints are random free localhost ports picked ONCE on
-            # the driver and injected so every same-node actor agrees on the port
-            # list (Ray doesn't auto-propagate the driver's os.environ, and "localhost"
-            # resolves to each actor's own loopback -- valid precisely because
-            # they share the node). Multi-host: endpoints are deterministic
-            # (host:base_port+i), so the driver only stashes the physically-
-            # ordered host list and each actor rebuilds them itself.
-            if nnodes <= 1:
-                from sglang_tpu.patches import (
-                    compute_single_host_tpu_env,
-                )
-
-                single_host_env = compute_single_host_tpu_env(
-                    get_parallel().tp_size * get_parallel().pp_size
-                )
-                server_args = server_args.replace_resolved(
-                    "ray.tpu_single_host_env",
-                    # Force TPU_WORKER_HOSTNAMES="" into every actor. On a
-                    # multi-host GKE slice each pod inherits the slice-wide
-                    # value from `ray start`; without overriding it, the actor's
-                    # worker environment preparation would see
-                    # len(hosts) > 1, take the multihost branch, discard the
-                    # injected single-host slicebuilder, and hang at rendezvous.
-                    tpu_worker_hostnames="",
-                    torch_tpu_slicebuilder_addresses=single_host_env[
-                        "TORCH_TPU_SLICEBUILDER_ADDRESSES"
-                    ],
-                    torch_tpu_topology=single_host_env.get("TORCH_TPU_TOPOLOGY"),
-                )
-            else:
-                tpu_worker_hostnames = discover_tpu_worker_hostnames(nnodes)
-                if tpu_worker_hostnames:
-                    # Multihost: stash the physically-ordered (TPU_WORKER_ID) host
-                    # list. Actors rebuild the slicebuilder deterministically from it
-                    # (see _prepare_tpu_env), so the port list is identical everywhere.
-                    server_args = server_args.replace_resolved(
-                        "ray.tpu_worker_hostnames",
-                        tpu_worker_hostnames=tpu_worker_hostnames,
-                    )
-
+        # The platform may resolve nnodes on the live cluster (0 asks for
+        # auto-detection) and replace the record the actors get. The driver's
+        # bag keeps the published value, so read this local from here on.
         server_args, nnodes = current_platform.prepare_ray_launch(
-            server_args, nnodes=nnodes
+            server_args, nnodes=get_parallel().nnodes
         )
 
         pg = placement_group or ray.util.get_current_placement_group()
@@ -466,28 +341,13 @@ class RayEngine(Engine):
         is_custom_pg = placement_group is not None
         world_size = _compute_world_size()
 
-        if get_device().use_ray and get_device().device == "tpu" and nnodes > 1:
-            # TPU multihost: the slicebuilder endpoint list and MASTER_ADDR are
-            # ordered by physical TPU_WORKER_ID, so rank r must land on the host
-            # whose TPU_WORKER_ID == r // devices_per_host. Ray bundle indices are
-            # NOT guaranteed to follow TPU_WORKER_ID order (they only coincide for
-            # nnodes==2 with the head on worker 0), so probe each bundle's physical
-            # worker id and order bundle_for_node by it. Also verifies rank0
-            # (worker 0) is co-located with the Engine; anything inconsistent
-            # raises here instead of hanging later at PJRT bind / rendezvous.
-            from sglang_tpu.ray_utils import (
-                order_tpu_bundles_by_worker_id,
-            )
-
-            bundle_for_node, rank0_node_ip = order_tpu_bundles_by_worker_id(pg, nnodes)
-        elif (
-            bundle_order := current_platform.get_ray_bundle_order(pg, nnodes)
-        ) is not None:
+        bundle_order = current_platform.get_ray_bundle_order(pg, nnodes)
+        if bundle_order is not None:
             bundle_for_node, rank0_node_ip = bundle_order
         else:
-            # GPU (or single host): rank placement is independent of any physical
-            # slice order, so co-locate rank0 with the Engine and keep numeric
-            # bundle order for the remaining nodes.
+            # Rank placement is independent of any physical node order, so
+            # co-locate rank0 with the Engine and keep numeric bundle order for
+            # the remaining nodes.
             engine_bundle, engine_ip = _find_engine_bundle(pg, nnodes)
             bundle_for_node = [engine_bundle] + [
                 i for i in range(nnodes) if i != engine_bundle
@@ -624,8 +484,9 @@ class RayEngine(Engine):
         *,
         nnodes: int,
     ) -> RaySchedulerInitResult:
-        """Launch DP schedulers; ``nnodes`` comes from the caller (TPU auto-detect
-        decides it after publish, so the parallel leaf may still say 0)."""
+        """Launch DP schedulers; ``nnodes`` comes from the caller (the platform's
+        ``prepare_ray_launch`` may resolve it after publish, so the parallel leaf
+        may still say 0)."""
         from sglang.srt.ray.data_parallel_controller import (
             RayDataParallelController,
         )
