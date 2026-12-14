@@ -171,7 +171,14 @@ EXPERT_TABLES = ("w1", "w2", "s1", "s2")
 DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
                    mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
                    mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0,
-                   mk_stage_par=0, mk_trow_in=0)  # fmt: skip
+                   mk_stage_par=0, mk_trow_in=0, mk_replicas=0, mk_rep_probe=0)  # fmt: skip
+# mk_replicas (Perf Lab K-25 pack v20 mk_replicas / mk_rep_plan, OPT-82 V-455): replicated expert slots over the 4 EP
+# ranks, R = slots / 4 per rank. EP rank h's R flexible experts of each layer (local slots listed per layer in REP_FLEX)
+# also sit on EP rank h + 1, in its replica slots N_LOCAL + k (REPLICA_TABLES: the primaries' forms, [L * R, ...]).
+REP_SLOTS = (0, 16, 32)
+REPLICA_TABLES = ("rw1", "rw2", "rs1", "rs2")
+# [L * CHIPS * R] i32 SMEM: EP rank h's k-th flexible local slot of call layer l at (l * CHIPS + h) * R + k.
+REP_FLEX = "rflex"
 SHARED_SLOT = 2  # ring slot whose A / B parts hold the shared w13 / w2 at the MoE start (mk_shared_after_dedup)
 DEDUP_BIG = 4096.0  # mk_dedup_vec: "no pick" position (every real position is < 8 * 3 * 6 + 6)
 WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) takes the next layer's wo_b at the MoE AR
@@ -524,6 +531,75 @@ def dedup_vectors(local, ok, wsel, own_v, rc):
     return w, meta
 
 
+def replica_plan(ids, live, chip, r, flex):
+    """mk_replicas: one layer's replica plan on vectors (the pack's replica_plan, K-25 v20), then each pick's slot on
+    this EP rank. ids [tp, TOPK] i32 the router's global expert ids; live [tp, TOPK] bool the pick's row routes; chip
+    this rank's EP rank (traced i32); r flexible experts per EP rank; flex(h, k) EP rank h's k-th flexible local slot
+    (an i32 scalar, h static or traced), whose copy is EP rank h + 1's slot N_LOCAL + k.
+      hit [1, 384]: experts any live pick names; own[h] / mov[h]: hit experts / hit flexible experts of EP rank h;
+      two sweeps h = 0..3 of move[h] = min(max(own[h] + move[h-1] - own[h+1] + move[h+1], 0) >> 1, mov[h]) (h - 1
+      already updated in the sweep: A-1233's K3 plan); rank h's first move[h] hit flexible experts in k order are
+      computed by h + 1.
+    Returns local [tp, TOPK] i32: the primary slot (0..95, unless moved out), a replica slot N_LOCAL + k (EP rank
+    h - 1's flexible expert k, moved in) or -1. Integer-valued f32 counts (< 384): exact."""
+    f32, i32 = jnp.float32, jnp.int32
+    tp = ids.shape[0]
+    k6 = jax.lax.broadcasted_iota(i32, (tp, TOPK), 1)
+    idf = jnp.where(live, ids, -1).astype(f32)
+    lane_e = jax.lax.broadcasted_iota(i32, (tp, EXPERTS), 1).astype(f32)
+    hitm = jnp.zeros((tp, EXPERTS), f32)
+    for k in range(TOPK):
+        idk = jnp.sum(jnp.where(k6 == k, idf, 0.0), axis=1, keepdims=True)  # [tp, 1]: pick k's expert or -1
+        hitm = jnp.maximum(hitm, jnp.where(lane_e == idk, 1.0, 0.0))
+    hit = jnp.max(hitm, axis=0, keepdims=True)  # [1, 384]
+    lane1 = jax.lax.broadcasted_iota(i32, (1, EXPERTS), 1)
+    flexm = jnp.zeros((1, EXPERTS), jnp.bool_)
+    for h in range(CHIPS):
+        for k in range(r):
+            flexm = flexm | (lane1 == h * N_LOCAL + flex(h, k))
+
+    def lsum(mask):
+        return jnp.sum(jnp.where(mask, hit, 0.0), axis=1, keepdims=True)  # [1, 1]
+
+    in_rank = [(lane1 >= h * N_LOCAL) & (lane1 < (h + 1) * N_LOCAL) for h in range(CHIPS)]
+    own = [lsum(in_rank[h]) for h in range(CHIPS)]
+    mov = [lsum(in_rank[h] & flexm) for h in range(CHIPS)]
+    move = [jnp.zeros((1, 1), f32)] * CHIPS
+    for _ in range(2):
+        for h in range(CHIPS):
+            nxt, prv = (h + 1) % CHIPS, (h - 1) % CHIPS
+            gap = own[h] + move[prv] - (own[nxt] - move[nxt])
+            half = jnp.floor(jnp.where(gap > 0.0, gap, 0.0) * 0.5)
+            move[h] = jnp.where(half < mov[h], half, mov[h])
+    prev = jax.lax.rem(chip + (CHIPS - 1), CHIPS)
+
+    def of(vals, h_t):  # vals[h_t] for a traced EP rank (scalar 0 / 1 weights, no vector select on a scalar mask)
+        return sum((jnp.where(h_t == h, 1.0, 0.0) * vals[h] for h in range(CHIPS)), jnp.zeros((1, 1), f32))
+
+    q_me, q_pv = of(move, chip), of(move, prev)
+    base_me, base_pv = chip * N_LOCAL, prev * N_LOCAL
+    fl_me, fl_pv = [flex(chip, k) for k in range(r)], [flex(prev, k) for k in range(r)]
+    out_bits, in_bits = [], []
+    b_me = b_pv = jnp.zeros((1, 1), f32)
+    for k in range(r):  # in k order: the first move[h] hit flexible experts move
+        h_me, h_pv = lsum(lane1 == base_me + fl_me[k]), lsum(lane1 == base_pv + fl_pv[k])
+        out_bits.append(jnp.where(b_me < q_me, h_me, 0.0))
+        in_bits.append(jnp.where(b_pv < q_pv, h_pv, 0.0))
+        b_me, b_pv = b_me + h_me, b_pv + h_pv
+    loc_me, loc_pv = ids - base_me, ids - base_pv
+    gone = jnp.zeros((tp, TOPK), f32)
+    came = jnp.zeros((tp, TOPK), f32)
+    slot_in = jnp.zeros((tp, TOPK), f32)
+    for k in range(r):
+        gone = gone + jnp.where(loc_me == fl_me[k], out_bits[k], 0.0)
+        is_k = loc_pv == fl_pv[k]
+        came = came + jnp.where(is_k, in_bits[k], 0.0)
+        slot_in = slot_in + jnp.where(is_k, float(N_LOCAL + k), 0.0)
+    local = jnp.where((loc_me >= 0) & (loc_me < N_LOCAL) & (gone < 0.5), loc_me, -1)
+    local = jnp.where(came > 0.5, slot_in.astype(i32), local)
+    return jnp.where(live, local, -1)
+
+
 _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: name -> (shape fn of dims, dtype)
     "qlr": (lambda d: (d["g"], Q_RANK), jnp.bfloat16),
     "q3": (lambda d: (d["g"] * HEADS_LOCAL, HEAD_DIM), jnp.float32),
@@ -533,19 +609,23 @@ _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: na
 }
 
 
-def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y", exit_engram=False):
+def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y", exit_engram=False,
+           reps=False):  # fmt: skip
     """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM). The exit layer's
-    weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``; exit_engram adds ENGRAM_INS (VMEM)."""
+    weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``; exit_engram adds ENGRAM_INS (VMEM); reps
+    (mk_replicas) the replica tables (HBM) and REP_FLEX (SMEM) last."""
     first = {"pending_y": ["y_in"], "residual": ["qlr_in", "kv_in"], "attention": ["q_in", "kv_in"]}[enter]
     exit_pre = exit_mode == "index_pre"
     ins = first + ["res_in", "gin", "cos_sin", "inv_rope", "words", "mscale", "rbias", "slab"]
     ins += [f"{name}{li}" for li in range(n_layers) for name in _BIG]
     exit_big = [f"{name}{n_layers}" for name in EXIT_BIG] if exit_pre else []
     ins += exit_big + list(EXPERT_TABLES) + (list(ENGRAM_INS) if exit_engram else [])
+    ins += [*REPLICA_TABLES, REP_FLEX] if reps else []
     outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps] + (["capture"] if n_capture else [])
     outs += ["qlr_out", "kvx_out"] if exit_pre else []
     hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES, *exit_big}
     hbm |= {f"{name}{li}" for li in range(n_layers) for name in _BIG}
+    hbm |= set(REPLICA_TABLES) if reps else set()
     return ins, outs, hbm
 
 
@@ -670,9 +750,25 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     trow = int(cfg.get("mk_trow_in", 0) or 0)
     if trow not in (0, 1):
         raise ValueError(f"mk_trow_in {trow}: 0 or 1")
+    # mk_replicas (REP_SLOTS; K-25 v20 OPT-82 V-455): per layer replica_plan picks, for every hit flexible expert, the
+    # copy that computes it, then the dedup, the expert loop and the combine run unchanged on local slots 0..N_LOCAL+R-1
+    # (dedup lanes 128); a replica slot's slab is DMA'd from the replica tables. A moved expert's term lands in another
+    # rank's f32 sum and bf16 partial (pack), so y differs from 0 at the combine's bf16 rounding. mk_rep_probe 1: the
+    # plan is computed and every pick kept on its primary copy (a runtime select never taken): bit-identical to 0.
+    reps = int(cfg.get("mk_replicas", 0) or 0)
+    if reps not in REP_SLOTS:
+        raise ValueError(f"mk_replicas {reps}: one of {REP_SLOTS}")
+    rep_r = reps // CHIPS
+    rep_probe = int(cfg.get("mk_rep_probe", 0) or 0)
+    if rep_probe not in (0, 1):
+        raise ValueError(f"mk_rep_probe {rep_probe}: 0 or 1")
+    if reps and not dedup_vec:
+        raise ValueError("mk_replicas needs mk_dedup_vec 1 (the vector dedup takes slots N_LOCAL.. on its 128 lanes)")
+    if bool(reps) != bool(d.get("reps")):
+        raise ValueError("mk_replicas: dims() must carry reps (build_call sets it) for its operands")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
-    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")))
+    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")), bool(reps))
     names = ins + outs + [n for n, _ in _scratch(d)]
     enter_residual = enter == "residual"
     enter_attention = enter == "attention"  # layer 0's K-9 and qb ran outside: q and kv are inputs
@@ -1614,6 +1710,17 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             local = R["ik_v"][...] - chip * N_LOCAL
             rowi = jax.lax.broadcasted_iota(i32, (tp, TOPK), 0)
             ok = (local >= 0) & (local < N_LOCAL) & (rowi < jnp.minimum(sc("live", 0), t))  # padding rows route nothing
+            if reps:  # each pick's slot on this EP rank, replica slots N_LOCAL.. included
+                live_k = rowi < jnp.minimum(sc("live", 0), t)
+                planned = replica_plan(R["ik_v"][...], live_k, chip, rep_r,
+                                       lambda h, k: R[REP_FLEX][(lx * CHIPS + h) * rep_r + k])  # fmt: skip
+                if rep_probe:  # a runtime select that never takes the plan (live >= 0): the primary slots, as 0
+                    local = jnp.where((local >= 0) & (local < N_LOCAL), local, -1)
+                    take = jnp.where(sc("live", 0) < 0, 1, 0)
+                    local = local + take * (planned - local)
+                else:
+                    local = planned
+                ok = (local >= 0) & (local < N_LOCAL + rep_r) & live_k
             own, blk_end = R["own"], R["blk_end"]
             if not dedup_vec:
                 R["ids_v"][...] = jnp.full((tp, LANE), -1, i32)
@@ -1645,27 +1752,46 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             ring_half, w2_rows, s1_rows, s2_rows = (rd[k] for k in ("ring_half", "w2_rows", "s1_rows", "s2_rows"))
             lid_of = (lambda j: R["dv_meta_s"][0, j]) if dedup_vec else (lambda j: lid[j])
 
-            def copies(j, slot):
-                e = lid_of(j) + ebase
+            def copies(j, slot, src="pri"):
+                """Slab j's DMAs into ring slot `slot`. mk_replicas: src "rep" reads replica slot j (lid >= N_LOCAL)
+                from the replica tables (start_copies picks); "pri" clamps the expert to the primary tables, the form
+                every wait uses (same destination slot, bytes and semaphores either way)."""
+                if not reps:
+                    e, tw1, tw2, ts1, ts2 = lid_of(j) + ebase, w1u, w2u, s1h, s2h
+                elif src == "rep":  # the call's replica tables, layer lx's R slots at rows lx * R ..
+                    e = lid_of(j) - N_LOCAL + lx * rep_r
+                    tw1, tw2, ts1, ts2 = u32v(R["rw1"]), u32v(R["rw2"]), R["rs1"], R["rs2"]
+                else:
+                    e, tw1, tw2, ts1, ts2 = jnp.minimum(lid_of(j), N_LOCAL - 1) + ebase, w1u, w2u, s1h, s2h
                 return (
-                    pltpu.make_async_copy(w1u.at[e, :, pl.ds(0, INTER_HALF)], w1r.at[slot, :, pl.ds(0, INTER_HALF)],
+                    pltpu.make_async_copy(tw1.at[e, :, pl.ds(0, INTER_HALF)], w1r.at[slot, :, pl.ds(0, INTER_HALF)],
                                           rsem.at[slot, 0]),
-                    pltpu.make_async_copy(w1u.at[e, :, pl.ds(INTER_PAD, INTER_HALF)],
+                    pltpu.make_async_copy(tw1.at[e, :, pl.ds(INTER_PAD, INTER_HALF)],
                                           w1r.at[slot, :, pl.ds(ring_half, INTER_HALF)], rsem.at[slot, 0]),
-                    pltpu.make_async_copy(w2u.at[e, pl.ds(0, w2_rows), :], w2r.at[slot], rsem.at[slot, 1]),
-                    pltpu.make_async_copy(s1h.at[pl.ds(e * s1_rows, s1_rows), pl.ds(0, INTER_HALF)],
+                    pltpu.make_async_copy(tw2.at[e, pl.ds(0, w2_rows), :], w2r.at[slot], rsem.at[slot, 1]),
+                    pltpu.make_async_copy(ts1.at[pl.ds(e * s1_rows, s1_rows), pl.ds(0, INTER_HALF)],
                                           s1r.at[slot, :, pl.ds(0, INTER_HALF)], rsem.at[slot, 2]),
-                    pltpu.make_async_copy(s1h.at[pl.ds(e * s1_rows, s1_rows), pl.ds(INTER_PAD, INTER_HALF)],
+                    pltpu.make_async_copy(ts1.at[pl.ds(e * s1_rows, s1_rows), pl.ds(INTER_PAD, INTER_HALF)],
                                           s1r.at[slot, :, pl.ds(ring_half, INTER_HALF)], rsem.at[slot, 2]),
-                    pltpu.make_async_copy(s2h.at[pl.ds(e * s2_rows, s2_rows), :], s2r.at[slot], rsem.at[slot, 3]),
+                    pltpu.make_async_copy(ts2.at[pl.ds(e * s2_rows, s2_rows), :], s2r.at[slot], rsem.at[slot, 3]),
                 )  # fmt: skip
 
-            def issue_slab(s):
-                def go():
-                    for c3 in copies(s, s):
+            def start_copies(j, slot):
+                if not reps:
+                    for c3 in copies(j, slot):
+                        c3.start()
+                    return
+                is_rep = lid_of(j) >= N_LOCAL  # a replica slot's slab comes from the replica tables
+
+                def go(src):
+                    for c3 in copies(j, slot, src):
                         c3.start()
 
-                pl.when(s < n_u)(go)
+                pl.when(jnp.logical_not(is_rep))(lambda: go("pri"))
+                pl.when(is_rep)(lambda: go("rep"))
+
+            def issue_slab(s):
+                pl.when(s < n_u)(lambda: start_copies(s, s))
 
             if not dedup_vec:
 
@@ -1856,8 +1982,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
                 @pl.when(i + depth < n_u)
                 def _():
-                    for cp in copies(i + depth, jax.lax.rem(i + depth, slots)):
-                        cp.start()
+                    start_copies(i + depth, jax.lax.rem(i + depth, slots))
 
                 if prefetch_mode == 1:  # no later expert lands in this slot: the next layer's first weights may
                     _when(has_next, lambda: pl.when(i + slots >= n_u)(lambda: issue_slot_traced(next_layer, slot)))
@@ -2110,7 +2235,10 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         d["engram"] = 1  # _io_vmem adds eg_kv / eg_w
     if stage_par:
         d["stage_par"] = 1  # _scratch gives each staged stream its own rstage buffer and semaphore
-    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode, exit_engram)
+    reps = int(cfg.get("mk_replicas", 0) or 0)
+    if reps:
+        d["reps"] = reps  # _names adds the replica tables and REP_FLEX
+    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode, exit_engram, bool(reps))
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
                           taps=taps, capture_layers=capture_layers, exit_mode=exit_mode)  # fmt: skip
@@ -2140,7 +2268,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     extra = {"interpret": True} if interpret else {}
     # The kernel DMAs its HBM outputs as HBM: pin them, or XLA may place one in VMEM (as segment_call pins inputs).
     pinned = pltpu.HBM if not interpret else jax.ShapeDtypeStruct
-    in_specs = [hbm_spec if n in hbm else vmem_spec for n in ins]
+    smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+    in_specs = [hbm_spec if n in hbm else smem_spec if n == REP_FLEX else vmem_spec for n in ins]
     out_specs = [hbm_spec if n in hbm else vmem_spec for n in outs]
     # mk_no_bounds (K-25 V-328): Mosaic's DMA bounds checks off (the checked DMA issue's scalar bundles, F-0237). The
     # check is the only thing that catches an HBM DMA on an operand XLA placed elsewhere (LF-0022), so only with every
@@ -2168,7 +2297,8 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
               + "".join(f"_cap{li}" for li in capture_layers) + ("_xpre" if exit_mode == "index_pre" else "")
               + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")
               + ("_sp" if stage_par else "") + ("_eg" if exit_engram else "")
-              + ("_tr" if int(cfg.get("mk_trow_in", 0) or 0) else "")),
+              + ("_tr" if int(cfg.get("mk_trow_in", 0) or 0) else "")
+              + (f"_rep{reps}" + ("p" if int(cfg.get("mk_rep_probe", 0) or 0) else "v") if reps else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2280,6 +2410,7 @@ def segment_call(
     taps: Sequence[str] = (),
     taps_out: dict | None = None,
     capture_layers: Sequence[int] = (),
+    replicas: Sequence[jax.Array] | None = None,
 ) -> SegmentOut:
     """Run L = len(layers) consecutive plain DSv4.1 layers as ONE pallas_call on this device.
 
@@ -2377,11 +2508,17 @@ def segment_call(
                    mk_no_bounds (0 default; 1: DMA bounds checks off, HBM operands pinned), mk_stage_par (0 default;
                    1: a staging buffer per stream, every stage-in / write-back copy in flight at once), mk_trow_in (0
                    default; 1: q / q_lora / kv enter at T rows and step.mscale is [T * 4, 128], no XLA pads per call;
-                   needs step from prepare_step(trow=True)); also bit-exact.
+                   needs step from prepare_step(trow=True)); also bit-exact. mk_replicas (0 default; REP_SLOTS: expert
+                   replicas, needs mk_dedup_vec 1 and `replicas`) and mk_rep_probe (0 default; 1: the plan computed,
+                   every pick on its primary, bit-exact): not bit-exact where an expert moves (REP_SLOTS above).
       capture_layers  call-local indices of the layers whose DSpark capture the call returns (SegmentOut.capture
                    [T, n * 5120] bf16, capture_layers[k] at lanes k * 5120): the 4-stream mean of the layer's
                    attention-input residual (after its K-9),
                    as serving's mhc_stream_mean(state.residual) before the layer. () (default): no extra output.
+      replicas     cfg mk_replicas R * 4 > 0 only: (rw1, rw2, rs1, rs2, rflex). The four tables hold this rank's
+                   replica slots in the expert tables' forms, call layer l's R slots at rows l * R .. (slot k: EP rank
+                   h - 1's k-th flexible expert of that layer, this rank's moe-TP half); rflex [L * 4 * R] i32 each EP
+                   rank's flexible local slots per layer (REP_FLEX).
 
     Returns SegmentOut(y, residual, post, comb, pre, kv), kv [L, T, 512] bf16: the SWA row of every layer of the
     segment (kv_norm + RoPE, what ops/csa2.publish_swa writes), for a local writer that aliases the pools AFTER the
@@ -2418,6 +2555,15 @@ def segment_call(
     if len(sh13_forms) != 1 or not sh13_forms <= set(SH13_FORMS):
         raise ValueError(f"sh_w13: {SH13_FORMS} columns, one form per call, got {[w['sh_w13'].shape for w in layers]}")
     cfg = {**DEFAULT_CFG, **(cfg or {})}
+    reps = int(cfg["mk_replicas"] or 0)
+    if bool(reps) != (replicas is not None):
+        raise ValueError("mk_replicas: pass replicas (rw1, rw2, rs1, rs2, rflex) exactly when it is on")
+    if reps:
+        rep_rows = n_layers * (reps // CHIPS)
+        if len(replicas) != len(REPLICA_TABLES) + 1 or replicas[0].shape[0] != rep_rows or (
+                replicas[-1].shape != (rep_rows * CHIPS,)):  # fmt: skip
+            raise ValueError(f"replicas: {len(REPLICA_TABLES)} tables of {rep_rows} expert rows and a "
+                             f"[{rep_rows * CHIPS}] slot table, got {[tuple(x.shape) for x in replicas]}")  # fmt: skip
     eps = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn=sinkhorn, norm_eps=norm_eps, qa_eps=qa_eps)
     if exit_engram is not None:
         eps.update(eg_eps=float(exit_engram["eps"]), eg_clamp=float(exit_engram["clamp"]))
@@ -2456,14 +2602,17 @@ def segment_call(
         slab=small_slab(list(layers) + ([] if exit_layer is None else [exit_layer])) if slab is None else slab,
         **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG}, **last,
         **dict(zip(EXPERT_TABLES, experts, strict=True)),
+        **(dict(zip((*REPLICA_TABLES, REP_FLEX), replicas, strict=True)) if reps else {}),
     )  # fmt: skip
+    if reps:
+        args[REP_FLEX] = jnp.asarray(args[REP_FLEX], i32)
     if not interpret:  # interpret mode has no memory spaces to pin
         # The HBM BlockSpecs set only the Mosaic memref; unpinned, XLA may prefetch an operand into VMEM while the
         # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
         # Pinned inside one jit with the call (pallas_hbm_pin): jax refuses a pinned value under any other op.
-        hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode)[2]
+        hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode, reps=bool(reps))[2]
         if int(cfg.get("mk_no_bounds", 0) or 0):  # bounds checks off: every HBM-spec input must be pinned
-            spec_hbm = _names(n_layers, tuple(taps), enter, len(capture_layers), exit_mode)[2]
+            spec_hbm = _names(n_layers, tuple(taps), enter, len(capture_layers), exit_mode, reps=bool(reps))[2]
             assert {n for n in ins if n in hbm} == {n for n in ins if n in spec_hbm}, (hbm, spec_hbm)
         call = with_hbm_pins(call, [3 + i for i, n in enumerate(ins) if n in hbm])
     kinds_op = jnp.asarray(kinds, i32)

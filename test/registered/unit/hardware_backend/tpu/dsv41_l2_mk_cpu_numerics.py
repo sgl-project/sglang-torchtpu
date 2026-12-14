@@ -13,7 +13,15 @@ optional "knobs": the kernel's SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS string,
 "index": "split" with the segment led by its index layer (entry "attention": its
 q, its qb on each rank in XLA, and kv go in as the hook's _index_entry hands
 them over) and "exit": the next layer, whose K-9 the call runs; the outputs are
-then the state handed to it, y its input, exit_q_lora / exit_kv its stash)
+then the state handed to it, y its input, exit_q_lora / exit_kv its stash;
+"local_experts": experts per device per layer (default 2); "route": "skew"
+pins 4 experts of EP rank 0, 1 of ranks 2 and 3, none of rank 1 per layer (the
+replica plan then moves 2 of rank 0's to rank 1), "skew_last" on the last layer
+only; "replica_runs": the runs with SGLANG_TPU_DSV41_L2_MK_REPLICAS's plan and
+operands (per rank R = 4 flexible experts per layer, local slots 0..3 rotated
+by layer and rank, built by l2_verify_mk.build_replicas over the 8 ranks'
+tables; needs local_experts 4); "replica_shift": their source rank r + shift
+instead of the ring's (a negative control))
 prints ``RESULTS{json}``: per run vs the first, each output's rel L2 / max abs /
 elements outside the Perf Lab pack's elementwise 5e-2, plus every run's rank
 spread and whether pool rows other than the written ones changed.
@@ -90,6 +98,7 @@ os.environ["SGLANG_TPU_DSV41_LOCAL_EXPERT_LOOP_MAX_ROWS"] = "64"
 import jax
 import jax.numpy as jnp
 import ml_dtypes
+import msgspec
 import numpy as np
 import torch
 from jax.experimental.pallas import tpu as pltpu
@@ -132,7 +141,9 @@ except ImportError:  # minimal env without SGLang's runtime dependencies
 register_cpu_ci(est_time=0, suite="base-a-test-cpu", disabled="helper module, no tests")
 
 ARGS = json.loads(sys.argv[1]) if __name__ == "__main__" else {"segment": [21, 22, 23]}
-W, HID, E_LOCAL, CTX, RATIO = 8, 5120, 2, 700, 1
+W, HID, CTX, RATIO = 8, 5120, 700, 1
+E_LOCAL = int(ARGS.get("local_experts", 2))
+REP_R = 4  # flexible experts per EP rank in the replica runs
 SEGMENT = tuple(ARGS["segment"])
 EXIT = ARGS.get("exit")
 INDEX = (2, 8, 14, 20, 24, 28, 32, 36)
@@ -272,7 +283,7 @@ def to_jax(name, t):
         a = t.view(torch.uint8).numpy().view(FP8)
     else:
         a = t.numpy()
-        if name in ("w1", "w2"):  # u32 expert slabs (held as int32 by torch)
+        if name in ("w1", "w2", "rw1", "rw2"):  # u32 expert slabs (held as int32 by torch)
             a = a.view(np.uint32)
     return jax.device_put(a, NamedSharding(MESH, P("model")))
 
@@ -293,6 +304,7 @@ def cpu_program(static):
         static.enter,
         static.exit_layer is not None,
         static.exit_engram is not None,
+        static.replicas,
     )
 
     def run(*tensors):
@@ -337,12 +349,60 @@ def expert_scales(rng, experts, rows_per, live_rows, cols, std):
 
 def pinned(index):
     """Six experts per layer (global ids, local id < E_LOCAL on each EP rank), boosted through the router bias so
-    every row picks exactly these whatever the rounding (order fixed: steps of 100)."""
-    loc = [index % 2, 0, 1, (index + 1) % 2, (index + 1) % 2, 0]
-    ep = [0, 1, 2, 3, 0, 2]
-    ids = [e * 96 + l for e, l in zip(ep, loc)]
+    every row picks exactly these whatever the rounding (order fixed: steps of 100). Route "skew": EP rank 0's
+    locals 0..3 (rotated by layer), rank 2's and rank 3's local 0, none on rank 1; "skew_last": that on the
+    segment's last layer only."""
+    route = ARGS.get("route")
+    if route == "skew" or (route == "skew_last" and index == SEGMENT[-1]):
+        assert E_LOCAL >= 4, "route skew needs local_experts >= 4"
+        ids = [(index + k) % 4 for k in range(4)] + [2 * 96, 3 * 96]
+    else:
+        loc = [index % 2, 0, 1, (index + 1) % 2, (index + 1) % 2, 0]
+        ep = [0, 1, 2, 3, 0, 2]
+        ids = [e * 96 + l for e, l in zip(ep, loc)]
     assert len(set(ids)) == 6
     return ids
+
+
+def hot_set():
+    """The replica runs' l2_mk_replicas.HotSet: per layer and EP rank, local slots 0..3 rotated by layer + rank (k
+    order differs from the slot order, and from layer to layer)."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
+
+    flex = {
+        i: tuple(tuple((i + h + k) % REP_R for k in range(REP_R)) for h in range(4))
+        for i in SEGMENT
+    }
+    return l2_mk_replicas.HotSet(REP_R, flex, "harness", "")
+
+
+def build_replicas(models):
+    """Every rank's replica operands through l2_verify_mk.build_replicas, its gather answering with the asked
+    rank's own rows (the ranks run one after the other here; serving's all-gather has them all at once).
+    "replica_shift" (negative control): the source rank is r + shift instead of l2_mk_replicas.source_rank."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas as rep
+
+    assert E_LOCAL >= REP_R, "replica runs need local_experts >= 4"
+    hot = hot_set()
+    own = {}
+    for r, m in enumerate(models):
+        first = m.layers[SEGMENT[0]].mlp.experts
+        tables = [getattr(first, n) for n in rep._tables()]
+        own[r] = [rep.words(parts) for parts in rep.own_rows(tables, [hot.flex[i][r // 2] for i in SEGMENT])]
+    shift = ARGS.get("replica_shift")
+    source = rep.source_rank if shift is None else (lambda me: (me + shift) % W)
+    for r, m in enumerate(models):
+        fed = {s: iter(own[s]) for s in range(W)}
+        mine = iter(own[r])
+
+        def gather(words, src, fed=fed, mine=mine):
+            assert torch.equal(words, next(mine)), "a rank entered the gather with other rows than its own"
+            return next(fed[src])
+
+        with mock.patch.object(rep, "source_rank", side_effect=source):
+            calls, _ = l2.build_replicas(m, hot, r, gather, lambda host: host)
+        assert calls == 1, calls
+    return hot
 
 
 @functools.cache
@@ -653,10 +713,12 @@ def make_plan(kind, knobs=""):
     )
 
 
-def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None):
-    """One verify through l2_verify_mk.forward_layer over the segment's layers with `kind` as the kernel."""
+def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None, replicas=0):
+    """One verify through l2_verify_mk.forward_layer over the segment's layers with `kind` as the kernel;
+    ``replicas``: the plan's replica slots (build_replicas set the operands)."""
     updated, n_post, n_comb, normed, n_pre, q_lora, kv = seam
     plan = make_plan(kind, ARGS.get("knobs", "") if knobs is None else knobs)
+    plan = msgspec.structs.replace(plan, replicas=replicas)
     for table in (l2._STATICS, l2._STAND_INS):
         table.clear()
     l2._PLAN[:] = [plan]
@@ -725,6 +787,9 @@ def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None):
             per_rank = [[b[0], *tables(b[1:])] for b in per_rank]
         return [torch.cat(ts) for ts in zip(*per_rank)]
 
+    def replica_buffers(model, ids):
+        return [torch.cat(ts) for ts in zip(*(orig_replicas(m, ids) for m in models))]
+
     fb = SimpleNamespace(forward_mode=SimpleNamespace(is_target_verify=lambda: True))
     captured = models[0].dspark_layers_to_capture or ()
     caps = {}
@@ -734,6 +799,7 @@ def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None):
         mock.patch.object(l2, "_program", side_effect=cpu_program),
         mock.patch.object(l2, "big_weights", side_effect=big),
         mock.patch.object(l2, "call_buffers", side_effect=buffers),
+        mock.patch.object(l2, "replica_buffers", side_effect=replica_buffers),
         mock.patch.object(mhc, "run_moe_post", side_effect=close),
         mock.patch.object(l2, "_index_entry", side_effect=index_entry),
         mock.patch.object(l2, "exit_weights", side_effect=exits),
@@ -794,6 +860,7 @@ def run(kind, t, models, s, seam, entry="residual", tables=None, knobs=None):
 
 
 orig_big, orig_buffers, orig_exit = l2.big_weights, l2.call_buffers, l2.exit_weights
+orig_replicas = l2.replica_buffers
 
 
 def reversed_layers(tables):
@@ -829,6 +896,8 @@ def main():
             for m in models:
                 built, _ = l2.build_buffers(m, plan)
                 assert built == [SEGMENT], built
+        replica_runs = set(ARGS.get("replica_runs", ()))
+        hot = build_replicas(models) if replica_runs else None
         s = step_arrays(t, pad)
         seam = boundary(s, models[0].layers[SEGMENT[0]])
         case = {}
@@ -841,6 +910,7 @@ def main():
             case[name] = run(
                 kind, t, models, s, seam, entry=entry, tables=reverse,
                 knobs=knobs[0] if knobs else None,
+                replicas=hot.slots if name in replica_runs else 0,
             )  # fmt: skip
             timings[name] = round(time.time() - t1, 1)
             gc.collect()

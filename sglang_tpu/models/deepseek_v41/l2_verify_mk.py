@@ -62,7 +62,10 @@ layers' routed-expert tables moved into one stack per table
 (local_expert_moe.stack_layers: no second copy, the layers' unfused MoE reads
 its rows of the stack in place; the boot line logs the stacked total). Per
 call the op takes the serving router weight as is, the slab, the tables and
-n_live (the forward's MoE row bound).
+n_live (the forward's MoE row bound). With SGLANG_TPU_DSV41_L2_MK_REPLICAS each
+built call also gets its replica operands on its first layer (l2_mk_replicas,
+one TP all-gather per layer; boot line ``site=l2_mk_replicas used=True``) and
+every kernel call runs mk_replicas.
 
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
 TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
@@ -161,6 +164,9 @@ class Plan(msgspec.Struct, frozen=True):
     engram_exit: bool = False
     # SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: every kernel call adds mk_trow_in=1.
     trow: bool = False
+    # SGLANG_TPU_DSV41_L2_MK_REPLICAS: every kernel call adds mk_replicas=<this>
+    # (replica slots, l2_mk_replicas.HotSet.slots) and takes the replica operands.
+    replicas: int = 0
 
 
 class Expect(NamedTuple):
@@ -373,12 +379,16 @@ def prepare(result, model, target_device):
         model.model, build_plan(model.model.config, current_mode=current_mode)
     )
     built, stacked_bytes = build_buffers(model.model, plan)
+    hot = replica_hot_set(plan, [unit for unit, _ in _BUILT])
+    if hot is not None:
+        plan = msgspec.structs.replace(plan, replicas=hot.slots)
+        _install_replicas(model.model, hot)
     _PLAN[:] = [plan]
     _MODEL[:] = [weakref.ref(model.model)]
     logger.info(
         "[dsv41] site=%s used=True mode=%s kernel=%s writer=%s segments=%s "
         "buffers=%s stacked_experts_gib=%.2f knobs=%s knobs_by_layers=%s "
-        "index=%s exits=%s trow=%s",
+        "index=%s exits=%s trow=%s%s",
         SITE,
         plan.mode,
         plan.kernel,
@@ -399,6 +409,7 @@ def prepare(result, model, target_device):
         )
         or "none",
         plan.trow,
+        f" replicas={plan.replicas}" if plan.replicas else "",
     )
     check_boot(expect, plan, built)
     return result
@@ -713,7 +724,16 @@ def call_buffers(model, layer_ids: tuple) -> list:
     return [getattr(first, _SLAB_ATTR), *(getattr(experts, n) for n in lem.TABLES)]
 
 
+def replica_buffers(model, layer_ids: tuple) -> list:
+    """The call's l2_mk_replicas operands (prog.REPLICA_OPERANDS), read per call
+    from its first layer's attributes as call_buffers' are."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
+
+    return l2_mk_replicas.operands(model.layers[layer_ids[0]])
+
+
 def _buffers_reason(plan: Plan, model, segment: tuple) -> Optional[str]:
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
     from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
 
     for unit in prog.calls(segment, plan.mode):
@@ -723,7 +743,77 @@ def _buffers_reason(plan: Plan, model, segment: tuple) -> Optional[str]:
             and not lem.stacked_together([model.layers[i].mlp.experts for i in unit])
         ):
             return f"no_buffers@{unit[0]}"
+        if plan.replicas and None in l2_mk_replicas.operands(first):
+            return f"no_replicas@{unit[0]}"
     return None
+
+
+# --------------------------------------------------------------------------- #
+# SGLANG_TPU_DSV41_L2_MK_REPLICAS: the hot set and the replica operands.
+# --------------------------------------------------------------------------- #
+def replica_hot_set(plan: Plan, units):
+    """The flag's l2_mk_replicas.HotSet for the calls over ``units`` (the layer
+    ids of each call build_buffers built), or None (flag off). The flag set and
+    unusable fails the boot: a trial would otherwise measure the kernel without
+    replicas."""
+    from sglang_tpu.models.deepseek_v41 import expert_layout, l2_mk_replicas
+
+    path = l2_mk_replicas.file_path()
+    if path is None:
+        return None
+    where = f"SGLANG_TPU_DSV41_L2_MK_REPLICAS={path}"
+    if plan.kernel != _KERNEL:
+        raise ValueError(f"{where} runs in the {_KERNEL} kernel, not {plan.kernel}")
+    explicit = [plan.knobs, *(knobs for _, knobs in plan.knobs_by_layers)]
+    if any("mk_replicas" in dict(knobs) for knobs in explicit):
+        raise ValueError(f"{where}: mk_replicas comes from this flag, not the knob strings")
+    for unit in units:
+        if not dict(_call_knobs(plan, unit)).get("mk_dedup_vec"):
+            raise ValueError(
+                f"{where}: the call {prog.segment_name(unit)} needs mk_dedup_vec=1 "
+                "(the replica slots are lanes of the vector dedup)"
+            )
+    layers = sorted({layer for unit in units for layer in unit})
+    return l2_mk_replicas.load(path, layers, expert_layout.active_layout())
+
+
+def build_replicas(model, hot, me: int, gather, upload) -> tuple:
+    """Each built call's replica operands on its first layer (after
+    build_buffers stacked its tables); every rank enters ``gather`` alike.
+    Returns (calls, bytes per device)."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
+
+    calls = held = 0
+    for unit, _ in _BUILT:
+        first = model.layers[unit[0]]
+        held += l2_mk_replicas.install(
+            first, first.mlp.experts, unit, hot, me, gather, upload
+        )
+        calls += 1
+    return calls, held
+
+
+def _install_replicas(model, hot) -> None:
+    """build_replicas over the TP group (rank tables via one all-gather per layer)."""
+    import time
+
+    from sglang_tpu import twoshot_all_reduce
+    from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
+
+    if not _BUILT:  # check_boot names the segments the plan left out
+        logger.info("[dsv41] site=%s used=False why=no_calls", l2_mk_replicas.SITE)
+        return
+    start = time.perf_counter()
+    me = twoshot_all_reduce._mesh_rank(prog.WORLD)
+    device = model.layers[_BUILT[0][0][0]].input_layernorm.weight.device
+    calls, held = build_replicas(
+        model,
+        hot,
+        me,
+        l2_mk_replicas.tp_gather(me, prog.WORLD, device),
+        lambda host: _upload(host, device),
+    )
+    l2_mk_replicas.log_boot(hot, calls, held, time.perf_counter() - start)
 
 
 # --------------------------------------------------------------------------- #
@@ -800,6 +890,8 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
     _log(segment, rows, None, enter, exit_layer, engram is not None)
     if plan.trow:
         _log_trow(segment, rows, None if plan.kernel == _KERNEL else "kernel")
+    if plan.replicas:
+        _log_replicas(segment, rows, plan.replicas)
     return _run(
         plan, segment, residual, forward_batch, enter, entry, exit_layer, engram
     )
@@ -1404,6 +1496,8 @@ def _call(
     if engram is not None:  # prog.EXIT_ENGRAM, after the exit weights
         weights += [engram.kv, engram.weight]
     weights += call_buffers(model, layer_ids)
+    if plan.replicas:  # the call's knobs carry mk_replicas (_call_knobs)
+        weights += replica_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
     outs = _op()(
         step,
@@ -1613,12 +1707,14 @@ def _engram_gate_weight(engram) -> torch.Tensor:
 
 def _call_knobs(plan: Plan, layer_ids: tuple) -> tuple:
     """The kernel knobs of a call of ``layer_ids``; SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS
-    adds mk_trow_in=1 to its set."""
+    adds mk_trow_in=1 to its set, SGLANG_TPU_DSV41_L2_MK_REPLICAS mk_replicas."""
     if plan.kernel != _KERNEL:
         return ()
     knobs = prog.call_knobs(plan.knobs, plan.knobs_by_layers, len(layer_ids))
     if plan.trow:
         knobs = tuple(sorted({**dict(knobs), "mk_trow_in": 1}.items()))
+    if plan.replicas:
+        knobs = tuple(sorted({**dict(knobs), "mk_replicas": plan.replicas}.items()))
     return knobs
 
 
@@ -1633,6 +1729,19 @@ def _log_trow(segment: tuple, rows: int, why: Optional[str]) -> None:
         rows,
         why is None,
         f" why={why}" if why is not None else "",
+    )
+
+
+def _log_replicas(segment: tuple, rows: int, slots: int) -> None:
+    key = ("replicas", segment, rows)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=l2_mk_replicas segment=%s rows=%d used=True slots=%d",
+        prog.segment_name(segment),
+        rows,
+        slots,
     )
 
 

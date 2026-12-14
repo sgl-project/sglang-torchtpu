@@ -2855,6 +2855,8 @@ _EXPORT = textwrap.dedent(
         "w1": ((96, 5120, 3072), FP4), "w2": ((96, 1536, 5120), FP4),
         "s1": ((1536, 3072), F32), "s2": ((768, 5120), F32),
     }
+    # mk_replicas: the replica tables in the tables' forms, R expert rows per layer.
+    REPLICA_FORMS = {"rw1": "w1", "rw2": "w2", "rs1": "s1", "rs2": "s2"}
 
     def mosaic_calls(text):
         out = []
@@ -2959,8 +2961,15 @@ _EXPORT = textwrap.dedent(
             exit_engram=tuple(extra["exit_engram"]) if extra.get("exit_engram") else None,
         )
         avals = []
-        for name in prog.operand_names(n_layers, enter, exit_pre, static.exit_engram is not None):
-            if name == "x.engram_kv":  # whole rows, or the rank's TP8 split slice
+        reps = dict(static.knobs).get("mk_replicas", 0)
+        names = prog.operand_names(n_layers, enter, exit_pre, static.exit_engram is not None, static.replicas)
+        for name in names:
+            if name in REPLICA_FORMS:  # R = reps / 4 expert rows per layer
+                (rows, *rest), dt = TABLES[REPLICA_FORMS[name]]
+                shape = (n_layers * reps // 4 * (rows // 96), *rest)
+            elif name == "rflex":
+                shape, dt = (n_layers * reps,), I32
+            elif name == "x.engram_kv":  # whole rows, or the rank's TP8 split slice
                 shape, dt = (t, 25600 // static.exit_engram[2]), BF
             elif name == "x.engram_w":
                 shape, dt = (4, 5120), F32
@@ -3467,6 +3476,166 @@ class TestTrowOperands(CustomTestCase):
             self.assertEqual(on["misaligned"], [], t)
 
 
+_KNOBS_C4 = (
+    "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+    "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+    "mk_stage_par=1,mk_trow_in=1"
+)
+
+
+class TestReplicas(_Isolated):
+    """SGLANG_TPU_DSV41_L2_MK_REPLICAS (l2_mk_replicas, kernel mk_replicas)."""
+
+    def test_packaged_hot_set_maps_every_mk_layer_under_its_layout(self):
+        """The c4 hot set names logical experts: under the c4 layout each maps to
+        a local slot of its EP rank (the kernel's flexible slots); under another
+        layout (here none: contiguous) the boot refuses it instead of replicating
+        the wrong experts."""
+        from sglang_tpu.models.deepseek_v41 import expert_layout, l2_mk_replicas
+
+        path = str(expert_layout.PACKAGED_DIR / "dsv41_flash_ep4_c4_replicas_r4.json")
+        layout = expert_layout._read(
+            str(expert_layout.PACKAGED_DIR / "dsv41_flash_ep4_c4_covisit.json")
+        )
+        layers = list(range(2, 40))
+        hot = l2_mk_replicas.load(path, layers, layout)
+        self.assertEqual((hot.per_rank, hot.slots), (4, 16))
+        raw = __import__("json").loads(Path(path).read_text())["layers"]
+        for layer in layers:
+            for h, slots in enumerate(hot.flex[layer]):
+                self.assertEqual([layout[layer][h][s] for s in slots], raw[str(layer)][h])
+        table = l2_mk_replicas.flex_table(hot, (20, 21))
+        self.assertEqual(table.shape, (2 * 4 * 4,))
+        self.assertEqual(int(table[(1 * 4 + 3) * 4 + 2]), hot.flex[21][3][2])
+        with self.assertRaisesRegex(ValueError, "not on EP rank"):
+            l2_mk_replicas.load(path, layers, None)
+        with self.assertRaisesRegex(ValueError, "no hot set for layer 1"):
+            l2_mk_replicas.load(path, [1], layout)
+
+    def test_replica_rows_hold_the_previous_ep_ranks_flexible_experts(self):
+        """Rank 2h + c's replica slot k of call layer l holds EP rank h - 1's k-th
+        flexible expert of that layer, its own moe-TP half c (ranks 2h - 2 + c),
+        as the kernel's plan reads it; every table in its dtype (FP4 bytes, f32
+        scales with their rows per expert)."""
+        from sglang_tpu.models.deepseek_v41 import l2_mk_replicas as rep
+
+        n_layers, n_local, per = 2, 6, 3
+        flex = {
+            10: ((5, 1, 0, 2), (3, 4, 0, 1), (1, 2, 3, 4), (0, 5, 4, 3)),
+            11: ((0, 1, 2, 3), (2, 0, 5, 1), (4, 3, 2, 1), (5, 4, 3, 2)),
+        }
+        hot = rep.HotSet(4, flex, "test", "")
+        g = torch.Generator().manual_seed(0)
+        ranks = []
+        for _ in range(8):
+            w1 = torch.randint(0, 256, (n_layers * n_local, 4, 8), dtype=torch.uint8, generator=g)
+            s1 = torch.randn(n_layers * n_local * per, 4, generator=g)
+            ranks.append([w1.view(torch.float4_e2m1fn_x2), s1])
+        own = [
+            [rep.words(p) for p in rep.own_rows(tables, [flex[l][r // 2] for l in flex])]
+            for r, tables in enumerate(ranks)
+        ]
+        for me, tables in enumerate(ranks):
+            asked = []
+
+            def gather(words, src):
+                asked.append(src)
+                return own[src][len(asked) - 1]
+
+            rows = rep.replica_rows(tables, (10, 11), hot, me, gather)
+            w1, s1 = rep.as_tables(rows, tables)
+            src = 2 * ((me // 2 - 1) % 4) + me % 2
+            self.assertEqual(asked, [src, src])
+            self.assertEqual((w1.dtype, s1.dtype), (torch.float4_e2m1fn_x2, torch.float32))
+            for l, layer in enumerate((10, 11)):
+                for k, slot in enumerate(flex[layer][(me // 2 - 1) % 4]):
+                    e = l * n_local + slot
+                    self.assertTrue(torch.equal(
+                        w1[l * 4 + k].view(torch.uint8), ranks[src][0][e].view(torch.uint8)
+                    ))  # fmt: skip
+                    self.assertTrue(torch.equal(
+                        s1[(l * 4 + k) * per : (l * 4 + k + 1) * per],
+                        ranks[src][1][e * per : (e + 1) * per],
+                    ))  # fmt: skip
+
+    def test_flag_sets_mk_replicas_on_every_kernel_call_and_refuses_bad_plans(self):
+        """Off by default and keyed. On: every l2_mk_segment call's knobs gain
+        mk_replicas (the stub's stay empty) and each segment logs
+        site=l2_mk_replicas; the boot refuses the stub, the knob in the knob
+        strings (its operands come only with the flag) and a call without the
+        vector dedup (the replica slots are its lanes)."""
+        from sglang_tpu import compile_cache
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_L2_MK_REPLICAS
+        self.assertEqual(flag.default, "")
+        _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+        self.assertIn(flag.name, fields)
+        self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
+        plan = l2.Plan(
+            mode="segment", kernel=l2._KERNEL, writer="xla",
+            segments=prog.index_segments(prog.plain_segments(40, INDEX_LAYERS), INDEX_LAYERS),
+            allowed=None, loop_max_rows=64, topk=6, moe_tp=2,
+            knobs=prog.parse_knobs(_KNOBS_C4), index="split", index_layers=INDEX_LAYERS,
+        )  # fmt: skip
+        units = [segment for segment in plan.segments if segment[0] >= 2]  # 0-1 is never built
+        with flag.override(""):
+            self.assertIsNone(l2.replica_hot_set(plan, units))
+        on = msgspec.structs.replace(plan, replicas=16)
+        for unit in ((2, 3, 4, 5, 6, 7), (36, 37, 38, 39)):
+            self.assertEqual(dict(l2._call_knobs(on, unit))["mk_replicas"], 16)
+        self.assertNotIn("mk_replicas", dict(l2._call_knobs(plan, (2, 3))))
+        self.assertEqual(l2._call_knobs(msgspec.structs.replace(on, kernel="stub"), (2, 3)), ())
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            l2._log_replicas((2, 3, 4, 5, 6, 7), 12, 16)
+        self.assertIn("site=l2_mk_replicas segment=2-7 rows=12 used=True slots=16", logs.output[0])
+        with flag.override("dsv41_flash_ep4_c4_replicas_r4.json"):
+            with mock.patch(
+                "sglang_tpu.models.deepseek_v41.expert_layout.active_layout",
+                return_value=None,
+            ), self.assertRaisesRegex(ValueError, "not on EP rank"):
+                l2.replica_hot_set(plan, units)
+            covisit = __import__(
+                "sglang_tpu.models.deepseek_v41.expert_layout", fromlist=["_read"]
+            )
+            with mock.patch.object(
+                covisit, "active_layout",
+                return_value=covisit._read(str(covisit.PACKAGED_DIR / "dsv41_flash_ep4_c4_covisit.json")),
+            ):  # fmt: skip
+                hot = l2.replica_hot_set(plan, units)
+            self.assertEqual((hot.slots, sorted(hot.flex)), (16, list(range(2, 40))))
+            for bad, why in (
+                (msgspec.structs.replace(plan, kernel="stub"), "not stub"),
+                (msgspec.structs.replace(plan, knobs=prog.parse_knobs(_KNOBS_C4 + ",mk_replicas=16")),
+                 "not the knob strings"),
+                (msgspec.structs.replace(plan, knobs=prog.parse_knobs(_KNOBS_C4.replace("mk_dedup_vec=1", "mk_dedup_vec=0"))),
+                 "needs mk_dedup_vec=1"),
+            ):  # fmt: skip
+                with self.subTest(why=why), self.assertRaisesRegex(ValueError, why):
+                    l2.replica_hot_set(bad, units)
+
+    def test_replica_calls_export_for_tpu(self):
+        """mk_replicas 16 on an index-led c4 call (20-23 > 24, rows 6 / 12 / 24)
+        lowers for TPU as one Mosaic call named _rep16v taking the five replica
+        operands, with the knob-off call's outputs and no lane slice Mosaic refuses;
+        the probe lowers too (_rep16p)."""
+        cases = [
+            [t, [20, 21, 22, 23], "pallas_rmw_once", "l2_mk_segment", "attention",
+             {"kinds": [1] * 4, "knobs": _KNOBS_C4 + rep, "exit_layer": 24}]
+            for t in (6, 12, 24)
+            for rep in ("", ",mk_replicas=16", ",mk_replicas=16,mk_rep_probe=1")
+        ]  # fmt: skip
+        results = _run_export(cases)
+        for off, on, probe in zip(results[0::3], results[1::3], results[2::3]):
+            t = on["case"][0]
+            (name, _, _), = off["mosaic"]
+            self.assertEqual([m[0] for m in on["mosaic"]], [name + "_rep16v"], t)
+            self.assertEqual([m[0] for m in probe["mosaic"]], [name + "_rep16p"], t)
+            for got in (on, probe):
+                self.assertEqual(got["n_args"], off["n_args"] + 5, t)
+                self.assertEqual(got["outs"], off["outs"], t)
+                self.assertEqual(got["misaligned"], [], t)
+
+
 _KNOBS_3 = (
     "mk_layer_loop=0,mk_rec_bufs=6,mk_combine1=1,mk_dedup_vec=1,"
     "mk_router_dots=1,mk_shared_after_dedup=1,mk_entry_prefetch=1,mk_k9_derep=1"
@@ -3669,6 +3838,36 @@ class TestSegmentNumerics(CustomTestCase):
                 )  # fmt: skip
                 for name, diff in case["trow"].items():
                     self.assertEqual(diff["max_abs"], 0.0, name)
+
+    def test_replicas_move_experts_within_the_kernels_tolerance(self):
+        """SGLANG_TPU_DSV41_L2_MK_REPLICAS on an index-led c4 call (20-23 > 24,
+        6 rows, serving's c4 knobs), replica operands built by build_replicas:
+        where nothing moves (the default routing) every output is bit-identical
+        to the knob off; with EP rank 0 holding 4 of a layer's 6 experts the plan
+        moves 2 to rank 1, and the outputs differ only within the kernel's own
+        tolerance (each moved term sits in another rank's bf16 partial), the
+        first layer's kv untouched. The probe (plan computed, never taken) is
+        bit-identical; replica tables from the wrong ring neighbour are not."""
+        runs = [
+            ["off", "l2_mk_segment", "attention", None],
+            ["rep", "l2_mk_segment", "attention", None],
+            ["probe", "l2_mk_segment", "attention", None, _KNOBS_C4 + ",mk_rep_probe=1"],
+        ]
+        common = dict(
+            segment=(20, 21, 22, 23), index="split", exit=24, knobs=_KNOBS_C4,
+            local_experts=4, ref="off", replica_runs=["rep", "probe"],
+        )  # fmt: skip
+        balanced = self._run(6, runs, **common)
+        for name in ("rep", "probe"):
+            for key, diff in balanced[name].items():
+                self.assertEqual(diff["max_abs"], 0.0, f"balanced {name} {key}")
+        skew = self._run(6, runs, route="skew", **common)
+        for key, diff in skew["probe"].items():
+            self.assertEqual(diff["max_abs"], 0.0, f"skew probe {key}")
+        self._assert_close(skew["rep"], "replicas", first=20)
+        self.assertGreater(skew["rep"]["y"]["max_abs"], 0.0)  # experts moved
+        wrong = self._run(6, runs[:2], route="skew", replica_shift=2, **common)
+        self.assertGreater(wrong["rep"]["y"]["rel_l2"], 2 * NUMERICS_REL_L2["y"])
 
 if __name__ == "__main__":
     unittest.main()

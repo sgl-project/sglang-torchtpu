@@ -150,6 +150,11 @@ def _small_layout():
 
 SMALL_LAYOUT, SMALL_LANES = _small_layout()
 EXPERT_TABLES = ("w1", "w2", "s1", "s2")
+# With mk_replicas in the knobs, after EXPERT_TABLES: the call's replica tables
+# (the expert tables' forms, R rows per layer) and its flexible-slot table
+# (kernels/l2_mk_segment.REPLICA_TABLES / REP_FLEX; built at load by
+# l2_mk_replicas).
+REPLICA_OPERANDS = ("rw1", "rw2", "rs1", "rs2", "rflex")
 ENTRIES = ("residual", "pending_y", "attention")
 # kernels/l2_mk_segment.EXIT_BIG: the exit layer's streamed weights (operands
 # "x.<name>"); its small ones are the slab's row after the call's layers.
@@ -249,6 +254,11 @@ class SegmentStatic(NamedTuple):
         )
 
     @property
+    def replicas(self) -> bool:
+        """The call takes REPLICA_OPERANDS (mk_replicas in its knobs)."""
+        return bool(dict(self.knobs).get("mk_replicas", 0))
+
+    @property
     def deferred(self) -> bool:
         """The call leaves its pools unwritten and returns KV_ROWS instead."""
         return self.writer in DEFERRED_WRITERS
@@ -341,7 +351,11 @@ def parse_writer(value: Optional[str]) -> str:
 # per entry / exit stream); mk_trow_in (the entry rows and record scales at T
 # rows, no XLA pads; SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS adds it to every call).
 # Each moves DMA issue points, gate writes, operand padding or the dedup's
-# vector form only: bit-identical outputs to the knob off.
+# vector form only: bit-identical outputs to the knob off. mk_replicas (OPT-82
+# V-455: only SGLANG_TPU_DSV41_L2_MK_REPLICAS sets it, on every call, with the
+# REPLICA_OPERANDS; l2_mk_replicas) is not bit-identical where an expert moves;
+# mk_rep_probe 1 with it computes the plan and keeps every pick on its primary
+# copy (bit-identical to mk_replicas 0).
 KNOBS = (
     "expert_loop_depth",
     "mk_prefetch",
@@ -361,6 +375,8 @@ KNOBS = (
     "mk_no_bounds",
     "mk_stage_par",
     "mk_trow_in",
+    "mk_replicas",
+    "mk_rep_probe",
 )
 
 
@@ -484,13 +500,19 @@ def step_names(enter: str) -> tuple:
     return STEP_OPERANDS + ENTRY_OPERANDS[enter]
 
 
-def weight_names(n_layers: int, exit_pre: bool = False, exit_engram: bool = False) -> tuple:
+def weight_names(
+    n_layers: int,
+    exit_pre: bool = False,
+    exit_engram: bool = False,
+    replicas: bool = False,
+) -> tuple:
     """Per layer its large weights, the exit layer's (and its Engram operands), then
-    the call's slab and expert tables."""
+    the call's slab and expert tables (and its REPLICA_OPERANDS)."""
     names = [f"l{layer}.{n}" for layer in range(n_layers) for n in BIG_WEIGHTS]
     names += [f"x.{n}" for n in EXIT_WEIGHTS] if exit_pre else []
     names += [f"x.{n}" for n in EXIT_ENGRAM] if exit_engram else []
-    return tuple(names) + ("slab",) + EXPERT_TABLES
+    tail = EXPERT_TABLES + (REPLICA_OPERANDS if replicas else ())
+    return tuple(names) + ("slab",) + tail
 
 
 def operand_names(
@@ -498,13 +520,13 @@ def operand_names(
     enter: str = "residual",
     exit_pre: bool = False,
     exit_engram: bool = False,
+    replicas: bool = False,
 ) -> tuple:
     """Flat op operand names: step, weights, then the per-layer SWA pools
     (donated)."""
     pools = tuple(f"l{layer}.swa" for layer in range(n_layers))
-    return (
-        step_names(enter) + weight_names(n_layers, exit_pre, exit_engram) + pools
-    )
+    weights = weight_names(n_layers, exit_pre, exit_engram, replicas)
+    return step_names(enter) + weights + pools
 
 
 def pool_argnums(
@@ -512,8 +534,9 @@ def pool_argnums(
     enter: str = "residual",
     exit_pre: bool = False,
     exit_engram: bool = False,
+    replicas: bool = False,
 ) -> tuple:
-    n = len(operand_names(n_layers, enter, exit_pre, exit_engram))
+    n = len(operand_names(n_layers, enter, exit_pre, exit_engram, replicas))
     return tuple(range(n - n_layers, n))
 
 
@@ -587,7 +610,9 @@ def build_body(static: SegmentStatic):
     n_layers = len(static.layers)
     exit_pre = static.exit_layer is not None
     exit_engram = static.exit_engram is not None
-    names = operand_names(n_layers, static.enter, exit_pre, exit_engram)
+    names = operand_names(n_layers, static.enter, exit_pre, exit_engram, static.replicas)
+    if static.replicas and stub:
+        raise ValueError("mk_replicas runs in the segment kernel only, not the stub")
 
     def body(*xs):
         ops = dict(zip(names, xs, strict=True))
@@ -661,6 +686,8 @@ def build_body(static: SegmentStatic):
                 ),
                 cfg=dict(static.knobs),
             )
+            if static.replicas:
+                extra["replicas"] = tuple(ops[n] for n in REPLICA_OPERANDS)
         out = segment_call(
             y,
             ops["residual"],
@@ -707,13 +734,10 @@ def build_program(static: SegmentStatic, mesh):
     n_layers = len(static.layers)
     exit_pre = static.exit_layer is not None
     exit_engram = static.exit_engram is not None
-    n_args = len(operand_names(n_layers, static.enter, exit_pre, exit_engram))
+    layout = (n_layers, static.enter, exit_pre, exit_engram, static.replicas)
+    n_args = len(operand_names(*layout))
     n_out = len(static.outputs) + (0 if static.deferred else n_layers)
-    donate = (
-        ()
-        if static.deferred
-        else pool_argnums(n_layers, static.enter, exit_pre, exit_engram)
-    )
+    donate = () if static.deferred else pool_argnums(*layout)
     return _sharded_jit(build_body(static), mesh, n_args, n_out, donate)
 
 

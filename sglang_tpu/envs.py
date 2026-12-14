@@ -1629,6 +1629,14 @@ class TpuEnvs:
     # so XLA runs no pad per call in the index hand-off windows. Bitwise; logs
     # site=l2_mk_trow_operands per call.
     SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: expert replicas in every l2_mk_segment call
+    # (kernel knob mk_replicas; models/deepseek_v41/l2_mk_replicas.py). The value
+    # names a hot-set file (a path, or the file name of one packaged in
+    # models/deepseek_v41/expert_layouts): each EP rank's R flexible experts per
+    # layer, also held by the next EP rank, and per layer the kernel picks the
+    # copy that evens the ranks' expert counts. +R * 0.46 GB per device. Not
+    # bitwise where an expert moves (bf16 partials). Empty = off.
+    SGLANG_TPU_DSV41_L2_MK_REPLICAS = EnvStr("")
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
     # fails (at load for the boot plan, after warmup for every verify rows bucket,
     # naming each missing segment and its why). Empty = the _SEGMENTS list, or
