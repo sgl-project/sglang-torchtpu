@@ -27,7 +27,7 @@ from sglang.test.test_utils import (
 )
 
 register_tpu_ci(
-    est_time=900,
+    est_time=570,
     suite="nightly-tpu-4-v7",
     nightly=True,
     labels=["singlehost", "qwen3.5-0.8b", "accuracy", "flywheel"],

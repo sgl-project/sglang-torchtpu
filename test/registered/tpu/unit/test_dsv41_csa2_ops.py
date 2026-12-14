@@ -35,7 +35,7 @@ from sglang_tpu.models.deepseek_v41.kernels.csa2.cache import (
 from sglang_tpu.models.deepseek_v41.ops import csa2 as ops
 
 register_tpu_ci(
-    est_time=600,
+    est_time=210,
     suite="stage-a-test-tpu-unit",
     chips=1,
     labels=["singlehost", "deepseek-v4.1-flash", "accuracy", "compile"],

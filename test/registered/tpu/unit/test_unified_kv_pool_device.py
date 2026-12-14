@@ -20,7 +20,7 @@ from sglang_tpu.unified_kv_pool import (
 )
 
 register_tpu_ci(
-    est_time=180,
+    est_time=20,
     suite="stage-a-test-tpu-unit",
     labels=["singlehost", "infra", "unified-kv"],
     chips=1,

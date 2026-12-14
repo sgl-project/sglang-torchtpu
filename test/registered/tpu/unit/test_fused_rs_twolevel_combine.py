@@ -10,7 +10,7 @@ from unittest import mock
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=120, suite="stage-a-test-tpu-unit", chips=1)
 
 assert "jax" not in sys.modules
 # TPU stays the default backend (it sizes the kernel's VMEM); the kernels run on CPU.

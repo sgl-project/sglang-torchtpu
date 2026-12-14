@@ -7,7 +7,7 @@ residual, ``(W [* 2] + 1) ** -0.5`` scale) plus its conv-state update.
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=240, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=40, suite="stage-a-test-tpu-unit", chips=1)
 
 import unittest
 
