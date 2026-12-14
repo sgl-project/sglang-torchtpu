@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/kernels/experimental/batched_rpa/kernel.py
 
 import dataclasses
 import functools
@@ -278,7 +280,11 @@ def rpa_body(
     processed_kv_len = []
     kv_len_left = (
         []
-        if (cfgs.serve.cache_only or cfgs.serve.attention_scope.walks_cache_stripe)
+        if (
+            cfgs.serve.cache_only
+            or cfgs.serve.attention_scope.walks_cache_stripe
+            or not cfgs.model.causal
+        )
         else None
     )
     # NEW_TOKENS_ONLY: keys before this per-block bound are cached and masked.
@@ -853,6 +859,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
+    if not cfgs.model.causal:
+        name += "-nc"
     if cfgs.model.has_attention_sink:
         name += "-sink"
     if cfgs.serve.attention_scope == configs.AttentionScope.CACHE_ONLY:

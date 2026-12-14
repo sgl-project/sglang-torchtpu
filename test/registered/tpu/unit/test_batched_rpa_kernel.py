@@ -253,6 +253,8 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
         num_kv_heads=1,
         head_dim=64,
         decode=False,
+        decode_query_size=1,
+        use_causal_mask=True,
         sliding_window=None,
         use_sink=False,
         kv_dtype_name="bfloat16",
@@ -363,6 +365,7 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                 jnp.asarray(page_indices[:num_seqs]),
                 jnp.asarray(cu_q_lens),
                 jnp.asarray([num_seqs], dtype=jnp.int32),
+                causal=use_causal_mask,
                 sm_scale=sm_scale,
                 sliding_window=sliding_window,
                 k_scale=k_scale,
@@ -391,6 +394,8 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
             sliding_window=sliding_window,
             k_scale=k_scale,
             v_scale=v_scale,
+            use_causal_mask=use_causal_mask,
+            decode_query_size=decode_query_size,
             prefill_block_sizes=prefill_block_sizes,
             kv_layout=kv_layout,
         )
@@ -694,6 +699,44 @@ class TestBatchedRpaKernelPackedBatches(unittest.TestCase):
                 gate=(scaled_all_tiles,),
             )
         )
+
+    def test_non_causal_spec_decode(self):
+        # DFlash draft blocks: K + 1 = 16 queries per request on the DECODE
+        # stage, with and without sliding window across both KV layouts.
+        q_len = 16
+        seqs = tuple((kv_len - q_len, q_len) for kv_len in (16, 17, 256, 257, 597))
+        for sliding_window, seq_along_lane in sweep(
+            full=((None, False), (None, True), (128, False), (128, True)),
+            gate=((None, True), (128, True)),
+        ):
+            with self.subTest(
+                sliding_window=sliding_window, seq_along_lane=seq_along_lane
+            ):
+                self._check(
+                    seqs=seqs,
+                    padded_tokens=128,
+                    decode=True,
+                    decode_query_size=q_len,
+                    use_causal_mask=False,
+                    sliding_window=sliding_window,
+                    seq_along_lane=seq_along_lane,
+                )
+
+    def test_non_causal_mixed(self):
+        for sliding_window, seq_along_lane in sweep(
+            full=((None, False), (None, True), (128, False), (128, True)),
+            gate=((None, False), (128, True)),
+        ):
+            with self.subTest(
+                sliding_window=sliding_window, seq_along_lane=seq_along_lane
+            ):
+                self._check(
+                    seqs=self.EXTEND_SEQS,
+                    padded_tokens=self.EXTEND_TOKENS,
+                    use_causal_mask=False,
+                    sliding_window=sliding_window,
+                    seq_along_lane=seq_along_lane,
+                )
 
 
 @unittest.skipIf(not _has_jax_tpu(), "Requires JAX with a TPU device")

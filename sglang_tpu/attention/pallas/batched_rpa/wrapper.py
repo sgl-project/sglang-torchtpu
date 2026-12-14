@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/kernels/experimental/batched_rpa/wrapper.py
 """Wrapper for RPA kernel to match expected interface.
 
 Select this kernel with `--attention-backend pallas_tpu_rpa_batched`. It reads
@@ -680,7 +682,7 @@ def calculate_block_sizes(
         )
 
     decode_block_sizes = cover_whole_pages(
-        find_best_block_sizes(decode_batch_size, n_buffer, 1)
+        find_best_block_sizes(decode_batch_size, n_buffer, serve_cfgs.decode_query_size)
     )
     if serve_cfgs.transposed:
         prefill_block_sizes = _transposed_prefill_block_sizes(
@@ -812,7 +814,10 @@ def ragged_paged_attention(
             size of the hardware.
         debug_mode: Not used.
         out_dtype: Dtype of output. Defaults to dtype of queries.
-        use_causal_mask: Not used.
+        use_causal_mask: If False, every query attends to all of its sequence's
+            KV, including later tokens of the same step; a sliding window then
+            bounds only the left edge (q - k < sliding_window). Not supported
+            with cp_group_size or a non-FULL attention_scope.
         skip_kv_update: Cross-layer KV cache sharing. When True, this (shared)
             layer reads its entire K/V span from the cache slot written by its
             target layer earlier in the same forward pass, ignores its own k/v
@@ -853,8 +858,6 @@ def ragged_paged_attention(
     if kv_layout is None:
         kv_layout = configs.KVLayout.HEAD_ALONG_SUBLANE
 
-    if not use_causal_mask:
-        raise ValueError("Only causal attention is supported.")
     if chunk_prefill_size is not None:
         raise ValueError("Specifying chunk prefill size is not supported.")
     if debug_mode:
@@ -890,6 +893,7 @@ def ragged_paged_attention(
         soft_cap=soft_cap,
         mask_value=mask_value,
         has_attention_sink=attention_sink is not None,
+        causal=use_causal_mask,
     )
     if isinstance(attention_scope, int):
         _scope_map = {
@@ -946,6 +950,7 @@ def ragged_paged_attention(
             and not return_lse
             and attention_scope == configs.AttentionScope.FULL
             and cp_group_size is None
+            and use_causal_mask
         ),
         mask_invalid_v=mask_invalid_v,
     )

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/spec_decode/dflash.py
 """Batched Pallas ragged-paged-attention backend for the TPU torch_tpu platform.
 
 The kernel reads either of two KV cache layouts, chosen once here from
@@ -86,17 +88,8 @@ def _invoke_batched_kernel(
     decode_query_size=1,
     use_causal_mask=True,
 ):
-    if not use_causal_mask:
-        raise NotImplementedError(
-            "pallas_tpu_rpa_batched supports only causal attention; "
-            "use pallas_tpu_rpa_v3."
-        )
     # cu_kv_lens is not consumed by the batched kernel.
-    # It builds its schedule inline and has no per-mode dispatch to skip, so
-    # the argument the shared shell passes for kernels that do is
-    # discarded here. The base never widens decode for this kernel
-    # (``supports_decode_query_size`` is off), so the width is always 1.
-    del cu_kv_lens, decode_query_size
+    del cu_kv_lens
     return jax_rpa(
         queries,
         keys,
@@ -112,7 +105,8 @@ def _invoke_batched_kernel(
         soft_cap=soft_cap,
         k_scale=k_scale,
         v_scale=v_scale,
-        use_causal_mask=True,
+        decode_query_size=decode_query_size,
+        use_causal_mask=use_causal_mask,
         # The kernel owns the KV write; the backend never writes out of band.
         skip_kv_update=False,
         kv_layout=kv_layout(),
@@ -133,6 +127,7 @@ RPA_BATCHED_SPEC = RpaKernelSpec(
     uses_cu_kv_lens=False,
     is_batched=True,
     min_page_size=_MIN_PAGE_SIZE,
+    supports_decode_query_size=True,
 )
 
 

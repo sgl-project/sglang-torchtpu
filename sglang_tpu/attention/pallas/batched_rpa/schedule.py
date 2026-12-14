@@ -11,6 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+# Adapted for SGLang-TorchTPU from vllm-project/vllm-torchtpu (Apache-2.0).
+# Source: src/vllm_torchtpu/kernels/experimental/batched_rpa/schedule.py
 
 import dataclasses
 import functools
@@ -465,6 +467,27 @@ def _compute_waits(
     jax.lax.fori_loop(start_step, end_step, body, None)
 
 
+def get_end_k_idx(
+    *,
+    q_offset: jax.Array | int,
+    q_idx: jax.Array | int,
+    q_sz_task: jax.Array | int,
+    num_k: jax.Array | int,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """Returns one past the last KV block a Q block attends to.
+
+    Causal attention stops at the block holding the Q block's last query
+    position. Non-causal attention reads all of the sequence's KV blocks.
+    """
+    if not cfgs.model.causal:
+        return jnp.asarray(num_k)
+    end_k_idx_causal = (
+        q_offset + q_idx * cfgs.bq_sz + q_sz_task - 1
+    ) // cfgs.bkv_sz + 1
+    return jnp.minimum(num_k, end_k_idx_causal)
+
+
 def flush_to_hbm(
     count: jax.typing.ArrayLike,
     schedule: RpaSchedule,
@@ -640,8 +663,9 @@ def compute_metadata(
         bkv_sz_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
         new_sz = jnp.minimum(cfgs.bkv_sz - bkv_sz_cache, kv_left_frm_new)
 
-        # Writeback logic: each new k block is written back by the first q block
-        # that attends to it.
+        # Writeback logic: each new k block is written back by the q block that
+        # holds its first new token. With causal attention that is the first q
+        # block that attends to it; non-causal q blocks all attend to it.
         q_wb = jnp.maximum(0, (kv_len_start - (k_len - q_len))) // cfgs.bq_sz
 
         do_writeback = jnp.where((new_sz > 0) & (q_idx == q_wb), 1, 0)
@@ -735,10 +759,23 @@ def compute_metadata(
                 dma_entry.set_flags(dma_sz, wb_sz)
 
         if cfgs.block.bq_sz == 1:
-            # Decode path
+            # Single-token decode path
             assert cfgs.bkv_p_new == 1
             slot_start = (bkv_sz_cache // cfgs.serve.page_size) * cfgs.serve.page_size
             fill_dma_kv_new(0, bkv_sz_cache, new_sz, slot_start)
+        elif cfgs.mode == configs.RpaCase.DECODE:
+            # Multi-token decode path: new_sz <= decode_query_size spans at most
+            # bkv_p_new pages starting at bkv_sz_cache.
+            curr_vmem = bkv_sz_cache
+            curr_rem = new_sz
+            for i in range(cfgs.bkv_p_new):
+                slot_start = (curr_vmem // cfgs.serve.page_size) * cfgs.serve.page_size
+                slot_end = slot_start + cfgs.serve.page_size
+                dma_sz = jnp.minimum(curr_rem, slot_end - curr_vmem)
+                dma_sz = jnp.where(curr_rem > 0, dma_sz, 0)
+                fill_dma_kv_new(i, curr_vmem, dma_sz, slot_start)
+                curr_vmem += dma_sz
+                curr_rem = jnp.maximum(0, curr_rem - dma_sz)
         else:
             iters = max(cfgs.bkv_p, cfgs.bkv_p_new)
             for i in range(iters):
@@ -821,10 +858,13 @@ def compute_metadata(
             # in range still writes output 0 and LSE -inf.
             end_k_idx = jnp.maximum(num_k, start_k_idx + 1)
         else:
-            end_k_idx_causal = (
-                k_len - q_len + q_idx * cfgs.bq_sz + q_sz_task - 1
-            ) // cfgs.bkv_sz + 1
-            end_k_idx = jnp.minimum(num_k, end_k_idx_causal)
+            end_k_idx = get_end_k_idx(
+                q_offset=k_len - q_len,
+                q_idx=q_idx,
+                q_sz_task=q_sz_task,
+                num_k=num_k,
+                cfgs=cfgs,
+            )
             if (
                 cfgs.serve.attention_scope.skips_cached_keys
                 and cfgs.serve.cp_group_size is not None
