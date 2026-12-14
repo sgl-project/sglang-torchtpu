@@ -9,6 +9,7 @@ import logging
 import os
 import sys
 import unittest
+from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -24,6 +25,7 @@ from sglang.srt.arg_groups.serving_hook import handle_other_validations
 from sglang.srt.disaggregation.utils import KVClassType, TransferBackend, get_kv_class
 from sglang.srt.distributed.parallel_state import GroupCoordinator
 from sglang.srt.environ import envs
+from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8LinearMethod
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     CudaGraphConfig,
@@ -31,6 +33,8 @@ from sglang.srt.model_executor.cuda_graph_config import (
 )
 from sglang.srt.platforms.device_mixin import PlatformEnum
 from sglang.srt.platforms.interface import SRTPlatform
+from sglang.srt.plugins import oot_classes
+from sglang.srt.plugins.oot_classes import clear_oot_replacements, oot_base_class
 from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -38,6 +42,7 @@ from sglang.test.test_utils import CustomTestCase, published_topology
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
 from sglang_tpu.replica_group import ReplicaGroupCoordinator
 from sglang_tpu.tpu_platform import (
     LOAD_WEIGHT_SYNC_BYTES,
@@ -49,6 +54,26 @@ from sglang_tpu.tpu_platform import (
 
 # CPU suite: mocks torch_tpu, so it runs on the CPU runners -- never a TPU node.
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@contextmanager
+def _module_entry(name, module):
+    """Bind one sys.modules entry for the block.
+
+    Unlike patch.dict(sys.modules, ...), modules first imported inside the block
+    stay loaded: re-importing a native extension aborts the process, and a fresh
+    plugin import would redefine registered classes.
+    """
+    missing = object()
+    previous = sys.modules.get(name, missing)
+    sys.modules[name] = module
+    try:
+        yield
+    finally:
+        if previous is missing:
+            sys.modules.pop(name, None)
+        else:
+            sys.modules[name] = previous
 
 
 class TestTpuStartupCleanupValidation(CustomTestCase):
@@ -171,6 +196,7 @@ class TestTpuPlatformIdentity(CustomTestCase):
         self.assertTrue(self.platform.supports_decode_context_parallel())
         self.assertTrue(self.platform.dcp_shards_every_kv_pool())
         self.assertFalse(self.platform.runs_mla_dcp_in_model())
+        self.assertTrue(self.platform.dcp_draft_pool_uses_token_pages())
 
     def test_dispatch_key(self):
         self.assertEqual(self.platform.get_dispatch_key_name(), "tpu")
@@ -190,6 +216,12 @@ class TestTpuPlatformIdentity(CustomTestCase):
 class TestTpuPlatformInitialization(CustomTestCase):
     def setUp(self):
         self.platform = TpuSRTPlatform()
+        # init_backend registers class replacements process-wide; each test runs on
+        # an empty registry and puts back what was registered before.
+        for registry in (oot_classes._OOT_REPLACEMENTS, oot_classes._OOT_BASES):
+            patcher = patch.dict(registry, clear=True)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_rejects_backend_initialization_without_worker_world_size(self):
         with (
@@ -218,7 +250,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 {"WORLD_SIZE": "16", "LIBTPU_INIT_ARGS": "--xla_user=1"},
                 clear=False,
             ),
-            patch.dict(sys.modules, {"torch_tpu": fake_torch_tpu}),
+            _module_entry("torch_tpu", fake_torch_tpu),
             compiler_config.patch(cache_key_tag=""),
             patch(
                 "sglang_tpu.patches._prepare_tpu_env",
@@ -243,6 +275,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 side_effect=lambda: calls.append(("traced_rank", None)),
             ),
             patch("sglang_tpu.tpu_platform._register_models"),
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 
@@ -262,15 +295,9 @@ class TestTpuPlatformInitialization(CustomTestCase):
             ],
         )
 
-    def test_reentry_during_model_registration_registers_once(self):
-        """init_backend re-entered while registering models (model_runner's OOT import
-        hook does this) must not register the TPU models a second time."""
-        session = MagicMock()
-        self.platform._dp_replica_session = session
-
-        def register():
-            self.platform.init_backend()
-
+    def _init_backend_steps(self, platform):
+        """Run the real init_backend with native setup stubbed; return the registrations."""
+        steps = []
         with (
             patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
             patch.dict(sys.modules, {"torch_tpu": ModuleType("torch_tpu")}),
@@ -283,8 +310,54 @@ class TestTpuPlatformInitialization(CustomTestCase):
             patch("sglang_tpu.tpu_platform.traced_rank._load"),
             patch(
                 "sglang_tpu.tpu_platform._register_models",
+                side_effect=lambda: steps.append("models"),
+            ),
+            patch(
+                "sglang_tpu.quantization.moe.register_moe_quantization_methods",
+                side_effect=lambda: steps.append("moe_methods"),
+            ),
+        ):
+            platform.init_backend()
+        return steps
+
+    def test_both_identities_register_the_tpu_moe_methods(self):
+        """Without the registration TPU builds the core MoE methods, which lost their TPU path."""
+        from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
+
+        # After the model registry has imported the core models (their subclasses).
+        expected = ["models", "moe_methods"]
+        self.assertEqual(self._init_backend_steps(TpuSRTPlatform()), expected)
+        with patch.dict(os.environ, {_WORKER_BOOTSTRAP_MARKER: "dp1_dprank0_tp1"}):
+            self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), expected)
+        # Outside the worker bootstrap the OOT identity defers the whole init.
+        with patch.dict(os.environ):
+            os.environ.pop(_WORKER_BOOTSTRAP_MARKER, None)
+            self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), [])
+
+    def test_reentry_during_model_registration_registers_once(self):
+        """init_backend re-entered while registering models (model_runner's OOT import
+        hook does this) must not register the TPU models a second time."""
+        session = MagicMock()
+        self.platform._dp_replica_session = session
+
+        def register():
+            self.platform.init_backend()
+
+        with (
+            patch.dict(os.environ, {"WORLD_SIZE": "1"}, clear=False),
+            _module_entry("torch_tpu", ModuleType("torch_tpu")),
+            patch("sglang_tpu.patches._prepare_tpu_env"),
+            patch(
+                "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
+            ),
+            patch("sglang_tpu.patches.apply_tpu_patches"),
+            patch("sglang_tpu.tpu_platform.rank_slice._load"),
+            patch("sglang_tpu.tpu_platform.traced_rank._load"),
+            patch(
+                "sglang_tpu.tpu_platform._register_models",
                 side_effect=register,
             ) as register_models,
+            patch("sglang_tpu.quantization.moe.register_moe_quantization_methods"),
         ):
             self.platform.init_backend()
 
@@ -295,6 +368,40 @@ class TestTpuPlatformInitialization(CustomTestCase):
             None, None, None
         )
         self.assertIsNone(self.platform._dp_replica_session)
+
+    def test_both_identities_register_the_dense_fp8_replacements(self):
+        config = Fp8Config(
+            is_checkpoint_fp8_serialized=True, weight_block_size=[128, 128]
+        )
+        with patch.dict(os.environ, clear=False):
+            os.environ.pop(_WORKER_BOOTSTRAP_MARKER, None)
+            # model_runner's import-time call under tpu_oot defers to the worker.
+            TpuOOTPlatform().init_backend()
+        self.assertIs(type(Fp8LinearMethod(config)), Fp8LinearMethod)
+
+        for platform in (TpuSRTPlatform(), TpuOOTPlatform()):
+            with self.subTest(platform=type(platform).__name__):
+                clear_oot_replacements()
+                with (
+                    patch.dict(
+                        os.environ,
+                        {"WORLD_SIZE": "1", _WORKER_BOOTSTRAP_MARKER: "0"},
+                        clear=False,
+                    ),
+                    _module_entry("torch_tpu", ModuleType("torch_tpu")),
+                    patch("sglang_tpu.patches._prepare_tpu_env"),
+                    patch(
+                        "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
+                    ),
+                    patch("sglang_tpu.patches.apply_tpu_patches"),
+                    patch("sglang_tpu.tpu_platform.rank_slice._load"),
+                    patch("sglang_tpu.tpu_platform.traced_rank._load"),
+                    patch("sglang_tpu.tpu_platform._register_models"),
+                ):
+                    platform.init_backend()
+                method = Fp8LinearMethod(config)
+                self.assertEqual(type(method).__name__, "TpuDenseFp8LinearMethod")
+                self.assertIs(oot_base_class(type(method)), Fp8LinearMethod)
 
     def test_replicas_reject_a_shared_trainer_slice_before_native_setup(self):
         self.platform._dp_replica_session = ReplicaSession(1, 2, 4, 2, device=4)
@@ -314,6 +421,62 @@ class TestTpuPlatformInitialization(CustomTestCase):
             self.assertEqual(os.environ["WORLD_SIZE"], "4")
         enter_slice.assert_not_called()
         prepare.assert_not_called()
+
+    def test_registers_every_pallas_attention_backend_choice(self):
+        """Core does not register the pallas_tpu_* backends; a CLI choice the
+        plugin forgets to register, or maps to the wrong class, fails only when
+        a worker builds it."""
+        from sglang.srt.arg_groups.choices import ATTENTION_BACKEND_CHOICES
+        from sglang.srt.layers.attention.attention_registry import (
+            ATTENTION_BACKENDS,
+        )
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        # Stand-in modules: the real backends import jax, which the CPU gate lacks.
+        backend_classes = {
+            "pallas_tpu_flash": ("attention_pallas", "TpuPallasAttnBackend"),
+            "pallas_tpu_rpa_v3": (
+                "attention_pallas_rpa_v3",
+                "TpuPallasRpaV3AttnBackend",
+            ),
+            "pallas_tpu_rpa_batched": (
+                "attention_pallas_rpa_batched",
+                "TpuPallasRpaBatchedAttnBackend",
+            ),
+            "pallas_tpu_mla": ("attention_pallas_mla", "TpuPallasMlaAttnBackend"),
+            "pallas_tpu_mla_sparse": (
+                "attention_pallas_mla_sparse",
+                "TpuPallasSparseMlaAttnBackend",
+            ),
+        }
+        modules, expected = {}, {}
+        for name, (module_name, class_name) in backend_classes.items():
+            module = ModuleType(f"sglang_tpu.{module_name}")
+            backend_cls = type(class_name, (), {"__init__": lambda self, runner: None})
+            setattr(module, class_name, backend_cls)
+            modules[module.__name__] = module
+            expected[name] = backend_cls
+        pallas_choices = {
+            name for name in ATTENTION_BACKEND_CHOICES if name.startswith("pallas_tpu_")
+        }
+        self.assertEqual(pallas_choices, expected.keys())
+        with patch.dict(ATTENTION_BACKENDS), patch.dict(sys.modules, modules):
+            _register_attention_backends()
+            for name, backend_cls in expected.items():
+                with self.subTest(backend=name):
+                    self.assertIs(type(ATTENTION_BACKENDS[name]("runner")), backend_cls)
+
+    def test_default_vision_attention_backend_is_registered(self):
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention.vision import VisionTpuAttention
+        from sglang_tpu.tpu_platform import _register_attention_backends
+
+        with patch.dict(QKV_BACKEND_IMPL):
+            _register_attention_backends()
+            self.assertIs(
+                QKV_BACKEND_IMPL[self.platform.get_default_vision_attention_backend()],
+                VisionTpuAttention,
+            )
 
 
 class TestTpuReplicaGroupSelection(CustomTestCase):
@@ -1484,6 +1647,37 @@ class TestTpuPlatformDecodeContextParallel(CustomTestCase):
 
     def test_refuses_speculative_decoding(self):
         self._assert_refused("(?i)specul", speculative_algorithm="EAGLE3")
+
+    def test_dflash_runs_under_sparse_mla_dcp_only_when_opted_in(self):
+        """SGLANG_TPU_DCP_SPEC_VERIFY admits DFLASH on the sparse MLA backend,
+        whose DCP forward runs target verify. Batched RPA has no DCP verify,
+        other algorithms draft over a pool the draft backend does not model,
+        and the core spec worker is not the one validated here."""
+        sparse = dict(
+            attention_backend="pallas_tpu_mla_sparse",
+            kv_cache_dtype="fp8_e4m3",
+            speculative_algorithm="DFLASH",
+        )
+        opt_in = {"SGLANG_TPU_DCP_SPEC_VERIFY": "1"}
+        with tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+            self._validate(self._args(**sparse), env=opt_in)
+            with self.assertRaisesRegex(ValueError, "SGLANG_TPU_DCP_SPEC_VERIFY"):
+                self._validate(self._args(**sparse))
+            for overrides in (
+                dict(attention_backend="pallas_tpu_rpa_batched"),
+                dict(speculative_algorithm="EAGLE3"),
+            ):
+                with (
+                    self.subTest(**overrides),
+                    self.assertRaisesRegex(ValueError, "(?i)specul"),
+                ):
+                    self._validate(self._args(**{**sparse, **overrides}), env=opt_in)
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            self.assertRaisesRegex(ValueError, "experimental spec worker"),
+        ):
+            self._validate(self._args(**sparse), env=opt_in)
 
     def test_accepts_a_bf16_or_fp8_kv_cache_and_refuses_the_rest(self):
         # The batched kernel dequantizes an fp8 cache on read under DCP as it

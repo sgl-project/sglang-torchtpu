@@ -5,22 +5,21 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import unittest
-from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from sglang.srt.layers.quantization import fp8
-from sglang.srt.layers.quantization.fp8 import Fp8LinearMethod
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.fp8_linear import prepare_tpu_online_fp8_linear_weights
+from sglang_tpu.quantization.dense_fp8 import TpuDenseFp8LinearMethod
 
 _FP8 = torch.float8_e4m3fn
 
 
-def _online_fp8_method() -> Fp8LinearMethod:
-    """An Fp8LinearMethod for an unquantized checkpoint, as `Fp8Config()` builds."""
-    method = object.__new__(Fp8LinearMethod)
+def _online_fp8_method() -> TpuDenseFp8LinearMethod:
+    """The TPU Fp8LinearMethod for an unquantized checkpoint, as `Fp8Config()` builds."""
+    method = object.__new__(TpuDenseFp8LinearMethod)
     method.block_quant = False
     method.use_mxfp8 = False
     method.is_checkpoint_fp8_serialized = False
@@ -32,8 +31,7 @@ def _online_fp8_method() -> Fp8LinearMethod:
 def _quantize_on_tpu(weight: torch.Tensor) -> nn.Module:
     layer = nn.Module()
     layer.weight = nn.Parameter(weight.clone(), requires_grad=False)
-    with patch.object(fp8, "_is_tpu", True):
-        _online_fp8_method().process_weights_after_loading(layer)
+    _online_fp8_method().process_weights_after_loading(layer)
     return layer
 
 

@@ -47,6 +47,7 @@ from sglang.srt.configs.mamba_utils import (
 )
 from sglang.srt.mem_cache.memory_pool import MambaPool, get_tensor_size_bytes
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
+from sglang_tpu.compilation.tensor_rebind import rebind_tensor
 from sglang_tpu.host_upload import upload
 
 logger = logging.getLogger(__name__)
@@ -59,13 +60,14 @@ AT_SLOT = -1
 
 @compiled_op()
 def committed_read_offsets(read_offsets, indices, steps):
-    """(int64 slots, int32 read offsets) select_checkpoints commits, in one
-    launch. Negative steps (inactive requests) and the null slot keep their
-    previous offset."""
-    indices = indices.to(torch.int64)
+    """read_offsets with each slot's committed checkpoint step, in one launch.
+    Negative steps (inactive requests), padded slots (-1) and the null slot
+    keep their previous offset."""
+    indices = indices.clamp(min=0).to(torch.int64)
     steps = steps.to(torch.int32)
     previous = read_offsets.index_select(0, indices)
-    return indices, torch.where((indices > 0) & (steps >= 0), steps, previous)
+    offsets = torch.where((indices > 0) & (steps >= 0), steps, previous)
+    return read_offsets.index_copy(0, indices, offsets)
 
 
 @compiled_op()
@@ -303,12 +305,14 @@ class TpuMambaPool(MambaPool):
         """Record the state after the final accepted verify input, without copying HBM."""
         if self.checkpoint_read_offsets is None:
             raise RuntimeError("GDN checkpoint storage was not allocated")
-        indices, offsets = committed_read_offsets(
+        rebind_tensor(
             self.checkpoint_read_offsets,
-            upload(indices, self.device),
-            upload(last_correct_step_indices, self.device),
+            committed_read_offsets(
+                self.checkpoint_read_offsets,
+                upload(indices, self.device),
+                upload(last_correct_step_indices, self.device),
+            ),
         )
-        self.checkpoint_read_offsets.index_copy_(0, indices, offsets)
 
     def clear_slots(self, indices: torch.Tensor):
         """Point the slots' committed state back at their own rows.
@@ -324,6 +328,22 @@ class TpuMambaPool(MambaPool):
             self.checkpoint_read_offsets.index_fill_(
                 0, indices.to(device=self.device, dtype=torch.int64), AT_SLOT
             )
+        # Unlike GDN, the slot-indexed side states (Qwen4-Exp PLE short-conv
+        # state and n-gram context) read a slot unmasked, so a reused slot must
+        # be reset or it carries the previous request's state.
+        if self._slot_siblings and indices.numel() > 0:
+            rows = self._sibling_rows(indices)
+            for sibling in self._slot_siblings:
+                sibling.reset_slots(rows)
+
+    def _sibling_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """Slot ids for the side states' eager index ops, padded with the null
+        slot 0 to a copy bucket so the ops compile once per bucket."""
+        from sglang_tpu.mamba_state_copy import copy_bucket_size
+
+        indices = indices.reshape(-1).to(torch.int64)
+        padding = copy_bucket_size(indices.numel()) - indices.numel()
+        return upload(torch.nn.functional.pad(indices.cpu(), (0, padding)), self.device)
 
     def window_bases(self, req_pool_indices: torch.Tensor) -> torch.Tensor:
         """First state row of each request's checkpoint window."""
@@ -448,6 +468,8 @@ class TpuMambaPool(MambaPool):
                 state.index_copy_(
                     0, dst_indices.long(), state.index_select(0, src_indices.long())
                 )
+            for sibling in self._slot_siblings:
+                sibling.copy_slots(src_indices.long(), dst_indices.long())
             return
         from sglang_tpu.mamba_state_copy import (
             compiled_state_copy,
@@ -466,6 +488,12 @@ class TpuMambaPool(MambaPool):
         compiled_state_copy()(
             states, upload(src, self.device), upload(dst, self.device), copy_count
         )
+        if self._slot_siblings:
+            # Padding pairs copy the null slot 0 onto itself.
+            src_rows = upload(src.to(torch.int64), self.device)
+            dst_rows = upload(dst.to(torch.int64), self.device)
+            for sibling in self._slot_siblings:
+                sibling.copy_slots(src_rows, dst_rows)
 
     @torch.no_grad()
     def warmup_state_copy(self, max_requests: int):

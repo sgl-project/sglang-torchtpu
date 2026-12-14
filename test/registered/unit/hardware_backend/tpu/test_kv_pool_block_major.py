@@ -346,6 +346,28 @@ class TestBlockMajorRaidenGroups(CustomTestCase):
         self.assertIs(buf, fused.kv_buffer[1])
         self.assertIsNone(layer_idx)
 
+    def _assert_swa_static_kv_storage_layout(self, pool_cls):
+        from sglang.srt.disaggregation.base.conn import KVArgs
+        from sglang.srt.disaggregation.utils import setup_state_kv_args
+        from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage
+
+        pool = _swa_pool(pool_cls)
+        alloc = SimpleNamespace(get_kvcache=lambda: pool, state=None, storage=None)
+        storage = StaticKVStorage(None, alloc, num_hidden_layers=4)
+        kv_args = KVArgs()
+        setup_state_kv_args(kv_args, storage, total_kv_layers=4)
+        self.assertEqual(kv_args.swa_kv_cache_layout, pool.swa_kv_pool.kv_cache_layout)
+        return kv_args.swa_kv_cache_layout
+
+    def test_swa_static_kv_storage_reports_tpu_kv_cache_layout(self):
+        fused_layout = self._assert_swa_static_kv_storage_layout(
+            TpuFusedMHATokenToKVPool
+        )
+        block_major_layout = self._assert_swa_static_kv_storage_layout(
+            TpuBlockMajorMHATokenToKVPool
+        )
+        self.assertNotEqual(fused_layout, block_major_layout)
+
 
 class TestBlockMajorStartupCheck(CustomTestCase):
     """Every consumer that reads the pool layer by layer is refused before the pool exists."""

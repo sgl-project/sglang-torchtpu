@@ -428,6 +428,72 @@ class TestPallasRpaDcpCapacity(CustomTestCase):
             self._build(129, rank=0)
 
 
+class _VerifyingDcpBackend(_DcpBackendUnderTest):
+    """A backend whose DCP forward runs target verify, as sparse MLA's does."""
+
+    runs_dcp_target_verify = True
+
+
+@_requires_dcp_helpers
+class TestPallasRpaDcpTargetVerify(CustomTestCase):
+    """Target verify under dcp=2: only a backend that runs it is admitted, and
+    its global lengths count the verify rows (seq_lens excludes them)."""
+
+    PAGE_SIZE = 16
+    DCP = 2
+    PAGES_PER_SEQ = 4
+    MAX_CONTEXT_LEN = PAGE_SIZE * DCP * PAGES_PER_SEQ  # 128
+    SEQ_LENS = [100, 33, 8]
+    WIDTH = 4
+
+    def _meta(
+        self, backend_cls, rank: int = 0, host_extra: int | None = None
+    ) -> PallasForwardMetadata:
+        backend = backend_cls(
+            self.PAGE_SIZE,
+            _build_req_to_token(8, self.MAX_CONTEXT_LEN + 32),
+            self.DCP,
+            rank,
+            max_context_len=self.MAX_CONTEXT_LEN,
+        )
+        fb = _make_forward_batch(
+            seq_lens=torch.tensor(self.SEQ_LENS, dtype=torch.int32),
+            req_pool_indices=torch.tensor([5, 2, 7], dtype=torch.int64),
+            forward_mode=ForwardMode.TARGET_VERIFY,
+        )
+        if host_extra is not None:
+            fb.seq_lens_cpu = torch.tensor(self.SEQ_LENS) + host_extra
+        fb.spec_info = types.SimpleNamespace(num_tokens_per_req=self.WIDTH)
+        return _build_meta(backend, fb, self.DCP, rank)
+
+    def test_global_lengths_ignore_the_host_length_bound(self):
+        """The spec worker's verify batch carries host lengths of committed +
+        rows + slack; the global lengths must still be committed + rows."""
+        meta = self._meta(_VerifyingDcpBackend, host_extra=self.WIDTH + 8)
+        self.assertEqual(
+            meta.dcp_kv_lens_global.tolist(),
+            [n + self.WIDTH for n in self.SEQ_LENS],
+        )
+
+    def test_batched_rpa_refuses_target_verify(self):
+        with self.assertRaisesRegex(ValueError, "TARGET_VERIFY"):
+            self._meta(_DcpBackendUnderTest)
+
+    def test_global_lengths_count_the_verify_rows(self):
+        for rank in range(self.DCP):
+            with self.subTest(rank=rank):
+                meta = self._meta(_VerifyingDcpBackend, rank)
+                self.assertEqual(
+                    meta.dcp_kv_lens_global.tolist(),
+                    [n + self.WIDTH for n in self.SEQ_LENS],
+                )
+                # W query rows per request, unsharded.
+                self.assertEqual(
+                    meta.cu_q_lens.tolist(),
+                    [i * self.WIDTH for i in range(len(self.SEQ_LENS) + 1)],
+                )
+
+
 class TestPallasRpaDcpDisabled(CustomTestCase):
     """dcp=1 must leave the metadata exactly as the non-DCP path builds it."""
 

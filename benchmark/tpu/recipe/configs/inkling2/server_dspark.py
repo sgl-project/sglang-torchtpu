@@ -1,14 +1,18 @@
-"""Inkling-2-Small on one tpu7x host (4 chips, 8 TensorCores), tp8 / ep8.
+"""Inkling-2-Small on one tpu7x host (4 chips, 8 TensorCores), tp8 / ep8, with DSpark.
 
 Text serving: NVFP4 routed experts on the fused reduce-scatter kernel, MXFP8
 experts loaded as 128x128 block FP8 (requantized to channelwise by the default
 --tpu-fp8-runtime), Pallas ragged paged attention with an FP8 KV cache, Pallas
-short convolutions, the full 1M-token window, and the prefix cache.
+short convolutions and the full 1M-token window. DSpark drafts 7 tokens per step
+(8 verify rows) from the bundled MTP head on the experimental TPU spec worker.
+The prefix cache keeps conv-state checkpoints every 512 tokens. Grammar-constrained
+requests are not supported with speculative decoding on TPU; the grammar backend
+stays off.
 
 Sample usage (from the repo root):
 
     python3 -m benchmark.tpu.launch_server \\
-        --config recipe/configs/inkling2/server.py
+        --config recipe/configs/inkling2/server_dspark.py
 """
 
 from copy import deepcopy
@@ -43,6 +47,9 @@ CONFIG["server_args"].update(
         "tpu_compile_tracer": "direct",
         "tpu_compile_bs": [1, 8, 16, 32, 64],
         "tpu_compile_tokens": [1024, 2048, 4096, 8192],
+        # The draft path defaults to the target checkpoint, which bundles the MTP head.
+        "speculative_algorithm": "DSPARK",
+        "speculative_num_draft_tokens": 8,
         "reasoning_parser": "inkling",
         "tool_call_parser": "inkling2",
     }
@@ -50,5 +57,8 @@ CONFIG["server_args"].update(
 CONFIG["runtime_env"].update(
     {
         "LIBTPU_INIT_ARGS": "--xla_tpu_user_reserved_hbm_bytes=8589934592",
+        "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER": "1",
+        "SGLANG_RAGGED_VERIFY_MODE": "static",
+        "SGLANG_SPEC_TP_SYNC": "rng",
     }
 )

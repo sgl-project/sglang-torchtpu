@@ -76,6 +76,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         # Serving-time recompile monitor.
         "SGLANG_TPU_CHECK_RECOMPILATION",
         "SGLANG_TPU_CHECK_RECOMPILATION_SITES",
+        # Pallas export static-arg cardinality warning (diagnostic only).
+        "SGLANG_TPU_PALLAS_EXPORT_STATIC_VARIANT_THRESHOLD",
         # PD KV transfer, on the host.
         "SGLANG_RAIDEN_DYNAMIC_HOST_STAGING",
         "SGLANG_RAIDEN_HOST_POOL_GB",
@@ -116,6 +118,9 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV",
         "SGLANG_TPU_OPT_H3_MEGAKERNEL_WIDE_KV_ONLINE",
+        # Wan megakernel: the eager forward around the kernel (whose layout the
+        # op name carries).
+        "SGLANG_TPU_ENABLE_WAN_MEGAKERNEL",
     }
 )
 

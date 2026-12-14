@@ -28,14 +28,14 @@ def _build(
     next-layer attention-residual aggregation, 2 = the same with the pending
     prefix add ((up + shared) + prefix); see host_split_gemv_local."""
     import jax
+    import torch
     from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import get_pallas_mesh
 
     from sglang_tpu.kernels import host_split_gemv
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
     npf = int(prefetch)
-    mesh = get_pallas_mesh(("model",), (world,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("model",), (world,))
     spec = P("model")
     body = functools.partial(
         host_split_gemv.host_split_gemv_local,

@@ -24,6 +24,8 @@ def _kvc(*, pp_size, is_last_rank, is_draft_worker=False, draft_layers=1):
         model_config=SimpleNamespace(hf_config=object()),
         kv_cache_dtype_str="auto",
         is_draft_worker=is_draft_worker,
+        loc_space_scale=1,
+        use_mla_backend=True,
         spec_aux_config=SimpleNamespace(eagle_draft_num_layers=draft_layers),
         spec_algorithm=SimpleNamespace(
             is_eagle=lambda: True, is_standalone=lambda: False
@@ -37,13 +39,16 @@ def _cell_size(kvc, *, owned_layers=(3, 5)) -> int:
     from sglang_tpu.hooks import dsa_kv_pool
     from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
 
-    def layer_bytes(kvc, *, layer_ids, all_index_layers):
-        del kvc, all_index_layers
+    def layer_bytes(kvc, *, layer_ids, all_index_layers, index_dcp=None):
+        del kvc, all_index_layers, index_dcp
         return _LAYER_BYTES * len(list(layer_ids))
 
     configurator = SimpleNamespace(_cell_size=0)
     platform = SimpleNamespace(get_dsa_kv_pool_cls=lambda: TpuSplitMLATokenToKVPool)
+    from sglang.srt.runtime_context import get_parallel
+
     with (
+        get_parallel().override(attn_dcp_size=1),
         patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
         patch("sglang.srt.platforms.current_platform", platform),
         patch.object(dsa_kv_pool, "_split_pool_bytes", side_effect=layer_bytes),
