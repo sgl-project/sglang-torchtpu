@@ -3484,15 +3484,25 @@ def pallas_a1_chunk_1way(
     if (
         _allow_pad
         and outs is None
-        and mode == "all"
-        and row_off == 0
-        and h_sub == t_shard
         and not q_gate_only
         and x_elem_b == 1
         and k_dim <= 8192
         and eff_sub_n == 0
         and tm >= 128
-        and (has_packed_f8_sc or ag_spec is not None)
+        and (
+            (
+                mode == "all"
+                and row_off == 0
+                and h_sub == t_shard
+                and (has_packed_f8_sc or ag_spec is not None)
+            )
+            or (
+                mode == "remote"
+                and ag_spec is None
+                and row_off >= 0
+                and row_off + h_sub <= t_shard
+            )
+        )
         and tm_eff < 192
         and h_sub % 192 != 0
         and (h_sub == 704 or (h_sub >= 1088 and h_sub % 128 == 64))
@@ -3503,19 +3513,21 @@ def pallas_a1_chunk_1way(
             else _next_chunk_pad(h_sub, (512, 384, 320, 256))
         )
         pad_rows = c_pad - h_sub
+        cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
+        sin_c = sin_3d if cos_is_chunk else sin_3d[:, row_off : row_off + h_sub, :]
         res_p = pallas_a1_chunk_1way(
             jnp.pad(x_chunk_3d, ((0, 0), (0, pad_rows), (0, 0))),
             wqkvg_fp8,
             wqkvg_scale_2d,
-            jnp.pad(cos_3d, ((0, 0), (0, c_pad - cos_3d.shape[1]), (0, 0))),
-            jnp.pad(sin_3d, ((0, 0), (0, c_pad - sin_3d.shape[1]), (0, 0))),
+            jnp.pad(cos_c, ((0, 0), (0, pad_rows), (0, 0))),
+            jnp.pad(sin_c, ((0, 0), (0, pad_rows), (0, 0))),
             None,
             t_shard=c_pad,
             row_off=0,
             h_q_local=h_q_local,
             h_kv_local=h_kv_local,
             rpa_layout=rpa_layout,
-            mode="all",
+            mode=mode,
             tp_axis=tp_axis,
             q_gate_only=False,
             k_scale=k_scale,
@@ -3530,7 +3542,16 @@ def pallas_a1_chunk_1way(
         )
         if ag_spec is not None:
             return (*tuple(arr[:, :h_sub] for arr in res_p[:-1]), res_p[-1])
-        return tuple(arr[:, :h_sub] for arr in res_p)
+        if row_off == 0 and h_sub == t_shard:
+            return tuple(arr[:, :h_sub] for arr in res_p)
+        pad_after = t_shard - row_off - h_sub
+        return tuple(
+            jnp.pad(
+                arr[:, :h_sub],
+                ((0, 0), (row_off, pad_after)) + ((0, 0),) * (arr.ndim - 2),
+            )
+            for arr in res_p
+        )
     num_m = h_sub // tm_eff
     n_ranks = 1 if mode == "local" else (tp_deg - 1 if mode == "remote" else tp_deg)
     total_steps = n_ranks * num_m
@@ -4353,9 +4374,10 @@ def pallas_a1_qg_1way_fkv(
         and not s8_packed
         and kv_local is None
         and outs is None
-        and mode == "all"
-        and row_off == 0
-        and h_sub == t_shard
+        and (
+            (mode == "all" and row_off == 0 and h_sub == t_shard)
+            or (mode == "remote" and row_off >= 0 and row_off + h_sub <= t_shard)
+        )
         and vmem_limit_mb >= 64
         and k_dim <= 8192
         and n_dim <= 2048
@@ -4366,13 +4388,15 @@ def pallas_a1_qg_1way_fkv(
         _qgf_divs = (512, 384, 320, 256)
         c_pad = _next_chunk_pad(h_sub, _qgf_divs)
         pad_rows = c_pad - h_sub
+        cos_c = cos_3d if cos_is_chunk else cos_3d[:, row_off : row_off + h_sub, :]
+        sin_c = sin_3d if cos_is_chunk else sin_3d[:, row_off : row_off + h_sub, :]
         (q_p, g_p), _ = pallas_a1_qg_1way_fkv(
             jnp.pad(x_3d, ((0, 0), (0, pad_rows), (0, 0))),
             gain_2d,
             wqg_fp8,
             wqg_scale_2d,
-            jnp.pad(cos_3d, ((0, 0), (0, c_pad - cos_3d.shape[1]), (0, 0))) if cos_3d.shape[1] < c_pad else cos_3d,
-            jnp.pad(sin_3d, ((0, 0), (0, c_pad - sin_3d.shape[1]), (0, 0))) if sin_3d.shape[1] < c_pad else sin_3d,
+            jnp.pad(cos_c, ((0, 0), (0, pad_rows), (0, 0))),
+            jnp.pad(sin_c, ((0, 0), (0, pad_rows), (0, 0))),
             None,
             kv_local=None,
             s8_packed=False,
@@ -4381,7 +4405,7 @@ def pallas_a1_qg_1way_fkv(
             row_off=0,
             h_q_local=h_q_local,
             rpa_layout=rpa_layout,
-            mode="all",
+            mode=mode,
             tp_axis=tp_axis,
             fold_q_scale=fold_q_scale,
             k_scale=k_scale,
@@ -4390,7 +4414,14 @@ def pallas_a1_qg_1way_fkv(
             vmem_limit_mb=vmem_limit_mb,
             _allow_pad=False,
         )
-        return (q_p[:, :h_sub], g_p[:, :h_sub]), None
+        q_h, g_h = q_p[:, :h_sub], g_p[:, :h_sub]
+        if row_off != 0 or h_sub != t_shard:
+            pad_after = t_shard - row_off - h_sub
+            q_h = jnp.pad(
+                q_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (q_h.ndim - 2)
+            )
+            g_h = jnp.pad(g_h, ((0, 0), (row_off, pad_after), (0, 0)))
+        return (q_h, g_h), None
     num_m = h_sub // tm_eff
     n_ranks = tp_deg - 1 if mode == "remote" else tp_deg
     total_steps = n_ranks * num_m
@@ -5853,7 +5884,7 @@ def pallas_a1_qg_1way_fkv_zc(
         and n_dim <= 2048
         and outs is None
         and valid_tokens_1d is None
-        and mode == "all"
+        and mode in ("all", "remote")
         and row_off == 0
         and h_sub == t_shard
         and not fuse_kv
@@ -5889,7 +5920,7 @@ def pallas_a1_qg_1way_fkv_zc(
             row_off=0,
             h_q_local=h_q_local,
             rpa_layout=rpa_layout,
-            mode="all",
+            mode=mode,
             tp_axis=tp_axis,
             fold_q_scale=fold_q_scale,
             k_scale=k_scale,
