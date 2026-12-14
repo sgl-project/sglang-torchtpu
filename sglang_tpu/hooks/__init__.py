@@ -53,6 +53,7 @@ from sglang_tpu.hooks.encoder import (
 )
 from sglang_tpu.hooks.engram_split_guard import hook_specs as engram_split_guard_hooks
 from sglang_tpu.hooks.experimental_spec import hook_specs
+from sglang_tpu.hooks.extend_fill_slice import hook_specs as extend_fill_slice_hooks
 from sglang_tpu.hooks.fused_ep_live_rows import hook_specs as fused_ep_live_rows_hooks
 from sglang_tpu.hooks.glm5_next_vision import (
     attach_glm5_next_nextn_multimodal_forward,
@@ -517,6 +518,9 @@ HOOKS.extend(dsv4_hooks())
 # so it wraps the bare upstream copy and their callbacks still run on its result.
 HOOKS.extend(lean_batch_copy_hooks())
 HOOKS.extend(host_padding_hooks())
+# prepare_for_extend input ids as one slice of the fill (only with
+# SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE).
+HOOKS.extend(extend_fill_slice_hooks())
 
 HOOKS.extend(hicache_swa_metrics_hooks())
 

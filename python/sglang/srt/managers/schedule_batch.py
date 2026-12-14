@@ -1939,6 +1939,13 @@ def retract_all(
     return reqs_to_abort
 
 
+def extend_fill_ids(reqs) -> list:
+    """Each request's tokens to extend: its fill ids from prefix_len.
+
+    Seam for prepare_for_extend (platform plugins may wrap it)."""
+    return [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+
+
 def compute_extend_logprob_start_len(
     *,
     logprob_start_len: int,
@@ -2449,7 +2456,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
 
         # Init tensors
         reqs = self.reqs
-        input_ids = [r.get_fill_ids()[r.prefix_len :] for r in reqs]
+        input_ids = extend_fill_ids(reqs)
         extend_num_tokens = sum(len(ids) for ids in input_ids)
         if self._uses_deterministic_penalty_tokens():
             for r, ids in zip(reqs, input_ids):

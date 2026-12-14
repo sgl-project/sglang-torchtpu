@@ -645,6 +645,11 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_EXTEND_SLOT_ROW_CACHE = EnvBool(False)
     SGLANG_TPU_DSV41_EXTEND_HOST_ROWS = EnvBool(False)
     SGLANG_TPU_DSV41_IDLE_EXTEND_METADATA = EnvBool(False)
+    # ScheduleBatch.prepare_for_extend: slice each request's extend tokens straight
+    # out of full_untruncated_fill_ids instead of copying its whole fill
+    # (get_fill_ids) and slicing that copy; the same array either way
+    # (hooks/extend_fill_slice.py).
+    SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE = EnvBool(False)
     # DeepSeek-V4.1 G-B-lite (SGLANG_TPU_DSV41_MHC_QA_EPILOGUE): apply the kv RoPE in
     # the boundary's qa_chain epilogue instead of a separate RoPE call per layer.
     SGLANG_TPU_DSV41_QA_KV_ROPE = EnvBool(False)
