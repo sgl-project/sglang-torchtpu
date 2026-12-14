@@ -44,6 +44,28 @@ NEG = -3.0e38  # below any real softmax score (>=0); avoids inf
 
 
 _SELECTOR_ROW_TILES = {(2048, 384, 6, 256): 2048}
+# Opt-in (SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE): bitwise, kept switchable for stack bisects.
+_SELECTOR_ROW_TILES_1024 = {(1024, 384, 6, 256): 1024}
+
+
+_ROW_TILE_LOGGED = set()
+
+
+def _selector_row_tiles(key):
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ROUTER_1024_ROW_TILE.get():
+        return _SELECTOR_ROW_TILES
+    if key not in _ROW_TILE_LOGGED:
+        _ROW_TILE_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=router_1024_row_tile used=%s t_local=%d experts=%d topk=%d",
+            key in _SELECTOR_ROW_TILES_1024,
+            key[0],
+            key[1],
+            key[2],
+        )
+    return {**_SELECTOR_ROW_TILES, **_SELECTOR_ROW_TILES_1024}
 
 
 def normalized_router_block_rows(
@@ -209,7 +231,8 @@ def pallas_select(
         )
     assert R % block_rows == 0, (R, block_rows)
     if not normalize:
-        block_rows = _SELECTOR_ROW_TILES.get((R, N, topk, block_rows), block_rows)
+        key = (R, N, topk, block_rows)
+        block_rows = _selector_row_tiles(key).get(key, block_rows)
         # The token axis is minor in the transposed output: partial tiles need 128.
         if block_rows != R and block_rows % 128:
             block_rows = 128 if R % 128 == 0 else R

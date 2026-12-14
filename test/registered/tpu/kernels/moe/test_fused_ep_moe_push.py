@@ -101,6 +101,21 @@ def _fp8_weights(mesh, seed, *, hidden, inter, e_total):
     return out[0], out[1], scales[0], scales[1]
 
 
+def _fp4_weights(mesh, seed, *, hidden, inter, e_total, rhs_qb):
+    """(w1, w2, w1_scale, w2_scale), fp4 e2m1 with per-`rhs_qb` block scales."""
+    rng = np.random.default_rng(seed)
+    shard = NamedSharding(mesh, P(AXIS))
+    weights, scales = [], []
+    for shape in ((e_total, hidden, 2 * inter), (e_total, inter, hidden)):
+        raw = rng.normal(0, 0.1, shape).astype(np.float32)
+        grouped = raw.reshape(shape[0], shape[1] // rhs_qb, rhs_qb, shape[2])
+        scale = np.maximum(np.max(np.abs(grouped), axis=2) / 6, 1e-12)
+        normalized = (grouped / scale[:, :, None, :]).reshape(shape)
+        weights.append(jax.device_put(normalized, shard).astype(jnp.float4_e2m1fn))
+        scales.append(jax.device_put(scale, shard))
+    return weights[0], weights[1], scales[0], scales[1]
+
+
 def _inputs(mesh, seed, *, hidden, e_logical, tokens=TOKENS):
     rng = np.random.default_rng(seed)
     shard = NamedSharding(mesh, P(AXIS))
@@ -126,16 +141,29 @@ def _roll(weights):
 
 
 SMALL = dict(hidden=512, inter=256, e_total=32)
+FP4_SHAPE = dict(hidden=1024, inter=512, e_total=32)
+G_LOCAL = SMALL["e_total"] // EP  # 4, the same for FP4_SHAPE
+# A ragged stride past ep * g_local * capacity makes the build ship tiles
+# through the contribution slab instead of straight from VMEM.
+CONTRIB_SLAB_STRIDE = EP * G_LOCAL * CAPACITY + CAPACITY
 
 
-def _check_parity(weights, common, *, sc_prepush, tc_exchange, ragged_stride):
+def _check_parity(
+    weights, common, *, sc_prepush, tc_exchange, ragged_stride, **push_kw
+):
     mesh = common["mesh"]
     hidden = weights[0].shape[1]
     x, gating = _inputs(mesh, 7, hidden=hidden, e_logical=weights[0].shape[0])
     kw = dict(common, ragged_stride=ragged_stride)
     want = fused_ep_moe_v2(x, *weights, gating, **kw)
     got = fused_ep_moe_push(
-        x, *weights, gating, sc_prepush=sc_prepush, tc_exchange=tc_exchange, **kw
+        x,
+        *weights,
+        gating,
+        sc_prepush=sc_prepush,
+        tc_exchange=tc_exchange,
+        **push_kw,
+        **kw,
     )
     np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
     wrong = fused_ep_moe_v2(x, *_roll(weights), gating, **kw)
@@ -554,6 +582,618 @@ def test_four_chip_full_experts_and_static_eplb(four_chip_weights, experts, rows
         )
         assert np.isfinite(np.asarray(got_shared, np.float32)).all()
         assert _rel(got_shared, want_shared) < 0.01
+
+
+# --------------------------------------------------------------------------- #
+# K512 build: decode scale paths, pair kernels, split exchange,
+# decode and fs combines.
+# --------------------------------------------------------------------------- #
+def _fp4_common(mesh, bias):
+    return dict(
+        topk=TOPK,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=bias,
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+    )
+
+
+@pytest.mark.parametrize(
+    "ragged_stride", [None, CONTRIB_SLAB_STRIDE], ids=["vmem", "slab"]
+)
+@pytest.mark.parametrize(
+    "decode_kw",
+    [
+        dict(onehot_scale_slab=True),
+        dict(
+            onehot_scale_slab=True,
+            exchange_row_gather=True,
+            table_kernel=True,
+            exchange_tables=True,
+            kernel_plan_tables=True,
+            pair_kernel=True,
+        ),
+    ],
+    ids=["onehot_slab", "pair_kernel"],
+)
+def test_decode_scale_paths_match_v2(decode_kw, ragged_stride):
+    """A decode-sized step (32 tokens a shard here) with the TensorCore scale
+    slab, and with the per-pair tables kernel behind the exchange-tables
+    kernel, gives v2's output bit for bit, on the served FP4 form with the
+    TensorCore exchange."""
+    mesh = _mesh()
+    weights = _fp4_weights(mesh, 23, rhs_qb=512, **FP4_SHAPE)
+    bias = jax.device_put(
+        np.random.default_rng(6)
+        .normal(0, 0.1, FP4_SHAPE["e_total"])
+        .astype(np.float32),
+        NamedSharding(mesh, P()),
+    )
+    _check_parity(
+        weights,
+        _fp4_common(mesh, bias),
+        sc_prepush=2,
+        tc_exchange=True,
+        ragged_stride=ragged_stride,
+        **decode_kw,
+    )
+
+
+@pytest.mark.parametrize(
+    "ragged_stride", [None, CONTRIB_SLAB_STRIDE], ids=["vmem", "slab"]
+)
+def test_split_exchange_with_the_pair_kernel_is_bit_exact(ragged_stride):
+    """With the split exchange around an in-op shared expert and the per-pair
+    tables kernel behind it, routed and shared outputs equal the unsplit
+    layer's that builds those tables in XLA, bit for bit, at a decode size
+    (32 tokens a shard)."""
+    from sglang_tpu.fp8_swiglu_mlp import _FP8_MAX
+
+    mesh = _mesh()
+    weights = _fp4_weights(mesh, 29, rhs_qb=512, **FP4_SHAPE)
+    hidden, n = FP4_SHAPE["hidden"], 256
+    rng = np.random.default_rng(31)
+    repl = NamedSharding(mesh, P())
+
+    def w(shape):
+        raw = np.clip(rng.normal(0, 64, shape), -_FP8_MAX, _FP8_MAX)
+        return jax.device_put(jnp.asarray(raw, jnp.float32).astype(FP8), repl)
+
+    def scl(size):
+        return jax.device_put(
+            rng.uniform(0.5, 1.5, size).astype(np.float32) * 1e-3, repl
+        )
+
+    shared = (w((hidden, 2 * n)), scl(2 * n), w((n, hidden)), scl(hidden))
+    bias = jax.device_put(
+        rng.normal(0, 0.1, FP4_SHAPE["e_total"]).astype(np.float32), repl
+    )
+    x, gating = _inputs(mesh, 33, hidden=hidden, e_logical=FP4_SHAPE["e_total"])
+    common = dict(
+        _fp4_common(mesh, bias),
+        sc_prepush=2,
+        tc_exchange=True,
+        exchange_row_gather=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        onehot_scale_slab=True,
+        ragged_stride=ragged_stride,
+        shared_expert=shared,
+        shared_limit=10.0,
+    )
+
+    def layer(x, gating, split):
+        return fused_ep_moe_push(
+            x, *weights, gating, split_exchange=split, pair_kernel=split, **common
+        )
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)(
+                x, gating, split
+            )
+        ]
+        for split in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+def _combine_case(t_local, topk, recv_rows, lane_blocks, sublanes, tile_m, seed):
+    rng = np.random.default_rng(seed)
+    arrivals = jnp.asarray(
+        rng.normal(0, 4, (recv_rows, lane_blocks, 128)), jnp.float32
+    ).astype(FP8)
+    scales = rng.uniform(0.01, 2, (sublanes, tile_m)).astype(np.float32)
+    scales[rng.random(scales.shape) < 0.3] = np.nan
+    pos = rng.integers(0, recv_rows, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, sublanes * tile_m, (t_local, topk), dtype=np.int32)
+    finite = np.isfinite(scales.reshape(-1)[mirror_pos])
+    mirror_pos = np.where(finite, mirror_pos, mirror_pos[finite][0])
+    weights = jnp.asarray(rng.uniform(0, 1, (t_local, topk)), jnp.float32)
+    args = (arrivals, jnp.asarray(scales), jnp.asarray(pos), jnp.asarray(mirror_pos))
+    return args, weights
+
+
+def _assert_combine_matches_xla(args, weights):
+    from sglang_tpu.moe.pallas.fused_moe_v2.layer import _combine_arrivals
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
+        _combine_arrivals_fs,
+    )
+
+    got = jax.jit(_combine_arrivals_fs, static_argnums=5)(*args, weights, jnp.bfloat16)
+    want = jax.jit(_combine_arrivals, static_argnums=5)(*args, weights, jnp.bfloat16)
+    assert np.isfinite(np.asarray(got, np.float32)).all()
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
+@pytest.mark.parametrize("t_local,topk", [(16, 6), (48, 6), (64, 6), (16, 3)])
+def test_decode_combine_matches_xla_epilogue(t_local, topk):
+    """At decode sizes the combine is the one-pass kernel; it gives v2's XLA
+    epilogue bit for bit, unwritten (NaN) mirror entries and repeated arrival
+    rows included. 48 is the DSV4.1 c16/c32 verify bucket."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        decode_combine_applies,
+    )
+
+    assert decode_combine_applies(t_local)
+    args, weights = _combine_case(t_local, topk, 480, 40, 773, 128, t_local * 10 + topk)
+    _assert_combine_matches_xla(args, weights)
+
+
+@pytest.mark.parametrize(
+    "t_local,topk", [(96, 6), (80, 6), (128, 6), (240, 6), (96, 3)]
+)
+def test_chunked_decode_combine_matches_xla_epilogue(t_local, topk):
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED: between the one-pass cap and
+    the pipelined floor (96 is the DSV4.1 c256 verify bucket) the combine is the
+    one-pass kernel run over chunks; it gives v2's XLA epilogue bit for bit,
+    unwritten (NaN) mirror entries and repeated arrival rows included."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        decode_chunk_tokens,
+    )
+
+    assert decode_chunk_tokens(t_local)
+    args, weights = _combine_case(
+        t_local, topk, t_local * topk + 97, 40, 773, 128, t_local * 10 + topk
+    )
+    with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.override(True):
+        _assert_combine_matches_xla(args, weights)
+
+
+@pytest.mark.parametrize(
+    "t_local,lane_blocks", [(256, 40), (320, 40), (384, 40), (256, 20), (256, 4)]
+)
+def test_fs_combine_matches_xla_epilogue(t_local, lane_blocks):
+    """At mixed-step sizes the combine is the pipelined fs kernel (an even
+    and an odd block count, both chunk widths, hidden sizes that are not
+    whole registers of lane blocks); it gives v2's XLA epilogue bit for bit,
+    unwritten (NaN) mirror entries and repeated arrival rows included."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        decode_combine_applies,
+        fs_combine_chunk,
+    )
+
+    topk = 6
+    assert fs_combine_chunk(t_local, topk) and not decode_combine_applies(t_local)
+    args, weights = _combine_case(
+        t_local, topk, t_local * topk + 512, lane_blocks, 97, 128, t_local + lane_blocks
+    )
+    _assert_combine_matches_xla(args, weights)
+
+
+# (g_local, rows per shard, top-k): the drafter's 240 rows and a decode step
+# of the 48-slot target layer, both on the shared expert's unfused path.
+SPLIT_SHAPES = {"g9": (9, 240, 3), "g48_decode": (48, 16, 6)}
+
+
+def _served_push_common(mesh, topk, **extra):
+    return dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+        exchange_row_gather=True,
+        table_kernel=True,
+        exchange_tables=True,
+        kernel_plan_tables=True,
+        light_prepush=2,
+        single_barrier=True,
+        shared_limit=10.0,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize("shape", sorted(SPLIT_SHAPES))
+def test_served_dims_split_exchange_is_bit_exact(shape):
+    """Splitting the exchange-tables kernel around the shared expert's gate_up
+    projection changes no arithmetic: routed and shared outputs match the
+    unsplit layer bit for bit."""
+    g_local, rows, topk = SPLIT_SHAPES[shape]
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 91, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 92, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    common = _served_push_common(
+        mesh,
+        topk,
+        routed_scaling_factor=2.5,
+        shared_expert=_shared_expert_weights(mesh, 93),
+    )
+
+    def layer(x, gating, split):
+        return fused_ep_moe_push(x, *weights, gating, split_exchange=split, **common)
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=2, compiler_options=_AS_SERVED)(
+                x, gating, split
+            )
+        ]
+        for split in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+def test_served_dims_wide_pair_kernel_is_bit_exact():
+    """The mixed step's per-pair tables and local sort from the two wide pair
+    kernels change no arithmetic: at the served 48-slot layer with 1024 rows a
+    shard, a few hot experts and padded rows routed nowhere, routed and
+    shared outputs match the XLA tables' bit for bit."""
+    g_local, rows, topk = 48, 1024, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 101, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 102, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    rng = np.random.default_rng(103)
+    pad = np.zeros((EP * rows, 1), bool)
+    pad[rng.random(EP * rows) < 0.05] = True
+    gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
+    bias = np.zeros(e_total, np.float32)
+    bias[rng.choice(e_total, EP, replace=False)] = 3.0
+    common = _served_push_common(
+        mesh,
+        topk,
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=1.5,
+        split_exchange=True,
+        early_scale_scatter=2,
+        pair_kernel=True,
+        shared_expert=_shared_expert_weights(mesh, 104),
+    )
+
+    # The weights are operands, not constants captured by the trace.
+    def layer(x, gating, weights, wide):
+        return fused_ep_moe_push(x, *weights, gating, wide_pair_kernel=wide, **common)
+
+    outs = [
+        [
+            np.asarray(o)
+            for o in jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)(
+                x, gating, weights, wide
+            )
+        ]
+        for wide in (False, True)
+    ]
+    for want, got in zip(*outs):
+        assert np.isfinite(got.astype(np.float32)).all()
+        np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+# The push decode trims (layer_k512._decode_trims).
+@pytest.mark.parametrize("skip,fold", [(True, False), (True, True)])
+@pytest.mark.parametrize(
+    "t_local,topk,n_valid",
+    [
+        (16, 6, 6),
+        (16, 6, 12),
+        (16, 6, 0),
+        (16, 6, 1),
+        (16, 6, 15),
+        (16, 6, None),
+        (32, 6, 24),
+        (48, 6, None),
+        (64, 6, 37),
+        (16, 3, 5),
+    ],
+)
+def test_decode_trims_combine_matches_xla_epilogue(t_local, topk, n_valid, skip, fold):
+    """The one-pass decode combine with the unrouted-row skip and/or the
+    in-kernel shared add gives v2's XLA epilogue plus the layer's where/_fold
+    bit for bit. Rows past n_valid and one before it route nowhere as a
+    bucket's padding does (weight 0, positions past the arrivals, clamped onto
+    an unwritten NaN row); addends span 1e-39 to 40."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.layer import _combine_arrivals
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
+        _combine_arrivals_fs,
+        _fold,
+    )
+
+    recv_rows, lane_blocks, sublanes = 480, 40, 773
+    rng = np.random.default_rng(t_local * 10 + topk)
+    rows = rng.normal(0, 4, (recv_rows, lane_blocks, 128))
+    rows[-1] = np.nan
+    arrivals = jnp.asarray(rows, jnp.float32).astype(FP8)
+    scales = rng.uniform(0.01, 2, (sublanes, 128)).astype(np.float32)
+    scales[rng.random(scales.shape) < 0.3] = np.nan
+    pos = rng.integers(0, recv_rows - 1, (t_local, topk), dtype=np.int32)
+    mirror_pos = rng.integers(0, sublanes * 128, (t_local, topk), dtype=np.int32)
+    finite = np.isfinite(scales.reshape(-1)[mirror_pos])
+    mirror_pos = np.where(finite, mirror_pos, mirror_pos[finite][0])
+    weights = rng.uniform(0, 1, (t_local, topk)).astype(np.float32)
+    routes = np.ones(t_local, bool)
+    if n_valid is not None:
+        routes[n_valid:] = False
+        if n_valid > 1:
+            routes[n_valid // 2] = False
+        pos[~routes] = recv_rows + 5
+        weights[~routes] = 0
+    addend = rng.normal(0, 1, (t_local, lane_blocks * 128))
+    addend *= rng.choice([1e-39, 1e-3, 1.0, 40.0], addend.shape)
+    keep = jnp.asarray(routes)
+    fold_args = (keep, jnp.asarray(addend, jnp.bfloat16), 1.5) if fold else None
+    args = (arrivals, jnp.asarray(scales), jnp.asarray(pos), jnp.asarray(mirror_pos))
+    args += (jnp.asarray(weights),)
+
+    def trims(*a):
+        return _combine_arrivals_fs(
+            *a,
+            jnp.bfloat16,
+            fold=fold_args,
+            routes=keep,
+            skip_unrouted=skip,
+            fold_decode=fold,
+        )
+
+    def xla(*a):
+        out = _combine_arrivals(*a, jnp.bfloat16)
+        if fold:
+            return _fold(out, *fold_args)
+        return jnp.where(keep[:, None], out, jnp.zeros_like(out))
+
+    got = np.asarray(jax.jit(trims, compiler_options=_AS_SERVED)(*args))
+    want = np.asarray(jax.jit(xla, compiler_options=_AS_SERVED)(*args))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+# (g_local, rows per shard, top-k, live rows per shard): c4's one request of a
+# 16-row bucket, 24 of 32, a full unpadded 48, and a drafter step.
+TRIMS_SHAPES = {
+    "t16_live6": (48, 16, 6, 6),
+    "t32_live24": (48, 32, 6, 24),
+    "t48_full": (48, 48, 6, 48),
+    "drafter_g9_t16_live5": (9, 16, 3, 5),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(TRIMS_SHAPES))
+def test_decode_trims_layer_is_bit_exact(shape):
+    """decode_trims (skip at the 16/32 buckets, the folded shared add, the
+    masked cumsum, the split exchange's payload rows feeding the pair kernel)
+    changes no output bit at the served dims, padding rows routed nowhere."""
+    g_local, rows, topk, live = TRIMS_SHAPES[shape]
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 111, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 112, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    pad = (np.arange(EP * rows) % rows >= live)[:, None]
+    gating = jnp.where(jnp.asarray(pad), -jnp.inf, gating)
+    common = _served_push_common(
+        mesh,
+        topk,
+        routed_scaling_factor=1.5,
+        shared_expert=_shared_expert_weights(mesh, 113),
+        shared_output_scale=1.0,
+        split_exchange=True,
+        early_scale_scatter=2,
+        onehot_scale_slab=True,
+        pair_kernel=True,
+        decode_skip_rows=(16, 32),
+    )
+
+    def layer(x, gating, weights, trims):
+        return fused_ep_moe_push(x, *weights, gating, decode_trims=trims, **common)
+
+    outs = [
+        np.asarray(
+            jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)(
+                x, gating, weights, trims
+            )
+        )
+        for trims in (False, True)
+    ]
+    want, got = outs
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+
+
+# --------------------------------------------------------------------------- #
+# K32Z on K512's push path: only the expert FFN differs.
+# --------------------------------------------------------------------------- #
+# Reduced expert dims whose chunk counts the served (3, 4) loop step divides
+# (gate/up 6 chunks, down 8), like the served 18 / 20.
+K32Z_SHAPE = dict(hidden=2048, inter=768)
+# name -> (local experts, rows per rank, top-k, FFN bodies looped). At 16 local
+# experts on EP8 (the DSpark draft MoE's layout) the push build loops its
+# bodies up to 64 rows per expert (host.K32Z_PUSH_DECODE_RUNG); elsewhere up
+# to 32. 48 local experts is the main MoE's layout on EP8: 32 rows is the pad
+# bucket its c4 decode steps run (DSPARK_PUSH_ENV), 2048 its prefill chunk per
+# rank (the c4 recipe pushes every bucket); 1024 is where the large schedule
+# starts.
+K32Z_PUSH_CASES = {
+    "g4_t16_looped": (4, 16, 6, True),
+    "g48_t32_looped": (48, 32, 6, True),
+    "g4_t64_unrolled": (4, 64, 6, False),
+    "g16_t320_looped": (16, 320, 3, True),
+    "g16_t384_unrolled": (16, 384, 3, False),
+    "g4_t1024_unrolled": (4, 1024, 6, False),
+    "g4_t2048_unrolled": (4, 2048, 6, False),
+    "g48_t2048_unrolled": (48, 2048, 6, False),
+}
+# The push settings the DSpark recipes serve that act on the routed experts
+# (deepseek_v41_flash_dspark_universal.py and deepseek_v41_flash_dspark_c4.py):
+# no HBM staging below 33 rows per rank (the rows are pushed from VMEM), the
+# decode trims at the 16- and 32-row pad buckets and the large schedule from
+# 1024 rows per rank. The split exchange and the trims' shared-add fold act
+# only with the in-op shared expert, which this comparison leaves out (the
+# split exchange tests above cover them).
+DSPARK_PUSH_ENV = {
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_HBM_STAGING_MIN_ROWS": "33",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_PAD_ROWS": "16,32",
+    "SGLANG_TPU_DSV41_FUSED_EP_PUSH_LARGE_SCHEDULE_MIN_ROWS": "1024",
+}
+
+
+def _k32z_weights(mesh, seed, *, e_total, hidden, inter, bits=4):
+    """(w1, w2, w1_scale, w2_scale): the K32Z operands the serving loader
+    (sglang_tpu.dsv4_mxfp4_k32z) converts random checkpoint-form MXFP4
+    experts to (every code; per-32 E8M0 exponents within the fields' shifts),
+    in the kernel forms fused_ep_op serves: float4 codes [E, K, N] and flat
+    uint8 shift tables [E * rows, cols]."""
+    import torch
+
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z_loader
+
+    rng = np.random.default_rng(seed)
+
+    def exponents(n, k, top):
+        base = rng.integers(116, 122, (e_total, n, 1))
+        return (base + rng.integers(0, top + 1, (e_total, n, k // 32))).astype(np.uint8)
+
+    ops = k32z_loader.convert_mxfp4_experts_to_k32z(
+        torch.from_numpy(
+            rng.integers(0, 256, (e_total, 2 * inter, hidden // 2), dtype=np.uint8)
+        ).view(torch.int8),
+        torch.from_numpy(exponents(2 * inter, hidden, 6)),
+        torch.from_numpy(
+            rng.integers(0, 256, (e_total, hidden, inter // 2), dtype=np.uint8)
+        ).view(torch.int8),
+        torch.from_numpy(exponents(hidden, inter, 13)),
+        gate_up_bits=bits,
+    )
+    shard = NamedSharding(mesh, P(AXIS))
+
+    def codes(q):
+        # Gmm-layout bytes [E, K/2, N] -> float4 [E, K, N]: the bitcast appends
+        # a minor axis holding the low nibble first, moved next to K.
+        e, kh, n = q.shape
+        pairs = lax.bitcast_convert_type(jnp.asarray(q.numpy()), jnp.float4_e2m1fn)
+        return jax.device_put(jnp.moveaxis(pairs, -1, 2).reshape(e, 2 * kh, n), shard)
+
+    def table(t):
+        e, rows, cols = t.shape
+        return jax.device_put(t.numpy().reshape(e * rows, cols), shard)
+
+    return codes(ops.w13), codes(ops.w2), table(ops.w13_shift), table(ops.w2_shift)
+
+
+def _roll_experts(weights):
+    """The operands of expert e moved to slot e + 1 (whole shift tables)."""
+    e_total = weights[0].shape[0]
+    return tuple(jnp.roll(w, w.shape[0] // e_total, axis=0) for w in weights)
+
+
+@pytest.mark.parametrize("push_env", ["default", "dspark"])
+@pytest.mark.parametrize("case", sorted(K32Z_PUSH_CASES))
+def test_k32z_push_matches_all_gather(case, push_env, monkeypatch):
+    """K32Z on K512's push path -- 128-row tiles, the served push options
+    (fused_ep.push_options) -- gives the K32Z all-gather layer's output at
+    its 256-row tiles bit for bit: the routing, tables, exchange and combine
+    around the same FFN arithmetic. The cases cover looped and unrolled FFN
+    bodies (host.k32z_push_roll_plan), the draft layout's 320-row decode and
+    the prefill buckets up to 2048 rows per rank, each under the push env's
+    defaults and under the DSpark recipes' settings (DSPARK_PUSH_ENV)."""
+    from sglang_tpu.models.deepseek_v41 import fused_ep as fe
+    from sglang_tpu.moe.pallas.fused_moe_v2 import host
+
+    if push_env == "dspark":
+        for name, value in DSPARK_PUSH_ENV.items():
+            monkeypatch.setenv(name, value)
+    g_local, rows, topk, looped = K32Z_PUSH_CASES[case]
+    hidden, inter = K32Z_SHAPE["hidden"], K32Z_SHAPE["inter"]
+    e_total = EP * g_local
+    stride = host.ragged_stride_bound(EP * rows, topk, e_total, CAPACITY)
+    roll, _ = host.k32z_push_roll_plan(stride, EP, g_local, hidden, inter)
+    assert (roll != 0) == looped, (case, roll)
+
+    mesh = _mesh()
+    weights = _k32z_weights(mesh, 131, e_total=e_total, **K32Z_SHAPE)
+    x, gating = _inputs(mesh, 132, hidden=hidden, e_logical=e_total, tokens=EP * rows)
+    bias = jax.device_put(
+        np.random.default_rng(133).normal(0, 0.1, e_total).astype(np.float32),
+        NamedSharding(mesh, P()),
+    )
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        weight_format=WeightFormat.K32Z,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=bias,
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+    )
+    options = fe.push_options(g_local)
+    if push_env == "dspark":
+        assert options["decode_trims"] and options["decode_skip_rows"] == (16, 32)
+        assert options["large_schedule_min_rows"] == 1024
+
+    def push(x, gating, weights):
+        return fused_ep_moe_v2(
+            x,
+            *weights,
+            gating,
+            capacity=fe.CAPACITY,
+            dispatch="push",
+            push_options=options,
+            **common,
+        )
+
+    def all_gather(x, gating, weights):
+        return fused_ep_moe_v2(x, *weights, gating, capacity=fe.K32Z_CAPACITY, **common)
+
+    got, want, wrong = (
+        np.asarray(jax.jit(f, compiler_options=_AS_SERVED)(x, gating, w))
+        for f, w in (
+            (push, weights),
+            (all_gather, weights),
+            (push, _roll_experts(weights)),
+        )
+    )
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    assert _rel(got, wrong) > CONTROL_BOUND
 
 
 if __name__ == "__main__":

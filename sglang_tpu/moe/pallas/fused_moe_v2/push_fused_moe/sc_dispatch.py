@@ -24,6 +24,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from sglang_tpu.moe.pallas.fused_moe_v2.kernel import mesh_device_id
+
 # This shard's EP rank (its index on the mesh axis) reaches every SparseCore
 # kernel as DATA -- an i32[8] HBM operand copied into SMEM -- never from
 # `lax.axis_index(axis)`: that lowers to `partition-id`, which the SPMD
@@ -60,7 +62,7 @@ def _sc_barrier(me, ep):
     def _sig_b(i, c):
         p = lax.rem(i + me, ep)
         pl.semaphore_signal(
-            bsem, 1, device_id=(p,), device_id_type=pl.DeviceIdType.MESH
+            bsem, 1, device_id=mesh_device_id(p), device_id_type=pl.DeviceIdType.MESH
         )
         return c
 
@@ -127,7 +129,7 @@ def sc_dispatch_chunk_2core(
                             dst_ref=dst,
                             send_sem=send_sem,
                             recv_sem=recv_sem,
-                            device_id=(dest,),
+                            device_id=mesh_device_id(dest),
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
 

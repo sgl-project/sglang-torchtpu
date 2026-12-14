@@ -78,6 +78,99 @@ class TestRouterTopkHooks(CustomTestCase):
                 self.assertEqual(self._grouped(**case), ("sort_w", "sort_ids"))
                 self.original.assert_called_once()
 
+    def test_dsv41_sqrtsoftplus_takes_the_kernel_with_the_env(self):
+        """SGLANG_TPU_DSV41_ROUTER_TOPK_384: the 384-expert sqrtsoftplus router takes
+        the kernel on torch's own scores (prescored); every other case keeps the
+        sort."""
+        calls = []
+
+        def op(*args):
+            calls.append(args)
+            return self.kernel_out
+
+        logits = torch.randn(6, 384)  # f32, as DeepSeek-V4.1's router emits
+        bias = _bias(384, torch.bfloat16)  # its bf16 correction bias
+
+        def route(
+            lg=logits, bs=bias, scoring="sqrtsoftplus", renorm=True, on_out=False
+        ):
+            return rt.biased_topk_around(
+                self.original,
+                lg,
+                lg,
+                bs,
+                6,
+                renorm,
+                scoring_func=scoring,
+                routed_scaling_factor=2.5,
+                apply_routed_scaling_factor_on_output=on_out,
+            )
+
+        with mock.patch.object(rt, "_OP", [op]):
+            self.assertEqual(route(), ("sort_w", "sort_ids"))  # env off
+            with tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.override(True):
+                self.assertEqual(route(), self.kernel_out)
+                scores, _, k, renorm, _, _, prescored = calls[-1]
+                self.assertTrue(prescored)
+                self.assertEqual((k, renorm), (6, True))
+                torch.testing.assert_close(
+                    scores, torch.nn.functional.softplus(logits).sqrt(), rtol=0, atol=0
+                )
+                for name, kw in {
+                    "bf16 scores + bf16 bias (torch adds in bf16)": dict(
+                        lg=logits.bfloat16()
+                    ),
+                    "other expert count": dict(lg=torch.randn(6, 896), bs=_bias(896)),
+                    "sigmoid at 384 (still unvalidated)": dict(scoring="sigmoid"),
+                    "more than MAX_TOKENS": dict(
+                        lg=torch.randn(rt.MAX_TOKENS + 1, 384)
+                    ),
+                    "unnormalized but scaled output": dict(renorm=False, on_out=True),
+                    "f16 scores": dict(lg=logits.half()),
+                    "broadcast (1,) bias": dict(bs=torch.zeros(1)),
+                }.items():
+                    with self.subTest(name):
+                        n = len(calls)
+                        self.assertEqual(route(**kw), ("sort_w", "sort_ids"))
+                        self.assertEqual(len(calls), n)
+
+    def test_prescored_kernel_matches_the_sort_in_interpret_mode(self):
+        """The kernel on prescored sqrtsoftplus scores = biased_topk_impl's picks and
+        weights (CPU Pallas interpret), at the 1-token rank form and the row loop."""
+        import jax.numpy as jnp
+        import numpy as np
+
+        from sglang.srt.layers.moe.topk import biased_topk_impl
+        from sglang_tpu.kernels.router_topk import router_topk_jax
+
+        eager = getattr(
+            biased_topk_impl, "_torchdynamo_orig_callable", biased_topk_impl
+        )
+        g = torch.Generator().manual_seed(0)
+        for tokens in (1, 6, 24):
+            logits = torch.randn(tokens, 384, generator=g) * 2.0
+            bias = (torch.randn(384, generator=g) * 0.05).bfloat16()
+            scores = torch.nn.functional.softplus(logits).sqrt()
+            w, ids = router_topk_jax(
+                jnp.asarray(scores.numpy()),
+                jnp.asarray(bias.float().numpy()),
+                6,
+                True,
+                1e-20,
+                2.5,
+                interpret=True,
+                prescored=True,
+            )
+            ref_w, ref_ids = eager(
+                logits, logits, bias, 6, True, "sqrtsoftplus", 0, 2.5, None, None, True
+            )
+            for t in range(tokens):
+                want = dict(zip(ref_ids[t].tolist(), ref_w[t].tolist()))
+                got = dict(zip(np.asarray(ids)[t].tolist(), np.asarray(w)[t].tolist()))
+                self.assertEqual(set(got), set(want), f"{tokens=} row {t}")
+                for i, x in want.items():
+                    self.assertAlmostEqual(got[i], x, delta=1e-6 * max(1.0, abs(x)))
+
     def test_softmax_scoring_keeps_the_sort(self):
         out = rt.biased_topk_around(
             self.original, None, _logits(), _bias(), K, True, scoring_func="softmax"

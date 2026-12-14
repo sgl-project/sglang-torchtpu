@@ -6,6 +6,7 @@
 
 import dataclasses
 import functools
+import math
 from typing import Any
 
 import jax
@@ -15,6 +16,8 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.moe.pallas.sparse_core import core_map_helper
+
+_ENGAGED = set()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -92,6 +95,87 @@ class _CostModelConstants:
     # chunk sizes cause large pipeline bubbles. We cap it here to balance
     # efficiency and bubble sizes.
     MAX_COL_CHUNK_SIZE: int = 1024
+
+
+def _tc_max_bytes():
+    """SGLANG_TPU_RAGGED_GATHER_REDUCE_TC_MAX_BYTES, or None (the built-in rule).
+    Read at trace time: a static choice per compiled shape."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    value = tpu_envs.SGLANG_TPU_RAGGED_GATHER_REDUCE_TC_MAX_BYTES.get()
+    return None if value is None else int(value)
+
+
+def _choose_path(x_shape, x_dtype, input_size, reduce_group_size, sc_info) -> str:
+    """ "tc" (the XLA fallback) or "sc" (the SparseCore kernel) for this shape.
+
+    Unset cap: the built-in rule, size(x) * bytes * 2 < 0.6 x VMEM capacity. That
+    fallback is an XLA gather through HBM with an f32 intermediate, not a VMEM
+    kernel, so at e.g. a 1920-row draft combine (39 MB) it is several times slower
+    than the kernel. A set cap compares the same bytes against it instead, and
+    keeps the fallback where the kernel's grid needs more row partitions than
+    SIMD lanes or the shape breaks another kernel precondition (_sc_eligible).
+    Read at trace time: set it before the server compiles, not after."""
+    dtype_bytes = jax.dtypes.itemsize_bits(x_dtype) // 8
+    io_bytes = math.prod(x_shape) * dtype_bytes * 2
+    cap = _tc_max_bytes()
+    if cap is None:
+        return (
+            "tc" if io_bytes < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6 else "sc"
+        )
+    path = "tc" if io_bytes < cap else "sc"
+    if path == "sc" and not _sc_eligible(
+        x_shape, x_dtype, input_size, reduce_group_size, sc_info
+    ):
+        path = "tc"
+    _log_engagement(x_shape, input_size, reduce_group_size, path)
+    return path
+
+
+def _sc_eligible(x_shape, x_dtype, input_size, reduce_group_size, sc_info) -> bool:
+    """Shapes a lowered cap may send to the kernel: only those the built-in rule's
+    kernel inputs (large draft/extend combines) already exercise. bf16 features
+    with an even row count (the kernel gathers row pairs as uint32), at least one
+    indirect-gather block of indices and rows, whole reduce groups, no partition padding (padded slots would read past the unpadded
+    indices/weights), and a grid with num_row_partitions <= num_simd_lanes."""
+    if x_dtype != jnp.bfloat16 or x_shape[0] % 2:
+        return False
+    # The indirect gathers fetch num_simd_lanes entries at a time from the
+    # indices / weights and 2 x num_simd_lanes bf16 rows of x.
+    if input_size < sc_info.num_lanes or x_shape[0] < 2 * sc_info.num_lanes:
+        return False
+    if input_size % reduce_group_size:
+        return False
+    num_cores = sc_info.num_cores * sc_info.num_subcores
+    num_column_partitions = _calculate_num_column_partitions(
+        x_shape[-1],
+        input_size,
+        num_cores,
+        pltpu.get_tpu_info().num_lanes,
+        sc_info.num_lanes,
+    )
+    num_row_partitions = num_cores // num_column_partitions
+    if num_row_partitions > sc_info.num_lanes:
+        return False
+    return input_size % (num_row_partitions * reduce_group_size) == 0
+
+
+def _log_engagement(x_shape, input_size, reduce_group_size, path):
+    """One line per (shape, path) while the byte cap is set."""
+    key = (tuple(x_shape), int(input_size), int(reduce_group_size), path)
+    if key in _ENGAGED:
+        return
+    _ENGAGED.add(key)
+    from sglang_tpu._logging import get_logger
+
+    get_logger(__name__).info(
+        "SGLANG_TPU_RAGGED_GATHER_REDUCE_TC_MAX_BYTES engagement x=%s rows=%d "
+        "group=%d path=%s",
+        tuple(x_shape),
+        int(input_size),
+        int(reduce_group_size),
+        path,
+    )
 
 
 # ceil up to the nearest multiple of b.
@@ -652,8 +736,9 @@ def ragged_gather_reduce(
     # For a small {input + output} both likely fit in TensorCore VMEM, where a
     # plain TC gather-reduce beats routing through SparseCore and HBM. This
     # also keeps the kernel off configs with num_row_partitions > num_simd_lanes.
-    dtype_bytes = jax.dtypes.itemsize_bits(x.dtype) // 8
-    if jnp.size(x) * dtype_bytes * 2 < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6:
+    # SGLANG_TPU_RAGGED_GATHER_REDUCE_TC_MAX_BYTES replaces that rule with a byte
+    # cap (_choose_path).
+    if _choose_path(x.shape, x.dtype, indices.size, reduce_group_size, sc_info) == "tc":
         return _fallback_implementation(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
         )

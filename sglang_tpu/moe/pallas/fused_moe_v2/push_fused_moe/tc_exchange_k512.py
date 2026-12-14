@@ -17,7 +17,9 @@
 
 Each shard loops over its peers and issues remote copies. Rows use padded HBM
 slabs. All copies complete before return. Collective ID 2 is separate from
-MoE (0) and SparseCore (1)."""
+MoE (0) and SparseCore (1).
+
+The TC exchange layer_k512.py uses, for every weight format."""
 
 import functools
 import threading
@@ -27,6 +29,8 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+
+from sglang_tpu.moe.pallas.fused_moe_v2.kernel import mesh_device_id
 
 LANES = 128
 SUBLANES = 8
@@ -50,7 +54,7 @@ def _double_barrier(ep, me, single=False):
             pl.semaphore_signal(
                 sem,
                 inc=1,
-                device_id=(lax.rem(me + i, ep),),
+                device_id=mesh_device_id(lax.rem(me + i, ep)),
                 device_id_type=pl.DeviceIdType.MESH,
             )
             return c
@@ -122,10 +126,37 @@ def _exchange(
 ):
     """Barrier, push this shard's row everywhere, run `while_in_flight`,
     then wait for every row in and out."""
+    _exchange_start(
+        ep,
+        me,
+        x_hbm,
+        out_hbm,
+        send_sem,
+        recv_sem,
+        lsem,
+        while_in_flight,
+        single_barrier=single_barrier,
+    )
+    _exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem)
+
+
+def _exchange_start(
+    ep,
+    me,
+    x_hbm,
+    out_hbm,
+    send_sem,
+    recv_sem,
+    lsem,
+    while_in_flight,
+    single_barrier=False,
+):
+    """_exchange up to its waits: barrier, this shard's row into row `me`
+    of every output, then `while_in_flight`. Every copy is left in flight on
+    the three semaphores; _exchange_wait retires them."""
     _double_barrier(ep, me, single=single_barrier)
     mine = out_hbm.at[pl.ds(me, 1)]
-    local = pltpu.make_async_copy(x_hbm, mine, lsem)
-    local.start()
+    pltpu.make_async_copy(x_hbm, mine, lsem).start()
 
     def push(i, c):
         dest = lax.rem(me + i, ep)
@@ -134,14 +165,18 @@ def _exchange(
             dst_ref=mine,
             send_sem=send_sem,
             recv_sem=recv_sem,
-            device_id=(dest,),
+            device_id=mesh_device_id(dest),
             device_id_type=pl.DeviceIdType.MESH,
         ).start()
         return c
 
     lax.fori_loop(1, ep, push, jnp.int32(0))
     while_in_flight()
-    local.wait()
+
+
+def _exchange_wait(ep, me, x_hbm, out_hbm, send_sem, recv_sem, lsem):
+    """Wait for _exchange_start's local row and every row in and out."""
+    pltpu.make_async_copy(x_hbm, out_hbm.at[pl.ds(me, 1)], lsem).wait()
     if ep > 1:
         # DMA semaphores count bytes: one wait the size of ep - 1 rows
         # retires every incoming (resp. outgoing) row.
