@@ -35,6 +35,7 @@ from sglang.srt.entrypoints.engine import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.mem_cache.hicache_storage import merge_scheduler_info_layouts
+from sglang.srt.platforms import current_platform
 from sglang.srt.ray.scheduler_actor import SchedulerActor
 from sglang.srt.runtime_context import (
     get_device,
@@ -57,7 +58,9 @@ def _accelerator_resource_name() -> str:
     The device is resolved config, so it comes from the ``device`` bag: the
     driver lays the actors out after ``_launch_subprocesses`` published.
     """
-    return "TPU" if get_device().device == "tpu" else "GPU"
+    if get_device().device == "tpu":
+        return "TPU"
+    return current_platform.get_ray_device_key()
 
 
 def _accelerator_actor_options(count: int = 1) -> dict:
@@ -68,9 +71,10 @@ def _accelerator_actor_options(count: int = 1) -> dict:
     generic ``resources`` dict. This keeps one scheduler actor pinned per chip
     without touching the GPU machinery.
     """
-    if get_device().device == "tpu":
-        return {"num_gpus": 0, "resources": {"TPU": count}}
-    return {"num_gpus": count}
+    key = _accelerator_resource_name()
+    if key == "GPU":
+        return {"num_gpus": count}
+    return {"num_gpus": 0, "resources": {key: count}}
 
 
 def _actor_options(server_args: ServerArgs) -> dict:
@@ -92,6 +96,7 @@ def _actor_options(server_args: ServerArgs) -> dict:
         from sglang_tpu.ray_utils import tpu_actor_runtime_env
 
         options.update(tpu_actor_runtime_env(server_args))
+    options.update(current_platform.get_ray_actor_options(server_args))
     return options
 
 
@@ -430,6 +435,10 @@ class RayEngine(Engine):
                         tpu_worker_hostnames=tpu_worker_hostnames,
                     )
 
+        server_args, nnodes = current_platform.prepare_ray_launch(
+            server_args, nnodes=nnodes
+        )
+
         pg = placement_group or ray.util.get_current_placement_group()
         if pg is None:
             parallel = get_parallel()
@@ -471,6 +480,10 @@ class RayEngine(Engine):
             )
 
             bundle_for_node, rank0_node_ip = order_tpu_bundles_by_worker_id(pg, nnodes)
+        elif (
+            bundle_order := current_platform.get_ray_bundle_order(pg, nnodes)
+        ) is not None:
+            bundle_for_node, rank0_node_ip = bundle_order
         else:
             # GPU (or single host): rank placement is independent of any physical
             # slice order, so co-locate rank0 with the Engine and keep numeric

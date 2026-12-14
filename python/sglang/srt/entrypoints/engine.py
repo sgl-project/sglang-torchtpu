@@ -1240,6 +1240,7 @@ class Engine(EngineScoreMixin, EngineBase):
             )
 
             prepare_tpu_environment(server_args)
+        current_platform.prepare_launch(server_args)
 
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
@@ -1477,6 +1478,10 @@ class Engine(EngineScoreMixin, EngineBase):
 
                 owns_base_port = stack.enter_context(
                     forward_normalized_leader(server_args)
+                )
+            if not owns_base_port:
+                owns_base_port = stack.enter_context(
+                    current_platform.get_follower_serving_context(server_args)
                 )
             if not owns_base_port:
                 launch_dummy_health_check_server(
