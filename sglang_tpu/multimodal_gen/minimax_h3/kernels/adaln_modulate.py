@@ -1,0 +1,112 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MiniMax-H3 fused indexed AdaLN modulation on TPU.
+
+Runtime patch, tracked debt:
+- Why: on TPU, ``_modulate_scale_shift`` and ``_modulate_gate`` fall through
+  the CUDA Triton guards to ``table.index_select(0, indices)``. XLA lowers
+  each of the 6 per-block gathers to an unfused ``gather_fusion`` that
+  materializes a full ``[T_local, H]`` tensor in HBM (15.7 GB/step across 50
+  blocks at ~1250 GB/s).
+- How: :func:`install` rebinds ``_modulate_scale_shift``, ``_modulate_gate``,
+  and ``_modulate_rmsnorm_scale_shift`` in the H3 DiT module to dispatch
+  eligible TPU calls to :mod:`sglang_tpu.multimodal_gen.indexed_adaln`:
+  - B1 (always enabled): fused Pallas ``indexed_scale_shift`` + ``indexed_gate``,
+    bit-exact against ``index_select``.
+  - ``SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM=1`` (opt-in, B2): also fuses
+    pre-modulation ``RMSNorm`` into ``rmsnorm_indexed_scale_shift`` to drop
+    the ``norm -> modulate`` HBM round-trip.
+  Ineligible calls keep the original functions.
+- Upstream PR or issue: none yet (tracked as a follow-up to expose indexed
+  AdaLN modulation through a platform-dispatchable ``CustomOp`` or
+  ``sglang.kernels`` seam).
+- Remove when: the H3 DiT dispatches indexed AdaLN modulation through a
+  platform-extensible op or kernel registry seam.
+"""
+
+from __future__ import annotations
+
+import torch
+
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
+from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.multimodal_gen import indexed_adaln
+
+logger = init_logger(__name__)
+
+_INSTALLED = False
+
+
+def install() -> None:
+    global _INSTALLED
+    if _INSTALLED:
+        return
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+
+    orig_scale_shift = dit._modulate_scale_shift
+    orig_gate = dit._modulate_gate
+    orig_rmsnorm_scale_shift = dit._modulate_rmsnorm_scale_shift
+
+    try:
+        indexed_adaln._ensure_ops()
+    except Exception as exc:  # noqa: BLE001 - worker startup boundary
+        logger.warning(
+            "MiniMax-H3 fused indexed AdaLN unavailable (%s); keeping index_select.",
+            exc,
+        )
+        return
+
+    def modulate_scale_shift(
+        x: torch.Tensor,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+    ) -> torch.Tensor:
+        if indexed_adaln.can_use_indexed_scale_shift(
+            x, shift, scale, indices, dtype=dtype
+        ):
+            return indexed_adaln.indexed_scale_shift(x, shift, scale, indices)
+        return orig_scale_shift(x, shift, scale, indices, dtype=dtype)
+
+    def modulate_gate(
+        x: torch.Tensor,
+        gate: torch.Tensor,
+        other: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+        allow_inplace: bool = True,
+    ) -> torch.Tensor:
+        if indexed_adaln.can_use_indexed_gate(x, gate, other, indices, dtype=dtype):
+            return indexed_adaln.indexed_gate(x, gate, other, indices)
+        return orig_gate(
+            x, gate, other, indices, dtype=dtype, allow_inplace=allow_inplace
+        )
+
+    def modulate_rmsnorm_scale_shift(
+        x: torch.Tensor,
+        norm: torch.nn.RMSNorm,
+        shift: torch.Tensor,
+        scale: torch.Tensor,
+        indices: torch.Tensor,
+        *,
+        dtype: torch.dtype,
+        fused: bool = False,
+    ) -> torch.Tensor:
+        if tpu_envs.SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM.get():
+            eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+            if indexed_adaln.can_use_rmsnorm_indexed_scale_shift(
+                x, norm.weight, shift, scale, indices, eps=eps, dtype=dtype
+            ):
+                return indexed_adaln.rmsnorm_indexed_scale_shift(
+                    x, norm.weight, shift, scale, indices, eps
+                )
+        return orig_rmsnorm_scale_shift(
+            x, norm, shift, scale, indices, dtype=dtype, fused=fused
+        )
+
+    dit._modulate_scale_shift = modulate_scale_shift
+    dit._modulate_gate = modulate_gate
+    dit._modulate_rmsnorm_scale_shift = modulate_rmsnorm_scale_shift
+    _INSTALLED = True

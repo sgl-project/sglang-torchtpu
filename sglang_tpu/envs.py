@@ -156,6 +156,10 @@ class TpuEnvs:
     # deployment that compiles its prompt lengths at startup, the per-shard
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen): fuse pre-modulation RMSNorm into the
+    # indexed AdaLN Pallas pass (eliminates the norm -> modulate HBM round-trip;
+    # trades strict 0-ULP bit-exactness for rare 1-ULP rsqrt boundary flips).
+    SGLANG_TPU_OPT_H3_FUSED_ADALN_RMSNORM = EnvBool(False)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16
