@@ -692,6 +692,10 @@ class TpuEnvs:
     # resident head, chip pair) and the qa-chain epilogue kv RoPE, instead of each
     # gathering its own rows. Same rows, so bitwise; read once at backend init.
     SGLANG_TPU_DSV41_SHARED_ROPE_ROWS = EnvBool(False)
+    # DeepSeek-V4.1 CSA2 SWA write records: take each token's block from the
+    # request's window pages (one-hot matmul + select) instead of a per-token
+    # block-table gather, latency-bound on XLA:TPU (bitwise; read at trace).
+    SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS = EnvBool(False)
     # DeepSeek-V4.1 fused Q-B projection + RoPE (qb_rope): also admit the 6- and
     # 12-row verify buckets (bitwise equal to the unfused XLA wq_b + RoPE path).
     SGLANG_TPU_DSV41_QB_ROPE_SMALL_ROWS = EnvBool(False)

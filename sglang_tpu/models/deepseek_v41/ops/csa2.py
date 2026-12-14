@@ -93,7 +93,15 @@ def _swa_metadata_for(
         row_offset=0,
         non_causal=non_causal,
         onehot_requests=True,
+        onehot_current=_onehot_swa_records(),
     )
+def _onehot_swa_records() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS, read when the bridge traces."""
+    from sglang_tpu.envs import envs
+
+    return bool(envs.SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS.get())
+
+
 
 
 def _swa_metadata(

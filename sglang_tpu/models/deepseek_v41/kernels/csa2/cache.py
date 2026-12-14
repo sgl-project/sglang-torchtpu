@@ -636,6 +636,75 @@ def _requests(starts: jax.Array, tokens: int, *, onehot: bool) -> jax.Array:
     return jnp.minimum(count, requests - 1)
 
 
+def _int32_bytes(x: jax.Array) -> jax.Array:
+    """``[..., 4]`` bytes (0..255, little end first) of int32 ``x``."""
+    u = jax.lax.bitcast_convert_type(x.astype(jnp.int32), jnp.uint32)
+    return jnp.stack([(u >> (8 * k)) & 0xFF for k in range(4)], axis=-1)
+
+
+def _int32_from_bytes(b: jax.Array) -> jax.Array:
+    u = sum(b[..., k].astype(jnp.uint32) << (8 * k) for k in range(4))
+    return jax.lax.bitcast_convert_type(u, jnp.int32)
+
+
+_LOGGED: set = set()
+
+
+def _log_site(site: str, used: bool, rows: int, width: int) -> None:
+    """One engagement line per (site, used, rows, width), at trace time."""
+    key = (site, bool(used), int(rows), int(width))
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=%s used=%s rows=%d width=%d", site, bool(used), rows, width
+    )
+
+
+def _onehot_current_blocks(
+    blocks: jax.Array,  # [R, C]: block_table[r, min(first_page[r] + c, W - 1)]
+    first_page: jax.Array,  # [R]
+    req: jax.Array,  # [T]
+    positions: jax.Array,  # [T]
+    page_size: int,
+) -> jax.Array:
+    """``block_table[req, min(positions // page_size, W - 1)]`` from ``blocks``
+    without a per-token gather (XLA:TPU runs that gather latency-bound).
+
+    Under csa2's contract a request's tokens are contiguous with contiguous
+    positions, so token t's page is ``first_page[req] + j`` with ``0 <= j < C``
+    and ``blocks[req, j]`` is its block (``min`` included). The request row is
+    a one-hot [T, R] bf16 matmul over the rows' bytes (each output has a single
+    nonzero 0..255 term, exact in the f32 accumulator), the column a one-hot
+    select. Tokens past ``starts[-1]`` get 0 (their records are -1 anyway)."""
+    requests, columns = blocks.shape
+    tokens = positions.shape[0]
+    onehot = req[:, None] == jnp.arange(requests, dtype=req.dtype)[None, :]
+    table = jnp.concatenate(
+        (
+            _int32_bytes(blocks).reshape(requests, columns * 4),
+            _int32_bytes(first_page),
+        ),
+        axis=1,
+    )
+    rows = jnp.dot(
+        onehot.astype(jnp.bfloat16),
+        table.astype(jnp.bfloat16),
+        preferred_element_type=jnp.float32,
+    ).astype(jnp.int32)
+    column = positions // page_size - _int32_from_bytes(rows[:, columns * 4 :])
+    hit = column[:, None] == jnp.arange(columns, dtype=jnp.int32)[None, :]
+    picked = jnp.sum(
+        jnp.where(
+            hit[:, :, None], rows[:, : columns * 4].reshape(tokens, columns, 4), 0
+        ),
+        axis=1,
+    )
+    return _int32_from_bytes(picked)
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -644,6 +713,7 @@ def _requests(starts: jax.Array, tokens: int, *, onehot: bool) -> jax.Array:
         "row_offset",
         "non_causal",
         "onehot_requests",
+        "onehot_current",
     ),
 )
 def prepare_swa_metadata(
@@ -657,6 +727,7 @@ def prepare_swa_metadata(
     row_offset: int,
     non_causal: bool = False,
     onehot_requests: bool = False,
+    onehot_current: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Return request page metadata, explicit bounds, and physical write records.
 
@@ -666,6 +737,13 @@ def prepare_swa_metadata(
     at most 64 queries. Minimum visibility carries replay/window-start state.
     Bounds are passed to csa2 ONLY for noncausal calls; causal visibility stays
     query-dependent. Padding records are -1. Empty requests have empty bounds.
+    ``onehot_current`` (SGLANG_TPU_DSV41_CSA2_ONEHOT_SWA_RECORDS) takes each
+    record's block from the request's window ``blocks`` without the per-token
+    block-table gather (bitwise; ``_onehot_current_blocks``).
+    ``dma_blocks`` (SGLANG_TPU_DSV41_CSA2_DMA_SWA_BLOCKS) reads each request's
+    window of block-table columns with one DMA per request instead of the
+    [R, columns] gather (bitwise; ``_window_blocks_dma``; a table width that
+    is not whole lane tiles or narrower than the DMA keeps the gather).
     """
     tokens = positions.shape[0]
     requests = block_table.shape[0]
@@ -691,6 +769,18 @@ def prepare_swa_metadata(
     # An unaligned first page can add one page to ceil((queries+history)/S).
     columns = (tokens + 128 + page_size - 1) // page_size + 1
     logical_pages = first_page[:, None] + jnp.arange(columns, dtype=jnp.int32)
+    width = block_table.shape[1]
+    use_dma = dma_blocks and width % 128 == 0 and width >= _window_lanes(columns)
+    if dma_blocks:
+        _log_site("csa2_dma_swa_blocks", use_dma, tokens, width)
+    if onehot_current:
+        _log_site("csa2_onehot_swa_records", True, tokens, width)
+    if use_dma:
+        blocks = _window_blocks_dma(block_table, first_page, columns)
+    else:
+        blocks = jnp.take_along_axis(
+            block_table, jnp.minimum(logical_pages, block_table.shape[1] - 1), axis=1
+        )
     physical = blocks * (page_stride // page_size) + row_offset // page_size
     visible = (
         (count[:, None] > 0)
@@ -706,9 +796,19 @@ def prepare_swa_metadata(
         axis=1,
     ).astype(jnp.int32)
     req = _requests(starts, tokens, onehot=onehot_requests)
+    if onehot_current:
+        current_blocks = _onehot_current_blocks(
+            blocks, first_page, req, positions, page_size
+        )
+    else:
+        current_blocks = block_table[
+            req, jnp.minimum(positions // page_size, block_table.shape[1] - 1)
+        ]
     records = row_offset + current_blocks * page_stride + positions % page_size
     records = jnp.where(jnp.arange(tokens) < starts[-1], records, -1)
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
+
+
 def _main_records_wide() -> bool:
     """SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE, read at trace time."""
     from sglang_tpu.envs import envs as tpu_envs
