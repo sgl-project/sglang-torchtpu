@@ -53,6 +53,7 @@ _ENABLE_W129_EXP2_DF_TP8_PK2_T64 = True
 _ENABLE_W130_4QT_B128_TAIL_DF = True
 _ENABLE_W131_D2_8QT_BD4_SH256 = True
 _ENABLE_W132_H1_DFMAX = True
+_ENABLE_W133_D2M_CASTBF16 = True
 
 
 @dataclass(frozen=True)
@@ -11018,10 +11019,15 @@ def _run_rpad_vmem_core(
                                     if _pre_qsc
                                     else jnp.exp2((cm - m_s) * _exp2_f32)
                                 )
+                                _cb_d2m = bool(_ENABLE_W133_D2M_CASTBF16) and (_n_qt == 8)
                                 p_s, l_s = _exp2_fold_col(
-                                    s_mat, m_s, _exp2_f32, pre_scaled_q=_pre_qsc, cast_bf16=False
+                                    s_mat,
+                                    m_s,
+                                    _exp2_f32,
+                                    pre_scaled_q=_pre_qsc,
+                                    cast_bf16=_cb_d2m,
                                 )
-                                return m_s, al_s, l_s, p_s.astype(jnp.bfloat16)
+                                return m_s, al_s, l_s, (p_s if _cb_d2m else p_s.astype(jnp.bfloat16))
 
                             if (
                                 max_num_tokens
