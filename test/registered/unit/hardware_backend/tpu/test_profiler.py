@@ -15,6 +15,7 @@ from sglang.srt.managers.scheduler_components import (
     profiler_manager as scheduler_profiler,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.profiling_session import VendorProfileContext
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
 from sglang_tpu import profiler as tpu_profiler
@@ -25,6 +26,7 @@ from sglang_tpu.profiler import (
     start_tpu_profile,
     stop_tpu_profile,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 # Pure-logic tests. torch_tpu is faked via sys.modules and ProfilerActivity.TPU
 # is aliased to PrivateUse1 the way torch_tpu does it, so this runs on the CPU
@@ -457,6 +459,17 @@ class TestStopProfileSynchronization(CustomTestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _stopping_manager(self, trace):
+        profiler = None
+        if trace is not None:
+            context = VendorProfileContext(
+                output_dir=self._tmp.name,
+                cpu_group=None,
+                tp_rank=0,
+                first_rank_in_node=True,
+                activities=("TPU",),
+            )
+            profiler = TpuSRTPlatform().get_vendor_profiler("TPU", context)
+            profiler._trace = trace
         with (
             envs.SGLANG_PROFILE_V2.override(False),
             patch.object(
@@ -469,7 +482,7 @@ class TestStopProfileSynchronization(CustomTestCase):
                 get_forward_ct=lambda: 0
             )
         manager.profile_in_progress = True
-        manager.tpu_profiler = trace
+        manager.vendor_profiler = profiler
         manager.torch_profiler_output_dir = Path(self._tmp.name)
         manager.profiler_activities = ["TPU"]
         manager.profile_prefix = ""
@@ -477,10 +490,12 @@ class TestStopProfileSynchronization(CustomTestCase):
 
     def _stop_and_record(self, manager, **stop_kwargs):
         calls = []
+        platform = TpuSRTPlatform()
         with (
             envs.SGLANG_PROFILE_V2.override(False),
+            patch.object(scheduler_profiler, "current_platform", platform),
             patch.object(
-                scheduler_profiler.current_platform,
+                platform,
                 "synchronize",
                 side_effect=lambda: calls.append("synchronize"),
             ),

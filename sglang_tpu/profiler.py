@@ -35,7 +35,7 @@ import contextvars
 import os
 import re
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Optional
 
 import msgspec
 
@@ -232,6 +232,32 @@ def stop_tpu_profile(trace: _TpuTrace) -> None:
     # The plugin synchronizes the TPU devices, then writes the xplane; the
     # Kineto trace is exported by on_trace_ready.
     trace.profiler.stop()
+
+
+class TpuXprofProfiler:
+    """The "TPU" profiling activity: an xprof capture in place of torch.profiler.
+
+    Built by ``TpuSRTPlatform.get_vendor_profiler``; one per rank and capture.
+    """
+
+    replaces_torch_profiler = True
+
+    def __init__(self, context) -> None:
+        self._output_dir = Path(context.output_dir)
+        # "TPU" -> TPU-only. "TPU"+"CPU" -> CPU and TPU.
+        self._with_cpu = "CPU" in context.activities
+        self._trace: Optional[_TpuTrace] = None
+
+    def start(self) -> None:
+        self._trace = start_tpu_profile(
+            output_dir=self._output_dir, with_cpu=self._with_cpu
+        )
+
+    def stop(self, *, export: bool) -> None:
+        # xprof writes the trace as it stops; there is nothing to skip.
+        del export
+        stop_tpu_profile(self._trace)
+        self._trace = None
 
 
 class _TpuTrace(msgspec.Struct, frozen=True):
