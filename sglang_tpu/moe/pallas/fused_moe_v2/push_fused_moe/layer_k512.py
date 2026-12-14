@@ -432,6 +432,30 @@ def decode_vmem_fold_applies(
     return used
 
 
+def decode_chunked_spread() -> bool:
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_SPREAD, read when the layer traces."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_SPREAD.get())
+
+
+def _spread_unrouted_slots(
+    pos, mirror_pos, row_routes, arrival_rows, scale_rows, mirror_lanes
+):  # fmt: skip
+    """[t, topk] tables with slot j of an unrouted row pointed at arrival row
+    j % arrival_rows and scale row j % scale_rows: distinct addresses, where the
+    unrouted slots otherwise share one. These rows may read unwritten rows; the
+    combine's caller zeroes them (the jnp.where on row_routes, or _fold's keep)."""
+    t, k = pos.shape
+    j = jnp.arange(t * k, dtype=pos.dtype).reshape(t, k)
+    routed = row_routes.reshape(t, 1)
+    spread_m = jnp.remainder(j, scale_rows).astype(mirror_pos.dtype) * mirror_lanes
+    return (
+        jnp.where(routed, pos, jnp.remainder(j, arrival_rows)),
+        jnp.where(routed, mirror_pos, spread_m),
+    )
+
+
 def decode_chunked_min_rows() -> int:
     """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS: the fewest rows a
     shard for which the chunked combine is used (default 128)."""
@@ -1728,6 +1752,20 @@ def fused_ep_moe_push(
                 raise ValueError("the folded shared add needs unsplit token rows")
             fold = (row_routes.reshape(-1), shared_out[0], shared_output_scale)
             shared_out = ()
+        if (
+            decode_combine
+            and decode_chunked_spread()
+            and decode_chunked_applies(t_local)
+        ):
+            _log_path(t_local, "decode_combine_chunked_spread", True)
+            pos, mirror_pos = _spread_unrouted_slots(
+                pos,
+                mirror_pos,
+                row_routes,
+                arrivals.shape[0],
+                arrival_scales.shape[0],
+                arrival_scales.shape[1],
+            )
         trim_kw = {}
         if trims is not None and trims["skip"]:
             trim_kw.update(routes=row_routes.reshape(-1), skip_unrouted=True)
@@ -2062,6 +2100,8 @@ def fused_ep_moe_push(
         )
     if decode_combine and decode_chunked_combine():
         key += (("decode_chunked", decode_chunked_min_rows()),)
+        if decode_chunked_spread():
+            key += (("decode_chunked_spread", True),)
     if shared_output_scale is not None:
         key += (("shared_output_scale", float(shared_output_scale)),)
     if shared_absmax_reuse:

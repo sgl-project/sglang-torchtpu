@@ -418,3 +418,70 @@ if __name__ == "__main__":
     import pytest
 
     sys.exit(pytest.main([__file__, "-v", "-p", "no:cacheprovider"]))
+
+
+@pytest.mark.parametrize(
+    "t,topk,n_valid", [(144, 6, 96), (144, 6, 120), (96, 6, 0), (128, 6, None)]
+)
+def test_spread_unrouted_slots_keeps_the_combine_bitwise(t, topk, n_valid):
+    """COMBINE_DECODE_CHUNKED_SPREAD: an unrouted row's slots move to distinct
+    in-range arrival / scale rows, routed slots are untouched, and the combine
+    (zeroed on routes, as the layer does) is bit for bit the base one."""
+    import jax.numpy as jnp
+    import numpy as np
+
+    (arrivals, scales, pos, mirror_pos, weights), routes, _ = _trims_case(
+        t, topk, n_valid, 7
+    )
+    lanes = scales.shape[1]
+    spread = layer_k512._spread_unrouted_slots(
+        pos, mirror_pos, routes, arrivals.shape[0], scales.shape[0], lanes
+    )
+    keep = np.asarray(routes)
+    np.testing.assert_array_equal(np.asarray(spread[0])[keep], np.asarray(pos)[keep])
+    np.testing.assert_array_equal(
+        np.asarray(spread[1])[keep], np.asarray(mirror_pos)[keep]
+    )
+    moved = np.asarray(spread[0])[~keep].reshape(-1)
+    assert moved.size == 0 or (
+        len(set(moved.tolist())) == moved.size and moved.max() < arrivals.shape[0]
+    )
+    rows = np.asarray(spread[1])[~keep].reshape(-1) // lanes
+    assert rows.size == 0 or rows.max() < scales.shape[0]
+
+    def combined(p, m):
+        out = layer_k512._combine_arrivals_fs(
+            arrivals, scales, p, m, weights, jnp.bfloat16, decode=False
+        )
+        return np.asarray(jnp.where(routes[:, None], out, jnp.zeros_like(out)))
+
+    base, got = combined(pos, mirror_pos), combined(*spread)
+    np.testing.assert_array_equal(base.view(np.uint16), got.view(np.uint16))
+
+
+def test_spread_reaches_the_layer_key(monkeypatch):
+    """The env tags the layer cache key only when on (the default key is unchanged)."""
+    assert not layer_k512.decode_chunked_spread()
+    monkeypatch.setenv("SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_SPREAD", "1")
+    assert layer_k512.decode_chunked_spread()
+
+
+def test_spread_logs_its_engagement_once(caplog):
+    """The spread logs one 'push MoE path ... decode_combine_chunked_spread USED'
+    line per bucket, so a serving log shows engagement."""
+    import logging
+
+    layer_k512._LOGGED_PATHS.discard((144, "decode_combine_chunked_spread", True))
+    with caplog.at_level(logging.INFO):
+        layer_k512._log_path(144, "decode_combine_chunked_spread", True)
+        layer_k512._log_path(144, "decode_combine_chunked_spread", True)
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == layer_k512.logger.name
+        and "decode_combine_chunked_spread" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    assert lines[0].endswith(
+        "push MoE path: t_local=144 decode_combine_chunked_spread USED"
+    )

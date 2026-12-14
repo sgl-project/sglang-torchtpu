@@ -1589,6 +1589,11 @@ class TpuEnvs:
     # take the chunked combine (TPU microbenchmark: slower than the XLA epilogue at 96 rows,
     # faster at 128 and 240).
     SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS = EnvInt(128)
+    # With COMBINE_DECODE_CHUNKED: an unrouted (padding) row's slots read distinct
+    # arrival and scale rows instead of the one row they share, so its row DMAs do
+    # not queue on one address.
+    # Such rows are zeroed after the combine, so the output is bitwise unchanged.
+    SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_SPREAD = EnvBool(False)
     # Push fused EP MoE (K512): at the decode buckets kernel.DECODE_VMEM_TOKENS (48, 64),
     # without the unrouted-row skip, the one-pass decode combine stages the whole
     # receive buffer and the scale mirror in VMEM and reads rows from there. Same
