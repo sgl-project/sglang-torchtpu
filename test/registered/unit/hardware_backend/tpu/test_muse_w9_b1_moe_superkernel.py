@@ -6174,7 +6174,7 @@ def test_w93_bd4_kn_b256_swa_s3_and_guards():
             world_size=16, k2_fused=False,
         )
         assert ok and ob and gv
-        assert (c.loop_kind, c.swabatch_group_size, c.num_slots, spg) == ("swabatch", 8, 3, 40), (pps_i, c, spg)
+        assert (c.loop_kind, c.swabatch_group_size, c.num_slots, spg) == ("swabatch", 8, 4, 40), (pps_i, c, spg)
 
     for lbl, rm_g, pps_g, B_g, d2_g, bd4_g, ws_g, k2_g, want in (
         ("1k_pps4", rm_sh, 4, 256, False, True, 16, False, (8, 4, 40)),
@@ -6260,7 +6260,7 @@ def test_w93_bd4_kn_b256_swa_s3_and_guards():
         shared_group_size=0, has_shared_prefix=False, allow_large_b=True,
         world_size=16, k2_fused=False, pg_in_hbm=True,
     )
-    assert ok_a and (cfg_a.swabatch_group_size, cfg_a.num_slots, spg_a) == (8, 3, 40)
+    assert ok_a and (cfg_a.swabatch_group_size, cfg_a.num_slots, spg_a) == (8, 4, 40)
     stride_a = mkb.resolve_step_c_pg_hbm_stride(
         {"cfg": cfg_a, "has_quest": False}, max_num_seqs=B_a, pages_per_seq=pps_a, interpret=False,
     )

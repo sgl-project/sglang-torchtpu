@@ -48,6 +48,7 @@ _ENABLE_W124_PG1_TAIL_PIPE = True
 _ENABLE_W125_PG1_QUAD_SH_LEAN = True
 _ENABLE_W126_DF_FOLD_SWA_LEAN = True
 _ENABLE_W127_PK2_T64_SWA_G8 = True
+_ENABLE_W128_PK2_RSQRT_B256_S4 = True
 
 
 @dataclass(frozen=True)
@@ -14186,8 +14187,13 @@ def _run_rpad_vmem_core(
                 _ENABLE_W127_PK2_T64_SWA_G8
                 and (
                     kv_pack_bd4
-                    or max_num_tokens >= 384
-                    or (sliding_window is None and cfg.shared_group_size == 0)
+                    or (
+                        (not _ENABLE_W128_PK2_RSQRT_B256_S4)
+                        and (
+                            max_num_tokens >= 384
+                            or (sliding_window is None and cfg.shared_group_size == 0)
+                        )
+                    )
                 )
             )
             else (32, 16, 8)
@@ -14205,15 +14211,24 @@ def _run_rpad_vmem_core(
                 sq = pf * pf
                 sq_lo = jnp.sum(jnp.where(lane_lt_64, sq, 0.0), axis=1, keepdims=True)
                 sq_hi = jnp.sum(jnp.where(lane_lt_64, 0.0, sq), axis=1, keepdims=True)
-                inv_lo = _broadcast_minor_128(
-                    lax.rsqrt(sq_lo * (1.0 / 64.0) + float(out_norm_eps))
-                )
-                inv_hi = _broadcast_minor_128(
-                    lax.rsqrt(sq_hi * (1.0 / 64.0) + float(out_norm_eps))
-                )
-                out_p = (pf * jnp.where(lane_lt_64, inv_lo, inv_hi)).astype(
-                    jnp.bfloat16
-                )
+                if _ENABLE_W128_PK2_RSQRT_B256_S4:
+                    sq_both = jnp.where(
+                        lane_lt_64,
+                        _broadcast_minor_128(sq_lo),
+                        _broadcast_minor_128(sq_hi),
+                    )
+                    inv_both = lax.rsqrt(sq_both * (1.0 / 64.0) + float(out_norm_eps))
+                    out_p = (pf * inv_both).astype(jnp.bfloat16)
+                else:
+                    inv_lo = _broadcast_minor_128(
+                        lax.rsqrt(sq_lo * (1.0 / 64.0) + float(out_norm_eps))
+                    )
+                    inv_hi = _broadcast_minor_128(
+                        lax.rsqrt(sq_hi * (1.0 / 64.0) + float(out_norm_eps))
+                    )
+                    out_p = (pf * jnp.where(lane_lt_64, inv_lo, inv_hi)).astype(
+                        jnp.bfloat16
+                    )
             if has_gate:
                 g_p = (
                     gate_vmem_ref[:, pl.ds(col_off, 128)]
