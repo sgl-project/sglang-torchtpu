@@ -167,7 +167,6 @@ def shifted_post_pre_rms(
         t = -(-rows_in // 16) * 16
     else:
         t = rows_in
-    token_tile = _token_tile(t)
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)
@@ -347,13 +346,24 @@ def shifted_post_pre_rms(
                     pltpu.make_async_copy(xh, stage[0], input_sems.at[slot, 0]),
                     pltpu.make_async_copy(rh, stage[1], input_sems.at[slot, 1]),
                 )
-            return (
-                pltpu.make_async_copy(
-                    xh.at[rows, :], input_x.at[slot], input_sems.at[slot, 0]
-                ),
-                pltpu.make_async_copy(
-                    rh.at[rows, :], input_residual.at[slot], input_sems.at[slot, 1]
-                ),
+            if engram is None:
+                return (
+                    pltpu.make_async_copy(
+                        xh.at[rows, :], input_x.at[slot], input_sems.at[slot, 0]
+                    ),
+                    pltpu.make_async_copy(
+                        rh.at[rows, :], input_residual.at[slot], input_sems.at[slot, 1]
+                    ),
+                )
+            return _engram_input_copies(
+                xh,
+                rh,
+                engram_in[0],
+                input_x.at[slot],
+                input_residual.at[slot],
+                engram_scratch[0].at[slot],
+                input_sems.at[slot],
+                rows,
             )
 
         def output_copy(tile_index, component):
@@ -387,7 +397,13 @@ def shifted_post_pre_rms(
         def output_copies(tile_index):
             return tuple(output_copy(tile_index, component) for component in range(2))
 
-        def run_tile(tile_index, xr, rr, yr, vr):
+        def engram_group(ri, xr, rr, kvr, yr, vr, pre_tile, keep_tile, slot):
+            # Phase 1: R' (the post) and per stream the
+            # full-D sums the gate needs; phase 2: R'' in place, then the
+            # boundary's collapse, square sums and norm on R''.
+            r = pl.ds(ri * group, group)
+            gate_weight = engram_in[1]
+            acts[:group, :] = xr[r, :]
             previous_projected = projection_buf[...]
 
             if not early_prep:
@@ -528,6 +544,9 @@ def shifted_post_pre_rms(
     # The kernel only DMAs x (and HBM-mode gates), so they can live anywhere.
     seam = pl.BlockSpec(memory_space=pl.ANY) if unpinned_seam_inputs else hbm
     gate_args = (post.reshape(rows_in, m).T, comb.transpose(1, 2, 0), pre.T)
+    engram_args = ()
+    if engram is not None:
+        gate_args += (engram.keep[None, :],)
     if gate_tokens != t and not logical:
         # load_gate reads whole 128-lane windows, including the final
         # partial window. Make those reads valid on the logical VMEM shape.
@@ -549,11 +568,18 @@ def shifted_post_pre_rms(
         gate_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
         gate_scratch_shapes = ()
     epilogue_in = () if epilogue is None else tuple(epilogue.inputs)
+    if engram is not None:
+        kv = engram.kv
+        if constrain_activations_to_hbm:
+            kv = pltpu.with_memory_space_constraint(kv, pltpu.HBM)
+        engram_args = (kv, engram.weight, gate_args[-1])
+        gate_args = gate_args[:-1]
     residual, value, mix_values, square, epilogue_results = pl.pallas_call(
         kernel,
         in_specs=[seam, hbm, gate_spec, gate_spec, gate_spec, hbm]
         + [tuple(pl.BlockSpec(memory_space=pltpu.HBM) for _ in norm_args)]
-        + [() if epilogue is None else tuple(epilogue.in_specs)],
+        + [() if epilogue is None else tuple(epilogue.in_specs)]
+        + [() if engram is None else (hbm, gate_spec, gate_spec)],
         out_specs=[hbm, hbm]
         + [pl.BlockSpec(memory_space=pltpu.VMEM)] * 2
         + [() if epilogue is None else tuple(epilogue.out_specs)],
@@ -566,7 +592,7 @@ def shifted_post_pre_rms(
             pltpu.SemaphoreType.DMA((output_buffers, 2)),
             pltpu.VMEM((input_buffers, tile, d), jnp.bfloat16),
             pltpu.VMEM((input_buffers, tile, width), jnp.bfloat16),
-            pltpu.SemaphoreType.DMA((input_buffers, 2)),
+            pltpu.SemaphoreType.DMA((input_buffers, 2 + int(engram is not None))),
             gate_scratch_shapes,
             tuple(pltpu.VMEM(arg.shape, arg.dtype) for arg in norm_args),
             pltpu.VMEM(weight.shape, weight.dtype),
@@ -588,13 +614,19 @@ def shifted_post_pre_rms(
                 if logical
                 else ()
             ),
+            (
+                ()
+                if engram is None
+                else (pltpu.VMEM((input_buffers, tile, (m + 1) * d), jnp.bfloat16),)
+            ),
         ],
         input_output_aliases=_residual_alias(flat, rows_in, width),
         compiler_params=pltpu.CompilerParams(
             vmem_limit_bytes=tuning.vmem_limit_bytes,
             allow_input_fusion=(False, False, False, False, False, False)
             + (False,) * len(norm_args)
-            + (False,) * len(epilogue_in),
+            + (False,) * len(epilogue_in)
+            + (False,) * len(engram_args),
         ),
     )(
         pltpu.with_memory_space_constraint(x, pltpu.HBM)
@@ -607,6 +639,7 @@ def shifted_post_pre_rms(
         pltpu.with_memory_space_constraint(weight, pltpu.HBM),
         tuple(pltpu.with_memory_space_constraint(arg, pltpu.HBM) for arg in norm_args),
         epilogue_in,
+        engram_args,
     )
     new_pre, new_post, new_comb = _pre_gates(
         mix_values,
@@ -725,10 +758,12 @@ def _pre_gates(
 
 
 # Row counts served unpadded under SGLANG_TPU_DSV41_MHC_SIX_ROWS: the ones
-# validated bitwise on device (2026-11-26) -- the c4 verify
-# buckets 6/12/24 (1/2/4 requests x 6 rows) and 18. Every other count keeps the
-# padded path until it is validated too.
+# validated bitwise on device -- the c4 verify buckets 6/12/24 (1/2/4 requests x
+# 6 rows) and 18; with SGLANG_TPU_DSV41_MHC_SIX_ROWS_40 also the 40-row DSpark
+# draft seams of the T48 decode bucket (shifted and qa seams). Every other count
+# keeps the padded path until it is validated too.
 SIX_ROWS_VALIDATED = frozenset({6, 12, 18, 24})
+SIX_ROWS_40 = 40
 _SIX_ROWS_LOGGED: set = set()
 
 
@@ -742,8 +777,11 @@ def six_rows_mode(rows: int, path: str = "shifted") -> bool:
     if not tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS.get():
         return False
     padded = -(-rows // 16) * 16
+    admitted = rows in SIX_ROWS_VALIDATED or (
+        rows == SIX_ROWS_40 and tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.get()
+    )
     used = (
-        rows in SIX_ROWS_VALIDATED
+        admitted
         and rows % 2 == 0
         and rows % 16 != 0
         and padded <= 128
@@ -828,11 +866,13 @@ def _shifted_jax(
         norm_eps=norm_eps,
         gate_input_mode=GateInputMode.COMPILER,
         unpadded_gates=True,
-        early_prep=True,
+        early_prep=_early_prep(rows),
         logical_rows=t if six_rows else None,
         unpinned_seam_inputs=vmem_seam_mode(t if six_rows else rows, "shifted"),
     )
     return outs if rows == t or six_rows else tuple(o[:t] for o in outs)
+
+
 
 
 class _QaBeforeMixCopy(NamedTuple):
@@ -859,3 +899,17 @@ def _qa_overlap_mix_copy(copy, epilogue, output_v, *refs):
     if epilogue is None or not epilogue.overlap:
         return copy
     return _QaBeforeMixCopy(copy, epilogue, output_v.at[0], refs)
+
+
+# SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE: at this many rows and above the seam builds
+# tile 0's gate coefficients after its activations land. Same results.
+LATE_PREP_MIN_ROWS = 2048
+
+
+def _early_prep(rows: int) -> bool:
+    """Whether the seam call prepares tile 0's gates early (read at trace time)."""
+    if rows < LATE_PREP_MIN_ROWS:
+        return True
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return not tpu_envs.SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE.get()

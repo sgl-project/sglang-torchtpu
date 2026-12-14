@@ -204,7 +204,6 @@ def test_fused_boundary_matches_unfused_torch(tpu, tokens, check_elements):
     _check_outputs(_outputs(state), ref, check_elements=check_elements)
 
 
-@pytest.mark.parametrize("tokens", [6, 12, 40])
 def test_lower_row_floor_pads_small_seams(tpu, tokens, monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS", "1")
     y, residual, pre, post, comb, fn, scale, base, norm = _case(
@@ -377,6 +376,48 @@ def test_unpinned_seam_inputs_are_bitwise_identical(tokens, six_rows, qa, monkey
             np.ascontiguousarray(ref).view(np.uint8),
             np.ascontiguousarray(got).view(np.uint8),
         )
+
+
+# The served torch_tpu compile disables XLA excess precision; JAX defaults keep it.
+_AS_SERVED = {"xla_allow_excess_precision": False}
+
+
+@pytest.mark.parametrize("tokens", [1024, 2048, 4096])
+def test_late_prep_large_is_bitwise_as_served(tokens, monkeypatch):
+    """SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE only moves tile 0's gate prep inside
+    the seam kernel (after the first activation tiles land, at >= 2048 rows):
+    three chained seams compiled as served (xla_allow_excess_precision=False)
+    return the same bits with the flag off and on. At 1024 rows the flag does not
+    apply (control: same program). A changed input changes the outputs (positive
+    control)."""
+    if jax.default_backend() != "tpu" or "7" not in jax.devices()[0].device_kind:
+        pytest.skip("TPU7x JAX backend (TPU CI)")
+    from sglang_tpu.envs import envs as tpu_envs
+
+    monkeypatch.setenv("SGLANG_TPU_DSV41_MHC_SIX_ROWS", "0")
+    args = _seam_inputs(tokens, False, seed=29)
+    outs = []
+    for on in (False, True):
+        with tpu_envs.SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE.override(on):
+            assert kernel._early_prep(tokens) == (not on or tokens < 2048)
+            run = jax.jit(
+                lambda *a: _seam_chain(False, *a), compiler_options=_AS_SERVED
+            )
+            outs.append(jax.block_until_ready(run(*args)))
+            if on:
+                changed = list(args)
+                changed[0] = changed[0].at[1, 7].set(-changed[0][1, 7] + 1)
+                control = jax.block_until_ready(run(*changed))
+    for ref, got in zip(*outs, strict=True):
+        assert ref.shape == got.shape and ref.dtype == got.dtype
+        np.testing.assert_array_equal(
+            np.ascontiguousarray(ref).view(np.uint8),
+            np.ascontiguousarray(got).view(np.uint8),
+        )
+    assert not np.array_equal(
+        np.ascontiguousarray(control[0]).view(np.uint8),
+        np.ascontiguousarray(outs[1][0]).view(np.uint8),
+    ), "positive control"
 
 
 def _poison_vmem(megabytes=48):

@@ -1487,6 +1487,10 @@ class TpuEnvs:
     # multiple that fits v7's 64 MiB VMEM, so a T1024 / T2048 chunk reads the
     # weights one tile fewer. Same per-row quantization and matmuls (bitwise).
     SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352 = EnvBool(False)
+    # DeepSeek-V4.1 mHC seam (shifted_post_pre_rms) calls of at least 2048 rows
+    # (extend chunks) skip early gate preparation, which only pays at short inputs.
+    # Same results (prep order only).
+    SGLANG_TPU_DSV41_MHC_LATE_PREP_LARGE = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
     # two ranks on a chip split the fused output projection (each streams half of
     # wo_a's groups and half of wo_b's columns for both cores' rows;
