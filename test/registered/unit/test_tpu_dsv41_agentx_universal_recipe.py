@@ -19,12 +19,13 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx import (  # noqa: E402
 
 PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 RECIPES = ("c4", "c16", "c32", "c64", "c128", "c256")
-# Per-c recipes outside the universal-set scope: c4 and c8 are layout 2
-# (layout2_c4 / layout2_c8 + the layout-2 env), not built from the DP8 universal set; c1 is the c4 layout-2 recipe
+# Per-c recipes outside the universal-set scope: c4, c8, c16 and c32 are layout 2
+# (layout2_c<N> + the layout-2 env), not built from the DP8 universal set; c1 is the c4 layout-2 recipe
 # sized for one request; c8_dp8 is the previous DP8 c8 recipe.
-OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8")
-# The universal-set check at c4 covers the DP8 c4 recipe, kept as dspark_c4_dp8 (it registers name "c4").
-RECIPE_MODULES = {"c4": "c4_dp8"}
+OUT_OF_SCOPE = ("c1", "c4", "c8", "c8_dp8", "c16", "c32")
+# The universal-set check at c4 / c16 / c32 covers the DP8 recipes, kept as dspark_c<N>_dp8 (each registers
+# name "c<N>").
+RECIPE_MODULES = {"c4": "c4_dp8", "c16": "c16_dp8", "c32": "c32_dp8"}
 # Recipes that set SGLANG_PREFILL_SPF after apply_universal, so the SPF-coupled
 # keys stay off: c16 runs SRPT prefill without them.
 SPF_WITHOUT_COUPLED_KEYS = ("c16",)

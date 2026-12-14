@@ -3,18 +3,18 @@
     python3 -m benchmark.tpu.launch_server \\
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c8_dp8.py
 
-The c16 recipe (shared universal env, c16's first exact additions, its server args
-and libtpu flags) plus the exact keys shared with c4, without c16's expert
+The DP8 c16 recipe (deepseek_v41_flash_dspark_c16_dp8: shared universal env, c16's first exact additions, its server args
+and libtpu flags) plus the exact keys shared with c4, without its expert
 layout. c8 at about one request per rank sits between c4 and c16.
 """
 
 from copy import deepcopy
 
-from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16 import (
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16_dp8 import (
     _C16_HEAD_MEMORY_KEYS,
     _C16_SMALL_BATCH_KEYS,
 )
-from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16 import (
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16_dp8 import (
     CONFIG as _C16,
 )
 
