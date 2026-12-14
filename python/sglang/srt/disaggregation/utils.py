@@ -1126,9 +1126,15 @@ class TransferBackend(Enum):
     MORI = "mori"
     NIXL = "nixl"
     ASCEND = "ascend"
-    TPU = "tpu"
-    RAIDEN = "raiden"
+    TPU_SYNC = "tpu-sync"
+    RAIDEN = "tpu-sync"  # Deprecated alias of TPU_SYNC
     FAKE = "fake"
+
+    @classmethod
+    def _missing_(cls, value: object):
+        if value == "raiden":
+            return cls.TPU_SYNC
+        return None
 
 
 class KVClassType(Enum):
@@ -1212,7 +1218,7 @@ def get_kv_class(
             KVClassType.RECEIVER: AscendKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: AscendKVBootstrapServer,
         }
-    elif transfer_backend == TransferBackend.RAIDEN:
+    elif transfer_backend == TransferBackend.TPU_SYNC:
         from sglang_tpu.disaggregation.raiden import (
             RaidenKVBootstrapServer,
             RaidenKVManager,
@@ -1239,20 +1245,6 @@ def get_kv_class(
             KVClassType.SENDER: NixlKVSender,
             KVClassType.RECEIVER: NixlKVReceiver,
             KVClassType.BOOTSTRAP_SERVER: NixlKVBootstrapServer,
-        }
-    elif transfer_backend == TransferBackend.TPU:
-        from sglang_tpu.disaggregation.tpu import (
-            TpuKVBootstrapServer,
-            TpuKVManager,
-            TpuKVReceiver,
-            TpuKVSender,
-        )
-
-        class_mapping = {
-            KVClassType.MANAGER: TpuKVManager,
-            KVClassType.SENDER: TpuKVSender,
-            KVClassType.RECEIVER: TpuKVReceiver,
-            KVClassType.BOOTSTRAP_SERVER: TpuKVBootstrapServer,
         }
     elif transfer_backend == TransferBackend.FAKE:
         from sglang.srt.disaggregation.fake import (

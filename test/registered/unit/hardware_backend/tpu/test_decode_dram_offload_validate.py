@@ -46,9 +46,9 @@ _UNSUPPORTED = (
     ),
     ("missing_api", ["register_read(source=)"], "(missing register_read(source=))"),
     (
-        "scheduler.server_args.disaggregation_transfer_backend",
+        "disagg.disaggregation_transfer_backend",
         "mooncake",
-        "must be raiden",
+        "must be tpu-sync",
     ),
     (
         "scheduler.server_args.enable_hierarchical_cache",
@@ -78,9 +78,7 @@ class TestRegisteredHostTransport(CustomTestCase):
         self.transport = startup_validation.HostTransport("test-dma", 1, ("SHARED_KV",))
         startup_validation.register_host_transport("test-transport", self.transport)
         self.engine = supported_engine()
-        self.engine.scheduler.server_args.disaggregation_transfer_backend = (
-            "test-transport"
-        )
+        self.engine.disagg.disaggregation_transfer_backend = "test-transport"
         self.engine.memory.hicache_io_backend = "test-dma"
         self.engine.missing_api = ["Raiden-only host read API"]
         self.engine.scheduler.spec_algorithm = SimpleNamespace(
@@ -109,10 +107,14 @@ class TestRegisteredHostTransport(CustomTestCase):
         startup_validation.register_host_transport(
             "unrestricted", startup_validation.HostTransport("test-dma")
         )
-        for backend, io_backend in (("unrestricted", "test-dma"), ("raiden", "raiden")):
+        for backend, io_backend in (
+            ("unrestricted", "test-dma"),
+            ("tpu-sync", "raiden"),
+            ("raiden", "raiden"),
+        ):
             with self.subTest(backend=backend):
                 engine = supported_engine()
-                engine.scheduler.server_args.disaggregation_transfer_backend = backend
+                engine.disagg.disaggregation_transfer_backend = backend
                 engine.memory.hicache_io_backend = io_backend
                 engine.disagg.disaggregation_decode_host_receive_threshold = 0.25
                 validate_engine_as(engine, role=role)
@@ -300,13 +302,13 @@ class TestTpuSyncHostApi(CustomTestCase):
 class TestEngineRefusalsExtra(CustomTestCase):
     def test_unknown_transport_keeps_the_io_and_native_api_refusals(self):
         engine = supported_engine()
-        engine.scheduler.server_args.disaggregation_transfer_backend = "unknown"
+        engine.disagg.disaggregation_transfer_backend = "unknown"
         engine.memory.hicache_io_backend = "kernel"
         engine.missing_api = ["register_read(source=)"]
         with self.assertRaises(startup_validation.UnsupportedDramOffloadConfig) as exc:
             validate_engine_as(engine)
         self.assertIn(
-            "--disaggregation-transfer-backend must be raiden; "
+            "--disaggregation-transfer-backend must be tpu-sync; "
             "--hicache-io-backend must be raiden; "
             "the installed tpu-sync has no host-to-host read API (missing register_read(source=))",
             str(exc.exception),
