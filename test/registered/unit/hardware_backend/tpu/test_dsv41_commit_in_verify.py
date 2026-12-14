@@ -276,7 +276,9 @@ class _DraftWorker(TpuBlockDraftWorker):
     """The block draft worker's writer entry; its KV write writes the world's
     draft KV (accepted rows' hidden into their slots), as RP's stub does."""
 
-    swa_ring_pool = object()  # DEVICE_DRAFT_RING_ROWS engages
+    # As in serving, the draft ring pool exists only from init_cuda_graphs
+    # (_World._worker attaches it there); DEVICE_DRAFT_RING_ROWS engages then.
+    swa_ring_pool = None
     full_to_swa = None
 
     def draft_context(self):
@@ -390,6 +392,8 @@ class _World(RP._World):
     variant = "greedy_top_k"
     rank_check_interval = 0
     tp_size = 1
+    # Whether the scheduler allocates the draft ring pool (before init_cuda_graphs).
+    ring_pool = True
 
     def __init__(self, relay_on, census, *, tp8=False):
         self.target_kv = census.mark(torch.zeros((997,), dtype=torch.int64))
@@ -429,7 +433,11 @@ class _World(RP._World):
         w._relay_step_frozen = False
         w._accept_in_writer = bsw._accept_in_writer_decision(w)
         assert w._accept_in_writer
+        # __init__, before the draft pool exists.
         w._commit_in_verify = bsw._commit_in_verify_decision(w)
+        if self.ring_pool:
+            draft.swa_ring_pool = object()
+        w._init_step_start_ring()  # init_cuda_graphs' first line
         return w
 
     def warmup(self):
@@ -558,6 +566,7 @@ def _run(
     tp_size=1,
     extra=(),
     script=None,
+    ring_pool=True,
 ):
     """One arm of RP's TP8 script with ACCEPT_IN_WRITER's path; ``mode`` is
     SGLANG_TPU_DSV41_COMMIT_IN_VERIFY, ``buckets`` its _BUCKETS."""
@@ -576,7 +585,12 @@ def _run(
         world = type(
             "_ArmWorld",
             (_World,),
-            {"variant": variant, "rank_check_interval": rank_check, "tp_size": tp_size},
+            {
+                "variant": variant,
+                "rank_check_interval": rank_check,
+                "tp_size": tp_size,
+                "ring_pool": ring_pool,
+            },
         )(*args, **kwargs)
         worlds.append(world)
         return world
@@ -703,6 +717,29 @@ def test_each_busy_step_launches_one_program_for_verify_and_writer(variant):
         assert sorted(f for _, f in entry.wires) == sorted(
             [civ.HIDDEN_FIELD, civ.target_field(variant)]
         )
+
+
+def test_a_draft_ring_pool_allocated_after_init_engages_the_merge(caplog):
+    """The scheduler allocates the draft ring pool after the worker's __init__:
+    the merge must still engage once init_cuda_graphs sees the pool (decided in
+    __init__, it logged why=device_draft_ring_rows_off on every rank and never ran)."""
+    with caplog.at_level("INFO", logger=civ.__name__):
+        on = _run("1")
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("device_draft_ring_rows_off" in m for m in messages), messages
+    assert any("site=commit_in_verify mode=1 used=True" in m for m in messages)
+    assert on[0].worker._commit_in_verify and on[3].get("fused", 0) > 70, on[3]
+
+
+def test_no_draft_ring_pool_keeps_the_separate_programs_bitwise(caplog):
+    off = _run("", ring_pool=False)  # commit's writer rows without the ring
+    with caplog.at_level("INFO", logger=civ.__name__):
+        on = _run("1", ring_pool=False)
+    _assert_same(off, on)
+    assert not on[0].worker._commit_in_verify and not on[0].router_installed
+    assert "fused" not in on[3], on[3]
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("used=False why=device_draft_ring_rows_off" in m for m in messages)
 
 
 def test_wired_writer_inputs_are_target_hidden_and_the_accept_target():

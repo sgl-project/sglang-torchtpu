@@ -439,7 +439,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._step_start_in_draft = _step_start_in_draft_decision(self)
         self._carry_memo = _step_start_carry_memo_decision(self)
         # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions (fixed per process,
-        # alike on every rank); _warmup_commit_in_verify decides the rest.
+        # alike on every rank); _init_step_start_ring adds the draft ring rows
+        # and _warmup_commit_in_verify decides the rest.
         self._commit_in_verify = _commit_in_verify_decision(self)
         self._step_fields_warm: set = set()
         self._step_fields_frozen = False
@@ -1092,11 +1093,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     def _init_step_start_ring(self) -> None:
         """Decide (and log) whether the step-start op returns the draft ring rows:
         SPEC_DEVICE_DRAFT_RING_ROWS with a per-request draft ring, read once the
-        draft KV pool exists (the scheduler allocates it after __init__)."""
+        draft KV pool exists (the scheduler allocates it after __init__). The
+        COMMIT_IN_VERIFY condition on those rows is decided here for that reason."""
         if not self._step_start_rows:
             return
         self._step_start_ring = _device_draft_ring_rows(self._block_draft_worker)
         _log_step_start_rows(True, f"block_worker ring_rows={self._step_start_ring}")
+        self._commit_in_verify = _commit_in_verify_ring_decision(self)
 
     def _step_start_args(
         self,
@@ -2581,14 +2584,15 @@ def _log_step_start_rows(used: bool, why: str) -> None:
 
 
 def _commit_in_verify_decision(worker) -> bool:
-    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions for this worker,
-    fixed per process and rank-identical: the flag (read first; off logs
-    nothing), the class's own opt-in, ACCEPT_IN_WRITER (the writer computes the
-    accept, so nothing reads the verify's outputs between it and the writer),
-    the device draft ring rows of the step start (commit's writer rows exist
-    before the verify), no DP attention (an idle rank's separate verify would
-    meet a busy rank's fused one) and no linear attention. The warmup decides
-    the rest (commit_in_verify.log_decision)."""
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions for this worker at
+    __init__, fixed per process and rank-identical: the flag (read first; off
+    logs nothing), the class's own opt-in, ACCEPT_IN_WRITER (the writer computes
+    the accept, so nothing reads the verify's outputs between it and the
+    writer), the step-start rows, no DP attention (an idle rank's separate
+    verify would meet a busy rank's fused one) and no linear attention. The
+    draft ring rows are decided once the draft pool exists
+    (_commit_in_verify_ring_decision); the warmup decides the rest
+    (commit_in_verify.log_decision)."""
     from sglang_tpu.models.deepseek_v41 import commit_in_verify
 
     if not commit_in_verify.mode():
@@ -2599,8 +2603,6 @@ def _commit_in_verify_decision(worker) -> bool:
         why = "accept_in_writer_off"
     elif not worker._step_start_rows:
         why = "step_start_rows_off"
-    elif not _device_draft_ring_rows(worker._block_draft_worker):
-        why = "device_draft_ring_rows_off"
     elif worker._dp_attention:
         why = "dp_attention"
     elif worker._target_has_linear_attn:
@@ -2608,6 +2610,19 @@ def _commit_in_verify_decision(worker) -> bool:
     else:
         return True
     commit_in_verify.log_decision(False, why)
+    return False
+
+
+def _commit_in_verify_ring_decision(worker) -> bool:
+    """COMMIT_IN_VERIFY's condition on the draft pool, from _init_step_start_ring:
+    the step-start op returns commit's draft ring rows, so the writer's rows
+    exist before the verify. Not decidable in __init__: the scheduler allocates
+    the draft pool after it."""
+    from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+    if not worker._commit_in_verify or worker._step_start_ring:
+        return worker._commit_in_verify
+    commit_in_verify.log_decision(False, "device_draft_ring_rows_off")
     return False
 
 
