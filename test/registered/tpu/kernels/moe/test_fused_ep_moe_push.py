@@ -772,6 +772,54 @@ def test_decode_vmem_combine_matches_xla_epilogue(t_local, topk):
         _assert_combine_matches_xla(args, weights)
 
 
+@pytest.mark.parametrize("scale", [2.5, -0.75])
+def test_decode_vmem_fold_matches_xla_epilogue_and_fold(scale):
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD: at t 96 (served receive buffer)
+    the combine + fold is the staging kernel with the fold in its epilogue; it
+    gives the env-off program bit for bit as the server compiles it (torch_tpu:
+    no excess precision, so v2's XLA epilogue rounds its sum to bf16 before
+    _fold), dropped tokens (addend + (+0 * scale)), -0.0 addends, NaN mirror
+    entries and a negative scale included. Negative control: one flipped addend
+    bit changes the fused output. (Whether a plain jax.jit compile, excess
+    precision on, differs depends on XLA's fusion at this shape; it can be
+    identical here, so it is no control.)"""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+        DECODE_VMEM_FOLD_TOKENS,
+    )
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.layer_k512 import (
+        _combine_arrivals_fs,
+    )
+
+    t_local, topk = 96, 6
+    assert t_local in DECODE_VMEM_FOLD_TOKENS
+    recv_rows = -(-(t_local * topk + 384) // 2) * 2
+    args, weights = _combine_case(t_local, topk, recv_rows, 40, 773, 128, 961)
+    rng = np.random.default_rng(962)
+    keep = jnp.asarray(rng.uniform(size=t_local) > 0.2)
+    addend = jnp.asarray(rng.normal(0, 1, (t_local, 40 * 128)), jnp.bfloat16)
+    # Signed zeros on dropped and kept rows: both programs give addend + (+0 * s).
+    addend = addend.at[:, :64].set(jnp.asarray(-0.0, jnp.bfloat16))
+
+    def run(env, add=addend):
+        with tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD.override(env):
+            fn = jax.jit(
+                lambda *a: _combine_arrivals_fs(
+                    *a, jnp.bfloat16, decode=True, fold=(keep, add, scale)
+                ),
+                compiler_options=_AS_SERVED,
+            )
+            return np.asarray(fn(*args, weights)).view(np.uint16)
+
+    got, want = run(True), run(False)
+    np.testing.assert_array_equal(got, want)
+    kept_row = int(np.argmax(np.asarray(keep)))
+    flipped = addend.at[kept_row, 100].set(
+        addend[kept_row, 100] + jnp.asarray(1.0, addend.dtype)
+    )
+    assert not np.array_equal(run(True, flipped), got)
+
+
 @pytest.mark.parametrize(
     "t_local,topk", [(96, 6), (80, 6), (128, 6), (144, 6), (240, 6), (96, 3)]
 )
@@ -1115,6 +1163,79 @@ def test_decode_vmem_layer_is_bit_exact_as_served(rows):
     np.testing.assert_array_equal(got, want)
     flipped = x.at[0, 0].set(x[0, 0] + jnp.asarray(1.0, x.dtype))
     assert not np.array_equal(run(True, flipped), got)
+
+
+def test_decode_vmem_fold_layer_and_consumer_are_bit_exact():
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD in its served context: the
+    served push layer at t_local 96 (48 local experts, a shared expert, so the
+    combine carries the fold) and the op that reads its output (an RMSNorm and a
+    bf16 projection in the same program), compiled as the server compiles
+    (_AS_SERVED: no excess precision). Fold on vs off: both outputs bitwise, and
+    the fold kernel engaged. Negative control: one flipped input bit changes them."""
+    from unittest import mock
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512
+
+    g_local, rows, topk = 48, 96, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 211, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 212, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    norm_w = jnp.asarray(
+        np.random.default_rng(213).uniform(0.5, 1.5, SERVED_HIDDEN), jnp.bfloat16
+    )
+    proj = jnp.asarray(
+        np.random.default_rng(214).normal(0, 0.05, (SERVED_HIDDEN, 256)), jnp.bfloat16
+    )
+    common = _served_push_common(
+        mesh,
+        topk,
+        routed_scaling_factor=1.5,
+        shared_expert=_shared_expert_weights(mesh, 215),
+        shared_output_scale=1.0,
+        split_exchange=True,
+        early_scale_scatter=2,
+        onehot_scale_slab=True,
+        pair_kernel=True,
+        decode_skip_rows=(16, 32),
+    )
+
+    def program(x, gating, weights):
+        y = fused_ep_moe_push(x, *weights, gating, decode_trims=True, **common)
+        yf = y.astype(jnp.float32)
+        normed = (
+            yf * jax.lax.rsqrt(jnp.mean(yf * yf, -1, keepdims=True) + 1e-6)
+        ).astype(jnp.bfloat16) * norm_w
+        return y, normed @ proj
+
+    built = []
+    real = layer_k512.build_combine_decode_vmem_kernel
+
+    def spy(**kw):
+        built.append(kw.get("fold", False))
+        return real(**kw)
+
+    def run(env, x_in):
+        with (
+            tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD.override(env),
+            mock.patch.object(layer_k512, "build_combine_decode_vmem_kernel", spy),
+        ):
+            # A fresh closure per arm: the env is read at trace time.
+            fn = jax.jit(lambda *a: program(*a), compiler_options=_AS_SERVED)
+            return [np.asarray(o).view(np.uint16) for o in fn(x_in, gating, weights)]
+
+    want = run(False, x)
+    assert True not in built
+    got = run(True, x)
+    assert True in built, "the fold kernel did not engage at t_local 96"
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)
+    flipped = x.at[0, 0].set(x[0, 0] + jnp.asarray(1.0, x.dtype))
+    other = run(True, flipped)
+    assert not np.array_equal(other[1], got[1])
 
 
 # --------------------------------------------------------------------------- #

@@ -1492,6 +1492,11 @@ class TpuEnvs:
     # receive buffer and the scale mirror in VMEM and reads rows from there. Same
     # coefficient and k-ordered sum, bit for bit.
     SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM = EnvBool(False)
+    # At the decode buckets in kernel.DECODE_VMEM_FOLD_TOKENS (96), where the combine
+    # falls through to the XLA epilogue + _fold, the staging combine also applies the
+    # fold in its epilogue, rounded where the served XLA program rounds (the sum kept
+    # f32, the scaled product rounded, then the add). Bitwise vs that program.
+    SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD = EnvBool(False)
     # SparseCore ragged_gather_reduce (the TP fused_moe_op combine, e.g. the DSpark
     # draft MoE): inputs with size(x)*bytes*2 below this many bytes take the
     # TensorCore XLA fallback, the rest the SparseCore kernel. Unset keeps the

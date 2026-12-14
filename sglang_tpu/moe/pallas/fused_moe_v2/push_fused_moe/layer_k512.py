@@ -88,6 +88,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.host import (
     run_tables,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.kernel import (
+    DECODE_VMEM_FOLD_TOKENS,
     DECODE_VMEM_MAX_BYTES,
     DECODE_VMEM_TOKENS,
     SMALL_RUNG_UNIT,
@@ -387,6 +388,39 @@ def decode_vmem_applies(t_local: int, arrivals, arrival_scales, out_dtype) -> bo
     return used
 
 
+def decode_vmem_fold_applies(
+    t_local: int, arrivals, arrival_scales, out_dtype, fold
+) -> bool:
+    """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD serves this decode step's
+    XLA epilogue + _fold: env on, a fold given, a bucket in
+    kernel.DECODE_VMEM_FOLD_TOKENS, bf16 out, the served 128-lane mirror row and
+    the staged buffers within DECODE_VMEM_MAX_BYTES. Logged once per t_local."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if fold is None or not tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD.get():
+        return False
+    recv_rows, lane_blocks, _ = arrivals.shape
+    sublanes, mirror_lanes = arrival_scales.shape
+    used = (
+        t_local in DECODE_VMEM_FOLD_TOKENS
+        and out_dtype == jnp.bfloat16
+        and mirror_lanes == HIDDEN_LANE_BLOCK
+        and decode_vmem_bytes(
+            t_local=t_local,
+            recv_rows=recv_rows,
+            lane_blocks=lane_blocks,
+            sublanes=sublanes,
+            mirror_lanes=mirror_lanes,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+            fold=True,
+        )
+        <= DECODE_VMEM_MAX_BYTES
+    )
+    _log_path(t_local, "decode_combine_vmem_fold", used)
+    return used
+
+
 def decode_chunked_min_rows() -> int:
     """SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED_MIN_ROWS: the fewest rows a
     shard for which the chunked combine is used (default 128)."""
@@ -512,6 +546,23 @@ def _combine_arrivals_fs(
         )
         operands = (arrivals, arrival_scales, scl, topk_weights, rows)
         return combine(*operands, *(() if fold is None else fold[:2]))
+    if decode and decode_vmem_fold_applies(
+        t_local, arrivals, arrival_scales, out_dtype, fold
+    ):
+        # Replaces exactly the XLA epilogue + _fold below, rounded as XLA rounds it.
+        combine = build_combine_decode_vmem_kernel(
+            t_local=t_local,
+            topk=topk,
+            mirror_lanes=tile_m,
+            lane_blocks=lane_blocks,
+            wire_dtype=arrivals.dtype,
+            out_dtype=out_dtype,
+            fold=True,
+        )
+        keep, addend, scale = fold
+        return combine(
+            arrivals, arrival_scales, scl, topk_weights, rows, keep, addend, scale
+        )
     combined = _combine_arrivals(
         arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
     )
