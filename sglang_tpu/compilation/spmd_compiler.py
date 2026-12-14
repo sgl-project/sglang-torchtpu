@@ -58,6 +58,9 @@ class ExecutableInterface:
     """Structure used to rebuild the callable's returned tensor tree."""
     callback_factories: bytes
     """Pickled factories that bind output callbacks to each rank's model."""
+    trace_notes: tuple[tuple[str, str], ...] = ()
+    """Facts the owner's trace noted (``trace_notes.record``); a rank that
+    binds this executable without tracing replays them."""
 
 
 @dataclass

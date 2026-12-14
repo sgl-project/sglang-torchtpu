@@ -39,7 +39,7 @@ from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
 )
-from sglang_tpu.compilation import baked_constants
+from sglang_tpu.compilation import baked_constants, trace_notes
 from sglang_tpu.compilation.graph_identity import digest, graph_name
 from sglang_tpu.compilation.kv_handback import KVHandback
 from sglang_tpu.compilation.lowered_graph import (
@@ -890,6 +890,7 @@ class CompiledFunction:
                         factory(self._model)
                         for factory in pickle.loads(owner_interface.callback_factories)
                     )
+                    trace_notes.replay(owner_interface.trace_notes)
 
                 submission.bind = bind
                 artifact.traced_input_count = traced_input_count
@@ -1029,7 +1030,10 @@ class CompiledFunction:
                 stack.callback(self._kv_pool.set_state, previous_state)
             trace_arguments = tree_util.tree_unflatten(input_treespec, trace_leaves)
             stack.enter_context(_trace_forward_context(call, trace_arguments))
-            with _collect_callbacks() as inserted_callbacks:
+            with (
+                _collect_callbacks() as inserted_callbacks,
+                trace_notes.collect() as notes,
+            ):
                 outputs = self.fn(*trace_arguments[0], **trace_arguments[1])
             if rng_device is not None:
                 rng_output = tpu_torch_compile.get_device_state_tensor(trace_generator)
@@ -1186,6 +1190,7 @@ class CompiledFunction:
                 model_indices=live_model_indices,
                 output_treespec=output_treespec,
                 callback_factories=callback_factories,
+                trace_notes=tuple(notes),
             )
         record = None
         if store is not None and not inserted_callbacks:
@@ -1461,6 +1466,10 @@ class CompiledFunction:
         if mismatch is None and mutated and spmd_compiler is not None:
             # Shared compilation can't write explicit inputs; tracing says so.
             mismatch = "writes explicit inputs under shared compilation"
+        if mismatch is None and (
+            missing := trace_notes.missing_handlers(interface.trace_notes)
+        ):
+            mismatch = f"no trace-note handler for {', '.join(missing)}"
         if mismatch is not None:
             logger.error(
                 "[direct_compile] stored graph for %s does not fit its inputs "
@@ -1500,6 +1509,7 @@ class CompiledFunction:
             len(stored.executable),
             time.perf_counter() - start,
         )
+        trace_notes.replay(interface.trace_notes)
         pending_compile = None
         if spmd_compiler is not None:
             # Distribute the stored executable exactly like a compiled one.

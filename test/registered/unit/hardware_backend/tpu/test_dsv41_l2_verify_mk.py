@@ -32,6 +32,7 @@ import torch
 from sglang.srt.models import deepseek_v4_mhc as mhc
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.compilation import trace_notes
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
@@ -1434,6 +1435,49 @@ class TestExpectedEngagement(_Isolated):
         draft = SimpleNamespace(model=SimpleNamespace(model=object()))
         self.assertIsNone(l2.after_warmup(None, draft, []))  # no trace yet, no raise
 
+    def _store_hit_boot(self, notes):
+        """A boot whose verify graphs come from the lowered-graph store: the
+        same prepare, no verify trace, then direct_compile replays each stored
+        graph's notes."""
+        model = self._serving_model()
+        self._boot(model, "split", SPLIT_SEGMENTS)
+        trace_notes.replay(notes)
+        return model
+
+    def test_a_store_hit_boot_checks_the_traced_engagement(self):
+        """Verify graphs loaded from the lowered-graph store skip the trace, so
+        every rank failed the warmup check with no_verify_trace_reached_the_hook
+        (h2 B2, 2026-12-14). Their traces' notes now replay."""
+        traced = self._serving_model()
+        self._boot(traced, "split", SPLIT_SEGMENTS)
+        with trace_notes.collect() as notes:
+            self._warmup(traced)
+        traced_line = self._finish_warmup(traced)[-1]
+
+        self.setUp()
+        model = self._store_hit_boot(())
+        with self.assertRaises(RuntimeError) as caught:
+            self._finish_warmup(model)
+        message = str(caught.exception)
+        self.assertIn("verify why=no_verify_trace_reached_the_hook", message)
+
+        self.setUp()
+        model = self._store_hit_boot(tuple(notes))
+        self.assertEqual(self._finish_warmup(model)[-1], traced_line)
+
+    def test_a_store_hit_boot_keeps_a_traced_miss(self):
+        """Replay applies misses too: a bucket its trace left unfused still fails."""
+        traced = self._serving_model()
+        self._boot(traced, "split", SPLIT_SEGMENTS)
+        with trace_notes.collect() as notes:
+            self._warmup(traced, loop_max_rows=12)
+        self.setUp()
+        model = self._store_hit_boot(tuple(notes))
+        with self.assertRaises(RuntimeError) as caught:
+            self._finish_warmup(model)
+        self.assertIn("rows=24 ", str(caught.exception))
+        self.assertNotIn("rows=12 ", str(caught.exception))
+
     def test_the_check_runs_after_tpu_graph_runner_warmup(self):
         with tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK.override("segment"):
             specs = {target: (hook, kind) for target, hook, kind in l2.hook_specs()}
@@ -2049,6 +2093,19 @@ class TestHookFlow(_Isolated):
         self.assertEqual(len(stale.op.calls), 1)
         self.assertTrue((stale.pages[3] == 0).all())
         with self.assertRaisesRegex(RuntimeError, r"rows=1 calls=3 flushed=2"):
+            l2.check_writer()
+
+    def test_deferred_writer_counts_replay_for_store_hits(self):
+        """A verify graph bound without tracing (lowered-graph store) still
+        reaches check_writer: with no counts, an unflushed call would pass."""
+        plan = msgspec.structs.replace(_plan(), writer="pallas_rmw_once")
+        with trace_notes.collect() as notes:
+            self._drive(None, 2, 9, plan=plan)  # no flush_after_layers around it
+        traced = {rows: list(counts) for rows, counts in l2._FLUSHED.items()}
+        l2._FLUSHED.clear()
+        trace_notes.replay(tuple(notes))
+        self.assertEqual(l2._FLUSHED, traced)
+        with self.assertRaisesRegex(RuntimeError, r"rows=1 calls=1 flushed=0"):
             l2.check_writer()
 
     def test_without_a_plan_every_layer_runs_the_original(self):

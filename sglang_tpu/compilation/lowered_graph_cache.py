@@ -62,7 +62,7 @@ SAVE_FLAG = "unsafe_save_torch_compile_bundle"
 LOAD_FLAG = "unsafe_load_torch_compile_bundle"
 
 # Bump on any change to the key composition or the on-disk format.
-FORMAT_VERSION = 3
+FORMAT_VERSION = 4
 
 _LOG = "[lowered-graph-cache]"
 
@@ -709,6 +709,9 @@ class FileLoweredGraphStore:
                 model_indices=tuple(int(index) for index in meta["model_indices"]),
                 output_treespec=treedef,
                 callback_factories=NO_CALLBACKS,
+                trace_notes=tuple(
+                    (str(kind), str(payload)) for kind, payload in meta["trace_notes"]
+                ),
             ),
             executable=executable,
             fingerprint=meta["fingerprint"],
@@ -754,6 +757,7 @@ class FileLoweredGraphStore:
             "model_indices": interface.model_indices,
             "output_treespec": encoded,
             "output_treespec_str": str(interface.output_treespec),
+            "trace_notes": interface.trace_notes,
         }
         write_atomic(str(meta_path), json.dumps(meta, sort_keys=True))
         self._count("saved")

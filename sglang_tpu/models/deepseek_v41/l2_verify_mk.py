@@ -87,6 +87,7 @@ from typing import NamedTuple, Optional
 import msgspec
 import torch
 
+from sglang_tpu.compilation import trace_notes
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 
@@ -503,13 +504,33 @@ def check_boot(
         raise _engagement_error(expect, "boot plan", misses)
 
 
+# Trace-note kinds: the facts the after-warmup checks read, replayed for a
+# verify graph bound without tracing it (lowered-graph store, shared compile).
+_ENGAGED_NOTE = "dsv41.l2_verify_mk.engaged"
+_DEFERRED_NOTE = "dsv41.l2_verify_mk.deferred"
+_FLUSHED_NOTE = "dsv41.l2_verify_mk.flushed"
+
+
 def _note_engagement(segment: tuple, rows: int, why, exit_layer) -> None:
     """The hook's decision for ``segment`` in a verify trace of ``rows`` rows."""
+    _apply_engagement(segment, rows, why, exit_layer)
+    trace_notes.record(_ENGAGED_NOTE, [list(segment), rows, why, exit_layer])
+
+
+def _apply_engagement(segment: tuple, rows: int, why, exit_layer) -> None:
     bucket = _ENGAGED.setdefault(rows, {})
     if bucket.get(segment) is None:
         bucket[segment] = why
     if why is None and exit_layer is not None:
         _EXITS[(rows, segment)] = exit_layer
+
+
+def _replay_engagement(note: list) -> None:
+    segment, rows, why, exit_layer = note
+    _apply_engagement(tuple(segment), rows, why, exit_layer)
+
+
+trace_notes.register_replay(_ENGAGED_NOTE, _replay_engagement)
 
 
 def check_engagement() -> None:
@@ -1646,7 +1667,7 @@ def _defer(layer_ids: tuple, rows: torch.Tensor, records: torch.Tensor, pool) ->
     if not _DEFERRED:
         _DEFERRED.append(_Deferred(records, pool, []))
     _DEFERRED[0].calls.append((tuple(layer_ids), rows))
-    _FLUSHED.setdefault(int(records.shape[0]), [0, 0])[0] += 1
+    _count_writer(_DEFERRED_NOTE, int(records.shape[0]), 1)
 
 
 def flush_after_layers(original, model, *args, **kwargs):
@@ -1668,7 +1689,7 @@ def _flush(deferred: _Deferred) -> None:
     for page, value in zip(pages, new, strict=True):
         page.copy_(value)
     rows = int(deferred.records.shape[0])
-    _FLUSHED.setdefault(rows, [0, 0])[1] += len(blocks)
+    _count_writer(_FLUSHED_NOTE, rows, len(blocks))
     key = ("flush", rows, layer_ids, blocks)
     if key not in _LOGGED:
         _LOGGED.add(key)
@@ -1684,6 +1705,25 @@ def _flush(deferred: _Deferred) -> None:
             layer_ids[-1],
             ",".join(map(str, blocks)),
         )
+
+
+def _count_writer(kind: str, rows: int, calls: int) -> None:
+    """Count ``calls`` deferred or flushed at ``rows`` for check_writer."""
+    _apply_writer_count(kind, rows, calls)
+    trace_notes.record(kind, [rows, calls])
+
+
+def _apply_writer_count(kind: str, rows: int, calls: int) -> None:
+    # _FLUSHED[rows] = [calls deferred, calls flushed]
+    _FLUSHED.setdefault(rows, [0, 0])[1 if kind == _FLUSHED_NOTE else 0] += calls
+
+
+trace_notes.register_replay(
+    _DEFERRED_NOTE, lambda note: _apply_writer_count(_DEFERRED_NOTE, *note)
+)
+trace_notes.register_replay(
+    _FLUSHED_NOTE, lambda note: _apply_writer_count(_FLUSHED_NOTE, *note)
+)
 
 
 def check_writer() -> None:
