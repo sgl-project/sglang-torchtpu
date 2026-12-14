@@ -446,5 +446,61 @@ def test_one_summed_moe_forward_per_process(monkeypatch) -> None:
     assert summed_forward.get_summed_moe_forward() is first
 
 
+def test_deepseek_moe_runs_the_summed_forward_its_predicate_reports(
+    monkeypatch,
+) -> None:
+    from sglang.srt.layers.moe import summed_forward
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    class _Block:
+        output_summed_by_compute = DeepseekV2MoE.output_summed_by_compute
+        _forward_summed_by_compute = DeepseekV2MoE._forward_summed_by_compute
+        forward = DeepseekV2MoE.forward
+        layer_id, is_nextn = 0, False
+
+        def gate(self, hidden_states, gemm_output_zero_allocator):
+            return "router_logits"
+
+        def topk(self, hidden_states, router_logits, **kwargs):
+            return (router_logits, kwargs)
+
+    block = _Block()
+    batch = SimpleNamespace(moe_num_token_non_padded=lambda: 3)
+    small, large = torch.zeros(2, 4), torch.zeros(8, 4)
+    asked = []
+
+    def applies(moe, hidden_states, forward_batch):
+        asked.append(moe)
+        return hidden_states.shape[0] <= 2
+
+    def forward(moe, hidden_states, topk_output):
+        return ("summed", moe, topk_output)
+
+    monkeypatch.setattr(summed_forward, "_summed_moe_forward", None)
+    assert not block.output_summed_by_compute(small, batch)
+
+    summed_forward.register_summed_moe_forward(
+        summed_forward.SummedMoEForward(applies=applies, forward=forward)
+    )
+    assert block.output_summed_by_compute(small, batch)
+    assert not block.output_summed_by_compute(large, batch)
+    # The kernel computes the shared experts, so a call that skips them must not run it.
+    asked.clear()
+    assert not block.output_summed_by_compute(small, batch, skip_shared_experts=True)
+    assert asked == []
+
+    # forward takes the same path before any other MoE backend.
+    with get_context().override_server_args(enable_eplb=False):
+        output = block.forward(small, batch)
+    assert output == (
+        "summed",
+        block,
+        (
+            "router_logits",
+            {"num_token_non_padded": 3, "expert_location_dispatch_info": None},
+        ),
+    )
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

@@ -2537,6 +2537,11 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.quantization.moe import register_moe_quantization_methods
 
             register_moe_quantization_methods()
+            from sglang_tpu.moe.pallas.fused_moe_decode.fused_moe_decode_op import (
+                register_fused_moe_decode,
+            )
+
+            register_fused_moe_decode()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:

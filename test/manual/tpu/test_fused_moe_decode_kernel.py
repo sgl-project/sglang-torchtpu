@@ -70,7 +70,7 @@ class DummySharedExperts(nn.Module):
 class DummyMoE(nn.Module):
     # Stands in for a DeepseekV2MoE under a decoder layer that passes the
     # predicate to its FFN boundary as summed_by_compute.
-    allow_tpu_fused_moe_decode = True
+    allow_summed_by_compute = True
 
     def __init__(
         self,
