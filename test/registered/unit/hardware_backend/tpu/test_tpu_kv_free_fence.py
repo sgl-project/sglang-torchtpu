@@ -49,6 +49,7 @@ from sglang_tpu.allocator_tpu import (
 from sglang_tpu.kv_free_fence import (
     KVFreeFence,
     deferred_dma_read,
+    get_kv_free_fence,
     install_kv_free_fence,
 )
 
@@ -300,6 +301,31 @@ class TestKVFreeFence(CustomTestCase):
         )
         with self.assertRaises(ValueError):
             _install(generic, synchronize_device=lambda: None)
+
+    def test_get_kv_free_fence_returns_concrete_fence_or_rejects_foreign(self):
+        from contextlib import nullcontext
+
+        class _ForeignFence:
+            def forward_write_target(self):
+                return nullcontext()
+
+            def freeing_values_written_before(self, write_horizon):
+                return nullcontext()
+
+        allocator = TpuPagedTokenToKVPoolAllocator(
+            size=4 * PAGE,
+            page_size=PAGE,
+            dtype=torch.bfloat16,
+            device="cpu",
+            kvcache=None,
+            need_sort=False,
+        )
+        self.assertIsNone(get_kv_free_fence(allocator))
+        fence = _install(allocator, synchronize_device=lambda: None)
+        self.assertIs(get_kv_free_fence(allocator), fence)
+        allocator.kv_free_fence = _ForeignFence()
+        with self.assertRaises(TypeError):
+            get_kv_free_fence(allocator)
 
     def test_install_allows_only_spec_algorithms_whose_result_copy_follows_kv(self):
         """copy_done covers a KV write only if a copied tensor is computed after
