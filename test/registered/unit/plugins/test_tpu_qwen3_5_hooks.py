@@ -489,8 +489,15 @@ class TestTpuQwen35Hooks(CustomTestCase):
         self.assertTrue(outer.is_mrope_enabled)
         self.assertTrue(torch.equal(seen_positions[-1], pos))
 
-        # Non-None mrope_positions still substitutes positions.
+        # Non-None mrope_positions still keeps 1-D positions when provided so
+        # serving matches Qwen3VLDecoderTpuCompilePolicy's 1-D text warmup.
         outer.forward(ids, pos, SimpleNamespace(mrope_positions=mrope_pos))
+        self.assertTrue(outer.is_mrope_enabled)
+        self.assertTrue(torch.equal(seen_positions[-1], pos))
+
+        # When positions is None, fall back to forward_batch.mrope_positions.
+        outer.forward(ids, None, SimpleNamespace(mrope_positions=mrope_pos))
+        self.assertTrue(outer.is_mrope_enabled)
         self.assertTrue(torch.equal(seen_positions[-1], mrope_pos))
 
         # VL-packaged text checkpoint prefix remapping and lazy visual/MTP skipping.

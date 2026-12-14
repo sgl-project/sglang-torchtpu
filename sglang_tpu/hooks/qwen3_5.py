@@ -76,21 +76,29 @@ compute_replicated_mamba_state_slice_blocks
        conv sub-blocks.
 
 guard_qwen3_5_text_mrope_forward, remap_qwen3_5_text_vl_checkpoint_weights
-  Why: Text-only serving via ``qwen3_5_text.Qwen3_5MoeForCausalLM`` on a
-       VL-packaged checkpoint with ``mrope_section`` in ``rope_parameters`` has
-       ``forward_batch.mrope_positions is None`` (causing core ``forward`` to
-       overwrite ``positions`` with ``None``) and ships weights under
-       ``model.language_model.*`` / ``language_model.*`` alongside unused
-       ``model.visual.*`` and ``mtp.*`` keys.
-  How: AROUND ``qwen3_5_text.Qwen3_5ForCausalLM.forward`` skips the
-       ``mrope_positions`` substitution when ``forward_batch.mrope_positions``
-       is ``None``. BEFORE ``qwen3_5_text.Qwen3_5ForCausalLM.load_weights``
+  Why: Text-only serving via ``qwen3_5_text.Qwen3_5ForCausalLM`` /
+       ``Qwen3_5MoeForCausalLM`` on a checkpoint with ``mrope_section`` in
+       ``rope_parameters`` sets ``self.is_mrope_enabled = True``. When
+       ``forward_batch.mrope_positions is None``, core ``forward`` overwrites
+       ``positions`` with ``None``. Even when ``mrope_positions`` is populated
+       as ``(3, T)`` identical copies of 1-D ``positions``,
+       ``Qwen3VLDecoderTpuCompilePolicy`` warms the inner text backbone with
+       1-D ``positions`` ``(T,)`` (no ``get_image_feature``), so substituting
+       ``mrope_positions`` mismatches the compiled ``(T,)`` signature under
+       ``direct_compile`` (and triggers recompiles under Dynamo). Additionally,
+       VL-packaged checkpoints ship weights under ``model.language_model.*`` /
+       ``language_model.*`` alongside unused ``model.visual.*`` and ``mtp.*``
+       keys.
+  How: AROUND ``qwen3_5_text.Qwen3_5ForCausalLM.forward`` keeps the caller's
+       ``positions`` whenever ``positions is not None`` (or
+       ``forward_batch.mrope_positions is None``) instead of swapping in
+       ``mrope_positions``. BEFORE ``qwen3_5_text.Qwen3_5ForCausalLM.load_weights``
        lazily skips visual/MTP keys and remaps ``model.language_model.*``,
        ``language_model.*``, and ``model.lm_head.weight`` onto the text
        namespace (leaving Kev ``pooler`` loads untouched).
   Upstream PR or issue: not filed (Qwen3.8 TPU bring-up).
-  Remove when: core ``qwen3_5_text.Qwen3_5ForCausalLM`` guards
-       ``mrope_positions is not None`` and normalizes VL checkpoint prefixes.
+  Remove when: core ``qwen3_5_text.Qwen3_5ForCausalLM`` keeps 1-D ``positions``
+       for text-only RoPE and normalizes VL checkpoint prefixes.
 """
 
 from __future__ import annotations
@@ -387,7 +395,9 @@ def guard_qwen3_5_text_mrope_forward(
     *args,
     **kwargs,
 ):
-    if self.is_mrope_enabled and forward_batch.mrope_positions is None:
+    if self.is_mrope_enabled and (
+        positions is not None or forward_batch.mrope_positions is None
+    ):
         self.is_mrope_enabled = False
         try:
             return original(self, input_ids, positions, forward_batch, *args, **kwargs)
