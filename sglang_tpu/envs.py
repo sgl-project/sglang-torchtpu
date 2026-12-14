@@ -834,6 +834,14 @@ class TpuEnvs:
     # slots' page starts once; the second compares the cached starts with the
     # first's instead of re-reading req_to_token. Bitwise.
     SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO = EnvBool(False)
+    # DSV4.1 spec slot tables, the first (draft) prepare of a step: one NumPy
+    # read of the slots' page starts serves the cache's hit check, the cached
+    # starts and the mirror's compare (instead of the per-row bytes check plus a
+    # torch gather); with SLOT_TABLE_MIRROR, a miss with the same slots and ring
+    # width as a cached entry reuses that entry's uploaded draft ring SWA table
+    # (a pure function of the slots, never written; individually uploaded
+    # tables only) instead of building and uploading it again. Bitwise.
+    SGLANG_TPU_DSV41_SLOT_TABLE_DRAFT_LEAN = EnvBool(False)
     # Spec step: build the slot-only attention metadata of the draft and verify
     # forwards before the blocking length read / draft-token read (slot_metadata.py).
     SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA = EnvBool(False)

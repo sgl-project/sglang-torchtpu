@@ -256,10 +256,6 @@ class DSV41TPUForwardMetadata:
     # forward's row op inputs, expanded inside its own program (bind_forward_metadata)
     # into the row fields; a graph input only with the flag.
     rows_in_trace: Optional[Any] = None
-    # SGLANG_TPU_DSV41_WRITER_IN_TAIL (tail_writer.TailWriterCarry): the busy step's
-    # draft KV writer inputs, run at the end of the verify program's trace. A graph
-    # input only with the flag (_METADATA_INPUT_FIELDS); None otherwise.
-    tail_writer: Optional[Any] = None
     # Request-window row moves of an extend forward (history in, window out), or
     # the same moves as whole pages under SGLANG_TPU_DSV41_SWA_PAGE_MOVES.
     swa_window_plan: Optional[Union[WindowPlan, WindowPageMoves]] = None
@@ -350,17 +346,6 @@ def _shared_rope_rows_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get())
 
 
-def _writer_in_tail_env() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
-
-    return bool(tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL.get())
-
-
-# Same rule as the step-start carry: a graph input only with the flag, read once
-# at import, so flag off the metadata pytree is exactly as before.
-TAIL_WRITER_FIELDS_ON = _writer_in_tail_env()
-if TAIL_WRITER_FIELDS_ON:
-    _METADATA_INPUT_FIELDS = _METADATA_INPUT_FIELDS + ("tail_writer",)
 
 
 def _fused_ep_enabled() -> bool:
@@ -1521,17 +1506,16 @@ def _device_rows_req_pool(
         return None
     if not forward_batch.forward_mode.is_target_verify():
         return None
-    why = ""
-    slots = forward_batch.req_pool_indices_cpu
     if host_input_mirror.host_copy(forward_batch, "positions") is not None:
-        why = "host_mirrored"
-    elif forward_batch.encoder_swa_row_floor is not None:
-        why = "row_floor"
-    elif not isinstance(slots, torch.Tensor) or slots.device.type != "cpu":
-        why = "no_host_slots"
-    elif slots.shape[0] != bs:
-        why = "bs_mismatch"
-    return None if why else slots.to(torch.int64)
+        return None
+    if forward_batch.encoder_swa_row_floor is not None:
+        return None
+    slots = forward_batch.req_pool_indices_cpu
+    if not isinstance(slots, torch.Tensor) or slots.device.type != "cpu":
+        return None
+    if slots.shape[0] != bs:
+        return None
+    return slots.to(torch.int64)
 
 
 def _device_row_metadata(
@@ -2616,19 +2600,6 @@ def build_forward_metadata(
         low_ratios=low_ratios,
         kv_len_bound=_forward_kv_len_bound(forward_batch, slot_tables, positions),
     )
-    if tables is None:
-        build = dict(
-            req_to_token=req_to_token,
-            req_pool_indices=req_pool_indices,
-            full_to_swa_index_mapping=full_to_swa_index_mapping,
-            request_window=request_window,
-            swa_ring_valid_from=swa_ring_valid_from,
-            max_context_len=max_context_len,
-            low_ratios=low_ratios,
-            device=device,
-            row_cache=pure_extend and _ext.slot_row_cache_on(),
-        )
-        tables = _extend_mirror_tables(**build) or build_slot_tables(**build)
     main_minimum = swa_minimum
     if swa_ring_valid_from is not None:
         # Ring rows before valid_from belong to the slot's previous owner.
@@ -3045,6 +3016,8 @@ def _idle_memo_key(
         or not _ext.idle_extend_on()
         or not _COMPILED_ROWS_STATE[0]
         or getattr(forward_batch, "decoder_replay_warmup", False)
+        # The scheduler's thread only: the idle memo is unlocked module state.
+        or threading.current_thread() is not threading.main_thread()
     ):
         return None
     if not _ext.zero_rows(
@@ -3419,7 +3392,10 @@ _IDLE_CAPTURE: list = [None]
 
 def _capture_upload(host: dict, out: dict, small: list) -> None:
     """In a memo-filling build, record the main row set's upload (the first
-    upload with positions): its int32 host fields as packed and the views."""
+    upload with positions): its int32 host fields as packed and the views. The
+    capture belongs to the scheduler's thread: other threads leave it alone."""
+    if threading.current_thread() is not threading.main_thread():
+        return
     capture = _IDLE_CAPTURE[0]
     if capture is None or "out" in capture or "positions" not in host:
         return

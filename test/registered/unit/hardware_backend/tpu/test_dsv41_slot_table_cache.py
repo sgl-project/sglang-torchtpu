@@ -1628,6 +1628,243 @@ def test_mirror_ring_int32_wrap_matches_plain_build():
     _same_tree("wrap", out, ref)
 
 
+# --------------------------------------------------------------------------
+# SGLANG_TPU_DSV41_SLOT_TABLE_DRAFT_LEAN
+# --------------------------------------------------------------------------
+
+LEAN_ON = dict(MIRROR_ON, SGLANG_TPU_DSV41_SLOT_TABLE_DRAFT_LEAN=True)
+_DECISIONS = ("hit", "miss", "stale", "written", "bypass")
+
+
+def _assert_same_uploads_lean(a, b):
+    """The upload calls of a step, plain (``a``) vs lean (``b``): equal, except
+    that a lean draft prepare which reused its ring table does not upload
+    ``swa_pages`` again (every other field: same key order, form, values)."""
+    assert len(a) == len(b)
+    skipped = 0
+    for (pa, ua), (pb, ub) in zip(a, b):
+        assert pa == pb
+        ka, kb = [k for k, _, _ in ua], [k for k, _, _ in ub]
+        if ka != kb:
+            assert [k for k in ka if k != "swa_pages"] == kb, (ka, kb)
+            ua = [x for x in ua if x[0] != "swa_pages"]
+            skipped += 1
+        for (k, fa, va), (_, fb, vb) in zip(ua, ub):
+            assert fa == fb, k
+            if va is not None or vb is not None:
+                assert torch.equal(va, vb), k
+    return skipped
+
+
+def _mirror_arrays():
+    out = []
+    for m in ext._MIRRORS.values():
+        out += [m.starts, m.full64, m.full32, *m.index.values()]
+    return out
+
+
+def _assert_lean_pair_runs(off, on, *, device="cpu"):
+    """Every step's draft and target tables and metadata bitwise and by form
+    (per-runner aliasing included), compared after the whole run (earlier
+    outputs kept their values); uploads equal but for reused ring tables,
+    each of which is an earlier step's draft ring upload, unwritten."""
+    assert len(off) == len(on)
+    ring_seen = []
+    skipped = 0
+    for step_off, step_on in zip(off, on):
+        td0, tt0, md0, mt0, up0, _, _ = step_off
+        td1, tt1, md1, mt1, up1, _, _ = step_on
+        _assert_same_tables(td0, td1)
+        _assert_same_tables(tt0, tt1)
+        _assert_same_metadata(md0, md1)
+        _assert_same_metadata(mt0, mt1)
+        n = _assert_same_uploads_lean(up0, up1)
+        if n:
+            assert any(td1.swa_pages is r for r in ring_seen)
+        skipped += n
+        if td1.swa_pages is not None:
+            ring_seen.append(td1.swa_pages)
+        if device == "cpu":
+            # Host outputs never alias a mirror.
+            leaves = [*_table_leaves(td1).values(), *_table_leaves(tt1).values()]
+            for t in leaves:
+                for arr in _mirror_arrays():
+                    assert not np.shares_memory(t.numpy(), arr)
+    return skipped
+
+
+def _lean_vs_plain(events, *, seed=0, context=MAX_CONTEXT, pack_max=None, flags=None):
+    off, s_off = _pair_run(
+        events, flags={}, seed=seed, context=context, pack_max=pack_max
+    )
+    ext.reset_for_tests()
+    on, s_on = _pair_run(
+        events, flags=flags or LEAN_ON, seed=seed, context=context, pack_max=pack_max
+    )
+    skipped = _assert_lean_pair_runs(off, on)
+    assert [s_on[k] for k in _DECISIONS] == [s_off[k] for k in _DECISIONS]
+    return on, skipped
+
+
+@pytest.mark.parametrize("pack_max", [None, 0], ids=["packed", "unpacked"])
+@pytest.mark.parametrize(
+    "buckets", [(1, 2, 4, 8, 16), (24, 32)], ids=["small", "large"]
+)
+@pytest.mark.parametrize("seed", range(6))
+def test_lean_randomized_both_runners_bitwise(seed, buckets, pack_max):
+    """Random join / leave / reuse / reorder / page-crossing / width sequences:
+    lean equals the plain build per runner (tables, metadata, uploads), with
+    the same hit / miss / stale decisions."""
+    events = _random_events(seed, buckets)
+    _, skipped = _lean_vs_plain(events, seed=seed, pack_max=pack_max)
+    st = ext.STATS
+    assert st["lean_reads"] > 0 and st["lean_checks"] > 0 and st["lean_shared"] > 0
+    assert st["lean_fallback"] == 0
+    assert skipped == st["lean_ring_reused"]
+    if pack_max is None:
+        # B x 1024 ring columns <= 65536: always packed, never reused.
+        assert st["lean_ring_reused"] == 0
+
+
+@pytest.mark.parametrize("bucket", [16, 24])
+def test_lean_real_width_bitwise(bucket):
+    """The c256 width (4096 columns, ring 16384): at 16 rows full_pages packs
+    and the ring uploads on its own; at 24 both upload on their own."""
+    events = _random_events(7, (bucket,), context=1 << 20, steps=12)
+    _, skipped = _lean_vs_plain(events, seed=7, context=1 << 20)
+    assert ext.STATS["lean_ring_reused"] > 0 and skipped > 0
+    assert ext.STATS["lean_shared"] > 0
+
+
+_LEAN_EVENTS = [
+    ([1000, 300], [3, 5]),
+    ([1000, 300], [3, 5]),  # hit
+    ([PAGE * 4 + 1, 300], [3, 5]),  # wider gathered, same slots: ring reused
+    ([PAGE * 4 + 1, 300], [3, 5]),  # hit
+    # Slot 5 gets new pages below the gathered width: stale, reused.
+    ([PAGE * 4 + 2, PAGE * 3 + 3], [3, 5]),
+    ([PAGE * 4 + 2, PAGE * 3 + 3, 9 * PAGE], [3, 5, 7]),  # a join: ring built
+    ("free", 7),
+    # Back to (3, 5) one column wider: reused from the cached (3, 5) entry.
+    ([PAGE * 5 + 1, PAGE * 3 + 4], [3, 5]),
+    ([PAGE * 5 + 1, PAGE * 3 + 4], [5, 3]),  # reorder: other slots, built
+]
+
+
+def test_lean_ring_reuse_and_share_paths():
+    on, skipped = _lean_vs_plain(_LEAN_EVENTS, pack_max=0)
+    st = ext.STATS
+    assert st["lean_ring_reused"] == skipped == 3, st
+    assert st["lean_ring_built"] == 3, st
+    # One output per verify step ("free" is not one): misses 0, 2, 4, 5, 6, 7.
+    rings = [step[0].swa_pages for step in on]
+    assert rings[2] is rings[0] and rings[4] is rings[0] and rings[6] is rings[0]
+    assert rings[5] is not rings[0] and rings[7] is not rings[0]
+    # The target reused the draft's two full_pages takes on every miss step
+    # (each runner still uploads its own copy: test_lean_census_both_runners).
+    for i in (0, 2, 4, 5, 6, 7):
+        assert on[i][1].full_pages is on[i][0].full_pages
+    assert st["lean_shared"] == 6
+
+
+def test_lean_ring_not_reused_when_packed_or_written():
+    # Packed ring (default width): never reused.
+    _lean_vs_plain(_LEAN_EVENTS)
+    assert ext.STATS["lean_ring_reused"] == 0
+    assert ext.STATS["lean_ring_built"] > 0
+    # A written upload is never reused (and the cache rebuilds it as written).
+    ext.reset_for_tests()
+    pool = CtxPool()
+    draft = _backend(pool, draft=True)
+    with _c4_flags(True, **LEAN_ON), patch.object(ab, "_PACK_MAX_NUMEL", 0):
+        pool.grow(3, 1000)
+        t1, _ = _step(draft, pool, [1000], [3])
+        t1.swa_pages.add_(0)  # an in-place write: _version moves
+        pool.grow(3, PAGE * 4 + 1)
+        t2, _ = _step(draft, pool, [PAGE * 4 + 1], [3])
+    assert t2.swa_pages is not t1.swa_pages
+    assert ext.STATS["lean_ring_reused"] == 0
+
+
+def test_lean_alone_bitwise_and_uploads_identical():
+    """DRAFT_LEAN without the mirror: only the one-read starts; the uploads and
+    device-op streams are those of the plain build."""
+    events = _random_events(4, (2, 4, 24), steps=25)
+    flags = {"SGLANG_TPU_DSV41_SLOT_TABLE_DRAFT_LEAN": True}
+    off, s_off = _pair_run(events, flags={}, pack_max=0)
+    ext.reset_for_tests()
+    on, s_on = _pair_run(events, flags=flags, pack_max=0)
+    _assert_same_pair_runs(off, on)
+    assert [s_on[k] for k in _DECISIONS] == [s_off[k] for k in _DECISIONS]
+    assert ext.STATS["lean_reads"] > 0 and ext.STATS["mirror_lookups"] == 0
+    assert ext.STATS["lean_ring_reused"] == 0 and ext.STATS["lean_shared"] == 0
+
+
+def test_lean_read_equals_torch_gather_and_falls_back():
+    pool = CtxPool()
+    for s in (1, 2, 3):
+        pool.grow(s, 3000)
+    slots = (1, 3, 0, 0)
+    t = torch.tensor(slots)
+    for g in (1, 7, 12, 256):
+        got = ab._lean_read_starts(pool.r2t, t, slots, g)
+        ref = ab._gather_starts(pool.r2t, t, g)
+        assert _tensor_form(got) == _tensor_form(ref)
+        assert torch.equal(got, ref)
+        assert not np.shares_memory(got.numpy(), pool.r2t.numpy())
+    # Out of range / a float table / an empty batch: the plain reads.
+    assert ab._lean_read_starts(pool.r2t, t, (1, SLOTS), 3) is None
+    assert ab._lean_read_starts(pool.r2t, t, (-1,), 3) is None
+    assert ab._lean_read_starts(pool.r2t.float(), t, slots, 3) is None
+    assert ab._lean_read_starts(pool.r2t, t, (), 3) is None
+    assert ext.STATS["lean_fallback"] == 4
+
+
+@pytest.mark.parametrize("pack_max", [None, 0], ids=["packed", "unpacked"])
+def test_lean_census_both_runners(pack_max):
+    """Stand-in device, both runners, lean vs mirror-only: the device-op stream
+    loses only reused ring uploads (a _to_copy each, plus views), nothing else
+    moves; the metadata builds' ops are part of the same stream."""
+    events = _LEAN_EVENTS + _random_events(11, (2, 4, 24), steps=14)
+    base, _ = _pair_run(
+        events, flags=MIRROR_ON, device="meta", ops=True, pack_max=pack_max
+    )
+    ext.reset_for_tests()
+    lean, _ = _pair_run(
+        events, flags=LEAN_ON, device="meta", ops=True, pack_max=pack_max
+    )
+    dropped = 0
+    for step_b, step_l in zip(base, lean, strict=True):
+        ops_b, ops_l = step_b[5], step_l[5]
+        keep_b = [o for o in ops_b if o[0] not in _TRANSFER_AND_VIEW]
+        keep_l = [o for o in ops_l if o[0] not in _TRANSFER_AND_VIEW]
+        assert keep_l == keep_b
+        removed = collections.Counter(ops_b) - collections.Counter(ops_l)
+        added = collections.Counter(ops_l) - collections.Counter(ops_b)
+        assert not added, added
+        assert all(op[0] in _TRANSFER_AND_VIEW for op in removed), removed
+        copies = [op for op in removed if op[0] == "aten._to_copy.default"]
+        # Only ring-shaped [B, 4 * columns] int32 uploads go.
+        for op in copies:
+            shape = op[3][2]
+            assert shape[1] == 4 * (MAX_CONTEXT // PAGE), op
+        dropped += len(copies)
+        if not removed:
+            assert ops_l == ops_b
+        _assert_same_tables(step_b[0], step_l[0], values=False)
+        _assert_same_tables(step_b[1], step_l[1], values=False)
+        _assert_same_metadata(step_b[2], step_l[2], values=False)
+        _assert_same_metadata(step_b[3], step_l[3], values=False)
+    assert dropped == ext.STATS["lean_ring_reused"]
+    assert (dropped > 0) == (pack_max == 0)
+
+
+def test_lean_engagement_line(caplog):
+    with caplog.at_level("INFO"):
+        _pair_run(_LEAN_EVENTS, flags=LEAN_ON, pack_max=0)
+    assert "site=slot_table_draft_lean used=True" in caplog.text
+
+
 if __name__ == "__main__":
     import sys
 
