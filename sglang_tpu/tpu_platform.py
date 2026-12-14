@@ -1884,7 +1884,9 @@ class TpuSRTPlatform(SRTPlatform):
             return host_cls
         return None
 
-    def get_hicache_controller_cls(self, io_backend: str) -> Optional[type]:
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
         # torch_tpu and the TPU DMA backends have no per-layer device streams;
         # their controllers gate the whole forward on one reload event.
         if io_backend == "torch_tpu":

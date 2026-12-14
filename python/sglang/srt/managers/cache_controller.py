@@ -571,7 +571,9 @@ class HiCacheController:
         from sglang.srt.platforms import current_platform
 
         controller_cls = (
-            current_platform.get_hicache_controller_cls(kwargs.get("io_backend", ""))
+            current_platform.get_hicache_controller_cls(
+                kwargs.get("io_backend", ""), default=cls
+            )
             or cls
         )
         return controller_cls(*args, **kwargs)
