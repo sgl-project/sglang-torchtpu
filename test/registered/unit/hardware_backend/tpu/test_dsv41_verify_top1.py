@@ -129,20 +129,25 @@ class TestVerifyTop1Head(CustomTestCase):
         from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.models.deepseek_v41 import vocab_parallel_head as vph
 
+        self.assertTrue(tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.get())  # default on
         cases = [
-            # (fp8 head, acc_len, token mode) -> wanted
-            ((True, 3.5, "real-draft-token"), True),
-            ((False, 3.5, "real-draft-token"), False),  # BF16 head
-            ((True, -1.0, "real-draft-token"), False),  # real serving
-            ((True, 3.5, "fixed"), False),
+            # (fp8 head, switch, acc_len, token mode) -> wanted
+            ((True, True, 3.5, "real-draft-token"), True),
+            ((True, False, 3.5, "real-draft-token"), False),  # switched off
+            ((False, True, 3.5, "real-draft-token"), False),  # BF16 head
+            ((True, True, -1.0, "real-draft-token"), False),  # real serving
+            ((True, True, 3.5, "fixed"), False),
         ]
-        for (fp8, acc_len, mode), want in cases:
+        for (fp8, on, acc_len, mode), want in cases:
             with (
                 tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.override(fp8),
+                tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.override(on),
                 core_envs.SGLANG_SIMULATE_ACC_LEN.override(acc_len),
                 core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.override(mode),
             ):
-                self.assertEqual(vph.verify_top1_wanted(), want, (fp8, acc_len, mode))
+                self.assertEqual(
+                    vph.verify_top1_wanted(), want, (fp8, on, acc_len, mode)
+                )
 
     def test_dispatch_and_missing_op(self):
         from sglang_tpu.models.deepseek_v41 import vocab_parallel_head as vph

@@ -339,6 +339,9 @@ class TpuEnvs:
     # Under the TP8 layout the FP8 head scores the TP group's first rank's rows, as
     # the BF16 head does.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 under simulated real-draft-token acceptance, the target
+    # verify returns only each row's top-1 token. False returns the full logits.
+    SGLANG_TPU_DSV41_VERIFY_TOP1 = EnvBool(True)
     # DSV4.1 FP8 vocab-parallel head: score each row group with one 3-D
     # dot_general straight into [groups, rows, V/W] instead of a 2-D dot plus a
     # reshape, whose vocab-major output XLA copies. Same contraction and scale
