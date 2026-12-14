@@ -80,6 +80,7 @@ def _kv_appender_specialization_key(
     pack_tokens: torch.Tensor | None = None,
     accept_variant: str | None = None,
     accept_inputs: tuple[torch.Tensor, ...] | None = None,
+    row_index: torch.Tensor | None = None,
 ) -> tuple[object, ...]:
     """Key direct-compile artifacts on input shapes and the verify/extend split
     (and on the packed-result tokens, only when a caller passes them; and on the
@@ -91,6 +92,9 @@ def _kv_appender_specialization_key(
     )
     if pack_tokens is not None:
         key = key + (("pack_tokens", tuple(pack_tokens.shape), pack_tokens.dtype),)
+    if row_index is not None:
+        # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: the extend writer's gather index.
+        key = key + (("row_index", tuple(row_index.shape), row_index.dtype),)
     if accept_variant is None:
         return key
     return key + (
@@ -571,6 +575,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         commit_lens: torch.Tensor | None = None,
         pack_tokens: torch.Tensor | None = None,
         accept_inputs: tuple[torch.Tensor, ...] | None = None,
+        row_index: torch.Tensor | None = None,
     ) -> (
         tuple[
             torch.Tensor,
@@ -613,10 +618,14 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             bucket (bs from cache_loc_2d): nothing is padded, commit_lens stays
             None, and the inputs come back canonical (canonical_accept_inputs)
             in place of pack_tokens.
+          row_index: Extend only, optional: the rows of target_hidden the writer
+            gathers first (SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER), one per row.
+            Padded like positions, with the indices of the zero rows padding
+            appends: the gathered rows equal gathering, then padding.
 
         Returns:
           Tuple of padded (target_hidden, cache_loc, positions, cache_loc_2d, commit_lens),
-          with padded pack_tokens appended when given; with accept_inputs,
+          with padded pack_tokens (or row_index) appended when given; with accept_inputs,
           (target_hidden, cache_loc, positions, cache_loc_2d, None, canonical
           accept inputs); or None if inputs are empty (no-op).
 
@@ -638,6 +647,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
               cache_loc_2d=(4, 10), commit_lens=(4,)
         """
         # Device/dtype normalization happens inside the compiled appender.
+        if row_index is not None and (
+            cache_loc_2d is not None or accept_inputs is not None
+        ):
+            raise ValueError("DFLASH row_index gathers extend rows only.")
         if accept_inputs is not None:
             if (
                 cache_loc_2d is None
@@ -719,11 +732,31 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             if self.t_bucketer is not None
             else num_tokens
         )
+        if row_index is not None and tuple(row_index.shape) != (num_tokens,):
+            raise ValueError(
+                "DFLASH row_index must be [total_tokens]: "
+                f"row_index={tuple(row_index.shape)}, target_hidden={tuple(target_hidden.shape)}."
+            )
         if pad_num_tokens > num_tokens:
             pad_count = pad_num_tokens - num_tokens
             target_hidden = torch.nn.functional.pad(target_hidden, (0, 0, 0, pad_count))
             positions = torch.nn.functional.pad(positions, (0, pad_count))
             cache_loc = torch.nn.functional.pad(cache_loc, (0, pad_count))
+            if row_index is not None:
+                # The padded rows gather the zero rows just appended.
+                row_index = torch.cat(
+                    (
+                        row_index,
+                        torch.arange(
+                            num_tokens,
+                            pad_num_tokens,
+                            dtype=row_index.dtype,
+                            device=row_index.device,
+                        ),
+                    )
+                )
+        if row_index is not None:
+            return target_hidden, cache_loc, positions, None, None, row_index
         return target_hidden, cache_loc, positions, None, None
 
     def append_target_hidden_to_draft_kv_by_loc_tpu(
@@ -737,6 +770,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         pack_tokens: torch.Tensor | None = None,
         accept_variant: str | None = None,
         accept_inputs: tuple[torch.Tensor, ...] | None = None,
+        row_index: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...] | None:
         """Pad inputs and execute compiled draft KV materialization on TPU.
 
@@ -748,6 +782,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         if (accept_variant is None) != (accept_inputs is None):
             raise ValueError("DFLASH accept_variant and accept_inputs go together.")
         fused = {} if accept_inputs is None else {"accept_inputs": tuple(accept_inputs)}
+        gather = {} if row_index is None else {"row_index": row_index}
         padded = self.pad_append_target_hidden_tpu(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
@@ -756,6 +791,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             commit_lens=commit_lens,
             pack_tokens=pack_tokens,
             **fused,
+            **gather,
         )
         if padded is None:
             return None
@@ -767,7 +803,10 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             commit_lens,
         ) = padded[:5]
         extra = {} if pack_tokens is None else {"pack_tokens": padded[5]}
-        if fused:
+        if row_index is not None:
+            # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: the padded gather index.
+            extra = {"row_index": padded[5]}
+        elif fused:
             # Keywords after the writer's own, variant first: one structure; the
             # inputs canonical (the layout contract), as padding returned them.
             extra = {"accept_variant": accept_variant, "accept_inputs": padded[5]}

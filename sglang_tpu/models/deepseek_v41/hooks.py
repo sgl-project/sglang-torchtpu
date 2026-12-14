@@ -213,6 +213,9 @@ drop_tpu_dsv41_folded_rows
        gathers with a host-built index of the hidden's own row count whose head
        is keep_rows; the tail rows repeat the last row, and the spec workers write
        rows past the live tokens to slot 0, as for the target's padding rows.
+       SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER (once the block spec worker warmed
+       the writer's forms): stores the index as hidden_states_row_index instead,
+       and the compiled draft KV writer gathers by it as its first op.
   Upstream PR or issue: not filed (V4.1 TPU bring-up).
   Remove when: drop_folded_rows keeps the hidden's row count.
 
@@ -787,6 +790,19 @@ def skip_tpu_noop_pad(original, forward_batch, tensor, size, *, value=0):
     return original(forward_batch, tensor, size, value=value)
 
 
+# SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER, per process: set by the block spec
+# worker once it warmed the draft KV writer's row-index forms
+# (TpuBlockSpecWorker._warmup_folded_drop_draft_kv); off otherwise.
+_FOLDED_ROWS_IN_WRITER = False
+
+
+def enable_folded_rows_in_writer() -> None:
+    """The draft KV writer takes the folded-row index (hidden_states_row_index)
+    from now on, in this process."""
+    global _FOLDED_ROWS_IN_WRITER
+    _FOLDED_ROWS_IN_WRITER = True
+
+
 def drop_tpu_dsv41_folded_rows(original, *, logits_output, folded, tail_lens=None):
     """AROUND encoder_swa_replay.drop_folded_rows: keep the hidden's row count.
 
@@ -812,6 +828,13 @@ def drop_tpu_dsv41_folded_rows(original, *, logits_output, folded, tail_lens=Non
     index = torch.full((rows,), rows - 1, dtype=torch.int64)
     index[: keep_rows.shape[0]] = keep_rows
     index = index.to(hidden.device, non_blocking=True)
+    if _FOLDED_ROWS_IN_WRITER:
+        # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: the draft KV writer (the only
+        # reader of this hidden) gathers by the index as its first op; the hidden
+        # stays the forward's own buffer.
+        logits_output.hidden_states_row_index = index
+    else:
+        logits_output.hidden_states = hidden[index]
     # Core drops the same rows from last_hidden_states (aux hidden capture).
     # It may still be bucket-padded when the hidden was trimmed to the live
     # folded rows; the index only reads rows both hold.

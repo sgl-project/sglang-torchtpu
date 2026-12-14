@@ -1086,6 +1086,16 @@ class TpuEnvs:
     # steps keep the separate writer. Off: no change (call structure, keys,
     # warmups, metadata pytree).
     SGLANG_TPU_DSV41_WRITER_IN_TAIL = EnvBool(False)
+    # A folded encoder-SWA replay extend (hooks.drop_tpu_dsv41_folded_rows) hands
+    # the DSpark draft KV writer its host-built row index instead of gathering the
+    # [token bucket, F] target hidden by it in a program of its own: the compiled
+    # writer gathers as its first
+    # op. Same rows, so the same draft KV bitwise; +1 writer form per extend token
+    # bucket at boot (warmed by TpuBlockSpecWorker._warmup_folded_drop_draft_kv,
+    # which also turns the hook's deferral on). A PD prefill shipping hidden and
+    # last_hidden_states keep the gather. Off: no change (call structure, keys,
+    # warmups).
+    SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER = EnvBool(False)
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that

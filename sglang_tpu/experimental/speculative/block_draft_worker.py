@@ -160,6 +160,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         commit_lens: torch.Tensor | None = None,
         pack_tokens: torch.Tensor | None = None,
         accept_plan: PendingAccept | None = None,
+        row_index: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, AcceptResult]:
         """Project target hidden into the draft context KV (extend: all rows; commit: accepted).
 
@@ -168,8 +169,14 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         accept_plan (SGLANG_TPU_DSV41_ACCEPT_IN_WRITER; in place of commit_lens
         and pack_tokens) the writer computes the accept first, in its program:
         returns the packed result and the AcceptResult, whose live_mask is the
-        plan's (the bucket's) tensor.
+        plan's (the bucket's) tensor. With row_index
+        (extend only; SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER) the writer writes
+        target_hidden[row_index], gathered as its first op.
         """
+        if row_index is not None and (
+            accept_plan is not None or cache_loc_2d is not None
+        ):
+            raise ValueError("row_index gathers an extend's rows (no verify forms).")
         if accept_plan is not None:
             return self._write_draft_kv_accept(
                 target_hidden=target_hidden,
@@ -183,6 +190,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         # Pads to the warmed bucket, then runs the compiled _write_draft_kv_eager.
         # pack_tokens is forwarded only when given: other calls keep their structure.
         extra = {} if pack_tokens is None else {"pack_tokens": pack_tokens}
+        if row_index is not None:
+            extra["row_index"] = row_index
         tail = self._compile_policy().append_target_hidden_to_draft_kv_by_loc_tpu(
             target_hidden=target_hidden,
             cache_loc=cache_loc,
@@ -239,6 +248,7 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         pack_tokens: torch.Tensor | None = None,
         accept_variant: str | None = None,
         accept_inputs: tuple[torch.Tensor, ...] | None = None,
+        row_index: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         accept = None
         if accept_variant is not None:
@@ -252,6 +262,8 @@ class TpuBlockDraftWorker(TpuDraftWorker):
             positions=positions,
             cache_loc_2d=cache_loc_2d,
             commit_lens=commit_lens,
+            # Forwarded only when given: other forms keep their structure.
+            **({} if row_index is None else {"row_index": row_index}),
         )
         if pack_tokens is None:
             return tail
@@ -273,7 +285,13 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         positions: torch.Tensor,
         cache_loc_2d: torch.Tensor | None,
         commit_lens: torch.Tensor | None,
+        row_index: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if row_index is not None:
+            # SGLANG_TPU_DSV41_FOLDED_ROWS_IN_WRITER: the folded-row drop's gather
+            # (hooks.drop_tpu_dsv41_folded_rows), first in this program, so it
+            # feeds the projection instead of materializing in its own.
+            target_hidden = target_hidden[row_index]
         kv_pool = self.model_runner.token_to_kv_pool
         if isinstance(kv_pool, DeepSeekV4TokenToKVPool):
             return _write_deepseek_v4_draft_kv(
