@@ -39,6 +39,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_gdn_pallas import TpuGDNAttnBackend
+from sglang_tpu.attention_inkling_sconv_pallas import TpuInklingSconvBackend
 
 
 class _BackendNoInit(TpuGDNAttnBackend):
@@ -224,7 +225,7 @@ class TestGDNVerifyMetadata(CustomTestCase):
         backend.init_forward_metadata(self._batch(ForwardMode.TARGET_VERIFY))
         self.assertEqual(backend._distribution.tolist(), [2, 2, 2])
         self.assertEqual(backend._query_start_loc.tolist(), [0, 3, 6, 9])
-        self.assertEqual(backend._seq_lens.tolist(), [20, 32, 3])
+        self.assertEqual(backend._kernel_seq_lens().tolist(), [20, 32, 3])
         self.assertEqual(backend._state_indices.tolist(), [2, 1, -1])
         self.assertIs(backend._read_offsets, offsets)
         self.assertEqual(backend._req_pool_indices.tolist(), [2, 1, -1])
@@ -274,14 +275,14 @@ class TestGDNVerifyMetadata(CustomTestCase):
     def test_commit_selects_checkpoints_for_the_verified_slots(self):
         backend = self._backend(torch.zeros(3, dtype=torch.int32))
         steps = torch.tensor([1, -1])
-        # A DP pad slot (-1) maps to the null slot, which the pool keeps inert.
+        # A DP pad slot (-1) goes through; the pool maps it to the inert null slot.
         backend.commit_verified_states(
             None, torch.tensor([2, -1]), steps, None, None, None
         )
         slots, got_steps = (
             backend.req_to_token_pool.mamba_pool.select_checkpoints.call_args.args
         )
-        self.assertEqual(slots.tolist(), [2, 0])
+        self.assertEqual(slots.tolist(), [2, -1])
         self.assertIs(got_steps, steps)
 
     def test_commit_snapshots_the_tracked_checkpoints(self):
@@ -303,6 +304,45 @@ class TestGDNVerifyMetadata(CustomTestCase):
         self.assertEqual(track_slots.tolist(), [3, -1])
         self.assertIs(req_pool_indices, backend._req_pool_indices)
         self.assertIs(steps, steps_to_track)
+
+
+class TestGDNTracedForwardMetadata(CustomTestCase):
+    """direct_compile installs graph inputs for the eager metadata. A forward that
+    reads its state slots through forward_state_slots must see those inputs;
+    an eager slot tensor enters the trace as an unprovided argument."""
+
+    _backend = TestGDNVerifyMetadata._backend
+    _batch = TestGDNVerifyMetadata._batch
+
+    def test_state_slots_are_the_graph_inputs_while_tracing(self):
+        backend = self._backend(torch.zeros(3, dtype=torch.int32))
+        backend.init_forward_metadata(self._batch(ForwardMode.EXTEND))
+        eager = backend.traced_metadata()
+        traced = eager._replace(
+            state_indices=torch.tensor([5, 6, 7], dtype=torch.int32),
+            query_start_loc=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+        )
+        with backend.bind_traced_metadata(traced):
+            self.assertEqual(
+                backend.forward_state_slots(2, None).working.tolist(), [5, 6]
+            )
+            self.assertIs(
+                backend.forward_metadata.query_start_loc, traced.query_start_loc
+            )
+        self.assertIs(backend.forward_metadata.mamba_cache_indices, eager.state_indices)
+
+    def test_verify_keeps_the_host_track_slots(self):
+        backend = self._backend(torch.zeros(3, dtype=torch.int32))
+        batch = self._batch(ForwardMode.TARGET_VERIFY)
+        host_track = torch.tensor([3, 4])
+        batch.mamba_track_indices = torch.tensor([3, 4, 0])
+        batch._tpu_mamba_tracking_cpu = {"mamba_track_indices": host_track}
+        backend.init_forward_metadata(batch)
+        traced = backend.traced_metadata()._replace(
+            state_indices=torch.tensor([5, 6, 7], dtype=torch.int32)
+        )
+        with backend.bind_traced_metadata(traced):
+            self.assertIs(backend.forward_metadata.mamba_track_indices, host_track)
 
 
 class TestGDNTrackEndForDecodeRowsRunAsExtend(CustomTestCase):
@@ -463,6 +503,68 @@ class TestGDNExtendTrimming(CustomTestCase):
                 hybrid = object.__new__(HybridLinearAttnBackend)
                 hybrid.linear_attn_backend = object.__new__(backend_cls)
                 self.assertIs(hybrid.linear_extend_trims_padding, False)
+
+
+class _SconvBackendNoInit(TpuInklingSconvBackend):
+    """TpuInklingSconvBackend without the JAX-op build / ModelRunner dependency."""
+
+    __init__ = _BackendNoInit.__init__
+
+
+class TestInklingSconvSeqLens(CustomTestCase):
+    """The Inkling sconv op takes the GDN kernel's lengths: int32, including this
+    forward's tokens (the verify window too). Raw forward_batch.seq_lens are int64
+    and miss the verify window; the op then fails to compile at target-verify
+    precompile and an Inkling-2-Small server cannot start."""
+
+    def _passed_seq_lens(self, forward_mode, num_tokens):
+        dim, k, width = 8, 4, 3
+        backend = _SconvBackendNoInit()
+        backend._spec_window = width
+        backend._read_offsets_pool = torch.zeros(5, dtype=torch.int32)
+        backend._extra_buffer_enabled = False
+        backend._sconv_op = Mock(side_effect=lambda x, *args, **kwargs: x)
+        backend.req_to_token_pool = SimpleNamespace(
+            mamba_pool=SimpleNamespace(
+                mamba_cache=SimpleNamespace(conv=[[torch.zeros(5, k - 1, 1, dim)]]),
+                window_bases=lambda req: 10 + req.clamp(min=0) * width,
+            ),
+            mamba_map=defaultdict(int),
+            get_mamba_indices=lambda indices: indices,
+            translate_mamba_indices=lambda indices: indices,
+            req_index_to_mamba_index_mapping=torch.zeros(1, dtype=torch.int32),
+            mamba_v2p_table=None,
+        )
+        batch = SimpleNamespace(
+            seq_lens=torch.tensor([17, 29, 5]),
+            forward_mode=forward_mode,
+            req_pool_indices=torch.tensor([2, 1, 3]),
+            extend_seq_lens=torch.tensor([3, 4, 2]),
+            mamba_track_mask=None,
+            spec_info=SimpleNamespace(num_tokens_per_req=width),
+        )
+        backend.init_forward_metadata(batch)
+        backend.run_sconv(
+            torch.zeros(num_tokens, dim),
+            layer_id=0,
+            stream=0,
+            weight=torch.zeros(dim, k),
+        )
+        # seq_lens is the op's seventh positional argument.
+        return backend, batch.seq_lens, backend._sconv_op.call_args.args[6]
+
+    def test_sconv_op_gets_the_kernel_seq_lens(self):
+        for mode, num_tokens, bump in (
+            (ForwardMode.DECODE, 3, 0),
+            (ForwardMode.EXTEND, 9, 0),
+            (ForwardMode.TARGET_VERIFY, 9, 3),
+        ):
+            with self.subTest(mode=mode.name):
+                backend, raw, passed = self._passed_seq_lens(mode, num_tokens)
+                self.assertIsNot(passed, raw)
+                self.assertEqual(passed.dtype, torch.int32)
+                self.assertEqual(passed.tolist(), [17 + bump, 29 + bump, 5 + bump])
+                self.assertTrue(torch.equal(passed, backend._kernel_seq_lens()))
 
 
 if __name__ == "__main__":

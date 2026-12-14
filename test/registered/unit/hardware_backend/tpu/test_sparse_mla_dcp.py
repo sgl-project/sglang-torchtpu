@@ -169,6 +169,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -233,6 +234,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -305,6 +307,7 @@ class TestForwardSparseMlaDcp(CustomTestCase):
                 forward_metadata=SimpleNamespace(
                     page_indices="latent stripe",
                     dcp_kv_lens_global="global lens",
+                    decode_query_size=1,
                     dcp_rank=torch.tensor([rank], dtype=torch.int32),
                 ),
                 _dcp_op=kernel,
@@ -407,6 +410,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -438,6 +442,7 @@ class TestIndexPageIndices(CustomTestCase):
             page_indices=stripe,
             kv_lens=local_kv,
             dcp_kv_lens_global=global_kv,
+            decode_query_size=1,
             cu_q_lens=torch.tensor([0, 1, 2], dtype=torch.int32),
             dcp_index_page_indices=None,
         )
@@ -509,7 +514,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             return [p for p in range(n) if (p // PAGE) % world == rank]
 
         def shard_topk(query, key, hw, cache, seq_lens, pages, cu, dist, rank_t,
-                       weight_scale, k, segments):  # fmt: skip
+                       weight_scale, k, segments, decode_query_size=1):  # fmt: skip
             # Stand-in for dsa_indexer_step_dcp: the best k of the owned keys.
             assert segments == "decode"
             rank = int(rank_t)
@@ -536,6 +541,7 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
         def rank_main(rank):
             md = SimpleNamespace(
                 dcp_kv_lens_global=torch.tensor(lens, dtype=torch.int32),
+                decode_query_size=1,
                 page_indices=torch.zeros(len(lens), dtype=torch.int32),
                 cu_q_lens=torch.arange(len(lens) + 1, dtype=torch.int32),
                 distribution=torch.tensor([len(lens)] * 3, dtype=torch.int32),
@@ -771,6 +777,63 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
             rows.raw_page_base,
             torch.tensor([0, 0, 0, 4, 4, 4, 8, 8, 8], dtype=torch.int32),
         )
+
+    def test_dcp_q_replicate_phase_skips_non_dcp_backend_and_draft_extend(self):
+        from unittest.mock import patch
+
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+        from sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla import (
+            DeepseekMLAForwardMixin,
+        )
+
+        parallel = SimpleNamespace(dcp_replicate_q_proj=True, attn_dcp_size=8)
+        dcp_backend = SimpleNamespace(_dcp=8)
+        draft_backend = SimpleNamespace(_dcp=1)
+        attn = SimpleNamespace()
+
+        with (
+            patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_parallel",
+                return_value=parallel,
+            ),
+            patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.current_platform",
+                SimpleNamespace(runs_mla_dcp_in_model=lambda: False),
+            ),
+        ):
+            fn = DeepseekMLAForwardMixin.is_dcp_q_replicate_phase
+            # Target DCP backend replicates Q on EXTEND / MIXED only.
+            with patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_attn_backend",
+                return_value=dcp_backend,
+            ):
+                self.assertTrue(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+                )
+                self.assertTrue(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.MIXED))
+                )
+                for mode in (
+                    ForwardMode.DECODE,
+                    ForwardMode.TARGET_VERIFY,
+                    ForwardMode.DRAFT_EXTEND_V2,
+                    ForwardMode.IDLE,
+                ):
+                    self.assertFalse(
+                        fn(attn, SimpleNamespace(forward_mode=mode)),
+                        msg=f"expected False for target {mode}",
+                    )
+            # Non-DCP draft backend (_dcp=1) never replicates Q, even on EXTEND.
+            with patch(
+                "sglang.srt.models.deepseek_common.attention_forward_methods.forward_mla.get_attn_backend",
+                return_value=draft_backend,
+            ):
+                self.assertFalse(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.EXTEND))
+                )
+                self.assertFalse(
+                    fn(attn, SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2))
+                )
 
 
 if __name__ == "__main__":

@@ -21,7 +21,6 @@ def compiled_state_copy():
     import jax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
-    from torch_tpu._internal import pallas
 
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
@@ -59,7 +58,9 @@ def compiled_state_copy():
             )(src, dst, count, pool)
         return result, src[0]
 
-    op = pallas.jax_op("sglang::tpu_mamba_state_copy", copy_slots, donate_argnums=(0,))
+    op = torch.tpu.pallas.jax_op(
+        "sglang::tpu_mamba_state_copy", copy_slots, donate_argnums=(0,)
+    )
 
     @op.register_fake
     def fake(pool, src, dst, count):
