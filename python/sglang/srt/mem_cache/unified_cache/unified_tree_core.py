@@ -559,6 +559,10 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.enable_external_cache_linker = False
         self.write_through_threshold = 256
         self.is_write_back = False
+        # Keep the Full host copy of device-resident nodes under host pressure
+        # (a host pool that serves other engines, e.g. a decode's offloaded
+        # prefixes); host eviction then takes host-only nodes in LRU order.
+        self.keeps_full_host_duplicates = False
         self.has_swa_host_pool = False
         self.enable_session_radix_cache = params.enable_session_radix_cache
         self.session_release_evicted_leaf = getattr(
@@ -2402,12 +2406,13 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
     ) -> DriveHostEvictionResult:
         """Evict a component's host-side resources; no-op if absent. Under
         write_back, FULL pressure reclaims redundant Full host copies first
-        (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1)."""
+        (skipped if SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM=1 or the core
+        keeps its host duplicates)."""
         result = DriveHostEvictionResult()
         comp = self.components_by_type.get(component_type)
         if comp is not None:
             if (
-                not envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
+                not self.skips_host_duplicate_reclaim()
                 and self.is_write_back
                 and component_type == BASE_COMPONENT_TYPE
             ):
@@ -2426,6 +2431,12 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
                 cache_actions=result.cache_actions,
             )
         return result
+
+    def skips_host_duplicate_reclaim(self) -> bool:
+        return (
+            self.keeps_full_host_duplicates
+            or envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.get()
+        )
 
     def evict_excess_path_states(
         self,

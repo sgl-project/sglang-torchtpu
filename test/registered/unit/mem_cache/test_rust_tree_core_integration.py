@@ -2133,6 +2133,35 @@ def test_host_duplicate_reclaim_override_preserves_normal_host_eviction():
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_core_that_keeps_host_duplicates_evicts_host_only_nodes(backend):
+    core = _tree_core(backend)
+    core.set_hicache_enabled()
+    core.is_write_back = True
+    assert core.keeps_full_host_duplicates is False
+    duplicate = _insert(core, [1], [10]).last_device_node
+    core.commit_backup(duplicate, torch.tensor([100], dtype=torch.int64), {})
+    core.mark_write_through_pending([duplicate], duplicate)
+    core.finish_write_through([duplicate], duplicate)
+    core.insert_host(
+        core.root_node_handle(),
+        _key([2]),
+        torch.tensor([200], dtype=torch.int64),
+        ["h0"],
+    )
+    core.keeps_full_host_duplicates = True
+
+    host_frees = {}
+    with envs.SGLANG_HICACHE_SKIP_HOST_DUPLICATE_RECLAIM.override(False):
+        _accumulate_step(
+            core.drive_host_eviction(ComponentType.FULL, 1), {}, {}, host_frees
+        )
+    # The host-only node goes; the device-resident node keeps its host copy.
+    assert torch.cat(host_frees[ComponentType.FULL]).tolist() == [200]
+    assert core.is_backuped(duplicate)
+    core.sanity_check([], [])
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("backup_again", [False, True])
 def test_full_host_duplicates_preserve_backup_order(backend, backup_again):
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache

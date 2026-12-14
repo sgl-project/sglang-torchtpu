@@ -667,6 +667,8 @@ class TestFullOnlyStrategy(CustomTestCase):
         self.assertFalse(tpu.uses_window_host_cache(cache))
         # init_hicache derives has_swa_host_pool=False from this.
         self.assertIsNone(cache.components[ComponentType.SWA]._swa_kv_pool_host)
+        # Without the offload no other engine relies on this host pool.
+        self.assertFalse(cache.tree_core.keeps_full_host_duplicates)
 
     def test_unified_swa_pool_uses_full_only_strategy_in_both_registration_orders(self):
         orig_strategies = list(hybrid_pool_assembler._STRATEGIES)
@@ -762,6 +764,8 @@ class TestFullOnlyStrategy(CustomTestCase):
         self.assertIs(
             cache.components[ComponentType.SWA]._swa_kv_pool_host, host_pools["swa"]
         )
+        # The pool also holds the prefixes the prefill pushed for recall.
+        self.assertTrue(cache.tree_core.keeps_full_host_duplicates)
 
         def sizes(pool_mock):
             return {
