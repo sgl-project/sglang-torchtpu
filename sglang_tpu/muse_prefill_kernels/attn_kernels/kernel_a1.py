@@ -3524,18 +3524,16 @@ def pallas_a1_chunk_1way(
                         and (has_packed_f8_sc or ag_spec is not None)
                     )
                     or (
-                        outs is not None
-                        and ag_spec is None
+                        ag_spec is None
                         and mode in ("all", "remote")
                         and row_off >= 0
                         and row_off + h_sub <= t_shard
-                    )
-                    or (
-                        outs is None
-                        and mode == "remote"
-                        and ag_spec is None
-                        and row_off >= 0
-                        and row_off + h_sub <= t_shard
+                        and (
+                            outs is not None
+                            or mode == "remote"
+                            or row_off != 0
+                            or h_sub != t_shard
+                        )
                     )
                 )
                 and tm_eff < 192
@@ -3545,9 +3543,12 @@ def pallas_a1_chunk_1way(
             or (
                 q_gate_only
                 and ag_spec is None
+                and mode in ("all", "remote")
                 and (
-                    (outs is None and mode == "remote")
-                    or (outs is not None and mode in ("all", "remote"))
+                    outs is not None
+                    or mode == "remote"
+                    or row_off != 0
+                    or h_sub != t_shard
                 )
                 and row_off >= 0
                 and row_off + h_sub <= t_shard
@@ -4433,10 +4434,9 @@ def pallas_a1_qg_1way_fkv(
     if (
         _allow_pad
         and not s8_packed
-        and (
-            (mode == "all" and ((outs is None and row_off == 0 and h_sub == t_shard) or (outs is not None and row_off >= 0 and row_off + h_sub <= t_shard)))
-            or (mode == "remote" and row_off >= 0 and row_off + h_sub <= t_shard)
-        )
+        and mode in ("all", "remote")
+        and row_off >= 0
+        and row_off + h_sub <= t_shard
         and vmem_limit_mb >= 64
         and k_dim <= 8192
         and n_dim <= 2048
