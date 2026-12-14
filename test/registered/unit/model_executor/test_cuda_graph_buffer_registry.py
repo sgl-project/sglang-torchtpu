@@ -112,7 +112,8 @@ class TestEagerRegistry(unittest.TestCase):
                     eager_runner,
                     "get_exec",
                     return_value=SimpleNamespace(
-                        mamba=SimpleNamespace(enable_mamba_extra_buffer=False)
+                        mamba=SimpleNamespace(enable_mamba_extra_buffer=False),
+                        kernel=SimpleNamespace(sampling_backend=None),
                     ),
                 ),
                 patch.object(eager_runner, "build_eager_registry") as build,
