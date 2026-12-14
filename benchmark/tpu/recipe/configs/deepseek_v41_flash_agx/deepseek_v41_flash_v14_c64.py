@@ -157,6 +157,13 @@ V14_C64_MIXED_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_RELAY_PAD_MIXED": "1",
 }
 CONFIG["runtime_env"].update(V14_C64_MIXED_ENV)
+
+# The c64 visit-balanced expert layout, in logical expert ids (placement only,
+# routing unchanged; LAYOUT_ROUTING stays "gate").
+V14_C64_POST_LAYOUT_ENV: dict[str, str] = {
+    "SGLANG_TPU_DSV41_FUSED_EP_LAYOUT": "dsv41_flash_dp8_c64_visit.json",
+}
+CONFIG["runtime_env"].update(V14_C64_POST_LAYOUT_ENV)
 CONFIG["server_args"]["enable_mixed_chunk"] = True
 
 # Early admission (host-only, outputs unchanged): admission prefix matches held
