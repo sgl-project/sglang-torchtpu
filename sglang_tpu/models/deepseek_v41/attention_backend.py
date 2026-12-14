@@ -63,7 +63,7 @@ from sglang_tpu.compilation import host_input_mirror, slot_metadata
 from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
-from sglang_tpu.models.deepseek_v41 import draft_fb_memo, topk_fill
+from sglang_tpu.models.deepseek_v41 import draft_fb_memo, publish_defer, topk_fill
 from sglang_tpu.models.deepseek_v41.attention_tp import check_local_heads
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
@@ -3969,6 +3969,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 width=width,
             )
             blocks = candidates
+        elif publish and (pending := publish_defer.take()) is not None:
+            selected, blocks = self._select_deferred(
+                pending,
+                layer=layer,
+                q=q,
+                weights=weights,
+                candidates=candidates,
+                metadata=metadata,
+                block_size=block_size,
+                width=width,
+            )
         else:
             selected, blocks = self.indexer_ops.select(
                 q,
@@ -3985,12 +3996,59 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 consume=consume,
             )
         if publish:
+            # None while a deferred publication waits for publish_defer.finish.
             metadata.candidates = blocks
         if selected.shape[1] < self.selection_width:
             selected = F.pad(
                 selected, (0, self.selection_width - selected.shape[1]), value=-1
             )
         metadata.selected[ratio] = selected
+
+    def _select_deferred(
+        self, pending, *, layer, q, weights, candidates, metadata, block_size, width
+    ) -> tuple:
+        """The candidate source's select with its publication top-k left to
+        ``pending.finish`` (SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER): (selected, None),
+        or (selected, published blocks) where this path published itself."""
+        pool = self.token_to_kv_pool
+        low = metadata.low_ratio[layer.compress_ratio]
+        selected, blocks, block_scores, block_lengths = (
+            self.indexer_ops.select_deferred(
+                q,
+                weights,
+                pool.get_index_k(layer.layer_id),
+                low.index_pages,
+                metadata.token_rows,
+                low.lengths,
+                candidates,
+                pool.index_k_layout(layer.layer_id),
+                topk=self.index_topk,
+                block_size=block_size,
+            )
+        )
+        if block_scores.shape[1] == 0:
+            pending.why = "path"
+            return selected, blocks
+        requests, lengths = metadata.token_rows, low.lengths
+        rows, count = low.index_pages.shape[0], candidates.shape[1]
+
+        def finish(fence):
+            metadata.candidates = self.indexer_ops.publish_deferred(
+                block_scores,
+                block_lengths,
+                requests,
+                lengths,
+                fence,
+                rows=rows,
+                width=width,
+                topk=self.index_topk,
+                block_size=block_size,
+                count=count,
+            )
+            return metadata.candidates
+
+        pending.finish = finish
+        return selected, None
 
     def _select_prepared(
         self, *, layer, q, weights, candidates, metadata, block_size, width
@@ -4002,6 +4060,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         key = pool.index_source(layer.layer_id)
         prepared = metadata.prepared_candidates.get(key)
         if prepared is None:
+            # Deferred blocks: their metadata and gather after this layer's input.
+            candidates = publish_defer.after(candidates, weights)
             prepared = self.indexer_ops.prepare_candidates(
                 pool.get_index_k(layer.layer_id),
                 low.index_pages,

@@ -90,7 +90,7 @@ import torch
 from sglang_tpu.compilation import trace_notes
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
-from sglang_tpu.models.deepseek_v41 import topk_fill
+from sglang_tpu.models.deepseek_v41 import publish_defer, topk_fill
 
 logger = logging.getLogger(__name__)
 
@@ -951,14 +951,21 @@ def _index_entry(layer, state, positions, forward_batch) -> tuple:
     stats = state.stats if state.stats is not None else mhc.mix_stats(hc, residual)
     state.release()
     backend = get_attn_backend()
-    with attn.maybe_use_decode_attn_tp(forward_batch):
-        q, kv = attn._forward_prepare(x, positions, forward_batch, backend)
+    rows, mult = residual.shape[0], prog.MULT
+    with publish_defer.armed(layer.layer_id, rows) as pending:
+        with attn.maybe_use_decode_attn_tp(forward_batch):
+            q, kv = attn._forward_prepare(x, positions, forward_batch, backend)
     backend.gather_main_group(
         layer_id=layer.layer_id,
         compress_ratio=attn.compress_ratio,
         forward_batch=forward_batch,
     )
-    rows, mult = residual.shape[0], prog.MULT
+    if pending is not None and pending.taken:
+        words, _, _ = backend.get_or_create_metadata(forward_batch).gathered_main[
+            layer.layer_id
+        ]
+        # A candidate source's deferred publication starts after its gather.
+        publish_defer.finish(pending, words)
     pre, post, comb = stats
     return residual, dict(
         post=post.reshape(rows, mult),

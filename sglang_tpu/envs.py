@@ -1416,6 +1416,14 @@ class TpuEnvs:
     # LF-0094). Rows past the slice take the partitioned call in a lax.cond.
     # Same IDs and order; logs site=sctopk_publish_slice.
     SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE = EnvBool(False)
+    # With PUBLISH_TOPK_SLICE, L2 verify MK (INDEX post / split): the source
+    # layer's selection returns the publication top-2048's operands and the MK
+    # hook issues it after the layer's record gather; the first candidate consumer
+    # reads the candidates through a barrier with its own head weights. The
+    # SparseCore call then runs under the next MK call instead of queueing ahead
+    # of the source's own top-512, and its consumers stop waiting on it before
+    # that call (Perf Lab A-1217). Same IDs; logs site=publish_topk_defer.
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER = EnvBool(False)
     # DSV4.1 dense index scorer (fp8_paged_mqa_logits; Perf Lab K-8 V-382), on
     # verify calls (block maxima) of at most 24 rows: 32768-key tiles, 6 K buffers,
     # issue depth 12 and block maxima folded in registers, with each fragment's
