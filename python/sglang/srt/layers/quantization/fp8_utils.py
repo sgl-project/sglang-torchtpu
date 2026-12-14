@@ -55,7 +55,6 @@ from sglang.srt.utils import (
     is_gfx1250_supported,
     is_hip,
     is_musa,
-    is_tpu,
     is_xpu,
 )
 from sglang.srt.utils.common import torch_release
@@ -74,7 +73,6 @@ _is_fp8_fnuz = is_fp8_fnuz()
 _is_gfx95_supported = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 _is_musa = is_musa()
-_is_tpu = is_tpu()
 
 # gfx1250 (RDNA4) cannot compile the AITER CK quant/GEMM kernels, and even when
 # CK builds it lacks the MFMA/WMMA instructions those kernels rely on. Force the
@@ -737,15 +735,6 @@ def dispatch_w8a8_block_fp8_linear(
     1. The --fp8-gemm-backend server argument (preferred)
     2. Auto-detection based on hardware capabilities
     """
-    if _is_tpu:
-        from sglang_tpu.fp8_linear import (
-            register_tpu_block_fp8_linear,
-            tpu_w8a8_block_fp8_linear,
-        )
-
-        if weight_block_size is not None:
-            register_tpu_block_fp8_linear()
-        return tpu_w8a8_block_fp8_linear
     platform_linear = current_platform.get_w8a8_block_fp8_linear_fn(
         weight_block_size=weight_block_size, act_scale_ue8m0=act_scale_ue8m0
     )
