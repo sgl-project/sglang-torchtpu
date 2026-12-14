@@ -5,9 +5,10 @@ Core model modules must not import ``sglang_tpu`` (the ratchet in
 not declare itself with ``support_torch_compile`` is declared here instead.
 
 ``TpuGraphRunner`` calls :func:`annotate_core_compile_boundaries` right before it
-discovers policies. The model is loaded by then, so this only looks at modules
-already in ``sys.modules``: it never imports a model module for a model that is
-not being served.
+discovers policies, and the vision runner factories (``vision_graph_runners``)
+call it for the encoder's module when they build its runner. The model module is
+loaded by then, so this only looks at modules already in ``sys.modules``: it
+never imports a model module for a model that is not being served.
 """
 
 import sys
@@ -25,6 +26,30 @@ class _CoreCompileBoundary(NamedTuple):
     class_name: str
     # Imported lazily: the policy modules pull in TorchTPU.
     policy: Callable[[], type[CompilePolicy]]
+
+
+def _qwen3_vl_vision_policy() -> type[CompilePolicy]:
+    from sglang_tpu.graph_runner.vit_tpu_compile_runner import (
+        Qwen3VLVisionTpuCompilePolicy,
+    )
+
+    return Qwen3VLVisionTpuCompilePolicy
+
+
+def _kimi_k25_vision_policy() -> type[CompilePolicy]:
+    from sglang_tpu.graph_runner.moonvit_tpu_compile_runner import (
+        MoonVitTpuCompilePolicy,
+    )
+
+    return MoonVitTpuCompilePolicy
+
+
+def _gemma4_vision_policy() -> type[CompilePolicy]:
+    from sglang_tpu.graph_runner.gemma4_vision_tpu_compile_runner import (
+        Gemma4VisionTpuCompilePolicy,
+    )
+
+    return Gemma4VisionTpuCompilePolicy
 
 
 def _qwen3_vl_decoder_policy() -> type[CompilePolicy]:
@@ -68,9 +93,28 @@ def _glm5_next_vision_policy() -> type[CompilePolicy]:
 
 
 CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
+    # Vision encoders whose block loop runs on the TPU runner the plugin
+    # supplies through vision_graph_runner_registry (graph_runners); each
+    # policy compiles that runner per padded patch bucket. Qwen3-VL's also
+    # serves Qwen3.5, Qwen3-Omni and Bailing-VL, which build the same tower.
+    _CoreCompileBoundary(
+        module="sglang.srt.models.qwen3_vl",
+        class_name="Qwen3VLMoeVisionModel",
+        policy=_qwen3_vl_vision_policy,
+    ),
+    _CoreCompileBoundary(
+        module="sglang.srt.models.kimi_k25",
+        class_name="MoonViT3dEncoder",
+        policy=_kimi_k25_vision_policy,
+    ),
+    _CoreCompileBoundary(
+        module="sglang.srt.models.gemma4_vision",
+        class_name="Gemma4VisionEncoder",
+        policy=_gemma4_vision_policy,
+    ),
     # The Qwen3-VL MoE decoder (Qwen3-VL-30B-A3B, 235B-A22B). qwen3_vl annotates
-    # only the dense Qwen3LLMModel and the vision tower, and the vision tower's
-    # annotation alone suppresses TpuGraphRunner's whole-model fallback. Without
+    # only the dense Qwen3LLMModel, and the vision tower's annotation (above)
+    # alone suppresses TpuGraphRunner's whole-model fallback. Without
     # this entry the MoE decoder runs eager under --enable-torch-compile while
     # only the ViT compiles. Annotating Qwen3MoeLLMModel rather than its base
     # Qwen3MoeModel keeps the text-only Qwen3-MoE models on the fallback. Models
@@ -130,13 +174,16 @@ CORE_COMPILE_BOUNDARIES: tuple[_CoreCompileBoundary, ...] = (
 )
 
 
-def annotate_core_compile_boundaries() -> None:
+def annotate_core_compile_boundaries(only_module: str | None = None) -> None:
     """Attach each boundary's policy to its class, if the class is loaded.
 
     A class that already carries a policy keeps it, so a boundary that core
-    later annotates itself wins over this table.
+    later annotates itself wins over this table. ``only_module`` limits this to
+    the boundaries of one model module.
     """
     for boundary in CORE_COMPILE_BOUNDARIES:
+        if only_module is not None and boundary.module != only_module:
+            continue
         module = sys.modules.get(boundary.module)
         if module is None:
             continue
