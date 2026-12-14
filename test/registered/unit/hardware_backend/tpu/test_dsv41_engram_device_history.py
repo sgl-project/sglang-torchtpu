@@ -731,8 +731,12 @@ def _commit_worker(hasher):
     manager.update_after_verify = lambda **kw: hooks.tpu_dsv41_defer_engram_commit(
         lambda *a, **k: pytest.fail("core commit ran"), manager, **kw
     )
-    return SimpleNamespace(
-        target_worker=SimpleNamespace(
+    from sglang_tpu.experimental.speculative.block_spec_worker import (
+        TpuBlockSpecWorker,
+    )
+
+    fields = dict(
+        _target_worker=SimpleNamespace(
             model_runner=SimpleNamespace(ngram_embedding_manager=manager)
         ),
         _draft_swa_candidates=lambda verify_input: None,
@@ -745,6 +749,11 @@ def _commit_worker(hasher):
         # SGLANG_TPU_DSV41_PACKED_RESULT_D2H: commit reads it; off here.
         _packed_result_d2h=False,
     )
+    # A worker without __init__: commit's own helpers resolve from the class,
+    # its collaborators are the stubs above.
+    worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
+    worker.__dict__.update(fields)
+    return worker
 
 
 def _device_owned_hasher():

@@ -1066,6 +1066,15 @@ class TpuEnvs:
     # warmups). Sampled accepts, fixed-token simulation, idle steps, the rank
     # check and linear attention keep the accept op (logged once).
     SGLANG_TPU_DSV41_ACCEPT_IN_WRITER = EnvBool(False)
+    # With ACCEPT_IN_WRITER (DSpark, DSV4.1 direct tracer, no relay pad): a busy
+    # decode step's draft KV writer (fused accept, KV write, packed result) runs
+    # at the end of the target verify program (the split cut's tail) instead of
+    # as its own program: one program boundary per busy step fewer. The same op
+    # bodies on the same values, so the same results; one more verify form per
+    # (variant, bucket) at boot. Rank-check steps, unfusable accepts and idle
+    # steps keep the separate writer. Off: no change (call structure, keys,
+    # warmups, metadata pytree).
+    SGLANG_TPU_DSV41_WRITER_IN_TAIL = EnvBool(False)
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that

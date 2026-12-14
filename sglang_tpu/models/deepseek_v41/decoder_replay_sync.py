@@ -20,6 +20,12 @@ attributes:
 - ``deepseek_v4._scatter_tail_rows``: a DecoderTail's full layout starts zeroed,
   so rows the decoder skipped (and the logits processor may still read) are
   defined.
+- ``is_tpu_sampled_in_batch`` (SGLANG_TPU_DSV41_WRITER_IN_TAIL only): one more
+  MLP-sync column after the decoder rows, 1 when some request of this rank's
+  batch (or a MIXED step's attached verify batch) samples; the gathered max
+  lands on the synced batch, so every DP rank picks the same verify program
+  (block_spec_worker._dp_tail_writer_variant). Flag off: no column, rows as
+  before. Unsynced batches read True there (never assume peers greedy).
 """
 
 from __future__ import annotations
@@ -43,6 +49,32 @@ def _pending_rows() -> Optional[int]:
     return getattr(_SYNC, "rows", None)
 
 
+def _pending_sampled() -> Optional[int]:
+    return getattr(_SYNC, "sampled", None)
+
+
+def _batch_samples(batch) -> bool:
+    sampling_info = getattr(batch, "sampling_info", None)
+    return bool(sampling_info is not None and not sampling_info.is_all_greedy)
+
+
+def _local_sampled(batch) -> Optional[int]:
+    """WRITER_IN_TAIL's column value for this rank (None: flag off, no column)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL.get():
+        return None
+    return int(
+        _batch_samples(batch)
+        or _batch_samples(getattr(batch, "mixed_verify_batch", None))
+    )
+
+
+def _extra_columns(rows, sampled) -> list:
+    """The columns these hooks append, in order: decoder rows, then sampled."""
+    return [v for v in (rows, sampled) if v is not None]
+
+
 def _local_decoder_rows(model_runner, batch) -> Optional[int]:
     backend = getattr(model_runner, "attn_backend", None)
     if not getattr(backend, "decoder_replay", False):
@@ -61,48 +93,74 @@ def sync_decoder_rows(original, local_batch, model_runner, *args, **kwargs):
     """AROUND dp_attn.prepare_mlp_sync_batch_raw: send this rank's decoder rows
     as one more MLP-sync column for the duration of the call."""
     _SYNC.rows = _local_decoder_rows(model_runner, local_batch)
+    _SYNC.sampled = _local_sampled(local_batch)
     try:
         return original(local_batch, model_runner, *args, **kwargs)
     finally:
         _SYNC.rows = None
+        _SYNC.sampled = None
 
 
-def _with_column(tensor, value: Optional[int]):
-    if value is None:
+def _with_columns(tensor, values: list):
+    if not values:
         return tensor
     import torch
 
-    return torch.cat([tensor, tensor.new_tensor([value])])
+    return torch.cat([tensor, tensor.new_tensor(values)])
 
 
 def local_tensor_with_decoder_rows(result, *args, **kwargs):
     """AFTER MLPSyncBatchInfo._get_local_tensor."""
-    return _with_column(result, _pending_rows())
+    return _with_columns(result, _extra_columns(_pending_rows(), _pending_sampled()))
 
 
 def fallback_tensor_with_decoder_rows(result, *args, **kwargs):
-    """AFTER MLPSyncBatchInfo._get_fallback_tensor (an idle slot: 0 rows)."""
-    return _with_column(result, None if _pending_rows() is None else 0)
+    """AFTER MLPSyncBatchInfo._get_fallback_tensor (an idle slot: 0 rows, not
+    sampling)."""
+    rows, sampled = _pending_rows(), _pending_sampled()
+    return _with_columns(
+        result,
+        _extra_columns(None if rows is None else 0, None if sampled is None else 0),
+    )
+
+
+def gathered_columns(info, cols) -> None:
+    """Set the gathered extra columns on ``info`` from the [dp, width] rows'
+    columns ``cols`` (the tensor path's or mlp_sync_pyints' list path's)."""
+    rows, sampled = _pending_rows(), _pending_sampled()
+    n_extra = len(_extra_columns(rows, sampled))
+    info.global_decoder_rows = None if rows is None else list(cols[len(cols) - n_extra])
+    info.is_tpu_sampled_in_batch = None if sampled is None else bool(max(cols[-1]))
 
 
 def gathered_decoder_rows(result, info, *args, **kwargs):
     """AFTER MLPSyncBatchInfo.all_gather."""
-    info.global_decoder_rows = (
-        None if _pending_rows() is None else info.tp0_info_cpu[:, -1].tolist()
-    )
+    if _pending_rows() is None and _pending_sampled() is None:
+        info.global_decoder_rows = None
+        info.is_tpu_sampled_in_batch = None
+        return result
+    gathered_columns(info, info.tp0_info_cpu.T.tolist())
     return result
 
 
 def local_decoder_rows(result, info, *args, **kwargs):
     """AFTER MLPSyncBatchInfo.finalize_local."""
-    rows = _pending_rows()
+    rows, sampled = _pending_rows(), _pending_sampled()
     info.global_decoder_rows = None if rows is None else [rows]
+    info.is_tpu_sampled_in_batch = None if sampled is None else bool(sampled)
     return result
 
 
 def batch_decoder_rows(result, batch, mlp_sync_info, *args, **kwargs):
     """AFTER dp_attn._update_gather_batch."""
     batch.global_decoder_rows = getattr(mlp_sync_info, "global_decoder_rows", None)
+    sampled = getattr(mlp_sync_info, "is_tpu_sampled_in_batch", None)
+    if sampled is not None:
+        batch.is_tpu_sampled_in_batch = sampled
+    elif hasattr(batch, "is_tpu_sampled_in_batch"):
+        # No column this sync (flag off, or a skipped gather): a reused batch
+        # must not keep an earlier step's vote (readers then default to True).
+        del batch.is_tpu_sampled_in_batch
     return result
 
 
@@ -125,6 +183,8 @@ def copy_decoder_fields(result, batch, *args, **kwargs):
     """AFTER ScheduleBatch.copy."""
     result.decoder_fill_lens = getattr(batch, "decoder_fill_lens", None)
     result.global_decoder_rows = getattr(batch, "global_decoder_rows", None)
+    if hasattr(batch, "is_tpu_sampled_in_batch"):
+        result.is_tpu_sampled_in_batch = batch.is_tpu_sampled_in_batch
     return result
 
 

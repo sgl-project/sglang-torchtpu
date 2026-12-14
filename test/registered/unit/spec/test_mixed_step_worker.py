@@ -102,6 +102,18 @@ def test_prompt_and_verify_rank():
     assert verify.global_num_tokens is None and verify.is_extend_in_batch is True
 
 
+def test_attached_verify_takes_the_steps_gathered_sampled_column():
+    # The MLP sync writes is_tpu_sampled_in_batch on the synced container only;
+    # the attached verify batch must take this step's value, not an older one
+    # (WRITER_IN_TAIL's DP-shared program choice reads it in the verify half).
+    for value in (False, True):
+        prompt = Batch(ForwardMode.EXTEND, "prompt", is_tpu_sampled_in_batch=value)
+        verify = Batch(ForwardMode.DECODE, "verify", is_tpu_sampled_in_batch=not value)
+        prompt.mixed_verify_batch = verify
+        _run(prompt)
+        assert verify.is_tpu_sampled_in_batch is value
+
+
 def test_verify_only_rank_enters_an_idle_extend():
     verify = Batch(ForwardMode.DECODE, "verify")
     calls, result, published = _run(verify)

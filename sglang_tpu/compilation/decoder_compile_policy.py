@@ -973,12 +973,21 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
 
     def _direct_compile(
-        self, fn: Callable[..., Any], *, name: str | None = None
+        self,
+        fn: Callable[..., Any],
+        *,
+        name: str | None = None,
+        model: Any = None,
+        model_extra_tensor_attrs: tuple[str, ...] | None = None,
+        kv_pool: Any = None,
     ) -> tuple[Callable[..., Any], Callable[..., PendingCall]]:
         """Compile directly through TorchTPU without Dynamo or AOTAutograd.
 
         ``name`` names the compilation boundary (default: the policy's); a
-        policy compiling more than one graph per forward gives each its own."""
+        policy compiling more than one graph per forward gives each its own.
+        ``model`` / ``model_extra_tensor_attrs`` / ``kv_pool`` replace the
+        runner's model, its extra tensor attrs and the policy's KV pool for a
+        program that also reads another model's state (default: unchanged)."""
         from sglang_tpu.compilation.direct_compile import (
             direct_compile,
         )
@@ -989,6 +998,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         )
 
         fn = torch.no_grad()(fn)
+        compiled_model = self.model_runner.model if model is None else model
         model = self.model_runner.model
 
         def trace_forward(
@@ -1024,9 +1034,13 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                     or get_exec().graph.use_spmd_compile
                 )
             ),
-            model=model,
-            model_extra_tensor_attrs=self.get_model_extra_tensor_attrs(),
-            kv_pool=self.get_direct_compile_kv_pool(),
+            model=compiled_model,
+            model_extra_tensor_attrs=(
+                self.get_model_extra_tensor_attrs()
+                if model_extra_tensor_attrs is None
+                else model_extra_tensor_attrs
+            ),
+            kv_pool=self.get_direct_compile_kv_pool() if kv_pool is None else kv_pool,
             ignored_argnames=self._ignored_argnames(),
             prune_unused_inputs=self.direct_compile_prune_unused_inputs,
             bake_constants=self.direct_compile_bake_constants,

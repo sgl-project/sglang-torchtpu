@@ -34,7 +34,6 @@ How: registered only with the env set; off, nothing is registered.
        decoder_replay_sync's AFTER hook (this hook skips the original, so any other
        would be skipped too: why=unknown_all_gather_hook); exchange_sync_rows must
        carry hooks/dp_sync_shm.py (why=no_shm_hook) and only wrappers that pass
-       list rows through (why=unknown_exchange_hook);
      - the group: shared memory must serve it (why=shm_ineligible);
      - the rows: the first gather of each row kind (width, forward mode, extend,
        drain state) and every _CHECK_EVERY-th gather compare the list rows with
@@ -181,7 +180,7 @@ def _chain_reason(original, exchange):
         found = ("unknown_all_gather_hook", False)
     elif _SHM_HOOK not in exchange_hooks:
         found = ("no_shm_hook", False)
-    elif any(h not in _LIST_SAFE_EXCHANGE_HOOKS for h in exchange_hooks):
+    elif unknown := _unknown_exchange_hooks(exchange_hooks):
         found = ("unknown_exchange_hook", False)
     else:
         found = (None, _DECODER_ROWS_HOOK in inner)
@@ -189,9 +188,10 @@ def _chain_reason(original, exchange):
     return found
 
 
-def _rows(info, decoder_rows):
+def _rows(info, decoder_rows, sampled=None):
     """The local and fallback rows of MLPSyncBatchInfo._get_local_tensor /
-    _get_fallback_tensor as int lists, with decoder_replay_sync's column."""
+    _get_fallback_tensor as int lists, with decoder_replay_sync's columns (decoder
+    rows, then WRITER_IN_TAIL's sampled vote; each only when pending)."""
     global _FALLBACK_BASE
     local = [
         int(info.num_tokens),
@@ -220,6 +220,9 @@ def _rows(info, decoder_rows):
     fallback = list(base)
     if decoder_rows is not None:
         local.append(int(decoder_rows))
+        fallback.append(0)
+    if sampled is not None:
+        local.append(int(sampled))
         fallback.append(0)
     return local, fallback
 
@@ -265,11 +268,16 @@ def all_gather(original, info, device, group, use_all_reduce=False):
         _log_once(False, why)
         return original(info, device, group, use_all_reduce=use_all_reduce)
 
-    from sglang_tpu.models.deepseek_v41.decoder_replay_sync import _pending_rows
+    from sglang_tpu.models.deepseek_v41.decoder_replay_sync import (
+        _pending_rows,
+        _pending_sampled,
+        gathered_columns,
+    )
 
     sync_start = time.perf_counter()
     decoder_rows = _pending_rows()
-    local, fallback = _rows(info, decoder_rows)
+    sampled = _pending_sampled()
+    local, fallback = _rows(info, decoder_rows, sampled)
     if not _check_rows(info, local, fallback):
         # Protocol-safe even if only this rank falls back (module docstring).
         _latched[0] = "row_mismatch"
@@ -321,7 +329,7 @@ def all_gather(original, info, device, group, use_all_reduce=False):
         info.dp_cooperation_info = dp_attn.DPCooperationInfo.create(list(cols[5]))
     if decoder_hook:
         # decoder_replay_sync.gathered_decoder_rows, which this hook skipped.
-        info.global_decoder_rows = None if decoder_rows is None else list(cols[-1])
+        gathered_columns(info, cols)
     return None
 
 

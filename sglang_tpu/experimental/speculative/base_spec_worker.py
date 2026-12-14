@@ -301,6 +301,16 @@ def _warm_op(op: Callable, *args: Any, **kwargs: Any) -> None:
     _warm_execute(op, *args, **kwargs)
 
 
+def _is_tail_writer_accept(accept) -> bool:
+    """SGLANG_TPU_DSV41_WRITER_IN_TAIL's verify accept (tail_writer.TailWriterAccept);
+    imported here so a worker without the flag never loads the DSV4.1 module."""
+    if isinstance(accept, (AcceptResult, PendingAccept)):
+        return False
+    from sglang_tpu.models.deepseek_v41.tail_writer import TailWriterAccept
+
+    return isinstance(accept, TailWriterAccept)
+
+
 class TpuSpecWorker(BaseSpecWorker):
     """Speculative decoding as draft -> verify -> commit.
 
@@ -1128,6 +1138,23 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         return variant
 
+    def _check_tail_writer_output(self, bucket, logits_output, variant) -> None:
+        """WRITER_IN_TAIL: a carried verify returned the writer's outputs, in the
+        logits form its variant was picked for (as _fused_accept_variant checks the
+        separate path); hard fail here, naming the step, rather than in commit."""
+        from sglang_tpu.models.deepseek_v41 import tail_writer
+
+        has_top_k = bool(logits_output.has_next_token_global_top_k)
+        if tail_writer.writer_of(logits_output) is None:
+            raise RuntimeError(
+                "WRITER_IN_TAIL: the verify did not run the carried writer "
+                f"(variant={variant}, padded_bs={bucket.live_mask.shape[0]})"
+            )
+        if has_top_k != variant.endswith("_top_k"):
+            raise RuntimeError(
+                f"WRITER_IN_TAIL: the verify's logits form (top-k={has_top_k}) is "
+                f"not the one variant {variant} was picked for"
+            )
 
     def _fused_accept_variant_of(
         self, *, padded_bs: int, has_top_k: bool, greedy: bool
@@ -1781,6 +1808,13 @@ class TpuSpecWorker(BaseSpecWorker):
         if verify is not None and verify is not batch:
             self._check_supported(batch=verify, pp_proxy_tensors=None)
         sync = verify_sync_fields(plan)
+        if verify is not None and verify is not batch:
+            # The MLP sync wrote this step's gathered columns on the synced
+            # container only; the attached verify batch keeps an older step's.
+            # WRITER_IN_TAIL's DP-shared program choice reads this one.
+            verify.is_tpu_sampled_in_batch = getattr(
+                batch, "is_tpu_sampled_in_batch", True
+            )
         if verify is not None:
             with overridden_fields(verify, **sync):
                 verify_result = self._forward_decode(

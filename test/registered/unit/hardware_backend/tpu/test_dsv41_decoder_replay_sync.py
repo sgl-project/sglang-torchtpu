@@ -169,6 +169,86 @@ class TestDecoderRowsColumn(CustomTestCase):
         self.assertIsNone(info.global_decoder_rows)
 
 
+class TestSampledColumn(CustomTestCase):
+    """SGLANG_TPU_DSV41_WRITER_IN_TAIL's column: after the decoder rows, only
+    with the flag; the gathered max lands on the synced batch."""
+
+    def _batch(self, greedy, verify_greedy=None):
+        info = lambda g: SimpleNamespace(is_all_greedy=g)  # noqa: E731
+        return SimpleNamespace(
+            sampling_info=info(greedy),
+            mixed_verify_batch=(
+                None
+                if verify_greedy is None
+                else SimpleNamespace(sampling_info=info(verify_greedy))
+            ),
+        )
+
+    def test_vote_only_with_the_flag(self):
+        from sglang_tpu.envs import envs as tpu_envs
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL
+        with flag.override(False):
+            self.assertIsNone(sync._local_sampled(self._batch(False)))
+        with flag.override(True):
+            self.assertEqual(sync._local_sampled(self._batch(True)), 0)
+            self.assertEqual(sync._local_sampled(self._batch(False)), 1)
+            # A MIXED container votes for its attached verify batch too.
+            self.assertEqual(sync._local_sampled(self._batch(True, False)), 1)
+            self.assertEqual(sync._local_sampled(None), 0)
+
+    def test_column_order_and_gather(self):
+        width = _info()._get_local_tensor("cpu").numel()
+        with _sync_hooks():
+            info = _info()
+            for rows in (None, 7):
+                sync._SYNC.rows, sync._SYNC.sampled = rows, 1
+                try:
+                    local = info._get_local_tensor("cpu")
+                    fallback = info._get_fallback_tensor("cpu")
+                finally:
+                    sync._SYNC.rows = sync._SYNC.sampled = None
+                extra = [] if rows is None else [rows]
+                self.assertEqual(local.tolist()[width:], extra + [1])
+                self.assertEqual(fallback.tolist()[width:], [0] * (len(extra) + 1))
+        # Gathered: decoder rows from their column, the vote's max over ranks.
+        info = _info()
+        info.tp0_info_cpu = torch.tensor([[0] * 10 + [5, 0], [0] * 10 + [9, 1]])
+        sync._SYNC.rows, sync._SYNC.sampled = 5, 0
+        try:
+            sync.gathered_decoder_rows(None, info)
+        finally:
+            sync._SYNC.rows = sync._SYNC.sampled = None
+        self.assertEqual(info.global_decoder_rows, [5, 9])
+        self.assertIs(info.is_tpu_sampled_in_batch, True)
+        batch = SimpleNamespace(global_decoder_rows=None)
+        sync.batch_decoder_rows(None, batch, info)
+        self.assertIs(batch.is_tpu_sampled_in_batch, True)
+        # Flag off: no column, the batch keeps no value (readers default True).
+        sync.gathered_decoder_rows(None, info)
+        self.assertIsNone(info.is_tpu_sampled_in_batch)
+        fresh = SimpleNamespace()
+        sync.batch_decoder_rows(None, fresh, info)
+        self.assertFalse(hasattr(fresh, "is_tpu_sampled_in_batch"))
+        # A reused batch drops the earlier step's vote.
+        reused = SimpleNamespace(is_tpu_sampled_in_batch=False)
+        sync.batch_decoder_rows(None, reused, info)
+        self.assertFalse(hasattr(reused, "is_tpu_sampled_in_batch"))
+
+    def test_copy_carries_the_value(self):
+        src = SimpleNamespace(
+            decoder_fill_lens=None,
+            global_decoder_rows=None,
+            is_tpu_sampled_in_batch=False,
+        )
+        out = sync.copy_decoder_fields(SimpleNamespace(), src)
+        self.assertIs(out.is_tpu_sampled_in_batch, False)
+        out = sync.copy_decoder_fields(
+            SimpleNamespace(), SimpleNamespace(decoder_fill_lens=None)
+        )
+        self.assertFalse(hasattr(out, "is_tpu_sampled_in_batch"))
+
+
 class TestFillLens(CustomTestCase):
     def test_extend_records_fill_lens_and_decode_conversion_drops_them(self):
         batch = SimpleNamespace(

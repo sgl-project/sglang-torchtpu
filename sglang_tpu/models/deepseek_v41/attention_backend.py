@@ -256,6 +256,10 @@ class DSV41TPUForwardMetadata:
     # forward's row op inputs, expanded inside its own program (bind_forward_metadata)
     # into the row fields; a graph input only with the flag.
     rows_in_trace: Optional[Any] = None
+    # SGLANG_TPU_DSV41_WRITER_IN_TAIL (tail_writer.TailWriterCarry): the busy step's
+    # draft KV writer inputs, run at the end of the verify program's trace. A graph
+    # input only with the flag (_METADATA_INPUT_FIELDS); None otherwise.
+    tail_writer: Optional[Any] = None
     # Request-window row moves of an extend forward (history in, window out), or
     # the same moves as whole pages under SGLANG_TPU_DSV41_SWA_PAGE_MOVES.
     swa_window_plan: Optional[Union[WindowPlan, WindowPageMoves]] = None
@@ -346,6 +350,17 @@ def _shared_rope_rows_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get())
 
 
+def _writer_in_tail_env() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL.get())
+
+
+# Same rule as the step-start carry: a graph input only with the flag, read once
+# at import, so flag off the metadata pytree is exactly as before.
+TAIL_WRITER_FIELDS_ON = _writer_in_tail_env()
+if TAIL_WRITER_FIELDS_ON:
+    _METADATA_INPUT_FIELDS = _METADATA_INPUT_FIELDS + ("tail_writer",)
 
 
 def _fused_ep_enabled() -> bool:

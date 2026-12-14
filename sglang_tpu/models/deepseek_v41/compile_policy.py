@@ -1241,6 +1241,13 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         key = super()._direct_compile_specialization_key(
             attention_metadata, *args, **kwargs
         )
+        from sglang_tpu.models.deepseek_v41 import attention_backend as _ab
+
+        if _ab.TAIL_WRITER_FIELDS_ON:
+            # SGLANG_TPU_DSV41_WRITER_IN_TAIL: the carried writer's form (variant,
+            # argument structure); None on every program without a carry.
+            carry = getattr(attention_metadata, "tail_writer", None)
+            key = (*key, None if carry is None else carry.key())
         if self._step_start_in_draft():
             # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: every value the carried
             # step-start bakes into the trace, and each carried tensor's form.
@@ -1633,7 +1640,28 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         call_tail, warm_tail = super()._direct_compile(
             fn_tail, name=f"{self.name}/tail"
         )
+        # SGLANG_TPU_DSV41_WRITER_IN_TAIL: the tail with the draft KV writer at its
+        # end, one more program over the target and the draft (None when off).
+        call_tail_writer, warm_tail_writer = self._tail_writer_program(fn_tail)
+        if call_tail_writer is not None:
+            # The spec worker's per-step gate (tail_writer.ready) carries only then.
+            self.model_runner._tail_writer_ready = True
         _log_split_cut(self.name, cut)
+
+        def tail_call():
+            """The tail program for this launch: the writer form when the spec
+            worker left a carry (tail_writer.take_pending), else the plain tail."""
+            from sglang_tpu.models.deepseek_v41 import tail_writer
+
+            carry = tail_writer.take_pending()
+            if carry is None:
+                return call_tail
+            if call_tail_writer is None:
+                raise RuntimeError(
+                    "WRITER_IN_TAIL: a writer carry is pending but this verify "
+                    "policy built no tail+writer program"
+                )
+            return _carrying_tail_writer(carry, call_tail_writer)
 
         def call(*args, **kwargs):
             # Decided at the first call (warmup), once buckets and shards exist.
@@ -1641,8 +1669,11 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             if staged is None:  # phase 1: the tail reads the cut layer from HBM
                 if tpu_envs.SGLANG_TPU_DSV41_ENGRAM_SPLIT_GUARD.get():
                     _log_guard_inert(self.name)
+                run_tail = tail_call()
                 call_head(*args, **kwargs)
+                return run_tail(*args, **kwargs)
             staging, index = staged
+            run_tail = tail_call()
             # The cut layer's ids (device-hashed, queued before this call) go to
             # the host now, so the gather overlaps the head program.
             ids = _engram_carried()[1][index]
@@ -1656,6 +1687,7 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                     ids,
                     padded,
                     call_head,
+                    run_tail,
                     self.name,
                     args,
                     kwargs,
@@ -1673,6 +1705,7 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 )  # the tail has not read the rows yet
                 raise
             try:
+                out = _with_cut_rows(index, rows, run_tail, *args, **kwargs)
                 event = staging.make_consumer_event()
                 ticket.record_consumer(event if event is not None else out)
             except BaseException:
@@ -1685,10 +1718,27 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             return out
 
         def warmup_async(*args, **kwargs):
+            from sglang_tpu.models.deepseek_v41 import tail_writer
+
+            # WRITER_IN_TAIL warmup of a writer form: the tail+writer program in place
+            # of the tail, submitted with the carry on the metadata and re-pinned on
+            # it at the deferred wait (after a shared-compile join), as the staged
+            # rows are (_with_engram).
+            carry = tail_writer.take_pending()
+            if carry is None:
+                warm_t = warm_tail
+            elif warm_tail_writer is None:
+                raise RuntimeError(
+                    "WRITER_IN_TAIL: a writer carry is pending but this verify "
+                    "policy built no tail+writer program"
+                )
+            else:
+                warm_t = _carrying_tail_writer_warm(carry, warm_tail_writer)
             staged = self._split_staging(core, cut)
             if staged is None:
                 # Both submitted now, against this call's metadata; executed in order.
                 head = warm_head(*args, **kwargs)
+                tail = warm_t(*args, **kwargs)
                 return PendingCall(lambda: (head.wait(), tail.wait())[1])
             staging, index = staged
             # As the first call() does: the guard's null rows, deadline worker and
@@ -1709,6 +1759,7 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
                 _release_keeping_error(ticket.abort)
                 raise
             try:
+                tail = _with_engram(carried, index, rows, warm_t, *args, **kwargs)
                 event = staging.make_consumer_event()
                 ticket.record_consumer(event if event is not None else rows)
             except BaseException:
@@ -1732,6 +1783,61 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             return PendingCall(run)
 
         return call, warmup_async
+
+    def _tail_writer_program(self, fn_tail):
+        """SGLANG_TPU_DSV41_WRITER_IN_TAIL: ``fn_tail`` with the draft KV writer at
+        its end (tail_writer.run_writer on the forward's output, the carry read from
+        the traced metadata), compiled over the target and the draft model with the
+        draft's KV pool in the donated state. None unless the spec worker attached
+        its draft worker on the target model runner (tail_writer.attach), before the
+        compile policy is installed."""
+        draft_worker = getattr(self.model_runner, "_tail_writer_draft", None)
+        if draft_worker is None:
+            return None, None
+        from sglang_tpu.models.deepseek_v41 import tail_writer
+
+        draft_runner = draft_worker.model_runner
+
+        def fn_tail_writer(input_ids, positions, forward_batch, *args, **kwargs):
+            out = fn_tail(input_ids, positions, forward_batch, *args, **kwargs)
+            metadata = get_forward_context().attn_backend.forward_metadata
+            carry = getattr(metadata, "tail_writer", None)
+            if carry is None:
+                raise RuntimeError("the tail+writer program traced without a carry")
+            _log_traced_tail_writer(self.name, carry.variant)
+            return tail_writer.with_writer(
+                out, tail_writer.run_writer(draft_worker, out, carry)
+            )
+
+        from sglang_tpu.models.deepseek_v41.direct_tracer import (
+            discover_extra_tensor_attrs,
+        )
+
+        model = _TargetAndDraft(self.model_runner.model, draft_runner.model)
+        # The draft's plain tensor attrs as its own policy registers them
+        # (direct_tracer.prepare_direct_compile), discovered here: the target's
+        # policy installs before the draft's.
+        draft_extras, _ = discover_extra_tensor_attrs(draft_runner.model)
+        extra = tuple(
+            f"target.{a}" for a in self.get_model_extra_tensor_attrs()
+        ) + tuple(f"draft.{a}" for a in draft_extras)
+        pool = _WriterKVPool(
+            primary=self.get_direct_compile_kv_pool(),
+            draft_pool=draft_runner.token_to_kv_pool,
+        )
+        # What the program baked of the draft, checked against the draft policy
+        # once it is installed (block_spec_worker._warmup_tail_writer).
+        self.model_runner._tail_writer_draft_baked = (
+            frozenset(draft_extras),
+            draft_runner.token_to_kv_pool,
+        )
+        return super()._direct_compile(
+            fn_tail_writer,
+            name=f"{self.name}/tail+writer",
+            model=model,
+            model_extra_tensor_attrs=extra,
+            kv_pool=pool,
+        )
 
     def _split_staging(self, core, cut: int):
         """(SplitStaging, hash index) when the cut layer's table stays on the host
@@ -2090,6 +2196,130 @@ def _release_keeping_error(release) -> None:
             logger.exception("Engram split: ticket cleanup raised during a failure")
         except Exception:  # noqa: BLE001
             pass
+
+
+class _TargetAndDraft(torch.nn.Module):
+    """WRITER_IN_TAIL: the model of the tail+writer program, the target and the
+    draft as submodules (``target.`` / ``draft.`` names; tensors the draft shares
+    with the target, e.g. its attached vocab, are aliases direct_compile dedupes)."""
+
+    def __init__(self, target: torch.nn.Module, draft: torch.nn.Module) -> None:
+        super().__init__()
+        self.target = target
+        self.draft = draft
+
+
+class _WriterKVPool:
+    """WRITER_IN_TAIL: the tail+writer program's KV state, the target's (with the
+    split carry) followed by the draft's KV pool. Both are written in place inside
+    the program and handed back as state, as each is in its own program."""
+
+    def __init__(self, *, primary, draft_pool) -> None:
+        self._primary = primary
+        self._draft_pool = draft_pool
+        # Checked at the first get_state, not here: the split carry in the primary
+        # state is built on first use (after the token buckets that size it).
+        self._checked = False
+        # KV swap handback only when both pools opt in (see _SplitCarryKVPool).
+        self.supports_kv_swap = (
+            getattr(primary, "supports_kv_swap", False) is True
+            and getattr(draft_pool, "supports_kv_swap", False) is True
+        )
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name in ("_primary", "_draft_pool", "_checked"):
+            raise AttributeError(name)
+        return getattr(self._primary, name)
+
+    def get_state(self) -> list[torch.Tensor]:
+        primary, draft = self._primary.get_state(), self._draft_pool.get_state()
+        if not self._checked:
+            shared = {_storage_key(t) for t in primary} & {
+                _storage_key(t) for t in draft
+            }
+            if shared:
+                raise ValueError(
+                    f"WRITER_IN_TAIL: the target and draft KV states share "
+                    f"{len(shared)} tensors; a program cannot donate one tensor twice"
+                )
+            self._checked = True
+        return [*primary, *draft]
+
+    def set_state(self, state: list[torch.Tensor]) -> None:
+        split = len(state) - len(self._draft_pool.get_state())
+        self._primary.set_state(state[:split])
+        self._draft_pool.set_state(state[split:])
+
+
+def _storage_key(t: torch.Tensor):
+    """The buffer a state tensor donates (views of one storage share it). A
+    storage-less tensor, or one whose storage has no address (empty or meta:
+    data_ptr() is 0 there), is keyed by its own identity."""
+    try:
+        ptr = t.untyped_storage().data_ptr()
+    except (RuntimeError, NotImplementedError):  # a storage-less (e.g. fake) tensor
+        ptr = 0
+    return ("ptr", ptr) if ptr else ("id", id(t))
+
+
+def _carrying_tail_writer(carry, run):
+    """Put the writer carry on the attention metadata (a graph input of the
+    tail+writer program) for ``run``'s launch, and take it off afterwards."""
+
+    @functools.wraps(run)
+    def carried(*args, **kwargs):
+        metadata = get_forward_context().attn_backend.forward_metadata
+        metadata.tail_writer = carry
+        try:
+            return run(*args, **kwargs)
+        finally:
+            metadata.tail_writer = None
+
+    return carried
+
+
+def _carrying_tail_writer_warm(carry, warm):
+    """The tail+writer program's warmup with ``carry`` on the attention metadata:
+    bound while the call's inputs are captured, and re-pinned on the same metadata
+    object at the deferred wait (shared SPMD warmup executes only after its join),
+    then taken off."""
+
+    @functools.wraps(warm)
+    def carried(*args, **kwargs):
+        metadata = get_forward_context().attn_backend.forward_metadata
+        previous = metadata.tail_writer
+        metadata.tail_writer = carry
+        try:
+            pending = warm(*args, **kwargs)
+        finally:
+            metadata.tail_writer = previous
+
+        def run():
+            before = metadata.tail_writer
+            metadata.tail_writer = carry
+            try:
+                return pending.wait()
+            finally:
+                metadata.tail_writer = before
+
+        return PendingCall(run)
+
+    return carried
+
+
+_TRACED_TAIL_WRITER_LOGGED: set = set()
+
+
+def _log_traced_tail_writer(name: str, variant: str) -> None:
+    """Trace-time engagement (once per form)."""
+    key = (name, variant)
+    if key not in _TRACED_TAIL_WRITER_LOGGED:
+        _TRACED_TAIL_WRITER_LOGGED.add(key)
+        logger.info(
+            "[dsv41] site=writer_in_tail used=True program=%s/tail+writer variant=%s",
+            name,
+            variant,
+        )
 
 
 def _guarded_split_step(

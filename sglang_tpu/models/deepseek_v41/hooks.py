@@ -228,9 +228,13 @@ check_tpu_dsv41_decoder_replay (in allow_tpu_dsv41_encoder_replay)
   Upstream PR or issue: not filed (decoder CED prefill on TPU).
   Remove when: the core validator asks the platform about DP decoder tails.
 
+decoder_replay_sync.hook_specs (decoder SWA bounded replay scheduler state;
+WRITER_IN_TAIL's sampled column)
   Why: the TPU backend needs each extend request's full fill length (the
        "prompt" row rule) and every DP rank's decoder row count (the shared
        decoder row bucket); core's ScheduleBatch, ForwardBatch and MLP sync
+       carry neither. SGLANG_TPU_DSV41_WRITER_IN_TAIL needs whether any DP
+       rank's batch samples (every rank must pick the same verify program).
   How: AFTER prepare_for_extend / convert_decode_to_extend / copy keep
        ScheduleBatch.decoder_fill_lens; AFTER ForwardBatch.init_new copies it
        and global_decoder_rows, and AFTER EagerRunner.load_batch carries them

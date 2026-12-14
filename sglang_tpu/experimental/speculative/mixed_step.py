@@ -16,6 +16,7 @@ _MLP_SYNC_FIELDS = (
     "draft_global_num_tokens_for_logprob",
     "is_extend_in_batch",
     "is_tpu_mm_extend_in_batch",
+    "is_tpu_sampled_in_batch",
     "tbo_split_seq_index",
     "global_forward_mode",
     "can_run_decode_cuda_graph",
