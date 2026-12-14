@@ -7,15 +7,9 @@ import logging
 import math
 from typing import Any
 
-from sglang.srt.arg_groups.model_override_base import (
-    attention_backends_of,
-    model_config_of,
-    resolving_view,
-    use_mla_backend,
-)
+from sglang.srt.arg_groups.model_override_base import resolving_view, use_mla_backend
 from sglang.srt.arg_groups.overrides import declare_resolution
 from sglang.srt.arg_groups.resolution_hooks import run_hook
-from sglang.srt.configs.hybrid_arch import mambaish_config
 from sglang.srt.platforms import current_platform
 from sglang.srt.speculative.spec_registry import supports_hicache_dcp
 
@@ -288,57 +282,7 @@ def resolve_hicache_key_scheme(server_args: Any):
 
 
 def resolve_layout_io_compatibility(server_args: Any):
-    from sglang_tpu.tpu_dma_hicache import is_tpu_dma_hicache_backend
-
     cfg = resolving_view(server_args)
-    tpu_dma = is_tpu_dma_hicache_backend(cfg.hicache_io_backend)
-    if cfg.hicache_io_backend == "torch_tpu" or tpu_dma:
-        # The TPU fused host pool (torch_tpu) and raiden both mirror the fused
-        # device pool, which only supports the "page_first_fused" layout.
-        if cfg.hicache_mem_layout != "page_first_fused":
-            raise ValueError(
-                f"{cfg.hicache_io_backend} io backend requires "
-                "--hicache-mem-layout page_first_fused, but got "
-                f"{cfg.hicache_mem_layout!r}. "
-                "Re-run with --hicache-mem-layout page_first_fused."
-            )
-
-        # Offload copies the device KV pool, so the pool and every attention
-        # backend reading it must support this io backend. Read through the
-        # module: plugins patch its helpers to register backends and pools.
-        from sglang_tpu import tpu_platform
-
-        tpu_platform.validate_kv_offload_pools(
-            io_backend=cfg.hicache_io_backend,
-            attention_backend=cfg.attention_backend,
-            attention_backends=attention_backends_of(cfg),
-            use_mla=use_mla_backend(server_args),
-            hybrid_linear=mambaish_config(model_config_of(server_args)) is not None,
-        )
-
-        if (
-            cfg.hicache_io_backend == "torch_tpu"
-            and model_config_of(server_args).is_hybrid_swa
-        ):
-            raise ValueError(
-                "torch_tpu KV offloading does not support hybrid "
-                "sliding-window models: its host pool mirrors only the "
-                "full-attention pool, and the SWA sub-pool has its own "
-                "page-id space with no host storage. Re-run with "
-                "--hicache-io-backend raiden (one host pool per sub-pool), "
-                "with --disable-hybrid-swa-memory (sliding layers then "
-                "share the full-size pool), or without "
-                "--enable-hierarchical-cache."
-            )
-
-    if tpu_dma and cfg.hicache_storage_backend is not None:
-        raise ValueError(
-            f"{cfg.hicache_io_backend} io backend supports only L2 (TPU<->host) "
-            "offload and has no L3 storage path. Remove --hicache-storage-backend "
-            f"({cfg.hicache_storage_backend!r}) or choose a different "
-            "--hicache-io-backend."
-        )
-
     if cfg.hicache_mem_layout == "page_unified":
         # page_unified is only ever driven by the kernel backend's relayout
         # pair; the rewrites below are about the other page layouts.
