@@ -1717,6 +1717,22 @@ class TpuEnvs:
     # flat output, so recipes set 1024.
     # Fewer engagements only: bitwise to the torch post at the dropped rows.
     SGLANG_TPU_DSV41_MHC_EXACT_POST_MIN_ROWS = EnvInt(None)
+    # DeepSeek-V4.1 mHC boundary into an Engram layer (L1, L14), which the shifted
+    # seam declines: one seam call (kernels/mhc/shifted_post_pre_rms.py, EngramPhase)
+    # runs the Engram gate on the updated residual, then the collapse, RMSNorm and
+    # next gates; with the post when it is in the same program, else (the c256
+    # ENGRAM_SPLIT_CUT tail) from the residual. Same seam row range. Not bitwise
+    # (gate, collapse and mix sum orders). False registers nothing.
+    SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM = EnvBool(False)
+    # With it: seam calls of at most this many rows (decode and the extend
+    # chunks: c256 4096, the carved 2112 / 2176 / 4352). Larger calls take the
+    # stock chain.
+    SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM_MAX_ROWS = EnvInt(4352)
+    # With SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM: the carried form (identity post, post 0)
+    # passes y as zeros instead of materialising residual stream 0 (a strided
+    # copy). post is 0, so outputs equal the flag-off ones up to the
+    # sign of zero. Read at trace time.
+    SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM_ZERO_Y = EnvBool(False)
     # With SGLANG_TPU_DSV41_FUSED_OPROJ: in forwards of at most 64 rows per rank, the
     # two ranks on a chip split the fused output projection (each streams half of
     # wo_a's groups and half of wo_b's columns for both cores' rows;

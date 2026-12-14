@@ -114,6 +114,21 @@ register_after_load, tpu_dsv41_mhc_exact_post
   Upstream PR or issue: not filed.
   Remove when: core's TPU post dispatches through a platform op.
 
+prepare_after_load, tpu_dsv41_engram_seam_forward,
+tpu_dsv41_engram_seam_with_residual
+  (registered only with SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM=1, see engram_seam_hook_specs)
+  Why: the boundary into an Engram layer has no next sublayer for the shifted
+       seam, so the post, the Engram gate, the next combine + RMSNorm and the
+       next mix_stats run as separate XLA / Pallas passes over the residual.
+  How: AFTER post_load_weights marks the boundaries and binds the ops on TPU7x.
+       tpu_dsv41_shifted_mhc records the marked post; AROUND
+       DeepseekV4Model._forward_layers_hc_pre_from_prev scopes the record and
+       the deferred gate to one layer loop; AROUND Engram.forward lets
+       tpu_dsv41_engram_gate defer its gate; AROUND HcState.with_residual runs
+       it as one seam call (post included when recorded) and returns the next
+       input and gates. Bodies in sglang_tpu.models.deepseek_v41.ops.mhc_engram_seam.
+  Upstream PR or issue: not filed.
+  Remove when: core's layer loop hands the Engram gate to the boundary.
 
 tpu_dsv41_engram_gate
   Why: the torch fallback of sglang.srt.layers.engram.engram_gate uses
@@ -1089,6 +1104,16 @@ def tpu_dsv41_shifted_mhc(original, hc, y, residual, coefficients, next):
         state = fused_target_boundary(hc, y, residual, coefficients, next)
         if state is not None:
             return state
+    if next is None and getattr(
+        getattr(hc, "norm", None), "_tpu_engram_seam_feeds", False
+    ):
+        # SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM: the next layer's Engram may take
+        # this post into its seam call.
+        from sglang_tpu.models.deepseek_v41.ops.mhc_engram_seam import note_post
+
+        state = original(hc, y, residual, coefficients, next)
+        note_post(hc, y, residual, coefficients, state)
+        return state
     return original(hc, y, residual, coefficients, next)
 
 
@@ -1159,6 +1184,12 @@ def tpu_dsv41_engram_gate(
         )
     if weight is None:
         weight = q_weight.float() * k_weight.float()
+    if _ENGRAM_SEAM[0]:
+        from sglang_tpu.models.deepseek_v41.ops.mhc_engram_seam import defer_gate
+
+        # SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM: the gate runs in the next seam call.
+        if defer_gate(x, kv, weight, eps, clamp_value, input_ids, image_token_id):
+            return x
     out = _fused_engram_gate(x, kv, q_weight, k_weight, eps, clamp_value, weight)
     if out is not None:
         if input_ids is not None:
@@ -1910,6 +1941,22 @@ def exact_post_hook_specs():
     ]
 
 
+# Set by engram_seam_hook_specs when SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM is on.
+_ENGRAM_SEAM = [False]
+
+
+def engram_seam_hook_specs():
+    """The Engram-aware mHC seam, only with SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM.get():
+        return []
+    from sglang_tpu.models.deepseek_v41.ops import mhc_engram_seam
+
+    _ENGRAM_SEAM[0] = True
+    return mhc_engram_seam.hook_specs()
+
+
 def engram_hbm_hook_specs():
     """The HBM Engram layers, only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off"."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2012,6 +2059,11 @@ def hook_specs():
         (
             "sglang.kernels.ops.layernorm.mhc.mhc_combine",
             tpu_dsv41_hc_combine,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.kernels.ops.layernorm.mhc.mhc_stream_mean",
+            tpu_dsv41_mhc_stream_mean,
             HookType.AROUND,
         ),
         (
@@ -2152,6 +2204,7 @@ def hook_specs():
         *dspark_markov_shard_hook_specs(),
         *engram_hbm_hook_specs(),
         *exact_post_hook_specs(),
+        *engram_seam_hook_specs(),
         *bake_small_constants_hook_specs(),
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),

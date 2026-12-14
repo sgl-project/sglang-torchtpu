@@ -43,6 +43,30 @@ class PostPreEpilogue(NamedTuple):
     overlap: bool = False
 
 
+class EngramPhase(NamedTuple):
+    """The Engram gate of the layer this boundary feeds, applied to the updated
+    residual R' before the collapse (SGLANG_TPU_DSV41_MHC_ENGRAM_SEAM):
+
+        gate[t, j] = sigmoid(ssqrt(<R'_j * weight_j, key_j> * rstd(R'_j)
+                                   * rstd(key_j) / sqrt(D)))
+        R''_j = bf16(R'_j + gate[t, j] * value)
+
+    rstd over D per (token, stream); ssqrt the signed square root with
+    magnitude clamped at ``clamp_value`` (-0.0 counts as negative). ``kv``
+    [T, (M + 1) * D] BF16 holds the M keys then the value; ``weight`` [M, D]
+    F32 is q_weight * k_weight; ``keep`` [T] F32 is 1 on rows that skip the
+    gate (image tokens). Where R' is already the residual (no post in the
+    program), the caller passes the identity post: post 0, comb I, any finite
+    sublayer rows (exact).
+    """
+
+    kv: jax.Array
+    weight: jax.Array
+    keep: jax.Array
+    eps: float
+    clamp_value: float
+
+
 class GateInputMode(StrEnum):
     """HBM DMA control or compiler-managed VMEM input windows."""
 
@@ -106,6 +130,36 @@ def _token_tile(t: int) -> int:
     raise ValueError(f"T={t} is not a multiple of 16")
 
 
+def _engram_token_tile(t: int) -> int:
+    """Token tile with the Engram phase. Up to 128 rows, one tile. Past that the
+    kv tiles ((M + 1) * D BF16 per row) do not fit three-deep beside 128-row tiles
+    in the 50 MiB limit, so the first of 64, 32, 48, 80 and 16 rows (in that
+    order) that divides T."""
+    if t <= 128:
+        return t
+    for tile in (64, 32, 48, 80, 16):
+        if t % tile == 0:
+            return tile
+    raise ValueError(f"T={t} is not a multiple of 16")
+
+
+def _engram_input_copies(xh, rh, kvh, x_slot, residual_slot, kv_slot, sems, rows):
+    """A tile's input DMAs with the Engram phase: the sublayer output, the
+    residual and the kv rows."""
+    return (
+        pltpu.make_async_copy(xh.at[rows, :], x_slot, sems.at[0]),
+        pltpu.make_async_copy(rh.at[rows, :], residual_slot, sems.at[1]),
+        pltpu.make_async_copy(kvh.at[rows, :], kv_slot, sems.at[2]),
+    )
+
+
+def _signed_sqrt(dot: jax.Array, clamp_value: float) -> jax.Array:
+    """engram_host.signed_sqrt: the sign bit decides, so -0.0 is negative."""
+    magnitude = jnp.sqrt(jnp.maximum(jnp.abs(dot), clamp_value))
+    negative = jax.lax.bitcast_convert_type(dot, jnp.int32) < 0
+    return jnp.where(negative, -magnitude, magnitude)
+
+
 def shifted_post_pre_rms(
     x: jax.Array,
     flat: jax.Array,
@@ -131,6 +185,7 @@ def shifted_post_pre_rms(
     epilogue: PostPreEpilogue | None = None,
     logical_rows: int | None = None,
     single_tile: bool = False,
+    engram: EngramPhase | None = None,
 ) -> tuple[jax.Array, ...]:
     """Update residuals and collapse with incoming pre; predict gates separately.
 
@@ -162,6 +217,9 @@ def shifted_post_pre_rms(
         to HBM right before the call (an exposed copy at decode sizes).
         ``single_tile`` runs all rows as one token tile (no pipelining), past
         ``_token_tile``'s 128 rows, for an epilogue at wide decode buckets.
+        ``engram`` (EngramPhase) gates R' with the next layer's Engram before
+        the collapse, so the residual, value and gates are those of R''.
+        Compiler-managed gate inputs only; no logical_rows or epilogue.
     """
     rows_in, d = x.shape
     logical = logical_rows is not None
@@ -172,6 +230,12 @@ def shifted_post_pre_rms(
         t = rows_in
     # single_tile (SGLANG_TPU_DSV41_MHC_QA_WIDE_ROWS): the whole batch as one
     # token tile past _token_tile's 128, so an epilogue can follow it.
+    if single_tile:
+        token_tile = t
+    elif engram is not None:
+        token_tile = _engram_token_tile(t)
+    else:
+        token_tile = _token_tile(t)
     num_tiles = t // token_tile
     input_buffers = min(3, num_tiles)
     output_buffers = min(2, num_tiles)
@@ -208,6 +272,13 @@ def shifted_post_pre_rms(
     if norm_weight is not None:
         assert norm_weight.shape == (d,)
         assert norm_weight.dtype in (jnp.bfloat16, jnp.float32)
+    if engram is not None:
+        assert gate_input_mode == GateInputMode.COMPILER
+        assert epilogue is None and not logical
+        assert engram.kv.shape == (rows_in, (m + 1) * d)
+        assert engram.kv.dtype == jnp.bfloat16
+        assert engram.weight.shape == (m, d) and engram.weight.dtype == jnp.float32
+        assert engram.keep.shape == (rows_in,) and engram.keep.dtype == jnp.float32
 
     def kernel(
         xh,
@@ -218,6 +289,7 @@ def shifted_post_pre_rms(
         wh,
         norm_refs,
         epilogue_in,
+        engram_in,
         yh,
         vh,
         mh,
@@ -240,6 +312,7 @@ def shifted_post_pre_rms(
         projection_buf,
         epilogue_scratch,
         stage,
+        engram_scratch,
     ):
         if epilogue is not None and not epilogue.overlap:
             epilogue.start(epilogue_in, epilogue_out, epilogue_scratch)
@@ -409,6 +482,85 @@ def shifted_post_pre_rms(
             r = pl.ds(ri * group, group)
             gate_weight = engram_in[1]
             acts[:group, :] = xr[r, :]
+            for i in range(m):
+                acts[pl.ds((i + 1) * group, group), :] = rr[r, pl.ds(i * d, d)]
+            c = jnp.pad(
+                coeff[slot, ri, :, :], ((0, 0), (0, -parts * (m + 1) * group % 256))
+            )
+            for ec in range(d // columns):
+                a = acts[:, pl.ds(ec * columns, columns)]
+                rhs = jnp.pad(
+                    jnp.concatenate([a] * parts, axis=0),
+                    ((0, -parts * (m + 1) * group % 256), (0, 0)),
+                )
+                result = jax.lax.dot(c, rhs, preferred_element_type=jnp.float32).astype(
+                    jnp.bfloat16
+                )
+                for j in range(m):
+                    yr[r, pl.ds(j * d + ec * columns, columns)] = result[
+                        j * group : (j + 1) * group, :
+                    ]
+            updated = yr
+            keep = keep_tile[:, ri * group : (ri + 1) * group].T > 0
+            gates = []
+            for j in range(m):
+                h_sq = jnp.zeros((group, 128), jnp.float32)
+                k_sq = jnp.zeros((group, 128), jnp.float32)
+                dot = jnp.zeros((group, 128), jnp.float32)
+                for ec in range(d // columns):
+                    cols = pl.ds(j * d + ec * columns, columns)
+                    h = updated[r, cols].astype(jnp.float32)
+                    key = kvr[r, cols].astype(jnp.float32)
+                    hw = h * gate_weight[pl.ds(j, 1), pl.ds(ec * columns, columns)]
+                    for k in range(columns // 128):
+                        lanes = slice(k * 128, (k + 1) * 128)
+                        h_sq = h_sq + h[:, lanes] * h[:, lanes]
+                        k_sq = k_sq + key[:, lanes] * key[:, lanes]
+                        dot = dot + hw[:, lanes] * key[:, lanes]
+                rstd = jax.lax.rsqrt(
+                    jnp.sum(h_sq, axis=1, keepdims=True) / d + engram.eps
+                ) * jax.lax.rsqrt(jnp.sum(k_sq, axis=1, keepdims=True) / d + engram.eps)
+                score = jnp.sum(dot, axis=1, keepdims=True) * rstd * d**-0.5
+                gate = jax.nn.sigmoid(_signed_sqrt(score, engram.clamp_value))
+                gates.append(jnp.where(keep, 0.0, gate))
+            residual_squares = jnp.zeros((group, 128), jnp.float32)
+            value_squares = jnp.zeros((group, 128), jnp.float32)
+            for ec in range(d // columns):
+                value = kvr[r, pl.ds(m * d + ec * columns, columns)].astype(jnp.float32)
+                terms = []
+                for j in range(m):
+                    cols = pl.ds(j * d + ec * columns, columns)
+                    bf = (
+                        updated[r, cols].astype(jnp.float32) + gates[j] * value
+                    ).astype(jnp.bfloat16)
+                    yr[r, cols] = bf
+                    for k in range(columns // 128):
+                        q = bf[:, k * 128 : (k + 1) * 128].astype(jnp.float32)
+                        residual_squares = residual_squares + q * q
+                    terms.append(
+                        pre_tile[j : j + 1, ri * group : (ri + 1) * group].T
+                        * bf.astype(jnp.float32)
+                    )
+                value_bf16 = functools.reduce(jnp.add, terms).astype(jnp.bfloat16)
+                vr[r, pl.ds(ec * columns, columns)] = value_bf16
+                if norm_weight is not None:
+                    value_f32 = value_bf16.astype(jnp.float32)
+                    for lane_group in range(columns // 128):
+                        chunk = value_f32[:, lane_group * 128 : (lane_group + 1) * 128]
+                        value_squares = value_squares + chunk * chunk
+            if norm_weight is not None:
+                norm_square[0][r, :] = jnp.sum(value_squares, axis=1, keepdims=True)
+            sbuf[r, :] = jnp.sum(residual_squares, axis=1, keepdims=True)
+            if norm_weight is not None:
+                _rms_norm_inplace(
+                    vr.at[pl.ds(ri * group, group), :],
+                    norm_work_refs[0],
+                    norm_square[0][pl.ds(ri * group, group), :],
+                    columns=columns,
+                    eps=norm_eps,
+                )
+
+        def run_tile(tile_index, xr, rr, yr, vr, kvr=None):
             previous_projected = projection_buf[...]
 
             if not early_prep:
@@ -421,7 +573,12 @@ def shifted_post_pre_rms(
 
             pre_tile = load_gate(pr, tile_index)
             slot = tile_index % 2
+            if engram is not None:
+                keep_tile = load_gate(engram_in[2], tile_index)
             for ri in range(tile // group):
+                if engram is not None:
+                    engram_group(ri, xr, rr, kvr, yr, vr, pre_tile, keep_tile, slot)
+                    continue
                 r = pl.ds(ri * group, group)
                 acts[:group, :] = xr[r, :]
                 for i in range(m):
@@ -524,6 +681,7 @@ def shifted_post_pre_rms(
                 input_residual.at[slot],
                 output_y.at[output_slot],
                 output_v.at[output_slot],
+                **({} if engram is None else {"kvr": engram_scratch[0].at[slot]}),
             )
             if not early_output:
                 for component in range(2):
@@ -878,6 +1036,59 @@ def _shifted_jax(
     return outs if rows == t or six_rows else tuple(o[:t] for o in outs)
 
 
+def _engram_seam_jax(
+    y: jax.Array,
+    residual: jax.Array,
+    post: jax.Array,
+    comb: jax.Array,
+    packed: jax.Array,
+    scale: jax.Array,
+    base: jax.Array,
+    pre: jax.Array,
+    norm_weight: jax.Array,
+    kv: jax.Array,
+    gate_weight: jax.Array,
+    keep: jax.Array,
+    rms_eps: float,
+    hc_eps: float,
+    sinkhorn_iters: int,
+    norm_eps: float,
+    engram_eps: float,
+    clamp_value: float,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """_shifted_jax with the next layer's Engram gate on R' (EngramPhase): post
+    + Engram gate + next pre (collapse, RMSNorm, gates) in one call."""
+    t = residual.shape[0]
+    rows = -(-t // 16) * 16
+    if rows != t:
+        # Zero rows stay finite (zero keys and value: gate 1/2 of zero) and are
+        # sliced off.
+        y, residual, post, comb, pre, kv, keep = (
+            jnp.pad(a, ((0, rows - t),) + ((0, 0),) * (a.ndim - 1))
+            for a in (y, residual, post, comb, pre, kv, keep)
+        )
+    outs = shifted_post_pre_rms(
+        y,
+        residual,
+        post,
+        comb,
+        packed,
+        scale,
+        base,
+        pre,
+        norm_weight=norm_weight,
+        rms_eps=rms_eps,
+        hc_pre_eps=hc_eps,
+        hc_sinkhorn_eps=hc_eps,
+        sinkhorn_repeat=sinkhorn_iters,
+        norm_eps=norm_eps,
+        gate_input_mode=GateInputMode.COMPILER,
+        unpadded_gates=True,
+        early_prep=_early_prep(rows),
+        unpinned_seam_inputs=vmem_seam_mode(rows, "engram"),
+        engram=EngramPhase(kv, gate_weight, keep, engram_eps, clamp_value),
+    )
+    return outs if rows == t else tuple(o[:t] for o in outs)
 
 
 class _QaBeforeMixCopy(NamedTuple):
