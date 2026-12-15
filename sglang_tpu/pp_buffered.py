@@ -1000,6 +1000,9 @@ def build_pp_buffered_handoff(
             table,
             wire_tiles_error,
             wire_tiles_off_reason,
+            # Every rank's capture writer and the writers of the modules in
+            # its capture directory (record_capture_launch).
+            pp_wire.capture_launch_state(),
         ),
         group=world_group.cpu_group,
     )
@@ -1009,6 +1012,7 @@ def build_pp_buffered_handoff(
             f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error, "
             f"off reason by rank: {states})"
         )
+    pp_wire.record_capture_launch([state[4] for state in states])
     off_reasons = sorted({state[3] for state in states if state[3]})
     if off_reasons and world_group.rank_in_group == 0:
         logger.error("buffered hand-off: %s", "; ".join(off_reasons))

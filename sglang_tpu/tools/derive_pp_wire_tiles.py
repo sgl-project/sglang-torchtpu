@@ -8,8 +8,8 @@ sidecars record another libtpu fingerprint or other flags::
 
     # 1. Start the server with the table off and the capture on, into a fresh
     #    directory; stop it once warmup is done. Each stage writes
-    #    <dir>/stage<k>/rows<r>-*.mlir/.json (a stage whose directory already
-    #    holds a capture writes nothing).
+    #    <dir>/stage<k>/rows<r>-*.mlir/.json and, once the stage hand-off is
+    #    built, <dir>/stage<k>/launch.json.
     SGLANG_TPU_PP_WIRE_TILES_CAPTURE=<dir> python -m sglang.launch_server ...
     # 2. Derive the table, on a host without TPU chips (there, importing JAX
     #    appends a LIBTPU_INIT_ARGS flag serving did not run with).
@@ -25,8 +25,10 @@ every stage
 must be captured and the stages' layer ranges must partition the model. The
 digest also covers the process's TPU compile-cache key (kernel sources and
 every env knob they read), so equal digests mean equal programs. A directory
-should hold one launch's capture; the digest is the guard, and the tool
-refuses a directory that mixes captures.
+holds one launch's capture: the server refuses to start into a directory
+with another launch's modules, every stage writes a launch record naming
+its launch's writers once the buffered hand-off is built, and the tool
+refuses a directory whose records or sidecars mix launches.
 
 The report is diagnostic only, with no table, when the replay would not
 compile as serving does or serving would refuse the table: the model does not
@@ -276,12 +278,15 @@ def apply_serving_interface(
     *,
     argument_layouts: Sequence[Sequence[int]],
     donated_inputs: Iterable[int],
+    result_layouts: Sequence[Sequence[int]] = (),
 ) -> str:
     """``text`` with serving's compile interface on ``@main``'s arguments: each
     donated one marked ``jax.buffer_donor`` (unless the module already aliases
-    it), each layout serving gives as ``mhlo.layout_mode``. An explicit
+    it), each layout serving gives as ``mhlo.layout_mode``; and on its
+    results, the layouts torch_tpu pins (``result_layouts``). An explicit
     row-major layout is a constraint too; only ``[]`` leaves the compiler
     free."""
+    text = _pin_result_layouts(text, result_layouts)
     donated = set(donated_inputs)
     start, end = _main_arguments(text)
     arguments = text[start:end]
@@ -309,6 +314,41 @@ def apply_serving_interface(
             pieces.append(f" {{{merged}}}")
     pieces.append(arguments[position:])
     return text[:start] + "".join(pieces) + text[end:]
+
+
+def _pin_result_layouts(text: str, result_layouts: Sequence[Sequence[int]]) -> str:
+    """``text`` with ``mhlo.layout_mode`` on each ``@main`` result that
+    ``result_layouts`` gives a layout."""
+    if not any(result_layouts):
+        return text
+    _, end = _main_arguments(text)
+    arrow = text.index("->", end) + 2
+    start = arrow + len(text[arrow:]) - len(text[arrow:].lstrip())
+    if text[start] == "(":
+        stop = _closing(text, start)
+        head, results, tail = text[: start + 1], text[start + 1 : stop], text[stop:]
+    else:
+        # One result without parentheses can carry no attributes; add them.
+        stop = text.index(">", start) + 1
+        head, results, tail = text[:start] + "(", text[start:stop], ")" + text[stop:]
+    pieces, position = [], 0
+    for index, match in enumerate(re.finditer(r"tensor<[^>]*>", results)):
+        pieces.append(results[position : match.end()])
+        position = match.end()
+        attributes = ""
+        lead = len(results[position:]) - len(results[position:].lstrip())
+        if results[position + lead : position + lead + 1] == "{":
+            close = _closing(results, position + lead)
+            attributes = results[position + lead + 1 : close].strip()
+            position = close + 1
+        layout = result_layouts[index] if index < len(result_layouts) else []
+        if layout and "mhlo.layout_mode" not in attributes:
+            pin = f'mhlo.layout_mode = "{{{",".join(map(str, layout))}}}"'
+            attributes = ", ".join(part for part in (attributes, pin) if part)
+        if attributes:
+            pieces.append(f" {{{attributes}}}")
+    pieces.append(results[position:])
+    return head + "".join(pieces) + tail
 
 
 # The compile options torch_tpu applies in its default (fast-runtime) compile
@@ -363,6 +403,7 @@ def compile_deviceless(
     *,
     argument_layouts: Sequence[Sequence[int]] = (),
     donated_inputs: Iterable[int] = (),
+    result_layouts: Sequence[Sequence[int]] = (),
     compiler_options: Mapping[str, str | bool] | None = None,
 ) -> str:
     """The optimized HLO text of a StableHLO module compiled for one chip of
@@ -401,6 +442,7 @@ def compile_deviceless(
         strip_empty_result_tilings(text),
         argument_layouts=argument_layouts,
         donated_inputs=donated_inputs,
+        result_layouts=result_layouts,
     )
     with mlir.make_ir_context():
         # The placeholder fixes the signature; the module replaces its body.
@@ -817,10 +859,10 @@ def read_send(
 ) -> Reading:
     """The order the hidden-state output's chain implies: follow it back
     through value-preserving ops (``_step``), tracking where the token axis
-    is, to the op that computes it. A 2-D token-minor activation on that chain
-    means ``col``; a chain of row-major activations, or views of one, means
-    ``row``. A relayout whose input is not a 2-D token-minor activation, a
-    value whose token axis is lost, or an ambiguous source reads unknown."""
+    is and checking tiles, to the op that computes it, then classify the
+    values' layouts from the output back (``_classify_send``). A relayout
+    whose input is not a 2-D token-minor activation, a value whose token axis
+    is lost, an untracked reshape or an ambiguous source reads unknown."""
     entry = module.entry
     root = next((op for op in entry.values() if op.root), None)
     if root is None:
@@ -840,8 +882,8 @@ def read_send(
     if _activation(axis, rows, width) != "row":
         return Reading(None, f"the output leaves as {output.shape}")
     chain: list[str] = []
-    # The value the chain first reaches the token-minor activation at.
-    token_minor: str | None = None
+    # Each 2-D activation on the chain, output first: (value, "row"/"token").
+    values: list[tuple[str, str]] = []
     for _ in range(len(entry) + 1):
         op = entry.get(name)
         if op is None:
@@ -849,19 +891,17 @@ def read_send(
         chain.append(f"{name} ({op.opcode})")
         evidence = " <- ".join(chain)
         kind = _activation(axis, rows, width)
-        if kind == "token" and token_minor is None:
-            token_minor = name
+        if kind is not None:
+            values.append((name, kind))
+        if op.opcode in _UNTRACKED:
+            return Reading(None, f"{evidence}: an untracked {op.opcode}")
         step = _step(op, module)
         if step is None:
             # The op that computes the activation; its operands are other
             # values. A tuple here is read through the get-tuple-element.
-            if kind == "token":
-                return Reading(
-                    pp_wire.COL, f"{evidence}: token-minor from {token_minor}"
-                )
-            if kind != "row" or token_minor is not None:
+            if kind is None:
                 return Reading(None, f"{evidence}: computes {op.shape}")
-            return Reading(pp_wire.ROW, evidence)
+            return _classify_send(values, evidence)
         source = entry.get(step.source) if step.source else None
         if source is None:
             return Reading(None, f"{evidence}: ambiguous source")
@@ -869,22 +909,13 @@ def read_send(
         before = walk.axis
         if not walk.tiles_kept:
             return Reading(None, f"{evidence}: changes the tiling")
-        if step.relaid:
-            if (
-                token_minor is None
-                and walk.relayouts_ok
-                and _activation(before, rows, width) == "token"
-            ):
-                # Col so far; the rest of the chain, back to the producer,
-                # must carry the token-minor activation unchanged.
-                token_minor = name
-                axis, name = before, step.source
-                continue
+        if step.relaid and not (
+            walk.relayouts_ok and _activation(before, rows, width) == "token"
+        ):
             return Reading(
                 None,
                 f"{evidence}: a relayout from {source.shape}, not a 2-D "
-                "token-minor activation"
-                + ("" if token_minor is None else f" (token-minor from {token_minor})"),
+                "token-minor activation",
             )
         if before is None:
             return Reading(None, f"{evidence}: loses the token axis")
@@ -895,6 +926,27 @@ def read_send(
             return Reading(None, f"{evidence}: carries {op.shape}")
         axis, name = before, step.source
     return Reading(None, "the producer chain does not end")
+
+
+def _classify_send(values: Sequence[tuple[str, str]], evidence: str) -> Reading:
+    """``row`` when every activation on the send chain is row-major; ``col``
+    when row-major ones give way, once, to token-minor ones back to a
+    token-minor producer; unknown for any other sequence (a token-minor value
+    turned row-major and back, through data-format calls, say)."""
+    kinds = [kind for _, kind in values]
+    changes = sum(a != b for a, b in zip(kinds, kinds[1:]))
+    if changes == 0 and kinds[-1] == "row":
+        return Reading(pp_wire.ROW, evidence)
+    if changes == 1 and kinds[-1] == "token":
+        first = next(name for name, kind in values if kind == "token")
+        return Reading(pp_wire.COL, f"{evidence}: token-minor from {first}")
+    return Reading(
+        None, f"{evidence}: layouts {' <- '.join(kinds)} change more than once"
+    )
+
+
+# Ops that keep the values but whose token axis this reader does not track.
+_UNTRACKED = ("reshape",)
 
 
 def _votes(
@@ -917,6 +969,9 @@ def _votes(
     votes = []
     for op in module.entry.values():
         if name not in op.operands:
+            continue
+        if op.opcode in _UNTRACKED:
+            votes.append((op.name, None))
             continue
         step = _step(op, module)
         if step is not None and step.source is None:
@@ -1231,6 +1286,8 @@ SIDECAR_KEYS = (
     "argument_layouts",
     "donated_inputs",
     "module_sha256",
+    "writer",
+    "result_layouts",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
@@ -1282,11 +1339,46 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     (run,) = runs
     _check_stages(captured, pp_size=run[_RUN_FIELDS.index("pp_size")])
     _check_layer_partition(captured)
+    if run[_RUN_FIELDS.index("handoff")] == "buffered":
+        _check_launch(directory, captured, pp_size=run[_RUN_FIELDS.index("pp_size")])
     return captured, {
         **dict(zip(_RUN_FIELDS, run)),
         "compiler_flags": dict(run[-1]),
         "model_opts_in": all(sidecar["pp_wire_tiles"] for _, sidecar in captured),
     }
+
+
+def _check_launch(
+    directory: Path, captured: list[tuple[Path, dict]], *, pp_size: int
+) -> None:
+    """Raise unless every stage wrote a launch record of one launch and that
+    launch's writers wrote every module (pp_wire.record_capture_launch). The
+    buffered hand-off build writes the records; a lockstep capture, which
+    gives a report only, has none."""
+    records = []
+    for stage in range(pp_size):
+        path = directory / f"stage{stage}" / pp_wire.LAUNCH_RECORD
+        if not path.exists():
+            raise ValueError(
+                f"{path} is missing: that launch stopped before the stage "
+                "hand-off was built, so its capture may be incomplete; capture "
+                "into a fresh directory and let the server finish starting"
+            )
+        records.append(json.loads(path.read_text()))
+    if len({json.dumps(record, sort_keys=True) for record in records}) != 1:
+        raise ValueError(
+            f"the capture mixes launches (stage launch records {records}); "
+            "capture each launch into a fresh directory"
+        )
+    writers = set(records[0]["writers"])
+    stale = [
+        str(path) for path, sidecar in captured if sidecar["writer"] not in writers
+    ]
+    if stale:
+        raise ValueError(
+            f"the capture mixes launches: {stale[:3]} were written by another "
+            "launch or server; capture each launch into a fresh directory"
+        )
 
 
 def _check_stages(captured: list[tuple[Path, dict]], *, pp_size: int) -> None:
@@ -1324,14 +1416,6 @@ def _check_layer_partition(captured: list[tuple[Path, dict]]) -> None:
 _JAX_INIT_FLAG = "--xla_tpu_use_enhanced_launch_barrier=true"
 
 
-def _without_jax_init_flag(flags: Mapping[str, str]) -> dict[str, str]:
-    args = flags["LIBTPU_INIT_ARGS"].split()
-    return {
-        **flags,
-        "LIBTPU_INIT_ARGS": " ".join(a for a in args if a != _JAX_INIT_FLAG),
-    }
-
-
 def _check_compiler(run: Mapping, fingerprint: str) -> None:
     """Raise unless this process compiles as the capture did: same libtpu, same
     LIBTPU_INIT_ARGS and XLA_FLAGS."""
@@ -1340,14 +1424,16 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
             f"the capture ran with libtpu {run['libtpu']}, this process loads "
             f"{fingerprint}: run with serving's TPU_LIBRARY_PATH"
         )
-    # Unset and empty are the same flag value, as in the compiler tag.
+    # Unset and empty are the same flag value, as in the compiler tag; other
+    # values compare as the raw strings the tag hashes (whitespace counts).
     names = pp_wire.COMPILER_FLAG_ENV_VARS
     flags = pp_wire.normalized_flags(os.environ, names=names)
     recorded = pp_wire.normalized_flags(run["compiler_flags"], names=names)
     if flags == recorded:
         return
-    appended = _JAX_INIT_FLAG in flags["LIBTPU_INIT_ARGS"].split()
-    if appended and _without_jax_init_flag(flags) == _without_jax_init_flag(recorded):
+    recorded_args = recorded["LIBTPU_INIT_ARGS"]
+    jax_appended = {**recorded, "LIBTPU_INIT_ARGS": f"{recorded_args} {_JAX_INIT_FLAG}"}
+    if _JAX_INIT_FLAG not in recorded_args.split() and flags == jax_appended:
         raise ValueError(
             f"importing JAX appended {_JAX_INIT_FLAG} to LIBTPU_INIT_ARGS, as it "
             "does on a host with TPU chips, and serving ran without it: run "
@@ -1454,6 +1540,7 @@ def _compile_key(sidecar: Mapping) -> str:
             sidecar["module_sha256"],
             sidecar["argument_layouts"],
             sidecar["donated_inputs"],
+            sidecar["result_layouts"],
         ]
     )
 
@@ -1495,6 +1582,7 @@ def _read_captured(
                     topology,
                     argument_layouts=sidecar["argument_layouts"],
                     donated_inputs=sidecar["donated_inputs"],
+                    result_layouts=sidecar["result_layouts"],
                     compiler_options=compiler_options,
                 )
             except Exception as exc:  # reported per module, the count stays off

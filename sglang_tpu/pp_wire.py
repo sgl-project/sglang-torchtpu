@@ -49,7 +49,8 @@ import os
 import re
 import tempfile
 import types
-from collections.abc import Mapping
+import uuid
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -533,25 +534,63 @@ def _activation_index(
     return found[0] if found else None
 
 
+# The launch record each stage writes once every rank's writer is known.
+LAUNCH_RECORD = "launch.json"
+
+
 @functools.cache
-def _used_stage_dir(stage_dir: Path) -> bool:
-    """Whether ``stage_dir`` already held captured modules when this process
-    first looked, before any write of its own (so later captures in this
-    process still write). Then this process captures nothing for its stage,
-    with an ERROR. A peer rank of the same stage that wrote first is refused
-    too, but it writes the same files (one module and interface, one name)."""
-    found = sorted(stage_dir.glob("rows*.json")) + sorted(stage_dir.glob("rows*.mlir"))
-    if found:
-        logger.error(
-            "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: %s already holds %d captured "
-            "files (%s, ...), so this stage's capture is off: "
-            "derive_pp_wire_tiles would read an earlier launch's modules as "
-            "this one's. Capture each launch into a fresh directory.",
-            stage_dir,
-            len(found),
-            found[0].name,
+def capture_writer() -> str:
+    """This process's random capture writer id, recorded in each sidecar it
+    writes; one launch's ids are gathered at the stage hand-off build."""
+    return uuid.uuid4().hex[:FINGERPRINT_HEX]
+
+
+def _directory_writers(directory: Path) -> frozenset[str]:
+    """The writer ids of the sidecars in the capture ``directory`` (every
+    stage); "" for one without a readable id. This launch's writers are told
+    apart at the hand-off build (``record_capture_launch``)."""
+    writers = set()
+    for path in directory.glob("stage*/rows*.json"):
+        try:
+            writers.add(str(json.loads(path.read_text()).get("writer") or ""))
+        except (OSError, ValueError):
+            writers.add("")
+    return frozenset(writers)
+
+
+def capture_launch_state() -> tuple[str, list[str]] | None:
+    """What this rank adds to the hand-off build's all-gather: its writer id
+    and the writers of the sidecars in the capture directory, or None when it
+    does not capture."""
+    directory = capture_dir() if capture_active() else None
+    if directory is None:
+        return None
+    return capture_writer(), sorted(_directory_writers(Path(directory)))
+
+
+def record_capture_launch(states: Sequence[tuple[str, list[str]] | None]) -> None:
+    """After the hand-off build's all-gather of ``capture_launch_state``:
+    raise, on every rank alike, when any rank found captured modules no
+    writer of this launch wrote (an earlier launch's, or another server's);
+    else write this stage's launch record, which derive_pp_wire_tiles
+    requires, so modules of different launches cannot make one table."""
+    captured = [state for state in states if state is not None]
+    if not captured:
+        return
+    writers = [writer for writer, _ in captured]
+    foreign = sorted({w for _, seen in captured for w in seen} - set(writers))
+    if foreign:
+        raise RuntimeError(
+            "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: the capture directory already "
+            f"holds modules from another launch or server (writers {foreign}); "
+            "capture each launch into a fresh directory"
         )
-    return bool(found)
+    if capture_launch_state() is None:
+        return
+    stage_dir = Path(capture_dir()) / f"stage{get_parallel().pp_rank}"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    record = {"launch": writers[0], "writers": sorted(set(writers))}
+    _write_atomic(stage_dir / LAUNCH_RECORD, json.dumps(record))
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -813,10 +852,10 @@ class WireCapture:
     with other argument layouts, so the digest covers the module text and its
     compile interface; ranks of one stage that trace the same module with the
     same interface write the same file. Forwards without the activation are
-    skipped. Each launch needs a fresh directory: a stage whose directory
-    already holds a capture when this process first looks writes nothing
-    (``_used_stage_dir``), so an earlier launch's modules cannot fill in for
-    stages a later one did not reach.
+    skipped. Each launch needs a fresh directory: the hand-off build refuses
+    to start when any rank found modules of another launch there
+    (``record_capture_launch``), and each sidecar names its writer, which the
+    stage's launch record must list.
 
     The sidecar carries what derive_pp_wire_tiles needs to compile the module
     as serving does (argument layouts, donated arguments, the libtpu
@@ -840,7 +879,6 @@ class WireCapture:
     ) -> None:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
-        self.refused = _used_stage_dir(self.stage_dir)
         self.sidecar = {
             "config_digest": config_digest,
             "stage": stage,
@@ -861,11 +899,10 @@ class WireCapture:
             "handoff": handoff_mode(),
             "torch_tpu": process_torch_tpu(),
             "num_partitions": torch_tpu_num_partitions(),
+            "writer": capture_writer(),
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:
-        if self.refused:
-            return
         hidden_input = _activation_index(
             trace.input_index, trace.graph_inputs, width=self.width
         )
@@ -889,9 +926,12 @@ class WireCapture:
         text = trace.stablehlo_text()
         argument_layouts = [list(layout) for layout in trace.argument_layouts]
         donated_inputs = list(trace.donated_inputs)
+        result_layouts = [list(layout) for layout in trace.result_layouts]
         module_sha256 = hashlib.sha256(text.encode()).hexdigest()
         name_digest = hashlib.sha256(
-            json.dumps([module_sha256, argument_layouts, donated_inputs]).encode()
+            json.dumps(
+                [module_sha256, argument_layouts, donated_inputs, result_layouts]
+            ).encode()
         ).hexdigest()
         stem = f"rows{count}-{name_digest[:FINGERPRINT_HEX]}"
         self.stage_dir.mkdir(parents=True, exist_ok=True)
@@ -913,6 +953,7 @@ class WireCapture:
             ),
             "argument_layouts": argument_layouts,
             "donated_inputs": donated_inputs,
+            "result_layouts": result_layouts,
             "module_sha256": module_sha256,
         }
         _write_atomic(self.stage_dir / f"{stem}.json", json.dumps(sidecar, indent=1))

@@ -411,6 +411,39 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[409
 }
 """
 
+# 4096 rows: the producer's token-minor value bounces through two data-format
+# calls (to row-major and back) before a copy relays it out.
+_DATA_FORMAT = (
+    'custom_call_target="tpu_custom_call", backend_config={"sparse_core_config":'
+    '{"offload":"OFFLOAD_DATA_FORMATTING"}}'
+)
+HLO_DATA_FORMAT_BOUNCE = f"""\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {{
+  %Arg_138.1 = f32[4096,8192]{{1,0:T(8,128)}} parameter(138)
+  %fusion.171 = f32[4096,8192]{{0,1:T(8,128)}} fusion(%Arg_138.1), kind=kLoop, calls=%fused_compute
+  %sparse-core-data-format-call.172 = f32[4096,8192]{{1,0:T(8,128)}} custom-call(%fusion.171), {_DATA_FORMAT}
+  %sparse-core-data-format-call.173 = f32[4096,8192]{{0,1:T(8,128)}} custom-call(%sparse-core-data-format-call.172), {_DATA_FORMAT}
+  %copy.174 = f32[4096,8192]{{1,0:T(8,128)}} copy(%sparse-core-data-format-call.173)
+  ROOT %tuple.9 = (f32[4096,8192]{{1,0:T(8,128)}}) tuple(%copy.174)
+}}
+"""
+
+# 4096 rows: a reshape (not a bitcast) between the received tensor and the
+# compute, and between the compute and the output.
+HLO_RESHAPE = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %reshape.181 = f32[8192,4096]{1,0:T(8,128)} reshape(%Arg_138.1)
+  %fusion.182 = f32[8192,4096]{1,0:T(8,128)} fusion(%reshape.181), kind=kLoop, calls=%fused_compute
+  %reshape.183 = f32[4096,8192]{1,0:T(8,128)} reshape(%fusion.182)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%reshape.183)
+}
+"""
+
 # 4096 rows: copies that keep the {1,0} order but change the tiles, into and
 # out of the compute: a relayout no wire order removes.
 HLO_RETILE = """\
@@ -620,7 +653,7 @@ class TestBoundaryReaders(unittest.TestCase):
         )
         self.assertEqual(reading.order, COL, reading.evidence)
         self.assertIn(
-            "fusion.151 (fusion): token-minor from copy.153", reading.evidence
+            "fusion.151 (fusion): token-minor from copy.152", reading.evidence
         )
         # A second relayout before the token-minor value reads unknown.
         relaid = produced.replace(
@@ -655,6 +688,80 @@ class TestBoundaryReaders(unittest.TestCase):
             _entry(formatted_in), output_index=0, rows=4096, width=WIDTH
         )
         self.assertIsNone(reading.order, reading.evidence)
+
+    def test_a_token_minor_value_bouncing_through_data_format_reads_unknown(self):
+        module = _entry(HLO_DATA_FORMAT_BOUNCE)
+        reading = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("change more than once", reading.evidence)
+        # Three data-format calls and no copy.
+        formatted = HLO_DATA_FORMAT_BOUNCE.replace(
+            "%copy.174 = f32[4096,8192]{1,0:T(8,128)} copy(",
+            "%copy.174 = f32[4096,8192]{1,0:T(8,128)} custom-call(",
+        ).replace(
+            "custom-call(%sparse-core-data-format-call.173)",
+            f"custom-call(%sparse-core-data-format-call.173), {_DATA_FORMAT}",
+        )
+        self.assertIn("custom-call(%sparse-core-data-format-call.173), ", formatted)
+        reading = derive.read_send(
+            _entry(formatted), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+        # Without the bounce the chain reads col.
+        direct = HLO_DATA_FORMAT_BOUNCE.replace(
+            "copy(%sparse-core-data-format-call.173)", "copy(%fusion.171)"
+        )
+        reading = derive.read_send(
+            _entry(direct), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertEqual(reading.order, COL, reading.evidence)
+
+    def test_send_needs_a_token_minor_relayout_input_and_a_2d_producer(self):
+        # A transpose pair that keeps the tokens major: each relayout's input
+        # is not a 2-D token-minor activation.
+        transposed = (
+            HLO_RESHAPE.replace(
+                "%reshape.181 = f32[8192,4096]{1,0:T(8,128)} reshape(%Arg_138.1)",
+                "%reshape.181 = f32[8192,4096]{0,1:T(8,128)} transpose(%Arg_138.1), "
+                "dimensions={1,0}",
+            )
+            .replace(
+                "%fusion.182 = f32[8192,4096]{1,0:T(8,128)} fusion(%reshape.181)",
+                "%fusion.182 = f32[8192,4096]{0,1:T(8,128)} fusion(%reshape.181)",
+            )
+            .replace(
+                "%reshape.183 = f32[4096,8192]{1,0:T(8,128)} reshape(%fusion.182)",
+                "%reshape.183 = f32[4096,8192]{1,0:T(8,128)} transpose(%fusion.182), "
+                "dimensions={1,0}",
+            )
+        )
+        reading = derive.read_send(
+            _entry(transposed), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("not a 2-D token-minor activation", reading.evidence)
+        # The output is a view of a 3-D value the producer computes.
+        viewed = HLO_RESHAPE.replace(
+            "%fusion.182 = f32[8192,4096]{1,0:T(8,128)} fusion(%reshape.181)",
+            "%fusion.182 = f32[4096,4,2048]{2,1,0:T(8,128)} fusion(%Arg_138.1)",
+        ).replace(
+            "%reshape.183 = f32[4096,8192]{1,0:T(8,128)} reshape(%fusion.182)",
+            "%reshape.183 = f32[4096,8192]{1,0:T(8,128)} bitcast(%fusion.182)",
+        )
+        reading = derive.read_send(
+            _entry(viewed), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("computes f32[4096,4,2048]", reading.evidence)
+
+    def test_an_untracked_reshape_reads_unknown(self):
+        module = _entry(HLO_RESHAPE)
+        receive = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIn("reshape.181: None", receive.evidence)
+        send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(send.order, send.evidence)
+        self.assertIn("an untracked reshape", send.evidence)
 
     def test_an_op_with_no_one_carried_operand_votes_unknown(self):
         module = _entry(HLO_DATA_FORMAT_TWO_OPERANDS)
@@ -842,6 +949,8 @@ class TestResolve(unittest.TestCase):
 
 
 FINGERPRINT = "0123456789ab"
+# The capture writer of the test launch (pp_wire.capture_writer).
+WRITER = "a1b2c3d4e5f6"
 LIBTPU_SHA256 = "0123456789ab" + "0" * 52
 FLAGS = {"LIBTPU_INIT_ARGS": "--xla_tpu_example=true", "XLA_FLAGS": ""}
 
@@ -882,7 +991,9 @@ def _sidecar(stage, rows, text, **overrides):
         "stream_inputs": [] if stage == 0 else [138, 139],
         "argument_layouts": [[]] * 140,
         "donated_inputs": [],
+        "result_layouts": [[]] * 6,
         "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "writer": WRITER,
         **overrides,
     }
 
@@ -916,6 +1027,7 @@ class TestCaptureToTable(unittest.TestCase):
         accept_torch_tpu=None,
         body=lambda stage, rows: "",
         on_topology=lambda: None,
+        launch=lambda stage: {"launch": WRITER, "writers": [WRITER]},
     ):
         compiled = []
 
@@ -947,6 +1059,9 @@ class TestCaptureToTable(unittest.TestCase):
                         **{"compiler_flags": flags, **overrides(stage, rows)},
                     )
                     (directory / f"rows{rows}-x.json").write_text(json.dumps(sidecar))
+                record = launch(stage)
+                if record is not None:
+                    (directory / pp_wire.LAUNCH_RECORD).write_text(json.dumps(record))
             with (
                 patch.dict(os.environ, flags),
                 patch.object(derive, "compile_deviceless", compile_deviceless),
@@ -1176,6 +1291,29 @@ class TestCaptureToTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "host without TPU chips"):
             self.derive(on_topology=jax_init)
 
+    def test_a_flag_serving_had_differing_in_whitespace_is_a_plain_mismatch(self):
+        # Serving ran with the flag; here only the whitespace differs. The tag
+        # hashes the raw string, so it is a mismatch, but not JAX's doing.
+        flags = {
+            **FLAGS,
+            "LIBTPU_INIT_ARGS": "--xla_tpu_use_enhanced_launch_barrier=true",
+        }
+
+        def respace():
+            os.environ["LIBTPU_INIT_ARGS"] = " " + os.environ["LIBTPU_INIT_ARGS"]
+
+        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+            self.derive(flags=flags, on_topology=respace)
+
+        # Serving had the flag, so JAX did not append it a second time.
+        def again():
+            os.environ["LIBTPU_INIT_ARGS"] += (
+                " --xla_tpu_use_enhanced_launch_barrier=true"
+            )
+
+        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+            self.derive(flags=flags, on_topology=again)
+
     def test_a_torch_tpu_chip_spelling_matches_its_topology(self):
         report, _ = self.derive(
             lambda stage, rows: {"chip": "TPU v5e"}, device_kind="TPU v5 lite"
@@ -1199,6 +1337,40 @@ class TestCaptureToTable(unittest.TestCase):
     )
     def test_same_chip(self, _, captured, topology_kind, want):
         self.assertEqual(derive.same_chip(captured, topology_kind), want)
+
+    def test_a_capture_mixing_launches_is_refused(self):
+        # Launch 1 wrote stage 0 and died; launch 2 wrote stages 1 and 2.
+        with self.assertRaisesRegex(ValueError, "is missing"):
+            self.derive(
+                lambda stage, rows: {"writer": "0" * 12} if stage == 0 else {},
+                launch=lambda stage: (
+                    None if stage == 0 else {"launch": WRITER, "writers": [WRITER]}
+                ),
+            )
+        # Every stage has a record, but stage 0's modules are another writer's.
+        with self.assertRaisesRegex(ValueError, "mixes launches"):
+            self.derive(lambda stage, rows: {"writer": "0" * 12} if stage == 0 else {})
+        # Records of two launches.
+        with self.assertRaisesRegex(ValueError, "mixes launches"):
+            self.derive(
+                launch=lambda stage: {
+                    "launch": WRITER if stage else "0" * 12,
+                    "writers": [WRITER],
+                }
+            )
+        # A lockstep capture gives a report only and has no records.
+        report, _ = self.derive(
+            lambda stage, rows: {"handoff": "lockstep"}, launch=lambda stage: None
+        )
+        self.assertIsNone(report["table"])
+
+    def test_result_layouts_reach_the_replay(self):
+        layouts = [[]] * 2 + [[2, 1, 0]] * 4
+        self.derive(lambda stage, rows: {"result_layouts": layouts})
+        self.assertEqual(
+            {tuple(map(tuple, i["result_layouts"])) for i in self.interfaces},
+            {tuple(map(tuple, layouts))},
+        )
 
     def test_the_tag_binds_the_capture_chip_and_torch_tpu(self):
         tags = {
@@ -1408,6 +1580,37 @@ class TestServingInterface(unittest.TestCase):
             text,
         )
         self.assertIn('%arg3: tensor<128xf32> {mhlo.layout_mode = "{0}"})', text)
+
+    def test_pinned_result_layouts_reach_the_module_results(self):
+        text = derive.apply_serving_interface(
+            self.TEXT.replace(
+                "-> (tensor<8x128xf32>)",
+                '-> (tensor<8x128xf32>, tensor<64x128xi8> {jax.result_info = "r"})',
+            ),
+            argument_layouts=[],
+            donated_inputs=[],
+            result_layouts=[[], [0, 1]],
+        )
+        self.assertIn(
+            '-> (tensor<8x128xf32>, tensor<64x128xi8> {jax.result_info = "r", '
+            'mhlo.layout_mode = "{0,1}"})',
+            text,
+        )
+        # One result without parentheses gains them.
+        single = derive.apply_serving_interface(
+            self.TEXT.replace("-> (tensor<8x128xf32>)", "-> tensor<8x128xf32>"),
+            argument_layouts=[],
+            donated_inputs=[],
+            result_layouts=[[0, 1]],
+        )
+        self.assertIn('-> (tensor<8x128xf32> {mhlo.layout_mode = "{0,1}"}) {', single)
+        # No pinned result: unchanged.
+        self.assertEqual(
+            derive.apply_serving_interface(
+                self.TEXT, argument_layouts=[], donated_inputs=[], result_layouts=[[]]
+            ),
+            self.TEXT,
+        )
 
     def test_a_compiled_parameter_without_serving_layout_is_an_error(self):
         hlo = HLO_4096.replace(

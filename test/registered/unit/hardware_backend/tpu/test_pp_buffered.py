@@ -1204,6 +1204,19 @@ class TestWireTilesCompilerTag(unittest.TestCase):
                 self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
         self.assertIn(words, reason)
 
+    def test_a_chip_unresolved_at_the_cache_key_keeps_the_wire_off(self):
+        # The compile-cache key resolves the table first; a chip that answers
+        # only later must not turn the table on after the key saw it off.
+        self.chip.stop()
+        self._reports_chip("TPU")
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with self._loads(self.libs["a"]):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+                key = pp_wire.wire_tiles_cache_key()
+                self._reports_chip("TPU7x")
+                self.assertEqual(pp_wire.wire_tiles_cache_key(), key)
+                self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
+
     def test_the_chip_read_leaves_the_kernels_device_kind_cache_alone(self):
         # At platform start-up the device may not answer yet; the "TPU"
         # fallback turns the wire off but must not stick for Pallas kernels.
@@ -1577,6 +1590,14 @@ class TestWireTilesHandoff(unittest.TestCase):
                 wire_tiles_off_reason="derived for compiler 0123456789ab",
             )
 
+    def test_the_build_gathers_and_records_the_capture_launch(self):
+        with (
+            patch.object(pp_wire, "capture_launch_state", return_value=("w0", [])),
+            patch.object(pp_wire, "record_capture_launch") as record,
+        ):
+            self._build(world_rank=0)
+        record.assert_called_once_with([("w0", []), ("w0", [])])
+
     def test_a_table_off_on_every_rank_logs_one_error(self):
         spec = "compiler=0123456789ab;*:row"
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
@@ -1589,7 +1610,7 @@ class TestWireTilesHandoff(unittest.TestCase):
                 self.assertFalse(self._build(world_rank=1).wire_tiles)
             # A peer that kept the wire compiled its forwards with it.
             with self.assertRaisesRegex(RuntimeError, "disagree on or refuse"):
-                self._build(world_rank=0, peer_state=(spec, spec, None, None))
+                self._build(world_rank=0, peer_state=(spec, spec, None, None, None))
 
 
 class TestWireTilesWiring(unittest.TestCase):
@@ -1600,7 +1621,7 @@ class TestWireTilesWiring(unittest.TestCase):
             pp_wire.compiler_flag_snapshot,
             pp_wire.process_chip,
             pp_wire.process_torch_tpu,
-            pp_wire._used_stage_dir,
+            pp_wire.capture_writer,
         ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
@@ -1669,6 +1690,7 @@ class TestWireTilesWiring(unittest.TestCase):
             output_index={"['hidden_states']": 0, "['residual']": 1},
             argument_layouts=argument_layouts,
             donated_inputs=(),
+            result_layouts=((), (), ()),
             stablehlo_text=lambda: "module @m {}",
         )
 
@@ -1698,6 +1720,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 output_index={"['hidden_states']": 0},
                 argument_layouts=((),),
                 donated_inputs=(),
+                result_layouts=((),),
                 stablehlo_text=lambda: "module @other {}",
             )
         )
@@ -1783,21 +1806,63 @@ class TestWireTilesWiring(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
         self.assertEqual(self._written(tmp.name, ".tmp"), [])
 
-    def test_a_launch_into_a_used_directory_captures_nothing(self):
+    def _new_launch(self):
+        """The next launch: another process, with its own writer id."""
+        pp_wire.capture_writer.cache_clear()
+
+    def _launch_states(self, root, stages=(0, 1)):
+        """Each stage rank's capture_launch_state in a launch into ``root``,
+        as the hand-off build gathers them (one process per stage)."""
+        states = []
+        for stage in stages:
+            self._new_launch()
+            parallel = SimpleNamespace(pp_size=3, pp_rank=stage)
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(root),
+                patch.object(pp_wire, "get_parallel", return_value=parallel),
+            ):
+                states.append(pp_wire.capture_launch_state())
+        return states
+
+    def _record(self, root, states, stage=1):
+        parallel = SimpleNamespace(pp_size=3, pp_rank=stage)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(root),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
+            patch.object(pp_wire, "get_parallel", return_value=parallel),
+        ):
+            pp_wire.record_capture_launch(states)
+
+    def test_a_clean_launch_records_its_writers(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        # A peer of this launch wrote modules too.
+        peer = ("feedfacecafe", ["feedfacecafe"])
+        self._new_launch()
         self._capture(tmp.name)(self._trace())
-        # Within one process a later capture of the stage still writes.
-        self._capture(tmp.name)(self._trace(rows=24))
-        self.assertEqual(len(self._written(tmp.name, ".json")), 2)
-        # The next launch (another process) finds the stage directory used.
-        pp_wire._used_stage_dir.cache_clear()
-        with self.assertLogs("sglang_tpu.pp_wire", level="ERROR") as logs:
-            capture = self._capture(tmp.name)
-        capture(self._trace(rows=32))
-        self.assertEqual(len(self._written(tmp.name, ".json")), 2)
-        self.assertEqual(len(self._written(tmp.name, ".mlir")), 2)
-        self.assertIn("fresh directory", logs.output[0])
+        (path,) = self._written(tmp.name, ".json")
+        with open(path) as f:
+            writer = json.load(f)["writer"]
+        self.assertEqual(writer, pp_wire.capture_writer())
+        self._record(tmp.name, [peer, (writer, ["feedfacecafe"])])
+        with open(os.path.join(tmp.name, "stage1", pp_wire.LAUNCH_RECORD)) as f:
+            record = json.load(f)
+        self.assertEqual(record["writers"], sorted(["feedfacecafe", writer]))
+
+    def test_a_launch_into_a_used_directory_fails_on_every_rank(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        # Launch 1 writes stage 1 and dies before the hand-off build.
+        self._new_launch()
+        self._capture(tmp.name)(self._trace())
+        # Launch 2, same settings: every rank sees launch 1's writer.
+        states = self._launch_states(tmp.name)
+        for stage in (0, 1):
+            with self.assertRaisesRegex(RuntimeError, "fresh directory"):
+                self._record(tmp.name, states, stage=stage)
+        self.assertFalse(
+            os.path.exists(os.path.join(tmp.name, "stage1", pp_wire.LAUNCH_RECORD))
+        )
 
     def test_capture_off_reads_no_runner_state(self):
         policy = DecoderTpuCompilePolicy(
