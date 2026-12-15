@@ -8,7 +8,10 @@ but also on whether each one failed.
 
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
+from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.scheduler_pp_mixin import SchedulerPPMixin
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -18,17 +21,31 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 def _stage(first_rank: bool, succeeded, failed, prev=None):
     """A PP stage whose own senders report `succeeded` / `failed` rids."""
+    polls = {
+        **dict.fromkeys(succeeded, KVPoll.Success),
+        **dict.fromkeys(failed, KVPoll.Failed),
+    }
     return SimpleNamespace(
         pp_group=SimpleNamespace(is_first_rank=first_rank),
-        disagg_prefill_transfer_queue=[],
+        disagg_prefill_transfer_queue=[
+            SimpleNamespace(rid=rid, disagg_kv_sender=poll)
+            for rid, poll in polls.items()
+        ],
         _deferred_chunked_sender_aborts=[],
-        get_rids=lambda queue, is_send, *groups: (list(succeeded), list(failed)),
+        attn_cp_cpu_group=None,
+        attn_tp_cpu_group=None,
         _pp_recv_pyobj_from_prev_stage=lambda: prev,
     )
 
 
 def _consensus(stage):
-    return SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(stage)
+    # Each request's sender stands in for its reduced poll.
+    with patch.object(
+        scheduler_pp_mixin,
+        "poll_and_all_reduce_attn_cp_tp_group",
+        side_effect=lambda senders, *groups: list(senders),
+    ):
+        return SchedulerPPMixin._pp_pd_get_prefill_transferred_ids(stage)
 
 
 class TestPPPrefillTransferOutcomeConsensus(CustomTestCase):

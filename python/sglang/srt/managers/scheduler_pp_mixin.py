@@ -12,6 +12,7 @@ import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
+    PPDrainVoteKey,
     poll_and_all_reduce_attn_cp_tp_group,
     pp_drain_vote_key,
 )
@@ -1003,9 +1004,9 @@ class SchedulerPPMixin:
 
     def _pp_pd_get_prefill_transferred_ids(
         self: Scheduler,
-    ) -> Dict[str | Tuple[str, str], bool]:
+    ) -> Dict[str | PPDrainVoteKey, bool]:
         """Return {rid: failed} for the transfers every stage so far has concluded,
-        and {pp_drain_vote_key(rid): failed} for the held aborts every stage drained.
+        and {pp_drain_vote_key(req): failed} for the held aborts every stage drained.
 
         Each stage sends the KV of its own layers, so the stages can conclude the
         same request differently: a client abort that lands after the first stage
@@ -1016,23 +1017,21 @@ class SchedulerPPMixin:
         """
         # Aborts holding pages until their senders drain vote here too, so
         # every stage frees them in the same iteration.
-        reqs = [
-            *self.disagg_prefill_transfer_queue,
-            *self._deferred_chunked_sender_aborts,
-        ]
-        succeeded, failed = self.get_rids(
-            reqs,
-            True,
-            [KVPoll.Success],
-            [KVPoll.Failed],
+        transfer_queue = list(self.disagg_prefill_transfer_queue)
+        held = list(self._deferred_chunked_sender_aborts)
+        polls = poll_and_all_reduce_attn_cp_tp_group(
+            [req.disagg_kv_sender for req in (*transfer_queue, *held)],
+            self.attn_cp_cpu_group,
+            self.attn_tp_cpu_group,
         )
-        held = {req.rid for req in self._deferred_chunked_sender_aborts}
-
-        def vote_key(rid: str) -> str | Tuple[str, str]:
-            return pp_drain_vote_key(rid) if rid in held else rid
-
-        curr_transferred = {vote_key(rid): False for rid in succeeded}
-        curr_transferred.update({vote_key(rid): True for rid in failed})
+        keys = [req.rid for req in transfer_queue] + [
+            pp_drain_vote_key(req) for req in held
+        ]
+        curr_transferred = {
+            key: poll == KVPoll.Failed
+            for key, poll in zip(keys, polls, strict=True)
+            if poll in (KVPoll.Success, KVPoll.Failed)
+        }
         if self.pp_group.is_first_rank:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.

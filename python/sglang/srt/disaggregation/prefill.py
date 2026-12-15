@@ -25,7 +25,7 @@ import time
 from array import array
 from collections import deque
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional
 
 import numpy as np
 import torch
@@ -50,6 +50,7 @@ from sglang.srt.disaggregation.utils import (
     KVClassType,
     MetadataBuffers,
     NetworkTransferWaiter,
+    PPDrainVoteKey,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     build_kv_layer_ids,
@@ -1396,7 +1397,7 @@ class SchedulerDisaggregationPrefillMixin:
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_disagg_prefill_transfer_queue(
         self: Scheduler,
-        rids_to_check: Optional[Dict[str | Tuple[str, str], bool]] = None,
+        rids_to_check: Optional[Dict[str | PPDrainVoteKey, bool]] = None,
     ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
@@ -1429,10 +1430,14 @@ class SchedulerDisaggregationPrefillMixin:
                 # Every stage reported this rid terminal; release it the way the
                 # consensus says, whatever this stage's sender reports since.
                 failed = rids_to_check[req.rid]
+                # Every stage must take the same release path below; with no
+                # optimistic prefill under PP, none is still pending bootstrap.
                 rank_consensus_checker.assert_same(
-                    "pp disagg prefill transfer concluded rid=%s failed=%s",
+                    "pp disagg prefill transfer concluded rid=%s failed=%s "
+                    "pending_bootstrap=%s",
                     req.rid,
                     failed,
+                    req.pending_bootstrap,
                 )
                 if failed and poll not in (KVPoll.Success, KVPoll.Failed):
                     # Another stage failed it; stop this stage's sender first.
@@ -1545,14 +1550,17 @@ class SchedulerDisaggregationPrefillMixin:
             f"{req.rid=} {req.bootstrap_room=}"
         )
         exc: Optional[Exception] = None
-        # failure_exception may clear the sender, which a held one keeps until it
-        # drains.
-        if not hold_pages:
+        if hold_pages:
+            # failure_exception may clear the sender, which a held one keeps
+            # until it drains.
+            exc = req.disagg_kv_sender.peek_failure_exception()
+        else:
             try:
                 req.disagg_kv_sender.failure_exception()
             except Exception as e:
                 exc = e
-                error_message += f" with exception {e}"
+        if exc is not None:
+            error_message += f" with exception {exc}"
         # Mute error message for propagated exceptions to avoid duplicate logging
         if getattr(exc, "is_from_another_rank", False):
             logger.debug(error_message)

@@ -137,11 +137,15 @@ def poll_and_all_reduce_prefill_pp(
     return polls
 
 
-def pp_drain_vote_key(rid: str) -> Tuple[str, str]:
+# ("drained", rid, bootstrap_room): a held prefill sender's PP drain vote.
+PPDrainVoteKey = Tuple[str, str, Optional[int]]
+
+
+def pp_drain_vote_key(req: Req) -> PPDrainVoteKey:
     """The PP release-consensus key of a held prefill sender's drain vote. It is
     apart from the rid's transfer votes, which may still be in flight when the
-    transfer concludes and must not free the pages the sender still holds."""
-    return ("drained", rid)
+    transfer concludes, and from a retry that reuses the rid."""
+    return ("drained", req.rid, req.bootstrap_room)
 
 
 def get_dsa_seed_metadata_dim(hf_config) -> int:

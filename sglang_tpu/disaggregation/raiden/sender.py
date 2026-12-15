@@ -1644,6 +1644,13 @@ class RaidenKVSender(CommonKVSender):
         self.clear()
         raise KVTransferError(self.bootstrap_room, reason)
 
+    def peek_failure_exception(self) -> KVTransferError:
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(
+                self.bootstrap_room, "Raiden send failed"
+            )
+        return KVTransferError(self.bootstrap_room, reason)
+
     def clear(self) -> None:
         mark_cleared = getattr(self.kv_mgr, "mark_room_cleared", None)
         if mark_cleared is not None:

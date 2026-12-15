@@ -8,6 +8,7 @@ from unittest.mock import Mock, patch
 from sglang.srt.disaggregation import prefill as prefill_module
 from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base import KVPoll
+from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.disaggregation.utils import pp_drain_vote_key
@@ -37,13 +38,13 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
     _pp_pd_get_prefill_transferred_ids = (
         SchedulerPPMixin._pp_pd_get_prefill_transferred_ids
     )
-    get_rids = SchedulerPPMixin.get_rids
 
-    def __init__(self, reqs, *, retirer=None):
+    def __init__(self, reqs, *, retirer=None, prev_stage=None):
         self.disagg_prefill_transfer_queue = IndexedReqList(ListKind.PD_SENDING)
         move(reqs, self.disagg_prefill_transfer_queue)
         self._deferred_chunked_sender_aborts = []
-        self.pp_group = SimpleNamespace(is_first_rank=True)
+        self.pp_group = SimpleNamespace(is_first_rank=prev_stage is None)
+        self._pp_recv_pyobj_from_prev_stage = lambda: prev_stage.vote()
         self.attn_cp_cpu_group = None
         self.attn_tp_cpu_group = None
         self.request_retirer = retirer or Mock()
@@ -82,7 +83,7 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
             return self._pp_pd_get_prefill_transferred_ids()
 
 
-def _req(rid="r0", *, pending_bootstrap=False, sender=None):
+def _req(rid="r0", *, room=0, pending_bootstrap=False, sender=None):
     if sender is None:
         sender = Mock()
         sender.failure_exception.side_effect = RuntimeError("peer went away")
@@ -97,7 +98,7 @@ def _req(rid="r0", *, pending_bootstrap=False, sender=None):
         return_routed_experts=False,
         return_logprob=False,
         time_stats=Mock(),
-        bootstrap_room=0,
+        bootstrap_room=room,
         bootstrap_host=FAKE_BOOTSTRAP_HOST,
         kv=SimpleNamespace(holds_kv=True, holds_mamba=False, retraction_backup=None),
         cache_request_handle=None,
@@ -109,12 +110,15 @@ def _req(rid="r0", *, pending_bootstrap=False, sender=None):
     return req
 
 
-def _drain_gated_sender():
+def _drain_gated_sender(*, drained=False, reason="decode went away"):
     """An aborted sender whose pages a remote read still uses until drained()."""
     sender = Mock()
     sender.group_failure_requires_drain = True
     sender.poll.return_value = KVPoll.Failed
-    sender.drained.return_value = False
+    sender.drained.return_value = drained
+    sender.peek_failure_exception.return_value = KVTransferError(
+        0, reason or "unknown", is_from_another_rank=reason is None
+    )
     return sender
 
 
@@ -224,7 +228,7 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
 
             sender.drained.return_value = True
             consensus = stage.vote()
-            self.assertEqual(consensus, {pp_drain_vote_key("r0"): True})
+            self.assertEqual(consensus, {pp_drain_vote_key(req): True})
             stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
             free.assert_called_once_with(
                 req, stage.request_retirer.tree_cache, checkpoint=False
@@ -249,6 +253,102 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
                 req.disagg_kv_sender.abort.assert_not_called()
                 self.assertEqual(stage._deferred_chunked_sender_aborts, [req])
 
+    def test_stages_free_only_once_every_stage_drained(self):
+        """Stage 0's sender already concluded and drained; stage 1's is still
+        read. The combined vote frees nothing until both have drained."""
+        reqs = [_req(sender=_drain_gated_sender(drained=True)), _req()]
+        reqs[1].disagg_kv_sender = _drain_gated_sender()
+        stage0 = _Stage([reqs[0]], retirer=_retirer())
+        stage1 = _Stage([reqs[1]], retirer=_retirer(), prev_stage=stage0)
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            stage0.conclude(local_poll=KVPoll.Failed, rids_to_check={"r0": True})
+            stage1.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            self.assertEqual(stage0.vote(), {pp_drain_vote_key(reqs[0]): True})
+
+            consensus = stage1.vote()
+            self.assertEqual(consensus, {})
+            for stage in (stage0, stage1):
+                stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
+            free.assert_not_called()
+
+            reqs[1].disagg_kv_sender.drained.return_value = True
+            consensus = stage1.vote()
+            for stage in (stage0, stage1):
+                stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
+            self.assertEqual([c.args[0] for c in free.call_args_list], reqs)
+
+    def test_retry_reusing_the_rid_neither_frees_nor_waits_on_the_held_abort(self):
+        """A client may retry a failed rid once its abort is delivered, while the
+        failed transfer's pages are still held. The retry's own poll concludes the
+        retry, and frees nothing of the held transfer's."""
+        held = _req(room=0, sender=_drain_gated_sender())
+        retry_sender = Mock()
+        retry_sender.poll.return_value = KVPoll.Success
+        retry = _req(room=1, sender=retry_sender)
+        stage = _Stage([held], retirer=_retirer())
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            move([retry], stage.disagg_prefill_transfer_queue)
+
+            consensus = stage.vote()
+            self.assertEqual(consensus, {"r0": False})
+            self.assertEqual(
+                stage.conclude(local_poll=KVPoll.Success, rids_to_check=consensus),
+                [retry],
+            )
+            free.assert_called_once_with(
+                retry, stage.request_retirer.tree_cache, checkpoint=True
+            )
+            self.assertEqual(stage._deferred_chunked_sender_aborts, [held])
+
+    def test_held_aborts_sharing_a_rid_are_freed_by_their_own_drain(self):
+        """A retry that reuses the rid can fail and be held too; each held
+        transfer is freed only by its own sender's drain."""
+        reqs = [_req(room=room, sender=_drain_gated_sender()) for room in (0, 1)]
+        stage = _Stage([reqs[0]], retirer=_retirer())
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            move([reqs[1]], stage.disagg_prefill_transfer_queue)
+            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+
+            reqs[1].disagg_kv_sender.drained.return_value = True
+            stage.conclude(local_poll=KVPoll.Failed, rids_to_check=stage.vote())
+            free.assert_called_once_with(
+                reqs[1], stage.request_retirer.tree_cache, checkpoint=False
+            )
+            self.assertEqual(stage._deferred_chunked_sender_aborts, [reqs[0]])
+
+    def test_held_failure_reports_the_backend_reason(self):
+        """The hold must not clear the sender, but the client, the trace and the
+        log still get the backend's failure reason; a failure another rank
+        propagated stays muted to debug."""
+        for reason, level in (
+            ("decode went away", logging.WARNING),
+            (None, logging.DEBUG),
+        ):
+            with self.subTest(reason=reason):
+                sender = _drain_gated_sender(reason=reason)
+                req = _req(sender=sender)
+                stage = _Stage([req], retirer=_retirer())
+                with (
+                    patch.object(request_retirer, "release_kv_cache"),
+                    self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs,
+                ):
+                    stage.conclude(
+                        local_poll=KVPoll.Transferring, rids_to_check={"r0": True}
+                    )
+                sender.clear.assert_not_called()
+                expected = str(sender.peek_failure_exception.return_value)
+                self.assertIn(expected, req.finished_reason.message)
+                abort_info = req.time_stats.trace_ctx.abort.call_args.kwargs[
+                    "abort_info"
+                ]
+                self.assertIn(expected, abort_info["reason"])
+                failures = [
+                    r for r in logs.records if "transfer failed" in r.getMessage()
+                ]
+                self.assertEqual([r.levelno for r in failures], [level])
+
     def test_sender_without_drain_gate_frees_pages_at_once(self):
         sender = Mock()
         sender.failure_exception.side_effect = RuntimeError("peer went away")
@@ -265,6 +365,8 @@ class TestPPTransferredConsensusLogging(CustomTestCase):
     def test_late_non_success_poll_warns_once_without_the_rid(self):
         """Every stage of every such request hits this; one warning, per-rid debug."""
         stage = _Stage([_req("rid-a"), _req("rid-b")])
+        # warning_once remembers messages for the process; start from none.
+        logging.Logger.warning_once.cache_clear()
         with self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs:
             stage.conclude(
                 local_poll=KVPoll.Transferring,
@@ -274,7 +376,7 @@ class TestPPTransferredConsensusLogging(CustomTestCase):
             r.getMessage() for r in logs.records if r.levelno >= logging.WARNING
         ]
         debugs = [r.getMessage() for r in logs.records if r.levelno == logging.DEBUG]
-        self.assertLessEqual(len(warnings), 1)
+        self.assertEqual(len(warnings), 1)
         self.assertFalse(any("rid-" in message for message in warnings))
         self.assertTrue(any("rid-a" in message for message in debugs))
         self.assertTrue(any("rid-b" in message for message in debugs))

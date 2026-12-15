@@ -1010,6 +1010,7 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched.scheduler_stage_metrics = None
     req = SimpleNamespace(
         rid="r",
+        bootstrap_room=ROOM,
         kv=SimpleNamespace(holds_kv=True, holds_mamba=False),
         metadata_buffer_index=-1,
         disagg_kv_sender=sender,
@@ -1030,7 +1031,7 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     # A transfer vote for the rid is not a drain vote.
     sched.process_disagg_prefill_transfer_queue({req.rid: False})
     assert released == []
-    sched.process_disagg_prefill_transfer_queue({pp_drain_vote_key(req.rid): False})
+    sched.process_disagg_prefill_transfer_queue({pp_drain_vote_key(req): False})
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 
