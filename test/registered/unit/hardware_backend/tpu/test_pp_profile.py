@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -229,7 +230,10 @@ class TestProfileInputs(CustomTestCase):
         self.assertEqual(tensors[AUX_HIDDEN_STATES_PROXY_KEY].dtype, torch.bfloat16)
         self.assertEqual(tensors[AUX_HIDDEN_STATES_PROXY_KEY].shape, (40, 16))
 
-    def test_tile_ordered_proxy_takes_the_transfer_width(self):
+    @parameterized.expand(
+        [("row_table", "*:row", (64, 128)), ("malformed_table", "*:diag", (16, 512))]
+    )
+    def test_tile_ordered_proxy_takes_the_transfer_width(self, _, table, want):
         """With an mHC transfer width above the hidden size, the profiled
         activation is the wire form of [rows, transfer width]."""
         from sglang_tpu.envs import envs as tpu_envs
@@ -244,24 +248,20 @@ class TestProfileInputs(CustomTestCase):
         runner.model_config.hidden_size = 128
         runner.model_config.hc_hidden_size = 512
         sync_module = SimpleNamespace(synchronize=Mock())
-        for table, want in (("*:row", (64, 128)), ("*:diag", (16, 512))):
-            with self.subTest(table=table):
-                batch = SimpleNamespace(out_cache_loc=torch.zeros(1, dtype=torch.int32))
-                with (
-                    patch.dict(
-                        sys.modules, {"torch_tpu._internal.sync.sync": sync_module}
-                    ),
-                    tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
-                    tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table),
-                ):
-                    _, kwargs = set_profile_inputs(
-                        policy, batch, (), {"pp_proxy_tensors": None}, 7, 12
-                    )
-                tensors = kwargs["pp_proxy_tensors"].tensors
-                # A malformed table profiles the plain shape; the scheduler
-                # refuses it on every rank together.
-                self.assertEqual(tuple(tensors["hidden_states"].shape), want)
-                self.assertEqual(tuple(tensors["residual"].shape), (16, 512))
+        batch = SimpleNamespace(out_cache_loc=torch.zeros(1, dtype=torch.int32))
+        with (
+            patch.dict(sys.modules, {"torch_tpu._internal.sync.sync": sync_module}),
+            tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.override(True),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table),
+        ):
+            _, kwargs = set_profile_inputs(
+                policy, batch, (), {"pp_proxy_tensors": None}, 7, 12
+            )
+        tensors = kwargs["pp_proxy_tensors"].tensors
+        # A malformed table profiles the plain shape; the scheduler refuses it
+        # on every rank together.
+        self.assertEqual(tuple(tensors["hidden_states"].shape), want)
+        self.assertEqual(tuple(tensors["residual"].shape), (16, 512))
 
 
 if __name__ == "__main__":

@@ -799,14 +799,12 @@ class TestBoundaryReaders(unittest.TestCase):
         self.assertIsNone(send.order, send.evidence)
         self.assertIn("an untracked reshape", send.evidence)
 
-    def test_an_op_with_no_one_carried_operand_votes_unknown(self):
+    @parameterized.expand([("arg_138", 138), ("arg_139", 139)])
+    def test_an_op_with_no_one_carried_operand_votes_unknown(self, _, index):
         module = _entry(HLO_DATA_FORMAT_TWO_OPERANDS)
-        for index in (138, 139):
-            reading = derive.read_receive(
-                module, input_index=index, rows=4096, width=WIDTH
-            )
-            self.assertIsNone(reading.order, reading.evidence)
-            self.assertIn("sparse-core-data-format-call.161: None", reading.evidence)
+        reading = derive.read_receive(module, input_index=index, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("sparse-core-data-format-call.161: None", reading.evidence)
 
     def test_a_fused_retile_viewed_back_reads_unknown(self):
         # Inside the fusions a copy retiles and a bitcast views the result in
@@ -1491,19 +1489,27 @@ class TestCaptureToTable(unittest.TestCase):
         self.assertIn("the residual output reads row", json.dumps(report["modules"]))
         self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
 
-    def test_returned_arguments_skips_attribute_dicts_before_the_body(self):
+    @parameterized.expand(
+        [
+            (
+                "function_attributes",
+                '(tensor<8xf32>) attributes {mhlo.frontend_attributes = {a = "{"}}',
+            ),
+            ("result_attributes", 'tensor<8xf32> {jax.result_info = "r"}'),
+            (
+                "both",
+                '(tensor<8xf32> {jax.result_info = "r"}) attributes {x = 1 : i32}',
+            ),
+        ]
+    )
+    def test_returned_arguments_skips_attribute_dicts_before_the_body(
+        self, _, signature
+    ):
         body = " {\n    return %arg0 : tensor<8xf32>\n  }\n}"
         head = "module @m {\n  func.func public @main(%arg0: tensor<8xf32>) -> "
-        for signature in (
-            '(tensor<8xf32>) attributes {mhlo.frontend_attributes = {a = "{"}}',
-            'tensor<8xf32> {jax.result_info = "r"}',
-            '(tensor<8xf32> {jax.result_info = "r"}) attributes {x = 1 : i32}',
-        ):
-            with self.subTest(signature=signature):
-                self.assertEqual(
-                    derive.returned_arguments(head + signature + body, donated=[]),
-                    [0],
-                )
+        self.assertEqual(
+            derive.returned_arguments(head + signature + body, donated=[]), [0]
+        )
 
     def test_a_main_without_a_top_level_return_is_refused(self):
         text = (
