@@ -352,8 +352,9 @@ def _conv_prepare_inplace(
 ) -> None:
     """Apply DFlashGroupedConv.prepare in-place on lhs_ref [R, H] bf16.
 
-    Each 8-row tile holds two independent 4-token DFlash blocks, so a 1-row
-    sublane roll masked by ``(row % 4) >= 1`` never crosses a tile boundary.
+    Each row tile (rt in {8, 16}) holds an integer number of 4- or 8-token DFlash
+    blocks, so a 1-row sublane roll masked by ``(row % block_size) >= 1`` never
+    crosses a tile or block boundary.
     """
     rt = cfg.effective_row_tile
     has_tap1 = (jax.lax.broadcasted_iota(jnp.int32, (rt, 1), 0) % cfg.block_size) >= 1
@@ -638,11 +639,13 @@ def _swa_attention(
                 kv_sems_ref.at[slot, pi],
             ).wait()
 
-    # Load 8-row-aligned slices of Q/K/V and pick each request's 4 rows in VREGs.
-    def load_req_4(ref: Any, j: int, width: int) -> jax.Array:
-        blk_r0 = (j // 2) * 8
-        blk = ref[pl.ds(blk_r0, 8), pl.ds(0, width)]
-        return blk[0:4, :] if (j % 2 == 0) else blk[4:8, :]
+    # Load 8-row-aligned slices of Q/K/V and pick each request's q_blk rows in VREGs.
+    def load_req_blk(ref: Any, j: int, width: int) -> jax.Array:
+        if q_blk == 4:
+            blk_r0 = (j // 2) * 8
+            blk = ref[pl.ds(blk_r0, 8), pl.ds(0, width)]
+            return blk[0:4, :] if (j % 2 == 0) else blk[4:8, :]
+        return ref[pl.ds(j * q_blk, q_blk), pl.ds(0, width)]
 
     _, fc0, nch0 = req_chunk_bounds(0)
     if not prefetched_req0:
@@ -651,7 +654,7 @@ def _swa_attention(
     page_iota = jax.lax.broadcasted_iota(jnp.int32, (1, ps), 1)
     v_page_iota = jax.lax.broadcasted_iota(jnp.int32, (ps, 1), 0)
     own_iota = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
-    # Token offset t in 0..3 for each row (t * 8 + h) of the [32, 128] query tile.
+    # Token offset t in 0..q_blk-1 for each row (t * hq + h) of the [q_blk * hq, 128] query tile.
     q_tok_off = jax.lax.broadcasted_iota(jnp.int32, (q_blk * hq, 1), 0) // hq
 
     base_slot = jnp.int32(0)
@@ -662,10 +665,10 @@ def _swa_attention(
         else:
             fc_nxt, nch_nxt = jnp.int32(0), jnp.int32(0)
 
-        # Assemble [32, 128] query tile ordered as (t * hq + h) using 8-row-aligned load.
-        q_4 = load_req_4(q_ref, j, cfg.q_dim)  # [4, 1024]
+        # Assemble [q_blk * hq, 128] query tile ordered as (t * hq + h) using 8-row-aligned load.
+        q_blk_arr = load_req_blk(q_ref, j, cfg.q_dim)  # [q_blk, 1024]
         q_parts = [
-            q_4[t : t + 1, h * hd : (h + 1) * hd]
+            q_blk_arr[t : t + 1, h * hd : (h + 1) * hd]
             for t in range(q_blk)
             for h in range(hq)
         ]
@@ -753,16 +756,21 @@ def _swa_attention(
         if j + 1 == cfg.n_req and next_kv_hbm is not None:
             pl.when(nch0 > 0)(lambda: start_chunk(next_kv_hbm, 0, fc0, 0))
 
-        # Own 4 block tokens (is_causal=False: all 4 queries attend to all 4 block keys).
-        k_4 = load_req_4(k_ref, j, hd).astype(jnp.bfloat16)
-        v_4 = load_req_4(v_ref, j, hd).astype(jnp.bfloat16)
-        z_4 = jnp.zeros((4, hd), jnp.bfloat16)
-        k_8 = jnp.concatenate([k_4, z_4], axis=0)
-        v_8 = jnp.concatenate([v_4, z_4], axis=0)
+        # Own block tokens (is_causal=False: all q_blk queries attend to all q_blk block keys).
+        if q_blk == 4:
+            k_4 = load_req_blk(k_ref, j, hd).astype(jnp.bfloat16)
+            v_4 = load_req_blk(v_ref, j, hd).astype(jnp.bfloat16)
+            z_4 = jnp.zeros((4, hd), jnp.bfloat16)
+            k_8 = jnp.concatenate([k_4, z_4], axis=0)
+            v_8 = jnp.concatenate([v_4, z_4], axis=0)
+        else:
+            k_8 = load_req_blk(k_ref, j, hd).astype(jnp.bfloat16)
+            v_8 = load_req_blk(v_ref, j, hd).astype(jnp.bfloat16)
         s_own = jax.lax.dot_general(
             q_scaled, k_8, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
         )
-        s_own = jnp.where(own_iota < q_blk, s_own, NEG)
+        if q_blk < 8:
+            s_own = jnp.where(own_iota < q_blk, s_own, NEG)
         m_new = jnp.maximum(m, jnp.max(s_own, axis=1, keepdims=True))
         corr = jnp.exp2(m - m_new)
         p_own = jnp.exp2(s_own - m_new)
@@ -782,12 +790,13 @@ def _swa_attention(
 def _extract_draft_rows(
     lhs_ref: Any, draft_h_out_ref: Any, *, cfg: DFlashMKConfig
 ) -> None:
-    """Extract slots 1..3 of each 4-token block from lhs_ref [R, H] -> draft_h [m_pad, H].
+    """Extract slots 1..block_size-1 of each block from lhs_ref [R, H] -> draft_h [m_pad, H].
 
     Uses 8-row-aligned VMEM loads and 512-column strips so every operation stays
     sublane-aligned and under 24 VREGs.
     """
     b = cfg.n_req
+    q_blk = cfg.block_size
     m_draft = cfg.draft_rows
     m_pad = cfg.draft_rows_pad
     pad_tail = m_pad - m_draft
@@ -795,8 +804,12 @@ def _extract_draft_rows(
     for col0 in range(0, cfg.hidden, _VALU_COL_STEP):
         parts: list[jax.Array] = []
         for j in range(b):
-            blk = lhs_ref[pl.ds((j // 2) * 8, 8), pl.ds(col0, _VALU_COL_STEP)]
-            parts.append(blk[1:4, :] if (j % 2 == 0) else blk[5:8, :])
+            if q_blk == 4:
+                blk = lhs_ref[pl.ds((j // 2) * 8, 8), pl.ds(col0, _VALU_COL_STEP)]
+                parts.append(blk[1:4, :] if (j % 2 == 0) else blk[5:8, :])
+            else:
+                blk = lhs_ref[pl.ds(j * q_blk, q_blk), pl.ds(col0, _VALU_COL_STEP)]
+                parts.append(blk[1:q_blk, :])
         if pad_tail > 0:
             parts.append(jnp.zeros((pad_tail, _VALU_COL_STEP), jnp.bfloat16))
         packed = jnp.concatenate(parts, axis=0)
@@ -1514,7 +1527,8 @@ def dflash_draft_call(cfg: DFlashMKConfig, *, axis_name: str = "model"):
             + [hbm] * (n_lw + c.n_layers)
         )
         out_specs = [vmem, vmem, vmem]
-        tag = f"dflash_draft_mk_r{c.rows}_b{c.n_req}_{'slice' if c.conv_slice else 'full'}"
+        bs_sfx = "" if c.block_size == 4 else f"_bs{c.block_size}"
+        tag = f"dflash_draft_mk_r{c.rows}_b{c.n_req}{bs_sfx}_{'slice' if c.conv_slice else 'full'}"
         ids_pad, vals_pad, draft_h_pad = pl.pallas_call(
             kernel,
             out_shape=out_shapes,

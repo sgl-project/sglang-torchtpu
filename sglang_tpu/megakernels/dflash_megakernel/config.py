@@ -82,7 +82,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
       kv_heads: Local KV heads per TP rank (1 at TP8 for 8 total).
       head_dim: Attention head dimension in elements (128).
       inter_local: Local MLP intermediate width per TP rank (3584 at TP8 for 28672 total).
-      block_size: Tokens per DFlash block (4 = 1 anchor + 3 draft tokens).
+      block_size: Tokens per DFlash block (4 or 8; 1 anchor + block_size - 1 draft tokens).
       conv_taps: Temporal taps in DFlashGroupedConv (2).
       conv_groups: Number of channel groups in DFlashGroupedConv (512).
       conv_group_size: Channels per conv group (16; conv_groups * conv_group_size == hidden).
@@ -97,7 +97,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
       rms_eps: RMSNorm epsilon (1e-5 for Muse Spark DFlash2).
       output_multiplier: Post-topk unary logit multiplier (0.1767766952966369).
       final_logit_softcapping: Post-topk tanh softcap (20.0), or None to disable.
-      n_req: Number of requests b in this bucket (1..16).
+      n_req: Number of requests b in this bucket (1..64 // block_size).
       rows: Padded total block rows R = ceil(n_req * block_size / 8) * 8.
       row_tile: Inner compute row tile RT for R > 32 (0 = untiled when R <= 32).
       conv_slice: Column-slice replicated kernel_projection across TP8 + all-gather.
@@ -211,6 +211,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         cls,
         *,
         b: int,
+        block_size: int = 4,
         conv_slice: bool = False,
         tp: int = 8,
         emb_is_partial: bool = True,
@@ -219,10 +220,11 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         stream_depth: int | None = None,
         head_num_prefetch: int = 4,
     ) -> DFlashMKConfig:
-        """Build a validated Muse Spark DFlash2 config for batch size b (1..16).
+        """Build a validated Muse Spark DFlash2 config for batch size b.
 
         Args:
-          b: Number of active requests (rows = ceil(4 * b / 8) * 8).
+          b: Number of active requests (1..64 // block_size; rows = ceil(block_size * b / 8) * 8).
+          block_size: Tokens per DFlash block (4 or 8).
           conv_slice: Column-slice replicated kernel_projection across TP8.
           tp: Tensor-parallel world size (default 8).
           emb_is_partial: Whether input embeddings require an initial all-reduce.
@@ -231,7 +233,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
           stream_depth: Optional override for weight-ring prefetch depth.
           head_num_prefetch: Parallel DMAs for the K3 lm_head tail.
         """
-        rows = pad_rows_to_sublane(b * 4)
+        rows = pad_rows_to_sublane(b * block_size)
         # Keep VALU conv/norm row tiles <= 16 so VREG pressure stays well under 64 even at R=32..64.
         # Matvec dots run all R rows in a single pass over w_slot (split along N=256) to avoid weight reloads.
         row_tile = 0 if rows <= 16 else (16 if rows % 16 == 0 else 8)
@@ -243,6 +245,7 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         depth = min(slots - 1, 4) if stream_depth is None else stream_depth
         return cls(
             tp=tp,
+            block_size=block_size,
             n_req=b,
             rows=rows,
             row_tile=row_tile,
@@ -259,12 +262,15 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         """Validate geometry, alignment, and VMEM headroom; raise on unsupported configs."""
         if self.tp not in (1, 8):
             raise ValueError(f"DFlashMKConfig supports tp in (1, 8), got tp={self.tp}")
-        if self.block_size != 4:
+        if self.block_size not in (4, 8):
             raise ValueError(
-                f"DFlashMKConfig requires block_size=4 (Muse Spark DFlash2), got {self.block_size}"
+                f"DFlashMKConfig requires block_size in (4, 8) (Muse Spark DFlash2), got {self.block_size}"
             )
-        if self.n_req < 1 or self.n_req > 16:
-            raise ValueError(f"n_req must be in 1..16, got {self.n_req}")
+        max_req = 64 // self.block_size
+        if self.n_req < 1 or self.n_req > max_req:
+            raise ValueError(
+                f"n_req must be in 1..{max_req} for block_size={self.block_size}, got {self.n_req}"
+            )
         if self.rows < self.n_req * self.block_size or self.rows % 8 != 0:
             raise ValueError(
                 f"rows={self.rows} must be a multiple of 8 and >= {self.n_req * self.block_size}"
@@ -274,6 +280,11 @@ class DFlashMKConfig(msgspec.Struct, frozen=True):
         ):
             raise ValueError(
                 f"row_tile={self.row_tile} must be a multiple of 8 dividing rows={self.rows}"
+            )
+        if self.effective_row_tile % self.block_size != 0:
+            raise ValueError(
+                f"effective_row_tile={self.effective_row_tile} must be divisible by "
+                f"block_size={self.block_size}"
             )
         if self.hidden % (self.tp * LANE) != 0:
             raise ValueError(

@@ -47,13 +47,36 @@ from sglang_tpu.megakernels.dflash_megakernel.weights import (
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 
-@pytest.mark.parametrize("b", [1, 2, 4, 8, 10, 12, 16])
+@pytest.mark.parametrize(
+    ("block_size", "b"),
+    [
+        (4, 1),
+        (4, 2),
+        (4, 4),
+        (4, 8),
+        (4, 10),
+        (4, 12),
+        (4, 16),
+        (8, 1),
+        (8, 2),
+        (8, 3),
+        (8, 4),
+        (8, 8),
+    ],
+)
 @pytest.mark.parametrize("conv_slice", [False, True])
-def test_muse_spark_config_vmem_budget_and_headroom(b: int, conv_slice: bool) -> None:
-    """Every Muse Spark bucket (b=1..16, Stage 3 & Stage 4) fits inside 56 MiB declared VMEM."""
-    cfg = DFlashMKConfig.for_muse_spark(b=b, conv_slice=conv_slice)
-    assert cfg.rows == pad_rows_to_sublane(b * 4)
+def test_muse_spark_config_vmem_budget_and_headroom(
+    block_size: int, b: int, conv_slice: bool
+) -> None:
+    """Every Muse Spark bucket (bs=4 b=1..16, bs=8 b=1..8) fits inside 56 MiB declared VMEM."""
+    cfg = DFlashMKConfig.for_muse_spark(
+        b=b, block_size=block_size, conv_slice=conv_slice
+    )
+    assert cfg.block_size == block_size
+    assert cfg.gamma == block_size - 1
+    assert cfg.rows == pad_rows_to_sublane(b * block_size)
     assert cfg.rows % 8 == 0
+    assert cfg.effective_row_tile % block_size == 0
     assert (
         cfg.use_gather_few is False
     )  # Calibrated to Stage 0 arm 110 (RS+AG wins at all R).
@@ -72,7 +95,9 @@ def test_muse_spark_config_vmem_budget_and_headroom(b: int, conv_slice: bool) ->
     "bad_kwargs",
     [
         {"tp": 4},
-        {"block_size": 8},
+        {"block_size": 6},
+        {"block_size": 16},
+        {"block_size": 8, "n_req": 9, "rows": 72},
         {"n_req": 0},
         {"n_req": 17},
         {"rows": 12, "n_req": 3},
@@ -133,8 +158,10 @@ def test_layer_tile_schedule_fits_ring_slot_and_covers_all_weights(
         assert gu_tiles[i + 1].n0 == gu_tiles[i].n0 + cfg.inter_local
 
 
-def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
+@pytest.mark.parametrize("block_size", [4, 8])
+def test_grouped_conv_matches_core_dflash_bit_for_bit(block_size: int) -> None:
     """JAX grouped conv math matches core python/sglang/srt/models/dflash.py::_grouped_conv."""
+    rows = 16 if block_size == 8 else 8
     cfg = DFlashMKConfig(
         tp=1,
         n_layers=1,
@@ -143,7 +170,7 @@ def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
         kv_heads=1,
         head_dim=128,
         inter_local=512,
-        block_size=4,
+        block_size=block_size,
         conv_taps=2,
         conv_groups=64,
         conv_group_size=16,
@@ -152,14 +179,14 @@ def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
         v_pad=512,
         top_k=4,
         n_req=2,
-        rows=8,
+        rows=rows,
         ring_slots=6,
         stream_depth=4,
     ).validate()
 
-    rng = np.random.default_rng(42)
-    x_np = rng.standard_normal((8, 1024)).astype(np.float32)
-    delta_np = rng.standard_normal((8, 2, 64)).astype(np.float32)
+    rng = np.random.default_rng(42 + block_size)
+    x_np = rng.standard_normal((rows, 1024)).astype(np.float32)
+    delta_np = rng.standard_normal((rows, 2, 64)).astype(np.float32)
     base_np = rng.standard_normal((2, 64, 16)).astype(np.float32)
 
     # Core PyTorch reference (_grouped_conv expects flat base [taps, hidden] in f32).
@@ -168,7 +195,13 @@ def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
     base_t = torch.from_numpy(base_np.reshape(2, 1024))
     with torch._dynamo.config.patch(disable=True):
         core_out = _grouped_conv(
-            x_t, delta_t, base_t, block_size=4, num_groups=64, group_size=16, taps=2
+            x_t,
+            delta_t,
+            base_t,
+            block_size=block_size,
+            num_groups=64,
+            group_size=16,
+            taps=2,
         )
     core_bf16 = core_out.to(torch.bfloat16).float().numpy()
 
@@ -196,7 +229,7 @@ def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
     d0 = delta_bf16[:, 0, :] @ jnp.asarray(expand, jnp.bfloat16)
     d1 = delta_bf16[:, 1, :] @ jnp.asarray(expand, jnp.bfloat16)
     x_f = jnp.asarray(x_np, jnp.bfloat16).astype(jnp.float32)
-    has_tap1 = (jnp.arange(8)[:, None] % 4) >= 1
+    has_tap1 = (jnp.arange(rows)[:, None] % block_size) >= 1
     x_shift = jnp.where(has_tap1, jnp.roll(x_f, 1, axis=0), 0.0)
     b0 = jnp.asarray(base_np[0].reshape(1, 1024), jnp.bfloat16).astype(jnp.float32)
     b1 = jnp.asarray(base_np[1].reshape(1, 1024), jnp.bfloat16).astype(jnp.float32)
@@ -638,7 +671,264 @@ def test_pack_smalls_and_ref_forward_smoke() -> None:
     assert float(jnp.max(jnp.abs(vals))) < cfg.final_logit_softcapping
 
 
-@pytest.mark.parametrize("block_size", [4])
+def test_swa_online_softmax_rel_ctx_2310_block_size_8_page0_nan_poison() -> None:
+    """At block_size=8 and rel_ctx_len=2310 (8-token overlap lead), page 0 NaN must not poison
+    output, and per-query SWA boundary must keep key 263 live for t=0 while masking 263..269 for t=7."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=8,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=500,
+        v_pad=512,
+        top_k=4,
+        page_size=256,
+        sliding_window=2048,
+        max_pages_per_req=10,
+        kv_dtype="fp8_e4m3",
+        n_req=1,
+        rows=8,
+        emb_is_partial=False,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(2310)
+    q = jnp.asarray(rng.standard_normal((8, 2, 128)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    kv_clean = jnp.zeros((10, 256, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+    kv_clean = kv_clean.at[:, :, 0, 0, :].set(
+        jnp.asarray(rng.standard_normal((10, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    kv_clean = kv_clean.at[:, :, 0, 1, :].set(
+        jnp.asarray(rng.standard_normal((10, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    kv_kv_nan = kv_clean.at[0, :, 0, :2, :].set(jnp.asarray(jnp.nan, jnp.float8_e4m3fn))
+
+    ctx_len = 2310
+    kv_lens = jnp.array([ctx_len + 8], dtype=jnp.int32)
+    page_indices = jnp.arange(10, dtype=jnp.int32)
+    ref_clean = _ref_swa_attention(q, k, v, kv_clean, kv_lens, page_indices, cfg=cfg)
+
+    def _run_kernel_online_softmax_bs8(
+        kv_buf: jax.Array, *, mask_p_and_v: bool
+    ) -> jax.Array:
+        neg = jnp.float32(-1e30)
+        sm_scale_log2 = jnp.float32((cfg.head_dim**-0.5) * float(np.log2(np.e)))
+        q_scaled = (q.reshape(16, 128).astype(jnp.float32) * sm_scale_log2).astype(
+            jnp.bfloat16
+        )
+        ps = cfg.page_size
+        cp = cfg.kv_chunk_pages
+        q_tok_off = jnp.repeat(jnp.arange(8, dtype=jnp.int32), 2)[:, None]
+        row_win_min = ctx_len + q_tok_off - jnp.int32(cfg.sliding_window - 1)
+        v_win_min = ctx_len - jnp.int32(cfg.sliding_window - 1)
+        page_iota = jnp.arange(ps, dtype=jnp.int32)[None, :]
+        v_page_iota = jnp.arange(ps, dtype=jnp.int32)[:, None]
+
+        m = jnp.full((16, 1), neg, jnp.float32)
+        lsum = jnp.zeros((16, 1), jnp.float32)
+        acc = jnp.zeros((16, 128), jnp.float32)
+        first_tok = max(ctx_len - cfg.sliding_window + 1, 0)
+        cpt = cp * ps
+        first_ch = first_tok // cpt
+        n_ch = (ctx_len - 1) // cpt - first_ch + 1
+        assert first_ch == 0 and n_ch == 3
+        for ci in range(first_ch, first_ch + n_ch):
+            for pi in range(cp):
+                pg_no = min(ci * cp + pi, cfg.max_pages_per_req - 1)
+                k_pg = kv_buf[pg_no, :, 0, 0, :]
+                v_pg = kv_buf[pg_no, :, 0, 1, :]
+                scores = jax.lax.dot_general(
+                    q_scaled,
+                    k_pg,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                k_base = (ci * cp + pi) * ps
+                k_pos = k_base + page_iota
+                live = (k_pos < ctx_len) & (k_pos >= row_win_min)
+                scores = jnp.where(live, scores, neg)
+                m_new = jnp.maximum(m, jnp.max(scores, axis=1, keepdims=True))
+                corr = jnp.exp2(m - m_new)
+                p = (
+                    jnp.where(live, jnp.exp2(scores - m_new), jnp.float32(0.0))
+                    if mask_p_and_v
+                    else jnp.exp2(scores - m_new)
+                )
+                lsum = lsum * corr + jnp.sum(p, axis=1, keepdims=True)
+                if mask_p_and_v:
+                    v_pos = k_base + v_page_iota
+                    v_live = (v_pos < ctx_len) & (v_pos >= v_win_min)
+                    v_pg = jnp.where(
+                        v_live, v_pg.astype(jnp.bfloat16), jnp.bfloat16(0.0)
+                    )
+                acc = acc * corr + jnp.dot(
+                    p.astype(jnp.bfloat16), v_pg, preferred_element_type=jnp.float32
+                )
+                m = m_new
+
+        # Own 8 block tokens (all 8 live, zero padding at block_size=8).
+        k_8 = k[:, 0, :].astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+        v_8 = v[:, 0, :].astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+        s_own = jax.lax.dot_general(
+            q_scaled, k_8, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        m_new = jnp.maximum(m, jnp.max(s_own, axis=1, keepdims=True))
+        corr = jnp.exp2(m - m_new)
+        p_own = jnp.exp2(s_own - m_new)
+        lsum = lsum * corr + jnp.sum(p_own, axis=1, keepdims=True)
+        acc = acc * corr + jnp.dot(
+            p_own.astype(jnp.bfloat16), v_8, preferred_element_type=jnp.float32
+        )
+        out = acc / jnp.maximum(lsum, jnp.float32(1e-30))
+        return out.reshape(8, 256).astype(jnp.bfloat16)
+
+    out_unfixed = _run_kernel_online_softmax_bs8(kv_kv_nan, mask_p_and_v=False)
+    assert np.all(np.isnan(np.asarray(out_unfixed, dtype=np.float32)))
+
+    out_clean = _run_kernel_online_softmax_bs8(kv_clean, mask_p_and_v=True)
+    out_nan = _run_kernel_online_softmax_bs8(kv_kv_nan, mask_p_and_v=True)
+    assert np.all(np.isfinite(np.asarray(out_nan, dtype=np.float32)))
+    np.testing.assert_array_equal(np.asarray(out_nan), np.asarray(out_clean))
+    np.testing.assert_allclose(
+        np.asarray(out_nan, dtype=np.float32),
+        np.asarray(ref_clean, dtype=np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+    # Per-query SWA window boundary check at rel_ctx_len=2310:
+    #   t=0 -> row_win_min = 2310 + 0 - 2047 = 263 (page 1, slot 7): key 263 is live.
+    #   t=7 -> row_win_min = 2310 + 7 - 2047 = 270 (page 1, slot 14): keys 263..269 masked.
+    kv_mut_263_269 = kv_clean.at[1, 7:14, 0, 1, :].set(
+        jnp.asarray(4.0, jnp.float8_e4m3fn)
+    )
+    out_mut = _run_kernel_online_softmax_bs8(kv_mut_263_269, mask_p_and_v=True)
+    assert (
+        float(
+            jnp.max(
+                jnp.abs(
+                    out_mut[0].astype(jnp.float32) - out_clean[0].astype(jnp.float32)
+                )
+            )
+        )
+        > 1e-3
+    )
+    np.testing.assert_array_equal(np.asarray(out_mut[7]), np.asarray(out_clean[7]))
+
+
+def test_ref_forward_smoke_block_size_8() -> None:
+    """dflash_draft_block_ref at block_size=8 returns [7*b, top_k] finite candidates."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=2,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=8,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=500,
+        v_pad=512,
+        top_k=4,
+        page_size=64,
+        sliding_window=128,
+        max_pages_per_req=4,
+        kv_dtype="fp8_e4m3",
+        n_req=2,
+        rows=16,
+        emb_is_partial=False,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(108)
+    H = cfg.hidden
+    L = cfg.n_layers
+
+    def rand_fp8(shape):
+        return jnp.clip(
+            jnp.asarray(rng.standard_normal(shape) * 40.0, jnp.float32), -400.0, 400.0
+        ).astype(jnp.float8_e4m3fn)
+
+    def rand_s(n):
+        return jnp.asarray(0.001 + 0.001 * rng.random((1, n)), jnp.float32)
+
+    w = {
+        "attn_conv_w": [rand_fp8((H, cfg.conv_proj_out)) for _ in range(L)],
+        "attn_conv_s": [rand_s(cfg.conv_proj_out) for _ in range(L)],
+        "attn_conv_base0": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "attn_conv_base1": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "qkv_w": [rand_fp8((H, cfg.qkv_dim)) for _ in range(L)],
+        "qkv_s": [rand_s(cfg.qkv_dim) for _ in range(L)],
+        "o_w": [rand_fp8((cfg.q_dim, H)) for _ in range(L)],
+        "o_s": [rand_s(H) for _ in range(L)],
+        "mlp_conv_w": [rand_fp8((H, cfg.conv_proj_out)) for _ in range(L)],
+        "mlp_conv_s": [rand_s(cfg.conv_proj_out) for _ in range(L)],
+        "mlp_conv_base0": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "mlp_conv_base1": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "gate_up_w": [rand_fp8((H, cfg.gate_up_dim)) for _ in range(L)],
+        "gate_up_s": [rand_s(cfg.gate_up_dim) for _ in range(L)],
+        "down_w": [rand_fp8((cfg.inter_local, H)) for _ in range(L)],
+        "down_s": [rand_s(H) for _ in range(L)],
+        "in_norm_w": [jnp.ones((H,), jnp.bfloat16) for _ in range(L)],
+        "post_norm_w": [jnp.ones((H,), jnp.bfloat16) for _ in range(L)],
+        "q_norm_w": [jnp.ones((128,), jnp.bfloat16) for _ in range(L)],
+        "k_norm_w": [jnp.ones((128,), jnp.bfloat16) for _ in range(L)],
+        "final_norm_w": jnp.ones((H,), jnp.bfloat16),
+        "head_w": rand_fp8((H, cfg.v_pad)),
+        "head_s": jnp.where(
+            jnp.arange(cfg.v_pad)[None, :] < cfg.v_local, rand_s(cfg.v_pad), 0.0
+        ),
+    }
+    x = {
+        "emb": jnp.asarray(rng.standard_normal((16, H)) * 0.25, jnp.bfloat16),
+        "cos": jnp.ones((16, 1, 64), jnp.bfloat16),
+        "sin": jnp.zeros((16, 1, 64), jnp.bfloat16),
+        "kv_lens": jnp.array([40, 72], dtype=jnp.int32),
+        "page_indices": jnp.arange(8, dtype=jnp.int32),
+    }
+    kv = [
+        jnp.zeros((10, cfg.page_size, 1, 4, 128), jnp.float8_e4m3fn) for _ in range(L)
+    ]
+    ids, vals, draft_h = dflash_draft_block_ref(
+        w, x, kv, b=2, block_size=8, tp=1, cfg=cfg
+    )
+    assert ids.shape == (14, cfg.top_k)
+    assert vals.shape == (14, cfg.top_k)
+    assert draft_h.shape == (14, H)
+    assert np.all(np.isfinite(np.asarray(vals, dtype=np.float32)))
+    assert int(jnp.max(ids)) < cfg.v_local
+    assert float(jnp.max(jnp.abs(vals))) < cfg.final_logit_softcapping
+
+
+@pytest.mark.parametrize("block_size", [4, 8])
 def test_fp8_own_block_kv_overflow_clamps_without_nan(block_size: int) -> None:
     """|K|, |V| > 500 in K2 own-block fp8_e4m3fn cast clamp to +/-448 with 0 NaNs."""
     # Confirm raw unclamped bf16 -> float8_e4m3fn overflows to NaN (> 464).
