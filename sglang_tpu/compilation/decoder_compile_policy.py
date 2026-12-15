@@ -1058,6 +1058,13 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if not pp_wire.capture_active(is_draft=runner.is_draft_worker):
             return None
         directory = pp_wire.capture_dir()
+        if directory is None:
+            # The hand-off build raises the conflict on every rank.
+            logger.error(
+                "%s; the hand-off build stops the server",
+                pp_wire.capture_table_conflict(),
+            )
+            return None
         parallel = get_parallel()
         return pp_wire.WireCapture(
             directory,

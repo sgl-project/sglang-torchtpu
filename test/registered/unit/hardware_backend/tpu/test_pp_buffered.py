@@ -1614,6 +1614,48 @@ class TestWireTilesHandoff(unittest.TestCase):
         ):
             self._build(world_rank=1)
 
+    def test_a_bad_sidecar_raises_only_after_the_handoff_gather(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        os.makedirs(os.path.join(tmp.name, "stage1"))
+        with open(os.path.join(tmp.name, "stage1", "rows16-x.json"), "w") as f:
+            f.write("null")
+        parallel = SimpleNamespace(pp_size=2, pp_rank=1)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(tmp.name),
+            patch.object(pp_wire, "get_parallel", return_value=parallel),
+            self.assertRaisesRegex(RuntimeError, "not a JSON object"),
+        ):
+            self._build(world_rank=1)
+
+    def test_a_table_set_while_capturing_fails_every_rank_together(self):
+        # A table this compiler turns off still conflicts with the capture.
+        spec = "compiler=0123456789ab;*:row"
+        parallel = SimpleNamespace(pp_size=2, pp_rank=0)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+            patch.object(pp_wire, "get_parallel", return_value=parallel),
+        ):
+            state = pp_wire.capture_launch_state()
+            self.assertIn("CAPTURE needs", state[2])
+            # Set on every host: the tables agree and each rank raises the
+            # conflict after the gather.
+            for world_rank in (0, 1):
+                with self.assertRaisesRegex(RuntimeError, "CAPTURE needs"):
+                    self._build(world_rank=world_rank)
+        # Set on one host: the peer, without the table, raises too.
+        for world_rank in (0, 1):
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"),
+                patch.object(pp_wire, "get_parallel", return_value=parallel),
+                patch.object(pp_wire, "_directory_writers", return_value=frozenset()),
+                self.assertRaises(RuntimeError),
+            ):
+                self._build(
+                    world_rank=world_rank, peer_state=(spec, "", None, None, state)
+                )
+
     def test_a_table_off_on_every_rank_logs_one_error(self):
         spec = "compiler=0123456789ab;*:row"
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
@@ -2001,6 +2043,25 @@ class TestWireTilesWiring(unittest.TestCase):
             os.path.exists(os.path.join(tmp.name, "stage1", pp_wire.LAUNCH_RECORD))
         )
 
+    def test_a_sidecar_that_is_not_an_object_fails_every_rank_together(self):
+        for text, reason in (
+            ("null", "not a JSON object"),
+            ("[]", "not a JSON object"),
+            ("{", "cannot read"),
+        ):
+            with self.subTest(text=text):
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                os.makedirs(os.path.join(tmp.name, "stage0"))
+                with open(os.path.join(tmp.name, "stage0", "rows16-x.json"), "w") as f:
+                    f.write(text)
+                # The scan does not raise before the gather.
+                states = self._launch_states(tmp.name)
+                self.assertIn(reason, states[0][2])
+                for stage in (0, 1):
+                    with self.assertRaisesRegex(RuntimeError, reason):
+                        self._record(tmp.name, states, stage=stage)
+
     def test_capture_off_reads_no_runner_state(self):
         policy = DecoderTpuCompilePolicy(
             t_bucketer=Bucketer(name="Token", buckets=[64]),
@@ -2032,8 +2093,10 @@ class TestWireTilesWiring(unittest.TestCase):
             with patch.object(
                 pp_wire, "get_parallel", return_value=SimpleNamespace(pp_size=2)
             ):
-                with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
-                    policy._pp_wire_capture()
+                # Logged, not raised: peers would wait at the hand-off build.
+                with self.assertLogs(level="ERROR") as logs:
+                    self.assertIsNone(policy._pp_wire_capture())
+                self.assertIn("CAPTURE needs", logs.output[0])
 
     def test_capture_digest_covers_settings_buckets_drafts_and_kernels(self):
         from sglang_tpu.compilation import decoder_compile_policy
@@ -2179,13 +2242,16 @@ class TestWireTilesWiring(unittest.TestCase):
         # A serving setting that changes the traced forward changes it.
         self.assertNotEqual(digest("/host-a/model"), digest("/host-a/model", 4096))
 
-    def test_capture_is_refused_while_the_table_names_an_order(self):
+    def test_capture_is_off_while_the_table_names_an_order(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
-            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col"):
-                with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
-                    pp_wire.capture_dir()
+            for table in ("8192:col", "8192:sideways"):
+                with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table):
+                    # Not raised here: the hand-off build raises it.
+                    self.assertIsNone(pp_wire.capture_dir())
+                    self.assertIn("CAPTURE needs", pp_wire.capture_table_conflict())
             with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
                 self.assertEqual(pp_wire.capture_dir(), "/tmp/capture")
+                self.assertIsNone(pp_wire.capture_table_conflict())
 
     def test_shim_accepts_the_wire_activation_at_the_padded_rows(self):
         wire = PPProxyTensors(

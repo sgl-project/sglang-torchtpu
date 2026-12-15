@@ -497,18 +497,34 @@ def is_wire_tiles(x: torch.Tensor, *, rows: int, width: int) -> bool:
     return shape is not None and tuple(x.shape) == shape
 
 
-def capture_dir() -> str | None:
-    """SGLANG_TPU_PP_WIRE_TILES_CAPTURE: the directory stage forwards write their
-    StableHLO modules to for derive_pp_wire_tiles, or None. Refused while the
-    table names an order: the capture must see the forwards' own layouts."""
-    directory = tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
-    if not directory:
+def capture_table_conflict() -> str | None:
+    """Why this process cannot capture although SGLANG_TPU_PP_WIRE_TILES_CAPTURE
+    is set: the table names an order (the capture must see the forwards' own
+    layouts) or cannot be parsed; else None."""
+    if not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
         return None
-    if wire_tiles_configured():
-        raise ValueError(
+    try:
+        configured = wire_tiles_configured()
+    except ValueError as exc:
+        return f"SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs SGLANG_TPU_PP_WIRE_TILES off: {exc}"
+    if configured:
+        return (
             "SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs SGLANG_TPU_PP_WIRE_TILES off: "
             "a tile-ordered wire changes the layouts the capture reads"
         )
+    return None
+
+
+def capture_dir() -> str | None:
+    """SGLANG_TPU_PP_WIRE_TILES_CAPTURE: the directory stage forwards write their
+    StableHLO modules to for derive_pp_wire_tiles, or None. None as well while
+    the table conflicts (``capture_table_conflict``): the table may be set on
+    some hosts only, so the conflict is not raised here, where peers would go
+    on to the hand-off build and wait; the build raises it on every rank
+    (``capture_launch_state``)."""
+    directory = tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
+    if not directory or capture_table_conflict() is not None:
+        return None
     return directory
 
 
@@ -565,14 +581,18 @@ def capture_writer() -> str:
 
 def _directory_writers(directory: Path) -> frozenset[str]:
     """The writer ids of the sidecars in the capture ``directory`` (every
-    stage); "" for one without a readable id. This launch's writers are told
-    apart at the hand-off build (``record_capture_launch``)."""
+    stage); "" for one without an id. This launch's writers are told apart at
+    the hand-off build (``record_capture_launch``). Raises ValueError for a
+    sidecar that cannot be read or is not a JSON object."""
     writers = set()
-    for path in directory.glob("stage*/rows*.json"):
+    for path in sorted(directory.glob("stage*/rows*.json")):
         try:
-            writers.add(str(json.loads(path.read_text()).get("writer") or ""))
-        except (OSError, ValueError):
-            writers.add("")
+            sidecar = json.loads(path.read_text())
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"cannot read {path} ({exc})") from exc
+        if not isinstance(sidecar, dict):
+            raise ValueError(f"{path} is not a JSON object")
+        writers.add(str(sidecar.get("writer") or ""))
     return frozenset(writers)
 
 
@@ -583,13 +603,24 @@ _capture_errors: list[str] = []
 
 def capture_launch_state() -> tuple[str, list[str], str | None] | None:
     """What this rank adds to the hand-off build's all-gather: its writer id,
-    the writers of the sidecars in the capture directory and the first error
-    its capture met, or None when it does not capture."""
-    directory = capture_dir() if capture_active() else None
-    if directory is None:
+    the writers of the sidecars in the capture directory and why its capture
+    failed (the table conflicts, a write failed or the directory cannot be
+    scanned), or None when it does not capture. Never raises: a rank that
+    raised here would leave its peers waiting in the gather."""
+    if not capture_active():
         return None
-    error = _capture_errors[0] if _capture_errors else None
-    return capture_writer(), sorted(_directory_writers(Path(directory))), error
+    conflict = capture_table_conflict()
+    if conflict is not None:
+        return capture_writer(), [], conflict
+    errors = _capture_errors[:1]
+    writers: list[str] = []
+    try:
+        writers = sorted(
+            _directory_writers(Path(tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()))
+        )
+    except Exception as exc:
+        errors.append(f"cannot scan the capture directory: {exc}")
+    return capture_writer(), writers, "; ".join(errors) or None
 
 
 def record_capture_launch(
