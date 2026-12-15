@@ -16,6 +16,9 @@
 `*_c4_dp8.py`, `*_c8_dp8.py`, `*_c16_dp8.py` and `*_c32_dp8.py` keep the earlier DP8
 recipes at those points.
 
+`deepseek_v41_flash_agx_v2_c<N>*.py` reproduce the AgentX v2 points (the best measured c4-c32 Perf Lab
+trials, with the kit's benchmark settings); see `agentx-v2.md`.
+
     python3 -m benchmark.tpu.launch_server \
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c64.py
 
