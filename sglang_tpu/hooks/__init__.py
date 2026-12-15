@@ -61,6 +61,7 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
+from sglang_tpu.hooks.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
@@ -571,6 +572,7 @@ HOOKS.extend(moe_fused_ep_hooks())
 HOOKS.extend(expert_location_hooks())
 
 HOOKS.extend(qwen3_5_hooks())
+HOOKS.extend(gpt_oss_bf16_ep_hooks())
 
 _registered = False
 

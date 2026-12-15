@@ -1196,7 +1196,6 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
-                _drain_device_transients_after_module_load()
 
 
 class LayeredModelLoader(DefaultModelLoader):

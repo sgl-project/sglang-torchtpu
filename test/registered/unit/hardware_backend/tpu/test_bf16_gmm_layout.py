@@ -214,6 +214,53 @@ class TestBf16GmmLayout(CustomTestCase):
         )
         self.assertFalse(bf16_gmm_layout.uses_bf16_gmm_layout(torch.nn.Module()))
 
+    def test_gpt_oss_bf16_ep_hook_slices_full_and_keeps_local(self):
+        from sglang_tpu.hooks.gpt_oss_bf16_ep import slice_bf16_experts_for_ep
+
+        experts = torch.nn.Module()
+        experts.num_experts = 8
+        experts.num_local_experts = 2
+        experts._expert_storage_rank = 2
+        experts.moe_tp_rank = 1
+
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+        model.model.layers[0].mlp = torch.nn.Module()
+        model.model.layers[0].mlp.experts = experts
+
+        full_w = torch.arange(8 * 4 * 6, dtype=torch.bfloat16).reshape(8, 4, 6)
+        local_w = torch.arange(2 * 6 * 4, dtype=torch.bfloat16).reshape(2, 6, 4)
+        down_bias = torch.ones(8, 4, dtype=torch.bfloat16)
+
+        captured = {}
+
+        def fake_load(_self, weights):
+            captured.update(dict(weights))
+
+        slice_bf16_experts_for_ep(
+            fake_load,
+            model,
+            [
+                ("model.layers.0.mlp.experts.gate_up_proj", full_w),
+                ("model.layers.0.mlp.experts.down_proj", local_w),
+                ("model.layers.0.mlp.experts.down_proj_bias", down_bias),
+            ],
+        )
+
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.gate_up_proj"], full_w[4:6]
+        )
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.down_proj"], local_w
+        )
+        torch.testing.assert_close(
+            captured["model.layers.0.mlp.experts.down_proj_bias"],
+            torch.zeros(2, 4, dtype=torch.bfloat16),
+        )
+        # Caller's down_bias must not be mutated in place
+        torch.testing.assert_close(down_bias, torch.ones(8, 4, dtype=torch.bfloat16))
+
 
 if __name__ == "__main__":
     unittest.main()

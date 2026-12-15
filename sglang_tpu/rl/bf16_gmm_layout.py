@@ -162,3 +162,9 @@ def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
     )
     _bind(layer, experts)
     layer.bf16_gmm_layout_applied = False
+    if layer.w13_weight.device.type == "tpu":
+        # Flush deferred torch_tpu copies/frees per layer (mirrors DefaultModelLoader.postprocess_weights)
+        # so multi-layer reloads (e.g. 120B) do not stack old and new weights across layers in HBM.
+        from sglang.srt.platforms import current_platform
+
+        current_platform.synchronize()

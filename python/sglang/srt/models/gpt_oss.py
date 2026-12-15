@@ -1389,20 +1389,10 @@ class GptOssForCausalLM(nn.Module):
                     weight_loader = param.weight_loader
                     if "bias" not in name:
                         loaded_weight = loaded_weight.transpose(-2, -1)
-                    experts = self.get_submodule(name.rsplit(".", 1)[0])
-                    if (
-                        experts.num_local_experts < experts.num_experts
-                        and loaded_weight.shape[0] == experts.num_experts
-                    ):
-                        ep_start = (
-                            experts._expert_storage_rank * experts.num_local_experts
-                        )
-                        loaded_weight = loaded_weight[
-                            ep_start : ep_start + experts.num_local_experts
-                        ]
                     if "w2_weight_bias" in name:
+                        experts = self.get_submodule(name.rsplit(".", 1)[0])
                         if experts.moe_tp_rank != 0:
-                            loaded_weight = torch.zeros_like(loaded_weight)
+                            loaded_weight = loaded_weight.zero_()
 
                     weight_loader(
                         param,
