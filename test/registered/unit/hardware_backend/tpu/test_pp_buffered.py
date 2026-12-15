@@ -1539,7 +1539,7 @@ class TestWireTilesHandoff(unittest.TestCase):
         from sglang_tpu import pp_buffered
 
         def gather(out, obj, group):
-            out[:] = [obj, ("*:col", "*:col", None, None)]
+            out[:] = [obj, ("*:col", "*:col", None, None, None)]
 
         group = SimpleNamespace(rank_in_group=0, world_size=2, ranks=[0, 1])
         world = SimpleNamespace(world_size=2, cpu_group=None)
@@ -1568,7 +1568,8 @@ class TestWireTilesHandoff(unittest.TestCase):
         from sglang_tpu import pp_buffered
 
         def gather(out, obj, group):
-            peer = obj if peer_state is None or isinstance(obj, bool) else peer_state
+            # The verdict gather is a pair; the wire-state gather is longer.
+            peer = obj if peer_state is None or len(obj) == 2 else peer_state
             out[:] = [obj, peer] if world_rank == 0 else [peer, obj]
 
         group = SimpleNamespace(rank_in_group=world_rank, world_size=2, ranks=[0, 1])
@@ -1593,10 +1594,21 @@ class TestWireTilesHandoff(unittest.TestCase):
     def test_the_build_gathers_and_records_the_capture_launch(self):
         with (
             patch.object(pp_wire, "capture_launch_state", return_value=("w0", [])),
-            patch.object(pp_wire, "record_capture_launch") as record,
+            patch.object(pp_wire, "record_capture_launch", return_value=None) as record,
         ):
             self._build(world_rank=0)
         record.assert_called_once_with([("w0", []), ("w0", [])])
+
+    def test_a_launch_record_write_failure_fails_every_rank_after_the_probe(self):
+        # The failing rank still probes with its peers, then every rank raises.
+        with (
+            patch.object(pp_wire, "capture_launch_state", return_value=("w0", [])),
+            patch.object(
+                pp_wire, "record_capture_launch", return_value="cannot write x"
+            ),
+            self.assertRaisesRegex(RuntimeError, "cannot write x"),
+        ):
+            self._build(world_rank=1)
 
     def test_a_table_off_on_every_rank_logs_one_error(self):
         spec = "compiler=0123456789ab;*:row"
@@ -1690,7 +1702,7 @@ class TestWireTilesWiring(unittest.TestCase):
             output_index={"['hidden_states']": 0, "['residual']": 1},
             argument_layouts=argument_layouts,
             donated_inputs=(),
-            result_layouts=((), (), ()),
+            passthrough_results=(),
             stablehlo_text=lambda: "module @m {}",
         )
 
@@ -1720,7 +1732,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 output_index={"['hidden_states']": 0},
                 argument_layouts=((),),
                 donated_inputs=(),
-                result_layouts=((),),
+                passthrough_results=(),
                 stablehlo_text=lambda: "module @other {}",
             )
         )
@@ -1832,6 +1844,40 @@ class TestWireTilesWiring(unittest.TestCase):
             patch.object(pp_wire, "get_parallel", return_value=parallel),
         ):
             pp_wire.record_capture_launch(states)
+
+    def test_a_launch_record_that_cannot_be_written_is_reported(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.object(pp_wire, "_write_atomic", side_effect=OSError("disk full")):
+            self._new_launch()
+            parallel = SimpleNamespace(pp_size=3, pp_rank=1)
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(tmp.name),
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
+                patch.object(pp_wire, "get_parallel", return_value=parallel),
+            ):
+                error = pp_wire.record_capture_launch([("w0", []), ("w1", [])])
+        self.assertIn("disk full", error)
+
+    def test_the_flag_snapshot_follows_jax_import(self):
+        # Importing JAX can append a flag that TorchTPU's PJRT client reads.
+        def jax_init():
+            os.environ["LIBTPU_INIT_ARGS"] += (
+                " --xla_tpu_use_enhanced_launch_barrier=true"
+            )
+
+        pp_wire.process_libtpu_path.cache_clear()
+        self.addCleanup(pp_wire.process_libtpu_path.cache_clear)
+        with (
+            patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_a=1"}),
+            patch.object(pp_wire, "_import_jax", side_effect=jax_init),
+            patch.object(pp_wire, "libtpu_library_path", return_value=None),
+        ):
+            pp_wire.snapshot_compiler_inputs()
+        self.assertEqual(
+            pp_wire.compiler_flag_snapshot()["LIBTPU_INIT_ARGS"],
+            "--xla_a=1 --xla_tpu_use_enhanced_launch_barrier=true",
+        )
 
     def test_a_clean_launch_records_its_writers(self):
         tmp = tempfile.TemporaryDirectory()

@@ -83,10 +83,10 @@ class LoweredTrace(NamedTuple):
     # default) and the arguments donated to outputs (the KV pool).
     argument_layouts: tuple[tuple[int, ...], ...]
     donated_inputs: tuple[int, ...]
-    # Each result's pinned layout ([] = free): torch_tpu pins a result that is
-    # an argument placeholder (a KV pool, an input written in place) to that
-    # argument's layout.
-    result_layouts: tuple[tuple[int, ...], ...]
+    # Results that are an argument itself, not donated: torch_tpu pins such a
+    # result to the argument's layout (donated results are copies, aliased by
+    # donation; fresh outputs carry no layout).
+    passthrough_results: tuple[int, ...]
 
     def stablehlo_text(self) -> str:
         """The StableHLO module text this specialization compiles."""
@@ -1073,10 +1073,7 @@ class CompiledFunction:
         )
         if self._on_lowered is not None:
             explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
-            layout_of = {
-                id(tensor): tuple(layout)
-                for tensor, layout in zip(graph_inputs, argument_layouts)
-            }
+            argument_index = {id(tensor): i for i, tensor in enumerate(graph_inputs)}
             self._on_lowered(
                 LoweredTrace(
                     graph_inputs=tuple(graph_inputs),
@@ -1095,8 +1092,11 @@ class CompiledFunction:
                         tuple(layout) for layout in argument_layouts
                     ),
                     donated_inputs=tuple(donated_inputs),
-                    result_layouts=tuple(
-                        layout_of.get(id(tensor), ()) for tensor in result_tensors
+                    passthrough_results=tuple(
+                        i
+                        for i, tensor in enumerate(result_tensors)
+                        if argument_index.get(id(tensor), -1)
+                        not in (-1, *donated_inputs)
                     ),
                 )
             )

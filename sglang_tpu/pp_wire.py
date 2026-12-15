@@ -263,6 +263,21 @@ def process_libtpu() -> ProcessLibtpu:
     return ProcessLibtpu(path, fingerprint, tag, None)
 
 
+def snapshot_compiler_inputs() -> None:
+    """Fix this process's libtpu (``process_libtpu_path``) and compiler flags
+    (``compiler_flag_snapshot``), once torch_tpu is imported and before the
+    compile-cache key. JAX is imported first: its Cloud TPU init can append a
+    flag to LIBTPU_INIT_ARGS, which TorchTPU's lazily created PJRT client then
+    reads, so the snapshot must follow it."""
+    _import_jax()
+    process_libtpu_path()
+    compiler_flag_snapshot()
+
+
+def _import_jax() -> None:
+    import jax  # noqa: F401
+
+
 @functools.cache
 def compiler_flag_snapshot() -> Mapping[str, str | None]:
     """COMPILER_TAG_ENV_VARS as this process first reads them (None when
@@ -568,15 +583,19 @@ def capture_launch_state() -> tuple[str, list[str]] | None:
     return capture_writer(), sorted(_directory_writers(Path(directory)))
 
 
-def record_capture_launch(states: Sequence[tuple[str, list[str]] | None]) -> None:
+def record_capture_launch(
+    states: Sequence[tuple[str, list[str]] | None],
+) -> str | None:
     """After the hand-off build's all-gather of ``capture_launch_state``:
     raise, on every rank alike, when any rank found captured modules no
     writer of this launch wrote (an earlier launch's, or another server's);
     else write this stage's launch record, which derive_pp_wire_tiles
-    requires, so modules of different launches cannot make one table."""
+    requires, so modules of different launches cannot make one table. Why
+    this rank could not write the record, or None: the caller gathers it, so
+    no rank goes on to the hand-off probe alone."""
     captured = [state for state in states if state is not None]
     if not captured:
-        return
+        return None
     writers = [writer for writer, _ in captured]
     foreign = sorted({w for _, seen in captured for w in seen} - set(writers))
     if foreign:
@@ -585,12 +604,17 @@ def record_capture_launch(states: Sequence[tuple[str, list[str]] | None]) -> Non
             f"holds modules from another launch or server (writers {foreign}); "
             "capture each launch into a fresh directory"
         )
-    if capture_launch_state() is None:
-        return
-    stage_dir = Path(capture_dir()) / f"stage{get_parallel().pp_rank}"
-    stage_dir.mkdir(parents=True, exist_ok=True)
+    directory = capture_dir() if capture_active() else None
+    if directory is None:
+        return None
+    stage_dir = Path(directory) / f"stage{get_parallel().pp_rank}"
     record = {"launch": writers[0], "writers": sorted(set(writers))}
-    _write_atomic(stage_dir / LAUNCH_RECORD, json.dumps(record))
+    try:
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        _write_atomic(stage_dir / LAUNCH_RECORD, json.dumps(record))
+    except OSError as exc:
+        return f"cannot write {stage_dir / LAUNCH_RECORD} ({exc})"
+    return None
 
 
 def _write_atomic(path: Path, text: str) -> None:
@@ -855,7 +879,8 @@ class WireCapture:
     skipped. Each launch needs a fresh directory: the hand-off build refuses
     to start when any rank found modules of another launch there
     (``record_capture_launch``), and each sidecar names its writer, which the
-    stage's launch record must list.
+    stage's launch record must list. Data-parallel replicas are separate
+    launches: capture with one, or give each its own directory.
 
     The sidecar carries what derive_pp_wire_tiles needs to compile the module
     as serving does (argument layouts, donated arguments, the libtpu
@@ -926,12 +951,9 @@ class WireCapture:
         text = trace.stablehlo_text()
         argument_layouts = [list(layout) for layout in trace.argument_layouts]
         donated_inputs = list(trace.donated_inputs)
-        result_layouts = [list(layout) for layout in trace.result_layouts]
         module_sha256 = hashlib.sha256(text.encode()).hexdigest()
         name_digest = hashlib.sha256(
-            json.dumps(
-                [module_sha256, argument_layouts, donated_inputs, result_layouts]
-            ).encode()
+            json.dumps([module_sha256, argument_layouts, donated_inputs]).encode()
         ).hexdigest()
         stem = f"rows{count}-{name_digest[:FINGERPRINT_HEX]}"
         self.stage_dir.mkdir(parents=True, exist_ok=True)
@@ -953,7 +975,7 @@ class WireCapture:
             ),
             "argument_layouts": argument_layouts,
             "donated_inputs": donated_inputs,
-            "result_layouts": result_layouts,
+            "passthrough_results": list(trace.passthrough_results),
             "module_sha256": module_sha256,
         }
         _write_atomic(self.stage_dir / f"{stem}.json", json.dumps(sidecar, indent=1))

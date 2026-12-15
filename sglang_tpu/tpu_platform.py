@@ -2116,12 +2116,11 @@ class TpuSRTPlatform(SRTPlatform):
             )
 
             # The cache key must see the final LIBTPU_INIT_ARGS (after
-            # _prepare_tpu_env) and the libtpu the runtime loads (after
-            # importing torch_tpu). Resolve that library and snapshot the
-            # compiler flags once here: the key, the wire table and the wire
-            # capture all read these values.
-            pp_wire.process_libtpu_path()
-            pp_wire.compiler_flag_snapshot()
+            # _prepare_tpu_env and JAX's import) and the libtpu the runtime
+            # loads (after importing torch_tpu). Resolve that library and
+            # snapshot the compiler flags once here: the key, the wire table
+            # and the wire capture all read these values.
+            pp_wire.snapshot_compiler_inputs()
             add_tpu_kernel_inputs_to_compile_cache_key()
 
             apply_tpu_patches()

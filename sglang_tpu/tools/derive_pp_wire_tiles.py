@@ -28,7 +28,11 @@ every env knob they read), so equal digests mean equal programs. A directory
 holds one launch's capture: the server refuses to start into a directory
 with another launch's modules, every stage writes a launch record naming
 its launch's writers once the buffered hand-off is built, and the tool
-refuses a directory whose records or sidecars mix launches.
+refuses a directory whose records or sidecars mix launches. Capture with
+one data-parallel replica (or one directory per replica): replicas are
+separate launches, so a shared directory refuses to start. A lockstep
+hand-off capture has no such guard and can mix launches; it gives a report
+only.
 
 The report is diagnostic only, with no table, when the replay would not
 compile as serving does or serving would refuse the table: the model does not
@@ -278,15 +282,14 @@ def apply_serving_interface(
     *,
     argument_layouts: Sequence[Sequence[int]],
     donated_inputs: Iterable[int],
-    result_layouts: Sequence[Sequence[int]] = (),
 ) -> str:
     """``text`` with serving's compile interface on ``@main``'s arguments: each
     donated one marked ``jax.buffer_donor`` (unless the module already aliases
-    it), each layout serving gives as ``mhlo.layout_mode``; and on its
-    results, the layouts torch_tpu pins (``result_layouts``). An explicit
+    it), each layout serving gives as ``mhlo.layout_mode``. An explicit
     row-major layout is a constraint too; only ``[]`` leaves the compiler
-    free."""
-    text = _pin_result_layouts(text, result_layouts)
+    free. Results need nothing: donated ones alias their argument's layout,
+    fresh ones carry none, and a module passing an argument through is not
+    replayed (``read_module``)."""
     donated = set(donated_inputs)
     start, end = _main_arguments(text)
     arguments = text[start:end]
@@ -314,41 +317,6 @@ def apply_serving_interface(
             pieces.append(f" {{{merged}}}")
     pieces.append(arguments[position:])
     return text[:start] + "".join(pieces) + text[end:]
-
-
-def _pin_result_layouts(text: str, result_layouts: Sequence[Sequence[int]]) -> str:
-    """``text`` with ``mhlo.layout_mode`` on each ``@main`` result that
-    ``result_layouts`` gives a layout."""
-    if not any(result_layouts):
-        return text
-    _, end = _main_arguments(text)
-    arrow = text.index("->", end) + 2
-    start = arrow + len(text[arrow:]) - len(text[arrow:].lstrip())
-    if text[start] == "(":
-        stop = _closing(text, start)
-        head, results, tail = text[: start + 1], text[start + 1 : stop], text[stop:]
-    else:
-        # One result without parentheses can carry no attributes; add them.
-        stop = text.index(">", start) + 1
-        head, results, tail = text[:start] + "(", text[start:stop], ")" + text[stop:]
-    pieces, position = [], 0
-    for index, match in enumerate(re.finditer(r"tensor<[^>]*>", results)):
-        pieces.append(results[position : match.end()])
-        position = match.end()
-        attributes = ""
-        lead = len(results[position:]) - len(results[position:].lstrip())
-        if results[position + lead : position + lead + 1] == "{":
-            close = _closing(results, position + lead)
-            attributes = results[position + lead + 1 : close].strip()
-            position = close + 1
-        layout = result_layouts[index] if index < len(result_layouts) else []
-        if layout and "mhlo.layout_mode" not in attributes:
-            pin = f'mhlo.layout_mode = "{{{",".join(map(str, layout))}}}"'
-            attributes = ", ".join(part for part in (attributes, pin) if part)
-        if attributes:
-            pieces.append(f" {{{attributes}}}")
-    pieces.append(results[position:])
-    return head + "".join(pieces) + tail
 
 
 # The compile options torch_tpu applies in its default (fast-runtime) compile
@@ -403,7 +371,6 @@ def compile_deviceless(
     *,
     argument_layouts: Sequence[Sequence[int]] = (),
     donated_inputs: Iterable[int] = (),
-    result_layouts: Sequence[Sequence[int]] = (),
     compiler_options: Mapping[str, str | bool] | None = None,
 ) -> str:
     """The optimized HLO text of a StableHLO module compiled for one chip of
@@ -442,7 +409,6 @@ def compile_deviceless(
         strip_empty_result_tilings(text),
         argument_layouts=argument_layouts,
         donated_inputs=donated_inputs,
-        result_layouts=result_layouts,
     )
     with mlir.make_ir_context():
         # The placeholder fixes the signature; the module replaces its body.
@@ -1001,9 +967,10 @@ def _votes(
             votes.extend(
                 _votes(module, op.name, after, rows, width, token_minor_before=True)
             )
-        elif step.relaid or after is None:
-            # A relayout that does not make the 2-D activation token-minor
-            # (back to row-major after a token-minor value, say).
+        elif step.relaid or after is None or (token_minor_before and kind == "row"):
+            # A relayout that does not make the 2-D activation token-minor, or
+            # any step back to row-major after a token-minor value (a
+            # data-format call, say).
             votes.append((op.name, None))
         elif kind == "row" or op.opcode == "bitcast" or _array(op.shape) is None:
             votes.extend(
@@ -1179,6 +1146,13 @@ def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
     module = parse_module(hlo)
     rows, width = int(sidecar["rows"]), int(sidecar["width"])
     error = _replay_error(module, sidecar["argument_layouts"])
+    if sidecar["passthrough_results"]:
+        # torch_tpu pins such a result to its argument's layout, which the
+        # replay does not reproduce.
+        error = (
+            f"results {sidecar['passthrough_results']} pass an argument "
+            "through, which serving may pin to that argument's layout"
+        )
     if error is not None:
         return ModuleReading(sidecar["stage"], rows, module_name, None, None, error)
     send = receive = None
@@ -1287,7 +1261,7 @@ SIDECAR_KEYS = (
     "donated_inputs",
     "module_sha256",
     "writer",
-    "result_layouts",
+    "passthrough_results",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
@@ -1540,7 +1514,6 @@ def _compile_key(sidecar: Mapping) -> str:
             sidecar["module_sha256"],
             sidecar["argument_layouts"],
             sidecar["donated_inputs"],
-            sidecar["result_layouts"],
         ]
     )
 
@@ -1582,7 +1555,6 @@ def _read_captured(
                     topology,
                     argument_layouts=sidecar["argument_layouts"],
                     donated_inputs=sidecar["donated_inputs"],
-                    result_layouts=sidecar["result_layouts"],
                     compiler_options=compiler_options,
                 )
             except Exception as exc:  # reported per module, the count stays off

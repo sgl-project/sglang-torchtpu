@@ -1012,7 +1012,7 @@ def build_pp_buffered_handoff(
             f"tile-ordered wire (SGLANG_TPU_PP_WIRE_TILES, active table, error, "
             f"off reason by rank: {states})"
         )
-    pp_wire.record_capture_launch([state[4] for state in states])
+    capture_error = pp_wire.record_capture_launch([state[4] for state in states])
     off_reasons = sorted({state[3] for state in states if state[3]})
     if off_reasons and world_group.rank_in_group == 0:
         logger.error("buffered hand-off: %s", "; ".join(off_reasons))
@@ -1033,8 +1033,15 @@ def build_pp_buffered_handoff(
     )
     ok = handoff.probe()
     verdicts: list = [None] * world_group.world_size
-    torch.distributed.all_gather_object(verdicts, bool(ok), group=world_group.cpu_group)
-    if not all(verdicts):
+    torch.distributed.all_gather_object(
+        verdicts, (bool(ok), capture_error), group=world_group.cpu_group
+    )
+    capture_errors = [error for _, error in verdicts if error]
+    if capture_errors:
+        raise RuntimeError(
+            f"SGLANG_TPU_PP_WIRE_TILES_CAPTURE: {'; '.join(capture_errors)}"
+        )
+    if not all(verdict for verdict, _ in verdicts):
         raise RuntimeError(
             f"buffered hand-off stage {rank}: the hand-off self-test failed (rank "
             f"verdicts {verdicts}, column ranks {tuple(pp_group.ranks)}). "

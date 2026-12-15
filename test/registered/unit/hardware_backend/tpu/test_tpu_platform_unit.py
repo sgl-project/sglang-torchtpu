@@ -239,6 +239,11 @@ class TestTpuPlatformInitialization(CustomTestCase):
             calls.append(("prepare", world_size, kwargs))
             os.environ["LIBTPU_INIT_ARGS"] = "--xla_user=1 --xla_override=0"
 
+        def jax_init():
+            # Importing JAX can append a flag; the key must see it too.
+            calls.append(("jax", None))
+            os.environ["LIBTPU_INIT_ARGS"] += " --xla_jax=1"
+
         with (
             patch.dict(
                 os.environ,
@@ -262,6 +267,10 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 side_effect=lambda: calls.append(("patch", None)),
             ),
             patch(
+                "sglang_tpu.pp_wire._import_jax",
+                side_effect=jax_init,
+            ),
+            patch(
                 "sglang_tpu.tpu_platform.rank_slice._load",
                 side_effect=lambda: calls.append(("rank_slice", None)),
             ),
@@ -283,7 +292,8 @@ class TestTpuPlatformInitialization(CustomTestCase):
                     16,
                     {"resolve_single_host_topology": True},
                 ),
-                ("cache_key", "--xla_user=1 --xla_override=0"),
+                ("jax", None),
+                ("cache_key", "--xla_user=1 --xla_override=0 --xla_jax=1"),
                 ("patch", None),
                 ("rank_slice", None),
                 ("traced_rank", None),
@@ -301,6 +311,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
             ),
             patch("sglang_tpu.patches.apply_tpu_patches"),
+            patch("sglang_tpu.pp_wire._import_jax"),
             patch("sglang_tpu.tpu_platform.rank_slice._load"),
             patch("sglang_tpu.tpu_platform.traced_rank._load"),
             patch(
@@ -346,6 +357,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
             ),
             patch("sglang_tpu.patches.apply_tpu_patches"),
+            patch("sglang_tpu.pp_wire._import_jax"),
             patch("sglang_tpu.tpu_platform.rank_slice._load"),
             patch("sglang_tpu.tpu_platform.traced_rank._load"),
             patch(
@@ -389,6 +401,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
                         "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
                     ),
                     patch("sglang_tpu.patches.apply_tpu_patches"),
+                    patch("sglang_tpu.pp_wire._import_jax"),
                     patch("sglang_tpu.tpu_platform.rank_slice._load"),
                     patch("sglang_tpu.tpu_platform.traced_rank._load"),
                     patch("sglang_tpu.tpu_platform._register_models"),

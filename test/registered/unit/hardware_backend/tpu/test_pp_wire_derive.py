@@ -430,6 +430,21 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {{
 }}
 """
 
+# 4096 rows: the received tensor bounces through data-format calls (to
+# token-minor, back to row-major, to token-minor again) before the compute.
+HLO_RECEIVE_DATA_FORMAT_BOUNCE = f"""\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {{
+  %Arg_138.1 = f32[4096,8192]{{1,0:T(8,128)}} parameter(138)
+  %sparse-core-data-format-call.191 = f32[4096,8192]{{0,1:T(8,128)}} custom-call(%Arg_138.1), {_DATA_FORMAT}
+  %sparse-core-data-format-call.192 = f32[4096,8192]{{1,0:T(8,128)}} custom-call(%sparse-core-data-format-call.191), {_DATA_FORMAT}
+  %sparse-core-data-format-call.193 = f32[4096,8192]{{0,1:T(8,128)}} custom-call(%sparse-core-data-format-call.192), {_DATA_FORMAT}
+  %fusion.194 = f32[4096,8192]{{1,0:T(8,128)}} fusion(%sparse-core-data-format-call.193), kind=kLoop, calls=%fused_compute
+  ROOT %tuple.9 = (f32[4096,8192]{{1,0:T(8,128)}}) tuple(%fusion.194)
+}}
+"""
+
 # 4096 rows: a reshape (not a bitcast) between the received tensor and the
 # compute, and between the compute and the output.
 HLO_RESHAPE = """\
@@ -551,7 +566,9 @@ class TestBoundaryReaders(unittest.TestCase):
         module = _entry(HLO_TOKEN_MINOR_FORMATTED_BACK)
         reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
         self.assertIsNone(reading.order, reading.evidence)
-        self.assertIn("fusion.113: None", reading.evidence)
+        self.assertIn(
+            "sparse-core-data-format-call.112.call-done: None", reading.evidence
+        )
 
     def test_a_fusion_whose_relayout_leaves_a_view_reads_unknown(self):
         module = _entry(HLO_FUSED_VIEW_RELAYOUT)
@@ -753,6 +770,25 @@ class TestBoundaryReaders(unittest.TestCase):
         )
         self.assertIsNone(reading.order, reading.evidence)
         self.assertIn("computes f32[4096,4,2048]", reading.evidence)
+
+    def test_a_received_value_bouncing_through_data_format_votes_unknown(self):
+        module = _entry(HLO_RECEIVE_DATA_FORMAT_BOUNCE)
+        reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("sparse-core-data-format-call.192: None", reading.evidence)
+        # One call to token-minor before the compute reads col.
+        direct = "\n".join(
+            line
+            for line in HLO_RECEIVE_DATA_FORMAT_BOUNCE.replace(
+                "fusion(%sparse-core-data-format-call.193)",
+                "fusion(%sparse-core-data-format-call.191)",
+            ).splitlines()
+            if ".192 =" not in line and ".193 =" not in line
+        )
+        reading = derive.read_receive(
+            _entry(direct), input_index=138, rows=4096, width=WIDTH
+        )
+        self.assertEqual(reading.order, COL, reading.evidence)
 
     def test_an_untracked_reshape_reads_unknown(self):
         module = _entry(HLO_RESHAPE)
@@ -991,7 +1027,7 @@ def _sidecar(stage, rows, text, **overrides):
         "stream_inputs": [] if stage == 0 else [138, 139],
         "argument_layouts": [[]] * 140,
         "donated_inputs": [],
-        "result_layouts": [[]] * 6,
+        "passthrough_results": [],
         "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "writer": WRITER,
         **overrides,
@@ -1364,13 +1400,15 @@ class TestCaptureToTable(unittest.TestCase):
         )
         self.assertIsNone(report["table"])
 
-    def test_result_layouts_reach_the_replay(self):
-        layouts = [[]] * 2 + [[2, 1, 0]] * 4
-        self.derive(lambda stage, rows: {"result_layouts": layouts})
-        self.assertEqual(
-            {tuple(map(tuple, i["result_layouts"])) for i in self.interfaces},
-            {tuple(map(tuple, layouts))},
+    def test_a_module_passing_an_argument_through_is_not_replayed(self):
+        report, _ = self.derive(
+            lambda stage, rows: (
+                {"passthrough_results": [1]} if (stage, rows) == (1, 8192) else {}
+            )
         )
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("pass an argument through", report["rows"]["8192"]["reason"])
+        self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
 
     def test_the_tag_binds_the_capture_chip_and_torch_tpu(self):
         tags = {
@@ -1580,37 +1618,6 @@ class TestServingInterface(unittest.TestCase):
             text,
         )
         self.assertIn('%arg3: tensor<128xf32> {mhlo.layout_mode = "{0}"})', text)
-
-    def test_pinned_result_layouts_reach_the_module_results(self):
-        text = derive.apply_serving_interface(
-            self.TEXT.replace(
-                "-> (tensor<8x128xf32>)",
-                '-> (tensor<8x128xf32>, tensor<64x128xi8> {jax.result_info = "r"})',
-            ),
-            argument_layouts=[],
-            donated_inputs=[],
-            result_layouts=[[], [0, 1]],
-        )
-        self.assertIn(
-            '-> (tensor<8x128xf32>, tensor<64x128xi8> {jax.result_info = "r", '
-            'mhlo.layout_mode = "{0,1}"})',
-            text,
-        )
-        # One result without parentheses gains them.
-        single = derive.apply_serving_interface(
-            self.TEXT.replace("-> (tensor<8x128xf32>)", "-> tensor<8x128xf32>"),
-            argument_layouts=[],
-            donated_inputs=[],
-            result_layouts=[[0, 1]],
-        )
-        self.assertIn('-> (tensor<8x128xf32> {mhlo.layout_mode = "{0,1}"}) {', single)
-        # No pinned result: unchanged.
-        self.assertEqual(
-            derive.apply_serving_interface(
-                self.TEXT, argument_layouts=[], donated_inputs=[], result_layouts=[[]]
-            ),
-            self.TEXT,
-        )
 
     def test_a_compiled_parameter_without_serving_layout_is_an_error(self):
         hlo = HLO_4096.replace(
