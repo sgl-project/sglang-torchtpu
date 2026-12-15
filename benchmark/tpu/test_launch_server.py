@@ -107,19 +107,16 @@ class TestRuntimeEnvironment(unittest.TestCase):
             self.config(), {"MODEL": "Qwen/Model-FP8", "HOME": "/tmp/launcher-home"}
         )
         self.assertEqual(
-            env["TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"], "torchtpu_qwen_model_fp8"
+            env["TORCH_TPU_TIER2_COMPILATION_CACHE"], "torchtpu_qwen_model_fp8"
         )
         self.assertEqual(
-            env["TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT"],
+            env["TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"],
             "/tmp/launcher-home/.cache/torch_tpu_compile_cache",
-        )
-        self.assertEqual(
-            env["TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK"], "1"
         )
 
     def test_cache_overrides_and_explicit_removal(self):
-        tier2 = "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE"
-        tier3 = "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT"
+        tier2 = "TORCH_TPU_TIER2_COMPILATION_CACHE"
+        tier3 = "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
         _, env = resolve_server(
             self.config(**{tier2: None, tier3: "/tmp/explicit-cache"}),
             {tier2: "inherited"},
@@ -129,7 +126,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
         _, env = resolve_server(self.config(), {tier2: "retained"})
         self.assertEqual(env[tier2], "retained")
         _, env = resolve_server(self.config(), {"ENABLE_COMPILE_CACHE": "0"})
-        self.assertNotIn(tier2, env)
+        self.assertEqual(env[tier2], "disabled")
         self.assertNotIn(tier3, env)
 
     def test_cache_off_disables_torch_tpu_implicit_tier2(self):
@@ -147,7 +144,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
         )
         self.assertNotIn(sentinel, env)
         _, env = resolve_server(self.config(), {})
-        self.assertNotIn(sentinel, env)
+        self.assertNotEqual(env[sentinel], "disabled")
 
     def test_migrated_recipes_include_shell_runtime_defaults(self):
         for recipe in (
@@ -167,7 +164,7 @@ class TestRuntimeEnvironment(unittest.TestCase):
                     "TRANSFORMERS_OFFLINE": "0",
                 }.items():
                     self.assertEqual(env[name], expected)
-                self.assertIn("TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE", env)
+                self.assertIn("TORCH_TPU_TIER2_COMPILATION_CACHE", env)
                 _, overridden = resolve_server(
                     LaunchConfig.from_dict(
                         recipe_config,

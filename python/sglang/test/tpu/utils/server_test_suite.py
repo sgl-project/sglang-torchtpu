@@ -24,6 +24,46 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 
+def _pinned_tpu_device() -> str:
+    visible = os.environ.get("TPU_VISIBLE_DEVICES") or os.environ.get(
+        "TPU_VISIBLE_CHIPS", ""
+    )
+    return visible if visible.isdigit() else ""
+
+
+def chip_url_for_test() -> str:
+    """DEFAULT_URL_FOR_TEST, moved to one port block per pinned chip.
+
+    chip_parallel.py runs chips=1 files side by side under TPU_VISIBLE_DEVICES
+    and TPU_VISIBLE_CHIPS, which the shared default does not read; unpinned
+    runs get the default.
+    """
+    from sglang.test.test_utils import DEFAULT_PORT_FOR_SRT_TEST_RUNNER
+
+    visible = _pinned_tpu_device()
+    chip = int(visible) if visible else 0
+    # A server's derived ports stay within --port +/- 500 (server_args.py).
+    return f"http://127.0.0.1:{DEFAULT_PORT_FOR_SRT_TEST_RUNNER + 1000 * (1 + chip)}"
+
+
+def chip_pin_for_test() -> tuple[dict[str, str], list[str]]:
+    """Server env and flags that give each chip-pinned tp=1 server its own device.
+
+    Co-located mode binds the server worker to `--base-gpu-id` while keeping
+    both `TPU_VISIBLE_DEVICES` and `TPU_VISIBLE_CHIPS` pinned to that device;
+    inherited single-device bounds remain intact. Unpinned runs get nothing.
+    """
+    visible = _pinned_tpu_device()
+    if not visible:
+        return {}, []
+    env = {
+        "SGLANG_TPU_PD_COLOCATED": "1",
+        "TPU_VISIBLE_DEVICES": visible,
+        "TPU_VISIBLE_CHIPS": visible,
+    }
+    return env, ["--base-gpu-id", visible]
+
+
 def resolve_tpu_model_path(model_id: str) -> str:
     """Prefer an explicit root or the standard CI mount, then Hugging Face."""
 

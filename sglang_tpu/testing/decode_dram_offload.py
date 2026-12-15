@@ -604,28 +604,31 @@ def supported_engine():
         scheduler=SimpleNamespace(
             server_args=SimpleNamespace(
                 disable_radix_cache=False,
-                disaggregation_transfer_backend="raiden",
+                disaggregation_transfer_backend="tpu-sync",
                 enable_hierarchical_cache=True,
                 pp_size=1,
                 dp_size=1,
                 attn_dp_size=1,
                 page_size=64,
             ),
-            spec_algorithm=SimpleNamespace(is_none=lambda: True),
+            spec_algorithm=SimpleNamespace(name="NONE", is_none=lambda: True),
+            draft_worker=None,
             tree_cache=_tree_cache(),
             model_config=SimpleNamespace(
                 is_hybrid_swa=False, is_hybrid_swa_compress=False
             ),
         ),
         memory=SimpleNamespace(
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             hicache_storage_backend=None,
             enable_unified_memory=False,
             hicache_write_policy="write_back",
         ),
         disagg=SimpleNamespace(
+            disaggregation_transfer_backend="tpu-sync",
             disaggregation_decode_enable_radix_cache=True,
             optimistic_prefill_attempts=0,
+            disaggregation_decode_host_receive_threshold=1,
         ),
         device=SimpleNamespace(sleep_on_idle=False),
         parallel=SimpleNamespace(attn_cp_size=1),

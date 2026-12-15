@@ -222,7 +222,7 @@ class TpuInklingSconvBackend(TpuGDNAttnBackend):
             self._query_start_loc,
             state_rows,
             self._distribution,
-            self._seq_lens,
+            self._kernel_seq_lens(),
             dyn=None if dyn is None else dyn.contiguous(),
             read_offsets=read_offsets,
             use_residual=use_residual,

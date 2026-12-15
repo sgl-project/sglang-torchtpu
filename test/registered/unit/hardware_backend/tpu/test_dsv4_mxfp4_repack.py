@@ -54,7 +54,7 @@ class TestMxfp4Repack(CustomTestCase):
 
 class TestConvertExperts(CustomTestCase):
     def test_chunked_preallocated_output_matches_reference(self):
-        from sglang.srt.layers.quantization.mxfp4_tpu_util import (
+        from sglang_tpu.moe.mxfp4_tpu_util import (
             _pad_gate_up_halves_axis1,
             _pad_last_axis,
         )

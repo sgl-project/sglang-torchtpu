@@ -10,10 +10,8 @@ decode that served them (prefill_dram_victim_pusher.py) and recalls them when
 they return (prefill_dram_prefix_puller.py); the decode lands pushed branches
 (decode_dram_victim_receiver.py) and offers them back
 (decode_dram_prefix_offerer.py). L2 knows neither requests nor peers, so the
-P/D layer supplies the raiden channel to the peer rank of a request
-(raiden/dram_offload_channel.py) and the bootstrap step in which a recall
-must finish. The bytes move RAM to RAM through the host pool's own raiden
-manager: no HBM, no load back, no staging slot on either side.
+P/D backend supplies a channel to the peer rank and a bootstrap step in which
+recall must finish. The channel transfers pages between the peers' host pools.
 
 Installed only with SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM=1;
 startup_validation.py refuses the settings the offload does not support.
@@ -82,8 +80,8 @@ DramOffloadExtension = Union[PrefillDramOffloadExtension, DecodeDramOffloadExten
 def attach_dram_offload_extension(
     *, cache: Any, channel: Any, scheduler: Any, decode_queue: Any = None
 ) -> DramOffloadExtension:
-    """Extend ``cache``'s L2 controller to the peer role's DRAM, reached over
-    the raiden ``channel``. A decode passes its transfer queue."""
+    """Extend the L2 controller to peer DRAM over the P/D backend's channel.
+    A decode passes its transfer queue."""
     host_pool, swa_pool = anchor_host_pool(cache), swa_host_pool(cache)
     channel.bind_host_pools(
         host_pool, swa_pool, retain_metadata=decode_queue is not None

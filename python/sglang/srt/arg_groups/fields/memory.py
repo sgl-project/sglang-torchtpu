@@ -152,6 +152,10 @@ class Memory(msgspec.Struct):
         Optional[float],
         "The ratio of the size of host KV cache memory pool to the size of device pool. Defaults to 2.0 in cache mode, 1.2 in buffer_only mode, or 0.2 for backup-only host-pool decode retraction.",
     ] = None
+    hicache_state_ratio: A[
+        Optional[float],
+        "The ratio of the size of the recurrent-state (Mamba/GDN/KDA) host pool to its device pool on hybrid linear-attention models. Unset falls back to --hicache-ratio. Cannot be combined with --hicache-size, which splits host memory by device bytes.",
+    ] = None
     hicache_size: A[
         int,
         "The size of host KV cache memory pool in gigabytes. Overrides --hicache-ratio in either host memory mode.",
@@ -175,7 +179,8 @@ class Memory(msgspec.Struct):
         str,
         Arg(
             help="The IO backend for KV cache transfer between CPU and GPU "
-            "('raiden' offloads TPU<->host via the raiden DMA engine)",
+            "('tpu-sync' offloads TPU<->host via the Raiden DMA engine; "
+            "'raiden' is a deprecated alias for 'tpu-sync')",
             choices=HICACHE_IO_BACKEND_CHOICES,
         ),
     ] = "kernel"

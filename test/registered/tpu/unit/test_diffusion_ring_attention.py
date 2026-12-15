@@ -3,7 +3,9 @@
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=45, suite="stage-a-test-tpu-unit", chips=1)
+# Whole node, not chips=1: TestRingAttentionOnDevice runs a 2-TensorCore ring
+# across jax.devices()[:2].
+register_tpu_ci(est_time=45, suite="stage-a-test-tpu-unit")
 
 import functools
 import importlib.util

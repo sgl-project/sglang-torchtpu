@@ -25,12 +25,15 @@ from __future__ import annotations
 import secrets
 import time
 from typing import (
-    TYPE_CHECKING,
     Any,
     Callable,
+    Container,
+    ContextManager,
     Dict,
     List,
+    Mapping,
     Optional,
+    Protocol,
     Sequence,
     Tuple,
 )
@@ -53,11 +56,41 @@ from sglang_tpu.disaggregation.raiden.serde import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 
-if TYPE_CHECKING:
-    from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
-
-
 _SWITCH = tpu_envs.SGLANG_ENABLE_PREFILL_KV_OFFLOAD_TO_DECODE_DRAM
+
+
+class _PrefillHostPeers(Protocol):
+    decode_addr: Mapping[int, Tuple[str, int]]
+
+
+class DramOffloadControl(Protocol):
+    """Room ownership and control transport required by the host-cache channel.
+
+    A closed room must stay in ``_aborted`` until its accepted host reads
+    settle; its native registrations cannot be recycled by a new room.
+    The P/D backend supplies this control interface.
+    """
+
+    _state_lock: ContextManager[Any]
+    _status_lock: ContextManager[Any]
+    _prefill: _PrefillHostPeers
+    _aborted: Container[int]
+    request_status: Container[int]
+    local_ip: str
+    rank_port: int
+    attn_tp_rank: int
+    bootstrap_timeout: float
+
+    @staticmethod
+    def _monotonic() -> float: ...
+
+    @staticmethod
+    def _room_of(req_id: str) -> Optional[int]: ...
+
+    @staticmethod
+    def _is_room_transfer(req_id: str, room: int) -> bool: ...
+
+    def _send_multipart_locked(self, endpoint: str, frames: List[bytes]) -> None: ...
 
 
 def peer_switch_mismatch(*, decode_enabled: bool) -> Optional[str]:
@@ -128,13 +161,14 @@ class _OfferState(msgspec.Struct):
     pages: List[int]
     swa_pages: List[int]
     prefill_addr: str = ""
+    advertised_via_bootstrap: bool = False
 
 
 class DramOffloadChannel:
     # Shares the manager's listener socket, state lock and room bookkeeping,
     # so it takes the manager itself. Built early in the manager's __init__:
     # nothing of the manager is read here.
-    def __init__(self, manager: RaidenKVManager) -> None:
+    def __init__(self, manager: DramOffloadControl) -> None:
         self._mgr = manager
         # Host read id -> monotonic time its poll began raising on every poll;
         # past the transfer deadline the read is failed.
@@ -147,7 +181,7 @@ class DramOffloadChannel:
         self._host_pools: Tuple[Any, Any] = (None, None)
         self._host_metadata: Tuple[Any, Any] = (None, None)
         # This engine's native host reads by request id, as source or as
-        # destination: None while raiden may still read or write the pages,
+        # destination: None while the transport may still read or write the pages,
         # then whether the read succeeded. A room's reads outlive its cleanup
         # until they settle. ``_read_transfers`` has the pending ones' pools.
         self._reads: Dict[str, Optional[bool]] = {}
@@ -233,9 +267,21 @@ class DramOffloadChannel:
         for table in self._host_metadata:
             table.clear()
 
+    def host_pool_geometry(self) -> Tuple[Tuple[int, int, str], ...]:
+        """Logical page sizes and byte layouts of the actual host landing pools."""
+        with self._lock:
+            return tuple(
+                (pool.page_size, pool.size_per_token, pool.layout)
+                for pool in self._host_pools
+                if pool is not None
+            )
+
+    def _host_transfer(self, swa: bool):
+        return self._host_pools[swa].transfer
+
     def host_control_address(self, *, swa: bool = False) -> str:
         """Where a peer reads this engine's registered host pages from."""
-        transfer = self._host_pools[swa].transfer
+        transfer = self._host_transfer(swa)
         return transfer.host_control_address(self._mgr.local_ip)
 
     def register_host_read(
@@ -250,7 +296,7 @@ class DramOffloadChannel:
     def _register_host_read_locked(
         self, req_id: str, uuid: int, pages: List[int], *, swa: bool = False
     ) -> bool:
-        transfer = self._host_pools[swa].transfer
+        transfer = self._host_transfer(swa)
         try:
             transfer.register_read(req_id, uuid, pages)
         except Exception as exc:  # noqa: BLE001 - the caller declines the transfer
@@ -271,12 +317,11 @@ class DramOffloadChannel:
         swa: bool = False,
     ) -> bool:
         """Read a peer's registered host pages into this engine's host pages
-        (of its SWA pool with ``swa``); no device page and no staging slot is
-        involved."""
+        (of its SWA pool with ``swa``)."""
         with self._lock:
             if self._mgr._room_of(req_id) in self._mgr._aborted:
                 return False
-            transfer = self._host_pools[swa].transfer
+            transfer = self._host_transfer(swa)
             try:
                 discard_host_page_metadata(self._host_pools[swa], local)
                 transfer.start_read(req_id, uuid, endpoint, remote, local)
@@ -287,8 +332,13 @@ class DramOffloadChannel:
             self._read_transfers[req_id] = transfer
             return True
 
+    def cancel_unposted_sources(self, req_ids: Sequence[str]) -> None:
+        """An optional fast path for a declined push. Raiden registrations drain
+        through their native completion or transfer deadline."""
+        return
+
     def poll_host_reads(self, req_ids: Sequence[str]) -> Optional[bool]:
-        """None while raiden may still read or write any of the reads' pages,
+        """None while the transport may still read or write any of the reads' pages,
         then whether all succeeded. A read whose record is gone did not."""
         with self._lock:
             results = [self._reads.get(req_id, False) for req_id in req_ids]
@@ -486,6 +536,25 @@ class DramOffloadChannel:
             if offer is not None:
                 offer.pages = offer.swa_pages = []
 
+    def resident_prefix(self, room: int) -> Tuple[List[int], List[int]]:
+        """Snapshot the pages for a separate bootstrap handshake.
+
+        Pulls for this offer wait until the transport binds its reply endpoint.
+        """
+        with self._lock:
+            offer = self._offers.get(room)
+            if offer is None:
+                return [], []
+            offer.advertised_via_bootstrap = True
+            return list(offer.pages), list(offer.swa_pages)
+
+    def set_prefill_endpoint(self, room: int, endpoint: str) -> None:
+        """Bind the return address after the P/D peer acknowledges the offer."""
+        with self._lock:
+            offer = self._offers.get(room)
+            if offer is not None:
+                offer.prefill_addr = endpoint
+
     def host_prefix_pending(self, room: int) -> bool:
         with self._lock:
             return self.host_read_pending_locked(room)
@@ -511,7 +580,10 @@ class DramOffloadChannel:
         registration = PrefixRegistration()
         with self._lock:
             offer = self._offers.get(room)
-            if offer is None:
+            # Some transports bind the reply address after advertising the pages.
+            if offer is None or (
+                offer.advertised_via_bootstrap and not offer.prefill_addr
+            ):
                 return
             wanted = offer.pages[req.first_page : req.first_page + req.num_pages]
             if room in self._mgr._aborted or len(wanted) != req.num_pages:
