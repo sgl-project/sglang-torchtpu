@@ -321,6 +321,37 @@ ENTRY %main.7 (param.1: (f32[4096,8192], f32[4096,8192])) -> (f32[4096,8192]) {
 }
 """
 
+# 4096 rows: the received tensor is relaid out token-minor, then one branch
+# computes on it while another copies it back to row-major for its consumer.
+HLO_TOKEN_MINOR_BRANCH_BACK = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %copy.101 = f32[4096,8192]{0,1:T(8,128)} copy(%Arg_138.1)
+  %fusion.102 = f32[4096,8192]{0,1:T(8,128)} fusion(%copy.101), kind=kLoop, calls=%fused_compute
+  %copy.103 = f32[4096,8192]{1,0:T(8,128)} copy(%copy.101)
+  %fusion.104 = f32[4096,8192]{1,0:T(8,128)} fusion(%copy.103, %fusion.102), kind=kLoop, calls=%fused_compute
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.104)
+}
+"""
+
+# 4096 rows: relaid out token-minor, then a data-format call turns the value
+# back to row-major before the only op that computes on it.
+HLO_TOKEN_MINOR_FORMATTED_BACK = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %copy.111 = f32[4096,8192]{0,1:T(8,128)} copy(%Arg_138.1)
+  %sparse-core-data-format-call.112.call-start = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-start(%copy.111), async_execution_thread="sparsecore", to_apply=%called_computation.112, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.112.call-update = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.112.call-start)
+  %sparse-core-data-format-call.112.call-done = f32[4096,8192]{1,0:T(8,128)} call-done(%sparse-core-data-format-call.112.call-update)
+  %fusion.113 = f32[4096,8192]{1,0:T(8,128)} fusion(%sparse-core-data-format-call.112.call-done), kind=kLoop, calls=%fused_compute
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.113)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -394,6 +425,28 @@ class TestBoundaryReaders(unittest.TestCase):
         self.assertIsNone(receive.order, receive.evidence)
         self.assertIsNone(send.order, send.evidence)
 
+    def test_a_token_minor_value_copied_back_on_one_branch_reads_unknown(self):
+        module = _entry(HLO_TOKEN_MINOR_BRANCH_BACK)
+        reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("fusion.102: col", reading.evidence)
+        # Without the branch back, the same value reads col.
+        alone = HLO_TOKEN_MINOR_BRANCH_BACK.replace(
+            "fusion(%copy.103, %fusion.102)", "fusion(%fusion.102)"
+        ).replace("  %copy.103 = f32[4096,8192]{1,0:T(8,128)} copy(%copy.101)\n", "")
+        self.assertEqual(
+            derive.read_receive(
+                _entry(alone), input_index=138, rows=4096, width=WIDTH
+            ).order,
+            COL,
+        )
+
+    def test_a_token_minor_value_formatted_back_to_row_major_reads_unknown(self):
+        module = _entry(HLO_TOKEN_MINOR_FORMATTED_BACK)
+        reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("fusion.113: None", reading.evidence)
+
     def test_tupled_parameters_resolve_through_their_tuple_element(self):
         module = _entry(HLO_TUPLED_PARAMETERS)
         reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
@@ -406,9 +459,12 @@ class TestBoundaryReaders(unittest.TestCase):
         )
 
     def test_a_bitcast_to_another_shape_then_computed_on_reads_unknown(self):
+        # Argument 139 viewed as [4096, 2, 4096] (the same bytes) and computed
+        # on in that shape.
         hlo = HLO_BITCAST_THEN_COPY.replace(
-            "fusion(%copy.22, %copy.24)", "fusion(%copy.22, %bitcast.23)"
-        )
+            "%bitcast.23 = f32[8192,4096]{0,1:T(8,128)} bitcast(%Arg_139.1)",
+            "%bitcast.23 = f32[4096,2,4096]{2,1,0:T(8,128)} bitcast(%Arg_139.1)",
+        ).replace("fusion(%copy.22, %copy.24)", "fusion(%copy.22, %bitcast.23)")
         reading = derive.read_receive(
             _entry(hlo), input_index=139, rows=4096, width=WIDTH
         )
@@ -522,7 +578,7 @@ def _sidecar(stage, rows, text, **overrides):
         "xla_options": "",
         "chip": "TPU7x",
         "handoff": "buffered",
-        "torch_tpu": "0.2.1",
+        "torch_tpu": derive.SERVING_COMPILER_OPTIONS_TORCH_TPU,
         "rows": rows,
         "dtype": "float32",
         "hidden_input": None if stage == 0 else 139,
@@ -547,11 +603,14 @@ class TestCaptureToTable(unittest.TestCase):
         failing=(),
         stages=range(3),
         device_kind="TPU7x",
+        flags=FLAGS,
     ):
         compiled = []
+        self.interfaces = []
 
         def compile_deviceless(text, topology, **interface):
             compiled.append(text)
+            self.interfaces.append(interface)
             name = text.split("@")[1].split()[0]
             if name in failing:
                 raise RuntimeError(f"cannot compile {name}")
@@ -564,10 +623,15 @@ class TestCaptureToTable(unittest.TestCase):
                     directory = Path(tmp, f"stage{stage}")
                     directory.mkdir(exist_ok=True)
                     (directory / f"rows{rows}-x.mlir").write_text(text)
-                    sidecar = _sidecar(stage, rows, text, **overrides(stage, rows))
+                    sidecar = _sidecar(
+                        stage,
+                        rows,
+                        text,
+                        **{"compiler_flags": flags, **overrides(stage, rows)},
+                    )
                     (directory / f"rows{rows}-x.json").write_text(json.dumps(sidecar))
             with (
-                patch.dict(os.environ, FLAGS),
+                patch.dict(os.environ, flags),
                 patch.object(derive, "compile_deviceless", compile_deviceless),
                 patch.object(
                     derive,
@@ -669,14 +733,65 @@ class TestCaptureToTable(unittest.TestCase):
     def test_the_report_lists_the_replayed_compile_options(self):
         report, _ = self.derive()
         self.assertEqual(
-            report["compiler_options"], dict(derive.SERVING_COMPILER_OPTIONS)
+            report["compiler_options"]["replayed"],
+            dict(derive.SERVING_COMPILER_OPTIONS),
         )
+        self.assertEqual(
+            self.interfaces[0]["compiler_options"],
+            dict(derive.SERVING_COMPILER_OPTIONS),
+        )
+        # XLA_FLAGS that name excess precision decide it, as in torch_tpu.
+        flags = {**FLAGS, "XLA_FLAGS": "--xla_allow_excess_precision=true"}
+        report, _ = self.derive(flags=flags)
+        self.assertEqual(
+            report["compiler_options"]["set_by_xla_flags"],
+            ["xla_allow_excess_precision"],
+        )
+        self.assertNotIn(
+            "xla_allow_excess_precision", self.interfaces[0]["compiler_options"]
+        )
+        self.assertIsNotNone(report["table"])
+        # An option JAX cannot carry: listed, and a report only.
         options = {**derive.SERVING_COMPILER_OPTIONS, "xla_optimization_level": "O1"}
         with patch.object(derive, "SERVING_COMPILER_OPTIONS", options):
             report, _ = self.derive()
         self.assertIsNone(report["table"])
+        self.assertEqual(
+            report["compiler_options"]["not_replayed"], ["xla_optimization_level"]
+        )
         (note,) = report["notes"]
         self.assertIn("xla_optimization_level", note)
+
+    def test_another_torch_tpu_release_gives_a_report_without_a_table(self):
+        report, _ = self.derive(lambda stage, rows: {"torch_tpu": "0.2.2"})
+        self.assertIsNone(report["table"])
+        (note,) = report["notes"]
+        self.assertIn(
+            f"compile options mirrored from torch_tpu "
+            f"{derive.SERVING_COMPILER_OPTIONS_TORCH_TPU}, capture used 0.2.2",
+            note,
+        )
+
+    def test_a_module_that_is_not_its_sidecars_reads_as_an_error(self):
+        # Stage 1's 8192-row module was overwritten after its sidecar.
+        report, _ = self.derive(
+            lambda stage, rows: (
+                {"module_sha256": "0" * 64} if (stage, rows) == (1, 8192) else {}
+            )
+        )
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("sidecar records", report["rows"]["8192"]["reason"])
+        self.assertEqual(report["rows"]["4096"]["order"], ROW)
+
+    def test_a_sidecar_without_a_field_is_named(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp, "stage0")
+            directory.mkdir()
+            sidecar = _sidecar(0, 4096, "module @m4096 {}")
+            del sidecar["torch_tpu"]
+            (directory / "rows4096-x.json").write_text(json.dumps(sidecar))
+            with self.assertRaisesRegex(ValueError, r"lacks \['torch_tpu'\]"):
+                derive._load_capture(Path(tmp))
 
     def test_a_missing_middle_stage_is_named(self):
         with self.assertRaisesRegex(ValueError, "stage 1 not captured"):
@@ -756,11 +871,25 @@ class TestServingInterface(unittest.TestCase):
                 return SimpleNamespace(as_text=lambda: "HloModule m")
 
         self.assertEqual(derive.compile_lowered(Lowered()), "HloModule m")
-        self.assertEqual(seen, [dict(derive.SERVING_COMPILER_OPTIONS)])
+        # As torch_tpu's default compile mode sets them.
         self.assertEqual(
-            derive.SERVING_COMPILER_OPTIONS["xla_tpu_vmem_scavenging_mode"],
-            "SAFE_IFF_KERNEL_REQUIRED",
+            seen.pop(),
+            {
+                "xla_allow_excess_precision": False,
+                "xla_tpu_vmem_scavenging_mode": "SAFE_IFF_KERNEL_REQUIRED",
+            },
         )
+        # An option JAX cannot carry is never passed.
+        options = {**derive.SERVING_COMPILER_OPTIONS, "xla_optimization_level": "O1"}
+        derive.compile_lowered(Lowered(), options)
+        self.assertNotIn("xla_optimization_level", seen.pop())
+
+    def test_xla_flags_decide_excess_precision_when_they_name_it(self):
+        default = derive.serving_compiler_options("")
+        self.assertIs(default.replayed["xla_allow_excess_precision"], False)
+        named = derive.serving_compiler_options("--xla_allow_excess_precision=true")
+        self.assertNotIn("xla_allow_excess_precision", named.replayed)
+        self.assertEqual(named.set_by_xla_flags, ["xla_allow_excess_precision"])
 
 
 class TestModuleImport(unittest.TestCase):

@@ -45,8 +45,9 @@ Method:
    alias their outputs, and every layout serving gives (an explicit row-major
    one included; only ``[]`` is free) constrains its argument; the compiled
    parameters are checked to carry it. torch_tpu's own compile options
-   (SERVING_COMPILER_OPTIONS, mirroring its SetTpuOptions) are passed too,
-   and the report lists them. A row count whose stream arguments (received hidden state and residual)
+   (SERVING_COMPILER_OPTIONS: excess precision off unless XLA_FLAGS sets it,
+   VMEM scavenging SAFE_IFF_KERNEL_REQUIRED) are passed too, and the report
+   lists those replayed and those not. A row count whose stream arguments (received hidden state and residual)
    serving binds in a non-default layout is left off. Modules with the same
    text and interface (the middle stages) compile once.
 2. Read the optimized HLO at the stage boundary, for the [rows, width]
@@ -103,6 +104,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import math
 import os
@@ -276,24 +278,50 @@ def apply_serving_interface(
     return text[:start] + "".join(pieces) + text[end:]
 
 
-# The compile options torch_tpu gives the forwards direct_compile compiles
-# (tpu_torch_compile.traverse_and_compile with fast_compile=False, i.e.
-# CompilationMode::kFastRuntime): the env option overrides SetTpuOptions sets in
-# torch_tpu/csrc/common/compilation.cc, as of the torch_tpu release serving
-# pins (0.2.1.dev20261028); MakeCompilerOptionOverrides adds none in that mode.
-# TORCH_TPU_INTERNAL_XLA_OPTIONS overrides are not replayed (the capture is then
-# diagnostic only).
-SERVING_COMPILER_OPTIONS: Mapping[str, str] = {
+# The compile options torch_tpu applies in its default (fast-runtime) compile
+# mode, the one direct_compile's traverse_and_compile uses: excess precision off
+# unless XLA_FLAGS sets it, and VMEM scavenging SAFE_IFF_KERNEL_REQUIRED. They
+# are mirrored from the torch_tpu release below; a capture made with another
+# release gives a report only. TORCH_TPU_INTERNAL_XLA_OPTIONS overrides are not
+# replayed (the capture is then diagnostic only).
+SERVING_COMPILER_OPTIONS_TORCH_TPU = "0.2.1.dev20261028201649"
+SERVING_COMPILER_OPTIONS: Mapping[str, str | bool] = {
+    "xla_allow_excess_precision": False,
     "xla_tpu_vmem_scavenging_mode": "SAFE_IFF_KERNEL_REQUIRED",
 }
-# Options torch_tpu turns into executable build options rather than passing on
-# (ApplyCompilerOptionOverrides); JAX's compiler_options cannot carry them.
+# torch_tpu leaves this one to XLA_FLAGS when XLA_FLAGS names it.
+_XLA_FLAGS_DECIDE = frozenset({"xla_allow_excess_precision"})
+# Options torch_tpu turns into executable build options rather than passing on;
+# JAX's compiler_options cannot carry them.
 _BUILD_OPTION_KEYS = frozenset({"xla_optimization_level", "xla_memory_fitting_level"})
 
 
-def unreplayable_compiler_options(options: Mapping[str, str]) -> list[str]:
-    """The options the replay cannot pass through JAX."""
-    return sorted(key for key in options if key in _BUILD_OPTION_KEYS)
+class CompilerOptions(NamedTuple):
+    """torch_tpu's compile options for one capture: those the replay passes,
+    those XLA_FLAGS (exported as serving had it) decides, and those the replay
+    cannot pass through JAX."""
+
+    replayed: dict[str, str | bool]
+    set_by_xla_flags: list[str]
+    not_replayed: list[str]
+
+
+def serving_compiler_options(
+    xla_flags: str | None, options: Mapping[str, str | bool] | None = None
+) -> CompilerOptions:
+    """The SERVING_COMPILER_OPTIONS (or ``options``) for a capture whose
+    XLA_FLAGS were ``xla_flags``."""
+    options = SERVING_COMPILER_OPTIONS if options is None else options
+    by_flags = sorted(
+        key for key in options if key in _XLA_FLAGS_DECIDE and key in (xla_flags or "")
+    )
+    not_replayed = sorted(key for key in options if key in _BUILD_OPTION_KEYS)
+    replayed = {
+        key: value
+        for key, value in options.items()
+        if key not in by_flags and key not in not_replayed
+    }
+    return CompilerOptions(replayed, by_flags, not_replayed)
 
 
 def compile_deviceless(
@@ -302,11 +330,13 @@ def compile_deviceless(
     *,
     argument_layouts: Sequence[Sequence[int]] = (),
     donated_inputs: Iterable[int] = (),
+    compiler_options: Mapping[str, str | bool] | None = None,
 ) -> str:
     """The optimized HLO text of a StableHLO module compiled for one chip of
     ``topology`` (a ``jax.experimental.topologies`` name) with this process's
     libtpu, serving's argument layouts and donation, and torch_tpu's compile
-    options (SERVING_COMPILER_OPTIONS), without a device."""
+    options (``compiler_options``, else SERVING_COMPILER_OPTIONS), without a
+    device."""
     import jax
     import jax.numpy as jnp
     from jax._src.interpreters import mlir
@@ -342,13 +372,18 @@ def compile_deviceless(
     with mlir.make_ir_context():
         # The placeholder fixes the signature; the module replaces its body.
         lowered._lowering._hlo = mlir.ir.Module.parse(module)
-        return compile_lowered(lowered)
+        return compile_lowered(lowered, compiler_options)
 
 
-def compile_lowered(lowered: Any) -> str:
-    """Compile a lowered module with torch_tpu's compile options
-    (SERVING_COMPILER_OPTIONS); the optimized HLO text."""
-    return lowered.compile(compiler_options=dict(SERVING_COMPILER_OPTIONS)).as_text()
+def compile_lowered(
+    lowered: Any, compiler_options: Mapping[str, str | bool] | None = None
+) -> str:
+    """Compile a lowered module with torch_tpu's compile options (else
+    SERVING_COMPILER_OPTIONS), less those JAX cannot carry; the optimized HLO
+    text."""
+    options = SERVING_COMPILER_OPTIONS if compiler_options is None else compiler_options
+    passed = {k: v for k, v in options.items() if k not in _BUILD_OPTION_KEYS}
+    return lowered.compile(compiler_options=passed).as_text()
 
 
 class Instruction(NamedTuple):
@@ -766,33 +801,58 @@ def read_send(
 
 
 def _votes(
-    module: HloModule, name: str, axis: _Axis, rows: int, width: int
+    module: HloModule,
+    name: str,
+    axis: _Axis,
+    rows: int,
+    width: int,
+    *,
+    token_minor_before: bool = False,
 ) -> list[tuple[str, str | None]]:
     """(op, order) for each end of the chains that carry the value ``name``
-    (token axis ``axis``) forward: ``col`` at a 2-D token-minor activation,
-    ``row`` at an op that computes on a row-major one, None at a relayout to
-    anything else or a value the reader cannot follow."""
+    (token axis ``axis``) forward to an op that computes on it: ``col`` when
+    that op takes the 2-D token-minor activation, ``row`` when it takes the
+    row-major one and no token-minor value came before
+    (``token_minor_before``), None for a relayout to anything else, a
+    token-minor value relaid back to row-major, or a value the reader cannot
+    follow. A token-minor value is followed to every consumer, so one branch
+    that turns it back row-major makes the reading unknown."""
     votes = []
     for op in module.entry.values():
         if name not in op.operands:
             continue
         step = _step(op, module)
         if step is None or step.source != name:
-            # Computes on the value (or takes it as another operand): row when
-            # the value is still the row-major activation, unknown after a
-            # bitcast to another shape.
-            computed = _activation(axis, rows, width) == "row"
-            votes.append((op.name, pp_wire.ROW if computed else None))
+            # Computes on the value (or takes it as another operand).
+            kind = _activation(axis, rows, width)
+            if kind == "token":
+                votes.append((op.name, pp_wire.COL))
+            elif kind == "row" and not token_minor_before:
+                votes.append((op.name, pp_wire.ROW))
+            else:
+                votes.append((op.name, None))
             continue
         after = _through_forward(step, axis)
         kind = _activation(after, rows, width)
         if kind == "token":
-            votes.append((op.name, pp_wire.COL))
+            votes.extend(
+                _votes(module, op.name, after, rows, width, token_minor_before=True)
+            )
         elif step.relaid or after is None:
-            # A relayout that does not make the 2-D activation token-minor.
+            # A relayout that does not make the 2-D activation token-minor
+            # (back to row-major after a token-minor value, say).
             votes.append((op.name, None))
         elif kind == "row" or op.opcode == "bitcast" or _array(op.shape) is None:
-            votes.extend(_votes(module, op.name, after, rows, width))
+            votes.extend(
+                _votes(
+                    module,
+                    op.name,
+                    after,
+                    rows,
+                    width,
+                    token_minor_before=token_minor_before,
+                )
+            )
         else:
             votes.append((op.name, None))
     return votes
@@ -997,6 +1057,16 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     captured = []
     for sidecar_path in sorted(directory.glob("stage*/rows*.json")):
         sidecar = json.loads(sidecar_path.read_text())
+        missing = [
+            key
+            for key in (*_RUN_FIELDS, "compiler_flags", "stage", "layers")
+            if key not in sidecar
+        ]
+        if missing:
+            raise ValueError(
+                f"{sidecar_path} lacks {missing}: it was written by an older "
+                "capture; recapture with this release"
+            )
         captured.append((sidecar_path.with_suffix(".mlir"), sidecar))
     if not captured:
         raise ValueError(f"no captured modules under {directory}/stage*/")
@@ -1089,11 +1159,16 @@ def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list
         reasons.append(TP_REPLAY_UNSUPPORTED)
     if run["xla_options"]:
         reasons.append(XLA_OPTIONS_NOT_REPLAYED)
-    unreplayable = unreplayable_compiler_options(SERVING_COMPILER_OPTIONS)
-    if unreplayable:
+    options = serving_compiler_options(run["compiler_flags"].get("XLA_FLAGS"))
+    if options.not_replayed:
         reasons.append(
-            f"diagnostic only: serving compile options {unreplayable} cannot be "
-            "replayed through JAX"
+            f"diagnostic only: serving compile options {options.not_replayed} "
+            "cannot be replayed through JAX"
+        )
+    if run["torch_tpu"] != SERVING_COMPILER_OPTIONS_TORCH_TPU:
+        reasons.append(
+            "diagnostic only: compile options mirrored from torch_tpu "
+            f"{SERVING_COMPILER_OPTIONS_TORCH_TPU}, capture used {run['torch_tpu']}"
         )
     if run["handoff"] != "buffered":
         reasons.append(LOCKSTEP_HANDOFF)
@@ -1134,6 +1209,7 @@ def _read_captured(
     name: str,
     topology: str,
     compiled: dict[str, str | Exception],
+    compiler_options: Mapping[str, str | bool] | None = None,
 ) -> ModuleReading:
     """One captured module's reading; a module that cannot be read, does not
     compile, does not compile as serving does, or does not parse reads as an
@@ -1142,6 +1218,14 @@ def _read_captured(
     try:
         text = module_path.read_text()
         custom_calls = tuple(sorted(set(_CUSTOM_CALL.findall(text))))
+        # The compile cache is keyed by the sidecar's hash: check it is this
+        # module's.
+        actual = hashlib.sha256(text.encode()).hexdigest()
+        if actual != sidecar["module_sha256"]:
+            raise ValueError(
+                f"the module's sha256 is {actual}, its sidecar records "
+                f"{sidecar['module_sha256']}"
+            )
         error = stream_layout_error(sidecar)
         if error is not None:
             raise ValueError(error)
@@ -1153,6 +1237,7 @@ def _read_captured(
                     topology,
                     argument_layouts=sidecar["argument_layouts"],
                     donated_inputs=sidecar["donated_inputs"],
+                    compiler_options=compiler_options,
                 )
             except Exception as exc:  # reported per module, the count stays off
                 compiled[key] = exc
@@ -1180,6 +1265,7 @@ def derive(directory: Path, *, topology: str) -> dict:
     notes = diagnostic_reasons(
         run, topology=topology, device_kind=topology_device_kind(topology)
     )
+    options = serving_compiler_options(run["compiler_flags"].get("XLA_FLAGS"))
     compiled: dict[str, str | Exception] = {}
     # Each optimized HLO is dropped after the last module that reads it.
     pending = collections.Counter(_compile_key(sidecar) for _, sidecar in captured)
@@ -1187,7 +1273,12 @@ def derive(directory: Path, *, topology: str) -> dict:
     for module_path, sidecar in captured:
         name = str(module_path.relative_to(directory))
         reading = _read_captured(
-            module_path, sidecar, name=name, topology=topology, compiled=compiled
+            module_path,
+            sidecar,
+            name=name,
+            topology=topology,
+            compiled=compiled,
+            compiler_options=options.replayed,
         )
         key = _compile_key(sidecar)
         pending[key] -= 1
@@ -1215,7 +1306,10 @@ def derive(directory: Path, *, topology: str) -> dict:
         "table": None if notes else emit_table(orders, fingerprint),
         "notes": notes,
         "libtpu": {"path": library, "fingerprint": fingerprint},
-        "compiler_options": dict(SERVING_COMPILER_OPTIONS),
+        "compiler_options": {
+            **options._asdict(),
+            "torch_tpu": SERVING_COMPILER_OPTIONS_TORCH_TPU,
+        },
         "topology": topology,
         "run": run,
         "rows": {

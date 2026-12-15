@@ -1051,6 +1051,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     def _pp_wire_capture(self) -> Callable[..., None] | None:
         """With SGLANG_TPU_PP_WIRE_TILES_CAPTURE, the writer of this pipeline
         stage's forward modules for derive_pp_wire_tiles (pp_wire.WireCapture)."""
+        # The env flag first: runner state is read only while capturing.
+        if not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
+            return None
         runner = self.model_runner
         if not pp_wire.capture_active(is_draft=runner.is_draft_worker):
             return None

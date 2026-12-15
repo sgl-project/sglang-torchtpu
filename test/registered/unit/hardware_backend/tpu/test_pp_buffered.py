@@ -1582,6 +1582,16 @@ class TestWireTilesWiring(unittest.TestCase):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
         self.assertEqual(self._written(tmp.name, ".tmp"), [])
 
+    def test_capture_off_reads_no_runner_state(self):
+        policy = DecoderTpuCompilePolicy(
+            t_bucketer=Bucketer(name="Token", buckets=[64]),
+            b_bucketer=Bucketer(name="Bs", buckets=[1]),
+        )
+        # Runner fixtures of other compile tests carry no is_draft_worker.
+        policy.model_runner = SimpleNamespace()
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(""):
+            self.assertIsNone(policy._pp_wire_capture())
+
     def test_capture_skips_drafts_and_one_stage_before_checking_the_table(self):
         policy = DecoderTpuCompilePolicy(
             t_bucketer=Bucketer(name="Token", buckets=[64]),
