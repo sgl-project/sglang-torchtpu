@@ -1448,10 +1448,27 @@ def _check_rerun_test_permissions(gh_repo, pr, comment, user_perms, command_name
     return False
 
 
+def _is_fork_pr(gh_repo, pr):
+    return pr.head.repo is None or pr.head.repo.full_name != gh_repo.full_name
+
+
+def _reply_fork_tpu_unavailable(gh_repo, pr, command_name):
+    # pr-test-tpu fails closed on fork PRs (no WIF credentials), so a rerun
+    # cannot turn TPU green here; say so instead of leaving a silent red check.
+    docs_url = (
+        f"https://github.com/{gh_repo.full_name}/blob/main/CONTRIBUTING.md"
+        "#tpu-ci-for-fork-prs"
+    )
+    pr.create_issue_comment(
+        f"ℹ️ `{command_name}` reran the other CI, but `PR Test (TPU)` cannot run "
+        "on a fork PR and still fails if this PR touches TPU code. Run TPU CI "
+        f"on a draft mirror PR instead; see [TPU CI for fork PRs]({docs_url})."
+    )
+
+
 def _check_precision_baseline_refresh_permissions(gh_repo, pr, comment):
     commenter = comment.user.login
-    is_fork = pr.head.repo is None or pr.head.repo.full_name != gh_repo.full_name
-    if is_fork:
+    if _is_fork_pr(gh_repo, pr):
         comment.create_reaction("confused")
         pr.create_issue_comment(
             "⛔ Precision baseline refresh is only available on PR branches in "
@@ -2086,7 +2103,9 @@ def main():
         handle_run_cpu_ci(repo, pr, comment, user_perms, token)
 
     elif first_line.startswith("/rerun-failed-ci"):
-        handle_rerun_failed_ci(repo, pr, comment, user_perms)
+        rerun = handle_rerun_failed_ci(repo, pr, comment, user_perms)
+        if rerun and _is_fork_pr(repo, pr):
+            _reply_fork_tpu_unavailable(repo, pr, "/rerun-failed-ci")
 
     elif is_tag_and_rerun:
         # Perform both actions, but suppress individual reactions
@@ -2114,6 +2133,8 @@ def main():
         if tagged or rerun:
             comment.create_reaction("+1")
             print("Combined command processed successfully; reaction added.")
+            if _is_fork_pr(repo, pr):
+                _reply_fork_tpu_unavailable(repo, pr, "/tag-and-rerun-ci")
         else:
             print("Combined command finished, but no actions were taken.")
 

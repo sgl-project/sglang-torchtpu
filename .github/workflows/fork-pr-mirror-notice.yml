@@ -29,6 +29,7 @@ jobs:
             const { owner, repo } = context.repo;
             const issue_number = context.payload.pull_request.number;
             const headRepo = context.payload.pull_request.head.repo?.full_name ?? "a fork";
+            const docsUrl = `https://github.com/${owner}/${repo}/blob/main/CONTRIBUTING.md#tpu-ci-for-fork-prs`;
 
             const comments = await github.paginate(
               github.rest.issues.listComments,
@@ -41,8 +42,8 @@ jobs:
             const body = [
               marker,
               "> [!NOTE]",
-              `> This PR is opened from a fork (\`${headRepo}\`), so \`PR Test (TPU)\` cannot run directly on it.`,
-              "> Before merging, a collaborator needs to open a **draft** mirror PR in `sgl-project/sglang-torchtpu` with `[DO NOT MERGE]` in the title and run `/tag-and-rerun-ci` there.",
+              `> This PR is opened from a fork (\`${headRepo}\`), so \`PR Test (TPU)\` cannot run on it and fails if the PR touches TPU code.`,
+              "> Before merging, a collaborator needs to run TPU CI on a draft mirror PR. See [TPU CI for fork PRs](" + docsUrl + ").",
             ].join("\n");
 
             await github.rest.issues.createComment({
