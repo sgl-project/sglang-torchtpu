@@ -1408,6 +1408,14 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             [rows.cache_locs.tolist() for rows in step.rows],
             [rows.cache_locs.tolist() for rows in reference.rows],
         )
+        # Contiguous first_cache_locs prevents torch_tpu from emitting a separate
+        # force_strides program at b >= 2.
+        for rows, ref_rows in zip(step.rows, reference.rows):
+            self.assertEqual(
+                rows.first_cache_locs.tolist(), ref_rows.first_cache_locs.tolist()
+            )
+            self.assertTrue(rows.first_cache_locs.is_contiguous())
+            self.assertEqual(rows.first_cache_locs.stride(), (1,))
         self.assertEqual(step.next_rng_step.tolist(), [1])
         verify_tokens = step.verify_tokens.view(_STEP_PBS, _STEP_WIDTH)
         self.assertEqual(verify_tokens[:, 0].tolist(), bonus_tokens.tolist())
@@ -1416,6 +1424,222 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             (tuple(step.candidate_ids.shape), step.candidate_ids.dtype),
             ((_STEP_PBS, gamma, _SELECTOR_TOP_K), bonus_tokens.dtype),
         )
+
+    @unittest.skipUnless(_HAS_PALLAS_EXPORT, "requires JAX and TorchTPU")
+    def test_export_trace_keys_are_deterministic_and_cover_variant_params(self):
+        """Exported program trace keys must stay identical across fresh builds
+        (ranks/restarts) and differ whenever any static variant parameter changes."""
+        base_cfg = draft_config(n_req=4, tp=8, kv_dtype=torch.float8_e4m3fn)
+        base_writer = dict(
+            rows=16,
+            num_layers=5,
+            max_span_len=4,
+            q_size=1024,
+            kv_size=128,
+            head_dim=128,
+            rms_eps=1e-5,
+            tp=8,
+        )
+        with _cpu_export():
+            torch_ops._draft_callable.cache_clear()
+            draft_a = torch_ops._draft_callable(base_cfg)
+            torch_ops._draft_callable.cache_clear()
+            draft_b = torch_ops._draft_callable(base_cfg)
+            self.assertEqual(draft_a.trace_key, draft_b.trace_key)
+            self.assertEqual(draft_a.name, draft_b.name)
+
+            draft_variants = (
+                draft_config(n_req=8, tp=8, kv_dtype=torch.float8_e4m3fn),
+                draft_config(n_req=4, tp=8, kv_dtype=torch.bfloat16),
+                DFlashMKConfig.for_muse_spark(
+                    b=4, conv_slice=True, tp=8, kv_dtype="fp8_e4m3"
+                ),
+            )
+            for cfg in draft_variants:
+                self.assertNotEqual(
+                    torch_ops._draft_callable(cfg).trace_key, draft_a.trace_key
+                )
+
+            torch_ops._writer_callable.cache_clear()
+            writer_a = torch_ops._writer_callable(**base_writer)
+            torch_ops._writer_callable.cache_clear()
+            writer_b = torch_ops._writer_callable(**base_writer)
+            self.assertEqual(writer_a.trace_key, writer_b.trace_key)
+            self.assertEqual(writer_a.name, writer_b.name)
+
+            writer_diffs = (
+                {"rows": 32},
+                {"num_layers": 4},
+                {"max_span_len": 8},
+                {"q_size": 512},
+                {"kv_size": 256},
+                {"head_dim": 64},
+                {"rms_eps": 1e-6},
+                {"tp": 4},
+            )
+            for diff in writer_diffs:
+                kw = dict(base_writer, **diff)
+                self.assertNotEqual(
+                    torch_ops._writer_callable(**kw).trace_key, writer_a.trace_key
+                )
+            torch_ops._draft_callable.cache_clear()
+            torch_ops._writer_callable.cache_clear()
+
+    @parameterized.expand(
+        [
+            ("flags_off", False, False, False),
+            ("draft_mk", True, False, True),
+            ("fused_writer", False, True, True),
+            ("both_on", True, True, True),
+        ]
+    )
+    def test_init_cuda_graphs_syncs_before_baseline_when_step_kernels_enabled(
+        self, _name: str, draft_mk: bool, fused_writer: bool, expect_sync: bool
+    ):
+        """When step-kernel warmups run, init_cuda_graphs waits for their async
+        compiles before snapshotting the recompilation baseline."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+
+        calls: list[str] = []
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._sampled_drafts = False
+        worker._draft_megakernel = draft_mk
+        worker._fused_kv_writer = fused_writer
+        worker._block_draft_worker = SimpleNamespace(seeds_draft_state=False)
+        worker._warmup_draft_block_inputs = lambda: calls.append("block")
+        worker._warmup_extend_draft_inputs = lambda: calls.append("extend")
+        worker._warmup_step_kernels = lambda: calls.append("step_kernels")
+        with (
+            patch.object(
+                TpuSpecWorker,
+                "init_cuda_graphs",
+                side_effect=lambda: calls.append("base"),
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.block_spec_worker.get_parallel",
+                return_value=SimpleNamespace(pp_size=1),
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.block_spec_worker.get_disagg",
+                return_value=SimpleNamespace(disaggregation_mode="null"),
+            ),
+            patch(
+                "torch.accelerator.synchronize",
+                side_effect=lambda: calls.append("sync"),
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.block_spec_worker.snapshot_recompilation_baseline",
+                side_effect=lambda: calls.append("snapshot"),
+            ),
+        ):
+            worker.init_cuda_graphs()
+        expected = ["base", "block", "extend"]
+        if expect_sync:
+            expected.extend(["step_kernels", "sync"])
+        expected.append("snapshot")
+        self.assertEqual(calls, expected)
+
+    def test_stale_step_kernel_stashes_cleared_on_unfused_step(self):
+        """A stale draft result or fence tail from an aborted fused step must be
+        cleared before an unfused bucket runs select_step_rows or _accept."""
+        from sglang_tpu.experimental.speculative.base_spec_worker import TpuSpecWorker
+
+        worker = object.__new__(TpuBlockSpecWorker)
+        worker._draft_megakernel = True
+        worker._fused_kv_writer = True
+        worker._step_kernel_max_bs = 16
+        worker._mask_token_id = 31
+        worker._draft_block_width = 4
+        worker.num_verify_rows = 4
+        worker._rng_step = torch.zeros((1,), dtype=torch.int64)
+        worker._block_draft_worker = SimpleNamespace(
+            kv_ring=None, full_to_swa=object(), swa_ring_pool=None
+        )
+        worker._step_draft_result = object()
+        worker._step_kv_fence_tail = torch.tensor([1.0])
+
+        pbs = 20
+        bucket = BucketState(
+            key=torch.zeros(pbs, dtype=torch.int64),
+            state=SpecState(
+                bonus_tokens=torch.zeros(pbs, dtype=torch.int64),
+                seq_lens=torch.zeros(pbs, dtype=torch.int64),
+                req_pool_indices=torch.zeros(pbs, dtype=torch.int64),
+            ),
+            live_mask=torch.ones(pbs, dtype=torch.bool),
+            temperatures=None,
+            top_ks=None,
+            target_candidates=False,
+        )
+        verify_input = SimpleNamespace(
+            verify_plan=torch.zeros((pbs, 2 * 2 * 4 + 1), dtype=torch.int64),
+            verify_plan_maps=2,
+        )
+        worker.select_step_rows(bucket, verify_input)
+        self.assertIsNone(worker._step_draft_result)
+        self.assertIsNone(worker._step_kv_fence_tail)
+
+        worker._step_kv_fence_tail = torch.tensor([2.0])
+        sentinel_accept = object()
+        with patch.object(
+            TpuSpecWorker, "_accept", return_value=sentinel_accept
+        ) as super_accept:
+            out = worker._accept(bucket, object(), object())
+        self.assertIs(out, sentinel_accept)
+        super_accept.assert_called_once()
+        self.assertIsNone(worker._step_kv_fence_tail)
+
+    def test_parity_steps_env_excluded_from_compile_cache_digest(self):
+        """Toggling SGLANG_TPU_DFLASH_DRAFT_PARITY_STEPS must not invalidate the
+        TPU compile cache digest."""
+        from sglang_tpu import compile_cache
+
+        self.assertIn(
+            "SGLANG_TPU_DFLASH_DRAFT_PARITY_STEPS",
+            compile_cache._ENV_FIELDS_NOT_KEYED,
+        )
+        with patch.dict("os.environ", {"SGLANG_TPU_DFLASH_DRAFT_PARITY_STEPS": "0"}):
+            digest_off = compile_cache.tpu_kernel_inputs_digest()
+        with patch.dict("os.environ", {"SGLANG_TPU_DFLASH_DRAFT_PARITY_STEPS": "1000"}):
+            digest_on = compile_cache.tpu_kernel_inputs_digest()
+        self.assertEqual(digest_off, digest_on)
+
+    def test_tpu_parity_test_parses_and_checks_slot0_bars(self):
+        """Gate 1 TPU parity parser and assertions enforce the 0.95 token / 0.98
+        slot-0 / 0 outside-top-K bars on post-ready serving lines."""
+        import tempfile
+        from pathlib import Path
+        from test.registered.tpu import test_dflash_pallas_parity as parity
+
+        self.assertEqual(parity.GREEDY_TOKEN_MATCH_MIN, 0.95)
+        self.assertEqual(parity.GREEDY_SLOT0_MATCH_MIN, 0.98)
+        self.assertEqual(parity.CANDIDATES_SHARED_MIN, 0.95)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "server.log"
+            lines = []
+            for step in range(parity.MIN_PROBED_STEPS):
+                slot0_match = 0 if step < 3 else 1
+                tok_match = 1 if step < 8 else 3
+                for rank in range(parity.TP_WORLD_SIZE):
+                    lines.append(
+                        f"[TPU] [dflash draft parity] rank={rank} step={step} "
+                        f"live_rows=1 greedy=1 token_matches={tok_match} tokens=3 "
+                        f"candidates_shared=46 candidates=48 digest=12345 "
+                        f"slot0_matches={slot0_match} slot0=1 slot0_outside=0 "
+                        f"slot0_gap_milli_max={10 if slot0_match == 0 else 0} "
+                        f"seq_len_min=200 seq_len_max=200\n"
+                    )
+            log.write_text("".join(lines), encoding="utf-8")
+            parsed = parity._parse_parity_log(log, offset=0)
+            case = parity.TestDflashPallasParity("test_gate1_parity")
+            case._assert_parity(parsed, greedy=True)
+
+            # A single slot-0 pick outside the reference top-K must fail the bar.
+            bad = parsed[0][0]._replace(slot0_outside=1)
+            parsed[0][0] = bad
+            with self.assertRaisesRegex(AssertionError, "outside ref top-K"):
+                case._assert_parity(parsed, greedy=True)
 
 
 if __name__ == "__main__":

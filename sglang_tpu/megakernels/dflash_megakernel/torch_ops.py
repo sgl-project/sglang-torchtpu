@@ -604,7 +604,16 @@ def _check_layer(layer: torch.nn.Module, layer_idx: int, cfg: DFlashMKConfig) ->
             )
 
 
-def _export_program(body, *, tp: int, n_args: int, n_kv: int, n_out: int, tag: str):
+def _export_program(
+    body,
+    *,
+    tp: int,
+    n_args: int,
+    n_kv: int,
+    n_out: int,
+    tag: str,
+    key_meta: dict[str, object] | None = None,
+):
     """body as one jitted shard_map program over the TP mesh, exported for torch.
 
     Args:
@@ -614,7 +623,8 @@ def _export_program(body, *, tp: int, n_args: int, n_kv: int, n_out: int, tag: s
       n_kv: Trailing operands that are KV pool buffers, donated and aliased to the
         last n_kv outputs. 0 for a program that only reads its operands.
       n_out: Output count.
-      tag: Program name, unique per compiled variant.
+      tag: Stable program name, unique per compiled variant across ranks and restarts.
+      key_meta: Additional static variant metadata included in trace_key.
     """
     from torch_tpu._internal.pallas import pallas as pallas_impl
 
@@ -639,9 +649,11 @@ def _export_program(body, *, tp: int, n_args: int, n_kv: int, n_out: int, tag: s
     jit_fn = jax.jit(
         fn, donate_argnums=donate, keep_unused=True, out_shardings=out_shardings
     )
-    trace_key = pallas_impl._get_kernel_invocation_key(
-        f"{tag}_{id(fn)}", [], {"donate": donate}
-    )
+    meta: dict[str, object] = {"donate": donate}
+    if key_meta:
+        meta.update(key_meta)
+    # Stable across TP ranks and server restarts so persistent compile caches hit.
+    trace_key = pallas_impl._get_kernel_invocation_key(tag, [], meta)
     callable_ = _CpuExportJaxCallable(
         name=f"jax_{tag}",
         jit_fn=jit_fn,
@@ -705,7 +717,17 @@ def _draft_callable(cfg: DFlashMKConfig):
         n_args=_N_DRAFT_STEP_ARGS + n_weights + num_layers,
         n_kv=0,
         n_out=3,
-        tag=f"dflash_draft_block_b{cfg.n_req}_r{cfg.rows}",
+        tag=(
+            f"dflash_draft_block_b{cfg.n_req}_r{cfg.rows}_tp{cfg.tp}"
+            f"_{cfg.kv_dtype}_cs{int(cfg.conv_slice)}"
+        ),
+        key_meta={
+            "n_req": cfg.n_req,
+            "rows": cfg.rows,
+            "tp": cfg.tp,
+            "kv_dtype": cfg.kv_dtype,
+            "conv_slice": cfg.conv_slice,
+        },
     )
 
 
@@ -762,13 +784,27 @@ def _writer_callable(
         )
         return (fence_tail, *new_kv)
 
+    eps_tag = f"{rms_eps:g}".replace("-", "m").replace(".", "p")
     return _export_program(
         body,
         tp=tp,
         n_args=_N_WRITER_STEP_ARGS + 4 * num_layers,
         n_kv=num_layers,
         n_out=1 + num_layers,
-        tag=f"dflash_kv_writer_r{rows}_s{max_span_len}",
+        tag=(
+            f"dflash_kv_writer_r{rows}_l{num_layers}_s{max_span_len}"
+            f"_q{q_size}_kv{kv_size}_hd{head_dim}_eps{eps_tag}_tp{tp}"
+        ),
+        key_meta={
+            "rows": rows,
+            "num_layers": num_layers,
+            "max_span_len": max_span_len,
+            "q_size": q_size,
+            "kv_size": kv_size,
+            "head_dim": head_dim,
+            "rms_eps": repr(rms_eps),
+            "tp": tp,
+        },
     )
 
 

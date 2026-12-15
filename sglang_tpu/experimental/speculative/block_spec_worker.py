@@ -314,6 +314,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._warmup_draft_state()
         if self._draft_megakernel or self._fused_kv_writer:
             self._warmup_step_kernels()
+            # Wait for the step-kernel warmups' async compiles before snapshotting.
+            torch.accelerator.synchronize()
         # The base snapshot ran before these block-draft warmups.
         snapshot_recompilation_baseline()
 
@@ -839,6 +841,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self, bucket: BucketState, verify_input: TpuSpecVerifyInput
     ) -> VerifyRows:
         """Verify rows, the SWA draft's rows, draft block inputs, and next rng_step in one op."""
+        # Clear any step-kernel stashes left by an aborted step so an unfused bucket
+        # never consumes stale drafts or skips write_draft_kv.
+        self._step_draft_result = None
+        self._step_kv_fence_tail = None
         if self._block_draft_worker.kv_ring is not None:
             return super().select_step_rows(bucket, verify_input)
         if verify_input.verify_plan is None:
@@ -1021,6 +1027,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         logits_output: LogitsProcessorOutput,
     ) -> AcceptResult:
         if not (self._fused_kv_writer and self._step_kernels_serve(bucket)):
+            self._step_kv_fence_tail = None
             return super()._accept(bucket, draft_result, logits_output)
         # One host draw per step, as the unfused accept takes.
         forced = (

@@ -49,7 +49,10 @@ from sglang_tpu.experimental.speculative.block_draft_worker import (
     target_input_embedding,
 )
 from sglang_tpu.experimental.speculative.spec_ops import select_block_step
-from sglang_tpu.experimental.speculative.spec_types import TpuSpecVerifyInput
+from sglang_tpu.experimental.speculative.spec_types import (
+    TpuSpecVerifyInput,
+    VerifyRows,
+)
 from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
 
 
@@ -231,8 +234,22 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
                 top_ks=top_ks,
                 rng_step=rng_step,
             )
+            # Materialize first_cache_locs contiguously inside the compiled step so
+            # torch_tpu does not launch a separate force_strides program at b >= 2.
+            rows = tuple(
+                VerifyRows(
+                    positions=r.positions,
+                    cache_locs=r.cache_locs,
+                    flat_positions=r.flat_positions,
+                    flat_cache_locs=r.flat_cache_locs,
+                    first_cache_locs=r.first_cache_locs.clone(
+                        memory_format=torch.contiguous_format
+                    ),
+                )
+                for r in step.rows
+            )
             return DraftStep(
-                rows=step.rows,
+                rows=rows,
                 next_rng_step=step.next_rng_step,
                 draft_tokens=drafts.draft_tokens,
                 candidate_ids=drafts.candidate_ids,

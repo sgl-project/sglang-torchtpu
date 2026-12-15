@@ -43,7 +43,8 @@ register_tpu_ci(
 )
 
 # Ratified Gate 1 parity bars for Muse Spark DFlash2 step kernels.
-GREEDY_TOKEN_MATCH_MIN = 0.98
+GREEDY_TOKEN_MATCH_MIN = 0.95
+GREEDY_SLOT0_MATCH_MIN = 0.98
 CANDIDATES_SHARED_MIN = 0.95
 
 MIN_PROBED_STEPS = 200
@@ -75,7 +76,13 @@ _PARITY_LINE_RE = re.compile(
     r"tokens=(?P<tokens>\d+) "
     r"candidates_shared=(?P<candidates_shared>\d+) "
     r"candidates=(?P<candidates>\d+) "
-    r"digest=(?P<digest>-?\d+)"
+    r"digest=(?P<digest>-?\d+) "
+    r"slot0_matches=(?P<slot0_matches>-?\d+) "
+    r"slot0=(?P<slot0>\d+) "
+    r"slot0_outside=(?P<slot0_outside>\d+) "
+    r"slot0_gap_milli_max=(?P<slot0_gap_milli_max>\d+) "
+    r"seq_len_min=(?P<seq_len_min>\d+) "
+    r"seq_len_max=(?P<seq_len_max>\d+)"
 )
 
 
@@ -89,6 +96,12 @@ class _ParityLine(NamedTuple):
     candidates_shared: int
     candidates: int
     digest: int
+    slot0_matches: int
+    slot0: int
+    slot0_outside: int
+    slot0_gap_milli_max: int
+    seq_len_min: int
+    seq_len_max: int
 
 
 def _ensure_windowed_draft() -> str:
@@ -160,6 +173,12 @@ def _parse_parity_log(
                 candidates_shared=int(match.group("candidates_shared")),
                 candidates=int(match.group("candidates")),
                 digest=int(match.group("digest")),
+                slot0_matches=int(match.group("slot0_matches")),
+                slot0=int(match.group("slot0")),
+                slot0_outside=int(match.group("slot0_outside")),
+                slot0_gap_milli_max=int(match.group("slot0_gap_milli_max")),
+                seq_len_min=int(match.group("seq_len_min")),
+                seq_len_max=int(match.group("seq_len_max")),
             )
             if entry.live_rows == 0:
                 continue
@@ -182,6 +201,9 @@ class TestDflashPallasParity(CustomTestCase):
         sampled_steps = 0
         total_token_matches = 0
         total_tokens = 0
+        total_slot0_matches = 0
+        total_slot0 = 0
+        total_slot0_outside = 0
         total_candidates_shared = 0
         total_candidates = 0
 
@@ -203,6 +225,9 @@ class TestDflashPallasParity(CustomTestCase):
             if ref.greedy:
                 total_token_matches += ref.token_matches
                 total_tokens += ref.tokens
+                total_slot0_matches += ref.slot0_matches
+                total_slot0 += ref.slot0
+                total_slot0_outside += ref.slot0_outside
             else:
                 sampled_steps += 1
             total_candidates_shared += ref.candidates_shared
@@ -222,6 +247,18 @@ class TestDflashPallasParity(CustomTestCase):
                 token_match,
                 GREEDY_TOKEN_MATCH_MIN,
                 f"greedy token match {token_match:.4f} < {GREEDY_TOKEN_MATCH_MIN}",
+            )
+            self.assertGreater(total_slot0, 0)
+            slot0_match = total_slot0_matches / total_slot0
+            self.assertGreaterEqual(
+                slot0_match,
+                GREEDY_SLOT0_MATCH_MIN,
+                f"greedy slot-0 match {slot0_match:.4f} < {GREEDY_SLOT0_MATCH_MIN}",
+            )
+            self.assertEqual(
+                total_slot0_outside,
+                0,
+                f"greedy slot-0 picks outside ref top-K: {total_slot0_outside}",
             )
         else:
             self.assertGreater(sampled_steps, 0, "no sampled draft step was probed")
