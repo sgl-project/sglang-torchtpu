@@ -3547,6 +3547,21 @@ def pallas_a1_chunk_1way(
                 and (h_sub % 64 == 32 or h_sub % 128 == 64)
             )
             or (
+                not q_gate_only
+                and ag_spec is None
+                and mode == "local"
+                and not has_packed_f8_sc
+                and outs is None
+                and row_off == 0
+                and h_sub == t_shard
+                and tm_eff < 128
+                and tp_deg == 8
+                and (
+                    h_sub in (608, 736, 992)
+                    or (h_sub >= 1632 and h_sub % 64 == 32)
+                )
+            )
+            or (
                 q_gate_only
                 and (
                     (
