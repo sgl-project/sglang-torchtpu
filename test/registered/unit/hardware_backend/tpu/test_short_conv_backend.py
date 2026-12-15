@@ -13,8 +13,11 @@ from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.hybrid_linear_attn_backend import (
     ShortConvHybridAttnBackend,
 )
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
+from sglang.srt.mem_cache.kv.router import KVLayerRouter
+from sglang.srt.mem_cache.kv.state_storage import StateStorage
 from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.ci.ci_register import register_cpu_ci, register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.attention_short_conv import TpuShortConvAttnBackend
@@ -34,23 +37,36 @@ register_tpu_ci(
 
 
 def _backend(device="cpu"):
-    # Keep the actual backend methods; only the runner and pool allocation are
-    # omitted. Request rows -> virtual slots -> physical state rows are distinct.
     backend = TpuShortConvAttnBackend.__new__(TpuShortConvAttnBackend)
-    request_to_virtual = torch.tensor([0, 2, 1, 3], device=device)
-    virtual_to_physical = torch.tensor([4, 3, 1, 2], device=device)
-    layers = [
-        SimpleNamespace(
-            conv=[torch.arange(30, device=device).reshape(5, 2, 1, 3).float()]
-        ),
-        SimpleNamespace(conv=[torch.full((5, 2, 1, 3), 100.0, device=device)]),
-    ]
+    # A stale mapping on padding row 0 must never expose physical slot 4.
     pool = HybridReqToTokenPool.__new__(HybridReqToTokenPool)
-    pool.req_index_to_mamba_index_mapping = request_to_virtual
-    pool.translate_mamba_indices = lambda slots: virtual_to_physical[slots]
-    pool.mamba_map = {4: 1, 9: 0}
-    pool.mamba_pool = SimpleNamespace(mamba2_layer_cache=lambda layer: layers[layer])
-    pool.layer_transfer_counter = None
+    pool.req_index_to_mamba_index_mapping = torch.tensor([4, 2, 1, 3], device=device)
+    virtual_to_physical = torch.tensor([0, 3, 1, 2, 4, -1], device=device)
+    backend._state_ids = IdSpace(
+        key=(pool.state_sub_pool, id(pool)),
+        write=lambda slots: virtual_to_physical[slots].to(torch.int32),
+        read_v2p=virtual_to_physical,
+        table=virtual_to_physical,
+    )
+
+    # Model layers 4 and 9 map to local state layers 1 and 0, respectively.
+    state_pool = TpuMambaPool.__new__(TpuMambaPool)
+    state_pool.mamba_cache = TpuPerLayerState(
+        conv=[[torch.full((5, 2, 1, 128), v, device=device) for v in (0.0, 100.0)]],
+        temporal=[torch.empty((5, 1, 0, 128), device=device) for _ in range(2)],
+    )
+    pool.state = StateStorage(
+        sub_pool=pool.state_sub_pool,
+        pool=state_pool,
+        slots=None,
+        layer_map={4: 1, 9: 0},
+        short_conv_pool=SimpleNamespace(enabled=False),
+        ngram_pool=SimpleNamespace(enabled=False),
+    )
+    kv_pool = SimpleNamespace(start_layer=4, layer_transfer_counter=None)
+    kv_pool.layer_router = KVLayerRouter.from_layer_maps(kv_pool, ())
+    pool.state.bind_routes(kv_pool.layer_router)
+    backend.token_to_kv_pool = kv_pool
     backend.req_to_token_pool = pool
     backend._metadata = None
     backend._decode_query_start_loc = {}
@@ -113,7 +129,7 @@ class TestShortConvBackend(CustomTestCase):
         backend = _backend()
         full_backend = AttentionBackend()
         full_backend.req_to_token_pool = backend.req_to_token_pool
-        full_backend.token_to_kv_pool = None
+        full_backend.token_to_kv_pool = backend.token_to_kv_pool
         hybrid = ShortConvHybridAttnBackend(full_backend, backend, [0])
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
@@ -127,8 +143,14 @@ class TestShortConvBackend(CustomTestCase):
         full_backend.forward_metadata = object()
         current_full = full_backend.forward_metadata
         current = backend.traced_metadata()
+        # A direct pool lookup would bypass the router's layer-wise load-back wait.
+        waits = []
+        kv_pool = backend.token_to_kv_pool
+        kv_pool.layer_transfer_counter = SimpleNamespace(wait_until=waits.append)
+        kv_pool.layer_router.load_parts_layer_wise()
         other_layer = backend.conv_state_metadata(4, batch).layer_cache.conv[0]
         state = backend.conv_state_metadata(9, batch).layer_cache.conv[0]
+        self.assertEqual(waits, [0, 5])
         self.assertIsNot(state, other_layer)
         self.assertIs(
             state, backend.req_to_token_pool.mamba_pool.mamba2_layer_cache(0).conv[0]
@@ -176,7 +198,7 @@ def _check_tpu_metadata():
         extend_prefix_lens=torch.tensor([0, 7, 9, 0, 0], device="tpu"),
     )
     backend.init_forward_metadata(batch)
-    metadata = backend.traced_metadata()
+    metadata = backend.conv_state_metadata(9, batch)
     for actual, expected in (
         (metadata.cache_indices, [3, 2, 1, 0, 0]),
         (metadata.query_start_loc, [0, 128, 128, 193, 196, 196]),
@@ -191,7 +213,7 @@ def _check_tpu_metadata():
     batch.forward_mode = ForwardMode.DECODE
     batch.req_pool_indices = torch.tensor([1, 2, -1, 0], device="tpu")
     backend.init_forward_metadata_out_graph(batch)
-    metadata = backend.traced_metadata()
+    metadata = backend.conv_state_metadata(4, batch)
     torch.testing.assert_close(
         metadata.cache_indices.cpu(), torch.tensor([1, 3, 0, 0]), check_dtype=False
     )

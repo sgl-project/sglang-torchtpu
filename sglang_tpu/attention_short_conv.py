@@ -116,7 +116,7 @@ class TpuShortConvAttnBackend(MambaAttnBackendBase):
     def conv_state_metadata(
         self, layer_id: int, forward_batch: ForwardBatch
     ) -> ShortConvMetadata:
-        layer_cache = self.req_to_token_pool.mamba2_layer_cache(layer_id)
+        layer_cache = self.state_layer_cache(layer_id)
         return ShortConvMetadata(layer_cache, *self._metadata)
 
     def forward_decode(self, *args, **kwargs):
