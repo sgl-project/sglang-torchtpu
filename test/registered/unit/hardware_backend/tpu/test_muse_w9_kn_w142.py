@@ -93,12 +93,12 @@ def test_w142_muse_spark_routing_and_prewarm():
     for pps_sh in (4, 68, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_sh, is_shared_ful=True) == 1024
 
-    # TP=16 and non-{64,128} batches stay unfused
+    # TP=16 and non-{32,64,128} batches stay unfused (TP=8 B=32 promoted to 512 in w143)
     for b_v in (32, 64, 128, 256, 384, 512):
         for pps_v in (4, 18, 68, 544):
             for sh_v in (False, True):
                 assert _select_kn_fused_lm_head_tn(tp=16, n_tok=b_v, pps_ful=pps_v, is_shared_ful=sh_v) is None
-                if b_v not in (64, 128):
+                if b_v not in (32, 64, 128):
                     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_v, pps_ful=pps_v, is_shared_ful=sh_v) is None
 
     # Verify _prewarm_step_c_kn_lm_head_ops exports both tn=1024 and tn=512 (incl. l0_attn_first & free_params)

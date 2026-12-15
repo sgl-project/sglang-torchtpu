@@ -245,7 +245,8 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
     assert kw_512_bf["cfg"].unroll_m16_gmm2 is True
 
     kw_tp16_512, _ = _run_case(16, 512, 4, lhs_fp8=True, compile_aot=False)
-    assert kw_tp16_512["cfg"].unroll_m16_gmm2 is False
+    # w143 promoted TP=16 B=512 W4A8 all pps to unroll_m16_gmm2=True (-96.1us 17/17 at 1K).
+    assert kw_tp16_512["cfg"].unroll_m16_gmm2 is True
 
     # Pillar 4: TP=16 B=128 W4A8 non-shared 8 < pps < 60 (6K..16K) -> nc1024_small_m=False (-215KB IMEM),
     # keeping unroll_strips=False; 4K (pps=8), 32K (pps=64), 64K (pps=128), and shared stay nc1024_small_m=True!
