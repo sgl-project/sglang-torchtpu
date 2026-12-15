@@ -8187,7 +8187,9 @@ def pallas_ulysses_local_gate(
             elif 1280 < c_k <= 1376:
                 _gate_cpad_pre = 1536
             elif 1568 <= c_k <= 1632:
-                _gate_cpad_pre = 1920
+                _gate_cpad_pre = 1792 if (c_k == 1600 and n_dim == 8192) else 1920
+            elif c_k == 1728:
+                _gate_cpad_pre = 1792
             else:
                 _g_divs = _gate_divs + ((384,) if c_k < 3072 else ())
                 if any(_g_next % d == 0 for d in _g_divs):
@@ -8556,6 +8558,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 )
                 _cpad64 = _find_prime_pad(c_k - 64, _c64_divs)
                 _pad_amt = (_cpad64 - c_k) if _cpad64 is not None else 64
+            elif not is_fp8_q and _tp16_ok and _hw_ok and c_k in (1344, 1600):
+                _pad_amt = 192
             else:
                 _pad_amt = 64
             x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_pad_amt, x_fp8_shard, cos_own, sin_own, use_rope)
@@ -8989,18 +8993,26 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         and k_dim % 8 == 0
         and q_size % 128 == 0
         and vmem_limit_mb >= 62
-        and c_k >= 2176
         and (
-            (tp_deg == 8 and q_size > 512 and ((is_fp8_q and t_blk < 896) or (not is_fp8_q and t_blk < 512)))
-            or (tp_deg == 16 and h_kv_local == 1 and ((is_fp8_q and t_blk < 1024) or (not is_fp8_q and t_blk < 512)))
+            (not is_fp8_q and tp_deg == 16 and h_kv_local == 1 and c_k == 1664)
+            or (
+                c_k >= 2176
+                and (
+                    (tp_deg == 8 and q_size > 512 and ((is_fp8_q and t_blk < 896) or (not is_fp8_q and t_blk < 512)))
+                    or (tp_deg == 16 and h_kv_local == 1 and ((is_fp8_q and t_blk < 1024) or (not is_fp8_q and t_blk < 512)))
+                )
+            )
         )
     ):
-        _a2a_pad_divs = (
-            ((1536, 1408, 1280, 1152, 1024, 896) if is_fp8_q else (896, 640, 512))
-            if tp_deg == 8
-            else ((2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024) if is_fp8_q else (1024, 768, 512))
-        )
-        _a2a_cpad = _find_prime_pad(c_k, _a2a_pad_divs)
+        if not is_fp8_q and tp_deg == 16 and h_kv_local == 1 and c_k == 1664:
+            _a2a_cpad = 1792
+        else:
+            _a2a_pad_divs = (
+                ((1536, 1408, 1280, 1152, 1024, 896) if is_fp8_q else (896, 640, 512))
+                if tp_deg == 8
+                else ((2304, 2048, 1920, 1792, 1664, 1536, 1408, 1280, 1152, 1024) if is_fp8_q else (1024, 768, 512))
+            )
+            _a2a_cpad = _find_prime_pad(c_k, _a2a_pad_divs)
         if _a2a_cpad is not None:
             x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_a2a_cpad - c_k, x_fp8_shard, cos_own, sin_own, use_rope)
             q_p, kv_p, g_p = pallas_a1_ulysses_qkv_gate_async_a2a(
