@@ -296,7 +296,8 @@ def _check_draft_model_stub(cfg: DFlashMKConfig) -> DFlash2DraftModel:
         _buffers={"fp8_w8k": _meta_fp8((cfg.hidden, cfg.v_pad))},
         num_embeddings_per_partition=cfg.v_local,
     )
-    draft.get_attention_sliding_window_size = lambda: cfg.sliding_window
+    # Core reports the keys left of the query: the HF window minus one.
+    draft.get_attention_sliding_window_size = lambda: cfg.sliding_window - 1
     draft.config = SimpleNamespace(
         layer_types=["sliding_attention"] * cfg.n_layers,
         hidden_size=cfg.hidden,
@@ -794,6 +795,11 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             geom = check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=258)
             self.assertEqual(geom.aux_start, 3 * (cfg.hidden // cfg.tp))
             self.assertEqual(geom.aux_width, cfg.hidden // cfg.tp)
+            self.assertEqual(geom.window, cfg.sliding_window)
+            # An HF window one token wider than the kernel's is another model.
+            draft.get_attention_sliding_window_size = lambda: cfg.sliding_window
+            with self.assertRaisesRegex(NotImplementedError, "sliding-window"):
+                check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=4)
 
 
 if __name__ == "__main__":

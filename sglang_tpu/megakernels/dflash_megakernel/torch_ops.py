@@ -11,6 +11,7 @@ called inside a compiled step program. The fp8 projections are the draft's own
 from __future__ import annotations
 
 import functools
+import math
 
 import jax
 import msgspec
@@ -402,15 +403,18 @@ def check_draft_model(
         raise ValueError(
             "the draft megakernel needs the target embedding and lm_head attached"
         )
-    window = draft_model.get_attention_sliding_window_size()
+    # Core reports the keys left of the query, the checkpoint's window minus one;
+    # the kernel's window counts the query's own position, as the checkpoint's does.
+    window_left = draft_model.get_attention_sliding_window_size()
     if (
-        window != cfg.sliding_window
+        window_left is None
+        or window_left + 1 != cfg.sliding_window
         or any(t != "sliding_attention" for t in draft_model.config.layer_types)
         or draft_model.draft_config.is_mla
     ):
         raise NotImplementedError(
             f"the DFlash draft megakernel needs {cfg.sliding_window}-token "
-            f"sliding-window MHA layers, got window={window}, "
+            f"sliding-window MHA layers, got {window_left} keys left of the query, "
             f"layer_types={draft_model.config.layer_types}"
         )
     attn0 = draft_model.layers[0].self_attn
@@ -444,7 +448,9 @@ def check_draft_model(
     }
     for layer_idx, layer in enumerate(draft_model.layers):
         _check_layer(layer, layer_idx, cfg)
-    mismatched = {name: pair for name, pair in expected.items() if pair[0] != pair[1]}
+    mismatched = {
+        name: pair for name, pair in expected.items() if _differs(pair[0], pair[1])
+    }
     if mismatched:
         raise NotImplementedError(
             "the DFlash draft megakernel is built for Muse Spark DFlash2; "
@@ -473,6 +479,14 @@ def check_draft_model(
         aux_start=tp_rank * fc.input_size_per_partition,
         aux_width=fc.input_size_per_partition,
     )
+
+
+def _differs(model_value: object, kernel_value: object) -> bool:
+    """Whether a model value differs from the kernel's; floats compare to 1e-6 relative,
+    since a checkpoint may round a constant the kernel spells out."""
+    if isinstance(kernel_value, float) and isinstance(model_value, (int, float)):
+        return not math.isclose(model_value, kernel_value, rel_tol=1e-6)
+    return model_value != kernel_value
 
 
 def _fp8_weight(layer: torch.nn.Module, name: str) -> torch.Tensor:
