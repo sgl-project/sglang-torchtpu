@@ -637,6 +637,7 @@ def _swa_attention(
         pl.when(nch0 > 0)(lambda: start_chunk(kv_hbm, 0, fc0, 0))
 
     page_iota = jax.lax.broadcasted_iota(jnp.int32, (1, ps), 1)
+    v_page_iota = jax.lax.broadcasted_iota(jnp.int32, (ps, 1), 0)
     own_iota = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
     # Token offset t in 0..3 for each row (t * 8 + h) of the [32, 128] query tile.
     q_tok_off = jax.lax.broadcasted_iota(jnp.int32, (q_blk * hq, 1), 0) // hq
@@ -661,6 +662,7 @@ def _swa_attention(
         )
         # Earliest live key position per query row: k_pos >= ctx_len + q_tok_off - win + 1.
         row_win_min = ctx_len + q_tok_off - jnp.int32(win - 1)  # [32, 1]
+        v_win_min = ctx_len - jnp.int32(win - 1)
 
         init_carry = (
             jnp.full((q_blk * hq, 1), NEG, jnp.float32),
@@ -698,14 +700,20 @@ def _swa_attention(
                         (((1,), (1,)), ((), ())),
                         preferred_element_type=jnp.float32,
                     )
-                    k_pos = (ci * cp + pi) * ps + page_iota
+                    k_base = (ci * cp + pi) * ps
+                    k_pos = k_base + page_iota
                     live = (k_pos < ctx_len) & (k_pos >= row_win_min)
                     scores = jnp.where(live, scores, NEG)
                     m_new = jnp.maximum(m_cur, jnp.max(scores, axis=1, keepdims=True))
                     corr = jnp.exp2(m_cur - m_new)
-                    p = jnp.exp2(scores - m_new)
+                    p = jnp.where(live, jnp.exp2(scores - m_new), jnp.float32(0.0))
                     l_cur = l_cur * corr + jnp.sum(p, axis=1, keepdims=True)
                     v_pg = _unpack_fused_kv_v(kv_chunk_ref.at[s, pi], cfg=cfg)
+                    v_pos = k_base + v_page_iota
+                    v_live = (v_pos < ctx_len) & (v_pos >= v_win_min)
+                    v_pg = jnp.where(
+                        v_live, v_pg.astype(jnp.bfloat16), jnp.bfloat16(0.0)
+                    )
                     a_cur = a_cur * corr + jnp.dot(
                         p.astype(jnp.bfloat16), v_pg, preferred_element_type=jnp.float32
                     )

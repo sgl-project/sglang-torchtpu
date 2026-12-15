@@ -365,6 +365,141 @@ def test_non_causal_swa_unaligned_3chunk_and_no_oob_reads() -> None:
     np.testing.assert_array_equal(np.asarray(out[:4]), np.asarray(out_live_mut[:4]))
 
 
+def test_swa_online_softmax_rel_ctx_2306_page0_nan_poison() -> None:
+    """Fully-masked leading page 0 poisoned with NaN at rel_ctx_len=2306 must not poison output."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=500,
+        v_pad=512,
+        top_k=4,
+        page_size=256,
+        sliding_window=2048,
+        max_pages_per_req=10,
+        kv_dtype="fp8_e4m3",
+        n_req=1,
+        rows=8,
+        emb_is_partial=False,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(2306)
+    q = jnp.asarray(rng.standard_normal((8, 2, 128)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    kv_clean = jnp.zeros((10, 256, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+    kv_clean = kv_clean.at[:, :, 0, 0, :].set(
+        jnp.asarray(rng.standard_normal((10, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    kv_clean = kv_clean.at[:, :, 0, 1, :].set(
+        jnp.asarray(rng.standard_normal((10, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    kv_k_nan = kv_clean.at[0, :, 0, 0, :].set(jnp.asarray(jnp.nan, jnp.float8_e4m3fn))
+    kv_kv_nan = kv_k_nan.at[0, :, 0, 1, :].set(jnp.asarray(jnp.nan, jnp.float8_e4m3fn))
+
+    ctx_len = 2306
+    kv_lens = jnp.array([ctx_len + 4], dtype=jnp.int32)
+    page_indices = jnp.arange(10, dtype=jnp.int32)
+
+    ref_clean = _ref_swa_attention(q, k, v, kv_clean, kv_lens, page_indices, cfg=cfg)[:4]
+    ref_k_nan = _ref_swa_attention(q, k, v, kv_k_nan, kv_lens, page_indices, cfg=cfg)[:4]
+    np.testing.assert_array_equal(np.asarray(ref_clean), np.asarray(ref_k_nan))
+
+    def _run_kernel_online_softmax(kv_buf: jax.Array, *, mask_p_and_v: bool) -> jax.Array:
+        neg = jnp.float32(-1e30)
+        sm_scale_log2 = jnp.float32((cfg.head_dim**-0.5) * float(np.log2(np.e)))
+        q_scaled = (q[:4].reshape(8, 128).astype(jnp.float32) * sm_scale_log2).astype(
+            jnp.bfloat16
+        )
+        ps = cfg.page_size
+        cp = cfg.kv_chunk_pages
+        q_tok_off = jnp.repeat(jnp.arange(4, dtype=jnp.int32), 2)[:, None]
+        row_win_min = ctx_len + q_tok_off - jnp.int32(cfg.sliding_window - 1)
+        v_win_min = ctx_len - jnp.int32(cfg.sliding_window - 1)
+        page_iota = jnp.arange(ps, dtype=jnp.int32)[None, :]
+        v_page_iota = jnp.arange(ps, dtype=jnp.int32)[:, None]
+
+        m = jnp.full((8, 1), neg, jnp.float32)
+        lsum = jnp.zeros((8, 1), jnp.float32)
+        acc = jnp.zeros((8, 128), jnp.float32)
+        first_tok = max(ctx_len - cfg.sliding_window + 1, 0)
+        cpt = cp * ps
+        first_ch = first_tok // cpt
+        n_ch = (ctx_len - 1) // cpt - first_ch + 1
+        assert first_ch == 0 and n_ch == 3
+        for ci in range(first_ch, first_ch + n_ch):
+            for pi in range(cp):
+                pg_no = min(ci * cp + pi, cfg.max_pages_per_req - 1)
+                k_pg = kv_buf[pg_no, :, 0, 0, :]
+                v_pg = kv_buf[pg_no, :, 0, 1, :]
+                scores = jax.lax.dot_general(
+                    q_scaled,
+                    k_pg,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                k_base = (ci * cp + pi) * ps
+                k_pos = k_base + page_iota
+                live = (k_pos < ctx_len) & (k_pos >= row_win_min)
+                scores = jnp.where(live, scores, neg)
+                m_new = jnp.maximum(m, jnp.max(scores, axis=1, keepdims=True))
+                corr = jnp.exp2(m - m_new)
+                p = (
+                    jnp.where(live, jnp.exp2(scores - m_new), jnp.float32(0.0))
+                    if mask_p_and_v
+                    else jnp.exp2(scores - m_new)
+                )
+                lsum = lsum * corr + jnp.sum(p, axis=1, keepdims=True)
+                if mask_p_and_v:
+                    v_pos = k_base + v_page_iota
+                    v_live = (v_pos < ctx_len) & (v_pos >= v_win_min)
+                    v_pg = jnp.where(v_live, v_pg.astype(jnp.bfloat16), jnp.bfloat16(0.0))
+                acc = acc * corr + jnp.dot(
+                    p.astype(jnp.bfloat16), v_pg, preferred_element_type=jnp.float32
+                )
+                m = m_new
+
+        k_4 = k[:4, 0, :].astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+        v_4 = v[:4, 0, :].astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+        s_own = jax.lax.dot_general(
+            q_scaled, k_4, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
+        )
+        m_new = jnp.maximum(m, jnp.max(s_own, axis=1, keepdims=True))
+        corr = jnp.exp2(m - m_new)
+        p_own = jnp.exp2(s_own - m_new)
+        lsum = lsum * corr + jnp.sum(p_own, axis=1, keepdims=True)
+        acc = acc * corr + jnp.dot(
+            p_own.astype(jnp.bfloat16), v_4, preferred_element_type=jnp.float32
+        )
+        out = acc / jnp.maximum(lsum, jnp.float32(1e-30))
+        return out.reshape(4, 256).astype(jnp.bfloat16)
+
+    out_unfixed = _run_kernel_online_softmax(kv_kv_nan, mask_p_and_v=False)
+    assert np.all(np.isnan(np.asarray(out_unfixed, dtype=np.float32)))
+
+    out_fixed_clean = _run_kernel_online_softmax(kv_clean, mask_p_and_v=True)
+    out_fixed_nan = _run_kernel_online_softmax(kv_kv_nan, mask_p_and_v=True)
+    assert np.all(np.isfinite(np.asarray(out_fixed_nan, dtype=np.float32)))
+    np.testing.assert_array_equal(np.asarray(out_fixed_nan), np.asarray(out_fixed_clean))
+    np.testing.assert_allclose(
+        np.asarray(out_fixed_nan, dtype=np.float32),
+        np.asarray(ref_clean, dtype=np.float32),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
 def test_pack_smalls_and_ref_forward_smoke() -> None:
     """pack_dflash_weights preserves every smalls row and dflash_draft_block_ref produces valid top-k."""
     cfg = DFlashMKConfig(
