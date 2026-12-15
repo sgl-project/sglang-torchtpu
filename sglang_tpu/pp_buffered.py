@@ -785,8 +785,9 @@ class PPBufferedHandoff:
     def warmup_merge(self, row_buckets: Iterable[int]) -> None:
         """Compile, for every bucket a forward hands on, the programs a
         transfer runs around the forward: the outgoing sum and its wire copy
-        on a sending stage, and the copy back from the wire on a receiving
-        one. Otherwise each compiles at the first request of its bucket."""
+        on a sending stage, and the copy back from the wire and the zero
+        residual on a receiving one. Otherwise each compiles at the first
+        request of its bucket."""
         for rows in row_buckets:
             if rows > self.max_rows:
                 continue
@@ -809,6 +810,9 @@ class PPBufferedHandoff:
                         self._wire_shape(rows, width), dtype, self.device
                     )
                     programs.append(self._from_wire(wire, rows, width))
+                # The forward's zero residual (unpack), kept per bucket and
+                # counted in check_hbm.
+                programs.append(self._zero_residual(rows))
             self._transport.flush(programs)
 
     def _probe_pattern(

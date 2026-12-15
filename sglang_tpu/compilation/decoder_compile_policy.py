@@ -42,6 +42,8 @@ from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import (
     get_disagg,
     get_exec,
+    get_flags,
+    get_memory,
     get_parallel,
     get_schedule,
     max_prefill_buffer_tokens,
@@ -73,6 +75,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
     build_bucketers,
     forward_pad_shape,
     speculative_tokens_per_req,
+    warmup_batch_field_pads,
 )
 from sglang_tpu.compilation.frame_stack import (
     call_with_reserved_frame_stack,
@@ -529,6 +532,22 @@ class EagerLogitsCase(msgspec.Struct, frozen=True):
     mode: ForwardMode
     capture_hidden_mode: CaptureHiddenMode
     spec_info: SpecInput | None = None
+
+
+def _attention_backends(backend: Any) -> list[Any]:
+    """``backend`` and every backend a wrapper runs attention through
+    (``window_capacity_children``: a hybrid linear wrapper's full attention, a
+    prefill/decode wrapper's two phases), each of which owns its metadata
+    caches."""
+    out, seen, stack = [], set(), [backend]
+    while stack:
+        backend = stack.pop()
+        if id(backend) in seen:
+            continue
+        seen.add(id(backend))
+        out.append(backend)
+        stack.extend(reversed(backend.window_capacity_children()))
+    return out
 
 
 class DecoderTpuCompilePolicy(DecoderCompilePolicy):
@@ -1544,6 +1563,14 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         ):
             # Execute after queued model warmups, before the checker is armed.
             pending.append(PendingCall(self._warmup_host_padding))
+        if (
+            disagg_mode != "decode"
+            # A deferring eager mode fuses the pads into the batch's program.
+            and tpu_envs.SGLANG_TPU_EAGER_MODE.get().startswith("DEFER_NEVER")
+            and not self._host_pads_inputs(host_padded_prefill)
+        ):
+            pending.append(PendingCall(self._warmup_extend_field_pads))
+        pending.append(PendingCall(self._warmup_distributions))
         logger.info(
             "[decoder compile policy] queued precompile in %.1fs.",
             time.perf_counter() - overall,
@@ -1566,7 +1593,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         ):
             return
         buckets = sorted(set(self.b_bucketer.buckets) | {self._extend_compile_cap()})
-        backends = (runner.attn_backend,)
         max_live = min(runner.max_running_requests, max(buckets))
         runner.req_to_token_pool._tpu_relay_bucketer = self.b_bucketer
         from sglang_tpu.allocator_tpu import host_return_allocators
@@ -1574,10 +1600,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         for allocator in host_return_allocators(runner.token_to_kv_pool_allocator):
             allocator.defer_decode_upload = True
         warmup_sequence_lengths(runner.device, buckets)
-        for backend in {id(value): value for value in backends}.values():
-            warmup = getattr(backend, "warmup_distributions", None)
-            if warmup is not None:
-                warmup(max_live, runner.device)
         warmup_host_sampling(
             runner.sampler,
             buckets,
@@ -1596,6 +1618,65 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         return torch.zeros(
             (rows, self.model_runner.model_config.vocab_size), dtype=torch.float32
         ).to(self.model_runner.device)
+
+    def _host_pads_inputs(self, host_padded_prefill: bool) -> bool:
+        """Whether every extend batch keeps its per-request fields on the host,
+        so their device pads never run. Mirrors the ``metadata_device`` hook
+        (hooks/host_padding.py), which leaves pipeline parallelism, hisparse
+        and beam-search batches out; token placement does not move these fields."""
+        from sglang.srt.arg_groups.overrides import resolving_view
+
+        runner = self.model_runner
+        return (
+            host_padded_prefill
+            and get_flags().capture.enable_torch_compile
+            and ordinary_compiled_forward(runner.model_config)
+            and resolving_view(runner.server_args).dllm_algorithm is None
+            and runner.req_to_token_pool.req_to_token.device.type == "cpu"
+            and not get_memory().enable_hisparse
+            # Beam search admits requests only at page size 1.
+            and get_schedule().page_size > 1
+        )
+
+    def _warmup_distributions(self) -> None:
+        """The attention backend uploads one distribution per live row count
+        (per attention row under context parallelism), host padded or not,
+        on extend and decode alike. Upload every count a batch can reach now,
+        so a count first seen while serving does not upload then."""
+        assert self.b_bucketer is not None
+        runner = self.model_runner
+        counts = min(runner.max_running_requests, self.b_bucketer.max_val)
+        if self._cp_strategy is not None:
+            counts *= 2  # zigzag context parallelism splits a request into two rows
+        for backend in _attention_backends(runner.attn_backend):
+            warmup = getattr(backend, "warmup_distributions", None)
+            if warmup is not None:
+                # 0: an idle DP-attention rank has no live rows.
+                for live in range(counts + 1):
+                    warmup(live, runner.device)
+
+    def _warmup_extend_field_pads(self) -> None:
+        """Without host padding, an extend batch's per-request fields are
+        padded on the device, one eager program per live request count. Run
+        them for every count a batch can reach now."""
+        assert self.t_bucketer is not None and self.b_bucketer is not None
+        device = self.model_runner.device
+        max_live = self.model_runner.max_running_requests
+        extend_cap = self._extend_compile_cap()
+        # A batch of up to extend_cap requests pads to extend_cap; a mixed batch
+        # past it pads to the mixed cap (forward_pad_shape).
+        warmup_batch_field_pads(
+            device, extend_cap, range(1, min(extend_cap, max_live + 1))
+        )
+        if get_schedule().enable_mixed_chunk:
+            mixed_cap = _extend_batch_cap(
+                self.t_bucketer, self.b_bucketer, self.b_bucketer.max_val
+            )
+            warmup_batch_field_pads(
+                device,
+                mixed_cap,
+                range(extend_cap + 1, min(mixed_cap, max_live + 1)),
+            )
 
     def _assert_cp_family_compiled(self) -> None:
         """Raise if prefill context parallelism is on but warmup compiled no

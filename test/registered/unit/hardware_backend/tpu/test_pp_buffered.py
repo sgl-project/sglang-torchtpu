@@ -14,6 +14,7 @@ from sglang.test.test_utils import maybe_stub_sgl_kernel
 maybe_stub_sgl_kernel()
 
 import torch  # noqa: E402
+from parameterized import parameterized  # noqa: E402
 
 from sglang.srt.layers.aux_hidden_states import (  # noqa: E402
     AUX_HIDDEN_STATES_PROXY_KEY,
@@ -448,11 +449,12 @@ class TestWarmup(unittest.TestCase):
         back from the wire for each bucket up to its buffer (64 rows)."""
         shapes = self._programs(1, 3)
         # Send side: hidden [rows, 4] and aux [rows, 4]; 16 x 4 is not a whole
-        # number of 128-wide rows and travels as it is.
-        self.assertEqual(shapes.count((16, 4)), 4)
+        # number of 128-wide rows and travels as it is. The receive side adds
+        # one zero residual [rows, 4] per bucket.
+        self.assertEqual(shapes.count((16, 4)), 5)
         self.assertEqual(shapes.count((2, 128)), 2)
         # Receive side rebuilds [64, 4] from the wire for both tensors.
-        self.assertEqual(shapes.count((64, 4)), 2)
+        self.assertEqual(shapes.count((64, 4)), 3)
         self.assertNotIn((128, 4), shapes)
 
     def test_first_and_last_stages_warm_only_their_side(self):
@@ -462,6 +464,21 @@ class TestWarmup(unittest.TestCase):
         self.assertNotIn((64, 4), first)
         self.assertIn((64, 4), last)
         self.assertNotIn((2, 128), last)
+
+    @parameterized.expand([(0, set()), (1, {16, 64}), (2, {16, 64})])
+    def test_receiving_stages_warm_the_zero_residual_of_each_bucket(self, rank, kept):
+        """A receiving stage builds its zero residual (unpack) for every bucket
+        up to its buffer at warm-up, not at the bucket's first request; the
+        first stage receives nothing and keeps none."""
+        handoff = make_handoff(rank, 3, FakeNet(), num_aux=1)
+        flushed = []
+        handoff._transport.flush = flushed.extend
+        handoff.warmup_merge([16, 64, 128])
+        self.assertEqual(set(handoff._zero_residuals), kept)
+        for rows in kept:
+            zero = handoff._zero_residuals[rows]
+            self.assertEqual(tuple(zero.shape), (rows, HIDDEN))
+            self.assertTrue(any(x is zero for x in flushed))
 
 
 class TestHbmReserve(unittest.TestCase):

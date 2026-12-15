@@ -12,7 +12,7 @@ from __future__ import annotations
 import functools
 import inspect
 import time
-from typing import TYPE_CHECKING, Any, Callable, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, List, Optional
 
 import torch
 import torch.nn.functional as F
@@ -312,6 +312,28 @@ def _zero_pad_dim0(t: torch.Tensor, target_size: int) -> torch.Tensor:
         return t
     pad_rows = target_size - t.shape[0]
     return F.pad(t, (0,) * (2 * (t.ndim - 1)) + (0, pad_rows))
+
+
+# Dtypes of the per-request batch fields an unfused pad touches
+# (_NON_MAMBA_BS_FIELDS): int64 sequence lengths and request indices, int32
+# extend metadata.
+_BS_FIELD_PAD_DTYPES = (torch.int32, torch.int64)
+
+
+def warmup_batch_field_pads(
+    device: Any, target: int, live_counts: Iterable[int]
+) -> None:
+    """Run ``_zero_pad_dim0`` on a per-request field of each live request
+    count in ``live_counts`` up to the padded batch size ``target``. Under the
+    per-op eager mode each pad in ``_pad_batch_fields`` is its own program, so
+    a count first seen while serving would otherwise compile there. Each input
+    is uploaded on its own, as serving uploads its fields, rather than a view
+    of a larger buffer."""
+    for rows in sorted(set(live_counts)):
+        if not 0 < rows < target:
+            continue
+        for dtype in _BS_FIELD_PAD_DTYPES:
+            _zero_pad_dim0(torch.zeros(rows, dtype=dtype).to(device), target)
 
 
 def _dp_attn_select_bucket_shape(
