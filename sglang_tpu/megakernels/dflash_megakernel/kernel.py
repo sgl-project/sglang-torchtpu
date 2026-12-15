@@ -48,11 +48,10 @@ from sglang_tpu.megakernels.muse_megakernel.common.packing import (
     _unpack_bf16x2,
 )
 
-# Contraction chunk in u32 words (64 u32 = 256 fp8 elements per MXU step) and
-# output column sub-tile width (256 cols = 2x128 MXU tiles) so every matvec runs
-# all R rows (up to R=64) in ONE weight pass with <= 48 VREGs (zero VREG spills).
+# Contraction chunk in u32 words (64 u32 = 256 fp8 elements per MXU step).
+# Sub-tile width uses 512 cols when R <= 32 (single pass over both weights and LHS)
+# and 256 cols when R > 32 (single pass over weights while staying <= 64 VREGs).
 _FP8_DOT_CHUNK_WORDS = 64
-_DOT_TN_SUB = 256
 # Output column strip width for VALU conv/norm passes to stay <= 24 VREGs.
 _VALU_COL_STEP = 512
 # K3 head top-k all-gather payload width in u32 words (fits k <= 64).
@@ -545,25 +544,30 @@ def _qk_norm_and_neox_rope(
         )
 
 
-def _unpack_fused_kv_page(page_ref: Any, *, cfg: DFlashMKConfig) -> tuple[jax.Array, jax.Array]:
-    """Unpack one VMEM page [page_size, 1, kv_packing, 128] -> (K, V) [page_size, 128]."""
+def _unpack_fused_kv_k(page_ref: Any, *, cfg: DFlashMKConfig) -> jax.Array:
+    """Unpack K [page_size, 128] from one VMEM page [page_size, 1, kv_packing, 128]."""
     u = page_ref.bitcast(jnp.uint32).reshape(cfg.page_size, cfg.head_dim)[...]
     if cfg.kv_dtype == "fp8_e4m3":
         # TpuFusedMHATokenToKVPool kv_packing=4: byte 0 = K, byte 1 = V, bytes 2..3 = 0.
-        k8 = pltpu.bitcast(u.astype(jnp.uint16).astype(jnp.uint8), jnp.float8_e4m3fn)
-        v8 = pltpu.bitcast(
+        return pltpu.bitcast(u.astype(jnp.uint16).astype(jnp.uint8), jnp.float8_e4m3fn)
+    # kv_packing=2 (bfloat16): low 16 bits = K, high 16 bits = V.
+    return pltpu.bitcast(u.astype(jnp.uint16), jnp.bfloat16)
+
+
+def _unpack_fused_kv_v(page_ref: Any, *, cfg: DFlashMKConfig) -> jax.Array:
+    """Unpack V [page_size, 128] from one VMEM page [page_size, 1, kv_packing, 128]."""
+    u = page_ref.bitcast(jnp.uint32).reshape(cfg.page_size, cfg.head_dim)[...]
+    if cfg.kv_dtype == "fp8_e4m3":
+        return pltpu.bitcast(
             (u >> 8).astype(jnp.uint16).astype(jnp.uint8), jnp.float8_e4m3fn
         )
-        return k8, v8
-    # kv_packing=2 (bfloat16): low 16 bits = K, high 16 bits = V.
-    k16 = pltpu.bitcast(u.astype(jnp.uint16), jnp.bfloat16)
-    v16 = pltpu.bitcast((u >> 16).astype(jnp.uint16), jnp.bfloat16)
-    return k16, v16
+    return pltpu.bitcast((u >> 16).astype(jnp.uint16), jnp.bfloat16)
 
 
 def _swa_attention(
     *,
     kv_hbm: Any,
+    next_kv_hbm: Any = None,
     kv_lens_ref: Any,
     page_indices_ref: Any,
     q_ref: Any,
@@ -579,8 +583,9 @@ def _swa_attention(
 
     Each request's 4 block tokens x 8 Q heads form a single [32, 128] query
     matrix sharing 1 KV head. Cached SWA context pages stream through a
-    double-buffered 4-page (1024-token) KV ring; the request's own 4 block
-    K/V rows attend directly from VMEM (is_causal=False, zero HBM KV write).
+    double-buffered 4-page (1024-token) KV ring with cross-request and
+    cross-layer prefetching; the request's own 4 block K/V rows attend
+    directly from VMEM (is_causal=False, zero HBM KV write).
     """
     hd = cfg.head_dim
     hq = cfg.q_heads
@@ -599,25 +604,27 @@ def _swa_attention(
         n_ch = jnp.where(ctx_len > 0, (ctx_len - 1) // cpt - first_ch + 1, 0)
         return ctx_len, first_ch, n_ch
 
-    def start_chunk(j: Any, ci: Any, slot: int) -> None:
+    def start_chunk(hbm_ref: Any, j: Any, ci: Any, slot: Any) -> None:
         base_ent = j * max_pg
         for pi in range(cp):
             pg_no = jnp.minimum(ci * cp + pi, max_pg - 1)
             page_id = page_indices_ref[base_ent + pg_no]
             pltpu.make_async_copy(
-                kv_hbm.at[page_id],
+                hbm_ref.at[page_id],
                 kv_chunk_ref.at[slot, pi],
                 kv_sems_ref.at[slot, pi],
             ).start()
 
-    def wait_page(j: Any, ci: Any, slot: int, pi: int) -> None:
-        pg_no = jnp.minimum(ci * cp + pi, max_pg - 1)
-        page_id = page_indices_ref[j * max_pg + pg_no]
-        pltpu.make_async_copy(
-            kv_hbm.at[page_id],
-            kv_chunk_ref.at[slot, pi],
-            kv_sems_ref.at[slot, pi],
-        ).wait()
+    def wait_chunk(hbm_ref: Any, j: Any, ci: Any, slot: int) -> None:
+        base_ent = j * max_pg
+        for pi in range(cp):
+            pg_no = jnp.minimum(ci * cp + pi, max_pg - 1)
+            page_id = page_indices_ref[base_ent + pg_no]
+            pltpu.make_async_copy(
+                hbm_ref.at[page_id],
+                kv_chunk_ref.at[slot, pi],
+                kv_sems_ref.at[slot, pi],
+            ).wait()
 
     # Load 8-row-aligned slices of Q/K/V and pick each request's 4 rows in VREGs.
     def load_req_4(ref: Any, j: int, width: int) -> jax.Array:
@@ -625,18 +632,23 @@ def _swa_attention(
         blk = ref[pl.ds(blk_r0, 8), pl.ds(0, width)]
         return blk[0:4, :] if (j % 2 == 0) else blk[4:8, :]
 
-    # Prologue: start chunk 0 of request 0 if not already started before QK-norm/RoPE.
+    _, fc0, nch0 = req_chunk_bounds(0)
     if not prefetched_req0:
-        _, fc0, nch0 = req_chunk_bounds(0)
-        pl.when(nch0 > 0)(lambda: start_chunk(0, fc0, 0))
+        pl.when(nch0 > 0)(lambda: start_chunk(kv_hbm, 0, fc0, 0))
 
     page_iota = jax.lax.broadcasted_iota(jnp.int32, (1, ps), 1)
     own_iota = jax.lax.broadcasted_iota(jnp.int32, (1, 8), 1)
     # Token offset t in 0..3 for each row (t * 8 + h) of the [32, 128] query tile.
     q_tok_off = jax.lax.broadcasted_iota(jnp.int32, (q_blk * hq, 1), 0) // hq
 
+    base_slot = jnp.int32(0)
     for j in range(cfg.n_req):
         ctx_len, first_ch, n_ch = req_chunk_bounds(j)
+        if j + 1 < cfg.n_req:
+            _, fc_nxt, nch_nxt = req_chunk_bounds(j + 1)
+        else:
+            fc_nxt, nch_nxt = jnp.int32(0), jnp.int32(0)
+
         # Assemble [32, 128] query tile ordered as (t * hq + h) using 8-row-aligned load.
         q_4 = load_req_4(q_ref, j, cfg.q_dim)  # [4, 1024]
         q_parts = [
@@ -647,7 +659,8 @@ def _swa_attention(
         q_scaled = (jnp.concatenate(q_parts, axis=0) * sm_scale_log2).astype(
             jnp.bfloat16
         )
-        row_pos = ctx_len + q_tok_off  # [32, 1]
+        # Earliest live key position per query row: k_pos >= ctx_len + q_tok_off - win + 1.
+        row_win_min = ctx_len + q_tok_off - jnp.int32(win - 1)  # [32, 1]
 
         init_carry = (
             jnp.full((q_blk * hq, 1), NEG, jnp.float32),
@@ -658,20 +671,27 @@ def _swa_attention(
         def chunk_step(ci_rel, carry):
             m, lsum, acc = carry
             ci = first_ch + ci_rel
-            slot = ci_rel % 2
-            # Prefetch next chunk of this request while computing current chunk.
-            @pl.when(ci_rel + 1 < n_ch)
-            def _prefetch_next():
-                start_chunk(j, ci + 1, 1 - slot)
+            slot = (base_slot + ci_rel) % 2
+            other_slot = 1 - slot
 
-            # Wait each page right before consuming it so pages 1..3 overlap page 0 compute.
+            # Prefetch next chunk of this request, OR request j+1's first chunk when on
+            # the last chunk of request j so req j+1 hides under all 4 pages of compute.
+            @pl.when(ci_rel + 1 < n_ch)
+            def _prefetch_same():
+                start_chunk(kv_hbm, j, ci + 1, other_slot)
+
+            if j + 1 < cfg.n_req:
+
+                @pl.when((ci_rel + 1 == n_ch) & (nch_nxt > 0))
+                def _prefetch_next_req():
+                    start_chunk(kv_hbm, j + 1, fc_nxt, other_slot)
+
+            # Wait all 4 pages upfront, then unpack K before Q@K^T and V only after exp2.
             def consume_slot(s: int):
+                wait_chunk(kv_hbm, j, ci, s)
                 m_cur, l_cur, a_cur = m, lsum, acc
                 for pi in range(cp):
-                    wait_page(j, ci, s, pi)
-                    k_pg, v_pg = _unpack_fused_kv_page(
-                        kv_chunk_ref.at[s, pi], cfg=cfg
-                    )
+                    k_pg = _unpack_fused_kv_k(kv_chunk_ref.at[s, pi], cfg=cfg)
                     scores = jax.lax.dot_general(
                         q_scaled,
                         k_pg,
@@ -679,12 +699,13 @@ def _swa_attention(
                         preferred_element_type=jnp.float32,
                     )
                     k_pos = (ci * cp + pi) * ps + page_iota
-                    live = (k_pos < ctx_len) & (row_pos - k_pos < win)
+                    live = (k_pos < ctx_len) & (k_pos >= row_win_min)
                     scores = jnp.where(live, scores, NEG)
                     m_new = jnp.maximum(m_cur, jnp.max(scores, axis=1, keepdims=True))
                     corr = jnp.exp2(m_cur - m_new)
                     p = jnp.exp2(scores - m_new)
                     l_cur = l_cur * corr + jnp.sum(p, axis=1, keepdims=True)
+                    v_pg = _unpack_fused_kv_v(kv_chunk_ref.at[s, pi], cfg=cfg)
                     a_cur = a_cur * corr + jnp.dot(
                         p.astype(jnp.bfloat16), v_pg, preferred_element_type=jnp.float32
                     )
@@ -699,10 +720,17 @@ def _swa_attention(
 
         m, lsum, acc = jax.lax.fori_loop(0, n_ch, chunk_step, init_carry)
 
-        # Prefetch next request's first chunk while running this request's own-block attention.
         if j + 1 < cfg.n_req:
-            _, fc_nxt, nch_nxt = req_chunk_bounds(j + 1)
-            pl.when(nch_nxt > 0)(lambda: start_chunk(j + 1, fc_nxt, 0))
+            @pl.when((n_ch == 0) & (nch_nxt > 0))
+            def _prefetch_from_empty():
+                start_chunk(kv_hbm, j + 1, fc_nxt, base_slot)
+
+        base_slot = (base_slot + n_ch) % 2
+
+        # On the last request, all layer KV chunks are done; overlap next layer's req 0
+        # chunk 0 across own-block attention + o_proj + MLP + next aconv/qkv/qk_norm.
+        if j + 1 == cfg.n_req and next_kv_hbm is not None:
+            pl.when(nch0 > 0)(lambda: start_chunk(next_kv_hbm, 0, fc0, 0))
 
         # Own 4 block tokens (is_causal=False: all 4 queries attend to all 4 block keys).
         k_4 = load_req_4(k_ref, j, hd).astype(jnp.bfloat16)
@@ -775,6 +803,7 @@ def build_dflash_draft_kernel(
     tp = c.tp
     hl = c.hidden_local
     rt = c.effective_row_tile
+    dot_tn_sub = 512 if c.rows <= 32 else 256
 
     def kernel(
         kv_lens_ref,
@@ -979,7 +1008,7 @@ def build_dflash_draft_kernel(
                 sc = sm_ref[s_row : s_row + 1, pl.ds(tile.n0, tile.tn)]
                 dst_ref = S["conv_side0"] if tile.n0 < half_out else S["conv_side1"]
                 dst_c0 = tile.n0 if tile.n0 < half_out else (tile.n0 - half_out)
-                tn_sub = min(_DOT_TN_SUB, tile.tn)
+                tn_sub = min(dot_tn_sub, tile.tn)
                 for n_off in range(0, tile.tn, tn_sub):
                     dst_ref[:, pl.ds(dst_c0 + n_off, tn_sub)] = _dot_all_rows_sub(
                         S["lhs"],
@@ -1017,7 +1046,7 @@ def build_dflash_draft_kernel(
                     tile = tiles[t]
                     w_slot = ws.wait(layer, t)
                     sc = sm_ref[s_row : s_row + 1, pl.ds(tile.n0, tile.tn)]
-                    tn_sub = min(_DOT_TN_SUB, tile.tn)
+                    tn_sub = min(dot_tn_sub, tile.tn)
                     parts = [
                         _dot_all_rows_sub(
                             in_ref,
@@ -1060,7 +1089,7 @@ def build_dflash_draft_kernel(
                     w_slot = ws.wait(layer, t)
                     sc = sm_ref[s_row : s_row + 1, pl.ds(tile.n0, tile.tn)]
                     dst_base = tile.group_idx * (hl // 2)
-                    tn_sub = min(_DOT_TN_SUB, tile.tn)
+                    tn_sub = min(dot_tn_sub, tile.tn)
                     for n_off in range(0, tile.tn, tn_sub):
                         part = _dot_all_rows_sub(
                             in_ref,
@@ -1123,7 +1152,7 @@ def build_dflash_draft_kernel(
                 sc = sm_ref[s_row : s_row + 1, pl.ds(c0_phys, tile.tn)]
                 pb = ws.phys_block(tile)
                 x_c0 = pl.multiple_of(pb * (hl // 2), LANE)
-                tn_sub = min(_DOT_TN_SUB, tile.tn)
+                tn_sub = min(dot_tn_sub, tile.tn)
                 if tile.sub_idx == 0:
                     # Stage low-16 bf16 bits in xpack to carry 0 VREGs across ws.wait.
                     for n_off in range(0, tile.tn, tn_sub):
@@ -1193,6 +1222,24 @@ def build_dflash_draft_kernel(
         fn_cp = pltpu.make_async_copy(
             final_norm_hbm, S["final_norm"], S["misc_sems"].at[0]
         )
+        # Prefetch layer 0 request 0 chunk 0 across layer 0's aconv + qkv + qk_norm.
+        cpt0 = c.kv_chunk_pages * c.page_size
+        ctx0 = jnp.maximum(kv_lens_ref[0] - c.block_size, 0)
+        ft0 = jnp.maximum(ctx0 - c.sliding_window + 1, 0)
+        fc0 = ft0 // cpt0
+        nch0 = jnp.where(ctx0 > 0, (ctx0 - 1) // cpt0 - fc0 + 1, 0)
+
+        @pl.when(nch0 > 0)
+        def _prefetch_l0_req0_kv():
+            for pi in range(c.kv_chunk_pages):
+                pg_no = jnp.minimum(fc0 * c.kv_chunk_pages + pi, c.max_pages_per_req - 1)
+                page_id = page_indices_ref[pg_no]
+                pltpu.make_async_copy(
+                    kv_bufs[0].at[page_id],
+                    S["kv_chunk"].at[0, pi],
+                    S["kv_sems"].at[0, pi],
+                ).start()
+
         for layer in range(n_layers):
             slot = layer % 2
             is_last = layer == n_layers - 1
@@ -1223,7 +1270,7 @@ def build_dflash_draft_kernel(
                 w_slot = ws.wait(layer, t)
                 sc = sm_ref[qkv_s_row : qkv_s_row + 1, pl.ds(tile.n0, tile.tn)]
                 if tile.group_idx == 0:
-                    tn_sub = min(_DOT_TN_SUB, tile.tn)
+                    tn_sub = min(dot_tn_sub, tile.tn)
                     for n_off in range(0, tile.tn, tn_sub):
                         S["q_buf"][:, pl.ds(tile.n0 + n_off, tn_sub)] = (
                             _dot_all_rows_sub(
@@ -1250,24 +1297,8 @@ def build_dflash_draft_kernel(
                     S["v_buf"][...] = kv_part[:, c.kv_dim :]
                 ws.refill(layer, t)
 
-            # 2c. Prefetch request 0's first KV chunk under QK-RMSNorm + neox RoPE, then SWA.
-            cpt = c.kv_chunk_pages * c.page_size
-            ctx0 = jnp.maximum(kv_lens_ref[0] - c.block_size, 0)
-            ft0 = jnp.maximum(ctx0 - c.sliding_window + 1, 0)
-            fc0 = ft0 // cpt
-            nch0 = jnp.where(ctx0 > 0, (ctx0 - 1) // cpt - fc0 + 1, 0)
-
-            @pl.when(nch0 > 0)
-            def _prefetch_req0_kv():
-                for pi in range(c.kv_chunk_pages):
-                    pg_no = jnp.minimum(fc0 * c.kv_chunk_pages + pi, c.max_pages_per_req - 1)
-                    page_id = page_indices_ref[pg_no]
-                    pltpu.make_async_copy(
-                        kv_bufs[layer].at[page_id],
-                        S["kv_chunk"].at[0, pi],
-                        S["kv_sems"].at[0, pi],
-                    ).start()
-
+            # 2c. QK-RMSNorm + neox RoPE + non-causal SWA paged attention (req 0 chunk 0
+            # already prefetched from layer 0 entry or previous layer's SWA exit).
             _qk_norm_and_neox_rope(
                 S["q_buf"],
                 S["k_buf"],
@@ -1279,6 +1310,7 @@ def build_dflash_draft_kernel(
             )
             _swa_attention(
                 kv_hbm=kv_bufs[layer],
+                next_kv_hbm=kv_bufs[layer + 1] if layer + 1 < n_layers else None,
                 kv_lens_ref=kv_lens_ref,
                 page_indices_ref=page_indices_ref,
                 q_ref=S["q_buf"],
@@ -1326,7 +1358,7 @@ def build_dflash_draft_kernel(
                 tile = tiles[t]
                 w_slot = ws.wait(layer, t)
                 sc = sm_ref[gu_s_row : gu_s_row + 1, pl.ds(tile.n0, tile.tn)]
-                tn_sub = min(_DOT_TN_SUB, tile.tn)
+                tn_sub = min(dot_tn_sub, tile.tn)
                 if tile.sub_idx == 0:
                     # Stage f32 gate tile in gate_tmp to carry 0 VREGs across ws.wait.
                     for n_off in range(0, tile.tn, tn_sub):
