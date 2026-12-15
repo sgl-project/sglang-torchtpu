@@ -2655,88 +2655,144 @@ class TestPadBatchFieldsFusedEagerSubmit(CustomTestCase):
     padded here or already at the bucket: a forward that takes a field still
     deferred loads a program warm-up never ran."""
 
-    @staticmethod
-    def _make_batch(mode: ForwardMode, *, pad_t: int, pad_b: int) -> SimpleNamespace:
+    PAD_T, PAD_B = 8, 2
+    FUSED_MODES = (
+        ForwardMode.DECODE,
+        ForwardMode.IDLE,
+        ForwardMode.TARGET_VERIFY,
+        ForwardMode.DRAFT_EXTEND_V2,
+    )
+
+    @classmethod
+    def _make_batch(
+        cls, mode: ForwardMode, *, with_spec_info: bool = True
+    ) -> SimpleNamespace:
+        pad_t, pad_b = cls.PAD_T, cls.PAD_B
         return SimpleNamespace(
             forward_mode=mode,
             input_ids=torch.zeros((pad_t,), dtype=torch.int64),
             positions=torch.zeros((pad_t,), dtype=torch.int64),
             out_cache_loc=torch.zeros((pad_t,), dtype=torch.int64),
+            mrope_positions=torch.zeros((3, pad_t), dtype=torch.int64),
             seq_lens=torch.ones((pad_b,), dtype=torch.int64),
             req_pool_indices=torch.zeros((pad_b,), dtype=torch.int64),
-            spec_info=SimpleNamespace(
-                hidden_states=torch.zeros((pad_t, 4), dtype=torch.bfloat16)
+            spec_info=(
+                SimpleNamespace(
+                    hidden_states=torch.zeros((pad_t, 4), dtype=torch.bfloat16)
+                )
+                if with_spec_info
+                else None
             ),
             mm_inputs=None,
             batch_size=pad_b,
         )
 
-    def test_already_padded_batch_still_submits_its_fields(self):
+    @staticmethod
+    def _shorten(batch: SimpleNamespace) -> None:
+        """Leaves one token field and one batch field below the bucket."""
+        batch.input_ids = torch.zeros((4,), dtype=torch.int64)
+        batch.seq_lens = torch.ones((1,), dtype=torch.int64)
+
+    @staticmethod
+    def _fused_eager_ops(*, defers: bool = True, seen: list[bool] | None = None):
+        """A fused_eager_ops whose region defers only where the host does."""
         import contextlib
 
+        @contextlib.contextmanager
+        def fake(enabled: bool = True):
+            if seen is not None:
+                seen.append(enabled)
+            yield enabled and defers
+
+        return fake
+
+    def _pad(self, batch: SimpleNamespace, *, defers: bool = True):
+        """Runs _pad_batch_fields; returns the fuse flags and the submit calls."""
         from sglang_tpu.compilation import compiled_forward_shim as mod
 
-        @contextlib.contextmanager
-        def fake_fused_eager_ops(enabled: bool = True):
-            yield enabled
-
-        for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
-            with self.subTest(mode=mode.name):
-                batch = self._make_batch(mode, pad_t=8, pad_b=2)
-                fields = (
-                    batch.input_ids,
-                    batch.positions,
-                    batch.out_cache_loc,
-                    batch.seq_lens,
-                    batch.req_pool_indices,
-                    batch.spec_info.hidden_states,
-                )
-                submit_calls: list[tuple] = []
-                with (
-                    patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
-                    patch.object(mod, "submit", side_effect=submit_calls.append),
-                ):
-                    mod._pad_batch_fields(
-                        batch,
-                        pad_t=8,
-                        pad_b=2,
-                        real_b=1,
-                        is_draft_extend_v2=False,
-                    )
-                self.assertEqual(len(submit_calls), 1)
-                submitted = {id(value) for value in submit_calls[0]}
-                for field in fields:
-                    self.assertIn(id(field), submitted)
-                # Nothing was padded: the batch keeps the tensors it came with.
-                self.assertIs(batch.input_ids, fields[0])
-                self.assertIs(batch.seq_lens, fields[3])
-                self.assertEqual(batch.batch_size, 2)
-                self.assertEqual(len(batch.mm_inputs), 2)
-
-    def test_extend_batch_does_not_submit(self):
-        import contextlib
-
-        from sglang_tpu.compilation import compiled_forward_shim as mod
-
-        @contextlib.contextmanager
-        def fake_fused_eager_ops(enabled: bool = True):
-            yield enabled
-
-        batch = self._make_batch(ForwardMode.EXTEND, pad_t=8, pad_b=2)
+        fuse_args: list[bool] = []
+        submit_calls: list[tuple] = []
         with (
-            patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
-            patch.object(mod, "submit", side_effect=AssertionError("submit called")),
+            patch.object(
+                mod,
+                "fused_eager_ops",
+                self._fused_eager_ops(defers=defers, seen=fuse_args),
+            ),
+            patch.object(mod, "submit", side_effect=submit_calls.append),
         ):
             mod._pad_batch_fields(
-                batch, pad_t=8, pad_b=2, real_b=1, is_draft_extend_v2=False
+                batch,
+                pad_t=self.PAD_T,
+                pad_b=self.PAD_B,
+                real_b=1,
+                is_draft_extend_v2=batch.forward_mode.is_draft_extend_v2(),
             )
-        self.assertEqual(batch.batch_size, 2)
+        return fuse_args, submit_calls
+
+    def test_already_padded_batch_still_submits_its_fields(self):
+        for mode in self.FUSED_MODES:
+            for with_spec_info in (True, False):
+                with self.subTest(mode=mode.name, spec_info=with_spec_info):
+                    batch = self._make_batch(mode, with_spec_info=with_spec_info)
+                    fields = [
+                        batch.input_ids,
+                        batch.positions,
+                        batch.out_cache_loc,
+                        batch.mrope_positions,
+                        batch.seq_lens,
+                        batch.req_pool_indices,
+                    ]
+                    if with_spec_info:
+                        fields.append(batch.spec_info.hidden_states)
+
+                    fuse_args, submit_calls = self._pad(batch)
+
+                    self.assertEqual(fuse_args, [True])
+                    self.assertEqual(len(submit_calls), 1)
+                    submitted = {id(value) for value in submit_calls[0]}
+                    for field in fields:
+                        self.assertIn(id(field), submitted)
+                    # Nothing was padded: the batch keeps the tensors it came with.
+                    self.assertIs(batch.input_ids, fields[0])
+                    self.assertIs(batch.mrope_positions, fields[3])
+                    self.assertIs(batch.seq_lens, fields[4])
+                    self.assertEqual(batch.batch_size, self.PAD_B)
+                    self.assertEqual(len(batch.mm_inputs), self.PAD_B)
+
+    def test_region_that_does_not_defer_skips_submit(self):
+        # fused_eager_ops yields False while a graph is traced and on a server
+        # that already defers; nothing waits for a submit there.
+        for mode in self.FUSED_MODES:
+            for padded in (True, False):
+                with self.subTest(mode=mode.name, padded=padded):
+                    batch = self._make_batch(mode)
+                    if not padded:
+                        self._shorten(batch)
+
+                    fuse_args, submit_calls = self._pad(batch, defers=False)
+
+                    self.assertEqual(fuse_args, [True])
+                    self.assertEqual(submit_calls, [])
+                    self.assertEqual(batch.input_ids.shape[0], self.PAD_T)
+                    self.assertEqual(batch.seq_lens.shape[0], self.PAD_B)
+
+    def test_extend_and_mixed_batches_do_not_fuse_or_submit(self):
+        for mode in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            for padded in (True, False):
+                with self.subTest(mode=mode.name, padded=padded):
+                    batch = self._make_batch(mode)
+                    if not padded:
+                        self._shorten(batch)
+
+                    fuse_args, submit_calls = self._pad(batch)
+
+                    self.assertEqual(fuse_args, [False])
+                    self.assertEqual(submit_calls, [])
+                    self.assertEqual(batch.input_ids.shape[0], self.PAD_T)
+                    self.assertEqual(batch.seq_lens.shape[0], self.PAD_B)
+                    self.assertEqual(batch.batch_size, self.PAD_B)
 
     def test_unpadded_field_enters_fused_eager_and_submits(self):
-        import contextlib
-
-        from sglang_tpu.compilation import compiled_forward_shim as mod
-
         cases = (
             (
                 "token_input_ids",
@@ -2764,34 +2820,17 @@ class TestPadBatchFieldsFusedEagerSubmit(CustomTestCase):
         for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
             for name, mutate in cases:
                 with self.subTest(mode=mode.name, field=name):
-                    batch = self._make_batch(mode, pad_t=8, pad_b=2)
+                    batch = self._make_batch(mode)
                     mutate(batch)
-                    fuse_args: list[bool] = []
-                    submit_calls: list[tuple] = []
 
-                    @contextlib.contextmanager
-                    def fake_fused_eager_ops(enabled: bool = True):
-                        fuse_args.append(enabled)
-                        yield True
+                    fuse_args, submit_calls = self._pad(batch)
 
-                    with (
-                        patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
-                        patch.object(mod, "submit", side_effect=submit_calls.append),
-                    ):
-                        mod._pad_batch_fields(
-                            batch,
-                            pad_t=8,
-                            pad_b=2,
-                            real_b=1,
-                            is_draft_extend_v2=False,
-                        )
                     self.assertEqual(fuse_args, [True])
                     self.assertEqual(len(submit_calls), 1)
-                    self.assertEqual(batch.input_ids.shape[0], 8)
-                    self.assertEqual(batch.seq_lens.shape[0], 2)
-                    self.assertEqual(batch.spec_info.hidden_states.shape[0], 8)
-                    if name == "mrope_positions":
-                        self.assertEqual(batch.mrope_positions.shape, (3, 8))
+                    self.assertEqual(batch.input_ids.shape[0], self.PAD_T)
+                    self.assertEqual(batch.seq_lens.shape[0], self.PAD_B)
+                    self.assertEqual(batch.spec_info.hidden_states.shape[0], self.PAD_T)
+                    self.assertEqual(batch.mrope_positions.shape, (3, self.PAD_T))
 
 
 if __name__ == "__main__":
