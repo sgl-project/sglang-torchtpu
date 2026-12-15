@@ -638,6 +638,18 @@ def _sidecar(stage, rows, text, **overrides):
     }
 
 
+# Module bodies for the partition check: shardings that leave each partition
+# the whole array, and one that splits it.
+PLAIN_PARTITION_BODY = (
+    '%0 = stablehlo.add %a, %a {mhlo.sharding = "{replicated}"} : tensor<8xf32>\n'
+    '%1 = stablehlo.add %0, %0 {mhlo.sharding = "{maximal device=0}"} : tensor<8xf32>\n'
+    "%2 = stablehlo.add %1, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}"
+)
+SHARDED_BODY = (
+    '%0 = stablehlo.add %a, %a {mhlo.sharding = "{devices=[2,1]0,1}"} : tensor<8x8xf32>'
+)
+
+
 class TestCaptureToTable(unittest.TestCase):
     """Capture directory to table, with the deviceless compile stubbed: each
     module's text names the HLO snippet it compiles to."""
@@ -652,6 +664,7 @@ class TestCaptureToTable(unittest.TestCase):
         device_kind="TPU7x",
         flags=FLAGS,
         accept_torch_tpu=None,
+        body=lambda stage, rows: "",
     ):
         compiled = []
         self.interfaces = []
@@ -667,7 +680,7 @@ class TestCaptureToTable(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for stage in stages:
                 for rows, name in ((8192, "m8192"), (4096, "m4096")):
-                    text = f"module @{name} {{}}"
+                    text = f"module @{name} {{{body(stage, rows)}}}"
                     directory = Path(tmp, f"stage{stage}")
                     directory.mkdir(exist_ok=True)
                     (directory / f"rows{rows}-x.mlir").write_text(text)
@@ -863,12 +876,33 @@ class TestCaptureToTable(unittest.TestCase):
             out.getvalue().splitlines(), [f"# {override}", report["table"]]
         )
 
-    def test_a_forward_compiled_for_several_partitions_gives_a_report(self):
-        report, _ = self.derive(lambda stage, rows: {"num_partitions": 16})
+    def test_several_partitions_without_sharding_or_collectives_keep_the_table(self):
+        # As the PP16 capture: TP 1, replicated and one-device shardings only.
+        report, _ = self.derive(
+            lambda stage, rows: {"num_partitions": 16},
+            body=lambda stage, rows: PLAIN_PARTITION_BODY,
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+        self.assertEqual(report["notes"], [])
+
+    @parameterized.expand(
+        [
+            ("collective", {}, "stablehlo.all_reduce", "collective all_reduce"),
+            ("sharding", {}, SHARDED_BODY, "sharding {devices=[2,1]0,1}"),
+            ("tp", {"tp_size": 2}, "", "tp > 1"),
+        ]
+    )
+    def test_several_partitions_that_could_differ_give_a_report(
+        self, _, extra, body, words
+    ):
+        report, _ = self.derive(
+            lambda stage, rows: {"num_partitions": 16, **extra},
+            body=lambda stage, rows: body if stage == 1 else "",
+        )
         self.assertIsNone(report["table"])
-        (note,) = report["notes"]
+        note = report["notes"][-1]
         self.assertIn("16 partitions", note)
-        self.assertIn("WORLD_SIZE", note)
+        self.assertIn(words, note)
 
     def test_a_sidecar_without_a_field_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -907,6 +941,45 @@ class TestCaptureToTable(unittest.TestCase):
         self.assertIsNone(report["rows"]["8192"]["order"])
         self.assertIn("stream argument 138", report["rows"]["8192"]["reason"])
         self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
+
+
+class TestPartitionBlockers(unittest.TestCase):
+    def test_replicated_and_one_device_shardings_are_no_blockers(self):
+        self.assertEqual(derive.partition_blockers(PLAIN_PARTITION_BODY), ())
+        # A kernel named after a collective is not one.
+        self.assertEqual(
+            derive.partition_blockers("stablehlo.custom_call @all_gather_kernel(%a)"),
+            (),
+        )
+
+    @parameterized.expand(
+        [
+            ("split_sharding", SHARDED_BODY, "sharding {devices=[2,1]0,1}"),
+            (
+                "sdy_split",
+                '%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}',
+                "sharding <",
+            ),
+            (
+                "stablehlo_all_gather",
+                '%0 = "stablehlo.all_gather"(%a)',
+                "collective all_gather",
+            ),
+            (
+                "hlo_all_reduce_start",
+                "  %ars = f32[8] all-reduce-start(f32[8] %a), to_apply=%sum",
+                "collective all-reduce",
+            ),
+            (
+                "hlo_collective_permute_done",
+                "  %cpd = f32[8] collective-permute-done(f32[8] %cps)",
+                "collective collective-permute",
+            ),
+        ]
+    )
+    def test_splitting_shardings_and_collectives_are_blockers(self, _, text, words):
+        blockers = derive.partition_blockers(text)
+        self.assertTrue(any(words in blocker for blocker in blockers), blockers)
 
 
 class TestServingInterface(unittest.TestCase):

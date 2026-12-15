@@ -31,11 +31,21 @@ opt in (``pp_wire_tiles``); TP > 1 (modules compile for one chip, without the
 tensor-parallel partition); serving set TORCH_TPU_INTERNAL_XLA_OPTIONS, which
 the replay does not apply; the capture ran with the lockstep hand-off, which
 refuses a wire table; serving compiled each forward for more than one
-partition (torch_tpu compiles for WORLD_SIZE partitions; the replay compiles
-for one); the transfer width is one serving refuses
+partition and the replay cannot stand for it (see below); the transfer width
+is one serving refuses
 (``pp_wire.wire_width_refusal``); or the capture's chip kind differs from the
 ``--topology`` chips. A module that fails to compile leaves its row count off
 with the error.
+
+torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
+partitioning on, while the replay compiles for one chip. With TP 1, and no
+module carrying a sharding annotation other than replicated or maximal on one
+device nor a collective (all-reduce, all-gather, reduce-scatter, all-to-all,
+collective-permute or -broadcast, or their async halves), the partitioner has
+nothing to split or exchange: every partition runs the same per-device
+program, which the one-chip replay compiles. Otherwise the report is
+diagnostic only and names the count and the reason (TP > 1, sharding found,
+or collective found).
 
 Method:
 
@@ -961,6 +971,78 @@ class ModuleReading(NamedTuple):
     error: str | None
     # The custom calls the captured module makes.
     custom_calls: tuple[str, ...] = ()
+    # What would make its partitions differ (partition_blockers).
+    partition_blockers: tuple[str, ...] = ()
+
+
+# Sharding annotations that leave every partition the whole array.
+_PLAIN_SHARDING = re.compile(r"\{\s*(replicated|maximal\s+device\s*=\s*\d+)\s*\}")
+_MHLO_SHARDING = re.compile(r'mhlo\.sharding\s*=\s*"([^"]*)"')
+_SDY_SHARDING = re.compile(r"#sdy\.sharding(?:_per_value)?<")
+
+
+def _sdy_shardings(text: str) -> Iterable[str]:
+    """The body of each Shardy sharding attribute (nested <...> included)."""
+    for match in _SDY_SHARDING.finditer(text):
+        depth, index = 1, match.end()
+        while index < len(text) and depth:
+            depth += {"<": 1, ">": -1}.get(text[index], 0)
+            index += 1
+        yield text[match.end() : index - 1]
+
+
+def _sdy_replicated(body: str) -> bool:
+    """A Shardy sharding whose every dimension lists no mesh axis."""
+    dims = re.sub(r"replicated\s*=\s*\{[^}]*\}", "", body)
+    return all(not axes.strip() for axes in re.findall(r"\{([^}]*)\}", dims))
+
+
+# Collective ops, as StableHLO writes them and as HLO does (with async halves).
+_COLLECTIVE = re.compile(
+    r"\bstablehlo\.(all_reduce|all_gather|reduce_scatter|all_to_all"
+    r"|collective_permute|collective_broadcast)\b"
+    r"|\s(all-reduce|all-gather|reduce-scatter|all-to-all|collective-permute"
+    r"|collective-broadcast)(?:-start|-done)?\("
+)
+
+
+def partition_blockers(text: str) -> tuple[str, ...]:
+    """What in a captured module could make its SPMD partitions run different
+    programs: a sharding annotation other than replicated or maximal on one
+    device, or a collective op. Empty when there is none."""
+    found = []
+    for value in _MHLO_SHARDING.findall(text):
+        if not _PLAIN_SHARDING.fullmatch(value.strip()):
+            found.append(f"sharding {value}")
+    for value in _sdy_shardings(text):
+        if not _sdy_replicated(value):
+            found.append(f"sharding <{value}>")
+    for match in _COLLECTIVE.finditer(text):
+        found.append(f"collective {match.group(1) or match.group(2)}")
+    return tuple(dict.fromkeys(found))
+
+
+def partition_reason(run: Mapping, readings: Sequence[ModuleReading]) -> str | None:
+    """Why a capture compiled for several partitions gives a report only, or
+    None. torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
+    partitioning on; with TP 1, and no module carrying a sharding other than
+    replicated or maximal on one device nor a collective, the partitioner
+    leaves every partition the same per-device program, which the one-chip
+    replay compiles."""
+    count = run["num_partitions"]
+    if count == 1:
+        return None
+    prefix = f"diagnostic only: serving compiled each forward for {count} partitions (WORLD_SIZE)"
+    if run["tp_size"] > 1:
+        return f"{prefix} with tp > 1; the replay compiles for one"
+    for reading in readings:
+        if reading.partition_blockers:
+            return (
+                f"{prefix}, and {reading.module} has "
+                f"{', '.join(reading.partition_blockers[:3])}; the replay "
+                "compiles for one"
+            )
+    return None
 
 
 def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
@@ -1222,12 +1304,6 @@ def diagnostic_reasons(
     mismatch = torch_tpu_mismatch(run)
     if mismatch is not None and run["torch_tpu"] != accept_torch_tpu:
         reasons.append(f"diagnostic only: {mismatch}")
-    if run["num_partitions"] != 1:
-        reasons.append(
-            f"diagnostic only: serving compiled each forward for "
-            f"{run['num_partitions']} partitions (torch_tpu takes WORLD_SIZE); "
-            "the replay compiles for one"
-        )
     if run["handoff"] != "buffered":
         reasons.append(LOCKSTEP_HANDOFF)
     width_refusal = pp_wire.wire_width_refusal(run["width"])
@@ -1273,9 +1349,11 @@ def _read_captured(
     compile, does not compile as serving does, or does not parse reads as an
     error."""
     custom_calls: tuple[str, ...] = ()
+    blockers: tuple[str, ...] = ()
     try:
         text = module_path.read_text()
         custom_calls = tuple(sorted(set(_CUSTOM_CALL.findall(text))))
+        blockers = partition_blockers(text)
         # The compile cache is keyed by the sidecar's hash: check it is this
         # module's.
         actual = hashlib.sha256(text.encode()).hexdigest()
@@ -1302,7 +1380,9 @@ def _read_captured(
         hlo = compiled[key]
         if isinstance(hlo, Exception):
             raise hlo
-        return read_module(hlo, sidecar, name)._replace(custom_calls=custom_calls)
+        return read_module(hlo, sidecar, name)._replace(
+            custom_calls=custom_calls, partition_blockers=blockers
+        )
     except Exception as exc:  # reported per module, the count stays off
         return ModuleReading(
             sidecar["stage"],
@@ -1312,6 +1392,7 @@ def _read_captured(
             None,
             f"{type(exc).__name__}: {str(exc)[:500]}",
             custom_calls,
+            blockers,
         )
 
 
@@ -1374,6 +1455,9 @@ def derive(
                 "custom_calls": list(reading.custom_calls),
             }
         )
+    partitions = partition_reason(run, readings)
+    if partitions is not None:
+        notes.append(partitions)
     resolved = resolve(
         readings, pp_size=run["pp_size"], width=run["width"], dtype=run["dtype"]
     )
