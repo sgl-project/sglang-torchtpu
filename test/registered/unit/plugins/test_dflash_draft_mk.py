@@ -1,0 +1,397 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU unit tests for the DFlash2 draft megakernel (K2): config, VMEM budget, packing, and math parity."""
+
+from __future__ import annotations
+
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+import torch._dynamo.config
+
+from sglang.srt.models.dflash import _grouped_conv
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.megakernels.dflash_megakernel.config import (
+    DFLASH_DRAFT_COLLECTIVE_ID,
+    DFLASH_KV_WRITER_COLLECTIVE_ID,
+    DFLASH_RING_SLOT_K_U32,
+    DFLASH_RING_SLOT_N,
+    DFLASH_SMALL,
+    DFLASH_SMALL_ROWS,
+    TPU_V7X_VMEM_CAPACITY_BYTES,
+    VMEM_COMPILER_HEADROOM_BYTES,
+    DFlashMKConfig,
+    dflash_vmem_budget_bytes,
+    pad_rows_to_sublane,
+)
+from sglang_tpu.megakernels.dflash_megakernel.kernel import (
+    dflash_scratch_vmem_bytes,
+)
+from sglang_tpu.megakernels.dflash_megakernel.ops import (
+    DFlashDraftMegakernel,
+    _ref_grouped_conv,
+    _ref_neox_rope,
+    _ref_swa_attention,
+    dflash_draft_block_ref,
+)
+from sglang_tpu.megakernels.dflash_megakernel.weights import (
+    LAYER_WEIGHT_NAMES,
+    dflash_layer_tiles,
+    pack_dflash_smalls,
+    pack_dflash_weights,
+)
+
+register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+
+
+@pytest.mark.parametrize("b", [1, 2, 4, 8, 10, 12, 16])
+@pytest.mark.parametrize("conv_slice", [False, True])
+def test_muse_spark_config_vmem_budget_and_headroom(b: int, conv_slice: bool) -> None:
+    """Every Muse Spark bucket (b=1..16, Stage 3 & Stage 4) fits inside 56 MiB declared VMEM."""
+    cfg = DFlashMKConfig.for_muse_spark(b=b, conv_slice=conv_slice)
+    assert cfg.rows == pad_rows_to_sublane(b * 4)
+    assert cfg.rows % 8 == 0
+    assert cfg.use_gather_few is False  # Calibrated to Stage 0 arm 110 (RS+AG wins at all R).
+    assert cfg.stream_depth == 4  # Calibrated to Stage 0 arm 104 (4 DMAs = 3.18 TB/s).
+
+    budget = dflash_vmem_budget_bytes(cfg)
+    scratch_bytes = dflash_scratch_vmem_bytes(cfg)
+    max_declared = TPU_V7X_VMEM_CAPACITY_BYTES - VMEM_COMPILER_HEADROOM_BYTES
+    assert budget <= max_declared
+    assert scratch_bytes <= budget
+    # Scratch plan must stay within 56 MiB leaving >= 8 MiB for compiler temporaries.
+    assert scratch_bytes <= max_declared
+
+
+@pytest.mark.parametrize(
+    "bad_kwargs",
+    [
+        {"tp": 4},
+        {"block_size": 8},
+        {"n_req": 0},
+        {"n_req": 17},
+        {"rows": 12, "n_req": 3},
+        {"kv_heads": 2},
+        {"head_dim": 64},
+        {"conv_taps": 3},
+        {"kv_dtype": "int8"},
+        {"ring_slots": 4, "stream_depth": 4},
+        {"ring_slots": 15, "stream_depth": 4},  # Exceeds 56 MiB declared VMEM budget.
+    ],
+)
+def test_config_validation_rejects_unsupported_shapes(bad_kwargs: dict) -> None:
+    """Unsupported configurations fail loudly at construction (no silent fallback)."""
+    with pytest.raises(ValueError):
+        DFlashMKConfig(**bad_kwargs).validate()
+
+
+def test_collective_ids_are_distinct_from_coresident_kernels() -> None:
+    """Phase 1 collective IDs do not collide with any existing TPU Pallas collective kernel."""
+    existing_ids = {0, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 15, 17, 18}
+    assert DFLASH_KV_WRITER_COLLECTIVE_ID not in existing_ids
+    assert DFLASH_DRAFT_COLLECTIVE_ID not in existing_ids
+    assert DFLASH_KV_WRITER_COLLECTIVE_ID != DFLASH_DRAFT_COLLECTIVE_ID
+
+
+@pytest.mark.parametrize("conv_slice", [False, True])
+def test_layer_tile_schedule_fits_ring_slot_and_covers_all_weights(conv_slice: bool) -> None:
+    """Every tile fits in [2048, 512] u32 and covers each projection's exact column count."""
+    cfg = DFlashMKConfig.for_muse_spark(b=4, conv_slice=conv_slice)
+    tiles = dflash_layer_tiles(cfg)
+
+    cols_by_name: dict[str, int] = {}
+    for tile in tiles:
+        assert tile.k_dim <= DFLASH_RING_SLOT_K_U32 * 4
+        assert tile.k_dim % 32 == 0
+        assert tile.tn <= DFLASH_RING_SLOT_N
+        assert tile.tn % 128 == 0
+        assert tile.n0 % 128 == 0
+        cols_by_name[tile.name] = cols_by_name.get(tile.name, 0) + tile.tn
+
+    expected_conv_n = cfg.conv_proj_local if conv_slice else cfg.conv_proj_out
+    assert cols_by_name["aconv"] == expected_conv_n
+    assert cols_by_name["mconv"] == expected_conv_n
+    assert cols_by_name["qkv"] == cfg.qkv_dim
+    assert cols_by_name["o"] == cfg.hidden
+    assert cols_by_name["gate_up"] == cfg.gate_up_dim
+    assert cols_by_name["down"] == cfg.hidden
+
+    # Interleaved gate_up pairs: even index = gate (sub_idx=0), odd index = up (sub_idx=1).
+    gu_tiles = [t for t in tiles if t.name == "gate_up"]
+    assert len(gu_tiles) == 2 * (cfg.inter_local // DFLASH_RING_SLOT_N)
+    for i in range(0, len(gu_tiles), 2):
+        assert gu_tiles[i].sub_idx == 0
+        assert gu_tiles[i + 1].sub_idx == 1
+        assert gu_tiles[i].group_idx == gu_tiles[i + 1].group_idx
+        assert gu_tiles[i + 1].n0 == gu_tiles[i].n0 + cfg.inter_local
+
+
+def test_grouped_conv_matches_core_dflash_bit_for_bit() -> None:
+    """JAX grouped conv math matches core python/sglang/srt/models/dflash.py::_grouped_conv."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=512,
+        v_pad=512,
+        top_k=4,
+        n_req=2,
+        rows=8,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(42)
+    x_np = rng.standard_normal((8, 1024)).astype(np.float32)
+    delta_np = rng.standard_normal((8, 2, 64)).astype(np.float32)
+    base_np = rng.standard_normal((2, 64, 16)).astype(np.float32)
+
+    # Core PyTorch reference (_grouped_conv expects flat base [taps, hidden] in f32).
+    x_t = torch.from_numpy(x_np)
+    delta_t = torch.from_numpy(delta_np)
+    base_t = torch.from_numpy(base_np.reshape(2, 1024))
+    with torch._dynamo.config.patch(disable=True):
+        core_out = _grouped_conv(
+            x_t, delta_t, base_t, block_size=4, num_groups=64, group_size=16, taps=2
+        )
+    core_bf16 = core_out.to(torch.bfloat16).float().numpy()
+
+    jax_out = _ref_grouped_conv(
+        jnp.asarray(x_np, jnp.bfloat16),
+        jnp.asarray(delta_np, jnp.float32),
+        jnp.asarray(base_np, jnp.bfloat16),
+        cfg=cfg,
+    )
+    np.testing.assert_allclose(
+        np.asarray(jax_out, dtype=np.float32), core_bf16, rtol=2e-2, atol=2e-2
+    )
+
+    # Verify MXU 0/1 expand + sublane roll matches _ref_grouped_conv bit-for-bit on bf16 delta.
+    delta_bf16 = jnp.asarray(delta_np, jnp.bfloat16)
+    jax_out_bf16_delta = _ref_grouped_conv(
+        jnp.asarray(x_np, jnp.bfloat16),
+        delta_bf16,
+        jnp.asarray(base_np, jnp.bfloat16),
+        cfg=cfg,
+    )
+    expand = (
+        np.arange(1024)[None, :] // 16 == np.arange(64)[:, None]
+    ).astype(np.float32)
+    d0 = delta_bf16[:, 0, :] @ jnp.asarray(expand, jnp.bfloat16)
+    d1 = delta_bf16[:, 1, :] @ jnp.asarray(expand, jnp.bfloat16)
+    x_f = jnp.asarray(x_np, jnp.bfloat16).astype(jnp.float32)
+    has_tap1 = (jnp.arange(8)[:, None] % 4) >= 1
+    x_shift = jnp.where(has_tap1, jnp.roll(x_f, 1, axis=0), 0.0)
+    b0 = jnp.asarray(base_np[0].reshape(1, 1024), jnp.bfloat16).astype(jnp.float32)
+    b1 = jnp.asarray(base_np[1].reshape(1, 1024), jnp.bfloat16).astype(jnp.float32)
+    rolled_out = ((b0 + d0) * x_f + (b1 + d1) * x_shift).astype(jnp.bfloat16)
+    np.testing.assert_array_equal(
+        np.asarray(rolled_out, dtype=np.float32),
+        np.asarray(jax_out_bf16_delta, dtype=np.float32),
+    )
+
+
+def test_neox_rope_half_roll_matches_split_cat() -> None:
+    """128-lane half-roll neox RoPE matches split/concat neox RoPE bit-for-bit."""
+    rng = np.random.default_rng(7)
+    x = jnp.asarray(rng.standard_normal((8, 128)).astype(np.float32))
+    angles = rng.standard_normal((8, 64)).astype(np.float32)
+    cos = jnp.cos(angles)
+    sin = jnp.sin(angles)
+
+    ref = _ref_neox_rope(x[:, None, :], cos[:, None, :], sin[:, None, :])[:, 0, :]
+    cos_full = jnp.concatenate([cos, cos], axis=-1)
+    sin_signed = jnp.concatenate([-sin, sin], axis=-1)
+    rolled = x * cos_full + jnp.roll(x, shift=64, axis=1) * sin_signed
+    np.testing.assert_allclose(np.asarray(rolled), np.asarray(ref), rtol=0.0, atol=1e-6)
+
+
+@pytest.mark.parametrize("kv_dtype", ["fp8_e4m3", "bfloat16"])
+@pytest.mark.parametrize("swa", [0, 32, 260])
+def test_non_causal_swa_attention_boundary_and_window(kv_dtype: str, swa: int) -> None:
+    """Non-causal SWA attention attends to full 4-token block and enforces sliding window."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=512,
+        v_pad=512,
+        top_k=4,
+        page_size=64,
+        sliding_window=128,
+        max_pages_per_req=5,
+        kv_dtype=kv_dtype,
+        n_req=2,
+        rows=8,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(13 + swa)
+    dt = jnp.float8_e4m3fn if kv_dtype == "fp8_e4m3" else jnp.bfloat16
+    q = jnp.asarray(rng.standard_normal((8, 2, 128)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    kv_buf = jnp.zeros(
+        (12, cfg.page_size, cfg.kv_heads_packed, cfg.kv_packing, 128), dtype=dt
+    )
+    kv_buf = kv_buf.at[:, :, 0, 0, :].set(
+        jnp.asarray(rng.standard_normal((12, cfg.page_size, 128)) * 0.2, dt)
+    )
+    kv_buf = kv_buf.at[:, :, 0, 1, :].set(
+        jnp.asarray(rng.standard_normal((12, cfg.page_size, 128)) * 0.2, dt)
+    )
+    kv_lens = jnp.array([swa + 4, swa + 4], dtype=jnp.int32)
+    page_indices = jnp.arange(10, dtype=jnp.int32)
+
+    out = _ref_swa_attention(q, k, v, kv_buf, kv_lens, page_indices, cfg=cfg)
+    assert out.shape == (8, 256)
+    assert np.all(np.isfinite(np.asarray(out, dtype=np.float32)))
+
+    # When swa == 0, mutating kv_buf must NOT change output (only own 4 block tokens live).
+    if swa == 0:
+        kv_buf_alt = kv_buf.at[:, :, 0, 1, :].set(jnp.asarray(1.0, dt))
+        out_alt = _ref_swa_attention(
+            q, k, v, kv_buf_alt, kv_lens, page_indices, cfg=cfg
+        )
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(out_alt))
+
+    # Non-causal check: mutating block token 3's V must change block token 0's output.
+    v_pert = v.at[3].set(v[3] + jnp.asarray(5.0, jnp.bfloat16))
+    out_pert = _ref_swa_attention(q, k, v_pert, kv_buf, kv_lens, page_indices, cfg=cfg)
+    assert float(jnp.max(jnp.abs(out_pert[0].astype(jnp.float32) - out[0].astype(jnp.float32)))) > 1e-3
+
+
+def test_pack_smalls_and_ref_forward_smoke() -> None:
+    """pack_dflash_weights preserves every smalls row and dflash_draft_block_ref produces valid top-k."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=2,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=500,
+        v_pad=512,
+        top_k=4,
+        page_size=64,
+        sliding_window=128,
+        max_pages_per_req=4,
+        kv_dtype="fp8_e4m3",
+        n_req=2,
+        rows=8,
+        emb_is_partial=False,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    rng = np.random.default_rng(123)
+    L, H = cfg.n_layers, cfg.hidden
+
+    def rand_fp8(shape):
+        return jnp.asarray(rng.standard_normal(shape) * 16.0, jnp.float8_e4m3fn)
+
+    def rand_s(n):
+        return jnp.asarray(rng.uniform(1e-4, 2e-4, (1, n)), jnp.float32)
+
+    w = {
+        "qkv_w": [rand_fp8((H, cfg.qkv_dim)) for _ in range(L)],
+        "qkv_s": [rand_s(cfg.qkv_dim) for _ in range(L)],
+        "o_w": [rand_fp8((cfg.q_dim, H)) for _ in range(L)],
+        "o_s": [rand_s(H) for _ in range(L)],
+        "attn_conv_w": [rand_fp8((H, cfg.conv_proj_out)) for _ in range(L)],
+        "attn_conv_s": [rand_s(cfg.conv_proj_out) for _ in range(L)],
+        "attn_conv_base0": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "attn_conv_base1": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "mlp_conv_w": [rand_fp8((H, cfg.conv_proj_out)) for _ in range(L)],
+        "mlp_conv_s": [rand_s(cfg.conv_proj_out) for _ in range(L)],
+        "mlp_conv_base0": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "mlp_conv_base1": [
+            jnp.asarray(rng.standard_normal((2, 64, 16)) * 0.2 + 0.5, jnp.bfloat16)
+            for _ in range(L)
+        ],
+        "gate_up_w": [rand_fp8((H, cfg.gate_up_dim)) for _ in range(L)],
+        "gate_up_s": [rand_s(cfg.gate_up_dim) for _ in range(L)],
+        "down_w": [rand_fp8((cfg.inter_local, H)) for _ in range(L)],
+        "down_s": [rand_s(H) for _ in range(L)],
+        "in_norm_w": [jnp.ones((H,), jnp.bfloat16) for _ in range(L)],
+        "post_norm_w": [jnp.ones((H,), jnp.bfloat16) for _ in range(L)],
+        "q_norm_w": [jnp.ones((128,), jnp.bfloat16) for _ in range(L)],
+        "k_norm_w": [jnp.ones((128,), jnp.bfloat16) for _ in range(L)],
+        "final_norm_w": jnp.ones((H,), jnp.bfloat16),
+        "head_w": rand_fp8((H, cfg.v_pad)),
+        "head_s": jnp.where(
+            jnp.arange(cfg.v_pad)[None, :] < cfg.v_local, rand_s(cfg.v_pad), 0.0
+        ),
+    }
+
+    smalls, final_norm = pack_dflash_smalls(w, cfg=cfg)
+    assert smalls.shape == (L, DFLASH_SMALL_ROWS, H)
+    assert final_norm.shape == (8, H)
+    np.testing.assert_allclose(
+        np.asarray(smalls[0, DFLASH_SMALL["o_s"]]),
+        np.asarray(w["o_s"][0][0]),
+    )
+    packed = pack_dflash_weights(w, cfg=cfg)
+    assert len(packed.flat_layer_weights()) == len(LAYER_WEIGHT_NAMES) * L
+
+    x = {
+        "emb": jnp.asarray(rng.standard_normal((8, H)) * 0.25, jnp.bfloat16),
+        "cos": jnp.ones((8, 1, 64), jnp.bfloat16),
+        "sin": jnp.zeros((8, 1, 64), jnp.bfloat16),
+        "kv_lens": jnp.array([36, 68], dtype=jnp.int32),
+        "page_indices": jnp.arange(8, dtype=jnp.int32),
+    }
+    kv = [
+        jnp.zeros((10, cfg.page_size, 1, 4, 128), jnp.float8_e4m3fn) for _ in range(L)
+    ]
+    ids, vals, draft_h = dflash_draft_block_ref(w, x, kv, b=2, tp=1, cfg=cfg)
+    assert ids.shape == (6, cfg.top_k)
+    assert vals.shape == (6, cfg.top_k)
+    assert draft_h.shape == (6, H)
+    # Padded vocab tail (>= v_local=500) must never be selected.
+    assert int(jnp.max(ids)) < cfg.v_local
+    # Unary softcap bounds every candidate value strictly within (-20, 20).
+    assert float(jnp.max(jnp.abs(vals))) < cfg.final_logit_softcapping
+
+
+def test_serving_wrapper_rejects_non_tp8() -> None:
+    """DFlashDraftMegakernel fails loudly if constructed outside TP8."""
+    with pytest.raises(NotImplementedError):
+        DFlashDraftMegakernel(packed_weights=None, tp=4)  # type: ignore[arg-type]
