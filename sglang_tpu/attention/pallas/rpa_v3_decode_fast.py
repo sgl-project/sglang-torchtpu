@@ -56,6 +56,7 @@ _ENABLE_W132_H1_DFMAX = True
 _ENABLE_W133_D2M_CASTBF16 = True
 _ENABLE_W134_8QT_DFMAX = True
 _ENABLE_W135_PG1_DFMAX_64K = True
+_ENABLE_W136_B64_PG1_LC = True
 
 
 @dataclass(frozen=True)
@@ -6834,7 +6835,12 @@ def _run_rpad_vmem_core(
         _use_pg1_w118 = (
             bool(_ENABLE_RG_PG1_FAST_W118)
             and _use_pg1_repack
-            and ((not init_from_hoist) or (not kv_pack_bd4) or (max_num_tokens >= 128))
+            and (
+                (not init_from_hoist)
+                or (not kv_pack_bd4)
+                or (max_num_tokens >= 128)
+                or (bool(_ENABLE_W136_B64_PG1_LC) and (max_num_tokens == 64))
+            )
         )
         _use_pg1_always = (
             _use_pg1_repack
@@ -6888,9 +6894,21 @@ def _run_rpad_vmem_core(
                                     and (blk_pg >= 32)
                                     and (max_num_tokens >= 128)
                                 )
+                                or (
+                                    bool(_ENABLE_W136_B64_PG1_LC)
+                                    and (blk_pg >= 32)
+                                    and (max_num_tokens == 64)
+                                )
                             )
                         )
-                        or (kv_pack_dense2 and ((blk_pg <= 16) or (max_num_tokens >= 128)))
+                        or (
+                            kv_pack_dense2
+                            and (
+                                (blk_pg <= 16)
+                                or (max_num_tokens >= 128)
+                                or (bool(_ENABLE_W136_B64_PG1_LC) and (max_num_tokens == 64))
+                            )
+                        )
                     )
                 )
             )
