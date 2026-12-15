@@ -38,6 +38,7 @@ the plain [rows, width] hidden states and residual.
 import enum
 import functools
 import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -612,6 +613,28 @@ def spec_aux_settings(config: Any) -> dict[str, Any] | None:
     return settings
 
 
+def _distribution_version(name: str) -> str | None:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def layer_partition(num_layers: int, pp_size: int) -> dict[str, Any]:
+    """Every stage's [start, end) layers as get_pp_indices computes them for
+    ``num_layers``, and the SGLANG_PP_LAYER_PARTITION it reads (a model that
+    partitions another layer count still differs by it)."""
+    from sglang.srt.distributed.utils import get_pp_indices
+
+    try:
+        stages: Any = [
+            list(get_pp_indices(num_layers, rank, pp_size)) for rank in range(pp_size)
+        ]
+    except ValueError as exc:
+        stages = f"invalid: {exc}"
+    return {"env": os.environ.get("SGLANG_PP_LAYER_PARTITION"), "stages": stages}
+
+
 def handoff_mode() -> str:
     """The stage hand-off this process builds (pp_scheduler):
     "buffered" with SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF, else "lockstep",
@@ -709,6 +732,8 @@ class WireCapture:
             "xla_options": os.environ.get(XLA_OPTIONS_ENV_VAR, ""),
             "chip": chip,
             "handoff": handoff_mode(),
+            # The torch_tpu release whose compile options the tool replays.
+            "torch_tpu": _distribution_version("torch_tpu"),
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:

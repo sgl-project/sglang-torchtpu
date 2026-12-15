@@ -1615,6 +1615,7 @@ class TestWireTilesWiring(unittest.TestCase):
             buckets=(64,),
             aux_layer_ids=(1, 5),
             kernel_inputs="k0",
+            partition=None,
         ):
             policy = DecoderTpuCompilePolicy(
                 t_bucketer=Bucketer(name="Token", buckets=list(buckets)),
@@ -1630,6 +1631,7 @@ class TestWireTilesWiring(unittest.TestCase):
                         to_dict=lambda: {"_name_or_path": path, "num_layers": 8}
                     ),
                     hidden_size=WIDE,
+                    num_hidden_layers=8,
                 ),
                 dtype=torch.float32,
                 kv_cache_dtype=torch.bfloat16,
@@ -1662,6 +1664,12 @@ class TestWireTilesWiring(unittest.TestCase):
                     return_value=kernel_inputs,
                 ),
                 patch.object(pp_wire, "serving_chip_kind", return_value="TPU7x"),
+                patch.dict(
+                    os.environ,
+                    {}
+                    if partition is None
+                    else {"SGLANG_PP_LAYER_PARTITION": partition},
+                ),
             ):
                 return policy._pp_wire_capture().sidecar["config_digest"]
 
@@ -1673,6 +1681,8 @@ class TestWireTilesWiring(unittest.TestCase):
         self.assertNotEqual(digest(), digest(aux_layer_ids=(1, 5, 9)))
         # A TPU env knob the kernels read changes the compile-cache key.
         self.assertNotEqual(digest(), digest(kernel_inputs="k1"))
+        # Stage 0 of a 4,4 split and of a 5,3 split differ.
+        self.assertNotEqual(digest(partition="4,4"), digest(partition="5,3"))
 
     def test_serving_settings_read_what_resolution_decided(self):
         from sglang.srt.arg_groups.overrides import declare_resolution

@@ -42,9 +42,11 @@ Method:
    signature is lowered for that chip, and the captured module replaces its
    StableHLO before compiling (``compile_deviceless``). Serving's compile
    interface is replayed from the sidecar: donated arguments (the KV pool)
-   alias their outputs, and arguments serving binds in a non-default layout
-   compile in that layout; the compiled parameters are checked to carry it.
-   A row count whose stream arguments (received hidden state and residual)
+   alias their outputs, and every layout serving gives (an explicit row-major
+   one included; only ``[]`` is free) constrains its argument; the compiled
+   parameters are checked to carry it. torch_tpu's own compile options
+   (SERVING_COMPILER_OPTIONS, mirroring its SetTpuOptions) are passed too,
+   and the report lists them. A row count whose stream arguments (received hidden state and residual)
    serving binds in a non-default layout is left off. Modules with the same
    text and interface (the middle stages) compile once.
 2. Read the optimized HLO at the stage boundary, for the [rows, width]
@@ -108,7 +110,7 @@ import re
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 from sglang_tpu import pp_wire
 
@@ -242,7 +244,9 @@ def apply_serving_interface(
 ) -> str:
     """``text`` with serving's compile interface on ``@main``'s arguments: each
     donated one marked ``jax.buffer_donor`` (unless the module already aliases
-    it), each non-default layout as ``mhlo.layout_mode``."""
+    it), each layout serving gives as ``mhlo.layout_mode``. An explicit
+    row-major layout is a constraint too; only ``[]`` leaves the compiler
+    free."""
     donated = set(donated_inputs)
     start, end = _main_arguments(text)
     arguments = text[start:end]
@@ -263,14 +267,33 @@ def apply_serving_interface(
         ):
             added.append("jax.buffer_donor = true")
         layout = argument_layouts[index] if index < len(argument_layouts) else []
-        rank = len(match.group(2).split("x")) - 1
-        if not is_default_layout(layout, rank) and "mhlo.layout_mode" not in attributes:
+        if layout and "mhlo.layout_mode" not in attributes:
             added.append(f'mhlo.layout_mode = "{{{",".join(map(str, layout))}}}"')
         merged = ", ".join(part for part in (attributes, *added) if part)
         if merged:
             pieces.append(f" {{{merged}}}")
     pieces.append(arguments[position:])
     return text[:start] + "".join(pieces) + text[end:]
+
+
+# The compile options torch_tpu gives the forwards direct_compile compiles
+# (tpu_torch_compile.traverse_and_compile with fast_compile=False, i.e.
+# CompilationMode::kFastRuntime): the env option overrides SetTpuOptions sets in
+# torch_tpu/csrc/common/compilation.cc, as of the torch_tpu release serving
+# pins (0.2.1.dev20261028); MakeCompilerOptionOverrides adds none in that mode.
+# TORCH_TPU_INTERNAL_XLA_OPTIONS overrides are not replayed (the capture is then
+# diagnostic only).
+SERVING_COMPILER_OPTIONS: Mapping[str, str] = {
+    "xla_tpu_vmem_scavenging_mode": "SAFE_IFF_KERNEL_REQUIRED",
+}
+# Options torch_tpu turns into executable build options rather than passing on
+# (ApplyCompilerOptionOverrides); JAX's compiler_options cannot carry them.
+_BUILD_OPTION_KEYS = frozenset({"xla_optimization_level", "xla_memory_fitting_level"})
+
+
+def unreplayable_compiler_options(options: Mapping[str, str]) -> list[str]:
+    """The options the replay cannot pass through JAX."""
+    return sorted(key for key in options if key in _BUILD_OPTION_KEYS)
 
 
 def compile_deviceless(
@@ -282,7 +305,8 @@ def compile_deviceless(
 ) -> str:
     """The optimized HLO text of a StableHLO module compiled for one chip of
     ``topology`` (a ``jax.experimental.topologies`` name) with this process's
-    libtpu and serving's argument layouts and donation, without a device."""
+    libtpu, serving's argument layouts and donation, and torch_tpu's compile
+    options (SERVING_COMPILER_OPTIONS), without a device."""
     import jax
     import jax.numpy as jnp
     from jax._src.interpreters import mlir
@@ -316,9 +340,15 @@ def compile_deviceless(
         donated_inputs=donated_inputs,
     )
     with mlir.make_ir_context():
-        # The placeholder fixes the compile options; the module replaces its body.
+        # The placeholder fixes the signature; the module replaces its body.
         lowered._lowering._hlo = mlir.ir.Module.parse(module)
-        return lowered.compile().as_text()
+        return compile_lowered(lowered)
+
+
+def compile_lowered(lowered: Any) -> str:
+    """Compile a lowered module with torch_tpu's compile options
+    (SERVING_COMPILER_OPTIONS); the optimized HLO text."""
+    return lowered.compile(compiler_options=dict(SERVING_COMPILER_OPTIONS)).as_text()
 
 
 class Instruction(NamedTuple):
@@ -819,8 +849,8 @@ def read_receive(
 def _replay_error(
     module: HloModule, argument_layouts: Sequence[Sequence[int]]
 ) -> str | None:
-    """Why the compiled parameters do not carry serving's non-default layouts,
-    or None."""
+    """Why the compiled parameters do not carry every layout serving gives
+    (an explicit row-major one included), or None."""
     for index, layout in enumerate(argument_layouts):
         if not layout:
             continue
@@ -828,9 +858,6 @@ def _replay_error(
         if param is None:
             continue
         match = re.search(r"\]\{([^}]*)\}", param.shape)
-        rank = param.shape.split("]")[0].count(",") + 1
-        if is_default_layout(layout, rank):
-            continue
         want = ",".join(map(str, layout))
         if match is None or _order(match.group(1)) != want:
             return (
@@ -947,6 +974,7 @@ _RUN_FIELDS = (
     "chip",
     "xla_options",
     "handoff",
+    "torch_tpu",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
@@ -1061,6 +1089,12 @@ def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list
         reasons.append(TP_REPLAY_UNSUPPORTED)
     if run["xla_options"]:
         reasons.append(XLA_OPTIONS_NOT_REPLAYED)
+    unreplayable = unreplayable_compiler_options(SERVING_COMPILER_OPTIONS)
+    if unreplayable:
+        reasons.append(
+            f"diagnostic only: serving compile options {unreplayable} cannot be "
+            "replayed through JAX"
+        )
     if run["handoff"] != "buffered":
         reasons.append(LOCKSTEP_HANDOFF)
     width_refusal = pp_wire.wire_width_refusal(run["width"])
@@ -1181,6 +1215,7 @@ def derive(directory: Path, *, topology: str) -> dict:
         "table": None if notes else emit_table(orders, fingerprint),
         "notes": notes,
         "libtpu": {"path": library, "fingerprint": fingerprint},
+        "compiler_options": dict(SERVING_COMPILER_OPTIONS),
         "topology": topology,
         "run": run,
         "rows": {

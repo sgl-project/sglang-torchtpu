@@ -1090,6 +1090,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 "spec_aux": pp_wire.spec_aux_settings(
                     getattr(runner, "spec_aux_config", None)
                 ),
+                # Every stage's layers: stages of another partition can line up
+                # into a contiguous but foreign one.
+                "layer_partition": pp_wire.layer_partition(
+                    model_config.num_hidden_layers, parallel.pp_size
+                ),
                 "token_buckets": list(self.t_bucketer.buckets),
                 "batch_buckets": list(self.b_bucketer.buckets),
                 "kernel_inputs": tpu_kernel_inputs_digest(),

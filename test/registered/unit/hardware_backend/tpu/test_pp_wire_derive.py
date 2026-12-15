@@ -11,6 +11,7 @@ import os  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
+from types import SimpleNamespace  # noqa: E402
 from unittest.mock import patch  # noqa: E402
 
 from parameterized import parameterized  # noqa: E402
@@ -521,6 +522,7 @@ def _sidecar(stage, rows, text, **overrides):
         "xla_options": "",
         "chip": "TPU7x",
         "handoff": "buffered",
+        "torch_tpu": "0.2.1",
         "rows": rows,
         "dtype": "float32",
         "hidden_input": None if stage == 0 else 139,
@@ -664,6 +666,18 @@ class TestCaptureToTable(unittest.TestCase):
         self.assertEqual(report["notes"], [derive.LOCKSTEP_HANDOFF])
         self.assertEqual(report["rows"]["8192"]["order"], COL)
 
+    def test_the_report_lists_the_replayed_compile_options(self):
+        report, _ = self.derive()
+        self.assertEqual(
+            report["compiler_options"], dict(derive.SERVING_COMPILER_OPTIONS)
+        )
+        options = {**derive.SERVING_COMPILER_OPTIONS, "xla_optimization_level": "O1"}
+        with patch.object(derive, "SERVING_COMPILER_OPTIONS", options):
+            report, _ = self.derive()
+        self.assertIsNone(report["table"])
+        (note,) = report["notes"]
+        self.assertIn("xla_optimization_level", note)
+
     def test_a_missing_middle_stage_is_named(self):
         with self.assertRaisesRegex(ValueError, "stage 1 not captured"):
             self.derive(stages=(0, 2))
@@ -708,10 +722,14 @@ class TestServingInterface(unittest.TestCase):
             donated_inputs=[1, 2],
         )
         self.assertIn('%arg0: tensor<8x128xf32> {mhlo.layout_mode = "{0,1}"}', text)
-        # Already donated: unchanged; default layouts add nothing.
+        # Already donated: unchanged; [] leaves the layout free.
         self.assertIn("%arg1: tensor<64x128xi8> {jax.buffer_donor = true},", text)
-        self.assertIn("%arg2: tensor<64x128xi8> {jax.buffer_donor = true},", text)
-        self.assertIn("%arg3: tensor<128xf32>)", text)
+        # An explicit row-major layout is a constraint too.
+        self.assertIn(
+            '%arg2: tensor<64x128xi8> {jax.buffer_donor = true, mhlo.layout_mode = "{1,0}"}',
+            text,
+        )
+        self.assertIn('%arg3: tensor<128xf32> {mhlo.layout_mode = "{0}"})', text)
 
     def test_a_compiled_parameter_without_serving_layout_is_an_error(self):
         hlo = HLO_4096.replace(
@@ -722,6 +740,27 @@ class TestServingInterface(unittest.TestCase):
         layouts = [[]] * 7 + [[0, 1]]
         self.assertIn("parameter(7)", derive._replay_error(module, layouts))
         self.assertIsNone(derive._replay_error(module, layouts[:7] + [[1, 0]]))
+        # An explicit row-major layout is checked as well.
+        column = hlo.replace("bf16[64,128]{1,0:T(8,128)}", "bf16[64,128]{0,1:T(8,128)}")
+        self.assertIn(
+            "parameter(7)",
+            derive._replay_error(derive.parse_module(column), layouts[:7] + [[1, 0]]),
+        )
+
+    def test_torch_tpu_compile_options_reach_the_compile(self):
+        seen = []
+
+        class Lowered:
+            def compile(self, compiler_options=None):
+                seen.append(compiler_options)
+                return SimpleNamespace(as_text=lambda: "HloModule m")
+
+        self.assertEqual(derive.compile_lowered(Lowered()), "HloModule m")
+        self.assertEqual(seen, [dict(derive.SERVING_COMPILER_OPTIONS)])
+        self.assertEqual(
+            derive.SERVING_COMPILER_OPTIONS["xla_tpu_vmem_scavenging_mode"],
+            "SAFE_IFF_KERNEL_REQUIRED",
+        )
 
 
 class TestModuleImport(unittest.TestCase):

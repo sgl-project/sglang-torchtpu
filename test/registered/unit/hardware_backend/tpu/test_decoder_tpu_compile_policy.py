@@ -1005,6 +1005,7 @@ class TestInstallExtendCap(_PolicyTestCase):
             model_config=SimpleNamespace(
                 context_len=4096,
                 hidden_size=8192,
+                num_hidden_layers=8,
                 hf_config=SimpleNamespace(to_dict=lambda: {"num_layers": 8}),
             ),
             server_args=SimpleNamespace(
