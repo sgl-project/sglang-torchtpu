@@ -300,7 +300,7 @@ class TestProcessWeightsAfterLoading(CustomTestCase):
         sglang_w13 = torch.randn(4, 256, 32, dtype=torch.bfloat16)
         sglang_w2 = torch.randn(4, 32, 128, dtype=torch.bfloat16)
 
-        layer = SimpleNamespace()
+        layer = SimpleNamespace(moe_runner_config=SimpleNamespace(is_gated=True))
         layer.w13_weight = torch.nn.Parameter(sglang_w13.clone(), requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(sglang_w2.clone(), requires_grad=False)
 
@@ -337,7 +337,7 @@ class TestProcessWeightsAfterLoading(CustomTestCase):
         sglang_w13 = torch.randn(g, 2 * inter, hidden, dtype=torch.bfloat16)
         sglang_w2 = torch.randn(g, hidden, inter, dtype=torch.bfloat16)
 
-        layer = SimpleNamespace()
+        layer = SimpleNamespace(moe_runner_config=SimpleNamespace(is_gated=True))
         layer.w13_weight = torch.nn.Parameter(sglang_w13.clone(), requires_grad=False)
         layer.w2_weight = torch.nn.Parameter(sglang_w2.clone(), requires_grad=False)
 

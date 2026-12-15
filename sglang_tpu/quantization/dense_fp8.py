@@ -18,6 +18,7 @@ from sglang_tpu.fp8_linear import (
     compute_tpu_fp8_linear_scale_shape,
     prepare_tpu_fp8_linear_weights,
     prepare_tpu_online_fp8_linear_weights,
+    prepare_tpu_per_tensor_fp8_linear_weights,
 )
 
 logger = logging.getLogger(__name__)
@@ -97,7 +98,7 @@ class TpuDenseFp8LinearMethod(Fp8LinearMethod):
         elif not self.is_checkpoint_fp8_serialized:
             prepare_tpu_online_fp8_linear_weights(layer)
         else:
-            super().process_weights_after_loading(layer)
+            prepare_tpu_per_tensor_fp8_linear_weights(layer)
 
     def apply(self, layer, x, bias=None):
         if not self.use_mxfp8 and (
