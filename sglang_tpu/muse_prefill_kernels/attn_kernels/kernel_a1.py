@@ -7226,30 +7226,31 @@ def pallas_a1_ulysses_qkv_local(
         _allow_pad
         and k_dim <= 8192
         and vmem_limit_mb == 48
-        and c_k % 128 == 64
+        and (c_k % 128 == 64 or c_k % 64 == 32)
         and ((tp_deg == 16 and h_kv_local == 1) or (tp_deg == 8 and h_kv_local == 2))
     ):
         _qloc_cpad64 = None
         if c_k == 64 or (c_k == 192 and tp_deg == 16):
             _qloc_cpad64 = None
-        elif (c_k == 192 and tp_deg == 8) or (320 <= c_k <= 2048):
-            _qloc_cpad64 = 1280 if (tp_deg == 8 and c_k == 1088) else (c_k + 64)
-        elif c_k == 2112:
+        elif c_k == 96 or (c_k == 192 and tp_deg == 8) or (160 <= c_k <= 2048 and c_k != 192):
+            _c_next = ((c_k + 127) // 128) * 128
+            _qloc_cpad64 = 1280 if (tp_deg == 8 and c_k in (1056, 1088)) else _c_next
+        elif 2112 <= c_k <= 2176:
             _qloc_cpad64 = 2304
-        else:
-            _c64 = c_k + 64
+        elif c_k > 2048:
+            _c_next = ((c_k + 127) // 128) * 128
             _qloc_single_cap = (
                 3712
                 if (tp_deg == 16 and is_fp8_q)
                 else (2944 if (tp_deg == 8 and is_fp8_q) else 2048)
             )
-            if _c64 <= _qloc_single_cap or any(_c64 % d == 0 for d in _qloc_pad_divs):
-                _qloc_cpad64 = _c64
+            if _c_next <= _qloc_single_cap or any(_c_next % d == 0 for d in _qloc_pad_divs):
+                _qloc_cpad64 = _c_next
             else:
                 _qloc_cpad64 = (
-                    _find_prime_pad(_c64, _qloc_pad_divs)
-                    or _find_prime_pad(c_k - 64, _qloc_pad_divs)
-                    or _c64
+                    _find_prime_pad(_c_next, _qloc_pad_divs)
+                    or _find_prime_pad(_c_next - 128, _qloc_pad_divs)
+                    or _c_next
                 )
         if _qloc_cpad64 is not None:
             x_p_in, cs_p_in, sn_p_in = _pad_a1_inputs(_qloc_cpad64 - c_k, x_fp8_shard, cos_own, sin_own, use_rope)

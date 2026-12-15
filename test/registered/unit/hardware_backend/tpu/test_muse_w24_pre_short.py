@@ -10886,6 +10886,94 @@ class TestMuseW24PreShort(unittest.TestCase):
                 self.assertIn("pallas_a1_1way_all_off0_h2112_tm192_rpal", low_pk.as_text("stablehlo"))
                 self.assertGreater(low_pk.compile().memory_analysis().generated_code_size_in_bytes, 0)
 
+    def test_w65_a1_w38_qloc_pad32_aot(self):
+        """Verify w38 pallas_a1_ulysses_qkv_local %64==32 padding across bf16/fp8 q + TP=8/16 + guards."""
+        from unittest import mock
+
+        import jax
+        from jax.experimental import topologies
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sh16_rep = NamedSharding(mesh16, P())
+            tp16_cases = (
+                (jnp.bfloat16, 96, "_c128_"),
+                (jnp.bfloat16, 160, "_c256_"),
+                (jnp.bfloat16, 288, "_c384_"),
+                (jnp.bfloat16, 736, "_c768_"),
+                (jnp.bfloat16, 1056, "_c1152_"),
+                (jnp.bfloat16, 1504, "_c1536_"),
+                (jnp.bfloat16, 2144, "_c2304_"),
+                (jnp.bfloat16, 2400, "_c2560_"),
+                (jnp.bfloat16, 4896, "_c4992_"),
+                (jnp.float8_e4m3fn, 3744, "_c3840_"),
+                (jnp.float8_e4m3fn, 4128, "_c4224_"),
+                (jnp.bfloat16, 64, "_c64_"),
+                (jnp.bfloat16, 192, "_c192_"),
+                (jnp.float8_e4m3fn, 2176, "_c2176_"),
+            )
+            for qdt, c_k, exp_tag in tp16_cases:
+                with self.subTest(w38_tp16=(qdt, c_k)):
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda xo, w3, ws3, co, so, _dt=qdt: kernel_a1.pallas_a1_ulysses_qkv_local(
+                                xo, w3, ws3, co, so, h_q_local=8, h_kv_local=1, q_out_dtype=_dt, has_rope=True,
+                            ),
+                            mesh=mesh16, in_specs=(P(),) * 5, out_specs=(P(), P()), check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((c_k, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 8192, 640), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, 1, 640), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((c_k, 128), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((c_k, 128), jnp.float32, sharding=sh16_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_tag, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
+            topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+            sh8_rep = NamedSharding(mesh8, P())
+            tp8_cases = (
+                (jnp.bfloat16, 288, "_c384_"),
+                (jnp.bfloat16, 1056, "_c1280_"),
+                (jnp.bfloat16, 2144, "_c2304_"),
+                (jnp.float8_e4m3fn, 2976, "_c3072_"),
+                (jnp.float8_e4m3fn, 3360, "_c3456_"),
+                (jnp.bfloat16, 64, "_c64_"),
+            )
+            for qdt, c_k, exp_tag in tp8_cases:
+                with self.subTest(w38_tp8=(qdt, c_k)):
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda xo, w3, ws3, co, so, _dt=qdt: kernel_a1.pallas_a1_ulysses_qkv_local(
+                                xo, w3, ws3, co, so, h_q_local=16, h_kv_local=2, q_out_dtype=_dt, has_rope=True,
+                            ),
+                            mesh=mesh8, in_specs=(P(),) * 5, out_specs=(P(), P()), check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((c_k, 8192), jnp.float8_e4m3fn, sharding=sh8_rep),
+                        jax.ShapeDtypeStruct((8, 8192, 1280), jnp.float8_e4m3fn, sharding=sh8_rep),
+                        jax.ShapeDtypeStruct((8, 1, 1280), jnp.float32, sharding=sh8_rep),
+                        jax.ShapeDtypeStruct((c_k, 128), jnp.float32, sharding=sh8_rep),
+                        jax.ShapeDtypeStruct((c_k, 128), jnp.float32, sharding=sh8_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_tag, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
