@@ -6853,13 +6853,15 @@ def _select_kn_fused_lm_head_tn(
     n_tok: int,
     pps_ful: int,
     is_shared_ful: bool,
+    hoist_2s_en: bool = False,
 ) -> Optional[int]:
     """Return optimal ``lmh_tn`` (512 or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
 
     Strictly gated to silicon-verified 2-scope (``use_3scope=False``) winning regimes:
-    - TP=8 B=128: shared prefix (``tn=1024``) or non-shared ``pps > 24`` (``tn=512``,
-      beating unfused and ``tn=1024`` across 32K..256K W4A8 & BF16); non-shared ``pps <= 24``
-      uses 3-scope (w132, beating 2-scope fused ``lm_head`` at K=62);
+    - TP=8 B=128: shared prefix (``tn=512`` when ``hoist_2s_en=True``, ``tn=1024`` otherwise)
+      or non-shared ``pps > 24`` (``tn=512``, beating unfused and ``tn=1024`` across 32K..256K
+      W4A8 & BF16); non-shared ``pps <= 24`` uses 3-scope (w132, beating 2-scope fused ``lm_head``
+      at K=62);
     - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
       or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16);
     - TP=8 B=32: ``tn=512`` across all non-shared (``pps > 0``) & shared regimes (-173..-183.5KB IMEM).
@@ -6868,7 +6870,7 @@ def _select_kn_fused_lm_head_tn(
     """
     if tp == 8 and n_tok == 128:
         if is_shared_ful:
-            return 1024
+            return 512 if hoist_2s_en else 1024
         if pps_ful > 24:
             return 512
         return None
@@ -8041,11 +8043,57 @@ class MuseSparkTextModel(nn.Module):
                 1, int(ctxs[0]["kv_lens"].shape[0])
             )
             is_sh_ful_kn = int(ref_ful["distribution"].shape[0]) > 3
+            hoist_2s_kn = False
+            if tp == 8 and n_tok == 128 and is_sh_ful_kn:
+                from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+                    default_sparse_decode_config,
+                )
+
+                kv_pack_dense2_kn = bool(ctxs[0]["dense2"]) and (
+                    not bool(ctxs[0]["bd4"])
+                )
+                sh_grp_swa_kn = (
+                    get_shared_group_size(ref_swa["rpa_mode_str"])
+                    if int(ref_swa["distribution"].shape[0]) > 3
+                    else 0
+                )
+                sh_grp_ful_kn = get_shared_group_size(ref_ful["rpa_mode_str"])
+                ful_toks_kn = set(
+                    ref_ful["rpa_mode_str"]
+                    .strip()
+                    .lower()
+                    .replace(",", "_")
+                    .replace("-", "_")
+                    .split("_")
+                )
+                sh_fp8_ful_kn = "shfp8" in ful_toks_kn
+                w1_st_kn = kn_state.get("w1_stack")
+                s1_st_kn = kn_state.get("s1_stack")
+                sb_kn = (
+                    (int(w1_st_kn.shape[2]) // max(1, int(s1_st_kn.shape[2])))
+                    if (w1_st_kn is not None and s1_st_kn is not None)
+                    else 512
+                )
+                lhs_fp8_kn = bool(
+                    getattr(
+                        default_sparse_decode_config(n_tok, tp, sb_kn),
+                        "lhs_fp8",
+                        False,
+                    )
+                )
+                hoist_2s_kn = bool(
+                    kv_pack_dense2_kn
+                    and sh_grp_swa_kn == 0
+                    and pps_ful_kn > 5
+                    and sh_grp_ful_kn in (64, 128)
+                    and (lhs_fp8_kn or (sh_grp_ful_kn == 64 and sh_fp8_ful_kn))
+                )
             lmh_tn = _select_kn_fused_lm_head_tn(
                 tp=tp,
                 n_tok=n_tok,
                 pps_ful=pps_ful_kn,
                 is_shared_ful=is_sh_ful_kn,
+                hoist_2s_en=hoist_2s_kn,
             )
             if lmh_tn is not None:
                 lmh_cfg = (
