@@ -1,3 +1,4 @@
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -8,6 +9,7 @@ import numpy as np
 from sglang.srt.disaggregation.base.conn import KVPoll, KVTransferMetric
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.disaggregation.tpu.base import KVTransferError as TpuKVTransferError
 from sglang_tpu.disaggregation.tpu.conn import TpuKVSender
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
@@ -89,6 +91,24 @@ class TestTpuTransferMetrics(CustomTestCase):
         self.assertEqual(sender.poll(), KVPoll.Success)
         self.assertEqual(sender.get_transfer_metric().transfer_latency_s, 2.0)
         self.assertEqual(_perf_counter.call_count, 2)
+
+
+class TestTpuSenderPeekedFailure(CustomTestCase):
+    def test_peek_builds_the_failure_exception_without_concluding(self):
+        sender = _make_sender([])
+        sender.kv_mgr.failure_lock = threading.Lock()
+        for records, reason in (
+            ({}, "Failed due to an unknown reason"),
+            ({7: "decode went away"}, "decode went away"),
+        ):
+            with self.subTest(records=records):
+                sender.kv_mgr.failure_records = dict(records)
+                peeked = sender.peek_failure_exception()
+                # The TPU transport's own error type, as failure_exception raises.
+                self.assertIsInstance(peeked, TpuKVTransferError)
+                self.assertEqual(peeked.failure_reason, reason)
+                self.assertEqual(sender.kv_mgr.failure_records, records)
+                self.assertIsNone(sender.conclude_state)
 
 
 if __name__ == "__main__":

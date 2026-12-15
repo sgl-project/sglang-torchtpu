@@ -38,7 +38,7 @@ from sglang.srt.disaggregation.checksum import (
     page_indices_for_request,
     state_indices_for_request,
 )
-from sglang.srt.disaggregation.common.conn import CommonKVManager
+from sglang.srt.disaggregation.common.conn import CommonKVManager, KVTransferError
 from sglang.srt.disaggregation.common.staging_buffer import (
     compute_grid_segments,
     staging_grid_tokens,
@@ -1423,7 +1423,7 @@ class SchedulerDisaggregationPrefillMixin:
 
         # Check .poll() for the reqs in disagg_prefill_transfer_queue. If Success, respond to the client and remove it from the queue
         for req, poll in zip(transfer_queue, polls):
-            hold_pages = False
+            hold_pages = failed_elsewhere = False
             if rids_to_check is not None:
                 if req.rid not in rids_to_check:
                     continue
@@ -1456,6 +1456,7 @@ class SchedulerDisaggregationPrefillMixin:
                     # Decided alike on every stage: an aborted sender may still be
                     # read, so every stage holds the pages until all have drained.
                     hold_pages = self._defer_aborted_page_release(req.disagg_kv_sender)
+                    failed_elsewhere = poll != KVPoll.Failed
                 poll = KVPoll.Failed if failed else KVPoll.Success
 
             if req.pending_bootstrap:
@@ -1496,7 +1497,9 @@ class SchedulerDisaggregationPrefillMixin:
                 done_reqs.append(req)
                 req.time_stats.set_prefill_kv_transfer_finish_time()
             elif poll == KVPoll.Failed:
-                self.handle_inflight_transfer_failure(req, hold_pages=hold_pages)
+                self.handle_inflight_transfer_failure(
+                    req, hold_pages=hold_pages, failed_elsewhere=failed_elsewhere
+                )
                 done_reqs.append(req)
             else:
                 raise RuntimeError(
@@ -1541,24 +1544,36 @@ class SchedulerDisaggregationPrefillMixin:
         return done_reqs
 
     def handle_inflight_transfer_failure(
-        self: Scheduler, req: Req, *, hold_pages: bool = False
+        self: Scheduler,
+        req: Req,
+        *,
+        hold_pages: bool = False,
+        failed_elsewhere: bool = False,
     ) -> Optional[Exception]:
         """Conclude an inflight request whose KV transfer failed. With
-        ``hold_pages`` its KV pages and sender stay held until the sender drains."""
+        ``hold_pages`` its KV pages and sender stay held until the sender drains;
+        ``failed_elsewhere`` means another pipeline stage's transfer failed it."""
         error_message = (
             f"Prefill transfer failed for request rank={get_parallel().tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
         )
         exc: Optional[Exception] = None
-        if hold_pages:
-            # failure_exception may clear the sender, which a held one keeps
-            # until it drains.
-            exc = req.disagg_kv_sender.peek_failure_exception()
-        else:
+        if not hold_pages:
             try:
                 req.disagg_kv_sender.failure_exception()
             except Exception as e:
                 exc = e
+        if failed_elsewhere:
+            # This stage's sender records at most the abort that followed.
+            exc = KVTransferError(
+                req.bootstrap_room,
+                "Failed on another pipeline stage",
+                is_from_another_rank=True,
+            )
+        elif hold_pages:
+            # failure_exception may clear the sender, which a held one keeps
+            # until it drains.
+            exc = req.disagg_kv_sender.peek_failure_exception()
         if exc is not None:
             error_message += f" with exception {exc}"
         # Mute error message for propagated exceptions to avoid duplicate logging

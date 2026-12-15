@@ -318,36 +318,52 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             )
             self.assertEqual(stage._deferred_chunked_sender_aborts, [reqs[0]])
 
+    def _conclude_failure(self, sender, local_poll):
+        """Conclude a failure consensus; return the request and its failure logs."""
+        req = _req(sender=sender)
+        stage = _Stage([req], retirer=_retirer())
+        with (
+            patch.object(request_retirer, "release_kv_cache"),
+            self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs,
+        ):
+            stage.conclude(local_poll=local_poll, rids_to_check={"r0": True})
+        failures = [r for r in logs.records if "transfer failed" in r.getMessage()]
+        abort_info = req.time_stats.trace_ctx.abort.call_args.kwargs["abort_info"]
+        self.assertEqual(abort_info["reason"], req.finished_reason.message)
+        return req, failures
+
     def test_held_failure_reports_the_backend_reason(self):
         """The hold must not clear the sender, but the client, the trace and the
-        log still get the backend's failure reason; a failure another rank
-        propagated stays muted to debug."""
+        log still get the backend's failure reason when this stage's transfer
+        failed; a failure another rank propagated stays muted to debug."""
         for reason, level in (
             ("decode went away", logging.WARNING),
             (None, logging.DEBUG),
         ):
             with self.subTest(reason=reason):
                 sender = _drain_gated_sender(reason=reason)
-                req = _req(sender=sender)
-                stage = _Stage([req], retirer=_retirer())
-                with (
-                    patch.object(request_retirer, "release_kv_cache"),
-                    self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs,
-                ):
-                    stage.conclude(
-                        local_poll=KVPoll.Transferring, rids_to_check={"r0": True}
-                    )
+                req, failures = self._conclude_failure(sender, KVPoll.Failed)
                 sender.clear.assert_not_called()
                 expected = str(sender.peek_failure_exception.return_value)
                 self.assertIn(expected, req.finished_reason.message)
-                abort_info = req.time_stats.trace_ctx.abort.call_args.kwargs[
-                    "abort_info"
-                ]
-                self.assertIn(expected, abort_info["reason"])
-                failures = [
-                    r for r in logs.records if "transfer failed" in r.getMessage()
-                ]
                 self.assertEqual([r.levelno for r in failures], [level])
+
+    def test_failure_from_another_stage_is_not_blamed_on_this_stage(self):
+        """A healthy stage's sender records at most the abort that follows another
+        stage's failure; reporting that as the cause, at warning on every such
+        stage, would misattribute it."""
+        held = _drain_gated_sender(reason="Aborted by AbortReq.")
+        plain = Mock()
+        plain.failure_exception.side_effect = KVTransferError(0, "Aborted by AbortReq.")
+        for sender in (held, plain):
+            for local_poll in (KVPoll.Transferring, KVPoll.Success):
+                with self.subTest(held=sender is held, local_poll=local_poll):
+                    sender.reset_mock(return_value=False, side_effect=False)
+                    req, failures = self._conclude_failure(sender, local_poll)
+                    message = req.finished_reason.message
+                    self.assertIn("Failed on another pipeline stage", message)
+                    self.assertNotIn("AbortReq", message)
+                    self.assertEqual([r.levelno for r in failures], [logging.DEBUG])
 
     def test_sender_without_drain_gate_frees_pages_at_once(self):
         sender = Mock()

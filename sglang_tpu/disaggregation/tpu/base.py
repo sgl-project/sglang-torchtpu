@@ -579,6 +579,13 @@ class TpuKVSenderBase(CommonKVSender):
             )
         raise KVTransferError(self.bootstrap_room, reason)
 
+    def peek_failure_exception(self) -> KVTransferError:
+        with self.kv_mgr.failure_lock:
+            reason = self.kv_mgr.failure_records.get(
+                self.bootstrap_room, "Failed due to an unknown reason"
+            )
+        return KVTransferError(self.bootstrap_room, reason)
+
 
 class TpuKVReceiverBase(CommonKVReceiver):
     """Decode-side handle. Shared: the decode->prefill ready notification
