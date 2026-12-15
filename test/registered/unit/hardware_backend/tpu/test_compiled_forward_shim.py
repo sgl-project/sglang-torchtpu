@@ -2650,10 +2650,10 @@ class _StubModel:
         return self.logits_processor.flag_during_call
 
 
-class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
-    """Bug regression: already-padded decode/verify batches must skip
-    fused_eager_ops and submit so no redundant eager-mode toggle or
-    TorchTPU synchronize runs per step."""
+class TestPadBatchFieldsFusedEagerSubmit(CustomTestCase):
+    """Decode and verify batches submit their device fields before the graph,
+    padded here or already at the bucket: a forward that takes a field still
+    deferred loads a program warm-up never ran."""
 
     @staticmethod
     def _make_batch(mode: ForwardMode, *, pad_t: int, pad_b: int) -> SimpleNamespace:
@@ -2671,23 +2671,30 @@ class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
             batch_size=pad_b,
         )
 
-    def test_already_padded_skips_fused_eager_and_submit(self):
+    def test_already_padded_batch_still_submits_its_fields(self):
+        import contextlib
+
         from sglang_tpu.compilation import compiled_forward_shim as mod
+
+        @contextlib.contextmanager
+        def fake_fused_eager_ops(enabled: bool = True):
+            yield enabled
 
         for mode in (ForwardMode.TARGET_VERIFY, ForwardMode.DECODE):
             with self.subTest(mode=mode.name):
                 batch = self._make_batch(mode, pad_t=8, pad_b=2)
+                fields = (
+                    batch.input_ids,
+                    batch.positions,
+                    batch.out_cache_loc,
+                    batch.seq_lens,
+                    batch.req_pool_indices,
+                    batch.spec_info.hidden_states,
+                )
+                submit_calls: list[tuple] = []
                 with (
-                    patch.object(
-                        mod,
-                        "fused_eager_ops",
-                        side_effect=AssertionError("fused_eager_ops called"),
-                    ),
-                    patch.object(
-                        mod,
-                        "submit",
-                        side_effect=AssertionError("submit called"),
-                    ),
+                    patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
+                    patch.object(mod, "submit", side_effect=submit_calls.append),
                 ):
                     mod._pad_batch_fields(
                         batch,
@@ -2696,8 +2703,34 @@ class TestPadBatchFieldsFusedEagerSkip(CustomTestCase):
                         real_b=1,
                         is_draft_extend_v2=False,
                     )
+                self.assertEqual(len(submit_calls), 1)
+                submitted = {id(value) for value in submit_calls[0]}
+                for field in fields:
+                    self.assertIn(id(field), submitted)
+                # Nothing was padded: the batch keeps the tensors it came with.
+                self.assertIs(batch.input_ids, fields[0])
+                self.assertIs(batch.seq_lens, fields[3])
                 self.assertEqual(batch.batch_size, 2)
                 self.assertEqual(len(batch.mm_inputs), 2)
+
+    def test_extend_batch_does_not_submit(self):
+        import contextlib
+
+        from sglang_tpu.compilation import compiled_forward_shim as mod
+
+        @contextlib.contextmanager
+        def fake_fused_eager_ops(enabled: bool = True):
+            yield enabled
+
+        batch = self._make_batch(ForwardMode.EXTEND, pad_t=8, pad_b=2)
+        with (
+            patch.object(mod, "fused_eager_ops", fake_fused_eager_ops),
+            patch.object(mod, "submit", side_effect=AssertionError("submit called")),
+        ):
+            mod._pad_batch_fields(
+                batch, pad_t=8, pad_b=2, real_b=1, is_draft_extend_v2=False
+            )
+        self.assertEqual(batch.batch_size, 2)
 
     def test_unpadded_field_enters_fused_eager_and_submits(self):
         import contextlib

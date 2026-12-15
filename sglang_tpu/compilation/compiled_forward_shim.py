@@ -736,26 +736,6 @@ def _pad_forward_batch_inputs(
     return real_q_out, real_b_out
 
 
-def _needs_tensor_padding(forward_batch: Any, *, pad_t: int | None, pad_b: int) -> bool:
-    """Whether any token-indexed, spec hidden-state, or non-Mamba bs tensor is shorter than its bucket."""
-    if pad_t is not None:
-        for field in _TOKEN_FIELDS:
-            val = getattr(forward_batch, field, None)
-            dim = _TOKEN_FIELD_DIM.get(field, 0)
-            if isinstance(val, torch.Tensor) and val.shape[dim] < pad_t:
-                return True
-        spec_info = forward_batch.spec_info
-        if spec_info is not None:
-            hs = getattr(spec_info, "hidden_states", None)
-            if isinstance(hs, torch.Tensor) and hs.ndim >= 1 and hs.shape[0] < pad_t:
-                return True
-    for field in _NON_MAMBA_BS_FIELDS:
-        val = getattr(forward_batch, field, None)
-        if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
-            return True
-    return False
-
-
 def _pad_batch_fields(
     forward_batch: Any,
     *,
@@ -772,43 +752,36 @@ def _pad_batch_fields(
     """
     # Uploads first: they stay out of the deferred padding program below.
     _pad_mamba_tracking(forward_batch, pad_b)
-    if _needs_tensor_padding(forward_batch, pad_t=pad_t, pad_b=pad_b):
-        # The pads of the device fields run as one program, not one per field
-        # (fused_eager.py: a decode step's eager ops between two graphs must stay
-        # under PJRT's 32 executions in flight). Only modes with a fixed token count
-        # per request fuse: a fused program is keyed by every field's live shape, and
-        # prompt lengths would make one per combination, which warm-up cannot cover.
-        mode = forward_batch.forward_mode
-        fuse = (
-            mode.is_decode()
-            or mode.is_idle()
-            or mode.is_target_verify()
-            or mode.is_draft_extend_v2()
-        )
-        with fused_eager_ops(fuse) as fused:
-            if pad_t is not None:
-                _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
-            for field in _NON_MAMBA_BS_FIELDS:
-                val = getattr(forward_batch, field, None)
-                if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
-                    setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
-        if fused:
-            spec_info = forward_batch.spec_info
-            submit(
-                (
-                    *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
-                    *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
-                    getattr(spec_info, "hidden_states", None),
-                )
+    # The pads of the device fields run as one program, not one per field
+    # (fused_eager.py: a decode step's eager ops between two graphs must stay
+    # under PJRT's 32 executions in flight). Only modes with a fixed token count
+    # per request fuse: a fused program is keyed by every field's live shape, and
+    # prompt lengths would make one per combination, which warm-up cannot cover.
+    mode = forward_batch.forward_mode
+    fuse = (
+        mode.is_decode()
+        or mode.is_idle()
+        or mode.is_target_verify()
+        or mode.is_draft_extend_v2()
+    )
+    with fused_eager_ops(fuse) as fused:
+        if pad_t is not None:
+            _pad_token_fields(forward_batch, pad_t, is_draft_extend_v2)
+        for field in _NON_MAMBA_BS_FIELDS:
+            val = getattr(forward_batch, field, None)
+            if isinstance(val, torch.Tensor) and val.shape[0] < pad_b:
+                setattr(forward_batch, field, _zero_pad_dim0(val, pad_b))
+    if fused:
+        # A batch that arrives at its bucket shape submits too: its fields can
+        # still be deferred, and the forward that takes them unsubmitted loads
+        # one program per bucket that warm-up never ran.
+        spec_info = forward_batch.spec_info
+        submit(
+            (
+                *(getattr(forward_batch, field, None) for field in _TOKEN_FIELDS),
+                *(getattr(forward_batch, field, None) for field in _BS_FIELDS),
+                getattr(spec_info, "hidden_states", None),
             )
-    elif (
-        pad_t is not None
-        and forward_batch.forward_mode == ForwardMode.EXTEND
-        and forward_batch.input_ids.device.type != "cpu"
-    ):
-        print_warning_once(
-            "Prefill tokens reached padding on the device instead of the host, "
-            "which may compile a program per prompt length."
         )
 
     # Normalize tensor/None values to padded lists so every extend batch
