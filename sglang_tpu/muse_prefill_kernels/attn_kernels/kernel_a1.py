@@ -5991,11 +5991,10 @@ def pallas_a1_qg_1way_fkv_zc(
         and vmem_limit_mb >= 64
         and k_dim <= 8192
         and n_dim <= 2048
-        and outs is None
         and valid_tokens_1d is None
         and mode in ("all", "remote")
-        and row_off == 0
-        and h_sub == t_shard
+        and row_off >= 0
+        and row_off + h_sub <= t_shard
         and tm_eff < 128
         and h_sub >= 288
         and (h_sub % 64 == 32 or h_sub % 128 == 64)
@@ -6010,11 +6009,17 @@ def pallas_a1_qg_1way_fkv_zc(
         ag_pad = jnp.pad(
             ag_2d.reshape(tp_deg, h_sub, in_cols), ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, in_cols)
+        if cos_2d.shape[0] == tp_deg * h_sub:
+            cos_3s = cos_2d.reshape(tp_deg, h_sub, 128)
+            sin_3s = sin_2d.reshape(tp_deg, h_sub, 128)
+        else:
+            cos_3s = cos_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :]
+            sin_3s = sin_2d.reshape(tp_deg, t_shard, 128)[:, row_off : row_off + h_sub, :]
         cos_pad = jnp.pad(
-            cos_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+            cos_3s, ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, 128)
         sin_pad = jnp.pad(
-            sin_2d.reshape(tp_deg, h_sub, 128), ((0, 0), (0, pad_rows), (0, 0))
+            sin_3s, ((0, 0), (0, pad_rows), (0, 0))
         ).reshape(tp_deg * c_pad, 128)
         (q_p, g_p), kv_out = pallas_a1_qg_1way_fkv_zc(
             ag_pad,
@@ -6043,10 +6048,30 @@ def pallas_a1_qg_1way_fkv_zc(
             _allow_pad=False,
         )
         q_cols = (h_q_local // 2, 2, 128) if rpa_layout else (q_size,)
+        q_h = q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub]
+        g_h = g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub]
+        if outs is not None:
+            outs_3d = tuple(o.reshape(tp_deg, t_shard, *o.shape[1:]) for o in outs[:2])
+            q_s, g_s = _scatter_a1_outs(
+                outs_3d, (q_h, g_h), row_off, h_sub, mode, tp_deg, tp_axis
+            )
+            return (
+                (
+                    q_s.reshape(tp_deg * t_shard, *q_cols),
+                    g_s.reshape(tp_deg * t_shard, q_size),
+                ),
+                kv_out,
+            )
+        if row_off != 0 or h_sub != t_shard:
+            pad_after = t_shard - row_off - h_sub
+            q_h = jnp.pad(
+                q_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (q_h.ndim - 2)
+            )
+            g_h = jnp.pad(g_h, ((0, 0), (row_off, pad_after), (0, 0)))
         return (
             (
-                q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub].reshape(tp_deg * h_sub, *q_cols),
-                g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub].reshape(tp_deg * h_sub, q_size),
+                q_h.reshape(tp_deg * t_shard, *q_cols),
+                g_h.reshape(tp_deg * t_shard, q_size),
             ),
             kv_out,
         )
@@ -6713,7 +6738,6 @@ def pallas_a1_chunk_1way_zc(
     kv_cols = (1, 4, 128) if rpa_layout else (2 * kv_size,)
     if (
         _allow_pad
-        and outs is None
         and valid_tokens_1d is None
         and row_off >= 0
         and row_off + h_sub <= t_shard
@@ -6772,6 +6796,16 @@ def pallas_a1_chunk_1way_zc(
         q_h = q_p.reshape(tp_deg, c_pad, *q_cols)[:, :h_sub]
         g_h = g_p.reshape(tp_deg, c_pad, q_size)[:, :h_sub]
         kv_h = kv_p.reshape(tp_deg, c_pad, *kv_cols)[:, :h_sub]
+        if outs is not None:
+            outs_3d = tuple(o.reshape(tp_deg, t_shard, *o.shape[1:]) for o in outs)
+            q_s, g_s, kv_s = _scatter_a1_outs(
+                outs_3d, (q_h, g_h, kv_h), row_off, h_sub, "all", tp_deg, "model"
+            )
+            return (
+                q_s.reshape(tp_deg * t_shard, *q_cols),
+                g_s.reshape(tp_deg * t_shard, q_size),
+                kv_s.reshape(tp_deg * t_shard, *kv_cols),
+            )
         if row_off != 0 or h_sub != t_shard:
             pad_after = t_shard - row_off - h_sub
             q_h = jnp.pad(q_h, ((0, 0), (row_off, pad_after)) + ((0, 0),) * (q_h.ndim - 2))
