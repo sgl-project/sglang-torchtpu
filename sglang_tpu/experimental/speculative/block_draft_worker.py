@@ -131,6 +131,9 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     # one program each (draft_step, fused_write_draft_kv).
     draft_megakernel = False
     fused_kv_writer = False
+    # Largest batch bucket those programs are built for; larger buckets keep the
+    # draft forward and the per-layer writer.
+    step_kernel_max_requests = 0
 
     def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
         # The KV writer fills one pool: a draft mixing window and full layers keeps

@@ -13,8 +13,10 @@ extend: target forward on new prompt tokens, inject every row's target feature
 from __future__ import annotations
 
 import functools
+import gc
 import itertools
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 
@@ -114,6 +116,106 @@ def committed_verify_ids(
     return torch.cat([bonus_tokens.view(-1, 1), accept_tokens.clamp_min(0)], dim=1)
 
 
+def _release_trace_memory() -> None:
+    """Drop the JAX trace state of the step-kernel programs just built.
+
+    Tracing one draft megakernel program takes a few hundred MB of host heap
+    (215-403 MB for 1-16 requests, measured on the host), and the allocator stays
+    at its high-water mark after the caches are cleared. Released per bucket, the
+    mark is one bucket's trace instead of the sum over every bucket.
+    """
+    import jax
+
+    # The compiled programs are owned by the device runtime, not by these caches.
+    jax.clear_caches()
+    gc.collect()
+
+
+class DraftParity(NamedTuple):
+    """How one step's megakernel drafts compare with the draft forward's.
+
+    Attributes:
+      token_matches: Draft tokens equal in both paths; -1 on a sampled bucket,
+        where only the candidates are comparable.
+      tokens: Draft tokens compared.
+      candidates_shared: Megakernel candidates also among the reference's, per slot.
+      candidates: Megakernel candidates.
+      digest: A checksum of the megakernel's drafts and candidates, equal on every rank.
+      slot0_matches: First-slot tokens equal in both paths; -1 on a sampled bucket.
+        The first slot does not depend on the walk, so a later slot's mismatch
+        after a first-slot match is a cascade through the lattice.
+      slot0: First-slot tokens compared.
+      slot0_outside: First-slot mismatches whose megakernel token is not among the
+        reference's candidates.
+      slot0_gap_milli_max: Over the other first-slot mismatches, the largest
+        reference score gap between the reference's token and the megakernel's,
+        in thousandths; a near-tie flip keeps it near 0.
+    """
+
+    token_matches: int
+    tokens: int
+    candidates_shared: int
+    candidates: int
+    digest: int
+    slot0_matches: int
+    slot0: int
+    slot0_outside: int
+    slot0_gap_milli_max: int
+
+
+def draft_parity_stats(
+    *,
+    tokens: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    reference_tokens: torch.Tensor,
+    reference_ids: torch.Tensor,
+    reference_scores: torch.Tensor,
+    greedy: bool,
+) -> DraftParity:
+    """Compare host copies of one step's live rows: megakernel tokens [n, gamma] and
+    candidates [n, gamma, K] against the draft forward's tokens, candidates and
+    lattice scores [n, gamma, K, K]."""
+    tokens = tokens.to(torch.int64)
+    candidate_ids = candidate_ids.to(torch.int64)
+    reference_tokens = reference_tokens.to(torch.int64)
+    reference_ids = reference_ids.to(torch.int64)
+    shared = (candidate_ids[..., :, None] == reference_ids[..., None, :]).any(-1)
+    weights = torch.arange(1, tokens.numel() + 1, dtype=torch.int64)
+    digest = int((tokens.reshape(-1) * weights).sum() + candidate_ids.sum())
+    if not greedy or tokens.numel() == 0:
+        return DraftParity(
+            token_matches=-1 if not greedy else 0,
+            tokens=tokens.numel(),
+            candidates_shared=int(shared.sum()),
+            candidates=shared.numel(),
+            digest=digest,
+            slot0_matches=-1 if not greedy else 0,
+            slot0=tokens.shape[0],
+            slot0_outside=0,
+            slot0_gap_milli_max=0,
+        )
+    # Slot 0's K predecessor rows all score from the anchor: take row 0.
+    slot0_scores = reference_scores[:, 0, 0].float()
+    picked = reference_ids[:, 0] == tokens[:, :1]
+    mismatch = tokens[:, 0] != reference_tokens[:, 0]
+    inside = picked.any(-1)
+    gaps = slot0_scores.max(-1).values - (slot0_scores * picked).sum(-1)
+    flipped = gaps[mismatch & inside]
+    return DraftParity(
+        token_matches=int((tokens == reference_tokens).sum()),
+        tokens=tokens.numel(),
+        candidates_shared=int(shared.sum()),
+        candidates=shared.numel(),
+        digest=digest,
+        slot0_matches=int((~mismatch).sum()),
+        slot0=tokens.shape[0],
+        slot0_outside=int((mismatch & ~inside).sum()),
+        slot0_gap_milli_max=round(float(flipped.max()) * 1000)
+        if flipped.numel()
+        else 0,
+    )
+
+
 class TpuBlockSpecWorker(TpuSpecWorker):
     # select_step_rows' outputs for the step in flight, consumed by draft and commit.
     # Class-level defaults so test stand-ins that bypass __init__ read None.
@@ -126,6 +228,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     _step_kv_fence_tail: torch.Tensor | None = None
     _draft_megakernel = False
     _fused_kv_writer = False
+    _step_kernel_max_bs = 0
 
     def __init__(
         self,
@@ -162,6 +265,8 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         self._step_next_rng_step = None
         self._draft_megakernel = draft_worker.draft_megakernel
         self._fused_kv_writer = draft_worker.fused_kv_writer
+        # Largest batch bucket the step kernels are built for; 0 without them.
+        self._step_kernel_max_bs = draft_worker.step_kernel_max_requests
         if self._draft_megakernel and self._tp_sync.enabled(
             SpecTpSyncSite.SPEC_DRAFT_GREEDY
         ):
@@ -767,15 +872,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if self._block_draft_worker.kv_ring is not None:
             super().warmup_step_rows(padded_bs, width)
 
-    @staticmethod
-    def _step_kernels_serve(bucket: BucketState) -> bool:
+    def _step_kernels_serve(self, bucket: BucketState) -> bool:
         """Whether the draft step and the fused commit run this bucket.
 
-        They draft and accept on the selector's candidates: an all-greedy bucket,
-        or one whose sampled rows all take the candidate accept. A bucket sampled
-        over the dense vocabulary keeps the unfused programs, warmed as before.
+        They are built up to a largest batch bucket, and they draft and accept on
+        the selector's candidates: an all-greedy bucket, or one whose sampled rows
+        all take the candidate accept. A larger bucket, or one sampled over the
+        dense vocabulary, keeps the unfused programs, warmed as before.
         """
-        return (
+        return bucket.state.seq_lens.shape[0] <= self._step_kernel_max_bs and (
             bucket.temperatures is None
             or bucket.top_ks is None
             or bucket.target_candidates
@@ -876,27 +981,36 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if lattice is None or reference_tokens is None:
             raise RuntimeError("The draft parity probe needs a DFlash2 draft forward.")
         live = bucket.live_mask.cpu()
-        tokens = step.draft_tokens.cpu()[live].to(torch.int64)
-        candidate_ids = step.candidate_ids.cpu()[live].to(torch.int64)
-        reference_ids = lattice[0].cpu()[live].to(torch.int64)
-        # Greedy rows walk the argmax in both paths; sampled rows only share candidates.
-        token_matches = (
-            int((tokens == reference_tokens.cpu()[live]).sum()) if greedy else -1
+        seq_lens = state.seq_lens.cpu()[live]
+        stats = draft_parity_stats(
+            tokens=step.draft_tokens.cpu()[live],
+            candidate_ids=step.candidate_ids.cpu()[live],
+            reference_tokens=reference_tokens.cpu()[live],
+            reference_ids=lattice[0].cpu()[live],
+            reference_scores=lattice[1].cpu()[live],
+            greedy=greedy,
         )
-        shared = (candidate_ids[..., :, None] == reference_ids[..., None, :]).any(-1)
-        weights = torch.arange(1, tokens.numel() + 1, dtype=torch.int64)
+        # New fields go after digest: log readers match the line up to it.
         logger.info(
             "[dflash draft parity] rank=%d step=%d live_rows=%d greedy=%d "
-            "token_matches=%d tokens=%d candidates_shared=%d candidates=%d digest=%d",
+            "token_matches=%d tokens=%d candidates_shared=%d candidates=%d digest=%d "
+            "slot0_matches=%d slot0=%d slot0_outside=%d slot0_gap_milli_max=%d "
+            "seq_len_min=%d seq_len_max=%d",
             self._tp_group.rank_in_group,
             self._parity_step,
             int(live.sum()),
             int(greedy),
-            token_matches,
-            tokens.numel(),
-            int(shared.sum()),
-            shared.numel(),
-            int((tokens.reshape(-1) * weights).sum() + candidate_ids.sum()),
+            stats.token_matches,
+            stats.tokens,
+            stats.candidates_shared,
+            stats.candidates,
+            stats.digest,
+            stats.slot0_matches,
+            stats.slot0,
+            stats.slot0_outside,
+            stats.slot0_gap_milli_max,
+            int(seq_lens.min()) if seq_lens.numel() else 0,
+            int(seq_lens.max()) if seq_lens.numel() else 0,
         )
         self._parity_step += 1
 
@@ -1106,17 +1220,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
         Every row is padding (pool row 0, length 0, nothing committed), so the
         kernels compile and run without reading or writing a request's KV.
+        Buckets past the kernels' largest variant keep the unfused programs.
         """
-        from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
-            MAX_DRAFT_REQUESTS,
-        )
-
-        buckets = self._bucket_sizes()
-        if buckets[-1] > MAX_DRAFT_REQUESTS:
-            raise NotImplementedError(
-                f"The DFlash step kernels are built for up to {MAX_DRAFT_REQUESTS} "
-                f"requests per step; tpu_compile_bs reaches {buckets[-1]}."
-            )
+        buckets = [
+            bucket
+            for bucket in self._bucket_sizes()
+            if bucket <= self._step_kernel_max_bs
+        ]
         drafter = self._block_draft_worker
         maps = self._verify_plan_maps()
         if self._draft_megakernel:
@@ -1129,34 +1239,40 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # The parity probe compares served steps, not these all-padding ones.
         parity_steps_left, self._parity_steps_left = self._parity_steps_left, 0
         with torch.no_grad():
-            for padded_bs, sampled in itertools.product(buckets, (False, True)):
-                bucket = self._padding_bucket(padded_bs, sampled=sampled)
-                verify_input = TpuSpecVerifyInput.idle(
-                    verify_window_rows=self.verify_window_rows,
-                    padded_bs=padded_bs,
-                    device=self.device,
-                    plan_maps=maps,
-                )
-                self.select_step_rows(bucket, verify_input)
-                draft_result = self._step_draft_result
-                if draft_result is None:
-                    # Only the fused commit is on: drafts shaped like the draft forward's.
-                    draft_result = self._warmup_draft_result(bucket)
-                if self._fused_kv_writer:
-                    self._fused_commit(
-                        bucket,
-                        draft_result,
-                        self._warmup_verify_output(bucket, draft_result),
-                        self._warmup_forced_accept(padded_bs),
-                    )
-                self._step_draft_inputs = None
-                self._step_swa_rows = None
-                self._step_next_rng_step = None
-                self._step_draft_result = None
-                self._step_kv_fence_tail = None
+            for padded_bs in buckets:
+                for sampled in (False, True):
+                    self._warmup_step_bucket(padded_bs, maps, sampled=sampled)
+                _release_trace_memory()
         # A sampled candidate accept advanced it; serving starts from the same step.
         self._rng_step = rng_step
         self._parity_steps_left = parity_steps_left
+
+    def _warmup_step_bucket(self, padded_bs: int, maps: int, *, sampled: bool) -> None:
+        """One all-padding step through the step kernels at padded_bs."""
+        bucket = self._padding_bucket(padded_bs, sampled=sampled)
+        verify_input = TpuSpecVerifyInput.idle(
+            verify_window_rows=self.verify_window_rows,
+            padded_bs=padded_bs,
+            device=self.device,
+            plan_maps=maps,
+        )
+        self.select_step_rows(bucket, verify_input)
+        draft_result = self._step_draft_result
+        if draft_result is None:
+            # Only the fused commit is on: drafts shaped like the draft forward's.
+            draft_result = self._warmup_draft_result(bucket)
+        if self._fused_kv_writer:
+            self._fused_commit(
+                bucket,
+                draft_result,
+                self._warmup_verify_output(bucket, draft_result),
+                self._warmup_forced_accept(padded_bs),
+            )
+        self._step_draft_inputs = None
+        self._step_swa_rows = None
+        self._step_next_rng_step = None
+        self._step_draft_result = None
+        self._step_kv_fence_tail = None
 
     def _padding_bucket(self, padded_bs: int, *, sampled: bool) -> BucketState:
         """An all-padding bucket: greedy, or sampled on the target's candidates."""

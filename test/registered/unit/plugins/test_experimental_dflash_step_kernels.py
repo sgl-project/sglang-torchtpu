@@ -38,7 +38,10 @@ from sglang_tpu.experimental.models.dflash2 import (
     walk_lattice,
 )
 from sglang_tpu.experimental.speculative import spec_ops
-from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
+from sglang_tpu.experimental.speculative.block_spec_worker import (
+    TpuBlockSpecWorker,
+    draft_parity_stats,
+)
 from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier
 from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
     TpuDflashDraftWorker,
@@ -57,6 +60,7 @@ from sglang_tpu.megakernels.dflash_megakernel.config import (
     DFlashMKConfig,
 )
 from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
+    MAX_DRAFT_REQUESTS,
     _local_block_embedding,
     check_draft_model,
     draft_config,
@@ -948,28 +952,38 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("greedy", True, False, True),
-            ("candidates_sampled", False, True, True),
-            ("dense_sampled", False, False, False),
+            ("greedy", 4, True, False, True),
+            ("candidates_sampled", 4, False, True, True),
+            ("dense_sampled", 4, False, False, False),
+            ("largest_kernel_bucket", 16, True, False, True),
+            ("bucket_past_the_kernels", 17, True, False, False),
         ]
     )
     def test_step_kernels_serve_truth_table(
         self,
         _name: str,
+        padded_bs: int,
         greedy: bool,
         target_candidates: bool,
         expected: bool,
     ):
-        zeros = torch.zeros((4,), dtype=torch.int64)
+        """The step kernels take greedy and candidate-sampled buckets up to their
+        largest built variant; every other bucket keeps the unfused programs."""
+        zeros = torch.zeros((padded_bs,), dtype=torch.int64)
         bucket = BucketState(
             key=zeros,
             state=SpecState(bonus_tokens=zeros, seq_lens=zeros, req_pool_indices=zeros),
-            live_mask=torch.ones((4,), dtype=torch.bool),
-            temperatures=None if greedy else torch.ones((4,), dtype=torch.float32),
-            top_ks=None if greedy else torch.full((4,), 16, dtype=torch.int32),
+            live_mask=torch.ones((padded_bs,), dtype=torch.bool),
+            temperatures=(
+                None if greedy else torch.ones((padded_bs,), dtype=torch.float32)
+            ),
+            top_ks=(
+                None if greedy else torch.full((padded_bs,), 16, dtype=torch.int32)
+            ),
             target_candidates=target_candidates,
         )
-        self.assertIs(TpuBlockSpecWorker._step_kernels_serve(bucket), expected)
+        worker = SimpleNamespace(_step_kernel_max_bs=MAX_DRAFT_REQUESTS)
+        self.assertIs(TpuBlockSpecWorker._step_kernels_serve(worker, bucket), expected)
 
     @parameterized.expand(
         [
@@ -1033,6 +1047,57 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             draft.get_attention_sliding_window_size = lambda: cfg.sliding_window
             with self.assertRaisesRegex(NotImplementedError, "sliding-window"):
                 check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=4)
+
+    @parameterized.expand(
+        [
+            # name, megakernel first-slot token of row 1, greedy,
+            # (slot0_matches, slot0_outside, slot0_gap_milli_max, token_matches)
+            ("identical", 20, True, (2, 0, 0, 6)),
+            ("near_tie_flip", 21, True, (1, 0, 4, 5)),
+            ("clear_miss", 23, True, (1, 0, 900, 5)),
+            ("outside_reference_candidates", 99, True, (1, 1, 0, 5)),
+            ("sampled_bucket", 21, False, (-1, 0, 0, -1)),
+        ]
+    )
+    def test_draft_parity_stats_separates_tie_flips_from_real_misses(
+        self, _name: str, row1_token: int, greedy: bool, expected: tuple
+    ):
+        """The probe's first-slot fields tell a near-tie flip (small reference score
+        gap) from a clear miss and from a token outside the reference candidates."""
+        # Two live rows, gamma 3, K 4; row r's slot s candidates are 10r + 10 + s + k.
+        reference_ids = (
+            torch.arange(4).view(1, 1, 4)
+            + torch.arange(3).view(1, 3, 1)
+            + torch.tensor([10, 20]).view(2, 1, 1)
+        )
+        reference_scores = torch.zeros(2, 3, 4, 4)
+        # Row 1's first slot: candidate 0 leads candidate 1 by 0.004 and candidate 3 by 0.9.
+        reference_scores[1, 0] = torch.tensor([1.0, 0.996, 0.5, 0.1])
+        reference_scores[0, 0] = torch.tensor([1.0, 0.2, 0.2, 0.2])
+        reference_tokens = reference_ids[:, :, 0].clone()
+        tokens = reference_tokens.clone()
+        tokens[1, 0] = row1_token
+        stats = draft_parity_stats(
+            tokens=tokens,
+            candidate_ids=reference_ids.to(torch.int32),
+            reference_tokens=reference_tokens,
+            reference_ids=reference_ids,
+            reference_scores=reference_scores,
+            greedy=greedy,
+        )
+        self.assertEqual(
+            (
+                stats.slot0_matches,
+                stats.slot0_outside,
+                stats.slot0_gap_milli_max,
+                stats.token_matches,
+            ),
+            expected,
+        )
+        self.assertEqual(
+            (stats.tokens, stats.candidates_shared, stats.candidates, stats.slot0),
+            (6, 24, 24, 2),
+        )
 
     @parameterized.expand([("normalized", 1e-5), ("plain", None)])
     def test_local_block_embedding_sums_to_the_draft_forward_embedding(

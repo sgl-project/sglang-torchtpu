@@ -70,6 +70,12 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         self.draft_megakernel, self.fused_kv_writer = _step_kernel_flags(
             draft_model=draft_model, draft_config=draft_config
         )
+        if self.draft_megakernel or self.fused_kv_writer:
+            from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
+                MAX_DRAFT_REQUESTS,
+            )
+
+            self.step_kernel_max_requests = MAX_DRAFT_REQUESTS
         self._draft_step_op: Callable[..., DraftStep] | None = None
         # The last uploaded window plan; it changes when a request crosses a page.
         self._window_plan_cpu: torch.Tensor | None = None
