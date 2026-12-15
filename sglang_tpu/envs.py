@@ -461,6 +461,20 @@ class TpuEnvs:
     # A DFlash draft whose layers all use a sliding window keeps its KV in a
     # per-request ring instead of one slot per target token.
     SGLANG_TPU_DFLASH_DRAFT_KV_RING = EnvBool(False)
+    # Muse Spark DFlash2 at TP8 (megakernels/dflash_megakernel): the block draft step
+    # runs as one program around the draft megakernel instead of the draft forward.
+    # Unsupported configurations raise at startup.
+    SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL = EnvBool(False)
+    # The verify-path draft KV write runs in the commit program, after the accept,
+    # through the fused writer kernel; extend keeps the per-layer writer.
+    SGLANG_TPU_DFLASH_FUSED_KV_WRITER = EnvBool(False)
+    # The draft megakernel's candidate tail is the fused head + top-k kernel. It is
+    # wired only as that tail, so startup requires both flags or neither.
+    SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK = EnvBool(False)
+    # Debug: for this many draft megakernel steps, also run the draft forward on the
+    # same inputs and log per rank how the drafts and candidates compare. Reads
+    # device tensors every step: not for benchmarks or recompilation checks.
+    SGLANG_TPU_DFLASH_DRAFT_PARITY_STEPS = EnvInt(0)
     # DFLASH under decode context parallelism (pallas_tpu_mla_sparse, the
     # experimental spec worker): target verify runs on the sparse MLA DCP
     # path, and the draft runs without DCP over an unsharded KV pool. Off

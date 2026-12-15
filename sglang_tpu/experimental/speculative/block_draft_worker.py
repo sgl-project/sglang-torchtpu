@@ -39,6 +39,10 @@ from sglang_tpu.experimental.speculative.draft_kv_retention import (
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
 from sglang_tpu.experimental.speculative.spec_ops import sample_tokens
+from sglang_tpu.experimental.speculative.spec_types import (
+    TpuSpecVerifyInput,
+    VerifyRows,
+)
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
 
 # (step_logits [pbs, V], step_idx) -> sampled [pbs] tokens.
@@ -58,6 +62,26 @@ class SampledDrafts(NamedTuple):
     draft_logits: torch.Tensor | None
     verify_tokens: torch.Tensor | None
     draft_candidates: tuple[torch.Tensor, torch.Tensor] | None = None
+
+
+class DraftStep(NamedTuple):
+    """Outputs of a draft megakernel step: select_block_step's, then the drafts.
+
+    Attributes:
+      rows: One VerifyRows per map packed in TpuSpecVerifyInput.verify_plan.
+      next_rng_step: [1] int64 rng_step + 1.
+      draft_tokens: [pbs, gamma] drafts; rows with top_k <= 1 hold the greedy path.
+      candidate_ids: [pbs, gamma, K] candidates q is supported on.
+      candidate_logits: [pbs, gamma, K] float32 score rows q was drawn from.
+      verify_tokens: flat [pbs * (gamma + 1)] verify input.
+    """
+
+    rows: tuple[VerifyRows, ...]
+    next_rng_step: torch.Tensor
+    draft_tokens: torch.Tensor
+    candidate_ids: torch.Tensor
+    candidate_logits: torch.Tensor
+    verify_tokens: torch.Tensor
 
 
 class DraftSampling(msgspec.Struct, frozen=True):
@@ -102,6 +126,14 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     kv_ring_floors: DraftKvRingFloors | None = None
     # Whether the worker seeds per-request draft state after extend and commit.
     seeds_draft_state = False
+    # SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL / SGLANG_TPU_DFLASH_FUSED_KV_WRITER, set by a
+    # drafter that supports them: the draft step and the verify-path KV write run as
+    # one program each (draft_step, fused_write_draft_kv).
+    draft_megakernel = False
+    fused_kv_writer = False
+    # Largest batch bucket those programs are built for; larger buckets keep the
+    # draft forward and the per-layer writer.
+    step_kernel_max_requests = 0
 
     def _draft_model_config(self, model_config: ModelConfig) -> ModelConfig:
         # The KV writer fills one pool: a draft mixing window and full layers keeps
@@ -277,6 +309,9 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         return window
 
     def precompile_draft(self) -> None:
+        # Before any draft program compiles: the kernels' packed weights join the
+        # draft model's graph inputs.
+        self._install_step_kernels()
         self._compile_policy().precompile_draft(
             self.model_runner.attn_backend,
             kv_writer=self._write_draft_kv_eager,
@@ -294,6 +329,63 @@ class TpuBlockDraftWorker(TpuDraftWorker):
         t_bucketer = self._compile_policy().t_bucketer
         assert t_bucketer is not None
         return t_bucketer.next_bucket(num_rows)
+
+    def _install_step_kernels(self) -> None:
+        """Validate and attach the fused step kernels' weights; a no-op without them."""
+
+    def draft_kv_pool(self) -> TpuFusedMHATokenToKVPool:
+        """The fused pool the dense draft layers write: a hybrid-SWA draft's SWA sub-pool."""
+        kv_pool = self.model_runner.token_to_kv_pool
+        if isinstance(kv_pool, SWAKVPool):
+            kv_pool = kv_pool.swa_kv_pool
+        if not isinstance(kv_pool, TpuFusedMHATokenToKVPool):
+            raise TypeError(
+                f"{type(self).__name__} needs TpuFusedMHATokenToKVPool, got {type(kv_pool)}."
+            )
+        return kv_pool
+
+    def compile_step_op(self, fn: Callable) -> Callable:
+        """fn as one program per input shape over the draft's weights and KV pool."""
+        return self._compile_policy().compile_draft_op(fn, uses_kv_pool=True)
+
+    def build_draft_step(self, *, plan_maps: int, num_verify_rows: int) -> None:
+        """Build draft_step's program for a verify plan of plan_maps slot maps."""
+        raise NotImplementedError(f"{type(self).__name__} has no draft megakernel.")
+
+    def draft_step(
+        self,
+        *,
+        verify_plan: torch.Tensor,
+        seq_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        rng_step: torch.Tensor,
+        window_plan: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+    ) -> DraftStep:
+        """Row selection, the block draft and its sampling in one program.
+
+        window_plan is window_plan()'s tensor; rows with top_k <= 1 draft greedily,
+        so an all-greedy bucket passes ones.
+        """
+        raise NotImplementedError(f"{type(self).__name__} has no draft megakernel.")
+
+    def window_plan(self, verify_input: TpuSpecVerifyInput) -> torch.Tensor:
+        """Device [pbs, pages + 1] page table of each request's draft window."""
+        raise NotImplementedError(f"{type(self).__name__} has no draft megakernel.")
+
+    def fused_write_draft_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        """The verify-path draft KV write through the fused writer, traced into the
+        commit program; returns the kv_fence_tail."""
+        raise NotImplementedError(f"{type(self).__name__} has no fused KV writer.")
 
     def gather_extend_rows(
         self, target_hidden: torch.Tensor, row_index: torch.Tensor

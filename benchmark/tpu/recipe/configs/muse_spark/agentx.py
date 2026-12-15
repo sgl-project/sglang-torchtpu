@@ -93,6 +93,14 @@ MK_DECODE_ENV = {
     "SGLANG_TPU_MUSE_MK_OPT": "1",
 }
 
+# --draft-mk: the DFlash2 draft step and the verify-path draft KV write each run as
+# one program around a Pallas kernel (megakernels/dflash_megakernel).
+DRAFT_MK_ENV = {
+    "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL": "1",
+    "SGLANG_TPU_DFLASH_FUSED_KV_WRITER": "1",
+    "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK": "1",
+}
+
 # --mk-prefill: extend steps run the megakernel's prefill program (prefill/sptp),
 # with the decode Waves 1-4 and stacked expert grouping.
 MK_PREFILL_ENV = {
@@ -163,6 +171,7 @@ def config_for(
     simulate_acceptance=True,
     mk_prefill=True,
     mk_decode=False,
+    draft_mk=False,
     mk_qblock=256,
     moe_mode="tp",
     ep_arm="mixed",
@@ -299,6 +308,8 @@ def config_for(
         )
     if mk_decode:
         env.update(MK_DECODE_ENV)
+    if draft_mk:
+        env.update(DRAFT_MK_ENV)
     if mk_prefill:
         env.update(MK_PREFILL_ENV)
         if large:
@@ -346,6 +357,11 @@ def main(argv=None):
         help="decode megakernel Waves 1-4 and expert grouping only (MK_DECODE_ENV)",
     )
     parser.add_argument(
+        "--draft-mk",
+        action="store_true",
+        help="DFlash2 draft megakernel and fused draft KV writer (DRAFT_MK_ENV)",
+    )
+    parser.add_argument(
         "--mk-qblock",
         type=int,
         default=256,
@@ -358,6 +374,7 @@ def main(argv=None):
         simulate_acceptance=not args.eval,
         mk_prefill=args.mk_prefill,
         mk_decode=args.mk_decode,
+        draft_mk=args.draft_mk,
         mk_qblock=args.mk_qblock,
         moe_mode=os.environ.get("MOE_MODE", "tp"),
         ep_arm=os.environ.get("EP_ARM", "mixed"),

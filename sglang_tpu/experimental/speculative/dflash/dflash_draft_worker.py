@@ -12,6 +12,7 @@ Not supported: LiLiCorr, Domino projector and trained mask embeddings
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from typing import cast
 
 import torch
@@ -25,13 +26,15 @@ from sglang.srt.models.dspark import (
     gather_and_crop_vocab,
     project_through_lm_head,
 )
-from sglang.srt.runtime_context import get_spec
+from sglang.srt.runtime_context import get_disagg, get_parallel, get_spec
 from sglang.srt.speculative.dflash_utils import (
     DFlashDraftConfig,
     parse_dflash_draft_config,
 )
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.models.dflash2 import (
     build_lattice,
+    draft_from_candidates,
 )
 from sglang_tpu.experimental.models.dflash2 import (
     sample_drafts as sample_dflash2_drafts,
@@ -40,10 +43,17 @@ from sglang_tpu.experimental.speculative.block_draft_worker import (
     DraftLattice,
     DraftSampler,
     DraftSampling,
+    DraftStep,
     SampledDrafts,
     TpuBlockDraftWorker,
     target_input_embedding,
 )
+from sglang_tpu.experimental.speculative.spec_ops import select_block_step
+from sglang_tpu.experimental.speculative.spec_types import (
+    TpuSpecVerifyInput,
+    VerifyRows,
+)
+from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
 
 
 class TpuDflashDraftWorker(TpuBlockDraftWorker):
@@ -60,6 +70,19 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
             draft_hf_config=self.model_runner.model_config.hf_config
         )
         _check_supported(draft_model=draft_model, draft_config=draft_config)
+        self.draft_megakernel, self.fused_kv_writer = _step_kernel_flags(
+            draft_model=draft_model, draft_config=draft_config
+        )
+        if self.draft_megakernel or self.fused_kv_writer:
+            from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
+                MAX_DRAFT_REQUESTS,
+            )
+
+            self.step_kernel_max_requests = MAX_DRAFT_REQUESTS
+        self._draft_step_op: Callable[..., DraftStep] | None = None
+        # The last uploaded window plan; it changes when a request crosses a page.
+        self._window_plan_cpu: torch.Tensor | None = None
+        self._window_plan_dev: torch.Tensor | None = None
         # ServerArgs resolves it from --speculative-dflash-block-size or the draft config.
         block_size = get_spec().speculative_num_draft_tokens
         assert block_size is not None
@@ -139,6 +162,224 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
                 -1, self.block_width, block_hidden.shape[-1]
             )
             return build_lattice(self._dflash_model, block_hidden[:, 1:], bonus_tokens)
+
+    def _install_step_kernels(self) -> None:
+        if not (self.draft_megakernel or self.fused_kv_writer):
+            return
+        from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
+            DFlashMegakernel,
+        )
+
+        if self.full_to_swa is None:
+            raise NotImplementedError(
+                "The DFlash step kernels need the draft KV in the SWA sub-pool "
+                "(a windowed draft in an SWAKVPool)."
+            )
+        if self.model_runner.req_to_token_pool.req_to_token.device.type != "cpu":
+            raise NotImplementedError(
+                "The DFlash step kernels build the draft window table from the "
+                "host-resident req_to_token (SGLANG_TPU_REQ_TO_TOKEN_ON_HOST=1)."
+            )
+        # Under overlap the device length leads the host's by at most one verify window.
+        self._dflash_model.dflash_megakernel = DFlashMegakernel.from_model(
+            self._dflash_model,
+            kv_pool=self.draft_kv_pool(),
+            host_len_slack=self.block_width,
+        )
+
+    def build_draft_step(self, *, plan_maps: int, num_verify_rows: int) -> None:
+        from sglang_tpu.megakernels.dflash_megakernel.torch_ops import draft_block
+
+        model = self._dflash_model
+        kv_pool = self.draft_kv_pool()
+        mask_token_id, width = self.mask_token_id, self.block_width
+
+        def draft_step(
+            verify_plan: torch.Tensor,
+            seq_lens: torch.Tensor,
+            bonus_tokens: torch.Tensor,
+            live_mask: torch.Tensor,
+            rng_step: torch.Tensor,
+            window_plan: torch.Tensor,
+            temperatures: torch.Tensor,
+            top_ks: torch.Tensor,
+        ) -> DraftStep:
+            step = select_block_step(
+                verify_plan,
+                plan_maps,
+                seq_lens,
+                num_verify_rows,
+                bonus_tokens,
+                live_mask,
+                mask_token_id,
+                width,
+                rng_step,
+            )
+            inputs = step.draft_inputs
+            candidate_ids, unary_logits, draft_hidden = draft_block(
+                model,
+                input_ids=inputs.input_ids,
+                positions=inputs.positions,
+                post_block_lens=inputs.seq_lens,
+                window_plan=window_plan,
+                kv_bufs=kv_pool.kv_buffer,
+            )
+            drafts = draft_from_candidates(
+                model,
+                candidate_ids=candidate_ids,
+                unary_logits=unary_logits,
+                draft_hidden=draft_hidden,
+                bonus_tokens=bonus_tokens,
+                temperatures=temperatures,
+                top_ks=top_ks,
+                rng_step=rng_step,
+            )
+            # Materialize first_cache_locs contiguously inside the compiled step so
+            # torch_tpu does not launch a separate force_strides program at b >= 2.
+            rows = tuple(
+                VerifyRows(
+                    positions=r.positions,
+                    cache_locs=r.cache_locs,
+                    flat_positions=r.flat_positions,
+                    flat_cache_locs=r.flat_cache_locs,
+                    first_cache_locs=r.first_cache_locs.clone(
+                        memory_format=torch.contiguous_format
+                    ),
+                )
+                for r in step.rows
+            )
+            return DraftStep(
+                rows=rows,
+                next_rng_step=step.next_rng_step,
+                draft_tokens=drafts.draft_tokens,
+                candidate_ids=drafts.candidate_ids,
+                candidate_logits=drafts.candidate_logits,
+                verify_tokens=drafts.verify_tokens,
+            )
+
+        self._draft_step_op = self.compile_step_op(draft_step)
+
+    def draft_step(
+        self,
+        *,
+        verify_plan: torch.Tensor,
+        seq_lens: torch.Tensor,
+        bonus_tokens: torch.Tensor,
+        live_mask: torch.Tensor,
+        rng_step: torch.Tensor,
+        window_plan: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_ks: torch.Tensor,
+    ) -> DraftStep:
+        if self._draft_step_op is None:
+            raise RuntimeError("build_draft_step must run before draft_step.")
+        # The megakernel reads the pool outside the draft attention backend, whose
+        # per-forward metadata init lands deferred HiCache reloads; land them here.
+        self.model_runner.attn_backend.token_to_kv_pool.tpu_commit_pending_loads()
+        with torch.no_grad():
+            return self._draft_step_op(
+                verify_plan=verify_plan,
+                seq_lens=seq_lens,
+                bonus_tokens=bonus_tokens,
+                live_mask=live_mask,
+                rng_step=rng_step,
+                window_plan=window_plan,
+                temperatures=temperatures,
+                top_ks=top_ks,
+            )
+
+    def window_plan(self, verify_input: TpuSpecVerifyInput) -> torch.Tensor:
+        from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
+            draft_window_plan,
+        )
+
+        full_to_swa = self.full_to_swa
+        assert full_to_swa is not None
+        geometry = self._dflash_model.dflash_megakernel.geometry
+        bs = verify_input.seq_lens_cpu.shape[0]
+        padded_bs = verify_input.req_pool_indices_cpu.shape[0]
+        plan = pad_rows(
+            draft_window_plan(
+                req_to_token=self.model_runner.req_to_token_pool.req_to_token,
+                full_to_swa=full_to_swa,
+                req_pool_indices=verify_input.req_pool_indices_cpu[:bs],
+                seq_lens=verify_input.seq_lens_cpu,
+                window=geometry.window,
+                page_size=geometry.page_size,
+                pages_per_req=geometry.pages_per_req,
+                num_pool_pages=int(self.draft_kv_pool().kv_buffer[0].shape[0]),
+            ),
+            padded_bs,
+        )
+        cached = self._window_plan_cpu
+        if (
+            cached is None
+            or cached.shape != plan.shape
+            or not torch.equal(cached, plan)
+        ):
+            self._window_plan_cpu = plan
+            self._window_plan_dev = padded_h2d(
+                plan, padded_bs, self.model_runner.device
+            )
+        assert self._window_plan_dev is not None
+        return self._window_plan_dev
+
+    def fused_write_draft_kv(
+        self,
+        *,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        cache_loc_2d: torch.Tensor,
+        commit_lens: torch.Tensor,
+    ) -> torch.Tensor:
+        from sglang_tpu.megakernels.dflash_megakernel.torch_ops import write_draft_kv
+
+        return write_draft_kv(
+            self._dflash_model,
+            target_hidden=target_hidden,
+            positions=positions,
+            cache_loc_2d=cache_loc_2d,
+            commit_lens=commit_lens,
+            kv_pool=self.draft_kv_pool(),
+        )
+
+
+def _step_kernel_flags(
+    *, draft_model: DFlashDraftModel, draft_config: DFlashDraftConfig
+) -> tuple[bool, bool]:
+    """(draft megakernel, fused KV writer) as set, after rejecting what they do not serve."""
+    draft_megakernel = tpu_envs.SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL.get()
+    fused_kv_writer = tpu_envs.SGLANG_TPU_DFLASH_FUSED_KV_WRITER.get()
+    if tpu_envs.SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK.get() != draft_megakernel:
+        raise NotImplementedError(
+            "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK is the draft megakernel's candidate "
+            "tail: set it together with SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL."
+        )
+    if not (draft_megakernel or fused_kv_writer):
+        return False, False
+    parallel = get_parallel()
+    unsupported = {
+        "a tensor-parallel size other than 8": parallel.tp_size != 8,
+        "DP attention": parallel.attn_dp_enabled,
+        "pipeline parallelism": parallel.pp_size > 1,
+        "decode context parallelism": parallel.attn_dcp_size > 1,
+        "P/D disaggregation": get_disagg().disaggregation_mode in ("prefill", "decode"),
+        "the draft KV ring (SGLANG_TPU_DFLASH_DRAFT_KV_RING)": (
+            tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
+        ),
+        "a draft without fp8 weight-only linears (SGLANG_TPU_DFLASH_FP8_DRAFT)": (
+            not tpu_envs.SGLANG_TPU_DFLASH_FP8_DRAFT.get()
+        ),
+        "an MLA draft": draft_config.is_mla,
+        "a draft other than DFlash2": not isinstance(draft_model, DFlash2DraftModel),
+    }
+    rejected = [name for name, hit in unsupported.items() if hit]
+    if rejected:
+        raise NotImplementedError(
+            "SGLANG_TPU_DFLASH_DRAFT_MEGAKERNEL / SGLANG_TPU_DFLASH_FUSED_KV_WRITER "
+            f"do not support {', '.join(rejected)}."
+        )
+    return draft_megakernel, fused_kv_writer
 
 
 def _check_supported(
