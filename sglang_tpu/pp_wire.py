@@ -22,10 +22,11 @@ The table is ``[compiler=<12 hex>;]<rows>:<order>,...[,*:<order>]``. The
 optional ``compiler`` field is the tag (``compiler_tag``) of the compiler whose
 layouts the table was derived from
 (``python -m sglang_tpu.tools.derive_pp_wire_tiles``): a hash of the libtpu's
-bytes and of LIBTPU_INIT_ARGS, XLA_FLAGS and TORCH_TPU_INTERNAL_XLA_OPTIONS. A
-process whose libtpu or flags give another tag, or whose libtpu cannot be read,
-turns the wire off: another compiler, or the same one with other flags, may
-pick other layouts. The scheduler's all-gather then checks that every rank
+bytes, the chip kind, the torch_tpu release and LIBTPU_INIT_ARGS, XLA_FLAGS
+and TORCH_TPU_INTERNAL_XLA_OPTIONS. A process whose libtpu, chip, release or
+flags give another tag, or that cannot read its libtpu or resolve its chip or
+release, turns the wire off: another compiler, chip or torch_tpu, or the same
+ones with other flags, may pick other layouts. The scheduler's all-gather then checks that every rank
 turned it off (build_pp_buffered_handoff). A table without the field is taken
 as written.
 
@@ -65,7 +66,8 @@ WIRE_WIDTH = 128
 COL = "col"
 ROW = "row"
 TILE_ROWS = 8
-# Hex digits of the libtpu SHA-256 a table's compiler field carries.
+# Hex digits of a table's compiler field (compiler_tag) and of a libtpu
+# fingerprint.
 FINGERPRINT_HEX = 12
 _COMPILER = "compiler"
 _FINGERPRINT = re.compile(f"[0-9a-f]{{{FINGERPRINT_HEX}}}")
@@ -160,6 +162,16 @@ def _file_digest(path: str, size: int, mtime_ns: int) -> str:
     return digest.hexdigest()
 
 
+def normalized_flags(
+    env: Mapping[str, str | None], *, names: tuple[str, ...] | None = None
+) -> dict[str, str]:
+    """``names`` (COMPILER_TAG_ENV_VARS by default) as ``env`` sets them, in
+    that order; unset and empty are the same flag value ("")."""
+    if names is None:
+        names = COMPILER_TAG_ENV_VARS
+    return {name: env.get(name) or "" for name in names}
+
+
 def compiler_tag(
     libtpu_sha256: str, env: Mapping[str, str | None], *, chip: str, torch_tpu: str
 ) -> str:
@@ -173,7 +185,7 @@ def compiler_tag(
             libtpu_sha256,
             chip,
             torch_tpu,
-            [[name, env.get(name) or ""] for name in COMPILER_TAG_ENV_VARS],
+            [list(item) for item in normalized_flags(env).items()],
         ]
     )
     return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
@@ -314,7 +326,8 @@ def _wire_table() -> _WireTable:
 def wire_tiles_cache_key() -> str:
     """The table compiled forwards bake in, for compile-cache keys: the one in
     force after the compiler check. The raw table string is not enough, since a
-    table with a compiler field compiles tiled or plain by the libtpu."""
+    table with a compiler field compiles tiled or plain by this process's
+    compiler tag (libtpu, chip, torch_tpu release and flags)."""
     try:
         table = _wire_table()
     except ValueError:

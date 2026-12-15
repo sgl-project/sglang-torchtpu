@@ -566,6 +566,58 @@ class TestBoundaryReaders(unittest.TestCase):
 
     @parameterized.expand(
         [
+            ("4_128", "{1,0:T(4,128)}"),
+            ("8_128_2_1", "{1,0:T(8,128)(2,1)}"),
+            ("untiled", "{1,0}"),
+        ]
+    )
+    def test_a_row_major_activation_in_other_tiles_reads_unknown(self, _, layout):
+        # The row order lists (8, 128) tiles too; every step keeps these.
+        module = _entry(HLO_4096.replace("{1,0:T(8,128)}", layout))
+        receive = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIsNone(send.order, send.evidence)
+
+    def test_a_fused_retile_viewed_back_reads_unknown(self):
+        # Inside the fusions a copy retiles and a bitcast views the result in
+        # the wire's tiles again; the bytes are not where either order puts them.
+        hlo = HLO_SAME_ORDER_COPY_FUSION.replace(
+            "  ROOT %copy.1 = f32[512,8192]{1,0:T(8,128)S(1)} copy(%param_0.1)",
+            "  %copy.1 = f32[512,8192]{1,0:T(8,128)(2,1)} copy(%param_0.1)\n"
+            "  ROOT %bitcast.1 = f32[512,8192]{1,0:T(8,128)S(1)} bitcast(%copy.1)",
+        ).replace(
+            "  ROOT %copy.2 = f32[512,8192]{1,0:T(8,128)} copy(%param_0.2)",
+            "  %copy.2 = f32[512,8192]{1,0:T(8,128)(2,1)} copy(%param_0.2)\n"
+            "  ROOT %bitcast.2 = f32[512,8192]{1,0:T(8,128)} bitcast(%copy.2)",
+        )
+        module = _entry(hlo)
+        for index in (138, 139):
+            receive = derive.read_receive(
+                module, input_index=index, rows=512, width=WIDTH
+            )
+            self.assertIsNone(receive.order, receive.evidence)
+        send = derive.read_send(module, output_index=0, rows=512, width=WIDTH)
+        self.assertIsNone(send.order, send.evidence)
+        self.assertIn("changes the tiling", send.evidence)
+
+    def test_a_bitcast_to_other_tiles_reads_unknown(self):
+        # The bitcast keeps the bytes, but the 2-D activation it leaves is not
+        # in the tiles the row order lists.
+        hlo = HLO_4096.replace(
+            "fusion(%Arg_138.1, %Arg_139.1)", "fusion(%bitcast.5, %Arg_139.1)"
+        ).replace(
+            "  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)\n",
+            "  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)\n"
+            "  %bitcast.5 = f32[4096,8192]{1,0:T(4,128)} bitcast(%Arg_138.1)\n",
+        )
+        reading = derive.read_receive(
+            _entry(hlo), input_index=138, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+
+    @parameterized.expand(
+        [
             ("call", HLO_8192),
             ("custom_call", HLO_8192_CUSTOM_CALL),
         ]
@@ -777,8 +829,14 @@ class TestCaptureToTable(unittest.TestCase):
         flags=FLAGS,
         accept_torch_tpu=None,
         body=lambda stage, rows: "",
+        on_topology=lambda: None,
     ):
         compiled = []
+
+        def topology_device_kind(topology):
+            on_topology()
+            return device_kind
+
         self.interfaces = []
 
         def compile_deviceless(text, topology, **interface):
@@ -812,7 +870,7 @@ class TestCaptureToTable(unittest.TestCase):
                     return_value=(FINGERPRINT, "/lib/libtpu.so"),
                 ),
                 patch.object(pp_wire, "libtpu_digest", return_value=LIBTPU_SHA256),
-                patch.object(derive, "topology_device_kind", return_value=device_kind),
+                patch.object(derive, "topology_device_kind", topology_device_kind),
             ):
                 report = derive.derive(
                     Path(tmp), topology="tpu7x:2x2x1", accept_torch_tpu=accept_torch_tpu
@@ -1013,6 +1071,39 @@ class TestCaptureToTable(unittest.TestCase):
             )
         )
         self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+
+    def test_flags_jax_appends_at_init_are_compared(self):
+        # On a TPU VM, importing JAX appends a flag to LIBTPU_INIT_ARGS; the
+        # replay would run with it, so the capture's flags no longer match.
+        def jax_init():
+            os.environ["LIBTPU_INIT_ARGS"] += " --xla_tpu_example_barrier=true"
+
+        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+            self.derive(on_topology=jax_init)
+
+    def test_a_torch_tpu_chip_spelling_matches_its_topology(self):
+        report, _ = self.derive(
+            lambda stage, rows: {"chip": "TPU v5e"}, device_kind="TPU v5 lite"
+        )
+        self.assertEqual(report["notes"], [])
+        self.assertEqual(
+            report["table"], f"compiler={_tag(chip='TPU v5e')};8192:col,4096:row"
+        )
+
+    @parameterized.expand(
+        [
+            ("v5e", "TPU v5e", "TPU v5 lite", True),
+            ("v5p", "TPU v5p", "TPU v5", True),
+            ("v6e_raw", "TPU v6e", "TPU v6 lite", True),
+            ("v6e", "TPU v6 lite", "TPU v6 lite", True),
+            ("7x_raw", "TPU v7", "TPU7x", True),
+            ("7x", "TPU7x", "TPU7x", True),
+            ("v5e_on_v5p", "TPU v5e", "TPU v5", False),
+            ("unknown", None, "TPU7x", False),
+        ]
+    )
+    def test_same_chip(self, _, captured, topology_kind, want):
+        self.assertEqual(derive.same_chip(captured, topology_kind), want)
 
     def test_the_tag_binds_the_capture_chip_and_torch_tpu(self):
         tags = {

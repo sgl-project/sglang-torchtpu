@@ -221,7 +221,7 @@ def tpu_kernel_inputs_digest(
     )
     inputs = {
         # A wire table with a compiler field compiles tiled or plain by the
-        # libtpu, which its raw env value (in env_fields) does not show.
+        # compiler tag, which its raw env value (in env_fields) does not show.
         "pp_wire_tiles": pp_wire.wire_tiles_cache_key(),
         "sources": source_digest,
         # Knobs such as SGLANG_TPU_FP8_MOE_FP32_SCALES change kernel bodies

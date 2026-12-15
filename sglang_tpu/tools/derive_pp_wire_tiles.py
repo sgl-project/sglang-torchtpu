@@ -94,13 +94,14 @@ Method:
      that op, ``row`` when every chain reaches it as the row-major activation,
      unknown when they disagree or a chain reads unknown as for send.
 
-   The wire reproduces only the (8, 128)-tiled activation: every step on a
-   chain other than a bitcast must keep the physical tiles (memory space
-   aside), and a token-minor activation must have (8, 128) tiles. A step
-   that changes them ({1,0:T(8,128)} to {1,0:T(8,128)(2,1)}, or a relayout
-   to {0,1:T(4,128)}, say) is a relayout no wire order removes: a send chain
-   through one reads unknown, and a receive branch through one votes
-   unknown.
+   Both orders list (8, 128) tiles, so the wire reproduces only the
+   (8, 128)-tiled activation: every step on a chain other than a bitcast must
+   keep the physical tiles (memory space aside), and the 2-D activation, row-
+   major or token-minor, must have (8, 128) tiles. A step that changes them
+   ({1,0:T(8,128)} to {1,0:T(8,128)(2,1)}, or a relayout to {0,1:T(4,128)},
+   say) is a relayout no wire order removes: a send chain through one reads
+   unknown, and a receive branch through one votes unknown. An activation
+   in other tiles is not one the readers recognize either.
 
    Asking whether any [rows, width] value anywhere is token-minor is not this
    test: forwards transpose internally at every size, so it reads ``col`` for
@@ -112,9 +113,9 @@ Method:
    16 rows) or a count that does not tile in the order (``pp_wire.tiles_fit``)
    leaves the count off: the plain wire.
 4. Emit ``compiler=<pp_wire.compiler_tag>;``, the tag serving computes for
-   this libtpu with the capture's LIBTPU_INIT_ARGS, XLA_FLAGS and
-   TORCH_TPU_INTERNAL_XLA_OPTIONS (so a redeploy with other flags turns the
-   wire off), and the counts that have an order, largest first. Counts without
+   this libtpu with the capture's chip kind, torch_tpu release,
+   LIBTPU_INIT_ARGS, XLA_FLAGS and TORCH_TPU_INTERNAL_XLA_OPTIONS (so a
+   redeploy with another chip, release or flags turns the wire off), and the counts that have an order, largest first. Counts without
    an entry travel plain. With ``--accept-torch-tpu`` naming the capture's
    torch_tpu release, the table is emitted despite a release mismatch; the
    report and a ``#`` line above the table record the override.
@@ -504,7 +505,10 @@ def _order(layout: str) -> str:
     return layout.split(":")[0]
 
 
-_ARRAY = re.compile(r"(\w+)\[([^\]]*)\]\{([^}:]*)")
+_ARRAY = re.compile(r"(\w+)\[([^\]]*)\]\{([^}:]*)(?::([^}]*))?\}")
+_TILES = re.compile(r"T((?:\(\d+(?:,\d+)*\))+)")
+# The float32 tiles both wire orders list (pp_wire.to_wire_tiles).
+_WIRE_TILES = f"({pp_wire.TILE_ROWS},{pp_wire.WIRE_WIDTH})"
 
 
 class _Array(NamedTuple):
@@ -512,11 +516,14 @@ class _Array(NamedTuple):
     dims: tuple[int, ...]
     # Dimension numbers minor to major, as the layout lists them.
     order: tuple[int, ...]
+    # The physical tiles, e.g. "(8,128)(2,1)"; empty without tiling. Memory
+    # space and other layout attributes are left out.
+    tiles: str
 
 
 def _array(shape: str) -> _Array | None:
-    """An array shape's element type, dims and dimension order; None for a
-    tuple or a shape without a full layout."""
+    """An array shape's element type, dims, dimension order and tiles; None
+    for a tuple or a shape without a full layout."""
     if shape.startswith("("):
         return None
     match = _ARRAY.match(shape)
@@ -526,7 +533,8 @@ def _array(shape: str) -> _Array | None:
     order = tuple(int(d) for d in match.group(3).split(",") if d)
     if sorted(order) != list(range(len(dims))):
         return None
-    return _Array(match.group(1), dims, order)
+    tiles = _TILES.search(match.group(4) or "")
+    return _Array(match.group(1), dims, order, tiles.group(1) if tiles else "")
 
 
 def _first_array_order(shape: str) -> tuple[int, ...] | None:
@@ -548,22 +556,6 @@ def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
     )
 
 
-_TILES = re.compile(r"T((?:\(\d+(?:,\d+)*\))+)")
-# The float32 tiles the wire's col order lists.
-_WIRE_TILES = f"({pp_wire.TILE_ROWS},{pp_wire.WIRE_WIDTH})"
-
-
-def _first_array_tiles(shape: str) -> str:
-    """The physical tiles of an array shape's layout (or of a tuple's first
-    element), e.g. "(8,128)(2,1)"; empty without tiling. Memory space and
-    other layout attributes are left out."""
-    match = re.match(r"\(?\s*\w+\[[^\]]*\]\{([^}]*)\}", shape)
-    if match is None or ":" not in match.group(1):
-        return ""
-    tiles = _TILES.search(match.group(1).split(":", 1)[1])
-    return tiles.group(1) if tiles else ""
-
-
 def _relays_out(op: Instruction, source: Instruction | None) -> bool:
     """A transpose, or a copy to another dimension order: an op that moves
     bytes into another order. A copy that only changes memory space does
@@ -582,7 +574,8 @@ def _keeps_tiles(op: Instruction, before: str, after: str) -> bool:
     physical tiles. A bitcast keeps the bytes whatever its layout says."""
     if op.opcode == "bitcast":
         return True
-    return _first_array_tiles(before) == _first_array_tiles(after)
+    source, target = _array(before), _array(after)
+    return source is not None and target is not None and source.tiles == target.tiles
 
 
 def _fusion_path(op: Instruction, module: HloModule) -> list[Instruction] | None:
@@ -791,9 +784,9 @@ def _through_backward(
 
 def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
     """ "row" when the array is the float32 activation laid out tokens-major,
-    "token" when it is a 2-D one laid out token-minor in the (8, 128) tiles
-    the wire reproduces, None for any other array: another shape or tiling,
-    or a view in which the token axis is lost."""
+    "token" when it is a 2-D one laid out token-minor, both in the (8, 128)
+    tiles the wire's orders list; None for any other array: another shape or
+    tiling, or a view in which the token axis is lost."""
     if axis is None:
         return None
     array = _array(axis.shape)
@@ -801,9 +794,9 @@ def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
         return None
     if array.dims[axis.dim] != rows or array.dims[1 - axis.dim] != width:
         return None
-    if array.order[0] != axis.dim:
-        return "row"
-    return "token" if _first_array_tiles(axis.shape) == _WIRE_TILES else None
+    if array.tiles != _WIRE_TILES:
+        return None
+    return "token" if array.order[0] == axis.dim else "row"
 
 
 class Reading(NamedTuple):
@@ -1246,8 +1239,9 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
             *(sidecar[key] for key in _RUN_FIELDS),
             # Unset and empty are the same flag value, as in the compiler tag.
             json.dumps(
-                {k: v or "" for k, v in sidecar["compiler_flags"].items()},
-                sort_keys=True,
+                pp_wire.normalized_flags(
+                    sidecar["compiler_flags"], names=pp_wire.COMPILER_FLAG_ENV_VARS
+                )
             ),
         )
         for _, sidecar in captured
@@ -1306,18 +1300,31 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
             f"{fingerprint}: run with serving's TPU_LIBRARY_PATH"
         )
     # Unset and empty are the same flag value, as in the compiler tag.
-    flags = {
-        name: os.environ.get(name) or "" for name in pp_wire.COMPILER_FLAG_ENV_VARS
-    }
-    recorded = {
-        name: run["compiler_flags"].get(name) or ""
-        for name in pp_wire.COMPILER_FLAG_ENV_VARS
-    }
+    names = pp_wire.COMPILER_FLAG_ENV_VARS
+    flags = pp_wire.normalized_flags(os.environ, names=names)
+    recorded = pp_wire.normalized_flags(run["compiler_flags"], names=names)
     if flags != recorded:
         raise ValueError(
             f"the capture ran with {run['compiler_flags']}, this process has "
             f"{flags}: export serving's compiler flags"
         )
+
+
+# TorchTPU spellings serving_chip_kind keeps, as jax topologies name the same
+# chips; the comparison with --topology only (the tag keeps serving's own).
+_TOPOLOGY_CHIP = {
+    "TPU v5e": "TPU v5 lite",
+    "TPU v5p": "TPU v5",
+    "TPU v6e": "TPU v6 lite",
+    "TPU v7": "TPU7x",
+}
+
+
+def same_chip(captured: str | None, topology_kind: str) -> bool:
+    """Whether the capture's chip kind and a topology's name one chip."""
+    if captured is None:
+        return False
+    return _TOPOLOGY_CHIP.get(captured, captured) == topology_kind
 
 
 def topology_device_kind(topology: str) -> str:
@@ -1379,7 +1386,7 @@ def diagnostic_reasons(
     width_refusal = pp_wire.wire_width_refusal(run["width"])
     if width_refusal is not None:
         reasons.append(f"diagnostic only: serving refuses the width: {width_refusal}")
-    if run["chip"] != device_kind:
+    if not same_chip(run["chip"], device_kind):
         reasons.append(
             f"diagnostic only: the capture ran on {run['chip']!r}, --topology "
             f"{topology} has {device_kind!r} chips"
@@ -1469,8 +1476,8 @@ def _read_captured(
 def capture_compiler_tag(library: str, run: Mapping) -> str:
     """The ``compiler`` field serving computes for this libtpu with the
     capture's chip, torch_tpu release and compiler flags
-    (pp_wire.compiler_tag). Serving resolving neither chip nor release keeps
-    no table, so an empty one here matches nothing it computes."""
+    (pp_wire.compiler_tag). Serving that cannot resolve its chip or release
+    keeps no table, so an empty one here matches nothing it computes."""
     env = {**run["compiler_flags"], pp_wire.XLA_OPTIONS_ENV_VAR: run["xla_options"]}
     return pp_wire.compiler_tag(
         pp_wire.libtpu_digest(library),
@@ -1485,13 +1492,16 @@ def derive(
 ) -> dict:
     """Compile and read every captured module; the table and the report."""
     fingerprint, library = _this_libtpu_fingerprint()
+    # Importing JAX for the topology runs its Cloud TPU init, which can append
+    # a flag to LIBTPU_INIT_ARGS; compare the flags the replay then runs with.
+    device_kind = topology_device_kind(topology)
     captured, run = _load_capture(directory)
     _check_compiler(run, fingerprint)
     tag = capture_compiler_tag(library, run)
     notes = diagnostic_reasons(
         run,
         topology=topology,
-        device_kind=topology_device_kind(topology),
+        device_kind=device_kind,
         accept_torch_tpu=accept_torch_tpu,
     )
     mismatch = torch_tpu_mismatch(run)
