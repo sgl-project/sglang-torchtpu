@@ -65,8 +65,8 @@ _SPECIALS = [
 ]
 
 
-@lru_cache(maxsize=1)
-def _safe_backend_json():
+@lru_cache(maxsize=None)
+def _safe_backend_json(split_regex=ppe._INTRA_SPLIT_REGEX):
     """A GLM / Llama-3 shaped backend: the pipeline `_intra_cut_safe` accepts.
 
     Only the pre-tokenizer pipeline and the model type decide which cut points
@@ -77,9 +77,7 @@ def _safe_backend_json():
     backend = Tokenizer(models.BPE())
     backend.pre_tokenizer = pre_tokenizers.Sequence(
         [
-            pre_tokenizers.Split(
-                Regex(ppe._INTRA_SPLIT_REGEX), behavior="isolated", invert=False
-            ),
+            pre_tokenizers.Split(Regex(split_regex), behavior="isolated", invert=False),
             pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
         ]
     )
@@ -99,8 +97,8 @@ def _safe_backend_json():
     return backend.to_str()
 
 
-def _tokenizer(mutate=None, **kwargs):
-    backend = Tokenizer.from_str(_safe_backend_json())
+def _tokenizer(mutate=None, split_regex=ppe._INTRA_SPLIT_REGEX, **kwargs):
+    backend = Tokenizer.from_str(_safe_backend_json(split_regex))
     if mutate is not None:
         mutate(backend)
     return PreTrainedTokenizerFast(tokenizer_object=backend, **kwargs)
@@ -280,9 +278,10 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
         )
         self.assertIn(ppe._parallel_ok, (True, False))
 
-    def _run_probe(self, process_cpu, thread_cpu):
+    def _run_probe(self, process_cpu, thread_cpu, text=None):
         ppe._parallel_ok = None
-        text = "hello world, this is a test\n" * 4000
+        if text is None:
+            text = "hello world, this is a test\n" * 4000
         with (
             unittest.mock.patch.object(
                 ppe.time, "perf_counter", side_effect=(1.0, 1.01)
@@ -306,6 +305,16 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
     def test_the_probe_rejects_one_cpu(self):
         self.assertFalse(self._run_probe(process_cpu=0.01, thread_cpu=0.0))
 
+    def test_the_probe_waits_for_a_batch_one_chunk_does_not_dominate(self):
+        """A batch whose largest chunk holds most of the text runs near one CPU
+        on a working pool, so it must not turn the helper off for the process."""
+        # No ASCII intra cut points after the added token: two uneven chunks.
+        text = "x" * 3000 + "<think>" + "中文 " * 20000
+        chunks = _chunk_ids(self.tokenizer, text)[1]
+        self.assertEqual(len(chunks), 2)
+        self.assertGreater(2 * max(map(len, chunks)), len(text))
+        self.assertIsNone(self._run_probe(process_cpu=0.01, thread_cpu=0.0, text=text))
+
     def test_a_forked_process_rechecks_parallelism(self):
         old_pid = getattr(ppe, "_parallel_pid", None)
         self.addCleanup(setattr, ppe, "_parallel_pid", old_pid)
@@ -324,6 +333,17 @@ class TestSafePipelineIdsAreIdentical(_EncodeCase):
             ppe.parallel_prompt_encode(self.tokenizer, text, {})
         self.assertEqual(ppe._parallel_pid, 101)
         self.assertTrue(ppe._parallel_ok)
+
+
+class TestCaseSplitPipelineIdsAreIdentical(TestSafePipelineIdsAreIdentical):
+    """The same identity for the case-split (o200k style) pre-token regex."""
+
+    def setUp(self):
+        super().setUp()
+        self.tokenizer = _tokenizer(split_regex=ppe._INTRA_CASE_SPLIT_REGEX)
+
+    def test_the_case_split_regex_takes_intra_cuts(self):
+        self.assertIsNotNone(ppe._plan_for(self.tokenizer)[4])
 
 
 def _metaspace(backend):
