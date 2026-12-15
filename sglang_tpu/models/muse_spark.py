@@ -6857,20 +6857,24 @@ def _select_kn_fused_lm_head_tn(
     """Return optimal ``lmh_tn`` (512 or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
 
     Strictly gated to silicon-verified 2-scope (``use_3scope=False``) winning regimes:
-    - TP=8 B=128: shared prefix (``tn=1024``); non-shared ``pps <= 24`` uses 3-scope (w132,
-      beating 2-scope fused ``lm_head`` by -435..-542 us at K=62);
-    - TP=8 B=64: shared prefix or non-shared ``5 < pps <= 24`` (``tn=1024``), or ``60 <= pps < 200`` (``tn=512``).
-    All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``), TP=16,
-    TP=8 B=64 ``pps<=5`` or ``pps>=200``, and TP=8 B=128 non-shared ``pps>24`` stay unfused (return None).
+    - TP=8 B=128: shared prefix (``tn=1024``) or non-shared ``pps > 24`` (``tn=512``,
+      beating unfused and ``tn=1024`` across 32K..256K W4A8 & BF16); non-shared ``pps <= 24``
+      uses 3-scope (w132, beating 2-scope fused ``lm_head`` at K=62);
+    - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
+      or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16).
+    All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``)
+    and TP=16 stay unfused (return None).
     """
     if tp == 8 and n_tok == 128:
         if is_shared_ful:
             return 1024
+        if pps_ful > 24:
+            return 512
         return None
     if tp == 8 and n_tok == 64:
-        if is_shared_ful or (5 < pps_ful <= 24):
+        if is_shared_ful or pps_ful > 5:
             return 1024
-        if 60 <= pps_ful < 200:
+        if pps_ful > 0:
             return 512
         return None
     return None

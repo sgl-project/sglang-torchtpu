@@ -35,25 +35,26 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn)
-    #    (w132 promoted TP=8 B=128 non-shared 8 < pps <= 24 to 3-scope, beating 2-scope fused lm_head by -435..-542us at K=62)
+    # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn, updated by w142)
+    #    (w132 promoted TP=8 B=128 non-shared <=24pps to 3-scope; w142 widens B=64 1K->512 / >=8K->1024 & B=128 >24pps->512)
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) is None  # 3-scope (w132)!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) is None  # 3-scope (w132)!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) is None  # 3-scope (w132)!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=8, is_shared_ful=False) is None  # 3-scope!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None  # 3-scope!
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=25, is_shared_ful=False) is None
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=128, is_shared_ful=False) is None
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=25, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=128, is_shared_ful=False) == 512
 
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=544, is_shared_ful=True) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=8, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 512
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=512, is_shared_ful=False) is None
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) is None
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) is None
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=36, is_shared_ful=False) is None
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=512, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=36, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=128, pps_ful=4, is_shared_ful=False) is None
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=128, pps_ful=7, is_shared_ful=False) is None
