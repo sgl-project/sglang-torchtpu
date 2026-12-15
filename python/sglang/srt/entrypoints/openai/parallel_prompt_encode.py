@@ -77,10 +77,24 @@ _ID_PRESERVING_POST_PROCESSORS = {
     "RobertaProcessing",
 }
 
-# Pre-token regex for which the intra-gap cut points below were verified.
+# Pre-token regexes for which the intra-gap cut points below were verified.
 _INTRA_SPLIT_REGEX = (
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}|"
     r" ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+# Case-split letter runs with attached contractions (o200k style, e.g. Muse
+# Spark). Its letter pieces also end at the last letter of a run and none of its
+# newline pieces continue into a letter, so the same cut points hold.
+_INTRA_CASE_SPLIT_REGEX = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+)
+_INTRA_SPLIT_PATTERNS = (
+    {"Regex": _INTRA_SPLIT_REGEX},
+    {"Regex": _INTRA_CASE_SPLIT_REGEX},
 )
 # ASCII letters only: Python and Oniguruma agree on them for \p{L}.
 _INTRA_CUT = re.compile(r"(?<=[A-Za-z])(?= [A-Za-z])|(?<=\n)(?=[A-Za-z])")
@@ -136,7 +150,7 @@ def _intra_cut_safe(cfg):
     return (
         cfg.get("normalizer") is None
         and split.get("type") == "Split"
-        and split.get("pattern") == {"Regex": _INTRA_SPLIT_REGEX}
+        and split.get("pattern") in _INTRA_SPLIT_PATTERNS
         and split.get("behavior") == "Isolated"
         and not split.get("invert")
         and bl.get("type") == "ByteLevel"
@@ -288,7 +302,9 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     if len(chunks) < 2:
         return tokenizer.encode(text, **encode_kwargs)
 
-    check = _parallel_ok is None
+    # One chunk holding most of the text keeps a working pool near one CPU too,
+    # so only a batch whose largest chunk is at most half the text can tell.
+    check = _parallel_ok is None and 2 * max(map(len, chunks)) <= len(text)
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
     encodings = backend.encode_batch(chunks, add_special_tokens=False)
