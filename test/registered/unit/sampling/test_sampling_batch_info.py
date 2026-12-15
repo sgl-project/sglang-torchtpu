@@ -1434,9 +1434,17 @@ class TestHostSamplingMode(CustomTestCase):
                     padded, live = self._padded_and_live(
                         sampler, info, logits, positions, physical_rows=8
                     )
-                    self.assertTrue(torch.equal(padded[0], live[0]))
-                    self.assertTrue(torch.equal(padded[1], live[1]))
-                    self.assertTrue(torch.isfinite(live[1]).all())
+                    if name in ("greedy", "seeded"):
+                        # These draws do not depend on the row count (on CPU, bitwise).
+                        self.assertTrue(torch.equal(padded[0], live[0]))
+                        self.assertTrue(torch.equal(padded[1], live[1]))
+                    # Unseeded draws may differ by row count on TPU: check each
+                    # row's logprob against its own sampled token instead.
+                    expected = torch.log_softmax(logits / info.temperatures, dim=-1)
+                    for tokens, logprobs in (padded, live):
+                        torch.testing.assert_close(
+                            logprobs, expected.gather(1, tokens[:, None])[:, 0]
+                        )
 
     def test_padded_rows_refuse_logprobs_beyond_the_sampled_token(self):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput

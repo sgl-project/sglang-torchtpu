@@ -1484,7 +1484,7 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
         served = self._kernel_calls(self._serving_infos)
         self.assertLessEqual(served, warmed)
 
-    def test_every_variant_is_warmed_with_sampled_token_logprobs(self):
+    def test_each_bucket_warms_greedy_and_sampled_token_logprobs(self):
         from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
         from sglang_tpu.sampler import _DeviceParamCache, only_sampled_token_logprob
         from sglang_tpu.sampling import warmup as warmup_module
@@ -1521,9 +1521,11 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
                 make_logits=lambda rows: torch.randn(rows, self.VOCAB),
             )
         plain = {(r, v) for r, v, lp in calls if not lp}
-        with_logprobs = {(r, v) for r, v, lp in calls if lp}
+        with_logprobs = {(r, v[0]) for r, v, lp in calls if lp}
         self.assertEqual({r for r, _ in plain}, {1, 4})
-        self.assertEqual(plain, with_logprobs)
+        # Logprobs read the unfiltered rows: one greedy and one sampled run per bucket.
+        self.assertEqual(with_logprobs, set(product((1, 4), (True, False))))
+        self.assertEqual(len(calls), len(plain) + len(with_logprobs))
 
 
 def _argmax_shard(width: int, world_size: int, rank: int, **overrides) -> TpuVocabShard:

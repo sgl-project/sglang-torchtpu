@@ -23,14 +23,22 @@ def _sampling_variants():
     return variants
 
 
+def _warmup_runs():
+    """(variant, return_logprob) pairs to warm.
+
+    Sampled-token logprobs read the unfiltered logits or probs, so one greedy
+    and one sampled variant reach every logprob program.
+    """
+    variants = _sampling_variants()
+    return [(v, False) for v in variants] + [(v, True) for v in variants[:2]]
+
+
 @torch.no_grad()
 def warmup_host_sampling(sampler, buckets, vocab_size, device, *, make_logits):
     width = min(MAX_DISTRIBUTED_TOP_K, vocab_size)
     for rows in buckets:
         positions = torch.zeros(rows, dtype=torch.int64, device=device)
-        # Sampled-token logprobs (RL rollouts) keep the padded path too.
-        variants = product(_sampling_variants(), (False, True))
-        for (greedy, top_k, top_p, min_p, mixed_k), return_logprob in variants:
+        for (greedy, top_k, top_p, min_p, mixed_k), return_logprob in _warmup_runs():
             # Use the real eager LM head when it lives outside the decoder graph.
             logits = make_logits(rows)
             k = 1 if greedy else width if top_k else TOP_K_ALL
