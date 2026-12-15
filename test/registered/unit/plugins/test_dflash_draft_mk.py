@@ -283,6 +283,88 @@ def test_non_causal_swa_attention_boundary_and_window(kv_dtype: str, swa: int) -
     assert float(jnp.max(jnp.abs(out_pert[0].astype(jnp.float32) - out[0].astype(jnp.float32)))) > 1e-3
 
 
+def test_non_causal_swa_unaligned_3chunk_and_no_oob_reads() -> None:
+    """Unaligned ctx_len in (2047, 2306] spans 3 chunks safely without OOB page reads."""
+    cfg = DFlashMKConfig(
+        tp=1,
+        n_layers=1,
+        hidden=1024,
+        q_heads=2,
+        kv_heads=1,
+        head_dim=128,
+        inter_local=512,
+        block_size=4,
+        conv_taps=2,
+        conv_groups=64,
+        conv_group_size=16,
+        vocab_size=512,
+        v_local=500,
+        v_pad=512,
+        top_k=4,
+        page_size=256,
+        sliding_window=2048,
+        max_pages_per_req=10,
+        kv_dtype="fp8_e4m3",
+        n_req=2,
+        rows=8,
+        emb_is_partial=False,
+        ring_slots=6,
+        stream_depth=4,
+    ).validate()
+
+    # Verify chunk bounds & clamped page offsets never exceed max_pages_per_req (10)
+    # for 3-chunk unaligned contexts (ctx_len=2176 and ctx_len=2306).
+    cpt = cfg.kv_chunk_pages * cfg.page_size
+    for ctx_len, exp_chunks in [(2048, 2), (2176, 3), (2306, 3)]:
+        first_tok = max(ctx_len - cfg.sliding_window + 1, 0)
+        first_ch = first_tok // cpt
+        n_ch = (ctx_len - 1) // cpt - first_ch + 1
+        assert n_ch == exp_chunks
+        for ci in range(first_ch, first_ch + n_ch):
+            for pi in range(cfg.kv_chunk_pages):
+                pg_no = min(ci * cfg.kv_chunk_pages + pi, cfg.max_pages_per_req - 1)
+                assert 0 <= pg_no < cfg.max_pages_per_req
+
+    rng = np.random.default_rng(2049)
+    q = jnp.asarray(rng.standard_normal((8, 2, 128)) * 0.2, jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((8, 1, 128)) * 0.2, jnp.bfloat16)
+    kv_buf = jnp.zeros((22, 256, 1, 4, 128), dtype=jnp.float8_e4m3fn)
+    kv_buf = kv_buf.at[:, :, 0, 0, :].set(
+        jnp.asarray(rng.standard_normal((22, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    kv_buf = kv_buf.at[:, :, 0, 1, :].set(
+        jnp.asarray(rng.standard_normal((22, 256, 128)) * 0.2, jnp.float8_e4m3fn)
+    )
+    # Req 0 uses pages [0..9] (ctx_len=2176 -> 9 live pages [0..8], page 9 unused);
+    # Req 1 uses distinct pages [10..19] (ctx_len=2306 -> page 10 outside SWA, pages 11..19 live).
+    kv_lens = jnp.array([2176 + 4, 2306 + 4], dtype=jnp.int32)
+    page_indices = jnp.arange(20, dtype=jnp.int32)
+
+    out = _ref_swa_attention(q, k, v, kv_buf, kv_lens, page_indices, cfg=cfg)
+    assert out.shape == (8, 256)
+    assert np.all(np.isfinite(np.asarray(out, dtype=np.float32)))
+
+    # Poison unused/out-of-window pages (req 0 page 9, req 1 page 10, extra pages 20..21)
+    # with large finite fp8 values; outputs must stay bit-exact.
+    poison = jnp.full((256, 128), 400.0, dtype=jnp.float8_e4m3fn)
+    kv_poisoned = kv_buf.at[9, :, 0, :2, :].set(poison[:, None, :])
+    kv_poisoned = kv_poisoned.at[10, :, 0, :2, :].set(poison[:, None, :])
+    kv_poisoned = kv_poisoned.at[20:, :, 0, :2, :].set(poison[None, :, None, :])
+    out_poisoned = _ref_swa_attention(
+        q, k, v, kv_poisoned, kv_lens, page_indices, cfg=cfg
+    )
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(out_poisoned))
+
+    # Verify req 1 page 19's first 2 tokens [2304, 2305] ARE live while token 2306+ is masked.
+    kv_live_mut = kv_buf.at[19, 1, 0, 1, :].set(jnp.asarray(4.0, jnp.float8_e4m3fn))
+    out_live_mut = _ref_swa_attention(
+        q, k, v, kv_live_mut, kv_lens, page_indices, cfg=cfg
+    )
+    assert float(jnp.max(jnp.abs(out_live_mut[4:].astype(jnp.float32) - out[4:].astype(jnp.float32)))) > 1e-3
+    np.testing.assert_array_equal(np.asarray(out[:4]), np.asarray(out_live_mut[:4]))
+
+
 def test_pack_smalls_and_ref_forward_smoke() -> None:
     """pack_dflash_weights preserves every smalls row and dflash_draft_block_ref produces valid top-k."""
     cfg = DFlashMKConfig(
