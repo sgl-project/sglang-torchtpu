@@ -30,7 +30,9 @@ def _warmup_runs():
     and one sampled variant reach every logprob program.
     """
     variants = _sampling_variants()
-    return [(v, False) for v in variants] + [(v, True) for v in variants[:2]]
+    greedy, plain_sampled = variants[:2]
+    with_logprobs = [(greedy, True), (plain_sampled, True)]
+    return [(v, False) for v in variants] + with_logprobs
 
 
 @torch.no_grad()

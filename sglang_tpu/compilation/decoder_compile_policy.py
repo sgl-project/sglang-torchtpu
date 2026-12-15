@@ -1289,6 +1289,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         info = getattr(batch, "sampling_info", None)
         if info is None or not supports_padded_sampling(info):
             return False
+        if batch.return_logprob:
+            sampled_token_only = only_sampled_token_logprob(
+                batch.top_logprobs_nums, batch.token_ids_logprobs
+            )
+            if not sampled_token_only or needs_input_logprob(batch):
+                return False
         observer = getattr(self.model_runner, "sampling_observer", None)
         return (
             # Beam-member tails are sliced by the worker before sampling.
@@ -1298,15 +1304,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 or batch.forward_mode.is_extend_without_speculative()
             )
             and not batch.is_prefill_only
-            and (
-                not batch.return_logprob
-                or (
-                    only_sampled_token_logprob(
-                        batch.top_logprobs_nums, batch.token_ids_logprobs
-                    )
-                    and not needs_input_logprob(batch)
-                )
-            )
             and batch.capture_hidden_mode == CaptureHiddenMode.NULL
             and not batch.return_pooled_hidden_states
             and not batch.return_hidden_states_before_norm

@@ -636,15 +636,14 @@ class TpuSampler(Sampler):
                 else logits_output.next_token_logits
             )
             physical_rows = logits.shape[0]
-            if physical_rows != live_rows and (
-                not supports_padded_sampling(sampling_info)
-                or (
-                    return_logprob
-                    and not only_sampled_token_logprob(
-                        top_logprobs_nums, token_ids_logprobs
-                    )
-                )
-            ):
+            padded_rows = physical_rows != live_rows
+            logprobs_fit_padding = not return_logprob or only_sampled_token_logprob(
+                top_logprobs_nums, token_ids_logprobs
+            )
+            can_use_padded = (
+                supports_padded_sampling(sampling_info) and logprobs_fit_padding
+            )
+            if padded_rows and not can_use_padded:
                 raise ValueError("This sampling mode requires live-row logits")
             if (
                 sampling_info.sampling_seed is not None
