@@ -15,17 +15,22 @@ sidecars record another libtpu fingerprint or other flags::
 
 It prints ``compiler=<libtpu fingerprint>;<rows>:<order>,...`` and writes a JSON
 report of every module's reading and every row count left off, and why. The
-sidecars of one server share a config digest (model config and server
-arguments without host- and launch-specific ones, PP and TP sizes, widths,
-dtypes and compile buckets; ``pp_wire.capture_config_digest``); every stage
+sidecars of one server share a config digest (model and draft configs,
+resolved server arguments without host- and launch-specific ones, PP and TP
+sizes, widths, dtypes and compile buckets; ``pp_wire.capture_config_digest``);
+every stage
 must be captured and the stages' layer ranges must partition the model. The
-tool refuses a directory that mixes captures.
+digest also covers the process's TPU compile-cache key (kernel sources and
+every env knob they read), so equal digests mean equal programs. A directory
+should hold one launch's capture; the digest is the guard, and the tool
+refuses a directory that mixes captures.
 
 The report is diagnostic only, with no table, when the replay would not
 compile as serving does or serving would refuse the table: the model does not
 opt in (``pp_wire_tiles``); TP > 1 (modules compile for one chip, without the
 tensor-parallel partition); serving set TORCH_TPU_INTERNAL_XLA_OPTIONS, which
-the replay does not apply; the transfer width is one serving refuses
+the replay does not apply; the capture ran with the lockstep hand-off, which
+refuses a wire table; the transfer width is one serving refuses
 (``pp_wire.wire_width_refusal``); or the capture's chip kind differs from the
 ``--topology`` chips. A module that fails to compile leaves its row count off
 with the error.
@@ -95,6 +100,7 @@ module with a non-empty one is refused rather than compiled without its tiling
 from __future__ import annotations
 
 import argparse
+import collections
 import json
 import math
 import os
@@ -762,6 +768,31 @@ def _votes(
     return votes
 
 
+def entry_parameter(module: HloModule, index: int) -> Instruction | None:
+    """The ENTRY value holding executable argument ``index``: its
+    ``parameter(index)``, or, when the compiler passes the arguments as one
+    tuple (as it does past a couple of thousand), the get-tuple-element of
+    ``parameter(0)`` at that index."""
+    params = [op for op in module.entry.values() if op.opcode == "parameter"]
+    for op in params:
+        if op.operand_text.strip() == str(index):
+            if not op.shape.startswith("("):
+                return op
+            break
+    tupled = [op for op in params if op.shape.startswith("(")]
+    if len(params) != 1 or len(tupled) != 1:
+        return None
+    (param,) = tupled
+    for op in module.entry.values():
+        if (
+            op.opcode == "get-tuple-element"
+            and op.operands == (param.name,)
+            and re.search(rf"\bindex={index}\b", op.attributes)
+        ):
+            return op
+    return None
+
+
 def read_receive(
     module: HloModule, *, input_index: int, rows: int, width: int
 ) -> Reading:
@@ -771,14 +802,7 @@ def read_receive(
     computes on it, ``row`` when every chain reaches it as the row-major
     activation, unknown when they disagree, a relayout makes anything else,
     or a chain loses the token axis."""
-    param = next(
-        (
-            op
-            for op in module.entry.values()
-            if op.opcode == "parameter" and op.operand_text.strip() == str(input_index)
-        ),
-        None,
-    )
+    param = entry_parameter(module, input_index)
     if param is None:
         return Reading(None, f"no parameter({input_index})")
     axis = _Axis(0, param.shape)
@@ -797,14 +821,11 @@ def _replay_error(
 ) -> str | None:
     """Why the compiled parameters do not carry serving's non-default layouts,
     or None."""
-    params = {
-        op.operand_text.strip(): op
-        for op in module.entry.values()
-        if op.opcode == "parameter"
-    }
     for index, layout in enumerate(argument_layouts):
-        param = params.get(str(index))
-        if param is None or not layout:
+        if not layout:
+            continue
+        param = entry_parameter(module, index)
+        if param is None:
             continue
         match = re.search(r"\]\{([^}]*)\}", param.shape)
         rank = param.shape.split("]")[0].count(",") + 1
@@ -925,10 +946,15 @@ _RUN_FIELDS = (
     "libtpu",
     "chip",
     "xla_options",
+    "handoff",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
     "without the tensor-parallel partition)"
+)
+LOCKSTEP_HANDOFF = (
+    "diagnostic only: the capture ran with the lockstep hand-off, which "
+    "refuses a wire table; capture with SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"
 )
 XLA_OPTIONS_NOT_REPLAYED = (
     "diagnostic only: serving XLA options not replayed "
@@ -1035,6 +1061,8 @@ def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list
         reasons.append(TP_REPLAY_UNSUPPORTED)
     if run["xla_options"]:
         reasons.append(XLA_OPTIONS_NOT_REPLAYED)
+    if run["handoff"] != "buffered":
+        reasons.append(LOCKSTEP_HANDOFF)
     width_refusal = pp_wire.wire_width_refusal(run["width"])
     if width_refusal is not None:
         reasons.append(f"diagnostic only: serving refuses the width: {width_refusal}")
@@ -1051,6 +1079,18 @@ def _this_libtpu_fingerprint() -> tuple[str, str]:
     if path is None:
         raise SystemExit("no libtpu: set TPU_LIBRARY_PATH or install libtpu")
     return pp_wire.libtpu_fingerprint(path), path
+
+
+def _compile_key(sidecar: Mapping) -> str:
+    """What one compile serves: the module text and its interface (ranks can
+    bind one module text with other layouts)."""
+    return json.dumps(
+        [
+            sidecar["module_sha256"],
+            sidecar["argument_layouts"],
+            sidecar["donated_inputs"],
+        ]
+    )
 
 
 def _read_captured(
@@ -1071,14 +1111,7 @@ def _read_captured(
         error = stream_layout_error(sidecar)
         if error is not None:
             raise ValueError(error)
-        # Ranks can bind one module text with other layouts.
-        key = json.dumps(
-            [
-                sidecar["module_sha256"],
-                sidecar["argument_layouts"],
-                sidecar["donated_inputs"],
-            ]
-        )
+        key = _compile_key(sidecar)
         if key not in compiled:
             try:
                 compiled[key] = compile_deviceless(
@@ -1114,12 +1147,18 @@ def derive(directory: Path, *, topology: str) -> dict:
         run, topology=topology, device_kind=topology_device_kind(topology)
     )
     compiled: dict[str, str | Exception] = {}
+    # Each optimized HLO is dropped after the last module that reads it.
+    pending = collections.Counter(_compile_key(sidecar) for _, sidecar in captured)
     readings, modules = [], []
     for module_path, sidecar in captured:
         name = str(module_path.relative_to(directory))
         reading = _read_captured(
             module_path, sidecar, name=name, topology=topology, compiled=compiled
         )
+        key = _compile_key(sidecar)
+        pending[key] -= 1
+        if not pending[key]:
+            compiled.pop(key, None)
         readings.append(reading)
         modules.append(
             {

@@ -2,6 +2,7 @@
 in-process transport."""
 
 import contextlib
+import dataclasses
 import enum
 import hashlib
 import json
@@ -1542,6 +1543,7 @@ class TestWireTilesWiring(unittest.TestCase):
                     "pp_wire_tiles",
                     "chip",
                     "xla_options",
+                    "handoff",
                 )
             },
             {
@@ -1555,6 +1557,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 "pp_wire_tiles": True,
                 "chip": "TPU7x",
                 "xla_options": "--xla_example=1",
+                "handoff": "lockstep",
             },
         )
         self.assertEqual((sidecar["width"], sidecar["layers"]), (WIDE, [4, 8]))
@@ -1603,13 +1606,22 @@ class TestWireTilesWiring(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
                     policy._pp_wire_capture()
 
-    def test_capture_digest_covers_serving_settings_and_buckets(self):
+    def test_capture_digest_covers_settings_buckets_drafts_and_kernels(self):
         from sglang_tpu.compilation import decoder_compile_policy
 
-        def digest(path="/host-a/model", chunked_prefill_size=8192, buckets=(64,)):
+        def digest(
+            path="/host-a/model",
+            chunked_prefill_size=8192,
+            buckets=(64,),
+            aux_layer_ids=(1, 5),
+            kernel_inputs="k0",
+        ):
             policy = DecoderTpuCompilePolicy(
                 t_bucketer=Bucketer(name="Token", buckets=list(buckets)),
                 b_bucketer=Bucketer(name="Bs", buckets=[1]),
+            )
+            draft = SimpleNamespace(
+                to_dict=lambda: {"_name_or_path": path + "-draft", "num_layers": 1}
             )
             policy.model_runner = SimpleNamespace(
                 is_draft_worker=False,
@@ -1621,7 +1633,15 @@ class TestWireTilesWiring(unittest.TestCase):
                 ),
                 dtype=torch.float32,
                 kv_cache_dtype=torch.bfloat16,
-                server_args=SimpleNamespace(chunked_prefill_size=chunked_prefill_size),
+                server_args=SimpleNamespace(
+                    chunked_prefill_size=chunked_prefill_size,
+                    speculative_draft_model_path=path + "-draft",
+                ),
+                spec_aux_config=SimpleNamespace(
+                    eagle_use_aux_hidden_state=True,
+                    eagle_aux_hidden_state_layer_ids=list(aux_layer_ids),
+                    draft_model_config=SimpleNamespace(hf_config=draft),
+                ),
                 layer_info=SimpleNamespace(start_layer=0, end_layer=4),
                 model=SimpleNamespace(pp_wire_tiles=True),
             )
@@ -1636,43 +1656,72 @@ class TestWireTilesWiring(unittest.TestCase):
                 patch.object(
                     decoder_compile_policy, "pp_transfer_hidden_size", return_value=WIDE
                 ),
+                patch.object(
+                    decoder_compile_policy,
+                    "tpu_kernel_inputs_digest",
+                    return_value=kernel_inputs,
+                ),
                 patch.object(pp_wire, "serving_chip_kind", return_value="TPU7x"),
             ):
                 return policy._pp_wire_capture().sidecar["config_digest"]
 
+        # Hosts that load the model and draft from other paths agree.
         self.assertEqual(digest(), digest(path="/host-b/model"))
         self.assertNotEqual(digest(), digest(chunked_prefill_size=4096))
         self.assertNotEqual(digest(), digest(buckets=(64, 128)))
+        # The draft's aux layers size the hand-off.
+        self.assertNotEqual(digest(), digest(aux_layer_ids=(1, 5, 9)))
+        # A TPU env knob the kernels read changes the compile-cache key.
+        self.assertNotEqual(digest(), digest(kernel_inputs="k1"))
 
-    def test_serving_settings_leave_out_launch_arguments(self):
+    def test_serving_settings_read_what_resolution_decided(self):
+        from sglang.srt.arg_groups.overrides import declare_resolution
+        from sglang.srt.server_args import ServerArgs
+
+        def launch(chunked_prefill_size, **cli):
+            server_args = ServerArgs(chunked_prefill_size=None, **cli)
+            # What resolution writes: a declaration, the raw input untouched.
+            declare_resolution(
+                server_args, "test", chunked_prefill_size=chunked_prefill_size
+            )
+            return pp_wire.serving_settings(server_args)
+
+        here = launch(8192, model_path="/host-a/model", host="10.0.0.1", port=30000)
+        self.assertEqual(here["chunked_prefill_size"], 8192)
+        # Same CLI, another resolved value: another digest input.
+        self.assertNotEqual(
+            here, launch(4096, model_path="/host-a/model", host="10.0.0.1", port=30000)
+        )
+        # Another host, port and local model path: the same.
+        self.assertEqual(
+            here, launch(8192, model_path="/host-b/model", host="10.0.0.2", port=30001)
+        )
+        for name in ("host", "port", "model_path", "random_seed", "log_level"):
+            self.assertNotIn(name, here)
+        # A count whose name ends in "_path" is kept.
+        self.assertIn("mamba_max_states_per_path", here)
+
+    def test_serving_settings_name_lora_adapters_and_expand_records(self):
         class Backend(enum.Enum):
             PALLAS = "pallas"
 
-        def settings(**launch):
-            return pp_wire.serving_settings(
-                SimpleNamespace(
-                    max_total_tokens=65536,
-                    attention_backend=Backend.PALLAS,
-                    tpu_compile_tokens=[512, 8192],
-                    callback=object(),
-                    **launch,
-                )
-            )
+        @dataclasses.dataclass
+        class Bucket:
+            max_bs: int
+            backend: Backend
 
-        here = settings(host="10.0.0.1", port=30000, model_path="/a", log_level="info")
-        there = settings(
-            host="10.0.0.2", port=30001, model_path="/b", log_level="debug"
+        settings = pp_wire.serving_settings(
+            SimpleNamespace(
+                enable_lora=None,
+                lora_paths=["chat=/host-a/loras/chat", "/host-a/loras/code"],
+                cuda_graph=Bucket(max_bs=16, backend=Backend.PALLAS),
+                callback=object(),
+            )
         )
-        self.assertEqual(here, there)
-        self.assertEqual(
-            here,
-            {
-                "attention_backend": "pallas",
-                "callback": "object",
-                "max_total_tokens": 65536,
-                "tpu_compile_tokens": [512, 8192],
-            },
-        )
+        self.assertEqual(settings["lora_adapters"], ["chat", "code"])
+        self.assertNotIn("lora_paths", settings)
+        self.assertEqual(settings["cuda_graph"], {"max_bs": 16, "backend": "pallas"})
+        self.assertEqual(settings["callback"], "object")
 
     def test_capture_config_digest_ignores_where_the_model_loads_from(self):
         def digest(path, chunked_prefill_size=8192):

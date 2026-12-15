@@ -304,6 +304,22 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[409
 }
 """
 
+# Past a couple of thousand arguments the compiler passes them as one tuple
+# parameter; the activation arrives through a get-tuple-element (4096 rows,
+# relaid out token-minor, so col).
+HLO_TUPLED_PARAMETERS = """\
+HloModule jit_forward
+
+ENTRY %main.7 (param.1: (f32[4096,8192], f32[4096,8192])) -> (f32[4096,8192]) {
+  %param.1 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{0,1:T(8,128)}) parameter(0)
+  %get-tuple-element.138 = f32[4096,8192]{1,0:T(8,128)} get-tuple-element(%param.1), index=138
+  %get-tuple-element.5 = f32[4096,8192]{0,1:T(8,128)} get-tuple-element(%param.1), index=5
+  %copy.91 = f32[4096,8192]{0,1:T(8,128)} copy(%get-tuple-element.138)
+  %fusion.92 = f32[4096,8192]{1,0:T(8,128)} fusion(%copy.91, %get-tuple-element.5), kind=kLoop, calls=%fused_compute
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.92)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -376,6 +392,17 @@ class TestBoundaryReaders(unittest.TestCase):
         send = derive.read_send(module, output_index=0, rows=rows, width=width)
         self.assertIsNone(receive.order, receive.evidence)
         self.assertIsNone(send.order, send.evidence)
+
+    def test_tupled_parameters_resolve_through_their_tuple_element(self):
+        module = _entry(HLO_TUPLED_PARAMETERS)
+        reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        self.assertEqual(reading.order, COL, reading.evidence)
+        self.assertEqual(derive.entry_parameter(module, 5).name, "get-tuple-element.5")
+        # The layout check reads the tuple element serving bound in {0,1}.
+        self.assertIsNone(derive._replay_error(module, [[]] * 5 + [[0, 1]]))
+        self.assertIn(
+            "parameter(138)", derive._replay_error(module, [[]] * 138 + [[0, 1]])
+        )
 
     def test_a_bitcast_to_another_shape_then_computed_on_reads_unknown(self):
         hlo = HLO_BITCAST_THEN_COPY.replace(
@@ -493,6 +520,7 @@ def _sidecar(stage, rows, text, **overrides):
         "compiler_flags": FLAGS,
         "xla_options": "",
         "chip": "TPU7x",
+        "handoff": "buffered",
         "rows": rows,
         "dtype": "float32",
         "hidden_input": None if stage == 0 else 139,
@@ -629,6 +657,12 @@ class TestCaptureToTable(unittest.TestCase):
         (note,) = report["notes"]
         self.assertIn("serving refuses the width", note)
         self.assertIn(pp_wire.wire_width_refusal(128), note)
+
+    def test_a_lockstep_capture_gives_a_report_without_a_table(self):
+        report, _ = self.derive(lambda stage, rows: {"handoff": "lockstep"})
+        self.assertIsNone(report["table"])
+        self.assertEqual(report["notes"], [derive.LOCKSTEP_HANDOFF])
+        self.assertEqual(report["rows"]["8192"]["order"], COL)
 
     def test_a_missing_middle_stage_is_named(self):
         with self.assertRaisesRegex(ValueError, "stage 1 not captured"):

@@ -79,6 +79,7 @@ from sglang_tpu.compilation.frame_stack import (
     call_with_reserved_frame_stack,
 )
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.compile_cache import tpu_kernel_inputs_digest
 from sglang_tpu.cp_forward import (
     install_cp_logits_forward,
     prepare_tpu_cp_forward_batch,
@@ -1070,7 +1071,9 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     @functools.cached_property
     def _pp_wire_config_digest(self) -> str:
         """The capture's config digest, computed alike on every rank of one
-        server with no collective; needs the buckets install() sets."""
+        server with no collective; needs the buckets install() sets. With the
+        process's TPU compile-cache key (kernel sources and every env knob they
+        read) and the resolved settings, equal digests mean equal programs."""
         runner = self.model_runner
         parallel = get_parallel()
         model_config = runner.model_config
@@ -1084,8 +1087,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 "dtype": str(runner.dtype),
                 "kv_cache_dtype": str(getattr(runner, "kv_cache_dtype", None)),
                 "serving": pp_wire.serving_settings(runner.server_args),
+                "spec_aux": pp_wire.spec_aux_settings(
+                    getattr(runner, "spec_aux_config", None)
+                ),
                 "token_buckets": list(self.t_bucketer.buckets),
                 "batch_buckets": list(self.b_bucketer.buckets),
+                "kernel_inputs": tpu_kernel_inputs_digest(),
             }
         )
 

@@ -48,6 +48,8 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from sglang.srt.arg_groups.arg_utils import is_record, record_fields
+from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
 
@@ -491,11 +493,13 @@ _LAUNCH_ARGS = frozenset(
     }
 )
 # Name parts that mark more of them (log_level, export_metrics_to_file_dir,
-# otlp_traces_endpoint, disaggregation_bootstrap_port, ...).
+# otlp_traces_endpoint, disaggregation_bootstrap_port, ...), and the names
+# that match a part without being one (mamba_max_states_per_path is a count).
 _LAUNCH_ARG_PARTS = re.compile(
     r"(^|_)(log|logs|logging|metrics|traces|port|ports|endpoint|endpoints|url"
     r"|urls|ip|addr|address|addresses|socket|dir|path|paths|file|seed)(_|$)"
 )
+_NOT_LAUNCH_ARGS = frozenset({"mamba_max_states_per_path"})
 # Model config keys that name where this host loaded the model from, not what
 # it is: hosts of one server may load it from different local paths.
 _HOST_CONFIG_KEYS = frozenset({"_name_or_path", "name_or_path", "_commit_hash"})
@@ -516,13 +520,18 @@ def _without_host_keys(value: Any) -> Any:
 
 
 def _plain_setting(value: Any) -> Any:
-    """``value`` as JSON the same on every host: enums by value, containers
-    item by item, any other object by its type name (its repr may carry an
-    address)."""
+    """``value`` as JSON the same on every host: enums by value, records
+    (msgspec structs, dataclasses) field by field, containers item by item, any
+    other object by its type name (its repr may carry an address)."""
     if value is None or isinstance(value, (bool, int, float, str)):
         return value
     if isinstance(value, enum.Enum):
         return _plain_setting(value.value)
+    if not isinstance(value, type) and is_record(value):
+        return {
+            field.name: _plain_setting(getattr(value, field.name, None))
+            for field in record_fields(type(value))
+        }
     if isinstance(value, (list, tuple, set, frozenset)):
         items = [_plain_setting(item) for item in value]
         return sorted(items, key=repr) if isinstance(value, (set, frozenset)) else items
@@ -531,22 +540,85 @@ def _plain_setting(value: Any) -> Any:
     return type(value).__qualname__
 
 
-def serving_settings(server_args: Any) -> dict[str, Any]:
-    """Every server argument that can change a traced stage forward: all of
-    them but the host- and launch-specific ones (``_LAUNCH_ARGS`` and names
-    with a ``_LAUNCH_ARG_PARTS`` part) and private bookkeeping."""
-    from sglang.srt.arg_groups.arg_utils import record_fields
+def _field_names(value: Any) -> list[str]:
+    """A record's field names, else an object's attributes."""
+    names = [field.name for field in record_fields(type(value))]
+    return names or list(vars(value))
 
-    names = [field.name for field in record_fields(type(server_args))]
-    if not names:
-        names = list(vars(server_args))
-    return {
-        name: _plain_setting(getattr(server_args, name, None))
-        for name in sorted(names)
-        if not name.startswith("_")
-        and name not in _LAUNCH_ARGS
-        and not _LAUNCH_ARG_PARTS.search(name)
+
+def _is_launch_arg(name: str) -> bool:
+    if name.startswith("_") or name in _LAUNCH_ARGS:
+        return True
+    return name not in _NOT_LAUNCH_ARGS and bool(_LAUNCH_ARG_PARTS.search(name))
+
+
+def _lora_adapter_names(lora_paths: Any) -> list[str]:
+    """The LoRA adapters' names (not their local paths): a resolved LoRA
+    reference, a {name: path} mapping, or a "name=path" / bare path string."""
+    if not lora_paths:
+        return []
+    if isinstance(lora_paths, dict):
+        return sorted(str(name) for name in lora_paths)
+    names = []
+    for entry in lora_paths:
+        if isinstance(entry, str):
+            name = entry.split("=", 1)[0] if "=" in entry else Path(entry).name
+        elif isinstance(entry, dict):
+            name = entry.get("lora_name") or Path(str(entry.get("lora_path"))).name
+        else:
+            name = (
+                getattr(entry, "lora_name", None)
+                or Path(str(getattr(entry, "lora_path", ""))).name
+            )
+        names.append(str(name))
+    return sorted(names)
+
+
+def serving_settings(server_args: Any) -> dict[str, Any]:
+    """Every server argument that can change a traced stage forward, as
+    resolution decided it (``resolution_result``: the declared override, not
+    the operator's raw "auto" or None): all of them but the host- and
+    launch-specific ones (``_LAUNCH_ARGS``, names with a ``_LAUNCH_ARG_PARTS``
+    part unless ``_NOT_LAUNCH_ARGS`` names them) and private bookkeeping.
+    LoRA adapters join by name: their paths are local, but they turn LoRA on."""
+    settings = {
+        name: _plain_setting(resolution_result(server_args, name))
+        for name in sorted(_field_names(server_args))
+        if not _is_launch_arg(name)
     }
+    settings["lora_adapters"] = _lora_adapter_names(
+        resolution_result(server_args, "lora_paths")
+    )
+    return settings
+
+
+def spec_aux_settings(config: Any) -> dict[str, Any] | None:
+    """What sizes the stage hand-off's speculative aux slots
+    (pp_wave.num_relayed_aux_slots): every field of the runner's aux
+    hidden-state config, with the draft model's config in place of its loaded
+    object. The draft's local path is a launch argument; this is what it
+    holds."""
+    if config is None:
+        return None
+    settings = {
+        name: _plain_setting(getattr(config, name, None))
+        for name in sorted(_field_names(config))
+        if name != "draft_model_config" and not name.startswith("_")
+    }
+    hf_config = getattr(getattr(config, "draft_model_config", None), "hf_config", None)
+    settings["draft_model"] = (
+        hf_config.to_dict() if hasattr(hf_config, "to_dict") else None
+    )
+    return settings
+
+
+def handoff_mode() -> str:
+    """The stage hand-off this process builds (pp_scheduler):
+    "buffered" with SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF, else "lockstep",
+    which refuses a wire table."""
+    if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
+        return "buffered"
+    return "lockstep"
 
 
 def wire_width_refusal(hidden: int) -> str | None:
@@ -636,6 +708,7 @@ class WireCapture:
             },
             "xla_options": os.environ.get(XLA_OPTIONS_ENV_VAR, ""),
             "chip": chip,
+            "handoff": handoff_mode(),
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:
