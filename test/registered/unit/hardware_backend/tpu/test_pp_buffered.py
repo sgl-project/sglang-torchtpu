@@ -1593,16 +1593,20 @@ class TestWireTilesHandoff(unittest.TestCase):
 
     def test_the_build_gathers_and_records_the_capture_launch(self):
         with (
-            patch.object(pp_wire, "capture_launch_state", return_value=("w0", [])),
+            patch.object(
+                pp_wire, "capture_launch_state", return_value=("w0", [], None)
+            ),
             patch.object(pp_wire, "record_capture_launch", return_value=None) as record,
         ):
             self._build(world_rank=0)
-        record.assert_called_once_with([("w0", []), ("w0", [])])
+        record.assert_called_once_with([("w0", [], None), ("w0", [], None)])
 
     def test_a_launch_record_write_failure_fails_every_rank_after_the_probe(self):
         # The failing rank still probes with its peers, then every rank raises.
         with (
-            patch.object(pp_wire, "capture_launch_state", return_value=("w0", [])),
+            patch.object(
+                pp_wire, "capture_launch_state", return_value=("w0", [], None)
+            ),
             patch.object(
                 pp_wire, "record_capture_launch", return_value="cannot write x"
             ),
@@ -1637,6 +1641,9 @@ class TestWireTilesWiring(unittest.TestCase):
         ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
+        # The capture's first write error is kept per process.
+        pp_wire._capture_errors.clear()
+        self.addCleanup(pp_wire._capture_errors.clear)
         for target, kwargs in (
             ("serving_chip_kind", {"return_value": "TPU v6 lite"}),
             (
@@ -1856,7 +1863,9 @@ class TestWireTilesWiring(unittest.TestCase):
                 tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
                 patch.object(pp_wire, "get_parallel", return_value=parallel),
             ):
-                error = pp_wire.record_capture_launch([("w0", []), ("w1", [])])
+                error = pp_wire.record_capture_launch(
+                    [("w0", [], None), ("w1", [], None)]
+                )
         self.assertIn("disk full", error)
 
     def test_the_flag_snapshot_follows_jax_import(self):
@@ -1921,18 +1930,43 @@ class TestWireTilesWiring(unittest.TestCase):
             pp_wire.compiler_flag_snapshot()["LIBTPU_INIT_ARGS"], "--xla_a=1"
         )
 
+    def test_a_capture_write_failure_fails_every_rank_at_the_handoff_build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._new_launch()
+        capture = self._capture(tmp.name)
+        # Warmup goes on: the failure is kept, not raised mid-compile.
+        with (
+            patch.object(pp_wire, "_write_atomic", side_effect=OSError("disk full")),
+            self.assertLogs("sglang_tpu.pp_wire", level="ERROR"),
+        ):
+            capture(self._trace())
+            capture(self._trace(rows=24))
+        self.assertEqual(len(pp_wire._capture_errors), 1)
+        parallel = SimpleNamespace(pp_size=3, pp_rank=1)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(tmp.name),
+            patch.object(pp_wire, "get_parallel", return_value=parallel),
+        ):
+            state = pp_wire.capture_launch_state()
+        self.assertIn("disk full", state[2])
+        # Every rank sees the failing rank's state in the gather and raises.
+        for stage in (0, 1):
+            with self.assertRaisesRegex(RuntimeError, "disk full"):
+                self._record(tmp.name, [("w0", [], None), state], stage=stage)
+
     def test_a_clean_launch_records_its_writers(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         # A peer of this launch wrote modules too.
-        peer = ("feedfacecafe", ["feedfacecafe"])
+        peer = ("feedfacecafe", ["feedfacecafe"], None)
         self._new_launch()
         self._capture(tmp.name)(self._trace())
         (path,) = self._written(tmp.name, ".json")
         with open(path) as f:
             writer = json.load(f)["writer"]
         self.assertEqual(writer, pp_wire.capture_writer())
-        self._record(tmp.name, [peer, (writer, ["feedfacecafe"])])
+        self._record(tmp.name, [peer, (writer, ["feedfacecafe"], None)])
         with open(os.path.join(tmp.name, "stage1", pp_wire.LAUNCH_RECORD)) as f:
             record = json.load(f)
         self.assertEqual(record["writers"], sorted(["feedfacecafe", writer]))

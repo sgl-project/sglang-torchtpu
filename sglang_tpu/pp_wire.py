@@ -576,18 +576,24 @@ def _directory_writers(directory: Path) -> frozenset[str]:
     return frozenset(writers)
 
 
-def capture_launch_state() -> tuple[str, list[str]] | None:
-    """What this rank adds to the hand-off build's all-gather: its writer id
-    and the writers of the sidecars in the capture directory, or None when it
-    does not capture."""
+# The first error this process's capture met while writing (WireCapture),
+# reported at the hand-off build so every rank fails together.
+_capture_errors: list[str] = []
+
+
+def capture_launch_state() -> tuple[str, list[str], str | None] | None:
+    """What this rank adds to the hand-off build's all-gather: its writer id,
+    the writers of the sidecars in the capture directory and the first error
+    its capture met, or None when it does not capture."""
     directory = capture_dir() if capture_active() else None
     if directory is None:
         return None
-    return capture_writer(), sorted(_directory_writers(Path(directory)))
+    error = _capture_errors[0] if _capture_errors else None
+    return capture_writer(), sorted(_directory_writers(Path(directory))), error
 
 
 def record_capture_launch(
-    states: Sequence[tuple[str, list[str]] | None],
+    states: Sequence[tuple[str, list[str], str | None] | None],
 ) -> str | None:
     """After the hand-off build's all-gather of ``capture_launch_state``:
     raise, on every rank alike, when any rank found captured modules no
@@ -599,8 +605,13 @@ def record_capture_launch(
     captured = [state for state in states if state is not None]
     if not captured:
         return None
-    writers = [writer for writer, _ in captured]
-    foreign = sorted({w for _, seen in captured for w in seen} - set(writers))
+    errors = [error for _, _, error in captured if error]
+    if errors:
+        raise RuntimeError(
+            f"SGLANG_TPU_PP_WIRE_TILES_CAPTURE: the capture failed ({'; '.join(errors)})"
+        )
+    writers = [writer for writer, _, _ in captured]
+    foreign = sorted({w for _, seen, _ in captured for w in seen} - set(writers))
     if foreign:
         raise RuntimeError(
             "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: the capture directory already "
@@ -951,6 +962,18 @@ class WireCapture:
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:
+        # A failure is kept, not raised: this rank still reaches the hand-off
+        # build, where every rank raises together (record_capture_launch)
+        # rather than its peers waiting there on it.
+        if _capture_errors:
+            return
+        try:
+            self._write(trace)
+        except (OSError, ValueError) as exc:
+            _capture_errors.append(f"stage {self.sidecar['stage']}: {exc}")
+            logger.error("SGLANG_TPU_PP_WIRE_TILES_CAPTURE: %s", _capture_errors[0])
+
+    def _write(self, trace: "LoweredTrace") -> None:
         hidden_input = _activation_index(
             trace.input_index, trace.graph_inputs, width=self.width
         )
