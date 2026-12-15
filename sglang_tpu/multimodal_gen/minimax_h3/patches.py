@@ -31,7 +31,8 @@ Runtime patch, tracked debt:
   ``MiniMaxH3MLP.forward`` to chunk ``fc1.weight`` in-graph into separate
   ``gate``/``up`` projections and fence ``silu(gate) * up`` with
   ``optimization_barrier`` lets XLA fuse SwiGLU into ``up``'s output epilogue
-  with zero standalone ``kLoop`` HBM round-trip.
+  with zero standalone ``kLoop`` HBM round-trip. Only MLPs of at least
+  ``_MIN_SWIGLU_EPILOGUE_ROWS`` rows per rank take the split.
 - Upstream PR or issue: https://github.com/sgl-project/sglang/pull/54700
   (``minimax_h3_padded_seq_len``, the padding function the install wraps).
 - Remove when: the H3 packed builder takes a platform-provided alignment, the
@@ -52,6 +53,9 @@ from sglang_tpu.envs import envs as tpu_envs
 # at most 511 extra rows next to ~32k packed rows at 1344x768x4s.
 TPU_PACKED_SEQUENCE_ALIGNMENT = 512
 _EMBED_CHUNK_ROWS = 8192
+# Below this many rows per rank the split's second x read and smaller dots
+# cost more than fc2's prologue fusion (M=512 regresses; M=2048 breaks even).
+_MIN_SWIGLU_EPILOGUE_ROWS = 2048
 
 
 def _embed_full_rows(embed):
@@ -112,45 +116,67 @@ def _padded_to_tpu_alignment(padded_seq_len):
     return padded
 
 
-def _swiglu_epilogue_forward(forward):
-    """Split compiled MiniMaxH3MLP fc1 and fence SwiGLU before fc2.
+def _splittable_fc1(fc1):
+    """``fc1`` as a plain ``MergedColumnParallelLinear`` to split, else None.
 
-    - In-graph ``fc1.weight.chunk(2, dim=0)`` emits separate gate/up dots.
-    - ``optimization_barrier`` blocks fc2 LHS prologue fusion so XLA fuses
-      ``silu(gate) * up`` into the ``up`` dot's output epilogue.
-    - Unwraps merged/disabled LoRA wrappers; delegates to stock ``forward``
-      for eager, non-TPU, quantized, active unmerged LoRA, or hooked ``fc1``.
+    - Merged or disabled LoRA runs only ``base_layer``, so it unwraps; active
+      unmerged or output-offset LoRA adds a delta and stays stock.
+    - Quantized, biased, gathered, or hooked ``fc1`` stays stock: hooks expect
+      ``fc1.__call__`` and its fused ``[M, 2F]`` output.
     """
     from sglang.multimodal_gen.runtime.layers.linear import (
         MergedColumnParallelLinear,
         UnquantizedLinearMethod,
     )
 
+    # By name: importing the LoRA layers sets a global Dynamo recompile limit.
+    if type(fc1).__name__ == "MergedColumnParallelLinearWithLoRA":
+        if fc1._forward_pre_hooks or fc1._forward_hooks:
+            return None
+        if not (fc1.disable_lora or (fc1.merged and not fc1.has_lora_output_offset)):
+            return None
+        fc1 = fc1.base_layer
+    if (
+        type(fc1) is not MergedColumnParallelLinear
+        or type(fc1.quant_method) is not UnquantizedLinearMethod
+        or fc1.bias is not None
+        or fc1.gather_output
+        or fc1._forward_pre_hooks
+        or fc1._forward_hooks
+    ):
+        return None
+    return fc1
+
+
+def _swiglu_epilogue_forward(forward):
+    """Split compiled MiniMaxH3MLP fc1 and fence SwiGLU before fc2.
+
+    - In-graph ``fc1.weight.chunk(2, dim=0)`` emits separate gate/up dots.
+    - ``fusion_barrier`` blocks fc2 LHS prologue fusion so XLA fuses
+      ``silu(gate) * up`` into the ``up`` dot's output epilogue.
+    - Stock ``forward`` for eager, non-TPU, tuple (pre-quantized) inputs,
+      fewer than ``_MIN_SWIGLU_EPILOGUE_ROWS`` rows, or an unsplittable ``fc1``.
+    """
+    from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+
     @functools.wraps(forward)
     def mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
-        fc1 = self.fc1
-        if (
-            type(fc1) is not MergedColumnParallelLinear
-            and type(fc1).__name__ == "MergedColumnParallelLinearWithLoRA"
-            and (fc1.disable_lora or (fc1.merged and not fc1.has_lora_output_offset))
-            and not fc1._forward_pre_hooks
-        ):
-            fc1 = fc1.base_layer
-        if (
-            x.device.type == "tpu"
+        if not (
+            isinstance(x, torch.Tensor)
+            and x.device.type == "tpu"
             and torch.compiler.is_compiling()
-            and type(fc1) is MergedColumnParallelLinear
-            and type(fc1.quant_method) is UnquantizedLinearMethod
-            and not fc1._forward_pre_hooks
+            and x.numel() // x.shape[-1] >= _MIN_SWIGLU_EPILOGUE_ROWS
         ):
-            w_gate, w_up = fc1.weight.chunk(2, dim=0)
-            gate = torch.nn.functional.linear(x, w_gate)
-            up = torch.nn.functional.linear(x, w_up)
-            hidden = torch.nn.functional.silu(gate) * up
-            hidden = torch.tpu.ops.optimization_barrier([hidden])[0]
-            out, _ = self.fc2(hidden)
-            return out
-        return forward(self, x)
+            return forward(self, x)
+        fc1 = _splittable_fc1(self.fc1)
+        if fc1 is None:
+            return forward(self, x)
+        w_gate, w_up = fc1.weight.chunk(2, dim=0)
+        gate = torch.nn.functional.linear(x, w_gate)
+        up = torch.nn.functional.linear(x, w_up)
+        hidden = TpuOOTPlatform.fusion_barrier(torch.nn.functional.silu(gate) * up)
+        out, _ = self.fc2(hidden)
+        return out
 
     mlp_forward.__wrapped_by_sglang_tpu__ = True
     return mlp_forward
