@@ -139,7 +139,7 @@ class TestBf16GmmLayout(CustomTestCase):
         """GPT-OSS's MXFP4 checkpoint is laid out by core's copy of this layout after
         dequantization; the two copies must not drift apart."""
         from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
-        from sglang.srt.layers.quantization.mxfp4_tpu_util import (
+        from sglang_tpu.moe.mxfp4_tpu_util import (
             process_mxfp4_moe_weights_bf16,
         )
 
