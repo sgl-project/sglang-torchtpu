@@ -13,11 +13,23 @@ import shutil
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sglang.srt import platforms
 from sglang.srt.arg_groups import kimi_k3_hook
+from sglang.srt.arg_groups.hicache_hook import (
+    handle_hicache,
+    handle_hicache_ratio_default,
+)
+from sglang.srt.arg_groups.kv_cache_hook import handle_cache_compatibility
+from sglang.srt.arg_groups.memory_hook import handle_gpu_memory_settings
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.arg_groups.resolution_hooks import run_hook
+from sglang.srt.model_executor.cuda_graph_config import (
+    Backend,
+    CudaGraphConfig,
+    PhaseConfig,
+)
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -250,6 +262,144 @@ class TestDsaSkipsGpuDefaults(_TpuResolveCase):
             _DEEPSEEK_DSA, attention_backend="pallas_tpu_mla_sparse", page_size=128
         )
         self.assertEqual(resolution_result(server_args, "page_size"), 128)
+
+
+def _hicache_args(**fields) -> ServerArgs:
+    # A dummy model path skips the pipeline, so run the one prerequisite of the
+    # HiCache steps (the host/device ratio default) by hand.
+    args = ServerArgs(model_path="dummy", **fields)
+    handle_hicache_ratio_default(args)
+    return args
+
+
+class TestTpuHiCacheIoBackend(CustomTestCase):
+    """The TPU io-backend checks run as a wrapper on
+    `resolve_layout_io_compatibility`, which `handle_hicache` runs through the
+    registry."""
+
+    def test_layout_is_checked_before_the_steps_rewrites(self):
+        # handle_hicache rewrites page_first_direct to page_first with the kernel
+        # io backend under unified memory, later in the same step; the TPU check
+        # runs first and still refuses the layout.
+        args = _hicache_args(
+            enable_hierarchical_cache=True,
+            hicache_io_backend="torch_tpu",
+            hicache_mem_layout="page_first_direct",
+            enable_unified_memory=True,
+        )
+        with self.assertRaisesRegex(ValueError, "requires --hicache-mem-layout"):
+            handle_hicache(args)
+
+    def test_dma_backend_refuses_l3_storage(self):
+        args = _hicache_args(
+            enable_hierarchical_cache=True,
+            hicache_io_backend="raiden",
+            hicache_mem_layout="page_first_fused",
+            hicache_storage_backend="file",
+        )
+        # Short-circuit model_config_of(); the pool check is not under test.
+        args._model_config = MagicMock(is_hybrid_swa=False)
+        with (
+            patch("sglang_tpu.tpu_platform.validate_kv_offload_pools"),
+            self.assertRaisesRegex(ValueError, "no L3 storage path"),
+        ):
+            handle_hicache(args)
+
+    def test_other_io_backends_reach_the_step_unchecked(self):
+        args = _hicache_args(
+            enable_hierarchical_cache=True,
+            hicache_io_backend="kernel",
+            hicache_mem_layout="page_first_direct",
+        )
+        handle_hicache(args)
+        # The step's own rewrite: kernel cannot copy page_first_direct.
+        self.assertEqual(resolution_result(args, "hicache_io_backend"), "direct")
+
+
+class TestTpuHostPoolRetraction(CustomTestCase):
+    """Moved from test_server_args.py with the check, which now wraps
+    `handle_cache_compatibility`."""
+
+    def _args(self, **fields) -> ServerArgs:
+        return _hicache_args(
+            device="tpu",
+            disaggregation_decode_retraction_backup="host_pool",
+            **fields,
+        )
+
+    def test_requires_fused_layout_and_tpu_io(self):
+        # Regression: a TPU decode server that reached the host-pool retraction
+        # path with the default layout/io crashed every scheduler rank at boot
+        # on the TPU host pool's `layout == "page_first_fused"` assertion.
+        args = self._args(disaggregation_mode="decode")
+        with self.assertRaisesRegex(ValueError, "page_first_fused"):
+            run_hook(handle_cache_compatibility, args)
+
+    def test_accepts_coherent_hicache_config(self):
+        args = self._args(
+            disaggregation_mode="decode",
+            hicache_io_backend="raiden",
+            hicache_mem_layout="page_first_fused",
+        )
+        run_hook(handle_cache_compatibility, args)
+
+    def test_the_steps_own_checks_come_first(self):
+        # Not a decode server and not a TPU host pool: the step's error wins.
+        args = self._args(disaggregation_mode="null")
+        with self.assertRaisesRegex(ValueError, "only supported on a PD decode"):
+            run_hook(handle_cache_compatibility, args)
+
+    def test_other_devices_are_not_checked(self):
+        args = _hicache_args(
+            device="cpu",
+            disaggregation_mode="decode",
+            disaggregation_decode_retraction_backup="host_pool",
+        )
+        run_hook(handle_cache_compatibility, args)
+
+
+class TestTpuBatchLimitsUnderAttentionDp(CustomTestCase):
+    """Moved from test_server_args.py with the reconciliation, which now wraps
+    `handle_gpu_memory_settings`."""
+
+    def _resolve(self, device: str) -> ServerArgs:
+        args = ServerArgs(
+            model_path="dummy",
+            device=device,
+            tp_size=16,
+            attn_dp_size=2,
+            max_running_requests=4,
+            tpu_compile_bs=[1, 2, 4],
+            chunked_prefill_size=4096,
+            mem_fraction_static=0.8,
+            cuda_graph_config=CudaGraphConfig(
+                decode=PhaseConfig(backend=Backend.DISABLED, max_bs=1, bs=[1]),
+                prefill=PhaseConfig(backend=Backend.DISABLED),
+            ),
+        )
+        with (
+            patch(
+                "sglang.srt.arg_groups.memory_hook.use_mla_backend",
+                return_value=False,
+            ),
+            patch(
+                "sglang.srt.arg_groups.memory_hook.get_device_memory_capacity",
+                return_value=None,
+            ),
+        ):
+            run_hook(handle_gpu_memory_settings, args)
+        return args
+
+    def test_decode_grid_reaches_attention_tp_padded_rows(self):
+        """Attention DP pads a worker's decode rows up to the attention-TP width
+        (8 here), so even one request per worker runs an 8-row decode program;
+        a grid stopping at the request cap of 4 has no bucket for it."""
+        args = self._resolve("tpu")
+        self.assertEqual(resolution_result(args, "tpu_compile_bs"), [1, 2, 4, 8])
+
+    def test_other_devices_keep_their_limits(self):
+        args = self._resolve("xpu")
+        self.assertEqual(resolution_result(args, "tpu_compile_bs"), [1, 2, 4])
 
 
 if __name__ == "__main__":
