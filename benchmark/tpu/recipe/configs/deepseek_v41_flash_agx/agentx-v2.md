@@ -16,8 +16,10 @@ ran on. Nothing was rebased:
 `05458f898a` merges `4206f88c44` into `23e8cae59c`. Both are built on `8655b4bd46`, so the merge brings only the
 recipe commit, with no conflict. The tip commit adds the v2 recipes, this file, the check script and its test.
 
-**Status.** Adopted in Perf Lab: c4 (AD-14) and c16 (AD-15, pdi 32). Not adopted: c8, c32 and the c4 r15n-m
-variant. Every point ran with **simulated** speculative acceptance (`SGLANG_SIMULATE_ACC_LEN=3.51`).
+**Status.** Adopted in Perf Lab: c4 (AD-14) and c16 at pdi 32 (AD-15). Not adopted: c8, c32 and the c4 r15n-m
+variant. The c16 and c32 defaults were chosen on 2026-12-15: pdi 48 at c16 (not AD-15's pdi 32) and pdi 24
+at c32, both for higher p90 interactivity. Every point ran with **simulated** speculative acceptance
+(`SGLANG_SIMULATE_ACC_LEN=3.51`).
 
 ## Results
 
@@ -31,10 +33,10 @@ tok/s/chip is total (input + output) tokens per second over the 4 chips. Interac
 | c4 | `c4` (default) | R-158 | T-364 = AD-14 | r11 @ `b656208b66` | dev | 10,998 | 74.5 | 987.8 / 809.4 | 0.69 | 12-14 ~07:00 |
 | c4 | `c4_r15n_m` (variant, lossy) | R-170 | T-412 | r15n-m @ `23e8cae59c` | tpuq | 11,149 | 75.7 | 1003.6 / 831.1 | 0.67 | 12-15 05:47 |
 | c8 | `c8` | R-172 | T-414 | l2c16c32 @ `4206f88c44` | tpuq | 17,554 | 119.1 | 895.6 / 659.2 | 0.84 | 12-15 06:10 |
-| c16 | `c16` = `c16_pdi32` | R-168 | T-410 = AD-15 | l2c16c32 @ `4206f88c44` | dev | 30,039 | 194.8 | 780.8 / 524.0 | 1.73 | 12-15 03:51 |
-| c16 | `c16_pdi48` | R-173 | T-417 | l2c16c32 @ `4206f88c44` | dev | 29,945 | 194.5 | 800.6 / 580.6 | 2.27 | 12-15 06:37 |
-| c32 | `c32` = `c32_pdi12` | R-169 | T-411 | l2c16c32 @ `4206f88c44` | dev | 59,131 | 341.3 | 405.0 / 203.9 | 7.89 | 12-15 04:09 |
-| c32 | `c32_pdi24` | R-171 | T-415 | l2c16c32 @ `4206f88c44` | dev | 57,627 | 337.1 | 438.7 / 289.0 | 11.91 | 12-15 06:03 |
+| c16 | `c16_pdi32` | R-168 | T-410 = AD-15 | l2c16c32 @ `4206f88c44` | dev | 30,039 | 194.8 | 780.8 / 524.0 | 1.73 | 12-15 03:51 |
+| c16 | `c16` = `c16_pdi48` (default) | R-173 | T-417 | l2c16c32 @ `4206f88c44` | dev | 29,945 | 194.5 | 800.6 / 580.6 | 2.27 | 12-15 06:37 |
+| c32 | `c32_pdi12` | R-169 | T-411 | l2c16c32 @ `4206f88c44` | dev | 59,131 | 341.3 | 405.0 / 203.9 | 7.89 | 12-15 04:09 |
+| c32 | `c32` = `c32_pdi24` (default) | R-171 | T-415 | l2c16c32 @ `4206f88c44` | dev | 57,627 | 337.1 | 438.7 / 289.0 | 11.91 | 12-15 06:03 |
 
 Every listed window finished with 0 failed requests. Same-config dev windows vary by about +-4% in tok/s and about
 2% in p90: R-158, R-159 and R-160 ran the c4 settings at 10,998, 11,288 and 10,529 tok/s/chip.
@@ -58,8 +60,8 @@ Still running when this branch was cut (Perf Lab, 2026-12-15 07:24 UTC): T-419 (
 | `c4` | AD-14, on at c4 (2026-12-14) | Passed: T-344 / T-345 / T-348 (AD-14 + `EVAL`): 96.44 / 96.59 / 96.59%, real AL 4.289 / 4.278 / 4.271, megakernel engaged. Reference trees: b4-hostcut3 96.36-96.44%, AL 4.27-4.29 |
 | `c4_r15n_m` | none | Pending: T-426 (3 GSM8K passes on one boot) is running. Not bitwise: an expert that moves to its replica lands in another rank's bf16 partial, and the FP8 Markov head scores in FP8 |
 | `c8` | none | None run at c8. Its env is AD-14's (gated at c4) on buckets up to 8 requests |
-| `c16` (pdi 32) | AD-15, on at c16 (2026-12-15) | None run at c16. The base recipe's wide env adds the c4-only keys (Engram TP8 split, not bitwise) at every bucket |
-| `c16_pdi48`, `c32`, `c32_pdi24` | none | None run. pdi is host-only scheduling; the c32 env adds the DP8 c32 adoption's host cuts and `MARKOV_FP8_PRE_GATHER` |
+| `c16_pdi32` | AD-15, on at c16 (2026-12-15) | None run at c16. The base recipe's wide env adds the c4-only keys (Engram TP8 split, not bitwise) at every bucket |
+| `c16` = `c16_pdi48`, `c32` = `c32_pdi24`, `c32_pdi12` | none (chosen as defaults 2026-12-15) | None run. pdi is host-only scheduling; the c32 env adds the DP8 c32 adoption's host cuts and `MARKOV_FP8_PRE_GATHER` |
 
 The c4 gate runs at the c4 recipe's `max_running_requests` 4, so it covers verify buckets up to 24 rows only. The
 c8 / c16 / c32 buckets above 4 requests (36+ rows, the megakernel unfused) have no GSM8K gate.
@@ -87,7 +89,7 @@ server config: `CPU_PIN=main-isolate` and the 3600 s window.
 | `deepseek_v41_flash_agx_v2_c16_pdi32` / `_pdi48` | `R11X_ENV` + `L2_VERIFY_MK_EXPECT=none` | pdi 32 / 48, max_running 16, `tpu_compile_bs` [1, 2, 4, 8, 16], `torch_compile_max_bs` 16 |
 | `deepseek_v41_flash_agx_v2_c32_pdi12` / `_pdi24` | `R11X_ENV` + `L2_VERIFY_MK_EXPECT=none` + `C32_ENV` (9 keys) | pdi 12 / 24, max_running 16, `tpu_compile_bs` [1, 2, 4, 6, 8, 16], `torch_compile_max_bs` 16 |
 
-`deepseek_v41_flash_agx_v2_c16` and `_c32` re-export the default variant (pdi 32 and pdi 12). The `SGLANG_TPU_DSV41_`
+`deepseek_v41_flash_agx_v2_c16` and `_c32` re-export the default variant (pdi 48 and pdi 24). The `SGLANG_TPU_DSV41_`
 prefix is left out above. The existing `deepseek_v41_flash_dspark_c<N>` recipes are unchanged, so Perf Lab trials on
 this tree boot what they booted before.
 
@@ -103,10 +105,10 @@ with an empty diff, pod paths aside.
     deepseek_v41_flash_agx_v2_c4               <- T-364 (R-158, b4-mk2-cov-r11 b656208b66): EMPTY DIFF (44 server args, 155 env keys compared)
     deepseek_v41_flash_agx_v2_c4_r15n_m        <- T-412 (R-170, b4-mk2-cov-r15n-m 23e8cae59c): EMPTY DIFF (44 server args, 162 env keys compared)
     deepseek_v41_flash_agx_v2_c8               <- T-414 (R-172, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 149 env keys compared)
-    deepseek_v41_flash_agx_v2_c16              <- T-410 (R-168, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 156 env keys compared)
+    deepseek_v41_flash_agx_v2_c16              <- T-417 (R-173, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 156 env keys compared)
     deepseek_v41_flash_agx_v2_c16_pdi32        <- T-410 (R-168, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 156 env keys compared)
     deepseek_v41_flash_agx_v2_c16_pdi48        <- T-417 (R-173, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 156 env keys compared)
-    deepseek_v41_flash_agx_v2_c32              <- T-411 (R-169, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 162 env keys compared)
+    deepseek_v41_flash_agx_v2_c32              <- T-415 (R-171, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 162 env keys compared)
     deepseek_v41_flash_agx_v2_c32_pdi12        <- T-411 (R-169, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 162 env keys compared)
     deepseek_v41_flash_agx_v2_c32_pdi24        <- T-415 (R-171, b4-mk2-cov-l2c16c32 4206f88c44): EMPTY DIFF (44 server args, 162 env keys compared)
     9 of 9 recipes match their trial
@@ -225,8 +227,8 @@ temperature 0, 128 threads) with `decode_log_interval` 1, and reads the real acc
 ## Files
 
 - `deepseek_v41_flash_agx_v2_common.py`: `R11X_ENV`, the kit settings, `build`.
-- `deepseek_v41_flash_agx_v2_c4.py`, `_c4_r15n_m.py`, `_c8.py`, `_c16.py` (= `_c16_pdi32.py`), `_c16_pdi48.py`,
-  `_c32.py` (= `_c32_pdi12.py`), `_c32_pdi24.py`: the recipes.
+- `deepseek_v41_flash_agx_v2_c4.py`, `_c4_r15n_m.py`, `_c8.py`, `_c16.py` (= `_c16_pdi48.py`), `_c16_pdi32.py`,
+  `_c32.py` (= `_c32_pdi24.py`), `_c32_pdi12.py`: the recipes.
 - `agentx_v2_trials.json`: the source trials' configs and metrics (Perf Lab, 2026-12-15).
 - `agentx_v2_check.py`: the render check above.
 - `test/registered/unit/test_tpu_dsv41_agentx_v2_recipes.py`: its CPU test.
