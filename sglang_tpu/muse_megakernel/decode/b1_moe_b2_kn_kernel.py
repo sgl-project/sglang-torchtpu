@@ -6031,7 +6031,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         (not interpret)
         and use_3scope
         and (
-            (final_norm_only_last and world_size == 16 and rows in (384, 512) and _max_pps_cim <= 8)
+            (
+                final_norm_only_last
+                and world_size == 16
+                and _max_pps_cim <= 8
+                and (
+                    (rows == 384 and (is_w4a8_cim or _max_pps_cim > 5))
+                    or rows == 512
+                )
+            )
             or (
                 (rows > 128)
                 and long_kv_kn
@@ -6100,9 +6108,40 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not final_norm_only_last)
         and (num_rep <= (4 if rows == 512 else 8))
     )
+    _ful_toks_cim = set(
+        (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+    )
+    _tp16_bf_fnorm_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and final_norm_only_last
+        and (not is_w4a8_cim)
+        and (world_size == 16)
+        and (rows == 384)
+        and (
+            (
+                (not has_sh_ful)
+                and (
+                    (24 < _max_pps_cim < 60)
+                    or (100 <= _max_pps_cim < 400)
+                )
+            )
+            or (
+                has_sh_ful
+                and (
+                    (sh_grp_ful == 64)
+                    or ((sh_grp_ful >= 128) and ("shfp8" in _ful_toks_cim))
+                )
+            )
+        )
+        and (not split_b2_rpad_swa)
+        and (not split_b2_rpad_ful)
+        and (not any_quest)
+        and (num_rep <= 8)
+    )
     b2_compact_imem_kn = (
         False
-        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim)
+        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim or _tp16_bf_fnorm_b2_nocim)
         else compact_imem_kn
     )
     b2_qg_cim_kn = (
