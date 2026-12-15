@@ -3488,10 +3488,13 @@ def _kn_chip_sharded_impl(
             else:
                 _run_b3_post_s12()
 
-        if scoped_b3_body_active and not (
-            skip_post_ff and (static_is_full is False) and (not split_b2_rpad_swa)
+        _skip_rpad_l0 = skip_post_ff and (static_is_full is False) and (not split_b2_rpad_swa)
+        if scoped_b3_body_active and (
+            (not _skip_rpad_l0) or (scoped_b3_w1_active and (world_size == 16))
         ):
-            if scoped_b3_wpre_active and scoped_b3_w1_active:
+            if _skip_rpad_l0:
+                pl.run_scoped(lambda w1: _exec_b3_body(w_pre_outer, w1), scoped_b3_w1_shape)
+            elif scoped_b3_wpre_active and scoped_b3_w1_active:
                 pl.run_scoped(
                     lambda wp, w1: _exec_b3_body(wp, w1),
                     scoped_b3_wpre_shape,
@@ -3501,66 +3504,67 @@ def _kn_chip_sharded_impl(
                 pl.run_scoped(lambda wp: _exec_b3_body(wp, None), scoped_b3_wpre_shape)
             else:
                 pl.run_scoped(lambda w1: _exec_b3_body(w_pre_outer, w1), scoped_b3_w1_shape)
-            def _run_post_scoped_rpad() -> None:
-                _post_hoist_both = bool(
-                    (
-                        (split_b2_rpad_swa and split_b2_rpad_ful)
-                        or (
-                            split_b2_rpad_ful
-                            and (not split_b2_rpad_swa)
-                            and (
-                                (rows == 256 and (not scoped_b3_w1_active))
-                                or (
-                                    world_size == 8
-                                    and rpa_kv_pack_dense2
-                                    and rows in (384, 512)
-                                    and rpa_cfg_ful.shared_group_size > 0
+            if not _skip_rpad_l0:
+                def _run_post_scoped_rpad() -> None:
+                    _post_hoist_both = bool(
+                        (
+                            (split_b2_rpad_swa and split_b2_rpad_ful)
+                            or (
+                                split_b2_rpad_ful
+                                and (not split_b2_rpad_swa)
+                                and (
+                                    (rows == 256 and (not scoped_b3_w1_active))
+                                    or (
+                                        world_size == 8
+                                        and rpa_kv_pack_dense2
+                                        and rows in (384, 512)
+                                        and rpa_cfg_ful.shared_group_size > 0
+                                    )
                                 )
                             )
                         )
+                        and (not alloc_eff_cs)
+                        and (need_dyn_cs or (has_rope_swa == has_rope_ful))
                     )
-                    and (not alloc_eff_cs)
-                    and (need_dyn_cs or (has_rope_swa == has_rope_ful))
-                )
-                if _post_hoist_both:
-                    _prestart_nxt_b3_dmas()
-                    if rpa_kv_pack_bd4:
-                        _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
-                    if static_is_full is not None:
-                        _run_b3_split_rpad_only(is_full=static_is_full, hoisted_dma_sync=True)
+                    if _post_hoist_both:
+                        _prestart_nxt_b3_dmas()
+                        if rpa_kv_pack_bd4:
+                            _q_roll_bd4_inplace(rpad_q_outer, interpret_mode=interpret_mode)
+                        if static_is_full is not None:
+                            _run_b3_split_rpad_only(is_full=static_is_full, hoisted_dma_sync=True)
+                        else:
+                            lax.cond(
+                                is_full_li != 0,
+                                lambda _: _run_b3_split_rpad_only(is_full=True, hoisted_dma_sync=True),
+                                lambda _: _run_b3_split_rpad_only(is_full=False, hoisted_dma_sync=True),
+                                None,
+                            )
+                        pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[_kv_out_li], kv_out_sem.at[0]).wait()
+                        _wait_nxt_vecs_b3_dmas()
+                    elif split_b2_rpad_ful and not split_b2_rpad_swa:
+                        @pl.when(is_full_li != 0)
+                        def _run_ful_rpad_post_wpre():
+                            _run_b3_split_rpad_only(is_full=True)
+                    elif split_b2_rpad_swa and not split_b2_rpad_ful:
+                        @pl.when(is_full_li == 0)
+                        def _run_swa_rpad_post_wpre():
+                            _run_b3_split_rpad_only(is_full=False)
                     else:
-                        lax.cond(
-                            is_full_li != 0,
-                            lambda _: _run_b3_split_rpad_only(is_full=True, hoisted_dma_sync=True),
-                            lambda _: _run_b3_split_rpad_only(is_full=False, hoisted_dma_sync=True),
-                            None,
-                        )
-                    pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[_kv_out_li], kv_out_sem.at[0]).wait()
-                    _wait_nxt_vecs_b3_dmas()
-                elif split_b2_rpad_ful and not split_b2_rpad_swa:
-                    @pl.when(is_full_li != 0)
-                    def _run_ful_rpad_post_wpre():
-                        _run_b3_split_rpad_only(is_full=True)
-                elif split_b2_rpad_swa and not split_b2_rpad_ful:
-                    @pl.when(is_full_li == 0)
-                    def _run_swa_rpad_post_wpre():
-                        _run_b3_split_rpad_only(is_full=False)
+                        if static_is_full is not None:
+                            _run_b3_split_rpad_only(is_full=static_is_full)
+                        else:
+                            lax.cond(
+                                is_full_li != 0,
+                                lambda _: _run_b3_split_rpad_only(is_full=True),
+                                lambda _: _run_b3_split_rpad_only(is_full=False),
+                                None,
+                            )
+                if final_norm_only_last:
+                    @pl.when(li + 1 < k_layers)
+                    def _post_rpad_nonlast():
+                        _run_post_scoped_rpad()
                 else:
-                    if static_is_full is not None:
-                        _run_b3_split_rpad_only(is_full=static_is_full)
-                    else:
-                        lax.cond(
-                            is_full_li != 0,
-                            lambda _: _run_b3_split_rpad_only(is_full=True),
-                            lambda _: _run_b3_split_rpad_only(is_full=False),
-                            None,
-                        )
-            if final_norm_only_last:
-                @pl.when(li + 1 < k_layers)
-                def _post_rpad_nonlast():
                     _run_post_scoped_rpad()
-            else:
-                _run_post_scoped_rpad()
         else:
             _exec_b3_body(w_pre_outer)
 
@@ -5207,7 +5211,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if kv_pack_bd4:
                 return bool(
                     (bkv_b > 24 * 1024**2)
-                    or (bkv_b > 20 * 1024**2 and (rows == 256 or (rows == 512 and _is_w4a8_swa)))
+                    or (bkv_b > 20 * 1024**2 and (rows == 256 or (rows == 512 and (_is_w4a8_swa or final_norm_only_last))))
                 )
             tp8_lim = (
                 15
@@ -6139,9 +6143,33 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (not any_quest)
         and (num_rep <= 8)
     )
+    _tp8_bf_fnorm_b2_nocim = bool(
+        (not interpret)
+        and use_3scope
+        and final_norm_only_last
+        and (not is_w4a8_cim)
+        and (world_size == 8)
+        and (rows == 512)
+        and (
+            (
+                (not has_sh_ful)
+                and (
+                    (24 < _max_pps_cim < 60)
+                    or (100 <= _max_pps_cim < 400)
+                )
+            )
+            or (
+                has_sh_ful
+                and (sh_grp_ful == 64)
+                and ("shfp8" in _ful_toks_cim)
+            )
+        )
+        and (not any_quest)
+        and (num_rep <= 8)
+    )
     b2_compact_imem_kn = (
         False
-        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim or _tp16_bf_fnorm_b2_nocim)
+        if (_tp16_b2_nocim or _tp8_b512_b2_nocim or _tp16_bf_b2_nocim or _tp16_bf_fnorm_b2_nocim or _tp8_bf_fnorm_b2_nocim)
         else compact_imem_kn
     )
     b2_qg_cim_kn = (
