@@ -21,6 +21,9 @@ from benchmark.tpu.recipe.configs.muse_spark.agentx import (
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from sglang.srt.managers.cache_controller import BatchDoneCounter
+from sglang.srt.mem_cache.memory_pool import KVCache
+from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
@@ -54,6 +57,7 @@ from sglang_tpu.experimental.speculative.spec_types import (
     SpecState,
     VerifyRows,
 )
+from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 from sglang_tpu.megakernels.dflash_megakernel import torch_ops
 from sglang_tpu.megakernels.dflash_megakernel.config import (
     DFLASH_SMALL_ROWS,
@@ -763,9 +767,11 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("megakernel_only", True, True, False, (True, False)),
-            ("kv_writer_only", False, False, True, (False, True)),
-            ("both_enabled", True, True, True, (True, True)),
+            ("megakernel_only", True, True, False, "null", (True, False)),
+            ("kv_writer_only", False, False, True, "null", (False, True)),
+            ("both_enabled", True, True, True, "null", (True, True)),
+            ("pd_decode_both_enabled", True, True, True, "decode", (True, True)),
+            ("pd_decode_kv_writer_only", False, False, True, "decode", (False, True)),
         ]
     )
     def test_step_kernel_flags_valid_combinations(
@@ -774,6 +780,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         megakernel: bool,
         head_topk: bool,
         kv_writer: bool,
+        disagg_mode: str,
         expected: tuple[bool, bool],
     ):
         env_values = _env_patches(
@@ -782,7 +789,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         parallel = SimpleNamespace(
             tp_size=8, attn_dp_enabled=False, pp_size=1, attn_dcp_size=1
         )
-        disagg = SimpleNamespace(disaggregation_mode="null")
+        disagg = SimpleNamespace(disaggregation_mode=disagg_mode)
         with (
             patch.multiple(
                 tpu_envs,
@@ -799,6 +806,10 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 "sglang_tpu.experimental.speculative.dflash.dflash_draft_worker.get_disagg",
                 return_value=disagg,
             ),
+            patch(
+                "sglang_tpu.experimental.speculative.dflash.dflash_draft_worker.pd_decode_draft_prefill",
+                return_value=False,
+            ),
         ):
             got = _step_kernel_flags(
                 draft_model=_dummy_dflash2_model(),
@@ -814,6 +825,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 "null",
                 False,
+                False,
                 True,
                 "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK",
             ),
@@ -822,6 +834,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {"megakernel": True, "head_topk": False},
                 {},
                 "null",
+                False,
                 False,
                 True,
                 "SGLANG_TPU_DFLASH_FUSED_HEAD_TOPK",
@@ -832,6 +845,17 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {"tp_size": 4},
                 "null",
                 False,
+                False,
+                True,
+                "tensor-parallel size other than 8",
+            ),
+            (
+                "pd_decode_tp_not_8",
+                {},
+                {"tp_size": 4},
+                "decode",
+                False,
+                False,
                 True,
                 "tensor-parallel size other than 8",
             ),
@@ -840,6 +864,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 {"attn_dp_enabled": True},
                 "null",
+                False,
                 False,
                 True,
                 "DP attention",
@@ -850,6 +875,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {"pp_size": 2},
                 "null",
                 False,
+                False,
                 True,
                 "pipeline parallelism",
             ),
@@ -858,6 +884,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 {"attn_dcp_size": 2},
                 "null",
+                False,
                 False,
                 True,
                 "decode context parallelism",
@@ -868,23 +895,26 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 "prefill",
                 False,
+                False,
                 True,
-                "P/D disaggregation",
+                "P/D prefill",
             ),
             (
-                "pd_decode",
+                "pd_decode_draft_prefill",
                 {},
                 {},
                 "decode",
+                True,
                 False,
                 True,
-                "P/D disaggregation",
+                "P/D decode-side draft prefill",
             ),
             (
                 "draft_kv_ring",
                 {"kv_ring": True},
                 {},
                 "null",
+                False,
                 False,
                 True,
                 "draft KV ring",
@@ -895,6 +925,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 "null",
                 False,
+                False,
                 True,
                 "fp8 weight-only linears",
             ),
@@ -903,6 +934,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 {},
                 "null",
+                False,
                 True,
                 True,
                 "MLA draft",
@@ -912,6 +944,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 {},
                 {},
                 "null",
+                False,
                 False,
                 False,
                 "other than DFlash2",
@@ -924,6 +957,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         env_overrides: dict,
         parallel_overrides: dict,
         disagg_mode: str,
+        decode_draft_prefill: bool,
         is_mla: bool,
         is_dflash2: bool,
         expected_msg: str,
@@ -954,6 +988,10 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             patch(
                 "sglang_tpu.experimental.speculative.dflash.dflash_draft_worker.get_disagg",
                 return_value=disagg,
+            ),
+            patch(
+                "sglang_tpu.experimental.speculative.dflash.dflash_draft_worker.pd_decode_draft_prefill",
+                return_value=decode_draft_prefill,
             ),
         ):
             with self.assertRaisesRegex(NotImplementedError, expected_msg):
@@ -1097,6 +1135,11 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             page_size=cfg.page_size,
             kv_buffer=[pages.permute(0, 2, 3, 4, 1)],
         )
+        kv_pool_sal = object.__new__(TpuSeqAlongLaneKVPool)
+        kv_pool_sal.store_dtype = torch.float8_e4m3fn
+        kv_pool_sal.kv_pack_heads = 1
+        kv_pool_sal.page_size = cfg.page_size
+        kv_pool_sal.kv_buffer = [pages.permute(0, 2, 3, 4, 1)]
         with patch(
             "sglang_tpu.megakernels.dflash_megakernel.torch_ops.get_group_rank_size",
             return_value=(3, 8),
@@ -1107,6 +1150,8 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
                 check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=259)
             with self.assertRaisesRegex(NotImplementedError, "KV page layout"):
                 check_draft_model(draft, kv_pool=kv_pool_lane, host_len_slack=4)
+            with self.assertRaisesRegex(NotImplementedError, "SEQ_ALONG_LANE"):
+                check_draft_model(draft, kv_pool=kv_pool_sal, host_len_slack=4)
             geom = check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=258)
             self.assertEqual(geom.aux_start, 3 * (cfg.hidden // cfg.tp))
             self.assertEqual(geom.aux_width, cfg.hidden // cfg.tp)
@@ -1755,6 +1800,69 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         verify_2d = out.verify_tokens.view(bs, gamma + 1)
         self.assertEqual(verify_2d[:, 0].tolist(), bonus.tolist())
         self.assertEqual(verify_2d[:, 1:].tolist(), out.draft_tokens.tolist())
+
+    @parameterized.expand(
+        [
+            ("inner_swa_counter_only", False),
+            ("shared_counter_deduped", True),
+        ]
+    )
+    def test_draft_step_waits_and_drains_hicache_reload_counters(
+        self, _name: str, share_counter: bool
+    ):
+        """draft_step must wait on BatchDoneCounter and drain deferred commits on
+        the inner draft SWA pool (where hybrid HiCache registers its counter)
+        before invoking the megakernel, without double-waiting shared counters."""
+        events_log: list[str] = []
+
+        class _RecordingEvent:
+            def __init__(self, tag: str) -> None:
+                self.tag = tag
+
+            def synchronize(self) -> None:
+                events_log.append(self.tag)
+
+        counter = BatchDoneCounter(num_counters=2)
+        slot = counter.update_producer()
+        counter.set_event(slot, _RecordingEvent("wait"))
+        counter.set_consumer(slot)
+        counter.add_commit(
+            _RecordingEvent("commit_sync"), lambda: events_log.append("commit")
+        )
+
+        inner_pool = object.__new__(TpuFusedMHATokenToKVPool)
+        inner_pool.layer_transfer_counter = counter
+        outer_pool = object.__new__(SWAKVPool)
+        outer_pool.swa_kv_pool = inner_pool
+        outer_pool.layer_transfer_counter = counter if share_counter else None
+        self.assertIsInstance(inner_pool, KVCache)
+        self.assertIsInstance(outer_pool, SWAKVPool)
+
+        worker = object.__new__(TpuDflashDraftWorker)
+        worker.model_runner = SimpleNamespace(
+            token_to_kv_pool=outer_pool,
+            attn_backend=SimpleNamespace(token_to_kv_pool=outer_pool),
+        )
+        sentinel = object()
+
+        def _fake_draft_step_op(**kwargs):
+            del kwargs
+            events_log.append("draft_step_op")
+            return sentinel
+
+        worker._draft_step_op = _fake_draft_step_op
+        out = worker.draft_step(
+            verify_plan=torch.zeros((1, 1)),
+            seq_lens=torch.zeros((1,)),
+            bonus_tokens=torch.zeros((1,)),
+            live_mask=torch.zeros((1,), dtype=torch.bool),
+            rng_step=torch.zeros((1,), dtype=torch.int64),
+            window_plan=torch.zeros((1, 1), dtype=torch.int32),
+            temperatures=torch.ones((1,)),
+            top_ks=torch.ones((1,), dtype=torch.int32),
+        )
+        self.assertIs(out, sentinel)
+        self.assertEqual(events_log, ["wait", "commit_sync", "commit", "draft_step_op"])
 
 
 if __name__ == "__main__":
