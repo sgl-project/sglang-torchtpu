@@ -328,7 +328,7 @@ jobs:
               exit 1
             fi
             if [[ "$run_required" == "true" && "$result" != "success" ]]; then
-              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'. Fork PRs cannot obtain WIF credentials for TPU builds; push the branch to this repository to run required TPU checks."
+              echo "::error::TPU CI was required (decide.outputs.run=true) but job '$job' finished with '$result'. Fork PRs cannot obtain WIF credentials for TPU builds; a collaborator must run TPU CI on a draft mirror PR: https://github.com/${{ github.repository }}/blob/main/CONTRIBUTING.md#tpu-ci-for-fork-prs"
               exit 1
             fi
           done
