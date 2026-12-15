@@ -3836,12 +3836,37 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and rows in (256, 384)
             and scale_block_kn >= 256
         )
+        _ful_toks_cfg = set(
+            (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
+        )
+        _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
+        _is_sh128_shfp8_kn = bool(
+            (not is_non_shared_kn) and (_sh_grp_cfg >= 128) and ("shfp8" in _ful_toks_cfg)
+        )
         is_small_m16_unroll = (
             rows in (32, 64)
             and scale_block_kn >= 256
             and int(getattr(base_cfg, "tile_m", 0)) <= 32
         )
-        if is_small_m16_unroll and hasattr(base_cfg, "unroll_m16_gmm1"):
+        if (
+            (
+                is_small_m16_unroll
+                or (
+                    world_size == 16
+                    and rows == 128
+                    and scale_block_kn >= 256
+                    and (
+                        _is_sh128_shfp8_kn
+                        or (
+                            bool(getattr(base_cfg, "lhs_fp8", False))
+                            and is_non_shared_kn
+                            and (8 < pps_chk_nc < 100)
+                        )
+                    )
+                )
+            )
+            and hasattr(base_cfg, "unroll_m16_gmm1")
+        ):
             kn_kw["unroll_m16_gmm1"] = True
         if (
             (
@@ -3879,13 +3904,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and hasattr(base_cfg, "unroll_m16_gmm2")
         ):
             kn_kw["unroll_m16_gmm2"] = True
-        _ful_toks_cfg = set(
-            (rpa_mode_str_ful or "").strip().lower().replace(",", "_").replace("-", "_").split("_")
-        )
-        _sh_grp_cfg = get_shared_group_size(rpa_mode_str_ful) if (not is_non_shared_kn) else 0
-        _is_sh128_shfp8_kn = bool(
-            (not is_non_shared_kn) and (_sh_grp_cfg >= 128) and ("shfp8" in _ful_toks_cfg)
-        )
         _tp16_b128_32k_or_sh128 = bool(
             world_size == 16
             and rows == 128
