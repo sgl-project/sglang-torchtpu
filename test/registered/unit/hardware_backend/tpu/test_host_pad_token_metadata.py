@@ -1073,6 +1073,60 @@ class TestHostPadFieldSelection(CustomTestCase):
         copy_result_to_cpu(copy, result)
         self.assertEqual(result.next_token_ids.tolist(), [0, 1, 2])
 
+    def test_scheduler_resolve_forward_inputs_reaches_late_applied_hook(self):
+        """Scheduler imported before apply_hooks() must still invoke the overlap_utils hook."""
+        from sglang.srt.managers import overlap_utils
+        from sglang.srt.managers.scheduler import Scheduler
+        from sglang.srt.plugins.hook_registry import (
+            HookRegistry,
+            HookType,
+            _propagate_patch,
+        )
+
+        orig_fn = overlap_utils.resolve_forward_inputs
+        saved_hooks = {k: list(v) for k, v in HookRegistry._hooks.items()}
+        saved_patched = set(HookRegistry._patched)
+        saved_substituted = set(HookRegistry._substituted)
+
+        def restore():
+            hooked_fn = overlap_utils.resolve_forward_inputs
+            overlap_utils.resolve_forward_inputs = orig_fn
+            if hooked_fn is not orig_fn:
+                _propagate_patch(hooked_fn, orig_fn, overlap_utils)
+            HookRegistry._hooks.clear()
+            HookRegistry._hooks.update(saved_hooks)
+            HookRegistry._patched.clear()
+            HookRegistry._patched.update(saved_patched)
+            HookRegistry._substituted.clear()
+            HookRegistry._substituted.update(saved_substituted)
+
+        self.addCleanup(restore)
+        HookRegistry.reset()
+
+        called = []
+
+        def around_hook(original, batch, future_map):
+            called.append((batch, future_map))
+            return "hooked"
+
+        HookRegistry.register(
+            "sglang.srt.managers.overlap_utils.resolve_forward_inputs",
+            around_hook,
+            HookType.AROUND,
+        )
+        HookRegistry.apply_hooks()
+
+        sched = Scheduler.__new__(Scheduler)
+        self.assertEqual(Scheduler.resolve_forward_inputs("b1", "fm1"), "hooked")
+        self.assertEqual(sched.resolve_forward_inputs("b2", "fm2"), "hooked")
+        self.assertEqual(called, [("b1", "fm1"), ("b2", "fm2")])
+
+        # Per-instance override (e.g. Unlimited-OCR) still takes precedence.
+        sched.resolve_forward_inputs = lambda b, fm: ("override", b, fm)
+        self.assertEqual(
+            sched.resolve_forward_inputs("b3", "fm3"), ("override", "b3", "fm3")
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
