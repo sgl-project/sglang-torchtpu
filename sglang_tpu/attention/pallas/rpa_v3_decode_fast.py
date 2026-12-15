@@ -57,6 +57,7 @@ _ENABLE_W133_D2M_CASTBF16 = True
 _ENABLE_W134_8QT_DFMAX = True
 _ENABLE_W135_PG1_DFMAX_64K = True
 _ENABLE_W136_B64_PG1_LC = True
+_ENABLE_W137_D2_PG1 = True
 
 
 @dataclass(frozen=True)
@@ -6907,6 +6908,7 @@ def _run_rpad_vmem_core(
                                 (blk_pg <= 16)
                                 or (max_num_tokens >= 128)
                                 or (bool(_ENABLE_W136_B64_PG1_LC) and (max_num_tokens == 64))
+                                or (bool(_ENABLE_W137_D2_PG1) and (max_num_tokens == 32))
                             )
                         )
                     )
@@ -8347,7 +8349,19 @@ def _run_rpad_vmem_core(
                 and ((sub_tok_1 // 4) >= page_size)
                 and (((sub_tok_1 // 4) % page_size) == 0)
                 and (
-                    ((not init_from_hoist) and (kv_pack_bd4 or (cfg.shared_fp8_qkpv and (max_num_tokens != 256))))
+                    (
+                        (not init_from_hoist)
+                        and (
+                            kv_pack_bd4
+                            or (cfg.shared_fp8_qkpv and (max_num_tokens != 256))
+                            or (
+                                bool(_ENABLE_W137_D2_PG1)
+                                and kv_pack_dense2
+                                and (not cfg.shared_fp8_qkpv)
+                                and (max_num_tokens <= 128)
+                            )
+                        )
+                    )
                     or ((n_sub_1 == 4) and kv_pack_dense2)
                 )
             )
@@ -8656,7 +8670,12 @@ def _run_rpad_vmem_core(
                         _pg1_tail_pipe = bool(
                             _ENABLE_W124_PG1_TAIL_PIPE
                             and (len(buckets) >= 2)
-                            and (init_from_hoist or kv_pack_bd4 or (max_num_tokens >= 128))
+                            and (
+                                init_from_hoist
+                                or kv_pack_bd4
+                                or (max_num_tokens >= 128)
+                                or (bool(_ENABLE_W137_D2_PG1) and kv_pack_dense2 and (max_num_tokens == 64))
+                            )
                         )
                         if _pg1_tail_pipe:
                             prev_b = buckets[-2]

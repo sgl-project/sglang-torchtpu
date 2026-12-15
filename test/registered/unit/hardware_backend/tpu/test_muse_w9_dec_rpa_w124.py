@@ -463,6 +463,7 @@ class TestMuseDecRpaW124(unittest.TestCase):
             ("tp8_exprg_b256_p544",   False, 256, 544, 0,   False, False, None, False, 15.0),
             ("tp8_sh128_b384_p544",   False, 384, 544, 128, True,  False, None, False, 90.0),
             ("tp8_bf128_b384_p544",   False, 384, 544, 128, False, False, None, False, 90.0),
+            ("tp8_bf64_b64_p544",     False, 64,  544, 64,  False, False, None, False, 90.0),
             ("tp16_liverg_b384_p514", True,  384, 514, 0,   False, True,  68,   True,  165.0),
             ("tp16_exprg_b384_p544",  True,  384, 544, 0,   False, False, None, False, 140.0),
             ("tp16_sh128_b384_p544",  True,  384, 544, 128, True,  False, None, False, 90.0),
@@ -486,22 +487,7 @@ class TestMuseDecRpaW124(unittest.TestCase):
                 add_kb, max_add_kb, f"{lbl}: expected IMEM delta <= +{max_add_kb:.1f}KB, got {add_kb:+.1f}KB"
             )
 
-        # 2. Exact +0.0KB IMEM guards on TP=8 D2 B=64 shared64 & untouched non-grouped SWA
-        for lbl, is_tp16, B_a, pps_a, sh_g, fp8, live_rg, pps_s in (
-            ("guard_tp8_bf64_b64_p544", False, 64, 544, 64, False, False, None),
-        ):
-            im_off = _aot_imem(
-                is_tp16, B_a, pps_a, sh_g, fp8, enable_w124=False, live_rg=live_rg, pps_s=pps_s
-            )
-            im_on = _aot_imem(
-                is_tp16, B_a, pps_a, sh_g, fp8, enable_w124=True, live_rg=live_rg, pps_s=pps_s
-            )
-            print(
-                f"W124_GUARD {lbl}: off={im_off:.1f}KB -> on={im_on:.1f}KB (d={im_on - im_off:+.1f}KB)",
-                flush=True,
-            )
-            self.assertAlmostEqual(im_on, im_off, delta=0.05, msg=f"{lbl}: expected exact +0.0KB guard")
-
+        # 2. Exact +0.0KB IMEM guards on untouched non-grouped SWA (TP=8 D2 B=64 shared64 promoted in w137)
         for glbl, rm_g, is_tp16, B_g, pps_g, sw, packed in (
             ("guard_tp8_swa_nobatch4", "w8,c2048,q256,pbf16,batchfull,foldcol,nobatch4,swanoz,noquest", False, 64, 16, 2047, True),
             ("guard_tp16_swa_nobatch4", "tp16,w8,c2048,q256,pbf16,batchfull,foldcol,nobatch4,swanoz,noquest", True, 64, 16, 2047, True),
