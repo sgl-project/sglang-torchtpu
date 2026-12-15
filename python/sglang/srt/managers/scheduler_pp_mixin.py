@@ -11,7 +11,10 @@ import torch
 import torch.distributed
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.utils import poll_and_all_reduce_attn_cp_tp_group
+from sglang.srt.disaggregation.utils import (
+    poll_and_all_reduce_attn_cp_tp_group,
+    pp_drain_vote_key,
+)
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import GroupCoordinator, P2PWork
 from sglang.srt.environ import InvariantCheckLevel, envs
@@ -998,8 +1001,11 @@ class SchedulerPPMixin:
     def process_bootstrapped_queue(self: Scheduler):
         self.disagg_prefill_bootstrap_queue.move_bootstrapped(self.waiting_queue)
 
-    def _pp_pd_get_prefill_transferred_ids(self: Scheduler) -> Dict[str, bool]:
-        """Return {rid: failed} for the transfers every stage so far has concluded.
+    def _pp_pd_get_prefill_transferred_ids(
+        self: Scheduler,
+    ) -> Dict[str | Tuple[str, str], bool]:
+        """Return {rid: failed} for the transfers every stage so far has concluded,
+        and {pp_drain_vote_key(rid): failed} for the held aborts every stage drained.
 
         Each stage sends the KV of its own layers, so the stages can conclude the
         same request differently: a client abort that lands after the first stage
@@ -1020,8 +1026,13 @@ class SchedulerPPMixin:
             [KVPoll.Success],
             [KVPoll.Failed],
         )
-        curr_transferred = dict.fromkeys(succeeded, False)
-        curr_transferred.update(dict.fromkeys(failed, True))
+        held = {req.rid for req in self._deferred_chunked_sender_aborts}
+
+        def vote_key(rid: str) -> str | Tuple[str, str]:
+            return pp_drain_vote_key(rid) if rid in held else rid
+
+        curr_transferred = {vote_key(rid): False for rid in succeeded}
+        curr_transferred.update({vote_key(rid): True for rid in failed})
         if self.pp_group.is_first_rank:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.

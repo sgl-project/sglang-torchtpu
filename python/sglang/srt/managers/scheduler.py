@@ -119,6 +119,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
+    pp_drain_vote_key,
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
@@ -4555,7 +4556,7 @@ class Scheduler(
         every stage reported drained in the release consensus ``rids``."""
         still_held = []
         for req in self._deferred_chunked_sender_aborts:
-            if req.rid not in rids:
+            if pp_drain_vote_key(req.rid) not in rids:
                 still_held.append(req)
                 continue
             req.disagg_kv_sender.clear()

@@ -967,6 +967,7 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     pages, and so their next batches, differ. Each stage holds them until the
     in-flight queue's release consensus, which needs every stage drained."""
     from sglang.srt.disaggregation import prefill
+    from sglang.srt.disaggregation.utils import pp_drain_vote_key
     from sglang.srt.managers import scheduler
     from sglang.srt.managers.scheduler_components import request_retirer
     from sglang.test.scheduler_test_utils import release_only_retirer
@@ -1026,7 +1027,10 @@ def test_result_point_abort_keeps_pages_a_claimed_stage_group_transfer_reads(
     sched._drain_deferred_chunked_sender_aborts()
     sched.process_disagg_prefill_transfer_queue({})
     assert released == []
+    # A transfer vote for the rid is not a drain vote.
     sched.process_disagg_prefill_transfer_queue({req.rid: False})
+    assert released == []
+    sched.process_disagg_prefill_transfer_queue({pp_drain_vote_key(req.rid): False})
     assert released == [req] and not sched._deferred_chunked_sender_aborts
 
 

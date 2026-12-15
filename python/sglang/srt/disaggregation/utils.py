@@ -137,6 +137,13 @@ def poll_and_all_reduce_prefill_pp(
     return polls
 
 
+def pp_drain_vote_key(rid: str) -> Tuple[str, str]:
+    """The PP release-consensus key of a held prefill sender's drain vote. It is
+    apart from the rid's transfer votes, which may still be in flight when the
+    transfer concludes and must not free the pages the sender still holds."""
+    return ("drained", rid)
+
+
 def get_dsa_seed_metadata_dim(hf_config) -> int:
     """Return the model-defined PD seed width, independent of local spec mode."""
     if not getattr(hf_config, "index_share_for_mtp_iteration", False):
