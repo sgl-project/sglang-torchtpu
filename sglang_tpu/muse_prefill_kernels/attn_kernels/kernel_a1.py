@@ -4491,7 +4491,6 @@ def pallas_a1_qg_1way_fkv(
                 cos_is_chunk = True
     if (
         _allow_pad
-        and not s8_packed
         and mode in ("all", "remote")
         and row_off >= 0
         and row_off + h_sub <= t_shard
@@ -4501,7 +4500,7 @@ def pallas_a1_qg_1way_fkv(
         and tm >= 128
         and tm_eff < 128
         and h_sub >= 288
-        and (h_sub % 64 == 32 or h_sub % 128 == 64)
+        and (h_sub % 64 == 32 or (not s8_packed and h_sub % 128 == 64))
     ):
         _qgf_divs = (512, 384, 320, 256)
         c_pad = (
@@ -4521,7 +4520,7 @@ def pallas_a1_qg_1way_fkv(
             jnp.pad(sin_c, ((0, 0), (0, pad_rows), (0, 0))),
             None,
             kv_local=kv_local,
-            s8_packed=False,
+            s8_packed=s8_packed,
             per_group_128=per_group_128,
             t_shard=c_pad,
             row_off=0,
@@ -6002,7 +6001,6 @@ def pallas_a1_qg_1way_fkv_zc(
             _qg1_slice_rope = True
     if (
         _allow_pad
-        and not s8_packed
         and vmem_limit_mb >= 64
         and k_dim <= 8192
         and n_dim <= 2048
@@ -6012,7 +6010,7 @@ def pallas_a1_qg_1way_fkv_zc(
         and row_off + h_sub <= t_shard
         and tm_eff < 128
         and h_sub >= 288
-        and (h_sub % 64 == 32 or h_sub % 128 == 64)
+        and (h_sub % 64 == 32 or (not s8_packed and h_sub % 128 == 64))
     ):
         _qg1_divs = (896, 768, 640, 512, 448, 384, 320, 256)
         c_pad = (
