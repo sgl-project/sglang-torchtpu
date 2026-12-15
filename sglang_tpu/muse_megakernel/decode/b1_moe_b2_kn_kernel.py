@@ -3865,6 +3865,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                     and (
                                         bool(getattr(base_cfg, "lhs_fp8", False))
                                         or pps_chk_nc <= 24
+                                        or (is_non_shared_kn and (60 <= pps_chk_nc < 100))
                                         or (not is_non_shared_kn)
                                     )
                                 )
