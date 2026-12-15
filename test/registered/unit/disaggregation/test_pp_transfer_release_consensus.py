@@ -5,6 +5,8 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+from parameterized import parameterized
+
 from sglang.srt.disaggregation import prefill as prefill_module
 from sglang.srt.disaggregation import utils as disagg_utils
 from sglang.srt.disaggregation.base import KVPoll
@@ -116,9 +118,16 @@ def _drain_gated_sender(*, drained=False, reason="decode went away"):
     sender.group_failure_requires_drain = True
     sender.poll.return_value = KVPoll.Failed
     sender.drained.return_value = drained
-    sender.peek_failure_exception.return_value = KVTransferError(
-        0, reason or "unknown", is_from_another_rank=reason is None
+    sender.peek_failure_exception.return_value = (
+        None if reason is None else KVTransferError(0, reason)
     )
+    return sender
+
+
+def _plain_sender():
+    """A sender without the drain gate, whose abort recorded the failure reason."""
+    sender = Mock()
+    sender.failure_exception.side_effect = KVTransferError(0, "Aborted by AbortReq.")
     return sender
 
 
@@ -332,38 +341,51 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         self.assertEqual(abort_info["reason"], req.finished_reason.message)
         return req, failures
 
-    def test_held_failure_reports_the_backend_reason(self):
+    @parameterized.expand([("recorded", "decode went away"), ("unknown", None)])
+    def test_held_failure_reports_the_backend_reason(self, name, reason):
         """The hold must not clear the sender, but the client, the trace and the
         log still get the backend's failure reason when this stage's transfer
-        failed; a failure another rank propagated stays muted to debug."""
-        for reason, level in (
-            ("decode went away", logging.WARNING),
-            (None, logging.DEBUG),
-        ):
-            with self.subTest(reason=reason):
-                sender = _drain_gated_sender(reason=reason)
-                req, failures = self._conclude_failure(sender, KVPoll.Failed)
-                sender.clear.assert_not_called()
-                expected = str(sender.peek_failure_exception.return_value)
-                self.assertIn(expected, req.finished_reason.message)
-                self.assertEqual([r.levelno for r in failures], [level])
+        failed; a backend that records none still reports the failure."""
+        sender = _drain_gated_sender(reason=reason)
+        req, failures = self._conclude_failure(sender, KVPoll.Failed)
+        sender.clear.assert_not_called()
+        sender.failure_exception.assert_not_called()
+        message = req.finished_reason.message
+        self.assertIn("Prefill transfer failed", message)
+        if reason is None:
+            self.assertNotIn("with exception", message)
+        else:
+            self.assertIn(reason, message)
+        self.assertEqual([r.levelno for r in failures], [logging.WARNING])
 
-    def test_failure_from_another_stage_is_not_blamed_on_this_stage(self):
+    @parameterized.expand(
+        [
+            ("held_transferring", True, KVPoll.Transferring),
+            ("held_success", True, KVPoll.Success),
+            ("plain_transferring", False, KVPoll.Transferring),
+            ("plain_success", False, KVPoll.Success),
+        ]
+    )
+    def test_failure_from_another_stage_is_not_blamed_on_this_stage(
+        self, name, held, local_poll
+    ):
         """A healthy stage's sender records at most the abort that follows another
         stage's failure; reporting that as the cause, at warning on every such
-        stage, would misattribute it."""
-        held = _drain_gated_sender(reason="Aborted by AbortReq.")
-        plain = Mock()
-        plain.failure_exception.side_effect = KVTransferError(0, "Aborted by AbortReq.")
-        for sender in (held, plain):
-            for local_poll in (KVPoll.Transferring, KVPoll.Success):
-                with self.subTest(held=sender is held, local_poll=local_poll):
-                    sender.reset_mock(return_value=False, side_effect=False)
-                    req, failures = self._conclude_failure(sender, local_poll)
-                    message = req.finished_reason.message
-                    self.assertIn("Failed on another pipeline stage", message)
-                    self.assertNotIn("AbortReq", message)
-                    self.assertEqual([r.levelno for r in failures], [logging.DEBUG])
+        stage, would misattribute it. Cleanup still runs as for any failure."""
+        if held:
+            sender = _drain_gated_sender(reason="Aborted by AbortReq.")
+        else:
+            sender = _plain_sender()
+        req, failures = self._conclude_failure(sender, local_poll)
+        message = req.finished_reason.message
+        self.assertIn("Failed on another pipeline stage", message)
+        self.assertNotIn("AbortReq", message)
+        self.assertEqual([r.levelno for r in failures], [logging.DEBUG])
+        if held:
+            sender.clear.assert_not_called()
+            sender.peek_failure_exception.assert_not_called()
+        else:
+            sender.failure_exception.assert_called_once_with()
 
     def test_sender_without_drain_gate_frees_pages_at_once(self):
         sender = Mock()

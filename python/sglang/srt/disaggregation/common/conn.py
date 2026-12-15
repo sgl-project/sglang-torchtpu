@@ -2643,15 +2643,6 @@ class CommonKVSender(BaseKVSender):
             is_from_another_rank=failure_reason is None,
         )
 
-    def peek_failure_exception(self) -> KVTransferError:
-        with self.kv_mgr.failure_lock:
-            failure_reason = self.kv_mgr.failure_records.get(self.bootstrap_room)
-        return KVTransferError(
-            self.bootstrap_room,
-            failure_reason or "Failed due to an unknown reason from another rank",
-            is_from_another_rank=failure_reason is None,
-        )
-
     def _retire_sends(self) -> None:
         """Drop the room's send record once it concluded or failed; a later
         worker report finds no record and is dropped."""

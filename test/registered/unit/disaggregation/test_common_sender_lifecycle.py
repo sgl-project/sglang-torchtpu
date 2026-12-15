@@ -7,7 +7,7 @@ from unittest.mock import ANY, Mock, patch
 import numpy as np
 
 from sglang.srt.disaggregation.base.conn import KVPoll
-from sglang.srt.disaggregation.common.conn import CommonKVSender, KVTransferError
+from sglang.srt.disaggregation.common.conn import CommonKVSender
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.mooncake.conn import MooncakeKVManager, MooncakeKVSender
 from sglang.srt.disaggregation.nixl.conn import NixlKVManager
@@ -188,31 +188,6 @@ class TestCommonSenderLifecycle(unittest.TestCase):
                 self.assertNotIn(42, manager.req_to_decode_prefix_len)
                 self.assertNotIn(42, manager.failure_records)
                 manager._maybe_ack_drained_abort.assert_called_once_with(42)
-
-    def test_peeked_failure_matches_failure_exception_and_concludes_nothing(self):
-        for records in ({}, {42: "decode went away"}):
-            with self.subTest(records=records):
-                sender, manager, _ = make_sender(
-                    MooncakeKVManager, sender_type=MooncakeKVSender
-                )
-                manager.deferred_bootstrap = None
-                manager.req_to_decode_prefix_len = {42: 0}
-                manager.failure_records = dict(records)
-                manager.failure_lock = threading.Lock()
-                manager._staging_ctx = None
-                manager._maybe_ack_drained_abort = Mock()
-                conclude_state = sender.conclude_state
-
-                peeked = sender.peek_failure_exception()
-                self.assertEqual(manager.failure_records, records)
-                self.assertEqual(sender.conclude_state, conclude_state)
-
-                with self.assertRaises(KVTransferError) as raised:
-                    sender.failure_exception()
-                self.assertEqual(str(peeked), str(raised.exception))
-                self.assertEqual(
-                    peeked.is_from_another_rank, raised.exception.is_from_another_rank
-                )
 
 
 if __name__ == "__main__":

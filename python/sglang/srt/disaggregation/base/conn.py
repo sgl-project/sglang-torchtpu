@@ -260,7 +260,9 @@ class BaseKVSender(ABC):
     def peek_failure_exception(self) -> Optional[Exception]:
         """
         The exception failure_exception would raise, without concluding or
-        clearing the sender; None when this backend records no failure to read.
+        clearing the sender; None when unknown. A sender with
+        group_failure_requires_drain overrides it: its pages are held past the
+        failure, so its reason is read before the sender may be cleared.
         """
         return None
 
