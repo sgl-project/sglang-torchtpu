@@ -1873,10 +1873,52 @@ class TestWireTilesWiring(unittest.TestCase):
             patch.object(pp_wire, "_import_jax", side_effect=jax_init),
             patch.object(pp_wire, "libtpu_library_path", return_value=None),
         ):
-            pp_wire.snapshot_compiler_inputs()
+            pp_wire.snapshot_compiler_inputs(import_jax=True)
         self.assertEqual(
             pp_wire.compiler_flag_snapshot()["LIBTPU_INIT_ARGS"],
             "--xla_a=1 --xla_tpu_use_enhanced_launch_barrier=true",
+        )
+
+    def test_passthrough_results_skip_donated_and_rng_state(self):
+        arg, kv, rng = torch.zeros(2), torch.zeros(2), torch.zeros(2)
+        # Fresh output, an argument passed through, a donated KV pool and the
+        # RNG state an RNG-free trace returns unchanged.
+        results = [torch.zeros(2), arg, kv, rng]
+        self.assertEqual(
+            pp_wire.passthrough_results(
+                [arg, kv, rng], results, donated_inputs=[1], rng_output=rng
+            ),
+            (1,),
+        )
+        # A detached alias has another id(); the tool's module check covers it.
+        self.assertEqual(
+            pp_wire.passthrough_results(
+                [arg], [arg.detach()], donated_inputs=[], rng_output=None
+            ),
+            (),
+        )
+
+    def test_the_diffusion_worker_snapshots_without_importing_jax(self):
+        # Its PJRT client exists by then, and it imports JAX only lazily.
+        from sglang_tpu.multimodal_gen import worker
+
+        pp_wire.process_libtpu_path.cache_clear()
+        self.addCleanup(pp_wire.process_libtpu_path.cache_clear)
+        with (
+            patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_a=1"}),
+            patch.object(pp_wire, "_import_jax") as import_jax,
+            patch.object(pp_wire, "libtpu_library_path", return_value=None),
+            patch(
+                "sglang_tpu.compile_cache.add_tpu_rank_assignment_to_compile_cache_key"
+            ),
+            patch(
+                "sglang_tpu.compile_cache.add_tpu_kernel_inputs_to_compile_cache_key"
+            ),
+        ):
+            worker.configure_compile_cache()
+        import_jax.assert_not_called()
+        self.assertEqual(
+            pp_wire.compiler_flag_snapshot()["LIBTPU_INIT_ARGS"], "--xla_a=1"
         )
 
     def test_a_clean_launch_records_its_writers(self):

@@ -124,8 +124,9 @@ def configure_compile_cache() -> None:
     )
 
     # torch_tpu is imported by now: fix the libtpu path and the compiler flags
-    # the key reads, as the srt worker does.
-    pp_wire.snapshot_compiler_inputs()
+    # the key reads. The PJRT client already exists and this worker imports
+    # JAX only lazily, so the snapshot does not import it.
+    pp_wire.snapshot_compiler_inputs(import_jax=False)
     # srt adds the rank-assignment tag in TpuGraphRunner; diffusion compiles
     # outside it, so it adds the tag itself (a no-op for one worker).
     add_tpu_rank_assignment_to_compile_cache_key()

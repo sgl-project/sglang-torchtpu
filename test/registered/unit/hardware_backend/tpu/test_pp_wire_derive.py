@@ -1064,6 +1064,7 @@ class TestCaptureToTable(unittest.TestCase):
         body=lambda stage, rows: "",
         on_topology=lambda: None,
         launch=lambda stage: {"launch": WRITER, "writers": [WRITER]},
+        returned=lambda stage, rows: "%0",
     ):
         compiled = []
 
@@ -1084,7 +1085,12 @@ class TestCaptureToTable(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             for stage in stages:
                 for rows, name in ((8192, "m8192"), (4096, "m4096")):
-                    text = f"module @{name} {{{body(stage, rows)}}}"
+                    text = (
+                        f"module @{name} {{\n  func.func public @main(%arg0: "
+                        f"tensor<8xf32>) -> (tensor<8xf32>) {{\n"
+                        f"{body(stage, rows)}\n    return {returned(stage, rows)} "
+                        ": tensor<8xf32>\n  }}\n}}"
+                    )
                     directory = Path(tmp, f"stage{stage}")
                     directory.mkdir(exist_ok=True)
                     (directory / f"rows{rows}-x.mlir").write_text(text)
@@ -1315,8 +1321,13 @@ class TestCaptureToTable(unittest.TestCase):
         def jax_init():
             os.environ["LIBTPU_INIT_ARGS"] += " --xla_tpu_example_barrier=true"
 
-        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+        with self.assertRaisesRegex(ValueError, "the capture ran with") as caught:
             self.derive(on_topology=jax_init)
+        # The values to export, as the capture recorded them.
+        self.assertIn(
+            "export LIBTPU_INIT_ARGS=--xla_tpu_example=true XLA_FLAGS=''",
+            str(caught.exception),
+        )
 
     def test_the_flag_jax_appends_on_a_chip_host_gets_its_own_advice(self):
         def jax_init():
@@ -1324,7 +1335,7 @@ class TestCaptureToTable(unittest.TestCase):
                 " --xla_tpu_use_enhanced_launch_barrier=true"
             )
 
-        with self.assertRaisesRegex(ValueError, "host without TPU chips"):
+        with self.assertRaisesRegex(ValueError, "importing JAX appended"):
             self.derive(on_topology=jax_init)
 
     def test_a_flag_serving_had_differing_in_whitespace_is_a_plain_mismatch(self):
@@ -1338,7 +1349,7 @@ class TestCaptureToTable(unittest.TestCase):
         def respace():
             os.environ["LIBTPU_INIT_ARGS"] = " " + os.environ["LIBTPU_INIT_ARGS"]
 
-        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+        with self.assertRaisesRegex(ValueError, "the capture ran with"):
             self.derive(flags=flags, on_topology=respace)
 
         # Serving had the flag, so JAX did not append it a second time.
@@ -1347,7 +1358,7 @@ class TestCaptureToTable(unittest.TestCase):
                 " --xla_tpu_use_enhanced_launch_barrier=true"
             )
 
-        with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
+        with self.assertRaisesRegex(ValueError, "the capture ran with"):
             self.derive(flags=flags, on_topology=again)
 
     def test_a_torch_tpu_chip_spelling_matches_its_topology(self):
@@ -1399,6 +1410,37 @@ class TestCaptureToTable(unittest.TestCase):
             lambda stage, rows: {"handoff": "lockstep"}, launch=lambda stage: None
         )
         self.assertIsNone(report["table"])
+
+    def test_a_module_returning_an_undonated_argument_is_not_replayed(self):
+        # What the trace's identity check misses (an alias of a placeholder)
+        # still shows in the module: @main returns its argument.
+        report, _ = self.derive(
+            returned=lambda stage, rows: "%arg0" if (stage, rows) == (1, 8192) else "%0"
+        )
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("returns arguments [0]", report["rows"]["8192"]["reason"])
+        self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
+        # Donated, it aliases its layout through donation.
+        report, _ = self.derive(
+            lambda stage, rows: {"donated_inputs": [0]},
+            returned=lambda stage, rows: "%arg0",
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+
+    def test_returned_arguments_reads_only_mains_return(self):
+        text = (
+            "module @m {\n"
+            "  func.func private @helper(%arg0: tensor<8xf32>) -> tensor<8xf32> {\n"
+            "    return %arg0 : tensor<8xf32>\n  }\n"
+            "  func.func public @main(%arg0: tensor<8xf32>, %arg1: tensor<8xf32>, "
+            '%arg2: tensor<8xf32>) -> (tensor<8xf32> {jax.result_info = "r"}, '
+            "tensor<8xf32>, tensor<8xf32>) {\n"
+            "    %0 = stablehlo.case(%c) ({\n      stablehlo.return %arg0 : "
+            "tensor<8xf32>\n    })\n"
+            "    return %0, %arg1, %arg2 : tensor<8xf32>, tensor<8xf32>, tensor<8xf32>\n"
+            "  }\n}"
+        )
+        self.assertEqual(derive.returned_arguments(text, donated=[2]), [1])
 
     def test_a_module_passing_an_argument_through_is_not_replayed(self):
         report, _ = self.derive(

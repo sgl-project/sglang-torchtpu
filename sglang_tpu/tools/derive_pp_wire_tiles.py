@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 """Derive SGLANG_TPU_PP_WIRE_TILES from the stages' captured forward modules.
 
-Run both steps in the serving image. Step 2 must load serving's libtpu (the
-same TPU_LIBRARY_PATH) and export serving's LIBTPU_INIT_ARGS and XLA_FLAGS:
-those decide the layouts it reads, and the tool refuses a capture whose
-sidecars record another libtpu fingerprint or other flags::
+Run both steps in the serving image. Step 2 runs on a host without TPU chips,
+loads serving's libtpu (the same TPU_LIBRARY_PATH) and exports the
+LIBTPU_INIT_ARGS and XLA_FLAGS the capture recorded (on a chip host these
+include the flag JAX's import appends there): those decide the layouts it
+reads, and the tool refuses a capture whose sidecars record another libtpu
+fingerprint or other flags, printing the values to export::
 
     # 1. Start the server with the table off and the capture on, into a fresh
     #    directory; stop it once warmup is done. Each stage writes
     #    <dir>/stage<k>/rows<r>-*.mlir/.json and, once the stage hand-off is
     #    built, <dir>/stage<k>/launch.json.
     SGLANG_TPU_PP_WIRE_TILES_CAPTURE=<dir> python -m sglang.launch_server ...
-    # 2. Derive the table, on a host without TPU chips (there, importing JAX
-    #    appends a LIBTPU_INIT_ARGS flag serving did not run with).
+    # 2. Derive the table on a host without TPU chips, with the recorded
+    #    LIBTPU_INIT_ARGS and XLA_FLAGS exported.
     python -m sglang_tpu.tools.derive_pp_wire_tiles <dir> --topology tpu7x:2x2x1 \\
         [--out report.json]
 
@@ -148,6 +150,7 @@ import json
 import math
 import os
 import re
+import shlex
 import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -1167,6 +1170,24 @@ def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
     return ModuleReading(sidecar["stage"], rows, module_name, send, receive, None)
 
 
+def returned_arguments(text: str, *, donated: Iterable[int]) -> list[int]:
+    """The ``@main`` arguments a StableHLO module returns as they are, less
+    the donated ones."""
+    _, end = _main_arguments(text)
+    rest = text[end + 1 :]
+    arrow = rest.index("->") + 2
+    head = rest[arrow:].lstrip()
+    offset = end + 1 + arrow + len(rest[arrow:]) - len(head)
+    if head.startswith("("):
+        offset += _closing(head, 0) + 1
+    start = text.index("{", offset)
+    body = text[start : _closing(text, start)]
+    returned = set()
+    for operands in re.findall(r"(?m)^\s*(?:func\.)?return\s+([^:\n]*)", body):
+        returned.update(int(n) for n in re.findall(r"%arg(\d+)\b", operands))
+    return sorted(returned - set(donated))
+
+
 def stream_layout_error(sidecar: Mapping) -> str | None:
     """Why serving binds a stream argument (received hidden state or residual)
     in a non-default layout, which the wire's row-major landing buffer is not;
@@ -1407,15 +1428,18 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
         return
     recorded_args = recorded["LIBTPU_INIT_ARGS"]
     jax_appended = {**recorded, "LIBTPU_INIT_ARGS": f"{recorded_args} {_JAX_INIT_FLAG}"}
+    export = " ".join(
+        f"{name}={shlex.quote(value)}" for name, value in recorded.items()
+    )
     if _JAX_INIT_FLAG not in recorded_args.split() and flags == jax_appended:
         raise ValueError(
             f"importing JAX appended {_JAX_INIT_FLAG} to LIBTPU_INIT_ARGS, as it "
             "does on a host with TPU chips, and serving ran without it: run "
-            "this tool on a host without TPU chips (or capture with the flag set)"
+            f"this tool on a host without TPU chips, with export {export}"
         )
     raise ValueError(
         f"the capture ran with {run['compiler_flags']}, this process has "
-        f"{flags}: export serving's compiler flags"
+        f"{flags}: run on a host without TPU chips, with export {export}"
     )
 
 
@@ -1547,6 +1571,14 @@ def _read_captured(
         error = stream_layout_error(sidecar)
         if error is not None:
             raise ValueError(error)
+        passed = returned_arguments(text, donated=sidecar["donated_inputs"])
+        if passed:
+            # torch_tpu pins such a result to its argument's layout, which the
+            # replay does not reproduce (aliases the trace cannot see included).
+            raise ValueError(
+                f"@main returns arguments {passed} it does not donate, which "
+                "serving may pin to their layouts"
+            )
         key = _compile_key(sidecar)
         if key not in compiled:
             try:

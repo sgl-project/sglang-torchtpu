@@ -33,6 +33,7 @@ from sglang.srt.speculative.eagle_info import (
     EagleDraftExtendInput,
     EagleDraftInput,
 )
+from sglang_tpu import pp_wire
 from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
@@ -1073,7 +1074,6 @@ class CompiledFunction:
         )
         if self._on_lowered is not None:
             explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
-            argument_index = {id(tensor): i for i, tensor in enumerate(graph_inputs)}
             self._on_lowered(
                 LoweredTrace(
                     graph_inputs=tuple(graph_inputs),
@@ -1092,11 +1092,11 @@ class CompiledFunction:
                         tuple(layout) for layout in argument_layouts
                     ),
                     donated_inputs=tuple(donated_inputs),
-                    passthrough_results=tuple(
-                        i
-                        for i, tensor in enumerate(result_tensors)
-                        if argument_index.get(id(tensor), -1)
-                        not in (-1, *donated_inputs)
+                    passthrough_results=pp_wire.passthrough_results(
+                        graph_inputs,
+                        result_tensors,
+                        donated_inputs=donated_inputs,
+                        rng_output=rng_output,
                     ),
                 )
             )

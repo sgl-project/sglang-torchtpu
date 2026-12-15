@@ -2120,7 +2120,9 @@ class TpuSRTPlatform(SRTPlatform):
             # loads (after importing torch_tpu). Resolve that library and
             # snapshot the compiler flags once here: the key, the wire table
             # and the wire capture all read these values.
-            pp_wire.snapshot_compiler_inputs()
+            # This worker imports JAX anyway (rank_local); import it before
+            # the snapshot, ahead of TorchTPU's lazily created PJRT client.
+            pp_wire.snapshot_compiler_inputs(import_jax=True)
             add_tpu_kernel_inputs_to_compile_cache_key()
 
             apply_tpu_patches()

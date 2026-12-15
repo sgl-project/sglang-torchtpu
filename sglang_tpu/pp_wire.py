@@ -263,13 +263,16 @@ def process_libtpu() -> ProcessLibtpu:
     return ProcessLibtpu(path, fingerprint, tag, None)
 
 
-def snapshot_compiler_inputs() -> None:
+def snapshot_compiler_inputs(*, import_jax: bool) -> None:
     """Fix this process's libtpu (``process_libtpu_path``) and compiler flags
     (``compiler_flag_snapshot``), once torch_tpu is imported and before the
-    compile-cache key. JAX is imported first: its Cloud TPU init can append a
-    flag to LIBTPU_INIT_ARGS, which TorchTPU's lazily created PJRT client then
-    reads, so the snapshot must follow it."""
-    _import_jax()
+    compile-cache key. With ``import_jax`` (a worker that imports JAX anyway,
+    before TorchTPU creates its PJRT client), JAX is imported first: its Cloud
+    TPU init can append a flag to LIBTPU_INIT_ARGS, which that client then
+    reads, so the snapshot must follow it. A worker whose PJRT client already
+    exists, or that imports JAX only lazily, snapshots without it."""
+    if import_jax:
+        _import_jax()
     process_libtpu_path()
     compiler_flag_snapshot()
 
@@ -615,6 +618,26 @@ def record_capture_launch(
     except OSError as exc:
         return f"cannot write {stage_dir / LAUNCH_RECORD} ({exc})"
     return None
+
+
+def passthrough_results(
+    graph_inputs: Sequence[torch.Tensor],
+    result_tensors: Sequence[torch.Tensor],
+    *,
+    donated_inputs: Sequence[int],
+    rng_output: torch.Tensor | None,
+) -> tuple[int, ...]:
+    """The results that are an argument itself, not donated: torch_tpu pins
+    such a result to that argument's layout, which the replay does not
+    reproduce. The RNG state output is left out: it is not on the
+    activation's path."""
+    argument_index = {id(tensor): i for i, tensor in enumerate(graph_inputs)}
+    return tuple(
+        i
+        for i, tensor in enumerate(result_tensors)
+        if tensor is not rng_output
+        and argument_index.get(id(tensor), -1) not in (-1, *donated_inputs)
+    )
 
 
 def _write_atomic(path: Path, text: str) -> None:
