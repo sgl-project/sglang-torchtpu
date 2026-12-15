@@ -58,6 +58,7 @@ _ENABLE_W134_8QT_DFMAX = True
 _ENABLE_W135_PG1_DFMAX_64K = True
 _ENABLE_W136_B64_PG1_LC = True
 _ENABLE_W137_D2_PG1 = True
+_ENABLE_W138_BD4_PG1 = True
 
 
 @dataclass(frozen=True)
@@ -6855,7 +6856,7 @@ def _run_rpad_vmem_core(
                             and (
                                 (
                                     kv_pack_bd4
-                                    and (_pps_rg > 160)
+                                    and ((_pps_rg >= 64) if bool(_ENABLE_W138_BD4_PG1) else (_pps_rg > 160))
                                     and (grp_sz == 2)
                                     and (blk_pg == 32)
                                     and (max_num_tokens in (64, 128, 256, 384))
@@ -6883,7 +6884,16 @@ def _run_rpad_vmem_core(
                 or (
                     _use_pg1_w118
                     and init_from_hoist
-                    and (grp_sz == 2)
+                    and (
+                        (grp_sz == 2)
+                        or (
+                            bool(_ENABLE_W138_BD4_PG1)
+                            and kv_pack_bd4
+                            and (grp_sz == 4)
+                            and (blk_pg >= 32)
+                            and (max_num_tokens >= 384)
+                        )
+                    )
                     and (num_slots >= 3)
                     and (
                         (
@@ -6899,6 +6909,12 @@ def _run_rpad_vmem_core(
                                     bool(_ENABLE_W136_B64_PG1_LC)
                                     and (blk_pg >= 32)
                                     and (max_num_tokens == 64)
+                                )
+                                or (
+                                    bool(_ENABLE_W138_BD4_PG1)
+                                    and (grp_sz == 4)
+                                    and (blk_pg >= 32)
+                                    and (max_num_tokens >= 384)
                                 )
                             )
                         )
