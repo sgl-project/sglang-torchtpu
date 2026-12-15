@@ -91,6 +91,7 @@ def _prefill_manager():
     mgr._completed_recv = set()
     mgr._failed = set()
     mgr._native_failed = set()
+    mgr._engine = None
     mgr._swa_engine = None
     mgr._reshard_slot_rooms = [None]
     mgr._reshard_slot_of = {}
@@ -1177,6 +1178,103 @@ class TestPrefillTellsDecodeRoomFailed(unittest.TestCase):
         [(endpoint, note)] = self._notices(mgr)
         self.assertEqual(endpoint, self.DECODE)
         self.assertEqual(note.reason, "Aborted by AbortReq.")
+
+    def _sent(self, mgr, *, last_chunk):
+        """A pulled sender handed one chunk, whose KV the engine then reports
+        sent; nothing has polled it yet."""
+        mgr.raiden_endpoint = "tcp://10.0.0.1:40000"
+        mgr.swa_raiden_endpoint = None
+        mgr.state_raiden_endpoint = None
+        mgr.draft_raiden_endpoint = None
+        mgr.raiden_kv_layout = 0
+        mgr._ensure_engine = Mock(return_value=Mock())
+        mgr._register_sender_read = Mock()
+        sender = self._pulled(mgr)
+        sender.init(2, None)
+        sender.should_send_kv_chunk(2, last_chunk=last_chunk)
+        sender.send(np.asarray([1, 2], dtype=np.int32))
+        mgr._engine = Mock()
+        mgr._engine.poll_stats_with_details.return_value = _polled(sent=[str(ROOM)])
+        return sender
+
+    @staticmethod
+    def _room_failed_reasons(mgr):
+        return [
+            RoomFailed.from_frames(frames).reason
+            for _, frames in _sent_frames(mgr)
+            if frames[0] == RoomFailed.TAG
+        ]
+
+    def test_abort_after_a_finished_send_keeps_it_transferred(self):
+        """An abort that lands after the send finished must not fail it: the
+        decode already holds the KV, so it gets no ROOM_FAILED."""
+        mgr = _gate_manager()
+        sender = self._sent(mgr, last_chunk=True)
+
+        sender.abort()
+        self.assertEqual(sender.poll(), KVPoll.Success)
+        self.assertEqual(self._room_failed_reasons(mgr), [])
+        self.assertNotIn(ROOM, mgr.failure_records)
+
+    def test_abort_before_the_last_chunk_fails_an_early_closed_send(self):
+        """KV that moved before the last chunk (pipeline early close) does not
+        make the handoff whole: an abort there, as when the first-token
+        metadata cannot be written, still fails the room for the decode."""
+        mgr = _gate_manager()
+        sender = self._sent(mgr, last_chunk=False)
+        mgr._drain_engine()  # as a poll of another room would
+        self.assertTrue(mgr.is_send_done(ROOM))
+
+        sender.abort()
+        self.assertEqual(sender.poll(), KVPoll.Failed)
+        self.assertEqual(self._room_failed_reasons(mgr), ["Aborted by AbortReq."])
+
+    def test_dummy_cp_rank_decides_a_late_abort_by_the_last_chunk(self):
+        """A dummy CP rank moves nothing and polls Success; once handed the last
+        chunk, a late abort there must not fail the CP group's finished send,
+        and before it the abort still fails the room."""
+        for last_chunk, expected in ((True, KVPoll.Success), (False, KVPoll.Failed)):
+            with self.subTest(last_chunk=last_chunk):
+                mgr = _gate_manager()
+                mgr.is_dummy_cp_rank = True
+                # Like poll, abort polls no native engine on a rank that sends none.
+                mgr._drain_engine = Mock()
+                sender = _gate_sender(mgr, ROOM)
+                sender.should_send_kv_chunk(2, last_chunk=last_chunk)
+                sender.send(np.asarray([1, 2], dtype=np.int32))
+
+                sender.abort()
+                self.assertEqual(sender.poll(), expected)
+                mgr._drain_engine.assert_not_called()
+        with self.subTest("aborted, then handed the last chunk, then aborted"):
+            mgr = _gate_manager()
+            mgr.is_dummy_cp_rank = True
+            sender = _gate_sender(mgr, ROOM)
+            sender.abort()
+            sender.should_send_kv_chunk(2, last_chunk=True)
+            sender.send(np.asarray([1, 2], dtype=np.int32))
+            sender.abort()
+            self.assertEqual(sender.poll(), KVPoll.Failed)
+
+    def test_abort_whose_drain_raises_decides_on_the_recorded_outcome(self):
+        """Callers that catch abort's exceptions rely on it sealing an
+        unfinished room, and a send already seen to finish stays Success."""
+        broken = Mock(side_effect=RuntimeError("native poll broke"))
+        with self.subTest("unfinished"):
+            mgr = _gate_manager()
+            sender = self._sent(mgr, last_chunk=True)
+            mgr._drain_engine = broken
+            sender.abort()
+            self.assertIn(ROOM, mgr._aborted)
+            self.assertEqual(self._room_failed_reasons(mgr), ["Aborted by AbortReq."])
+        with self.subTest("finished, recorded but not yet polled"):
+            mgr = _gate_manager()
+            sender = self._sent(mgr, last_chunk=True)
+            mgr._drain_engine()
+            mgr._drain_engine = broken
+            sender.abort()
+            self.assertEqual(sender.poll(), KVPoll.Success)
+            self.assertEqual(self._room_failed_reasons(mgr), [])
 
     def test_pipeline_consumers_are_told(self):
         mgr = _gate_manager()
