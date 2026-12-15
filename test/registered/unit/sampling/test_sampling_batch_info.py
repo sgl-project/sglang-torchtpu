@@ -1446,6 +1446,45 @@ class TestHostSamplingMode(CustomTestCase):
                             logprobs, expected.gather(1, tokens[:, None])[:, 0]
                         )
 
+    def test_only_sampled_token_logprob_accepts_missing_lists(self):
+        from sglang_tpu.sampler import only_sampled_token_logprob
+
+        self.assertTrue(only_sampled_token_logprob(None, None))
+        self.assertTrue(only_sampled_token_logprob([0, 0], None))
+        self.assertFalse(only_sampled_token_logprob([0, 2], None))
+        self.assertFalse(only_sampled_token_logprob(None, [None, [5]]))
+
+    def test_base_sampler_sees_bucket_temperatures_only_for_sampled_rows(self):
+        """The true on-policy hook wraps Sampler.forward and pads what is short."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.layers.sampler import Sampler
+
+        sampler = self._sampler()
+        base_forward = Sampler.forward
+        seen = {}
+
+        def record(self_, output, info, *args, **kwargs):
+            seen["temperatures"] = info.temperatures
+            return base_forward(self_, output, info, *args, **kwargs)
+
+        for greedy in (False, True):
+            with self.subTest(greedy=greedy), patch.object(Sampler, "forward", record):
+                info = self._host_info(3)
+                info.temperatures = torch.tensor([[0.7], [1.0], [1.3]])
+                info.is_all_greedy = info.is_any_greedy = greedy
+                sampler(
+                    LogitsProcessorOutput(next_token_logits=torch.randn(8, VOCAB_SIZE)),
+                    info,
+                    True,
+                    [0] * 3,
+                    [None] * 3,
+                    torch.arange(8),
+                )
+                rows = [0.7, 1.0, 1.3] if greedy else [0.7, 1.0, 1.3] + [1.0] * 5
+                torch.testing.assert_close(
+                    seen["temperatures"][:, 0], torch.tensor(rows)
+                )
+
     def test_padded_rows_refuse_logprobs_beyond_the_sampled_token(self):
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 

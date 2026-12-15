@@ -213,7 +213,8 @@ def true_on_policy_sampler(
     token_ids = original(
         self, logits_output, sampling_info, return_logprob, *args, **kwargs
     )
-    # An all-greedy batch keeps its sampling parameters on the host, at live rows.
+    # TpuSampler uploads sampled batches' temperatures at the logits' bucket rows;
+    # all-greedy batches skip that upload and arrive with live-row host temperatures.
     temperature = sampling_info.temperatures.reshape(-1)
     padded_rows = logits.shape[0] - temperature.shape[0]
     if padded_rows > 0:
