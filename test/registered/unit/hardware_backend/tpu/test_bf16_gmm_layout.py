@@ -136,10 +136,10 @@ class TestBf16GmmLayout(CustomTestCase):
             )
 
     def test_matches_the_mxfp4_checkpoints_layout(self):
-        """GPT-OSS's MXFP4 checkpoint is laid out by core's copy of this layout after
-        dequantization; the two copies must not drift apart."""
+        """GPT-OSS's MXFP4 checkpoint is laid out by mxfp4_tpu_util's copy of this
+        layout after dequantization; the two copies must not drift apart."""
         from sglang.srt.layers.quantization.mxfp4_tensor import MXFP4QuantizeUtil
-        from sglang.srt.layers.quantization.mxfp4_tpu_util import (
+        from sglang_tpu.moe.mxfp4_tpu_util import (
             process_mxfp4_moe_weights_bf16,
         )
 
@@ -165,7 +165,7 @@ class TestBf16GmmLayout(CustomTestCase):
             quantized_data=q, scale=s, dtype=torch.bfloat16, block_sizes=[32]
         )
 
-        core = process_mxfp4_moe_weights_bf16(
+        mxfp4 = process_mxfp4_moe_weights_bf16(
             w13,
             w13_scale,
             w13_bias,
@@ -175,7 +175,7 @@ class TestBf16GmmLayout(CustomTestCase):
             w13_interleaved=True,
             padded_intermediate=PADDED_INTER,
         )
-        plugin = bf16_gmm_layout.to_gmm_layout(
+        bf16 = bf16_gmm_layout.to_gmm_layout(
             bf16_gmm_layout.GmmExperts(
                 w13=dequant(w13, w13_scale),
                 w13_bias=w13_bias,
@@ -187,7 +187,7 @@ class TestBf16GmmLayout(CustomTestCase):
         )
 
         for name, want, got in zip(
-            ("w13", "w13_bias", "w2", "w2_bias"), core, msgspec.structs.astuple(plugin)
+            ("w13", "w13_bias", "w2", "w2_bias"), mxfp4, msgspec.structs.astuple(bf16)
         ):
             self.assertEqual(got.dtype, want.dtype, name)
             torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
