@@ -1567,9 +1567,8 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             disagg_mode != "decode"
             # A deferring eager mode fuses the pads into the batch's program.
             and tpu_envs.SGLANG_TPU_EAGER_MODE.get().startswith("DEFER_NEVER")
-            and not self._host_pads_inputs(host_padded_prefill)
         ):
-            pending.append(PendingCall(self._warmup_extend_field_pads))
+            pending += self._queue_extend_eager_warmups(host_padded_prefill)
         pending.append(PendingCall(self._warmup_distributions))
         logger.info(
             "[decoder compile policy] queued precompile in %.1fs.",
@@ -1677,6 +1676,53 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 mixed_cap,
                 range(extend_cap + 1, min(mixed_cap, max_live + 1)),
             )
+
+    def _queue_extend_eager_warmups(
+        self, host_padded_prefill: bool
+    ) -> list[PendingCall]:
+        """The per-op eager warm-ups of extend batches: their per-request
+        fields' pads and the batch filter's programs on every row kind it
+        selects on the device."""
+        # Lazy: the sglang_tpu.hooks package imports this module.
+        from sglang_tpu.hooks.row_select import MODEL_INPUT_ROWS, SAMPLING_PARAM_ROWS
+
+        pending, row_kinds = [], ()
+        if not self._host_pads_inputs(host_padded_prefill):
+            pending.append(PendingCall(self._warmup_extend_field_pads))
+            row_kinds += MODEL_INPUT_ROWS
+        # Mirrors the sampling_from_batch hook (hooks/host_padding.py), which
+        # keeps sampling parameters on the host only for the TPU sampler.
+        if not (host_padded_prefill and get_exec().kernel.sampling_backend == "tpu"):
+            row_kinds += SAMPLING_PARAM_ROWS
+        if row_kinds:
+            pending.append(
+                PendingCall(
+                    functools.partial(self._warmup_extend_batch_filters, row_kinds)
+                )
+            )
+        return pending
+
+    def _warmup_extend_batch_filters(self, row_kinds: tuple) -> None:
+        """A filter of an extend batch (a finished or chunked request leaving
+        it) selects the rows it keeps on the device: one pad and one gather
+        program per row count and row kind. Run them for every batch size an
+        extend batch can reach now."""
+        # Lazy: the sglang_tpu.hooks package imports this module.
+        from sglang_tpu.hooks.row_select import warmup_select_rows
+
+        assert self.t_bucketer is not None and self.b_bucketer is not None
+        # A mixed batch may run past the extend cap, up to the mixed cap.
+        configured = (
+            self.b_bucketer.max_val
+            if get_schedule().enable_mixed_chunk
+            else self.extend_bs
+        )
+        batch_rows = _extend_batch_cap(self.t_bucketer, self.b_bucketer, configured)
+        warmup_select_rows(
+            self.model_runner.device,
+            min(batch_rows, self.model_runner.max_running_requests),
+            row_kinds,
+        )
 
     def _assert_cp_family_compiled(self) -> None:
         """Raise if prefill context parallelism is on but warmup compiled no

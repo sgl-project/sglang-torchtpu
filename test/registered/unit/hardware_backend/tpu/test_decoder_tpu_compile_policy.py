@@ -86,6 +86,7 @@ from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
+from sglang_tpu.hooks.row_select import MODEL_INPUT_ROWS, SAMPLING_PARAM_ROWS
 from sglang_tpu.host_padding import ordinary_compiled_forward
 from sglang_tpu.mamba_pool import TpuMambaPool
 from sglang_tpu.sampler import select_logits_output_mode
@@ -5122,7 +5123,14 @@ class TestDevicePaddingWarmup(_PolicyTestCase):
             get_disagg().override(disaggregation_mode=mode),
         ):
             pending = policy.precompile()
-        return [p._wait for p in pending]
+        # The filter warm-up is queued with the row kinds it selects.
+        self._filter_kinds = [
+            p._wait.args[0] for p in pending if isinstance(p._wait, functools.partial)
+        ]
+        return [
+            p._wait.func if isinstance(p._wait, functools.partial) else p._wait
+            for p in pending
+        ]
 
     @parameterized.expand([("prefill", True), ("null", True), ("decode", False)])
     def test_queued_on_every_role_with_extend_pads_unless_decode_only(
@@ -5133,6 +5141,7 @@ class TestDevicePaddingWarmup(_PolicyTestCase):
         calls = self._queued(policy, mode)
         self.assertIn(policy._warmup_distributions, calls)
         self.assertEqual(policy._warmup_extend_field_pads in calls, extend)
+        self.assertEqual(policy._warmup_extend_batch_filters in calls, extend)
 
     def _warm(self, mr, *, mixed=False, extend_bs=None, cp=False):
         warmed, pads = [], []
@@ -5176,6 +5185,38 @@ class TestDevicePaddingWarmup(_PolicyTestCase):
         self.assertEqual(pads, pads_expected)
         self.assertEqual(warmed, dists)
 
+    @parameterized.expand(
+        [
+            # Up to the extend cap (8), or the mixed cap past a lower one,
+            # bounded by max_running_requests.
+            (6, False, None, 6),
+            (64, False, None, 8),
+            (64, False, 4, 4),
+            (64, True, 4, 8),
+        ]
+    )
+    def test_filters_warm_every_batch_size_an_extend_batch_reaches(
+        self, max_live, mixed, extend_bs, batch_rows
+    ):
+        mr = _model_runner()
+        mr.max_running_requests = max_live
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4, 8))
+        if extend_bs is not None:
+            policy.extend_bs = extend_bs
+        warmed = []
+        with (
+            patch(
+                "sglang_tpu.hooks.row_select.warmup_select_rows",
+                side_effect=lambda device, rows, kinds: warmed.append(rows),
+            ),
+            patch(
+                f"{self._POLICY}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=mixed),
+            ),
+        ):
+            policy._warmup_extend_batch_filters(MODEL_INPUT_ROWS)
+        self.assertEqual(warmed, [batch_rows])
+
     def test_context_parallelism_warms_two_rows_per_request(self):
         mr = _model_runner()
         mr.max_running_requests = 3
@@ -5216,34 +5257,37 @@ class TestDevicePaddingWarmup(_PolicyTestCase):
 
     @parameterized.expand(
         [
-            ("host_padded", {}, False),
-            ("table_on_device", {"table_device": "meta"}, True),
-            ("no_torch_compile", {"torch_compile": False}, True),
+            ("host_padded", {}, False, False),
+            ("table_on_device", {"table_device": "meta"}, True, False),
+            ("no_torch_compile", {"torch_compile": False}, True, False),
             # The metadata hook keeps a pipeline stage's request fields on device.
-            ("pipeline_parallel", {"pp": True}, True),
+            ("pipeline_parallel", {"pp": True}, True, False),
             # Beam-search requests, admitted only at page size 1, keep theirs there.
-            ("page_size_1", {"page_size": 1}, True),
-            ("hisparse", {"hisparse": True}, True),
-            # The sampler does not move the request fields.
-            ("pytorch_sampler", {"sampler": "pytorch"}, False),
+            ("page_size_1", {"page_size": 1}, True, False),
+            ("hisparse", {"hisparse": True}, True, False),
+            # The sampler does not move the request fields, only its parameters.
+            ("pytorch_sampler", {"sampler": "pytorch"}, False, True),
             # A deferring eager mode fuses the pads into the batch's program.
             (
                 "deferred_eager",
                 {"table_device": "meta", "eager": "DEFER_AND_FUSE"},
+                False,
                 False,
             ),
             (
                 "launch_blocking_eager",
                 {"table_device": "meta", "eager": "DEFER_NEVER_AND_LAUNCH_BLOCKING"},
                 True,
+                False,
             ),
         ]
     )
     def test_extend_pads_skip_only_when_every_batch_is_host_padded(
-        self, _name, overrides, device_pads
+        self, _name, overrides, device_pads, device_sampling
     ):
         """Each reason the metadata hook leaves request fields on the device
-        keeps the device pad warm-up; a fusing eager mode skips it."""
+        keeps the device pad warm-up, and the batch filter's warm-up runs on
+        every row kind left on the device; a fusing eager mode skips both."""
         cfg = {
             "table_device": "cpu",
             "page_size": 16,
@@ -5293,6 +5337,10 @@ class TestDevicePaddingWarmup(_PolicyTestCase):
             calls = self._queued(policy, "prefill")
         self.assertIn(policy._warmup_distributions, calls)
         self.assertEqual(policy._warmup_extend_field_pads in calls, device_pads)
+        kinds = (MODEL_INPUT_ROWS if device_pads else ()) + (
+            SAMPLING_PARAM_ROWS if device_sampling else ()
+        )
+        self.assertEqual(self._filter_kinds, [kinds] if kinds else [])
 
 
 if __name__ == "__main__":
