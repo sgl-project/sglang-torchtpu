@@ -44,16 +44,9 @@ def _iter_ep_sliced(
                     experts.num_local_experts < experts.num_experts
                     and tensor.shape[0] == experts.num_experts
                 ):
-                    ep_start = (
-                        experts._expert_storage_rank * experts.num_local_experts
-                    )
-                    tensor = tensor[
-                        ep_start : ep_start + experts.num_local_experts
-                    ]
-                if (
-                    name.endswith(".down_proj_bias")
-                    and experts.moe_tp_rank != 0
-                ):
+                    ep_start = experts._expert_storage_rank * experts.num_local_experts
+                    tensor = tensor[ep_start : ep_start + experts.num_local_experts]
+                if name.endswith(".down_proj_bias") and experts.moe_tp_rank != 0:
                     tensor = torch.zeros_like(tensor)
         yield name, tensor
 
