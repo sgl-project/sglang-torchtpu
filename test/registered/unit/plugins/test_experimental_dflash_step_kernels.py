@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -17,6 +18,7 @@ from benchmark.tpu.recipe.configs.muse_spark.agentx import (
     config_for,
 )
 from sglang.srt.layers.linear import RowParallelLinear
+from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.models.dflash import (
     CandidateSelector,
     DFlash2DraftModel,
@@ -33,11 +35,20 @@ from sglang_tpu.experimental.models.dflash2 import (
     score_lattice,
     walk_lattice,
 )
+from sglang_tpu.experimental.speculative import spec_ops
 from sglang_tpu.experimental.speculative.block_spec_worker import TpuBlockSpecWorker
+from sglang_tpu.experimental.speculative.chain_verifier import ChainVerifier
 from sglang_tpu.experimental.speculative.dflash.dflash_draft_worker import (
+    TpuDflashDraftWorker,
     _step_kernel_flags,
 )
-from sglang_tpu.experimental.speculative.spec_types import BucketState, SpecState
+from sglang_tpu.experimental.speculative.spec_ops import TARGET_CANDIDATES
+from sglang_tpu.experimental.speculative.spec_types import (
+    BucketState,
+    DraftResult,
+    SpecState,
+    VerifyRows,
+)
 from sglang_tpu.megakernels.dflash_megakernel.config import DFlashMKConfig
 from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
     check_draft_model,
@@ -49,6 +60,7 @@ from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
 from sglang_tpu.megakernels.dflash_megakernel.weights import (
     pack_dflash_smalls as pack_jax_dflash_smalls,
 )
+from sglang_tpu.twoshot_all_reduce import TwoShotAllReduceLinear
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -137,7 +149,7 @@ def _make_smalls_pair(cfg: DFlashMKConfig):
                     q_norm=SimpleNamespace(weight=q_norm),
                     k_norm=SimpleNamespace(weight=k_norm),
                     qkv_proj=SimpleNamespace(fp8_scale=qkvs),
-                    o_proj=SimpleNamespace(fp8_scale=os_),
+                    o_proj=_two_shot(SimpleNamespace(fp8_scale=os_)),
                 ),
                 attention_conv=SimpleNamespace(
                     base_kernel=ab,
@@ -149,7 +161,7 @@ def _make_smalls_pair(cfg: DFlashMKConfig):
                 ),
                 mlp=SimpleNamespace(
                     gate_up_proj=SimpleNamespace(fp8_scale=gus),
-                    down_proj=SimpleNamespace(fp8_scale=ds_),
+                    down_proj=_two_shot(SimpleNamespace(fp8_scale=ds_)),
                 ),
             )
         )
@@ -242,6 +254,15 @@ def _meta_fp8_module(shape: tuple[int, ...]) -> SimpleNamespace:
     return SimpleNamespace(_buffers={"fp8_w8k": _meta_fp8(shape)})
 
 
+def _two_shot(linear: object) -> TwoShotAllReduceLinear:
+    """linear under the wrapper the draft's two-shot all-reduce install puts on
+    o_proj and down_proj; built without its TP group lookup."""
+    wrapper = TwoShotAllReduceLinear.__new__(TwoShotAllReduceLinear)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.linear = linear
+    return wrapper
+
+
 def _check_draft_model_stub(cfg: DFlashMKConfig) -> DFlash2DraftModel:
     fc = RowParallelLinear.__new__(RowParallelLinear)
     torch.nn.Module.__init__(fc)
@@ -266,7 +287,7 @@ def _check_draft_model_stub(cfg: DFlashMKConfig) -> DFlash2DraftModel:
         attn.kv_size = cfg.kv_dim
         attn.head_dim = cfg.head_dim
         attn.qkv_proj = _meta_fp8_module((cfg.hidden, cfg.qkv_dim))
-        attn.o_proj = _meta_fp8_module((cfg.q_dim, cfg.hidden))
+        attn.o_proj = _two_shot(_meta_fp8_module((cfg.q_dim, cfg.hidden)))
         layers.append(
             SimpleNamespace(
                 self_attn=attn,
@@ -284,7 +305,9 @@ def _check_draft_model_stub(cfg: DFlashMKConfig) -> DFlash2DraftModel:
                 ),
                 mlp=SimpleNamespace(
                     gate_up_proj=_meta_fp8_module((cfg.hidden, cfg.gate_up_dim)),
-                    down_proj=_meta_fp8_module((cfg.inter_local, cfg.hidden)),
+                    down_proj=_two_shot(
+                        _meta_fp8_module((cfg.inter_local, cfg.hidden))
+                    ),
                 ),
             )
         )
@@ -312,6 +335,114 @@ def _check_draft_model_stub(cfg: DFlashMKConfig) -> DFlash2DraftModel:
     draft.candidate_selector = SimpleNamespace(top_k=cfg.top_k)
     draft.__dict__["layers"] = layers
     return draft
+
+
+_STEP_PBS = 3
+_STEP_WIDTH = 4
+_STEP_VOCAB = 128
+
+
+def _commit_worker(*, simulate_acc_len: float, simulate_real_tokens: bool):
+    """A TpuBlockSpecWorker stand-in holding what the fused commit reads, with the
+    KV writer replaced by a recorder and the program left uncompiled."""
+    writes: list[dict] = []
+
+    def fused_write_draft_kv(**kwargs):
+        writes.append(kwargs)
+        return torch.full((1,), 7.0)
+
+    worker = SimpleNamespace(
+        _block_draft_worker=SimpleNamespace(
+            fused_write_draft_kv=fused_write_draft_kv,
+            compile_step_op=lambda fn: fn,
+            draft_context=contextlib.nullcontext,
+        ),
+        verifier=ChainVerifier(),
+        num_verify_rows=_STEP_WIDTH,
+        _accept_threshold_single=1.0,
+        _accept_threshold_acc=1.0,
+        _block_verification=False,
+        _simulate_acc_len=simulate_acc_len,
+        _simulate_real_tokens=simulate_real_tokens,
+        _rng_step=torch.zeros((1,), dtype=torch.int64),
+        _step_kv_fence_tail=None,
+    )
+    cache_locs = torch.arange(_STEP_PBS * _STEP_WIDTH).view(_STEP_PBS, _STEP_WIDTH)
+    worker._step_swa_rows = VerifyRows(
+        positions=cache_locs + 100,
+        cache_locs=cache_locs,
+        flat_positions=(cache_locs + 100).reshape(-1),
+        flat_cache_locs=cache_locs.reshape(-1),
+        first_cache_locs=cache_locs[:, 0],
+    )
+    worker._commit_op = TpuBlockSpecWorker._build_commit_op(worker)
+    return worker, writes
+
+
+def _commit_inputs(*, sampled: bool):
+    """A bucket, its drafts and distributed top-k verify outputs on the CPU."""
+    torch.manual_seed(5)
+    gamma = _STEP_WIDTH - 1
+    rows = _STEP_PBS * _STEP_WIDTH
+    top_logits, top_ids = torch.sort(
+        torch.randn(rows, _STEP_VOCAB), dim=-1, descending=True
+    )
+    top_logits = top_logits[:, :TARGET_CANDIDATES]
+    top_ids = top_ids[:, :TARGET_CANDIDATES].to(torch.int32)
+    # Drafts agree with the target on the first slot of every request.
+    draft_tokens = torch.randint(0, _STEP_VOCAB, (_STEP_PBS, gamma))
+    draft_tokens[:, 0] = top_ids.view(_STEP_PBS, _STEP_WIDTH, -1)[:, 0, 0]
+    candidates = None
+    temperatures = top_ks = None
+    if sampled:
+        candidate_ids = torch.randint(0, _STEP_VOCAB, (_STEP_PBS, gamma, 5))
+        candidate_ids[:, :, 0] = draft_tokens
+        candidates = (candidate_ids, torch.randn(_STEP_PBS, gamma, 5))
+        temperatures = torch.ones(_STEP_PBS)
+        top_ks = torch.full((_STEP_PBS,), 8, dtype=torch.int32)
+    bucket = BucketState(
+        key=torch.zeros(_STEP_PBS, dtype=torch.int64),
+        state=SpecState(
+            bonus_tokens=torch.randint(0, _STEP_VOCAB, (_STEP_PBS,)),
+            seq_lens=torch.tensor([10, 300, 0]),
+            req_pool_indices=torch.tensor([1, 2, 0]),
+        ),
+        live_mask=torch.tensor([True, True, False]),
+        temperatures=temperatures,
+        top_ks=top_ks,
+        target_candidates=sampled,
+    )
+    draft_result = DraftResult(
+        draft_tokens=draft_tokens,
+        draft_logits=None,
+        num_verify_drafts=torch.full((_STEP_PBS,), gamma, dtype=torch.int32),
+        draft_candidates=candidates,
+    )
+    logits_output = LogitsProcessorOutput(
+        next_token_logits=None,
+        hidden_states=torch.randn(rows, 16),
+        next_token_global_top_k_logits=top_logits,
+        next_token_global_top_k_token_ids=top_ids,
+    )
+    return bucket, draft_result, logits_output
+
+
+def _draft_step_worker():
+    """A TpuDflashDraftWorker stand-in with its draft step built and left uncompiled;
+    the caller patches torch_ops.draft_block around the build."""
+    model = _selector_model()
+    worker = SimpleNamespace(
+        _dflash_model=model,
+        draft_kv_pool=lambda: SimpleNamespace(kv_buffer=[]),
+        mask_token_id=31,
+        block_width=_STEP_WIDTH,
+        compile_step_op=lambda fn: fn,
+        _draft_step_op=None,
+    )
+    TpuDflashDraftWorker.build_draft_step(
+        worker, plan_maps=2, num_verify_rows=_STEP_WIDTH
+    )
+    return worker, model
 
 
 class TestExperimentalDflashStepKernels(CustomTestCase):
@@ -800,6 +931,169 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             draft.get_attention_sliding_window_size = lambda: cfg.sliding_window
             with self.assertRaisesRegex(NotImplementedError, "sliding-window"):
                 check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=4)
+
+    @parameterized.expand(
+        [
+            ("real_greedy", 0.0, False, False),
+            ("real_candidates", 0.0, False, True),
+            ("simulated_real_tokens", 3.0, True, False),
+            ("simulated", 3.0, False, False),
+        ]
+    )
+    def test_fused_commit_matches_unfused_accept(
+        self,
+        _name: str,
+        simulate_acc_len: float,
+        simulate_real_tokens: bool,
+        sampled: bool,
+    ):
+        """The commit program accepts as the unfused op of its mode does and hands
+        the writer the rows and lengths that accept committed."""
+        worker, writes = _commit_worker(
+            simulate_acc_len=simulate_acc_len,
+            simulate_real_tokens=simulate_real_tokens,
+        )
+        bucket, draft_result, logits_output = _commit_inputs(sampled=sampled)
+        state = bucket.state
+        forced = None
+        if simulate_acc_len > 0:
+            forced = (
+                torch.full((_STEP_PBS,), 2, dtype=torch.int64),
+                torch.full((_STEP_PBS,), 9, dtype=torch.int64),
+                torch.full((_STEP_PBS, _STEP_WIDTH - 1), 9, dtype=torch.int64),
+            )
+        accept = TpuBlockSpecWorker._fused_commit(
+            worker, bucket, draft_result, logits_output, forced
+        )
+
+        top_ids = logits_output.next_token_global_top_k_token_ids
+        expected_rng_step = [0]
+        if forced is not None and simulate_real_tokens:
+            expected = spec_ops.accept_real_draft_top_k_step(
+                top_ids,
+                draft_result.draft_tokens,
+                forced[0],
+                draft_result.num_verify_drafts,
+                state.seq_lens,
+                bucket.live_mask,
+            )
+        elif forced is not None:
+            expected = spec_ops.finalize_accept(
+                forced[2], forced[0], forced[1], state.seq_lens, bucket.live_mask
+            )
+        elif sampled:
+            expected, advanced = spec_ops.accept_top_k_candidates_step(
+                logits_output.next_token_global_top_k_logits,
+                top_ids,
+                draft_result.draft_tokens,
+                draft_result.num_verify_drafts,
+                *draft_result.draft_candidates,
+                bucket.temperatures,
+                bucket.top_ks,
+                state.seq_lens,
+                bucket.live_mask,
+                torch.zeros((1,), dtype=torch.int64),
+                False,
+            )
+            expected_rng_step = advanced.tolist()
+        else:
+            expected = spec_ops.accept_greedy_top_k_step(
+                top_ids,
+                draft_result.draft_tokens,
+                draft_result.num_verify_drafts,
+                state.seq_lens,
+                bucket.live_mask,
+            )
+        self.assertEqual(
+            [field.tolist() for field in accept],
+            [field.tolist() for field in expected],
+        )
+        self.assertEqual(worker._rng_step.tolist(), expected_rng_step)
+        (write,) = writes
+        self.assertIs(write["commit_lens"], accept.accept_lens)
+        self.assertIs(write["cache_loc_2d"], worker._step_swa_rows.cache_locs)
+        self.assertIs(write["positions"], worker._step_swa_rows.flat_positions)
+        self.assertIs(write["target_hidden"], logits_output.hidden_states)
+        self.assertEqual(worker._step_kv_fence_tail.tolist(), [7.0])
+
+    def test_draft_step_feeds_megakernel_the_selected_block(self):
+        """The draft step gives the megakernel select_block_step's block and returns
+        that op's rows next to drafts built from the megakernel's candidates."""
+        gamma = _STEP_WIDTH - 1
+        calls: list[dict] = []
+
+        def draft_block(
+            model, *, input_ids, positions, post_block_lens, window_plan, kv_bufs
+        ):
+            calls.append(
+                dict(
+                    input_ids=input_ids,
+                    positions=positions,
+                    post_block_lens=post_block_lens,
+                )
+            )
+            hidden = torch.randn(_STEP_PBS * gamma, _SELECTOR_HIDDEN)
+            candidate_ids, unary_logits = model.compute_candidates(hidden)
+            return candidate_ids.to(torch.int32), unary_logits, hidden
+
+        with patch(
+            "sglang_tpu.megakernels.dflash_megakernel.torch_ops.draft_block",
+            draft_block,
+        ):
+            worker, _ = _draft_step_worker()
+        seq_lens = torch.tensor([10, 300, 0])
+        slots = torch.arange(_STEP_PBS * 2 * _STEP_WIDTH).view(_STEP_PBS, -1)
+        # Two slot maps of 2 * capacity candidates each, then the committed base.
+        verify_plan = torch.cat([slots, slots + 1000, seq_lens[:, None]], dim=1)
+        bonus_tokens = torch.tensor([3, 4, 0])
+        live_mask = torch.tensor([True, True, False])
+        rng_step = torch.zeros((1,), dtype=torch.int64)
+        step = worker._draft_step_op(
+            verify_plan=verify_plan,
+            seq_lens=seq_lens,
+            bonus_tokens=bonus_tokens,
+            live_mask=live_mask,
+            rng_step=rng_step,
+            window_plan=torch.zeros((_STEP_PBS, _PAGES_PER_REQ + 1), dtype=torch.int32),
+            temperatures=torch.ones(_STEP_PBS),
+            top_ks=torch.ones(_STEP_PBS, dtype=torch.int32),
+        )
+        reference = spec_ops.select_block_step(
+            verify_plan,
+            2,
+            seq_lens,
+            _STEP_WIDTH,
+            bonus_tokens,
+            live_mask,
+            31,
+            _STEP_WIDTH,
+            rng_step,
+        )
+        (call,) = calls
+        self.assertEqual(
+            [
+                call["input_ids"].tolist(),
+                call["positions"].tolist(),
+                call["post_block_lens"].tolist(),
+            ],
+            [
+                reference.draft_inputs.input_ids.tolist(),
+                reference.draft_inputs.positions.tolist(),
+                reference.draft_inputs.seq_lens.tolist(),
+            ],
+        )
+        self.assertEqual(
+            [rows.cache_locs.tolist() for rows in step.rows],
+            [rows.cache_locs.tolist() for rows in reference.rows],
+        )
+        self.assertEqual(step.next_rng_step.tolist(), [1])
+        verify_tokens = step.verify_tokens.view(_STEP_PBS, _STEP_WIDTH)
+        self.assertEqual(verify_tokens[:, 0].tolist(), bonus_tokens.tolist())
+        self.assertEqual(verify_tokens[:, 1:].tolist(), step.draft_tokens.tolist())
+        self.assertEqual(
+            (tuple(step.candidate_ids.shape), step.candidate_ids.dtype),
+            ((_STEP_PBS, gamma, _SELECTOR_TOP_K), bonus_tokens.dtype),
+        )
 
 
 if __name__ == "__main__":

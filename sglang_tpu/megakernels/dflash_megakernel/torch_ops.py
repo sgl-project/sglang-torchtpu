@@ -36,6 +36,7 @@ from sglang_tpu.megakernels.dflash_megakernel.weights import (
     LAYER_WEIGHT_NAMES,
     DFlashPackedWeights,
 )
+from sglang_tpu.twoshot_all_reduce import TwoShotAllReduceLinear
 
 _OP_NS = "sglang_tpu_pallas"
 # Batch buckets the draft megakernel is built for; a row count is 4 x requests.
@@ -206,6 +207,7 @@ def pack_draft_smalls(
 
     for layer_idx, layer in enumerate(draft_model.layers):
         attn = layer.self_attn
+        linears = _layer_linears(layer)
         put(layer_idx, "input_norm_w", layer.input_layernorm.weight)
         put(layer_idx, "post_attn_norm_w", layer.post_attention_layernorm.weight)
         put(layer_idx, "q_norm_w", attn.q_norm.weight)
@@ -222,31 +224,40 @@ def pack_draft_smalls(
                         f"{prefix}_base_{side_name}_t{tap}",
                         conv.base_kernel[side, tap],
                     )
-            put(layer_idx, f"{prefix}_s", conv.kernel_projection.fp8_scale)
-        put(layer_idx, "qkv_s", attn.qkv_proj.fp8_scale)
-        put(layer_idx, "o_s", attn.o_proj.fp8_scale)
-        put(layer_idx, "gate_up_s", layer.mlp.gate_up_proj.fp8_scale)
-        put(layer_idx, "down_s", layer.mlp.down_proj.fp8_scale)
+        for name in LAYER_WEIGHT_NAMES:
+            put(layer_idx, f"{name}_s", linears[name].fp8_scale)
     final_norm = torch.zeros((8, hidden), dtype=torch.float32)
     final_norm[0] = draft_model.norm.weight.detach().to(torch.float32).cpu()
     device = draft_model.norm.weight.device
     return smalls.to(device), final_norm.to(device)
 
 
+def _layer_linears(layer: torch.nn.Module) -> dict[str, torch.nn.Module]:
+    """A draft layer's fp8 projections by LAYER_WEIGHT_NAMES: the modules that hold
+    fp8_w8k and fp8_scale."""
+    return {
+        "aconv": layer.attention_conv.kernel_projection,
+        "mconv": layer.mlp_conv.kernel_projection,
+        "qkv": layer.self_attn.qkv_proj,
+        "o": _reducing_linear(layer.self_attn.o_proj),
+        "gate_up": layer.mlp.gate_up_proj,
+        "down": _reducing_linear(layer.mlp.down_proj),
+    }
+
+
+def _reducing_linear(module: torch.nn.Module) -> torch.nn.Module:
+    """The row-parallel linear itself: the draft's two-shot all-reduce install wraps
+    o_proj and down_proj, and the fp8 buffers stay on the wrapped layer."""
+    return module.linear if isinstance(module, TwoShotAllReduceLinear) else module
+
+
 def _layer_weights(draft_model: DFlash2DraftModel) -> list[torch.Tensor]:
     """The per-layer fp8 projections, grouped by LAYER_WEIGHT_NAMES then by layer."""
-    per_name = {
-        "aconv": lambda layer: layer.attention_conv.kernel_projection,
-        "mconv": lambda layer: layer.mlp_conv.kernel_projection,
-        "qkv": lambda layer: layer.self_attn.qkv_proj,
-        "o": lambda layer: layer.self_attn.o_proj,
-        "gate_up": lambda layer: layer.mlp.gate_up_proj,
-        "down": lambda layer: layer.mlp.down_proj,
-    }
+    linears = [_layer_linears(layer) for layer in draft_model.layers]
     return [
-        per_name[name](layer).fp8_w8k
+        layer_linears[name].fp8_w8k
         for name in LAYER_WEIGHT_NAMES
-        for layer in draft_model.layers
+        for layer_linears in linears
     ]
 
 
@@ -520,22 +531,17 @@ def _check_layer(layer: torch.nn.Module, layer_idx: int, cfg: DFlashMKConfig) ->
         raise NotImplementedError(
             f"draft layer {layer_idx}: the megakernel needs both grouped convolutions"
         )
+    linears = _layer_linears(layer)
     shapes = {
-        "attention_conv.kernel_projection": (
-            layer.attention_conv.kernel_projection,
-            (cfg.hidden, cfg.conv_proj_out),
-        ),
-        "mlp_conv.kernel_projection": (
-            layer.mlp_conv.kernel_projection,
-            (cfg.hidden, cfg.conv_proj_out),
-        ),
-        "qkv_proj": (attn.qkv_proj, (cfg.hidden, cfg.qkv_dim)),
-        "o_proj": (attn.o_proj, (cfg.q_dim, cfg.hidden)),
-        "gate_up_proj": (layer.mlp.gate_up_proj, (cfg.hidden, cfg.gate_up_dim)),
-        "down_proj": (layer.mlp.down_proj, (cfg.inter_local, cfg.hidden)),
+        "aconv": (cfg.hidden, cfg.conv_proj_out),
+        "mconv": (cfg.hidden, cfg.conv_proj_out),
+        "qkv": (cfg.hidden, cfg.qkv_dim),
+        "o": (cfg.q_dim, cfg.hidden),
+        "gate_up": (cfg.hidden, cfg.gate_up_dim),
+        "down": (cfg.inter_local, cfg.hidden),
     }
-    for name, (module, shape) in shapes.items():
-        got = tuple(_fp8_weight(module, f"layers.{layer_idx}.{name}").shape)
+    for name, shape in shapes.items():
+        got = tuple(_fp8_weight(linears[name], f"layers.{layer_idx} {name}").shape)
         if got != shape:
             raise NotImplementedError(
                 f"draft layer {layer_idx} {name}: fp8 weight {got}, the megakernel "
