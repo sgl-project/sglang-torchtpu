@@ -109,6 +109,7 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_prefill_outputs,
 )
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
+from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
 from sglang_tpu.hooks.routed_experts_capture import (
@@ -133,6 +134,7 @@ from sglang_tpu.models.inkling2_small.hooks import (
     inkling2_attn_backend,
     inkling2_swa_kv_pool,
 )
+from sglang_tpu.rl.bf16_moe_gmm_layout import hook_specs as bf16_moe_gmm_layout_hooks
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
 
 logger = logging.getLogger(__name__)
@@ -550,6 +552,8 @@ HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(fp8_reload_hooks())
 
+HOOKS.extend(bf16_moe_gmm_layout_hooks())
+
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.
     from sglang_tpu.rl.true_on_policy.hooks import hook_specs as true_on_policy_hooks
@@ -562,6 +566,8 @@ HOOKS.extend(dsv41_hooks())
 HOOKS.extend(moe_fused_ep_hooks())
 
 HOOKS.extend(expert_location_hooks())
+
+HOOKS.extend(qwen3_5_hooks())
 
 _registered = False
 

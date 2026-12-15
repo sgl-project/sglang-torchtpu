@@ -33,7 +33,7 @@ _UNSUPPORTED = (
     ("disagg.optimistic_prefill_attempts", 1, "optimistic prefill is not supported"),
     ("device.sleep_on_idle", True, "--sleep-on-idle is not supported"),
     ("scheduler.tree_cache.tree_core", object(), "Python unified radix tree"),
-    ("memory.hicache_io_backend", "kernel", "--hicache-io-backend must be raiden"),
+    ("memory.hicache_io_backend", "kernel", "--hicache-io-backend must be tpu-sync"),
     ("memory.hicache_storage_backend", "file", "--hicache-storage-backend"),
     ("memory.enable_unified_memory", True, "--enable-unified-memory"),
     ("parallel.attn_cp_size", 2, "context parallelism"),
@@ -109,6 +109,7 @@ class TestRegisteredHostTransport(CustomTestCase):
         )
         for backend, io_backend in (
             ("unrestricted", "test-dma"),
+            ("tpu-sync", "tpu-sync"),
             ("tpu-sync", "raiden"),
             ("raiden", "raiden"),
         ):
@@ -309,7 +310,7 @@ class TestEngineRefusalsExtra(CustomTestCase):
             validate_engine_as(engine)
         self.assertIn(
             "--disaggregation-transfer-backend must be tpu-sync; "
-            "--hicache-io-backend must be raiden; "
+            "--hicache-io-backend must be tpu-sync; "
             "the installed tpu-sync has no host-to-host read API (missing register_read(source=))",
             str(exc.exception),
         )

@@ -285,6 +285,18 @@ class TestDirectHandoff(CustomTestCase):
         self.assertIsNone(fm.dsa_topk_indices_buf)
         torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
 
+    def test_publish_skips_same_stream_event_without_overlap_streams(self):
+        """Record publish_ready on multi-stream backends only; single-queue skips it."""
+        for supports_streams, expect_event in ((False, False), (True, True)):
+            with self.subTest(supports_streams=supports_streams):
+                with patch(
+                    "sglang.srt.platforms.current_platform.supports_overlap_streams",
+                    return_value=supports_streams,
+                ):
+                    fm, _, indices, _, seq_lens = make_case()
+                fm.publish(indices, seq_lens)
+                self.assertEqual(fm.publish_ready is not None, expect_event)
+
 
 def make_chain_case(spec_algo: SpeculativeAlgorithm = SpeculativeAlgorithm.EAGLE3):
     """An experimental spec worker round (chain or block): relays only bonus tokens."""
