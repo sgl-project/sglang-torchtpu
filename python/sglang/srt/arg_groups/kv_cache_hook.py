@@ -463,8 +463,8 @@ def handle_cache_compatibility(server_args: Any) -> None:
         raise ValueError(
             "--disaggregation-decode-retraction-backup=host_pool on TPU "
             "builds the TPU host pool, which requires --hicache-mem-layout "
-            "page_first_fused and a TPU --hicache-io-backend (e.g. torch_tpu or "
-            "raiden); "
+            "page_first_fused and a TPU --hicache-io-backend (e.g. tpu-sync or "
+            "torch_tpu); "
             f"got layout {cfg.hicache_mem_layout!r} and io backend "
             f"{cfg.hicache_io_backend!r}."
         )

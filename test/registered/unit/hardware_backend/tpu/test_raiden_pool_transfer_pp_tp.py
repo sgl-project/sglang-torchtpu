@@ -1013,6 +1013,54 @@ def test_state_shard_spans_rejects_non_divisible_width():
         ps.state_shard_spans(bad_pools, [0], rank=0, workers=1, dst_attn_tp=4)
 
 
+def test_state_shard_spans_replicated_head_granularity_groups():
+    from sglang_tpu.disaggregation.raiden.pool_spans import StateShard
+
+    # Replicated Q/K head-granularity conv groups: 2 Q/K heads (width 8, head_dim 4)
+    # and 8 V heads (width 32, head_dim 4) -> full_dim=48, TP=4 local_dim=4+4+8=16.
+    groups = [(8, 4), (8, 4), (32, 4)]
+    shard = StateShard(kind="conv", layer_id=0, axis=1, groups=groups)
+    src_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 48, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=1,
+    )
+    assert src_pools[0]["shard"]["groups"] == [[8, 4], [8, 4], [32, 4]]
+
+    # Scatter PP TP=1 -> TP=4: pairs of decode ranks (0,1) and (2,3) receive the
+    # same Q/K head slice while each rank receives its distinct V slice.
+    entries = ps.state_shard_spans(src_pools, [0], rank=0, workers=1, dst_attn_tp=4)
+    by_dst = {}
+    for sp in entries[0].spans:
+        by_dst.setdefault(sp.dst_unit_ordinal, []).append(
+            (sp.src_offset_bytes, sp.dst_offset_bytes, sp.size_bytes)
+        )
+    assert by_dst[0] == [(0, 0, 8), (16, 8, 8), (32, 16, 16)]
+    assert by_dst[1] == [(0, 0, 8), (16, 8, 8), (48, 16, 16)]
+    assert by_dst[2] == [(8, 0, 8), (24, 8, 8), (64, 16, 16)]
+    assert by_dst[3] == [(8, 0, 8), (24, 8, 8), (80, 16, 16)]
+
+    # Aggregation TP=4 -> TP=1: only one rank per replicated Q/K pair writes Q/K.
+    agg_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 16, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=4,
+    )
+    agg_even = ps.state_shard_spans(agg_pools, [0], rank=0, workers=4, dst_attn_tp=1)
+    agg_odd = ps.state_shard_spans(agg_pools, [0], rank=1, workers=4, dst_attn_tp=1)
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes)
+        for s in agg_even[0].spans
+    ] == [(0, 0, 8), (8, 16, 8), (16, 32, 16)]
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes) for s in agg_odd[0].spans
+    ] == [(16, 48, 16)]
+
+
 def test_decode_early_parts_rejected_with_decode_radix_cache():
     from unittest.mock import patch
 
