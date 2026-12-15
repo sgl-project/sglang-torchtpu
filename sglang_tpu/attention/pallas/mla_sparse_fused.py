@@ -27,6 +27,7 @@ import functools
 import jax
 import jax.numpy as jnp
 
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.attention.pallas.mla_sparse import kv_cache_utils, kv_shard
 from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     DEFAULT_GATHER_AND_ATTENTION_CHUNK_SIZE,
@@ -34,16 +35,14 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     sparse_attention_owned_rows,
     sparse_ragged_paged_attention,
 )
+from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
+    owned_rows_kernel,
+    supported as owned_rows_supported,
+)
 from sglang_tpu.attention.pallas.mla_sparse.kv_cache_utils import (
     KVCacheLayout,
     KVCacheType,
     SparseMLAKVCacheSpec,
-)
-from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
-    owned_rows_kernel,
-)
-from sglang_tpu.attention.pallas.mla_sparse.owned_rows_kernel import (
-    supported as owned_rows_supported,
 )
 from sglang_tpu.attention.pallas.mla_sparse.ragged import sparse_attention_ragged
 from sglang_tpu.attention.pallas.mla_sparse_qblock import (
@@ -56,7 +55,6 @@ from sglang_tpu.attention.pallas.mla_sparse_qblock import (
 from sglang_tpu.attention.pallas.mla_sparse_qblock_tokens import (
     sparse_mla_prefill_qblock_tokens,
 )
-from sglang_tpu.envs import envs as tpu_envs
 
 # Query tokens per sparse-attention gather chunk under the q-block opt-in. The
 # kernel unrolls its chunk loop at trace time, one SparseCore gather program per
