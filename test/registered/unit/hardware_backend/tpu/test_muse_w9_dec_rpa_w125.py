@@ -499,6 +499,7 @@ class TestMuseDecRpaW125(unittest.TestCase):
             ("tp16_bf128_b384_p544",  True,  384, 544, 128, False, False, None, False, 2.0),
             ("tp8_sh128_b384_p544",   False, 384, 544, 128, True,  False, None, False, 2.0),
             ("tp8_bf128_b384_p544",   False, 384, 544, 128, False, False, None, False, 15.0),
+            ("tp8_bf64_b64_p544",     False, 64,  544, 64,  False, False, None, False, 2.0),
         ):
             im_off = _aot_imem(
                 is_tp16, B_a, pps_a, sh_g, fp8,
@@ -518,12 +519,11 @@ class TestMuseDecRpaW125(unittest.TestCase):
                 add_kb, max_add_kb, f"{lbl}: expected IMEM delta <= {max_add_kb:+.1f}KB, got {add_kb:+.1f}KB"
             )
 
-        # 2. Exact +0.0KB IMEM guards on LIVERG_BD4, LIVERG_D2, SH_D2_SH128_B256, SH_D2_BF64_B64, and untouched SWA
+        # 2. Exact +0.0KB IMEM guards on LIVERG_BD4, LIVERG_D2, SH_D2_SH128_B256, and untouched SWA (TP=8 D2 BF64 B=64 promoted in w137)
         for lbl, is_tp16, B_a, pps_a, sh_g, fp8, live_rg, pps_s, lhs_fp8 in (
             ("guard_tp16_liverg_b384", True,  384, 514, 0,   False, True,  68,   True),
             ("guard_tp8_liverg_b384",  False, 384, 514, 0,   False, True,  68,   False),
             ("guard_tp8_sh128_b256",   False, 256, 544, 128, True,  False, None, False),
-            ("guard_tp8_bf64_b64",     False, 64,  544, 64,  False, False, None, False),
         ):
             im_off = _aot_imem(
                 is_tp16, B_a, pps_a, sh_g, fp8,
