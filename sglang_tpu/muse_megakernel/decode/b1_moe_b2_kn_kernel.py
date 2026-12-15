@@ -5096,14 +5096,33 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         (not use_3scope)
         and (not st["interpret_mode"])
         and (
-            (world_size == 8 and kv_pack_dense2 and sh_grp_swa == 0 and sh_grp_ful == 0 and pps_ful > 5)
+            (
+                world_size == 8
+                and kv_pack_dense2
+                and sh_grp_swa == 0
+                and pps_ful > 5
+                and (
+                    sh_grp_ful == 0
+                    or (
+                        rows == 64
+                        and sh_grp_ful in (64, 128)
+                        and bool(plan_ful["cfg"].shared_fp8_qkpv)
+                    )
+                    or (
+                        rows == 128
+                        and sh_grp_ful in (64, 128)
+                        and (
+                            bool(getattr(st["config"], "lhs_fp8", False))
+                            or (sh_grp_ful == 64 and bool(plan_ful["cfg"].shared_fp8_qkpv))
+                        )
+                    )
+                )
+            )
             or (
                 world_size == 16
                 and kv_pack_bd4
                 and rows == 64
-                and sh_grp_ful == 64
-                and bool(plan_ful["cfg"].shared_fp8_qkpv)
-                and pps_ful >= 200
+                and pps_ful > 5
             )
         )
     )
@@ -5681,9 +5700,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             or (
                 (world_size == 16)
                 and (rows == 64)
-                and (not has_shared_any)
                 and (not any_quest)
-                and (bkv_bytes_max <= 12 * 1024**2)
             )
         )
         eff_defer_b2 = False if (world_size == 16 and rows == 128 and bool(getattr(st["config"], "lhs_fp8", False))) else (not st["interpret_mode"]) and (

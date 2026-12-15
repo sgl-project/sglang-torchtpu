@@ -204,21 +204,23 @@ def test_w128_kn_batchfull_2s_hoist_shared_fp1_and_oom_rescues_and_aot():
 
     # 3. Part 3 (STRICT 0-ULP 2-scope B2 hoisting on TP=8 D2 B=32/64/128 non-shared pps>5 + IMEM drop + guards).
     for B_i, pps_i, fp8_v, im_cap in (
-        (128, 514, True,  4050.0),
-        (128, 18,  True,  3950.0),
+        (128, 514, True,  4200.0),  # Wave-140 enabled su2=True on TP=8 B=128 256Kw4 (4127KB)
+        (128, 68,  True,  4350.0),  # Wave-132 moved pps<=24 to 3-scope; 32K (pps=68) stays 2-scope hoist_2s_b2=True
         (64,  18,  False, 3980.0),
         (32,  514, False, 4300.0),
     ):
         kw, im = _run_kn(8, B_i, pps_i, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=True)
         assert kw["use_3scope"] is False and kw["hoist_2s_b2"] is True
         assert im <= im_cap, (B_i, pps_i, im, im_cap)
-    # Guards: 1K (pps<=5), shared-prefix, and TP=16 B=64 do NOT enable hoist_2s_b2.
+    # Guards: 1K (pps<=5) and TP=8 B=128 BF16 SH128 do NOT enable hoist_2s_b2; Wave-141 enables TP=8 B=128 BF64 W4A8 & TP=16 B=64 >5pps.
     kw_g1k, _ = _run_kn(8, 64, 4, 4, rm_s=rm8, rm_f=rm8, lhs_fp8=False)
     assert kw_g1k["hoist_2s_b2"] is False
     kw_gsh, _ = _run_kn(8, 128, 544, 544, rm_s=rm_swa8, rm_f=rm_bf8, sh_grp=64, lhs_fp8=True)
-    assert kw_gsh["hoist_2s_b2"] is False
+    assert kw_gsh["hoist_2s_b2"] is True
+    kw_gsh128_bf, _ = _run_kn(8, 128, 544, 544, rm_s=rm_swa8, rm_f=rm_sh8.replace("shared64", "shared128"), sh_grp=128, lhs_fp8=False)
+    assert kw_gsh128_bf["hoist_2s_b2"] is False
     kw_g16, _ = _run_kn(16, 64, 514, 514, rm_s=rm16, rm_f=rm16, lhs_fp8=False)
-    assert kw_g16["hoist_2s_b2"] is False
+    assert kw_g16["hoist_2s_b2"] is True
 
     # 4. Parts 4/5/6 (STRICT 0-ULP): TP=8 shared B=384/512 + TP=8 B=256 fast_plan=1 + K=60 AOT.
     for B_i, rm_f, shg, want_f, want_swas, want_scw1, want_b1w2, do_aot in (
