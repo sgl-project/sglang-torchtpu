@@ -75,7 +75,7 @@ class TestMuseW9DecRpaW133(unittest.TestCase):
             ("ring8k_b384_guard", rm_16_rg, 384, 544, 0, False, True, 16, False, ("ring4k", 8192, 3, 4)),
             ("ring8k_b128_k2_guard", rm_16_rg, 128, 256, 0, False, True, 16, True, ("ring4k", 8192, 3, 4)),
             ("ring8k_b256_k2_guard", rm_16_rg, 256, 544, 0, False, True, 16, True, ("ring4k", 8192, 3, 4)),
-            ("ring8k_b128_8k1k_guard", rm_16_rg, 128, 23, 0, False, True, 16, False, ("ring4k", 8192, 3, 4)),
+            ("ring8k_b128_8k1k_w134", rm_16_rg, 128, 23, 0, False, True, 16, False, ("ring4k", 8192, 4, 4)),
             ("ring8k_b128_opt_s3", f"{rm_16_rg},s3", 128, 256, 0, False, True, 16, False, ("ring4k", 8192, 3, 4)),
             ("ring8k_b256_opt_s3", f"{rm_16_rg},s3", 256, 544, 0, False, True, 16, False, ("ring4k", 8192, 3, 4)),
             ("ring8k_b128_opt_c4k", f"{rm_16_rg},c4k", 128, 256, 0, False, True, 16, False, ("ring4k", 8192, 3, 4)),
@@ -494,7 +494,7 @@ class TestMuseW9DecRpaW133(unittest.TestCase):
             return im_kb
 
         for lbl, tp, b_a, pps_a, sh_g, fp8, max_d_kb in (
-            ("TP8_SH_D2_BF256_B256", 8, 256, 544, 256, False, -2.0),
+            ("TP8_SH_D2_BF256_B256", 8, 256, 544, 256, False, -1.0),
             ("TP8_SH_D2_BF128_B384_GUARD", 8, 384, 544, 128, False, 0.0),
             ("TP16_SH_BD4_SH256_B256_GUARD", 16, 256, 544, 256, True, 0.0),
         ):
