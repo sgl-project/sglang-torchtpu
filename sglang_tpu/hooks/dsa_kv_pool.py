@@ -33,7 +33,13 @@ def _qk_rope_head_dim(model_config) -> int:
     return 64 if rope_dim is None else int(rope_dim)
 
 
-def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
+def _split_pool_bytes(
+    kvc,
+    *,
+    layer_ids,
+    all_index_layers: bool,
+    index_dcp: int | None = None,
+) -> int:
     from sglang.srt.configs.model_config import (
         dsa_layer_skips_topk,
         get_dsa_index_head_dim,
@@ -44,6 +50,8 @@ def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
 
     hf_config = kvc.model_config.hf_config
     kpool = get_dsa_index_kpool(hf_config)
+    if index_dcp is None:
+        index_dcp = current_platform.get_dsa_kv_pool_cls().index_dcp_size()
     return TpuSplitMLATokenToKVPool.bytes_per_token(
         index_head_dim=get_dsa_index_head_dim(hf_config),
         # As the pool builders: a draft computes its own top-k.
@@ -54,7 +62,7 @@ def _split_pool_bytes(kvc, *, layer_ids, all_index_layers: bool) -> int:
         index_kpool=kpool,
         raw_ring=kpool_raw_ring_pages(page_size=1, kpool=kpool) > 0,
         qk_rope_head_dim=_qk_rope_head_dim(kvc.model_config),
-        index_dcp=current_platform.get_dsa_kv_pool_cls().index_dcp_size(),
+        index_dcp=index_dcp,
     )
 
 
@@ -83,7 +91,9 @@ def _hosts_draft(kvc) -> bool:
 
 def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> None:
     from sglang.srt.configs.model_config import is_deepseek_dsa
+    from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
     from sglang.srt.platforms import current_platform
+    from sglang.srt.runtime_context import get_parallel
     from sglang_tpu.kv_pool import TpuSplitMLATokenToKVPool
 
     if (
@@ -98,6 +108,7 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
         kvc,
         layer_ids=_attention_layer_ids(kvc),
         all_index_layers=kvc.is_draft_worker,
+        index_dcp=1 if kvc.is_draft_worker and kvc.loc_space_scale > 1 else None,
     )
     draft_layers = kvc.spec_aux_config.eagle_draft_num_layers
     if (
@@ -106,8 +117,18 @@ def size_tpu_dsa_kv_pool(result: None, configurator, kvc, *args, **kwargs) -> No
         and draft_layers
         and _hosts_draft(kvc)
     ):
-        cell_size += _split_pool_bytes(
-            kvc, layer_ids=range(int(draft_layers)), all_index_layers=True
+        # An unsharded draft pool spans the target allocator's widened
+        # location space (dcp_size tokens per rank per target token).
+        draft_scale = draft_loc_space_scale(
+            hf_config=kvc.model_config.hf_config,
+            use_mla_backend=kvc.use_mla_backend,
+            dcp_size=get_parallel().attn_dcp_size,
+        )
+        cell_size += draft_scale * _split_pool_bytes(
+            kvc,
+            layer_ids=range(int(draft_layers)),
+            all_index_layers=True,
+            index_dcp=1 if draft_scale > 1 else None,
         )
     configurator._cell_size = cell_size
     return result

@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import pytest
 import torch
-from torch_tpu._internal import execution_mode
+import torch_tpu  # noqa: F401
 
 from sglang.srt.compilation import compiled_op as compiled_op_module
 from sglang.srt.compilation.compiled_op import warmup_compiled_op
@@ -30,7 +30,7 @@ register_tpu_ci(
 @pytest.mark.parametrize("width", [64, 1024])
 def test_compiled_sampling_preserves_tokens_and_rng(width):
     with (
-        execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER),
+        torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER),
         envs.SGLANG_ENABLE_TORCH_COMPILE.override(True),
         patch.object(
             compiled_op_module,
@@ -74,7 +74,7 @@ def test_prefill_host_relay_uses_warmed_programs():
             _tpu_relay_bucketer=bucketer,
         ),
     )
-    with execution_mode.set_eager_mode(execution_mode.EagerMode.DEFER_NEVER):
+    with torch.tpu.set_eager_mode(torch.tpu.EagerMode.DEFER_NEVER):
         warmup_host_relay(runner, bucketer, 16, extend_cap=16)
         relay = HostPaddingFutureMap(
             runner.device, runner.spec_algorithm, runner.req_to_token_pool

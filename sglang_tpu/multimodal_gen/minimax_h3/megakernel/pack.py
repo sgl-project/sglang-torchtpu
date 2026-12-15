@@ -36,13 +36,26 @@ _PROJECTIONS = ("wqkv", "wo", "w13", "w2")
 _NORMS = ("norm1", "norm2", "q_norm", "k_norm")
 
 
-def config_from_arch(arch, layers: int) -> ref.Config:
-    """The kernel's ``Config`` for sglang's ``MiniMaxH3DiTArchConfig``."""
+def padded_heads(heads: int, devices: int) -> int:
+    """Heads the kernel runs for a model's ``heads`` on ``devices``: ``heads``
+    when they split ``devices`` ways, else the next multiple of ``devices``
+    (H3's 56 at 16 devices: 64, four a device). :func:`pack_blocks` gives the
+    added heads zero q, k, v weights and zero output-projection rows: their q,
+    k and v are exactly zero (the per-head RMSNorm of zero is ``0 *
+    rsqrt(eps)``), so is their attention output (zero values), and their
+    output-projection terms add exact zeros after the real heads' (each real
+    head keeps its index and its columns)."""
+    return heads if heads % devices == 0 else -(-heads // devices) * devices
+
+
+def config_from_arch(arch, layers: int, devices: int = 1) -> ref.Config:
+    """The kernel's ``Config`` for sglang's ``MiniMaxH3DiTArchConfig`` on
+    ``devices``, its heads :func:`padded_heads`."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import reference as ref
 
     return ref.Config(
         hidden=arch.hidden_size,
-        heads=arch.num_attention_heads,
+        heads=padded_heads(arch.num_attention_heads, devices),
         head_dim=arch.attention_head_dim,
         ffn=arch.ffn_hidden_size,
         layers=layers,
@@ -77,17 +90,24 @@ def _projection_param(block: nn.Module, name: str) -> nn.Parameter:
 def _packed_projection(
     block: nn.Module, name: str, config: ref.Config, tiles: dict[str, int]
 ) -> torch.Tensor:
-    """One block's projection in the kernel's tiled layout (a view)."""
+    """One block's projection in the kernel's tiled layout (a view; a padded
+    copy when the block has fewer heads than ``config``, :func:`padded_heads`:
+    the zero heads follow the block's own, which keep their indices)."""
     hidden, ffn, dim, heads = config.hidden, config.ffn, config.head_dim, config.heads
     weight = _projection_param(block, name)
     if name == "wqkv":
         # sglang keeps [Q | K | V] (every head's q rows, then k, then v); a
         # tile holds g heads, each one's q | k | v columns together.
         group = tiles["qkv_heads"]
-        qkv = weight.view(3, heads // group, group, dim, hidden)
+        qkv = weight.view(3, -1, dim, hidden)
+        if qkv.shape[1] != heads:
+            qkv = nn.functional.pad(qkv, (0, 0, 0, 0, 0, heads - qkv.shape[1]))
+        qkv = qkv.view(3, heads // group, group, dim, hidden)
         return qkv.permute(1, 4, 2, 0, 3).reshape(heads // group, hidden, -1)
     if name == "wo":
         cols = tiles["out_cols"]
+        if weight.shape[1] != config.width:
+            weight = nn.functional.pad(weight, (0, config.width - weight.shape[1]))
         return weight.view(hidden // cols, cols, config.width).permute(0, 2, 1)
     if name == "w13":
         # fc1 rows are [gate | up]; a tile holds ffn_cols gate columns, then

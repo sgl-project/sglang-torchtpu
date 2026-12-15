@@ -23,7 +23,6 @@ capture and every draft step reuses. Under PD, prefill ships it along with g.
 
 from __future__ import annotations
 
-import itertools
 from collections.abc import Sequence
 
 import torch
@@ -68,6 +67,8 @@ from sglang_tpu.experimental.speculative.mtp.mtp_draft_worker import (
 from sglang_tpu.experimental.speculative.spec_ops import (
     build_chain_block_inputs,
     commit_carry,
+    seed_pd_carry_and_checkpoints,
+    seed_pd_carry_checkpoints_and_dsa,
     select_verify_rows,
 )
 from sglang_tpu.experimental.speculative.spec_types import (
@@ -88,7 +89,23 @@ _DRAFT_WORKER_CLS: dict[SpeculativeAlgorithm, type[TpuChainDraftWorker]] = {
 }
 
 
+def _rebind_tensor(tensor: torch.Tensor, update: torch.Tensor) -> None:
+    """Make ``tensor`` hold ``update``, a same-shape result computed from it.
+
+    A base tensor swaps in the new storage through ``.data``: TensorImpl
+    metadata only, so no TPU op runs and every holder of ``tensor`` sees the
+    update. A view, or a swap that would flip the inference flag, copies.
+    """
+    if tensor._base is None and tensor.is_inference() == update.is_inference():
+        tensor.data = update
+    else:
+        tensor.copy_(update)
+
+
 class TpuChainSpecWorker(TpuSpecWorker):
+    # The fused draft and commit rows take their draft count from the verify rows.
+    supports_draft_step_schedule = True
+
     def __init__(
         self,
         server_args: ServerArgs,
@@ -195,7 +212,9 @@ class TpuChainSpecWorker(TpuSpecWorker):
         return DraftResult(
             draft_tokens=draft_tokens,
             draft_logits=draft_logits,
-            num_verify_drafts=self._all_drafts[padded_bs],
+            num_verify_drafts=self._num_verify_drafts(
+                padded_bs, rows.positions.shape[1] - 1
+            ),
         )
 
     def _run_fused_draft(
@@ -208,7 +227,6 @@ class TpuChainSpecWorker(TpuSpecWorker):
         temperatures: torch.Tensor | None,
         top_ks: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        padded_bs = state.seq_lens.shape[0]
         drafter = self._chain_draft_worker
         forward_batch = drafter.fused_draft_batch(
             spec_algorithm=self._spec_algorithm,
@@ -217,19 +235,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             req_pool_indices_cpu=req_pool_indices_cpu,
             seq_lens=state.seq_lens,
             seq_lens_cpu=seq_lens_cpu,
-            out_cache_loc=rows.cache_locs[:, 0].contiguous(),
+            out_cache_loc=rows.first_cache_locs,
         )
         sampled = temperatures is not None and top_ks is not None
-        uniforms = (
-            # Ranks draw alike from rank 0's uniforms, so the fused chain needs no sync.
-            self._tp_sync.sync(
-                SpecTpSyncSite.SPEC_DRAFT_SAMPLE,
-                torch.rand((padded_bs, self.num_drafts), device=self.device),
-            )
-            if sampled
-            else None
-        )
-        draft_tokens, draft_logits = drafter.run_fused_draft(
+        draft_tokens, draft_logits, rng_step = drafter.run_fused_draft(
             forward_batch,
             req_pool_indices=state.req_pool_indices,
             positions=rows.positions,
@@ -237,8 +246,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             seq_lens=state.seq_lens,
             temperatures=temperatures if sampled else None,
             top_ks=top_ks if sampled else None,
-            uniforms=uniforms,
+            rng_step=self._rng_step if sampled else None,
         )
+        if rng_step is not None:
+            self._rng_step = rng_step
         if not sampled:
             draft_tokens = self._tp_sync.sync(
                 SpecTpSyncSite.SPEC_DRAFT_GREEDY, draft_tokens
@@ -488,39 +499,101 @@ class TpuChainSpecWorker(TpuSpecWorker):
             mm_input_embeds=None,
         )
 
+    def _pd_checkpoint_read_offsets(self) -> torch.Tensor | None:
+        from sglang.srt.mem_cache.memory_pool import HybridReqToTokenPool
+        from sglang_tpu.mamba_pool import TpuMambaPool
+
+        pool = self.target_worker.model_runner.req_to_token_pool
+        if not isinstance(pool, HybridReqToTokenPool):
+            return None
+        mamba_pool = pool.mamba_pool
+        if not isinstance(mamba_pool, TpuMambaPool):
+            return None
+        return mamba_pool.checkpoint_read_offsets
+
     def _seed_carry(
         self,
         req_pool_indices_cpu: torch.Tensor,
         hidden_cpu: torch.Tensor,
         dsa_topk_cpu: torch.Tensor | None = None,
+        mamba_slots_cpu: torch.Tensor | None = None,
     ) -> None:
         """Write a PD seed's [bs, H] host hidden into the carry table at the batch
-        bucket and, with index sharing, its [bs, W] DSA top-k into the seed table."""
+        bucket, optionally fused with GDN checkpoint read-offset reset, and with
+        index sharing, its [bs, W] DSA top-k into the seed table."""
         padded_bs = self._pad_bs(req_pool_indices_cpu.shape[0])
         # Padded rows write the reserved pool row 0.
         rows = padded_h2d(req_pool_indices_cpu.to(torch.int64), padded_bs, self.device)
-        self._chain_draft_worker.carry.index_copy_(
-            0,
-            rows,
-            padded_h2d(hidden_cpu.to(self._draft_runner.dtype), padded_bs, self.device),
+        hidden_dev = padded_h2d(
+            hidden_cpu.to(self._draft_runner.dtype), padded_bs, self.device
+        )
+        offsets = (
+            self._pd_checkpoint_read_offsets() if mamba_slots_cpu is not None else None
         )
         seed_table = self._chain_draft_worker.dsa_seed_topk_table
+        seeds_on_device: torch.Tensor | None = None
         if seed_table is not None:
             # -1 selects no key: past the wire width, or when the prefill sent no seed.
             seeds = torch.full((padded_bs, seed_table.shape[1]), -1, dtype=torch.int32)
             if dsa_topk_cpu is not None:
                 bs, width = dsa_topk_cpu.shape
                 seeds[:bs, :width] = dsa_topk_cpu
-            seed_table.index_copy_(0, rows, padded_h2d(seeds, padded_bs, self.device))
+            seeds_on_device = padded_h2d(seeds, padded_bs, self.device)
+        if offsets is not None:
+            from sglang_tpu.mamba_pool import AT_SLOT
+
+            mamba_slots_dev = padded_h2d(
+                mamba_slots_cpu.to(torch.int64), padded_bs, self.device
+            )
+            if seed_table is not None and seeds_on_device is not None:
+                new_carry, new_offsets, new_seed_table = (
+                    seed_pd_carry_checkpoints_and_dsa(
+                        self._chain_draft_worker.carry,
+                        rows,
+                        hidden_dev,
+                        offsets,
+                        mamba_slots_dev,
+                        AT_SLOT,
+                        seed_table,
+                        seeds_on_device,
+                    )
+                )
+                _rebind_tensor(self._chain_draft_worker.carry, new_carry)
+                _rebind_tensor(offsets, new_offsets)
+                _rebind_tensor(seed_table, new_seed_table)
+            else:
+                new_carry, new_offsets = seed_pd_carry_and_checkpoints(
+                    self._chain_draft_worker.carry,
+                    rows,
+                    hidden_dev,
+                    offsets,
+                    mamba_slots_dev,
+                    AT_SLOT,
+                )
+                _rebind_tensor(self._chain_draft_worker.carry, new_carry)
+                _rebind_tensor(offsets, new_offsets)
+        else:
+            self._chain_draft_worker.carry.index_copy_(0, rows, hidden_dev)
+            if seed_table is not None and seeds_on_device is not None:
+                seed_table.index_copy_(0, rows, seeds_on_device)
 
     def _warmup_seed_carry(self) -> None:
         """_seed_carry at every batch bucket a PD seed batch pads to."""
         carry_size = self._chain_draft_worker.carry_size
+        has_offsets = self._pd_checkpoint_read_offsets() is not None
         for padded_bs in self._b_bucketer().buckets:
-            self._seed_carry(
-                torch.zeros((padded_bs,), dtype=torch.int64),
-                torch.zeros((padded_bs, carry_size), dtype=self._draft_runner.dtype),
+            zeros_rows = torch.zeros((padded_bs,), dtype=torch.int64)
+            zeros_hidden = torch.zeros(
+                (padded_bs, carry_size), dtype=self._draft_runner.dtype
             )
+            if has_offsets:
+                self._seed_carry(
+                    zeros_rows,
+                    zeros_hidden,
+                    mamba_slots_cpu=torch.zeros((padded_bs,), dtype=torch.int64),
+                )
+            else:
+                self._seed_carry(zeros_rows, zeros_hidden)
 
     def _draft_prompt_ids(
         self, batch: ScheduleBatch, *, padded_tokens: int, bucket_tokens: torch.Tensor
@@ -633,9 +706,7 @@ class TpuChainSpecWorker(TpuSpecWorker):
         """Eager draft/commit ops around the compiled draft programs, per batch bucket."""
         drafter = self._chain_draft_worker
         with torch.no_grad():
-            for width, pbs in itertools.product(
-                self.verify_widths(), self._b_bucketer().buckets
-            ):
+            for width, pbs in self._bucket_widths(self._b_bucketer().buckets):
                 self._warmup_draft_chain(pbs, width)
                 rows = _dummy_verify_rows(pbs, width, self.device)
                 accept_tokens = torch.zeros(
@@ -679,11 +750,8 @@ class TpuChainSpecWorker(TpuSpecWorker):
 
         seq_lens = upload(pbs)
         rows = select_verify_rows(
-            upload(pbs, 2 * self.verify_window_rows), upload(pbs), seq_lens, width
+            upload(pbs, 2 * self.verify_window_rows + 1), seq_lens, width
         )
-        # The fused draft batch takes this slice eagerly. A later blocking H2D
-        # can materialize it independently of the compiled draft's consumers.
-        rows.cache_locs[:, 0].contiguous().cpu()
         state = SpecState(
             bonus_tokens=upload(pbs), seq_lens=seq_lens, req_pool_indices=upload(pbs)
         )
@@ -750,13 +818,10 @@ class TpuChainSpecWorker(TpuSpecWorker):
             return torch.zeros(shape, dtype=torch.int64).to(self.device)
 
         with torch.no_grad():
-            for width, padded_bs in itertools.product(
-                self.verify_widths(), self._b_bucketer().buckets
-            ):
+            for width, padded_bs in self._bucket_widths(self._b_bucketer().buckets):
                 # make_verify_input hands over select_verify_rows' flat positions.
                 rows = select_verify_rows(
-                    upload(padded_bs, 2 * self.verify_window_rows),
-                    upload(padded_bs),
+                    upload(padded_bs, 2 * self.verify_window_rows + 1),
                     upload(padded_bs),
                     width,
                 )
@@ -926,4 +991,5 @@ def _dummy_verify_rows(pbs: int, width: int, device: torch.device) -> VerifyRows
         cache_locs=zeros(pbs, width),
         flat_positions=zeros(pbs * width),
         flat_cache_locs=zeros(pbs * width),
+        first_cache_locs=zeros(pbs),
     )

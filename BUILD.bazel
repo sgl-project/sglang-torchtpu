@@ -4,3 +4,28 @@ exports_files([
     "LICENSE",
     "README.md",
 ])
+
+# The in-tree platform imports the TPU plugin, so both packages must be staged
+# in Bazel runfiles just as they are by the Python installation.
+filegroup(
+    name = "tpu_py_files",
+    srcs = glob(["sglang_tpu/**/*.py"]),
+)
+
+filegroup(
+    name = "tpu_data_files",
+    srcs = glob(
+        ["sglang_tpu/**"],
+        exclude = ["sglang_tpu/**/*.py"],
+    ),
+)
+
+filegroup(
+    name = "tpu_config_test_data",
+    srcs = [
+        "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.1-Pro.mdx",
+        "docs/cookbook/autoregressive/Moonshotai/Kimi-K3.mdx",
+        "docs/cookbook/autoregressive/OpenAI/GPT-OSS.mdx",
+        "scripts/ci/tpu/render_recipe.py",
+    ] + glob(["test/registered/tpu/nightly-accuracy/test_*.py"]),
+)

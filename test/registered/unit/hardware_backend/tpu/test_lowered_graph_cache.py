@@ -197,7 +197,6 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "SGLANG_HOST_IP": "::1",
         "SGLANG_GRPC_PORT": "1",
         "SGLANG_TPU_LOWERED_GRAPH_KEY_SALT": "pod-a",
-        "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE": "name",
         "SGLANG_RUN_ID": "sglang-run-1792005736.1178446-98414985",
         "HOME": "/root",
         # In a singleton torch world these tell engines on different chips
@@ -226,7 +225,6 @@ def test_keyed_inputs_drop_only_placement_and_secrets():
         "TORCH_TPU_TIER2_NAME": "my-model",
         "TORCH_TPU_TIER2_COMPILATION_CACHE": "my-model",
         "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT": "/dev/shm/compile_cache/t3",
-        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT": "/dev/shm/x/tier3",
         # The deployment's own delivery settings, and the store's settings.
         "SGLANG_TPU_LOWERED_GRAPH_UNKEYED_ENV": "SGLANG_SHARED_CACHE_*,SGLANG_RING_MODE",
         "SGLANG_SHARED_CACHE_MODE": "on",

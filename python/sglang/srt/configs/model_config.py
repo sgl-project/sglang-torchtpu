@@ -229,10 +229,15 @@ def is_deepseek_dsa(config) -> bool:
 def dsa_draft_shards_under_dcp(config, dcp_size: int) -> bool:
     """Whether a DSA EAGLE/NEXTN draft shards its KV like the DCP target.
 
-    Only on ROCm; elsewhere the draft keeps a replicated pool and attends it
-    with dcp_size 1.
+    Upstream only shards draft KV for ROCm for unclear reason, so platforms
+    such as TPU opt in via ``current_platform.dcp_shards_dsa_draft()`` (backed
+    by an env flag so each model can A/B test easily).
     """
-    return dcp_size > 1 and is_hip() and is_deepseek_dsa(config)
+    return (
+        dcp_size > 1
+        and (is_hip() or current_platform.dcp_shards_dsa_draft())
+        and is_deepseek_dsa(config)
+    )
 
 
 def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
@@ -240,14 +245,11 @@ def mla_attention_dcp_size(config, *, dcp_size: int, is_nextn: bool) -> int:
 
     KV planning must use this same width before the attention module is built.
     """
-    # Ascend draft backends use allocator-global slots and non-DCP attention.
-    if is_nextn and is_npu():
-        return 1
-    if (
-        is_nextn
-        and is_deepseek_dsa(config)
-        and not dsa_draft_shards_under_dcp(config, dcp_size)
-    ):
+    if is_nextn and is_deepseek_dsa(config):
+        return dcp_size if dsa_draft_shards_under_dcp(config, dcp_size) else 1
+    # Ascend and TPU non-DSA/DFlash draft backends use allocator-global slots
+    # and non-DCP attention.
+    if is_nextn and (is_npu() or current_platform.dcp_draft_pool_uses_token_pages()):
         return 1
     return dcp_size
 
@@ -821,6 +823,7 @@ class ModelConfig:
                 "Step3VLForConditionalGeneration",
                 "InklingForConditionalGeneration",
                 "MuseSparkForConditionalGeneration",
+                "Inkling2ForConditionalGeneration",
             ]
             if (
                 self.hf_config.architectures[0] in mm_disabled_models
@@ -1265,6 +1268,19 @@ class ModelConfig:
                 )
         if (
             is_draft_model
+            and self.hf_config.architectures[0] == "Inkling2ForConditionalGeneration"
+        ):
+            from sglang.srt.configs.inkling2 import Inkling2MTPConfig
+
+            if self.speculative_algorithm not in (None, "DSPARK"):
+                raise ValueError("Inkling2 MTP requires --speculative-algorithm DSPARK")
+            if self.quantization is not None and self.is_draft_quantization_explicit:
+                raise ValueError("Inkling2 MTP uses its checkpoint BF16 precision")
+            self.quantization = None
+            self.hf_config = Inkling2MTPConfig.from_target(self.hf_config)
+            self.hf_text_config = self.hf_config
+        if (
+            is_draft_model
             and self.hf_config.architectures[0] == "GigaChat35ForCausalLM"
         ):
             self.hf_config.architectures[0] = "GigaChat35ForCausalLMNextN"
@@ -1406,6 +1422,7 @@ class ModelConfig:
             "EmbeddingGemma2Model",
             "InklingForConditionalGeneration",
             "InklingForConditionalGenerationMTP",
+            "Inkling2ForConditionalGeneration",
             "Gemma4UnifiedForConditionalGeneration",
             "DiffusionGemmaForBlockDiffusion",
         ]
@@ -1803,6 +1820,12 @@ class ModelConfig:
         # Use vision_vocab_size for lm_head, LogitsProcessor, and graph-mode logits buffers.
         if _hf_arch(self.hf_config) == "GlmImageForConditionalGeneration":
             self.vocab_size = self.hf_text_config.vision_vocab_size
+        self.token_id_vocab_size = self.vocab_size
+        if _hf_arch(self.hf_config) in {
+            "Inkling2ForConditionalGeneration",
+            "Inkling2ForConditionalGenerationMTP",
+        }:
+            self.vocab_size = self.hf_text_config.padded_vocab_size
 
     def _init_mla_scaling(self, rope_scaling: Optional[dict]) -> None:
         """Base MLA attention scale from the head dims, then the rope mscale."""
@@ -1921,6 +1944,8 @@ class ModelConfig:
 
     # adapted from https://github.com/vllm-project/vllm/blob/v0.6.4.post1/vllm/config.py
     def _parse_quant_hf_config(self):
+        if self.hf_config.architectures == ["Inkling2ForConditionalGenerationMTP"]:
+            return None
         quant_cfg = _quant_config_to_dict(
             getattr(self.hf_config, "quantization_config", None)
         )
@@ -2043,6 +2068,8 @@ class ModelConfig:
 
             {"quant_algo": "FP8", "quant_method": "modelopt", ...}
         """
+        if quant_config_dict.get("quant_method") == "inkling2":
+            return quant_config_dict
         json_quant_configs = unwrap_modelopt_quantization_config(quant_config_dict)
         if not json_quant_configs:
             return None

@@ -404,7 +404,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 endpoint=self.raiden_endpoint or "",
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             try:
@@ -781,7 +781,7 @@ class RaidenSenderMixin:
                 state_blocks=state_rows,
                 state_endpoint=self.state_raiden_endpoint or "",
                 state_meta=state_meta,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
                 draft_endpoint=self.draft_raiden_endpoint or "",
                 draft_swa_blocks=draft_swa_blocks,
                 **page_tag_fields(blocks, swa_blocks),
@@ -937,7 +937,7 @@ class RaidenSenderMixin:
                 total_pages=total_pages,
                 blocks=block_ids,
                 src_rank=self._local_rank,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             endpoint = _tcp_endpoint(ip=addr[0], port=addr[1])
             self._send_multipart_locked(endpoint, payload)
@@ -1003,7 +1003,7 @@ class RaidenSenderMixin:
                 src_rank=self._local_rank,
                 aux_blob=aux_blob,
                 prefill_swa_blocks=swa_blocks,
-                kv_layout=self.kv_layout,
+                kv_layout=self.raiden_kv_layout,
             ).to_frames()
             self._send_multipart_locked(endpoint, payload)
 

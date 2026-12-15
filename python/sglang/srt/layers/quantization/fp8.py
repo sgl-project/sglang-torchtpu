@@ -162,21 +162,6 @@ _is_shuffle_moe_mxfp4 = is_gfx95_supported()
 _is_gfx1250_supported = is_gfx1250_supported()
 
 
-def _scaled_fp8_quant_tpu_weight(
-    weight: torch.Tensor, scale: Optional[torch.Tensor] = None
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-tensor FP8 quantization fallback for TPU weight post-processing."""
-    fp8_max = torch.finfo(fp8_dtype).max
-    device = weight.device
-    weight = weight.detach().cpu()
-    if scale is None:
-        scale = weight.abs().max().to(torch.float32).clamp(min=1e-12) / fp8_max
-    else:
-        scale = scale.detach().cpu().to(torch.float32)
-    qweight = (weight / scale).clamp(min=-fp8_max, max=fp8_max).to(fp8_dtype)
-    return qweight.to(device), scale.to(device)
-
-
 def _require_fp4_dtype():
     fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
     if fp4_dtype is None:
@@ -662,8 +647,9 @@ class Fp8LinearMethod(LinearMethodBase):
                             f"weight quantization block_n = {block_n}."
                         )
 
-    @staticmethod
+    @classmethod
     def create_fp8_weight_(
+        cls,
         layer: torch.nn.Module,
         block_quant: bool,
         quant_config,
@@ -680,7 +666,8 @@ class Fp8LinearMethod(LinearMethodBase):
         **extra_weight_attrs,
     ):
         """
-        Registers weights into `layer`. This static method can be reused by other quantization methods that require loading FP8 checkpoints first (e.g. requantization to other formats as MXFP4).
+        Registers weights into `layer`. Other quantization methods that load FP8 checkpoints first (e.g. requantization to other formats as MXFP4) can reuse it.
+        Called on a subclass, it takes that subclass's `_block_scale_shape`; called on `Fp8LinearMethod`, it keeps the default block-scale geometry.
         """
         # Copy the layer attributes
         layer.logical_widths = output_partition_sizes
@@ -698,7 +685,7 @@ class Fp8LinearMethod(LinearMethodBase):
                 output_size,
                 output_size_per_partition,
                 output_partition_sizes,
-                skip_block_quant_check or (_is_tpu and not use_mxfp8),
+                skip_block_quant_check,
             )
         else:
             block_n, block_k = None, None
@@ -726,24 +713,17 @@ class Fp8LinearMethod(LinearMethodBase):
 
                 scale_dtype = torch.uint8 if use_mxfp8 else torch.float32
                 scale_init = torch.zeros if scale_dtype == torch.uint8 else torch.empty
-                if _is_tpu and not use_mxfp8:
-                    from sglang_tpu.fp8_linear import (
-                        compute_tpu_fp8_linear_scale_shape,
-                    )
-
-                    scale_rows, scale_cols = compute_tpu_fp8_linear_scale_shape(
-                        layer,
-                        input_size=input_size,
-                        input_size_per_partition=input_size_per_partition,
-                        output_size=output_size,
-                        output_size_per_partition=output_size_per_partition,
-                        output_partition_sizes=output_partition_sizes,
-                        block_n=block_n,
-                        block_k=block_k,
-                    )
-                else:
-                    scale_rows = (output_size_per_partition + block_n - 1) // block_n
-                    scale_cols = (input_size_per_partition + block_k - 1) // block_k
+                scale_rows, scale_cols = cls._block_scale_shape(
+                    layer,
+                    input_size=input_size,
+                    input_size_per_partition=input_size_per_partition,
+                    output_size=output_size,
+                    output_size_per_partition=output_size_per_partition,
+                    output_partition_sizes=output_partition_sizes,
+                    block_n=block_n,
+                    block_k=block_k,
+                    use_mxfp8=use_mxfp8,
+                )
                 scale = BlockQuantScaleParameter(
                     data=scale_init(
                         scale_rows,
@@ -784,6 +764,25 @@ class Fp8LinearMethod(LinearMethodBase):
             else:
                 layer.register_parameter("input_scale", None)
 
+    @staticmethod
+    def _block_scale_shape(
+        layer,
+        *,
+        input_size,
+        input_size_per_partition,
+        output_size,
+        output_size_per_partition,
+        output_partition_sizes,
+        block_n,
+        block_k,
+        use_mxfp8,
+    ):
+        """(rows, cols) of the block-quant weight scale for this partition."""
+        return (
+            (output_size_per_partition + block_n - 1) // block_n,
+            (input_size_per_partition + block_k - 1) // block_k,
+        )
+
     def create_weights(
         self,
         layer: torch.nn.Module,
@@ -795,7 +794,7 @@ class Fp8LinearMethod(LinearMethodBase):
         skip_block_quant_check: bool = False,
         **extra_weight_attrs,
     ):
-        Fp8LinearMethod.create_fp8_weight_(
+        self.create_fp8_weight_(
             layer,
             block_quant=self.block_quant,
             quant_config=self.quant_config,
@@ -1259,23 +1258,6 @@ class Fp8LinearMethod(LinearMethodBase):
         layer.input_scale = None
 
     def process_weights_after_loading(self, layer: Module) -> None:
-        if _is_tpu and not self.use_mxfp8:
-            from sglang_tpu.fp8_linear import (
-                prepare_tpu_fp8_linear_weights,
-                prepare_tpu_online_fp8_linear_weights,
-            )
-
-            if self.block_quant:
-                self.process_weights_after_loading_block_quant(layer)
-                prepare_tpu_fp8_linear_weights(
-                    layer,
-                    weight_block_size=self.quant_config.weight_block_size,
-                )
-                return
-            if not self.is_checkpoint_fp8_serialized:
-                prepare_tpu_online_fp8_linear_weights(layer)
-                return
-
         if self.block_quant:
             self.process_weights_after_loading_block_quant(layer)
             # Only LinearBase defines this; an MXFP8 ParallelLMHead does not.
@@ -1531,20 +1513,6 @@ class Fp8LinearMethod(LinearMethodBase):
                 **extra_kwargs,
             )
             return out
-
-        if (
-            _is_tpu
-            and not self.use_mxfp8
-            and (not self.block_quant or layer.weight_block_size is None)
-        ):
-            from sglang_tpu.fp8_linear import apply_tpu_fp8_linear
-
-            return apply_tpu_fp8_linear(
-                x=x,
-                weight=layer.weight,
-                weight_scale=layer.weight_scale,
-                bias=bias,
-            )
 
         if self.block_quant:
             if self.use_npu_block_fp8:
@@ -2563,7 +2531,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
                 logger.warning_once("Dequantized FP4 expert weights to FP8.")
 
             if self.is_fp4_expert:
-                if _is_tpu:
+                if self.keep_fp4_weights_packed:
                     return
                 if _is_npu:
                     from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
@@ -2951,8 +2919,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             layer.w13_weight.is_shuffled = True
             layer.w2_weight.is_shuffled = True
 
+    keep_fp4_weights_packed = False
+
+    def _quantize_weight(self, weight, scale=None):
+        return scaled_fp8_quant(weight, scale)
+
+    def _prepare_weights_for_backend(self, layer: Module) -> None:
+        pass
+
     def process_weights_after_loading(self, layer: Module) -> None:
-        quant_fn = _scaled_fp8_quant_tpu_weight if _is_tpu else scaled_fp8_quant
+        quant_fn = self._quantize_weight
         if _is_hip and _use_hip_int4:
             self.process_weights_hip_int4(layer)
 
@@ -3085,43 +3061,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
 
                 align_fp8_moe_weights_for_flashinfer_trtllm(layer)
 
-        if _is_tpu:
-            from sglang_tpu.fp8_moe import (
-                prepare_tpu_fp8_moe_weights,
-            )
-
-            prepare_tpu_fp8_moe_weights(
-                layer,
-                block_quant=self.block_quant,
-                weight_block_size=self.quant_config.weight_block_size,
-                use_mxfp8=self.use_mxfp8,
-                is_fp4_expert=self.is_fp4_expert,
-            )
-            moe_runner_backend = get_moe_runner_backend()
-            if (
-                moe_runner_backend.is_auto()
-                or moe_runner_backend.is_pallas_tpu_fused_rs()
-            ):
-                from sglang_tpu.fp8_moe_fused_rs import (
-                    prepare_fp8_fused_rs,
-                )
-
-                self.handles_moe_reduction = prepare_fp8_fused_rs(layer)
-                if self.handles_moe_reduction and get_parallel().tp_rank == 0:
-                    logger.info_once("Using TPU Pallas FP8 fused-RS MoE backend")
-                if (
-                    moe_runner_backend.is_pallas_tpu_fused_rs()
-                    and not self.handles_moe_reduction
-                ):
-                    reason = getattr(
-                        layer,
-                        "_tpu_fused_rs_unsupported_reason",
-                        "unknown incompatibility",
-                    )
-                    raise ValueError(
-                        "--moe-runner-backend pallas_tpu_fused_rs is not supported by "
-                        f"this model or parallel layout: {reason}"
-                    )
+        self._prepare_weights_for_backend(layer)
 
         # The runner backend is global, so it is also true for a borrowed delegate,
         # which has no moe_runner_config and whose kernel ignores these params.
@@ -3352,7 +3292,7 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             moe_runner_backend.is_pallas_tpu()
             or moe_runner_backend.is_pallas_tpu_fused_rs()
             or moe_runner_backend.is_pallas_tpu_fused_decode()
-        ) and not _is_tpu:
+        ):
             raise ValueError(f"{moe_runner_backend.value} is only available on TPU")
 
         if (
@@ -3465,29 +3405,6 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         x = dispatch_output.hidden_states
         moe_runner_config = self.moe_runner_config
 
-        if _is_tpu:
-            if self.handles_moe_reduction:
-                from sglang_tpu.fp8_moe_fused_rs import (
-                    apply_fp8_fused_rs,
-                )
-
-                return apply_fp8_fused_rs(
-                    layer=layer,
-                    dispatch_output=dispatch_output,
-                    activation=moe_runner_config.activation,
-                    swiglu_limit=moe_runner_config.swiglu_limit,
-                )
-            from sglang_tpu.fp8_moe import apply_tpu_fp8_moe
-
-            return apply_tpu_fp8_moe(
-                layer=layer,
-                dispatch_output=dispatch_output,
-                activation=moe_runner_config.activation,
-                block_quant=self.block_quant,
-                apply_router_weight_on_input=moe_runner_config.apply_router_weight_on_input,
-                no_combine=moe_runner_config.no_combine,
-                swiglu_limit=moe_runner_config.swiglu_limit,
-            )
         if _is_npu and self.is_fp4_expert:
             from sglang.srt.hardware_backend.npu.quantization.moe_utils import (
                 build_ascend_quant_info,

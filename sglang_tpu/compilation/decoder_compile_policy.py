@@ -182,6 +182,11 @@ class _TopkCaptureKVPool:
             cache.buffer = buffer
 
 
+def _topk_capture_device_caches() -> tuple[BaseDeviceCache, ...]:
+    capturers = (get_global_experts_capturer(), get_global_indexer_capturer())
+    return tuple(c.device_cache for c in capturers if c is not None)
+
+
 def _module_plain_tensor_attrs(model: torch.nn.Module) -> tuple[str, ...]:
     """Paths of Tensors stored as plain attributes directly on submodules.
 
@@ -1036,44 +1041,33 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()
-        capturers = [
-            c
-            for c in (get_global_experts_capturer(), get_global_indexer_capturer())
-            if c is not None
-        ]
-        # Ranks that send no top-k rows keep no device cache and trace no capture write.
-        if (
-            self.spmd_safe
-            and any(c.device_cache is None for c in capturers)
-            and get_exec().graph.use_spmd_compile
-        ):
-            raise ValueError(
-                "--use-spmd-compile shares one executable across ranks, but with "
-                "--enable-return-routed-experts only the ranks that send the routed "
-                "experts trace the capture writes. Disable one of the two flags."
-            )
-        device_caches = tuple(
-            c.device_cache for c in capturers if c.device_cache is not None
-        )
+        device_caches = _topk_capture_device_caches()
         if not device_caches:
             return kv_pool
         return _TopkCaptureKVPool(kv_pool=kv_pool, device_caches=device_caches)
 
     def _get_direct_compile_kv_pool_state(self):
         kv_pool = self.model_runner.token_to_kv_pool
-        if not isinstance(kv_pool, HybridLinearKVPool):
+        req_to_token_pool = getattr(self.model_runner, "req_to_token_pool", None)
+        if not isinstance(kv_pool, HybridLinearKVPool) and not isinstance(
+            req_to_token_pool, HybridReqToTokenPool
+        ):
             return kv_pool
         from sglang_tpu.compilation.hybrid_linear_direct_compile import (
             has_linear_attention,
             hybrid_linear_kv_pool_state,
         )
 
+        # Conv-state models without linear-attention layers keep a plain or SWA KV pool.
+        full_kv_pool = (
+            kv_pool.full_kv_pool if isinstance(kv_pool, HybridLinearKVPool) else kv_pool
+        )
         # An MTP draft shares the target's GDN state but runs no GDN layer; lifting it
         # swaps in new buffers per forward and Raiden keeps the stale registered ones.
         if not has_linear_attention(self.model_runner.model):
-            return kv_pool.full_kv_pool
+            return full_kv_pool
         return hybrid_linear_kv_pool_state(
-            kv_pool=kv_pool, req_to_token_pool=self.model_runner.req_to_token_pool
+            full_kv_pool=full_kv_pool, req_to_token_pool=req_to_token_pool
         )
 
     def _ignored_argnames(self) -> tuple[str, ...]:
@@ -2808,10 +2802,9 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
     ``spmd_safe``: rank-dependent values reach the graph as inputs (the lifted
     rank for the DSA indexer split, MoE EP offsets, and vocab shards; attention
     rank tensors; per-rank weights and hybrid KV/KDA pools), matching
-    ``Glm5NextDecoderTpuCompilePolicy``. ``--enable-attn-tp-input-scattered`` is
-    not rank-uniform because scattered prefill slices rows at a per-rank
-    constant offset, so ``install()`` rejects combining it with
-    ``--use-spmd-compile``.
+    ``Glm5NextDecoderTpuCompilePolicy``. Scattered prefill
+    (``--enable-attn-tp-input-scattered``) selects each rank's rows with the
+    attn_tp rank tensor under ``--use-spmd-compile`` (``dp_attention.attn_tp_rows``).
     """
 
     spmd_safe = True
@@ -2839,17 +2832,6 @@ class Glm5NextVLDecoderTpuCompilePolicy(Qwen3VLDecoderTpuCompilePolicy):
                 False,
             )
         )
-        use_spmd_compile = bool(
-            get_exec().graph.use_spmd_compile
-            or getattr(self.model_runner.server_args, "use_spmd_compile", False)
-        )
-        if input_scattered_enabled and use_spmd_compile:
-            raise ValueError(
-                "GLM-5.3-Flash's multimodal model cannot combine "
-                "--enable-attn-tp-input-scattered with --use-spmd-compile on "
-                "TPU: scattered prefill slices rows at a per-rank constant "
-                "offset. Disable one of the two flags."
-            )
         if input_scattered_enabled and parallel.attn_tp_size != parallel.tp_size:
             raise NotImplementedError(
                 "GLM-5.3-Flash's multimodal model requires "

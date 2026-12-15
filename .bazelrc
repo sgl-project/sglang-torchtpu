@@ -4,6 +4,8 @@ common --enable_bzlmod=true
 common --enable_workspace=false
 common --check_visibility=false
 common --repo_env=HERMETIC_PYTHON_VERSION=3.12
+# Stamp the pinned source build with the matching Python wheel version.
+common --repo_env=WHEEL_VERSION_EXTRAS=.dev20261028201649
 common --repo_env=USE_PYWRAP_RULES=1
 common --experimental_repo_remote_exec
 common --repo_env=BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN=1

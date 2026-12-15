@@ -1077,15 +1077,6 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
         )
 
     native = {
-        "torch_tpu._internal.compile": SimpleNamespace(
-            tpu_torch_compile=SimpleNamespace(
-                get_device_layout_if_materialized=lambda t: (
-                    (3, 2, 1, 0),
-                    ((8, 128),),
-                    8,
-                )
-            )
-        ),
         "tpu_sync.api.torch.kv_cache_manager": SimpleNamespace(KVCacheManager=Engine),
         "tpu_sync.api.torch.reshard_client": SimpleNamespace(ReshardClient=client),
         "tpu_sync.api.torch.reshard_store": SimpleNamespace(
@@ -1100,7 +1091,14 @@ def _initialize(groups, *, bounded_staging=True, real_budget=False):
             )
         ),
     }
-    with patch.dict(sys.modules, native):
+    # CPU CI has no torch_tpu, so torch.tpu may not exist; create it.
+    fake_tpu = SimpleNamespace(
+        get_device_layout_if_materialized=lambda t: ((3, 2, 1, 0), ((8, 128),), 8)
+    )
+    with (
+        patch.dict(sys.modules, native),
+        patch.object(torch, "tpu", fake_tpu, create=True),
+    ):
         try:
             r.pipe = pl.RaidenPoolTransfer(manager, groups)
         except Exception as error:
@@ -1303,11 +1301,20 @@ def test_full_attention_only_stage_is_unchanged():
 def test_workers_must_agree_with_rank_zero_on_the_window_engine(local_swa):
     pipe = object.__new__(pl.RaidenPoolTransfer)
     pipe.rank = 1
+    pipe.pools = [{}]
     pipe.manager = SimpleNamespace(
-        pp_size=2, attn_tp_size=1, local_ip="10.0.0.2", _control_port=31004
+        pp_size=2,
+        pp_rank=1,
+        attn_tp_size=1,
+        attn_tp_rank=0,
+        local_ip="10.0.0.2",
+        _control_port=31004,
     )
     rank0 = ("a:1", "b:2") if local_swa else ("a:1", "b:2", "c:3", "d:4")
-    group = SimpleNamespace(broadcast_object=lambda obj, src: rank0)
+    group = SimpleNamespace(
+        broadcast_object=lambda obj, src: rank0,
+        all_gather_object=lambda obj: [True, bool(obj)],
+    )
     native = {
         "tpu_sync.api.torch.reshard_store": SimpleNamespace(
             RaidenId=Mock(), ReshardStore=Mock()

@@ -131,11 +131,14 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         Pallas device kind. Read without the backend's jax imports and mapping,
         a broken detection on TPU7x fails, not skips.
         """
-        from torch_tpu._internal.utils.hardware import get_tpu_device_name
+        import torch_tpu  # noqa: F401
 
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        chip = get_tpu_device_name()
+        try:
+            chip = torch.tpu.get_device_properties().name
+        except RuntimeError as e:
+            self.skipTest(f"No recognized TPU attached: {e}")
         if "7" not in chip:
             self.skipTest(f"Pallas kernels are TPU7x-only, this chip is {chip!r}")
         self.assertTrue(
@@ -574,7 +577,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         self.assertEqual(ring.call_count, 3)
 
     def test_ring_step_under_torch_compile(self):
-        import torch_tpu._internal.compile  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()
@@ -806,7 +808,6 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
     def test_torch_compile_output_layout(self):
         # Dynamo traces the op through its fake impl, whose strides must match
         # the kernel's contiguous output for the layer's reshape to lower.
-        import torch_tpu._internal.compile  # noqa: F401
         from torch._dynamo.testing import CompileCounterWithBackend
 
         tsa = self._kernels()

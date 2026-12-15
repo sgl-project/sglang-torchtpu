@@ -10,6 +10,7 @@ from sglang.srt.arg_groups.model_override_base import (
     resolving_view,
     use_mla_backend,
 )
+from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_platform
 
 logger = logging.getLogger(__name__)
@@ -21,15 +22,15 @@ def _dsa_dcp_overrides(cfg: Any) -> dict:
     if cfg.enable_hisparse:
         raise ValueError("DSA DCP does not support HiSparse.")
     platform = get_platform()
-    if cfg.enable_hierarchical_cache and not platform.is_hip:
-        raise ValueError("DSA DCP supports HiCache only on ROCm.")
-    if cfg.disaggregation_mode != "null" and not platform.is_npu:
+    native_dsa_dcp = platform.is_npu or not current_platform.runs_mla_dcp_in_model()
+    if cfg.disaggregation_mode != "null" and not native_dsa_dcp:
         raise ValueError("DSA DCP does not support PD disaggregation.")
     if cfg.speculative_eagle_topk not in (None, 1):
         raise ValueError("DSA DCP requires --speculative-eagle-topk 1.")
-    # NPU has its own DSA DCP attention path; these split backends are CUDA/ROCm.
+    # NPU and platforms that run MLA DCP inside their attention backend do not
+    # use the CUDA/ROCm split backends below.
     overrides = {}
-    if not platform.is_npu:
+    if not native_dsa_dcp:
         backend = "triton" if platform.is_hip else "trtllm"
         overrides.update(
             {

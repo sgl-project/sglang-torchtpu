@@ -27,8 +27,8 @@ recompilation logging, and online Hugging Face defaults. Override them with
 
 When `enable_torch_compile` is enabled, the Python launcher defaults the tier-2
 cache to `torchtpu_<model-slug>` and tier-3 to
-`$HOME/.cache/torch_tpu_compile_cache`, with local backup enabled. Explicit
-`TORCH_TPU_INTERNAL_TIER*` settings take precedence; `runtime_envs` entries set
+`$HOME/.cache/torch_tpu_compile_cache`. Explicit `TORCH_TPU_TIER*` settings
+take precedence; `runtime_envs` entries set
 to `null` remove those variables. `ENABLE_COMPILE_CACHE=0` suppresses the cache
 defaults and sets `TORCH_TPU_TIER2_COMPILATION_CACHE=disabled` (unless already
 set): with no tier-2 name, torch_tpu otherwise falls back to an implicit
@@ -240,20 +240,30 @@ EXTRA_ARGS="--sampling-backend pytorch --watchdog-timeout 3600" \
 
 With a positive `--chunked-prefill-size`, the stages profile their forward
 costs at startup and size each prefill step from the slowest stage: the step
-is bounded by the pending prompt tokens divided by the stage count, by a
-fixed compute-time budget, and by the batched attention kernel's schedule
-capacity, so few requests get small steps and later chunks of a long prompt
-shrink with their attention cost. `SGLANG_TPU_PP_DYNAMIC_CHUNKS=0` keeps
-fixed token budgets; `SGLANG_TPU_PP_CHUNK_SLACK` (default `0.1`) is the slack
-above the profiled full-step time. `SGLANG_TPU_PP_CHUNK_TARGET_MS` sets the
-step target in ms instead, raised to the modeled prefix-free top-bucket step
-when that is slower, and ignores the slack. While the value covers that step,
+is bounded by the pending prompt tokens divided by the stage count and the
+spread (below), by a fixed compute-time budget, and by the batched attention
+kernel's schedule capacity, so few requests get small steps and later chunks
+of a long prompt shrink with their attention cost.
+`SGLANG_TPU_PP_DYNAMIC_CHUNKS=0` keeps fixed token budgets;
+`SGLANG_TPU_PP_CHUNK_SLACK` (default `0.1`) is the slack above the profiled
+full-step time. Per profiled point the fit keeps the
+fastest device of each stage, then the slowest stage. `SGLANG_TPU_PP_CHUNK_TARGET_MS`
+sets the step target in ms instead, raised to the modeled prefix-free top-bucket
+step when that is slower, and ignores the slack. While the value covers that step,
 the profile cannot move the target, so a kernel speedup that lowers the fitted
 costs never shrinks the chunks behind long prefixes. The value is set per
 deployment from its startup profile, above the modeled top-bucket step that the
 `TPU pipeline chunks` log line implies (the 8192 entry plus attention × 8192² / 2 with
 `--chunked-prefill-size 8192`).
-Startup fails on every rank if the ranks disagree on it.
+With a fixed target the quarter-step chunk floor also counts the tokens
+already in the step, so a first chunk behind another request's last chunk takes
+only what the target leaves. Startup fails on every rank if the ranks disagree
+on the value.
+`SGLANG_TPU_PP_CHUNK_SPREAD` (default `2`, finite, at least `1`) divides the
+pending share further while the pending work is under one full step per stage,
+so a lightly loaded pipeline runs more, smaller steps and each request crosses
+the stages sooner; from one full step per stage up, every step takes the
+largest bucket. `1` keeps one step per stage at every load.
 
 ## Notes
 

@@ -107,6 +107,12 @@
         "cooldown_interval_minutes": 0,
         "reason": "sglang-torchtpu maintainer listed in CODEOWNERS TPU area"
     },
+    "kaihmaeda": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "sglang-torchtpu maintainer listed in CODEOWNERS TPU area"
+    },
     "linzebing": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
@@ -132,6 +138,12 @@
         "reason": "sglang-torchtpu merge bot: triggers and retries CI for queued merges"
     },
     "niehen6174": {
+        "can_tag_run_ci_label": true,
+        "can_rerun_failed_ci": true,
+        "cooldown_interval_minutes": 0,
+        "reason": "sglang-torchtpu maintainer listed in CODEOWNERS TPU area"
+    },
+    "norx1991": {
         "can_tag_run_ci_label": true,
         "can_rerun_failed_ci": true,
         "cooldown_interval_minutes": 0,

@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any, ClassVar
 
 from sglang.multimodal_gen.configs.post_training import RLRolloutArgs
 from sglang.multimodal_gen.configs.task_type import DataType, ModelTaskType
-from sglang.multimodal_gen.configs.utils import expand_path_fields
+from sglang.multimodal_gen.configs.utils import (
+    expand_path_fields,
+    optional_positive_finite_float,
+)
 from sglang.multimodal_gen.runtime.utils.argparse import StoreBoolean
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 
@@ -818,6 +821,8 @@ class SamplingParams:
                 raise ValueError(
                     f"boundary_ratio must be within [0, 1], got {self.boundary_ratio!r}"
                 )
+        # The schedule's shift (TimestepPreparationStage); None keeps the server's.
+        optional_positive_finite_float(self.flow_shift, "flow_shift")
 
         if self.enable_teacache and self.enable_spectrum:
             raise ValueError(

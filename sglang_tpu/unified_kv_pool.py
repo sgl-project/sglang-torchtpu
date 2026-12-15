@@ -43,6 +43,7 @@ from sglang.srt.runtime_context import (
     get_spec,
 )
 from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_free_fence import HeldPages
 from sglang_tpu.kv_mxint8 import GROUP_SIZE as MXINT8_DEFAULT_GROUP_SIZE
@@ -334,7 +335,11 @@ def _unsupported_reason(kvc) -> Optional[str]:
     disagg_backend = getattr(disagg, "disaggregation_transfer_backend", None)
     pool_cls = kvc._tpu_mha_pool_class()
     spec_algo = kvc.spec_algorithm
-    supported_spec = spec_algo.is_none() or _is_supported_draft_spec(spec_algo)
+    supported_spec = (
+        spec_algo.is_none()
+        or _is_supported_draft_spec(spec_algo)
+        or spec_algo.supports_tpu_unified_kv_pool()
+    )
     draft_mc = _resolve_draft_model_config(kvc)
     draft_pool_cls = (
         _resolve_draft_attention_info(kvc, draft_mc)[1]
@@ -446,9 +451,9 @@ def _unsupported_reason(kvc) -> Optional[str]:
             f"does not support disaggregation_mode={disagg_mode!r}.",
         ),
         (
-            disagg_mode != "null" and disagg_backend != "raiden",
-            "with PD disaggregation requires --disaggregation-transfer-backend raiden, "
-            f"got {disagg_backend!r}.",
+            disagg_mode != "null" and not is_tpu_sync_transfer_backend(disagg_backend),
+            "with PD disaggregation requires --disaggregation-transfer-backend "
+            f"tpu-sync, got {disagg_backend!r}.",
         ),
         (
             getattr(disagg, "enable_pd_role_switch", False),
@@ -478,7 +483,7 @@ def _unsupported_reason(kvc) -> Optional[str]:
                 getattr(memory, "hicache_io_backend", None)
             ),
             "with --enable-hierarchical-cache requires a TPU DMA "
-            f"--hicache-io-backend (e.g. 'raiden'), got "
+            f"--hicache-io-backend (e.g. 'tpu-sync'), got "
             f"{getattr(memory, 'hicache_io_backend', None)!r}.",
         ),
         (
@@ -960,8 +965,10 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
     def allocated_count(self) -> int:
         return (self.allocated_pages // self._pages_per_id) * self.page_size
 
-    def alloc(self, need_size: int):
-        return self._count_taken_pages(super().alloc, need_size)
+    def alloc(self, need_size: int, *, return_host: bool = False):
+        return self._count_taken_pages(
+            super().alloc, need_size, return_host=return_host
+        )
 
     def alloc_extend(self, *args, **kwargs):
         return self._count_taken_pages(super().alloc_extend, *args, **kwargs)

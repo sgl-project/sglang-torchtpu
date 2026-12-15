@@ -330,7 +330,10 @@ def destination(
     holds none of those pages, as for a last page kept among the pages
     (pool_spans.part_destination_blocks)."""
     link = transfer.ring
-    if link is None or not list(request.full)[start : start + count]:
+    stripes = max((int(p.get("stripes", 1)) for p in transfer.pools), default=1)
+    stripe_start = start // stripes
+    stripe_end = (start + count + stripes - 1) // stripes
+    if link is None or not list(request.full)[stripe_start:stripe_end]:
         return None
     tags = [tag for tag in link.tags if only_tags is None or tag in only_tags]
     if not tags:
@@ -392,14 +395,11 @@ def start(
 
 def _sources(metas: list[dict], tags: set) -> list[dict]:
     """The workers, of those that sent the READY metadata ``metas``, that
-    registered the ring half of pools ``tags``, each with the unit and
-    controller of its own engine: the stages that hold a ring pool. Of a
-    pipeline of tensor-parallel stages every worker did, most of them with no
-    block (register): tpu-sync takes source transfer ranks contiguous from
-    zero only, and only rank 0 of each stage sends pages."""
-    if any(int(meta.get("stage_tp", 1)) > 1 for meta in metas):
-        return list(metas)
-    return [meta for meta in metas if tags & set(meta["pool_tags"])]
+    registered the ring half of pools ``tags``: every worker on the
+    full-attention engine (whose transfer_rank values are contiguous from
+    zero), with empty spans on workers that hold no raw rows."""
+    del tags
+    return [meta for meta in metas if meta.get("full_engine", True)]
 
 
 def resume(transfer, request, *, key: tuple) -> None:

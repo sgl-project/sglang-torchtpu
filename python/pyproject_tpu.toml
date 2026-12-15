@@ -67,6 +67,8 @@ dependencies = [
   "soundfile==0.13.1",
   "tiktoken",
   "timm==1.0.25",
+  # Inkling chat rendering and output parsing (pinned as in pyproject.toml).
+  "tml-renderers==0.4.1",
   "torchao==0.9.0",
   "tqdm",
   "mistral_common>=1.11.0",
@@ -95,8 +97,8 @@ dependencies = [
   # regression from #1391; dev20261031081414 breaks PP->TP P/D).
   "tpu-sync-torch==0.0.1.dev20261112081648",
   "libtpu==0.0.50",
-  "torch==2.11.0",
-  "torchvision==0.26.0",
+  "torch==2.13.0",
+  "torchvision==0.28.0",
   "torchaudio==2.11.0",
   "jax==0.11.2",
   "jaxlib==0.11.2",
@@ -114,7 +116,7 @@ ray = ["ray[default]>=2.54.0"]
 
 # Kernels for --attention-backend flywheel; pulled into dev_tpu so the TPU
 # test image runs its unit and e2e tests.
-flywheel = ["flywheel-tpu==0.4.1"]
+flywheel = ["flywheel-tpu==0.5.0"]
 
 tracing = [
   "opentelemetry-api",
@@ -240,5 +242,5 @@ torchaudio = { index = "pytorch-cpu" }
 
 [[tool.uv.index]]
 name = "torch-tpu-registry"
-url = "https://us-python.pkg.dev/ml-oss-artifacts-transient/torch-tpu-virtual-registry/simple/"
+url = "https://us-python.pkg.dev/ml-oss-artifacts-published/torch-tpu-virtual-registry/simple/"
 explicit = true

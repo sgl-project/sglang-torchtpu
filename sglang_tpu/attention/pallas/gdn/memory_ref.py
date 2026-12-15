@@ -715,6 +715,128 @@ class ExternalStateOutBufferedRef(StateOutBufferedRef):
         pltpu.make_async_copy(wait_ref, wait_ref, sem).wait()
 
 
+def _pipeline_mode(
+    cfg: config.GDNConfig, buffer_count: int | None = None
+) -> pl.Buffered:
+    return pl.Buffered(
+        buffer_count=cfg.num_buffers if buffer_count is None else buffer_count,
+        use_lookahead=False,
+    )
+
+
+def _tile_spec(
+    cfg: config.GDNConfig,
+    block_shape: tuple[int, ...],
+    buffer_count: int | None = None,
+) -> pl.BlockSpec:
+    return pl.BlockSpec(
+        block_shape=block_shape,
+        memory_space=pltpu.VMEM,
+        index_map=lambda i: (i,),
+        pipeline_mode=_pipeline_mode(cfg, buffer_count),
+    )
+
+
+def create_input_alloc(
+    metadata_ref: MetadataRef,
+    ref: jax.Array,
+    block_shape: tuple[int, ...],
+    cfg: config.GDNConfig,
+) -> InBufferedRef:
+    """Token-row input tile: [seq_tile_size, chunk_size, 1, cols]."""
+    return InBufferedRef.input(
+        spec=_tile_spec(cfg, block_shape),
+        dtype_or_type=ref,
+        buffer_count=cfg.num_buffers,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+
+
+def create_output_alloc(
+    metadata_ref: MetadataRef,
+    ref: jax.Array,
+    block_shape: tuple[int, ...],
+    cfg: config.GDNConfig,
+) -> OutBufferedRef:
+    return OutBufferedRef.output(
+        spec=_tile_spec(cfg, block_shape),
+        dtype_or_type=ref,
+        buffer_count=cfg.num_buffers,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+
+
+def create_dense_state_allocs(
+    metadata_ref: MetadataRef,
+    state_ref: jax.Array,
+    state_shape: tuple[int, ...],
+    cfg: config.GDNConfig,
+) -> tuple[StateInBufferedRef, StateOutBufferedRef]:
+    """Dense per-slot state: one initial state per sequence in, one checkpoint
+    per window position out (1 without speculative decoding)."""
+    in_alloc = StateInBufferedRef.input(
+        spec=_tile_spec(cfg, (cfg.seq_tile_size, 1, *state_shape)),
+        dtype_or_type=state_ref,
+        buffer_count=cfg.num_buffers,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    out_alloc = StateOutBufferedRef.output(
+        spec=_tile_spec(
+            cfg,
+            (cfg.seq_tile_size, cfg.window_size, *state_shape),
+            cfg.state_out_buffers,
+        ),
+        dtype_or_type=state_ref,
+        buffer_count=cfg.state_out_buffers,
+        use_lookahead=False,
+        cfg=cfg,
+        metadata_ref=metadata_ref,
+    )
+    return in_alloc, out_alloc
+
+
+def _activation_shape(cfg: config.GDNConfig, cols: int) -> tuple[int, ...]:
+    return (cfg.seq_tile_size, cfg.chunk_size, 1, cols)
+
+
+def _qkv_out_allocs(
+    metadata_ref: MetadataRef,
+    qkv_ref: jax.Array,
+    out_ref: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[InBufferedRef, OutBufferedRef]:
+    qkv_alloc = create_input_alloc(
+        metadata_ref, qkv_ref, _activation_shape(cfg, cfg.dim_size), cfg
+    )
+    out_shape = (cfg.seq_tile_size, cfg.chunk_size, cfg.num_v_heads, cfg.v_head_dim)
+    out_alloc = create_output_alloc(metadata_ref, out_ref, out_shape, cfg)
+    return qkv_alloc, out_alloc
+
+
+def create_conv_allocs(
+    metadata_ref: MetadataRef,
+    qkv_ref: jax.Array,
+    out_ref: jax.Array,
+    conv_state_ref: jax.Array,
+    cfg: config.GDNConfig,
+) -> tuple[InBufferedRef, OutBufferedRef, StateInBufferedRef, StateOutBufferedRef]:
+    """(qkv, out, conv state in, conv state out) allocs over dense conv states."""
+    qkv_alloc, out_alloc = _qkv_out_allocs(metadata_ref, qkv_ref, out_ref, cfg)
+    conv_in_alloc, conv_out_alloc = create_dense_state_allocs(
+        metadata_ref,
+        conv_state_ref,
+        (cfg.prev_kernel_size, 1, cfg.dim_size),
+        cfg,
+    )
+    return qkv_alloc, out_alloc, conv_in_alloc, conv_out_alloc
+
+
 def create_allocs(
     metadata_ref: MetadataRef,
     qkv_ref: jax.Array,

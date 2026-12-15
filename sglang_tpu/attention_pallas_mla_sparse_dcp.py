@@ -19,10 +19,21 @@ _OPS: dict = {}
 
 
 def build_sparse_mla_dcp_op(
-    *, dcp_size: int, zero_rope: bool, gather_chunk_tokens: Optional[int] = None
+    *,
+    dcp_size: int,
+    zero_rope: bool,
+    gather_chunk_tokens: Optional[int] = None,
+    kpool: int = 1,
+    owned_width: int = 0,
 ):
     """Register `sparse_mla_attention_dcp` as a torch custom op, once per key."""
-    key = (dcp_size, zero_rope, gather_chunk_tokens)
+    key = (
+        dcp_size,
+        zero_rope,
+        gather_chunk_tokens,
+        kpool,
+        owned_width,
+    )
     if key in _OPS:
         return _OPS[key]
 
@@ -38,6 +49,10 @@ def build_sparse_mla_dcp_op(
         chunk_kwargs["gather_chunk_tokens"] = gather_chunk_tokens
     if zero_rope:
         op_name += "_zero_rope"
+    if kpool > 1:
+        op_name += f"_k{kpool}"
+    if owned_width:
+        op_name += f"_owned{owned_width}"
 
     def _wrapped(
         ql_nope: jax.Array,
@@ -74,6 +89,8 @@ def build_sparse_mla_dcp_op(
             k_scale=1.0 if k_scale is None else k_scale,
             dcp_size=dcp_size,
             zero_rope=zero_rope,
+            kpool=kpool,
+            owned_width=owned_width,
             **chunk_kwargs,
         )
 

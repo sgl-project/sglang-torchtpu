@@ -1,4 +1,4 @@
-"""Generate the per-layer communication diagrams for sglang_tpu/muse_megakernel/README.md.
+"""Generate the per-layer communication diagrams for sglang_tpu/megakernels/muse_megakernel/README.md.
 
 Run: python benchmark/tpu/muse_megakernel/gen_diagrams.py  (writes *.svg to assets/muse_megakernel/)
 """

@@ -70,18 +70,19 @@ def _configure_eager_mode() -> None:
     # steps, so per-step recompiles are cheap and overlap execution. DEFER_AND_FUSE
     # instead fuses a variable-size batch of pending ops into one graph per
     # materialization.
-    from torch_tpu._internal import execution_mode
+    import torch
+    import torch_tpu  # noqa: F401
 
     mode_name = envs.SGLANG_TPU_EAGER_MODE.get()
-    execution_mode.eager_mode = getattr(execution_mode.EagerMode, mode_name)
+    torch.tpu.eager_mode = getattr(torch.tpu.EagerMode, mode_name)
     logger.info("TorchTPU eager mode set to %s.", mode_name)
 
 
 def _register_tpu_compile_backend() -> None:
-    # Importing `torch_tpu._internal.compile` registers the "tpu" backend with
+    # Importing `torch_tpu` autoloads the TPU backend and registers "tpu" with
     # torch._dynamo so that `torch.compile(backend="tpu", ...)` works. Must run
     # before any code applies that decorator (e.g. on imports of layers/models).
-    import torch_tpu._internal.compile  # noqa: F401
+    import torch_tpu  # noqa: F401
 
 
 _tpu_sampler_backend_registered = False
@@ -236,9 +237,14 @@ def compute_single_host_tpu_env(world_size: int) -> dict:
 
 def _resolve_single_host_tpu_topology(world_size: int) -> str | None:
     """Resolve topology inside a worker, where importing TorchTPU is allowed."""
-    from torch_tpu._internal.utils import hardware
+    import torch
+    import torch_tpu  # noqa: F401
 
-    return hardware.get_tpu_topology(world_size)
+    try:
+        props = torch.tpu.get_device_properties()
+    except RuntimeError:
+        return None
+    return ",".join(map(str, props.topology(world_size)))
 
 
 def _set_torch_tpu_topology_env_single(world_size: int) -> None:
@@ -683,71 +689,6 @@ def _patch_torch_native_attn_backend() -> None:
     TorchNativeAttnBackend._run_sdpa_forward_decode = _run_sdpa_forward_decode
 
 
-_support_triton_patched = False
-
-
-_PALLAS_TPU_BACKENDS = (
-    "pallas_tpu_flash",
-    "dsv4",
-    "tpu_dsv4",
-    "pallas_tpu_rpa_v3",
-    "pallas_tpu_rpa_batched",
-    "pallas_tpu_mla",
-    "pallas_tpu_mla_sparse",
-    "flywheel",
-)
-
-
-def _patch_support_triton_for_tpu() -> None:
-    """Make `support_triton` return False for every `_PALLAS_TPU_BACKENDS` name.
-
-    SGLang gates Triton kernels behind `support_triton(attn_backend)`, which
-    is a hardcoded name allowlist: `backend not in ["torch_native",
-    "intel_amx"]`. The `torch_native` backend therefore dodges Triton (no
-    Triton driver exists for TPU), but the new Pallas backend names are not in
-    the list, so `mem_cache/common.py:write_cache_indices` and
-    `forward_batch_info.py` take the Triton path and crash with
-    `RuntimeError: 0 active drivers` on TPU.
-
-    Fix: treat the Pallas backend names exactly like "torch_native" w.r.t.
-    Triton availability (correct — TPU has no Triton driver regardless of
-    attention backend). Other backends are unaffected. `support_triton` is
-    imported by value in two modules, so rebind it there too. Keeps upstream
-    untouched.
-    """
-    global _support_triton_patched
-    if _support_triton_patched:
-        return
-    _support_triton_patched = True
-
-    import sglang.srt.utils.triton_utils as _triton_utils
-
-    orig = _triton_utils.support_triton
-
-    def support_triton(backend: str) -> bool:
-        if backend in _PALLAS_TPU_BACKENDS:
-            return False
-        return orig(backend)
-
-    _triton_utils.support_triton = support_triton
-
-    # Rebind the by-value imports (and the package re-export).
-    for modname in (
-        "sglang.srt.utils",
-        # write_cache_indices moved out of mem_cache.common into mem_cache.allocation.
-        "sglang.srt.mem_cache.allocation",
-        "sglang.srt.mem_cache.common",
-        "sglang.srt.model_executor.forward_batch_info",
-        "sglang.srt.layers.rotary_embedding.mrope",
-    ):
-        try:
-            mod = importlib.import_module(modname)
-        except (ImportError, ModuleNotFoundError):
-            continue
-        if getattr(mod, "support_triton", None) is orig:
-            mod.support_triton = support_triton
-
-
 def _patch_tpu_torch_pallas_register_positional() -> None:
     """Let the torch_tpu bindings accept torch's inductor calling convention."""
     try:
@@ -789,7 +730,8 @@ _future_map_direct_handoff_patched = False
 
 def _patch_future_map_direct_handoff() -> None:
     """Route FutureMap.stash/publish through the TPU direct handoff, so an
-    unchanged EAGLE3 top-k-1 decode batch skips the store/gather round trip.
+    unchanged EAGLE3 top-k-1 or chain decode batch skips the store/gather round
+    trip (the chain also defers its seq_lens store).
     The resolve side is already hooked via resolve_device_accept_seq_lens_tpu.
     stash also keeps the chain drafter's DSA top-k seeds out of FutureMap."""
     global _future_map_direct_handoff_patched
@@ -800,6 +742,7 @@ def _patch_future_map_direct_handoff() -> None:
     from sglang.srt.managers.overlap_utils import FutureMap
     from sglang_tpu.experimental import is_experimental_chain
     from sglang_tpu.overlap_utils_tpu import (
+        defers_publish_tpu,
         flush_direct_handoff_tpu,
         publish_tpu,
         stash_tpu,
@@ -807,10 +750,13 @@ def _patch_future_map_direct_handoff() -> None:
 
     orig_stash = FutureMap.stash
     orig_publish = FutureMap.publish
+    orig_store = FutureMap._store
     orig_stash_bonus_tokens = FutureMap.stash_bonus_tokens
     orig_resolve_mixed_spec_tails = FutureMap.resolve_mixed_spec_tails
     FutureMap.tpu_direct_handoff = None
     FutureMap.tpu_published_seq_lens = None
+    FutureMap.tpu_handed_off_draft = None
+    FutureMap.tpu_defer_seq_lens_store = False
 
     def stash(self, future_indices, payload):
         if is_experimental_chain(self.spec_algo):
@@ -821,8 +767,19 @@ def _patch_future_map_direct_handoff() -> None:
             orig_stash(self, future_indices, payload)
 
     def publish(self, future_indices, new_seq_lens, confidence=None):
-        orig_publish(self, future_indices, new_seq_lens, confidence)
-        publish_tpu(self, future_indices, new_seq_lens)
+        deferred = defers_publish_tpu(self, future_indices)
+        self.tpu_defer_seq_lens_store = deferred
+        try:
+            orig_publish(self, future_indices, new_seq_lens, confidence)
+        finally:
+            self.tpu_defer_seq_lens_store = False
+        publish_tpu(self, future_indices, new_seq_lens, stored=not deferred)
+
+    # A deferred publish stores its lengths at the stash or flush instead.
+    def _store(self, buf, indices, values):
+        if self.tpu_defer_seq_lens_store and buf is self.new_seq_lens_buf:
+            return
+        orig_store(self, buf, indices, values)
 
     # Every other buffer reader or writer must see the pending rows stored first.
     def stash_bonus_tokens(self, indices, bonus_tokens):
@@ -836,6 +793,7 @@ def _patch_future_map_direct_handoff() -> None:
 
     FutureMap.stash = stash
     FutureMap.publish = publish
+    FutureMap._store = _store
     FutureMap.stash_bonus_tokens = stash_bonus_tokens
     FutureMap.resolve_mixed_spec_tails = resolve_mixed_spec_tails
 
@@ -1117,7 +1075,6 @@ def apply_tpu_patches() -> None:
     _patch_set_device_tolerate_mismatch()
     _patch_compute_position_torch()
     _patch_torch_native_attn_backend()
-    _patch_support_triton_for_tpu()
     _register_aten_fallbacks()
     _patch_tpu_torch_pallas_register_positional()
     _patch_future_map_direct_handoff()

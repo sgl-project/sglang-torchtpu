@@ -23,8 +23,13 @@ Runtime patch, tracked debt:
   ``cu_seqlens`` on device (one program for every prompt length of a padded
   row count). AROUND ``packed_sequence.minimax_h3_padded_seq_len``,
   :func:`pad_to_kernel_rows` pads the packed sequence to a row count the
-  kernel tiles well (``tiling.padded_rows``). Otherwise sglang's blocks run
-  unchanged, and the hooks pass every call through. Packed models refuse
+  kernel tiles well (``tiling.padded_rows``). AROUND
+  ``MiniMaxH3DiTModel._validate_ulysses_heads``, :func:`allow_padded_heads`
+  lets the DiT build at TP 1 with heads its Ulysses degree does not split
+  when the kernel can pad them (``pack.padded_heads``: H3's 56 at Ulysses
+  16 run as 64). When the kernel cannot run, sglang's blocks run unchanged
+  and the hooks pass every call through, but with such heads startup fails
+  (sglang's blocks need whole heads a rank). Packed models refuse
   weight updates and LoRA (BEFORE ``validate_weight_update_source``,
   ``validate_lora_layers`` and ``LoRAPipeline._reject_lora_on_packed_weights``),
   Cache-DiT where it mounts (BEFORE ``DenoisingStage._maybe_enable_cache_dit``)
@@ -32,13 +37,16 @@ Runtime patch, tracked debt:
   and ``_run_image_loop``, :func:`run_request`).
 - Options (``sglang_tpu/envs.py``, each off by default but ``_SHARD_ADALN``):
   ``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``: rows a device the packed sequence
-  pads to. ``_STATIC_STRUCTURE``: the host live length picks a static loop
+  pads to, the fewest listed a request fits. ``_STATIC_STRUCTURE``: the host live length picks a static loop
   structure (``op.static_structure``, one program per padded row count and
-  structure) at ``op.STRUCTURED_SHAPES``, the generic walk elsewhere. Those
+  structure) where ``op.structured_tiling`` has one, the generic walk elsewhere. Those
   structured calls take the kernel levers that keep the bits
-  (:data:`DEFAULT_LEVERS`) at ``op.LEVER_SHAPES``' row counts, and the flagged
+  (:data:`DEFAULT_LEVERS`) where ``op.lever_applies``, and the flagged
   ones (``_WIDE_KV`` or ``_WIDE_KV_ONLINE``, ``_SUM_VOUCH``) and tiling bounds
-  (``_TILING``) there too. ``_VOUCH``: the op is the vouched variant
+  (``_TILING``) there too. ``_IMAGE_SPAN_Q_TILES``: on the image pipeline only,
+  the generic walk takes query tiles of several devices' rows
+  (``tiling.Tiling.span_q_tiles``), which changes rounding. ``_VOUCH``: the op
+  is the vouched variant
   (``op.local_vouched_stack``): each step after a request's first also tries
   at a fixed max the heads the request's previous step vouched for and
   checks its own peaks (with ``_SUM_VOUCH``: its softmax row sums) on device,
@@ -90,6 +98,8 @@ _OPS: dict = {}
 _SHARD_VOTE = (
     "asks for sharded AdaLN projections (SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN)"
 )
+# kernel.head_words packs a layer's fixed-max head flags in two 32-bit words.
+MAX_HEADS = 64
 # Margin on a request's previous step's q/k bound for the heads a vouched
 # step tries at a fixed max (SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH). Any value
 # >= 0 keeps every step exact; a lower one only adds recomputed steps.
@@ -99,8 +109,8 @@ VOUCH_MARGIN = 1.1
 _HOST_HEADROOM = 0.8
 # The packed builders' padding once a DiT is packed (pad_to_kernel_rows).
 _kernel_padding = None
-# The kernel levers (op.LEVER_SHAPES' names) the static-structure calls always
-# take, each at the shapes op.LEVER_SHAPES lists: they keep the bits. The key
+# The kernel levers (of op.LEVERS) the static-structure calls always take,
+# each where op.lever_applies: they keep the bits. The key
 # grouping (wide_kv or wide_kv_online) goes with the tiling, and sum_vouch
 # changes rounding, so those three are flags.
 DEFAULT_LEVERS = frozenset(
@@ -139,7 +149,11 @@ class Options:
       vouch_margin: The vouched heads' margin, or None: the proven layers
         only.
       shard_adaln: Each rank keeps a share of the AdaLN projections.
-      rows: Rows a device to pad to, or None: ``tiling.padded_rows``.
+      rows: Rows a device to pad to, fewest first (:func:`parse_rows`): a
+        request takes the fewest it fits; empty, or a request none holds:
+        ``tiling.padded_rows``.
+      span_q_tiles: The image pipeline's generic walk takes query tiles of
+        several devices' rows; never set on a video server.
       trace: The kernel's xprof trace regions (profiling only).
     """
 
@@ -148,16 +162,66 @@ class Options:
     tiling_overrides: tuple = ()
     vouch_margin: float | None = None
     shard_adaln: bool = False
-    rows: int | None = None
+    rows: tuple = ()
+    span_q_tiles: bool = False
     trace: int = 0
+
+
+# The kernel tiles whole multiples of 128 rows a device.
+_MIN_ROWS = 128
+
+
+def parse_rows(values) -> tuple:
+    """``SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS``' row counts (strings or ints),
+    sorted, each once.
+
+    Raises:
+      ValueError: On a count that is not a whole number, or is below
+        ``_MIN_ROWS``: no request pads to it. A thousands separator splits a
+        count into such pieces ("4,864" reads as 4 and 864).
+    """
+    expected = (
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS takes row counts separated by commas,"
+        f" each at least {_MIN_ROWS} and without a thousands separator (4864, not"
+        f" 4,864); got {values}"
+    )
+    try:
+        rows = tuple(sorted({int(value) for value in values or ()}))
+    except ValueError as error:
+        raise ValueError(expected) from error
+    if rows and rows[0] < _MIN_ROWS:
+        raise ValueError(expected)
+    return rows
+
+
+def _image_span_q_tiles() -> bool:
+    """``SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES``, on the image
+    pipeline only: video servers keep one device's rows a query tile."""
+    if not envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES.get():
+        return False
+    from sglang.multimodal_gen.configs.pipeline_configs.minimax_h3_image import (
+        MiniMaxH3ImagePipelineConfig,
+    )
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    if isinstance(
+        get_global_server_args().pipeline_config, MiniMaxH3ImagePipelineConfig
+    ):
+        return True
+    logger.warning(
+        "SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES applies to the "
+        "MiniMax-H3 image pipeline only; ignored on this server"
+    )
+    return False
 
 
 def read_options() -> Options:
     """This rank's megakernel options.
 
     Raises:
-      ValueError: On tiling bounds that do not parse or a lever set no call
-        takes (``op.parse_tiling``, ``op.check_levers``).
+      ValueError: On row counts or tiling bounds that do not parse or a lever
+        set no call takes (``parse_rows``, ``op.parse_tiling``,
+        ``op.check_levers``).
     """
     structured = envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_STATIC_STRUCTURE.get()
     margin = VOUCH_MARGIN if envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH.get() else None
@@ -178,7 +242,8 @@ def read_options() -> Options:
         tiling_overrides=overrides,
         vouch_margin=margin,
         shard_adaln=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_SHARD_ADALN.get(),
-        rows=envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get(),
+        rows=parse_rows(envs.SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS.get()),
+        span_q_tiles=_image_span_q_tiles(),
         # Profiling only: the kernel's xprof trace regions (kernel.stack trace).
         trace=max(0, envs.SGLANG_TPU_MK_TRACE_REGIONS.get()),
     )
@@ -290,17 +355,23 @@ def unsupported_reason(model, options: Options) -> str | None:
                 )
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
-    config = pack.config_from_arch(model.arch, len(model.blocks))
+    config = pack.config_from_arch(model.arch, len(model.blocks), ulysses)
+    if config.heads > MAX_HEADS:
+        return (
+            f"{model.arch.num_attention_heads} heads pad to {config.heads} at "
+            f"Ulysses {ulysses}, over the kernel's {MAX_HEADS}"
+        )
     try:
-        # The heads split over the ranks and the widths tile (any 128 rows).
+        # The (padded) heads split over the ranks and the widths tile (any
+        # 128 rows).
         stack_op.STACK_TILING.fit(config, 128, ulysses)
     except ValueError as error:
         return str(error)
-    if options.rows is not None:
+    for rows in options.rows:
         try:
-            stack_op.STACK_TILING.fit(config, options.rows, ulysses)
+            stack_op.STACK_TILING.fit(config, rows, ulysses)
         except ValueError as error:
-            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={options.rows}: {error}"
+            return f"SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS={rows}: {error}"
     return None
 
 
@@ -448,27 +519,41 @@ _UNFIT_ROWS: set = set()
 
 
 def padded_seq_len(
-    used: int, *, devices: int, config, rows: int | None, structured: bool = False
+    used: int,
+    *,
+    devices: int,
+    config,
+    rows: tuple = (),
+    structured: bool = False,
+    overrides: tuple = (),
 ) -> int:
-    """Packed rows for ``used`` live rows: ``devices`` times ``rows`` when
-    the request fits them, else the kernel's ``padded_rows`` (rows a device
-    grow by 128 until its tiles are large enough). ``structured`` (the
-    static-structure option): ``op.STRUCTURED_ROWS`` replaces some of
-    ``padded_rows``' row counts."""
+    """Packed rows for ``used`` live rows: ``devices`` times the fewest of
+    ``rows`` (rows a device) the request fits, else the kernel's
+    ``padded_rows`` (rows a device grow by 128 until its tiles are large
+    enough). ``structured`` (the static-structure option, with its tiling
+    ``overrides``): also ``padded_rows`` where the listed count would leave a
+    structured call a query tile of padding (``op.leaves_query_tile``), and
+    ``op.STRUCTURED_ROWS`` replaces some of its row counts."""
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
-    if rows is not None:
-        if used <= rows * devices:
-            return rows * devices
-        if rows not in _UNFIT_ROWS:
+    if rows:
+        fits = [count for count in rows if used <= count * devices]
+        sparse = (
+            bool(fits)
+            and structured
+            and stack_op.leaves_query_tile(used, devices, min(fits), config, overrides)
+        )
+        if fits and not sparse:
+            return min(fits) * devices
+        if not fits and rows not in _UNFIT_ROWS:
             _UNFIT_ROWS.add(rows)
             logger.warning(
                 "MiniMax H3 megakernel: a request of %d rows does not fit "
-                "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=%d a device; such requests pad "
+                "SGLANG_TPU_OPT_H3_MEGAKERNEL_ROWS=%s a device; such requests pad "
                 "by the kernel's rule instead",
                 used,
-                rows,
+                ",".join(map(str, rows)),
                 main_process_only=True,
             )
     padded = tl.padded_rows(used, devices, stack_op.ROWS_TILING, config)
@@ -488,6 +573,7 @@ def _use_kernel_padding(devices: int, config, options: Options) -> None:
         config=config,
         rows=options.rows,
         structured=options.structured,
+        overrides=options.tiling_overrides,
     )
 
 
@@ -674,15 +760,20 @@ class _Vouching:
     """One request's vouched heads, on device, from the start to the end of
     its denoise loop: ``heads`` ([L, heads] int32), the heads its next step
     tries at a fixed max (its last step's vouched heads; zeros before its
-    first step), and ``tally`` ([2] int32), its recomputed steps and the
-    heads its steps ran at a fixed max beyond the proven layers."""
+    first step), ``tally`` ([2] int32), its recomputed steps and the heads
+    its steps ran at a fixed max beyond the proven layers (the op's count, the
+    zero ones of ``pack.padded_heads`` too), and ``start``, the stack's calls
+    before its first step."""
 
-    __slots__ = ("request_id", "heads", "tally")
+    __slots__ = ("request_id", "heads", "tally", "start")
 
-    def __init__(self, request_id, heads: torch.Tensor, tally: torch.Tensor):
+    def __init__(
+        self, request_id, heads: torch.Tensor, tally: torch.Tensor, start: int
+    ):
         self.request_id = request_id
         self.heads = heads
         self.tally = tally
+        self.start = start
 
 
 class H3MegakernelStack(nn.Module):
@@ -711,6 +802,7 @@ class H3MegakernelStack(nn.Module):
         devices: int,
         options: Options,
         adaln_shard: AdalnShard | None = None,
+        real_heads: int | None = None,
     ) -> None:
         super().__init__()
         self.adaln = nn.ModuleList(adaln_projs)
@@ -719,6 +811,8 @@ class H3MegakernelStack(nn.Module):
             self.register_buffer(name, weights[name], persistent=False)
         self.head_dim = config.head_dim
         self.heads = config.heads
+        # The model's own heads (pack.padded_heads may add zero ones).
+        self.real_heads = real_heads or config.heads
         self.layers = config.layers
         # Plain attributes, not submodules: the op is a torch custom op and
         # the model owns this module.
@@ -741,6 +835,7 @@ class H3MegakernelStack(nn.Module):
             request_id,
             torch.zeros((self.layers, self.heads), dtype=torch.int32, device=device),
             torch.zeros(2, dtype=torch.int32, device=device),
+            self.calls,
         )
 
     def begin_request(self, request_id) -> None:
@@ -751,18 +846,27 @@ class H3MegakernelStack(nn.Module):
             self._vouching = self._fresh_vouching(request_id)
 
     def end_request(self) -> tuple[int, int] | None:
-        """The request's (recomputed steps, heads its steps ran at a fixed
-        max beyond the proven layers), read from device once, or None
-        without vouching; its vouched heads are dropped."""
+        """The request's (recomputed steps, the model's heads its steps ran at
+        a fixed max beyond the proven layers), read from device once, or None
+        without vouching; its vouched heads are dropped.
+
+        The op's count has the zero heads of ``pack.padded_heads`` too. Their
+        q/k peaks are zero, so every step vouches them: each step after the
+        first that kept its try ran as many of them as the last one vouched."""
         vouching, self._vouching = self._vouching, None
         if vouching is None:
             return None
         try:
-            redone, ran = vouching.tally.tolist()
+            counts = vouching.tally
+            if self.real_heads != self.heads:
+                zero = vouching.heads[:, self.real_heads :].count_nonzero()
+                counts = torch.cat((counts, zero.to(counts.dtype).view(1)))
+            redone, ran, *zero = counts.tolist()
         except Exception:  # noqa: BLE001 - a failed loop's own error wins
             logger.warning("MiniMax H3 megakernel: no tally of the vouched heads")
             return None
-        return int(redone), int(ran)
+        kept = max(self.calls - vouching.start - 1 - redone, 0)
+        return int(redone), int(ran) - sum(zero) * kept
 
     def _vouching_for_call(self) -> _Vouching:
         """The running request's vouching, or a fresh one (kept nowhere) for
@@ -975,6 +1079,7 @@ def _op_for(config, devices: int, options: Options):
         options.vouch_margin,
         options.levers,
         options.tiling_overrides,
+        options.span_q_tiles,
         options.trace,
     )
     if key not in _OPS:
@@ -987,6 +1092,7 @@ def _op_for(config, devices: int, options: Options):
             vouch_margin=options.vouch_margin,
             levers=options.levers,
             tiling_overrides=options.tiling_overrides,
+            span_q_tiles=options.span_q_tiles,
             trace=options.trace,
         )
     return _OPS[key]
@@ -1008,11 +1114,20 @@ def enable(model) -> bool:
     devices, config, stack_op = None, None, None
     if reason is None:
         devices = _world_size()
-        config = pack.config_from_arch(model.arch, len(model.blocks))
+        config = pack.config_from_arch(model.arch, len(model.blocks), devices)
         # Register the op first: packing frees the blocks' projections.
         stack_op, error = _try("registering the op", _op_for, config, devices, options)
         reason = _ranks_agree(error)
     if reason is not None:
+        unsplit = _unsplit_heads(model)
+        if unsplit is not None:
+            # allow_padded_heads let the DiT build without Ulysses splitting its
+            # heads; its torch blocks cannot run.
+            raise RuntimeError(
+                f"MiniMax H3 megakernel off ({reason}), but {unsplit[0]} heads do "
+                f"not split over Ulysses degree {unsplit[1]}: only the megakernel "
+                "(which pads the heads) runs that layout"
+            )
         logger.warning("MiniMax H3 megakernel off (%s); blocks run in torch.", reason)
         model.__dict__[_STATE] = None
         return False
@@ -1034,6 +1149,7 @@ def enable(model) -> bool:
         devices=devices,
         options=options,
         adaln_shard=adaln_shard,
+        real_heads=model.arch.num_attention_heads,
     )
     model.blocks = nn.ModuleList([stack])
     model.__dict__[_STATE] = stack
@@ -1079,21 +1195,50 @@ def _log_enabled(stack: H3MegakernelStack, devices: int, options: Options) -> No
         config.layers,
         devices,
         stack.packed_bytes() / 2**30,
-        options.rows if options.rows is not None else "by padded_rows",
+        ", ".join(map(str, options.rows)) or "by padded_rows",
         proof.summary(),
         vouched,
     )
+    heads = stack.real_heads
+    if heads != config.heads:
+        logger.info(
+            "MiniMax H3 megakernel: %d heads do not split %d ways; the kernel "
+            "runs %d (%d a device), the %d added heads with zero q, k, v and "
+            "output-projection weights (exactly zero; %.2f GiB of the packed "
+            "weights)",
+            heads,
+            devices,
+            config.heads,
+            config.heads // devices,
+            config.heads - heads,
+            (config.heads - heads)
+            * config.head_dim
+            * 4
+            * config.hidden
+            * config.layers
+            * 2
+            / 2**30,
+        )
+    if options.span_q_tiles:
+        logger.info(
+            "MiniMax H3 megakernel: image query tiles may span several devices' "
+            "rows (SGLANG_TPU_OPT_H3_MEGAKERNEL_IMAGE_SPAN_Q_TILES; changes rounding)"
+        )
     if options.structured:
-        _log_structured(devices, options)
+        _log_structured(devices, config, options)
 
 
-def _log_structured(devices: int, options: Options) -> None:
+def _log_structured(devices: int, config, options: Options) -> None:
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op as stack_op
 
-    shapes = sorted(
-        rows for count, rows in stack_op.STRUCTURED_SHAPES if count == devices
-    )
-    notes = [f"at {', '.join(map(str, shapes)) or 'no'} rows a device"]
+    tilings = {
+        rows: stack_op.structured_tiling(
+            devices, rows, overrides=options.tiling_overrides, config=config
+        )
+        for rows in stack_op.structured_rows(devices)
+    }
+    tilings = {rows: tiling for rows, tiling in tilings.items() if tiling is not None}
+    notes = [f"at {', '.join(map(str, tilings)) or 'no'} rows a device"]
     notes += [
         f"{new} rows a device where padded_rows gives {old}"
         for (count, old), new in stack_op.STRUCTURED_ROWS.items()
@@ -1109,16 +1254,34 @@ def _log_structured(devices: int, options: Options) -> None:
             )
         )
     for lever in sorted(options.levers):
-        at = sorted(
-            rows for count, rows in stack_op.LEVER_SHAPES[lever] if count == devices
-        )
+        at = [
+            rows
+            for rows, tiling in tilings.items()
+            if stack_op.lever_applies(
+                lever, devices, rows, tiling.fit(config, rows, devices)
+            )
+        ]
         notes.append(
             f"kernel lever {lever} at {', '.join(map(str, at)) or 'no'} rows a device"
         )
     if options.tiling_overrides:
+        ignored = [
+            rows
+            for rows, tiling in tilings.items()
+            if any(
+                getattr(tiling, name) != value
+                for name, value in options.tiling_overrides
+            )
+        ]
         notes.append(
             "tiling bounds "
             + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
+            + (
+                f" (ignored at {', '.join(map(str, ignored))} rows a device: other "
+                "query tiles or over VMEM)"
+                if ignored
+                else ""
+            )
         )
     logger.info(
         "MiniMax H3 megakernel: static loop structure from each call's host "
@@ -1189,7 +1352,46 @@ def _refuse_when_packed(what: str):
 
 
 # The hooks; sglang_tpu.multimodal_gen.hooks registers them. Each forwards
-# whatever its target takes, so a refused kernel leaves every call as it was.
+# whatever its target takes, so a refused kernel leaves every call as it was,
+# or fails startup where allow_padded_heads let through heads only it splits.
+
+
+def _heads_need_kernel(heads: int, ulysses: int) -> bool:
+    """Whether Ulysses ``ulysses`` cannot split ``heads`` but the kernel can
+    run them padded (``pack.padded_heads``, at most ``MAX_HEADS``)."""
+    return (
+        ulysses > 1
+        and heads % ulysses != 0
+        and pack.padded_heads(heads, ulysses) <= MAX_HEADS
+    )
+
+
+def _unsplit_heads(model) -> tuple[int, int] | None:
+    """``(heads, Ulysses degree)`` when :func:`allow_padded_heads` let
+    ``model`` past the DiT's head check (TP 1, heads the Ulysses degree does
+    not split, :func:`_heads_need_kernel`), else None."""
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        get_tp_world_size,
+        get_ulysses_ctx,
+    )
+
+    heads, ulysses = model.arch.num_attention_heads, get_ulysses_ctx()[0]
+    if get_tp_world_size() == 1 and _heads_need_kernel(heads, ulysses):
+        return heads, ulysses
+    return None
+
+
+def allow_padded_heads(validate, *args, **kwargs) -> None:
+    """AROUND ``MiniMaxH3DiTModel._validate_ulysses_heads``: at TP 1, heads
+    Ulysses cannot split pass when the megakernel can pad them (H3's 56 at
+    Ulysses 16: 64, four a rank). :func:`enable` then raises unless the
+    kernel replaces the blocks: their torch attention needs whole heads a
+    rank."""
+    if kwargs.get("tp_size") == 1 and _heads_need_kernel(
+        kwargs["num_heads"], kwargs["ulysses_size"]
+    ):
+        return None
+    return validate(*args, **kwargs)
 
 
 def pack_after_load(result, model, *args, **kwargs) -> None:

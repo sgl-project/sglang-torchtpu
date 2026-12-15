@@ -57,6 +57,10 @@ from sglang_tpu.disaggregation.raiden.serde import (
     read_aux_blob,
     write_aux_blob,
 )
+from sglang_tpu.disaggregation.raiden.state_sharding import (
+    normalize_conv_shard_groups,
+    resolve_conv_shard_groups,
+)
 from sglang_tpu.envs import envs
 
 logger = logging.getLogger(__name__)
@@ -104,6 +108,7 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
     per_head = []
     full_kinds = list(getattr(groups, "full_kinds", ()))
     full_shards = list(getattr(groups, "full_shards", ()))
+    full_stripes = list(getattr(groups, "full_stripes", ()))
     full_ring = list(getattr(groups, "full_ring", ()))
     for kind, tensors, layer_ids, num_draft, num_hidden, kinds in (
         (
@@ -139,12 +144,17 @@ def pool_manifest(groups: Any, attn_tp_size: int = 1) -> list[dict]:
                 # This rank holds its 1/shards of every page (a split latent or
                 # index-key cache); tpu-sync does not read it.
                 pools[-1]["shards"] = int(full_shards[index])
+            if kind == "fa" and full_stripes and full_stripes[index] > 1:
+                # This rank holds whole pages striped by DCP rank; tpu-sync does
+                # not read it.
+                pools[-1]["stripes"] = int(full_stripes[index])
             if kind == "fa" and full_ring and full_ring[index]:
                 # Blocks are ring pages by request slot, not page ids.
                 pools[-1]["ring_pages"] = int(full_ring[index])
-    if not groups.full:
+    if not groups.full and not getattr(groups, "state", ()):
         raise ValueError(
-            "Raiden pipeline transfer needs full-attention KV in every stage"
+            "Raiden pipeline transfer needs full-attention KV or "
+            "linear-attention state in every stage"
         )
     if len({_kv_rank(tensor) for tensor in per_head}) > 1:
         raise ValueError("Raiden pipeline KV layers must share one page layout")
@@ -181,13 +191,22 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
             )
         row = [int(n) for n in tensor.shape[1:]]
         dim = row[shard.axis]
-        if shard.groups is not None and sum(shard.groups) != dim * attn_tp_size:
-            raise ValueError(
-                f"Raiden pipeline transfer: {shard.kind} state of layer "
-                f"{shard.layer_id} holds {dim} of the {sum(shard.groups)} units "
-                f"of its sub-blocks {shard.groups} on each of {attn_tp_size} "
-                "attention-TP ranks, so they do not shard evenly"
-            )
+        if shard.groups is not None:
+            try:
+                _, logical_full_dim = resolve_conv_shard_groups(
+                    shard.groups, attn_tp_size, expected_local_dim=dim
+                )
+            except ValueError as exc:
+                raise ValueError(
+                    f"Raiden pipeline transfer: {shard.kind} state of layer "
+                    f"{shard.layer_id} holds {dim} units for sub-blocks "
+                    f"{shard.groups} on each of {attn_tp_size} attention-TP "
+                    "ranks, so they do not shard evenly"
+                ) from exc
+            norm_groups = normalize_conv_shard_groups(shard.groups)
+        else:
+            logical_full_dim = dim * attn_tp_size
+            norm_groups = None
         # A layer's second conv tensor is conv1, and so on.
         nth = seen[shard.kind, shard.layer_id] = (
             seen.get((shard.kind, shard.layer_id), -1) + 1
@@ -201,10 +220,10 @@ def state_pools(groups: Any, attn_tp_size: int, *, first_index: int = 0) -> list
         )
         pool["shard"] = dict(
             dim=dim,
-            full_dim=dim * attn_tp_size,
+            full_dim=logical_full_dim,
             unit_bytes=math.prod(row[shard.axis + 1 :]) * tensor.element_size(),
             outer=math.prod(row[: shard.axis]),
-            groups=None if shard.groups is None else list(shard.groups),
+            groups=norm_groups,
         )
         pools.append(pool)
     return pools
@@ -520,6 +539,8 @@ class RaidenPoolTransfer:
     # rank 0 of the stage (_stage_sends_pages) sends them; each rank sends its
     # heads' share of a state row.
     stage_tp: int = 1
+    full_rank: int | None = None
+    full_workers: int = 0
     draft_kv_heads: int | None = None
     draft_swa_kv_heads: int | None = None
 
@@ -547,6 +568,14 @@ class RaidenPoolTransfer:
         self.pools, self.tensors, ring_pools, ring_tensors = pool_ring_engine.split(
             all_pools, all_tensors
         )
+        if not self.pools and family is None:
+            raise ValueError(
+                "Raiden pipeline transfer requires at least one KV or state pool"
+            )
+        if not self.producer and not self.pools:
+            raise ValueError(
+                "Raiden pipeline decode requires at least one full-attention pool"
+            )
         if ring_pools:
             pool_ring_engine.check_support(self, ring_pools, family)
         if family is not None:
@@ -584,7 +613,7 @@ class RaidenPoolTransfer:
             job_name="sglang",
             job_replica_id=self.controller,
             data_name="prefill" if self.producer else "decode",
-            data_replica_idx=self.rank,
+            data_replica_idx=self.rank if self.full_rank is None else self.full_rank,
         )
         self.unit = SimpleNamespace(**self.unit_fields)
         # A tensor-parallel decode receives one transfer into every rank's
@@ -609,18 +638,30 @@ class RaidenPoolTransfer:
             # A ring half is admitted with its transfer's twin (_admit), and
             # stages one ring page.
             reserved += side_slots * slot_host_bytes(ring_tensors, 1)
-        staging = self._plan_staging(reserved_bytes=reserved)
+        if self.pools:
+            staging = self._plan_staging(reserved_bytes=reserved)
+        else:
+            # A pipeline stage with zero full-attention layers (only linear-
+            # attention state) runs no full-attention engine and registers no
+            # unit on the full-attention store; the stages with full-attention
+            # layers cover dense transfer_rank 0..full_workers-1 instead.
+            staging = StagingPlan(slots=max(1, side_slots), mode="none")
         # A twin's blocks are admitted with its full-attention transfer.
         self.admission = StagingAdmission(
             staging.slots * self.max_blocks,
             side_slots * side_blocks if family is not None else None,
         )
-        self.engine = self._start_engine(
-            tensors=self.tensors,
-            max_blocks=self.max_blocks,
-            slots=staging.slots,
-            dispatch=dispatch,
-        )
+        if self.pools:
+            self.engine = self._start_engine(
+                tensors=self.tensors,
+                max_blocks=self.max_blocks,
+                slots=staging.slots,
+                dispatch=dispatch,
+                worker_rank=self.full_rank,
+                parallelism=self.full_workers,
+            )
+        else:
+            self.engine = None
         if ring_pools:
             self.ring = pool_ring_engine.build(
                 self,
@@ -629,15 +670,20 @@ class RaidenPoolTransfer:
                 addresses=ring_addresses,
                 slots=side_slots,
             )
-        fingerprint = self._register_pools(
-            engine=self.engine,
-            client=self.client,
-            unit=self.unit,
-            pools=self.pools,
-            tensors=self.tensors,
-            staging_options=staging.options,
-            fingerprint_of=(all_pools, all_tensors),
-        )
+        if self.engine is not None:
+            fingerprint = self._register_pools(
+                engine=self.engine,
+                client=self.client,
+                unit=self.unit,
+                pools=self.pools,
+                tensors=self.tensors,
+                staging_options=staging.options,
+                fingerprint_of=(all_pools, all_tensors),
+                transfer_rank=self.full_rank,
+                transfer_parallelism=self.full_workers,
+            )
+        else:
+            fingerprint = ""
         if self.ring is not None:
             pool_ring_engine.register_unit(self, fingerprint)
         if family is not None:
@@ -825,8 +871,9 @@ class RaidenPoolTransfer:
                 with pool_side_engine.private_native_servers():
                     self.ring_store = store(pool_ring_engine.STORE_NAME)
                 addresses += store_addresses(self.ring_store)
-        if manager.pp_size > 1:
-            addresses = get_parallel().pp_group.broadcast_object(addresses, src=0)
+        pp_group = get_parallel().pp_group if manager.pp_size > 1 else None
+        if pp_group is not None:
+            addresses = pp_group.broadcast_object(addresses, src=0)
         if manager.attn_tp_size > 1:
             addresses = get_parallel().attn_tp_group.broadcast_object(addresses, src=0)
         # Rank 0 decides from its own layers; every worker must agree with it.
@@ -848,6 +895,23 @@ class RaidenPoolTransfer:
                 f"{'none' if ring else 'one'}; set SGLANG_TPU_DSA_KPOOL_RAW_RING "
                 "alike on every rank"
             )
+        if pp_group is not None:
+            stage_has_full = pp_group.all_gather_object(bool(self.pools))
+        else:
+            stage_has_full = [bool(self.pools)]
+        full_stages = [r for r, has in enumerate(stage_has_full) if has]
+        if not full_stages:
+            raise ValueError(
+                "Raiden pipeline transfer requires at least one stage with "
+                "full-attention pools"
+            )
+        self.full_workers = len(full_stages) * manager.attn_tp_size
+        self.full_rank = (
+            full_stages.index(manager.pp_rank) * manager.attn_tp_size
+            + manager.attn_tp_rank
+            if self.pools
+            else None
+        )
         return (
             addresses[0],
             addresses[1],
@@ -883,7 +947,7 @@ class RaidenPoolTransfer:
 
     def _plan_full_mirrors(self, *, slots: int, parameters) -> StagingPlan:
         """Bound legacy full host mirrors by this rank's share of the host budget."""
-        from torch_tpu._internal.compile import tpu_torch_compile
+        import torch
 
         manager = self.manager
         if os.environ.get("RAIDEN_SHM_KEY"):
@@ -898,7 +962,7 @@ class RaidenPoolTransfer:
         initial_slot_bytes = legacy_slot_host_bytes(
             self.tensors,
             self.max_blocks,
-            tpu_torch_compile.get_device_layout_if_materialized,
+            torch.tpu.get_device_layout_if_materialized,
         )
         local_ranks = ranks_per_node(
             manager.attn_tp_size,
@@ -935,21 +999,25 @@ class RaidenPoolTransfer:
         slots: int,
         dispatch: str,
         port_offset: int = 0,
+        worker_rank: int | None = None,
+        parallelism: int | None = None,
     ):
         from tpu_sync.api.torch.kv_cache_manager import KVCacheManager
 
         manager = self.manager
+        rank = self.rank if worker_rank is None else worker_rank
+        streams = self.workers if parallelism is None else parallelism
         return KVCacheManager(
             kv_caches=tensors,
-            node_id=manager._local_rank,
+            node_id=rank,
             local_control_port=manager._control_port + port_offset,
             max_blocks=max_blocks,
             num_slots=slots,
             timeout_s=manager._timeout_s,
             listener_port=0,
-            parallelism=self.workers,
+            parallelism=streams,
             raiden_controller_address=dispatch,
-            worker_id=f"worker_{self.rank}",
+            worker_id=f"worker_{rank}",
         )
 
     def _register_pools(
@@ -962,17 +1030,19 @@ class RaidenPoolTransfer:
         tensors,
         staging_options: dict,
         fingerprint_of: tuple[list[dict], list[Any]] | None = None,
+        transfer_rank: int | None = None,
+        transfer_parallelism: int | None = None,
     ) -> str:
         """Register the named layer pools natively and this worker's unit with
         the controller; returns the layout fingerprint peers must match, over
         the pools and tensors ``fingerprint_of`` when they are not the
         engine's own."""
-        from torch_tpu._internal.compile import tpu_torch_compile
+        import torch
 
         engine.register_pools(pools, **staging_options)
         fingerprint = layout_fingerprint(
             *(fingerprint_of or (pools, tensors)),
-            tpu_torch_compile.get_device_layout_if_materialized,
+            torch.tpu.get_device_layout_if_materialized,
             ships_pd_hidden=_ships_pd_hidden(),
         )
         self._register_unit(
@@ -981,10 +1051,22 @@ class RaidenPoolTransfer:
             unit=unit,
             pools=pools,
             fingerprint=fingerprint,
+            transfer_rank=transfer_rank,
+            transfer_parallelism=transfer_parallelism,
         )
         return fingerprint
 
-    def _register_unit(self, *, engine, client, unit, pools, fingerprint: str) -> None:
+    def _register_unit(
+        self,
+        *,
+        engine,
+        client,
+        unit,
+        pools,
+        fingerprint: str,
+        transfer_rank: int | None = None,
+        transfer_parallelism: int | None = None,
+    ) -> None:
         """Register the work unit of ``engine``, which wraps ``pools``."""
         client.register_work_unit(
             unit=unit,
@@ -993,8 +1075,10 @@ class RaidenPoolTransfer:
             pool_manifest=pools,
             layout_fingerprint=fingerprint,
             page_tokens=self.manager.kv_args.page_size,
-            transfer_parallelism=self.workers,
-            transfer_rank=self.rank,
+            transfer_parallelism=(
+                self.workers if transfer_parallelism is None else transfer_parallelism
+            ),
+            transfer_rank=self.rank if transfer_rank is None else transfer_rank,
         )
 
     def _log_ready(self, *, staging: StagingPlan, fingerprint: str) -> None:
@@ -1083,21 +1167,30 @@ class RaidenPoolTransfer:
         """Maximum pages per transfer part so one transfer stays within
         tpu-sync's 2**20 copy-plan limit (pages x pools x consumer ranks).
         Returns 0 if consumer metadata has not arrived yet."""
-        if self.max_transfer_pages > 0:
-            return self.max_transfer_pages
         replies = self.replies.get(room)
-        if not replies:
-            return 0
-        dst_attn_tp = max(
-            (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
-            default=1,
+        max_stripe = (
+            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
+            if replies
+            else 1
         )
-        pool_count = max(
-            (int(meta.get("pool_count") or 0) for meta in replies.values()),
-            default=0,
-        ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
-        copies_per_page = max(1, pool_count * dst_attn_tp)
-        return max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        if self.max_transfer_pages > 0:
+            cap = self.max_transfer_pages
+        else:
+            if not replies:
+                return 0
+            dst_attn_tp = max(
+                (int(meta.get("attn_tp_size") or 1) for meta in replies.values()),
+                default=1,
+            )
+            pool_count = max(
+                (int(meta.get("pool_count") or 0) for meta in replies.values()),
+                default=0,
+            ) or (len(getattr(self, "pools", ())) * self.manager.pp_size)
+            copies_per_page = max(1, pool_count * dst_attn_tp)
+            cap = max(1, _TPU_SYNC_MAX_TRANSFER_COPIES // copies_per_page)
+        if max_stripe > 1:
+            cap = max(max_stripe, (cap // max_stripe) * max_stripe)
+        return cap
 
     def _cap_closing(self, room, full: list[int]) -> None:
         """Offer what a closing transfer would hold beyond the per-transfer
@@ -1129,10 +1222,16 @@ class RaidenPoolTransfer:
         if not prefix_len:
             return 0
         page_tokens = self.manager.kv_args.page_size
-        if prefix_len % page_tokens:
+        max_stripe = (
+            max((int(v) for v in self._dst_page_stripes(room).values()), default=1)
+            if self.replies.get(room)
+            else 1
+        )
+        align_tokens = page_tokens * max_stripe
+        if prefix_len % align_tokens:
             raise ValueError(
                 f"Raiden pipeline room {room}: the decode's prefix of {prefix_len} "
-                f"tokens does not end on a page of {page_tokens}"
+                f"tokens does not end on a page of {align_tokens}"
             )
         if (
             self.early_parts
@@ -1195,6 +1294,15 @@ class RaidenPoolTransfer:
             if pool.get("shards", 1) > 1
         }
 
+    def _page_stripes(self) -> dict:
+        """``{pool kind: dcp_size}`` for this worker's pools whose whole pages
+        are striped across DCP ranks."""
+        return {
+            pool_kind(pool["tag"]): int(pool["stripes"])
+            for pool in self.pools
+            if pool.get("stripes", 1) > 1
+        }
+
     def _dst_ring(self, room) -> bool:
         """Whether the room's consumers keep the last page of the last-page
         pools in a ring, so that it moves as the transfer's ring half
@@ -1225,6 +1333,17 @@ class RaidenPoolTransfer:
             )
         return json.loads(splits.pop())
 
+    def _dst_page_stripes(self, room) -> dict:
+        stripes = {
+            json.dumps(meta.get("page_stripes", {}), sort_keys=True)
+            for meta in self.replies[room].values()
+        }
+        if len(stripes) != 1:
+            raise ValueError(
+                "Raiden pipeline consumers of one request disagree on page stripes"
+            )
+        return json.loads(stripes.pop())
+
     def _register_blocks(
         self,
         room,
@@ -1234,6 +1353,7 @@ class RaidenPoolTransfer:
         full: list[int],
         side: list[int],
         with_side: bool,
+        start: int = 0,
     ) -> bool:
         """Register one transfer's pages, sliced for the consumer's attention
         TP, and with ``with_side`` its twin over the second engine's blocks
@@ -1241,49 +1361,57 @@ class RaidenPoolTransfer:
         try:
             self._prefix_pages(room)  # refuses a prefix this mode cannot move
             dst_attn_tp = self._dst_attn_tp(room)
-            spans = part_spans(
-                self.pools,
-                self.tensors,
-                full,
-                side,
-                dst_attn_tp,
-                self._total_kv_heads(),
-                draft_total_kv_heads=self.draft_kv_heads,
-                draft_swa_total_kv_heads=self.draft_swa_kv_heads,
-                with_swa=with_side,
-                stripe=self.stripe,
-                page_shards=self._dst_page_shards(room),
-            )
             has_pages = bool(full)
-            if not self._owns_pages(full):
-                # A share without a page registers nothing: the controller
-                # then plans no transfer from this worker.
-                full, spans = [], []
             ring = []
             to_ring = with_side and self._dst_ring(room)
-            if to_ring:
-                # The last page lands in another engine of the decode.
-                ring = [entry for entry in spans if is_last_page_pool(entry.tag)]
-                spans = [entry for entry in spans if not is_last_page_pool(entry.tag)]
-            self.client.register_request_blocks(
-                req_id=req_id,
-                uuid=uuid,
-                unit=self.unit,
-                block_ids=full,
-                pool_spans=spans,
-            )
+            if self.engine is not None:
+                spans = part_spans(
+                    self.pools,
+                    self.tensors,
+                    full,
+                    side,
+                    dst_attn_tp,
+                    self._total_kv_heads(),
+                    draft_total_kv_heads=self.draft_kv_heads,
+                    draft_swa_total_kv_heads=self.draft_swa_kv_heads,
+                    with_swa=with_side,
+                    stripe=self.stripe,
+                    page_shards=self._dst_page_shards(room),
+                    page_stripes=self._dst_page_stripes(room),
+                    start=start,
+                )
+                if not self._owns_pages(full):
+                    # A share without a page registers nothing: the controller
+                    # then plans no transfer from this worker.
+                    full, spans = [], []
+                if to_ring:
+                    # The last page lands in another engine of the decode.
+                    ring = [entry for entry in spans if is_last_page_pool(entry.tag)]
+                    spans = [
+                        entry for entry in spans if not is_last_page_pool(entry.tag)
+                    ]
+                self.client.register_request_blocks(
+                    req_id=req_id,
+                    uuid=uuid,
+                    unit=self.unit,
+                    block_ids=full,
+                    pool_spans=spans,
+                )
             if with_side:
                 pool_side_engine.register_twin(
                     self, req_id=req_id, uuid=uuid, blocks=side, dst_attn_tp=dst_attn_tp
                 )
-            pool_ring_engine.register(
-                self,
-                req_id=req_id,
-                uuid=uuid,
-                spans=ring,
-                # The decode names every worker of tensor-parallel stages.
-                empty=to_ring and self.stage_tp > 1 and has_pages,
-            )
+            if self.engine is not None:
+                pool_ring_engine.register(
+                    self,
+                    req_id=req_id,
+                    uuid=uuid,
+                    spans=ring,
+                    # Every worker on the full-attention engine registers the
+                    # ring half (empty if it holds no raw rows) so the decode
+                    # names all of them with contiguous transfer_rank 0..K-1.
+                    empty=to_ring and has_pages,
+                )
         except Exception as error:
             self._fail_room(
                 room, f"Raiden pipeline registration of {req_id} failed: {error}"
@@ -1310,9 +1438,10 @@ class RaidenPoolTransfer:
 
     def _owns_pages(self, full: list[int]) -> bool:
         """Whether this worker moves any of a transfer's pages ``full``: a
-        tensor-parallel producer's rank owns none of a transfer shorter than
-        its rank, and of a pipeline stage's ranks the first owns them all."""
-        if not self._stage_sends_pages:
+        stage without full-attention pools owns none, a tensor-parallel
+        producer's rank owns none of a transfer shorter than its rank, and of a
+        pipeline stage's ranks the first owns them all."""
+        if not self.pools or not self._stage_sends_pages:
             return False
         return self.stripe is None or len(full) > self.stripe[0]
 
@@ -1333,12 +1462,14 @@ class RaidenPoolTransfer:
         return int(meta.get("workers", meta["pp_size"]))
 
     def _source_metadata(self, **fields) -> bytes:
+        extra = {} if self.engine is not None else {"full_engine": False}
         return json.dumps(
             dict(
                 controller=self.controller,
                 unit=self.unit_fields,
                 **self._worker_fields(),
                 pool_tags=self._pool_tags(),
+                **extra,
                 **fields,
             )
         ).encode()
@@ -1370,6 +1501,7 @@ class RaidenPoolTransfer:
                 full=part["full"],
                 side=[],
                 with_side=False,
+                start=part["start"],
             ):
                 return
             part["registered"] = True
@@ -1464,16 +1596,21 @@ class RaidenPoolTransfer:
         group = stage_group(mgr.pp_rank, self.stage_group_size)
         if not entry["registered"]:
             full = entry["full"][entry["start"] :]
+            req_id = stage_req_id(room, group)
             if not self._register_blocks(
                 room,
-                req_id=stage_req_id(room, group),
+                req_id=req_id,
                 uuid=stage_uuid(room, group),
                 full=full,
                 side=entry["side"],
                 with_side=True,
+                start=entry["start"],
             ):
                 return
             entry["registered"] = True
+            if not self._owns_pages(full):
+                if not pool_side_engine.settle_half(self, req_id):
+                    entry["done"] = True
         payload = self._source_metadata(
             stage=True,
             group=group,
@@ -1698,6 +1835,7 @@ class RaidenPoolTransfer:
                 full=item["full"],
                 side=item["side"],
                 with_side=True,
+                start=item["start"],
             ):
                 self.retired.add(room)
                 return
@@ -1760,11 +1898,13 @@ class RaidenPoolTransfer:
                 len(full),
             )
         endpoint = NetworkAddress(mgr.local_ip, mgr.rank_port).to_tcp()
+        page_stripes = self._page_stripes()
         consumer = json.dumps(
             dict(
                 attn_tp_size=mgr.attn_tp_size,
                 attn_tp_rank=mgr.attn_tp_rank,
                 page_shards=self._page_shards(),
+                **(dict(page_stripes=page_stripes) if page_stripes else {}),
                 prefix_len=int(prefix_len),
                 pool_count=len(self.pools),
                 **pool_ring_engine.consumer_fields(self),
@@ -2016,15 +2156,20 @@ class RaidenPoolTransfer:
     def _submit_pull(self, metas, ranks, *, req_id: str, uuid: int, args: dict):
         """Coordinate one transfer from the source stages ``ranks``, announced
         in their READY metadata ``metas``, into every attention-TP rank of
-        this decode."""
-        address = metas[0]["controller"]
+        this decode, skipping stages that run no full-attention engine."""
+        full_metas = [meta for meta in metas if meta.get("full_engine", True)]
+        address = full_metas[0]["controller"]
+        if len(metas) == 1 and len(ranks) > 1:
+            src_units = [
+                SimpleNamespace(**(full_metas[0]["unit"] | {"data_replica_idx": rank}))
+                for rank in ranks
+            ]
+        else:
+            src_units = [SimpleNamespace(**meta["unit"]) for meta in full_metas]
         return self.executor.submit(
             self._coordinate,
             address,
-            src_units=[
-                SimpleNamespace(**(metas[0]["unit"] | {"data_replica_idx": rank}))
-                for rank in ranks
-            ],
+            src_units=src_units,
             dst_units=self.dst_units,
             req_id=req_id,
             uuid=uuid,
@@ -2190,11 +2335,19 @@ class RaidenPoolTransfer:
             pool_ring_engine.start(
                 self, room, request, key=("g", group), ring=ring, metas=metas
             )
+            full_metas = [meta for meta in metas if meta.get("full_engine", True)]
+            if not full_metas or not args["transfer_pool_tags"]:
+                state["accepted"] = True
+                if twin is not None and self.side is not None:
+                    self.side.book.feed(stage_req_id(room, group), "fa", "received")
+                else:
+                    state["done"] = True
+                continue
             if mgr.attn_tp_rank != 0:
                 state["accepted"] = True
                 continue
             state["future"] = self._submit_pull(
-                metas,
+                full_metas,
                 ranks,
                 req_id=stage_req_id(room, group),
                 uuid=stage_uuid(room, group),
@@ -2421,7 +2574,11 @@ class RaidenPoolTransfer:
         and failed rooms for the manager to record."""
         mgr = self.manager
         with self.lock:
-            status = mgr._poll_engine_status(name="pipeline", engine=self.engine)
+            status = (
+                mgr._poll_engine_status(name="pipeline", engine=self.engine)
+                if self.engine is not None
+                else None
+            )
             if self.side is not None:
                 status = pool_side_engine.merge(
                     self,

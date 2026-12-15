@@ -79,9 +79,10 @@ def _skip_if_not_tp8_or_tp16() -> bool:
     try:
         if importlib.util.find_spec("torch_tpu") is None:
             return True
-        from torch_tpu._internal.utils import hardware
+        import torch
+        import torch_tpu  # noqa: F401
 
-        return hardware.get_tpu_device_count() not in (8, 16)
+        return torch.accelerator.device_count() not in (8, 16)
     except Exception:
         return True
 

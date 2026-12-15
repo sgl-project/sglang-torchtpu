@@ -172,18 +172,19 @@ def _table_shape(proj) -> tuple[int, int, int]:
     return (proj.expand_ratio, proj.modality_num, proj.hidden_size)
 
 
-def _kernel_config(arch, layers: int):
+def _kernel_config(arch, layers: int, devices: int = 1):
     """``pack.config_from_arch`` without JAX (a stand-in ``Config``)."""
     if _HAS_JAX:
-        return pack.config_from_arch(arch, layers)
+        return pack.config_from_arch(arch, layers, devices)
+    heads = pack.padded_heads(arch.num_attention_heads, devices)
     return SimpleNamespace(
         hidden=arch.hidden_size,
-        heads=arch.num_attention_heads,
+        heads=heads,
         head_dim=arch.attention_head_dim,
         ffn=arch.ffn_hidden_size,
         layers=layers,
         rope_dims=6 * arch.rope_inv_freq_len,
-        width=arch.num_attention_heads * arch.attention_head_dim,
+        width=heads * arch.attention_head_dim,
     )
 
 
@@ -312,6 +313,9 @@ def _enable_patches(op, *, shard: bool, vouch: bool = False, structured=False):
         )
         stack.enter_context(patch.object(hook, "unsupported_reason", return_value=None))
         stack.enter_context(patch.object(hook, "_op_for", return_value=op))
+        # _block_model's DiTs skip the constructor's Ulysses head check (2
+        # heads at every world): a refusal keeps their blocks.
+        stack.enter_context(patch.object(hook, "_unsplit_heads", return_value=None))
         if not _HAS_JAX:
             stack.enter_context(
                 patch.object(pack, "config_from_arch", side_effect=_kernel_config)
@@ -917,7 +921,7 @@ def _lever_kwargs(arch, rows: int, devices: int, used: int, timesteps: int = 2):
 class TestShardWithKernelLevers(CustomTestCase):
     """The option with the lean cut lever (a default lever, ``hook.DEFAULT_LEVERS``,
     under the static structure it shapes): ``enable`` as rank ``r`` of ``P``
-    at a row count the lever covers (``op.LEVER_SHAPES``), against the same
+    at a row count the lever applies to (``op.lever_applies``), against the same
     rank with the option alone. The lever changes only the kernel program:
     the op's build takes it and the static structure is found with its cut
     tile, while the op receives the same inputs bit for bit after the same
@@ -927,7 +931,7 @@ class TestShardWithKernelLevers(CustomTestCase):
     # a rank of 8, rank 3 holding blocks 6-7 (ranks 5-7 hold none).
     _CASES = ((2, 19456, 1, 6), (8, 4864, 3, 10))
     # The 1344x768x124 request's live length, a shorter and a longer one.
-    _USED = (37_749, 36_000, 38_500)
+    _USED = (37_749, 37_400, 38_500)
 
     def _enable(self, arch, devices: int, rank: int, *, vouch: bool, lean: bool):
         """``enable`` with the flags; the real ``_op_for``, its op build
@@ -989,8 +993,10 @@ class TestShardWithKernelLevers(CustomTestCase):
         real_structure = stack_op.static_structure
 
         def structure(used, devices, rows, config, levers, overrides):
-            cuts.append(stack_op.cut_kv_compute(devices, rows, levers))
-            return real_structure(used, devices, rows, config, levers, overrides)
+            first = real_structure(used, devices, rows, config, levers, overrides)
+            plan = stack_op.call_plan(devices, rows, first, levers, overrides, config)
+            cuts.append(plan.options.get("cut_kv_compute", 0))
+            return first
 
         for used in self._USED:
             x, kwargs = _lever_kwargs(arch, rows, devices, used)
@@ -1019,7 +1025,7 @@ class TestShardWithKernelLevers(CustomTestCase):
 
         _init_parallel()
         for devices, rows, rank, layers in self._CASES:
-            self.assertIn((devices, rows), stack_op.LEVER_SHAPES["lean_cut"])
+            self.assertIn(rows, stack_op.structured_rows(devices))
             arch = _arch(layers, heads=devices)
             projs = [block.adaln_proj for block in _tiny_model(arch).blocks]
             for vouch in (False, True):
@@ -1055,6 +1061,7 @@ class TestShardWithKernelLevers(CustomTestCase):
                         vouch_margin=margin,
                         levers=frozenset(),
                         tiling_overrides=(),
+                        span_q_tiles=False,
                         trace=0,
                     )
                     self.assertEqual(alone.builds, [(devices, plain)])
