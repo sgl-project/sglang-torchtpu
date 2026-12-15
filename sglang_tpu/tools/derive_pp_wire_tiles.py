@@ -13,7 +13,7 @@ sidecars record another libtpu fingerprint or other flags::
     python -m sglang_tpu.tools.derive_pp_wire_tiles <dir> --topology tpu7x:2x2x1 \\
         [--out report.json]
 
-It prints ``compiler=<libtpu fingerprint>;<rows>:<order>,...`` and writes a JSON
+It prints ``compiler=<compiler tag>;<rows>:<order>,...`` and writes a JSON
 report of every module's reading and every row count left off, and why. The
 sidecars of one server share a config digest (model and draft configs,
 resolved server arguments without host- and launch-specific ones, PP and TP
@@ -30,7 +30,9 @@ compile as serving does or serving would refuse the table: the model does not
 opt in (``pp_wire_tiles``); TP > 1 (modules compile for one chip, without the
 tensor-parallel partition); serving set TORCH_TPU_INTERNAL_XLA_OPTIONS, which
 the replay does not apply; the capture ran with the lockstep hand-off, which
-refuses a wire table; the transfer width is one serving refuses
+refuses a wire table; serving compiled each forward for more than one
+partition (torch_tpu compiles for WORLD_SIZE partitions; the replay compiles
+for one); the transfer width is one serving refuses
 (``pp_wire.wire_width_refusal``); or the capture's chip kind differs from the
 ``--topology`` chips. A module that fails to compile leaves its row count off
 with the error.
@@ -89,8 +91,13 @@ Method:
    without a module at that count, a 16-bit transfer dtype (whose tiles hold
    16 rows) or a count that does not tile in the order (``pp_wire.tiles_fit``)
    leaves the count off: the plain wire.
-4. Emit ``compiler=<pp_wire.libtpu_fingerprint of this libtpu>;`` and the counts
-   that have an order, largest first. Counts without an entry travel plain.
+4. Emit ``compiler=<pp_wire.compiler_tag>;``, the tag serving computes for
+   this libtpu with the capture's LIBTPU_INIT_ARGS, XLA_FLAGS and
+   TORCH_TPU_INTERNAL_XLA_OPTIONS (so a redeploy with other flags turns the
+   wire off), and the counts that have an order, largest first. Counts without
+   an entry travel plain. With ``--accept-torch-tpu`` naming the capture's
+   torch_tpu release, the table is emitted despite a release mismatch; the
+   report and a ``#`` line above the table record the override.
 
 torch_tpu writes a ``result_tilings`` attribute on its Mosaic
 ``tpu_custom_call`` ops, and the StableHLO serializer of some JAX releases
@@ -555,12 +562,14 @@ def _fusion_path(op: Instruction, module: HloModule) -> list[Instruction] | None
 
 class _Step(NamedTuple):
     """A value-preserving op: the operand whose value it carries on (None when
-    that is ambiguous), whether it relays the value out, and the ops the value
-    passes through (the op itself, or a fusion's path from its parameter)."""
+    that is ambiguous), whether it relays the value out, the ops the value
+    passes through (the op itself, or a fusion's path from its parameter), and
+    which of those relay it out."""
 
     source: str | None
     relaid: bool
     path: tuple[Instruction, ...]
+    relays: tuple[bool, ...]
 
 
 def _step(op: Instruction, module: HloModule) -> _Step | None:
@@ -570,10 +579,10 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
     of a parameter preserve the boundary activation."""
     first = op.operands[0] if op.operands else None
     if op.opcode in ("get-tuple-element", "bitcast", "transpose", "copy", "copy-start"):
-        source = module.entry.get(first) if first else None
-        return _Step(first, _relays_out(op, source), (op,))
+        relays = _relays_out(op, module.entry.get(first) if first else None)
+        return _Step(first, relays, (op,), (relays,))
     if op.opcode.endswith("-done"):
-        return _Step(first, False, (op,))
+        return _Step(first, False, (op,), (False,))
     if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
         if not _is_data_format(op, module.entry):
             return None
@@ -582,7 +591,7 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
         data = op.operands[1:] if op.opcode.endswith("-update") else op.operands
         if op.opcode.endswith("-update") and not data:
             data = op.operands[:1]
-        return _Step(data[0] if len(data) == 1 else None, False, (op,))
+        return _Step(data[0] if len(data) == 1 else None, False, (op,), (False,))
     if op.opcode == "fusion":
         path = _fusion_path(op, module)
         if path is None:
@@ -591,10 +600,10 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
         if index >= len(op.operands):
             return None
         computation = {node.name: node for node in path}
-        relaid = any(
+        relays = tuple(
             _relays_out(node, computation.get(node.operands[0])) for node in path[1:]
         )
-        return _Step(op.operands[index], relaid, tuple(path[1:]))
+        return _Step(op.operands[index], any(relays), tuple(path[1:]), relays)
     return None
 
 
@@ -688,27 +697,38 @@ def _backward(op: Instruction, axis: _Axis, source_shape: str) -> _Axis | None:
     return None if dim is None else _Axis(dim, source_shape)
 
 
-def _through_forward(step: _Step, axis: _Axis) -> _Axis | None:
+def _through_forward(
+    step: _Step, axis: _Axis, rows: int, width: int
+) -> tuple[_Axis | None, bool]:
     """The token axis in the result of ``step``'s op, through its whole path
-    (a fusion's root has the fusion's shape)."""
-    for node in step.path:
+    (a fusion's root has the fusion's shape), and whether every relayout on
+    the path makes the 2-D token-minor activation, as each must in an unfused
+    chain."""
+    for node, relays in zip(step.path, step.relays):
         axis = _forward(node, axis)
         if axis is None:
-            return None
-    return axis
+            return None, True
+        if relays and _activation(axis, rows, width) != "token":
+            return axis, False
+    return axis, True
 
 
-def _through_backward(step: _Step, axis: _Axis, source: Instruction) -> _Axis | None:
+def _through_backward(
+    step: _Step, axis: _Axis, source: Instruction, rows: int, width: int
+) -> tuple[_Axis | None, bool]:
     """The token axis in ``source`` (the operand ``step`` carries on), through
-    the whole path back from the op's result."""
+    the whole path back from the op's result, and whether every relayout on
+    the path takes the 2-D token-minor activation."""
     nodes = list(step.path)
     for index in range(len(nodes) - 1, -1, -1):
         node = nodes[index]
         before = nodes[index - 1].shape if index else source.shape
         axis = _backward(node, axis, before)
         if axis is None:
-            return None
-    return axis
+            return None, True
+        if step.relays[index] and _activation(axis, rows, width) != "token":
+            return axis, False
+    return axis, True
 
 
 def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
@@ -780,9 +800,9 @@ def read_send(
         source = entry.get(step.source) if step.source else None
         if source is None:
             return Reading(None, f"{evidence}: ambiguous source")
-        before = _through_backward(step, axis, source)
+        before, relayouts_ok = _through_backward(step, axis, source, rows, width)
         if step.relaid:
-            if _activation(before, rows, width) == "token":
+            if relayouts_ok and _activation(before, rows, width) == "token":
                 return Reading(pp_wire.COL, f"{evidence}: relays it out")
             return Reading(
                 None,
@@ -832,9 +852,13 @@ def _votes(
             else:
                 votes.append((op.name, None))
             continue
-        after = _through_forward(step, axis)
+        after, relayouts_ok = _through_forward(step, axis, rows, width)
         kind = _activation(after, rows, width)
-        if kind == "token":
+        if not relayouts_ok:
+            # A relayout inside a fusion that does not make the 2-D
+            # token-minor activation, unknown as it is unfused.
+            votes.append((op.name, None))
+        elif kind == "token":
             votes.extend(
                 _votes(module, op.name, after, rows, width, token_minor_before=True)
             )
@@ -1012,7 +1036,7 @@ def resolve(
     }
 
 
-def emit_table(orders: Mapping[int, str | None], fingerprint: str) -> str:
+def emit_table(orders: Mapping[int, str | None], tag: str) -> str:
     """The SGLANG_TPU_PP_WIRE_TILES value: the compiler tag, then each count
     that has an order, largest first."""
     entries = ",".join(
@@ -1020,7 +1044,7 @@ def emit_table(orders: Mapping[int, str | None], fingerprint: str) -> str:
         for rows, order in sorted(orders.items(), reverse=True)
         if order is not None
     )
-    return f"compiler={fingerprint};{entries}"
+    return f"compiler={tag};{entries}"
 
 
 # Sidecar fields every module of one capture shares.
@@ -1035,6 +1059,22 @@ _RUN_FIELDS = (
     "xla_options",
     "handoff",
     "torch_tpu",
+    "num_partitions",
+)
+# Every key pp_wire.WireCapture writes; the tool reads them all.
+SIDECAR_KEYS = (
+    *_RUN_FIELDS,
+    "compiler_flags",
+    "stage",
+    "layers",
+    "pp_wire_tiles",
+    "rows",
+    "hidden_input",
+    "hidden_output",
+    "stream_inputs",
+    "argument_layouts",
+    "donated_inputs",
+    "module_sha256",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
@@ -1057,11 +1097,7 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     captured = []
     for sidecar_path in sorted(directory.glob("stage*/rows*.json")):
         sidecar = json.loads(sidecar_path.read_text())
-        missing = [
-            key
-            for key in (*_RUN_FIELDS, "compiler_flags", "stage", "layers")
-            if key not in sidecar
-        ]
+        missing = [key for key in SIDECAR_KEYS if key not in sidecar]
         if missing:
             raise ValueError(
                 f"{sidecar_path} lacks {missing}: it was written by an older "
@@ -1147,10 +1183,28 @@ def topology_device_kind(topology: str) -> str:
     return desc.devices[0].device_kind
 
 
-def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list[str]:
+def torch_tpu_mismatch(run: Mapping) -> str | None:
+    """How the capture's torch_tpu differs from the release the compile
+    options are mirrored from, or None."""
+    if run["torch_tpu"] == SERVING_COMPILER_OPTIONS_TORCH_TPU:
+        return None
+    return (
+        f"compile options mirrored from torch_tpu "
+        f"{SERVING_COMPILER_OPTIONS_TORCH_TPU}, capture used {run['torch_tpu']}"
+    )
+
+
+def diagnostic_reasons(
+    run: Mapping,
+    *,
+    topology: str,
+    device_kind: str,
+    accept_torch_tpu: str | None = None,
+) -> list[str]:
     """Why a capture's readings can only be a report, not a table: each is a
     replay that would not compile as serving does, or a table serving would
-    refuse."""
+    refuse. ``accept_torch_tpu`` names a capture torch_tpu release to take as
+    if it were the mirrored one (``--accept-torch-tpu``)."""
     reasons = []
     if not run["model_opts_in"]:
         # A table would only be refused at start-up.
@@ -1165,10 +1219,14 @@ def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list
             f"diagnostic only: serving compile options {options.not_replayed} "
             "cannot be replayed through JAX"
         )
-    if run["torch_tpu"] != SERVING_COMPILER_OPTIONS_TORCH_TPU:
+    mismatch = torch_tpu_mismatch(run)
+    if mismatch is not None and run["torch_tpu"] != accept_torch_tpu:
+        reasons.append(f"diagnostic only: {mismatch}")
+    if run["num_partitions"] != 1:
         reasons.append(
-            "diagnostic only: compile options mirrored from torch_tpu "
-            f"{SERVING_COMPILER_OPTIONS_TORCH_TPU}, capture used {run['torch_tpu']}"
+            f"diagnostic only: serving compiled each forward for "
+            f"{run['num_partitions']} partitions (torch_tpu takes WORLD_SIZE); "
+            "the replay compiles for one"
         )
     if run["handoff"] != "buffered":
         reasons.append(LOCKSTEP_HANDOFF)
@@ -1257,13 +1315,32 @@ def _read_captured(
         )
 
 
-def derive(directory: Path, *, topology: str) -> dict:
+def capture_compiler_tag(library: str, run: Mapping) -> str:
+    """The ``compiler`` field serving computes for this libtpu with the
+    capture's compiler flags (pp_wire.compiler_tag)."""
+    env = {**run["compiler_flags"], pp_wire.XLA_OPTIONS_ENV_VAR: run["xla_options"]}
+    return pp_wire.compiler_tag(pp_wire.libtpu_digest(library), env)
+
+
+def derive(
+    directory: Path, *, topology: str, accept_torch_tpu: str | None = None
+) -> dict:
     """Compile and read every captured module; the table and the report."""
     fingerprint, library = _this_libtpu_fingerprint()
     captured, run = _load_capture(directory)
     _check_compiler(run, fingerprint)
+    tag = capture_compiler_tag(library, run)
     notes = diagnostic_reasons(
-        run, topology=topology, device_kind=topology_device_kind(topology)
+        run,
+        topology=topology,
+        device_kind=topology_device_kind(topology),
+        accept_torch_tpu=accept_torch_tpu,
+    )
+    mismatch = torch_tpu_mismatch(run)
+    overrides = (
+        [f"{mismatch}; accepted by --accept-torch-tpu {accept_torch_tpu}"]
+        if mismatch is not None and run["torch_tpu"] == accept_torch_tpu
+        else []
     )
     options = serving_compiler_options(run["compiler_flags"].get("XLA_FLAGS"))
     compiled: dict[str, str | Exception] = {}
@@ -1303,9 +1380,10 @@ def derive(directory: Path, *, topology: str) -> dict:
     orders = {rows: order for rows, (order, _) in resolved.items()}
     return {
         # Any diagnostic reason withholds the table; the readings stay below.
-        "table": None if notes else emit_table(orders, fingerprint),
+        "table": None if notes else emit_table(orders, tag),
         "notes": notes,
-        "libtpu": {"path": library, "fingerprint": fingerprint},
+        "overrides": overrides,
+        "libtpu": {"path": library, "fingerprint": fingerprint, "compiler_tag": tag},
         "compiler_options": {
             **options._asdict(),
             "torch_tpu": SERVING_COMPILER_OPTIONS_TORCH_TPU,
@@ -1329,8 +1407,18 @@ def main(argv: list[str] | None = None) -> None:
         "--topology", required=True, help="slice topology, e.g. tpu7x:2x2x1"
     )
     parser.add_argument("--out", type=Path, help="write the JSON report here")
+    parser.add_argument(
+        "--accept-torch-tpu",
+        metavar="VERSION",
+        help="emit the table for a capture made with this torch_tpu release "
+        "although the compile options are mirrored from another",
+    )
     args = parser.parse_args(argv)
-    report = derive(args.capture_dir, topology=args.topology)
+    report = derive(
+        args.capture_dir,
+        topology=args.topology,
+        accept_torch_tpu=args.accept_torch_tpu,
+    )
     if args.out is not None:
         args.out.write_text(json.dumps(report, indent=1))
     for rows, entry in report["rows"].items():
@@ -1338,6 +1426,8 @@ def main(argv: list[str] | None = None) -> None:
     for note in report["notes"]:
         print(note, file=sys.stderr)
     if report["table"] is not None:
+        for override in report["overrides"]:
+            print(f"# {override}")
         print(report["table"])
 
 

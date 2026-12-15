@@ -5,7 +5,9 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
+import contextlib  # noqa: E402
 import hashlib  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import tempfile  # noqa: E402
@@ -352,6 +354,36 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
 }
 """
 
+# 4096 rows: fusions that view the activation in 3-D, copy it to another
+# layout there and view the result as 2-D again. The 2-D results happen to be
+# token-minor (receive) and row-major (send), but each relayout acts on a 3-D
+# view, which an unfused chain reads unknown; so must the fused one.
+HLO_FUSED_VIEW_RELAYOUT = """\
+HloModule jit_forward
+
+%fused_view_in (param_0.1: f32[4096,8192]) -> f32[8192,4096] {
+  %param_0.1 = f32[4096,8192]{1,0:T(8,128)} parameter(0)
+  %bitcast.1 = f32[4096,4,2048]{2,1,0:T(8,128)} bitcast(%param_0.1)
+  %copy.1 = f32[4096,4,2048]{0,2,1:T(8,128)} copy(%bitcast.1)
+  ROOT %bitcast.2 = f32[8192,4096]{1,0:T(8,128)} bitcast(%copy.1)
+}
+
+%fused_view_out (param_0.2: f32[8192,4096]) -> f32[4096,8192] {
+  %param_0.2 = f32[8192,4096]{1,0:T(8,128)} parameter(0)
+  %bitcast.3 = f32[4,2048,4096]{2,1,0:T(8,128)} bitcast(%param_0.2)
+  %copy.3 = f32[4,2048,4096]{1,0,2:T(8,128)} copy(%bitcast.3)
+  ROOT %bitcast.4 = f32[4096,8192]{1,0:T(8,128)} bitcast(%copy.3)
+}
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %fusion.121 = f32[8192,4096]{1,0:T(8,128)} fusion(%Arg_138.1), kind=kLoop, calls=%fused_view_in
+  %fusion.122 = f32[8192,4096]{1,0:T(8,128)} fusion(%fusion.121), kind=kLoop, calls=%fused_compute
+  %fusion.123 = f32[4096,8192]{1,0:T(8,128)} fusion(%fusion.122), kind=kLoop, calls=%fused_view_out
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.123)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -446,6 +478,13 @@ class TestBoundaryReaders(unittest.TestCase):
         reading = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
         self.assertIsNone(reading.order, reading.evidence)
         self.assertIn("fusion.113: None", reading.evidence)
+
+    def test_a_fusion_whose_relayout_leaves_a_view_reads_unknown(self):
+        module = _entry(HLO_FUSED_VIEW_RELAYOUT)
+        receive = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIsNone(send.order, send.evidence)
 
     def test_tupled_parameters_resolve_through_their_tuple_element(self):
         module = _entry(HLO_TUPLED_PARAMETERS)
@@ -560,7 +599,14 @@ class TestResolve(unittest.TestCase):
 
 
 FINGERPRINT = "0123456789ab"
+LIBTPU_SHA256 = "0123456789ab" + "0" * 52
 FLAGS = {"LIBTPU_INIT_ARGS": "--xla_tpu_example=true", "XLA_FLAGS": ""}
+
+
+def _tag(flags=FLAGS, xla_options=""):
+    """The compiler tag serving computes for the test libtpu and flags."""
+    env = {**flags, pp_wire.XLA_OPTIONS_ENV_VAR: xla_options}
+    return pp_wire.compiler_tag(LIBTPU_SHA256, env)
 
 
 def _sidecar(stage, rows, text, **overrides):
@@ -579,6 +625,7 @@ def _sidecar(stage, rows, text, **overrides):
         "chip": "TPU7x",
         "handoff": "buffered",
         "torch_tpu": derive.SERVING_COMPILER_OPTIONS_TORCH_TPU,
+        "num_partitions": 1,
         "rows": rows,
         "dtype": "float32",
         "hidden_input": None if stage == 0 else 139,
@@ -604,6 +651,7 @@ class TestCaptureToTable(unittest.TestCase):
         stages=range(3),
         device_kind="TPU7x",
         flags=FLAGS,
+        accept_torch_tpu=None,
     ):
         compiled = []
         self.interfaces = []
@@ -638,13 +686,17 @@ class TestCaptureToTable(unittest.TestCase):
                     "_this_libtpu_fingerprint",
                     return_value=(FINGERPRINT, "/lib/libtpu.so"),
                 ),
+                patch.object(pp_wire, "libtpu_digest", return_value=LIBTPU_SHA256),
                 patch.object(derive, "topology_device_kind", return_value=device_kind),
             ):
-                return derive.derive(Path(tmp), topology="tpu7x:2x2x1"), compiled
+                report = derive.derive(
+                    Path(tmp), topology="tpu7x:2x2x1", accept_torch_tpu=accept_torch_tpu
+                )
+                return report, compiled
 
     def test_a_capture_derives_its_table(self):
         report, compiled = self.derive()
-        self.assertEqual(report["table"], f"compiler={FINGERPRINT};8192:col,4096:row")
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
         # Stages with the same module text and interface compile once.
         self.assertEqual(len(compiled), 2)
         self.assertEqual(len(report["modules"]), 6)
@@ -783,6 +835,41 @@ class TestCaptureToTable(unittest.TestCase):
         self.assertIn("sidecar records", report["rows"]["8192"]["reason"])
         self.assertEqual(report["rows"]["4096"]["order"], ROW)
 
+    def test_an_accepted_torch_tpu_release_emits_the_table_with_a_header(self):
+        report, _ = self.derive(
+            lambda stage, rows: {"torch_tpu": "0.2.2"}, accept_torch_tpu="0.2.2"
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+        self.assertEqual(report["notes"], [])
+        (override,) = report["overrides"]
+        self.assertIn("capture used 0.2.2", override)
+        self.assertIn("--accept-torch-tpu 0.2.2", override)
+        # Another accepted value leaves the gate in place.
+        other, _ = self.derive(
+            lambda stage, rows: {"torch_tpu": "0.2.2"}, accept_torch_tpu="0.2.3"
+        )
+        self.assertIsNone(other["table"])
+        # The CLI prints the override as a comment line above the table.
+        out = io.StringIO()
+        with (
+            patch.object(derive, "derive", return_value=report),
+            contextlib.redirect_stdout(out),
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
+            derive.main(
+                ["dir", "--topology", "tpu7x:2x2x1", "--accept-torch-tpu", "0.2.2"]
+            )
+        self.assertEqual(
+            out.getvalue().splitlines(), [f"# {override}", report["table"]]
+        )
+
+    def test_a_forward_compiled_for_several_partitions_gives_a_report(self):
+        report, _ = self.derive(lambda stage, rows: {"num_partitions": 16})
+        self.assertIsNone(report["table"])
+        (note,) = report["notes"]
+        self.assertIn("16 partitions", note)
+        self.assertIn("WORLD_SIZE", note)
+
     def test_a_sidecar_without_a_field_is_named(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp, "stage0")
@@ -807,7 +894,7 @@ class TestCaptureToTable(unittest.TestCase):
 
         with patch.object(Path, "read_text", read_text):
             report, _ = self.derive()
-        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+        self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
         self.assertIn("unreadable", report["rows"]["8192"]["reason"])
         calls = {m["module"]: m["custom_calls"] for m in report["modules"]}
         self.assertEqual(calls["stage0/rows8192-x.mlir"], [])
@@ -819,7 +906,7 @@ class TestCaptureToTable(unittest.TestCase):
         )
         self.assertIsNone(report["rows"]["8192"]["order"])
         self.assertIn("stream argument 138", report["rows"]["8192"]["reason"])
-        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+        self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
 
 
 class TestServingInterface(unittest.TestCase):

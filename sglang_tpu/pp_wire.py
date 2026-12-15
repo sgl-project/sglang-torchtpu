@@ -19,11 +19,13 @@ count alone, read from SGLANG_TPU_PP_WIRE_TILES on every stage, so the sender's
 and the receiver's maps agree. The hand-off's start-up probe checks that they do.
 
 The table is ``[compiler=<12 hex>;]<rows>:<order>,...[,*:<order>]``. The
-optional ``compiler`` field is the libtpu fingerprint (``libtpu_fingerprint``)
-of the compiler whose layouts the table was derived from
-(``python -m sglang_tpu.tools.derive_pp_wire_tiles``). A process whose libtpu
-has another fingerprint, or cannot be read, turns the wire off: another compiler
-may pick other layouts. The scheduler's all-gather then checks that every rank
+optional ``compiler`` field is the tag (``compiler_tag``) of the compiler whose
+layouts the table was derived from
+(``python -m sglang_tpu.tools.derive_pp_wire_tiles``): a hash of the libtpu's
+bytes and of LIBTPU_INIT_ARGS, XLA_FLAGS and TORCH_TPU_INTERNAL_XLA_OPTIONS. A
+process whose libtpu or flags give another tag, or whose libtpu cannot be read,
+turns the wire off: another compiler, or the same one with other flags, may
+pick other layouts. The scheduler's all-gather then checks that every rank
 turned it off (build_pp_buffered_handoff). A table without the field is taken
 as written.
 
@@ -44,6 +46,7 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -135,28 +138,47 @@ def _package_library_path() -> str | None:
     return os.path.join(list(spec.submodule_search_locations)[0], "libtpu.so")
 
 
-def libtpu_fingerprint(path: str) -> str:
-    """The first FINGERPRINT_HEX hex digits of the SHA-256 of the file at
-    ``path``, hashed once per (path, size, mtime); OSError if it can't be read."""
+def libtpu_digest(path: str) -> str:
+    """The SHA-256 of the file at ``path``, hashed once per (path, size,
+    mtime); OSError if it can't be read."""
     stat = os.stat(path)
-    return _file_fingerprint(path, stat.st_size, stat.st_mtime_ns)
+    return _file_digest(path, stat.st_size, stat.st_mtime_ns)
+
+
+def libtpu_fingerprint(path: str) -> str:
+    """The first FINGERPRINT_HEX hex digits of ``libtpu_digest``."""
+    return libtpu_digest(path)[:FINGERPRINT_HEX]
 
 
 @functools.cache
-def _file_fingerprint(path: str, size: int, mtime_ns: int) -> str:
+def _file_digest(path: str, size: int, mtime_ns: int) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as f:
         while chunk := f.read(_HASH_CHUNK_BYTES):
             digest.update(chunk)
-    return digest.hexdigest()[:FINGERPRINT_HEX]
+    return digest.hexdigest()
+
+
+def compiler_tag(libtpu_sha256: str, env: Mapping[str, str | None]) -> str:
+    """A table's ``compiler`` field: the first FINGERPRINT_HEX hex digits of the
+    SHA-256 of the libtpu's SHA-256 and the COMPILER_TAG_ENV_VARS values in
+    ``env`` (empty when unset), JSON-encoded in that order. Serving computes it
+    from its own environment, derive_pp_wire_tiles from the capture's."""
+    encoded = json.dumps(
+        [libtpu_sha256, [[name, env.get(name) or ""] for name in COMPILER_TAG_ENV_VARS]]
+    )
+    return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
 
 
 class ProcessLibtpu(NamedTuple):
     """The libtpu this process loads, resolved once (``process_libtpu``)."""
 
     path: str | None
+    # libtpu_fingerprint: the library alone.
     fingerprint: str | None
-    # Why the fingerprint is unknown: no library, or it can't be read.
+    # compiler_tag: the library and this process's compiler flags.
+    tag: str | None
+    # Why they are unknown: no library, or it can't be read.
     error: str | None
 
 
@@ -171,38 +193,45 @@ def process_libtpu_path() -> str | None:
 
 @functools.cache
 def process_libtpu() -> ProcessLibtpu:
-    """This process's libtpu (``process_libtpu_path``) and its fingerprint,
-    hashed on first use and kept, so every reader (the forwards' trace, the
-    hand-off, the compile-cache key, the capture) sees the same compiler."""
+    """This process's libtpu (``process_libtpu_path``), its fingerprint and
+    its compiler tag (with the compiler flags as set now), resolved on first
+    use and kept, so every reader (the forwards' trace, the hand-off, the
+    compile-cache key, the capture) sees the same compiler."""
     path = process_libtpu_path()
     if path is None:
         return ProcessLibtpu(
-            None, None, "no libtpu (TPU_LIBRARY_PATH unset, no libtpu package)"
+            None, None, None, "no libtpu (TPU_LIBRARY_PATH unset, no libtpu package)"
         )
     try:
-        return ProcessLibtpu(path, libtpu_fingerprint(path), None)
+        digest = libtpu_digest(path)
     except OSError as exc:
-        return ProcessLibtpu(path, None, f"cannot read its libtpu {path} ({exc})")
+        return ProcessLibtpu(path, None, None, f"cannot read its libtpu {path} ({exc})")
+    return ProcessLibtpu(
+        path, digest[:FINGERPRINT_HEX], compiler_tag(digest, os.environ), None
+    )
 
 
 def _compiler_off_reason(tag: str) -> str | None:
     """Why a table derived for compiler ``tag`` is off in this process, or None
     when this process loads that compiler."""
+    flags = ", ".join(COMPILER_TAG_ENV_VARS)
     advice = (
-        "the tile-ordered wire is off. Re-derive the table for this libtpu "
-        "(python -m sglang_tpu.tools.derive_pp_wire_tiles)"
+        "the tile-ordered wire is off. Re-derive the table for this libtpu and "
+        f"these flags (python -m sglang_tpu.tools.derive_pp_wire_tiles)"
     )
     libtpu = process_libtpu()
-    if libtpu.fingerprint == tag:
+    if libtpu.tag == tag:
         return None
-    if libtpu.fingerprint is None:
+    if libtpu.tag is None:
         return (
             f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
             f"process finds {libtpu.error}: {advice}"
         )
     return (
         f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
-        f"process loads compiler {libtpu.fingerprint} ({libtpu.path}): {advice}"
+        f"process's compiler is {libtpu.tag} (libtpu {libtpu.fingerprint} at "
+        f"{libtpu.path}, with {flags} as set here): the library or those flags "
+        f"differ from the derivation's; {advice}"
     )
 
 
@@ -506,6 +535,9 @@ _NOT_LAUNCH_ARGS = frozenset({"mamba_max_states_per_path"})
 _HOST_CONFIG_KEYS = frozenset({"_name_or_path", "name_or_path", "_commit_hash"})
 # Compile options torch_tpu hands XLA; derive_pp_wire_tiles cannot replay them.
 XLA_OPTIONS_ENV_VAR = "TORCH_TPU_INTERNAL_XLA_OPTIONS"
+# What changes the layouts a libtpu picks without changing its bytes; the
+# compiler tag covers these next to the library.
+COMPILER_TAG_ENV_VARS = (*COMPILER_FLAG_ENV_VARS, XLA_OPTIONS_ENV_VAR)
 
 
 def _without_host_keys(value: Any) -> Any:
@@ -635,6 +667,12 @@ def layer_partition(num_layers: int, pp_size: int) -> dict[str, Any]:
     return {"env": os.environ.get("SGLANG_PP_LAYER_PARTITION"), "stages": stages}
 
 
+def torch_tpu_num_partitions() -> int:
+    """The partition count torch_tpu compiles each forward for: its default
+    device assignment uses the WORLD_SIZE it starts with (1 when unset)."""
+    return int(os.environ.get("WORLD_SIZE") or 1)
+
+
 def handoff_mode() -> str:
     """The stage hand-off this process builds (pp_scheduler):
     "buffered" with SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF, else "lockstep",
@@ -734,6 +772,7 @@ class WireCapture:
             "handoff": handoff_mode(),
             # The torch_tpu release whose compile options the tool replays.
             "torch_tpu": _distribution_version("torch_tpu"),
+            "num_partitions": torch_tpu_num_partitions(),
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:

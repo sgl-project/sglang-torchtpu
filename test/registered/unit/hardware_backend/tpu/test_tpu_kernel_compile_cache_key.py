@@ -95,8 +95,9 @@ class TestKernelInputsDigest(CustomTestCase):
         )
 
     def test_the_wire_table_in_force_keys_the_digest(self):
-        # One raw table compiles tiled or plain by the libtpu: a replaced
-        # libtpu must not reuse the other decision's executables.
+        # One raw table compiles tiled or plain by the compiler tag: a
+        # replaced libtpu (or other flags) must not reuse the other decision's
+        # executables.
         from sglang_tpu import pp_wire
 
         spec = "compiler=0123456789ab;8192:col"
@@ -109,7 +110,7 @@ class TestKernelInputsDigest(CustomTestCase):
                     pp_wire,
                     "process_libtpu",
                     return_value=pp_wire.ProcessLibtpu(
-                        "/lib/libtpu.so", fingerprint, None
+                        "/lib/libtpu.so", fingerprint, fingerprint, None
                     ),
                 ),
             ):

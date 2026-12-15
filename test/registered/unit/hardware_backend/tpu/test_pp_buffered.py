@@ -1099,15 +1099,25 @@ class TestWireTilesCompilerTag(unittest.TestCase):
         ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
+        # The compiler flags the tag covers start unset.
+        flags = patch.dict(os.environ)
+        flags.start()
+        self.addCleanup(flags.stop)
+        for name in pp_wire.COMPILER_TAG_ENV_VARS:
+            os.environ.pop(name, None)
         self.libs = {}
         for name in ("a", "b"):
             path = os.path.join(self.tmp.name, f"libtpu_{name}.so")
             with open(path, "wb") as f:
                 f.write(f"compiler {name}".encode())
             self.libs[name] = path
-        self.tags = {
-            name: hashlib.sha256(f"compiler {name}".encode()).hexdigest()[:12]
+        digests = {
+            name: hashlib.sha256(f"compiler {name}".encode()).hexdigest()
             for name in self.libs
+        }
+        self.fingerprints = {name: digest[:12] for name, digest in digests.items()}
+        self.tags = {
+            name: pp_wire.compiler_tag(digest, {}) for name, digest in digests.items()
         }
 
     def _loads(self, library):
@@ -1122,12 +1132,43 @@ class TestWireTilesCompilerTag(unittest.TestCase):
             self.assertEqual(pp_wire.libtpu_library_path(), self.libs["a"])
             with self._loads(self.libs["b"]):
                 self.assertEqual(pp_wire.libtpu_library_path(), self.libs["b"])
-        self.assertEqual(pp_wire.libtpu_fingerprint(self.libs["b"]), self.tags["b"])
+        self.assertEqual(
+            pp_wire.libtpu_fingerprint(self.libs["b"]), self.fingerprints["b"]
+        )
         # A rewritten library (new mtime) is hashed again.
         with open(self.libs["b"], "wb") as f:
             f.write(b"compiler a")
         os.utime(self.libs["b"], ns=(0, 10**9))
-        self.assertEqual(pp_wire.libtpu_fingerprint(self.libs["b"]), self.tags["a"])
+        self.assertEqual(
+            pp_wire.libtpu_fingerprint(self.libs["b"]), self.fingerprints["a"]
+        )
+
+    def test_the_tag_covers_the_library_and_each_compiler_flag(self):
+        digest = "ab" * 32
+        base = pp_wire.compiler_tag(digest, {})
+        # Unset and empty are the same.
+        self.assertEqual(base, pp_wire.compiler_tag(digest, {"XLA_FLAGS": ""}))
+        tags = {base, pp_wire.compiler_tag("cd" * 32, {})}
+        flags = ("LIBTPU_INIT_ARGS", "XLA_FLAGS", "TORCH_TPU_INTERNAL_XLA_OPTIONS")
+        for name in flags:
+            tags.add(pp_wire.compiler_tag(digest, {name: "--x=1"}))
+        self.assertEqual(len(tags), 2 + len(flags))
+
+    def test_other_compiler_flags_turn_the_wire_off_naming_them(self):
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with (
+            self._loads(self.libs["a"]),
+            patch.dict(os.environ, {"XLA_FLAGS": "--xla_example=true"}),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+        ):
+            reason = pp_wire.wire_tiles_off_reason()
+            self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
+        for word in (
+            self.tags["a"],
+            self.fingerprints["a"],
+            *pp_wire.COMPILER_TAG_ENV_VARS,
+        ):
+            self.assertIn(word, reason)
 
     def test_the_decision_stays_when_tpu_library_path_changes(self):
         spec = f"compiler={self.tags['a']};8192:col,*:row"
@@ -1508,7 +1549,10 @@ class TestWireTilesWiring(unittest.TestCase):
     def test_capture_writes_each_stage_forward_with_its_activation_indices(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        with patch.dict(os.environ, {pp_wire.XLA_OPTIONS_ENV_VAR: "--xla_example=1"}):
+        with patch.dict(
+            os.environ,
+            {pp_wire.XLA_OPTIONS_ENV_VAR: "--xla_example=1", "WORLD_SIZE": "4"},
+        ):
             capture = self._capture(tmp.name)
         capture(self._trace())
         # A forward without the activation (another width) writes nothing.
@@ -1561,6 +1605,11 @@ class TestWireTilesWiring(unittest.TestCase):
             },
         )
         self.assertEqual((sidecar["width"], sidecar["layers"]), (WIDE, [4, 8]))
+        self.assertEqual(sidecar["num_partitions"], 4)
+        # The derive tool reads every key the capture writes.
+        from sglang_tpu.tools import derive_pp_wire_tiles
+
+        self.assertEqual(set(sidecar), set(derive_pp_wire_tiles.SIDECAR_KEYS))
 
     def test_capture_keeps_one_module_bound_with_two_interfaces(self):
         tmp = tempfile.TemporaryDirectory()
