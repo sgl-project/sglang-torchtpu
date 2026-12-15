@@ -79,6 +79,10 @@ class LoweredTrace(NamedTuple):
     # kwargs), and of each output leaf's path, to its argument or result index.
     input_index: dict[str, int]
     output_index: dict[str, int]
+    # How the executable compiles: each argument's physical layout ([] =
+    # default) and the arguments donated to outputs (the KV pool).
+    argument_layouts: tuple[tuple[int, ...], ...]
+    donated_inputs: tuple[int, ...]
 
     def stablehlo_text(self) -> str:
         """The StableHLO module text this specialization compiles."""
@@ -1007,25 +1011,6 @@ class CompiledFunction:
                 model_input_count,
             )
 
-        if self._on_lowered is not None:
-            explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
-            self._on_lowered(
-                LoweredTrace(
-                    graph_inputs=tuple(graph_inputs),
-                    result_tensors=tuple(result_tensors),
-                    input_index={
-                        tree_util.keystr(path): explicit_input_start + position
-                        for position, path in enumerate(tensor_inputs_key_paths)
-                    },
-                    output_index={
-                        tree_util.keystr(path): position
-                        for position, (path, _) in enumerate(
-                            tree_util.tree_flatten_with_path(outputs)[0]
-                        )
-                    },
-                )
-            )
-
         # Step 4: Finish lowering to MLIR, then compile it.
         logger.info(
             "[direct_compile] lowering %d inputs, %d outputs, %d mutations, "
@@ -1082,6 +1067,28 @@ class CompiledFunction:
         donated_inputs = list(
             range(len(model_inputs), len(model_inputs) + len(kv_pool_inputs))
         )
+        if self._on_lowered is not None:
+            explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
+            self._on_lowered(
+                LoweredTrace(
+                    graph_inputs=tuple(graph_inputs),
+                    result_tensors=tuple(result_tensors),
+                    input_index={
+                        tree_util.keystr(path): explicit_input_start + position
+                        for position, path in enumerate(tensor_inputs_key_paths)
+                    },
+                    output_index={
+                        tree_util.keystr(path): position
+                        for position, (path, _) in enumerate(
+                            tree_util.tree_flatten_with_path(outputs)[0]
+                        )
+                    },
+                    argument_layouts=tuple(
+                        tuple(layout) for layout in argument_layouts
+                    ),
+                    donated_inputs=tuple(donated_inputs),
+                )
+            )
         start = time.perf_counter()
         if async_compile:
             with dynamo_timed("direct_compile_async_submit"):

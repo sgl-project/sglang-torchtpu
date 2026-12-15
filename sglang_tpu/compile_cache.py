@@ -214,10 +214,15 @@ def tpu_kernel_inputs_digest(
     are relative to the sglang_tpu package and sglang/srt roots, and every
     collection is sorted.
     """
+    from sglang_tpu import pp_wire
+
     source_digest, env_fields = _scan_kernel_sources(
         kernel_source_roots(package_root, srt_root)
     )
     inputs = {
+        # A wire table with a compiler field compiles tiled or plain by the
+        # libtpu, which its raw env value (in env_fields) does not show.
+        "pp_wire_tiles": pp_wire.wire_tiles_cache_key(),
         "sources": source_digest,
         # Knobs such as SGLANG_TPU_FP8_MOE_FP32_SCALES change kernel bodies
         # inside the custom op, where the FX graph cannot see them.

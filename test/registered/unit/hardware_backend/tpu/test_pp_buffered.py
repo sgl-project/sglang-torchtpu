@@ -1068,6 +1068,9 @@ class TestWireTilesOrder(unittest.TestCase):
                 pp_wire.probe_row_counts(8192), (504, 1024, 4096, 7680, 8192)
             )
             self.assertEqual(pp_wire.probe_row_counts(6000), (504, 1024, 4096))
+        # Counts that do not tile in their order travel plain: not probed.
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("129:col,8192:col,8193:col"):
+            self.assertEqual(pp_wire.probe_row_counts(9000), (8192,))
 
 
 class TestWireTilesCompilerTag(unittest.TestCase):
@@ -1076,6 +1079,10 @@ class TestWireTilesCompilerTag(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
+        # The libtpu and the decision are resolved once per process.
+        for cache in (pp_wire.process_libtpu, pp_wire._effective_table):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
         self.libs = {}
         for name in ("a", "b"):
             path = os.path.join(self.tmp.name, f"libtpu_{name}.so")
@@ -1105,6 +1112,18 @@ class TestWireTilesCompilerTag(unittest.TestCase):
             f.write(b"compiler a")
         os.utime(self.libs["b"], ns=(0, 10**9))
         self.assertEqual(pp_wire.libtpu_fingerprint(self.libs["b"]), self.tags["a"])
+
+    def test_the_decision_stays_when_tpu_library_path_changes(self):
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+            with self._loads(self.libs["a"]):
+                self.assertEqual(pp_wire.wire_tiles_order(8192, WIDE), pp_wire.COL)
+                libtpu = pp_wire.process_libtpu()
+            # Forwards traced with the first answer; every later reader agrees.
+            with self._loads(self.libs["b"]):
+                self.assertEqual(pp_wire.process_libtpu(), libtpu)
+                self.assertIsNone(pp_wire.wire_tiles_off_reason())
+                self.assertEqual(pp_wire.wire_tiles_order(8192, WIDE), pp_wire.COL)
 
     def test_matching_compiler_keeps_the_table(self):
         spec = f"compiler={self.tags['a']};8192:col,*:row"
@@ -1430,23 +1449,22 @@ class TestWireTilesWiring(unittest.TestCase):
         self.assertIsNone(status.off_reason)
         self.assertIn("SGLANG_TPU_PP_WIRE_TILES", status.refusal)
 
-    def test_capture_writes_each_stage_forward_with_its_activation_indices(self):
-        rows = 16
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        capture_root = tmp.name
-        capture = pp_wire.WireCapture(
-            capture_root,
+    def _capture(self, root):
+        return pp_wire.WireCapture(
+            root,
+            run_id="20261214T000000Z-0a0b0c0d",
             stage=1,
             pp_size=3,
             tp_size=1,
             layers=(4, 8),
             width=WIDE,
-            dtype=torch.float32,
+            model_opts_in=True,
         )
+
+    def _trace(self, rows=16):
         weight = torch.zeros(WIDE, WIDE)
         plain = torch.zeros(rows, WIDE)
-        trace = SimpleNamespace(
+        return SimpleNamespace(
             # A weight, then the proxy's residual and hidden states.
             graph_inputs=(weight, plain, plain),
             result_tensors=(plain, plain, torch.zeros(8, 8)),
@@ -1455,38 +1473,108 @@ class TestWireTilesWiring(unittest.TestCase):
                 "[1]['pp_proxy_tensors']['hidden_states']": 2,
             },
             output_index={"['hidden_states']": 0, "['residual']": 1},
+            argument_layouts=((), (), (1, 0)),
+            donated_inputs=(),
             stablehlo_text=lambda: "module @m {}",
         )
-        capture(trace)
+
+    def _written(self, root, suffix):
+        return sorted(
+            os.path.join(directory, name)
+            for directory, _, names in os.walk(root)
+            for name in names
+            if name.endswith(suffix)
+        )
+
+    def test_capture_writes_each_stage_forward_with_its_activation_indices(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        capture = self._capture(tmp.name)
+        capture(self._trace())
         # A forward without the activation (another width) writes nothing.
         capture(
             SimpleNamespace(
-                graph_inputs=(weight,),
-                result_tensors=(torch.zeros(rows, 128),),
+                graph_inputs=(torch.zeros(WIDE, WIDE),),
+                result_tensors=(torch.zeros(16, 128),),
                 input_index={},
                 output_index={"['hidden_states']": 0},
+                argument_layouts=((),),
+                donated_inputs=(),
                 stablehlo_text=lambda: "module @other {}",
             )
         )
-        (sidecar_path,) = sorted(
-            os.path.join(root, name)
-            for root, _, names in os.walk(capture_root)
-            for name in names
-            if name.endswith(".json")
-        )
+        (sidecar_path,) = self._written(tmp.name, ".json")
         self.assertEqual(os.path.basename(os.path.dirname(sidecar_path)), "stage1")
         with open(sidecar_path) as f:
             sidecar = json.load(f)
         with open(sidecar_path[: -len(".json")] + ".mlir") as f:
             self.assertEqual(f.read(), "module @m {}")
         self.assertEqual(
-            {k: sidecar[k] for k in ("rows", "hidden_input", "hidden_output")},
-            {"rows": rows, "hidden_input": 2, "hidden_output": 0},
+            {
+                key: sidecar[key]
+                for key in (
+                    "run_id",
+                    "rows",
+                    "dtype",
+                    "hidden_input",
+                    "hidden_output",
+                    "stream_inputs",
+                    "argument_layouts",
+                    "pp_wire_tiles",
+                )
+            },
+            {
+                "run_id": "20261214T000000Z-0a0b0c0d",
+                "rows": 16,
+                "dtype": "float32",
+                "hidden_input": 2,
+                "hidden_output": 0,
+                "stream_inputs": [1, 2],
+                "argument_layouts": [[], [], [1, 0]],
+                "pp_wire_tiles": True,
+            },
         )
-        self.assertEqual(
-            (sidecar["width"], sidecar["dtype"], sidecar["layers"]),
-            (WIDE, "float32", [4, 8]),
+        self.assertEqual((sidecar["width"], sidecar["layers"]), (WIDE, [4, 8]))
+
+    def test_capture_writers_on_other_hosts_do_not_share_a_temporary_file(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        capture = self._capture(tmp.name)
+        trace = self._trace()
+        stem = "rows16-" + hashlib.sha256(b"module @m {}").hexdigest()[:12]
+        # Another host's writer with the same process id holds this name.
+        os.makedirs(os.path.join(tmp.name, "stage1", f".{stem}.mlir.4242.tmp"))
+        with patch("os.getpid", return_value=4242):
+            capture(trace)
+        self.assertEqual(len(self._written(tmp.name, ".json")), 1)
+
+    def test_capture_skips_drafts_and_one_stage_before_checking_the_table(self):
+        from sglang_tpu.compilation import decoder_compile_policy
+
+        policy = DecoderTpuCompilePolicy(
+            t_bucketer=Bucketer(name="Token", buckets=[64]),
+            b_bucketer=Bucketer(name="Bs", buckets=[1]),
         )
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col"),
+        ):
+            for draft, pp_size in ((True, 2), (False, 1)):
+                policy.model_runner = SimpleNamespace(is_draft_worker=draft)
+                with patch.object(
+                    decoder_compile_policy,
+                    "get_parallel",
+                    return_value=SimpleNamespace(pp_size=pp_size),
+                ):
+                    self.assertIsNone(policy._pp_wire_capture())
+            policy.model_runner = SimpleNamespace(is_draft_worker=False)
+            with patch.object(
+                decoder_compile_policy,
+                "get_parallel",
+                return_value=SimpleNamespace(pp_size=2),
+            ):
+                with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
+                    policy._pp_wire_capture()
 
     def test_capture_is_refused_while_the_table_names_an_order(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):

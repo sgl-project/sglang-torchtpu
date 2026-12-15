@@ -41,8 +41,9 @@ import importlib.util
 import json
 import os
 import re
+import tempfile
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -145,31 +146,50 @@ def _file_fingerprint(path: str, size: int, mtime_ns: int) -> str:
     return digest.hexdigest()[:FINGERPRINT_HEX]
 
 
-def _compiler_off_reason(tag: str, library: str | None) -> str | None:
+class ProcessLibtpu(NamedTuple):
+    """The libtpu this process loads, resolved once (``process_libtpu``)."""
+
+    path: str | None
+    fingerprint: str | None
+    # Why the fingerprint is unknown: no library, or it can't be read.
+    error: str | None
+
+
+@functools.cache
+def process_libtpu() -> ProcessLibtpu:
+    """This process's libtpu and its fingerprint, resolved on first use and kept
+    for the process, so every reader (the forwards' trace, the hand-off, the
+    compile-cache key, the capture) sees the same compiler even if
+    TPU_LIBRARY_PATH changes later."""
+    path = libtpu_library_path()
+    if path is None:
+        return ProcessLibtpu(
+            None, None, "no libtpu (TPU_LIBRARY_PATH unset, no libtpu package)"
+        )
+    try:
+        return ProcessLibtpu(path, libtpu_fingerprint(path), None)
+    except OSError as exc:
+        return ProcessLibtpu(path, None, f"cannot read its libtpu {path} ({exc})")
+
+
+def _compiler_off_reason(tag: str) -> str | None:
     """Why a table derived for compiler ``tag`` is off in this process, or None
     when this process loads that compiler."""
     advice = (
         "the tile-ordered wire is off. Re-derive the table for this libtpu "
         "(python -m sglang_tpu.tools.derive_pp_wire_tiles)"
     )
-    if library is None:
-        return (
-            f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
-            f"process finds no libtpu (TPU_LIBRARY_PATH unset, no libtpu "
-            f"package): {advice}"
-        )
-    try:
-        own = libtpu_fingerprint(library)
-    except OSError as exc:
-        return (
-            f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
-            f"process cannot read its libtpu {library} ({exc}): {advice}"
-        )
-    if own == tag:
+    libtpu = process_libtpu()
+    if libtpu.fingerprint == tag:
         return None
+    if libtpu.fingerprint is None:
+        return (
+            f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
+            f"process finds {libtpu.error}: {advice}"
+        )
     return (
         f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
-        f"process loads compiler {own} ({library}): {advice}"
+        f"process loads compiler {libtpu.fingerprint} ({libtpu.path}): {advice}"
     )
 
 
@@ -183,21 +203,31 @@ class _WireTable(NamedTuple):
 
 
 @functools.cache
-def _effective_table(spec: str, library: str | None) -> _WireTable:
-    # Cached for the process: compiled forwards bake in the order, so the
-    # decision must not change after the first trace.
+def _effective_table(spec: str) -> _WireTable:
+    # Cached for the process, like process_libtpu: compiled forwards bake in
+    # the order, so the decision must not change after the first trace.
     fields, entries, default = _parse_table(spec)
     tag = fields.get(_COMPILER)
-    off_reason = None if tag is None else _compiler_off_reason(tag, library)
+    off_reason = None if tag is None else _compiler_off_reason(tag)
     if off_reason is not None:
         return _WireTable({}, None, off_reason)
     return _WireTable(entries, default, None)
 
 
 def _wire_table() -> _WireTable:
-    return _effective_table(
-        tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get(), libtpu_library_path()
-    )
+    return _effective_table(tpu_envs.SGLANG_TPU_PP_WIRE_TILES.get())
+
+
+def wire_tiles_cache_key() -> str:
+    """The table compiled forwards bake in, for compile-cache keys: the one in
+    force after the compiler check. The raw table string is not enough, since a
+    table with a compiler field compiles tiled or plain by the libtpu."""
+    try:
+        table = _wire_table()
+    except ValueError:
+        # Refused at start-up; warmup traces the plain wire meanwhile.
+        return "malformed"
+    return repr((sorted(table.entries.items()), table.default))
 
 
 def wire_tiles_configured() -> bool:
@@ -222,7 +252,12 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
     table, default, _ = _wire_table()
     rows: set[int] = set()
     for order in (COL, ROW):
-        listed = [r for r, o in table.items() if o == order and r <= max_rows]
+        # Counts that do not tile travel plain (wire_tiles_order).
+        listed = [
+            r
+            for r, o in table.items()
+            if o == order and r <= max_rows and _rows_fit(order, r)
+        ]
         if listed:
             rows.update((min(listed), max(listed)))
     if default is not None:
@@ -234,12 +269,15 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
     return tuple(sorted(rows))
 
 
+def _rows_fit(order: str, rows: int) -> bool:
+    # A col tile holds 128 tokens, a row tile 8.
+    return rows % (WIRE_WIDTH if order == COL else _TILE_ROWS) == 0
+
+
 def tiles_fit(order: str, rows: int, width: int) -> bool:
     """Whether a [rows, width] activation tiles evenly in ``order``: col tiles
     hold 128 tokens, row tiles 8, and both 128 columns."""
-    if width % WIRE_WIDTH:
-        return False
-    return rows % (WIRE_WIDTH if order == COL else _TILE_ROWS) == 0
+    return width % WIRE_WIDTH == 0 and _rows_fit(order, rows)
 
 
 def wire_tiles_order(rows: int, width: int) -> str | None:
@@ -323,33 +361,54 @@ def capture_dir() -> str | None:
     return directory
 
 
-def _activation_index(
+def model_hands_on_wire_tiles(model: Any) -> bool:
+    """Whether ``model`` hands on and takes the tile-ordered wire in its forward.
+    ``pp_wire_tiles`` is a class attribute only opted-in models declare; there is
+    no common model base class to carry its False default."""
+    return bool(getattr(model, "pp_wire_tiles", False))
+
+
+# Flags libtpu reads when it compiles; derive_pp_wire_tiles must compile with
+# the values the capture ran with.
+COMPILER_FLAG_ENV_VARS = ("LIBTPU_INIT_ARGS", "XLA_FLAGS")
+
+
+def _paths_at(
     index_by_path: dict[str, int],
     tensors: tuple[torch.Tensor, ...],
     *,
+    key: str,
     width: int,
-    dtype: torch.dtype,
-) -> int | None:
-    """The position of the pipeline activation, a [rows, width] tensor of the
-    transfer dtype at a ``hidden_states`` key, among ``tensors``; None if absent."""
-    found = [
+) -> list[int]:
+    """Positions among ``tensors`` of the [rows, width] tensors at ``key``."""
+    return sorted(
         index
         for path, index in index_by_path.items()
-        if path.endswith("['hidden_states']")
+        if path.endswith(f"[{key!r}]")
         and tensors[index].dim() == 2
         and int(tensors[index].shape[1]) == width
-        and tensors[index].dtype == dtype
-    ]
+    )
+
+
+def _activation_index(
+    index_by_path: dict[str, int], tensors: tuple[torch.Tensor, ...], *, width: int
+) -> int | None:
+    """The position of the pipeline activation, the [rows, width] tensor at a
+    ``hidden_states`` key, among ``tensors``; None if absent."""
+    found = _paths_at(index_by_path, tensors, key="hidden_states", width=width)
     if len(found) > 1:
         raise ValueError(f"several pipeline activations at {sorted(index_by_path)}")
     return found[0] if found else None
 
 
 def _write_atomic(path: Path, text: str) -> None:
-    # Ranks of one stage may write the same file at once.
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text)
-    os.replace(tmp, path)
+    # Ranks of one stage, on one host or several sharing the directory, may
+    # write the same file at once: each writes its own unique temporary file.
+    with tempfile.NamedTemporaryFile(
+        "w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
+    ) as tmp:
+        tmp.write(text)
+    os.replace(tmp.name, path)
 
 
 class WireCapture:
@@ -358,54 +417,63 @@ class WireCapture:
     ``<dir>/stage<k>/rows<r>-<digest>.mlir`` and ``.json``. Several forwards can
     share a row count (batch-size buckets, decode), so the module's content
     digest tells them apart and ranks of one stage that trace the same module
-    write the same file. Forwards without the activation are skipped."""
+    write the same file. Forwards without the activation are skipped.
+
+    The sidecar carries what derive_pp_wire_tiles needs to compile the module
+    as serving does (argument layouts, donated arguments, the libtpu
+    fingerprint and compiler flags) and to read it (the activation's argument
+    and result index, the stream arguments, the width and dtype), plus the run
+    ID every rank of one server launch shares and whether the model opts in."""
 
     def __init__(
         self,
         directory: str,
         *,
+        run_id: str,
         stage: int,
         pp_size: int,
         tp_size: int,
         layers: tuple[int, int],
         width: int,
-        dtype: torch.dtype,
+        model_opts_in: bool,
     ) -> None:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
-        self.dtype = dtype
         self.sidecar = {
+            "run_id": run_id,
             "stage": stage,
             "pp_size": pp_size,
             "tp_size": tp_size,
             "layers": list(layers),
             "width": width,
-            "dtype": str(dtype).removeprefix("torch."),
+            "pp_wire_tiles": model_opts_in,
+            "libtpu": process_libtpu().fingerprint,
+            "compiler_flags": {
+                name: os.environ.get(name) for name in COMPILER_FLAG_ENV_VARS
+            },
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:
         hidden_input = _activation_index(
-            trace.input_index, trace.graph_inputs, width=self.width, dtype=self.dtype
+            trace.input_index, trace.graph_inputs, width=self.width
         )
         hidden_output = _activation_index(
-            trace.output_index,
-            trace.result_tensors,
-            width=self.width,
-            dtype=self.dtype,
+            trace.output_index, trace.result_tensors, width=self.width
         )
-        rows = {
-            int(tensors[index].shape[0])
+        found = [
+            tensors[index]
             for tensors, index in (
                 (trace.graph_inputs, hidden_input),
                 (trace.result_tensors, hidden_output),
             )
             if index is not None
-        }
-        if not rows:
+        ]
+        if not found:
             return
-        if len(rows) > 1:
-            raise ValueError(f"a stage forward takes and hands on rows {sorted(rows)}")
-        (count,) = rows
+        shapes = {(int(t.shape[0]), t.dtype) for t in found}
+        if len(shapes) > 1:
+            raise ValueError(f"a stage forward takes and hands on {sorted(shapes)}")
+        ((count, dtype),) = shapes
         text = trace.stablehlo_text()
         digest = hashlib.sha256(text.encode()).hexdigest()
         stem = f"rows{count}-{digest[:FINGERPRINT_HEX]}"
@@ -415,8 +483,19 @@ class WireCapture:
         sidecar = {
             **self.sidecar,
             "rows": count,
+            "dtype": str(dtype).removeprefix("torch."),
             "hidden_input": hidden_input,
             "hidden_output": hidden_output,
+            # The received hidden state and residual.
+            "stream_inputs": sorted(
+                index
+                for key in ("hidden_states", "residual")
+                for index in _paths_at(
+                    trace.input_index, trace.graph_inputs, key=key, width=self.width
+                )
+            ),
+            "argument_layouts": [list(layout) for layout in trace.argument_layouts],
+            "donated_inputs": list(trace.donated_inputs),
             "module_sha256": digest,
         }
         _write_atomic(self.stage_dir / f"{stem}.json", json.dumps(sidecar, indent=1))

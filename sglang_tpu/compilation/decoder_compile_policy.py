@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
+import os
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar, Literal
@@ -531,6 +532,18 @@ class EagerLogitsCase(msgspec.Struct, frozen=True):
     spec_info: SpecInput | None = None
 
 
+@functools.cache
+def _pp_wire_capture_run_id() -> str:
+    """One ID per server launch for the capture sidecars, the same on every
+    rank: world rank 0's UTC time and a random suffix, broadcast once."""
+    from sglang.srt.distributed.parallel_state import get_world_group
+
+    candidate = (
+        f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(4).hex()}"
+    )
+    return get_world_group().broadcast_object(candidate, src=0)
+
+
 class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     """Compile, pad, unpad, and precompile one decoder boundary."""
 
@@ -833,7 +846,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if self.tracer == "direct":
             compiled, warmup_async = self._direct_compile(compile_fn)
         else:
-            if tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get() and not is_draft_worker:
+            if (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
+                and not is_draft_worker
+                and get_parallel().pp_size > 1
+            ):
                 raise ValueError(
                     "SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs --tpu-compile-tracer direct"
                 )
@@ -1049,21 +1066,22 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         stage's forward modules for derive_pp_wire_tiles (pp_wire.WireCapture)."""
         from sglang_tpu import pp_wire
 
-        directory = pp_wire.capture_dir()
-        if directory is None:
+        if not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
             return None
         runner = self.model_runner
         parallel = get_parallel()
         if runner.is_draft_worker or parallel.pp_size == 1:
             return None
+        directory = pp_wire.capture_dir()
         return pp_wire.WireCapture(
             directory,
+            run_id=_pp_wire_capture_run_id(),
             stage=parallel.pp_rank,
             pp_size=parallel.pp_size,
             tp_size=parallel.tp_size,
             layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
             width=pp_transfer_hidden_size(runner.model_config),
-            dtype=getattr(runner.model, "pp_transfer_dtype", runner.dtype),
+            model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
         )
 
     def get_direct_compile_kv_pool(self):

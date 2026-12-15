@@ -16,6 +16,7 @@ from sglang._lazy_import import LazyImport
 from sglang.srt.runtime_context import get_exec, get_parallel
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.envs import envs as tpu_envs
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.lowered_graph_cache import FileLoweredGraphStore
@@ -50,7 +51,16 @@ class WarmupQueue:
         # Under the direct tracer the bundle flags select the store (else they
         # select torch.compile bundles); without one, don't import its module.
         if graph.tpu_compile_tracer == "direct" and (save_dir or load_dir):
-            self.lowered_graph_store = create_lowered_graph_store(save_dir, load_dir)
+            if tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
+                # A stored graph skips the trace the capture writes from.
+                logger.info(
+                    "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: tracing every graph, "
+                    "without the lowered-graph store"
+                )
+            else:
+                self.lowered_graph_store = create_lowered_graph_store(
+                    save_dir, load_dir
+                )
         use_spmd_compile = graph.use_spmd_compile
         # Agree before compiler construction can enter mode-specific collectives.
         mode = (self.verify, use_spmd_compile)

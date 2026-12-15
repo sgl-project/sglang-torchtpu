@@ -82,7 +82,7 @@ def _wire_tiles_status(model: Any, hidden: int) -> WireTilesStatus:
         return WireTilesStatus(False, str(exc), None)
     if off_reason is not None:
         return WireTilesStatus(False, None, off_reason)
-    if not getattr(model, "pp_wire_tiles", False):
+    if not pp_wire.model_hands_on_wire_tiles(model):
         return WireTilesStatus(
             False,
             f"SGLANG_TPU_PP_WIRE_TILES is set but {type(model).__name__} does not "

@@ -7,6 +7,7 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import hashlib  # noqa: E402
 import json  # noqa: E402
+import os  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -35,6 +36,14 @@ HloModule jit_forward, entry_computation_layout={(f32[8192,8192]{1,0}, f32[8192,
   ROOT %add.1 = f32[8192,8192]{0,1:T(8,128)} add(%param_0.1, %param_0.1)
 }
 
+%called_computation.19 (param.9: f32[8192,8192]) -> f32[8192,8192] {
+  %param.9 = f32[8192,8192]{1,0:T(8,128)} parameter(0)
+  ROOT %custom-call.9 = f32[8192,8192]{0,1:T(8,128)} custom-call(%param.9), custom_call_target="tpu_custom_call", backend_config={"custom_call_config":{
+"body":"TUzvUgFNTElS"
+}
+}
+}, execution_thread="sparsecore"
+
 ENTRY %main.102 (Arg_137.1: s64[], Arg_138.1: f32[8192,8192], Arg_139.1: f32[8192,8192]) -> (f32[8192,8192], f32[8192,8192], s8[24592,8448,128]) {
   %Arg_139.1 = f32[8192,8192]{1,0:T(8,128)} parameter(139), backend_config={"flag_configs":[],"scoped_memory_configs":[{"memory_space":"1","offset":"0","size":"0"}],"used_scoped_memory_configs":[]}
   %Arg_138.1 = f32[8192,8192]{1,0:T(8,128)} parameter(138), backend_config={"flag_configs":[],"scoped_memory_configs":[{"memory_space":"1","offset":"0","size":"0"}],"used_scoped_memory_configs":[]}
@@ -46,7 +55,7 @@ ENTRY %main.102 (Arg_137.1: s64[], Arg_138.1: f32[8192,8192], Arg_139.1: f32[819
   %sparse-core-data-format-call.20.cloned.1.call-done = f32[8192,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.20.cloned.1.call-update)
   %multiply_reduce_fusion.7 = (f32[8192]{0:T(1024)S(1)}, f32[8192,8192]{0,1:T(8,128)}) fusion(%sparse-core-data-format-call.20.cloned.1.call-done, %sparse-core-data-format-call.19.cloned.1.call-done), kind=kLoop, calls=%fused_computation.194, metadata={source_file="-" source_line=89}
   %get-tuple-element.515 = f32[8192,8192]{0,1:T(8,128)} get-tuple-element(%multiply_reduce_fusion.7), index=1
-  %multiply_add_fusion = f32[8192,8192]{0,1:T(8,128)} fusion(%get-tuple-element.515, %add_rsqrt_fusion, /*index=2*/%bitcast.587), kind=kLoop, calls=%fused_computation.175, backend_config={"flag_configs":[],"custom_call_config":{"body":"TUzvUgFNTElS
+  %multiply_add_fusion = f32[8192,8192]{0,1:T(8,128)} fusion(%get-tuple-element.515, %add_rsqrt_fusion, /*index=2*/%bitcast.587), kind=kLoop, calls=%fused_computation.175, backend_config={"flag_configs":[],"custom_call_config":{"body":"TUzvUgFNTElS"
 }}, metadata={source_file="-" source_line=1963}
   %sparse-core-data-format-call.cloned.1.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation, backend_config={"flag_configs":[],"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING","core_type":"CORE_TYPE_SC"}}
   %sparse-core-data-format-call.cloned.1.call-update = ((f32[8192,8192]{0,1:T(8,128)}), f32[8192,8192]{1,0:T(8,128)}) call-update(%sparse-core-data-format-call.cloned.1.call-start, %multiply_add_fusion), backend_config={"flag_configs":[]}
@@ -74,7 +83,8 @@ ENTRY %main.102 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4
   %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
   %multiply_reduce_fusion.7 = (f32[4096]{0:T(1024)S(1)}, f32[4096,8192]{1,0:T(8,128)}) fusion(%Arg_138.1, %Arg_139.1), kind=kLoop, calls=%fused_computation.194
   %copy.3 = f32[4096,8192]{0,1:T(8,128)} copy(%get-tuple-element.9)
-  %multiply_add_fusion = f32[4096,8192]{1,0:T(8,128)} fusion(%get-tuple-element.479, %copy.3), kind=kLoop, calls=%fused_computation.175
+  %reduce_fusion.4 = f32[4096]{0} fusion(%copy.3), kind=kLoop, calls=%fused_computation.4
+  %multiply_add_fusion = f32[4096,8192]{1,0:T(8,128)} fusion(%get-tuple-element.479, %reduce_fusion.4), kind=kLoop, calls=%fused_computation.175
   ROOT %tuple.202 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%multiply_add_fusion, %broadcast.311)
 }
 """
@@ -98,8 +108,40 @@ ENTRY %main.102 (Arg_138.1: f32[512,8192], Arg_139.1: f32[512,8192]) -> (f32[512
 """
 
 
+# 4096 rows, relayouts the op names do not show: the received hidden state
+# moves to another memory space and is relaid out there (138), the residual
+# feeds a fusion whose root is a transpose (139), and the output comes from a
+# fusion whose root transposes a [width, rows] value.
+HLO_RELAYOUT_BY_LAYOUT = """\
+HloModule jit_forward
+
+%fused_transpose (param_0.1: f32[8192,4096]) -> f32[4096,8192] {
+  %param_0.1 = f32[8192,4096]{1,0:T(8,128)} parameter(0)
+  ROOT %transpose.1 = f32[4096,8192]{1,0:T(8,128)} transpose(%param_0.1), dimensions={1,0}
+}
+
+%fused_receive (param_0.2: f32[4096,8192]) -> f32[8192,4096] {
+  %param_0.2 = f32[4096,8192]{1,0:T(8,128)S(1)} parameter(0)
+  %transpose.2 = f32[8192,4096]{1,0:T(8,128)S(1)} transpose(%param_0.2), dimensions={1,0}
+  ROOT %bitcast.2 = f32[8192,4096]{1,0:T(8,128)S(1)} bitcast(%transpose.2)
+}
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %copy-start.4 = (f32[4096,8192]{1,0:T(8,128)S(1)}, f32[4096,8192]{1,0:T(8,128)}, u32[]{:S(2)}) copy-start(%Arg_138.1)
+  %copy-done.4 = f32[4096,8192]{1,0:T(8,128)S(1)} copy-done(%copy-start.4)
+  %copy.7 = f32[4096,8192]{0,1:T(8,128)S(1)} copy(%copy-done.4)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %fusion.5 = f32[8192,4096]{1,0:T(8,128)S(1)} fusion(%Arg_139.1), kind=kLoop, calls=%fused_receive
+  %fusion.6 = f32[8192,4096]{1,0:T(8,128)} fusion(%copy.7, %fusion.5), kind=kLoop, calls=%fused_compute
+  %fusion.8 = f32[4096,8192]{1,0:T(8,128)} fusion(%fusion.6), kind=kLoop, calls=%fused_transpose
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.8, %broadcast.3)
+}
+"""
+
+
 def _entry(hlo):
-    return derive.parse_entry(hlo)
+    return derive.parse_module(hlo)
 
 
 SNIPPETS = [
@@ -107,6 +149,7 @@ SNIPPETS = [
     ("8192_data_format_custom_call", HLO_8192_CUSTOM_CALL, 8192, COL),
     ("4096_fusion", HLO_4096, 4096, ROW),
     ("512_memory_space_copy", HLO_512, 512, ROW),
+    ("4096_relayout_by_layout", HLO_RELAYOUT_BY_LAYOUT, 4096, COL),
 ]
 
 
@@ -130,6 +173,14 @@ class TestBoundaryReaders(unittest.TestCase):
             _entry(hlo), input_index=index, rows=rows, width=WIDTH
         )
         self.assertEqual(reading.order, want, reading.evidence)
+
+    def test_parse_follows_wrapped_instructions_and_computation_footers(self):
+        module = derive.parse_module(HLO_8192)
+        body = module.computations["called_computation.19"]["custom-call.9"]
+        self.assertEqual(body.opcode, "custom-call")
+        self.assertIn('"body":"TUzvUgFNTElS"', body.attributes)
+        # The ENTRY computation after the footer parses whole.
+        self.assertTrue(module.entry["tuple.202"].root)
 
     def test_consumers_that_disagree_read_unknown(self):
         hlo = HLO_8192.replace(
@@ -212,50 +263,135 @@ class TestResolve(unittest.TestCase):
         )
 
 
+FINGERPRINT = "0123456789ab"
+FLAGS = {"LIBTPU_INIT_ARGS": "--xla_tpu_example=true", "XLA_FLAGS": ""}
+
+
+def _sidecar(stage, rows, text, **overrides):
+    """A capture sidecar of a three-stage run, as pp_wire.WireCapture writes it."""
+    return {
+        "run_id": "20261214T000000Z-0a0b0c0d",
+        "stage": stage,
+        "pp_size": 3,
+        "tp_size": 1,
+        "layers": [stage * 4, stage * 4 + 4],
+        "width": WIDTH,
+        "pp_wire_tiles": True,
+        "libtpu": FINGERPRINT,
+        "compiler_flags": FLAGS,
+        "rows": rows,
+        "dtype": "float32",
+        "hidden_input": None if stage == 0 else 139,
+        "hidden_output": None if stage == 2 else 0,
+        "stream_inputs": [] if stage == 0 else [138, 139],
+        "argument_layouts": [[]] * 140,
+        "donated_inputs": [],
+        "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        **overrides,
+    }
+
+
 class TestCaptureToTable(unittest.TestCase):
-    def test_a_capture_derives_its_table(self):
-        """Capture directory to table, with the deviceless compile stubbed: each
-        module's text names the HLO snippet it compiles to."""
-        snippets = {"m8192": HLO_8192, "m4096": HLO_4096}
+    """Capture directory to table, with the deviceless compile stubbed: each
+    module's text names the HLO snippet it compiles to."""
+
+    SNIPPETS = {"m8192": HLO_8192, "m4096": HLO_4096}
+
+    def derive(self, overrides=lambda stage, rows: {}):
+        compiled = []
+
+        def compile_deviceless(text, topology, **interface):
+            compiled.append(text)
+            return self.SNIPPETS[text.split("@")[1].split()[0]]
+
         with tempfile.TemporaryDirectory() as tmp:
             for stage in range(3):
                 for rows, name in ((8192, "m8192"), (4096, "m4096")):
                     text = f"module @{name} {{}}"
-                    sidecar = {
-                        "stage": stage,
-                        "pp_size": 3,
-                        "tp_size": 1,
-                        "layers": [stage * 4, stage * 4 + 4],
-                        "width": WIDTH,
-                        "dtype": "float32",
-                        "rows": rows,
-                        "hidden_input": None if stage == 0 else 139,
-                        "hidden_output": None if stage == 2 else 0,
-                        "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
-                    }
                     directory = Path(tmp, f"stage{stage}")
                     directory.mkdir(exist_ok=True)
                     (directory / f"rows{rows}-x.mlir").write_text(text)
+                    sidecar = _sidecar(stage, rows, text, **overrides(stage, rows))
                     (directory / f"rows{rows}-x.json").write_text(json.dumps(sidecar))
-            compiled = []
-
-            def compile_deviceless(text, topology):
-                compiled.append(text)
-                return snippets[text.split("@")[1].split()[0]]
-
             with (
+                patch.dict(os.environ, FLAGS),
                 patch.object(derive, "compile_deviceless", compile_deviceless),
                 patch.object(
                     derive,
                     "_this_libtpu_fingerprint",
-                    return_value=("0123456789ab", "/lib/libtpu.so"),
+                    return_value=(FINGERPRINT, "/lib/libtpu.so"),
                 ),
             ):
-                report = derive.derive(Path(tmp), topology="tpu7x:2x2x1")
-        self.assertEqual(report["table"], "compiler=0123456789ab;8192:col,4096:row")
-        # Stages with the same module text compile once.
+                return derive.derive(Path(tmp), topology="tpu7x:2x2x1"), compiled
+
+    def test_a_capture_derives_its_table(self):
+        report, compiled = self.derive()
+        self.assertEqual(report["table"], f"compiler={FINGERPRINT};8192:col,4096:row")
+        # Stages with the same module text and interface compile once.
         self.assertEqual(len(compiled), 2)
         self.assertEqual(len(report["modules"]), 6)
+
+    def test_a_model_that_does_not_opt_in_gets_a_diagnostic_report(self):
+        report, _ = self.derive(lambda stage, rows: {"pp_wire_tiles": stage != 1})
+        self.assertIsNone(report["table"])
+        self.assertEqual(report["note"], derive.DIAGNOSTIC_ONLY)
+        self.assertEqual(report["rows"]["8192"]["order"], COL)
+
+    @parameterized.expand(
+        [
+            ("run_id", {"run_id": "20261214T010000Z-ffffffff"}, "mixes runs"),
+            ("libtpu", {"libtpu": "ffffffffffff"}, "TPU_LIBRARY_PATH"),
+            ("compiler_flags", {"compiler_flags": {**FLAGS, "XLA_FLAGS": "--x"}}, ""),
+        ]
+    )
+    def test_a_capture_another_compile_wrote_is_refused(self, _, override, words):
+        # One stage from another run, or a capture this process can't replay.
+        if _ == "run_id":
+            overrides = lambda stage, rows: override if stage == 2 else {}
+        else:
+            overrides = lambda stage, rows: override
+        with self.assertRaisesRegex(ValueError, words):
+            self.derive(overrides)
+
+    def test_a_stream_argument_in_a_non_default_layout_is_off(self):
+        layouts = [[]] * 138 + [[0, 1], []]
+        report, _ = self.derive(
+            lambda stage, rows: {"argument_layouts": layouts} if rows == 8192 else {}
+        )
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("stream argument 138", report["rows"]["8192"]["reason"])
+        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+
+
+class TestServingInterface(unittest.TestCase):
+    TEXT = (
+        "module @m {\n  func.func @main(%arg0: tensor<8x128xf32>, "
+        "%arg1: tensor<64x128xi8> {jax.buffer_donor = true}, "
+        "%arg2: tensor<64x128xi8>, %arg3: tensor<128xf32>) -> "
+        "(tensor<8x128xf32>) {\n"
+    )
+
+    def test_donation_and_layouts_reach_the_module_arguments(self):
+        text = derive.apply_serving_interface(
+            self.TEXT,
+            argument_layouts=[[0, 1], [], [1, 0], [0]],
+            donated_inputs=[1, 2],
+        )
+        self.assertIn('%arg0: tensor<8x128xf32> {mhlo.layout_mode = "{0,1}"}', text)
+        # Already donated: unchanged; default layouts add nothing.
+        self.assertIn("%arg1: tensor<64x128xi8> {jax.buffer_donor = true},", text)
+        self.assertIn("%arg2: tensor<64x128xi8> {jax.buffer_donor = true},", text)
+        self.assertIn("%arg3: tensor<128xf32>)", text)
+
+    def test_a_compiled_parameter_without_serving_layout_is_an_error(self):
+        hlo = HLO_4096.replace(
+            "  %Arg_139.1",
+            "  %Arg_7.1 = bf16[64,128]{1,0:T(8,128)} parameter(7)\n  %Arg_139.1",
+        )
+        module = derive.parse_module(hlo)
+        layouts = [[]] * 7 + [[0, 1]]
+        self.assertIn("parameter(7)", derive._replay_error(module, layouts))
+        self.assertIsNone(derive._replay_error(module, layouts[:7] + [[1, 0]]))
 
 
 class TestModuleImport(unittest.TestCase):

@@ -23,6 +23,7 @@ from sglang_tpu.compilation.warmup_queue import (
     current_warmup_queue,
     eager_warmup,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -150,6 +151,15 @@ def test_only_a_bundle_flag_under_the_direct_tracer_builds_a_store(
     created = _distributed_queue(monkeypatch, save=save, tracer=tracer)
     with collect_warmups(group="cpu") as queue:
         assert queue.lowered_graph_store is None
+    assert created == []
+
+
+def test_a_wire_capture_traces_every_graph_without_the_store(monkeypatch):
+    # A stored graph would skip the trace the capture writes its module from.
+    created = _distributed_queue(monkeypatch, save="/bundle")
+    with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
+        with collect_warmups(group="cpu") as queue:
+            assert queue.lowered_graph_store is None
     assert created == []
 
 

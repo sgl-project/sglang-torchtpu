@@ -94,6 +94,31 @@ class TestKernelInputsDigest(CustomTestCase):
             package_root=self.root / "sglang_tpu", srt_root=self.root / "sglang/srt"
         )
 
+    def test_the_wire_table_in_force_keys_the_digest(self):
+        # One raw table compiles tiled or plain by the libtpu: a replaced
+        # libtpu must not reuse the other decision's executables.
+        from sglang_tpu import pp_wire
+
+        spec = "compiler=0123456789ab;8192:col"
+        digests = []
+        for fingerprint in ("0123456789ab", "ba9876543210"):
+            pp_wire._effective_table.cache_clear()
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+                patch.object(
+                    pp_wire,
+                    "process_libtpu",
+                    return_value=pp_wire.ProcessLibtpu(
+                        "/lib/libtpu.so", fingerprint, None
+                    ),
+                ),
+            ):
+                digests.append(self.digest())
+        pp_wire._effective_table.cache_clear()
+        self.assertNotEqual(digests[0], digests[1])
+        # Turned off, it keys like no table at all.
+        self.assertEqual(digests[1], self.base)
+
     def test_kernel_source_edits_change_the_digest(self):
         for path in (
             "sglang_tpu/kv_page_write.py",
