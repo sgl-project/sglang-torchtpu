@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import functools
 import inspect
-import os
 import time
 from collections.abc import Callable, Sequence
 from typing import Any, ClassVar, Literal
@@ -530,18 +529,6 @@ class EagerLogitsCase(msgspec.Struct, frozen=True):
     mode: ForwardMode
     capture_hidden_mode: CaptureHiddenMode
     spec_info: SpecInput | None = None
-
-
-@functools.cache
-def _pp_wire_capture_run_id() -> str:
-    """One ID per server launch for the capture sidecars, the same on every
-    rank: world rank 0's UTC time and a random suffix, broadcast once."""
-    from sglang.srt.distributed.parallel_state import get_world_group
-
-    candidate = (
-        f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.urandom(4).hex()}"
-    )
-    return get_world_group().broadcast_object(candidate, src=0)
 
 
 class DecoderTpuCompilePolicy(DecoderCompilePolicy):
@@ -1073,14 +1060,27 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if runner.is_draft_worker or parallel.pp_size == 1:
             return None
         directory = pp_wire.capture_dir()
+        model_config = runner.model_config
+        width = pp_transfer_hidden_size(model_config)
+        # Computed alike on every rank of one server, with no collective.
+        config_digest = pp_wire.capture_config_digest(
+            {
+                "model": model_config.hf_config.to_dict(),
+                "pp_size": parallel.pp_size,
+                "tp_size": parallel.tp_size,
+                "hidden_size": model_config.hidden_size,
+                "width": width,
+                "dtype": str(runner.dtype),
+            }
+        )
         return pp_wire.WireCapture(
             directory,
-            run_id=_pp_wire_capture_run_id(),
+            config_digest=config_digest,
             stage=parallel.pp_rank,
             pp_size=parallel.pp_size,
             tp_size=parallel.tp_size,
             layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
-            width=pp_transfer_hidden_size(runner.model_config),
+            width=width,
             model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
         )
 
@@ -1235,10 +1235,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return buffer if buffered else buffer[: shape[0]]
 
         hidden_shape = (num_tokens, transfer_size)
-        # A tile-ordered hand-off delivers the activation in its wire shape.
-        if buffered and getattr(self.model_runner.model, "pp_wire_tiles", False):
-            from sglang_tpu import pp_wire
+        from sglang_tpu import pp_wire
 
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if buffered and pp_wire.model_hands_on_wire_tiles(self.model_runner.model):
             hidden_shape = (
                 pp_wire.proxy_wire_shape(num_tokens, transfer_size) or hidden_shape
             )

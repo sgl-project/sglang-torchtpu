@@ -2108,14 +2108,19 @@ class TpuSRTPlatform(SRTPlatform):
             # topology discovery is therefore confined to the worker.
             _prepare_tpu_env(int(world_size), resolve_single_host_topology=True)
 
+            import torch_tpu  # noqa: F401
+
+            from sglang_tpu import pp_wire
             from sglang_tpu.compile_cache import (
                 add_tpu_kernel_inputs_to_compile_cache_key,
             )
 
-            # After _prepare_tpu_env: the key must see the final LIBTPU_INIT_ARGS.
+            # The cache key must see the final LIBTPU_INIT_ARGS (after
+            # _prepare_tpu_env) and the libtpu the runtime loads (after
+            # importing torch_tpu). Resolve that library once here: the key,
+            # the wire table and the wire capture all read this one value.
+            pp_wire.process_libtpu_path()
             add_tpu_kernel_inputs_to_compile_cache_key()
-
-            import torch_tpu  # noqa: F401
 
             apply_tpu_patches()
             # Resolve after worker setup, before Dynamo can trace either helper.

@@ -124,12 +124,12 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
             ).to(device)
 
         hidden_shape = (rows, transfer_size)
-        # A tile-ordered hand-off delivers the activation in its wire shape.
-        if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get() and getattr(
-            runner.model, "pp_wire_tiles", False
-        ):
-            from sglang_tpu import pp_wire
+        from sglang_tpu import pp_wire
 
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get() and (
+            pp_wire.model_hands_on_wire_tiles(runner.model)
+        ):
             hidden_shape = pp_wire.proxy_wire_shape(rows, transfer_size) or hidden_shape
         proxy = {
             "hidden_states": torch.randn(

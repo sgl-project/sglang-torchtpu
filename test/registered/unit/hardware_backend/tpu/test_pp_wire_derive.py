@@ -139,6 +139,95 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[409
 }
 """
 
+# Square projection (rows == width == 8192): a token-minor weight and a dot
+# that writes its result token-minor are other values, not the activation; the
+# activation itself is consumed and produced row-major.
+HLO_SQUARE_PROJECTION = """\
+HloModule jit_forward
+
+ENTRY %main.9 (Arg_5.1: f32[8192,8192], Arg_138.1: f32[8192,8192], Arg_139.1: f32[8192,8192]) -> (f32[8192,8192], f32[8192,8192]) {
+  %Arg_5.1 = f32[8192,8192]{0,1:T(8,128)} parameter(5)
+  %Arg_138.1 = f32[8192,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[8192,8192]{1,0:T(8,128)} parameter(139)
+  %dot.1 = f32[8192,8192]{0,1:T(8,128)} dot(%Arg_138.1, %Arg_5.1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  %dot.2 = f32[8192,8192]{0,1:T(8,128)} dot(%Arg_139.1, %Arg_5.1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  %add.3 = f32[8192,8192]{0,1:T(8,128)} add(%dot.1, %dot.2)
+  %dot.4 = f32[8192,8192]{1,0:T(8,128)} dot(%add.3, %Arg_5.1), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT %tuple.5 = (f32[8192,8192]{1,0:T(8,128)}, f32[8192,8192]{1,0:T(8,128)}) tuple(%dot.4, %broadcast.3)
+}
+"""
+
+# 4096 rows, relaid out through a bitcast and a copy: the received tensors
+# bitcast to [width, rows] {0,1} (the same bytes) and copy to [width, rows]
+# {1,0}, a physical transpose; the output comes back the mirror way, through
+# a 3-D bitcast as well.
+HLO_BITCAST_THEN_COPY = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %bitcast.21 = f32[8192,4096]{0,1:T(8,128)} bitcast(%Arg_138.1)
+  %copy.22 = f32[8192,4096]{1,0:T(8,128)} copy(%bitcast.21)
+  %bitcast.23 = f32[8192,4096]{0,1:T(8,128)} bitcast(%Arg_139.1)
+  %copy.24 = f32[8192,4096]{1,0:T(8,128)} copy(%bitcast.23)
+  %fusion.25 = f32[8192,4096]{1,0:T(8,128)} fusion(%copy.22, %copy.24), kind=kLoop, calls=%fused_compute
+  %copy.26 = f32[8192,4096]{0,1:T(8,128)} copy(%fusion.25)
+  %bitcast.28 = f32[4096,2,4096]{2,1,0:T(8,128)} bitcast(%copy.26)
+  %bitcast.27 = f32[4096,8192]{1,0:T(8,128)} bitcast(%bitcast.28)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%bitcast.27, %broadcast.3)
+}
+"""
+
+# 512 rows, row-major, with fusions whose root copies a parameter to another
+# memory space in the same {1,0} order: a move, not a relayout.
+HLO_SAME_ORDER_COPY_FUSION = """\
+HloModule jit_forward
+
+%fused_copy (param_0.1: f32[512,8192]) -> f32[512,8192] {
+  %param_0.1 = f32[512,8192]{1,0:T(8,128)} parameter(0)
+  ROOT %copy.1 = f32[512,8192]{1,0:T(8,128)S(1)} copy(%param_0.1)
+}
+
+%fused_copy_back (param_0.2: f32[512,8192]) -> f32[512,8192] {
+  %param_0.2 = f32[512,8192]{1,0:T(8,128)S(1)} parameter(0)
+  ROOT %copy.2 = f32[512,8192]{1,0:T(8,128)} copy(%param_0.2)
+}
+
+ENTRY %main.7 (Arg_138.1: f32[512,8192], Arg_139.1: f32[512,8192]) -> (f32[512,8192], f32[512,8192]) {
+  %Arg_138.1 = f32[512,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[512,8192]{1,0:T(8,128)} parameter(139)
+  %fusion.31 = f32[512,8192]{1,0:T(8,128)S(1)} fusion(%Arg_138.1), kind=kLoop, calls=%fused_copy
+  %fusion.32 = f32[512,8192]{1,0:T(8,128)S(1)} fusion(%Arg_139.1), kind=kLoop, calls=%fused_copy
+  %multiply_add_fusion = f32[512,8192]{1,0:T(8,128)S(1)} fusion(%fusion.31, %fusion.32), kind=kLoop, calls=%fused_compute
+  %fusion.33 = f32[512,8192]{1,0:T(8,128)} fusion(%multiply_add_fusion), kind=kLoop, calls=%fused_copy_back
+  ROOT %tuple.9 = (f32[512,8192]{1,0:T(8,128)}, f32[512,8192]{1,0:T(8,128)}) tuple(%fusion.33, %broadcast.3)
+}
+"""
+
+# 4096 rows: a plain transpose is a relayout whatever shape it leaves (138
+# and output 0), while a data-format call into or out of a 4-D layout leaves a
+# value the readers cannot follow (139 and output 1).
+HLO_TRANSPOSE_AND_4D = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %transpose.41 = f32[8192,4096]{1,0:T(8,128)} transpose(%Arg_138.1), dimensions={1,0}
+  %sparse-core-data-format-call.42.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation.42, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.42.call-update = ((f32[4096,8192]{1,0:T(8,128)}), f32[32,128,64,128]{3,2,1,0}) call-update(%sparse-core-data-format-call.42.call-start, %Arg_139.1)
+  %sparse-core-data-format-call.42.call-done = f32[32,128,64,128]{3,2,1,0} call-done(%sparse-core-data-format-call.42.call-update)
+  %fusion.43 = f32[8192,4096]{1,0:T(8,128)} fusion(%transpose.41, %sparse-core-data-format-call.42.call-done), kind=kLoop, calls=%fused_compute
+  %transpose.44 = f32[4096,8192]{1,0:T(8,128)} transpose(%fusion.43), dimensions={1,0}
+  %fusion.45 = f32[32,128,64,128]{3,2,1,0} fusion(%fusion.43), kind=kLoop, calls=%fused_compute_4d
+  %sparse-core-data-format-call.46.call-start = ((), (), (s32[1]{0:T(128)S(2)})) call-start(), async_execution_thread="sparsecore", to_apply=%called_computation.46, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.46.call-update = ((f32[32,128,64,128]{3,2,1,0}), f32[4096,8192]{1,0:T(8,128)}) call-update(%sparse-core-data-format-call.46.call-start, %fusion.45)
+  %sparse-core-data-format-call.46.call-done = f32[4096,8192]{1,0:T(8,128)} call-done(%sparse-core-data-format-call.46.call-update)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%transpose.44, %sparse-core-data-format-call.46.call-done)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -150,6 +239,9 @@ SNIPPETS = [
     ("4096_fusion", HLO_4096, 4096, ROW),
     ("512_memory_space_copy", HLO_512, 512, ROW),
     ("4096_relayout_by_layout", HLO_RELAYOUT_BY_LAYOUT, 4096, COL),
+    ("8192_square_projection", HLO_SQUARE_PROJECTION, 8192, ROW),
+    ("4096_bitcast_then_copy", HLO_BITCAST_THEN_COPY, 4096, COL),
+    ("512_same_order_copy_fusion", HLO_SAME_ORDER_COPY_FUSION, 512, ROW),
 ]
 
 
@@ -173,6 +265,28 @@ class TestBoundaryReaders(unittest.TestCase):
             _entry(hlo), input_index=index, rows=rows, width=WIDTH
         )
         self.assertEqual(reading.order, want, reading.evidence)
+
+    def test_a_transpose_relays_out_and_a_4d_value_reads_unknown(self):
+        module = _entry(HLO_TRANSPOSE_AND_4D)
+        rows = {"rows": 4096, "width": WIDTH}
+        orders = (
+            derive.read_receive(module, input_index=138, **rows),
+            derive.read_receive(module, input_index=139, **rows),
+            derive.read_send(module, output_index=0, **rows),
+            derive.read_send(module, output_index=1, **rows),
+        )
+        self.assertEqual(
+            [reading.order for reading in orders], [COL, None, COL, None], orders
+        )
+
+    def test_a_bitcast_to_another_shape_then_computed_on_reads_unknown(self):
+        hlo = HLO_BITCAST_THEN_COPY.replace(
+            "fusion(%copy.22, %copy.24)", "fusion(%copy.22, %bitcast.23)"
+        )
+        reading = derive.read_receive(
+            _entry(hlo), input_index=139, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
 
     def test_parse_follows_wrapped_instructions_and_computation_footers(self):
         module = derive.parse_module(HLO_8192)
@@ -270,7 +384,7 @@ FLAGS = {"LIBTPU_INIT_ARGS": "--xla_tpu_example=true", "XLA_FLAGS": ""}
 def _sidecar(stage, rows, text, **overrides):
     """A capture sidecar of a three-stage run, as pp_wire.WireCapture writes it."""
     return {
-        "run_id": "20261214T000000Z-0a0b0c0d",
+        "config_digest": "0a0b0c0d0e0f",
         "stage": stage,
         "pp_size": 3,
         "tp_size": 1,
@@ -297,12 +411,15 @@ class TestCaptureToTable(unittest.TestCase):
 
     SNIPPETS = {"m8192": HLO_8192, "m4096": HLO_4096}
 
-    def derive(self, overrides=lambda stage, rows: {}):
+    def derive(self, overrides=lambda stage, rows: {}, failing=()):
         compiled = []
 
         def compile_deviceless(text, topology, **interface):
             compiled.append(text)
-            return self.SNIPPETS[text.split("@")[1].split()[0]]
+            name = text.split("@")[1].split()[0]
+            if name in failing:
+                raise RuntimeError(f"cannot compile {name}")
+            return self.SNIPPETS[name]
 
         with tempfile.TemporaryDirectory() as tmp:
             for stage in range(3):
@@ -339,19 +456,63 @@ class TestCaptureToTable(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("run_id", {"run_id": "20261214T010000Z-ffffffff"}, "mixes runs"),
+            ("config_digest", {"config_digest": "ffffffffffff"}, "mixes runs"),
             ("libtpu", {"libtpu": "ffffffffffff"}, "TPU_LIBRARY_PATH"),
             ("compiler_flags", {"compiler_flags": {**FLAGS, "XLA_FLAGS": "--x"}}, ""),
         ]
     )
     def test_a_capture_another_compile_wrote_is_refused(self, _, override, words):
         # One stage from another run, or a capture this process can't replay.
-        if _ == "run_id":
+        if _ == "config_digest":
             overrides = lambda stage, rows: override if stage == 2 else {}
         else:
             overrides = lambda stage, rows: override
         with self.assertRaisesRegex(ValueError, words):
             self.derive(overrides)
+
+    @parameterized.expand(
+        [
+            ("overlap", 1, None, [2, 8], "overlap or leave a gap"),
+            ("gap", 2, None, [9, 12], "overlap or leave a gap"),
+            ("not_from_layer_0", 0, None, [1, 4], "overlap or leave a gap"),
+            ("two_ranges", 1, 4096, [4, 9], "several layer ranges"),
+        ]
+    )
+    def test_stages_that_do_not_partition_the_layers_are_refused(
+        self, _, bad_stage, bad_rows, layers, words
+    ):
+        def overrides(stage, rows):
+            hit = stage == bad_stage and bad_rows in (None, rows)
+            return {"layers": layers} if hit else {}
+
+        with self.assertRaisesRegex(ValueError, words):
+            self.derive(overrides)
+
+    def test_tensor_parallel_capture_reports_each_count_it_cannot_replay(self):
+        report, _ = self.derive(lambda stage, rows: {"tp_size": 2}, failing={"m8192"})
+        # The count that fails to compile is off, with the error; no crash.
+        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("cannot compile m8192", report["rows"]["8192"]["reason"])
+        self.assertEqual(report["warnings"], [derive.TP_REPLAY_UNSUPPORTED])
+        self.assertIn("TP > 1 replay unsupported", report["warnings"][0])
+        (single, _) = self.derive()
+        self.assertEqual(single["warnings"], [])
+
+    def test_a_module_that_cannot_be_read_leaves_only_its_count_off(self):
+        real_read_text = Path.read_text
+
+        def read_text(path, *args, **kwargs):
+            if path.suffix == ".mlir" and path.name.startswith("rows8192"):
+                raise OSError("unreadable")
+            return real_read_text(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", read_text):
+            report, _ = self.derive()
+        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+        self.assertIn("unreadable", report["rows"]["8192"]["reason"])
+        calls = {m["module"]: m["custom_calls"] for m in report["modules"]}
+        self.assertEqual(calls["stage0/rows8192-x.mlir"], [])
 
     def test_a_stream_argument_in_a_non_default_layout_is_off(self):
         layouts = [[]] * 138 + [[0, 1], []]

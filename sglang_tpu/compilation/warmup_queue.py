@@ -51,8 +51,12 @@ class WarmupQueue:
         # Under the direct tracer the bundle flags select the store (else they
         # select torch.compile bundles); without one, don't import its module.
         if graph.tpu_compile_tracer == "direct" and (save_dir or load_dir):
-            if tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
-                # A stored graph skips the trace the capture writes from.
+            if (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
+                and get_parallel().pp_size > 1
+            ):
+                # A stored graph skips the trace the pipeline capture writes
+                # from (decoder_compile_policy's _pp_wire_capture).
                 logger.info(
                     "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: tracing every graph, "
                     "without the lowered-graph store"

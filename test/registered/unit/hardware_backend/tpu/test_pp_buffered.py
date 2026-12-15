@@ -1026,11 +1026,11 @@ class TestWireTilesOrder(unittest.TestCase):
             self.assertIsNone(pp_wire.wire_tiles_order(12, 8192))
             self.assertIsNone(pp_wire.wire_tiles_order(64, 100))
         # With every count up to 512 listed, the default is probed above 512;
-        # "off" entries travel plain like the 512-row bucket probe_rows adds.
+        # the smallest "off" entry stands for the plain wire.
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(
             "128:off,256:off,384:off,512:off,*:col"
         ):
-            self.assertEqual(pp_wire.probe_row_counts(1024), (640,))
+            self.assertEqual(pp_wire.probe_row_counts(1024), (128, 640))
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("64:col"):
             self.assertIsNone(pp_wire.wire_tiles_order(64, 256))  # col needs rows % 128
             self.assertIsNone(pp_wire.wire_tiles_order(128, 256))  # no default
@@ -1063,14 +1063,23 @@ class TestWireTilesOrder(unittest.TestCase):
     def test_probe_takes_each_orders_smallest_and_largest_entry(self):
         table = "8192:col,4096:col,7680:row,7168:row,1024:row,512:off,*:row"
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(table):
-            # 504: the largest unlisted multiple of 8 up to 512 for the default.
+            # 504: the largest unlisted multiple of 8 up to 512 for the default;
+            # 512: the "off" entry, for the plain wire.
             self.assertEqual(
-                pp_wire.probe_row_counts(8192), (504, 1024, 4096, 7680, 8192)
+                pp_wire.probe_row_counts(8192), (504, 512, 1024, 4096, 7680, 8192)
             )
-            self.assertEqual(pp_wire.probe_row_counts(6000), (504, 1024, 4096))
-        # Counts that do not tile in their order travel plain: not probed.
+            self.assertEqual(pp_wire.probe_row_counts(6000), (504, 512, 1024, 4096))
+        # Counts that do not tile in their order travel plain: probed as the
+        # plain wire's count, never as a col count.
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("129:col,8192:col,8193:col"):
-            self.assertEqual(pp_wire.probe_row_counts(9000), (8192,))
+            self.assertEqual(pp_wire.probe_row_counts(9000), (129, 8192))
+
+    def test_probe_keeps_one_plain_count(self):
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("512:row,128:off"):
+            self.assertEqual(pp_wire.probe_row_counts(8192), (128, 512))
+        # No off entry and no default: an unlisted count near 512 travels plain.
+        with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col"):
+            self.assertEqual(pp_wire.probe_row_counts(8192), (512, 8192))
 
 
 class TestWireTilesCompilerTag(unittest.TestCase):
@@ -1080,7 +1089,11 @@ class TestWireTilesCompilerTag(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         # The libtpu and the decision are resolved once per process.
-        for cache in (pp_wire.process_libtpu, pp_wire._effective_table):
+        for cache in (
+            pp_wire.process_libtpu_path,
+            pp_wire.process_libtpu,
+            pp_wire._effective_table,
+        ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
         self.libs = {}
@@ -1156,7 +1169,8 @@ class TestWireTilesCompilerTag(unittest.TestCase):
                 self.assertTrue(pp_wire.wire_tiles_configured())
                 self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
                 self.assertIsNone(pp_wire.proxy_wire_shape(8192, WIDE))
-                self.assertEqual(pp_wire.probe_row_counts(8192), ())
+                # Only the plain wire is left to probe.
+                self.assertEqual(pp_wire.probe_row_counts(8192), (512,))
                 self.assertEqual(
                     pp_scheduler._wire_tiles_status(
                         SimpleNamespace(pp_wire_tiles=True), WIDE
@@ -1452,7 +1466,7 @@ class TestWireTilesWiring(unittest.TestCase):
     def _capture(self, root):
         return pp_wire.WireCapture(
             root,
-            run_id="20261214T000000Z-0a0b0c0d",
+            config_digest="0a0b0c0d0e0f",
             stage=1,
             pp_size=3,
             tp_size=1,
@@ -1461,7 +1475,7 @@ class TestWireTilesWiring(unittest.TestCase):
             model_opts_in=True,
         )
 
-    def _trace(self, rows=16):
+    def _trace(self, rows=16, argument_layouts=((), (), (1, 0))):
         weight = torch.zeros(WIDE, WIDE)
         plain = torch.zeros(rows, WIDE)
         return SimpleNamespace(
@@ -1473,7 +1487,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 "[1]['pp_proxy_tensors']['hidden_states']": 2,
             },
             output_index={"['hidden_states']": 0, "['residual']": 1},
-            argument_layouts=((), (), (1, 0)),
+            argument_layouts=argument_layouts,
             donated_inputs=(),
             stablehlo_text=lambda: "module @m {}",
         )
@@ -1513,7 +1527,7 @@ class TestWireTilesWiring(unittest.TestCase):
             {
                 key: sidecar[key]
                 for key in (
-                    "run_id",
+                    "config_digest",
                     "rows",
                     "dtype",
                     "hidden_input",
@@ -1524,7 +1538,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 )
             },
             {
-                "run_id": "20261214T000000Z-0a0b0c0d",
+                "config_digest": "0a0b0c0d0e0f",
                 "rows": 16,
                 "dtype": "float32",
                 "hidden_input": 2,
@@ -1536,17 +1550,25 @@ class TestWireTilesWiring(unittest.TestCase):
         )
         self.assertEqual((sidecar["width"], sidecar["layers"]), (WIDE, [4, 8]))
 
-    def test_capture_writers_on_other_hosts_do_not_share_a_temporary_file(self):
+    def test_capture_keeps_one_module_bound_with_two_interfaces(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         capture = self._capture(tmp.name)
-        trace = self._trace()
-        stem = "rows16-" + hashlib.sha256(b"module @m {}").hexdigest()[:12]
-        # Another host's writer with the same process id holds this name.
-        os.makedirs(os.path.join(tmp.name, "stage1", f".{stem}.mlir.4242.tmp"))
-        with patch("os.getpid", return_value=4242):
-            capture(trace)
-        self.assertEqual(len(self._written(tmp.name, ".json")), 1)
+        # Two ranks trace the same text; one binds the weight transposed.
+        capture(self._trace())
+        capture(self._trace(argument_layouts=((0, 1), (), (1, 0))))
+        # The same module and interface again maps onto an existing file.
+        capture(self._trace())
+        written = self._written(tmp.name, ".json")
+        layouts = []
+        for path in written:
+            with open(path) as f:
+                layouts.append(json.load(f)["argument_layouts"])
+        self.assertEqual(sorted(layouts), [[[], [], [1, 0]], [[0, 1], [], [1, 0]]])
+        # Readable by the derive tool under another user; no temporary left.
+        for path in written + self._written(tmp.name, ".mlir"):
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
+        self.assertEqual(self._written(tmp.name, ".tmp"), [])
 
     def test_capture_skips_drafts_and_one_stage_before_checking_the_table(self):
         from sglang_tpu.compilation import decoder_compile_policy

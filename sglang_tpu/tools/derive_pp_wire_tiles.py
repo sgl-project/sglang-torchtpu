@@ -16,7 +16,12 @@ sidecars record another libtpu fingerprint or other flags::
 It prints ``compiler=<libtpu fingerprint>;<rows>:<order>,...`` and writes a JSON
 report of every module's reading and every row count left off, and why. A
 capture of a model that does not opt in (``pp_wire_tiles``) gives the report
-only, marked diagnostic.
+only, marked diagnostic. The sidecars of one server share a config digest
+(model config, PP and TP sizes, widths, dtype) and their stages' layer ranges
+partition the model; the tool refuses a directory that mixes captures. With
+TP > 1 the report says the replay is unsupported: modules compile for one
+chip, and a module whose collectives need the partitions leaves its row count
+off with the compile error.
 
 Method:
 
@@ -30,22 +35,30 @@ Method:
    A row count whose stream arguments (received hidden state and residual)
    serving binds in a non-default layout is left off. Modules with the same
    text and interface (the middle stages) compile once.
-2. Read the optimized HLO at the stage boundary, by layout, for the
-   [rows, width] float32 activation the sidecar points at:
+2. Read the optimized HLO at the stage boundary, for the [rows, width]
+   float32 activation the sidecar points at, along the chain of ops that
+   carry that value unchanged: get-tuple-element, bitcast, copies (also to
+   another memory space), transposes, async ``-done`` halves, SparseCore
+   data-format calls, and fusions whose root is a copy, transpose or bitcast
+   of a parameter (``_step``). Other operands of an op that computes (a dot,
+   a reduction, a fusion with a compute root) are other values and are never
+   read, so a square weight that happens to be [rows, width] cannot pass for
+   the activation.
 
    - send: follow the hidden-state output (the root tuple's element at the
-     sidecar's output index) back through get-tuple-element, bitcast, async
-     start/update/done ops and memory-space copies (same dimension order) to
-     the op that produces it. It is a relayout, ``col``, when one of its
-     [rows, width] operands is token-minor ({0,1...}) or it is a fusion whose
-     root is a copy or transpose: the forward holds the activation token-minor
-     and converts it for the output. Otherwise ``row``.
+     sidecar's output index) back along that chain to the op that computes
+     it. A token-minor ({0,1...}) value or a relayout (a transpose, or a copy
+     to another dimension order) on the chain, the computed value included,
+     means the forward holds the activation token-minor: ``col``. A chain of
+     row-major [rows, width] values means ``row``. A bitcast to another shape
+     is followed (it moves no bytes); any other value on the chain that is
+     not a [rows, width] array (a 4-D data-format result, say) reads unknown.
    - receive: follow the hidden-state parameter, which the executable takes
-     row-major {1,0}, forward through bitcasts, async ops and memory-space
-     copies to the ops that use it. One that produces a token-minor
-     [rows, width] value, or a fusion whose root is a copy or transpose, is a
-     relayout: ``col``. One that takes it as it is: ``row``. Uses that
-     disagree: unknown.
+     row-major {1,0}, forward along such chains to each op that computes on
+     it. ``col`` when every chain holds a token-minor value or a relayout
+     before that op, ``row`` when every chain reaches it as the row-major
+     [rows, width] value, unknown when they disagree or a chain carries a
+     value of another shape (as for send).
 
    Asking whether any [rows, width] value anywhere is token-minor is not this
    test: forwards transpose internally at every size, so it reads ``col`` for
@@ -93,16 +106,10 @@ _CLOSERS = frozenset(_PAIRS.values())
 # An escape (taken whole, so an escaped quote stays inside its string), a
 # quote, or a bracket.
 _BRACKET_TOKENS = re.compile(r'\\.|"|[(){}\[\]]')
-# Ops a value passes through unchanged.
-_PASS_THROUGH = frozenset({"get-tuple-element", "bitcast"})
-# Ops that move a value without computing on it: copies, and the async op
-# pairs a copy or a SparseCore data-format call runs as (libtpu releases
-# differ in which they emit).
-_MOVES = frozenset(
+# Async op halves a copy or a SparseCore data-format call runs as (libtpu
+# releases differ in which they emit); the "-done" half ends every pair.
+_ASYNC_HALVES = frozenset(
     {
-        "copy",
-        "copy-start",
-        "transpose",
         "call-start",
         "call-update",
         "custom-call-start",
@@ -395,19 +402,107 @@ def _token_minor(layout: str) -> bool:
     return _order(layout).startswith("0,1")
 
 
-def _fusion_root_relayouts(op: Instruction, module: HloModule) -> bool:
-    """Whether ``op`` is a fusion whose root, through bitcasts, is a copy or a
-    transpose: a relayout whatever shape its operand has."""
-    if op.opcode != "fusion":
-        return False
+def _dim_order(shape: str) -> str | None:
+    """The dimension order of an array shape's layout (a tuple's first
+    element's, as for a copy-start), without tiling or memory space; None
+    without a layout."""
+    match = re.match(r"\(?\s*\w+\[[^\]]*\]\{([^}:]*)", shape)
+    return match.group(1) if match else None
+
+
+def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
+    """A SparseCore data-format call, or one half of one: the update half
+    names its call in the start op it takes first."""
+    marked = [op]
+    if op.opcode.endswith("-update") and op.operands and op.operands[0] in entry:
+        marked.append(entry[op.operands[0]])
+    return any(
+        "data-format" in m.name or "OFFLOAD_DATA_FORMATTING" in m.attributes
+        for m in marked
+    )
+
+
+def _fusion_source(op: Instruction, module: HloModule) -> tuple[int, bool] | None:
+    """For a fusion whose root, through bitcasts, copies and transposes, is one
+    of its parameters: that parameter's operand index, and whether the path
+    relays it out (a transpose, or a copy to another dimension order). None
+    for a fusion that computes."""
     called = _CALLS.search(op.attributes)
     computation = module.computations.get(called.group(1)) if called else None
     if not computation:
-        return False
-    root = next((i for i in computation.values() if i.root), None)
-    while root is not None and root.opcode == "bitcast" and root.operands:
-        root = computation.get(root.operands[0])
-    return root is not None and root.opcode in ("copy", "transpose")
+        return None
+    node = next((i for i in computation.values() if i.root), None)
+    relaid = False
+    while node is not None:
+        if node.opcode == "parameter":
+            return int(node.operand_text.strip()), relaid
+        if node.opcode not in ("bitcast", "copy", "transpose") or not node.operands:
+            return None
+        source = computation.get(node.operands[0])
+        if node.opcode == "transpose" or (
+            node.opcode == "copy"
+            and source is not None
+            and _dim_order(source.shape) != _dim_order(node.shape)
+        ):
+            relaid = True
+        node = source
+    return None
+
+
+class _Step(NamedTuple):
+    """A value-preserving op: the operand whose value it carries on (None when
+    that is ambiguous), and whether it relays the value out."""
+
+    source: str | None
+    relaid: bool
+
+
+def _step(op: Instruction, module: HloModule) -> _Step | None:
+    """How ``op`` carries a value on, or None when it computes: only
+    get-tuple-element, bitcast, copies, transposes, async ``-done`` halves,
+    data-format calls and fusions whose root is a copy, transpose or bitcast
+    of a parameter preserve the boundary activation. A transpose relays the
+    value out, and so does a copy to another dimension order; a copy that only
+    changes tiling or memory space does not."""
+    first = op.operands[0] if op.operands else None
+    if op.opcode in ("get-tuple-element", "bitcast"):
+        return _Step(first, False)
+    if op.opcode in ("copy", "copy-start"):
+        source = module.entry.get(first) if first else None
+        relaid = source is not None and _dim_order(source.shape) != _dim_order(op.shape)
+        return _Step(first, relaid)
+    if op.opcode.endswith("-done"):
+        return _Step(first, False)
+    if op.opcode == "transpose":
+        return _Step(first, True)
+    if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
+        if not _is_data_format(op, module.entry):
+            return None
+        # An update half takes its start op first, then the data.
+        data = op.operands[1:] if op.opcode.endswith("-update") else op.operands
+        return _Step(data[0] if len(data) == 1 else None, False)
+    if op.opcode == "fusion":
+        source = _fusion_source(op, module)
+        if source is None:
+            return None
+        index, relaid = source
+        return _Step(op.operands[index] if index < len(op.operands) else None, relaid)
+    return None
+
+
+def _carries(op: Instruction, rows: int, width: int) -> str:
+    """What ``op``'s result says about the value it carries: "row" for a
+    row-major [rows, width] array, "token" for a token-minor one, "tuple" for a
+    tuple (an async start or update; its "-done" half carries the value), and
+    "other" for any other array, a value this reader cannot follow."""
+    if op.shape.startswith("("):
+        return "tuple"
+    layouts = _layouts(op.shape, rows, width)
+    if not layouts:
+        return "other"
+    if any(_token_minor(layout) for layout in layouts):
+        return "token"
+    return "row" if all(_order(layout) == _ROW_MAJOR for layout in layouts) else "other"
 
 
 class Reading(NamedTuple):
@@ -421,7 +516,11 @@ class Reading(NamedTuple):
 def read_send(
     module: HloModule, *, output_index: int, rows: int, width: int
 ) -> Reading:
-    """The order the producer of the hidden-state output implies."""
+    """The order the hidden-state output's chain implies: follow it back
+    through value-preserving ops (``_step``) to the op that computes it. A
+    token-minor value or a relayout on that chain means ``col``; a chain of
+    row-major [rows, width] values means ``row``; any other value on it, or an
+    ambiguous source, reads unknown."""
     entry = module.entry
     root = next((op for op in entry.values() if op.root), None)
     if root is None:
@@ -434,72 +533,75 @@ def read_send(
         name = root.name
     else:
         return Reading(None, f"the root is not a tuple: no element {output_index}")
-    output = entry.get(name)
-    if output is None:
-        return Reading(None, f"the output {name} is not defined in ENTRY")
-    layouts = _layouts(output.shape, rows, width)
-    if not layouts or any(_order(layout) != _ROW_MAJOR for layout in layouts):
-        return Reading(None, f"the output {name} leaves as {output.shape}")
-    chain = [name]
-    for _ in range(len(entry)):
+    chain: list[str] = []
+    for _ in range(len(entry) + 1):
         op = entry.get(name)
         if op is None:
-            return Reading(None, f"{' <- '.join(chain)}: not defined in ENTRY")
-        if op.opcode in _PASS_THROUGH or op.opcode.endswith("-done"):
-            if not op.operands:
-                return Reading(None, f"{' <- '.join(chain)}: no operand")
-            name = op.operands[0]
-            chain.append(name)
-            continue
-        # An async update takes its start op first, then the data.
-        skip = 1 if op.opcode.endswith("-update") else 0
-        sources = [
-            (operand, _layouts(entry[operand].shape, rows, width))
-            for operand in op.operands[skip:]
-            if operand in entry and _layouts(entry[operand].shape, rows, width)
-        ]
-        token_minor = [
-            f"{operand} {{{layout}}}"
-            for operand, layouts in sources
-            for layout in layouts
-            if _token_minor(layout)
-        ]
-        evidence = f"{' <- '.join(chain)} ({op.opcode})"
-        if token_minor:
-            return Reading(pp_wire.COL, f"{evidence} <- {token_minor[0]}")
-        if _fusion_root_relayouts(op, module):
-            return Reading(pp_wire.COL, f"{evidence}: its root relayouts")
-        if op.opcode in _MOVES and sources:
-            # A memory-space copy (same dimension order): look further back.
-            name = sources[0][0]
-            chain.append(name)
-            continue
-        return Reading(pp_wire.ROW, evidence)
+            return Reading(None, f"{' <- '.join(chain)} <- {name}: not in ENTRY")
+        chain.append(f"{name} ({op.opcode})")
+        evidence = " <- ".join(chain)
+        carries = _carries(op, rows, width)
+        if not chain[1:] and carries != "row":
+            return Reading(None, f"the output leaves as {op.shape}")
+        if carries == "token":
+            return Reading(pp_wire.COL, f"{evidence}: token-minor")
+        step = _step(op, module)
+        if step is None:
+            # The op that computes the activation; its operands are other
+            # values. A tuple here is read through the get-tuple-element.
+            if carries == "other":
+                return Reading(None, f"{evidence}: computes {op.shape}")
+            return Reading(pp_wire.ROW, evidence)
+        if step.relaid:
+            return Reading(pp_wire.COL, f"{evidence}: relays it out")
+        if carries == "other" and op.opcode != "bitcast":
+            # A bitcast keeps the bytes in place, so the chain goes on to see
+            # whether an op reorders them; any other op leaving another shape
+            # is one this reader cannot follow.
+            return Reading(None, f"{evidence}: carries {op.shape}")
+        if step.source is None or step.source not in entry:
+            return Reading(None, f"{evidence}: ambiguous source")
+        name = step.source
     return Reading(None, "the producer chain does not end")
 
 
-def _uses(module: HloModule, name: str, rows: int, width: int) -> list[Instruction]:
-    """The ops that use ``name``, seen through bitcasts, get-tuple-element, and
-    moves that keep it row-major (async ops, memory-space copies)."""
-    found = []
+def _votes(
+    module: HloModule, name: str, rows: int, width: int
+) -> list[tuple[str, str | None]]:
+    """(op, order) for each end of the chains that carry the value ``name``
+    forward: ``col`` at a relayout or a token-minor value, ``row`` at an op
+    that computes on a row-major value, None at a value the reader cannot
+    follow."""
+    votes = []
     for op in module.entry.values():
         if name not in op.operands:
             continue
-        layouts = _layouts(op.shape, rows, width)
-        keeps_order = all(_order(layout) == _ROW_MAJOR for layout in layouts)
-        if op.opcode in _PASS_THROUGH or (
-            (op.opcode in _MOVES or op.opcode.endswith("-done")) and keeps_order
-        ):
-            found.extend(_uses(module, op.name, rows, width))
+        step = _step(op, module)
+        if step is None or step.source != name:
+            # Computes on the value (or takes it as another operand): row when
+            # the value is still the row-major activation, unknown after a
+            # bitcast to another shape.
+            computed = _carries(module.entry[name], rows, width) != "other"
+            votes.append((op.name, pp_wire.ROW if computed else None))
+            continue
+        carries = _carries(op, rows, width)
+        if step.relaid or carries == "token":
+            votes.append((op.name, pp_wire.COL))
+        elif carries == "other" and op.opcode != "bitcast":
+            votes.append((op.name, None))
         else:
-            found.append(op)
-    return found
+            votes.extend(_votes(module, op.name, rows, width))
+    return votes
 
 
 def read_receive(
     module: HloModule, *, input_index: int, rows: int, width: int
 ) -> Reading:
-    """The order the uses of the hidden-state parameter imply."""
+    """The order the hidden-state parameter's chains imply: follow it forward
+    through value-preserving ops; ``col`` when every chain reaches a relayout
+    or a token-minor value before an op computes on it, ``row`` when none
+    does, unknown when they disagree or a chain carries a value the reader
+    cannot follow."""
     param = next(
         (
             op
@@ -510,22 +612,13 @@ def read_receive(
     )
     if param is None:
         return Reading(None, f"no parameter({input_index})")
-    layouts = _layouts(param.shape, rows, width)
-    if not layouts or any(_order(layout) != _ROW_MAJOR for layout in layouts):
+    if _carries(param, rows, width) != "row":
         return Reading(None, f"parameter({input_index}) is {param.shape}")
-    votes = {}
-    for op in _uses(module, param.name, rows, width):
-        relaid = any(
-            _token_minor(layout) for layout in _layouts(op.shape, rows, width)
-        ) or _fusion_root_relayouts(op, module)
-        votes[op.name] = pp_wire.COL if relaid else pp_wire.ROW
+    votes = _votes(module, param.name, rows, width)
     if not votes:
         return Reading(None, f"parameter({input_index}) is unused")
-    evidence = ", ".join(
-        f"{name} ({module.entry[name].opcode}): {order}"
-        for name, order in votes.items()
-    )
-    orders = set(votes.values())
+    evidence = ", ".join(f"{op}: {order}" for op, order in votes)
+    orders = {order for _, order in votes}
     return Reading(orders.pop() if len(orders) == 1 else None, evidence)
 
 
@@ -564,6 +657,8 @@ class ModuleReading(NamedTuple):
     send: Reading | None
     receive: Reading | None
     error: str | None
+    # The custom calls the captured module makes.
+    custom_calls: tuple[str, ...] = ()
 
 
 def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
@@ -651,13 +746,17 @@ def emit_table(orders: Mapping[int, str | None], fingerprint: str) -> str:
 
 
 # Sidecar fields every module of one capture shares.
-_RUN_FIELDS = ("run_id", "pp_size", "tp_size", "width", "dtype", "libtpu")
+_RUN_FIELDS = ("config_digest", "pp_size", "tp_size", "width", "dtype", "libtpu")
+TP_REPLAY_UNSUPPORTED = (
+    "TP > 1 replay unsupported: modules compile for one chip, so a module with "
+    "tensor-parallel collectives may fail to compile; its row count stays off"
+)
 
 
 def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     """Each module with its sidecar, and the run fields every sidecar shares;
-    raises on a directory that mixes captures (another run ID, model layout,
-    libtpu or compiler flags)."""
+    raises on a directory that mixes captures (another config digest, libtpu
+    or compiler flags) or whose stages do not partition the layers."""
     captured = []
     for sidecar_path in sorted(directory.glob("stage*/rows*.json")):
         sidecar = json.loads(sidecar_path.read_text())
@@ -677,11 +776,31 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
             f"{sorted(runs, key=repr)})"
         )
     (run,) = runs
+    _check_layer_partition(captured)
     return captured, {
         **dict(zip(_RUN_FIELDS, run)),
         "compiler_flags": json.loads(run[-1]),
         "model_opts_in": all(sidecar["pp_wire_tiles"] for _, sidecar in captured),
     }
+
+
+def _check_layer_partition(captured: list[tuple[Path, dict]]) -> None:
+    """Raise unless each stage has one layer range and the captured stages'
+    ranges run on from layer 0 without overlap or gap."""
+    ranges: dict[int, set[tuple[int, int]]] = {}
+    for _, sidecar in captured:
+        ranges.setdefault(sidecar["stage"], set()).add(tuple(sidecar["layers"]))
+    if any(len(r) > 1 for r in ranges.values()):
+        raise ValueError(f"a stage has several layer ranges: {ranges}")
+    end = 0
+    for stage in sorted(ranges):
+        ((first, last),) = ranges[stage]
+        if first != end:
+            raise ValueError(
+                f"stage {stage} starts at layer {first}, after layer {end}: the "
+                f"stages overlap or leave a gap ({dict(sorted(ranges.items()))})"
+            )
+        end = last
 
 
 def _check_compiler(run: Mapping, fingerprint: str) -> None:
@@ -715,9 +834,13 @@ def _read_captured(
     topology: str,
     compiled: dict[str, str | Exception],
 ) -> ModuleReading:
-    """One captured module's reading; a module that does not compile, does not
-    compile as serving does, or does not parse reads as an error."""
+    """One captured module's reading; a module that cannot be read, does not
+    compile, does not compile as serving does, or does not parse reads as an
+    error."""
+    custom_calls: tuple[str, ...] = ()
     try:
+        text = module_path.read_text()
+        custom_calls = tuple(sorted(set(_CUSTOM_CALL.findall(text))))
         error = stream_layout_error(sidecar)
         if error is not None:
             raise ValueError(error)
@@ -732,7 +855,7 @@ def _read_captured(
         if key not in compiled:
             try:
                 compiled[key] = compile_deviceless(
-                    module_path.read_text(),
+                    text,
                     topology,
                     argument_layouts=sidecar["argument_layouts"],
                     donated_inputs=sidecar["donated_inputs"],
@@ -742,7 +865,7 @@ def _read_captured(
         hlo = compiled[key]
         if isinstance(hlo, Exception):
             raise hlo
-        return read_module(hlo, sidecar, name)
+        return read_module(hlo, sidecar, name)._replace(custom_calls=custom_calls)
     except Exception as exc:  # reported per module, the count stays off
         return ModuleReading(
             sidecar["stage"],
@@ -751,6 +874,7 @@ def _read_captured(
             None,
             None,
             f"{type(exc).__name__}: {str(exc)[:500]}",
+            custom_calls,
         )
 
 
@@ -776,9 +900,7 @@ def derive(directory: Path, *, topology: str) -> dict:
                 "send": reading.send._asdict() if reading.send else None,
                 "receive": reading.receive._asdict() if reading.receive else None,
                 "error": reading.error,
-                "custom_calls": sorted(
-                    set(_CUSTOM_CALL.findall(module_path.read_text()))
-                ),
+                "custom_calls": list(reading.custom_calls),
             }
         )
     resolved = resolve(
@@ -789,6 +911,7 @@ def derive(directory: Path, *, topology: str) -> dict:
         # Without the model's opt-in a table would only be refused at start-up.
         "table": emit_table(orders, fingerprint) if run["model_opts_in"] else None,
         "note": None if run["model_opts_in"] else DIAGNOSTIC_ONLY,
+        "warnings": [TP_REPLAY_UNSUPPORTED] if run["tp_size"] > 1 else [],
         "libtpu": {"path": library, "fingerprint": fingerprint},
         "topology": topology,
         "run": run,
@@ -815,6 +938,8 @@ def main(argv: list[str] | None = None) -> None:
         args.out.write_text(json.dumps(report, indent=1))
     for rows, entry in report["rows"].items():
         print(f"{rows}: {entry['order'] or 'off'} ({entry['reason']})", file=sys.stderr)
+    for warning in report["warnings"]:
+        print(warning, file=sys.stderr)
     if report["table"] is None:
         print(report["note"], file=sys.stderr)
     else:

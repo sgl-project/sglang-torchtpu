@@ -156,12 +156,20 @@ class ProcessLibtpu(NamedTuple):
 
 
 @functools.cache
+def process_libtpu_path() -> str | None:
+    """The libtpu this process loads, resolved on first call and kept for the
+    process. TPU workers call it right after importing torch_tpu, so the path
+    is the one the runtime settled on; every later reader sees it even if
+    TPU_LIBRARY_PATH changes."""
+    return libtpu_library_path()
+
+
+@functools.cache
 def process_libtpu() -> ProcessLibtpu:
-    """This process's libtpu and its fingerprint, resolved on first use and kept
-    for the process, so every reader (the forwards' trace, the hand-off, the
-    compile-cache key, the capture) sees the same compiler even if
-    TPU_LIBRARY_PATH changes later."""
-    path = libtpu_library_path()
+    """This process's libtpu (``process_libtpu_path``) and its fingerprint,
+    hashed on first use and kept, so every reader (the forwards' trace, the
+    hand-off, the compile-cache key, the capture) sees the same compiler."""
+    path = process_libtpu_path()
     if path is None:
         return ProcessLibtpu(
             None, None, "no libtpu (TPU_LIBRARY_PATH unset, no libtpu package)"
@@ -242,13 +250,22 @@ def wire_tiles_off_reason() -> str | None:
     return _wire_table().off_reason
 
 
+def _near_512(counts: list[int]) -> list[int]:
+    """The largest of ``counts`` up to 512, else the smallest above; [] if none."""
+    small = [r for r in counts if r <= 512]
+    if small:
+        return [max(small)]
+    return [min(counts)] if counts else []
+
+
 def probe_row_counts(max_rows: int) -> tuple[int, ...]:
-    """Row counts up to ``max_rows`` that cross the wire once in each order the
-    table uses: the smallest and the largest explicit entry of each order, plus
-    one count the ``*`` default governs (the largest unlisted one up to 512,
-    else the smallest unlisted one above). At most five, however long the table:
-    the all-gather already proved every rank holds the same table, so the probe
-    only needs each map to deliver exact data over the real transport."""
+    """Row counts up to ``max_rows`` that cross the wire once in each form the
+    table uses: the smallest and the largest explicit entry of each order, one
+    count the ``*`` default's order governs, and one count that travels plain
+    (an "off" entry or one that does not tile, else an unlisted count no order
+    governs). At most six, however long the table: the all-gather already
+    proved every rank holds the same table, so the probe only needs each map,
+    and the plain wire, to deliver exact data over the real transport."""
     table, default, _ = _wire_table()
     rows: set[int] = set()
     for order in (COL, ROW):
@@ -260,12 +277,24 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
         ]
         if listed:
             rows.update((min(listed), max(listed)))
+    unlisted = [
+        r for r in range(_TILE_ROWS, max_rows + 1, _TILE_ROWS) if r not in table
+    ]
     if default is not None:
-        step = WIRE_WIDTH if default == COL else _TILE_ROWS
-        unlisted = [r for r in range(step, max_rows + 1, step) if r not in table]
-        small = [r for r in unlisted if r <= 512]
-        if small or unlisted:
-            rows.add(small[-1] if small else unlisted[0])
+        rows.update(_near_512([r for r in unlisted if _rows_fit(default, r)]))
+    plain = sorted(
+        r
+        for r, o in table.items()
+        if r <= max_rows and (o is None or not _rows_fit(o, r))
+    )
+    if plain:
+        rows.add(plain[0])
+    else:
+        rows.update(
+            _near_512(
+                [r for r in unlisted if default is None or not _rows_fit(default, r)]
+            )
+        )
     return tuple(sorted(rows))
 
 
@@ -408,28 +437,42 @@ def _write_atomic(path: Path, text: str) -> None:
         "w", dir=path.parent, prefix=f".{path.name}.", suffix=".tmp", delete=False
     ) as tmp:
         tmp.write(text)
+    # NamedTemporaryFile creates the file 0600; the capture is read by the
+    # derive tool, maybe as another user.
+    os.chmod(tmp.name, 0o644)
     os.replace(tmp.name, path)
+
+
+def capture_config_digest(config: dict[str, Any]) -> str:
+    """A digest of what fixes a stage forward's interface (model config, PP and
+    TP sizes, hidden and transfer widths, compute dtype), the same on every rank
+    of one server; derive_pp_wire_tiles refuses a capture that mixes digests."""
+    encoded = json.dumps(config, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
 
 
 class WireCapture:
     """Writes the StableHLO module of each forward that takes or hands on the
     pipeline activation, with a JSON sidecar, as
     ``<dir>/stage<k>/rows<r>-<digest>.mlir`` and ``.json``. Several forwards can
-    share a row count (batch-size buckets, decode), so the module's content
-    digest tells them apart and ranks of one stage that trace the same module
-    write the same file. Forwards without the activation are skipped.
+    share a row count (batch-size buckets, decode), and one module can be bound
+    with other argument layouts, so the digest covers the module text and its
+    compile interface; ranks of one stage that trace the same module with the
+    same interface write the same file. Forwards without the activation are
+    skipped.
 
     The sidecar carries what derive_pp_wire_tiles needs to compile the module
     as serving does (argument layouts, donated arguments, the libtpu
     fingerprint and compiler flags) and to read it (the activation's argument
-    and result index, the stream arguments, the width and dtype), plus the run
-    ID every rank of one server launch shares and whether the model opts in."""
+    and result index, the stream arguments, the width and dtype), the config
+    digest and layer range that tie it to one server's stage partition, and
+    whether the model opts in."""
 
     def __init__(
         self,
         directory: str,
         *,
-        run_id: str,
+        config_digest: str,
         stage: int,
         pp_size: int,
         tp_size: int,
@@ -440,7 +483,7 @@ class WireCapture:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
         self.sidecar = {
-            "run_id": run_id,
+            "config_digest": config_digest,
             "stage": stage,
             "pp_size": pp_size,
             "tp_size": tp_size,
@@ -475,8 +518,13 @@ class WireCapture:
             raise ValueError(f"a stage forward takes and hands on {sorted(shapes)}")
         ((count, dtype),) = shapes
         text = trace.stablehlo_text()
-        digest = hashlib.sha256(text.encode()).hexdigest()
-        stem = f"rows{count}-{digest[:FINGERPRINT_HEX]}"
+        argument_layouts = [list(layout) for layout in trace.argument_layouts]
+        donated_inputs = list(trace.donated_inputs)
+        module_sha256 = hashlib.sha256(text.encode()).hexdigest()
+        name_digest = hashlib.sha256(
+            json.dumps([module_sha256, argument_layouts, donated_inputs]).encode()
+        ).hexdigest()
+        stem = f"rows{count}-{name_digest[:FINGERPRINT_HEX]}"
         self.stage_dir.mkdir(parents=True, exist_ok=True)
         # The module first: the tool reads a module once its sidecar exists.
         _write_atomic(self.stage_dir / f"{stem}.mlir", text)
@@ -494,8 +542,8 @@ class WireCapture:
                     trace.input_index, trace.graph_inputs, key=key, width=self.width
                 )
             ),
-            "argument_layouts": [list(layout) for layout in trace.argument_layouts],
-            "donated_inputs": list(trace.donated_inputs),
-            "module_sha256": digest,
+            "argument_layouts": argument_layouts,
+            "donated_inputs": donated_inputs,
+            "module_sha256": module_sha256,
         }
         _write_atomic(self.stage_dir / f"{stem}.json", json.dumps(sidecar, indent=1))

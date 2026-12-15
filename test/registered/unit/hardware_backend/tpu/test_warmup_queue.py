@@ -154,13 +154,21 @@ def test_only_a_bundle_flag_under_the_direct_tracer_builds_a_store(
     assert created == []
 
 
-def test_a_wire_capture_traces_every_graph_without_the_store(monkeypatch):
-    # A stored graph would skip the trace the capture writes its module from.
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_a_pipeline_wire_capture_traces_every_graph_without_the_store(
+    monkeypatch, pp_size
+):
+    # A stored graph would skip the trace the capture writes its module from;
+    # one stage captures nothing, so it keeps the store.
     created = _distributed_queue(monkeypatch, save="/bundle")
+    monkeypatch.setattr(
+        warmup_queue, "get_parallel", lambda: SimpleNamespace(pp_size=pp_size)
+    )
     with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
         with collect_warmups(group="cpu") as queue:
-            assert queue.lowered_graph_store is None
-    assert created == []
+            stored = queue.lowered_graph_store is not None
+    assert stored == (pp_size == 1)
+    assert created == ([("/bundle", None)] if pp_size == 1 else [])
 
 
 def test_pending_call_restores_forward_context():
