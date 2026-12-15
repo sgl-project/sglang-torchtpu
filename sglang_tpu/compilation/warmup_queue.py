@@ -14,9 +14,9 @@ import torch.distributed as dist
 
 from sglang._lazy_import import LazyImport
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.pending_call import PendingCall
-from sglang_tpu.envs import envs as tpu_envs
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.lowered_graph_cache import FileLoweredGraphStore
@@ -51,12 +51,10 @@ class WarmupQueue:
         # Under the direct tracer the bundle flags select the store (else they
         # select torch.compile bundles); without one, don't import its module.
         if graph.tpu_compile_tracer == "direct" and (save_dir or load_dir):
-            if (
-                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
-                and get_parallel().pp_size > 1
-            ):
+            if pp_wire.capture_active():
                 # A stored graph skips the trace the pipeline capture writes
-                # from (decoder_compile_policy's _pp_wire_capture).
+                # from (decoder_compile_policy's _pp_wire_capture). The queue
+                # serves the draft worker too, so its graphs trace as well.
                 logger.info(
                     "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: tracing every graph, "
                     "without the lowered-graph store"

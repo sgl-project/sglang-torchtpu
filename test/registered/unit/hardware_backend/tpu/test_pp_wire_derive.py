@@ -228,6 +228,39 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[409
 }
 """
 
+# Relayouts after a bitcast to another shape that do not make the 2-D
+# activation token-minor. 128 rows, width 256: the activation viewed as
+# [128, 2, 128] and copied to {1,2,0}, which keeps the tokens most-major.
+HLO_TOKENS_STAY_MAJOR = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[128,256]) -> (f32[128,256]) {
+  %Arg_138.1 = f32[128,256]{1,0:T(8,128)} parameter(138)
+  %bitcast.51 = f32[128,2,128]{2,1,0:T(8,128)} bitcast(%Arg_138.1)
+  %copy.52 = f32[128,2,128]{1,2,0:T(8,128)} copy(%bitcast.51)
+  %fusion.53 = f32[128,2,128]{1,2,0:T(8,128)} fusion(%copy.52), kind=kLoop, calls=%fused_compute
+  %copy.54 = f32[128,2,128]{2,1,0:T(8,128)} copy(%fusion.53)
+  %bitcast.55 = f32[128,256]{1,0:T(8,128)} bitcast(%copy.54)
+  ROOT %tuple.9 = (f32[128,256]{1,0:T(8,128)}) tuple(%bitcast.55)
+}
+"""
+
+# 4096 rows: the activation viewed as [4096, 4, 2048] and transposed to
+# [4, 4096, 2048]; the tokens move, but not to the minor dimension.
+HLO_TRANSPOSE_OF_A_VIEW = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %bitcast.61 = f32[4096,4,2048]{2,1,0:T(8,128)} bitcast(%Arg_138.1)
+  %transpose.62 = f32[4,4096,2048]{2,1,0:T(8,128)} transpose(%bitcast.61), dimensions={1,0,2}
+  %fusion.63 = f32[4,4096,2048]{2,1,0:T(8,128)} fusion(%transpose.62), kind=kLoop, calls=%fused_compute
+  %transpose.64 = f32[4096,4,2048]{2,1,0:T(8,128)} transpose(%fusion.63), dimensions={1,0,2}
+  %bitcast.65 = f32[4096,8192]{1,0:T(8,128)} bitcast(%transpose.64)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%bitcast.65)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -278,6 +311,21 @@ class TestBoundaryReaders(unittest.TestCase):
         self.assertEqual(
             [reading.order for reading in orders], [COL, None, COL, None], orders
         )
+
+    @parameterized.expand(
+        [
+            ("tokens_stay_major", HLO_TOKENS_STAY_MAJOR, 128, 256),
+            ("transpose_of_a_view", HLO_TRANSPOSE_OF_A_VIEW, 4096, 8192),
+        ]
+    )
+    def test_a_relayout_that_keeps_the_tokens_off_minor_reads_unknown(
+        self, _, hlo, rows, width
+    ):
+        module = _entry(hlo)
+        receive = derive.read_receive(module, input_index=138, rows=rows, width=width)
+        send = derive.read_send(module, output_index=0, rows=rows, width=width)
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIsNone(send.order, send.evidence)
 
     def test_a_bitcast_to_another_shape_then_computed_on_reads_unknown(self):
         hlo = HLO_BITCAST_THEN_COPY.replace(
@@ -393,6 +441,8 @@ def _sidecar(stage, rows, text, **overrides):
         "pp_wire_tiles": True,
         "libtpu": FINGERPRINT,
         "compiler_flags": FLAGS,
+        "xla_options": "",
+        "chip": "TPU7x",
         "rows": rows,
         "dtype": "float32",
         "hidden_input": None if stage == 0 else 139,
@@ -411,7 +461,13 @@ class TestCaptureToTable(unittest.TestCase):
 
     SNIPPETS = {"m8192": HLO_8192, "m4096": HLO_4096}
 
-    def derive(self, overrides=lambda stage, rows: {}, failing=()):
+    def derive(
+        self,
+        overrides=lambda stage, rows: {},
+        failing=(),
+        stages=range(3),
+        device_kind="TPU7x",
+    ):
         compiled = []
 
         def compile_deviceless(text, topology, **interface):
@@ -422,7 +478,7 @@ class TestCaptureToTable(unittest.TestCase):
             return self.SNIPPETS[name]
 
         with tempfile.TemporaryDirectory() as tmp:
-            for stage in range(3):
+            for stage in stages:
                 for rows, name in ((8192, "m8192"), (4096, "m4096")):
                     text = f"module @{name} {{}}"
                     directory = Path(tmp, f"stage{stage}")
@@ -438,6 +494,7 @@ class TestCaptureToTable(unittest.TestCase):
                     "_this_libtpu_fingerprint",
                     return_value=(FINGERPRINT, "/lib/libtpu.so"),
                 ),
+                patch.object(derive, "topology_device_kind", return_value=device_kind),
             ):
                 return derive.derive(Path(tmp), topology="tpu7x:2x2x1"), compiled
 
@@ -451,7 +508,7 @@ class TestCaptureToTable(unittest.TestCase):
     def test_a_model_that_does_not_opt_in_gets_a_diagnostic_report(self):
         report, _ = self.derive(lambda stage, rows: {"pp_wire_tiles": stage != 1})
         self.assertIsNone(report["table"])
-        self.assertEqual(report["note"], derive.DIAGNOSTIC_ONLY)
+        self.assertEqual(report["notes"], [derive.DIAGNOSTIC_ONLY])
         self.assertEqual(report["rows"]["8192"]["order"], COL)
 
     @parameterized.expand(
@@ -488,16 +545,37 @@ class TestCaptureToTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, words):
             self.derive(overrides)
 
-    def test_tensor_parallel_capture_reports_each_count_it_cannot_replay(self):
+    def test_tensor_parallel_capture_gives_a_report_without_a_table(self):
         report, _ = self.derive(lambda stage, rows: {"tp_size": 2}, failing={"m8192"})
-        # The count that fails to compile is off, with the error; no crash.
-        self.assertEqual(report["table"], f"compiler={FINGERPRINT};4096:row")
+        self.assertIsNone(report["table"])
+        self.assertEqual(report["notes"], [derive.TP_REPLAY_UNSUPPORTED])
+        self.assertIn("TP > 1 replay unsupported", report["notes"][0])
+        # The readings stay in the report; a count that fails to compile is
+        # off with the error, without a crash.
+        self.assertEqual(report["rows"]["4096"]["order"], ROW)
         self.assertIsNone(report["rows"]["8192"]["order"])
         self.assertIn("cannot compile m8192", report["rows"]["8192"]["reason"])
-        self.assertEqual(report["warnings"], [derive.TP_REPLAY_UNSUPPORTED])
-        self.assertIn("TP > 1 replay unsupported", report["warnings"][0])
         (single, _) = self.derive()
-        self.assertEqual(single["warnings"], [])
+        self.assertEqual(single["notes"], [])
+
+    def test_serving_xla_options_give_a_report_without_a_table(self):
+        report, _ = self.derive(lambda stage, rows: {"xla_options": "--xla_x=1"})
+        self.assertIsNone(report["table"])
+        self.assertEqual(report["notes"], [derive.XLA_OPTIONS_NOT_REPLAYED])
+        self.assertIn("serving XLA options not replayed", report["notes"][0])
+        self.assertEqual(report["rows"]["8192"]["order"], COL)
+
+    def test_another_chip_kind_gives_a_report_without_a_table(self):
+        report, _ = self.derive(device_kind="TPU v6 lite")
+        self.assertIsNone(report["table"])
+        (note,) = report["notes"]
+        self.assertIn("'TPU7x'", note)
+        self.assertIn("'TPU v6 lite'", note)
+        self.assertEqual(report["rows"]["8192"]["order"], COL)
+
+    def test_a_missing_middle_stage_is_named(self):
+        with self.assertRaisesRegex(ValueError, "stage 1 not captured"):
+            self.derive(stages=(0, 2))
 
     def test_a_module_that_cannot_be_read_leaves_only_its_count_off(self):
         real_read_text = Path.read_text

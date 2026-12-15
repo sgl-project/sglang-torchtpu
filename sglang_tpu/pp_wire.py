@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
+from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
 
 if TYPE_CHECKING:
@@ -287,12 +288,22 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
         for r, o in table.items()
         if r <= max_rows and (o is None or not _rows_fit(o, r))
     )
+    ungoverned = [r for r in unlisted if default is None or not _rows_fit(default, r)]
     if plain:
         rows.add(plain[0])
+    elif ungoverned:
+        rows.update(_near_512(ungoverned))
     else:
+        # The default tiles every unlisted multiple of 8 (``*:row``): counts
+        # that are not one still travel plain.
         rows.update(
-            _near_512(
-                [r for r in unlisted if default is None or not _rows_fit(default, r)]
+            next(
+                (
+                    (r,)
+                    for r in range(1, max_rows + 1)
+                    if r not in table and not _rows_fit(default, r)
+                ),
+                (),
             )
         )
     return tuple(sorted(rows))
@@ -443,12 +454,83 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp.name, path)
 
 
+# Server arguments that change the traced stage forward; each joins the capture's
+# config digest (the compile buckets join it from the compile policy).
+CAPTURE_SERVING_SETTINGS = (
+    "attention_backend",
+    "prefill_attention_backend",
+    "decode_attention_backend",
+    "chunked_prefill_size",
+    "max_prefill_tokens",
+    "prefill_max_requests",
+    "max_running_requests",
+    "enable_mixed_chunk",
+    "page_size",
+    "context_length",
+    "dtype",
+    "kv_cache_dtype",
+    "quantization",
+    "tp_size",
+    "pp_size",
+    "dp_size",
+    "ep_size",
+    "enable_dp_attention",
+    "moe_a2a_backend",
+    "moe_runner_backend",
+    "speculative_algorithm",
+    "speculative_num_draft_tokens",
+    "tpu_compile_tracer",
+    "torch_compile_max_bs",
+)
+# Model config keys that name where this host loaded the model from, not what
+# it is: hosts of one server may load it from different local paths.
+_HOST_CONFIG_KEYS = frozenset({"_name_or_path", "name_or_path", "_commit_hash"})
+# Compile options torch_tpu hands XLA; derive_pp_wire_tiles cannot replay them.
+XLA_OPTIONS_ENV_VAR = "TORCH_TPU_INTERNAL_XLA_OPTIONS"
+
+
+def _without_host_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: _without_host_keys(item)
+            for key, item in value.items()
+            if key not in _HOST_CONFIG_KEYS
+        }
+    if isinstance(value, (list, tuple)):
+        return [_without_host_keys(item) for item in value]
+    return value
+
+
+def serving_settings(server_args: Any) -> dict[str, Any]:
+    """The CAPTURE_SERVING_SETTINGS of ``server_args`` (None where absent)."""
+    return {name: getattr(server_args, name, None) for name in CAPTURE_SERVING_SETTINGS}
+
+
 def capture_config_digest(config: dict[str, Any]) -> str:
-    """A digest of what fixes a stage forward's interface (model config, PP and
-    TP sizes, hidden and transfer widths, compute dtype), the same on every rank
-    of one server; derive_pp_wire_tiles refuses a capture that mixes digests."""
-    encoded = json.dumps(config, sort_keys=True, default=str)
+    """A digest of what fixes a stage forward (model config, PP and TP sizes,
+    widths, dtypes, serving settings and compile buckets), the same on every
+    rank of one server; derive_pp_wire_tiles refuses a capture that mixes
+    digests. Host-specific model config keys (the local model path) are left
+    out."""
+    encoded = json.dumps(_without_host_keys(config), sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
+
+
+def capture_active(*, is_draft: bool = False) -> bool:
+    """Whether this worker writes a pipeline wire capture:
+    SGLANG_TPU_PP_WIRE_TILES_CAPTURE is set, the server has more than one
+    pipeline stage, and the worker is not a draft model's."""
+    if is_draft or not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
+        return False
+    return get_parallel().pp_size > 1
+
+
+def serving_chip_kind() -> str:
+    """This host's TPU device kind as jax spells it, which
+    derive_pp_wire_tiles compares with its ``--topology`` chips."""
+    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+
+    return get_pallas_tpu_device_kind()
 
 
 class WireCapture:
@@ -463,10 +545,11 @@ class WireCapture:
 
     The sidecar carries what derive_pp_wire_tiles needs to compile the module
     as serving does (argument layouts, donated arguments, the libtpu
-    fingerprint and compiler flags) and to read it (the activation's argument
-    and result index, the stream arguments, the width and dtype), the config
-    digest and layer range that tie it to one server's stage partition, and
-    whether the model opts in."""
+    fingerprint and compiler flags) or to tell that it cannot (serving's XLA
+    options, the chip kind), to read it (the activation's argument and result
+    index, the stream arguments, the width and dtype), the config digest and
+    layer range that tie it to one server's stage partition, and whether the
+    model opts in."""
 
     def __init__(
         self,
@@ -479,6 +562,7 @@ class WireCapture:
         layers: tuple[int, int],
         width: int,
         model_opts_in: bool,
+        chip: str,
     ) -> None:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
@@ -494,6 +578,8 @@ class WireCapture:
             "compiler_flags": {
                 name: os.environ.get(name) for name in COMPILER_FLAG_ENV_VARS
             },
+            "xla_options": os.environ.get(XLA_OPTIONS_ENV_VAR, ""),
+            "chip": chip,
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:

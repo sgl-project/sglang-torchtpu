@@ -15,6 +15,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import pp_wire
 from sglang_tpu.compilation import warmup_queue
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.warmup_queue import (
@@ -162,7 +163,7 @@ def test_a_pipeline_wire_capture_traces_every_graph_without_the_store(
     # one stage captures nothing, so it keeps the store.
     created = _distributed_queue(monkeypatch, save="/bundle")
     monkeypatch.setattr(
-        warmup_queue, "get_parallel", lambda: SimpleNamespace(pp_size=pp_size)
+        pp_wire, "get_parallel", lambda: SimpleNamespace(pp_size=pp_size)
     )
     with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
         with collect_warmups(group="cpu") as queue:

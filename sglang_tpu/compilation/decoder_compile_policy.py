@@ -53,6 +53,7 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -833,11 +834,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         if self.tracer == "direct":
             compiled, warmup_async = self._direct_compile(compile_fn)
         else:
-            if (
-                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get()
-                and not is_draft_worker
-                and get_parallel().pp_size > 1
-            ):
+            if pp_wire.capture_active(is_draft=is_draft_worker):
                 raise ValueError(
                     "SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs --tpu-compile-tracer direct"
                 )
@@ -1051,15 +1048,11 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
     def _pp_wire_capture(self) -> Callable[..., None] | None:
         """With SGLANG_TPU_PP_WIRE_TILES_CAPTURE, the writer of this pipeline
         stage's forward modules for derive_pp_wire_tiles (pp_wire.WireCapture)."""
-        from sglang_tpu import pp_wire
-
-        if not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
-            return None
         runner = self.model_runner
-        parallel = get_parallel()
-        if runner.is_draft_worker or parallel.pp_size == 1:
+        if not pp_wire.capture_active(is_draft=runner.is_draft_worker):
             return None
         directory = pp_wire.capture_dir()
+        parallel = get_parallel()
         model_config = runner.model_config
         width = pp_transfer_hidden_size(model_config)
         # Computed alike on every rank of one server, with no collective.
@@ -1071,6 +1064,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 "hidden_size": model_config.hidden_size,
                 "width": width,
                 "dtype": str(runner.dtype),
+                "kv_cache_dtype": str(getattr(runner, "kv_cache_dtype", None)),
+                "serving": pp_wire.serving_settings(runner.server_args),
+                "token_buckets": list(self.t_bucketer.buckets),
+                "batch_buckets": list(self.b_bucketer.buckets),
             }
         )
         return pp_wire.WireCapture(
@@ -1082,6 +1079,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
             width=width,
             model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
+            chip=pp_wire.serving_chip_kind(),
         )
 
     def get_direct_compile_kv_pool(self):
@@ -1235,8 +1233,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return buffer if buffered else buffer[: shape[0]]
 
         hidden_shape = (num_tokens, transfer_size)
-        from sglang_tpu import pp_wire
-
         # A tile-ordered hand-off delivers the activation in its wire shape.
         if buffered and pp_wire.model_hands_on_wire_tiles(self.model_runner.model):
             hidden_shape = (

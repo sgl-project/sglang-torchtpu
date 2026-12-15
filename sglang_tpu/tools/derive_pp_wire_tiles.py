@@ -14,14 +14,20 @@ sidecars record another libtpu fingerprint or other flags::
         [--out report.json]
 
 It prints ``compiler=<libtpu fingerprint>;<rows>:<order>,...`` and writes a JSON
-report of every module's reading and every row count left off, and why. A
-capture of a model that does not opt in (``pp_wire_tiles``) gives the report
-only, marked diagnostic. The sidecars of one server share a config digest
-(model config, PP and TP sizes, widths, dtype) and their stages' layer ranges
-partition the model; the tool refuses a directory that mixes captures. With
-TP > 1 the report says the replay is unsupported: modules compile for one
-chip, and a module whose collectives need the partitions leaves its row count
-off with the compile error.
+report of every module's reading and every row count left off, and why. The
+sidecars of one server share a config digest (model config without host
+paths, PP and TP sizes, widths, dtypes and the compile-affecting serving
+settings, pp_wire.CAPTURE_SERVING_SETTINGS); every stage must be captured and
+the stages' layer ranges must partition the model. The tool refuses a
+directory that mixes captures.
+
+The report is diagnostic only, with no table, when the replay would not
+compile as serving does or serving would refuse the table: the model does not
+opt in (``pp_wire_tiles``); TP > 1 (modules compile for one chip, without the
+tensor-parallel partition); serving set TORCH_TPU_INTERNAL_XLA_OPTIONS, which
+the replay does not apply; or the capture's chip kind differs from the
+``--topology`` chips. A module that fails to compile leaves its row count off
+with the error.
 
 Method:
 
@@ -45,20 +51,25 @@ Method:
    read, so a square weight that happens to be [rows, width] cannot pass for
    the activation.
 
+   The reader tracks which dimension holds the tokens along the chain: a
+   transpose permutes it, a bitcast keeps it on the dimension with the same
+   size and stride (it moves no bytes), other ops keep their dimensions.
+
    - send: follow the hidden-state output (the root tuple's element at the
      sidecar's output index) back along that chain to the op that computes
-     it. A token-minor ({0,1...}) value or a relayout (a transpose, or a copy
-     to another dimension order) on the chain, the computed value included,
-     means the forward holds the activation token-minor: ``col``. A chain of
-     row-major [rows, width] values means ``row``. A bitcast to another shape
-     is followed (it moves no bytes); any other value on the chain that is
-     not a [rows, width] array (a 4-D data-format result, say) reads unknown.
+     it. A 2-D token-minor activation ([rows, width]{0,1} or
+     [width, rows]{1,0}) on the chain, the computed value included, means
+     the forward holds the activation token-minor: ``col``. A chain of
+     row-major activations, or views of one, means ``row``. A relayout (a
+     transpose, or a copy to another dimension order) whose other side is not
+     a 2-D token-minor activation, a view that splits or merges the token
+     dimension, or any other op leaving another shape (a 4-D data-format
+     result, say) reads unknown.
    - receive: follow the hidden-state parameter, which the executable takes
      row-major {1,0}, forward along such chains to each op that computes on
-     it. ``col`` when every chain holds a token-minor value or a relayout
-     before that op, ``row`` when every chain reaches it as the row-major
-     [rows, width] value, unknown when they disagree or a chain carries a
-     value of another shape (as for send).
+     it. ``col`` when every chain reaches a 2-D token-minor activation before
+     that op, ``row`` when every chain reaches it as the row-major activation,
+     unknown when they disagree or a chain reads unknown as for send.
 
    Asking whether any [rows, width] value anywhere is token-minor is not this
    test: forwards transpose internally at every size, so it reads ``col`` for
@@ -66,7 +77,7 @@ Method:
 3. Resolve per row count: every boundary (stage k's send, stage k+1's
    receive), in every module at that count, must read the same order. A
    disagreement, an unknown reading, a module that does not compile, a stage
-   not captured, a 16-bit transfer dtype (whose tiles hold 16 rows) or a count
+   without a module at that count, a 16-bit transfer dtype (whose tiles hold 16 rows) or a count
    that does not tile in the order (``pp_wire.tiles_fit``) leaves the count
    off: the plain wire.
 4. Emit ``compiler=<pp_wire.libtpu_fingerprint of this libtpu>;`` and the counts
@@ -84,6 +95,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import sys
@@ -118,7 +130,6 @@ _ASYNC_HALVES = frozenset(
         "async-update",
     }
 )
-_ROW_MAJOR = "1,0"
 # Element types of the StableHLO signature, as jax.numpy names them.
 _ELEMENT_TYPES = {
     "i1": "bool_",
@@ -389,25 +400,41 @@ def parse_entry(hlo: str) -> dict[str, Instruction]:
     return parse_module(hlo).entry
 
 
-def _layouts(shape: str, rows: int, width: int) -> list[str]:
-    return re.findall(rf"f32\[{rows},{width}\]\{{([^}}]*)\}}", shape)
-
-
 def _order(layout: str) -> str:
     """The dimension order of a layout, without tiling or memory space."""
     return layout.split(":")[0]
 
 
-def _token_minor(layout: str) -> bool:
-    return _order(layout).startswith("0,1")
+_ARRAY = re.compile(r"(\w+)\[([^\]]*)\]\{([^}:]*)")
 
 
-def _dim_order(shape: str) -> str | None:
-    """The dimension order of an array shape's layout (a tuple's first
-    element's, as for a copy-start), without tiling or memory space; None
-    without a layout."""
-    match = re.match(r"\(?\s*\w+\[[^\]]*\]\{([^}:]*)", shape)
-    return match.group(1) if match else None
+class _Array(NamedTuple):
+    element: str
+    dims: tuple[int, ...]
+    # Dimension numbers minor to major, as the layout lists them.
+    order: tuple[int, ...]
+
+
+def _array(shape: str) -> _Array | None:
+    """An array shape's element type, dims and dimension order; None for a
+    tuple or a shape without a full layout."""
+    if shape.startswith("("):
+        return None
+    match = _ARRAY.match(shape)
+    if match is None:
+        return None
+    dims = tuple(int(d) for d in match.group(2).split(",") if d)
+    order = tuple(int(d) for d in match.group(3).split(",") if d)
+    if sorted(order) != list(range(len(dims))):
+        return None
+    return _Array(match.group(1), dims, order)
+
+
+def _first_array_order(shape: str) -> tuple[int, ...] | None:
+    """The dimension order of an array shape, or of a tuple's first element
+    (a copy-start's destination)."""
+    array = _array(shape.removeprefix("(").lstrip())
+    return array.order if array else None
 
 
 def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
@@ -422,87 +449,192 @@ def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
     )
 
 
-def _fusion_source(op: Instruction, module: HloModule) -> tuple[int, bool] | None:
+def _relays_out(op: Instruction, source: Instruction | None) -> bool:
+    """A transpose, or a copy to another dimension order: an op that moves
+    bytes. A copy that only changes tiling or memory space does not."""
+    if op.opcode == "transpose":
+        return True
+    return (
+        op.opcode in ("copy", "copy-start")
+        and source is not None
+        and _first_array_order(source.shape) != _first_array_order(op.shape)
+    )
+
+
+def _fusion_path(op: Instruction, module: HloModule) -> list[Instruction] | None:
     """For a fusion whose root, through bitcasts, copies and transposes, is one
-    of its parameters: that parameter's operand index, and whether the path
-    relays it out (a transpose, or a copy to another dimension order). None
-    for a fusion that computes."""
+    of its parameters: that path, parameter first. None for a fusion that
+    computes."""
     called = _CALLS.search(op.attributes)
     computation = module.computations.get(called.group(1)) if called else None
     if not computation:
         return None
     node = next((i for i in computation.values() if i.root), None)
-    relaid = False
+    path: list[Instruction] = []
     while node is not None:
+        path.append(node)
         if node.opcode == "parameter":
-            return int(node.operand_text.strip()), relaid
+            return path[::-1]
         if node.opcode not in ("bitcast", "copy", "transpose") or not node.operands:
             return None
-        source = computation.get(node.operands[0])
-        if node.opcode == "transpose" or (
-            node.opcode == "copy"
-            and source is not None
-            and _dim_order(source.shape) != _dim_order(node.shape)
-        ):
-            relaid = True
-        node = source
+        node = computation.get(node.operands[0])
     return None
 
 
 class _Step(NamedTuple):
     """A value-preserving op: the operand whose value it carries on (None when
-    that is ambiguous), and whether it relays the value out."""
+    that is ambiguous), whether it relays the value out, and the ops the value
+    passes through (the op itself, or a fusion's path from its parameter)."""
 
     source: str | None
     relaid: bool
+    path: tuple[Instruction, ...]
 
 
 def _step(op: Instruction, module: HloModule) -> _Step | None:
     """How ``op`` carries a value on, or None when it computes: only
     get-tuple-element, bitcast, copies, transposes, async ``-done`` halves,
     data-format calls and fusions whose root is a copy, transpose or bitcast
-    of a parameter preserve the boundary activation. A transpose relays the
-    value out, and so does a copy to another dimension order; a copy that only
-    changes tiling or memory space does not."""
+    of a parameter preserve the boundary activation."""
     first = op.operands[0] if op.operands else None
-    if op.opcode in ("get-tuple-element", "bitcast"):
-        return _Step(first, False)
-    if op.opcode in ("copy", "copy-start"):
+    if op.opcode in ("get-tuple-element", "bitcast", "transpose", "copy", "copy-start"):
         source = module.entry.get(first) if first else None
-        relaid = source is not None and _dim_order(source.shape) != _dim_order(op.shape)
-        return _Step(first, relaid)
+        return _Step(first, _relays_out(op, source), (op,))
     if op.opcode.endswith("-done"):
-        return _Step(first, False)
-    if op.opcode == "transpose":
-        return _Step(first, True)
+        return _Step(first, False, (op,))
     if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
         if not _is_data_format(op, module.entry):
             return None
         # An update half takes its start op first, then the data.
         data = op.operands[1:] if op.opcode.endswith("-update") else op.operands
-        return _Step(data[0] if len(data) == 1 else None, False)
+        return _Step(data[0] if len(data) == 1 else None, False, (op,))
     if op.opcode == "fusion":
-        source = _fusion_source(op, module)
-        if source is None:
+        path = _fusion_path(op, module)
+        if path is None:
             return None
-        index, relaid = source
-        return _Step(op.operands[index] if index < len(op.operands) else None, relaid)
+        index = int(path[0].operand_text.strip())
+        if index >= len(op.operands):
+            return None
+        computation = {node.name: node for node in path}
+        relaid = any(
+            _relays_out(node, computation.get(node.operands[0])) for node in path[1:]
+        )
+        return _Step(op.operands[index], relaid, tuple(path[1:]))
     return None
 
 
-def _carries(op: Instruction, rows: int, width: int) -> str:
-    """What ``op``'s result says about the value it carries: "row" for a
-    row-major [rows, width] array, "token" for a token-minor one, "tuple" for a
-    tuple (an async start or update; its "-done" half carries the value), and
-    "other" for any other array, a value this reader cannot follow."""
-    if op.shape.startswith("("):
-        return "tuple"
-    layouts = _layouts(op.shape, rows, width)
-    if not layouts:
-        return "other"
-    if any(_token_minor(layout) for layout in layouts):
-        return "token"
-    return "row" if all(_order(layout) == _ROW_MAJOR for layout in layouts) else "other"
+class _Axis(NamedTuple):
+    """Where the activation's token axis is in an array: its dimension number
+    and the array's shape. A tuple-valued op (an async start or update) carries
+    the axis of the array it moves on to its "-done" half."""
+
+    dim: int
+    shape: str
+
+
+def _minor_stride(array: _Array, dim: int) -> int:
+    """The product of the dims laid out more minor than ``dim``."""
+    position = array.order.index(dim)
+    return math.prod(array.dims[d] for d in array.order[:position])
+
+
+def _bitcast_dim(source: _Array, target: _Array, dim: int) -> int | None:
+    """The dimension of ``target`` holding ``source``'s dimension ``dim`` across
+    a bitcast (same bytes): the one with the same size and stride; None when
+    the bitcast splits or merges it, or the match is not unique."""
+    want = (source.dims[dim], _minor_stride(source, dim))
+    hits = [
+        d
+        for d in range(len(target.dims))
+        if (target.dims[d], _minor_stride(target, d)) == want
+    ]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _transpose_permutation(op: Instruction) -> list[int] | None:
+    match = re.search(r"dimensions=\{([\d,\s]*)\}", op.attributes)
+    if match is None:
+        return None
+    return [int(d) for d in match.group(1).split(",") if d.strip()]
+
+
+def _forward(op: Instruction, axis: _Axis) -> _Axis | None:
+    """The token axis in ``op``'s result, given it in the operand ``op``
+    carries on; None where it is lost."""
+    target = _array(op.shape)
+    if target is None:
+        return axis
+    source = _array(axis.shape)
+    if source is None:
+        return None
+    if op.opcode == "transpose":
+        permutation = _transpose_permutation(op)
+        if permutation is None or sorted(permutation) != list(range(len(source.dims))):
+            return None
+        dim = permutation.index(axis.dim)
+    elif op.opcode == "bitcast":
+        dim = _bitcast_dim(source, target, axis.dim)
+    else:
+        dim = axis.dim if target.dims == source.dims else None
+    return None if dim is None else _Axis(dim, op.shape)
+
+
+def _backward(op: Instruction, axis: _Axis, source_shape: str) -> _Axis | None:
+    """The token axis in the operand ``op`` carries on, given it in ``op``'s
+    result; None where it is lost."""
+    source = _array(source_shape)
+    if source is None:
+        return axis
+    target = _array(axis.shape)
+    if target is None:
+        return None
+    if op.opcode == "transpose":
+        permutation = _transpose_permutation(op)
+        if permutation is None or sorted(permutation) != list(range(len(source.dims))):
+            return None
+        dim = permutation[axis.dim]
+    elif op.opcode == "bitcast":
+        dim = _bitcast_dim(target, source, axis.dim)
+    else:
+        dim = axis.dim if target.dims == source.dims else None
+    return None if dim is None else _Axis(dim, source_shape)
+
+
+def _through_forward(step: _Step, axis: _Axis) -> _Axis | None:
+    """The token axis in the result of ``step``'s op, through its whole path
+    (a fusion's root has the fusion's shape)."""
+    for node in step.path:
+        axis = _forward(node, axis)
+        if axis is None:
+            return None
+    return axis
+
+
+def _through_backward(step: _Step, axis: _Axis, source: Instruction) -> _Axis | None:
+    """The token axis in ``source`` (the operand ``step`` carries on), through
+    the whole path back from the op's result."""
+    nodes = list(step.path)
+    for index in range(len(nodes) - 1, -1, -1):
+        node = nodes[index]
+        before = nodes[index - 1].shape if index else source.shape
+        axis = _backward(node, axis, before)
+        if axis is None:
+            return None
+    return axis
+
+
+def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
+    """ "row" when the array is the float32 activation laid out tokens-major,
+    "token" when it is a 2-D one laid out token-minor, None for any other
+    array: another shape, or a view in which the token axis is lost."""
+    if axis is None:
+        return None
+    array = _array(axis.shape)
+    if array is None or array.element != "f32" or len(array.dims) != 2:
+        return None
+    if array.dims[axis.dim] != rows or array.dims[1 - axis.dim] != width:
+        return None
+    return "token" if array.order[0] == axis.dim else "row"
 
 
 class Reading(NamedTuple):
@@ -517,10 +649,11 @@ def read_send(
     module: HloModule, *, output_index: int, rows: int, width: int
 ) -> Reading:
     """The order the hidden-state output's chain implies: follow it back
-    through value-preserving ops (``_step``) to the op that computes it. A
-    token-minor value or a relayout on that chain means ``col``; a chain of
-    row-major [rows, width] values means ``row``; any other value on it, or an
-    ambiguous source, reads unknown."""
+    through value-preserving ops (``_step``), tracking where the token axis
+    is, to the op that computes it. A 2-D token-minor activation on that chain
+    means ``col``; a chain of row-major activations, or views of one, means
+    ``row``. A relayout whose input is not a 2-D token-minor activation, a
+    value whose token axis is lost, or an ambiguous source reads unknown."""
     entry = module.entry
     root = next((op for op in entry.values() if op.root), None)
     if root is None:
@@ -533,6 +666,12 @@ def read_send(
         name = root.name
     else:
         return Reading(None, f"the root is not a tuple: no element {output_index}")
+    output = entry.get(name)
+    if output is None:
+        return Reading(None, f"{name}: not in ENTRY")
+    axis: _Axis | None = _Axis(0, output.shape)
+    if _activation(axis, rows, width) != "row":
+        return Reading(None, f"the output leaves as {output.shape}")
     chain: list[str] = []
     for _ in range(len(entry) + 1):
         op = entry.get(name)
@@ -540,38 +679,46 @@ def read_send(
             return Reading(None, f"{' <- '.join(chain)} <- {name}: not in ENTRY")
         chain.append(f"{name} ({op.opcode})")
         evidence = " <- ".join(chain)
-        carries = _carries(op, rows, width)
-        if not chain[1:] and carries != "row":
-            return Reading(None, f"the output leaves as {op.shape}")
-        if carries == "token":
+        kind = _activation(axis, rows, width)
+        if kind == "token":
             return Reading(pp_wire.COL, f"{evidence}: token-minor")
         step = _step(op, module)
         if step is None:
             # The op that computes the activation; its operands are other
             # values. A tuple here is read through the get-tuple-element.
-            if carries == "other":
+            if kind != "row":
                 return Reading(None, f"{evidence}: computes {op.shape}")
             return Reading(pp_wire.ROW, evidence)
+        source = entry.get(step.source) if step.source else None
+        if source is None:
+            return Reading(None, f"{evidence}: ambiguous source")
+        before = _through_backward(step, axis, source)
         if step.relaid:
-            return Reading(pp_wire.COL, f"{evidence}: relays it out")
-        if carries == "other" and op.opcode != "bitcast":
+            if _activation(before, rows, width) == "token":
+                return Reading(pp_wire.COL, f"{evidence}: relays it out")
+            return Reading(
+                None,
+                f"{evidence}: a relayout from {source.shape}, not a 2-D "
+                "token-minor activation",
+            )
+        if before is None:
+            return Reading(None, f"{evidence}: loses the token axis")
+        if kind is None and op.opcode != "bitcast" and _array(op.shape) is not None:
             # A bitcast keeps the bytes in place, so the chain goes on to see
             # whether an op reorders them; any other op leaving another shape
             # is one this reader cannot follow.
             return Reading(None, f"{evidence}: carries {op.shape}")
-        if step.source is None or step.source not in entry:
-            return Reading(None, f"{evidence}: ambiguous source")
-        name = step.source
+        axis, name = before, step.source
     return Reading(None, "the producer chain does not end")
 
 
 def _votes(
-    module: HloModule, name: str, rows: int, width: int
+    module: HloModule, name: str, axis: _Axis, rows: int, width: int
 ) -> list[tuple[str, str | None]]:
     """(op, order) for each end of the chains that carry the value ``name``
-    forward: ``col`` at a relayout or a token-minor value, ``row`` at an op
-    that computes on a row-major value, None at a value the reader cannot
-    follow."""
+    (token axis ``axis``) forward: ``col`` at a 2-D token-minor activation,
+    ``row`` at an op that computes on a row-major one, None at a relayout to
+    anything else or a value the reader cannot follow."""
     votes = []
     for op in module.entry.values():
         if name not in op.operands:
@@ -581,16 +728,20 @@ def _votes(
             # Computes on the value (or takes it as another operand): row when
             # the value is still the row-major activation, unknown after a
             # bitcast to another shape.
-            computed = _carries(module.entry[name], rows, width) != "other"
+            computed = _activation(axis, rows, width) == "row"
             votes.append((op.name, pp_wire.ROW if computed else None))
             continue
-        carries = _carries(op, rows, width)
-        if step.relaid or carries == "token":
+        after = _through_forward(step, axis)
+        kind = _activation(after, rows, width)
+        if kind == "token":
             votes.append((op.name, pp_wire.COL))
-        elif carries == "other" and op.opcode != "bitcast":
+        elif step.relaid or after is None:
+            # A relayout that does not make the 2-D activation token-minor.
             votes.append((op.name, None))
+        elif kind == "row" or op.opcode == "bitcast" or _array(op.shape) is None:
+            votes.extend(_votes(module, op.name, after, rows, width))
         else:
-            votes.extend(_votes(module, op.name, rows, width))
+            votes.append((op.name, None))
     return votes
 
 
@@ -598,10 +749,11 @@ def read_receive(
     module: HloModule, *, input_index: int, rows: int, width: int
 ) -> Reading:
     """The order the hidden-state parameter's chains imply: follow it forward
-    through value-preserving ops; ``col`` when every chain reaches a relayout
-    or a token-minor value before an op computes on it, ``row`` when none
-    does, unknown when they disagree or a chain carries a value the reader
-    cannot follow."""
+    through value-preserving ops, tracking where the token axis is; ``col``
+    when every chain reaches a 2-D token-minor activation before an op
+    computes on it, ``row`` when every chain reaches it as the row-major
+    activation, unknown when they disagree, a relayout makes anything else,
+    or a chain loses the token axis."""
     param = next(
         (
             op
@@ -612,9 +764,10 @@ def read_receive(
     )
     if param is None:
         return Reading(None, f"no parameter({input_index})")
-    if _carries(param, rows, width) != "row":
+    axis = _Axis(0, param.shape)
+    if _activation(axis, rows, width) != "row":
         return Reading(None, f"parameter({input_index}) is {param.shape}")
-    votes = _votes(module, param.name, rows, width)
+    votes = _votes(module, param.name, axis, rows, width)
     if not votes:
         return Reading(None, f"parameter({input_index}) is unused")
     evidence = ", ".join(f"{op}: {order}" for op, order in votes)
@@ -746,10 +899,23 @@ def emit_table(orders: Mapping[int, str | None], fingerprint: str) -> str:
 
 
 # Sidecar fields every module of one capture shares.
-_RUN_FIELDS = ("config_digest", "pp_size", "tp_size", "width", "dtype", "libtpu")
+_RUN_FIELDS = (
+    "config_digest",
+    "pp_size",
+    "tp_size",
+    "width",
+    "dtype",
+    "libtpu",
+    "chip",
+    "xla_options",
+)
 TP_REPLAY_UNSUPPORTED = (
-    "TP > 1 replay unsupported: modules compile for one chip, so a module with "
-    "tensor-parallel collectives may fail to compile; its row count stays off"
+    "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "
+    "without the tensor-parallel partition)"
+)
+XLA_OPTIONS_NOT_REPLAYED = (
+    "diagnostic only: serving XLA options not replayed "
+    f"({pp_wire.XLA_OPTIONS_ENV_VAR} is set)"
 )
 
 
@@ -776,12 +942,24 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
             f"{sorted(runs, key=repr)})"
         )
     (run,) = runs
+    _check_stages(captured, pp_size=run[_RUN_FIELDS.index("pp_size")])
     _check_layer_partition(captured)
     return captured, {
         **dict(zip(_RUN_FIELDS, run)),
         "compiler_flags": json.loads(run[-1]),
         "model_opts_in": all(sidecar["pp_wire_tiles"] for _, sidecar in captured),
     }
+
+
+def _check_stages(captured: list[tuple[Path, dict]], *, pp_size: int) -> None:
+    """Raise unless every stage of the run wrote modules."""
+    stages = {sidecar["stage"] for _, sidecar in captured}
+    for stage in range(pp_size):
+        if stage not in stages:
+            raise ValueError(f"stage {stage} not captured (of {pp_size})")
+    extra = sorted(stages - set(range(pp_size)))
+    if extra:
+        raise ValueError(f"stages {extra} are outside a {pp_size}-stage run")
 
 
 def _check_layer_partition(captured: list[tuple[Path, dict]]) -> None:
@@ -817,6 +995,35 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
             f"the capture ran with {run['compiler_flags']}, this process has "
             f"{flags}: export serving's compiler flags"
         )
+
+
+def topology_device_kind(topology: str) -> str:
+    """The device kind of a ``jax.experimental.topologies`` topology's chips,
+    as jax spells it (pp_wire.WireCapture records serving's alike)."""
+    from jax.experimental import topologies
+
+    desc = topologies.get_topology_desc(platform="tpu", topology_name=topology)
+    return desc.devices[0].device_kind
+
+
+def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list[str]:
+    """Why a capture's readings can only be a report, not a table: each is a
+    replay that would not compile as serving does, or a table serving would
+    refuse."""
+    reasons = []
+    if not run["model_opts_in"]:
+        # A table would only be refused at start-up.
+        reasons.append(DIAGNOSTIC_ONLY)
+    if run["tp_size"] > 1:
+        reasons.append(TP_REPLAY_UNSUPPORTED)
+    if run["xla_options"]:
+        reasons.append(XLA_OPTIONS_NOT_REPLAYED)
+    if run["chip"] != device_kind:
+        reasons.append(
+            f"diagnostic only: the capture ran on {run['chip']!r}, --topology "
+            f"{topology} has {device_kind!r} chips"
+        )
+    return reasons
 
 
 def _this_libtpu_fingerprint() -> tuple[str, str]:
@@ -883,6 +1090,9 @@ def derive(directory: Path, *, topology: str) -> dict:
     fingerprint, library = _this_libtpu_fingerprint()
     captured, run = _load_capture(directory)
     _check_compiler(run, fingerprint)
+    notes = diagnostic_reasons(
+        run, topology=topology, device_kind=topology_device_kind(topology)
+    )
     compiled: dict[str, str | Exception] = {}
     readings, modules = [], []
     for module_path, sidecar in captured:
@@ -908,10 +1118,9 @@ def derive(directory: Path, *, topology: str) -> dict:
     )
     orders = {rows: order for rows, (order, _) in resolved.items()}
     return {
-        # Without the model's opt-in a table would only be refused at start-up.
-        "table": emit_table(orders, fingerprint) if run["model_opts_in"] else None,
-        "note": None if run["model_opts_in"] else DIAGNOSTIC_ONLY,
-        "warnings": [TP_REPLAY_UNSUPPORTED] if run["tp_size"] > 1 else [],
+        # Any diagnostic reason withholds the table; the readings stay below.
+        "table": None if notes else emit_table(orders, fingerprint),
+        "notes": notes,
         "libtpu": {"path": library, "fingerprint": fingerprint},
         "topology": topology,
         "run": run,
@@ -938,11 +1147,9 @@ def main(argv: list[str] | None = None) -> None:
         args.out.write_text(json.dumps(report, indent=1))
     for rows, entry in report["rows"].items():
         print(f"{rows}: {entry['order'] or 'off'} ({entry['reason']})", file=sys.stderr)
-    for warning in report["warnings"]:
-        print(warning, file=sys.stderr)
-    if report["table"] is None:
-        print(report["note"], file=sys.stderr)
-    else:
+    for note in report["notes"]:
+        print(note, file=sys.stderr)
+    if report["table"] is not None:
         print(report["table"])
 
 

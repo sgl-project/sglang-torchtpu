@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang_tpu import pp_wire
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pp_buffered import (
     PPBufferedHandoff,
@@ -72,8 +73,6 @@ def _wire_tiles_status(model: Any, hidden: int) -> WireTilesStatus:
     its forward, ``pp_wire_tiles``), why this rank refuses the table, or why the
     table is off here. The buffered hand-off raises a refusal on every rank
     together and logs why the table is off (build_pp_buffered_handoff)."""
-    from sglang_tpu import pp_wire
-
     try:
         if not pp_wire.wire_tiles_configured():
             return WireTilesStatus(False, None, None)

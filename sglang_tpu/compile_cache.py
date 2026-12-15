@@ -26,6 +26,8 @@ import re
 from collections.abc import Iterable
 from pathlib import Path
 
+from sglang_tpu import pp_wire
+
 logger = logging.getLogger(__name__)
 
 # The whole sglang_tpu package is hashed into the compile cache key. Every
@@ -214,8 +216,6 @@ def tpu_kernel_inputs_digest(
     are relative to the sglang_tpu package and sglang/srt roots, and every
     collection is sorted.
     """
-    from sglang_tpu import pp_wire
-
     source_digest, env_fields = _scan_kernel_sources(
         kernel_source_roots(package_root, srt_root)
     )

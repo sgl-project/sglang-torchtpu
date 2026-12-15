@@ -1019,7 +1019,8 @@ class TestWireTilesOrder(unittest.TestCase):
     def test_table_default_and_divisibility(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override("8192:col, *:row"):
             self.assertTrue(pp_wire.wire_tiles_configured())
-            self.assertEqual(pp_wire.probe_row_counts(8192), (512, 8192))
+            # 1: the default tiles every multiple of 8; one row travels plain.
+            self.assertEqual(pp_wire.probe_row_counts(8192), (1, 512, 8192))
             self.assertEqual(pp_wire.wire_tiles_order(8192, 8192), pp_wire.COL)
             self.assertEqual(pp_wire.wire_tiles_order(4096, 8192), pp_wire.ROW)
             # Row tiles need rows % 8, and any order a width divisible by 128.
@@ -1253,8 +1254,9 @@ class TestWireTilesHandoff(unittest.TestCase):
             handoffs = [make_wide_handoff(r, 3, net) for r in range(3)]
             # The explicit col entries, and the default row order at 248, the
             # largest unlisted multiple of 8 up to min(512, max_rows).
-            self.assertEqual(pp_wire.probe_row_counts(256), (128, 248, 256))
-            self.assertEqual(handoffs[0].probe_rows(), (128, 248, 256))
+            # One row, which does not tile, for the plain wire.
+            self.assertEqual(pp_wire.probe_row_counts(256), (1, 128, 248, 256))
+            self.assertEqual(handoffs[0].probe_rows(), (1, 128, 248, 256))
             received, errors = self._run(handoffs, schedule)
         self.assertEqual(errors, [])
         self.assertEqual(net.posted, {}, "receives left unmatched")
@@ -1473,6 +1475,7 @@ class TestWireTilesWiring(unittest.TestCase):
             layers=(4, 8),
             width=WIDE,
             model_opts_in=True,
+            chip="TPU7x",
         )
 
     def _trace(self, rows=16, argument_layouts=((), (), (1, 0))):
@@ -1503,7 +1506,8 @@ class TestWireTilesWiring(unittest.TestCase):
     def test_capture_writes_each_stage_forward_with_its_activation_indices(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        capture = self._capture(tmp.name)
+        with patch.dict(os.environ, {pp_wire.XLA_OPTIONS_ENV_VAR: "--xla_example=1"}):
+            capture = self._capture(tmp.name)
         capture(self._trace())
         # A forward without the activation (another width) writes nothing.
         capture(
@@ -1535,6 +1539,8 @@ class TestWireTilesWiring(unittest.TestCase):
                     "stream_inputs",
                     "argument_layouts",
                     "pp_wire_tiles",
+                    "chip",
+                    "xla_options",
                 )
             },
             {
@@ -1546,6 +1552,8 @@ class TestWireTilesWiring(unittest.TestCase):
                 "stream_inputs": [1, 2],
                 "argument_layouts": [[], [], [1, 0]],
                 "pp_wire_tiles": True,
+                "chip": "TPU7x",
+                "xla_options": "--xla_example=1",
             },
         )
         self.assertEqual((sidecar["width"], sidecar["layers"]), (WIDE, [4, 8]))
@@ -1571,8 +1579,6 @@ class TestWireTilesWiring(unittest.TestCase):
         self.assertEqual(self._written(tmp.name, ".tmp"), [])
 
     def test_capture_skips_drafts_and_one_stage_before_checking_the_table(self):
-        from sglang_tpu.compilation import decoder_compile_policy
-
         policy = DecoderTpuCompilePolicy(
             t_bucketer=Bucketer(name="Token", buckets=[64]),
             b_bucketer=Bucketer(name="Bs", buckets=[1]),
@@ -1584,19 +1590,75 @@ class TestWireTilesWiring(unittest.TestCase):
             for draft, pp_size in ((True, 2), (False, 1)):
                 policy.model_runner = SimpleNamespace(is_draft_worker=draft)
                 with patch.object(
-                    decoder_compile_policy,
+                    pp_wire,
                     "get_parallel",
                     return_value=SimpleNamespace(pp_size=pp_size),
                 ):
                     self.assertIsNone(policy._pp_wire_capture())
             policy.model_runner = SimpleNamespace(is_draft_worker=False)
             with patch.object(
-                decoder_compile_policy,
-                "get_parallel",
-                return_value=SimpleNamespace(pp_size=2),
+                pp_wire, "get_parallel", return_value=SimpleNamespace(pp_size=2)
             ):
                 with self.assertRaisesRegex(ValueError, "CAPTURE needs"):
                     policy._pp_wire_capture()
+
+    def test_capture_digest_covers_serving_settings_and_buckets(self):
+        from sglang_tpu.compilation import decoder_compile_policy
+
+        def digest(path="/host-a/model", chunked_prefill_size=8192, buckets=(64,)):
+            policy = DecoderTpuCompilePolicy(
+                t_bucketer=Bucketer(name="Token", buckets=list(buckets)),
+                b_bucketer=Bucketer(name="Bs", buckets=[1]),
+            )
+            policy.model_runner = SimpleNamespace(
+                is_draft_worker=False,
+                model_config=SimpleNamespace(
+                    hf_config=SimpleNamespace(
+                        to_dict=lambda: {"_name_or_path": path, "num_layers": 8}
+                    ),
+                    hidden_size=WIDE,
+                ),
+                dtype=torch.float32,
+                kv_cache_dtype=torch.bfloat16,
+                server_args=SimpleNamespace(chunked_prefill_size=chunked_prefill_size),
+                layer_info=SimpleNamespace(start_layer=0, end_layer=4),
+                model=SimpleNamespace(pp_wire_tiles=True),
+            )
+            parallel = SimpleNamespace(pp_size=2, tp_size=1, pp_rank=0)
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"),
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
+                patch.object(pp_wire, "get_parallel", return_value=parallel),
+                patch.object(
+                    decoder_compile_policy, "get_parallel", return_value=parallel
+                ),
+                patch.object(
+                    decoder_compile_policy, "pp_transfer_hidden_size", return_value=WIDE
+                ),
+                patch.object(pp_wire, "serving_chip_kind", return_value="TPU7x"),
+            ):
+                return policy._pp_wire_capture().sidecar["config_digest"]
+
+        self.assertEqual(digest(), digest(path="/host-b/model"))
+        self.assertNotEqual(digest(), digest(chunked_prefill_size=4096))
+        self.assertNotEqual(digest(), digest(buckets=(64, 128)))
+
+    def test_capture_config_digest_ignores_where_the_model_loads_from(self):
+        def digest(path, chunked_prefill_size=8192):
+            server_args = SimpleNamespace(chunked_prefill_size=chunked_prefill_size)
+            return pp_wire.capture_config_digest(
+                {
+                    "model": {
+                        "_name_or_path": path,
+                        "text_config": {"_name_or_path": path, "x": 1},
+                    },
+                    "serving": pp_wire.serving_settings(server_args),
+                }
+            )
+
+        self.assertEqual(digest("/host-a/model"), digest("/host-b/model"))
+        # A serving setting that changes the traced forward changes it.
+        self.assertNotEqual(digest("/host-a/model"), digest("/host-a/model", 4096))
 
     def test_capture_is_refused_while_the_table_names_an_order(self):
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
