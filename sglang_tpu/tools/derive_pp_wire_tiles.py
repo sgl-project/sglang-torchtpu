@@ -39,8 +39,9 @@ with the error.
 
 torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
 partitioning on, while the replay compiles for one chip. With TP 1, and no
-module carrying a sharding annotation other than replicated or maximal on one
-device nor a collective (all-reduce, all-gather, reduce-scatter, all-to-all,
+module carrying a sharding annotation other than replicated (a maximal one
+places a value on one device, and SPMD may broadcast it, which the replay
+never sees) nor a collective (all-reduce, all-gather, reduce-scatter, all-to-all,
 collective-permute or -broadcast, or their async halves), the partitioner has
 nothing to split or exchange: every partition runs the same per-device
 program, which the one-chip replay compiles. Otherwise the report is
@@ -91,6 +92,12 @@ Method:
      it. ``col`` when every chain reaches a 2-D token-minor activation before
      that op, ``row`` when every chain reaches it as the row-major activation,
      unknown when they disagree or a chain reads unknown as for send.
+
+   A copy that keeps the dimension order but changes the physical tiles
+   ({1,0:T(8,128)} to {1,0:T(8,128)(2,1)}, say) is a relayout no wire order
+   removes, so it is evidence for neither: a send chain through one reads
+   unknown, and a receive branch through one does not vote (a count whose
+   only evidence it is stays off).
 
    Asking whether any [rows, width] value anywhere is token-minor is not this
    test: forwards transpose internally at every size, so it reads ``col`` for
@@ -538,15 +545,42 @@ def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
     )
 
 
+_TILES = re.compile(r"T((?:\(\d+(?:,\d+)*\))+)")
+
+
+def _first_array_tiles(shape: str) -> str:
+    """The physical tiles of an array shape's layout (or of a tuple's first
+    element), e.g. "(8,128)(2,1)"; empty without tiling. Memory space and
+    other layout attributes are left out."""
+    match = re.match(r"\(?\s*\w+\[[^\]]*\]\{([^}]*)\}", shape)
+    if match is None or ":" not in match.group(1):
+        return ""
+    tiles = _TILES.search(match.group(1).split(":", 1)[1])
+    return tiles.group(1) if tiles else ""
+
+
 def _relays_out(op: Instruction, source: Instruction | None) -> bool:
     """A transpose, or a copy to another dimension order: an op that moves
-    bytes. A copy that only changes tiling or memory space does not."""
+    bytes into another order. A copy that only changes memory space does
+    not; one that changes tiling is a retiling (``_retiles``)."""
     if op.opcode == "transpose":
         return True
     return (
         op.opcode in ("copy", "copy-start")
         and source is not None
         and _first_array_order(source.shape) != _first_array_order(op.shape)
+    )
+
+
+def _retiles(op: Instruction, source: Instruction | None) -> bool:
+    """A copy that keeps the dimension order but changes the physical tiles,
+    e.g. {1,0:T(8,128)} to {1,0:T(8,128)(2,1)}: a relayout no wire order
+    removes, so it is evidence for neither."""
+    return (
+        op.opcode in ("copy", "copy-start")
+        and source is not None
+        and _first_array_order(source.shape) == _first_array_order(op.shape)
+        and _first_array_tiles(source.shape) != _first_array_tiles(op.shape)
     )
 
 
@@ -580,6 +614,8 @@ class _Step(NamedTuple):
     relaid: bool
     path: tuple[Instruction, ...]
     relays: tuple[bool, ...]
+    # A copy on the path changes the tiling (``_retiles``).
+    retiled: bool = False
 
 
 def _step(op: Instruction, module: HloModule) -> _Step | None:
@@ -589,8 +625,9 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
     of a parameter preserve the boundary activation."""
     first = op.operands[0] if op.operands else None
     if op.opcode in ("get-tuple-element", "bitcast", "transpose", "copy", "copy-start"):
-        relays = _relays_out(op, module.entry.get(first) if first else None)
-        return _Step(first, relays, (op,), (relays,))
+        source = module.entry.get(first) if first else None
+        relays = _relays_out(op, source)
+        return _Step(first, relays, (op,), (relays,), _retiles(op, source))
     if op.opcode.endswith("-done"):
         return _Step(first, False, (op,), (False,))
     if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
@@ -613,7 +650,10 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
         relays = tuple(
             _relays_out(node, computation.get(node.operands[0])) for node in path[1:]
         )
-        return _Step(op.operands[index], any(relays), tuple(path[1:]), relays)
+        retiled = any(
+            _retiles(node, computation.get(node.operands[0])) for node in path[1:]
+        )
+        return _Step(op.operands[index], any(relays), tuple(path[1:]), relays, retiled)
     return None
 
 
@@ -810,6 +850,8 @@ def read_send(
         source = entry.get(step.source) if step.source else None
         if source is None:
             return Reading(None, f"{evidence}: ambiguous source")
+        if step.retiled:
+            return Reading(None, f"{evidence}: changes the tiling")
         before, relayouts_ok = _through_backward(step, axis, source, rows, width)
         if step.relaid:
             if relayouts_ok and _activation(before, rows, width) == "token":
@@ -861,6 +903,9 @@ def _votes(
                 votes.append((op.name, pp_wire.ROW))
             else:
                 votes.append((op.name, None))
+            continue
+        if step.retiled:
+            # A retiling no wire order removes: evidence for neither order.
             continue
         after, relayouts_ok = _through_forward(step, axis, rows, width)
         kind = _activation(after, rows, width)
@@ -975,8 +1020,10 @@ class ModuleReading(NamedTuple):
     partition_blockers: tuple[str, ...] = ()
 
 
-# Sharding annotations that leave every partition the whole array.
-_PLAIN_SHARDING = re.compile(r"\{\s*(replicated|maximal\s+device\s*=\s*\d+)\s*\}")
+# The one sharding annotation that leaves every partition the whole array. A
+# maximal one ({maximal device=N}) places a value on one device; with several
+# partitions SPMD may broadcast it, which the one-chip replay never sees.
+_PLAIN_SHARDING = re.compile(r"\{\s*replicated\s*\}")
 _MHLO_SHARDING = re.compile(r'mhlo\.sharding\s*=\s*"([^"]*)"')
 _SDY_SHARDING = re.compile(r"#sdy\.sharding(?:_per_value)?<")
 
@@ -992,7 +1039,10 @@ def _sdy_shardings(text: str) -> Iterable[str]:
 
 
 def _sdy_replicated(body: str) -> bool:
-    """A Shardy sharding whose every dimension lists no mesh axis."""
+    """A Shardy sharding on a non-maximal mesh whose every dimension lists no
+    mesh axis."""
+    if "maximal" in body:
+        return False
     dims = re.sub(r"replicated\s*=\s*\{[^}]*\}", "", body)
     return all(not axes.strip() for axes in re.findall(r"\{([^}]*)\}", dims))
 
@@ -1008,8 +1058,9 @@ _COLLECTIVE = re.compile(
 
 def partition_blockers(text: str) -> tuple[str, ...]:
     """What in a captured module could make its SPMD partitions run different
-    programs: a sharding annotation other than replicated or maximal on one
-    device, or a collective op. Empty when there is none."""
+    programs: a sharding annotation other than replicated (a maximal one
+    included), or a collective op. Empty when there is none. Only consulted
+    when serving compiled for several partitions."""
     found = []
     for value in _MHLO_SHARDING.findall(text):
         if not _PLAIN_SHARDING.fullmatch(value.strip()):
@@ -1026,7 +1077,7 @@ def partition_reason(run: Mapping, readings: Sequence[ModuleReading]) -> str | N
     """Why a capture compiled for several partitions gives a report only, or
     None. torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
     partitioning on; with TP 1, and no module carrying a sharding other than
-    replicated or maximal on one device nor a collective, the partitioner
+    replicated nor a collective, the partitioner
     leaves every partition the same per-device program, which the one-chip
     replay compiles."""
     count = run["num_partitions"]
@@ -1248,8 +1299,15 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
             f"the capture ran with libtpu {run['libtpu']}, this process loads "
             f"{fingerprint}: run with serving's TPU_LIBRARY_PATH"
         )
-    flags = {name: os.environ.get(name) for name in pp_wire.COMPILER_FLAG_ENV_VARS}
-    if flags != run["compiler_flags"]:
+    # Unset and empty are the same flag value, as in the compiler tag.
+    flags = {
+        name: os.environ.get(name) or "" for name in pp_wire.COMPILER_FLAG_ENV_VARS
+    }
+    recorded = {
+        name: run["compiler_flags"].get(name) or ""
+        for name in pp_wire.COMPILER_FLAG_ENV_VARS
+    }
+    if flags != recorded:
         raise ValueError(
             f"the capture ran with {run['compiler_flags']}, this process has "
             f"{flags}: export serving's compiler flags"
@@ -1263,6 +1321,12 @@ def topology_device_kind(topology: str) -> str:
 
     desc = topologies.get_topology_desc(platform="tpu", topology_name=topology)
     return desc.devices[0].device_kind
+
+
+def _accepted(run: Mapping, accept_torch_tpu: str | None) -> bool:
+    """Whether ``--accept-torch-tpu`` names the capture's torch_tpu release; a
+    capture without one (None) never matches."""
+    return accept_torch_tpu is not None and run["torch_tpu"] == accept_torch_tpu
 
 
 def torch_tpu_mismatch(run: Mapping) -> str | None:
@@ -1302,7 +1366,7 @@ def diagnostic_reasons(
             "cannot be replayed through JAX"
         )
     mismatch = torch_tpu_mismatch(run)
-    if mismatch is not None and run["torch_tpu"] != accept_torch_tpu:
+    if mismatch is not None and not _accepted(run, accept_torch_tpu):
         reasons.append(f"diagnostic only: {mismatch}")
     if run["handoff"] != "buffered":
         reasons.append(LOCKSTEP_HANDOFF)
@@ -1420,7 +1484,7 @@ def derive(
     mismatch = torch_tpu_mismatch(run)
     overrides = (
         [f"{mismatch}; accepted by --accept-torch-tpu {accept_torch_tpu}"]
-        if mismatch is not None and run["torch_tpu"] == accept_torch_tpu
+        if mismatch is not None and _accepted(run, accept_torch_tpu)
         else []
     )
     options = serving_compiler_options(run["compiler_flags"].get("XLA_FLAGS"))

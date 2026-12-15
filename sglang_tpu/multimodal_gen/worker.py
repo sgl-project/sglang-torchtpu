@@ -123,9 +123,10 @@ def configure_compile_cache() -> None:
         add_tpu_rank_assignment_to_compile_cache_key,
     )
 
-    # torch_tpu is imported by now: fix the libtpu path the key reads, as the
-    # srt worker does.
+    # torch_tpu is imported by now: fix the libtpu path and the compiler flags
+    # the key reads, as the srt worker does.
     pp_wire.process_libtpu_path()
+    pp_wire.compiler_flag_snapshot()
     # srt adds the rank-assignment tag in TpuGraphRunner; diffusion compiles
     # outside it, so it adds the tag itself (a no-op for one worker).
     add_tpu_rank_assignment_to_compile_cache_key()

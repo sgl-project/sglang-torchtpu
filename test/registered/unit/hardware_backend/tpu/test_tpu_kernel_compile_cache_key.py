@@ -90,6 +90,9 @@ class TestKernelInputsDigest(CustomTestCase):
         path.write_text(text)
 
     def digest(self):
+        # A fresh compiler-flag snapshot for each digest: a worker takes it once.
+        compile_cache.pp_wire.compiler_flag_snapshot.cache_clear()
+        self.addCleanup(compile_cache.pp_wire.compiler_flag_snapshot.cache_clear)
         return compile_cache.tpu_kernel_inputs_digest(
             package_root=self.root / "sglang_tpu", srt_root=self.root / "sglang/srt"
         )
@@ -271,6 +274,8 @@ class TestTpuPciDeviceIds(CustomTestCase):
 class TestKernelInputsTag(CustomTestCase):
     def setUp(self):
         enter_scope(self, compiler_config.patch(cache_key_tag=""))
+        compile_cache.pp_wire.compiler_flag_snapshot.cache_clear()
+        self.addCleanup(compile_cache.pp_wire.compiler_flag_snapshot.cache_clear)
 
     def test_tag_keeps_other_tags_and_replaces_its_own(self):
         compiler_config.cache_key_tag = "user|tpu-rank-assignment-v1:abc"
@@ -282,7 +287,14 @@ class TestKernelInputsTag(CustomTestCase):
         compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
         self.assertEqual(compiler_config.cache_key_tag, first)
 
+        snapshot = compile_cache.pp_wire.compiler_flag_snapshot
         with patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_changed=1"}):
+            # Within one process the key keeps the first flag snapshot.
+            compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
+            self.assertEqual(compiler_config.cache_key_tag, first)
+            # A process started with other flags keys differently.
+            snapshot.cache_clear()
+            self.addCleanup(snapshot.cache_clear)
             compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
         replaced = compiler_config.cache_key_tag
         self.assertEqual(len(_digest_tag(replaced)), 1)

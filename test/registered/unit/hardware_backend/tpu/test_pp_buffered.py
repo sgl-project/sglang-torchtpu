@@ -1095,6 +1095,7 @@ class TestWireTilesCompilerTag(unittest.TestCase):
         for cache in (
             pp_wire.process_libtpu_path,
             pp_wire.process_libtpu,
+            pp_wire.compiler_flag_snapshot,
             pp_wire._effective_table,
         ):
             cache.cache_clear()
@@ -1153,6 +1154,22 @@ class TestWireTilesCompilerTag(unittest.TestCase):
         for name in flags:
             tags.add(pp_wire.compiler_tag(digest, {name: "--x=1"}))
         self.assertEqual(len(tags), 2 + len(flags))
+
+    def test_the_serving_tag_uses_the_first_flag_snapshot(self):
+        digest = hashlib.sha256(b"compiler a").hexdigest()
+        tag = pp_wire.compiler_tag(digest, {"LIBTPU_INIT_ARGS": "--xla_a=1"})
+        spec = f"compiler={tag};8192:col,*:row"
+        with (
+            self._loads(self.libs["a"]),
+            patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_a=1"}),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+        ):
+            # Taken right after torch_tpu's import, before the cache key.
+            pp_wire.compiler_flag_snapshot()
+            # A late import appends a flag; an identical restart keeps the table.
+            os.environ["LIBTPU_INIT_ARGS"] = "--xla_a=1 --xla_late=true"
+            self.assertIsNone(pp_wire.wire_tiles_off_reason())
+            self.assertEqual(pp_wire.wire_tiles_order(8192, WIDE), pp_wire.COL)
 
     def test_other_compiler_flags_turn_the_wire_off_naming_them(self):
         spec = f"compiler={self.tags['a']};8192:col,*:row"
@@ -1480,6 +1497,11 @@ class TestWireTilesHandoff(unittest.TestCase):
 
 
 class TestWireTilesWiring(unittest.TestCase):
+    def setUp(self):
+        # The compiler flags are snapshot once per process.
+        pp_wire.compiler_flag_snapshot.cache_clear()
+        self.addCleanup(pp_wire.compiler_flag_snapshot.cache_clear)
+
     def test_status_names_why_a_rank_refuses_the_table(self):
         supporting = SimpleNamespace(pp_wire_tiles=True)
         with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""):
@@ -1610,6 +1632,21 @@ class TestWireTilesWiring(unittest.TestCase):
         from sglang_tpu.tools import derive_pp_wire_tiles
 
         self.assertEqual(set(sidecar), set(derive_pp_wire_tiles.SIDECAR_KEYS))
+
+    def test_capture_records_the_flag_snapshot_the_tag_and_key_use(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        with patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_a=1"}):
+            snapshot = pp_wire.compiler_flag_snapshot()
+            # A late import appends a flag after the tag and key are taken.
+            os.environ["LIBTPU_INIT_ARGS"] = "--xla_a=1 --xla_late=true"
+            capture = self._capture(tmp.name)
+            capture(self._trace())
+        (path,) = self._written(tmp.name, ".json")
+        with open(path) as f:
+            sidecar = json.load(f)
+        self.assertEqual(sidecar["compiler_flags"]["LIBTPU_INIT_ARGS"], "--xla_a=1")
+        self.assertEqual(snapshot["LIBTPU_INIT_ARGS"], "--xla_a=1")
 
     def test_capture_keeps_one_module_bound_with_two_interfaces(self):
         tmp = tempfile.TemporaryDirectory()

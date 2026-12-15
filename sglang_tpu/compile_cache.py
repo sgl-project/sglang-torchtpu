@@ -231,8 +231,10 @@ def tpu_kernel_inputs_digest(
             for name in env_fields
             if name not in _ENV_FIELDS_NOT_KEYED
         },
+        # The flags the compiler tag covers come from its one snapshot.
         "compiler_flags": {
-            name: os.environ.get(name) for name in _COMPILER_FLAG_ENV_VARS
+            name: pp_wire.compiler_flag_snapshot().get(name, os.environ.get(name))
+            for name in _COMPILER_FLAG_ENV_VARS
         },
         "distributions": {
             name: _distribution_version(name) for name in _TPU_STACK_DISTRIBUTIONS

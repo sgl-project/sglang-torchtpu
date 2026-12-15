@@ -194,7 +194,7 @@ def process_libtpu_path() -> str | None:
 @functools.cache
 def process_libtpu() -> ProcessLibtpu:
     """This process's libtpu (``process_libtpu_path``), its fingerprint and
-    its compiler tag (with the compiler flags as set now), resolved on first
+    its compiler tag (with ``compiler_flag_snapshot``), resolved on first
     use and kept, so every reader (the forwards' trace, the hand-off, the
     compile-cache key, the capture) sees the same compiler."""
     path = process_libtpu_path()
@@ -207,8 +207,21 @@ def process_libtpu() -> ProcessLibtpu:
     except OSError as exc:
         return ProcessLibtpu(path, None, None, f"cannot read its libtpu {path} ({exc})")
     return ProcessLibtpu(
-        path, digest[:FINGERPRINT_HEX], compiler_tag(digest, os.environ), None
+        path,
+        digest[:FINGERPRINT_HEX],
+        compiler_tag(digest, compiler_flag_snapshot()),
+        None,
     )
+
+
+@functools.cache
+def compiler_flag_snapshot() -> dict[str, str | None]:
+    """COMPILER_TAG_ENV_VARS as this process first reads them (None when
+    unset), kept for the process. TPU workers take it right after importing
+    torch_tpu, when libtpu has read them; the compile-cache key, the compiler
+    tag and the capture's sidecar all use this one snapshot, so a later edit
+    (a late import appending a flag to LIBTPU_INIT_ARGS) cannot split them."""
+    return {name: os.environ.get(name) for name in COMPILER_TAG_ENV_VARS}
 
 
 def _compiler_off_reason(tag: str) -> str | None:
@@ -764,10 +777,11 @@ class WireCapture:
             "width": width,
             "pp_wire_tiles": model_opts_in,
             "libtpu": process_libtpu().fingerprint,
+            # The snapshot the compiler tag and the cache key use.
             "compiler_flags": {
-                name: os.environ.get(name) for name in COMPILER_FLAG_ENV_VARS
+                name: compiler_flag_snapshot()[name] for name in COMPILER_FLAG_ENV_VARS
             },
-            "xla_options": os.environ.get(XLA_OPTIONS_ENV_VAR, ""),
+            "xla_options": compiler_flag_snapshot()[XLA_OPTIONS_ENV_VAR] or "",
             "chip": chip,
             "handoff": handoff_mode(),
             # The torch_tpu release whose compile options the tool replays.

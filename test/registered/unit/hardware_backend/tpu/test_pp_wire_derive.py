@@ -384,6 +384,20 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
 }
 """
 
+# 4096 rows: copies that keep the {1,0} order but change the tiles, into and
+# out of the compute: a relayout no wire order removes.
+HLO_RETILE = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %copy.131 = f32[4096,8192]{1,0:T(8,128)(2,1)} copy(%Arg_138.1)
+  %fusion.132 = f32[4096,8192]{1,0:T(8,128)(2,1)} fusion(%copy.131), kind=kLoop, calls=%fused_compute
+  %copy.133 = f32[4096,8192]{1,0:T(8,128)} copy(%fusion.132)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%copy.133)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -485,6 +499,29 @@ class TestBoundaryReaders(unittest.TestCase):
         send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
         self.assertIsNone(receive.order, receive.evidence)
         self.assertIsNone(send.order, send.evidence)
+
+    def test_a_retiling_copy_is_evidence_for_neither_order(self):
+        module = _entry(HLO_RETILE)
+        receive = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        # The only evidence: the count stays off.
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIsNone(send.order, send.evidence)
+        self.assertIn("changes the tiling", send.evidence)
+        # Next to other evidence it abstains.
+        both = HLO_RETILE.replace("fusion(%copy.131)", "fusion(%copy.131, %Arg_138.1)")
+        reading = derive.read_receive(
+            _entry(both), input_index=138, rows=4096, width=WIDTH
+        )
+        self.assertEqual(reading.order, ROW, reading.evidence)
+        # A copy that only changes memory space is not a retiling.
+        moved = HLO_RETILE.replace("{1,0:T(8,128)(2,1)}", "{1,0:T(8,128)S(1)}")
+        self.assertEqual(
+            derive.read_receive(
+                _entry(moved), input_index=138, rows=4096, width=WIDTH
+            ).order,
+            ROW,
+        )
 
     def test_tupled_parameters_resolve_through_their_tuple_element(self):
         module = _entry(HLO_TUPLED_PARAMETERS)
@@ -638,12 +675,14 @@ def _sidecar(stage, rows, text, **overrides):
     }
 
 
-# Module bodies for the partition check: shardings that leave each partition
-# the whole array, and one that splits it.
+# Module bodies for the partition check: replicated shardings, which leave
+# each partition the whole array, a maximal one, and one that splits it.
 PLAIN_PARTITION_BODY = (
     '%0 = stablehlo.add %a, %a {mhlo.sharding = "{replicated}"} : tensor<8xf32>\n'
-    '%1 = stablehlo.add %0, %0 {mhlo.sharding = "{maximal device=0}"} : tensor<8xf32>\n'
-    "%2 = stablehlo.add %1, %1 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}"
+    "%2 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}"
+)
+MAXIMAL_BODY = (
+    '%1 = stablehlo.add %a, %a {mhlo.sharding = "{maximal device=0}"} : tensor<8xf32>'
 )
 SHARDED_BODY = (
     '%0 = stablehlo.add %a, %a {mhlo.sharding = "{devices=[2,1]0,1}"} : tensor<8x8xf32>'
@@ -876,19 +915,37 @@ class TestCaptureToTable(unittest.TestCase):
             out.getvalue().splitlines(), [f"# {override}", report["table"]]
         )
 
+    def test_a_capture_without_a_torch_tpu_release_needs_an_explicit_accept(self):
+        report, _ = self.derive(lambda stage, rows: {"torch_tpu": None})
+        self.assertIsNone(report["table"])
+        self.assertEqual(report["overrides"], [])
+        (note,) = report["notes"]
+        self.assertIn("capture used None", note)
+
+    def test_unset_and_empty_compiler_flags_match(self):
+        # The capture had XLA_FLAGS unset; this process exports it empty.
+        report, _ = self.derive(
+            lambda stage, rows: {"compiler_flags": {**FLAGS, "XLA_FLAGS": None}}
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+
     def test_several_partitions_without_sharding_or_collectives_keep_the_table(self):
-        # As the PP16 capture: TP 1, replicated and one-device shardings only.
+        # As the PP16 capture: TP 1, replicated shardings only.
         report, _ = self.derive(
             lambda stage, rows: {"num_partitions": 16},
             body=lambda stage, rows: PLAIN_PARTITION_BODY,
         )
         self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
         self.assertEqual(report["notes"], [])
+        # One partition: a maximal sharding places on the only device.
+        single, _ = self.derive(body=lambda stage, rows: MAXIMAL_BODY)
+        self.assertEqual(single["table"], f"compiler={_tag()};8192:col,4096:row")
 
     @parameterized.expand(
         [
             ("collective", {}, "stablehlo.all_reduce", "collective all_reduce"),
             ("sharding", {}, SHARDED_BODY, "sharding {devices=[2,1]0,1}"),
+            ("maximal", {}, MAXIMAL_BODY, "sharding {maximal device=0}"),
             ("tp", {"tp_size": 2}, "", "tp > 1"),
         ]
     )
@@ -944,7 +1001,7 @@ class TestCaptureToTable(unittest.TestCase):
 
 
 class TestPartitionBlockers(unittest.TestCase):
-    def test_replicated_and_one_device_shardings_are_no_blockers(self):
+    def test_replicated_shardings_are_no_blockers(self):
         self.assertEqual(derive.partition_blockers(PLAIN_PARTITION_BODY), ())
         # A kernel named after a collective is not one.
         self.assertEqual(
@@ -955,6 +1012,13 @@ class TestPartitionBlockers(unittest.TestCase):
     @parameterized.expand(
         [
             ("split_sharding", SHARDED_BODY, "sharding {devices=[2,1]0,1}"),
+            # One-device placement: SPMD may broadcast it across partitions.
+            ("maximal", MAXIMAL_BODY, "sharding {maximal device=0}"),
+            (
+                "sdy_maximal",
+                "%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@maximal_mesh_0, []>]>}",
+                "sharding <",
+            ),
             (
                 "sdy_split",
                 '%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}',
