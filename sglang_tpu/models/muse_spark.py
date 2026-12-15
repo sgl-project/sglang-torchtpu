@@ -6861,7 +6861,8 @@ def _select_kn_fused_lm_head_tn(
       beating unfused and ``tn=1024`` across 32K..256K W4A8 & BF16); non-shared ``pps <= 24``
       uses 3-scope (w132, beating 2-scope fused ``lm_head`` at K=62);
     - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
-      or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16).
+      or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16);
+    - TP=8 B=32: ``tn=512`` across all non-shared (``pps > 0``) & shared regimes (-173..-183.5KB IMEM).
     All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``)
     and TP=16 stay unfused (return None).
     """
@@ -6875,6 +6876,10 @@ def _select_kn_fused_lm_head_tn(
         if is_shared_ful or pps_ful > 5:
             return 1024
         if pps_ful > 0:
+            return 512
+        return None
+    if tp == 8 and n_tok == 32:
+        if is_shared_ful or pps_ful > 0:
             return 512
         return None
     return None
@@ -11632,7 +11637,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         """Return fused ``kn_k62_fnorm -> fp8_lm_head_argmax`` context when all serving guards pass."""
         if (
             autotune_run_lm_head is False
-            or n_tok not in (64, 128)
+            or n_tok not in (32, 64, 128)
             or not self.pp_group.is_last_rank
             or self.capture_aux_hidden_states
             or self.model.layers_to_capture

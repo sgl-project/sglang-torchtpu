@@ -3858,7 +3858,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                         or (
                             rows == 512
-                            and (world_size == 8 or (world_size == 16 and bool(getattr(base_cfg, "lhs_fp8", False)) and pps_chk_nc >= 60))
+                            and (
+                                world_size == 8
+                                or (
+                                    world_size == 16
+                                    and (
+                                        bool(getattr(base_cfg, "lhs_fp8", False))
+                                        or pps_chk_nc <= 24
+                                        or (not is_non_shared_kn)
+                                    )
+                                )
+                            )
                         )
                     )
                     and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
