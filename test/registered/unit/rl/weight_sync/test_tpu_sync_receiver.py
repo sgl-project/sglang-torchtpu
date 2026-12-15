@@ -173,6 +173,60 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 ep_rank=0,
             )
 
+    def test_gpt_oss_fused_moe_ep_receive_specs(self) -> None:
+        # 3D weights and 2D biases are EP-sharded on dim 0 without per-expert unrolling.
+        for ep_size, ep_rank, expected_local in ((1, 0, 32), (4, 2, 8)):
+            spec_gu = tpu_sync_receiver.build_receive_spec(
+                "model.layers.0.mlp.experts.gate_up_proj",
+                [32, 2880, 5760],
+                "bfloat16",
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+                unroll_grouped_experts=False,
+            )
+            self.assertEqual(spec_gu.local_shape, [expected_local, 2880, 5760])
+            self.assertIsNone(spec_gu.first_expert)
+            self.assertEqual(
+                spec_gu.mesh_shape, [ep_size, 1, 1] if ep_size > 1 else [1, 1, 1]
+            )
+            self.assertEqual(
+                spec_gu.sharding_spec, ["tp", "", ""] if ep_size > 1 else ["", "", ""]
+            )
+
+            spec_bias = tpu_sync_receiver.build_receive_spec(
+                "model.layers.0.mlp.experts.gate_up_proj_bias",
+                [32, 5760],
+                "bfloat16",
+                ep_size=ep_size,
+                ep_rank=ep_rank,
+                unroll_grouped_experts=False,
+            )
+            self.assertEqual(spec_bias.local_shape, [expected_local, 5760])
+            self.assertIsNone(spec_bias.first_expert)
+            self.assertEqual(
+                spec_bias.mesh_shape, [ep_size, 1] if ep_size > 1 else [1, 1]
+            )
+            self.assertEqual(
+                spec_bias.sharding_spec, ["tp", ""] if ep_size > 1 else ["", ""]
+            )
+
+        def weight_loader_fused(*args, **kwargs):
+            pass
+
+        fused_model = torch.nn.Module()
+        fused_model.experts = torch.nn.Module()
+        p = torch.nn.Parameter(torch.empty(2, 4, 4), requires_grad=False)
+        p.weight_loader = weight_loader_fused
+        fused_model.experts.w13_weight = p
+        self.assertTrue(tpu_sync_receiver._uses_fused_expert_loader(fused_model))
+
+        plain_model = torch.nn.Module()
+        plain_model.experts = torch.nn.Module()
+        plain_model.experts.w13_weight = torch.nn.Parameter(
+            torch.empty(2, 4, 4), requires_grad=False
+        )
+        self.assertFalse(tpu_sync_receiver._uses_fused_expert_loader(plain_model))
+
     def test_missing_weight_dtype_fails_loudly(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
         ctx = PluginWeightUpdateContext(

@@ -1394,13 +1394,15 @@ class GptOssForCausalLM(nn.Module):
                         experts.num_local_experts < experts.num_experts
                         and loaded_weight.shape[0] == experts.num_experts
                     ):
-                        ep_start = experts.moe_ep_rank * experts.num_local_experts
+                        ep_start = (
+                            experts._expert_storage_rank * experts.num_local_experts
+                        )
                         loaded_weight = loaded_weight[
                             ep_start : ep_start + experts.num_local_experts
                         ]
                     if "w2_weight_bias" in name:
                         if experts.moe_tp_rank != 0:
-                            loaded_weight = loaded_weight.zero_()
+                            loaded_weight = torch.zeros_like(loaded_weight)
 
                     weight_loader(
                         param,

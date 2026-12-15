@@ -14,8 +14,8 @@ from parameterized import parameterized
 from torch.nn.parameter import Parameter
 
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.quantization.moe import TpuUnquantizedFusedMoEMethod
 from sglang_tpu.rl import bf16_gmm_layout
-from sglang_tpu.rl import bf16_moe_gmm_layout as hooks
 from sglang_tpu.rl.bf16_gmm_layout import _EXPERT_PARAMS
 
 EXPERTS, HIDDEN, INTER, PADDED_INTER = 2, 40, 24, 128
@@ -39,8 +39,9 @@ def _gpt_oss_layer() -> types.SimpleNamespace:
         moe_runner_config=types.SimpleNamespace(
             activation="swigluoai", gate_up_interleaved=True
         ),
+        bf16_gmm_layout_applied=False,
+        tpu_gmm_pad=None,
     )
-    hooks.init_layout_state(None, None, layer)
     return layer
 
 
@@ -79,7 +80,8 @@ class TestBf16GmmLayout(CustomTestCase):
         inputs = [torch.randn(3, HIDDEN, dtype=torch.float64) for _ in range(EXPERTS)]
         expected = [_checkpoint_expert(layer, e, inputs[e]) for e in range(EXPERTS)]
 
-        hooks.process_after_load(None, None, layer)
+        method = TpuUnquantizedFusedMoEMethod()
+        method.process_weights_after_loading(layer)
 
         self.assertEqual(
             tuple(layer.w13_weight.shape), (EXPERTS, 128, 2 * PADDED_INTER)
@@ -97,8 +99,9 @@ class TestBf16GmmLayout(CustomTestCase):
         params = [getattr(layer, name) for name in _EXPERT_PARAMS]
         originals = [p.data.clone() for p in params]
 
-        hooks.process_after_load(None, None, layer)
-        hooks.restore_before_load(None, None, layer)
+        method = TpuUnquantizedFusedMoEMethod()
+        method.process_weights_after_loading(layer)
+        method.restore_weights_before_loading(layer)
 
         for name, param, original in zip(_EXPERT_PARAMS, params, originals):
             self.assertIs(getattr(layer, name), param, name)
@@ -115,16 +118,17 @@ class TestBf16GmmLayout(CustomTestCase):
     def test_a_repeated_call_is_a_no_op(self, _name, calls, in_gmm_layout):
         """Rollback and retry paths repeat a step; the repeat must not transform the
         weights a second time."""
+        method = TpuUnquantizedFusedMoEMethod()
         steps = {
-            "prepare": hooks.process_after_load,
-            "restore": hooks.restore_before_load,
+            "prepare": method.process_weights_after_loading,
+            "restore": method.restore_weights_before_loading,
         }
         expected, layer = _gpt_oss_layer(), _gpt_oss_layer()
         if in_gmm_layout:
-            hooks.process_after_load(None, None, expected)
+            method.process_weights_after_loading(expected)
 
         for call in calls:
-            steps[call](None, None, layer)
+            steps[call](layer)
 
         for name in _EXPERT_PARAMS:
             torch.testing.assert_close(
@@ -193,14 +197,22 @@ class TestBf16GmmLayout(CustomTestCase):
             torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
 
     def test_other_moe_layers_keep_cores_layout(self):
-        """Only gpt-oss's swigluoai experts change path; every other layer runs the original."""
-        layer = types.SimpleNamespace(
-            moe_runner_config=types.SimpleNamespace(activation="silu")
+        """Only gpt-oss's swigluoai experts take bf16_gmm_layout; stubs without activation do not."""
+        self.assertFalse(
+            bf16_gmm_layout.uses_bf16_gmm_layout(
+                types.SimpleNamespace(
+                    moe_runner_config=types.SimpleNamespace(activation="silu")
+                )
+            )
         )
-        original = mock.Mock(return_value="core")
-        for hook in (hooks.process_after_load, hooks.restore_before_load):
-            self.assertEqual(hook(original, "method", layer), "core")
-            original.assert_called_with("method", layer)
+        self.assertFalse(
+            bf16_gmm_layout.uses_bf16_gmm_layout(
+                types.SimpleNamespace(
+                    moe_runner_config=types.SimpleNamespace(is_gated=True)
+                )
+            )
+        )
+        self.assertFalse(bf16_gmm_layout.uses_bf16_gmm_layout(torch.nn.Module()))
 
 
 if __name__ == "__main__":
