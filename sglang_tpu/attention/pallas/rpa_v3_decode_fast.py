@@ -55,6 +55,7 @@ _ENABLE_W131_D2_8QT_BD4_SH256 = True
 _ENABLE_W132_H1_DFMAX = True
 _ENABLE_W133_D2M_CASTBF16 = True
 _ENABLE_W134_8QT_DFMAX = True
+_ENABLE_W135_PG1_DFMAX_64K = True
 
 
 @dataclass(frozen=True)
@@ -4871,6 +4872,7 @@ def _run_rpad_vmem_core(
         use_page_reduce: bool = True,
         pre_scaled_q: bool = False,
         cast_bf16: bool = False,
+        df_max: bool = False,
     ):
         s_max = jnp.maximum(s_e, s_o)
         use_f128 = cfg.fold_128 and (half_w >= 128) and (half_w % 128 == 0)
@@ -4879,7 +4881,11 @@ def _run_rpad_vmem_core(
             m_new = jnp.maximum(
                 m_prev,
                 _broadcast_minor_128(
-                    jnp.max(_fold128_op(s_max, jnp.maximum), axis=1, keepdims=True)
+                    jnp.max(
+                        _fold128_max_df(s_max) if df_max else _fold128_op(s_max, jnp.maximum),
+                        axis=1,
+                        keepdims=True,
+                    )
                 ),
             )
             alpha = (
@@ -6839,10 +6845,30 @@ def _run_rpad_vmem_core(
                         (kv_pack_dense2 and (grp_sz == 2) and (blk_pg == 16) and (max_num_tokens in (256, 384)))
                         or (
                             _use_pg1_w118
-                            and (_pps_rg > 160)
                             and (
-                                (kv_pack_bd4 and (grp_sz == 2) and (blk_pg == 32) and (max_num_tokens in (64, 128, 256, 384)))
-                                or (kv_pack_dense2 and (grp_sz == 2) and (blk_pg == 16) and (max_num_tokens in (64, 128)))
+                                (
+                                    kv_pack_bd4
+                                    and (_pps_rg > 160)
+                                    and (grp_sz == 2)
+                                    and (blk_pg == 32)
+                                    and (max_num_tokens in (64, 128, 256, 384))
+                                )
+                                or (
+                                    kv_pack_dense2
+                                    and (grp_sz == 2)
+                                    and (blk_pg == 16)
+                                    and (
+                                        ((_pps_rg > 160) and (max_num_tokens == 64))
+                                        or (
+                                            (
+                                                _pps_rg >= 64
+                                                if bool(_ENABLE_W135_PG1_DFMAX_64K)
+                                                else _pps_rg > 160
+                                            )
+                                            and (max_num_tokens == 128)
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -6853,7 +6879,17 @@ def _run_rpad_vmem_core(
                     and (grp_sz == 2)
                     and (num_slots >= 3)
                     and (
-                        (kv_pack_bd4 and (_pps_rg > 160))
+                        (
+                            kv_pack_bd4
+                            and (
+                                (_pps_rg > 160)
+                                or (
+                                    bool(_ENABLE_W135_PG1_DFMAX_64K)
+                                    and (blk_pg >= 32)
+                                    and (max_num_tokens >= 128)
+                                )
+                            )
+                        )
                         or (kv_pack_dense2 and ((blk_pg <= 16) or (max_num_tokens >= 128)))
                     )
                 )
@@ -8432,6 +8468,12 @@ def _run_rpad_vmem_core(
                     is_first, _load_first, lambda _: (m_c, l_c, a_c, q_c), None
                 )
 
+                _pg1_dfmax = bool(
+                    _ENABLE_W135_PG1_DFMAX_64K
+                    and (max_num_tokens >= 256)
+                    and (sub_hw_1 >= 16384)
+                )
+
                 def _full_pair(pi_s, st_u):
                     cm, cl, ca = st_u
                     off0 = (2 * pi_s) * sub_tok_1
@@ -8440,12 +8482,14 @@ def _run_rpad_vmem_core(
                     m0, al0, pe0, po0, l0 = _bd4_softmax_reduce(
                         se0, so0, cm, exp2_scale, sub_hw_1, q_grp_out_rows,
                         use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                        df_max=_pg1_dfmax,
                     )
                     se1, so1 = _pg1_qk(sl, q_c, off1, sub_tok_1, False)
                     pv0 = _pg1_pv(sl, pe0, po0, off0)
                     m1, al1, pe1, po1, l1 = _bd4_softmax_reduce(
                         se1, so1, m0, exp2_scale, sub_hw_1, q_grp_out_rows,
                         use_page_reduce=True, pre_scaled_q=_rg_qsc, cast_bf16=cast_pv_bf16,
+                        df_max=_pg1_dfmax,
                     )
                     pv1 = _pg1_pv(sl, pe1, po1, off1)
                     cl0 = cl * al0 + l0
