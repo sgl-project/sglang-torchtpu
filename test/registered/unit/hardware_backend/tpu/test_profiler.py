@@ -28,13 +28,15 @@ register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 _ProfilerActivity = torch.profiler.ProfilerActivity
 
 
-def _fake_torch_tpu(calls):
-    """Fake torch_tpu's legacy _impl.start_trace/stop_trace, recording calls."""
+def _fake_torch_tpu(calls, *, config_cls=None):
+    """Fake torch_tpu's profiler modules, recording legacy _impl calls."""
     impl = types.ModuleType("torch_tpu._internal.profiler._impl")
     impl.start_trace = lambda *args, **kwargs: calls.append("start_trace")
     impl.stop_trace = lambda *args, **kwargs: calls.append("stop_trace")
     profiler = types.ModuleType("torch_tpu._internal.profiler")
     profiler._impl = impl
+    if config_cls is not None:
+        profiler.TpuProfilerConfig = config_cls
     internal = types.ModuleType("torch_tpu._internal")
     internal.profiler = profiler
     torch_tpu = types.ModuleType("torch_tpu")
@@ -48,14 +50,25 @@ def _fake_torch_tpu(calls):
 
 
 class TestStartUsesNativeTorchProfiler(CustomTestCase):
-    """start_tpu_profile builds one torch.profiler with the TPU activity."""
+    """start_tpu_profile builds one torch.profiler with TpuProfilerConfig."""
 
-    def _start(self, *, with_cpu, python_tracer=False):
+    def _start(
+        self,
+        *,
+        with_cpu,
+        python_tracer=False,
+        num_chips=1,
+        num_sparse_cores=1,
+    ):
         calls = []
+        config_cls = MagicMock(name="TpuProfilerConfig")
         output_dir = Path(enter_scope(self, tempfile.TemporaryDirectory())) / "r"
         with (
             tpu_envs.SGLANG_TPU_PROFILE_PYTHON_TRACER.override(python_tracer),
-            patch.dict(sys.modules, _fake_torch_tpu(calls)),
+            tpu_envs.SGLANG_TPU_PROFILE_NUM_CHIPS.override(num_chips),
+            tpu_envs.SGLANG_TPU_PROFILE_NUM_SPARSE_CORES.override(num_sparse_cores),
+            patch.object(torch, "tpu", None, create=True),
+            patch.dict(sys.modules, _fake_torch_tpu(calls, config_cls=config_cls)),
             patch.object(
                 _ProfilerActivity, "TPU", _ProfilerActivity.PrivateUse1, create=True
             ),
@@ -63,10 +76,12 @@ class TestStartUsesNativeTorchProfiler(CustomTestCase):
             patch("torch.profiler.tensorboard_trace_handler") as handler,
         ):
             trace = start_tpu_profile(output_dir=output_dir, with_cpu=with_cpu)
-        return trace, profile, handler, calls, output_dir
+        return trace, profile, handler, config_cls, calls, output_dir
 
     def test_cpu_and_tpu(self):
-        trace, profile, handler, calls, output_dir = self._start(with_cpu=True)
+        trace, profile, handler, config_cls, calls, output_dir = self._start(
+            with_cpu=True
+        )
 
         profile.assert_called_once()
         kwargs = profile.call_args.kwargs
@@ -77,6 +92,18 @@ class TestStartUsesNativeTorchProfiler(CustomTestCase):
         self.assertFalse(kwargs["with_stack"])
         handler.assert_called_once_with(str(output_dir), use_gzip=True)
         self.assertIs(kwargs["on_trace_ready"], handler.return_value)
+        config_cls.assert_called_once_with(
+            host_tracer_level=2,
+            device_tracer_level=1,
+            python_tracer_level=0,
+            run_dir=output_dir,
+            experimental_options={
+                "tpu_num_chips_to_profile_per_task": 1,
+                "tpu_num_sparse_cores_to_trace": 1,
+                "tpu_num_sparse_core_tiles_to_trace": 1,
+            },
+        )
+        self.assertIs(kwargs["experimental_config"], config_cls.return_value)
         profile.return_value.start.assert_called_once_with()
         self.assertIs(trace.profiler, profile.return_value)
         self.assertEqual(trace.output_dir, output_dir)
@@ -84,20 +111,55 @@ class TestStartUsesNativeTorchProfiler(CustomTestCase):
         self.assertEqual(calls, [])  # the legacy _impl.start_trace is not used
 
     def test_tpu_only(self):
-        _, profile, handler, calls, output_dir = self._start(with_cpu=False)
+        _, profile, handler, config_cls, calls, output_dir = self._start(with_cpu=False)
 
         kwargs = profile.call_args.kwargs
         self.assertEqual(kwargs["activities"], [_ProfilerActivity.PrivateUse1])
         self.assertFalse(kwargs["with_stack"])
         handler.assert_called_once_with(str(output_dir), use_gzip=True)
+        self.assertEqual(config_cls.call_args.kwargs["host_tracer_level"], 0)
+        self.assertEqual(config_cls.call_args.kwargs["run_dir"], output_dir)
         self.assertEqual(calls, [])
 
     def test_python_tracer_on(self):
-        _, profile, _, calls, _ = self._start(with_cpu=True, python_tracer=True)
+        _, profile, _, config_cls, calls, _ = self._start(
+            with_cpu=True, python_tracer=True
+        )
 
-        # with_stack=True is what turns on the plugin's python tracer.
+        # Both with_stack and TpuProfilerConfig.python_tracer_level must be set
+        # (TpuProfilerConfig's default 0 would otherwise override with_stack).
         self.assertTrue(profile.call_args.kwargs["with_stack"])
+        self.assertEqual(config_cls.call_args.kwargs["python_tracer_level"], 1)
         self.assertEqual(calls, [])
+
+    def test_multi_chip_and_sparse_core_narrowing(self):
+        _, _, _, config_cls, _, _ = self._start(
+            with_cpu=True, num_chips=2, num_sparse_cores=2
+        )
+
+        # Tile narrowing applies only when tracing a single SparseCore.
+        self.assertEqual(
+            config_cls.call_args.kwargs["experimental_options"],
+            {
+                "tpu_num_chips_to_profile_per_task": 2,
+                "tpu_num_sparse_cores_to_trace": 2,
+            },
+        )
+
+    def test_non_positive_narrowing_traces_all(self):
+        _, _, _, config_cls, _, _ = self._start(
+            with_cpu=True, num_chips=0, num_sparse_cores=0
+        )
+
+        self.assertIsNone(config_cls.call_args.kwargs["experimental_options"])
+
+    def test_comma_in_output_dir_raises(self):
+        with (
+            patch("torch.profiler.profile") as profile,
+            self.assertRaisesRegex(ValueError, "cannot contain ','"),
+        ):
+            start_tpu_profile(output_dir=Path("/tmp/bad,dir"))
+        profile.assert_not_called()
 
     def test_missing_tpu_activity_raises(self):
         activities = types.SimpleNamespace(CPU=_ProfilerActivity.CPU)
@@ -105,6 +167,45 @@ class TestStartUsesNativeTorchProfiler(CustomTestCase):
             patch("torch.profiler.ProfilerActivity", activities),
             patch("torch.profiler.profile") as profile,
             self.assertRaisesRegex(RuntimeError, "ProfilerActivity.TPU"),
+        ):
+            start_tpu_profile(output_dir=Path("/nonexistent/unused"))
+        profile.assert_not_called()
+
+    def test_prefers_public_torch_tpu_profiler_config(self):
+        calls = []
+        public_cls = MagicMock(name="PublicTpuProfilerConfig")
+        fallback_cls = MagicMock(name="FallbackTpuProfilerConfig")
+        fake_tpu = types.SimpleNamespace(
+            profiler=types.SimpleNamespace(TpuProfilerConfig=public_cls)
+        )
+        output_dir = Path(enter_scope(self, tempfile.TemporaryDirectory())) / "r"
+        with (
+            patch.object(torch, "tpu", fake_tpu, create=True),
+            patch.dict(sys.modules, _fake_torch_tpu(calls, config_cls=fallback_cls)),
+            patch.object(
+                _ProfilerActivity, "TPU", _ProfilerActivity.PrivateUse1, create=True
+            ),
+            patch("torch.profiler.profile") as profile,
+            patch("torch.profiler.tensorboard_trace_handler"),
+        ):
+            start_tpu_profile(output_dir=output_dir, with_cpu=True)
+
+        public_cls.assert_called_once()
+        fallback_cls.assert_not_called()
+        self.assertIs(
+            profile.call_args.kwargs["experimental_config"], public_cls.return_value
+        )
+
+    def test_missing_tpu_profiler_config_raises(self):
+        calls = []
+        with (
+            patch.object(torch, "tpu", None, create=True),
+            patch.dict(sys.modules, _fake_torch_tpu(calls, config_cls=None)),
+            patch.object(
+                _ProfilerActivity, "TPU", _ProfilerActivity.PrivateUse1, create=True
+            ),
+            patch("torch.profiler.profile") as profile,
+            self.assertRaisesRegex(RuntimeError, "TpuProfilerConfig"),
         ):
             start_tpu_profile(output_dir=Path("/nonexistent/unused"))
         profile.assert_not_called()
@@ -132,8 +233,14 @@ class TestRealTorchProfilerOnCpu(CustomTestCase):
     def test_cpu_trace_lands_in_output_dir(self):
         tmpdir = Path(enter_scope(self, tempfile.TemporaryDirectory()))
         output_dir = tmpdir / "profile-id-TP-0"
-        with patch.object(
-            _ProfilerActivity, "TPU", _ProfilerActivity.PrivateUse1, create=True
+        calls = []
+        fake_config_cls = lambda **kwargs: torch.profiler._ExperimentalConfig()
+        with (
+            patch.object(torch, "tpu", None, create=True),
+            patch.dict(sys.modules, _fake_torch_tpu(calls, config_cls=fake_config_cls)),
+            patch.object(
+                _ProfilerActivity, "TPU", _ProfilerActivity.PrivateUse1, create=True
+            ),
         ):
             trace = start_tpu_profile(output_dir=output_dir, with_cpu=True)
             torch.randn(8, 8) @ torch.randn(8, 8)
