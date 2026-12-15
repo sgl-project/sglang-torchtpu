@@ -924,6 +924,8 @@ class TestBufferedHandoffWiring(unittest.TestCase):
     def test_wave_stays_the_default(self):
         scheduler, _ = self._scheduler()
         with (
+            # An exported table would need the buffered hand-off.
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
             patch.object(pp_scheduler, "build_pp_buffered_handoff") as handoff,
             patch.object(pp_scheduler, "build_pp_wave") as wave,
         ):
@@ -1155,6 +1157,42 @@ class TestWireTilesCompilerTag(unittest.TestCase):
     def _loads(self, library):
         """This process loads ``library`` through TPU_LIBRARY_PATH."""
         return patch.dict(os.environ, {"TPU_LIBRARY_PATH": library})
+
+    def test_a_compiled_forward_reads_a_tagged_table_without_tracing_the_check(self):
+        # An opted-in forward asks for the order inside torch.compile; the
+        # compiler check reads the libtpu file, which Dynamo cannot trace.
+        def forward(x):
+            rows, width = x.shape[0], x.shape[1]
+            order = pp_wire.wire_tiles_order(rows, width)
+            if order is None:
+                return x, x
+            wire = pp_wire.to_wire_tiles(x, order)
+            back = pp_wire.from_wire_tiles(wire, rows=rows, width=width, order=order)
+            return wire.reshape(pp_wire.wire_tiles_shape(rows, width)), back
+
+        torch._dynamo.reset()
+        self.addCleanup(torch._dynamo.reset)
+        pp_wire._file_digest.cache_clear()
+        # Static shapes, as the decoder compile policy compiles: each bucket
+        # traces with its own row count.
+        compiled = torch.compile(
+            forward, fullgraph=True, backend="eager", dynamic=False
+        )
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with (
+            self._loads(self.libs["a"]),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+        ):
+            # Each bucket compiles with its own order; the check reads the
+            # file once, on the host.
+            for rows, order in ((16, pp_wire.ROW), (8192, pp_wire.COL)):
+                x = _distinct(rows, WIDE)
+                wire, back = compiled(x)
+                self.assertEqual(pp_wire._file_digest.cache_info().currsize, 1)
+                self.assertEqual(pp_wire.process_libtpu.cache_info().currsize, 1)
+                self.assertTrue(torch.equal(wire, pp_wire.to_wire_tiles(x, order)))
+                self.assertTrue(torch.equal(back, x))
+            self.assertEqual(pp_wire.process_libtpu().path, self.libs["a"])
 
     def test_fingerprint_is_the_library_hash_from_env_or_package(self):
         with (
@@ -1575,7 +1613,10 @@ class TestWireTilesHandoff(unittest.TestCase):
         peer reporting ``peer_state`` (default: the same as this rank)."""
         from sglang_tpu import pp_buffered
 
+        self.gathered = []
+
         def gather(out, obj, group):
+            self.gathered.append(obj)
             # The verdict gather is a pair; the wire-state gather is longer.
             peer = obj if peer_state is None or len(obj) == 2 else peer_state
             out[:] = [obj, peer] if world_rank == 0 else [peer, obj]
@@ -1639,10 +1680,14 @@ class TestWireTilesHandoff(unittest.TestCase):
         parallel = SimpleNamespace(pp_size=2, pp_rank=1)
         with (
             tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(tmp.name),
+            # An exported table would report a conflict instead.
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
             patch.object(pp_wire, "get_parallel", return_value=parallel),
             self.assertRaisesRegex(RuntimeError, reason),
         ):
             self._build(world_rank=1)
+        # Raised after the gather, which carried this rank's scan error.
+        self.assertIn(reason, self.gathered[0][4][2])
         self.probe.assert_not_called()
 
     TABLE_TURNED_OFF = "compiler=0123456789ab;*:row"
@@ -1692,6 +1737,8 @@ class TestWireTilesHandoff(unittest.TestCase):
         parallel = SimpleNamespace(pp_size=2, pp_rank=0)
         with (
             tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override(tmp.name),
+            # An exported table must not give this rank a conflict of its own.
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
             patch.object(pp_wire, "get_parallel", return_value=parallel),
         ):
             self.assertIsNone(pp_wire.capture_launch_state()[2])
@@ -1716,6 +1763,8 @@ class TestWireTilesHandoff(unittest.TestCase):
 
 class TestWireTilesWiring(unittest.TestCase):
     def setUp(self):
+        # Capturing needs the table off; tests that set one override this.
+        self.enterContext(tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""))
         # The compiler flags, chip and torch_tpu release are resolved once
         # per process.
         for cache in (
@@ -2088,13 +2137,17 @@ class TestWireTilesWiring(unittest.TestCase):
 
     @parameterized.expand(
         [
-            ("null", "null", "not a JSON object"),
-            ("list", "[]", "not a JSON object"),
-            ("truncated", "{", "cannot read"),
+            (f"{name}_stage_{stage}", text, reason, stage)
+            for name, text, reason in (
+                ("null", "null", "not a JSON object"),
+                ("list", "[]", "not a JSON object"),
+                ("truncated", "{", "cannot read"),
+            )
+            for stage in (0, 1)
         ]
     )
     def test_a_sidecar_that_is_not_an_object_fails_every_rank_together(
-        self, _, text, reason
+        self, _, text, reason, stage
     ):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -2104,10 +2157,9 @@ class TestWireTilesWiring(unittest.TestCase):
         # The scan does not raise before the gather.
         states = self._launch_states(tmp.name)
         self.assertIn(reason, states[0][2])
-        # Every simulated rank, given the gathered states, raises.
-        for stage in (0, 1):
-            with self.assertRaisesRegex(RuntimeError, reason):
-                self._record(tmp.name, states, stage=stage)
+        # Each stage's rank, given the gathered states, raises.
+        with self.assertRaisesRegex(RuntimeError, reason):
+            self._record(tmp.name, states, stage=stage)
 
     def test_capture_off_reads_no_runner_state(self):
         policy = DecoderTpuCompilePolicy(

@@ -437,6 +437,12 @@ def tiles_fit(order: str, rows: int, width: int) -> bool:
     return width % WIRE_WIDTH == 0 and _rows_fit(order, rows)
 
 
+# Opted-in models call this inside their compiled forward. Dynamo ignores
+# functools.cache and would trace into the compiler check, which reads the
+# libtpu file; it calls this on the host instead and keeps the answer, which
+# is fixed per process (``_effective_table``) and keys the compile cache
+# (``wire_tiles_cache_key``). The direct tracer runs it as Python anyway.
+@torch.compiler.assume_constant_result
 def wire_tiles_order(rows: int, width: int) -> str | None:
     """The tile order a [rows, width] activation travels in, or None for the
     plain wire. Counts that do not tile evenly travel plain."""
