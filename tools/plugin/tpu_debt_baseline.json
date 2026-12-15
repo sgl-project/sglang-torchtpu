@@ -95,8 +95,6 @@
     "python/sglang/srt/managers/utils.py": 1,
     "python/sglang/srt/mem_cache/allocator/base.py": 1,
     "python/sglang/srt/mem_cache/allocator/swa.py": 1,
-    "python/sglang/srt/mem_cache/registry.py": 1,
-    "python/sglang/srt/model_executor/pool_configurator.py": 3,
     "python/sglang/srt/model_executor/runner/eager_runner.py": 1,
     "python/sglang/srt/model_loader/loader.py": 2,
     "python/sglang/srt/model_loader/weight_utils.py": 2,

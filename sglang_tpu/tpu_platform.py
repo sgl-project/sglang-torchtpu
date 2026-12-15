@@ -1899,6 +1899,20 @@ class TpuSRTPlatform(SRTPlatform):
             return TpuDMAHiCacheController
         return None
 
+    def get_hicache_radix_cache_factory(self, ctx):
+        # torch_tpu's HiCache data plane (TpuHiCacheController) lives on
+        # HiRadixCache; the unified tree's HybridCacheController has a TPU
+        # variant for raiden only.
+        from sglang.srt.runtime_context import get_memory
+
+        if get_memory().hicache_io_backend != "torch_tpu" or (
+            ctx.is_hybrid_ssm or ctx.is_hybrid_swa or ctx.is_dsa
+        ):
+            return None
+        from sglang_tpu.hiradix_cache import create_hiradix_cache
+
+        return create_hiradix_cache
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         # A TPU DMA backend has no device streams and drives per-pool
         # all-layer DMAs, so it needs its own hybrid controller.
@@ -1973,6 +1987,15 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.unified_kv_pool import maybe_create_unified_pool_configurator
 
         return maybe_create_unified_pool_configurator(kvc)
+
+    def get_pool_configurator_cls(self, kvc, *, default):
+        # The in-tree configurators price MXINT8 KV through this platform.
+        from sglang_tpu.mxint8_pool_configurator import (
+            mxint8_pool_configurator_cls,
+            uses_mxint8_kv,
+        )
+
+        return mxint8_pool_configurator_cls(default) if uses_mxint8_kv(kvc) else None
 
     def build_swa_kv_pool(
         self,

@@ -27,6 +27,9 @@ if TYPE_CHECKING:
     from sglang.srt.layers.moe.expert_executor import MoeExpertExecutorContext
     from sglang.srt.layers.quantization.base_config import QuantizationConfig
     from sglang.srt.managers.io_struct import ProfileReq
+    from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+    from sglang.srt.mem_cache.registry import RadixCacheFactory, TreeCacheBuildContext
+    from sglang.srt.model_executor.pool_configurator import MemoryPoolConfigurator
 
 # Re-export for convenience
 __all__ = [
@@ -324,6 +327,21 @@ class SRTPlatform(DeviceMixin):
         returns a subclass of ``HiCacheController``."""
         return None
 
+    def get_hicache_radix_cache_factory(
+        self, ctx: TreeCacheBuildContext
+    ) -> Optional[RadixCacheFactory]:
+        """Return a factory for this platform's own HiCache prefix cache, or
+        None for the built-in selection (``UnifiedRadixCache`` with HiCache).
+
+        For an io backend whose host transfers need another tree. Asked by
+        ``default_radix_cache_factory`` when hierarchical caching is on, after
+        the LMCache, external-linker and pure-SWA caches. The factory is
+        called with ``ctx``, like one given to ``register_radix_cache_backend``,
+        and registers the cache's layer transfer counter with
+        ``ctx.tp_worker`` as the built-in path does.
+        """
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         """Return the hybrid HiCache controller class for ``io_backend`` when
         it needs its own (e.g. a backend with no device streams); None uses the
@@ -358,6 +376,35 @@ class SRTPlatform(DeviceMixin):
         inside ``SWATokenToKVPoolAllocator``. The in-tree allocator already
         falls back to torch-native kernels when ``capabilities.supports_triton``
         is False, so most platforms need no override.
+        """
+        return None
+
+    def get_pool_configurator_cls(
+        self,
+        kvc: KVCacheConfigurator,
+        *,
+        default: type[MemoryPoolConfigurator],
+    ) -> Optional[type[MemoryPoolConfigurator]]:
+        """Return the pool configurator class for ``kvc``, or None for ``default``.
+
+        The configurator turns the profiled KV budget into pool sizes: what a
+        token costs in each pool and what comes off the budget first.
+        ``default`` is the in-tree class chosen for ``kvc``
+        (``DefaultPoolConfigurator``, ``HybridSWAPoolConfigurator``, ...). A
+        platform whose KV pool (``get_kv_pool_cls``) stores a token in a
+        different number of bytes, or keeps fixed buffers beside it, returns a
+        subclass, usually of ``default``. ``None`` (the default) keeps
+        ``default``.
+
+        The class is constructed as ``cls(kvc)`` where a configurator sizes
+        the KV pools: the split of the profiled budget, its re-derivation
+        under a token cap, the ``max_running_requests`` finalization, and the
+        KV estimate of paged-experts auto sizing. Sizing that does not use a
+        configurator, such as the unified-memory storage plan or the replay of
+        a recorded pool configuration, does not consult it. A subclass
+        keeps the base contract: ``calculate_pool_sizes_from_max_tokens``
+        returns at most the tokens it is given, and
+        ``finalize_with_max_running_requests`` returns the final config.
         """
         return None
 

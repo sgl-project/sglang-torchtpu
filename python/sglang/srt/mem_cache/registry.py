@@ -136,20 +136,13 @@ def default_radix_cache_factory(ctx: TreeCacheBuildContext) -> BasePrefixCache:
 
         return PureSWARadixCache(params=params)
 
-    if (
-        ctx.enable_hierarchical_cache
-        and get_memory().hicache_io_backend == "torch_tpu"
-        and not (ctx.is_hybrid_ssm or ctx.is_hybrid_swa or ctx.is_dsa)
-    ):
-        # torch_tpu's HiCache data plane (TpuHiCacheController) lives on HiRadixCache;
-        # the unified tree's HybridCacheController has a TPU variant for raiden only.
-        from sglang_tpu.hiradix_cache import HiRadixCache
+    if ctx.enable_hierarchical_cache:
+        # A platform may serve HiCache with its own prefix cache.
+        from sglang.srt.platforms import current_platform
 
-        cache = HiRadixCache(params=params, server_args=ctx.server_args)
-        ctx.tp_worker.register_hicache_layer_transfer_counter(
-            cache.cache_controller.layer_done_counter
-        )
-        return cache
+        factory = current_platform.get_hicache_radix_cache_factory(ctx)
+        if factory is not None:
+            return factory(ctx)
 
     if get_memory().enable_flexkv:
         # Importing the package side-effect registers the explicit
