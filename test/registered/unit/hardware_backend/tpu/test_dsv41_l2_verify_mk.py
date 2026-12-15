@@ -37,6 +37,7 @@ from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
 from sglang_tpu.models.deepseek_v41.kernels import l2_mk_writer, paged_swa
+from sglang_tpu.models.deepseek_v41.layer_split import SplitHeadDone
 
 register_cpu_ci(est_time=300, suite="base-a-test-cpu")
 
@@ -1616,13 +1617,15 @@ class TestHookFlow(_Isolated):
     def _drive(
         self, mode, start, end, state=None, captured=None, before=None, plan=None,
         setup=None, backend=None, flush=None, forward_batch=None, engram_block=None,
+        head_done=False,
     ):  # fmt: skip
         """forward_layer over layers start..end-1 as the model loop runs them;
         ``before(i, state)`` runs first at each layer (the loop's DSpark read);
         ``engram_block(i, state) -> state`` then (the loop's Engram block);
         ``setup(layers)`` before the loop; ``backend`` the attention backend;
         ``flush`` the deferred writer's flush op, the loop then runs inside
-        flush_after_layers."""
+        flush_after_layers; ``head_done``: the loop ends as a split head's does
+        (layer_split.SplitHeadDone), which must leave flush_after_layers."""
         layers = [SimpleNamespace(layer_id=i, engram=None) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
@@ -1691,10 +1694,15 @@ class TestHookFlow(_Isolated):
                         forward_batch=forward_batch, input_ids_global=None,
                     )  # fmt: skip
                     seen.append(state)
+                if head_done:
+                    raise SplitHeadDone(None)
                 return state
 
             if flush is None:
                 loop(model)
+            elif head_done:
+                with self.assertRaises(SplitHeadDone):
+                    l2.flush_after_layers(loop, model)
             else:
                 l2.flush_after_layers(loop, model)
         return SimpleNamespace(
@@ -2188,6 +2196,30 @@ class TestHookFlow(_Isolated):
         self.assertTrue((stale.pages[3] == 0).all())
         with self.assertRaisesRegex(RuntimeError, r"rows=1 calls=3 flushed=2"):
             l2.check_writer()
+
+    def test_deferred_writer_flushes_a_split_head_before_it_ends(self):
+        """ENGRAM_SPLIT_CUT + WRITER=pallas_rmw_once: the head program's loop
+        (layers up to the cut) ends by raising SplitHeadDone through the flush
+        hook. Its calls' rows are flushed in the head; else the tail clears them
+        and those layers' SWA rows are never written (check_writer fails)."""
+        plan = msgspec.structs.replace(_plan(), writer="pallas_rmw_once")
+        flushed = []
+
+        def flush(records, rows, pools):
+            flushed.append(rows)
+            return [p + 9 for p in pools]
+
+        l2._FLUSHED.clear()
+        run = self._drive(None, 2, 14, plan=plan, flush=flush, head_done=True)
+        self.assertEqual(
+            [c[1] for c in run.op.calls], [[3, 4, 5, 6, 7], [9, 10, 11, 12, 13]]
+        )
+        self.assertEqual(len(flushed), 1)
+        layers = [3, 4, 5, 6, 7, 9, 10, 11, 12, 13]
+        for i in range(40):
+            self.assertTrue((run.pages[i] == (9 if i in layers else 0)).all(), i)
+        self.assertEqual(l2._DEFERRED, [])
+        l2.check_writer()  # every deferred call was flushed
 
     def test_deferred_writer_counts_replay_for_store_hits(self):
         """A verify graph bound without tracing (lowered-graph store) still

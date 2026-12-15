@@ -1822,8 +1822,17 @@ def flush_after_layers(original, model, *args, **kwargs):
     """AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev (the deferred
     writer): after the layer loop, still in the verify program, one flush op
     writes every engaged call's rows (those no consumer's top-k flushed)."""
+    from sglang_tpu.models.deepseek_v41.layer_split import SplitHeadDone
+
     _DEFERRED.clear()  # what a forward that raised left behind
-    out = original(model, *args, **kwargs)
+    try:
+        out = original(model, *args, **kwargs)
+    except SplitHeadDone:
+        # ENGRAM_SPLIT_CUT's head program ends its loop by raising: its calls'
+        # rows are written in the head, the tail program never sees them.
+        if _DEFERRED:
+            _flush(_DEFERRED.pop())
+        raise
     if _DEFERRED:
         _flush(_DEFERRED.pop())
     return out
