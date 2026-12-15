@@ -8,11 +8,15 @@ import hashlib
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional, Sequence
 
-from sglang.srt.disaggregation.utils import compute_mamba_state_slice_blocks
 from sglang_tpu.disaggregation.raiden.reshard_schedule import (
     ReshardGeometry,
     head_bytes,
     head_slice_params,
+)
+from sglang_tpu.disaggregation.raiden.state_sharding import (
+    ConvShardGroup,
+    compute_state_slice_blocks,
+    resolve_conv_shard_groups,
 )
 
 # Two per-layer KV page layouts can cross a pipeline transfer:
@@ -82,9 +86,10 @@ class StateShard(NamedTuple):
     layer_id: int
     # The head-sharded axis of a row; None for state every rank holds whole.
     axis: Optional[int]
-    # Full extents of the sub-blocks of that axis that are sharded one by one
-    # (a conv row is [query | key | value]); None when it is sharded as a whole.
-    groups: Optional[list[int]] = None
+    # Full extents (plain int or (full_dim, head_dim) head-granularity pair) of
+    # the sub-blocks of that axis that are sharded one by one (a conv row is
+    # [query | key | value]); None when it is sharded as a whole.
+    groups: Optional[list[ConvShardGroup]] = None
 
 
 def _producer_tensor_kv_heads(tensor: Any) -> int:
@@ -161,11 +166,10 @@ def state_shard_spans(
     ``[rank * ratio, (rank + 1) * ratio)``, ``ratio = dst_attn_tp // workers``,
     and cuts its share into theirs.
     Each pool's ``shard`` (pool_transfer.state_pools) gives the row geometry,
-    and compute_mamba_state_slice_blocks, which the other transfer backends
-    follow too, says where each share of each sub-block goes: one span per
-    sub-block (and destination rank), repeated over the rows before the
-    sharded axis (the taps of a conv row). The spans are page-indexed: offsets
-    inside the one destination row.
+    and state_sharding.compute_state_slice_blocks says where each share of each
+    sub-block goes: one span per sub-block (and destination rank), repeated over
+    the rows before the sharded axis (the taps of a conv row). The spans are
+    page-indexed: offsets inside the one destination row.
     """
     dst_ranks = range(dst_attn_tp)
     if workers > 1 and dst_attn_tp > 1:
@@ -181,27 +185,45 @@ def state_shard_spans(
         dst_ranks = range(rank * ratio, (rank + 1) * ratio)
         for pool in pools:
             shard = pool["shard"]
-            extents = shard["groups"] or [shard["full_dim"]]
-            if any(extent % dst_attn_tp for extent in extents):
+            if shard["groups"]:
+                try:
+                    resolve_conv_shard_groups(shard["groups"], dst_attn_tp)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Raiden pipeline transfer: the state row of {pool['tag']} "
+                        f"(sub-blocks of {shard['groups']} units) does not shard "
+                        f"evenly over attention TP {dst_attn_tp}"
+                    ) from exc
+            elif shard["full_dim"] % dst_attn_tp:
                 raise ValueError(
                     f"Raiden pipeline transfer: the state row of {pool['tag']} "
-                    f"(sub-blocks of {extents} units) does not shard evenly "
-                    f"over attention TP {dst_attn_tp}"
+                    f"(sub-blocks of {[shard['full_dim']]} units) does not shard "
+                    f"evenly over attention TP {dst_attn_tp}"
                 )
     result = []
     for pool in pools:
         shard = pool["shard"]
         dim, unit, outer = shard["dim"], shard["unit_bytes"], shard["outer"]
-        if (dim * workers) % dst_attn_tp:
-            raise ValueError(
-                f"Raiden pipeline state pool {pool['tag']} has width "
-                f"{dim * workers} (dim={dim}, workers={workers}), which is not "
-                f"divisible by decode attention TP {dst_attn_tp}"
-            )
-        dst_dim = dim * workers // dst_attn_tp
+        if shard["groups"]:
+            try:
+                dst_dim, _ = resolve_conv_shard_groups(shard["groups"], dst_attn_tp)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} with sub-blocks "
+                    f"{shard['groups']} is not compatible with decode attention TP "
+                    f"{dst_attn_tp}"
+                ) from exc
+        else:
+            if (dim * workers) % dst_attn_tp:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} has width "
+                    f"{dim * workers} (dim={dim}, workers={workers}), which is not "
+                    f"divisible by decode attention TP {dst_attn_tp}"
+                )
+            dst_dim = dim * workers // dst_attn_tp
         spans = []
         for dst_rank in dst_ranks:
-            blocks = compute_mamba_state_slice_blocks(
+            blocks = compute_state_slice_blocks(
                 src_dim=dim,
                 dst_dim=dst_dim,
                 src_attn_tp_size=workers,

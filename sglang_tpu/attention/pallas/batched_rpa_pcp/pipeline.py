@@ -23,10 +23,10 @@ from sglang_tpu.attention.pallas.batched_rpa_pcp import configs
 
 
 def _rem(val: int | jax.Array, n: int) -> int | jax.Array:
-    """Computes remainder modulo n for both Python ints and JAX arrays/tracers."""
+    """Computes Euclidean modulo n in [0, n) for Python ints and JAX arrays."""
     if isinstance(val, int):
         return val % n
-    return jax.lax.rem(val.astype(jnp.int32), n)
+    return jnp.mod(val.astype(jnp.int32), n)
 
 
 def run_manual_triple_buffer(
