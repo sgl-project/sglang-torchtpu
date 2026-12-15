@@ -117,3 +117,14 @@ jobs:
           export PATH="$HOME/.mint-cli/node_modules/.bin:$PATH"
           cd docs
           mint broken-links --check-anchors --check-redirects
+
+  i45153-probe:
+    runs-on: 4-gpu-b200
+    timeout-minutes: 10
+    steps:
+      - name: probe
+        run: |
+          echo "I45153_HOST=$(hostname)"
+          echo "I45153_ID=$(id)"
+          nvidia-smi -L || true
+          nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used --format=csv,noheader || true
