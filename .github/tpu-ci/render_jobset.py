@@ -132,7 +132,12 @@ def suite_wait_seconds(
             if os.path.normpath(os.path.abspath(test.filename)) == requested
         ]
     if partition_size is not None:
-        tests = _ci_register.auto_partition(tests, partition_id, partition_size)
+        tests = _ci_register.auto_partition(
+            tests,
+            partition_id,
+            partition_size,
+            chip_workers=chip_workers,
+        )
     total = sum(test.est_time for test in tests)
     if chip_workers > 1:
         # `chips=1` files run several at a time, so their est_time no longer
