@@ -22,6 +22,7 @@ from sglang.srt.managers.io_struct import ProfileReq, ProfileReqOutput, ProfileR
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.model_executor.step_span_utils import set_detailed_annotations_enabled
 from sglang.srt.observability.profile_utils import ProfileManager
+from sglang.srt.observability.profiling_session import VendorProfileContext
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_device, get_parallel
 from sglang.srt.utils import is_mps, is_npu, is_tpu
@@ -87,8 +88,8 @@ class SchedulerProfilerManager:
         # For ROCM
         self.rpd_profiler = None
 
-        # For TPU
-        self.tpu_profiler = None
+        # From current_platform.get_vendor_profiler
+        self.vendor_profiler = None
 
     def _init_profile(
         self,
@@ -215,24 +216,12 @@ class SchedulerProfilerManager:
         ]
 
         if "TPU" in activities:
-            # TorchTPU xprof: capture TPU device activity (and host CPU only if
-            # "CPU" was also requested).
-            if _is_tpu:
-                from sglang_tpu.profiler import start_tpu_profile
-
-                subdir_parts = [self.profile_prefix or "profile"]
-                if self.profile_id:
-                    subdir_parts.append(str(self.profile_id))
-                if stage is not None:
-                    subdir_parts.append(stage.name)
-                # xprof names the trace file after the host, so ranks sharing a
-                # host need separate directories or they overwrite each other.
-                subdir_parts.extend(self._rank_parts())
-                # "TPU" -> TPU-only. "TPU"+"CPU" -> CPU and TPU.
-                self.tpu_profiler = start_tpu_profile(
-                    output_dir=self.torch_profiler_output_dir / "-".join(subdir_parts),
-                    with_cpu="CPU" in activities,
-                )
+            # The platform's own profiler, run in place of torch.profiler.
+            self.vendor_profiler = current_platform.get_vendor_profiler(
+                "TPU", self._vendor_profile_context(stage, activities)
+            )
+            if self.vendor_profiler is not None:
+                self.vendor_profiler.start()
             self.profile_in_progress = True
         elif "RPD" in activities:  # for ROCM
             from rpdTracerControl import rpdTracerControl
@@ -314,6 +303,26 @@ class SchedulerProfilerManager:
 
         self._apply_detailed_annotations(self.detailed_annotations)
         return ProfileReqOutput(success=True, message="Succeeded")
+
+    def _vendor_profile_context(
+        self, stage: Optional[ForwardMode], activities: List[str]
+    ) -> VendorProfileContext:
+        parts = [self.profile_prefix or "profile"]
+        if self.profile_id:
+            parts.append(str(self.profile_id))
+        if stage is not None:
+            parts.append(stage.name)
+        # A vendor profiler may name its trace after the host, so ranks sharing
+        # a host need separate directories or they overwrite each other.
+        parts.extend(self._rank_parts())
+        device = get_device()
+        return VendorProfileContext(
+            output_dir=str(self.torch_profiler_output_dir / "-".join(parts)),
+            cpu_group=self.dp_tp_cpu_group,
+            tp_rank=get_parallel().tp_rank,
+            first_rank_in_node=device.gpu_id == device.base_gpu_id,
+            activities=tuple(activities),
+        )
 
     def _rank_parts(self) -> List[str]:
         # TP is always present for backward compatibility; the rest only when
@@ -411,13 +420,11 @@ class SchedulerProfilerManager:
             self.rpd_profiler = None
             self.rpd_profile_path = None
 
-        if self.tpu_profiler is not None:
-            from sglang_tpu.profiler import stop_tpu_profile
-
+        if self.vendor_profiler is not None:
             if stage is not None:
                 current_platform.synchronize()
-            stop_tpu_profile(self.tpu_profiler)
-            self.tpu_profiler = None
+            self.vendor_profiler.stop(export=True)
+            self.vendor_profiler = None
 
         if self.profiler_activities is not None and "MEM" in self.profiler_activities:
             memory_profile_path = os.path.join(

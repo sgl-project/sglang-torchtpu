@@ -13,6 +13,7 @@ from sglang.srt.managers.scheduler_components import (
     profiler_manager as scheduler_profiler,
 )
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.observability.profiling_session import VendorProfileContext
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
@@ -21,6 +22,7 @@ from sglang_tpu.profiler import (
     start_tpu_profile,
     stop_tpu_profile,
 )
+from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 # Pure-logic tests. torch_tpu is faked via sys.modules, so this runs on the
 # CPU CI runner (no TPU required).
@@ -191,6 +193,30 @@ class TestStartStopUsesLibtpuTrace(CustomTestCase):
         self.assertEqual(options.tpu_num_chips_to_profile_per_task, 1)
         self.assertEqual(options.tpu_num_sparse_core_tiles_to_trace, 1)
 
+    def test_platform_profiler_records_the_host_only_when_cpu_is_requested(self):
+        for activities, host_level in ((("TPU",), 0), (("CPU", "TPU"), 2)):
+            calls = []
+            context = VendorProfileContext(
+                output_dir="/tmp/xprof-unit-test",
+                cpu_group=None,
+                tp_rank=0,
+                first_rank_in_node=True,
+                activities=activities,
+            )
+            profiler = TpuSRTPlatform().get_vendor_profiler("TPU", context)
+            with (
+                tpu_envs.SGLANG_TPU_PROFILE_NUM_CHIPS.override(0),
+                tpu_envs.SGLANG_TPU_PROFILE_NUM_SPARSE_CORES.override(0),
+                patch.dict(sys.modules, _fake_torch_tpu(calls=calls)),
+            ):
+                profiler.start()
+                profiler.stop(export=True)
+            with self.subTest(activities=activities):
+                self.assertTrue(profiler.replaces_torch_profiler)
+                self.assertEqual([c[0] for c in calls], ["start", "stop"])
+                self.assertEqual(calls[0][1], "/tmp/xprof-unit-test")
+                self.assertEqual(calls[0][2].host_tracer_level, host_level)
+
     def test_stop_calls_stop_trace(self):
         calls = []
         with patch.dict(sys.modules, _fake_torch_tpu(calls=calls)):
@@ -211,6 +237,17 @@ class TestStopProfileSynchronization(CustomTestCase):
         self.addCleanup(self._tmp.cleanup)
 
     def _stopping_manager(self, trace):
+        profiler = None
+        if trace is not None:
+            context = VendorProfileContext(
+                output_dir=self._tmp.name,
+                cpu_group=None,
+                tp_rank=0,
+                first_rank_in_node=True,
+                activities=("TPU",),
+            )
+            profiler = TpuSRTPlatform().get_vendor_profiler("TPU", context)
+            profiler._trace = trace
         with (
             envs.SGLANG_PROFILE_V2.override(False),
             patch.object(
@@ -223,7 +260,7 @@ class TestStopProfileSynchronization(CustomTestCase):
                 get_forward_ct=lambda: 0
             )
         manager.profile_in_progress = True
-        manager.tpu_profiler = trace
+        manager.vendor_profiler = profiler
         manager.torch_profiler_output_dir = Path(self._tmp.name)
         manager.profiler_activities = ["TPU"]
         manager.profile_prefix = ""
@@ -231,10 +268,12 @@ class TestStopProfileSynchronization(CustomTestCase):
 
     def _stop_and_record(self, manager, **stop_kwargs):
         calls = []
+        platform = TpuSRTPlatform()
         with (
             envs.SGLANG_PROFILE_V2.override(False),
+            patch.object(scheduler_profiler, "current_platform", platform),
             patch.object(
-                scheduler_profiler.current_platform,
+                platform,
                 "synchronize",
                 side_effect=lambda: calls.append("synchronize"),
             ),
