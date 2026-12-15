@@ -46,6 +46,7 @@ import json
 import os
 import re
 import tempfile
+import types
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -63,7 +64,7 @@ if TYPE_CHECKING:
 WIRE_WIDTH = 128
 COL = "col"
 ROW = "row"
-_TILE_ROWS = 8
+TILE_ROWS = 8
 # Hex digits of the libtpu SHA-256 a table's compiler field carries.
 FINGERPRINT_HEX = 12
 _COMPILER = "compiler"
@@ -159,13 +160,21 @@ def _file_digest(path: str, size: int, mtime_ns: int) -> str:
     return digest.hexdigest()
 
 
-def compiler_tag(libtpu_sha256: str, env: Mapping[str, str | None]) -> str:
+def compiler_tag(
+    libtpu_sha256: str, env: Mapping[str, str | None], *, chip: str, torch_tpu: str
+) -> str:
     """A table's ``compiler`` field: the first FINGERPRINT_HEX hex digits of the
-    SHA-256 of the libtpu's SHA-256 and the COMPILER_TAG_ENV_VARS values in
-    ``env`` (empty when unset), JSON-encoded in that order. Serving computes it
-    from its own environment, derive_pp_wire_tiles from the capture's."""
+    SHA-256 of the libtpu's SHA-256, the chip kind, the torch_tpu release and
+    the COMPILER_TAG_ENV_VARS values in ``env`` (empty when unset),
+    JSON-encoded in that order. Serving computes it from its own process
+    (``process_libtpu``), derive_pp_wire_tiles from the capture's sidecar."""
     encoded = json.dumps(
-        [libtpu_sha256, [[name, env.get(name) or ""] for name in COMPILER_TAG_ENV_VARS]]
+        [
+            libtpu_sha256,
+            chip,
+            torch_tpu,
+            [[name, env.get(name) or ""] for name in COMPILER_TAG_ENV_VARS],
+        ]
     )
     return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
 
@@ -176,9 +185,10 @@ class ProcessLibtpu(NamedTuple):
     path: str | None
     # libtpu_fingerprint: the library alone.
     fingerprint: str | None
-    # compiler_tag: the library and this process's compiler flags.
+    # compiler_tag: the library, chip kind, torch_tpu release and flags.
     tag: str | None
-    # Why they are unknown: no library, or it can't be read.
+    # Why the tag is unknown: no library, it can't be read, or no chip kind
+    # or torch_tpu release.
     error: str | None
 
 
@@ -192,11 +202,32 @@ def process_libtpu_path() -> str | None:
 
 
 @functools.cache
+def process_chip() -> str | None:
+    """This host's TPU device kind as jax spells it (``serving_chip_kind``),
+    resolved once; None when torch_tpu reports none. The compiler tag and the
+    capture's sidecar both read it here."""
+    try:
+        kind = serving_chip_kind()
+    except (ImportError, RuntimeError):
+        return None
+    # get_torch_tpu_device_kind's answer when the device has no properties.
+    return None if kind == "TPU" else kind
+
+
+@functools.cache
+def process_torch_tpu() -> str | None:
+    """The installed torch_tpu release, resolved once; None without one. The
+    compiler tag and the capture's sidecar both read it here."""
+    return _distribution_version("torch_tpu")
+
+
+@functools.cache
 def process_libtpu() -> ProcessLibtpu:
     """This process's libtpu (``process_libtpu_path``), its fingerprint and
-    its compiler tag (with ``compiler_flag_snapshot``), resolved on first
-    use and kept, so every reader (the forwards' trace, the hand-off, the
-    compile-cache key, the capture) sees the same compiler."""
+    its compiler tag (with ``process_chip``, ``process_torch_tpu`` and
+    ``compiler_flag_snapshot``), resolved on first use and kept, so every
+    reader (the forwards' trace, the hand-off, the compile-cache key, the
+    capture) sees the same compiler."""
     path = process_libtpu_path()
     if path is None:
         return ProcessLibtpu(
@@ -206,22 +237,27 @@ def process_libtpu() -> ProcessLibtpu:
         digest = libtpu_digest(path)
     except OSError as exc:
         return ProcessLibtpu(path, None, None, f"cannot read its libtpu {path} ({exc})")
-    return ProcessLibtpu(
-        path,
-        digest[:FINGERPRINT_HEX],
-        compiler_tag(digest, compiler_flag_snapshot()),
-        None,
-    )
+    fingerprint = digest[:FINGERPRINT_HEX]
+    chip, torch_tpu = process_chip(), process_torch_tpu()
+    if chip is None:
+        return ProcessLibtpu(path, fingerprint, None, "no TPU chip kind from torch_tpu")
+    if torch_tpu is None:
+        return ProcessLibtpu(path, fingerprint, None, "no installed torch_tpu release")
+    tag = compiler_tag(digest, compiler_flag_snapshot(), chip=chip, torch_tpu=torch_tpu)
+    return ProcessLibtpu(path, fingerprint, tag, None)
 
 
 @functools.cache
-def compiler_flag_snapshot() -> dict[str, str | None]:
+def compiler_flag_snapshot() -> Mapping[str, str | None]:
     """COMPILER_TAG_ENV_VARS as this process first reads them (None when
-    unset), kept for the process. TPU workers take it right after importing
-    torch_tpu, when libtpu has read them; the compile-cache key, the compiler
-    tag and the capture's sidecar all use this one snapshot, so a later edit
-    (a late import appending a flag to LIBTPU_INIT_ARGS) cannot split them."""
-    return {name: os.environ.get(name) for name in COMPILER_TAG_ENV_VARS}
+    unset), kept for the process, read-only. TPU workers take it right after
+    importing torch_tpu, after the environment setup that writes these flags
+    and before the compile-cache key; the key, the compiler tag and the
+    capture's sidecar all use this one snapshot, so a later edit (a late
+    import appending a flag to LIBTPU_INIT_ARGS) cannot split them."""
+    return types.MappingProxyType(
+        {name: os.environ.get(name) for name in COMPILER_TAG_ENV_VARS}
+    )
 
 
 def _compiler_off_reason(tag: str) -> str | None:
@@ -229,8 +265,9 @@ def _compiler_off_reason(tag: str) -> str | None:
     when this process loads that compiler."""
     flags = ", ".join(COMPILER_TAG_ENV_VARS)
     advice = (
-        "the tile-ordered wire is off. Re-derive the table for this libtpu and "
-        f"these flags (python -m sglang_tpu.tools.derive_pp_wire_tiles)"
+        "the tile-ordered wire is off. Re-derive the table for this libtpu, "
+        "chip, torch_tpu and these flags (python -m "
+        "sglang_tpu.tools.derive_pp_wire_tiles)"
     )
     libtpu = process_libtpu()
     if libtpu.tag == tag:
@@ -243,8 +280,9 @@ def _compiler_off_reason(tag: str) -> str | None:
     return (
         f"SGLANG_TPU_PP_WIRE_TILES was derived for compiler {tag}, but this "
         f"process's compiler is {libtpu.tag} (libtpu {libtpu.fingerprint} at "
-        f"{libtpu.path}, with {flags} as set here): the library or those flags "
-        f"differ from the derivation's; {advice}"
+        f"{libtpu.path}, chip {process_chip()}, torch_tpu {process_torch_tpu()}, "
+        f"with {flags} as set here): the library, chip, torch_tpu release or "
+        f"those flags differ from the derivation's; {advice}"
     )
 
 
@@ -324,9 +362,7 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
         ]
         if listed:
             rows.update((min(listed), max(listed)))
-    unlisted = [
-        r for r in range(_TILE_ROWS, max_rows + 1, _TILE_ROWS) if r not in table
-    ]
+    unlisted = [r for r in range(TILE_ROWS, max_rows + 1, TILE_ROWS) if r not in table]
     if default is not None:
         rows.update(_near_512([r for r in unlisted if _rows_fit(default, r)]))
     plain = sorted(
@@ -357,7 +393,7 @@ def probe_row_counts(max_rows: int) -> tuple[int, ...]:
 
 def _rows_fit(order: str, rows: int) -> bool:
     # A col tile holds 128 tokens, a row tile 8.
-    return rows % (WIRE_WIDTH if order == COL else _TILE_ROWS) == 0
+    return rows % (WIRE_WIDTH if order == COL else TILE_ROWS) == 0
 
 
 def tiles_fit(order: str, rows: int, width: int) -> bool:
@@ -396,12 +432,10 @@ def to_wire_tiles(x: torch.Tensor, order: str) -> torch.Tensor:
     """[rows, width] -> [rows * width / 128, 128], tiles listed in ``order``."""
     rows, width = int(x.shape[0]), int(x.shape[1])
     if order == ROW:
-        tiles = x.reshape(
-            rows // _TILE_ROWS, _TILE_ROWS, width // WIRE_WIDTH, WIRE_WIDTH
-        )
+        tiles = x.reshape(rows // TILE_ROWS, TILE_ROWS, width // WIRE_WIDTH, WIRE_WIDTH)
     elif order == COL:
         tiles = x.t().reshape(
-            width // _TILE_ROWS, _TILE_ROWS, rows // WIRE_WIDTH, WIRE_WIDTH
+            width // TILE_ROWS, TILE_ROWS, rows // WIRE_WIDTH, WIRE_WIDTH
         )
     else:
         raise ValueError(f"unknown wire tile order {order!r}")
@@ -413,14 +447,10 @@ def from_wire_tiles(
 ) -> torch.Tensor:
     """The inverse of to_wire_tiles."""
     if order == ROW:
-        tiles = w.reshape(
-            rows // _TILE_ROWS, width // WIRE_WIDTH, _TILE_ROWS, WIRE_WIDTH
-        )
+        tiles = w.reshape(rows // TILE_ROWS, width // WIRE_WIDTH, TILE_ROWS, WIRE_WIDTH)
         return tiles.permute(0, 2, 1, 3).reshape(rows, width)
     if order == COL:
-        tiles = w.reshape(
-            width // _TILE_ROWS, rows // WIRE_WIDTH, _TILE_ROWS, WIRE_WIDTH
-        )
+        tiles = w.reshape(width // TILE_ROWS, rows // WIRE_WIDTH, TILE_ROWS, WIRE_WIDTH)
         return tiles.permute(0, 2, 1, 3).reshape(width, rows).t()
     raise ValueError(f"unknown wire tile order {order!r}")
 
@@ -764,7 +794,6 @@ class WireCapture:
         layers: tuple[int, int],
         width: int,
         model_opts_in: bool,
-        chip: str,
     ) -> None:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
@@ -782,10 +811,11 @@ class WireCapture:
                 name: compiler_flag_snapshot()[name] for name in COMPILER_FLAG_ENV_VARS
             },
             "xla_options": compiler_flag_snapshot()[XLA_OPTIONS_ENV_VAR] or "",
-            "chip": chip,
+            # The chip and torch_tpu release the compiler tag covers; the
+            # tool replays that release's compile options for that chip.
+            "chip": process_chip(),
             "handoff": handoff_mode(),
-            # The torch_tpu release whose compile options the tool replays.
-            "torch_tpu": _distribution_version("torch_tpu"),
+            "torch_tpu": process_torch_tpu(),
             "num_partitions": torch_tpu_num_partitions(),
         }
 

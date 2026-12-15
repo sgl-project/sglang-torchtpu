@@ -991,6 +991,9 @@ class TestInstallExtendCap(_PolicyTestCase):
         from sglang_tpu.compilation import decoder_compile_policy
         from sglang_tpu.envs import envs as tpu_envs
 
+        # The sidecar's chip kind is resolved once per process.
+        pp_wire.process_chip.cache_clear()
+        self.addCleanup(pp_wire.process_chip.cache_clear)
         model = SimpleNamespace(
             forward=MagicMock(), prepare_forward_batch=MagicMock(), pp_wire_tiles=True
         )
@@ -1051,6 +1054,7 @@ class TestInstallExtendCap(_PolicyTestCase):
         (capture,) = captures
         self.assertIsInstance(capture, pp_wire.WireCapture)
         self.assertEqual(capture.sidecar["stage"], 0)
+        self.assertEqual(capture.sidecar["chip"], "TPU7x")
 
     def test_context_length_does_not_cap_aggregate_chunked_prefill(self):
         model = SimpleNamespace(

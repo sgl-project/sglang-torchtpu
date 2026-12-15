@@ -1095,11 +1095,16 @@ class TestWireTilesCompilerTag(unittest.TestCase):
         for cache in (
             pp_wire.process_libtpu_path,
             pp_wire.process_libtpu,
+            pp_wire.process_chip,
+            pp_wire.process_torch_tpu,
             pp_wire.compiler_flag_snapshot,
             pp_wire._effective_table,
         ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
+        # The chip kind and torch_tpu release this process reports.
+        self.chip = self._reports_chip("TPU7x")
+        self.release = self._reports_torch_tpu("0.2.1")
         # The compiler flags the tag covers start unset.
         flags = patch.dict(os.environ)
         flags.start()
@@ -1117,9 +1122,27 @@ class TestWireTilesCompilerTag(unittest.TestCase):
             for name in self.libs
         }
         self.fingerprints = {name: digest[:12] for name, digest in digests.items()}
-        self.tags = {
-            name: pp_wire.compiler_tag(digest, {}) for name, digest in digests.items()
-        }
+        self.digests = digests
+        self.tags = {name: self._tag(digest) for name, digest in digests.items()}
+
+    def _reports_chip(self, kind):
+        chip = patch.object(pp_wire, "serving_chip_kind", return_value=kind)
+        chip.start()
+        self.addCleanup(chip.stop)
+        return chip
+
+    def _reports_torch_tpu(self, release):
+        def version(name):
+            return release if name == "torch_tpu" else None
+
+        found = patch.object(pp_wire, "_distribution_version", side_effect=version)
+        found.start()
+        self.addCleanup(found.stop)
+        return found
+
+    @staticmethod
+    def _tag(digest, env=None, *, chip="TPU7x", torch_tpu="0.2.1"):
+        return pp_wire.compiler_tag(digest, env or {}, chip=chip, torch_tpu=torch_tpu)
 
     def _loads(self, library):
         """This process loads ``library`` through TPU_LIBRARY_PATH."""
@@ -1144,20 +1167,67 @@ class TestWireTilesCompilerTag(unittest.TestCase):
             pp_wire.libtpu_fingerprint(self.libs["b"]), self.fingerprints["a"]
         )
 
-    def test_the_tag_covers_the_library_and_each_compiler_flag(self):
+    def test_the_tag_covers_the_library_chip_release_and_each_flag(self):
         digest = "ab" * 32
-        base = pp_wire.compiler_tag(digest, {})
+        base = self._tag(digest)
         # Unset and empty are the same.
-        self.assertEqual(base, pp_wire.compiler_tag(digest, {"XLA_FLAGS": ""}))
-        tags = {base, pp_wire.compiler_tag("cd" * 32, {})}
+        self.assertEqual(base, self._tag(digest, {"XLA_FLAGS": ""}))
+        tags = {
+            base,
+            self._tag("cd" * 32),
+            self._tag(digest, chip="TPU v6 lite"),
+            self._tag(digest, torch_tpu="0.2.2"),
+        }
         flags = ("LIBTPU_INIT_ARGS", "XLA_FLAGS", "TORCH_TPU_INTERNAL_XLA_OPTIONS")
         for name in flags:
-            tags.add(pp_wire.compiler_tag(digest, {name: "--x=1"}))
-        self.assertEqual(len(tags), 2 + len(flags))
+            tags.add(self._tag(digest, {name: "--x=1"}))
+        self.assertEqual(len(tags), 4 + len(flags))
+
+    @parameterized.expand(
+        [
+            ("chip", "TPU v6 lite", "0.2.1", "chip TPU v6 lite"),
+            ("torch_tpu", "TPU7x", "0.2.2", "torch_tpu 0.2.2"),
+        ]
+    )
+    def test_another_chip_or_torch_tpu_turns_the_wire_off(
+        self, _, chip, release, words
+    ):
+        # Same libtpu and flags; the redeploy changed the chip or torch_tpu.
+        self.chip.stop()
+        self.release.stop()
+        self._reports_chip(chip)
+        self._reports_torch_tpu(release)
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with self._loads(self.libs["a"]):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+                reason = pp_wire.wire_tiles_off_reason()
+                self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
+        self.assertIn(words, reason)
+
+    @parameterized.expand(
+        [
+            ("no_chip", "TPU", "0.2.1", "no TPU chip kind"),
+            ("no_torch_tpu", "TPU7x", None, "no installed torch_tpu release"),
+        ]
+    )
+    def test_an_unresolved_chip_or_torch_tpu_turns_the_wire_off(
+        self, _, chip, release, words
+    ):
+        self.chip.stop()
+        self.release.stop()
+        self._reports_chip(chip)
+        self._reports_torch_tpu(release)
+        spec = f"compiler={self.tags['a']};8192:col,*:row"
+        with self._loads(self.libs["a"]):
+            with tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec):
+                reason = pp_wire.wire_tiles_off_reason()
+                self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
+                self.assertIsNone(pp_wire.process_libtpu().tag)
+        for word in (words, "Re-derive"):
+            self.assertIn(word, reason)
 
     def test_the_serving_tag_uses_the_first_flag_snapshot(self):
-        digest = hashlib.sha256(b"compiler a").hexdigest()
-        tag = pp_wire.compiler_tag(digest, {"LIBTPU_INIT_ARGS": "--xla_a=1"})
+        tag = self._tag(self.digests["a"], {"LIBTPU_INIT_ARGS": "--xla_a=1"})
         spec = f"compiler={tag};8192:col,*:row"
         with (
             self._loads(self.libs["a"]),
@@ -1498,9 +1568,25 @@ class TestWireTilesHandoff(unittest.TestCase):
 
 class TestWireTilesWiring(unittest.TestCase):
     def setUp(self):
-        # The compiler flags are snapshot once per process.
-        pp_wire.compiler_flag_snapshot.cache_clear()
-        self.addCleanup(pp_wire.compiler_flag_snapshot.cache_clear)
+        # The compiler flags, chip and torch_tpu release are resolved once
+        # per process.
+        for cache in (
+            pp_wire.compiler_flag_snapshot,
+            pp_wire.process_chip,
+            pp_wire.process_torch_tpu,
+        ):
+            cache.cache_clear()
+            self.addCleanup(cache.cache_clear)
+        for target, kwargs in (
+            ("serving_chip_kind", {"return_value": "TPU v6 lite"}),
+            (
+                "_distribution_version",
+                {"side_effect": lambda name: "0.2.1" if name == "torch_tpu" else None},
+            ),
+        ):
+            patcher = patch.object(pp_wire, target, **kwargs)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_status_names_why_a_rank_refuses_the_table(self):
         supporting = SimpleNamespace(pp_wire_tiles=True)
@@ -1540,7 +1626,6 @@ class TestWireTilesWiring(unittest.TestCase):
             layers=(4, 8),
             width=WIDE,
             model_opts_in=True,
-            chip="TPU7x",
         )
 
     def _trace(self, rows=16, argument_layouts=((), (), (1, 0))):
@@ -1608,6 +1693,7 @@ class TestWireTilesWiring(unittest.TestCase):
                     "argument_layouts",
                     "pp_wire_tiles",
                     "chip",
+                    "torch_tpu",
                     "xla_options",
                     "handoff",
                 )
@@ -1621,7 +1707,9 @@ class TestWireTilesWiring(unittest.TestCase):
                 "stream_inputs": [1, 2],
                 "argument_layouts": [[], [], [1, 0]],
                 "pp_wire_tiles": True,
-                "chip": "TPU7x",
+                # The chip and release the compiler tag covers.
+                "chip": "TPU v6 lite",
+                "torch_tpu": "0.2.1",
                 "xla_options": "--xla_example=1",
                 "handoff": "lockstep",
             },

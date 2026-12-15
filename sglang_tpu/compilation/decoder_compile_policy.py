@@ -1068,7 +1068,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
             width=pp_transfer_hidden_size(runner.model_config),
             model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
-            chip=self._pp_wire_chip,
         )
 
     @functools.cached_property
@@ -1103,10 +1102,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 "kernel_inputs": tpu_kernel_inputs_digest(),
             }
         )
-
-    @functools.cached_property
-    def _pp_wire_chip(self) -> str:
-        return pp_wire.serving_chip_kind()
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()

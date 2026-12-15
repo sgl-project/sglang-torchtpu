@@ -41,12 +41,13 @@ torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
 partitioning on, while the replay compiles for one chip. With TP 1, and no
 module carrying a sharding annotation other than replicated (a maximal one
 places a value on one device, and SPMD may broadcast it, which the replay
-never sees) nor a collective (all-reduce, all-gather, reduce-scatter, all-to-all,
-collective-permute or -broadcast, or their async halves), the partitioner has
-nothing to split or exchange: every partition runs the same per-device
-program, which the one-chip replay compiles. Otherwise the report is
-diagnostic only and names the count and the reason (TP > 1, sharding found,
-or collective found).
+never sees), any Shardy construct or mesh with device ids, a collective
+(all-reduce, all-gather, reduce-scatter, all-to-all, collective-permute or
+-broadcast, or their async halves), or a partition or replica id (zero in
+the replay), the partitioner has nothing to split or exchange: every
+partition runs the same per-device program, which the one-chip replay
+compiles. Otherwise the report is diagnostic only and names the count and
+the reason (TP > 1, or what the module carries).
 
 Method:
 
@@ -93,11 +94,13 @@ Method:
      that op, ``row`` when every chain reaches it as the row-major activation,
      unknown when they disagree or a chain reads unknown as for send.
 
-   A copy that keeps the dimension order but changes the physical tiles
-   ({1,0:T(8,128)} to {1,0:T(8,128)(2,1)}, say) is a relayout no wire order
-   removes, so it is evidence for neither: a send chain through one reads
-   unknown, and a receive branch through one does not vote (a count whose
-   only evidence it is stays off).
+   The wire reproduces only the (8, 128)-tiled activation: every step on a
+   chain other than a bitcast must keep the physical tiles (memory space
+   aside), and a token-minor activation must have (8, 128) tiles. A step
+   that changes them ({1,0:T(8,128)} to {1,0:T(8,128)(2,1)}, or a relayout
+   to {0,1:T(4,128)}, say) is a relayout no wire order removes: a send chain
+   through one reads unknown, and a receive branch through one votes
+   unknown.
 
    Asking whether any [rows, width] value anywhere is token-minor is not this
    test: forwards transpose internally at every size, so it reads ``col`` for
@@ -546,6 +549,8 @@ def _is_data_format(op: Instruction, entry: Mapping[str, Instruction]) -> bool:
 
 
 _TILES = re.compile(r"T((?:\(\d+(?:,\d+)*\))+)")
+# The float32 tiles the wire's col order lists.
+_WIRE_TILES = f"({pp_wire.TILE_ROWS},{pp_wire.WIRE_WIDTH})"
 
 
 def _first_array_tiles(shape: str) -> str:
@@ -562,7 +567,7 @@ def _first_array_tiles(shape: str) -> str:
 def _relays_out(op: Instruction, source: Instruction | None) -> bool:
     """A transpose, or a copy to another dimension order: an op that moves
     bytes into another order. A copy that only changes memory space does
-    not; one that changes tiling is a retiling (``_retiles``)."""
+    not; the walks check tiles (``_keeps_tiles``)."""
     if op.opcode == "transpose":
         return True
     return (
@@ -572,16 +577,12 @@ def _relays_out(op: Instruction, source: Instruction | None) -> bool:
     )
 
 
-def _retiles(op: Instruction, source: Instruction | None) -> bool:
-    """A copy that keeps the dimension order but changes the physical tiles,
-    e.g. {1,0:T(8,128)} to {1,0:T(8,128)(2,1)}: a relayout no wire order
-    removes, so it is evidence for neither."""
-    return (
-        op.opcode in ("copy", "copy-start")
-        and source is not None
-        and _first_array_order(source.shape) == _first_array_order(op.shape)
-        and _first_array_tiles(source.shape) != _first_array_tiles(op.shape)
-    )
+def _keeps_tiles(op: Instruction, before: str, after: str) -> bool:
+    """Whether ``op``, taking the array ``before`` to ``after``, keeps its
+    physical tiles. A bitcast keeps the bytes whatever its layout says."""
+    if op.opcode == "bitcast":
+        return True
+    return _first_array_tiles(before) == _first_array_tiles(after)
 
 
 def _fusion_path(op: Instruction, module: HloModule) -> list[Instruction] | None:
@@ -614,8 +615,6 @@ class _Step(NamedTuple):
     relaid: bool
     path: tuple[Instruction, ...]
     relays: tuple[bool, ...]
-    # A copy on the path changes the tiling (``_retiles``).
-    retiled: bool = False
 
 
 def _step(op: Instruction, module: HloModule) -> _Step | None:
@@ -627,7 +626,7 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
     if op.opcode in ("get-tuple-element", "bitcast", "transpose", "copy", "copy-start"):
         source = module.entry.get(first) if first else None
         relays = _relays_out(op, source)
-        return _Step(first, relays, (op,), (relays,), _retiles(op, source))
+        return _Step(first, relays, (op,), (relays,))
     if op.opcode.endswith("-done"):
         return _Step(first, False, (op,), (False,))
     if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
@@ -650,10 +649,7 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
         relays = tuple(
             _relays_out(node, computation.get(node.operands[0])) for node in path[1:]
         )
-        retiled = any(
-            _retiles(node, computation.get(node.operands[0])) for node in path[1:]
-        )
-        return _Step(op.operands[index], any(relays), tuple(path[1:]), relays, retiled)
+        return _Step(op.operands[index], any(relays), tuple(path[1:]), relays)
     return None
 
 
@@ -747,44 +743,57 @@ def _backward(op: Instruction, axis: _Axis, source_shape: str) -> _Axis | None:
     return None if dim is None else _Axis(dim, source_shape)
 
 
-def _through_forward(
-    step: _Step, axis: _Axis, rows: int, width: int
-) -> tuple[_Axis | None, bool]:
-    """The token axis in the result of ``step``'s op, through its whole path
-    (a fusion's root has the fusion's shape), and whether every relayout on
-    the path makes the 2-D token-minor activation, as each must in an unfused
+class _Walk(NamedTuple):
+    """The token axis on the far side of a step (None: lost), whether every
+    relayout on its path is between the 2-D token-minor activation and the
+    other side, and whether every node on the path keeps the tiles."""
+
+    axis: _Axis | None
+    relayouts_ok: bool = True
+    tiles_kept: bool = True
+
+
+def _through_forward(step: _Step, axis: _Axis, rows: int, width: int) -> _Walk:
+    """The walk from the value ``step``'s op carries on to its result, through
+    its whole path (a fusion's root has the fusion's shape); each relayout
+    must make the 2-D token-minor activation, as it must in an unfused
     chain."""
     for node, relays in zip(step.path, step.relays):
+        before = axis.shape
         axis = _forward(node, axis)
         if axis is None:
-            return None, True
+            return _Walk(None)
+        if not _keeps_tiles(node, before, axis.shape):
+            return _Walk(axis, tiles_kept=False)
         if relays and _activation(axis, rows, width) != "token":
-            return axis, False
-    return axis, True
+            return _Walk(axis, relayouts_ok=False)
+    return _Walk(axis)
 
 
 def _through_backward(
     step: _Step, axis: _Axis, source: Instruction, rows: int, width: int
-) -> tuple[_Axis | None, bool]:
-    """The token axis in ``source`` (the operand ``step`` carries on), through
-    the whole path back from the op's result, and whether every relayout on
-    the path takes the 2-D token-minor activation."""
+) -> _Walk:
+    """The walk from the op's result back to ``source`` (the operand ``step``
+    carries on); each relayout must take the 2-D token-minor activation."""
     nodes = list(step.path)
     for index in range(len(nodes) - 1, -1, -1):
         node = nodes[index]
-        before = nodes[index - 1].shape if index else source.shape
-        axis = _backward(node, axis, before)
+        after = axis.shape
+        axis = _backward(node, axis, nodes[index - 1].shape if index else source.shape)
         if axis is None:
-            return None, True
+            return _Walk(None)
+        if not _keeps_tiles(node, axis.shape, after):
+            return _Walk(axis, tiles_kept=False)
         if step.relays[index] and _activation(axis, rows, width) != "token":
-            return axis, False
-    return axis, True
+            return _Walk(axis, relayouts_ok=False)
+    return _Walk(axis)
 
 
 def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
     """ "row" when the array is the float32 activation laid out tokens-major,
-    "token" when it is a 2-D one laid out token-minor, None for any other
-    array: another shape, or a view in which the token axis is lost."""
+    "token" when it is a 2-D one laid out token-minor in the (8, 128) tiles
+    the wire reproduces, None for any other array: another shape or tiling,
+    or a view in which the token axis is lost."""
     if axis is None:
         return None
     array = _array(axis.shape)
@@ -792,7 +801,9 @@ def _activation(axis: _Axis | None, rows: int, width: int) -> str | None:
         return None
     if array.dims[axis.dim] != rows or array.dims[1 - axis.dim] != width:
         return None
-    return "token" if array.order[0] == axis.dim else "row"
+    if array.order[0] != axis.dim:
+        return "row"
+    return "token" if _first_array_tiles(axis.shape) == _WIRE_TILES else None
 
 
 class Reading(NamedTuple):
@@ -850,11 +861,12 @@ def read_send(
         source = entry.get(step.source) if step.source else None
         if source is None:
             return Reading(None, f"{evidence}: ambiguous source")
-        if step.retiled:
+        walk = _through_backward(step, axis, source, rows, width)
+        before = walk.axis
+        if not walk.tiles_kept:
             return Reading(None, f"{evidence}: changes the tiling")
-        before, relayouts_ok = _through_backward(step, axis, source, rows, width)
         if step.relaid:
-            if relayouts_ok and _activation(before, rows, width) == "token":
+            if walk.relayouts_ok and _activation(before, rows, width) == "token":
                 return Reading(pp_wire.COL, f"{evidence}: relays it out")
             return Reading(
                 None,
@@ -904,14 +916,13 @@ def _votes(
             else:
                 votes.append((op.name, None))
             continue
-        if step.retiled:
-            # A retiling no wire order removes: evidence for neither order.
-            continue
-        after, relayouts_ok = _through_forward(step, axis, rows, width)
+        walk = _through_forward(step, axis, rows, width)
+        after = walk.axis
         kind = _activation(after, rows, width)
-        if not relayouts_ok:
-            # A relayout inside a fusion that does not make the 2-D
-            # token-minor activation, unknown as it is unfused.
+        if not walk.tiles_kept or not walk.relayouts_ok:
+            # A retiling no wire order removes, or a relayout inside a fusion
+            # that does not make the 2-D token-minor activation (unknown as
+            # it is unfused).
             votes.append((op.name, None))
         elif kind == "token":
             votes.extend(
@@ -1025,28 +1036,10 @@ class ModuleReading(NamedTuple):
 # partitions SPMD may broadcast it, which the one-chip replay never sees.
 _PLAIN_SHARDING = re.compile(r"\{\s*replicated\s*\}")
 _MHLO_SHARDING = re.compile(r'mhlo\.sharding\s*=\s*"([^"]*)"')
-_SDY_SHARDING = re.compile(r"#sdy\.sharding(?:_per_value)?<")
-
-
-def _sdy_shardings(text: str) -> Iterable[str]:
-    """The body of each Shardy sharding attribute (nested <...> included)."""
-    for match in _SDY_SHARDING.finditer(text):
-        depth, index = 1, match.end()
-        while index < len(text) and depth:
-            depth += {"<": 1, ">": -1}.get(text[index], 0)
-            index += 1
-        yield text[match.end() : index - 1]
-
-
-def _sdy_replicated(body: str) -> bool:
-    """A Shardy sharding on a non-maximal mesh whose every dimension lists no
-    mesh axis."""
-    if "maximal" in body:
-        return False
-    dims = re.sub(r"replicated\s*=\s*\{[^}]*\}", "", body)
-    return all(not axes.strip() for axes in re.findall(r"\{([^}]*)\}", dims))
-
-
+# Any Shardy construct (sharding, mesh, reshard, manual computation or
+# collective) and any mesh naming its devices: this reader does not tell the
+# replicated ones apart.
+_SHARDY = re.compile(r"\bsdy\.(\w+)|\b(device_ids)\s*=")
 # Collective ops, as StableHLO writes them and as HLO does (with async halves).
 _COLLECTIVE = re.compile(
     r"\bstablehlo\.(all_reduce|all_gather|reduce_scatter|all_to_all"
@@ -1054,32 +1047,41 @@ _COLLECTIVE = re.compile(
     r"|\s(all-reduce|all-gather|reduce-scatter|all-to-all|collective-permute"
     r"|collective-broadcast)(?:-start|-done)?\("
 )
+# Ops whose value differs per partition; the one-chip replay sees zero.
+_PARTITION_INDEX = re.compile(
+    r"\bstablehlo\.(partition_id|replica_id)\b|\s(partition-id|replica-id)\("
+)
 
 
 def partition_blockers(text: str) -> tuple[str, ...]:
     """What in a captured module could make its SPMD partitions run different
     programs: a sharding annotation other than replicated (a maximal one
-    included), or a collective op. Empty when there is none. Only consulted
-    when serving compiled for several partitions."""
+    included), any Shardy construct, a collective, or a partition or replica
+    id. Empty when there is none. Only consulted when serving compiled for
+    several partitions."""
     found = []
     for value in _MHLO_SHARDING.findall(text):
         if not _PLAIN_SHARDING.fullmatch(value.strip()):
             found.append(f"sharding {value}")
-    for value in _sdy_shardings(text):
-        if not _sdy_replicated(value):
-            found.append(f"sharding <{value}>")
+    for match in _SHARDY.finditer(text):
+        found.append(
+            f"Shardy sdy.{match.group(1)}"
+            if match.group(1)
+            else "a mesh with device_ids"
+        )
     for match in _COLLECTIVE.finditer(text):
         found.append(f"collective {match.group(1) or match.group(2)}")
+    for match in _PARTITION_INDEX.finditer(text):
+        found.append(f"per-partition value {match.group(1) or match.group(2)}")
     return tuple(dict.fromkeys(found))
 
 
 def partition_reason(run: Mapping, readings: Sequence[ModuleReading]) -> str | None:
     """Why a capture compiled for several partitions gives a report only, or
     None. torch_tpu compiles each forward for WORLD_SIZE partitions with SPMD
-    partitioning on; with TP 1, and no module carrying a sharding other than
-    replicated nor a collective, the partitioner
-    leaves every partition the same per-device program, which the one-chip
-    replay compiles."""
+    partitioning on; with TP 1, and no module carrying a partition blocker,
+    the partitioner leaves every partition the same per-device program,
+    which the one-chip replay compiles."""
     count = run["num_partitions"]
     if count == 1:
         return None
@@ -1242,7 +1244,11 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     runs = {
         (
             *(sidecar[key] for key in _RUN_FIELDS),
-            json.dumps(sidecar["compiler_flags"], sort_keys=True),
+            # Unset and empty are the same flag value, as in the compiler tag.
+            json.dumps(
+                {k: v or "" for k, v in sidecar["compiler_flags"].items()},
+                sort_keys=True,
+            ),
         )
         for _, sidecar in captured
     }
@@ -1462,9 +1468,16 @@ def _read_captured(
 
 def capture_compiler_tag(library: str, run: Mapping) -> str:
     """The ``compiler`` field serving computes for this libtpu with the
-    capture's compiler flags (pp_wire.compiler_tag)."""
+    capture's chip, torch_tpu release and compiler flags
+    (pp_wire.compiler_tag). Serving resolving neither chip nor release keeps
+    no table, so an empty one here matches nothing it computes."""
     env = {**run["compiler_flags"], pp_wire.XLA_OPTIONS_ENV_VAR: run["xla_options"]}
-    return pp_wire.compiler_tag(pp_wire.libtpu_digest(library), env)
+    return pp_wire.compiler_tag(
+        pp_wire.libtpu_digest(library),
+        env,
+        chip=run["chip"] or "",
+        torch_tpu=run["torch_tpu"] or "",
+    )
 
 
 def derive(

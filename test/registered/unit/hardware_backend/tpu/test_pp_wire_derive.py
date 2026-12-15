@@ -508,12 +508,13 @@ class TestBoundaryReaders(unittest.TestCase):
         self.assertIsNone(receive.order, receive.evidence)
         self.assertIsNone(send.order, send.evidence)
         self.assertIn("changes the tiling", send.evidence)
-        # Next to other evidence it abstains.
+        # Next to other evidence it votes unknown, so the count stays off.
         both = HLO_RETILE.replace("fusion(%copy.131)", "fusion(%copy.131, %Arg_138.1)")
         reading = derive.read_receive(
             _entry(both), input_index=138, rows=4096, width=WIDTH
         )
-        self.assertEqual(reading.order, ROW, reading.evidence)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("copy.131: None", reading.evidence)
         # A copy that only changes memory space is not a retiling.
         moved = HLO_RETILE.replace("{1,0:T(8,128)(2,1)}", "{1,0:T(8,128)S(1)}")
         self.assertEqual(
@@ -521,6 +522,73 @@ class TestBoundaryReaders(unittest.TestCase):
                 _entry(moved), input_index=138, rows=4096, width=WIDTH
             ).order,
             ROW,
+        )
+
+    @parameterized.expand(
+        [
+            # Receive relays {1,0} out to token-minor, send relays it back.
+            (f"{side}_{name}", side, tiles)
+            for side in ("receive", "send")
+            for name, tiles in (("4_128", "T(4,128)"), ("8_128_2_1", "T(8,128)(2,1)"))
+        ]
+    )
+    def test_a_relayout_that_also_retiles_reads_unknown(self, _, side, tiles):
+        hlo = HLO_ASYNC_COPY_RELAYOUT.replace("{0,1:T(8,128)}", "{0,1:" + tiles + "}")
+        module = _entry(hlo)
+        if side == "receive":
+            reading = derive.read_receive(
+                module, input_index=138, rows=4096, width=WIDTH
+            )
+        else:
+            reading = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        # In the wire's tiles, the same chains read col.
+        self.assertEqual(
+            derive.read_receive(
+                _entry(HLO_ASYNC_COPY_RELAYOUT), input_index=138, rows=4096, width=WIDTH
+            ).order,
+            COL,
+        )
+        self.assertEqual(
+            derive.read_send(
+                _entry(HLO_ASYNC_COPY_RELAYOUT), output_index=0, rows=4096, width=WIDTH
+            ).order,
+            COL,
+        )
+
+    def test_a_token_minor_activation_in_other_tiles_reads_unknown(self):
+        # Every step keeps the (4, 128) tiles, which the col order does not list.
+        module = _entry(HLO_ASYNC_COPY_RELAYOUT.replace("T(8,128)", "T(4,128)"))
+        receive = derive.read_receive(module, input_index=138, rows=4096, width=WIDTH)
+        send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(receive.order, receive.evidence)
+        self.assertIsNone(send.order, send.evidence)
+
+    @parameterized.expand(
+        [
+            ("call", HLO_8192),
+            ("custom_call", HLO_8192_CUSTOM_CALL),
+        ]
+    )
+    def test_a_data_format_call_that_only_retiles_reads_unknown(self, _, hlo):
+        # The data-format calls keep their order and change the tiles only.
+        retiled = hlo.replace("{0,1:T(8,128)}", "{1,0:T(8,128)(2,1)}")
+        module = _entry(retiled)
+        send = derive.read_send(module, output_index=0, rows=8192, width=WIDTH)
+        self.assertIsNone(send.order, send.evidence)
+        self.assertIn("changes the tiling", send.evidence)
+        for index in (138, 139):
+            receive = derive.read_receive(
+                module, input_index=index, rows=8192, width=WIDTH
+            )
+            self.assertIsNone(receive.order, receive.evidence)
+        # Changing memory space only keeps the reading.
+        moved = hlo.replace("{0,1:T(8,128)}", "{0,1:T(8,128)S(1)}")
+        self.assertEqual(
+            derive.read_send(
+                _entry(moved), output_index=0, rows=8192, width=WIDTH
+            ).order,
+            COL,
         )
 
     def test_tupled_parameters_resolve_through_their_tuple_element(self):
@@ -640,10 +708,16 @@ LIBTPU_SHA256 = "0123456789ab" + "0" * 52
 FLAGS = {"LIBTPU_INIT_ARGS": "--xla_tpu_example=true", "XLA_FLAGS": ""}
 
 
-def _tag(flags=FLAGS, xla_options=""):
-    """The compiler tag serving computes for the test libtpu and flags."""
+def _tag(
+    flags=FLAGS,
+    xla_options="",
+    chip="TPU7x",
+    torch_tpu=derive.SERVING_COMPILER_OPTIONS_TORCH_TPU,
+):
+    """The compiler tag serving computes for the test libtpu, chip, torch_tpu
+    release and flags."""
     env = {**flags, pp_wire.XLA_OPTIONS_ENV_VAR: xla_options}
-    return pp_wire.compiler_tag(LIBTPU_SHA256, env)
+    return pp_wire.compiler_tag(LIBTPU_SHA256, env, chip=chip, torch_tpu=torch_tpu)
 
 
 def _sidecar(stage, rows, text, **overrides):
@@ -675,11 +749,10 @@ def _sidecar(stage, rows, text, **overrides):
     }
 
 
-# Module bodies for the partition check: replicated shardings, which leave
+# Module bodies for the partition check: a replicated sharding, which leaves
 # each partition the whole array, a maximal one, and one that splits it.
 PLAIN_PARTITION_BODY = (
-    '%0 = stablehlo.add %a, %a {mhlo.sharding = "{replicated}"} : tensor<8xf32>\n'
-    "%2 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}"
+    '%0 = stablehlo.add %a, %a {mhlo.sharding = "{replicated}"} : tensor<8xf32>'
 )
 MAXIMAL_BODY = (
     '%1 = stablehlo.add %a, %a {mhlo.sharding = "{maximal device=0}"} : tensor<8xf32>'
@@ -891,7 +964,10 @@ class TestCaptureToTable(unittest.TestCase):
         report, _ = self.derive(
             lambda stage, rows: {"torch_tpu": "0.2.2"}, accept_torch_tpu="0.2.2"
         )
-        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+        # Tagged with the release serving runs, not the mirrored one.
+        self.assertEqual(
+            report["table"], f"compiler={_tag(torch_tpu='0.2.2')};8192:col,4096:row"
+        )
         self.assertEqual(report["notes"], [])
         (override,) = report["overrides"]
         self.assertIn("capture used 0.2.2", override)
@@ -929,6 +1005,23 @@ class TestCaptureToTable(unittest.TestCase):
         )
         self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
 
+    def test_stages_differing_only_by_unset_and_empty_flags_are_one_run(self):
+        # A multi-host capture: one host had XLA_FLAGS unset, the others empty.
+        report, _ = self.derive(
+            lambda stage, rows: (
+                {"compiler_flags": {**FLAGS, "XLA_FLAGS": None}} if stage == 1 else {}
+            )
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+
+    def test_the_tag_binds_the_capture_chip_and_torch_tpu(self):
+        tags = {
+            _tag(),
+            _tag(chip="TPU v6 lite"),
+            _tag(torch_tpu="0.2.2"),
+        }
+        self.assertEqual(len(tags), 3)
+
     def test_several_partitions_without_sharding_or_collectives_keep_the_table(self):
         # As the PP16 capture: TP 1, replicated shardings only.
         report, _ = self.derive(
@@ -946,6 +1039,12 @@ class TestCaptureToTable(unittest.TestCase):
             ("collective", {}, "stablehlo.all_reduce", "collective all_reduce"),
             ("sharding", {}, SHARDED_BODY, "sharding {devices=[2,1]0,1}"),
             ("maximal", {}, MAXIMAL_BODY, "sharding {maximal device=0}"),
+            (
+                "partition_id",
+                {},
+                "%0 = stablehlo.partition_id : tensor<ui32>",
+                "per-partition value partition_id",
+            ),
             ("tp", {"tp_size": 2}, "", "tp > 1"),
         ]
     )
@@ -1017,12 +1116,66 @@ class TestPartitionBlockers(unittest.TestCase):
             (
                 "sdy_maximal",
                 "%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@maximal_mesh_0, []>]>}",
-                "sharding <",
+                "Shardy sdy.sharding",
             ),
             (
                 "sdy_split",
                 '%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}]>]>}',
-                "sharding <",
+                "Shardy sdy.sharding",
+            ),
+            # Even a replicated Shardy sharding: the reader does not tell.
+            (
+                "sdy_replicated",
+                "%2 = stablehlo.add %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}]>]>}",
+                "Shardy sdy.sharding",
+            ),
+            # A maximal mesh by its device ids, named at module level ...
+            (
+                "sdy_mesh_symbol_device_ids",
+                "sdy.mesh @mesh_0 = <[], device_ids=[0]>\n"
+                "%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<@mesh_0, []>]>}",
+                "a mesh with device_ids",
+            ),
+            # ... or inline.
+            (
+                "sdy_inline_device_ids",
+                "%0 = stablehlo.add %a, %a {sdy.sharding = #sdy.sharding_per_value<[<mesh<[], device_ids=[0]>, []>]>}",
+                "a mesh with device_ids",
+            ),
+            (
+                "sdy_sharding_constraint",
+                "%1 = sdy.sharding_constraint %0 <@mesh, [{}]> : tensor<8xf32>",
+                "Shardy sdy.sharding_constraint",
+            ),
+            (
+                "sdy_reshard",
+                "%1 = sdy.reshard %0 <@mesh, [{}]> : tensor<8xf32>",
+                "Shardy sdy.reshard",
+            ),
+            (
+                "sdy_manual_computation",
+                "%1 = sdy.manual_computation(%0) in_shardings=[<@mesh, [{}]>]",
+                "Shardy sdy.manual_computation",
+            ),
+            (
+                "sdy_all_gather",
+                "%1 = sdy.all_gather [{}] %0 out_sharding=<@mesh, [{}]>",
+                "Shardy sdy.all_gather",
+            ),
+            (
+                "stablehlo_partition_id",
+                "%0 = stablehlo.partition_id : tensor<ui32>",
+                "per-partition value partition_id",
+            ),
+            (
+                "stablehlo_replica_id",
+                '%0 = "stablehlo.replica_id"() : () -> tensor<ui32>',
+                "per-partition value replica_id",
+            ),
+            (
+                "hlo_partition_id",
+                "  %pid = u32[] partition-id()",
+                "per-partition value partition-id",
             ),
             (
                 "stablehlo_all_gather",
