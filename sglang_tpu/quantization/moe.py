@@ -88,6 +88,7 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
     def create_weights(self, layer: torch.nn.Module, *args, **kwargs):
         # The intermediate-dim padding while the experts are in gmm_v2's layout, None otherwise.
         layer.tpu_gmm_pad = None
+        layer.bf16_gmm_layout_applied = False
         super().create_weights(layer, *args, **kwargs)
 
     def create_moe_runner(self, layer, moe_runner_config):
@@ -95,6 +96,14 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         super().create_moe_runner(layer, moe_runner_config)
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+        from sglang_tpu.rl.bf16_gmm_layout import (
+            prepare_bf16_gmm_experts,
+            uses_bf16_gmm_layout,
+        )
+
+        if uses_bf16_gmm_layout(layer):
+            prepare_bf16_gmm_experts(layer)
+            return
         # gmm_v2 tiles the intermediate dim in 128 lanes: zero-pad gate, up and w2
         # (e.g. 704 -> 768). Exact without bias: act(0) * 0 = 0 and the w2 pad is 0.
         inter = layer.w2_weight.shape[-1]
@@ -122,6 +131,14 @@ class TpuUnquantizedFusedMoEMethod(UnquantizedFusedMoEMethod):
         layer.tpu_gmm_pad = pad
 
     def restore_weights_before_loading(self, layer: torch.nn.Module) -> None:
+        from sglang_tpu.rl.bf16_gmm_layout import (
+            restore_bf16_gmm_experts,
+            uses_bf16_gmm_layout,
+        )
+
+        if uses_bf16_gmm_layout(layer):
+            restore_bf16_gmm_experts(layer)
+            return
         # The FusedMoE weight loader writes SGLang's (num_experts, n, k) layout, so a
         # reload first undoes process_weights_after_loading's gmm_v2 layout and padding.
         pad = layer.tpu_gmm_pad

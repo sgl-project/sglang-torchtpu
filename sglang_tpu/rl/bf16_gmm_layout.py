@@ -121,7 +121,13 @@ def _bind(layer: torch.nn.Module, experts: GmmExperts) -> None:
     for name, value in zip(
         _EXPERT_PARAMS, msgspec.structs.astuple(experts), strict=True
     ):
+        old = getattr(layer, name).data
         copy_or_rebind_param(layer, name, value)
+        if (
+            getattr(layer, name).data.untyped_storage().data_ptr()
+            != old.untyped_storage().data_ptr()
+        ):
+            old.untyped_storage().resize_(0)
 
 
 def uses_bf16_gmm_layout(layer: torch.nn.Module) -> bool:
