@@ -3028,7 +3028,7 @@ def pallas_a1_chunk_1way(
                 )
                 or (
                     not q_gate_only
-                    and tm_eff < 128
+                    and (tm_eff < 128 or sm < 64)
                     and h_sub >= 544
                     and (h_sub % 64 == 32 or h_sub % 128 == 64)
                 )
@@ -3036,7 +3036,7 @@ def pallas_a1_chunk_1way(
         ):
             _c1w_divs = (2048, 1536, 1280, 1024, 960, 896, 768, 640, 576, 512, 448, 384, 320, 256)
             c_pad = (
-                _pad32_chunk(h_sub, (256, 192))
+                _pad32_chunk(h_sub, (256, 192, 128))
                 if h_sub % 64 == 32
                 else _next_chunk_pad(h_sub, _c1w_divs)
             )

@@ -11193,6 +11193,62 @@ class TestMuseW24PreShort(unittest.TestCase):
         finally:
             pl.pallas_call = orig_pc
 
+    def test_w68_a1_w41_use_native_sm64_aot(self):
+        """Verify w41 use_native_outspec sm<64 padding (544,608,736,928,992,1632,1824) + 352/448/704/832/1088 guards."""
+        from unittest import mock
+
+        import jax
+        from jax.experimental import topologies
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo16 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x2")
+            mesh16 = Mesh(np.array(topo16.devices).reshape(16), ("model",))
+            sh16_rep = NamedSharding(mesh16, P())
+            for h_sub, exp_tag in (
+                (544, "pallas_a1_1way_all_off0_h576_"),
+                (608, "pallas_a1_1way_all_off0_h640_"),
+                (736, "pallas_a1_1way_all_off0_h768_"),
+                (928, "pallas_a1_1way_all_off0_h960_"),
+                (992, "pallas_a1_1way_all_off0_h1024_"),
+                (1632, "pallas_a1_1way_all_off0_h1664_"),
+                (1824, "pallas_a1_1way_all_off0_h1920_"),
+                (352, "pallas_a1_1way_all_off0_h352_tm352"),
+                (448, "pallas_a1_1way_all_off0_h448_tm448"),
+                (704, "pallas_a1_1way_all_off0_h704_tm704"),
+                (832, "pallas_a1_1way_all_off0_h832_tm832"),
+                (1088, "pallas_a1_1way_all_off0_h1088_tm1088"),
+            ):
+                with self.subTest(w41_tm128=h_sub):
+                    low = jax.jit(
+                        jax.shard_map(
+                            lambda x, w, ws, cs, sn, _h=h_sub: kernel_a1.pallas_a1_chunk_1way(
+                                x, w, ws, cs, sn, None, t_shard=_h, row_off=0,
+                                h_q_local=8, h_kv_local=1, rpa_layout=True, mode="all", tm=128,
+                            ),
+                            mesh=mesh16, in_specs=(P(),) * 5, out_specs=(P(),) * 3, check_vma=False,
+                        )
+                    ).trace(
+                        jax.ShapeDtypeStruct((16, h_sub, 8192), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((8192, 1152), jnp.float8_e4m3fn, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((1, 1152), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, h_sub, 128), jnp.float32, sharding=sh16_rep),
+                        jax.ShapeDtypeStruct((16, h_sub, 128), jnp.float32, sharding=sh16_rep),
+                    ).lower(lowering_platforms=("tpu",))
+                    self.assertIn(exp_tag, low.as_text("stablehlo"))
+                    self.assertGreater(low.compile().memory_analysis().generated_code_size_in_bytes, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
