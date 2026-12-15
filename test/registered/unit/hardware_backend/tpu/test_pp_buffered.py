@@ -2,6 +2,7 @@
 in-process transport."""
 
 import contextlib
+import enum
 import hashlib
 import json
 import os
@@ -1642,6 +1643,36 @@ class TestWireTilesWiring(unittest.TestCase):
         self.assertEqual(digest(), digest(path="/host-b/model"))
         self.assertNotEqual(digest(), digest(chunked_prefill_size=4096))
         self.assertNotEqual(digest(), digest(buckets=(64, 128)))
+
+    def test_serving_settings_leave_out_launch_arguments(self):
+        class Backend(enum.Enum):
+            PALLAS = "pallas"
+
+        def settings(**launch):
+            return pp_wire.serving_settings(
+                SimpleNamespace(
+                    max_total_tokens=65536,
+                    attention_backend=Backend.PALLAS,
+                    tpu_compile_tokens=[512, 8192],
+                    callback=object(),
+                    **launch,
+                )
+            )
+
+        here = settings(host="10.0.0.1", port=30000, model_path="/a", log_level="info")
+        there = settings(
+            host="10.0.0.2", port=30001, model_path="/b", log_level="debug"
+        )
+        self.assertEqual(here, there)
+        self.assertEqual(
+            here,
+            {
+                "attention_backend": "pallas",
+                "callback": "object",
+                "max_total_tokens": 65536,
+                "tpu_compile_tokens": [512, 8192],
+            },
+        )
 
     def test_capture_config_digest_ignores_where_the_model_loads_from(self):
         def digest(path, chunked_prefill_size=8192):

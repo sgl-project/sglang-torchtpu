@@ -35,6 +35,7 @@ decodes it with ``from_wire_tiles`` inside the forward. Other row counts keep
 the plain [rows, width] hidden states and residual.
 """
 
+import enum
 import functools
 import hashlib
 import importlib.util
@@ -454,33 +455,46 @@ def _write_atomic(path: Path, text: str) -> None:
     os.replace(tmp.name, path)
 
 
-# Server arguments that change the traced stage forward; each joins the capture's
-# config digest (the compile buckets join it from the compile policy).
-CAPTURE_SERVING_SETTINGS = (
-    "attention_backend",
-    "prefill_attention_backend",
-    "decode_attention_backend",
-    "chunked_prefill_size",
-    "max_prefill_tokens",
-    "prefill_max_requests",
-    "max_running_requests",
-    "enable_mixed_chunk",
-    "page_size",
-    "context_length",
-    "dtype",
-    "kv_cache_dtype",
-    "quantization",
-    "tp_size",
-    "pp_size",
-    "dp_size",
-    "ep_size",
-    "enable_dp_attention",
-    "moe_a2a_backend",
-    "moe_runner_backend",
-    "speculative_algorithm",
-    "speculative_num_draft_tokens",
-    "tpu_compile_tracer",
-    "torch_compile_max_bs",
+# Server arguments that name this host or launch (addresses, ports, ranks, local
+# paths, seeds, logging, metrics, secrets): hosts and reruns of one server
+# differ in them while their traced forwards do not, so the capture's config
+# digest leaves them out. Every other server argument joins it.
+_LAUNCH_ARGS = frozenset(
+    {
+        "host",
+        "port",
+        "nccl_port",
+        "grpc_port",
+        "gated_launch_port",
+        "dist_init_addr",
+        "dist_timeout",
+        "nnodes",
+        "node_rank",
+        "random_seed",
+        "served_model_name",
+        "model_path",
+        "tokenizer_path",
+        "download_dir",
+        "fastapi_root_path",
+        "file_storage_path",
+        "api_key",
+        "admin_api_key",
+        "ssl_keyfile",
+        "ssl_certfile",
+        "ssl_keyfile_password",
+        "watermark_key",
+        "watermark_key_b",
+        "tpu_worker_hostnames",
+        "torch_tpu_slicebuilder_addresses",
+        "skip_server_warmup",
+        "stat_loggers",
+    }
+)
+# Name parts that mark more of them (log_level, export_metrics_to_file_dir,
+# otlp_traces_endpoint, disaggregation_bootstrap_port, ...).
+_LAUNCH_ARG_PARTS = re.compile(
+    r"(^|_)(log|logs|logging|metrics|traces|port|ports|endpoint|endpoints|url"
+    r"|urls|ip|addr|address|addresses|socket|dir|path|paths|file|seed)(_|$)"
 )
 # Model config keys that name where this host loaded the model from, not what
 # it is: hosts of one server may load it from different local paths.
@@ -501,17 +515,59 @@ def _without_host_keys(value: Any) -> Any:
     return value
 
 
+def _plain_setting(value: Any) -> Any:
+    """``value`` as JSON the same on every host: enums by value, containers
+    item by item, any other object by its type name (its repr may carry an
+    address)."""
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(value, enum.Enum):
+        return _plain_setting(value.value)
+    if isinstance(value, (list, tuple, set, frozenset)):
+        items = [_plain_setting(item) for item in value]
+        return sorted(items, key=repr) if isinstance(value, (set, frozenset)) else items
+    if isinstance(value, dict):
+        return {str(key): _plain_setting(item) for key, item in value.items()}
+    return type(value).__qualname__
+
+
 def serving_settings(server_args: Any) -> dict[str, Any]:
-    """The CAPTURE_SERVING_SETTINGS of ``server_args`` (None where absent)."""
-    return {name: getattr(server_args, name, None) for name in CAPTURE_SERVING_SETTINGS}
+    """Every server argument that can change a traced stage forward: all of
+    them but the host- and launch-specific ones (``_LAUNCH_ARGS`` and names
+    with a ``_LAUNCH_ARG_PARTS`` part) and private bookkeeping."""
+    from sglang.srt.arg_groups.arg_utils import record_fields
+
+    names = [field.name for field in record_fields(type(server_args))]
+    if not names:
+        names = list(vars(server_args))
+    return {
+        name: _plain_setting(getattr(server_args, name, None))
+        for name in sorted(names)
+        if not name.startswith("_")
+        and name not in _LAUNCH_ARGS
+        and not _LAUNCH_ARG_PARTS.search(name)
+    }
+
+
+def wire_width_refusal(hidden: int) -> str | None:
+    """Why the tile-ordered wire cannot carry a ``hidden``-wide activation, or
+    None: it needs a multiple of WIRE_WIDTH above WIRE_WIDTH (at WIRE_WIDTH the
+    plain wire is already tile-ordered)."""
+    if hidden % WIRE_WIDTH or hidden == WIRE_WIDTH:
+        return (
+            f"the tile-ordered wire needs a hidden size that is a multiple of "
+            f"{WIRE_WIDTH} above it, got {hidden}"
+        )
+    return None
 
 
 def capture_config_digest(config: dict[str, Any]) -> str:
     """A digest of what fixes a stage forward (model config, PP and TP sizes,
-    widths, dtypes, serving settings and compile buckets), the same on every
-    rank of one server; derive_pp_wire_tiles refuses a capture that mixes
-    digests. Host-specific model config keys (the local model path) are left
-    out."""
+    widths, dtypes, server arguments (``serving_settings``) and compile
+    buckets), the same on every rank of one server; derive_pp_wire_tiles
+    refuses a capture that mixes digests, so stages a rerun with other
+    settings wrote are not read together. Host-specific model config keys
+    (the local model path) are left out."""
     encoded = json.dumps(_without_host_keys(config), sort_keys=True, default=str)
     return hashlib.sha256(encoded.encode()).hexdigest()[:FINGERPRINT_HEX]
 

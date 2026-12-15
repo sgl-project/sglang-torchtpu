@@ -261,6 +261,49 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
 }
 """
 
+# 4096 rows: an async copy relays the received tensors out to {0,1} (its
+# start is a tuple, its destination the first element), and one relays the
+# token-minor result back to {1,0} for the output.
+HLO_ASYNC_COPY_RELAYOUT = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %copy-start.71 = (f32[4096,8192]{0,1:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}, u32[]{:S(2)}) copy-start(%Arg_138.1)
+  %copy-done.71 = f32[4096,8192]{0,1:T(8,128)} copy-done(%copy-start.71)
+  %copy-start.72 = (f32[4096,8192]{0,1:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}, u32[]{:S(2)}) copy-start(%Arg_139.1)
+  %copy-done.72 = f32[4096,8192]{0,1:T(8,128)} copy-done(%copy-start.72)
+  %fusion.73 = f32[4096,8192]{0,1:T(8,128)} fusion(%copy-done.71, %copy-done.72), kind=kLoop, calls=%fused_compute
+  %copy-start.74 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{0,1:T(8,128)}, u32[]{:S(2)}) copy-start(%fusion.73)
+  %copy-done.74 = f32[4096,8192]{1,0:T(8,128)} copy-done(%copy-start.74)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%copy-done.74, %broadcast.3)
+}
+"""
+
+# 4096 rows: data-format calls whose start takes the data and whose update
+# takes only the start.
+HLO_DATA_FORMAT_START_TAKES_THE_DATA = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192], f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %sparse-core-data-format-call.81.call-start = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-start(%Arg_138.1), async_execution_thread="sparsecore", to_apply=%called_computation.81, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.81.call-update = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.81.call-start)
+  %sparse-core-data-format-call.81.call-done = f32[4096,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.81.call-update)
+  %sparse-core-data-format-call.82.call-start = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-start(%Arg_139.1), async_execution_thread="sparsecore", to_apply=%called_computation.82, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.82.call-update = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.82.call-start)
+  %sparse-core-data-format-call.82.call-done = f32[4096,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.82.call-update)
+  %fusion.83 = f32[4096,8192]{1,0:T(8,128)} fusion(%sparse-core-data-format-call.81.call-done, %sparse-core-data-format-call.82.call-done), kind=kLoop, calls=%fused_compute
+  %copy.84 = f32[4096,8192]{0,1:T(8,128)} copy(%fusion.83)
+  %sparse-core-data-format-call.85.call-start = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-start(%copy.84), async_execution_thread="sparsecore", to_apply=%called_computation.85, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %sparse-core-data-format-call.85.call-update = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.85.call-start)
+  %sparse-core-data-format-call.85.call-done = f32[4096,8192]{1,0:T(8,128)} call-done(%sparse-core-data-format-call.85.call-update)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%sparse-core-data-format-call.85.call-done, %broadcast.3)
+}
+"""
+
 
 def _entry(hlo):
     return derive.parse_module(hlo)
@@ -275,6 +318,13 @@ SNIPPETS = [
     ("8192_square_projection", HLO_SQUARE_PROJECTION, 8192, ROW),
     ("4096_bitcast_then_copy", HLO_BITCAST_THEN_COPY, 4096, COL),
     ("512_same_order_copy_fusion", HLO_SAME_ORDER_COPY_FUSION, 512, ROW),
+    ("4096_async_copy_relayout", HLO_ASYNC_COPY_RELAYOUT, 4096, COL),
+    (
+        "4096_data_format_start_takes_the_data",
+        HLO_DATA_FORMAT_START_TAKES_THE_DATA,
+        4096,
+        COL,
+    ),
 ]
 
 
@@ -572,6 +622,13 @@ class TestCaptureToTable(unittest.TestCase):
         self.assertIn("'TPU7x'", note)
         self.assertIn("'TPU v6 lite'", note)
         self.assertEqual(report["rows"]["8192"]["order"], COL)
+
+    def test_a_width_serving_refuses_gives_a_report_without_a_table(self):
+        report, _ = self.derive(lambda stage, rows: {"width": 128})
+        self.assertIsNone(report["table"])
+        (note,) = report["notes"]
+        self.assertIn("serving refuses the width", note)
+        self.assertIn(pp_wire.wire_width_refusal(128), note)
 
     def test_a_missing_middle_stage_is_named(self):
         with self.assertRaisesRegex(ValueError, "stage 1 not captured"):

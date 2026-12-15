@@ -831,6 +831,13 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 compile_fn = wrap_cp_embedding_forward(
                     compile_fn, self.model_runner.model.get_input_embeddings()
                 )
+        # Before the compile: the wire capture's config digest covers the
+        # buckets (_pp_wire_capture).
+        t_bucketer, b_bucketer = forward_bucketers(
+            server_args, context_len=self.model_runner.model_config.context_len
+        )
+        self.t_bucketer = t_bucketer
+        self.b_bucketer = b_bucketer
         if self.tracer == "direct":
             compiled, warmup_async = self._direct_compile(compile_fn)
         else:
@@ -856,11 +863,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             compiled_logits.__signature__ = inspect.signature(logits_fn)
             self.owner.logits_processor.forward = compiled_logits
-        t_bucketer, b_bucketer = forward_bucketers(
-            server_args, context_len=self.model_runner.model_config.context_len
-        )
-        self.t_bucketer = t_bucketer
-        self.b_bucketer = b_bucketer
         if is_dp_attention_enabled():
             self.extend_bs = b_bucketer.max_val
         else:
@@ -1053,16 +1055,32 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             return None
         directory = pp_wire.capture_dir()
         parallel = get_parallel()
+        return pp_wire.WireCapture(
+            directory,
+            config_digest=self._pp_wire_config_digest,
+            stage=parallel.pp_rank,
+            pp_size=parallel.pp_size,
+            tp_size=parallel.tp_size,
+            layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
+            width=pp_transfer_hidden_size(runner.model_config),
+            model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
+            chip=self._pp_wire_chip,
+        )
+
+    @functools.cached_property
+    def _pp_wire_config_digest(self) -> str:
+        """The capture's config digest, computed alike on every rank of one
+        server with no collective; needs the buckets install() sets."""
+        runner = self.model_runner
+        parallel = get_parallel()
         model_config = runner.model_config
-        width = pp_transfer_hidden_size(model_config)
-        # Computed alike on every rank of one server, with no collective.
-        config_digest = pp_wire.capture_config_digest(
+        return pp_wire.capture_config_digest(
             {
                 "model": model_config.hf_config.to_dict(),
                 "pp_size": parallel.pp_size,
                 "tp_size": parallel.tp_size,
                 "hidden_size": model_config.hidden_size,
-                "width": width,
+                "width": pp_transfer_hidden_size(model_config),
                 "dtype": str(runner.dtype),
                 "kv_cache_dtype": str(getattr(runner, "kv_cache_dtype", None)),
                 "serving": pp_wire.serving_settings(runner.server_args),
@@ -1070,17 +1088,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 "batch_buckets": list(self.b_bucketer.buckets),
             }
         )
-        return pp_wire.WireCapture(
-            directory,
-            config_digest=config_digest,
-            stage=parallel.pp_rank,
-            pp_size=parallel.pp_size,
-            tp_size=parallel.tp_size,
-            layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
-            width=width,
-            model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
-            chip=pp_wire.serving_chip_kind(),
-        )
+
+    @functools.cached_property
+    def _pp_wire_chip(self) -> str:
+        return pp_wire.serving_chip_kind()
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()

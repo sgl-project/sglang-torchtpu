@@ -88,13 +88,9 @@ def _wire_tiles_status(model: Any, hidden: int) -> WireTilesStatus:
             "hand on its activation in the tile-ordered wire (pp_wire_tiles)",
             None,
         )
-    if hidden % pp_wire.WIRE_WIDTH or hidden == pp_wire.WIRE_WIDTH:
-        return WireTilesStatus(
-            False,
-            f"the tile-ordered wire needs a hidden size that is a multiple of "
-            f"{pp_wire.WIRE_WIDTH} above it, got {hidden}",
-            None,
-        )
+    width_refusal = pp_wire.wire_width_refusal(hidden)
+    if width_refusal is not None:
+        return WireTilesStatus(False, width_refusal, None)
     return WireTilesStatus(True, None, None)
 
 

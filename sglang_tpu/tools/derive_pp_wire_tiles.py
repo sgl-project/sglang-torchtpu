@@ -15,17 +15,18 @@ sidecars record another libtpu fingerprint or other flags::
 
 It prints ``compiler=<libtpu fingerprint>;<rows>:<order>,...`` and writes a JSON
 report of every module's reading and every row count left off, and why. The
-sidecars of one server share a config digest (model config without host
-paths, PP and TP sizes, widths, dtypes and the compile-affecting serving
-settings, pp_wire.CAPTURE_SERVING_SETTINGS); every stage must be captured and
-the stages' layer ranges must partition the model. The tool refuses a
-directory that mixes captures.
+sidecars of one server share a config digest (model config and server
+arguments without host- and launch-specific ones, PP and TP sizes, widths,
+dtypes and compile buckets; ``pp_wire.capture_config_digest``); every stage
+must be captured and the stages' layer ranges must partition the model. The
+tool refuses a directory that mixes captures.
 
 The report is diagnostic only, with no table, when the replay would not
 compile as serving does or serving would refuse the table: the model does not
 opt in (``pp_wire_tiles``); TP > 1 (modules compile for one chip, without the
 tensor-parallel partition); serving set TORCH_TPU_INTERNAL_XLA_OPTIONS, which
-the replay does not apply; or the capture's chip kind differs from the
+the replay does not apply; the transfer width is one serving refuses
+(``pp_wire.wire_width_refusal``); or the capture's chip kind differs from the
 ``--topology`` chips. A module that fails to compile leaves its row count off
 with the error.
 
@@ -77,9 +78,9 @@ Method:
 3. Resolve per row count: every boundary (stage k's send, stage k+1's
    receive), in every module at that count, must read the same order. A
    disagreement, an unknown reading, a module that does not compile, a stage
-   without a module at that count, a 16-bit transfer dtype (whose tiles hold 16 rows) or a count
-   that does not tile in the order (``pp_wire.tiles_fit``) leaves the count
-   off: the plain wire.
+   without a module at that count, a 16-bit transfer dtype (whose tiles hold
+   16 rows) or a count that does not tile in the order (``pp_wire.tiles_fit``)
+   leaves the count off: the plain wire.
 4. Emit ``compiler=<pp_wire.libtpu_fingerprint of this libtpu>;`` and the counts
    that have an order, largest first. Counts without an entry travel plain.
 
@@ -505,8 +506,11 @@ def _step(op: Instruction, module: HloModule) -> _Step | None:
     if op.opcode in _ASYNC_HALVES or op.opcode == "custom-call":
         if not _is_data_format(op, module.entry):
             return None
-        # An update half takes its start op first, then the data.
+        # An update half takes its start op first, then the data; one that
+        # takes only its start carries on what the start took.
         data = op.operands[1:] if op.opcode.endswith("-update") else op.operands
+        if op.opcode.endswith("-update") and not data:
+            data = op.operands[:1]
         return _Step(data[0] if len(data) == 1 else None, False, (op,))
     if op.opcode == "fusion":
         path = _fusion_path(op, module)
@@ -558,45 +562,58 @@ def _transpose_permutation(op: Instruction) -> list[int] | None:
     return [int(d) for d in match.group(1).split(",") if d.strip()]
 
 
-def _forward(op: Instruction, axis: _Axis) -> _Axis | None:
-    """The token axis in ``op``'s result, given it in the operand ``op``
-    carries on; None where it is lost."""
-    target = _array(op.shape)
-    if target is None:
-        return axis
-    source = _array(axis.shape)
-    if source is None:
+def _result_shape(op: Instruction) -> str | None:
+    """The array ``op`` produces: its shape, or a copy-start's destination (its
+    tuple's first element); None for another tuple, which carries the value on
+    to its "-done" half."""
+    if not op.shape.startswith("("):
+        return op.shape
+    if op.opcode != "copy-start":
         return None
+    inner = op.shape[1:].lstrip()
+    return inner[: inner.index("}") + 1] if "}" in inner else None
+
+
+def _map_dim(
+    op: Instruction, source: _Array, target: _Array, dim: int, *, forward: bool
+) -> int | None:
+    """The token dimension across ``op`` from its operand ``source`` to its
+    result ``target`` (``forward``), or back; None where it is lost."""
     if op.opcode == "transpose":
         permutation = _transpose_permutation(op)
         if permutation is None or sorted(permutation) != list(range(len(source.dims))):
             return None
-        dim = permutation.index(axis.dim)
-    elif op.opcode == "bitcast":
-        dim = _bitcast_dim(source, target, axis.dim)
-    else:
-        dim = axis.dim if target.dims == source.dims else None
-    return None if dim is None else _Axis(dim, op.shape)
+        return permutation.index(dim) if forward else permutation[dim]
+    if op.opcode == "bitcast":
+        if forward:
+            return _bitcast_dim(source, target, dim)
+        return _bitcast_dim(target, source, dim)
+    return dim if target.dims == source.dims else None
+
+
+def _forward(op: Instruction, axis: _Axis) -> _Axis | None:
+    """The token axis in ``op``'s result, given it in the operand ``op``
+    carries on; None where it is lost."""
+    result = _result_shape(op)
+    if result is None:
+        return axis
+    source, target = _array(axis.shape), _array(result)
+    if source is None or target is None:
+        return None
+    dim = _map_dim(op, source, target, axis.dim, forward=True)
+    return None if dim is None else _Axis(dim, result)
 
 
 def _backward(op: Instruction, axis: _Axis, source_shape: str) -> _Axis | None:
     """The token axis in the operand ``op`` carries on, given it in ``op``'s
     result; None where it is lost."""
-    source = _array(source_shape)
+    source, target = _array(source_shape), _array(axis.shape)
     if source is None:
+        # A tuple operand (an async start or update) carries the value on.
         return axis
-    target = _array(axis.shape)
     if target is None:
         return None
-    if op.opcode == "transpose":
-        permutation = _transpose_permutation(op)
-        if permutation is None or sorted(permutation) != list(range(len(source.dims))):
-            return None
-        dim = permutation[axis.dim]
-    elif op.opcode == "bitcast":
-        dim = _bitcast_dim(target, source, axis.dim)
-    else:
-        dim = axis.dim if target.dims == source.dims else None
+    dim = _map_dim(op, source, target, axis.dim, forward=False)
     return None if dim is None else _Axis(dim, source_shape)
 
 
@@ -1018,6 +1035,9 @@ def diagnostic_reasons(run: Mapping, *, topology: str, device_kind: str) -> list
         reasons.append(TP_REPLAY_UNSUPPORTED)
     if run["xla_options"]:
         reasons.append(XLA_OPTIONS_NOT_REPLAYED)
+    width_refusal = pp_wire.wire_width_refusal(run["width"])
+    if width_refusal is not None:
+        reasons.append(f"diagnostic only: serving refuses the width: {width_refusal}")
     if run["chip"] != device_kind:
         reasons.append(
             f"diagnostic only: the capture ran on {run['chip']!r}, --topology "
