@@ -22,6 +22,7 @@ from jax.sharding import PartitionSpec as P
 from sglang.srt.distributed.utils import get_group_rank_size
 from sglang.srt.layers.linear import RowParallelLinear
 from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
+from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashAttention
 from sglang_tpu.dflash_draft_kv_write import get_contiguous_slot_spans
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -271,6 +272,44 @@ def _rope_tables(
     return cos, sin
 
 
+def _embedding_table(
+    draft_model: DFlash2DraftModel,
+) -> tuple[VocabParallelEmbedding, float | None]:
+    """The target's embedding table under the draft's embed_tokens, and the eps of
+    the weightless input norm Muse Spark applies on top of it (None without one)."""
+    from sglang_tpu.models.muse_spark_omni import _NormalizedEmbedding
+
+    embedding = draft_model.embed_tokens
+    eps = None
+    if isinstance(embedding, _NormalizedEmbedding):
+        embedding, eps = embedding._embedding, embedding.eps
+    if not isinstance(embedding, VocabParallelEmbedding):
+        raise NotImplementedError(
+            "the DFlash draft megakernel embeds through the target's "
+            f"VocabParallelEmbedding, got {type(embedding).__name__}"
+        )
+    return embedding, eps
+
+
+def _local_block_embedding(
+    draft_model: DFlash2DraftModel, input_ids: torch.Tensor
+) -> torch.Tensor:
+    """This rank's share of the block embedding; the megakernel's first collective
+    sums the ranks' shares.
+
+    A token's row is nonzero on the one rank that holds it, and the weightless
+    norm of a zero row is zero, so normalizing each rank's share sums to the
+    normalized embedding the draft forward takes.
+    """
+    from sglang_tpu.models.muse_spark import _rms_normalize
+
+    table, norm_eps = _embedding_table(draft_model)
+    local = table._embed_local_shard(input_ids)
+    if norm_eps is None:
+        return local
+    return _rms_normalize(local, norm_eps).to(local.dtype)
+
+
 def draft_block(
     draft_model: DFlash2DraftModel,
     *,
@@ -297,8 +336,7 @@ def draft_block(
     """
     megakernel = draft_model.dflash_megakernel
     n_req = post_block_lens.shape[0]
-    # This rank's embedding rows; the megakernel reduces them with its first collective.
-    emb = draft_model.embed_tokens._embed_local_shard(input_ids)
+    emb = _local_block_embedding(draft_model, input_ids)
     cos, sin = _rope_tables(draft_model, positions)
     # Padded rows hold length 0 and table start 0, so they read no context.
     kv_lens = post_block_lens.to(torch.int32) - window_plan[:, -1]
@@ -414,6 +452,7 @@ def check_draft_model(
         raise ValueError(
             "the draft megakernel needs the target embedding and lm_head attached"
         )
+    _embedding_table(draft_model)
     # Core reports the keys left of the query, the checkpoint's window minus one;
     # the kernel's window counts the query's own position, as the checkpoint's does.
     window_left = draft_model.get_attention_sliding_window_size()
@@ -455,6 +494,11 @@ def check_draft_model(
         "fc fp8 shape": (
             tuple(_fp8_weight(fc, "fc").shape),
             (fc.input_size_per_partition, cfg.hidden),
+        ),
+        # [pages, tokens per page, packed KV heads, K/V lanes per head, head_dim].
+        "KV page layout": (
+            tuple(kv_pool.kv_buffer[0].shape[1:]),
+            (cfg.page_size, cfg.kv_heads_packed, cfg.kv_packing, cfg.head_dim),
         ),
     }
     for layer_idx, layer in enumerate(draft_model.layers):
