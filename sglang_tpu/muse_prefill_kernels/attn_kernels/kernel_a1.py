@@ -7344,13 +7344,15 @@ def pallas_a1_ulysses_qkv_local(
         _allow_pad
         and k_dim <= 8192
         and vmem_limit_mb == 48
-        and (c_k % 128 == 64 or c_k % 64 == 32)
+        and c_k >= 72
+        and c_k % 8 == 0
+        and c_k % 128 != 0
         and ((tp_deg == 16 and h_kv_local == 1) or (tp_deg == 8 and h_kv_local == 2))
     ):
         _qloc_cpad64 = None
-        if c_k == 64 or (c_k == 192 and tp_deg == 16):
+        if c_k == 192 and tp_deg == 16:
             _qloc_cpad64 = None
-        elif c_k == 96 or (c_k == 192 and tp_deg == 8) or (160 <= c_k <= 2048 and c_k != 192):
+        elif c_k <= 2048:
             _c_next = ((c_k + 127) // 128) * 128
             _qloc_cpad64 = 1280 if (tp_deg == 8 and c_k in (1056, 1088)) else _c_next
         elif 2112 <= c_k <= 2176:
@@ -8258,13 +8260,15 @@ def pallas_ulysses_local_gate(
         and n_dim >= 4096
         and n_dim % 4096 == 0
         and (
-            (c_k >= 192 and c_k % 128 == 64)
-            or (c_k >= 96 and c_k % 64 == 32)
+            c_k == 48
+            or (c_k >= 72 and c_k % 8 == 0 and c_k % 128 != 0)
             or c_k in (1408, 1664, 3456)
         )
     ):
         _gate_cpad_pre = None
-        if (c_k >= 192 and c_k % 128 == 64) or (c_k >= 96 and c_k % 64 == 32):
+        if c_k == 48:
+            _gate_cpad_pre = 64
+        elif c_k >= 72 and c_k % 128 != 0:
             _g_next = ((c_k + 127) // 128) * 128
             if c_k <= 1088:
                 _gate_cpad_pre = 1280 if c_k == 1056 else _g_next
