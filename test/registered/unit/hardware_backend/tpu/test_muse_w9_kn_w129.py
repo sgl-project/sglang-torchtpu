@@ -168,7 +168,7 @@ def test_w129_kn_shared_guards_b32_4k_effmode_hoist2s_scqkv_and_aot():
     kw_16_bf64, im_16_bf64 = _run_kn(16, 64, 544, 544, rm_s=rm_swa16, rm_f=rm_bf16, sh_grp=64, compile_aot=True)
     cf = kw_16_bf64["rpa_cfg_ful"]
     assert (cf.chunk_sz, cf.sh_sub_chunk, cf.num_slots) == (16384, 2048, 3), cf
-    assert kw_16_bf64["hoist_2s_b2"] is False and im_16_bf64 <= 4100.0, im_16_bf64
+    assert kw_16_bf64["hoist_2s_b2"] is True and im_16_bf64 <= 4100.0, im_16_bf64
     kw_16_bf64_64k, _ = _run_kn(16, 64, 128, 128, rm_s=rm_swa16, rm_f=rm_bf16, sh_grp=64)
     assert kw_16_bf64_64k["rpa_cfg_ful"].chunk_sz == 8192
 
@@ -179,12 +179,14 @@ def test_w129_kn_shared_guards_b32_4k_effmode_hoist2s_scqkv_and_aot():
     kw_16_1k_opt, _ = _run_kn(16, 64, 4, 4, rm_s=rm16, rm_f=f"{rm16},w7auto")
     assert kw_16_1k_opt["rpa_cfg_ful"].loop_kind == "w7auto"
 
-    # 3. TP=16 B=64 SH64 P544 hoist_2s_b2=True (0-ULP -174us -242KB) + non-shared 8K/256K guards.
+    # 3. TP=16 B=64 SH64 P544 hoist_2s_b2=True + non-shared 8K/256K (widened in Wave-141) + 1K guard.
     kw_16_sh64, im_16_sh64 = _run_kn(16, 64, 544, 544, rm_s=rm_swa16, rm_f=rm_sh16, sh_grp=64, compile_aot=True)
     assert kw_16_sh64["hoist_2s_b2"] is True and im_16_sh64 <= 4250.0, im_16_sh64
     for pps_g in (18, 514):
         kw_g, _ = _run_kn(16, 64, pps_g, pps_g, rm_s=rm16, rm_f=rm16)
-        assert kw_g["hoist_2s_b2"] is False
+        assert kw_g["hoist_2s_b2"] is True
+    kw_g1k, _ = _run_kn(16, 64, 4, 4, rm_s=rm16, rm_f=rm16)
+    assert kw_g1k["hoist_2s_b2"] is False
 
     # 4. TP=8 B=32 4K ONLY batchfull (5 < pps <= 8, -276us) + 1K / opt-out guards.
     kw_32_4k, _ = _run_kn(8, 32, 8, 8, rm_s=rm8, rm_f=rm8, compile_aot=True)
