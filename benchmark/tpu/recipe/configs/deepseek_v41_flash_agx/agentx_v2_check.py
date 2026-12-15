@@ -36,6 +36,7 @@ TRIALS_JSON = HERE / "agentx_v2_trials.json"
 RECIPES = (
     "deepseek_v41_flash_agx_v2_c4",
     "deepseek_v41_flash_agx_v2_c4_r15n_m",
+    "deepseek_v41_flash_agx_v2_c4_r11x",
     "deepseek_v41_flash_agx_v2_c8",
     "deepseek_v41_flash_agx_v2_c16",
     "deepseek_v41_flash_agx_v2_c16_pdi32",
