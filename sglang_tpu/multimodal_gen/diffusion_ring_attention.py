@@ -9,11 +9,13 @@ from typing import Any, NamedTuple
 import numpy as np
 
 LOG2_E = 1.44269504
-# Fixed-m heads compute p = exp2(s - m) for base-2 logits s with one m for every
-# head. A head is admitted when Cauchy-Schwarz bounds |s| by
-# FIXED_M_RING_SAFE_BOUND, and m = floor(bound) - FIXED_M_RECENTER keeps every
-# exp2 argument in [-102, 88]: l and o stay finite in float32, and p * v stays a
-# normal float (TPU flushes subnormals) down to |v| = 2**-24.
+# Fixed-m heads share one m instead of a running max. A head is admitted when
+# Cauchy-Schwarz bounds its base-2 logits |s| by FIXED_M_RING_SAFE_BOUND. The
+# kernel takes p = exp2(s), so exp2 arguments stay in [-95, 95] and p * v stays a
+# normal float (TPU flushes subnormals) down to |v| = 2**-31. Each KV sub-block's
+# sum and output are scaled by 2**-m, m = floor(bound) - FIXED_M_RECENTER, before
+# they accumulate: l and o hold what exp2(s - m) gave (at most 2**88 per key, finite
+# in float32) without a subtract on every logit.
 FIXED_M_RECENTER = 88.0
 FIXED_M_RING_SAFE_BOUND = 95.0
 
@@ -31,40 +33,54 @@ _DEFAULT_BLOCK_KV = 2048
 _UNTUNED_VMEM_BUDGET = 56 * 2**20
 _V7X_VMEM_CAP_BYTES = int(63.94 * 2**20)
 _HYBRID_RAGGED_SCORE_LIMIT = 8_700_000
+# _ONLINE_FALLBACK_Q_SUB_MAX frees enough IMEM headroom for larger ragged tiles
+# on longer shards (e.g. 11520 / 5760 / 1920 at 11.06M), while keeping shards
+# below 7500 on the original 8.7M cap.
+_HYBRID_RAGGED_SCORE_LIMIT_LARGE = 11_100_000
+_MAX_UNTUNED_BLOCK_KV = 6144
+# Cap the online fallback bodies' query sub-block in hybrid mode so all four
+# compiled bodies fit comfortably under tpu7x's 65,536-bundle instruction memory
+# and fixed-m heads keep their own last-KV-block body.
+_ONLINE_FALLBACK_Q_SUB_MAX = 1024
 
 # Tuned (block_q, block_kv, block_kv_compute, block_q_sub) tiles on TPU v7x keyed by (ring_size, shard_len).
 _TUNED_BLOCKS: dict[tuple[int, int], tuple[int, int, int, int]] = {
-    (8, 4950): (5120, 2560, 2560, 2560),
-    (8, 9450): (9600, 2560, 2560, 3200),
+    (8, 4950): (4992, 4992, 4992, 1664),
+    (8, 9450): (9600, 3200, 3200, 3200),
     (8, 13950): (14080, 3584, 3584, 2816),
-    (8, 18450): (18816, 2688, 2688, 2688),
-    (8, 22950): (23040, 2560, 2560, 2560),
-    (4, 9900): (9984, 2560, 2560, 3328),
+    (8, 18450): (18560, 5120, 2560, 3712),
+    (8, 22950): (23040, 4352, 4352, 1920),
+    (4, 9900): (9984, 4992, 4992, 1664),
     (4, 18900): (19200, 3328, 3328, 3200),
     (4, 27900): (28160, 2816, 2816, 2816),
     (4, 36900): (18560, 8192, 2048, 3712),
     (4, 45900): (23040, 2560, 2560, 2560),
-    (8, 2145): (2304, 2048, 2048, 1152),
+    (8, 2145): (2304, 2176, 2176, 2304),
     (8, 4095): (4096, 4096, 4096, 2048),
-    (8, 6045): (6144, 6144, 2048, 3072),
-    (8, 7995): (8192, 2048, 2048, 4096),
-    (8, 9945): (9984, 2048, 2048, 3328),
+    (8, 6045): (6144, 6144, 6144, 2048),
+    (8, 7995): (8064, 4096, 4096, 2688),
+    (8, 9945): (9984, 5504, 5504, 1664),
     (4, 4290): (4352, 4352, 4352, 2176),
     (4, 8190): (8192, 8192, 4096, 2048),
-    (4, 12090): (12160, 2432, 2432, 2432),
-    (4, 15990): (16000, 2816, 2816, 3200),
+    (4, 12090): (12672, 4096, 2048, 4224),
+    (4, 15990): (16128, 4096, 4096, 2688),
     (4, 19890): (19968, 5632, 5632, 1536),
+    (4, 9750): (9984, 4992, 4992, 1664),
+    (4, 22500): (22528, 2816, 2816, 2816),
+    (4, 33300): (17024, 3712, 3712, 2432),
+    (4, 40500): (20480, 3456, 3456, 2048),
+    (4, 51300): (17280, 4352, 4352, 1920),
 }
 
 # Pure online-softmax tiles when use_fixed_m is False.
 _TUNED_ONLINE_BLOCKS: dict[tuple[int, int], tuple[int, int, int, int]] = {
-    (4, 8190): (8448, 4096, 4096, 2816),
+    (4, 8190): (8448, 8192, 4096, 2816),
     (4, 12090): (12544, 6144, 6144, 1792),
     (4, 15990): (16128, 6144, 2048, 5376),
     (4, 19890): (19968, 3328, 3328, 3328),
     (4, 9900): (9984, 3584, 3584, 3328),
     (4, 18900): (19200, 2816, 2816, 3840),
-    (4, 36900): (37632, 1024, 1024, 5376),
+    (4, 36900): (37632, 5120, 1024, 5376),
     (4, 45900): (23040, 3072, 3072, 2304),
 }
 
@@ -89,10 +105,13 @@ def auto_block_q_sub(
 
 
 _SINGLE_BUFFER_Q_MIN = 4608
+# Whole-shard Q/Out blocks keep double buffering (hides the per-head Q load and
+# output writeback, 1-2% on short shards) while that still fits this budget.
+_DOUBLE_BUFFER_Q_VMEM_BUDGET = 56 * 2**20
 
 
 def is_single_buffered_q(block_q: int, shard_len: int) -> bool:
-    """Return True when Q/Out use pl.Buffered(1) on whole-shard tiles above 4608 rows."""
+    """Return True when Q/Out may use pl.Buffered(1): whole-shard tiles above 4608 rows."""
     return block_q >= shard_len and block_q > _SINGLE_BUFFER_Q_MIN
 
 
@@ -119,6 +138,28 @@ def estimate_vmem_bytes(
         - 5.99 * 2**20 * scale
     )
     return max(0, int(est + 0.999999))
+
+
+def use_single_buffered_q(
+    block_q: int,
+    block_q_sub: int,
+    block_kv: int,
+    block_kv_compute: int,
+    shard_len: int,
+    head_dim: int = 128,
+) -> bool:
+    """Single-buffer whole-shard Q/Out only when double buffering would exceed the budget."""
+    if not is_single_buffered_q(block_q, shard_len):
+        return False
+    double = estimate_vmem_bytes(
+        block_q,
+        block_q_sub,
+        block_kv,
+        block_kv_compute,
+        single_buffered_q=False,
+        head_dim=head_dim,
+    )
+    return double > _DOUBLE_BUFFER_Q_VMEM_BUDGET
 
 
 def _untuned_q_sub(
@@ -163,51 +204,68 @@ def _untuned_q_sub(
     return q_sub
 
 
-_BKV_LADDER = (
-    1024,
-    1280,
-    1536,
-    1792,
-    2048,
-    2304,
-    2560,
-    2816,
-    3072,
-    3328,
-    3584,
-    3840,
-    4096,
-    4608,
-    5120,
-    5632,
-    6144,
-)
+def _untuned_bkv_candidates(r0_full: int) -> list[int]:
+    hi = min(r0_full, _MAX_UNTUNED_BLOCK_KV)
+    return list(range(1024, hi + 1, _LANE)) or [min(r0_full, _DEFAULT_BLOCK_KV)]
 
 
-def _untuned_bkv_candidates(shard_len: int, r0_full: int) -> list[int]:
-    max_bkv = 4096 if shard_len >= 7500 else 6144
-    bkv_ladder = tuple(b for b in _BKV_LADDER if b <= max_bkv)
-    bkv_aligned = {-(-(-(-shard_len // n)) // _LANE) * _LANE for n in range(1, 20)}
-    bkv_cands = sorted(
-        {b for b in bkv_ladder if b <= r0_full}
-        | {b for b in bkv_aligned if 1024 <= b <= min(r0_full, max_bkv)}
-    )
-    return bkv_cands or [min(r0_full, _DEFAULT_BLOCK_KV)]
+def _is_fast_tile_parity(bkvc: int, qs: int, fixed_m: bool) -> bool:
+    """Return True for v7x (q_sub/128, bkv_compute/128) mod-4 buckets that schedule cleanly."""
+    q_tiles = qs // _LANE
+    if not fixed_m:
+        return q_tiles % 4 == 2
+    k_tiles = bkvc // _LANE
+    return q_tiles % 4 == 1 or (q_tiles % 4 == 3 and k_tiles % 4 in (1, 2))
 
 
 def _tile_score(
-    shard_len: int, n_passes: int, bq: int, bkv: int, bkvc: int, qs: int
+    shard_len: int,
+    n_passes: int,
+    bq: int,
+    bkv: int,
+    bkvc: int,
+    qs: int,
+    *,
+    fixed_m: bool = True,
 ) -> float:
     n_kv = -(-shard_len // bkv)
-    kv_pad_ratio = (n_kv * bkv) / shard_len
     q_pad_ratio = (n_passes * bq) / shard_len
-    n_compute = n_kv * (bkv // bkvc)
-    return (
-        q_pad_ratio * kv_pad_ratio
-        + 0.0060 * n_kv
-        + 0.0025 * n_compute
-        + 0.0022 * (bq // qs)
-    )
+    if shard_len < 11_500:
+        kv_pad_ratio = (n_kv * bkv) / shard_len
+        n_compute = n_kv * (bkv // bkvc)
+        score = (
+            q_pad_ratio * kv_pad_ratio
+            + 0.0060 * n_kv
+            + 0.0025 * n_compute
+            + 0.0022 * (bq // qs)
+        )
+    else:
+        # _run_tail skips padded trailing KV rows, so full-block KV padding only
+        # hurts noticeably when a tiny remainder leaves an ICI DMA hop exposed;
+        # scale-invariant inverse-tile terms prevent n_kv from swamping parity on 40k+ shards.
+        kv_pad_ratio = 1.0 + 0.10 * ((n_kv * bkv) / shard_len - 1.0)
+        score = (
+            q_pad_ratio * kv_pad_ratio
+            + 0.05 * (1024.0 / min(bkv, shard_len))
+            + 0.12 * (1024.0 / bkvc)
+            + 0.10 * (1024.0 / qs)
+        )
+        rem = shard_len % bkv
+        if n_kv > 1 and 0 < rem < 1024:
+            score += 0.8 * (bkv - rem) / shard_len
+    # Prefer fast v7x VLIW scheduling buckets (~5% fixed-m, ~16% online on 3.7k-tile sweep).
+    if fixed_m and shard_len >= 9_000:
+        if not _is_fast_tile_parity(bkvc, qs, True):
+            score += 0.055
+        if _online_fallback_q_sub(bq, qs) < 512:
+            score += 0.08
+        if shard_len >= 11_500 and (qs // _LANE) * (bkvc // _LANE) < 234:
+            score += 0.05
+    elif (
+        not fixed_m and shard_len >= 7_500 and not _is_fast_tile_parity(bkvc, qs, False)
+    ):
+        score += 0.14
+    return score
 
 
 def _untuned_tiles_for_q_block(
@@ -215,7 +273,8 @@ def _untuned_tiles_for_q_block(
 ):
     qs_cap = (3840 if target_q >= 7500 else 4096) if fixed_m else 3840
     max_qs = min(qs_cap, max(_LANE, (bq // 2) // _LANE * _LANE))
-    min_qs = min(1536, max(_LANE, (bq // 8) // _LANE * _LANE))
+    # Allow 1408 (11 * 128) so 11-divisible tiles (e.g. 22528) retain an odd q_tiles option.
+    min_qs = min(1408, max(_LANE, (bq // 8) // _LANE * _LANE))
     for qs in range(_LANE, max_qs + 1, _LANE):
         if bq % qs or qs < min_qs:
             continue
@@ -239,6 +298,11 @@ def _best_untuned_tile(
     head_dim: int,
 ) -> tuple[int, int, int, int] | None:
     vmem_budget = int(0.94 * _V7X_VMEM_CAP_BYTES)
+    score_limit = (
+        _HYBRID_RAGGED_SCORE_LIMIT_LARGE
+        if shard_len >= 7500
+        else _HYBRID_RAGGED_SCORE_LIMIT
+    )
     target_q = -(-shard_len // n_passes)
     r0 = -(-target_q // _LANE) * _LANE
     max_pad = 0.035 if target_q >= 4096 else 0.06
@@ -257,9 +321,9 @@ def _best_untuned_tile(
             if vmem > vmem_budget:
                 continue
             ragged = shard_len % bkv != 0
-            if fixed_m and ragged and qs * bkvc > _HYBRID_RAGGED_SCORE_LIMIT:
+            if fixed_m and ragged and qs * bkvc > score_limit:
                 continue
-            score = _tile_score(shard_len, n_passes, bq, bkv, bkvc, qs)
+            score = _tile_score(shard_len, n_passes, bq, bkv, bkvc, qs, fixed_m=fixed_m)
             if score < best_score:
                 best_score = score
                 best_tuple = (bq, bkv, bkvc, qs)
@@ -275,8 +339,8 @@ def select_untuned_blocks(
     """Select (block_q, block_kv, block_kv_compute, block_q_sub) for an untuned shard."""
     fixed_m = use_fixed_m is not False
     r0_full = max(_LANE, -(-shard_len // _LANE) * _LANE)
-    bkv_cands = _untuned_bkv_candidates(shard_len, r0_full)
-    if shard_len <= 34_000:
+    bkv_cands = _untuned_bkv_candidates(r0_full)
+    if shard_len <= 32_000:
         pass_counts = [1, max(2, -(-shard_len // 23040))]
     else:
         pass_counts = [max(2, -(-shard_len // 23040))]
@@ -318,6 +382,7 @@ def max_row_norm_per_head(x, *, seq_axis: int = 2):
 def ring_fixed_m_operands(qn_max, mk_h):
     """Build the (2, heads) scalar-prefetch array for hybrid fixed-m ring attention.
 
+    Row 0 is each head's accumulator scale 2**-m and row 1 its fixed-m gate.
     ``qn_max`` is the per-head max query row norm times the base-2 softmax scale,
     so ``qn_max * mk_h`` bounds the head's base-2 logits.
     """
@@ -325,16 +390,20 @@ def ring_fixed_m_operands(qn_max, mk_h):
 
     bound = qn_max * mk_h
     # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path.
-    m = jnp.full_like(bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)))
-    return jnp.stack([m, (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)])
+    m = jnp.full_like(
+        bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)) - FIXED_M_RECENTER
+    )
+    return jnp.stack(
+        [jnp.exp2(-m), (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)]
+    )
 
 
-def fixed_m_update(qk, v, m, scale_log2):
-    """Compute one KV sub-block's softmax sum and output at a pinned m."""
+def fixed_m_update(qk, v, scale_log2):
+    """Compute one KV sub-block's unshifted softmax sum and output for a fixed-m head."""
     import jax.numpy as jnp
     from jax import lax
 
-    s_curr = jnp.exp2(qk * scale_log2 - m)
+    s_curr = jnp.exp2(qk * scale_log2)
     s_cast = s_curr.astype(jnp.bfloat16)
     l_curr = s_curr.sum(axis=0, keepdims=True).astype(jnp.float32)
     o_curr = lax.dot_general(
@@ -680,32 +749,42 @@ def _kv_dma_prologue(refs: _KernelRefs, cfg: _KernelConfig, step: _GridStep) -> 
                 dma.start()
 
 
-def _m_fixed(refs: _KernelRefs, step: _GridStep):
-    return refs.mk[0, step.h] - FIXED_M_RECENTER
+def _fixed_m_scale(refs: _KernelRefs, step: _GridStep):
+    return refs.mk[0, step.h]
 
 
-def _for_each_q_chunk(refs: _KernelRefs, cfg: _KernelConfig, fn) -> None:
+def _online_fallback_q_sub(block_q: int, cfg_q_sub: int) -> int:
+    """Pick a compact query sub-block for hybrid online-fallback bodies."""
+    q_sub = auto_block_q_sub(
+        block_q, max_q_sub=min(cfg_q_sub, _ONLINE_FALLBACK_Q_SUB_MAX)
+    )
+    if q_sub >= 512:
+        return q_sub
+    # Avoid tiny 128-row tiles on prime-ish block_q (e.g. 23936 = 11 * 17 * 128).
+    for d in range(512, min(cfg_q_sub, 1536) + 1, _LANE):
+        if block_q % d == 0:
+            return d
+    return q_sub
+
+
+def _for_each_q_chunk(
+    refs: _KernelRefs, cfg: _KernelConfig, fn, q_sub: int | None = None
+) -> None:
     from jax import lax
     from jax.experimental import pallas as pl
 
-    n_q = refs.q.shape[0] // cfg.q_sub
+    step_q = cfg.q_sub if q_sub is None else q_sub
+    n_q = refs.q.shape[0] // step_q
     if n_q > 1:
 
         def _qbody(c, carry):
-            fn(pl.multiple_of(c * cfg.q_sub, _LANE))
+            fn(pl.multiple_of(c * step_q, _LANE))
             return carry
 
         lax.fori_loop(0, n_q, _qbody, None)
     else:
-        for qs in range(0, refs.q.shape[0], cfg.q_sub):
+        for qs in range(0, refs.q.shape[0], step_q):
             fn(qs)
-
-
-def _two_body_last(cfg: _KernelConfig) -> bool:
-    # Fixed-m heads get their own last-KV-block body only with a single KV block. Otherwise
-    # they resume in the online body from m pinned at the fixed value: one compiled body less
-    # keeps the program inside tpu7x's ~64K-bundle instruction memory, past which it runs far slower.
-    return cfg.grid_width == 1
 
 
 def _init_accumulators(
@@ -725,14 +804,7 @@ def _init_accumulators(
         )
 
     def _init_fixed_chunk(qs):
-        qsl = pl.ds(qs, q_sub)
-        _zero_out_and_sum(qsl)
-        if not _two_body_last(cfg):
-            refs.m_scratch[:, qsl] = jnp.full(
-                (refs.m_scratch.shape[0], q_sub),
-                _m_fixed(refs, step),
-                refs.m_scratch.dtype,
-            )
+        _zero_out_and_sum(pl.ds(qs, q_sub))
 
     def _init_online_chunk(qs):
         qsl = pl.ds(qs, q_sub)
@@ -768,13 +840,15 @@ def _online_inner(cfg: _KernelConfig, qk, v_chunk, m_prev, l_prev, o_prev):
     return m_prev, l_prev, o_prev
 
 
-def _fixed_inner(cfg: _KernelConfig, qk, v_chunk, m_fix, l_prev, o_prev):
+def _fixed_inner(cfg: _KernelConfig, qk, v_chunk, acc_scale, l_prev, o_prev):
     chunk = cfg.bkv_compute_in
     for c in range(0, qk.shape[0], chunk):
         l_curr, o_curr = fixed_m_update(
-            qk[c : c + chunk], v_chunk[c : c + chunk], m_fix, cfg.scale_log2
+            qk[c : c + chunk], v_chunk[c : c + chunk], cfg.scale_log2
         )
-        l_prev, o_prev = l_prev + l_curr, o_prev + o_curr
+        # Scaling by the power of two 2**-m is exact: l and o match exp2(s - m).
+        l_prev = l_prev + l_curr * acc_scale
+        o_prev = o_prev + o_curr * acc_scale
     return l_prev, o_prev
 
 
@@ -789,8 +863,14 @@ def _accumulate_kv_rows(
     k_blk = refs.k_buf[step.slot, sl, :]
     v_chunk = refs.v_buf[step.slot, sl, :]
 
+    q_sub = (
+        _online_fallback_q_sub(refs.q.shape[0], cfg.q_sub)
+        if cfg.use_fixed_m and not fixed
+        else cfg.q_sub
+    )
+
     def _one_q_chunk(qs):
-        qsl = pl.ds(qs, cfg.q_sub)
+        qsl = pl.ds(qs, q_sub)
         qk = lax.dot_general(
             k_blk, refs.q[qsl, :], NT_DIM_NUMBERS, preferred_element_type=jnp.float32
         )
@@ -799,7 +879,7 @@ def _accumulate_kv_rows(
                 cfg,
                 qk,
                 v_chunk,
-                _m_fixed(refs, step),
+                _fixed_m_scale(refs, step),
                 refs.l_scratch[:, qsl],
                 refs.o_scratch[:, qsl],
             )
@@ -817,7 +897,7 @@ def _accumulate_kv_rows(
             refs.l_scratch[:, qsl] = l_prev
         refs.o_scratch[:, qsl] = o_prev
 
-    _for_each_q_chunk(refs, cfg, _one_q_chunk)
+    _for_each_q_chunk(refs, cfg, _one_q_chunk, q_sub=q_sub)
 
 
 def _run_full(refs: _KernelRefs, cfg: _KernelConfig, step: _GridStep, fixed) -> None:
@@ -890,21 +970,13 @@ def _accumulate_hop(
         def _body_online():
             _run_full(refs, cfg, step, False)
 
-    if _two_body_last(cfg):
+    @pl.when((j == last_j) & is_fixed)
+    def _last_body_fixed():
+        _run_tail(refs, cfg, step, True)
 
-        @pl.when((j == last_j) & is_fixed)
-        def _last_body_fixed():
-            _run_tail(refs, cfg, step, True)
-
-        @pl.when((j == last_j) & jnp.logical_not(is_fixed))
-        def _last_body_online():
-            _run_tail(refs, cfg, step, False)
-
-    else:
-
-        @pl.when(j == last_j)
-        def _last_body():
-            _run_tail(refs, cfg, step, False)
+    @pl.when((j == last_j) & jnp.logical_not(is_fixed))
+    def _last_body_online():
+        _run_tail(refs, cfg, step, False)
 
 
 def _write_output(refs: _KernelRefs, cfg: _KernelConfig, step: _GridStep) -> None:
@@ -1051,7 +1123,9 @@ def ring_attention_forward(
         head_dim_qk=head_dim_qk,
         head_dim_v=head_dim_v,
         kv_dtype=(k.dtype, v.dtype),
-        single_buffered_q=is_single_buffered_q(bq, q_seq_len),
+        single_buffered_q=use_single_buffered_q(
+            bq, q_sub, bkv, block_kv_compute, q_seq_len, head_dim_qk
+        ),
     )
     out_shape = jax.ShapeDtypeStruct(
         (batch, num_q_heads, head_dim_v, q_seq_len), q.dtype

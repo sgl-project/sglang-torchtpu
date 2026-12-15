@@ -3,7 +3,7 @@
 
 from sglang.test.ci.ci_register import register_tpu_ci
 
-register_tpu_ci(est_time=45, suite="stage-a-test-tpu-unit", chips=1)
+register_tpu_ci(est_time=150, suite="stage-a-test-tpu-unit", chips=1)
 
 import functools
 import importlib.util
@@ -121,6 +121,18 @@ class TestRingAttentionBlocks(unittest.TestCase):
         self.assertFalse(diffusion_ring_attention.is_single_buffered_q(4608, 4500))
         self.assertTrue(diffusion_ring_attention.is_single_buffered_q(5120, 5070))
         self.assertFalse(diffusion_ring_attention.is_single_buffered_q(23040, 45900))
+        # Whole-shard Q/Out stay double-buffered while that fits the VMEM budget.
+        self.assertFalse(
+            diffusion_ring_attention.use_single_buffered_q(8192, 2048, 8192, 4096, 8190)
+        )
+        self.assertTrue(
+            diffusion_ring_attention.use_single_buffered_q(6144, 2048, 6144, 6144, 6045)
+        )
+        self.assertFalse(
+            diffusion_ring_attention.use_single_buffered_q(
+                23040, 1920, 3328, 3328, 45900
+            )
+        )
         v64 = diffusion_ring_attention.estimate_vmem_bytes(
             8192, 2048, 2560, head_dim=64
         )
@@ -132,6 +144,78 @@ class TestRingAttentionBlocks(unittest.TestCase):
             5070, 4, head_dim=64, use_fixed_m=True
         )
         self.assertEqual(b64.block_q % (b64.block_q_sub or 128), 0)
+        # Prime-ish block_q/128 avoids collapsing online fallback to 128 rows.
+        self.assertEqual(
+            diffusion_ring_attention._online_fallback_q_sub(19200, 3200), 768
+        )
+        self.assertEqual(
+            diffusion_ring_attention._online_fallback_q_sub(23936, 2176), 1408
+        )
+        self.assertEqual(
+            diffusion_ring_attention._online_fallback_q_sub(18304, 1664), 1408
+        )
+
+    def test_untuned_selector_bkv_range_and_parity(self):
+        # Long shards can exceed the old 4096 block_kv cap while staying in VMEM.
+        self.assertGreater(
+            diffusion_ring_attention.select_untuned_blocks(11310, use_fixed_m=True)[1],
+            4096,
+        )
+        self.assertGreater(
+            diffusion_ring_attention.select_untuned_blocks(12870, use_fixed_m=True)[1],
+            4096,
+        )
+        # Lagging fixed-m and pure-online shards land in fast v7x parity buckets.
+        for shard_len in (
+            14430,
+            17550,
+            22230,
+            22500,
+            33300,
+            40500,
+            44100,
+            47700,
+            51300,
+        ):
+            bq, _, bkvc, qs = diffusion_ring_attention.select_untuned_blocks(
+                shard_len, use_fixed_m=True
+            )
+            self.assertTrue(
+                diffusion_ring_attention._is_fast_tile_parity(bkvc, qs, True), shard_len
+            )
+            self.assertGreaterEqual(
+                diffusion_ring_attention._online_fallback_q_sub(bq, qs), 512, shard_len
+            )
+        for shard_len in (15990, 18900, 36900, 45900):
+            _, _, bkvc, qs = diffusion_ring_attention.select_untuned_blocks(
+                shard_len, use_fixed_m=False
+            )
+            self.assertTrue(
+                diffusion_ring_attention._is_fast_tile_parity(bkvc, qs, False),
+                shard_len,
+            )
+        # Prime-ish block_q whose online fallback collapses to 128 is avoided.
+        bq, _, _, qs = diffusion_ring_attention.select_untuned_blocks(
+            27900, use_fixed_m=True
+        )
+        self.assertGreaterEqual(
+            diffusion_ring_attention._online_fallback_q_sub(bq, qs), 512
+        )
+        # Common ring=2 shards also fit VMEM cleanly.
+        for shard_len in (3900, 10140, 16380, 37800):
+            bq, bkv, bkvc, qs = diffusion_ring_attention.select_untuned_blocks(
+                shard_len, use_fixed_m=True
+            )
+            est = diffusion_ring_attention.estimate_vmem_bytes(
+                bq,
+                qs,
+                bkv,
+                bkvc,
+                single_buffered_q=diffusion_ring_attention.is_single_buffered_q(
+                    bq, shard_len
+                ),
+            )
+            self.assertLessEqual(est, diffusion_ring_attention.VMEM_LIMIT_BYTES)
 
 
 @unittest.skipUnless(_has_jax(), "jax not installed")
@@ -143,12 +227,14 @@ class TestRingFixedMOperands(unittest.TestCase):
         kn = jnp.array([10.0, 10.0, 10.0], dtype=jnp.float32)
         mk = np.asarray(diffusion_ring_attention.ring_fixed_m_operands(qn, kn))
         self.assertEqual(mk.shape, (2, 3))
-        np.testing.assert_allclose(mk[0], [95.0, 95.0, 95.0])
+        # Row 0 is the accumulator scale 2**-m with m = floor(95) - 88.
+        np.testing.assert_array_equal(mk[0], [2.0**-7] * 3)
         np.testing.assert_allclose(mk[1], [1.0, 0.0, 1.0])
 
     def test_fixed_m_window_keeps_pv_normal(self):
-        """A head at the fixed-m bound keeps exp2 arguments in [-102, 89): below -102,
-        p * v with |v| down to 2**-24 would be subnormal, which TPU flushes to zero."""
+        """A head at the fixed-m bound keeps exp2 arguments within [-102, 102]: below
+        -102, p * v with |v| down to 2**-24 would be subnormal, which TPU flushes to
+        zero. The 2**-m scale keeps l and o below 2**89 per key."""
         import jax.numpy as jnp
 
         bound = diffusion_ring_attention.FIXED_M_RING_SAFE_BOUND
@@ -158,8 +244,9 @@ class TestRingFixedMOperands(unittest.TestCase):
             )
         )
         self.assertEqual(mk[1, 0], 1.0)
-        m = mk[0, 0] - diffusion_ring_attention.FIXED_M_RECENTER
-        self.assertGreaterEqual(-bound - m, -102.0)
+        m = -float(np.log2(mk[0, 0]))
+        self.assertEqual(m, 7.0)
+        self.assertGreaterEqual(-bound, -102.0)
         self.assertLess(bound - m, 89.0)
 
 
@@ -219,8 +306,8 @@ class TestRingAttentionInterpret(unittest.TestCase):
         scale = head_dim**-0.5
         # ring_size=4 separates upstream from downstream. 310 rows with bq=256,
         # q_sub=128, bkv=128: 3 KV blocks with a ragged tail, 2 Q passes of 2 query
-        # chunks, and the last KV block in the online body for fixed-m heads. Two KV
-        # heads, so each query head reloads its own K/V.
+        # chunks, and dedicated fixed-m and online tail bodies. Two KV heads, so
+        # each query head reloads its own K/V.
         pinned = {
             "block_q": 256,
             "block_kv": 128,
@@ -283,6 +370,162 @@ class TestRingAttentionInterpret(unittest.TestCase):
             _assert_per_head_close(self, out, ref, 4e-3, f"fixed_m={use_fixed_m}")
         # Head 0 takes the fixed-m body only when fixed-m is on.
         self.assertFalse(np.array_equal(outs[True][:, :, 0], outs[False][:, :, 0]))
+
+    def test_multiaxis_interpret_matches_fp32_reference(self):
+        """Multi-axis meshes carry batch and inner coordinates into _neighbor DMA targets."""
+        import jax
+
+        cpu_devices = jax.devices("cpu")
+        if len(cpu_devices) < 8:
+            # Another test initialized JAX's CPU backend before XLA_FLAGS took effect.
+            _rerun_with_8_cpu_devices(self)
+            return
+
+        from unittest.mock import patch
+
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+        rng = np.random.default_rng(1)
+        batch, shard_len, head_dim = 2, 310, 128
+        scale = head_dim**-0.5
+        pinned = {
+            "block_q": 256,
+            "block_kv": 128,
+            "block_kv_compute": 128,
+            "block_q_sub": 128,
+        }
+        axis_names = ("batch", "ring", "inner")
+        spec = PartitionSpec(*axis_names)
+
+        for mesh_shape in ((2, 2, 2), (1, 2, 2), (2, 4, 1)):
+            outer, ring_size, inner = mesh_shape
+            seq_len = ring_size * shard_len
+            n_dev = outer * ring_size * inner
+            mesh = Mesh(np.asarray(cpu_devices[:n_dev]).reshape(mesh_shape), axis_names)
+            sharding = NamedSharding(mesh, spec)
+
+            q_np = rng.standard_normal(
+                (outer, inner, batch, seq_len, 4, head_dim), dtype=np.float32
+            )
+            k_np = rng.standard_normal(
+                (outer, inner, batch, seq_len, 2, head_dim), dtype=np.float32
+            )
+            v_np = rng.standard_normal(
+                (outer, inner, batch, seq_len, 2, head_dim), dtype=np.float32
+            )
+            # Head 3 shares KV head 1 and exceeds FIXED_M_RING_SAFE_BOUND, exercising
+            # both fixed-m and online fallback paths under 4:2 GQA.
+            q_np[..., 3, :] = 9.0 * k_np[..., 1, :]
+            q_bf16 = jnp.asarray(q_np, jnp.bfloat16)
+            k_bf16 = jnp.asarray(k_np, jnp.bfloat16)
+            v_bf16 = jnp.asarray(v_np, jnp.bfloat16)
+
+            def _put(x, outer=outer, ring_size=ring_size, inner=inner, sh=sharding):
+                heads = x.shape[4]
+                sharded = x.reshape(
+                    outer, inner, batch, ring_size, shard_len, heads, head_dim
+                )
+                # [outer, inner, batch, ring, shard, H, D] -> [outer, ring, inner, batch, shard, H, D]
+                return jax.device_put(jnp.transpose(sharded, (0, 3, 1, 2, 4, 5, 6)), sh)
+
+            for use_fixed_m in (True, False):
+                with self.subTest(mesh=mesh_shape, use_fixed_m=use_fixed_m):
+                    pltpu.reset_tpu_interpret_mode_state()
+                    fn = jax.jit(
+                        jax.shard_map(
+                            functools.partial(
+                                diffusion_ring_attention.ring_attention_sharded,
+                                ring_axis="ring",
+                                axis_names=axis_names,
+                                scale=scale,
+                                use_fixed_m=use_fixed_m,
+                                pinned=pinned,
+                                interpret=pltpu.InterpretParams(detect_races=False),
+                            ),
+                            mesh=mesh,
+                            in_specs=(spec, spec, spec),
+                            out_specs=spec,
+                            check_vma=False,
+                        )
+                    )
+                    out = np.asarray(
+                        fn(_put(q_bf16), _put(k_bf16), _put(v_bf16)), np.float32
+                    )
+                    out = np.transpose(out, (0, 2, 3, 1, 4, 5, 6)).reshape(
+                        outer, inner, batch, seq_len, 4, head_dim
+                    )
+                    for o_idx, i_idx in itertools.product(range(outer), range(inner)):
+                        ref = _fp32_attention_reference(
+                            q_bf16[o_idx, i_idx],
+                            k_bf16[o_idx, i_idx],
+                            v_bf16[o_idx, i_idx],
+                            scale,
+                        )
+                        _assert_per_head_close(
+                            self,
+                            out[o_idx, i_idx],
+                            ref,
+                            4e-3,
+                            f"mesh={mesh_shape} group=({o_idx},{i_idx}) fixed_m={use_fixed_m}",
+                        )
+
+        # Also exercise the split online-fallback q_sub path (q_sub_online=128 < q_sub=256).
+        mesh2 = Mesh(np.asarray(cpu_devices[:2]).reshape(1, 2, 1), axis_names)
+        sh2 = NamedSharding(mesh2, spec)
+        k2 = jnp.asarray(
+            rng.standard_normal((1, 620, 2, head_dim), np.float32), jnp.bfloat16
+        )
+        v2 = jnp.asarray(
+            rng.standard_normal((1, 620, 2, head_dim), np.float32), jnp.bfloat16
+        )
+        q2_np = rng.standard_normal((1, 620, 2, head_dim), np.float32)
+        q2_np[:, :, 1, :] = 9.0 * np.asarray(k2[:, :, 1, :], np.float32)
+        q2 = jnp.asarray(q2_np, jnp.bfloat16)
+        pinned_split = {
+            "block_q": 512,
+            "block_kv": 128,
+            "block_kv_compute": 128,
+            "block_q_sub": 256,
+        }
+        with patch.object(diffusion_ring_attention, "_ONLINE_FALLBACK_Q_SUB_MAX", 128):
+            pltpu.reset_tpu_interpret_mode_state()
+            fn_split = jax.jit(
+                jax.shard_map(
+                    functools.partial(
+                        diffusion_ring_attention.ring_attention_sharded,
+                        ring_axis="ring",
+                        axis_names=axis_names,
+                        scale=scale,
+                        use_fixed_m=True,
+                        pinned=pinned_split,
+                        interpret=pltpu.InterpretParams(detect_races=False),
+                    ),
+                    mesh=mesh2,
+                    in_specs=(spec, spec, spec),
+                    out_specs=spec,
+                    check_vma=False,
+                )
+            )
+            out2 = np.asarray(
+                fn_split(
+                    *(
+                        jax.device_put(
+                            t.reshape(2, 310, 2, head_dim)[None, :, None, None], sh2
+                        )
+                        for t in (q2, k2, v2)
+                    )
+                ),
+                np.float32,
+            ).reshape(1, 620, 2, head_dim)
+        _assert_per_head_close(
+            self,
+            out2,
+            _fp32_attention_reference(q2, k2, v2, scale),
+            4e-3,
+            "split_q_sub",
+        )
 
 
 @unittest.skipUnless(_has_jax(), "jax not installed")
