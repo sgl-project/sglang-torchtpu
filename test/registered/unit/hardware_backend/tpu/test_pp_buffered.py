@@ -1204,6 +1204,32 @@ class TestWireTilesCompilerTag(unittest.TestCase):
                 self.assertIsNone(pp_wire.wire_tiles_order(8192, WIDE))
         self.assertIn(words, reason)
 
+    def test_the_chip_read_leaves_the_kernels_device_kind_cache_alone(self):
+        # At platform start-up the device may not answer yet; the "TPU"
+        # fallback turns the wire off but must not stick for Pallas kernels.
+        from sglang_tpu import pallas_export
+
+        self.chip.stop()
+
+        def no_properties():
+            raise RuntimeError("device not ready")
+
+        pallas_export.get_torch_tpu_device_kind.cache_clear()
+        self.addCleanup(pallas_export.get_torch_tpu_device_kind.cache_clear)
+        with (
+            patch.dict("sys.modules", {"torch_tpu": SimpleNamespace()}),
+            patch.object(
+                torch,
+                "tpu",
+                SimpleNamespace(get_device_properties=no_properties),
+                create=True,
+            ),
+        ):
+            self.assertIsNone(pp_wire.process_chip())
+        self.assertEqual(
+            pallas_export.get_torch_tpu_device_kind.cache_info().currsize, 0
+        )
+
     @parameterized.expand(
         [
             ("no_chip", "TPU", "0.2.1", "no TPU chip kind"),
@@ -1574,6 +1600,7 @@ class TestWireTilesWiring(unittest.TestCase):
             pp_wire.compiler_flag_snapshot,
             pp_wire.process_chip,
             pp_wire.process_torch_tpu,
+            pp_wire._used_stage_dir,
         ):
             cache.cache_clear()
             self.addCleanup(cache.cache_clear)
@@ -1755,6 +1782,22 @@ class TestWireTilesWiring(unittest.TestCase):
         for path in written + self._written(tmp.name, ".mlir"):
             self.assertEqual(os.stat(path).st_mode & 0o777, 0o644)
         self.assertEqual(self._written(tmp.name, ".tmp"), [])
+
+    def test_a_launch_into_a_used_directory_captures_nothing(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self._capture(tmp.name)(self._trace())
+        # Within one process a later capture of the stage still writes.
+        self._capture(tmp.name)(self._trace(rows=24))
+        self.assertEqual(len(self._written(tmp.name, ".json")), 2)
+        # The next launch (another process) finds the stage directory used.
+        pp_wire._used_stage_dir.cache_clear()
+        with self.assertLogs("sglang_tpu.pp_wire", level="ERROR") as logs:
+            capture = self._capture(tmp.name)
+        capture(self._trace(rows=32))
+        self.assertEqual(len(self._written(tmp.name, ".json")), 2)
+        self.assertEqual(len(self._written(tmp.name, ".mlir")), 2)
+        self.assertIn("fresh directory", logs.output[0])
 
     def test_capture_off_reads_no_runner_state(self):
         policy = DecoderTpuCompilePolicy(

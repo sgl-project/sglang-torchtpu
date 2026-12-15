@@ -26,9 +26,9 @@ bytes, the chip kind, the torch_tpu release and LIBTPU_INIT_ARGS, XLA_FLAGS
 and TORCH_TPU_INTERNAL_XLA_OPTIONS. A process whose libtpu, chip, release or
 flags give another tag, or that cannot read its libtpu or resolve its chip or
 release, turns the wire off: another compiler, chip or torch_tpu, or the same
-ones with other flags, may pick other layouts. The scheduler's all-gather then checks that every rank
-turned it off (build_pp_buffered_handoff). A table without the field is taken
-as written.
+ones with other flags, may pick other layouts. The scheduler's all-gather then
+checks that every rank turned it off (build_pp_buffered_handoff). A table
+without the field is taken as written.
 
 A model opts in with ``pp_wire_tiles = True``. At a row count that has an order,
 it hands on its activation already summed with the residual and encoded with
@@ -44,6 +44,7 @@ import hashlib
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 import re
 import tempfile
@@ -58,6 +59,8 @@ from sglang.srt.arg_groups.arg_utils import is_record, record_fields
 from sglang.srt.arg_groups.overrides import resolution_result
 from sglang.srt.runtime_context import get_parallel
 from sglang_tpu.envs import envs as tpu_envs
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang_tpu.compilation.direct_compile import LoweredTrace
@@ -530,6 +533,27 @@ def _activation_index(
     return found[0] if found else None
 
 
+@functools.cache
+def _used_stage_dir(stage_dir: Path) -> bool:
+    """Whether ``stage_dir`` already held captured modules when this process
+    first looked, before any write of its own (so later captures in this
+    process still write). Then this process captures nothing for its stage,
+    with an ERROR. A peer rank of the same stage that wrote first is refused
+    too, but it writes the same files (one module and interface, one name)."""
+    found = sorted(stage_dir.glob("rows*.json")) + sorted(stage_dir.glob("rows*.mlir"))
+    if found:
+        logger.error(
+            "SGLANG_TPU_PP_WIRE_TILES_CAPTURE: %s already holds %d captured "
+            "files (%s, ...), so this stage's capture is off: "
+            "derive_pp_wire_tiles would read an earlier launch's modules as "
+            "this one's. Capture each launch into a fresh directory.",
+            stage_dir,
+            len(found),
+            found[0].name,
+        )
+    return bool(found)
+
+
 def _write_atomic(path: Path, text: str) -> None:
     # Ranks of one stage, on one host or several sharing the directory, may
     # write the same file at once: each writes its own unique temporary file.
@@ -772,10 +796,13 @@ def capture_active(*, is_draft: bool = False) -> bool:
 
 def serving_chip_kind() -> str:
     """This host's TPU device kind as jax spells it, which
-    derive_pp_wire_tiles compares with its ``--topology`` chips."""
-    from sglang_tpu.pallas_export import get_pallas_tpu_device_kind
+    derive_pp_wire_tiles compares with its ``--topology`` chips. Read
+    without filling the device-kind cache Pallas kernels use: the compiler
+    tag resolves during platform start-up, and a fallback there must not
+    stick for every kernel."""
+    from sglang_tpu.pallas_export import read_pallas_tpu_device_kind
 
-    return get_pallas_tpu_device_kind()
+    return read_pallas_tpu_device_kind()
 
 
 class WireCapture:
@@ -786,7 +813,10 @@ class WireCapture:
     with other argument layouts, so the digest covers the module text and its
     compile interface; ranks of one stage that trace the same module with the
     same interface write the same file. Forwards without the activation are
-    skipped.
+    skipped. Each launch needs a fresh directory: a stage whose directory
+    already holds a capture when this process first looks writes nothing
+    (``_used_stage_dir``), so an earlier launch's modules cannot fill in for
+    stages a later one did not reach.
 
     The sidecar carries what derive_pp_wire_tiles needs to compile the module
     as serving does (argument layouts, donated arguments, the libtpu
@@ -810,6 +840,7 @@ class WireCapture:
     ) -> None:
         self.stage_dir = Path(directory) / f"stage{stage}"
         self.width = width
+        self.refused = _used_stage_dir(self.stage_dir)
         self.sidecar = {
             "config_digest": config_digest,
             "stage": stage,
@@ -833,6 +864,8 @@ class WireCapture:
         }
 
     def __call__(self, trace: "LoweredTrace") -> None:
+        if self.refused:
+            return
         hidden_input = _activation_index(
             trace.input_index, trace.graph_inputs, width=self.width
         )

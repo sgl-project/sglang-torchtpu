@@ -298,9 +298,8 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[409
   %sparse-core-data-format-call.82.call-start = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-start(%Arg_139.1), async_execution_thread="sparsecore", to_apply=%called_computation.82, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
   %sparse-core-data-format-call.82.call-update = ((f32[4096,8192]{1,0:T(8,128)}), f32[4096,8192]{0,1:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.82.call-start)
   %sparse-core-data-format-call.82.call-done = f32[4096,8192]{0,1:T(8,128)} call-done(%sparse-core-data-format-call.82.call-update)
-  %fusion.83 = f32[4096,8192]{1,0:T(8,128)} fusion(%sparse-core-data-format-call.81.call-done, %sparse-core-data-format-call.82.call-done), kind=kLoop, calls=%fused_compute
-  %copy.84 = f32[4096,8192]{0,1:T(8,128)} copy(%fusion.83)
-  %sparse-core-data-format-call.85.call-start = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-start(%copy.84), async_execution_thread="sparsecore", to_apply=%called_computation.85, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %fusion.83 = f32[4096,8192]{0,1:T(8,128)} fusion(%sparse-core-data-format-call.81.call-done, %sparse-core-data-format-call.82.call-done), kind=kLoop, calls=%fused_compute
+  %sparse-core-data-format-call.85.call-start = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-start(%fusion.83), async_execution_thread="sparsecore", to_apply=%called_computation.85, backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
   %sparse-core-data-format-call.85.call-update = ((f32[4096,8192]{0,1:T(8,128)}), f32[4096,8192]{1,0:T(8,128)}, u32[]) call-update(%sparse-core-data-format-call.85.call-start)
   %sparse-core-data-format-call.85.call-done = f32[4096,8192]{1,0:T(8,128)} call-done(%sparse-core-data-format-call.85.call-update)
   ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}, f32[4096,8192]{1,0:T(8,128)}) tuple(%sparse-core-data-format-call.85.call-done, %broadcast.3)
@@ -381,6 +380,34 @@ ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
   %fusion.122 = f32[8192,4096]{1,0:T(8,128)} fusion(%fusion.121), kind=kLoop, calls=%fused_compute
   %fusion.123 = f32[4096,8192]{1,0:T(8,128)} fusion(%fusion.122), kind=kLoop, calls=%fused_view_out
   ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.123)
+}
+"""
+
+# 4096 rows: the producer emits token-minor (4, 128) tiles, a copy retiles
+# them to (8, 128), and a final copy relays the value out row-major.
+HLO_RETILED_BEFORE_TOKEN_MINOR = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %fusion.151 = f32[4096,8192]{0,1:T(4,128)} fusion(%Arg_138.1), kind=kLoop, calls=%fused_compute
+  %copy.152 = f32[4096,8192]{0,1:T(8,128)} copy(%fusion.151)
+  %copy.153 = f32[4096,8192]{1,0:T(8,128)} copy(%copy.152)
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%copy.153)
+}
+"""
+
+# 4096 rows: one data-format call takes both received tensors, so neither
+# has one op it carries on through.
+HLO_DATA_FORMAT_TWO_OPERANDS = """\
+HloModule jit_forward
+
+ENTRY %main.7 (Arg_138.1: f32[4096,8192], Arg_139.1: f32[4096,8192]) -> (f32[4096,8192]) {
+  %Arg_138.1 = f32[4096,8192]{1,0:T(8,128)} parameter(138)
+  %Arg_139.1 = f32[4096,8192]{1,0:T(8,128)} parameter(139)
+  %sparse-core-data-format-call.161 = f32[4096,8192]{0,1:T(8,128)} custom-call(%Arg_138.1, %Arg_139.1), custom_call_target="tpu_custom_call", backend_config={"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}
+  %fusion.162 = f32[4096,8192]{1,0:T(8,128)} fusion(%sparse-core-data-format-call.161), kind=kLoop, calls=%fused_compute
+  ROOT %tuple.9 = (f32[4096,8192]{1,0:T(8,128)}) tuple(%fusion.162)
 }
 """
 
@@ -578,6 +605,65 @@ class TestBoundaryReaders(unittest.TestCase):
         send = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
         self.assertIsNone(receive.order, receive.evidence)
         self.assertIsNone(send.order, send.evidence)
+
+    def test_send_walks_past_the_token_minor_value_to_the_producer(self):
+        module = _entry(HLO_RETILED_BEFORE_TOKEN_MINOR)
+        reading = derive.read_send(module, output_index=0, rows=4096, width=WIDTH)
+        self.assertIsNone(reading.order, reading.evidence)
+        self.assertIn("changes the tiling", reading.evidence)
+        # Produced in the wire's tiles, the same chain reads col.
+        produced = HLO_RETILED_BEFORE_TOKEN_MINOR.replace(
+            "{0,1:T(4,128)}", "{0,1:T(8,128)}"
+        )
+        reading = derive.read_send(
+            _entry(produced), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertEqual(reading.order, COL, reading.evidence)
+        self.assertIn(
+            "fusion.151 (fusion): token-minor from copy.153", reading.evidence
+        )
+        # A second relayout before the token-minor value reads unknown.
+        relaid = produced.replace(
+            "%fusion.151 = f32[4096,8192]{0,1:T(8,128)}",
+            "%fusion.151 = f32[4096,8192]{1,0:T(8,128)}",
+        )
+        reading = derive.read_send(
+            _entry(relaid), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+        # The same through data-format calls, which reorder without a copy:
+        # the retile behind a formatted-out value ...
+        formatted = HLO_RETILED_BEFORE_TOKEN_MINOR.replace(
+            "%copy.153 = f32[4096,8192]{1,0:T(8,128)} copy(%copy.152)",
+            "%sparse-core-data-format-call.153 = f32[4096,8192]{1,0:T(8,128)} "
+            'custom-call(%copy.152), custom_call_target="tpu_custom_call", '
+            'backend_config={"sparse_core_config":{"offload":'
+            '"OFFLOAD_DATA_FORMATTING"}}',
+        ).replace("tuple(%copy.153)", "tuple(%sparse-core-data-format-call.153)")
+        reading = derive.read_send(
+            _entry(formatted), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+        # ... and a row-major producer formatted to token-minor first.
+        formatted_in = relaid.replace(
+            "%copy.152 = f32[4096,8192]{0,1:T(8,128)} copy(%fusion.151)",
+            "%copy.152 = f32[4096,8192]{0,1:T(8,128)} custom-call(%fusion.151), "
+            'custom_call_target="tpu_custom_call", backend_config={'
+            '"sparse_core_config":{"offload":"OFFLOAD_DATA_FORMATTING"}}',
+        )
+        reading = derive.read_send(
+            _entry(formatted_in), output_index=0, rows=4096, width=WIDTH
+        )
+        self.assertIsNone(reading.order, reading.evidence)
+
+    def test_an_op_with_no_one_carried_operand_votes_unknown(self):
+        module = _entry(HLO_DATA_FORMAT_TWO_OPERANDS)
+        for index in (138, 139):
+            reading = derive.read_receive(
+                module, input_index=index, rows=4096, width=WIDTH
+            )
+            self.assertIsNone(reading.order, reading.evidence)
+            self.assertIn("sparse-core-data-format-call.161: None", reading.evidence)
 
     def test_a_fused_retile_viewed_back_reads_unknown(self):
         # Inside the fusions a copy retiles and a bitcast views the result in
@@ -1081,6 +1167,15 @@ class TestCaptureToTable(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "export serving's compiler flags"):
             self.derive(on_topology=jax_init)
 
+    def test_the_flag_jax_appends_on_a_chip_host_gets_its_own_advice(self):
+        def jax_init():
+            os.environ["LIBTPU_INIT_ARGS"] += (
+                " --xla_tpu_use_enhanced_launch_barrier=true"
+            )
+
+        with self.assertRaisesRegex(ValueError, "host without TPU chips"):
+            self.derive(on_topology=jax_init)
+
     def test_a_torch_tpu_chip_spelling_matches_its_topology(self):
         report, _ = self.derive(
             lambda stage, rows: {"chip": "TPU v5e"}, device_kind="TPU v5 lite"
@@ -1094,11 +1189,11 @@ class TestCaptureToTable(unittest.TestCase):
         [
             ("v5e", "TPU v5e", "TPU v5 lite", True),
             ("v5p", "TPU v5p", "TPU v5", True),
-            ("v6e_raw", "TPU v6e", "TPU v6 lite", True),
             ("v6e", "TPU v6 lite", "TPU v6 lite", True),
-            ("7x_raw", "TPU v7", "TPU7x", True),
             ("7x", "TPU7x", "TPU7x", True),
             ("v5e_on_v5p", "TPU v5e", "TPU v5", False),
+            # A spelling the table does not know passes through, failing closed.
+            ("unknown_spelling", "TPU v8", "TPU7x", False),
             ("unknown", None, "TPU7x", False),
         ]
     )

@@ -44,6 +44,13 @@ def get_pallas_tpu_device_kind() -> str:
     return _PALLAS_DEVICE_KIND_BY_TORCHTPU.get(device_kind, device_kind)
 
 
+def read_pallas_tpu_device_kind() -> str:
+    """get_pallas_tpu_device_kind without filling its cache, for a caller that
+    may run before the device answers: its "TPU" fallback must not stick."""
+    device_kind = get_torch_tpu_device_kind.__wrapped__()
+    return _PALLAS_DEVICE_KIND_BY_TORCHTPU.get(device_kind, device_kind)
+
+
 def get_tpu_info_or_none():
     """Target metadata on TPU or during CPU export; None on an untargeted CPU.
 

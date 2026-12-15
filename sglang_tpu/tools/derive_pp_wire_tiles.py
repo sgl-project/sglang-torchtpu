@@ -6,10 +6,13 @@ same TPU_LIBRARY_PATH) and export serving's LIBTPU_INIT_ARGS and XLA_FLAGS:
 those decide the layouts it reads, and the tool refuses a capture whose
 sidecars record another libtpu fingerprint or other flags::
 
-    # 1. Start the server with the table off and the capture on; stop it once
-    #    warmup is done. Each stage writes <dir>/stage<k>/rows<r>-*.mlir/.json.
+    # 1. Start the server with the table off and the capture on, into a fresh
+    #    directory; stop it once warmup is done. Each stage writes
+    #    <dir>/stage<k>/rows<r>-*.mlir/.json (a stage whose directory already
+    #    holds a capture writes nothing).
     SGLANG_TPU_PP_WIRE_TILES_CAPTURE=<dir> python -m sglang.launch_server ...
-    # 2. Derive the table.
+    # 2. Derive the table, on a host without TPU chips (there, importing JAX
+    #    appends a LIBTPU_INIT_ARGS flag serving did not run with).
     python -m sglang_tpu.tools.derive_pp_wire_tiles <dir> --topology tpu7x:2x2x1 \\
         [--out report.json]
 
@@ -61,8 +64,9 @@ Method:
    parameters are checked to carry it. torch_tpu's own compile options
    (SERVING_COMPILER_OPTIONS: excess precision off unless XLA_FLAGS sets it,
    VMEM scavenging SAFE_IFF_KERNEL_REQUIRED) are passed too, and the report
-   lists those replayed and those not. A row count whose stream arguments (received hidden state and residual)
-   serving binds in a non-default layout is left off. Modules with the same
+   lists those replayed and those not. A row count whose stream arguments
+   (received hidden state and residual) serving binds in a non-default layout
+   is left off. Modules with the same
    text and interface (the middle stages) compile once.
 2. Read the optimized HLO at the stage boundary, for the [rows, width]
    float32 activation the sidecar points at, along the chain of ops that
@@ -115,8 +119,9 @@ Method:
 4. Emit ``compiler=<pp_wire.compiler_tag>;``, the tag serving computes for
    this libtpu with the capture's chip kind, torch_tpu release,
    LIBTPU_INIT_ARGS, XLA_FLAGS and TORCH_TPU_INTERNAL_XLA_OPTIONS (so a
-   redeploy with another chip, release or flags turns the wire off), and the counts that have an order, largest first. Counts without
-   an entry travel plain. With ``--accept-torch-tpu`` naming the capture's
+   redeploy with another chip, release or flags turns the wire off), and the
+   counts that have an order, largest first. Counts without an entry travel
+   plain. With ``--accept-torch-tpu`` naming the capture's
    torch_tpu release, the table is emitted despite a release mismatch; the
    report and a ``#`` line above the table record the override.
 
@@ -835,6 +840,8 @@ def read_send(
     if _activation(axis, rows, width) != "row":
         return Reading(None, f"the output leaves as {output.shape}")
     chain: list[str] = []
+    # The value the chain first reaches the token-minor activation at.
+    token_minor: str | None = None
     for _ in range(len(entry) + 1):
         op = entry.get(name)
         if op is None:
@@ -842,13 +849,17 @@ def read_send(
         chain.append(f"{name} ({op.opcode})")
         evidence = " <- ".join(chain)
         kind = _activation(axis, rows, width)
-        if kind == "token":
-            return Reading(pp_wire.COL, f"{evidence}: token-minor")
+        if kind == "token" and token_minor is None:
+            token_minor = name
         step = _step(op, module)
         if step is None:
             # The op that computes the activation; its operands are other
             # values. A tuple here is read through the get-tuple-element.
-            if kind != "row":
+            if kind == "token":
+                return Reading(
+                    pp_wire.COL, f"{evidence}: token-minor from {token_minor}"
+                )
+            if kind != "row" or token_minor is not None:
                 return Reading(None, f"{evidence}: computes {op.shape}")
             return Reading(pp_wire.ROW, evidence)
         source = entry.get(step.source) if step.source else None
@@ -859,12 +870,21 @@ def read_send(
         if not walk.tiles_kept:
             return Reading(None, f"{evidence}: changes the tiling")
         if step.relaid:
-            if walk.relayouts_ok and _activation(before, rows, width) == "token":
-                return Reading(pp_wire.COL, f"{evidence}: relays it out")
+            if (
+                token_minor is None
+                and walk.relayouts_ok
+                and _activation(before, rows, width) == "token"
+            ):
+                # Col so far; the rest of the chain, back to the producer,
+                # must carry the token-minor activation unchanged.
+                token_minor = name
+                axis, name = before, step.source
+                continue
             return Reading(
                 None,
                 f"{evidence}: a relayout from {source.shape}, not a 2-D "
-                "token-minor activation",
+                "token-minor activation"
+                + ("" if token_minor is None else f" (token-minor from {token_minor})"),
             )
         if before is None:
             return Reading(None, f"{evidence}: loses the token axis")
@@ -899,6 +919,11 @@ def _votes(
         if name not in op.operands:
             continue
         step = _step(op, module)
+        if step is not None and step.source is None:
+            # A value-preserving op with no one operand it carries on (a
+            # data-format call taking several): this reader cannot follow it.
+            votes.append((op.name, None))
+            continue
         if step is None or step.source != name:
             # Computes on the value (or takes it as another operand).
             kind = _activation(axis, rows, width)
@@ -1078,7 +1103,10 @@ def partition_reason(run: Mapping, readings: Sequence[ModuleReading]) -> str | N
     count = run["num_partitions"]
     if count == 1:
         return None
-    prefix = f"diagnostic only: serving compiled each forward for {count} partitions (WORLD_SIZE)"
+    prefix = (
+        f"diagnostic only: serving compiled each forward for {count} "
+        "partitions (WORLD_SIZE)"
+    )
     if run["tp_size"] > 1:
         return f"{prefix} with tp > 1; the replay compiles for one"
     for reading in readings:
@@ -1238,10 +1266,10 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
         (
             *(sidecar[key] for key in _RUN_FIELDS),
             # Unset and empty are the same flag value, as in the compiler tag.
-            json.dumps(
+            tuple(
                 pp_wire.normalized_flags(
                     sidecar["compiler_flags"], names=pp_wire.COMPILER_FLAG_ENV_VARS
-                )
+                ).items()
             ),
         )
         for _, sidecar in captured
@@ -1256,7 +1284,7 @@ def _load_capture(directory: Path) -> tuple[list[tuple[Path, dict]], dict]:
     _check_layer_partition(captured)
     return captured, {
         **dict(zip(_RUN_FIELDS, run)),
-        "compiler_flags": json.loads(run[-1]),
+        "compiler_flags": dict(run[-1]),
         "model_opts_in": all(sidecar["pp_wire_tiles"] for _, sidecar in captured),
     }
 
@@ -1291,6 +1319,19 @@ def _check_layer_partition(captured: list[tuple[Path, dict]]) -> None:
         end = last
 
 
+# What JAX's Cloud TPU init appends to LIBTPU_INIT_ARGS on a host with chips
+# when the variable does not name the flag.
+_JAX_INIT_FLAG = "--xla_tpu_use_enhanced_launch_barrier=true"
+
+
+def _without_jax_init_flag(flags: Mapping[str, str]) -> dict[str, str]:
+    args = flags["LIBTPU_INIT_ARGS"].split()
+    return {
+        **flags,
+        "LIBTPU_INIT_ARGS": " ".join(a for a in args if a != _JAX_INIT_FLAG),
+    }
+
+
 def _check_compiler(run: Mapping, fingerprint: str) -> None:
     """Raise unless this process compiles as the capture did: same libtpu, same
     LIBTPU_INIT_ARGS and XLA_FLAGS."""
@@ -1303,21 +1344,25 @@ def _check_compiler(run: Mapping, fingerprint: str) -> None:
     names = pp_wire.COMPILER_FLAG_ENV_VARS
     flags = pp_wire.normalized_flags(os.environ, names=names)
     recorded = pp_wire.normalized_flags(run["compiler_flags"], names=names)
-    if flags != recorded:
+    if flags == recorded:
+        return
+    appended = _JAX_INIT_FLAG in flags["LIBTPU_INIT_ARGS"].split()
+    if appended and _without_jax_init_flag(flags) == _without_jax_init_flag(recorded):
         raise ValueError(
-            f"the capture ran with {run['compiler_flags']}, this process has "
-            f"{flags}: export serving's compiler flags"
+            f"importing JAX appended {_JAX_INIT_FLAG} to LIBTPU_INIT_ARGS, as it "
+            "does on a host with TPU chips, and serving ran without it: run "
+            "this tool on a host without TPU chips (or capture with the flag set)"
         )
+    raise ValueError(
+        f"the capture ran with {run['compiler_flags']}, this process has "
+        f"{flags}: export serving's compiler flags"
+    )
 
 
-# TorchTPU spellings serving_chip_kind keeps, as jax topologies name the same
-# chips; the comparison with --topology only (the tag keeps serving's own).
-_TOPOLOGY_CHIP = {
-    "TPU v5e": "TPU v5 lite",
-    "TPU v5p": "TPU v5",
-    "TPU v6e": "TPU v6 lite",
-    "TPU v7": "TPU7x",
-}
+# TorchTPU spellings serving_chip_kind keeps (it maps v6e and v7 already), as
+# jax topologies name the same chips; for the comparison with --topology only
+# (the tag keeps serving's own).
+_TOPOLOGY_CHIP = {"TPU v5e": "TPU v5 lite", "TPU v5p": "TPU v5"}
 
 
 def same_chip(captured: str | None, topology_kind: str) -> bool:
