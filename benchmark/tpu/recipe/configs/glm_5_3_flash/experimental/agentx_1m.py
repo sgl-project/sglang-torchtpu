@@ -26,6 +26,7 @@ CONTEXT_LENGTH = int(os.environ.get("AGENTX_CTX", 1048576))
 PAGE_SIZE = 128
 CHUNK_SIZE = 4096
 EP_SIZE = int(os.environ.get("AGENTX_EP", 1))
+DCP_SIZE = int(os.environ.get("AGENTX_DCP", 8))
 # Concurrencies up to this threshold run with the decode megakernel, the rest without.
 MK_MAX_CONC = int(os.environ.get("AGENTX_MK_MAX_CONC", 0))
 # With context-parallel DSA (#2139) the kernel covers the whole 1M context.
@@ -45,7 +46,7 @@ _POINTS = {
     4: (4, 384, 2.0, 16, False, 4, 6),
     8: (8, 800, 1.5, 16, True, 3, 5),
     16: (12, 1400, 1.7, 16, True, 3, 3),
-    32: (24, 800, 2.0, 0, True, 3, 3),
+    32: (32, 1400, 2.0, 0, True, 3, 3),
 }
 
 
@@ -83,10 +84,10 @@ def get_config(concurrency):
             "max_prefill_tokens": CHUNK_SIZE,
             "tpu_compile_tokens": [1024, 2048, 3072, 4096],
             "tpu_compile_tracer": "direct",  # trace graphs from the module, not through Dynamo
-            # SPMD compile (one rank compiles, the rest receive) needs identical prefill
-            # graphs on every rank, so it is off wherever the prefill input is scattered.
+            # SPMD compile (one rank compiles, the rest receive) now works with
+            # scattered prefill (#2838).
             "enable_attn_tp_input_scattered": scattered,
-            "use_spmd_compile": not scattered,
+            "use_spmd_compile": True,
             "max_mamba_cache_size": slots,
             "prefill_decode_interval": pdi,
             "scheduler_recv_interval": 8,
@@ -94,6 +95,7 @@ def get_config(concurrency):
             "speculative_num_draft_tokens": nextn + 1,
             "hicache_write_policy": "write_through",
             "hicache_ratio": ratio,
+            "hicache_state_ratio": 2.5,
             # A state at every prefill chunk: the next turn of a session diverges at the
             # previous prompt end, where level 2 keeps none.
             "hybrid_cache_checkpoints_level": 3,
@@ -129,6 +131,25 @@ def get_config(concurrency):
             "SGLANG_TPU_ENABLE_SCHEDULER_THREAD_PINNING": "1",
         }
     )
+    if DCP_SIZE > 1:
+        sa.update(
+            {
+                "dcp_size": DCP_SIZE,
+                "dcp_comm_backend": "ag_rs",
+                "dcp_replicate_q_proj": True,
+            }
+        )
+        env.update(
+            {
+                "SGLANG_TPU_DCP_SHARDED_INDEX": "1",
+                "SGLANG_TPU_DCP_SPEC_VERIFY": "1",
+            }
+        )
+    if "--xla_tpu_use_enhanced_launch_barrier=" not in env.get("LIBTPU_INIT_ARGS", ""):
+        env["LIBTPU_INIT_ARGS"] = (
+            env.get("LIBTPU_INIT_ARGS", "")
+            + " --xla_tpu_use_enhanced_launch_barrier=true"
+        ).strip()
     if megakernel:
         if scattered:
             sa["enable_attn_tp_input_scattered"] = False

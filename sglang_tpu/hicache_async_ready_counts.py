@@ -15,10 +15,13 @@ How: REPLACE ``_sync_hicache_ready_counts`` for the TP-only case without a
      others (write_back copy-ahead keeps its window copies queued), so the
      result is spent only on the leading live acks that are among the ones it
      counted: drains remove the same acks on every rank, so every rank pops the
-     same acks. PP > 1, single-rank, storage, and attention CP and TP both
-     wider than one rank keep the synchronous path: storage queues hold no ack
-     objects to match, and core reduces over the two attention groups one after
-     the other. AROUND ``reset`` to drain the in-flight reduce.
+     same acks. When ``SGLANG_HICACHE_QUIET_SYNC_EVERY`` > 1, a quiet ``(0, 0)``
+     reduced result backs off subsequent reduces to once every N steps unless
+     ``ack_load_queue`` is non-empty (load-back queue length agrees across all
+     ranks) or ``host_memory_mode == 'buffer_only'``. PP > 1, single-rank, storage, and attention CP and TP both wider
+     than one rank keep the synchronous path: storage queues hold no ack objects
+     to match, and core reduces over the two attention groups one after the
+     other. AROUND ``reset`` to drain the in-flight reduce.
 Upstream PR or issue: not filed; CUDA and NPU keep the synchronous reduce.
 Remove when: core consumes ready counts asynchronously itself
      (sgl-project/sglang#45795 proposes it).
@@ -31,15 +34,45 @@ from typing import TYPE_CHECKING, Optional
 
 import torch
 
+from sglang_tpu.envs import envs
+
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.hicache_storage import PoolName
     from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
 ReadyCounts = tuple[int, int, tuple[int, ...], tuple["PoolName", ...]]
+
+
+class _QuietState:
+    __slots__ = ("quiet", "skipped")
+
+    def __init__(self) -> None:
+        self.quiet = False
+        self.skipped = 0
+
+
 # cache -> (works, counts, digest, counted acks per queue) of its in-flight reduce.
 _pending: weakref.WeakKeyDictionary[UnifiedRadixCache, tuple] = (
     weakref.WeakKeyDictionary()
 )
+# cache -> quiet-period back-off state driven only by MIN-reduced counts and
+# lockstep load-queue occupancy so every TP rank skips the exact same steps.
+_quiet_state: weakref.WeakKeyDictionary[UnifiedRadixCache, _QuietState] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _quiet_sync_every(cache: UnifiedRadixCache) -> int:
+    # buffer_only staging is operation-owned and freed per ack, so it cannot
+    # wait out a quiet period.
+    if cache.host_memory_mode == "buffer_only":
+        return 0
+    every = envs.SGLANG_HICACHE_QUIET_SYNC_EVERY.get()
+    if every < 0:
+        raise ValueError(
+            f"SGLANG_HICACHE_QUIET_SYNC_EVERY must be non-negative, got {every}"
+        )
+    return every
 
 
 def _reduce_group(cache: UnifiedRadixCache):
@@ -76,9 +109,9 @@ def _leading_counted(queue, counted_acks) -> int:
 def deferred_ready_counts(cache: UnifiedRadixCache, group) -> ReadyCounts:
     cc = cache.cache_controller
     queues = (cc.ack_write_queue, cc.ack_load_queue)
-    ready = [cache._count_ready_acks(queue) for queue in queues]
-    digest = cache.tree_core.write_back_duplicate_reclaim_digest
     pops = [0, 0]
+    every = _quiet_sync_every(cache)
+    state = _quiet_state.get(cache) if every > 1 else None
     previous = _pending.pop(cache, None)
     if previous is not None:
         works, counts, prev_digest, reported = previous
@@ -94,6 +127,28 @@ def deferred_ready_counts(cache: UnifiedRadixCache, group) -> ReadyCounts:
             _leading_counted(queue, acks[:count])
             for queue, acks, count in zip(queues, reported, values)
         ]
+        if every > 1:
+            if state is None:
+                state = _QuietState()
+                _quiet_state[cache] = state
+            if values[0] > 0 or values[1] > 0:
+                state.quiet = False
+                state.skipped = 0
+            else:
+                state.quiet = True
+                state.skipped = 0
+    if every > 1 and state is not None and state.quiet:
+        # Load-back queue occupancy agrees across ranks, so wake immediately
+        # when a load-back is in flight instead of waiting out the quiet period.
+        if cc.ack_load_queue:
+            state.skipped = 0
+        elif state.skipped < every - 1:
+            state.skipped += 1
+            return pops[0], pops[1], (), ()
+        else:
+            state.skipped = 0
+    ready = [cache._count_ready_acks(queue) for queue in queues]
+    digest = cache.tree_core.write_back_duplicate_reclaim_digest
     # The caller pops ``pops`` acks from the queue heads right after this
     # returns; send only the ready acks beyond them, or an ack is counted twice.
     counts = torch.tensor(
@@ -116,6 +171,7 @@ def deferred_ready_counts(cache: UnifiedRadixCache, group) -> ReadyCounts:
 
 def drain_pending(cache: UnifiedRadixCache) -> None:
     pending = _pending.pop(cache, None)
+    _quiet_state.pop(cache, None)
     if pending is not None:
         for work in pending[0]:
             work.wait()

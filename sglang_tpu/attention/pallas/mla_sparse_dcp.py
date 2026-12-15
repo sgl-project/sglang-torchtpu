@@ -10,6 +10,7 @@ local position resolves through it exactly as an unsharded position would.
 """
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -28,6 +29,10 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     TENSORCORE_CACHE_LAYOUT,
     sparse_attention_owned_rows_dcp,
     sparse_ragged_paged_attention,
+)
+from sglang_tpu.attention.pallas.mla_sparse.ragged import (
+    CHUNK_ROWS,
+    sparse_attention_ragged,
 )
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
     NOPE_DIM,
@@ -310,8 +315,17 @@ def sparse_mla_attention_dcp(
 
     num_tokens, width = topk_indices.shape
     group = max(kpool, 1)
-    chunk = min(gather_chunk_tokens, max(64, num_tokens))
-    use_trimmed = 0 < owned_width < width and num_tokens % chunk == 0
+    # Cap at CHUNK_ROWS (single SparseCore gather + bucketed attention launch,
+    # covering decode/MTP-3 up to bs=16). Above one chunk, multi-chunk ragged
+    # launch overhead exceeds the trimmed per-query path.
+    use_ragged = num_tokens <= CHUNK_ROWS and width % 128 == 0
+    chunk = math.gcd(gather_chunk_tokens, num_tokens)
+    use_trimmed = (
+        not use_ragged
+        and 0 < owned_width < width
+        and chunk > 0
+        and num_tokens % chunk == 0
+    )
     out_width = -(-width // owned_width) * owned_width if use_trimmed else width
     if dcp_topk_compact_tc_supported(
         (num_tokens, width),
@@ -334,7 +348,22 @@ def sparse_mla_attention_dcp(
         if out_width > width:
             local = jnp.pad(local, ((0, 0), (0, out_width - width)), constant_values=-1)
 
-    if use_trimmed:
+    if use_ragged:
+        out, lse = sparse_attention_ragged(
+            jnp.concatenate([ql_nope, q_pe], axis=-1),
+            cache_nope,
+            cache_rope,
+            local,
+            page_indices,
+            cu_q_lens,
+            distribution,
+            sm_scale=sm_scale,
+            k_scale=k_scale,
+            block=128,
+            dcp_size=dcp_size,
+            gather_rope=not zero_rope,
+        )
+    elif use_trimmed:
         out, lse = sparse_attention_owned_rows_dcp(
             ql_nope,
             q_pe,
