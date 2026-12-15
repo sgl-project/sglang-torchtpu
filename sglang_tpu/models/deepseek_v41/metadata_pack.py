@@ -74,6 +74,32 @@ def lift_views(values: Sequence[object]) -> Tuple[list, tuple, tuple]:
     return out, tuple(bases), tuple(specs)
 
 
+def lift_bases(values: Sequence[object]) -> tuple:
+    """``lift_views(values)[1]`` alone: the same leaves in the same order give the
+    same bases, without rebuilding the values or the view specs (a launch only
+    binds the bases; a flatten still takes ``lift_views``)."""
+    from jax import tree_util
+
+    bases: List[torch.Tensor] = []
+    seen = set()
+    for value in values:
+        # Both are a single leaf for tree_flatten (``_is_leaf``); None lifts nothing.
+        if value is None:
+            continue
+        if isinstance(value, torch.Tensor):
+            leaves: Sequence[object] = (value,)
+        else:
+            leaves = tree_util.tree_leaves(value, is_leaf=_is_leaf)
+        for t in leaves:
+            base = t._base if isinstance(t, torch.Tensor) else None
+            if base is None or base.dim() != 1 or not t.is_contiguous():
+                continue
+            if id(base) not in seen:
+                seen.add(id(base))
+                bases.append(base)
+    return tuple(bases)
+
+
 def restore_views(
     values: Sequence[object], bases: Sequence[torch.Tensor], specs
 ) -> list:

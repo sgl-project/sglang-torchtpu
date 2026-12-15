@@ -22,8 +22,8 @@ PACKAGE = "benchmark.tpu.recipe.configs.deepseek_v41_flash_agx"
 VARIANTS = {
     "c1": ("c1", 0.83),
     "c8": ("c8", 0.83),
-    "c16": ("c16", 0.83),
-    "c32": ("c32", 0.83),
+    "c16": ("c16_dp8", 0.83),
+    "c32": ("c32_dp8", 0.83),
     "c64": ("c64", 0.858),
     "c128": ("c128", 0.849),
 }
@@ -92,7 +92,7 @@ class TestFp8EngramRecipes(unittest.TestCase):
                 self.assertLessEqual(int(pmr), 4)
 
     def test_apply_refuses_non_mxfp4_and_large_pmr(self):
-        base = _module("dspark_c16").CONFIG
+        base = _module("dspark_c16_dp8").CONFIG
         once = fp8.apply_fp8_engram(base)
         with self.assertRaises(ValueError):
             fp8.apply_fp8_engram(once)  # already FP8
@@ -114,7 +114,7 @@ class TestFp8EngramRecipes(unittest.TestCase):
             fp8.apply_fp8_engram(unset)
 
     def test_base_recipes_unchanged(self):
-        base = _module("dspark_c16").CONFIG
+        base = _module("dspark_c16_dp8").CONFIG
         fp8.apply_fp8_engram(base)
         quant = json.loads(base["server_args"]["json_model_override_args"])
         self.assertEqual(quant["quantization_config"]["engram_embed_quant"], "mxfp4")

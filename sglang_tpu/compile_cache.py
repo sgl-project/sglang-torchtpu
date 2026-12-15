@@ -106,6 +106,20 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_VIT_PRECOMPILE_SIZES",
         # Host-side radix tree implementation.
         "SGLANG_UNIFIED_RADIX_TREE_CORE_BACKEND",
+        # Boot check of which L2 verify megakernel segments engaged.
+        "SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT",
+        # When the host drops swapped-out KV tensor objects.
+        "SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START",
+        # Which host thread reads the packed DSpark result, and when.
+        "SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN",
+        # Host memo of the carried step-start splits and keys (equal keys).
+        "SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO",
+        # How a launch resolves its tensor inputs (the same tensors, in order).
+        "SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST",
+        # The top-1 head's op name carries it (_lr), so FX graphs see it.
+        "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS",
+        # The Engram HBM lookup op's name carries it (d).
+        "SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP",
     }
 )
 

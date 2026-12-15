@@ -4,6 +4,7 @@
 import importlib.util
 import os
 import sys
+from types import SimpleNamespace
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
@@ -456,3 +457,267 @@ def test_even_rows_gate_and_tile8_coexist(monkeypatch):
             assert selection._even_untiled_rows(144, 128) == 48
         rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
         assert selection._even_untiled_rows(rows + 96, 128) is None
+
+
+# SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS: candidate consumers of programs up to
+# that many rows select through the TensorCore top-k fused into the scorer.
+def _stand_in_fused(q, weights, lengths, gathered, topk, block, width, tables):
+    return indexer._compact(
+        _stand_in_scored(q, weights, lengths, gathered, topk, block, True, width)
+    )
+
+
+@pytest.mark.parametrize(
+    "case", ["long", "short", "idle", "at_topk", "above_topk", "holes"]
+)
+@pytest.mark.parametrize("branch_free", [True, False])
+def test_fused_topk_select_wraps_the_scorer_like_the_sparsecore_select(
+    monkeypatch, case, branch_free
+):
+    """select_fp8_prepared_topk takes the short / scored decision, the validity
+    mask and the branch-free form exactly as select_fp8_prepared + _compact (the
+    scorers are stand-ins: the fused kernel's own check runs on TPU)."""
+    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+    monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
+    monkeypatch.setattr(selection, "_score_and_select_fused", _stand_in_fused)
+    monkeypatch.setattr(selection, "_branch_free_consumers", lambda rows: branch_free)
+    q8, weights, lengths, gathered, width = _prepared_inputs(case)
+    want = jax.jit(
+        lambda q, w, n, g: indexer._compact(
+            selection.select_fp8_prepared(q, w, n, g, _TOPK, _BLOCK, True, width)
+        )
+    )(q8, weights, lengths, gathered)
+    got = jax.jit(
+        lambda q, w, n, g: selection.select_fp8_prepared_topk(
+            q, w, n, g, _TOPK, _BLOCK, width
+        )
+    )(q8, weights, lengths, gathered)
+    assert got.dtype == want.dtype and got.shape == want.shape
+    np.testing.assert_array_equal(np.asarray(want), np.asarray(got))
+
+
+def test_fused_topk_gate(caplog):
+    """Off by default; on, only programs of at most MAX_ROWS rows whose k is
+    the fused kernel's (a power of two, a multiple of 128) take it, and the
+    torch op dispatches to select_prepared_topk with one engagement line per
+    rows and decision."""
+    import logging
+
+    import torch
+
+    from sglang_tpu import compile_cache
+    from sglang_tpu.envs import envs as tpu_envs
+
+    flag = tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS
+    assert flag.default == 0
+    # It changes the lowered selection: compile_cache must key it (F-0086).
+    _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+    assert flag.name in fields and flag.name not in compile_cache._ENV_FIELDS_NOT_KEYED
+    shape = dict(count=2048, block_size=8, width=1 << 20, topk=512)
+    assert indexer.fused_topk_reason(rows=6, **shape) == "off"
+    calls = []
+
+    def fake_op(name):
+        return lambda *args: calls.append((name, args[-3:])) or name
+
+    q = lambda rows: torch.zeros(rows, 32, 128)  # noqa: E731
+    prepared = (torch.zeros(1), torch.zeros(6, 2048, dtype=torch.int32))
+    indexer._FUSED_TOPK_LOGGED.clear()
+    with flag.override(6), caplog.at_level(logging.INFO):
+        assert indexer.fused_topk_reason(rows=6, **shape) is None
+        assert indexer.fused_topk_reason(rows=12, **shape) == "rows>6"
+        assert indexer.fused_topk_reason(rows=6, **{**shape, "count": 48}) == "k=384"
+        assert indexer.fused_topk_reason(rows=6, **{**shape, "width": 300}) == "k=300"
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(indexer, "_op", fake_op)
+            for rows in (6, 6, 12):
+                indexer.select_prepared(
+                    q(rows), torch.zeros(rows, 32), torch.zeros(rows), prepared,
+                    width=1 << 20,
+                )  # fmt: skip
+    assert [name for name, _ in calls] == [
+        "select_prepared_topk",
+        "select_prepared_topk",
+        "select_prepared",
+    ]
+    assert calls[0][1] == (1 << 20, 512, 8)
+    lines = [
+        r.getMessage() for r in caplog.records if "idx_fused_topk" in r.getMessage()
+    ]
+    assert [line.split("[dsv41] ", 1)[1] for line in lines] == [
+        "site=idx_fused_topk rows=6 used=True",
+        "site=idx_fused_topk rows=12 used=False why=rows>6",
+    ]
+
+
+def _top_ids_in_visit_order(scores, block_ids, order, k, block):
+    """Sorted logical IDs of each row's top-k finite scores, ties in `order`."""
+    width = scores.shape[1]
+    position = np.empty(width, np.int64)
+    position[np.concatenate([np.arange(s, s + n) for s, n in order])] = np.arange(width)
+    out = np.full((scores.shape[0], k), -1, np.int32)
+    for row in range(scores.shape[0]):
+        cols = np.flatnonzero(np.isfinite(scores[row]))
+        picked = cols[np.lexsort((position[cols], -scores[row, cols]))[:k]]
+        ids = np.sort(block_ids[row, picked // block] * block + picked % block)
+        out[row, : ids.size] = ids
+    return out
+
+
+def test_fused_select_rows_takes_ties_in_the_sparsecore_visit_order():
+    """fused_topk.select_rows ranks ties at the k-th score across score rows by
+    the visit order it is given. At the serving width (2048 x 8 columns) the
+    SparseCore top-k scans columns 12288.. before 8192..; with the winners and
+    ties only past column 8192, column order would pick other IDs."""
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.kernels.deepseek_v41.index_selection import streaming_topk
+    from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import fused_topk
+
+    rows, width, k, block = 2, 2048 * 8, 512, 8
+    order = streaming_topk.unordered_visit_order(width, k, generation=7)
+    rng = np.random.default_rng(3)
+    scores = rng.integers(0, 40, (rows, width)).astype(np.float32) / 8
+    scores[:, :8192] -= 1000.0
+    scores[rng.random((rows, width)) < 0.2] = -np.inf
+    block_ids = np.full((rows, width // block), -1, np.int32)
+    splits = []
+    for row in range(rows):
+        used = width // block - 40
+        split = int(rng.integers(1, used))
+        ids = rng.choice(1 << 17, used, replace=False)
+        block_ids[row, :split] = np.sort(ids[:split])
+        block_ids[row, split:used] = np.sort(ids[split:])
+        scores[row, used * block :] = -np.inf
+        splits.append(split * block)
+    keys = fused_topk.order_keys(jnp.asarray(scores)).reshape(rows, -1, 128)
+    tables = fused_topk.candidate_byte_table(jnp.asarray(block_ids), block)
+
+    def kernel(keys_ref, tables_ref, out_ref):
+        selected = fused_topk.select_rows(
+            keys_ref, splits, [tables_ref[r] for r in range(rows)], k=k,
+            block=block, visit_order=order,
+        )  # fmt: skip
+        for r in range(rows):
+            for c, chunk in enumerate(selected[r]):
+                out_ref[r : r + 1, c * 128 : (c + 1) * 128] = chunk
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    with pltpu.force_tpu_interpret_mode():
+        got = pl.pallas_call(
+            kernel,
+            out_shape=jax.ShapeDtypeStruct((rows, k), jnp.int32),
+            in_specs=[vmem, vmem],
+            out_specs=vmem,
+        )(keys, tables)
+    want = _top_ids_in_visit_order(scores, block_ids, order, k, block)
+    by_column = _top_ids_in_visit_order(scores, block_ids, ((0, width),), k, block)
+    assert np.any(want != by_column), "fixture does not tell the orders apart"
+    np.testing.assert_array_equal(np.asarray(got), want)
+
+
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL: a consumer's select with independent
+# TensorCore work fenced to its raw SparseCore top-k IDs (Perf Lab LF-0094).
+def _fenced_inputs():
+    q8, weights, lengths, gathered, width = _prepared_inputs("long")
+    rng = np.random.default_rng(5)
+    q = jnp.asarray(rng.normal(size=q8.shape), jnp.bfloat16)
+    pool = jnp.asarray(rng.normal(size=(2, 64, 512)), jnp.bfloat16)
+    return q, weights, lengths, gathered, pool, width
+
+
+def test_fenced_consumer_select_is_bitwise_and_fences_the_raw_ids(monkeypatch):
+    """The fenced select returns the plain select's IDs and the fenced tensor bit
+    for bit, and the barrier holds the IDs before their sort: XLA fills the
+    SparseCore top-k's wait only when the work is tied to that call's own output
+    (LF-0094: 87% hidden at the raw IDs, 33% after the sort)."""
+    from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+    monkeypatch.setattr(selection, "_score_and_select_candidates", _stand_in_scored)
+    q, weights, lengths, gathered, pool, width = _fenced_inputs()
+    static = (width, _TOPK, _BLOCK)
+    want = jax.jit(lambda *a: indexer._select_prepared(*a, *static))(
+        q, weights, lengths, *gathered
+    )
+    fenced = lambda *a: indexer._select_prepared_fenced(*a, *static)  # noqa: E731
+    got, passed = jax.jit(fenced)(q, weights, lengths, *gathered, pool)
+    np.testing.assert_array_equal(np.asarray(want), np.asarray(got))
+    np.testing.assert_array_equal(
+        np.asarray(pool).view(np.uint16), np.asarray(passed).view(np.uint16)
+    )
+    eqns = jax.make_jaxpr(fenced)(q, weights, lengths, *gathered, pool).jaxpr.eqns
+    names = [_primitives(e) for e in eqns]
+    barrier = names.index(["optimization_barrier"])
+    assert not any("sort" in n for n in names[:barrier])
+    assert any("sort" in n for n in names[barrier:])
+    assert eqns[barrier].invars[1].aval.shape == pool.shape
+
+
+def _primitives(eqn) -> list:
+    """``eqn``'s primitive and those of the jaxprs inside it, in order."""
+    try:
+        from jax.extend.core import jaxprs_in_params
+    except ImportError:  # older JAX
+        jaxprs_in_params = jax.core.jaxprs_in_params
+    out = [eqn.primitive.name]
+    for sub in jaxprs_in_params(eqn.params):
+        for inner in sub.eqns:
+            out += _primitives(inner)
+    return out
+
+
+def test_backend_fills_only_the_sparsecore_top_k():
+    """The attention backend's consumer select takes an armed fill only on the
+    SparseCore top-k (the fenced op); the fused TensorCore top-k
+    (IDX_FUSED_TOPK_MAX_ROWS) has no wait and refuses it; without a fill the
+    select is today's."""
+    import torch
+
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.models.deepseek_v41 import topk_fill
+    from sglang_tpu.models.deepseek_v41.attention_backend import DSV41TPUAttnBackend
+
+    calls = []
+    ops = SimpleNamespace(
+        fused_topk_reason=indexer.fused_topk_reason,
+        select_prepared=lambda *a, **k: calls.append("plain") or "plain_ids",
+        select_prepared_fenced=lambda *a, **k: calls.append("fenced") or ("ids", a[4]),
+    )
+    pool = SimpleNamespace(index_source=lambda layer_id: 20)
+    backend = SimpleNamespace(
+        token_to_kv_pool=pool, indexer_ops=ops, index_topk=512,
+        last_candidate_consumer={20: 36},
+    )  # fmt: skip
+    prepared = (torch.zeros(1), torch.zeros(1, 2048, dtype=torch.int32))
+    fenced = []
+
+    def select(rows, fill):
+        metadata = SimpleNamespace(
+            low_ratio={4: SimpleNamespace(lengths=torch.zeros(rows))},
+            prepared_candidates={20: prepared},
+        )
+        with topk_fill.armed(fill):
+            return DSV41TPUAttnBackend._select_prepared(
+                backend, layer=SimpleNamespace(layer_id=24, compress_ratio=4),
+                q=torch.zeros(rows, 32, 128), weights=torch.zeros(rows, 32),
+                candidates=None, metadata=metadata, block_size=8, width=1 << 20,
+            )  # fmt: skip
+
+    def flush(fence):
+        fenced.append(fence("pool"))
+
+    with tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS.override(6):
+        fill = topk_fill.Fill(flush)
+        assert select(12, fill) == "ids" and fill.why is None
+        fill = topk_fill.Fill(flush)
+        assert select(6, fill) == "plain_ids" and fill.why == "fused_topk"
+        assert select(12, None) == "plain_ids"
+    assert calls == ["fenced", "plain", "plain"] and fenced == ["pool"]
+    with pytest.raises(ValueError, match="no SparseCore wait"):
+        with tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS.override(6):
+            indexer.select_prepared_fenced(
+                torch.zeros(6, 32, 128), torch.zeros(6, 32), torch.zeros(6),
+                prepared, torch.zeros(1), width=1 << 20,
+            )  # fmt: skip

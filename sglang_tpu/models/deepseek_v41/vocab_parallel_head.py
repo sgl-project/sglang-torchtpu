@@ -29,7 +29,9 @@ exactly as the split above (no ownership remap). Every rank holds the same rows,
 and the head scores rank 0's rows only and returns their logits to all 8 ranks:
 rank 0 decides the logits inside the head's compiled op (an in-graph
 broadcast), so greedy and same-seed sampling commit the same tokens on every
-rank, at the same head bytes and FLOPs per rank.
+rank, at the same head bytes and FLOPs per rank. With
+SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS the top-1 head skips that row exchange and
+trusts the replication instead (the L2 MK reduces in one chunk order on every rank).
 
 Ported from vllm-torchtpu models/vllm/deepseek_v41/common/vocab_parallel_head.py.
 """
@@ -144,24 +146,31 @@ def _head_3d_dot() -> bool:
     return on
 
 
-def _score_fp8_blocks(x, w, w_scale, *, world: int, tp: int):
+def _score_fp8_blocks(x, w, w_scale, *, world: int, tp: int, local_rows: bool = False):
     """``make_head_fp8``'s scoring inside the shard map: this rank's head rows
     [T, D] bf16 -> the BF16 logits of every rank's rows over this rank's vocab
     slice, [world, T, V/W] in destination-rank order (the block the head's last
-    all-to-all sends to rank r is [r])."""
+    all-to-all sends to rank r is [r]).
+
+    ``local_rows`` (tp == world only): score this rank's own rows, which equal
+    rank 0's when every rank holds the same rows, instead of exchanging them."""
     import jax
     import jax.numpy as jnp
 
     rows, width = x.shape
     groups = world // tp
     x8, x_scale = _quantize_rows_fp8(x)
-    copies = jnp.broadcast_to(x8[None], (world, rows, width))
-    every = jax.lax.all_to_all(
-        copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
-    )
-    scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
-    every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
-    if tp > 1:
+    if local_rows:
+        assert tp == world, f"local head rows need one TP group over the world, tp {tp}"
+        every, every_scale = x8, x_scale
+    else:
+        copies = jnp.broadcast_to(x8[None], (world, rows, width))
+        every = jax.lax.all_to_all(
+            copies.reshape(world * rows, width), _AXIS, 0, 0, tiled=True
+        )
+        scales = jnp.broadcast_to(x_scale[None], (world, rows)).reshape(-1)
+        every_scale = jax.lax.all_to_all(scales, _AXIS, 0, 0, tiled=True)
+    if tp > 1 and not local_rows:
         # One row set per group: its TP rank 0's (a static slice, no rank).
         every = every.reshape(world, rows, width)[::tp].reshape(groups * rows, width)
         every_scale = every_scale.reshape(world, rows)[::tp].reshape(-1)
@@ -260,7 +269,9 @@ def _build_head_op_fp8(world: int, vocab: int, width: int, tp: int) -> Callable:
     )
 
 
-def make_head_fp8_top1(mesh, world: int, vocab: int, tp: int = 1):
+def make_head_fp8_top1(
+    mesh, world: int, vocab: int, tp: int = 1, local_rows: bool = False
+):
     """``make_head_fp8`` reduced to each row's top-1 (verify_top1_wanted).
 
     The same BF16 logits (``_score_fp8_blocks``), but each rank keeps only the
@@ -272,18 +283,25 @@ def make_head_fp8_top1(mesh, world: int, vocab: int, tp: int = 1):
     the received array (rank r's slice starts at column r * V/W), so no rank id
     enters the program.
     (rows [W*T, D] bf16, weight [V, D] fp8, scale [V] f32) ->
-    (values [W*T, 1] f32, ids [W*T, 1] int32)."""
+    (values [W*T, 1] f32, ids [W*T, 1] int32).
+
+    ``local_rows`` (tp == world, SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS): each rank
+    scores its own rows (``_score_fp8_blocks``); equal to the exchange of rank 0's
+    rows only while every rank holds the same rows."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
 
     assert vocab % world == 0, f"vocab {vocab} is not divisible by {world} ranks"
     assert tp >= 1 and world % tp == 0, f"attention TP {tp} does not divide {world}"
+    assert not local_rows or tp == world, f"local head rows need tp == {world}"
     shard = vocab // world
     assert shard <= 1 << 24, f"vocab shard {shard}: its columns are not exact in f32"
 
     def local(x, w, w_scale):
-        part = _score_fp8_blocks(x, w, w_scale, world=world, tp=tp)
+        part = _score_fp8_blocks(
+            x, w, w_scale, world=world, tp=tp, local_rows=local_rows
+        )
         # f32 holds every BF16 value and every column (< 2**24) exactly.
         best = jnp.max(part, axis=-1).astype(jnp.float32)
         column = jnp.argmax(part, axis=-1).astype(jnp.float32)
@@ -310,7 +328,9 @@ def make_head_fp8_top1(mesh, world: int, vocab: int, tp: int = 1):
 
 # ``tp`` is required (no default), as for ``_build_head_op``.
 @functools.cache
-def _build_head_op_fp8_top1(world: int, vocab: int, width: int, tp: int) -> Callable:
+def _build_head_op_fp8_top1(
+    world: int, vocab: int, width: int, tp: int, local_rows: bool = False
+) -> Callable:
     """The torch op of ``make_head_fp8_top1``; built at load time like the others."""
     import jax
     from jax.sharding import PartitionSpec as P
@@ -324,7 +344,7 @@ def _build_head_op_fp8_top1(world: int, vocab: int, width: int, tp: int) -> Call
     check_pallas_mesh(
         mesh, site="vocab_head_fp8_top1", whole_chips=False
     )  # SGLANG_TPU_DSV41_FUSED_EP_MESH_CHECK
-    head = make_head_fp8_top1(mesh, world, vocab, tp)
+    head = make_head_fp8_top1(mesh, world, vocab, tp, local_rows)
 
     def _wrapped(
         x: jax.Array, w: jax.Array, w_scale: jax.Array
@@ -332,8 +352,10 @@ def _build_head_op_fp8_top1(world: int, vocab: int, width: int, tp: int) -> Call
         return head(x, w, w_scale)
 
     return cpu_export_jax_op(
+        # The program is keyed by this name, so local_rows needs no env in the key.
         f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_top1_w{world}"
-        f"{f'_t{tp}' if tp > 1 else ''}_v{vocab}_d{width}",
+        f"{f'_t{tp}' if tp > 1 else ''}_v{vocab}_d{width}"
+        f"{'_lr' if local_rows else ''}",
         _wrapped,
         mesh=mesh,
         input_partition_specs=(P(_AXIS, None), P(_AXIS, None), P(_AXIS)),
@@ -355,6 +377,24 @@ def verify_top1_wanted() -> bool:
         and core_envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
         and core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.get() == "real-draft-token"
     )
+
+
+def _top1_local_rows(*, world: int, tp: int) -> bool:
+    """SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS, where it applies: one attention-TP
+    group over the whole mesh (the TP8 layout), whose ranks hold the same rows."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    wanted = tpu_envs.SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS.get()
+    used = wanted and tp == world
+    if wanted:
+        logger.info(
+            "[dsv41] site=head_top1_local_rows used=%s world=%d tp=%d%s",
+            used,
+            world,
+            tp,
+            "" if used else " why=attention TP group is not the world",
+        )
+    return used
 
 
 @functools.cache
@@ -592,7 +632,9 @@ def shard_lm_head(model) -> bool:
         lm_head.register_buffer("weight_fp8_scale", scale, persistent=False)
         lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width, tp)
         lm_head.head_op_fp8_top1 = (
-            _build_head_op_fp8_top1(world, vocab, width, tp)
+            _build_head_op_fp8_top1(
+                world, vocab, width, tp, _top1_local_rows(world=world, tp=tp)
+            )
             if verify_top1_wanted()
             else None
         )

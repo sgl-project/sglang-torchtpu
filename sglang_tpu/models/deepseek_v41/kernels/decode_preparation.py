@@ -84,6 +84,11 @@ def sc_pack_takes_bucket(tokens: int) -> bool:
 # The main-record kernel's one-hot gather costs O(T * requests * columns);
 # smaller page tables than the largest measured one are strictly cheaper.
 MAIN_RECORD_MAX_COLUMNS = 772
+# SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED: the verify buckets of 1-4 requests x 6
+# rows (the TP8 layout's), whose page tables run to 4096 columns; T * requests *
+# columns stays below the largest bucket above. Lowering-checked, not yet timed.
+SMALL_MAIN_RECORD_BATCHES = frozenset({(6, 1), (12, 2), (18, 3), (24, 4)})
+SMALL_MAIN_RECORD_MAX_COLUMNS = 4096
 
 _reported: set[tuple[str, str]] = set()
 
@@ -223,7 +228,43 @@ def pack_matrix(records, values, *, base, capacity, padded):
 def main_records_call(xs, *, page_size):
     selected, pages, starts = xs
     t, k = selected.shape
-    requests, pps = pages.shape
+    body = _main_records_body(t, pages.shape, page_size)
+    fused = fuse_function(body, xs, name="dsv41_main_records_matrix")
+
+    def call(*xs):
+        records, counts = fused(*xs)
+        return records, counts.reshape(t)
+
+    return call
+
+
+def main_records_masked_call(xs, *, page_size, compress_ratio, interpret=False):
+    """``main_records_call`` over (selected, positions, pages, starts) that first
+    drops the ids at or past each token's compressed length, as the CSA2 gather
+    callers do before ``prepare_main_records``: one Pallas call for the mask,
+    the page lookup, the records and the valid counts."""
+    selected, positions, pages, starts = xs
+    t, k = selected.shape
+    records_of = _main_records_body(t, pages.shape, page_size)
+
+    def body(sel, pos, table, boundaries):
+        lengths = (pos + 1) // compress_ratio
+        sel = jnp.where(sel < lengths[:, None], sel, -1)
+        return records_of(sel, table, boundaries)
+
+    fused = fuse_function(
+        body, xs, name="dsv41_main_records_masked", interpret=interpret
+    )
+
+    def call(*xs):
+        records, counts = fused(*xs)
+        return records, counts.reshape(t)
+
+    return call
+
+
+def _main_records_body(t, pages_shape, page_size):
+    requests, pps = pages_shape
     padded_pps = (pps + 127) // 128 * 128
 
     def body(sel, table, boundaries):
@@ -253,13 +294,7 @@ def main_records_call(xs, *, page_size):
         records = jnp.where(valid, physical * page_size + logical % page_size, -1)
         return records, jnp.sum(valid, axis=1, keepdims=True, dtype=jnp.int32).T
 
-    fused = fuse_function(body, xs, name="dsv41_main_records_matrix")
-
-    def call(*xs):
-        records, counts = fused(*xs)
-        return records, counts.reshape(t)
-
-    return call
+    return body
 
 
 # SGLANG_TPU_DSV41_MAIN_RECORDS_WIDE admits every decode-sized call (at most

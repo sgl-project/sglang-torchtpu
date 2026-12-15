@@ -84,7 +84,7 @@ from sglang.srt.speculative.spec_utils import (
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu._logging import get_logger
-from sglang_tpu.compilation import host_input_mirror, slot_metadata
+from sglang_tpu.compilation import host_input_mirror, kv_handback, slot_metadata
 from sglang_tpu.compilation.bucketer import Bucketer
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
 from sglang_tpu.compilation.recompilation_checker import (
@@ -144,6 +144,7 @@ from sglang_tpu.experimental.speculative.spec_ops import (
     pad_state_rows,
     select_verify_rows,
     select_verify_rows_packed,
+    simulated_draw_params,
     simulated_real_accept_logits_step,
     simulated_real_accept_top_k_step,
     simulated_real_draft_accept_inputs,
@@ -198,6 +199,23 @@ _SAMPLING_WARMUP_VARIANTS = [{"greedy": True}] + [
 
 
 _VERIFY_INPUT_PACK_LOGGED: set[tuple[bool, str]] = set()
+_SIM_ON_DEVICE_LOGGED: set[bool] = set()
+
+
+def _new_verify_fb_memo(*, dp_attention: bool, linear_attn: bool, lora: bool):
+    """SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo, or None (flag off: no import)."""
+    if not tpu_envs.SGLANG_TPU_DSV41_VERIFY_FB_MEMO.get():
+        return None
+    if dp_attention or linear_attn or lora:
+        why = (
+            "dp_attention" if dp_attention else "linear_attn" if linear_attn else "lora"
+        )
+        logger.info("[dsv41] site=verify_fb_memo enabled=False why=%s", why)
+        return None
+    from sglang.srt.runtime_context import get_observability
+    from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
+    return verify_fb_memo.new_memo(log_interval=get_observability().decode_log_interval)
 
 
 def _verify_input_pack_decision(worker: TpuSpecWorker) -> bool:
@@ -234,6 +252,10 @@ def _check_draft_lm_head_group(draft_model: nn.Module, *, attn_tp_size: int) -> 
             "full TP group; pass --enable-dp-lm-head to shard it over the "
             "attention-TP group the draft runs in."
         )
+
+
+# step()'s verify-to-commit span when no worker runs them as one program.
+_NO_WINDOW = contextlib.nullcontext()
 
 
 class _IdleStepInputs(NamedTuple):
@@ -343,6 +365,13 @@ class TpuSpecWorker(BaseSpecWorker):
     # Verify steps that would fuse but ran the standalone accept because the TP
     # rank check reads the accept before commit on that step (_rank_check_due).
     _accept_in_writer_rank_check_steps = 0
+    # SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE, decided in __init__: the fused
+    # writer's simulated accept draws its lengths on device (sim_dev variants).
+    _sim_accept_on_device = False
+    # SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START (with
+    # DEFER_DROP), decided in __init__: forward_batch_generation drops the KV
+    # tensors earlier handbacks swapped out before its first launch.
+    _kv_release_at_batch_start = False
     # SGLANG_TPU_DSV41_STEP_START_ROWS, decided in __init__ by a worker that
     # implements _select_step_start_rows (TpuBlockSpecWorker). _step_start holds
     # the running step's StepStartRows (step / idle step), None outside one.
@@ -354,6 +383,8 @@ class TpuSpecWorker(BaseSpecWorker):
     _supports_eager_int32 = False
     # spec_int_dtype() read once in __init__: the decode cycle's device ints.
     _spec_int_dtype = torch.int64
+    # SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo (__init__), None: off.
+    _verify_fb_memo = None
 
     def __init__(
         self,
@@ -426,6 +457,16 @@ class TpuSpecWorker(BaseSpecWorker):
         self._bucket: BucketState | None = None
         # The running step's host rows, shared by its draft and verify forwards.
         self._step_host_rows: StepHostRows | None = None
+        # SGLANG_TPU_DSV41_VERIFY_FB_MEMO (process configuration).
+        self._verify_fb_memo = _new_verify_fb_memo(
+            dp_attention=self._dp_attention,
+            linear_attn=self._target_has_linear_attn,
+            lora=runner.lora_manager is not None,
+        )
+        self._kv_release_at_batch_start = bool(
+            tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START.get()
+            and tpu_envs.SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP.get()
+        )
         # hash_uniforms counter; every TP rank advances it identically, once per sampled step.
         self._rng_step = torch.zeros((1,), dtype=torch.int64).to(self.device)
         # SGLANG_TPU_SPEC_TARGET_TP_DETERMINISTIC (the DSV4.1 TP8 layout): extend
@@ -466,6 +507,10 @@ class TpuSpecWorker(BaseSpecWorker):
         # Per (batch bucket, forced num_correct_drafts).
         self._simulated_correct: dict[tuple[int, int], torch.Tensor] = {}
         self._sim_accept_logged: set[tuple[int, bool]] = set()
+        self._sim_accept_on_device = self._sim_accept_on_device_decision()
+        # int32 [lower, upper, threshold] (spec_ops.simulated_draw_params), built
+        # with the simulated tensors when _sim_accept_on_device.
+        self._sim_draw_params: torch.Tensor | None = None
         register_host_batch_padder(self._pad_bs)
         # Built in init_cuda_graphs: the target KV pool it pages after does not exist yet.
         self._pd_hidden_pool: PdHiddenPool | None = None
@@ -683,6 +728,33 @@ class TpuSpecWorker(BaseSpecWorker):
             for pbs in buckets
             for n in range(self.num_verify_rows)
         }
+        if self._sim_accept_on_device:
+            self._sim_draw_params = torch.tensor(
+                simulated_draw_params(self._simulate_acc_len, self.num_verify_rows),
+                dtype=torch.int32,
+            ).to(self.device)
+
+    def _sim_accept_on_device_decision(self) -> bool:
+        """SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE: the fused writer draws the
+        simulated accept lengths (the sim_dev variants); logged once per process.
+        Off without real-draft-token simulation or with another draw method."""
+        if not tpu_envs.SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE.get():
+            return False
+        why = "fused_writer_draws"
+        if not (self._simulate_acc_len > 0 and self._simulate_real_tokens):
+            why = "no_real_draft_token_simulation"
+        elif SIMULATE_ACC_METHOD != "match-expected":
+            why = f"method={SIMULATE_ACC_METHOD}"
+        used = why == "fused_writer_draws"
+        if used not in _SIM_ON_DEVICE_LOGGED:
+            _SIM_ON_DEVICE_LOGGED.add(used)
+            logger.info(
+                "[dsv41] site=sim_accept_on_device used=%s why=%s acc_len=%s",
+                used,
+                why,
+                self._simulate_acc_len,
+            )
+        return used
 
     @staticmethod
     def _snapshot_warm_baseline() -> None:
@@ -1180,7 +1252,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 return None  # fixed-token simulation: finalize_accept
             if not self._sim_accept_compiled(padded_bs):
                 return None
-            return "sim_top_k" if has_top_k else "sim_logits"
+            prefix = "sim_dev_" if self._sim_accept_on_device else "sim_"
+            return prefix + ("top_k" if has_top_k else "logits")
         if not greedy:
             return None  # sampled / filtered / target-only / candidates: rng_step
         if has_top_k:
@@ -1221,19 +1294,35 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> PendingAccept:
         """The inputs _accept would pass that variant's op, in its order (the same
         tensors; the simulated sampler drawn once, as _accept draws it)."""
+        if variant.endswith("_top_k"):
+            target = logits_output.next_token_global_top_k_token_ids
+        else:
+            target = logits_output.next_token_logits
+        return self._pending_accept_on(variant, bucket, draft_result, target)
+
+    def _pending_accept_on(
+        self,
+        variant: str,
+        bucket: BucketState,
+        draft_result: DraftResult,
+        target: torch.Tensor,
+    ) -> PendingAccept:
+        """_pending_accept with ``target`` as the verify's top-k ids or logits."""
         draft_tokens = draft_result.draft_tokens
         bs, n = draft_tokens.shape
         forced = ()
-        if variant.startswith("sim_"):
+        if variant.startswith("sim_dev_"):
+            # The writer draws each request's length: no host draw.
+            forced = (self._sim_draw_params,)
+            rows = bs * (n + 1)
+        elif variant.startswith("sim_"):
             forced = (self._simulated_accept(bs)[0],)
             rows = bs * (n + 1)
         else:
             rows = bs * self.num_verify_rows
         if variant.endswith("_top_k"):
-            target = logits_output.next_token_global_top_k_token_ids
             assert target.shape == (rows, self._top_k_ids_width()), target.shape
         else:
-            target = logits_output.next_token_logits
             assert target.shape[0] == rows, target.shape
         return PendingAccept(
             variant=variant,
@@ -1619,38 +1708,44 @@ class TpuSpecWorker(BaseSpecWorker):
             self._step_host_rows = self._new_step_host_rows(
                 seq_lens=bucket.state.seq_lens, verify_input=verify_input
             )
-            try:
-                with host_input_memo.step_scope(verify_input):
-                    draft_result = self.draft(batch, bucket, rows, verify_input)
-                    if rows is None:
-                        # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
-                        # ran the step-start op and returned the rows; the verify
-                        # builds its row fields in its own program.
-                        rows = self._step_start.rows
-                        self._rows_in_trace_step = True
-                    logits_output, accept = self.verify(
-                        batch,
-                        bucket,
-                        rows,
-                        draft_result,
-                        verify_input,
-                        grammar_barrier=grammar_barrier,
-                        # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
-                        **({"defer_accept": True} if self._accept_in_writer else {}),
+            with contextlib.ExitStack() as commit_window:
+                try:
+                    with host_input_memo.step_scope(verify_input):
+                        draft_result = self.draft(batch, bucket, rows, verify_input)
+                        if rows is None:
+                            # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
+                            # ran the step-start op and returned the rows; the verify
+                            # builds its row fields in its own program.
+                            rows = self._step_start.rows
+                            self._rows_in_trace_step = True
+                        commit_window.enter_context(
+                            self._commit_in_verify_window(bucket, rows, draft_result)
+                        )
+                        logits_output, accept = self.verify(
+                            batch,
+                            bucket,
+                            rows,
+                            draft_result,
+                            verify_input,
+                            grammar_barrier=grammar_barrier,
+                            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
+                            **(
+                                {"defer_accept": True} if self._accept_in_writer else {}
+                            ),
+                        )
+                finally:
+                    self._step_host_rows = None
+                    self._rows_in_trace_step = False
+                if self._target_has_linear_attn:
+                    self._commit_linear_attn_states(
+                        batch=batch,
+                        accept=accept,
+                        pre_verify_lens=bucket.state.seq_lens,
+                        verify_input=verify_input,
                     )
-            finally:
-                self._step_host_rows = None
-                self._rows_in_trace_step = False
-            if self._target_has_linear_attn:
-                self._commit_linear_attn_states(
-                    batch=batch,
-                    accept=accept,
-                    pre_verify_lens=bucket.state.seq_lens,
-                    verify_input=verify_input,
+                committed = self.commit(
+                    batch, bucket.state, rows, verify_input, logits_output, accept
                 )
-            committed = self.commit(
-                batch, bucket.state, rows, verify_input, logits_output, accept
-            )
             if isinstance(accept, PendingAccept) or _is_tail_writer_accept(accept):
                 # Realised by commit's draft KV writer (or, WRITER_IN_TAIL, by the
                 # verify program's): the step's AcceptResult.
@@ -1659,6 +1754,15 @@ class TpuSpecWorker(BaseSpecWorker):
         finally:
             self._step_start = None
         return committed, logits_output, accept
+
+    def _commit_in_verify_window(
+        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+    ) -> contextlib.AbstractContextManager:
+        """The span from step()'s verify to its commit, in which a worker may run
+        the verify and commit's writer as one program
+        (SGLANG_TPU_DSV41_COMMIT_IN_VERIFY); none by default."""
+        del bucket, rows, draft_result
+        return _NO_WINDOW
 
     def _select_step_start_rows(
         self,
@@ -1748,6 +1852,10 @@ class TpuSpecWorker(BaseSpecWorker):
         on_publish_verify: Callable[[torch.Tensor], None] | None = None,
     ) -> GenerationBatchResult:
         self._check_supported(batch=batch, pp_proxy_tensors=pp_proxy_tensors)
+        if self._kv_release_at_batch_start:
+            # Before this batch's launches; the last batch's left the launch worker
+            # ~1 ms ago at 6 rows. Correct at any time: only the cost moves.
+            kv_handback.release_held()
         if getattr(batch, "mixed_verify", None) is not None:
             # A mixed prefill + verify DP step (sglang.srt.speculative.mixed_verify);
             # checked first: its verify-only and idle ranks see is_extend_in_batch.
@@ -3060,7 +3168,48 @@ class TpuSpecWorker(BaseSpecWorker):
             verify_input=verify_input,
             host_kv_rows=self.num_verify_rows,
         ) as view:
-            forward_batch = self._prepare_verify_forward_batch(view, spec_info)
+            return self._verify_forward_batch(
+                view,
+                spec_info,
+                live_bs=verify_input.seq_lens_cpu.shape[0],
+                rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                # Host rows go to the metadata as host copies per verify.
+                memo=self._verify_fb_memo if self._step_host_rows is None else None,
+            )
+
+    def _verify_forward_batch(
+        self,
+        view: ScheduleBatch,
+        spec_info: SpecInput,
+        *,
+        live_bs: int,
+        rows_in_trace: bool,
+        memo: Any,
+    ) -> ForwardBatch:
+        """The verify's ForwardBatch from the bucket view: built, or a
+        SGLANG_TPU_DSV41_VERIFY_FB_MEMO hit (``memo``, None: off)."""
+        key = None
+        if memo is not None and not view.forward_mode.is_idle():
+            from sglang_tpu.models.deepseek_v41 import verify_fb_memo
+
+            key = verify_fb_memo.memo_key(
+                view,
+                live_bs=live_bs,
+                width=self.num_verify_rows,
+                rows_in_trace=rows_in_trace,
+            )
+        if key is not None:
+            TpuSpecWorker._set_verify_view_fields(view, spec_info)
+            forward_batch = memo.reuse(
+                backend=self.target_worker.model_runner.attn_backend,
+                view=view,
+                key=key,
+            )
+            if forward_batch is not None:
+                if rows_in_trace:
+                    forward_batch.tpu_rows_in_trace = True
+                return forward_batch
+        forward_batch = self._prepare_verify_forward_batch(view, spec_info)
         mode = forward_batch.forward_mode
         if mode.is_target_verify() or mode.is_idle():
             from sglang_tpu.models.deepseek_v41.fused_ep_op import (
@@ -3069,21 +3218,20 @@ class TpuSpecWorker(BaseSpecWorker):
 
             # Fused EP routes only the live requests' verify rows; an idle DP
             # rank still runs the bucket in lockstep but routes none.
-            set_live_verify_rows(
+            set_live_verify_rows(forward_batch, live_bs * self.num_verify_rows)
+        if key is not None:
+            memo.record(
                 forward_batch,
-                verify_input.seq_lens_cpu.shape[0] * self.num_verify_rows,
+                backend=self.target_worker.model_runner.attn_backend,
+                key=key,
             )
-        if mode.is_target_verify() and getattr(self, "_rows_in_trace_step", False):
+        if mode.is_target_verify() and rows_in_trace:
             # STEP_START_IN_DRAFT: the verify's rows in its own program.
             forward_batch.tpu_rows_in_trace = True
         return forward_batch
 
-    def _prepare_verify_forward_batch(
-        self, batch: ScheduleBatch, spec_info: SpecInput
-    ) -> ForwardBatch:
-        # The window already owns the verify slots (batch.out_cache_loc), so this
-        # never calls a verify input's prepare_for_verify, which may allocate.
-        # Attention metadata is left to the runner, which pads to buckets first.
+    @staticmethod
+    def _set_verify_view_fields(batch: ScheduleBatch, spec_info: SpecInput) -> None:
         batch.input_ids = spec_info.draft_token
         batch.spec_info = spec_info
         batch.forward_mode = (
@@ -3091,6 +3239,14 @@ class TpuSpecWorker(BaseSpecWorker):
             if batch.forward_mode.is_idle()
             else ForwardMode.TARGET_VERIFY
         )
+
+    def _prepare_verify_forward_batch(
+        self, batch: ScheduleBatch, spec_info: SpecInput
+    ) -> ForwardBatch:
+        # The window already owns the verify slots (batch.out_cache_loc), so this
+        # never calls a verify input's prepare_for_verify, which may allocate.
+        # Attention metadata is left to the runner, which pads to buckets first.
+        TpuSpecWorker._set_verify_view_fields(batch, spec_info)
         if not batch.forward_mode.is_idle():
             prepare_mamba_track_for_verify(batch)
         forward_batch = ForwardBatch.init_new(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterator
 
@@ -16,10 +17,27 @@ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
 from sglang.srt.mem_cache.memory_pool import ReqToTokenPool
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.model_executor.pool_configurator import MemoryPoolConfig
-from sglang.srt.runtime_context import get_schedule, get_spec
+from sglang.srt.runtime_context import (
+    get_schedule,
+    get_spec,
+    set_pp_override_fast_path,
+)
 from sglang.srt.speculative.draft_parallel import resolve_draft_parallel_layout
 from sglang.srt.speculative.spec_utils import draft_pp_context, draft_tp_context
 from sglang_tpu.compilation.decoder_compile_policy import DecoderTpuCompilePolicy
+from sglang_tpu.envs import envs as tpu_envs
+
+logger = logging.getLogger(__name__)
+
+
+def _engage_pp_override_fast_path() -> bool:
+    """SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST: turn on the exact fast path of the
+    draft scope's pp override (draft_pp_context), process-wide. Never turns it off."""
+    if not tpu_envs.SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST.get():
+        return False
+    set_pp_override_fast_path(True)
+    logger.info("[dsv41] site=draft_context_pp_fast used=True")
+    return True
 
 
 class TpuDraftWorker(ABC):
@@ -33,6 +51,7 @@ class TpuDraftWorker(ABC):
 
     def __init__(self, target_runner: ModelRunner) -> None:
         self._target_runner = target_runner
+        _engage_pp_override_fast_path()
         # Resolved here, in the target scope, as EAGLEWorkerV2 resolves its own.
         self.parallel_layout = resolve_draft_parallel_layout(
             DraftParallelSpec(tp_execution=self._draft_tp_execution())

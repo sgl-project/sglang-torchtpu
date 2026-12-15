@@ -306,6 +306,9 @@ def make_fused_ep_moe(
     :func:`push_options` for the operands' local experts. It runs the
     kernel's fused stage without the push layer's optional fused shared
     expert, so the output stays the routed experts alone, as on all-gather.
+    ``weight_offset`` (i32 [1], push only): w1 / w2 and their scales are a
+    stack of several layers' tables and this layer's local expert e is read
+    in place at row weight_offset + e.
     """
     import jax
     import jax.numpy as jnp
@@ -378,6 +381,7 @@ def make_fused_ep_moe(
         shared=None,
         topk_ids=None,
         topk_weights=None,
+        weight_offset=None,
     ):
         # Static placement (expert_slot) and load accounting (expert_load) only
         # when given, so the default call is unchanged.
@@ -392,13 +396,18 @@ def make_fused_ep_moe(
             placement["expert_slot"] = expert_slot
         if expert_load is not None:
             placement["expert_load"] = expert_load
+        # Stacked weight tables read in place (push only): the local experts
+        # are the gating's columns, not the tables' rows.
+        if weight_offset is not None:
+            placement["weight_offset"] = weight_offset
+        routed = w1.shape[0] if weight_offset is None else gating.shape[1]
         # Static per traced shape: x holds every rank's rows.
         chosen = resolve_dispatch(
             dispatch, rows_per_rank=x.shape[0] // ep, push_max_rows=push_max_rows
         )
         push = {}
         if chosen == DISPATCH_PUSH:
-            push["push_options"] = push_options(w1.shape[0] // ep, env_options)
+            push["push_options"] = push_options(routed // ep, env_options)
         if (shared is None) != (shared_limit is None):
             raise ValueError(
                 "pass the shared operands exactly when shared_limit is set"

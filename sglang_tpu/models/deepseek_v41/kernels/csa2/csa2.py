@@ -806,7 +806,13 @@ def _csa2_kernel_impl(
     # Staged operands arrive in HBM and are copied into VMEM once, overlapping
     # the first tiles' input DMAs; the kernel then reads them as if resident.
     staged = []
-    if staged_sink is not None:
+    sink_scalars = None
+    if isinstance(sink_ref, _ScalarView):
+        # CSA2_SINK_IN_SMEM: packed operands carry the sink as INT32 bits in
+        # SMEM; it is written to VMEM once below, while the first tiles' DMAs
+        # are in flight.
+        sink_scalars, sink_ref = sink_ref, staged_sink
+    elif staged_sink is not None:
         staged.append((sink_ref, staged_sink))
         sink_ref = staged_sink
     if staged_rope is not None:
@@ -848,6 +854,18 @@ def _csa2_kernel_impl(
             start(i, i)
 
     start_padding()
+
+    if sink_scalars is not None:
+        # One 8-head sublane group per store: eight scalar selects into one
+        # vreg, then a bitcast back to the FP32 sink.
+        group_rows = lax.broadcasted_iota(jnp.int32, (8, 1), 0)
+        for group in range(heads // 8):
+            bits = jnp.zeros((8, 1), jnp.int32)
+            for row in range(8):
+                bits = jnp.where(group_rows == row, sink_scalars[group * 8 + row], bits)
+            staged_sink[pl.ds(group * 8, 8), :] = lax.bitcast_convert_type(
+                bits, jnp.float32
+            )
 
     for copy in staged:
         copy.wait()
@@ -963,19 +981,26 @@ def _csa2_kernel(
     ordered_prologue: bool = False,
     padding_dma: bool = False,
     swa_tile_max: bool = False,
+    sink_in_smem: bool = False,
 ) -> None:
     """Use the uniform tile pipeline only after checking every request boundary."""
+    sink_view = None
     if scalar_layout is None:
         (plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref), refs = (
             refs[:5],
             refs[5:],
         )
     else:
-        plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref = (
+        views = tuple(
             _ScalarView(refs[0], offset, shape) for offset, shape in scalar_layout
         )
+        plan_ref, positions_ref, lengths_ref, pages_ref, bounds_ref = views[:5]
+        if sink_in_smem:
+            sink_view = views[5]
         refs = refs[1:]
     q_hbm, kv_hbm, scales_hbm, swa_hbm, sink_ref, rope_hbm, *refs = refs
+    if sink_view is not None:
+        sink_ref = sink_view
     q_buf = refs[4 if owners == "aliased" else 2 if owners == "new" else 1]
     bq, heads = q_buf.shape[1], q_hbm.shape[1]
     batch, tokens = pages_ref.shape[1], positions_ref.shape[0]
@@ -1027,6 +1052,13 @@ def _csa2_kernel(
     for request in range(batch + 1):
         uniform = check_boundary(request, uniform)
     lax.cond(uniform, lambda: run(True), lambda: run(False))
+
+
+def _sink_in_smem() -> bool:
+    """SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM.get())
 
 
 def _ordered_prologue() -> bool:
@@ -1087,6 +1119,7 @@ def _padding_dma() -> bool:
         "padding_dma",
         "stream_metadata",
         "swa_tile_max",
+        "sink_in_smem",
     ),
 )
 def csa2(
@@ -1114,6 +1147,7 @@ def csa2(
     padding_dma: bool | None = None,
     stream_metadata: bool = False,
     swa_tile_max: bool | None = None,
+    sink_in_smem: bool | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1137,6 +1171,9 @@ def csa2(
     ``packed_operands`` passes the five scalar arrays as one SMEM operand, and
     the sink, RoPE rows and main scales in HBM; the kernel copies them into
     VMEM itself, so XLA stages one operand before the call instead of seven.
+    ``sink_in_smem`` (with ``packed_operands``; None reads
+    SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM) moves the sink into the SMEM operand as
+    INT32 bits instead of its own HBM operand.
     Results are bitwise identical.
 
     ``stream_metadata`` streams the RoPE rows and main scales per query tile
@@ -1270,7 +1307,14 @@ def csa2(
     )
     scalar_layout = None
     scalar_operands = scalars
+    if sink_in_smem is None:
+        sink_in_smem = _sink_in_smem()
+    sink_in_smem = bool(packed_operands and sink_in_smem)
     if packed_operands:
+        if sink_in_smem:
+            # The sink rides in the packed SMEM operand as INT32 bits; a
+            # (1, heads) row and a (heads,) vector flatten to the same order.
+            scalars += (lax.bitcast_convert_type(sink, jnp.int32).reshape(-1),)
         scalar_layout = _scalar_layout(tuple(value.shape for value in scalars))
         scalar_operands = (jnp.concatenate([value.reshape(-1) for value in scalars]),)
     # Reserve three quarters of VMEM for four Q/KV buffers, decoded KV,
@@ -1292,7 +1336,7 @@ def csa2(
         pltpu.HBM if has_main else None,
         metadata_space if has_main else None,
         tuple(pltpu.HBM for _ in banks),
-        pltpu.HBM if packed_operands else pltpu.VMEM,
+        None if sink_in_smem else pltpu.HBM if packed_operands else pltpu.VMEM,
         metadata_space,
     )
     inputs = (
@@ -1300,7 +1344,7 @@ def csa2(
         main_kv,
         main_kv_scale[:, None, :] if main_kv_scale is not None else None,
         banks,
-        sink_operand,
+        None if sink_in_smem else sink_operand,
         rope_cache,
     )
     # Pin the attention output to HBM. As a plain ShapeDtypeStruct XLA may
@@ -1336,6 +1380,7 @@ def csa2(
             ordered_prologue=_ordered,
             padding_dma=padding_dma,
             swa_tile_max=swa_tile_max,
+            sink_in_smem=sink_in_smem,
         ),
         out_shape=out_shape,
         input_output_aliases=aliases,
@@ -1368,7 +1413,11 @@ def csa2(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((4,)),
                 pltpu.SMEM((tile_capacity * 3,), jnp.int32),
-                pltpu.VMEM(sink_operand.shape, jnp.float32)
+                (
+                    pltpu.VMEM((heads, 1), jnp.float32)
+                    if sink_in_smem
+                    else pltpu.VMEM(sink_operand.shape, jnp.float32)
+                )
                 if packed_operands
                 else None,
                 pltpu.VMEM(rope_cache.shape, jnp.float32) if staged_metadata else None,

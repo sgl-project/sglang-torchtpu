@@ -51,6 +51,18 @@ class TpuEnvs:
     # it, a cached list of state slots instead of rebuilding it in every
     # get_state/set_state. Same swap decisions and pool contents.
     SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_LEAN = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_SWAP: keep the pool tensors a handback
+    # swaps out alive until the next handback on the same pool, so they are not
+    # freed while the launch worker still holds them as donated inputs. Same swap
+    # decisions and pool contents; only when the old tensor objects die moves.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP = EnvBool(False)
+    # With SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_DEFER_DROP: a handback adds the
+    # tensors it swaps out to its pool's kept ones instead of dropping the kept
+    # ones, and the TPU spec worker drops every pool's kept tensors at the start
+    # of each batch, when none of its launches is in flight (at most 4 handbacks'
+    # worth per pool otherwise). Same swap decisions and pool contents; only when
+    # the old tensor objects die moves. Changes no program.
+    SGLANG_TPU_DIRECT_COMPILE_KV_HANDBACK_RELEASE_AT_BATCH_START = EnvBool(False)
     # Debug: once per direct_compile executable, log the bound inputs that are
     # views, non-contiguous or offset (name, shape, stride, offset, is-view): each
     # can cost an eager as_strided before the launch. Log only.
@@ -350,6 +362,12 @@ class TpuEnvs:
     # reshape, whose vocab-major output XLA copies. Same contraction and scale
     # order (bitwise). Read at trace time.
     SGLANG_TPU_DSV41_VOCAB_HEAD_3D_DOT = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 under the TP8 layout (one attention-TP group over the
+    # world), the verify's top-1 head scores this rank's own FP8 head rows instead
+    # of all-to-alling every rank's rows and scales to keep rank 0's copy. Bitwise
+    # equal while every rank holds the same head rows (the TP8 residual is
+    # replicated); other layouts ignore it. Read at load; the op name carries it.
+    SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
@@ -812,6 +830,29 @@ class TpuEnvs:
     # DSV4.1 CSA2: one packed scalar-prefetch operand; sink, RoPE rows and main
     # scales stay in HBM for the kernel to DMA (bitwise identical).
     SGLANG_TPU_DSV41_CSA2_PACKED_OPERANDS = EnvBool(False)
+    # DSV4.1 main-KV gather groups: split at the decoder tail start only for
+    # decoder-replay extends; verify and decode forwards keep the full groups (one
+    # gather per group past the tail start instead of one per layer). Same
+    # records. Off: every forward uses the split groups.
+    SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD = EnvBool(False)
+    # With CSA2_PACKED_OPERANDS: the sink rides in the packed SMEM operand as
+    # int32 bits instead of its own HBM operand and DMA (bitwise). Off: the sink
+    # stays in HBM.
+    SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM = EnvBool(False)
+    # DSV4.1 FP8 gathered scorer: compute both rows' masked scores, then store row
+    # 0 and row 1 (the fused top-k's order); off: mask and store row 1 first.
+    # Same stored values.
+    SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE = EnvBool(False)
+    # Two-shot all-reduce kernel: start each peer's reduce-scatter DMA as soon as
+    # that peer signals it is resident (one bit per peer on the barrier semaphore)
+    # instead of after a full barrier. Same sums. Off: the full barrier.
+    SGLANG_TPU_TWOSHOT_PER_PEER_READY = EnvBool(False)
+    # DSV4.1 dense indexer scorer: trace the prefetch's live-page bound only when
+    # page skipping is on (it is unused otherwise). Same scores. Off: traced always.
+    SGLANG_TPU_DSV41_DENSE_LIVE_PAGES_ONLY_WITH_SKIP = EnvBool(False)
+    # DSV4.1 decoder-replay tail tables with index-page reuse: one replacement of
+    # the tail tables' index pages instead of two equal ones (same tables).
+    SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE = EnvBool(False)
     # DSV4.1 CSA2: attend_gathered launches (gathered main KV, one launch over all
     # rows) with more query rows than this stream their RoPE rows and main scales
     # per tile instead of keeping them in VMEM (3 KiB a row); at 4096 rows they
@@ -992,6 +1033,13 @@ class TpuEnvs:
     # loses; the 2048-row extend's sign depends on the key distribution). Unset:
     # every row count (the plain IDX_SKIP_PAST_PAGES behaviour).
     SGLANG_TPU_DSV41_IDX_SKIP_PAST_PAGES_MAX_ROWS = EnvInt(None)
+    # DeepSeek-V4.1 with a vocab-parallel embedding (attention TP > 1): keep the
+    # whole table on every rank (+1.32 GB HBM, gathered at load before the KV pool
+    # is sized) and gather rows inside compiled graphs with the EMBED_ROWS kernel,
+    # so the target and the shared DSpark draft drop the embedding all-reduce.
+    # Bitwise: ids outside the vocab give zero rows and -0.0 becomes +0.0, as the
+    # all-reduce returns them. Logs site=embed_replicated.
+    SGLANG_TPU_DSV41_EMBED_REPLICATED = EnvBool(False)
     # With the device Engram history: cast a forward's device-resident request
     # slots, token ids and positions to int32 as one fused program
     # (fused_eager_ops) instead of one program per cast. Same ids.
@@ -1027,6 +1075,11 @@ class TpuEnvs:
     # --xla_tpu_offload_gather_to_sparsecore=false keeps on the TensorCore.
     # Implies the packed layout. Same outputs.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SC_GATHER = EnvBool(False)
+    # With ENGRAM_GLUE_FUSE under the TP8 layout (every rank stages the same hash
+    # ids): each owner takes its own columns locally and gathers them once, then
+    # sends one copy to every rank; no ids all-to-all and 1/W of the gathered rows.
+    # Same rows. Read at load; the op name carries it.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP = EnvBool(False)
     # SC_GATHER only for lookups of at least this many hash rows per rank (a
     # program's static token count): below it the SparseCore's fixed cost loses.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS = EnvInt(256)
@@ -1176,12 +1229,43 @@ class TpuEnvs:
     # probabilities are no longer written back into the logits (nothing reads
     # them in this case). Off: no change.
     SGLANG_TPU_DSV41_FUSED_TEMPERATURE_DRAW = EnvBool(False)
+    # With SGLANG_TPU_DSV41_ACCEPT_IN_WRITER and compiled real-draft-token
+    # simulation (SGLANG_SIMULATE_ACC_METHOD=match-expected): the fused writer
+    # draws each request's simulated accept length on device, from a hash of
+    # its row, length and first draft token, instead of the host drawing one
+    # length per step with torch's CPU RNG. Same per-request distribution
+    # (floor / ceil of SGLANG_SIMULATE_ACC_LEN); different draws. Simulation only.
+    SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE = EnvBool(False)
+    # With SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: a busy step whose accept fuses into
+    # commit's draft KV writer launches the target verify and that writer as one
+    # compiled program, at the verify's call (models/deepseek_v41/commit_in_verify.py):
+    # one launch per cycle fewer, the verify launched no later, the writer earlier.
+    # Each part traced as its own program is, so the outputs are the two programs'
+    # (bitwise; checked at boot). "1" on; "check" also reruns the separate
+    # programs after each fused program's first launches and raises unless every
+    # output is bitwise equal, and raises once fallbacks pass 5% of busy steps.
+    # "" (default) is off. Logs site=commit_in_verify.
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY = EnvStr("")
+    # With SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: the decode buckets (requests) whose
+    # fused programs compile at startup, e.g. "2,4"; "" compiles every bucket.
+    # Each is a verify-sized compile; other buckets keep the separate launches.
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS = EnvStr("")
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that
     # never confirmed and the KV free fence could free its pages. The tail is a few
     # int64s and the copy runs off the scheduler thread. Default off until measured.
     SGLANG_TPU_SYNC_DRAFT_TAIL_D2H = EnvBool(False)
+    # With SGLANG_TPU_DSV41_PACKED_RESULT_D2H: the scheduler thread reads a packed
+    # DSpark result itself, so it never waits for the result-copy thread to take
+    # the GIL back after its D2H (result_copy_worker.MainThreadRead). "sync": a
+    # blocking D2H when the result is processed. "early": a non_blocking D2H
+    # issued after the next step's draft launch (else before the next result's
+    # copy, else when processed), waited on through copy_done. "check": "early",
+    # plus a blocking D2H when processed that must equal it bitwise (logged).
+    # Same tensor, same bytes; results the pack does not cover keep the thread.
+    # Under SGLANG_TPU_SYNC_DRAFT_TAIL_D2H every mode reads as "sync". "" = off.
+    SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN = EnvStr("")
     # Spec step: read the verify input's host lengths once per step and answer the
     # KV length bounds / sums / prefix lists from those ints (fresh tensors per
     # call), and reuse the sampled-row filter flags while the host sampling params
@@ -1221,6 +1305,41 @@ class TpuEnvs:
     # path as a plain verify (no dead DP-count uploads; the cached bucket scalar with
     # the scalar cache) instead of skipping it (hooks/mlp_sync_cache.py).
     SGLANG_TPU_NATIVE_MLP_SYNC_CACHE_MIXED = EnvBool(False)
+    # The same per-bucket device copy of the verify's global num_token_non_padded
+    # without attention DP (TP8 layout), where the scalar cache above never engages
+    # (hooks/verify_scalar_cache.py). Same values.
+    SGLANG_TPU_DSV41_VERIFY_SCALAR_CACHE = EnvBool(False)
+    # The packed verify window's pinned staging filled through NumPy (range check,
+    # int32 cast and padding) instead of torch.aminmax / .to / slice assigns per
+    # step (spec_utils.padded_h2d_with_column). Same bytes, same upload.
+    SGLANG_TPU_DSV41_VERIFY_WINDOW_NUMPY_STAGE = EnvBool(False)
+    # The draft scope's pp override (pp_size, pp_rank, pp_group only) skips the full
+    # topology check while the rest of the topology is unchanged since it last
+    # passed (runtime_context.set_pp_override_fast_path). Same parallel state.
+    SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST = EnvBool(False)
+    # With SGLANG_TPU_DSV41_STEP_START_IN_DRAFT, the draft forward's ForwardBatch,
+    # its loaded copy and its row-plan key are reused while the bucket, live count,
+    # slots and slot tables repeat (models/deepseek_v41/draft_fb_memo.py): only the
+    # host lengths, slot tensors and step-start carry are set per step, and the
+    # compile policy's prepare is skipped. Same batches and metadata.
+    SGLANG_TPU_DSV41_DRAFT_FB_MEMO = EnvBool(False)
+    # The target verify's ForwardBatch, its loaded copy and its row-plan key, reused
+    # while the bucket, live count, slots, requests and slot tables repeat
+    # (models/deepseek_v41/verify_fb_memo.py): the draft tokens, positions, cache
+    # slots, lengths and spec_info are set per verify, prepare is skipped except
+    # the per-step uploads and the launch-prep cut. Same batches and metadata.
+    SGLANG_TPU_DSV41_VERIFY_FB_MEMO = EnvBool(False)
+    # With SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: split the busy step's carried
+    # step-start arguments once (draft_step_start.step_carry) and reuse the splits
+    # in the draft metadata's carry, and the relay + step tensor signature in the
+    # draft's specialization key (kept on the carry); the verify's in-trace rows
+    # key skips its pytree walk. Same carries, same keys (equal tuples).
+    SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO = EnvBool(False)
+    # Launch input assembly: packed_bases from the fields' leaves alone (no lifted
+    # values or view specs, which only a flatten reads), and with
+    # SGLANG_TPU_DSV41_DIRECT_PREFIX_CACHE each shared key path prefix of the
+    # launch's tensor leaves read once per call. The same tensors in the same order.
+    SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST = EnvBool(False)
     SGLANG_TPU_ALLOW_SPEC_RECOMPILE = EnvBool(False)
     # Serve input (prompt) logprobs on the compiled backend. Opt-in because it
     # is not free for anyone else: the compiled extend must return every prefill
@@ -1319,6 +1438,25 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN = EnvBool(False)
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_ANCHORS = EnvBool(True)
     SGLANG_TPU_DSV41_MARKOV_TAIL_LEAN_PICK = EnvBool(True)
+    # With MARKOV_SHARD under the TP8 layout (every rank holds every row): each rank
+    # scores its own rows against its vocab slice instead of gathering the W identical
+    # copies (no row or anchor all-to-all; 1/W of the scorer rows and of the per-step
+    # argmax). Each step's (max, id) exchange and pick are unchanged, so the drafts are
+    # those of the gathered path; inert (used=False) outside the TP8 layout.
+    SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS = EnvBool(False)
+    # CSA2 main-KV gather (gather_main and the gather-and-attend leader): at the verify
+    # buckets of 1-4 requests x 6 rows (page tables up to 4096 columns), the callers'
+    # compressed-length mask, the page lookup, the records and the valid counts as one
+    # Pallas call (decode_preparation.main_records_masked_call) instead of ~6 XLA ops
+    # and the page-id custom call. Integer ops only: bitwise.
+    # Logs site=main_records_small.
+    SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED = EnvBool(False)
+    # Index layers at verify sizes (<= 24 rows): the main wq_b reads q_lora through an
+    # XLA optimization barrier (models/deepseek_v41/main_q_fence.py), so XLA no longer
+    # merges its quantization and dequantization with the indexer's wq_b and may run
+    # the main q projection inside the SparseCore top-k / gather waits. Same values;
+    # logs site=idx_main_q_fence per layer and rows.
+    SGLANG_TPU_DSV41_IDX_MAIN_Q_FENCE = EnvBool(False)
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)
@@ -1578,6 +1716,12 @@ class TpuEnvs:
     # then -1), the same set as the sorted ids but in scan order, so CSA2 accumulates in a
     # different order: same-set exact, not bitwise (needs an accuracy check). Default off.
     SGLANG_TPU_DSV41_IDX_STREAM_NO_COMPACT = EnvBool(False)
+    # DSV4.1 candidate-consumer layers (24/28/32/36): programs of at most this many
+    # rows select with the TensorCore top-k fused into the gathered scorer
+    # (fp8_gathered_mqa_topk: no score buffer, SparseCore top-k or sort; Perf Lab
+    # V-307). Same IDs as the SparseCore path: ties at the k-th score are taken in
+    # streaming_topk's scan order, as it takes them. 0 = off; logs site=idx_fused_topk.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS = EnvInt(0)
     # DSV4.1 indexer decode: the dense scorer also reduces block maxima, which
     # the maxima-based block top-k consumes (and folds for the 1M publishing layer).
     SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)
@@ -1587,6 +1731,29 @@ class TpuEnvs:
     # IDX_MAXIMA engages only for programs of at most this many rows (verify
     # buckets); extend programs keep the default selection.
     SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS = EnvInt(384)
+    # DSV4.1 candidate publication (the 1M source layer's top-2048 over block
+    # scores), programs of at most IDX_MAXIMA_MAX_ROWS rows: run the SparseCore
+    # top-k on the widest single-subcore slice (32768 blocks, p=1) outside any
+    # conditional, so XLA can overlap it with the next calls, instead of inside
+    # SCTOPK_SHORT_ROWS' lax.switch, which blocks the TensorCore (Perf Lab
+    # LF-0094). Rows past the slice take the partitioned call in a lax.cond.
+    # Same IDs and order; logs site=sctopk_publish_slice.
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE = EnvBool(False)
+    # With PUBLISH_TOPK_SLICE, L2 verify MK (INDEX post / split): the source
+    # layer's selection returns the publication top-2048's operands and the MK
+    # hook issues it after the layer's record gather; the first candidate consumer
+    # reads the candidates through a barrier with its own head weights. The
+    # SparseCore call then runs under the next MK call instead of queueing ahead
+    # of the source's own top-512, and its consumers stop waiting on it before
+    # that call (Perf Lab A-1217). Same IDs; logs site=publish_topk_defer.
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER = EnvBool(False)
+    # DSV4.1 dense index scorer (fp8_paged_mqa_logits; Perf Lab K-8 V-382), on
+    # verify calls (block maxima) of at most 24 rows: 32768-key tiles, 6 K buffers,
+    # issue depth 12 and block maxima folded in registers, with each fragment's
+    # head-sum path keyed to today's 65536-key tile. Same scores and maxima
+    # bitwise. Prefill, resident-K and other calls keep today's kernel. Read at
+    # trace time.
+    SGLANG_TPU_DSV41_IDX_SCORER_V382 = EnvBool(False)
     # DeepSeek-V4.1 indexer: a decode/verify program whose rows exceed the untiled
     # score cap (2^27 elements / width: 128 rows at the 1M publisher, 256 at 512K) keeps
     # the pipelined (maxima / block top-k) path: rows become the largest divisor of T
@@ -1724,6 +1891,84 @@ class TpuEnvs:
     # forward's MoE padded-row bound pick no expert. Needed because the TPU router
     # fast path ignores that bound. Live rows are bitwise unchanged.
     SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS = EnvBool(False)
+    # DeepSeek-V4.1 Layout 2: run a verify's plain layers (the runs between index
+    # layers) through the Layout-2 verify megakernel (models/deepseek_v41/
+    # l2_verify_mk.py): "off", "layer" (one call per plain layer) or "segment" (one
+    # call per run of plain layers). Engages only with attention TP 8, attention
+    # DP 1, the local EP4 expert loop and verify rows 6/12/18/24; logs
+    # site=l2_verify_mk used=... at boot. "off" registers no hook.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: only these segments, by first-last layer
+    # ("3-7,21-23"); empty = every segment the kernel accepts.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_SEGMENTS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: run the unfused-chain stub
+    # (kernels/l2_mk_unfused.py) instead of kernels/l2_mk_segment.py. Integration
+    # checks only: the stub copies each layer's SWA pool for its attention.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_STUB = EnvBool(False)
+    # The local writer of the segment's new SWA rows (after the call, same program):
+    # "xla" (an XLA scatter into the donated pools) or "sparsecore" (the unfused
+    # path's write_swa_pages with one publish plan for the segment) or
+    # "pallas_rmw" (one local Pallas call per segment that reads, merges and
+    # writes back each touched 16-slot tile of every layer's pool) or
+    # "pallas_rmw_once" (the same writer once per verify, after the layer stack,
+    # over every engaged call's layers; the calls donate no pool; Perf Lab A-812).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_WRITER = EnvStr("xla")
+    # With the "pallas_rmw_once" writer: a call led by a candidate consumer (24,
+    # 28, 32, 36) whose selection runs the SparseCore top-k flushes the calls
+    # before it there, the first new pool and the raw top-k IDs through one
+    # optimization barrier, so XLA runs the flush inside the top-k wait (Perf Lab
+    # LF-0094; models/deepseek_v41/topk_fill.py). Later calls flush after the
+    # layer stack. "" = off; "all" = every consumer; else the consumers' layer
+    # ids ("36": one flush of 2-35 there; each flush call costs ~2.6 us fixed,
+    # LF-0063). Same values; logs site=l2_verify_mk_topk_fill.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL = EnvStr("")
+    # The segment kernel's knobs (kernels/l2_mk_segment.DEFAULT_CFG) as
+    # "name=int,...", e.g. "mk_strided=0,mk_vmem_mib=62": the Mosaic-compile
+    # fallbacks (mk_strided=0 row copies, mk_layer_loop=0 unrolled layers,
+    # mk_vmem_mib scoped VMEM limit) and the prefetch / ring-depth variants;
+    # the K-25 cuts mk_rec_bufs (record rows in flight, default 3),
+    # mk_shared_after_dedup, mk_router_dots, mk_dedup_vec and mk_combine1
+    # (each default 0). Empty = the kernel's defaults. Not read by the stub.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: knob sets per call length, as
+    # "layers:name=int,...;layers:..." (e.g. "3:mk_rec_bufs=6,mk_combine1=1"). A
+    # call of that many layers runs its set instead of _KNOBS (no merge); other
+    # lengths keep _KNOBS. Empty = _KNOBS for every call.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_KNOBS_BY_LAYERS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the index layers around the calls (Perf
+    # Lab A-622 design B). "off": they stay unfused between the calls. "post": an
+    # index layer runs its own pre-attention path (q, kv, compressor, index K,
+    # indexer, SparseCore top-k) and record gather in XLA, then its attention
+    # onward is the first layer of the next call (segments 2-7, 8-13, ..., 36-39).
+    # "split": also, a call followed by an index layer without Engram runs that
+    # layer's K-9 seam and qa epilogue (the boundary into it) before it returns.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX = EnvStr("off")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=split: a call followed by an index
+    # layer WITH Engram (8-13 > 14) also takes that exit, at verify rows <= 12: the
+    # call applies the layer's Engram gate inside its K-9 (kv = the layer's lookup
+    # and wkv, gathered over TP8 when split) and the model loop skips that layer's
+    # Engram. 18 / 24 rows keep the plain exit. Not bitwise (the gate's f32 sums).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: every l2_mk_segment call takes its entry q / kv
+    # at the verify rows and the record scales as [T * 4, 128] (kernel knob mk_trow_in),
+    # so XLA runs no pad per call in the index hand-off windows. Bitwise; logs
+    # site=l2_mk_trow_operands per call.
+    SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: expert replicas in every l2_mk_segment call
+    # (kernel knob mk_replicas; models/deepseek_v41/l2_mk_replicas.py). The value
+    # names a hot-set file (a path, or the file name of one packaged in
+    # models/deepseek_v41/expert_layouts): each EP rank's R flexible experts per
+    # layer, also held by the next EP rank, and per layer the kernel picks the
+    # copy that evens the ranks' expert counts. +R * 0.46 GB per device. Not
+    # bitwise where an expert moves (bf16 partials). Empty = off.
+    SGLANG_TPU_DSV41_L2_MK_REPLICAS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
+    # fails (at load for the boot plan, after warmup for every verify rows bucket,
+    # naming each missing segment and its why). Empty = the _SEGMENTS list, or
+    # without one every segment of the plan whose layers the kernel covers;
+    # "2-7,8-13" = those; "N" = at least N per rows bucket; "none" = no check.
+    # Host-side only (not in the compile-cache key).
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT = EnvStr("")
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

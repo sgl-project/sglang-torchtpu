@@ -185,6 +185,7 @@ def _worker(
     tp=1,
     linear=False,
     cls=_Shell,
+    acc_len=3.0,
 ):
     """A block worker shell with the decisions __init__ makes (read under the
     caller's env overrides). mode: "sim" (real-draft-token simulation), "fixed"
@@ -203,9 +204,15 @@ def _worker(
     w._verify_input_pack = False
     w._compiled_tail_flag = False
     w._verify_top_k_width = TOP_K_WIDTH if top_k else None
-    w._simulate_acc_len = 3.0 if mode in ("sim", "fixed") else 0
+    w._simulate_acc_len = acc_len if mode in ("sim", "fixed") else 0
     w._simulate_real_tokens = mode == "sim"
     w._sim_accept_logged = set()
+    w._sim_accept_on_device = w._sim_accept_on_device_decision()
+    w._sim_draw_params = (
+        torch.tensor(spec_ops.simulated_draw_params(acc_len, width), dtype=torch.int32)
+        if w._sim_accept_on_device
+        else None
+    )
     w._verify_ct = 0
     w._rng_step = torch.zeros((1,), dtype=torch.int64)
     w._accept_threshold_single = 1.0
@@ -757,7 +764,7 @@ class AcceptInWriterTest(CustomTestCase):
         for int32 in (False, True):
             with INT32.override(int32):
                 for variant, pbs, width in itertools.product(
-                    FUSED_ACCEPT, BUCKETS, (2, 6)
+                    FUSED_ACCEPT_OPS, BUCKETS, (2, 6)
                 ):
                     forced = torch.full((pbs,), 1, dtype=spec_int_dtype())
                     args = fused_accept_warm_args(
@@ -1537,6 +1544,249 @@ class TpRankCheckPerStepTest(CustomTestCase):
                 # on which program produced them.
                 for pbs, forms in by_bucket.items():
                     self.assertEqual(len(forms), 1, (msg, pbs))
+
+
+ON_DEVICE = tpu_envs.SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE
+# AgentX's simulated accept length over DSpark's 6 verify rows.
+_ACC_LEN = 3.51
+
+
+class SimAcceptOnDeviceTest(CustomTestCase):
+    """SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE: the fused writer draws each
+    request's simulated accept length; the host draws nothing."""
+
+    def setUp(self):
+        pr._LOGGED.clear()
+        bsw._ACCEPT_IN_WRITER_LOGGED.clear()
+        base._SIM_ON_DEVICE_LOGGED.clear()
+
+    def test_draw_params_match_the_host_sampler_support_and_weight(self):
+        """match-expected's two lengths and upper weight, clamps included, as
+        spec_utils.sample_simulated_acc_len draws them."""
+        for acc_len, max_len, want in (
+            (3.51, 6, (3, 4, 0.51)),
+            (3.0, 6, (3, 4, 0.0)),
+            (0.4, 6, (1, 2, 0.0)),
+            (5.75, 6, (5, 6, 0.75)),
+            (6.0, 6, (6, 6, 0.0)),
+            (9.0, 6, (6, 6, 0.0)),
+            (1.5, 2, (1, 2, 0.5)),
+        ):
+            lower, upper, threshold = spec_ops.simulated_draw_params(acc_len, max_len)
+            self.assertEqual((lower, upper), want[:2], (acc_len, max_len, lower, upper))
+            self.assertAlmostEqual(threshold / (1 << 24), want[2], places=6)
+            gen = torch.Generator().manual_seed(0)
+            seen = {
+                base.sample_simulated_acc_len(
+                    acc_len, "match-expected", max_len, generator=gen
+                )
+                for _ in range(400)
+            }
+            self.assertLessEqual(seen, {lower, upper}, (acc_len, max_len))
+
+    def test_per_request_draws_have_the_requested_weight(self):
+        """P(upper) = 0.51 over rows, lengths and drafts; each request's path
+        (length += commit) keeps it; two requests passing one length in one row
+        with different drafts are not the same draw."""
+        params = torch.tensor(
+            spec_ops.simulated_draw_params(_ACC_LEN, 6), dtype=torch.int32
+        )
+        gen = torch.Generator().manual_seed(1)
+        n = 1 << 17
+        drafts = torch.randint(0, 129_280, (n, 5), generator=gen)
+        seq_lens = torch.randint(1, 1 << 20, (n,), generator=gen)
+        forced = spec_ops.draw_simulated_correct(drafts, seq_lens, params)
+        self.assertEqual(forced.dtype, spec_int_dtype())
+        self.assertEqual(set(forced.tolist()), {2, 3})
+        # 5 standard errors at n = 2**17 is 0.007.
+        self.assertAlmostEqual(float((forced == 3).float().mean()), 0.51, delta=0.007)
+        # Rows with equal lengths and drafts still draw apart (the row keys).
+        by_row = spec_ops.draw_simulated_correct(
+            drafts[:1].expand(4096, 5), torch.full((4096,), 150_000), params
+        )
+        self.assertAlmostEqual(float((by_row == 3).float().mean()), 0.51, delta=0.04)
+        # One request's walk: its length grows by each commit.
+        lens, commits = torch.tensor([150_000]), []
+        for step in range(20_000):
+            d = drafts[step : step + 1]
+            c = int(spec_ops.draw_simulated_correct(d, lens, params)[0]) + 1
+            commits.append(c)
+            lens = lens + c
+        self.assertAlmostEqual(sum(commits) / len(commits), _ACC_LEN, delta=0.02)
+        # Same (row, length), different first draft: about half differ.
+        same_len = torch.full((4096,), 200_000)
+        a = spec_ops.draw_simulated_correct(drafts[:4096], same_len, params)
+        b = spec_ops.draw_simulated_correct(drafts[4096:8192], same_len, params)
+        self.assertGreater(float((a != b).float().mean()), 0.4)
+        # Identical inputs draw identically (every TP rank agrees).
+        self.assertTrue(
+            torch.equal(
+                forced, spec_ops.draw_simulated_correct(drafts, seq_lens, params)
+            )
+        )
+
+    def test_drawn_body_is_the_sim_body_on_the_drawn_lengths(self):
+        """FUSED_ACCEPT["sim_dev_*"] = FUSED_ACCEPT["sim_*"] fed the device
+        draw: only the forced lengths differ from the host path."""
+        gen = torch.Generator().manual_seed(4)
+        for int32 in (False, True):
+            with INT32.override(int32):
+                for kind, pbs, width in itertools.product(
+                    ("logits", "top_k"), BUCKETS, (2, 6)
+                ):
+                    params = torch.tensor(
+                        spec_ops.simulated_draw_params(_ACC_LEN, width),
+                        dtype=torch.int32,
+                    )
+                    args = list(
+                        fused_accept_warm_args(
+                            f"sim_dev_{kind}",
+                            pbs=pbs,
+                            width=width,
+                            vocab_size=VOCAB,
+                            device="cpu",
+                            forced_correct=params,
+                        )
+                    )
+                    args[0] = (
+                        torch.rand(args[0].shape, generator=gen)
+                        if kind == "logits"
+                        else torch.randint(0, VOCAB, args[0].shape, generator=gen).to(
+                            torch.int32
+                        )
+                    )
+                    args[1] = torch.randint(0, VOCAB, args[1].shape, generator=gen).to(
+                        args[1].dtype
+                    )
+                    args[4] = torch.randint(1, 10**6, args[4].shape, generator=gen).to(
+                        args[4].dtype
+                    )
+                    args[5] = torch.rand((pbs,), generator=gen) < 0.7
+                    drawn = spec_ops.draw_simulated_correct(args[1], args[4], params)
+                    _assert_tensors_same(
+                        self,
+                        FUSED_ACCEPT[f"sim_dev_{kind}"](*args),
+                        FUSED_ACCEPT[f"sim_{kind}"](*args[:2], drawn, *args[3:]),
+                        (int32, kind, pbs, width),
+                    )
+
+    def test_busy_decode_draws_on_device_bitwise_the_host_path_on_its_draw(self):
+        """Flag on: every busy decode at every bucket takes a warmed sim_dev key,
+        draws nothing on the host and runs no accept op; its step and result
+        equal the flag-off fused path given the same forced lengths."""
+        rng = random.Random(13)
+        for top_k, int32 in ((False, False), (True, True), (True, False)):
+            width = 6
+            with (
+                FLAG.override(True),
+                PACK.override(True),
+                SIM_COMPILED.override(True),
+                INT32.override(int32),
+                ON_DEVICE.override(True),
+            ):
+                worker, policy = _worker(
+                    width=width, mode="sim", top_k=top_k, acc_len=_ACC_LEN
+                )
+                with mock.patch.object(bsw, "get_disagg", _decode_disagg):
+                    bsw.TpuBlockSpecWorker._warmup_fused_accept_writer(worker)
+                warm = set(policy._compiled_kv_appender.keys)
+            self.assertTrue(worker._sim_accept_on_device)
+            # A top-k verify still warms the full-vocab form (sampled batches).
+            self.assertEqual(
+                {k[-1][1] for k in warm},
+                {"sim_dev_logits", "sim_dev_top_k"} if top_k else {"sim_dev_logits"},
+            )
+            for pbs in BUCKETS:
+                bs = rng.randrange(1, pbs + 1)
+                got = {}
+                for on in (True, False):
+                    with ON_DEVICE.override(on):
+                        _, p, run, result = _decode(
+                            True,
+                            width=width,
+                            mode="sim",
+                            top_k=top_k,
+                            int32=int32,
+                            acc_len=_ACC_LEN,
+                            case_kw=dict(pbs=pbs, bs=bs),
+                            seed=pbs,
+                        )
+                    got[on] = (p, run, result)
+                p_on, r_on, res_on = got[True]
+                msg = (top_k, int32, pbs, bs)
+                (key,) = p_on._compiled_kv_appender.keys
+                self.assertIn(key, warm, msg)
+                self.assertEqual(r_on.forced_draws, 0, msg)
+                self.assertEqual(r_on.op_calls, [], msg)
+                # Flag off, the host's forced lengths set to the device draw.
+                c = r_on.case
+                params = torch.tensor(
+                    spec_ops.simulated_draw_params(_ACC_LEN, width), dtype=torch.int32
+                )
+                with INT32.override(int32):
+                    c.forced = spec_ops.draw_simulated_correct(
+                        c.draft_tokens, c.seq_lens, params
+                    )
+                    with (
+                        FLAG.override(True),
+                        PACK.override(True),
+                        SIM_COMPILED.override(True),
+                    ):
+                        w_off, _ = _worker(
+                            width=width, mode="sim", top_k=top_k, acc_len=_ACC_LEN
+                        )
+                        r_off = _Run(w_off, c)
+                        res_off = r_off()
+                self.assertEqual(r_off.forced_draws, 1, msg)
+                _assert_steps_same(self, r_on, r_off, msg)
+                _assert_results_same(self, res_on, res_off, msg)
+
+    def test_gates_and_engagement_line(self):
+        """Off for fixed-token simulation and other draw methods (logged once
+        per outcome); the predicate equals the warm set either way."""
+        with (
+            FLAG.override(True),
+            PACK.override(True),
+            SIM_COMPILED.override(True),
+            ON_DEVICE.override(True),
+            self.assertLogs(base.logger, "INFO") as logs,
+        ):
+            on, _ = _worker(width=6, mode="sim", acc_len=_ACC_LEN)
+            fixed, _ = _worker(width=6, mode="fixed", acc_len=_ACC_LEN)
+            with mock.patch.object(base, "SIMULATE_ACC_METHOD", "multinomial"):
+                base._SIM_ON_DEVICE_LOGGED.clear()
+                multinomial, _ = _worker(width=6, mode="sim", acc_len=_ACC_LEN)
+            real, _ = _worker(width=6, mode="real")
+            # The predicate (and so the warm set) follows the decision.
+            warm_on = {v for v, _ in on._fused_accept_warm_set()}
+            warm_multinomial = {v for v, _ in multinomial._fused_accept_warm_set()}
+        self.assertEqual(warm_on, {"sim_dev_logits"})
+        self.assertEqual(warm_multinomial, {"sim_logits"})
+        self.assertEqual(
+            [on._sim_accept_on_device, fixed._sim_accept_on_device],
+            [True, False],
+        )
+        self.assertFalse(multinomial._sim_accept_on_device)
+        self.assertFalse(real._sim_accept_on_device)
+        text = "".join(logs.output)
+        self.assertIn(
+            "site=sim_accept_on_device used=True why=fused_writer_draws", text
+        )
+        self.assertIn(
+            "site=sim_accept_on_device used=False why=no_real_draft_token_simulation",
+            text,
+        )
+        self.assertIn(
+            "site=sim_accept_on_device used=False why=method=multinomial", text
+        )
+        # Flag off: no line, no decision.
+        base._SIM_ON_DEVICE_LOGGED.clear()
+        with (
+            FLAG.override(True),
+            PACK.override(True),
+            self.assertNoLogs(base.logger, "INFO"),
+        ):
+            self.assertFalse(base.TpuSpecWorker._sim_accept_on_device_decision(on))
 
 
 if __name__ == "__main__":

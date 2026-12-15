@@ -140,6 +140,42 @@ tpu_dsv41_engram_seam_with_residual
        input and gates. Bodies in sglang_tpu.models.deepseek_v41.ops.mhc_engram_seam.
   Upstream PR or issue: not filed.
   Remove when: core's layer loop hands the Engram gate to the boundary.
+embed_replicated.prepare
+  (registered only with SGLANG_TPU_DSV41_EMBED_REPLICATED=1, see
+  _embed_replicated_hook_specs)
+  Why: under a vocab-parallel layout every compiled target and draft forward
+       all-reduces the token embedding; core builds the sharded table and has
+       no seam to hold a replicated copy next to it.
+  How: AFTER DefaultModelLoader.postprocess_weights (target only) all-gathers
+       the shards into a non-persistent buffer on embed_tokens and wraps its
+       forward: compiled graphs of at most EMBED_ROWS_MAX_TOKENS tokens read
+       rows with the EMBED_ROWS kernel and no all-reduce (bitwise); eager and
+       larger calls keep the original.
+  Upstream PR or issue: not filed (core's SGLANG_ENABLE_EMBED_REPLICATION covers
+       only the DeepSeek-V2 family's loader).
+  Remove when: DeepseekV4Model builds its embedding through
+       get_embedding_tp_kwargs and the TPU gather of the whole table is exact.
+
+l2_verify_mk.prepare, l2_verify_mk.forward_layer
+  (registered only with SGLANG_TPU_DSV41_L2_VERIFY_MK != off, see
+  _l2_verify_mk_hook_specs)
+  Why: the Layout-2 verify megakernel replaces a run of plain decoder layers;
+       core's layer loop calls each layer's forward_hc_pre_from_prev and has no
+       seam to run several layers as one call.
+  How: AFTER DefaultModelLoader.postprocess_weights (registered last, after
+       the hooks that rewrite weights there) checks the boot gate, registers
+       the op, binds the attention-TP sink rows (the backend binds them again,
+       in place, at its init) and builds the load-time slab / stacked expert
+       tables;
+       AROUND NonCudaDecoderMixin.forward_hc_pre_from_prev runs the segment at
+       its first layer (entering after the boundary's qa epilogue when it
+       ran), passes a stand-in state through its later layers and closes it
+       with core's run_moe_post at the last; AFTER post_load_weights /
+       _model_load_weights_direct / WeightChecker._reset_tensors rewrites the
+       slab. Every other call keeps the original.
+  Upstream PR or issue: not filed (TPU-only kernel integration).
+  Remove when: the decoder loop dispatches layer ranges through a platform
+       interface, or the megakernel ladder is dropped.
 
 tpu_dsv41_engram_gate
   Why: the torch fallback of sglang.srt.layers.engram.engram_gate uses
@@ -1543,10 +1579,12 @@ def tpu_dsv41_carry_mirrored_padding(original, forward_batch, *args, **kwargs):
 def tpu_dsv41_carry_mirror_to_loaded_batch(
     original, runner, forward_batch, *args, **kwargs
 ):
-    """AROUND EagerRunner.load_batch: keep host_input_mirror records on the copy."""
+    """AROUND EagerRunner.load_batch: keep host_input_mirror records on the copy.
+    A draft batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO gets its copy from the memo."""
     from sglang_tpu.compilation import host_input_mirror
+    from sglang_tpu.models.deepseek_v41 import draft_fb_memo
 
-    loaded = original(runner, forward_batch, *args, **kwargs)
+    loaded = draft_fb_memo.load_batch(original, runner, forward_batch, *args, **kwargs)
     host_input_mirror.carry_batch(forward_batch, loaded)
     return loaded
 
@@ -1712,6 +1750,18 @@ def _engram_release_hook_specs():
 
 def _layer_split_hook_specs():
     from sglang_tpu.models.deepseek_v41.layer_split import hook_specs
+
+    return hook_specs()
+
+
+def _embed_replicated_hook_specs():
+    from sglang_tpu.models.deepseek_v41.embed_replicated import hook_specs
+
+    return hook_specs()
+
+
+def _l2_verify_mk_hook_specs():
+    from sglang_tpu.models.deepseek_v41.l2_verify_mk import hook_specs
 
     return hook_specs()
 
@@ -2254,4 +2304,9 @@ def hook_specs():
         *attention_tp.hook_specs(),
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
+        *_embed_replicated_hook_specs(),
+        # Last: AFTER hooks run in registration order, and its prepare copies
+        # weights (router bias, sink rows, scales) that the hooks above rewrite
+        # after postprocess_weights (the expert-layout router permutation).
+        *_l2_verify_mk_hook_specs(),
     ]

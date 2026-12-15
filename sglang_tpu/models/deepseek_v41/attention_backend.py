@@ -39,6 +39,7 @@ import collections
 import contextlib
 import functools
 import logging
+import operator
 import os
 import threading
 from dataclasses import dataclass, field
@@ -66,7 +67,9 @@ from sglang_tpu.compilation.compiled_forward_shim import _REAL_B_KEY
 from sglang_tpu.experimental.speculative import extend_host_cuts as _extend_host_cuts
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
 from sglang_tpu.fused_eager import fused_eager_ops, submit
+from sglang_tpu.models.deepseek_v41 import draft_fb_memo
 from sglang_tpu.models.deepseek_v41 import extend_host_rows as _ext
+from sglang_tpu.models.deepseek_v41 import publish_defer, topk_fill
 from sglang_tpu.models.deepseek_v41.attention_tp import check_local_heads
 from sglang_tpu.models.deepseek_v41.decoder_replay import (
     DecoderTail,
@@ -83,6 +86,7 @@ from sglang_tpu.models.deepseek_v41.memory_pool import (
     SWA_PAGE_TOKENS,
 )
 from sglang_tpu.models.deepseek_v41.metadata_pack import (
+    lift_bases,
     lift_views,
     pack_upload,
     restore_views,
@@ -305,6 +309,8 @@ class DSV41TPUForwardMetadata:
     @property
     def packed_bases(self) -> tuple:
         """The upload buffers the packed input fields view (see ``lift_views``)."""
+        if LAUNCH_INPUTS_FAST:
+            return _lifted_bases(self)
         return _lifted_inputs(self)[1]
 
 
@@ -385,6 +391,42 @@ def _lifted_inputs(m: "DSV41TPUForwardMetadata") -> tuple:
         lifted = (list(values), (), ())
     m.__dict__["_lifted"] = (key, lifted)
     return lifted
+
+
+def _launch_inputs_fast_env() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST.get())
+
+
+# SGLANG_TPU_DSV41_LAUNCH_INPUTS_FAST, read once at import (a launch reads
+# packed_bases once per base, so a per-read env lookup would cost more than it saves).
+LAUNCH_INPUTS_FAST = _launch_inputs_fast_env()
+_LIFTED_FIELDS_GET = operator.attrgetter(
+    *(f for f in _METADATA_INPUT_FIELDS if f != "tail")
+)
+
+
+def _lifted_bases(m: "DSV41TPUForwardMetadata") -> tuple:
+    """``_lifted_inputs(m)[1]`` through ``lift_bases``: the same bases, cached per
+    field identity like ``_lifted_inputs`` (the cache pins the field values, so
+    their ids cannot be reused while it holds them)."""
+    values = _LIFTED_FIELDS_GET(m)
+    key = tuple(map(id, values))
+    cached = m.__dict__.get("_lifted")
+    if cached is not None and cached[0] == key:
+        return cached[1][1]
+    cached = m.__dict__.get("_lifted_bases")
+    if cached is not None and cached[0] == key:
+        return cached[2]
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_LIFT_PACKED_VIEWS.get():
+        bases = lift_bases(values)
+    else:
+        bases = ()
+    m.__dict__["_lifted_bases"] = (key, values, bases)
+    return bases
 
 
 def _register_metadata_pytree() -> None:
@@ -2353,14 +2395,10 @@ def _deferred_rows_metadata(
     slot tables' fields pass through, as there."""
     from sglang_tpu.models.deepseek_v41 import draft_step_start
 
-    relay_args, relay_key, shares, step_args = _carried_step_start(forward_batch)
-    carry = draft_step_start.StepStartCarry(
-        relay_args=relay_args,
-        relay_key=relay_key,
-        shares=shares,
-        step_args=step_args,
-        draft_buffers=buffers,
-        draft_layout=layout,
+    # A plain carry tuple builds the StepStartCarry here; a StepCarry
+    # (SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO) reuses its step-start splits.
+    carry = draft_step_start.draft_carry(
+        _carried_step_start(forward_batch), buffers, layout
     )
     metadata = _compiled_rows_metadata(
         tables, ratios, _DEFERRED_ROW_FIELDS(len(ratios))
@@ -2754,7 +2792,11 @@ def _attach_tail_metadata(
         full_to_swa_index_mapping=full_to_swa_index_mapping,
         device=device,
     )
-    if reuse:
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # _tail_slot_tables already took the main index pages; TAIL_TABLES_ONE_REPLACE
+    # skips this second, equal replacement.
+    if reuse and not tpu_envs.SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE.get():
         # The same full pages and ratio give the main tables' index pages (read-only forward inputs, as full_pages).
         tail_tables = msgspec.structs.replace(
             tail_tables,
@@ -4178,7 +4220,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
             getattr(config, "candidate_topk_blocks", 0),
             max(1, getattr(config, "candidate_block_size", 1)),
         )
-        # layer_id -> (group's first layer, group's last layer) of main-KV gathers.
+        # layer_id -> (group's first layer, group's last layer) of main-KV gathers,
+        # for every forward but a decoder-replay extend (gather_groups_for).
         self.gather_groups = (
             {}
             if self.is_dspark_draft
@@ -4202,14 +4245,21 @@ class DSV41TPUAttnBackend(AttentionBackend):
         )
         from sglang_tpu.models.deepseek_v41.decoder_replay import decoder_tail_start
 
-        # First decoder-tail layer, as the model's late_layer_start.
-        self.decoder_low_ratios, self.gather_groups = _decoder_tail_sets(
+        # First decoder-tail layer, as the model's late_layer_start. The split
+        # groups serve every forward, or with GATHER_GROUPS_PER_FORWARD only
+        # decoder-replay extends (gather_groups_for).
+        self.decoder_low_ratios, self.replay_gather_groups = _decoder_tail_sets(
             low_ratios=self.low_ratios,
             compress_ratios=config.compress_ratios,
             num_hidden_layers=config.num_hidden_layers,
             gather_groups=self.gather_groups,
             late=decoder_tail_start(config),
             decoder_replay=self.decoder_replay,
+        )
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self.gather_groups_per_forward = bool(
+            tpu_envs.SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD.get()
         )
         # layer_id -> fp32 [cos | sin] table; forward only sees the RadixAttention.
         # Attention layer id -> the module owning that layer's freqs_cis buffer.
@@ -4534,12 +4584,48 @@ class DSV41TPUAttnBackend(AttentionBackend):
         these slots (identity, _version, values) and the KV-length bound (checked
         here per forward against the tables' bound and the ring gate); the plan's
         uploads are only read (their _version is checked). Positions and cache
-        slots go through the same row op call with the same layout inputs."""
+        slots go through the same row op call with the same layout inputs.
+
+        A batch of SGLANG_TPU_DSV41_DRAFT_FB_MEMO or _VERIFY_FB_MEMO hands its
+        recorded key (a hit) or has the key recorded (draft_fb_memo.planned)."""
+        fb_memo = forward_batch.__dict__.pop(draft_fb_memo.MARK, None)
+        hit = None if fb_memo is None else draft_fb_memo.row_plan_key(fb_memo)
+        if hit is None:
+            key, slots, why = _row_plan_key(forward_batch, slot_tables, decoder_replay)
+        else:
+            key, slots, why = hit
+        metadata = self._row_plan_metadata(
+            forward_batch,
+            key=key,
+            slots=slots,
+            why=why,
+            slot_tables=slot_tables,
+            decoder_replay=decoder_replay,
+        )
+        if fb_memo is not None:
+            draft_fb_memo.planned(
+                fb_memo,
+                plans=self._row_plan_memo,
+                key=key,
+                slots=slots,
+                slot_tables=slot_tables,
+            )
+        return metadata
+
+    def _row_plan_metadata(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        key: Optional[tuple],
+        slots: Optional[tuple],
+        why: str,
+        slot_tables: Optional[SlotTables],
+        decoder_replay: bool,
+    ) -> DSV41TPUForwardMetadata:
         memo = self.__dict__.get("_row_plan_memo")
         if memo is None:
             memo = self._row_plan_memo = collections.OrderedDict()
         stats = _ROW_PLAN_MEMO_STATS
-        key, slots, why = _row_plan_key(forward_batch, slot_tables, decoder_replay)
         if key is None:
             stats["bypass"] += 1
             return self._full_forward_metadata(
@@ -4590,6 +4676,22 @@ class DSV41TPUAttnBackend(AttentionBackend):
         )
 
         return scheduled_decoder_rows(batch, folds=folds)
+
+    def gather_groups_for(
+        self, metadata: DSV41TPUForwardMetadata
+    ) -> Dict[int, Tuple[int, int]]:
+        """The main-KV gather groups of ``metadata``'s forward: the split groups
+        (split at the decoder tail start), or with GATHER_GROUPS_PER_FORWARD the
+        split groups for a decoder-replay extend and the full groups for every
+        other forward (verify, decode), whose layers past the tail start run on the
+        same rows."""
+        if not getattr(self, "gather_groups_per_forward", False):
+            return self.replay_gather_groups
+        # Only a decoder-replay build sets tail_rows (0 for bucket 0); it is static
+        # pytree aux data, so a traced forward picks the same map as its build.
+        if metadata.tail_rows is not None:
+            return self.replay_gather_groups
+        return self.gather_groups
 
     def _uses_decoder_replay(self, forward_batch: ForwardBatch) -> bool:
         # MIXED (prefill + decode rows) is not served (validated at startup).
@@ -4869,7 +4971,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
                         table,
                     )
         else:
-            q, _ = layer.wq_b(q_lora)
+            from sglang_tpu.models.deepseek_v41.main_q_fence import main_q_input
+
+            q, _ = layer.wq_b(main_q_input(layer, q_lora))
             q = _backend_rope(
                 self,
                 q.view(-1, layer.n_local_heads, layer.head_dim),
@@ -5087,6 +5191,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 width=width,
             )
             blocks = candidates
+        elif publish and (pending := publish_defer.take()) is not None:
+            selected, blocks = self._select_deferred(
+                pending,
+                layer=layer,
+                q=q,
+                weights=weights,
+                candidates=candidates,
+                metadata=metadata,
+                block_size=block_size,
+                width=width,
+            )
         else:
             selected, blocks = self.indexer_ops.select(
                 q,
@@ -5103,12 +5218,59 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 consume=consume,
             )
         if publish:
+            # None while a deferred publication waits for publish_defer.finish.
             metadata.candidates = blocks
         if selected.shape[1] < self.selection_width:
             selected = F.pad(
                 selected, (0, self.selection_width - selected.shape[1]), value=-1
             )
         metadata.selected[ratio] = selected
+
+    def _select_deferred(
+        self, pending, *, layer, q, weights, candidates, metadata, block_size, width
+    ) -> tuple:
+        """The candidate source's select with its publication top-k left to
+        ``pending.finish`` (SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER): (selected, None),
+        or (selected, published blocks) where this path published itself."""
+        pool = self.token_to_kv_pool
+        low = metadata.low_ratio[layer.compress_ratio]
+        selected, blocks, block_scores, block_lengths = (
+            self.indexer_ops.select_deferred(
+                q,
+                weights,
+                pool.get_index_k(layer.layer_id),
+                low.index_pages,
+                metadata.token_rows,
+                low.lengths,
+                candidates,
+                pool.index_k_layout(layer.layer_id),
+                topk=self.index_topk,
+                block_size=block_size,
+            )
+        )
+        if block_scores.shape[1] == 0:
+            pending.why = "path"
+            return selected, blocks
+        requests, lengths = metadata.token_rows, low.lengths
+        rows, count = low.index_pages.shape[0], candidates.shape[1]
+
+        def finish(fence):
+            metadata.candidates = self.indexer_ops.publish_deferred(
+                block_scores,
+                block_lengths,
+                requests,
+                lengths,
+                fence,
+                rows=rows,
+                width=width,
+                topk=self.index_topk,
+                block_size=block_size,
+                count=count,
+            )
+            return metadata.candidates
+
+        pending.finish = finish
+        return selected, None
 
     def _select_prepared(
         self, *, layer, q, weights, candidates, metadata, block_size, width
@@ -5120,6 +5282,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         key = pool.index_source(layer.layer_id)
         prepared = metadata.prepared_candidates.get(key)
         if prepared is None:
+            # Deferred blocks: their metadata and gather after this layer's input.
+            candidates = publish_defer.after(candidates, weights)
             prepared = self.indexer_ops.prepare_candidates(
                 pool.get_index_k(layer.layer_id),
                 low.index_pages,
@@ -5129,15 +5293,44 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 block_size=block_size,
             )
             metadata.prepared_candidates[key] = prepared
-        selected = self.indexer_ops.select_prepared(
-            q,
-            weights,
-            low.lengths,
-            prepared,
-            width=width,
-            topk=self.index_topk,
-            block_size=block_size,
-        )
+        fill = topk_fill.take()
+        if (
+            fill is not None
+            and self.indexer_ops.fused_topk_reason(
+                rows=q.shape[0],
+                count=prepared[1].shape[1],
+                block_size=block_size,
+                width=width,
+                topk=self.index_topk,
+            )
+            is None
+        ):
+            fill.refuse("fused_topk")
+            fill = None
+        if fill is not None:
+            # The deferred SWA writer's pending calls, under this top-k's wait.
+            selected = fill.run(
+                lambda fence: self.indexer_ops.select_prepared_fenced(
+                    q,
+                    weights,
+                    low.lengths,
+                    prepared,
+                    fence,
+                    width=width,
+                    topk=self.index_topk,
+                    block_size=block_size,
+                )
+            )
+        else:
+            selected = self.indexer_ops.select_prepared(
+                q,
+                weights,
+                low.lengths,
+                prepared,
+                width=width,
+                topk=self.index_topk,
+                block_size=block_size,
+            )
         # Drop the gathered K after its last reader, as the epic's per-stage
         # scope does; kept on the metadata it outlives the forward (8.86 GB at
         # 2048 tokens) and the next program fails to load.
@@ -5370,7 +5563,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
         """Main-KV attention; a gather group's first layer gathers the selected
         records and keeps them for the group's later layers."""
         layer_id = layer.layer_id
-        first, last = self.gather_groups.get(layer_id, (layer_id, layer_id))
+        first, last = self.gather_groups_for(metadata).get(
+            layer_id, (layer_id, layer_id)
+        )
         # Decoder-replay tails take the extend tiling (ops.csa2.attention), which
         # keeps no gathered KV, so each tail layer gathers its own records.
         extend_tiling = metadata is self._decoder_tail
@@ -5434,6 +5629,33 @@ class DSV41TPUAttnBackend(AttentionBackend):
         out, gathered = result
         metadata.gathered_main[first] = gathered
         return out
+
+    def gather_main_group(self, *, layer_id: int, compress_ratio: int, forward_batch):
+        """``_attend_main``'s gather at its group's first layer ``layer_id``,
+        without the attention, kept for the group's readers: the L2 verify
+        megakernel (SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX) attends the index layer
+        itself. Valid once its selection ran (forward_low_ratio_sources)."""
+        metadata = self.get_or_create_metadata(forward_batch)
+        if self.gather_groups_for(metadata).get(layer_id, (None,))[0] != layer_id:
+            raise RuntimeError(f"layer {layer_id} does not lead a main-KV gather group")
+        selected = metadata.selected.get(compress_ratio)
+        if selected is None:
+            raise RuntimeError(
+                f"layer {layer_id} (ratio {compress_ratio}) gathers before its "
+                "index source selected"
+            )
+        pool = self.token_to_kv_pool
+        words, scales = pool.get_main_kv(layer_id)
+        metadata.gathered_main[layer_id] = self.csa2_ops.gather_main(
+            words,
+            scales,
+            selected,
+            metadata.full_pages,
+            metadata.query_start_loc,
+            metadata.positions,
+            pool.main_page_records(layer_id),
+            compress_ratio,
+        )
 
 
 slot_metadata.register(DSV41TPUAttnBackend, DSV41TPUAttnBackend.prepare_slot_tables)

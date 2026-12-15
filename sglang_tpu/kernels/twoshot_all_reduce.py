@@ -20,6 +20,7 @@ def _twoshot_all_reduce_kernel(
     world_size: int,
     chunk: int,
     rank_input: bool = False,
+    per_peer_ready: bool = False,
 ) -> None:
     """``rank_input``: the first ref is a scalar-prefetched [1] int32 holding this
     device's rank (its mesh position) instead of ``lax.axis_index``."""
@@ -31,7 +32,9 @@ def _twoshot_all_reduce_kernel(
         me = rank_ref[0]
     else:
         me = lax.axis_index("model").astype(jnp.int32)
-    _twoshot_body(me, *refs, world_size=world_size, chunk=chunk)
+    _twoshot_body(
+        me, *refs, world_size=world_size, chunk=chunk, per_peer_ready=per_peer_ready
+    )
 
 
 def _twoshot_body(
@@ -47,51 +50,127 @@ def _twoshot_body(
     *,
     world_size: int,
     chunk: int,
+    per_peer_ready: bool = False,
 ) -> None:
     import jax.numpy as jnp
+    from jax import lax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
 
-    # Peers write into this kernel's VMEM, so every device must be resident before any send.
-    barrier = pltpu.get_barrier_semaphore()
-    for offset in range(1, world_size):
-        pl.semaphore_signal(
-            barrier,
-            1,
-            device_id=(jnp.mod(me + offset, world_size),),
-            device_id_type=pl.DeviceIdType.MESH,
-        )
-    pl.semaphore_wait(barrier, world_size - 1)
+    if not per_peer_ready:
+        # Peers write into this kernel's VMEM, so every device must be resident
+        # before any send.
+        barrier = pltpu.get_barrier_semaphore()
+        for offset in range(1, world_size):
+            pl.semaphore_signal(
+                barrier,
+                1,
+                device_id=(jnp.mod(me + offset, world_size),),
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+        pl.semaphore_wait(barrier, world_size - 1)
 
     def columns(rank):
         return pl.ds(pl.multiple_of(rank * chunk, 128), chunk)
 
-    def exchange(source, slot_of_offset, send, receive):
+    def remote_copy(source, slot_of_offset, send, receive, offset):
         # Symmetric pairing: what this device receives from (me - offset) lands in the slot
         # it sends to (me + offset) under, with the same semaphore index.
+        peer = jnp.mod(me + offset, world_size)
+        return pltpu.make_async_remote_copy(
+            source(peer),
+            slot_of_offset(offset),
+            send.at[offset - 1],
+            receive.at[offset - 1],
+            device_id=(peer,),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    def exchange(source, slot_of_offset, send, receive):
         copies = []
         for offset in range(1, world_size):
-            peer = jnp.mod(me + offset, world_size)
-            copy = pltpu.make_async_remote_copy(
-                source(peer),
-                slot_of_offset(offset),
-                send.at[offset - 1],
-                receive.at[offset - 1],
-                device_id=(peer,),
-                device_id_type=pl.DeviceIdType.MESH,
-            )
+            copy = remote_copy(source, slot_of_offset, send, receive, offset)
             copy.start()
             copies.append(copy)
         for copy in copies:
             copy.wait()
 
-    # Reduce-scatter: column chunk `peer` of this partial goes to `peer`, summed there in f32.
-    exchange(
-        lambda peer: x_ref.at[:, columns(peer)],
-        lambda offset: scatter_ref.at[offset - 1],
-        scatter_send,
-        scatter_receive,
-    )
+    def scatter_copy(offset):
+        # Reduce-scatter: column chunk `peer` of this partial goes to `peer`, summed there in f32.
+        return remote_copy(
+            lambda peer: x_ref.at[:, columns(peer)],
+            lambda offset: scatter_ref.at[offset - 1],
+            scatter_send,
+            scatter_receive,
+            offset,
+        )
+
+    if not per_peer_ready:
+        exchange(
+            lambda peer: x_ref.at[:, columns(peer)],
+            lambda offset: scatter_ref.at[offset - 1],
+            scatter_send,
+            scatter_receive,
+        )
+        _reduce_and_gather(
+            me, x_ref, out_ref, scatter_ref, own_ref, columns, exchange,
+            gather_send, gather_receive, world_size,
+        )  # fmt: skip
+        return
+    # TWOSHOT_PER_PEER_READY: peers write into this kernel's VMEM, so a peer must be
+    # resident before it is sent to. Per-peer readiness on the one barrier semaphore:
+    # each sender adds a distinct bit, so the count read here says which peers are
+    # resident; bit (offset - 1) is the peer at me + offset. Each peer's
+    # reduce-scatter DMA starts as soon as its bit shows up.
+    barrier = pltpu.get_barrier_semaphore()
+    for offset in range(1, world_size):
+        pl.semaphore_signal(
+            barrier,
+            1 << (world_size - offset - 1),
+            device_id=(jnp.mod(me + offset, world_size),),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+    everyone = (1 << (world_size - 1)) - 1
+
+    def not_all_sent(sent):
+        return sent != everyone
+
+    def send_ready(sent):
+        ready = pl.semaphore_read(barrier)
+        for offset in range(1, world_size):
+            bit = 1 << (offset - 1)
+
+            @pl.when(((ready & bit) != 0) & ((sent & bit) == 0))
+            def _():
+                scatter_copy(offset).start()
+
+        return sent | ready
+
+    lax.while_loop(not_all_sent, send_ready, jnp.int32(0))
+    # Every bit is set: consume them all so the semaphore is zero for the next call.
+    pl.semaphore_wait(barrier, everyone)
+    for offset in range(1, world_size):
+        scatter_copy(offset).wait()
+    _reduce_and_gather(
+        me, x_ref, out_ref, scatter_ref, own_ref, columns, exchange,
+        gather_send, gather_receive, world_size,
+    )  # fmt: skip
+
+
+def _reduce_and_gather(
+    me,
+    x_ref,
+    out_ref,
+    scatter_ref,
+    own_ref,
+    columns,
+    exchange,
+    gather_send,
+    gather_receive,
+    world_size,
+):
+    import jax.numpy as jnp
+
     total = x_ref[:, columns(me)].astype(jnp.float32)
     for slot in range(world_size - 1):
         total = total + scatter_ref[slot].astype(jnp.float32)
@@ -104,6 +183,13 @@ def _twoshot_body(
         gather_send,
         gather_receive,
     )
+
+
+def _per_peer_ready() -> bool:
+    """SGLANG_TPU_TWOSHOT_PER_PEER_READY, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_TWOSHOT_PER_PEER_READY.get())
 
 
 def twoshot_all_reduce(x, *, world_size: int, collective_id: int = 7, rank=None):
@@ -126,6 +212,7 @@ def twoshot_all_reduce(x, *, world_size: int, collective_id: int = 7, rank=None)
         world_size=world_size,
         chunk=chunk,
         rank_input=rank is not None,
+        per_peer_ready=_per_peer_ready(),
     )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     scratch = [

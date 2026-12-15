@@ -254,6 +254,7 @@ def make_lookup(
     spread_pad: bool = False,
     glue_fuse: bool = False,
     fp8_words: bool = False,
+    tp8_dedup: bool = False,
 ) -> Callable:
     """The SPMD lookup over ``mesh``: (hash ids [W*T, C] int32, tables, scales,
     ranks [W, 1] int32), all sharded on axis 0, -> packed rows
@@ -265,8 +266,13 @@ def make_lookup(
     range ``[start, end)`` [W, 2] int32 instead of its rank (``row_range``), and
     identity column tables become reshapes (``column_tables``). ``fp8_words``
     (SGLANG_TPU_DSV41_ENGRAM_HBM_FP8_WORDS): FP8 tables as int32 words on the
-    word path, whose packed rows equal the byte path's byte for byte."""
+    word path, whose packed rows equal the byte path's byte for byte.
+    ``tp8_dedup`` (glue_fuse, SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP): every rank
+    holds the same hash ids (the TP8 layout), so each owner takes its own columns
+    locally and gathers them once: no ids all-to-all, 1/W of the gathered rows."""
     words = mxfp4 or fp8_words
+    if tp8_dedup and not glue_fuse:
+        raise ValueError("The TP8 Engram dedup lookup takes the glue_fuse row range")
     if packed and not words:
         raise ValueError(
             "Packed Engram HBM shards are int32 words (MXFP4 or FP8 words)"
@@ -290,6 +296,7 @@ def make_lookup(
             sc_min_tokens=sc_min_tokens,
             spread_pad=spread_pad,
             glue_fuse=glue_fuse,
+            tp8_dedup=tp8_dedup,
         )
     return _byte_lookup(
         mesh,
@@ -314,6 +321,7 @@ def _word_lookup(
     sc_min_tokens: int = 0,
     spread_pad: bool = False,
     glue_fuse: bool = False,
+    tp8_dedup: bool = False,
 ) -> Callable:
     """make_lookup over int32 word shards (MXFP4, or FP8 words): tables
     [W*rows, row bytes / 4] int32, scales [W*rows, dim / block / 4] int32."""
@@ -353,6 +361,11 @@ def _word_lookup(
         and bool((slots_np.ravel() == np.arange(num_cols)).all())
         and bool((source_np == np.arange(num_cols)).all())
     )
+    if tp8_dedup and not identity:
+        raise ValueError(
+            "The TP8 Engram dedup lookup needs every rank to own the same number "
+            f"of columns in order; got {num_cols} columns over {world} ranks"
+        )
     if glue_fuse:
         from sglang_tpu.models.deepseek_v41 import engram_glue
 
@@ -372,6 +385,14 @@ def _word_lookup(
         ids = jnp.take(h, jnp.maximum(slots, 0), axis=1)
         ids = jnp.where(slots[None] >= 0, ids, -1).transpose(1, 0, 2)
         return jax.lax.all_to_all(ids, _AXIS, 0, 0, tiled=True)
+
+    def own_columns(h, me):
+        # tp8_dedup: [T, C] -> [1, T, P], this rank's columns, picked by matching
+        # its range start (a vector compare: no scalar read of a traced array).
+        starts = jnp.asarray(ranges[:, 0])
+        hot = (starts[None, :] == me[:, 0:1])[:, :, None]  # [1, W, 1]
+        cols = h.reshape(h.shape[0], world, part)
+        return jnp.sum(jnp.where(hot, cols, 0), axis=1, dtype=h.dtype)[None]
 
     def owned_words(ids, table, scales, me):
         # [W(source), T, P] ids -> [W, T, P * (raw + scale words)]: each slot's
@@ -466,7 +487,13 @@ def _word_lookup(
         if h.shape[0] > out_tokens:
             raise ValueError("Engram hash rows exceed the padded token count")
         me = rank if glue_fuse else rank[0, 0]
-        words = owned_words(send_hashes(h), table, scales, me)
+        if tp8_dedup:
+            # Every source would send this rank the same ids and get the same
+            # rows back: gather once, then send one copy to every rank.
+            words = owned_words(own_columns(h, me), table, scales, me)
+            words = jnp.broadcast_to(words, (world, *words.shape[1:]))
+        else:
+            words = owned_words(send_hashes(h), table, scales, me)
         return pack_words(to_columns(words, h.shape[0]), out_tokens)
 
     def lookup(h, table, scales, rank):
@@ -631,6 +658,7 @@ def build_lookup_op(
     spread_pad: bool = False,
     glue_fuse: bool = False,
     fp8_words: bool = False,
+    tp8_dedup: bool = False,
 ) -> Callable:
     """Torch op of ``make_lookup`` (``padded_tokens`` = the hash rows, padded
     with -1); builds the mesh, so call it at load. ``glue_fuse``: the fourth
@@ -658,6 +686,7 @@ def build_lookup_op(
         spread_pad=spread_pad,
         glue_fuse=glue_fuse,
         fp8_words=fp8_words,
+        tp8_dedup=tp8_dedup,
     )
     row_words = packed_row_words(plan.num_cols, dim, 1, mxfp4=mxfp4)
     # Every argument that changes the program is in the op name.
@@ -666,6 +695,7 @@ def build_lookup_op(
         (f"{base}sc{sc_min_tokens}" if sparse_core else f"{base}p" if packed else base)
         + ("s" if spread_pad else "")
         + ("g" if glue_fuse else "")
+        + ("d" if tp8_dedup else "")
         if mxfp4 or fp8_words
         else "fp8"
     )
@@ -926,6 +956,7 @@ def attach_shard(
     glue_fuse = words and engram_glue.enabled()
     if engram_glue.enabled() and not words:
         engram_glue.log_part("row_range", False, "fp8_byte_lookup")
+    tp8_dedup = _tp8_dedup(glue_fuse=glue_fuse, plan=plan, layer=hash_index)
     if glue_fuse:
         embedding.register_buffer(
             "tpu_hbm_range",
@@ -937,7 +968,7 @@ def attach_shard(
     # Positional, so one op has one cache key (build_lookup_op).
     # FP8 words add a trailing positional only when on, so the MXFP4 and FP8
     # byte ops keep their existing cache keys and call shapes.
-    extra = (True,) if fp8_words else ()
+    extra = (fp8_words, True) if tp8_dedup else (True,) if fp8_words else ()
     embedding.tpu_hbm_op = (
         build_op(
             hash_index,
@@ -999,6 +1030,33 @@ def attach_shard(
         nbytes / 2**30,
     )
     return nbytes
+
+
+def _tp8_dedup(*, glue_fuse: bool, plan: EngramShardPlan, layer: int) -> bool:
+    """SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP, where it applies: the TP8 layout
+    (every rank stages the same ids) on the glue_fuse word lookup with whole
+    columns per rank."""
+    from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP.get():
+        return False
+    why = (
+        "not_tp8_layout"
+        if not dsv41_tp8_layout_enabled()
+        else "no_glue_fuse"
+        if not glue_fuse
+        else "uneven_columns"
+        if plan.num_cols % plan.world
+        else ""
+    )
+    logger.info(
+        "[dsv41] site=engram_hbm_tp8_dedup layer=%d used=%s%s",
+        layer,
+        not why,
+        f" why={why}" if why else "",
+    )
+    return not why
 
 
 def sentinel_ids(plan: EngramShardPlan, tokens: int = 2) -> np.ndarray:

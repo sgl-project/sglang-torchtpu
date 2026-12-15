@@ -72,7 +72,11 @@ from sglang_tpu.fused_eager import (
     submit,
     submit_pending,
 )
-from sglang_tpu.models.deepseek_v41 import embed_rows_in_graph, engram_host
+from sglang_tpu.models.deepseek_v41 import (
+    draft_fb_memo,
+    embed_rows_in_graph,
+    engram_host,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -829,6 +833,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
     _host_pad_prep = False
     # SGLANG_TPU_DSV41_FUSED_ID_CLAMP_EXTEND, read once in __init__.
     _fused_id_clamp_extend = False
+    # The direct tracer's CompiledFunction of the forward (_direct_compile).
+    direct_program: Any = None
 
     def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
@@ -1274,6 +1280,9 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         return (*key, getattr(attention_metadata, "tail_rows", None))
 
     def prepare_forward_batch(self, forward_batch: ForwardBatch) -> None:
+        fb_memo = forward_batch.__dict__.get(draft_fb_memo.MARK)
+        if fb_memo is not None and draft_fb_memo.prepared(self, forward_batch):
+            return
         if self._host_pad_prep:
             self._host_extend_rows(forward_batch)
         super().prepare_forward_batch(forward_batch)
@@ -1284,6 +1293,8 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         self._embed_outside_graph(forward_batch)
         if self._launch_prep_cut:
             self.cut_launch_prep(forward_batch)
+        if fb_memo is not None:
+            draft_fb_memo.after_prepare(forward_batch)
 
     def cut_launch_prep(self, forward_batch: Any) -> None:
         """SGLANG_TPU_DSV41_LAUNCH_PREP_CUT: launch the forward's prep (the local
@@ -1585,8 +1596,12 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
         cut = _split_cut_layer(self)
         if cut is not None:
             call, warmup_async = self._direct_compile_split(fn, cut)
+            # Two programs per forward: nothing to run commit_in_verify in.
+            self.direct_program = None
         else:
             call, warmup_async = super()._direct_compile(fn)
+            # The forward's one CompiledFunction (models/deepseek_v41/commit_in_verify.py).
+            self.direct_program = call.direct_compiled
         if self._engram_hasher is None or not engram_host.shared_host_tables(
             self.model_runner.model
         ):

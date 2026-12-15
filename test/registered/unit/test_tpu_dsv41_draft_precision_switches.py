@@ -53,6 +53,13 @@ DRAFT_EXACT_KEYS = {
     "SGLANG_TPU_SYNC_DRAFT_TAIL_D2H",
     "SGLANG_TPU_DSV41_DRAFT_STEP_START",
     "SGLANG_TPU_DSV41_STEP_START_IN_DRAFT",
+    # The layout-2 recipes' draft keys: the same batches and parallel state, and the
+    # gathered path's drafts (each rank scores its own replicated rows).
+    "SGLANG_TPU_DSV41_DRAFT_FB_MEMO",
+    "SGLANG_TPU_DSV41_DRAFT_CONTEXT_PP_FAST",
+    "SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS",
+    # Carried in the layout-2 c32 trial env; no code reads it.
+    "SGLANG_TPU_DSV41_DRAFT_QA_EPILOGUE",
 }
 DRAFT_MARKERS = ("DRAFT", "MARKOV")
 # Keys without a draft marker whose code the draft also runs, and that change its

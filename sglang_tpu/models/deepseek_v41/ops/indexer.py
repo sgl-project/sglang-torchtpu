@@ -36,10 +36,13 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.cache import (
     write_fp8_records,
 )
 from sglang_tpu.kernels.deepseek_v41.index_selection.selection import (
+    DeferredPublish,
     _query_start_loc,
     prepare_fp8_candidates,
+    publish_sparsecore,
     select_fp8_indexer_jax,
     select_fp8_prepared,
+    select_fp8_prepared_topk,
 )
 
 logger = get_logger(__name__)
@@ -138,7 +141,125 @@ def _select(
     publish: bool,
     consume: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    layout_args = (pages, page_stride, page_offset, page_size)
+    return _select_impl(
+        q,
+        weights,
+        index_k,
+        index_pages,
+        requests,
+        lengths,
+        candidates,
+        (pages, page_stride, page_offset, page_size),
+        topk=topk,
+        block_size=block_size,
+        publish=publish,
+        consume=consume,
+        defer=False,
+    )
+
+
+def _select_deferred(
+    q: jax.Array,
+    weights: jax.Array,
+    index_k: jax.Array,
+    index_pages: jax.Array,
+    requests: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    pages: int,
+    page_stride: int,
+    page_offset: int,
+    page_size: int,
+    topk: int,
+    block_size: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """A candidate source's `_select` that leaves its SparseCore publication top-k
+    to `_publish_deferred` (SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER): ``(selected,
+    candidates, block scores f32 [T, blocks], block lengths i32 [T])``. A path
+    that publishes another way returns ``(selected, published, f32 [T, 0], i32
+    [T])``: the caller reads the block scores' width."""
+    selected, published = _select_impl(
+        q,
+        weights,
+        index_k,
+        index_pages,
+        requests,
+        lengths,
+        candidates,
+        (pages, page_stride, page_offset, page_size),
+        topk=topk,
+        block_size=block_size,
+        publish=True,
+        consume=False,
+        defer=True,
+    )
+    if isinstance(published, DeferredPublish):
+        return selected, candidates, *published
+    tokens = candidates.shape[0]
+    empty = jnp.zeros((tokens, 0), jnp.float32), jnp.zeros((tokens,), jnp.int32)
+    return selected, published, *empty
+
+
+def _publish_deferred(
+    block_scores: jax.Array,
+    block_lengths: jax.Array,
+    requests: jax.Array,
+    lengths: jax.Array,
+    fence: jax.Array,
+    rows: int,
+    width: int,
+    topk: int,
+    block_size: int,
+    count: int,
+) -> jax.Array:
+    """The blocks `_select` publishes, from `_select_deferred`'s operands: the
+    SparseCore top-k issued only after ``fence`` (the source layer's gathered
+    records) through one barrier, then the same masks `_select_sc_outside_cond`
+    and the pipelined selection apply. ``requests`` / ``lengths`` are the
+    select's inputs; ``rows`` is its index page table's row count."""
+    (block_scores, block_lengths), _ = jax.lax.optimization_barrier(
+        ((block_scores, block_lengths), fence)
+    )
+    raw = publish_sparsecore(block_scores, block_lengths, count)
+    masks = _branch_free_masks(requests, lengths, rows=rows, width=width, topk=topk)
+    live, lengths, short, valid_requests = masks
+    raw = jnp.where(valid_requests[:, None], raw, -1)
+    visible = _visible_ids(-(-lengths // block_size), count)
+    return jnp.where(live[:, None], jnp.where(short, visible, raw), -1)
+
+
+def _branch_free_masks(requests, lengths, *, rows, width, topk):
+    """(live, clipped lengths, short batch, the pipelined selection's valid
+    requests) exactly as `_select_impl` and `_select_sc_outside_cond` derive
+    them for a decode / verify batch."""
+    live = (requests >= 0) & (requests < rows)
+    lengths = jnp.where(live, jnp.clip(lengths, 0, width), 0)
+    short = lengths.max().reshape(1)[0] <= topk
+    grouped = jnp.maximum(
+        jax.lax.cummax(jnp.where(live, requests, -1), axis=0), 0
+    ).astype(requests.dtype)
+    score_requests = jnp.where(jnp.logical_not(short), grouped, -1)
+    valid_requests = (score_requests >= 0) & (score_requests < rows)
+    return live, lengths, short, valid_requests
+
+
+def _select_impl(
+    q: jax.Array,
+    weights: jax.Array,
+    index_k: jax.Array,
+    index_pages: jax.Array,
+    requests: jax.Array,
+    lengths: jax.Array,
+    candidates: jax.Array,
+    layout_args: tuple[int, int, int, int],
+    *,
+    topk: int,
+    block_size: int,
+    publish: bool,
+    consume: bool,
+    defer: bool,
+):
+    page_size = layout_args[3]
     tokens, count = candidates.shape
     width = index_pages.shape[1] * page_size
     k = min(topk, width)
@@ -202,6 +323,7 @@ def _select(
             block_size=block_size,
             publish=publish,
             every_visible_id=every_visible_id,
+            defer=defer,
         )
     # Batch-wide short-context rule of the epic (`_all_indices_fit` statically,
     # `batch_max <= topk` at run time): every visible id, no scoring.
@@ -257,6 +379,7 @@ def _select_sc_outside_cond(
     block_size: int,
     publish: bool,
     every_visible_id,
+    defer: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """`_select`'s result with no conditional: the scored path's SparseCore top-k
     runs outside any lax.cond, so XLA may overlap its waits with independent
@@ -316,11 +439,15 @@ def _select_sc_outside_cond(
         score_width=width,
         query_start_loc=_query_start_loc(score_requests, rows),
         compact=_block_compact(),
+        **({"defer_publish": True} if defer else {}),
     )
     selected = selected[:, :k] if _block_compact() else _compact(selected[:, :k])
     visible = every_visible_id()
     # Invalid rows select and publish nothing (their lengths are 0 on every path).
     selected = jnp.where(live[:, None], jnp.where(short, visible[0], selected), -1)
+    if isinstance(published, DeferredPublish):
+        # _publish_deferred applies the masks below to the top-k it issues.
+        return selected, published
     if publish and candidates.shape[1] * block_size < width:
         # Computed (publishing layers with filters); otherwise the buffer
         # passes through unchanged.
@@ -348,6 +475,21 @@ def _prepare_candidates(
     )
 
 
+def _prepared_ids(q, weights, lengths, prepared, width, topk, block_size):
+    """The SparseCore top-k's raw (unordered, -1 padded) consumer IDs."""
+    q8, q_scales, _ = quantize_index_rows(q)
+    return select_fp8_prepared(
+        q8,
+        weights.astype(jnp.float32) * q_scales,
+        jnp.clip(lengths, 0, width),
+        prepared,
+        topk,
+        block_size,
+        True,
+        width,
+    )
+
+
 def _select_prepared(
     q: jax.Array,
     weights: jax.Array,
@@ -361,18 +503,92 @@ def _select_prepared(
     topk: int,
     block_size: int,
 ) -> jax.Array:
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
+    return _compact(selected[:, : min(topk, width)])
+
+
+def _select_prepared_fenced(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    fence: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> tuple[jax.Array, jax.Array]:
+    """`_select_prepared` with ``fence`` (independent TensorCore work's output)
+    and the raw top-k IDs through one optimization barrier before the sort, so
+    XLA schedules that work inside the top-k's wait (Perf Lab LF-0094). Both
+    pass through unchanged."""
+    prepared = (keys, block_ids, offsets, valid, spans)
+    selected = _prepared_ids(q, weights, lengths, prepared, width, topk, block_size)
+    selected, fence = jax.lax.optimization_barrier((selected, fence))
+    return _compact(selected[:, : min(topk, width)]), fence
+
+
+def _select_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    keys: jax.Array,
+    block_ids: jax.Array,
+    offsets: jax.Array,
+    valid: jax.Array,
+    spans: jax.Array,
+    width: int,
+    topk: int,
+    block_size: int,
+) -> jax.Array:
+    """`_select_prepared` with the TensorCore top-k fused into the scorer: the
+    IDs come back valid-ascending then -1, so no `_compact` sort."""
     q8, q_scales, _ = quantize_index_rows(q)
-    selected = select_fp8_prepared(
+    return select_fp8_prepared_topk(
         q8,
         weights.astype(jnp.float32) * q_scales,
         jnp.clip(lengths, 0, width),
         (keys, block_ids, offsets, valid, spans),
         topk,
         block_size,
-        True,
         width,
     )
-    return _compact(selected[:, : min(topk, width)])
+
+
+def fused_topk_reason(*, rows: int, count: int, block_size: int, width: int, topk: int):
+    """Why a candidate-consumer select of ``rows`` rows keeps the SparseCore top-k
+    (SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS), or None."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    max_rows = tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS.get()
+    if max_rows <= 0:
+        return "off"
+    if rows > max_rows:
+        return f"rows>{max_rows}"
+    # fp8_gathered_mqa_topk's k: a power of two, a multiple of 128.
+    k = min(topk, width, count * block_size)
+    if k != topk or k % PAGE_RECORDS or k & (k - 1):
+        return f"k={k}"
+    return None
+
+
+_FUSED_TOPK_LOGGED: set = set()
+
+
+def _log_fused_topk(rows: int, why) -> None:
+    if (rows, why) in _FUSED_TOPK_LOGGED:
+        return
+    _FUSED_TOPK_LOGGED.add((rows, why))
+    logger.info(
+        "[dsv41] site=idx_fused_topk rows=%d used=%s%s",
+        rows,
+        why is None,
+        "" if why is None else f" why={why}",
+    )
 
 
 # =============================================================================
@@ -395,9 +611,18 @@ def _fake_select(
     )
 
 
+def _fake_publish_deferred(block_scores, *args):
+    count = args[-1]
+    return block_scores.new_empty((block_scores.shape[0], count), dtype=torch.int32)
+
+
 def _fake_select_prepared(q, *args):
     width, topk = args[-3], args[-2]
     return q.new_empty((q.shape[0], min(topk, width)), dtype=torch.int32)
+
+
+def _fake_select_prepared_fenced(q, *args):
+    return _fake_select_prepared(q, *args), torch.empty_like(args[-4])
 
 
 # name -> (JAX function, fake, donated argument positions); a None fake keeps
@@ -405,8 +630,16 @@ def _fake_select_prepared(q, *args):
 _DEFINITIONS = {
     "write_index_k": (_write_index_k, _fake_write_index_k, (0,)),
     "select": (_select, _fake_select, ()),
+    "select_deferred": (_select_deferred, None, ()),
+    "publish_deferred": (_publish_deferred, _fake_publish_deferred, ()),
     "prepare_candidates": (_prepare_candidates, None, ()),
     "select_prepared": (_select_prepared, _fake_select_prepared, ()),
+    "select_prepared_topk": (_select_prepared_topk, _fake_select_prepared, ()),
+    "select_prepared_fenced": (
+        _select_prepared_fenced,
+        _fake_select_prepared_fenced,
+        (),
+    ),
 }
 
 
@@ -520,6 +753,69 @@ def select(
     )
 
 
+def select_deferred(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    index_k: torch.Tensor,
+    index_pages: torch.Tensor,
+    requests: torch.Tensor,
+    lengths: torch.Tensor,
+    candidates: torch.Tensor,
+    layout: tuple[int, int, int, int],
+    *,
+    topk: int = INDEX_TOPK,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> tuple[torch.Tensor, ...]:
+    """A candidate source's ``select`` (``publish=True``) with its SparseCore
+    publication top-k left to `publish_deferred`: ``(selected, blocks,
+    block_scores, block_lengths)``. ``block_scores.shape[1] == 0`` means this
+    path published itself and ``blocks`` holds the result; otherwise ``blocks``
+    is ``candidates`` and `publish_deferred` of the last two gives it."""
+    return _op("select_deferred")(
+        q,
+        weights,
+        index_k,
+        _i32(index_pages),
+        _i32(requests),
+        _i32(lengths).reshape(-1),
+        _i32(candidates),
+        *layout,
+        topk,
+        block_size,
+    )
+
+
+def publish_deferred(
+    block_scores: torch.Tensor,
+    block_lengths: torch.Tensor,
+    requests: torch.Tensor,
+    lengths: torch.Tensor,
+    fence: torch.Tensor,
+    *,
+    rows: int,
+    width: int,
+    topk: int = INDEX_TOPK,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+    count: int,
+) -> torch.Tensor:
+    """The blocks ``select`` publishes, from `select_deferred`'s operands, with
+    the SparseCore top-k issued after ``fence`` is computed. ``requests`` /
+    ``lengths`` are the select's; ``rows`` its index page table's rows,
+    ``width`` its score width, ``count`` the candidates' columns."""
+    return _op("publish_deferred")(
+        block_scores,
+        _i32(block_lengths),
+        _i32(requests),
+        _i32(lengths).reshape(-1),
+        fence,
+        rows,
+        width,
+        topk,
+        block_size,
+        count,
+    )
+
+
 def uses_prepared_candidates(*, count: int, block_size: int, width: int) -> bool:
     """Whether a candidate consumer scores only its candidate blocks (the epic's
     sparse-logits path); otherwise ``select`` scores the whole context."""
@@ -567,11 +863,51 @@ def select_prepared(
     ``width`` is ``index_pages.shape[1] * 128``; the other arguments are as in
     ``select``. Returns ``selected`` only; the candidates pass through.
     """
-    return _op("select_prepared")(
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why != "off":
+        _log_fused_topk(rows, why)
+    name = "select_prepared_topk" if why is None else "select_prepared"
+    return _op(name)(
         q,
         weights,
         _i32(lengths).reshape(-1),
         *prepared,
+        width,
+        topk,
+        block_size,
+    )
+
+
+def select_prepared_fenced(
+    q: torch.Tensor,
+    weights: torch.Tensor,
+    lengths: torch.Tensor,
+    prepared: tuple[torch.Tensor, ...],
+    fence: torch.Tensor,
+    *,
+    width: int,
+    topk: int = INDEX_TOPK,
+    block_size: int = CANDIDATE_BLOCK_SIZE,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``select_prepared``'s SparseCore path, with ``fence`` and the raw top-k IDs
+    through one barrier (`_select_prepared_fenced`): ``(selected, fence)``."""
+    rows, count = q.shape[0], prepared[1].shape[1]
+    why = fused_topk_reason(
+        rows=rows, count=count, block_size=block_size, width=width, topk=topk
+    )
+    if why is None:
+        raise ValueError("the fused TensorCore top-k has no SparseCore wait to fence")
+    if why != "off":
+        _log_fused_topk(rows, why)
+    return _op("select_prepared_fenced")(
+        q,
+        weights,
+        _i32(lengths).reshape(-1),
+        *prepared,
+        fence,
         width,
         topk,
         block_size,

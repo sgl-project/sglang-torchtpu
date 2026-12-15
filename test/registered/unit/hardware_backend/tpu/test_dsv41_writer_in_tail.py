@@ -824,5 +824,60 @@ class StepsBitwiseTest(CustomTestCase):
         self.assertEqual(merged, [])
 
 
+class SimDevCarryTest(CustomTestCase):
+    """With SIM_ACCEPT_ON_DEVICE (sim_dev_* variants) the tail+writer carry passes the
+    draw parameters [lower, upper, threshold], as _pending_accept does, not the host
+    sampler's per-request forced counts."""
+
+    def test_sim_dev_carry_takes_the_draw_parameters(self):
+        from sglang_tpu.experimental.speculative import spec_ops
+        from sglang_tpu.experimental.speculative.block_spec_worker import (
+            TpuBlockSpecWorker,
+        )
+
+        pbs, n = 4, 5
+        worker = object.__new__(TpuBlockSpecWorker)
+        # AL 3: commit lengths 3 or 4, threshold 0 (always the lower one).
+        worker._sim_draw_params = torch.tensor([3, 4, 0], dtype=torch.int32)
+        worker._simulated_accept = lambda bs: (torch.full((bs,), 2),)
+        worker._simulated_correct = {(pbs, 0): torch.zeros((pbs,), dtype=torch.int32)}
+        worker._tail_writer_warm = lambda variant, bs: True
+        rows = types.SimpleNamespace(
+            flat_positions=torch.zeros((pbs * (n + 1),), dtype=torch.int64),
+            flat_cache_locs=torch.zeros((pbs * (n + 1),), dtype=torch.int64),
+            cache_locs=torch.zeros((pbs, n + 1), dtype=torch.int64),
+        )
+        worker._writer_rows = lambda rows_, state, verify_input: rows
+        draft_tokens = torch.arange(pbs * n, dtype=torch.int64).reshape(pbs, n)
+        seq_lens = torch.full((pbs,), 100, dtype=torch.int64)
+        bucket = types.SimpleNamespace(
+            state=types.SimpleNamespace(seq_lens=seq_lens),
+            live_mask=torch.ones((pbs,), dtype=torch.bool),
+        )
+        draft_result = types.SimpleNamespace(
+            draft_tokens=draft_tokens,
+            num_verify_drafts=torch.full((pbs,), n),
+        )
+        captured = {}
+        real = tail_writer.TailWriterCarry
+        tail_writer.TailWriterCarry = lambda **kw: captured.update(kw) or object()
+        try:
+            worker._build_tail_writer_carry(
+                "sim_dev_logits", pbs, bucket, draft_result, rows, None, commits=True
+            )
+        finally:
+            tail_writer.TailWriterCarry = real
+        forced = captured["accept_rest"][1]
+        self.assertIs(forced, worker._sim_draw_params)
+        accepted = spec_ops.draw_simulated_correct(draft_tokens, seq_lens, forced)
+        # Two accepted drafts per request (commit 3 minus the bonus); the host
+        # forced counts [2, 2, 2, 2] read as parameters would give one.
+        self.assertEqual(accepted.tolist(), [2] * pbs)
+        wrong = spec_ops.draw_simulated_correct(
+            draft_tokens, seq_lens, torch.full((pbs,), 2, dtype=torch.int32)
+        )
+        self.assertEqual(wrong.tolist(), [1] * pbs)
+
+
 if __name__ == "__main__":
     unittest.main()

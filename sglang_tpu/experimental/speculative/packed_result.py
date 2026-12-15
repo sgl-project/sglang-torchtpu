@@ -208,3 +208,20 @@ def copy_packed_result(
     ) = unpack_host(host, packed)
     result.copy_done.record()
     return host
+
+
+# SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN: the result-copy worker whose packed reads
+# the scheduler thread issues itself (result_copy_worker.MainThreadRead), or None.
+MAIN_THREAD_READER: list = [None]
+
+
+def issue_pending_reads() -> None:
+    """SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN ("early" / "check"): issue the pending
+    packed reads now. The block spec worker calls it right after a draft launch:
+    the previous step's commit, whose output the packed tensor is, was launched a
+    whole host step before, so the D2H submission finds its buffer and the
+    transfer runs behind this step's verify and commit. A no-op when the flag is
+    off or nothing is pending."""
+    reader = MAIN_THREAD_READER[0]
+    if reader is not None and reader._pending_reads:
+        reader.issue_pending_reads("draft")

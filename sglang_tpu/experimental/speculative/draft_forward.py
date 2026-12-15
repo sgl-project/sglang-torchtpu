@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import torch
 
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
@@ -26,6 +28,9 @@ from sglang_tpu.experimental.speculative.spec_types import (
     TpuSpecVerifyInput,
 )
 from sglang_tpu.host_upload import device_scalar
+
+if TYPE_CHECKING:
+    from sglang_tpu.models.deepseek_v41.draft_fb_memo import DraftFbMemo
 
 
 def set_bucket_dp_metadata(
@@ -62,12 +67,15 @@ def forward_draft_rows(
     publish_dsa_topk: bool = False,
     host_rows: HostVerifyRows | None = None,
     step_start_carry: tuple | None = None,
+    fb_memo: DraftFbMemo | None = None,
 ) -> LogitsProcessorOutput:
     """Draft forward of width rows per request, offset rows past seq_lens, at the batch bucket.
 
     Writes draft KV into the verify slots of those rows; inputs come from
     build_draft_block_inputs / build_chain_block_inputs. With publish_dsa_topk a
     DSA NextN draft leaves its indexer top-k rows in spec_info.dsa_topk_indices.
+    ``fb_memo`` (SGLANG_TPU_DSV41_DRAFT_FB_MEMO, with step_start_carry only) reuses
+    the batch of an earlier step at the same bucket and slots.
     """
     padded_bs = req_pool_indices.shape[0]
     bs = verify_input.seq_lens_cpu.shape[0]
@@ -83,6 +91,37 @@ def forward_draft_rows(
         else None
     )
     num_pad = padded_bs - bs
+    extend_prefix_lens_cpu = _prefix_lens(verify_input, offset) + [0] * num_pad
+    memo_key = None
+    if fb_memo is not None and step_start_carry is not None and host_rows is None:
+        memo_key = (
+            padded_bs,
+            bs,
+            width,
+            offset,
+            spec_algorithm,
+            capture_hidden_mode,
+            publish_dsa_topk,
+        )
+        forward_batch = fb_memo.reuse(
+            backend=draft_runner.attn_backend,
+            key=memo_key,
+            inputs=inputs,
+            spec_info=spec_info,
+            # draft_fb_memo.PER_STEP_FIELDS, as set below.
+            per_step={
+                "seq_lens_cpu": kv_lens_cpu,
+                "seq_lens_sum": kv_lens_sum,
+                "extend_prefix_lens_cpu": extend_prefix_lens_cpu,
+                "req_pool_indices": req_pool_indices,
+                "req_pool_indices_cpu": verify_input.req_pool_indices_cpu,
+                "num_token_non_padded": num_token_non_padded,
+            },
+            step_start_carry=step_start_carry,
+        )
+        if forward_batch is not None:
+            with torch.no_grad():
+                return draft_runner.forward(forward_batch).logits_output
     forward_batch = ForwardBatch(
         forward_mode=ForwardMode.TARGET_VERIFY,
         out_cache_loc_is_physical=True,
@@ -102,7 +141,7 @@ def forward_draft_rows(
         # Pallas RPA plans the draft rows as an extend from host lengths.
         extend_prefix_lens=inputs.extend_prefix_lens,
         extend_seq_lens=inputs.extend_seq_lens,
-        extend_prefix_lens_cpu=_prefix_lens(verify_input, offset) + [0] * num_pad,
+        extend_prefix_lens_cpu=extend_prefix_lens_cpu,
         extend_seq_lens_cpu=[width] * bs + [0] * num_pad,
         extend_num_tokens=num_live_tokens,
         # Only the local field, as in the warmup batch: direct_compile pins
@@ -125,6 +164,14 @@ def forward_draft_rows(
         bs=padded_bs,
         mode=ForwardMode.TARGET_VERIFY,
     )
+    if memo_key is not None:
+        fb_memo.record(
+            forward_batch,
+            backend=draft_runner.attn_backend,
+            key=memo_key,
+            inputs=inputs,
+            spec_info=spec_info,
+        )
     # Dynamo guards grad mode; the TPU warmup traced under no_grad.
     with torch.no_grad():
         return draft_runner.forward(forward_batch).logits_output

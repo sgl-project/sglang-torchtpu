@@ -8,6 +8,8 @@ bitwise (values and dtypes) against the flag off:
   column splits, padded and idle ranks, spread pad, packed shards; the boot
   self-test passes with the range operand; attach_shard registers the range
   (MXFP4 only) and both op callers select it.
+- tp8_dedup: with the same ids on every rank, the deduplicated lookup equals the
+  full exchange (one all-to-all instead of two), only under the TP8 layout.
 - gate_product: the gate's weight product buffer, engaged through the direct tracer's
   parameter / buffer substitution, refreshed in place after post-load, direct
   updates, custom loaders and weight-checker resets, refused under a custom
@@ -234,6 +236,121 @@ def test_g2_g3_lookup_equals_rank_operand_lookup():
         stdin=subprocess.DEVNULL,
     )
     assert "GLUE_LOOKUP_OK" in proc.stdout, proc.stderr[-3000:]
+
+
+# SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP: with the same ids on every rank (the TP8
+# layout) the deduplicated lookup equals the full exchange bitwise, with one
+# all-to-all instead of two; uneven column splits are refused.
+_DEDUP_CHECK = textwrap.dedent(
+    """
+    import os
+    os.environ["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    import jax, numpy as np, torch
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    W = 8
+    mesh = Mesh(np.array(jax.devices()[:W]), ("model",))
+    rng = np.random.default_rng(1)
+    put = lambda a: jax.device_put(a, NamedSharding(mesh, P("model", None)))
+    sizes = rng.integers(150, 300, 24)
+    bounds = tuple(int(x) for x in np.concatenate([[0], np.cumsum(sizes)]))
+    plan = engram_hbm.plan_shards(bounds, W)
+    n = bounds[-1]
+    weight = torch.from_numpy(rng.integers(0, 256, (n, 128), dtype=np.uint8))
+    scale = torch.from_numpy(rng.integers(0, 256, (n, 8), dtype=np.uint8))
+    ranges = put(np.array([plan.row_range(r) for r in range(W)], np.int32))
+    for packed in (False, True):
+        shards = [engram_hbm.upload_shard(weight, scale, plan=plan, rank=r,
+                                          device="cpu", mxfp4=True, packed=packed)
+                  for r in range(W)]
+        table = put(np.concatenate([s[0].numpy() for s in shards]))
+        scales = put(np.concatenate([s[1].numpy() for s in shards]))
+        for tokens, padded in ((6, 6), (12, 16), (24, 24)):
+            lo, hi = np.array(bounds[:-1]), np.array(bounds[1:])
+            ids = rng.integers(lo, hi, size=(tokens, 24))
+            ids[0, -1] = n - 1
+            ids[-1, 0] = n + 3  # past the table: no owner
+            ids[tokens - 2:] = -1  # padding tokens
+            h = put(np.tile(ids, (W, 1)).astype(np.int32))  # every rank the same
+            outs, a2a = [], []
+            for dedup in (False, True):
+                fn = jax.jit(engram_hbm.make_lookup(
+                    mesh, plan, dim=256, padded_tokens=padded, mxfp4=True,
+                    packed=packed, glue_fuse=True, tp8_dedup=dedup))
+                outs.append(np.asarray(fn(h, table, scales, ranges)))
+                jaxpr = str(jax.make_jaxpr(fn)(h, table, scales, ranges))
+                a2a.append(jaxpr.count("all_to_all["))
+            np.testing.assert_array_equal(outs[1], outs[0], err_msg=f"{packed} {tokens}")
+            assert a2a == [2, 1], a2a
+    # The boot self-test's sentinel ids (the same on every rank) pass.
+    shards = [engram_hbm.upload_shard(weight, scale, plan=plan, rank=r, device="cpu",
+                                      mxfp4=True) for r in range(W)]
+    sids = engram_hbm.sentinel_ids(plan, 2)
+    fn = jax.jit(engram_hbm.make_lookup(mesh, plan, dim=256, padded_tokens=2,
+                                        mxfp4=True, glue_fuse=True, tp8_dedup=True))
+    got = np.asarray(fn(put(np.tile(sids, (W, 1))),
+                        put(np.concatenate([s[0].numpy() for s in shards])),
+                        put(np.concatenate([s[1].numpy() for s in shards])),
+                        ranges)).reshape(W, -1)
+    for r in range(W):
+        engram_hbm.check_sentinel_rows(
+            torch.from_numpy(got[r].copy()), ids=sids, weight=weight,
+            scale=scale.view(torch.float8_e8m0fnu), plan=plan, mxfp4=True, layer=0)
+    uneven = engram_hbm.plan_shards(tuple(range(0, 27 * 10, 10)), W)  # 26 columns
+    for kwargs in (dict(plan=uneven, glue_fuse=True), dict(plan=plan, glue_fuse=False)):
+        try:
+            engram_hbm.make_lookup(mesh, dim=256, mxfp4=True, tp8_dedup=True, **kwargs)
+            raise AssertionError(f"accepted {kwargs}")
+        except ValueError:
+            pass
+    print("DEDUP_LOOKUP_OK")
+    """
+)
+
+
+def test_tp8_dedup_lookup_equals_the_full_exchange():
+    root = os.path.abspath(os.path.join(os.path.dirname(__file__), *[".."] * 5))
+    env = dict(os.environ, JAX_PLATFORMS="cpu")
+    env["PYTHONPATH"] = os.pathsep.join(
+        [os.path.join(root, "python"), root, env.get("PYTHONPATH", "")]
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", _DEDUP_CHECK],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=env,
+        stdin=subprocess.DEVNULL,
+    )
+    assert "DEDUP_LOOKUP_OK" in proc.stdout, proc.stderr[-3000:]
+
+
+@pytest.mark.parametrize("tp8", [False, True])
+def test_tp8_dedup_only_under_the_tp8_layout(tp8):
+    from sglang_tpu.models.deepseek_v41 import engram_hbm
+
+    bounds = (0, 20, 40, 60, 80)
+    plan = engram_hbm.plan_shards(bounds, 2)
+    built = []
+    with (
+        _FLAG.override(True),
+        tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP.override(True),
+        mock.patch(
+            "sglang_tpu.attn_tp_runtime.dsv41_tp8_layout_enabled", return_value=tp8
+        ),
+    ):
+        engram_hbm.attach_shard(
+            _embed(True, rows=80),
+            hash_index=0,
+            column_bounds=bounds,
+            world=2,
+            rank=1,
+            device="cpu",
+            build_op=lambda *key: built.append(key) or "op",
+        )
+    key = (0, plan, 256, True, False, False, 0, False, True)
+    assert built == [key + (False, True) if tp8 else key]
 
 
 def _embed(mxfp4, dim=256, rows=60, seed=3):

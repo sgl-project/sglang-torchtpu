@@ -163,6 +163,7 @@ def _build_push_moe_kernel(
     self_direct=False,
     w1_trim=0,
     tables_ep_major=False,
+    weight_offset=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -181,6 +182,13 @@ def _build_push_moe_kernel(
     and waits an expert's semaphore for its pair count before loading its
     first tile. Tiles then read their rows as one contiguous slab copy, so no
     token-gather table exists. Only data movement differs from the all-gather build.
+
+    `weight_offset=True`: the weight and scale tables hold more than g_local
+    experts (several layers stacked, local_expert_moe.stack_layers) and one
+    more scalar-prefetch operand, last, names the table row of local expert
+    0; expert e streams from row offset + e. The tables are read in place:
+    nothing slices a layer out of the stack. No bias tables (they are staged
+    whole).
 
     `pad_scale_rows` takes the four-bit scale tables as [G, rows, N] with
     rows = host.fp4_scale_rows(K, rhs_qb, padded=True): K / rhs_qb blocks
@@ -593,7 +601,10 @@ def _build_push_moe_kernel(
     # Whether the TensorCore pushes any visit position at all: with
     # sc_prepush == g_local the SparseCore delivered every one.
     tc_dispatch = sc_prepush < g_local
-    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES
+    weight_offset_build = bool(weight_offset)
+    if weight_offset_build and (has_w1_bias or has_w2_bias):
+        raise ValueError("weight_offset reads stacked weight tables; no bias tables")
+    n_prefetch = N_PREFETCH + N_DISPATCH_TABLES + int(weight_offset_build)
 
     def kernel(*refs):
         it = iter(refs)
@@ -640,6 +651,8 @@ def _build_push_moe_kernel(
         # [unused (g_local + 1), receive rows by local expert (g_local),
         #  remote rows this TensorCore pushes (1), rows sent (1)].
         dmeta_sm = next(it)
+        # weight_offset: the table row of local expert 0 (a stacked table).
+        woff_sm = next(it) if weight_offset_build else None
 
         def count(row):
             """Close one count's reduction on the scalar core.
@@ -852,9 +865,12 @@ def _build_push_moe_kernel(
             copy.start()
             copy.wait()
 
+        def table_row(expert):
+            return expert if woff_sm is None else expert + woff_sm[0]
+
         def w1_copy(expert, slot):
             _slot_copy = _w1_slab_copy(w1_trim, inter, effective_inter)  # w1_trim
-            return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
+            return _slot_copy(w1_hbm.at[table_row(expert)], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
             """The down weight slab of `expert`, into weight slot `slot`."""
@@ -863,19 +879,19 @@ def _build_push_moe_kernel(
                 # Start and wait use the same shortened descriptor and bytes.
                 packed_active = effective_inter // PACK4
                 return pltpu.make_async_copy(
-                    w2_hbm.at[expert, pl.ds(0, packed_active), :],
+                    w2_hbm.at[table_row(expert), pl.ds(0, packed_active), :],
                     w2_vm.at[slot, pl.ds(0, packed_active), :],
                     w2_sems.at[slot],
                 )
-            return _slot_copy(w2_hbm.at[expert], w2_vm, w2_sems, slot)
+            return _slot_copy(w2_hbm.at[table_row(expert)], w2_vm, w2_sems, slot)
 
         def w1s_copy(expert, slot):
             assert w1s_hbm is not None
-            return _slot_copy(w1s_hbm.at[expert], w1s_vm, w1s_sems, slot)
+            return _slot_copy(w1s_hbm.at[table_row(expert)], w1s_vm, w1s_sems, slot)
 
         def w2s_copy(expert, slot):
             assert w2s_hbm is not None
-            return _slot_copy(w2s_hbm.at[expert], w2s_vm, w2s_sems, slot)
+            return _slot_copy(w2s_hbm.at[table_row(expert)], w2s_vm, w2s_sems, slot)
 
         def weight_starts(expert, slot):
             """Start every buffer slot `slot` holds for `expert`.
@@ -2346,6 +2362,7 @@ def _build_push_moe_kernel(
             f"{'_sd' if self_direct else ''}"
             f"{'_w1t' if w1_trim else ''}"
             f"{'_em' if tables_ep_major else ''}"
+            f"{'_wo' if weight_offset_build else ''}"
         )
         return pl.pallas_call(
             kernel,
@@ -2388,6 +2405,7 @@ def _build_push_moe_kernel(
         rank,
         dispatch,
         slab,
+        weight_offset=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
@@ -2454,6 +2472,16 @@ def _build_push_moe_kernel(
                 (w1s.astype(jnp.float32), w2s.astype(jnp.float32)) if has_scales else ()
             )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
+        if (weight_offset is not None) != weight_offset_build:
+            raise ValueError(
+                f"the kernel was built with weight_offset={weight_offset_build}; "
+                "pass the offset operand exactly then"
+            )
+        offset_arg = (
+            ()
+            if weight_offset is None
+            else (weight_offset.reshape(1).astype(jnp.int32),)
+        )
         call = make_call(recv_rows)
         res = call(
             *tables,
@@ -2463,6 +2491,7 @@ def _build_push_moe_kernel(
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
             *(d.astype(jnp.int32) for d in dispatch),
+            *offset_arg,
             act_q_sorted.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
             w1,

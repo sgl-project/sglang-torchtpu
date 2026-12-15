@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: Apache-2.0
+"""SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE: the candidate publication's top-2048
+(the 1M source layer, [rows, 131072] block scores) runs on the widest
+single-subcore slice outside any conditional instead of inside
+SCTOPK_SHORT_ROWS' width switch. The SparseCore kernel is replaced by an exact
+reference (CPU cannot run it), so this checks the wrapper: which calls run, where
+they sit, and that every row gets the switch's IDs. That the p=1 kernel's IDs and
+order do not depend on the slice width was checked on TPU (Perf Lab LF-0094:
+X-6523, X-6543, X-6544)."""
+
+import unittest
+from unittest import mock
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
+
+register_cpu_ci(est_time=20, suite="base-a-test-cpu")
+
+N, K = 131072, 2048
+
+
+def _reference(
+    scores, k, row_lengths, *, p=1, write_empty=True, return_scores=False, **_
+):
+    del p, write_empty
+    masked = jnp.where(
+        jnp.arange(scores.shape[1])[None, :] < row_lengths[:, None], scores, -jnp.inf
+    )
+    values, ids = jax.lax.top_k(masked, k)
+    ids = jnp.where(values > -jnp.inf, ids, -1)
+    if return_scores:
+        return ids, jax.lax.bitcast_convert_type(values, jnp.int32)
+    return ids
+
+
+def _calls_in(jaxpr, inside=False, out=None):
+    """(score width, inside a cond/switch) of every reference top_k in ``jaxpr``."""
+    try:
+        from jax.extend.core import jaxprs_in_params
+    except ImportError:  # older JAX
+        jaxprs_in_params = jax.core.jaxprs_in_params
+    out = [] if out is None else out
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "top_k":
+            out.append((int(eqn.invars[0].aval.shape[1]), inside))
+        for sub in jaxprs_in_params(eqn.params):
+            _calls_in(sub, inside or eqn.primitive.name == "cond", out)
+    return out
+
+
+class TestPublishTopkSlice(CustomTestCase):
+    def _run(self, lengths, on, executed=None):
+        from sglang_tpu.dsv4 import sparsecore_topk as m
+        from sglang_tpu.envs import envs as tpu_envs
+
+        rng = np.random.default_rng(len(lengths))
+        # Few distinct values: many ties at the k-th score.
+        scores = jnp.asarray(rng.integers(0, 64, (len(lengths), N)), jnp.float32)
+
+        def spy(scores, k, row_lengths, **kw):
+            if executed is not None:
+                shape, p = scores.shape, kw.get("p", 1)
+                jax.debug.callback(lambda: executed.append((shape[1], p)))
+            return _reference(scores, k, row_lengths, **kw)
+
+        with (
+            tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.override(True),
+            tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.override(0),
+            mock.patch.object(m, "_sc_topk_direct", spy),
+        ):
+            fn = jax.jit(
+                lambda s, n: m.sparsecore_topk.__wrapped__(s, K, n, short_slice=on)
+            )
+            lengths = jnp.asarray(lengths, jnp.int32)
+            got = np.asarray(fn(scores, lengths))
+            jaxpr = jax.make_jaxpr(
+                lambda s, n: m.sparsecore_topk.__wrapped__(s, K, n, short_slice=on)
+            )(scores, lengths)
+        jax.effects_barrier()
+        return got, _calls_in(jaxpr.jaxpr)
+
+    def test_every_branch_width_gets_the_switchs_ids(self):
+        """6 and 12 rows (one or two requests of 6 verify rows) at contexts in
+        each width branch, at the bucket and slice boundaries, past the slice,
+        and with empty rows: the same IDs in the same order as the switch."""
+        for rows in (6, 12):
+            for top in (0, 2048, 4096, 4097, 20480, 32767, 32768, 32769, 131072):
+                lengths = [max(0, top - (i % 6)) for i in range(rows)]
+                with self.subTest(rows=rows, top=top):
+                    want, _ = self._run(lengths, on=False)
+                    executed = []
+                    got, _ = self._run(lengths, on=True, executed=executed)
+                    np.testing.assert_array_equal(got, want)
+                    # Rows past the slice take the partitioned call too.
+                    long = top > 32768
+                    self.assertEqual(
+                        sorted(executed), sorted([(32768, 1)] + [(N, 4)] * long)
+                    )
+
+    def test_the_slice_call_runs_outside_any_conditional(self):
+        """The point of the flag: the switch puts every call inside a
+        conditional, which blocks the TensorCore; with the flag only the
+        partitioned full-width call is."""
+        _, off = self._run([20000] * 12, on=False)
+        self.assertTrue(off and all(inside for _, inside in off))
+        _, on = self._run([20000] * 12, on=True)
+        self.assertEqual(sorted(on), [(32768, False), (N, True)])
+
+
+class TestPublishSite(CustomTestCase):
+    def test_flags_are_off_by_default_and_keyed(self):
+        """Both A-1172 flags change the lowered verify program: compile_cache must
+        key them, or a boot replays the other arm's programs (F-0086)."""
+        from sglang_tpu import compile_cache
+        from sglang_tpu.envs import envs as tpu_envs
+
+        _, fields = compile_cache._scan_kernel_sources(
+            compile_cache.kernel_source_roots()
+        )
+        for flag in (
+            tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE,
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL,
+        ):
+            self.assertFalse(flag.default, flag.name)
+            self.assertIn(flag.name, fields)
+            self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
+
+    def test_publication_engages_on_verify_programs_only(self):
+        """The candidate publication passes the flag at most IDX_MAXIMA_MAX_ROWS
+        rows: an extend program with a row past the slice would pay a whole
+        discarded slice call."""
+        from sglang_tpu.dsv4 import sparsecore_topk as m
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.kernels.deepseek_v41.index_selection import selection
+
+        seen = []
+
+        def topk(scores, k, row_lengths, **kw):
+            seen.append(kw.get("short_slice", False))
+            return jnp.zeros((scores.shape[0], k), jnp.int32)
+
+        limit = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+        flag = tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE
+        cases = ((False, 12, False), (True, 12, True), (True, limit + 1, False))
+        for on, rows, want in cases:
+            avals = (
+                jax.ShapeDtypeStruct((rows, 8 * N), jnp.float32),  # token scores
+                jax.ShapeDtypeStruct((rows, N), jnp.float32),
+                jax.ShapeDtypeStruct((rows,), jnp.int32),
+            )
+            with flag.override(on), mock.patch.object(m, "sparsecore_topk", topk):
+                jax.eval_shape(
+                    lambda s, b, n: selection._publish_candidate_blocks(
+                        s, n, K, 8, True, block_scores=b
+                    ),
+                    *avals,
+                )
+            self.assertEqual(seen.pop(), want, (on, rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

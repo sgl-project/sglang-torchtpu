@@ -7,6 +7,9 @@ streams only the logical gate/up columns of each expert's FP4 w1 slab.
   the kernel is named `_w1t`, the layer key carries the option, and the
   engagement line is logged once per traced shape;
 - _w1_slab_copy refuses a trim that is not the build's logical size.
+Also the `weight_offset` build (a layer read in place from a stack of several
+layers' tables): the default build's body plus one offset read and add per
+weight / scale table copy.
 The bitwise result needs a TPU (on-device A/B in the PR notes): the padded columns
 are never read, so the output is the full-slab build's bit for bit.
 
@@ -570,3 +573,164 @@ def test_wide_pad_reaches_the_build(rows, monkeypatch):
         for key in off_keys
     )
     assert all(("wide_pad", 1024) in key for key in on_keys)
+
+
+# --------------------------------------------------------------------------- #
+# weight_offset: a layer read in place from a stack of several layers' tables
+# (local_expert_moe.stack_layers, the Layout-2 verify megakernel's form).
+# --------------------------------------------------------------------------- #
+def _kernel_ops(jaxpr):
+    """Every eqn of a kernel body, nested bodies inlined: (primitive, operand
+    types, result types, scalar params). Variable names are left out, so two
+    builds compare by structure."""
+    from jax._src import core as jcore
+
+    out = []
+    for eqn in jaxpr.eqns:
+        params, inner = [], []
+        for key, value in sorted(eqn.params.items()):
+            values = value if isinstance(value, (tuple, list)) else (value,)
+            subs = [
+                v for v in values if isinstance(v, (jcore.ClosedJaxpr, jcore.Jaxpr))
+            ]
+            if subs:
+                inner += [(key, getattr(v, "jaxpr", v)) for v in subs]
+            else:
+                params.append((key, repr(value)))
+        types = lambda vs: tuple(str(v.aval) for v in vs)  # noqa: E731
+        out.append(
+            (eqn.primitive.name, types(eqn.invars), types(eqn.outvars), tuple(params))
+        )
+        for key, body in inner:
+            mark = (("body", key),)
+            out += [("<", (), (), mark), *_kernel_ops(body), (">", (), (), mark)]
+    return out
+
+
+def _pallas_calls(jaxpr):
+    from jax._src import core as jcore
+
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == "pallas_call":
+            yield eqn
+        for value in eqn.params.values():
+            for v in value if isinstance(value, (tuple, list)) else (value,):
+                if isinstance(v, (jcore.ClosedJaxpr, jcore.Jaxpr)):
+                    yield from _pallas_calls(getattr(v, "jaxpr", v))
+
+
+def test_weight_offset_build_reads_the_stack_in_place(monkeypatch):
+    """Layout 2's local MoE op at a prefill size (the push op, ep 1) over a
+    stack of 5 layers' tables: the push kernel takes the whole stack and one
+    more scalar operand (the layer's first row), is named `_wo`, and its body
+    is the default build's except one offset read and one add before each
+    weight / scale table copy (start and wait), whose source is the stack.
+    The other kernels and every other op are unchanged."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    n, layers, rows, inter, logical = 96, 5, 256, 1536, 1152
+    r1 = fe.fp4_scale_rows(HID, 512, padded=True)
+    r2 = fe.fp4_scale_rows(inter, 512, padded=True)
+    sds = jax.ShapeDtypeStruct
+
+    def operands(experts, base):
+        return (
+            sds((rows, HID), jnp.bfloat16),
+            sds((experts, HID, 2 * inter), jnp.float4_e2m1fn),
+            sds((experts, inter, HID), jnp.float4_e2m1fn),
+            sds((experts * r1, 2 * inter), jnp.float32),
+            sds((experts * r2, HID), jnp.float32),
+            *base,
+            sds((rows, 6), jnp.int32),
+            sds((rows, 6), jnp.float32),
+        )
+
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("ep",))
+    builds, real = [], layer_k512.build_push_moe_kernel
+    monkeypatch.setattr(
+        layer_k512,
+        "build_push_moe_kernel",
+        lambda **kw: builds.append(kw) or real(**kw),
+    )
+    jaxprs = {}
+    with contextlib.ExitStack() as stack:
+        for name, value in RECIPE.items():
+            stack.enter_context(getattr(tpu_envs, name).override(value))
+        stack.enter_context(
+            tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_LOOP_MAX_ROWS.override(64)
+        )
+        stack.enter_context(_tpu7x())
+        layer_k512._LAYER_SM_CACHE.clear()
+        for stacked in (False, True):
+            fn, _, _ = lem._make_jax_fn(mesh, n, logical, stacked)
+            base = (sds((1,), jnp.int32),) if stacked else ()
+            experts = layers * n if stacked else n
+            jaxprs[stacked] = jax.make_jaxpr(fn)(*operands(experts, base)).jaxpr
+        layer_k512._LAYER_SM_CACHE.clear()
+    assert "weight_offset" not in builds[0] and builds[1]["weight_offset"] is True
+    calls = {s: list(_pallas_calls(j)) for s, j in jaxprs.items()}
+    names = {s: [c.params["name"] for c in cs] for s, cs in calls.items()}
+    push = [
+        i for i, name in enumerate(names[False]) if name.startswith("push_fused_moe")
+    ]
+    assert len(push) == 1 and names[True][push[0]] == names[False][push[0]] + "_wo"
+    for i, (off, on) in enumerate(zip(calls[False], calls[True], strict=True)):
+        if i != push[0]:
+            assert _kernel_ops(off.params["jaxpr"]) == _kernel_ops(on.params["jaxpr"])
+    off, on = calls[False][push[0]], calls[True][push[0]]
+    grid_off, grid_on = off.params["grid_mapping"], on.params["grid_mapping"]
+    assert grid_on.num_index_operands == grid_off.num_index_operands + 1
+    assert [str(v.aval) for v in on.invars[: grid_on.num_index_operands]][
+        -1
+    ] == "int32[1]"
+    # The stack's rows (5 x 96) read as the layer's 96 (operand types and ref
+    # indexer shapes); the offset ref threads through the control flow that
+    # holds the copies (one more closed-over operand there, which can move
+    # the others' order: compared as a multiset).
+    offset_ref, counts = "Ref<smem>{int32[1]}", ("body_nconsts", "cond_nconsts")
+
+    def normalized(ops):
+        out = []
+        for prim, ins, outs, params in ops:
+            ins = tuple(
+                t.replace(f"[{layers * n},", f"[{n},") for t in ins if t != offset_ref
+            )
+            if prim in ("while", "cond"):
+                ins = (
+                    (ins[0], *sorted(ins[1:])) if prim == "cond" else tuple(sorted(ins))
+                )
+            params = tuple(
+                (k, v.replace(f"({layers * n}, ", f"({n}, "))
+                for k, v in params
+                if k not in counts
+            )
+            out.append((prim, ins, outs, params))
+        return out
+
+    a = normalized(_kernel_ops(off.params["jaxpr"]))
+    b = normalized(_kernel_ops(on.params["jaxpr"]))
+    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    inserted = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        assert tag in ("equal", "insert"), (tag, a[i1:i2][:2], b[j1:j2][:2])
+        if tag == "insert":
+            inserted += b[j1:j2]
+    reads = [op for op in inserted if op[0] == "get"]
+    adds = [op for op in inserted if op[0] == "add"]
+    assert len(reads) + len(adds) == len(inserted) and len(reads) == len(adds) > 0
+    assert all(op[2] == ("int32[]",) for op in inserted)
+    # Every weight / scale table copy reads the stack (its 480 rows).
+    tables = {f"[{layers * n},{HID},{2 * inter}]", f"[{layers * n},{inter},{HID}]",
+              f"[{layers * n},{r1},{2 * inter}]", f"[{layers * n},{r2},{HID}]"}  # fmt: skip
+    dmas = [
+        op
+        for op in _kernel_ops(on.params["jaxpr"])
+        if op[0] in ("dma_start", "dma_wait")
+    ]
+    table_dmas = [op for op in dmas if any(s in op[1][0] for s in tables)]
+    assert len(table_dmas) == len(reads)
+    assert not any(
+        f"[{n}," in op[1][0]
+        for op in dmas
+        if "hbm" in op[1][0] and "float4" in op[1][0]
+    )

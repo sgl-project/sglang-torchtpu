@@ -326,6 +326,13 @@ def test_the_inputs_a_graph_writes_round_trip(tmp_path):
     assert loaded.mutated_inputs == (0,)
 
 
+def test_the_trace_notes_round_trip(tmp_path):
+    notes = (("dsv41.l2_verify_mk.engaged", "[[2, 7], 6, null, 4]"), ("k", "{}"))
+    _store(tmp_path, cache.Mode.SAVE).record(_request(), _graph(trace_notes=notes))
+    loaded = _store(tmp_path, cache.Mode.LOAD).lookup(_request())
+    assert loaded.interface.trace_notes == notes
+
+
 def test_save_then_load_round_trips_the_graph(tmp_path):
     saver = _store(tmp_path, cache.Mode.SAVE)
     assert saver.lookup(_request()) is None

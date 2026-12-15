@@ -17,12 +17,13 @@ registration stays with the model layer.
 
 import functools
 from collections.abc import Callable
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import xla_metadata
+from jax.experimental.pallas import tpu as pltpu
 
 from sglang_tpu.kernels.deepseek_v41.index_selection import (
     block_topk,
@@ -38,9 +39,13 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.candidates import (
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.dense_logits import (
     fp8_paged_mqa_logits,
 )
+from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.fused_topk import (
+    candidate_byte_table,
+)
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.sparse_logits import (
     candidate_windows,
     fp8_gathered_mqa_logits,
+    fp8_gathered_mqa_topk,
 )
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -303,12 +308,14 @@ def _sparsecore_top_k(
     k: int,
     lengths: jax.Array,
     scheduling_group_id: int | None = None,
+    short_slice: bool = False,
 ) -> jax.Array:
     """V4's SparseCore top-k (`sglang_tpu/dsv4/sparsecore_topk.py`).
 
     Same set as ``jax.lax.top_k`` over the finite scores (ties at the k-th
     value by lowest index), unordered, ``-1`` suffix-padded; ``-inf`` and
-    columns ``>= lengths`` are never selected.
+    columns ``>= lengths`` are never selected. ``short_slice``: see
+    SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE.
     """
     from sglang_tpu.dsv4.sparsecore_topk import LANES, sparsecore_topk
 
@@ -320,8 +327,42 @@ def _sparsecore_top_k(
         return jnp.where(values > -jnp.inf, ids, -1)
     # The SGLang ops run unpartitioned on each rank, so no shard_map is needed
     # where the source wraps this call for its SPMD model mesh.
+    if short_slice:
+        return sparsecore_topk(
+            scores,
+            k=k,
+            row_lengths=lengths,
+            scheduling_group_id=scheduling_group_id,
+            short_slice=True,
+        )
     return sparsecore_topk(
         scores, k=k, row_lengths=lengths, scheduling_group_id=scheduling_group_id
+    )
+
+
+def _publish_slice(rows: int) -> bool:
+    """SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE, read at trace time: decode / verify
+    programs only (at most IDX_MAXIMA_MAX_ROWS rows), where a batch with a row
+    past the slice pays one discarded slice call; extend keeps the switch."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE.get():
+        return False
+    max_rows = tpu_envs.SGLANG_TPU_DSV41_IDX_MAXIMA_MAX_ROWS.get()
+    used = 0 < rows <= max_rows
+    if not used:
+        _log_publish_slice_rows(rows, max_rows)
+    return used
+
+
+@functools.cache
+def _log_publish_slice_rows(rows: int, max_rows: int) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[dsv41] site=sctopk_publish_slice used=False b=%d reason=rows>%d",
+        rows,
+        max_rows,
     )
 
 
@@ -376,6 +417,41 @@ def _visible_top_k(
     )
 
 
+class DeferredPublish(NamedTuple):
+    """The publication top-k's operands, for a caller that issues it later
+    (SGLANG_TPU_DSV41_PUBLISH_TOPK_DEFER): `publish_sparsecore` of them is what
+    `_publish_candidate_blocks` returns."""
+
+    block_scores: jax.Array  # f32 [rows, blocks]
+    block_lengths: jax.Array  # i32 [rows], at most blocks
+
+
+def publishes_on_sparsecore(blocks: int, count: int, unordered: bool) -> bool:
+    """Whether the publication ranks its blocks with the SparseCore top-k."""
+    cand_k = min(count, blocks)
+    return (
+        unordered
+        and blocks >= 2048
+        and blocks % 16 == 0
+        and 0 < cand_k <= 4096
+        and cand_k % 16 == 0
+    )
+
+
+def publish_sparsecore(block_scores, block_lengths, count, scheduling_group_id=None):
+    """The SparseCore publication top-k, -1 padded to ``count`` columns."""
+    rows, blocks = block_scores.shape
+    cand_k = min(count, blocks)
+    published = _sparsecore_top_k(
+        block_scores,
+        cand_k,
+        block_lengths,
+        scheduling_group_id,
+        short_slice=_publish_slice(rows),
+    ).astype(jnp.int32)
+    return jnp.pad(published, ((0, 0), (0, count - cand_k)), constant_values=-1)
+
+
 def _publish_candidate_blocks(
     scores,
     lengths,
@@ -386,11 +462,13 @@ def _publish_candidate_blocks(
     block_scores=None,
     block_maxima=None,
     scheduling_group_id=None,
+    defer=False,
 ):
     """Candidate blocks: per-query block maxima plus the newest block.
 
     ``block_maxima`` (instead of ``block_scores``): the scorer's raw block maxima;
-    the visibility mask is applied here, as cheaply as the chosen top-k allows."""
+    the visibility mask is applied here, as cheaply as the chosen top-k allows.
+    ``defer``: return the SparseCore top-k's `DeferredPublish` operands instead."""
     if block_scores is not None and block_maxima is not None:
         raise ValueError("block_scores and block_maxima are mutually exclusive")
     rows, width = scores.shape
@@ -404,13 +482,7 @@ def _publish_candidate_blocks(
             )
         blocks = block_scores.shape[1]
     cand_k = min(count, blocks)
-    sparse_core = (
-        unordered
-        and blocks >= 2048
-        and blocks % 16 == 0
-        and 0 < cand_k <= 4096
-        and cand_k % 16 == 0
-    )
+    sparse_core = publishes_on_sparsecore(blocks, count, unordered)
     if block_maxima is not None:
         # The SparseCore top-k excludes columns >= its row lengths from
         # histogramming and selection (it still DMAs them).
@@ -422,15 +494,16 @@ def _publish_candidate_blocks(
         block_scores = mask(block_maxima, lengths, block_size=block_size)
     if sparse_core:
         block_lengths = (lengths + block_size - 1) // block_size
-        published = _sparsecore_top_k(
-            block_scores,
-            cand_k,
-            jnp.minimum(block_lengths, blocks),
-            scheduling_group_id,
-        ).astype(jnp.int32)
-    else:
-        values, ids = jax.lax.top_k(block_scores, cand_k)
-        published = _compact_selected(jnp.where(values > -jnp.inf, ids, -1))
+        block_lengths = jnp.minimum(block_lengths, blocks)
+        if defer:
+            return DeferredPublish(block_scores, block_lengths)
+        return publish_sparsecore(
+            block_scores, block_lengths, count, scheduling_group_id
+        )
+    if defer:
+        raise ValueError("only the SparseCore publication top-k can be deferred")
+    values, ids = jax.lax.top_k(block_scores, cand_k)
+    published = _compact_selected(jnp.where(values > -jnp.inf, ids, -1))
     return jnp.pad(published, ((0, 0), (0, count - cand_k)), constant_values=-1)
 
 
@@ -751,9 +824,13 @@ def _select_fp8_indexer_jax(
     query_start_loc: jax.Array | None = None,
     prefill_chunk_rows: int | None = None,
     compact: bool = False,
+    defer_publish: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """``compact``: return selected ids valid-ascending then -1 (``compact_ids``).
-    The pipelined block top-k path already returns that order and skips the sort."""
+    The pipelined block top-k path already returns that order and skips the sort.
+    ``defer_publish``: where the pipelined path publishes with the SparseCore
+    top-k, return its `DeferredPublish` operands instead of the published blocks
+    (the caller issues them: ``ops/indexer._publish_deferred``)."""
 
     def done(result, already_compact=False):
         if not compact or already_compact:
@@ -978,6 +1055,14 @@ def _select_fp8_indexer_jax(
     _log_skip_past_pages(
         tokens, skip_past_pages, prefill_chunk_rows is not None and capacity == key_tile
     )
+    publish_blocks = (capacity + block_size - 1) // block_size
+    # given_select / block_select rank both outputs in one SparseCore pass.
+    defer = (
+        defer_publish
+        and publish_rows
+        and not (given_select or block_select)
+        and publishes_on_sparsecore(publish_blocks, candidates.shape[1], unordered)
+    )
 
     def score(start, rows, inputs, *, pipelined, group=None, maxima=False):
         """Scores of `rows` queries from `start`; decode tiles share the inputs.
@@ -1100,6 +1185,7 @@ def _select_fp8_indexer_jax(
                     }
                 ),
                 scheduling_group_id=group,
+                defer=defer,
             )
         if given_select:
             scores, maxima = scores
@@ -1134,6 +1220,7 @@ def _select_fp8_indexer_jax(
                 block_size,
                 unordered,
                 scheduling_group_id=group,
+                defer=defer,
             )
         return selected
 
@@ -1148,7 +1235,15 @@ def _select_fp8_indexer_jax(
         # runtime branch to the serial path: a branch costs an overlay load at its
         # entry. Score tiles may split a request; the kernel resumes it mid-group.
         output = jnp.full((tokens, topk), -1, jnp.int32)
-        if publish_rows:
+        if defer:
+            output = (
+                output,
+                DeferredPublish(
+                    jnp.full((tokens, publish_blocks), -jnp.inf, jnp.float32),
+                    jnp.zeros((tokens,), jnp.int32),
+                ),
+            )
+        elif publish_rows:
             output = (output, jnp.full(candidates.shape, -1, jnp.int32))
         pipeline = (
             pipeline_score_topk_bounded
@@ -1171,7 +1266,9 @@ def _select_fp8_indexer_jax(
             output,
         )
         published = candidates
-        if publish_rows:
+        if defer:
+            selected, published = selected
+        elif publish_rows:
             selected, published = selected
             published = jnp.where(valid_requests[:, None], published, -1)
         # Batch-wide short-context bypass: every visible key, as in the reference.
@@ -1244,10 +1341,12 @@ def select_fp8_indexer_jax(
     *,
     query_start_loc: jax.Array | None = None,
     compact: bool = False,
+    defer_publish: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Select exact FP8 scores with a bounded, overlapped prefill working set.
 
-    ``compact``: selected ids come back valid-ascending then -1."""
+    ``compact``: selected ids come back valid-ascending then -1.
+    ``defer_publish``: see `_select_fp8_indexer_jax` (candidate sources only)."""
     arguments = (
         q,
         banks,
@@ -1283,6 +1382,14 @@ def select_fp8_indexer_jax(
         or topk > width
         or jax.default_backend() != "tpu"
     ):
+        if defer_publish:
+            return _select_fp8_indexer_jax(
+                *arguments,
+                score_width,
+                query_start_loc=query_start_loc,
+                compact=compact,
+                defer_publish=True,
+            )
         return _select_fp8_indexer_jax(
             *arguments, score_width, query_start_loc=query_start_loc, compact=compact
         )
@@ -1397,4 +1504,102 @@ def select_fp8_prepared(
             unordered,
             context_width,
         ),
+    )
+
+
+def _candidate_tie_order(width: int, k: int, logical_block_count: int):
+    """Column runs in the order `_select_candidate_tokens` (unordered) takes
+    ties at the k-th score: the SparseCore top-k's scan order, or None (by
+    column, as lax.top_k) where that path falls back."""
+    if not streaming_topk.is_supported(
+        width,
+        k,
+        reconstruct_threshold=topk_reconstruction_threshold(k),
+        logical_block_count=logical_block_count,
+    ):
+        return None
+    return streaming_topk.unordered_visit_order(
+        width, k, generation=pltpu.get_tpu_info().generation
+    )
+
+
+def _score_and_select_fused(
+    q, weights, lengths, gathered_candidates, topk, block, context_width, tables
+):
+    """`_score_and_select_candidates` with the top-k fused into the scorer
+    (one call for all rows); IDs come back valid-ascending then -1, ties at
+    the k-th score resolved as the SparseCore top-k resolves them."""
+    keys, block_ids, offsets, valid_queries, block_spans = gathered_candidates
+    capacity = block_ids.shape[1] * block
+    k = min(topk, context_width, capacity)
+    lengths = jnp.where(valid_queries, jnp.clip(lengths, 0, context_width), 0)
+    windows = candidate_windows(block_ids, block_spans, lengths, block)
+    if tables is None:
+        tables = candidate_byte_table(block_ids, block)
+    selected = fp8_gathered_mqa_topk(
+        q,
+        keys,
+        weights.astype(jnp.float32),
+        windows,
+        tables,
+        query_start_loc=offsets,
+        output_width=capacity,
+        k=k,
+        block=block,
+        tie_order=_candidate_tie_order(capacity, k, block_ids.shape[1]),
+    )
+    return jnp.pad(
+        selected, ((0, 0), (0, min(topk, context_width) - k)), constant_values=-1
+    )
+
+
+def select_fp8_prepared_topk(
+    q: jax.Array,
+    weights: jax.Array,
+    lengths: jax.Array,
+    gathered_candidates: tuple[jax.Array, ...],
+    topk: int,
+    candidate_block_size: int,
+    context_width: int,
+    tables: jax.Array | None = None,
+) -> jax.Array:
+    """`select_fp8_prepared` (unordered) with the TensorCore top-k fused into
+    `fp8_gathered_mqa_topk`: no score buffer, SparseCore top-k or sort. IDs
+    are valid-ascending then -1, as `compact_ids` returns them. ``tables``:
+    `candidate_byte_table` of the prepared block IDs, built here when None."""
+    gathered_candidates = PreparedCandidates(*gathered_candidates)
+    lengths = jnp.where(gathered_candidates.valid_queries, lengths, 0)
+
+    def short():
+        ids = jnp.broadcast_to(
+            jnp.arange(min(topk, context_width), dtype=jnp.int32),
+            (q.shape[0], min(topk, context_width)),
+        )
+        return jnp.where(ids < lengths[:, None], ids, -1)
+
+    def scored(lengths, view):
+        return _score_and_select_fused(
+            q,
+            weights,
+            lengths,
+            view,
+            topk,
+            candidate_block_size,
+            context_width,
+            tables,
+        )
+
+    if _branch_free_consumers(q.shape[0]):
+        is_short = jnp.max(lengths) <= topk
+        view = gathered_candidates._replace(
+            block_spans=jnp.where(is_short, 0, gathered_candidates.block_spans)
+        )
+        return jnp.where(
+            is_short, short(), scored(jnp.where(is_short, 0, lengths), view)
+        )
+
+    return jax.lax.cond(
+        jnp.max(lengths) <= topk,
+        short,
+        lambda: scored(lengths, gathered_candidates),
     )

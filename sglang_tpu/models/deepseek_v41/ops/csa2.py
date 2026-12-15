@@ -40,6 +40,7 @@ import torch
 from sglang_tpu.dsv4.rope import cos_sin_positions, cos_sin_rows
 from sglang_tpu.models.deepseek_v41.kernels.csa2.cache import (
     encode_csa2_kv,
+    gather_csa2_kv_sc,
     prepare_main_records,
     prepare_swa_metadata,
     publish_csa2_kv,
@@ -338,6 +339,69 @@ def _attend_swa_non_causal(
     )
 
 
+_RECORDS_LOGGED: set = set()
+
+
+def _main_records(
+    selected, main_pages, starts, positions, main_page_records, compress_ratio
+):
+    """(records [T, 512], counts [T]) of the selections below each token's compressed
+    length; one fused call under SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED at its
+    buckets, else the length mask and ``prepare_main_records``."""
+    if _small_records_fused(selected.shape[0], main_pages.shape):
+        from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
+
+        call = prep.main_records_masked_call(
+            (selected, positions, main_pages, starts),
+            page_size=main_page_records,
+            compress_ratio=compress_ratio,
+        )
+        return call(selected, positions, main_pages, starts)
+    lengths = (positions + 1) // compress_ratio
+    selected = jnp.where(selected < lengths[:, None], selected, -1)
+    return prepare_main_records(
+        selected,
+        main_pages,
+        starts,
+        page_size=main_page_records,
+        onehot_requests=True,
+    )
+
+
+def _small_records_fused(tokens: int, pages_shape) -> bool:
+    """SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED at one of its (tokens, requests)
+    buckets and page-table widths, on TPU; logged once per shape."""
+    from sglang_tpu._logging import get_logger
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED.get():
+        return False
+    from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
+
+    requests, columns = pages_shape
+    if jax.default_backend() != "tpu":
+        used, why = False, "backend"
+    elif (tokens, requests) not in prep.SMALL_MAIN_RECORD_BATCHES:
+        used, why = False, "bucket"
+    elif columns > prep.SMALL_MAIN_RECORD_MAX_COLUMNS:
+        used, why = False, "columns"
+    else:
+        used, why = True, "on"
+    key = (tokens, requests, columns, used)
+    if key not in _RECORDS_LOGGED:
+        _RECORDS_LOGGED.add(key)
+        get_logger(__name__).info(
+            "[dsv41] site=main_records_small rows=%d requests=%d columns=%d "
+            "used=%s why=%s",
+            tokens,
+            requests,
+            columns,
+            used,
+            why,
+        )
+    return used
+
+
 def _gather_attend_main(
     q: jax.Array,
     words: jax.Array,
@@ -363,14 +427,8 @@ def _gather_attend_main(
     block 6, 96-row gather chunks) halted the chip under prefill tails."""
     # As the epic caller: ids at or past the token's compressed length are
     # invalid. Selections must still form a valid prefix per row.
-    lengths = (positions + 1) // compress_ratio
-    selected = jnp.where(selected < lengths[:, None], selected, -1)
-    records, counts = prepare_main_records(
-        selected,
-        main_pages,
-        starts,
-        page_size=main_page_records,
-        onehot_requests=True,
+    records, counts = _main_records(
+        selected, main_pages, starts, positions, main_page_records, compress_ratio
     )
     output, gathered_words, gathered_scales = csa2_pipeline(
         q,
@@ -397,6 +455,35 @@ def _gather_attend_main(
         packed_operands=_packed_operands("gather_main", q.shape[0]),
     )
     return output, gathered_words, gathered_scales, counts
+
+
+def _gather_main(
+    words: jax.Array,
+    scales: jax.Array,
+    selected: jax.Array,
+    main_pages: jax.Array,
+    starts: jax.Array,
+    positions: jax.Array,
+    main_page_records: int,
+    compress_ratio: int,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``_gather_attend_main``'s gathered (words, scales, counts) without its
+    attention: the same records and SparseCore gather (a copy: the same bits
+    whether ``csa2_pipeline`` gathers in one chunk or several)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    records, counts = _main_records(
+        selected, main_pages, starts, positions, main_page_records, compress_ratio
+    )
+    gathered_words, gathered_scales = gather_csa2_kv_sc(
+        words,
+        scales,
+        records,
+        deep=True,
+        exact_rows=tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get(),
+        live_rows=True,
+    )
+    return gathered_words, gathered_scales, counts
 
 
 def _attend_gathered(
@@ -580,6 +667,15 @@ def _fake_gather_attend(q, *args):
     )
 
 
+def _fake_gather_main(words, scales, selected, *args):
+    tokens = selected.shape[0]
+    return (
+        words.new_empty((tokens, MAX_SELECTED, 128)),
+        scales.new_empty((tokens, MAX_SELECTED)),
+        selected.new_empty((tokens,), dtype=torch.int32),
+    )
+
+
 # name -> (JAX function, fake, donated argument positions)
 _DEFINITIONS = {
     "swa_metadata": (_swa_metadata, _fake_swa_metadata, ()),
@@ -596,6 +692,7 @@ _DEFINITIONS = {
     "attend_main": (_attend_main, _fake_attend, ()),
     "attend_main_extend": (_attend_main_extend, _fake_attend, ()),
     "gather_attend_main": (_gather_attend_main, _fake_gather_attend, ()),
+    "gather_main": (_gather_main, _fake_gather_main, ()),
     "attend_gathered": (_attend_gathered, _fake_attend, ()),
 }
 # SGLANG_TPU_DSV41_SHARED_ROPE_ROWS only (register_shared_rope_rows_ops).
@@ -833,6 +930,37 @@ def attention(
         return _op("attend_main_extend" if extend_tiling else "attend_main")(*args)
     out, gathered_words, gathered_scales, counts = _op("gather_attend_main")(*args)
     return out, (gathered_words, gathered_scales, counts)
+
+
+def gather_main(
+    words: torch.Tensor,
+    scales: torch.Tensor,
+    selected: torch.Tensor,
+    main_pages: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    positions: torch.Tensor,
+    main_page_records: int,
+    compress_ratio: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The ``(words, scales, counts)`` that ``attention(main=(words, scales,
+    selected, main_pages, main_page_records), keep_gathered=True)`` keeps, without
+    the attention: for a caller that attends them itself (the L2 verify
+    megakernel at an index layer). Same arguments as ``main``'s."""
+    if selected.shape[1] > MAX_SELECTED:
+        raise ValueError(f"CSA2 attends at most {MAX_SELECTED} compressed records")
+    if not compress_ratio:
+        raise ValueError("main KV requires a positive compress_ratio")
+    out = _op("gather_main")(
+        words,
+        scales,
+        _i32(selected),
+        _i32(main_pages),
+        _i32(query_start_loc),
+        _i32(positions),
+        int(main_page_records),
+        int(compress_ratio),
+    )
+    return tuple(out)
 
 
 def attention_gathered(

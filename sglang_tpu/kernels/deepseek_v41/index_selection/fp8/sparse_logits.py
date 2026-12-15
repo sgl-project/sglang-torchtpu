@@ -14,6 +14,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from . import fused_topk
 from .cache import PAGE_RECORDS, PAGE_ROWS
 from .common import (
     QueryTile,
@@ -61,16 +62,42 @@ def candidate_windows(
 
 
 def _kernel(
-    offsets, windows, query_start, inputs, out, scratch, *, config, info, resident
+    offsets,
+    windows,
+    query_start,
+    inputs,
+    *refs,
+    config,
+    info,
+    resident,
+    topk=None,
+    block=None,
+    score_width=None,
+    tie_order=None,
+    paired_store=False,
 ):
-    q, weights, pool = inputs
-    queries, keys, scores, counts, read_sem, write_sem, q_sem = scratch
+    """``topk``: publish top-k logical IDs (fused_topk) of ``score_width``
+    columns instead of scores, ties at the k-th taken in ``tie_order``; a
+    second output, when present, receives the scores too (debug)."""
+    *outputs, scratch = refs
+    out, debug_out = outputs[0], outputs[1] if len(outputs) > 1 else None
+    tables = None
+    if topk is None:
+        q, weights, pool = inputs
+        queries, keys, scores, counts, read_sem, write_sem, q_sem = scratch
+    else:
+        q, weights, pool, tables = inputs
+        queries, keys, scores, counts, read_sem, write_sem, q_sem, ids, rank_keys = (
+            scratch[:9]
+        )
+        debug_sem = scratch[9] if debug_out is not None else None
     keys = pltpu.annotate(keys, no_store=True)
     weights = pltpu.annotate(weights, no_store=True)
     tokens, heads, dim = weights.shape[0], weights.shape[1], q.shape[-1]
     q_tile, mxu, sublanes = config.query_tile, info.mxu_column_size, info.num_sublanes
     pairs = PACKED_FP8_PREPARED_PAIRS
-    begin, width = query_start[()], out.shape[1]
+    begin = query_start[()]
+    width = out.shape[1] if topk is None else score_width
     group_rows = pool.shape[0] // (offsets.shape[0] - 1)
     next_query = partial(
         _next_query_tile, offsets=offsets, tile_size=q_tile, end=begin + out.shape[0]
@@ -145,8 +172,11 @@ def _kernel(
         return scores.at[slot, :, pl.ds(0, width)]
 
     def release(slot):
-        src = output(slot)
+        src = output(slot) if topk is None else ids.at[slot]
         _dma_rows(src, src, write_sem.at[slot], counts[slot], wait=True)
+        if topk is not None and debug_out is not None:
+            src = output(slot)
+            _dma_rows(src, src, debug_sem.at[slot], counts[slot], wait=True)
 
     def visible(row, offset):
         # Window mask in output columns; column zero is union token offset.
@@ -158,7 +188,45 @@ def _kernel(
             (positions >= split) & (positions < end2)
         )
 
+    def masked(query, slot):
+        # Rotate the second row to its window start and mask both rows.
+        query_rows = rows(query)
+        start = windows[query_rows[1] * 4]
+        aligned_start = start // PAGE_RECORDS * PAGE_RECORDS
+        window = scores[
+            slot,
+            1:2,
+            pl.ds(pl.multiple_of(aligned_start, PAGE_RECORDS), width + PAGE_RECORDS),
+        ]
+        shift = PAGE_RECORDS - start % PAGE_RECORDS
+        rotated = pltpu.roll(window.reshape(-1, PAGE_RECORDS), shift, axis=1)
+        rotated = jnp.where(lanes[None, :] < shift, rotated[:-1], rotated[1:])
+        # Dense [pages, 128] masks cost far less than per-fragment [2, 128] ones.
+        second = jnp.where(visible(query_rows[1], start), rotated, -jnp.inf)
+        first = scores[slot, 0:1, pl.ds(0, width)].reshape(-1, PAGE_RECORDS)
+        first = jnp.where(visible(query_rows[0], 0), first, -jnp.inf)
+        return first, second
+
+    def store_scores(query, slot, rows_, sem, target):
+        # Every output column is overwritten, so the buffer needs no -inf fill.
+        for i, values in enumerate(rows_):
+            scores[slot, i : i + 1, pl.ds(0, width)] = values.reshape(1, -1)
+        _dma_rows(
+            output(slot),
+            target,
+            sem.at[slot],
+            query.count,
+            src_start=query.start - offsets[query.page_row],
+            dst_start=query.start - begin,
+        )
+
     def finish(query, slot):
+        if paired_store:
+            # SPARSE_LOGITS_PAIRED_STORE: both rows masked, then stored in order.
+            first, second = masked(query, slot)
+            store_scores(query, slot, (first, second), write_sem, out)
+            counts[slot] = query.count
+            return
         # Rotate the second row to its window start, mask both rows and publish.
         # Every output column is overwritten, so the buffer needs no -inf fill.
         query_rows = rows(query)
@@ -190,6 +258,54 @@ def _kernel(
         )
         counts[slot] = query.count
 
+    def finish_topk(group, step):
+        # Top-k of the group's pairs at once: their bisections interleave.
+        @pl.when(reduce(jnp.logical_or, [query.count > 0 for query in group]))
+        def select():
+            splits, row_tables = [], []
+            for p, query in enumerate(group):
+                slot = slot_of(step, p)
+                masked_rows = masked(query, slot)
+                if debug_out is not None:
+                    store_scores(query, slot, masked_rows, debug_sem, debug_out)
+                for i, (row, values) in enumerate(zip(rows(query), masked_rows)):
+                    rank_keys[p * q_tile + i] = fused_topk.order_keys(values)
+                    # Output column where the row's second candidate run starts.
+                    splits.append(windows[row * 4 + 1] - windows[row * 4])
+                    row_tables.append(tables[row])
+            selected = fused_topk.select_rows(
+                rank_keys,
+                splits,
+                row_tables,
+                k=topk,
+                block=block,
+                visit_order=tie_order,
+            )
+            for p, query in enumerate(group):
+                slot = slot_of(step, p)
+                for i in range(q_tile):
+                    for c, chunk in enumerate(selected[p * q_tile + i]):
+                        at = pl.ds(c * PAGE_RECORDS, PAGE_RECORDS)
+                        ids[slot, i : i + 1, at] = chunk
+                _dma_rows(
+                    ids.at[slot],
+                    out,
+                    write_sem.at[slot],
+                    query.count,
+                    src_start=query.start - offsets[query.page_row],
+                    dst_start=query.start - begin,
+                )
+
+        for p, query in enumerate(group):
+            counts[slot_of(step, p)] = query.count
+
+    def finish_group(group, step):
+        if topk is not None:
+            finish_topk(group, step)
+            return
+        for p, query in enumerate(group):
+            finish(query, slot_of(step, p))
+
     def key_parts(buffer, fragment):
         return [
             pltpu.bitcast(
@@ -218,8 +334,11 @@ def _kernel(
             load_keys(query, key_buffer(step + key_ahead, p))
 
         def finish_previous():
-            for p, query in enumerate(previous):
-                finish(query, slot_of(step - 1, p))
+            if topk is None and not paired_store:
+                for p, query in enumerate(previous):
+                    finish(query, slot_of(step - 1, p))
+                return
+            finish_group(previous, step - 1)
 
         def context(p, query):
             slot, buffer = slot_of(step, p), key_buffer(step, p)
@@ -290,7 +409,7 @@ def _kernel(
                 if stage < count:
                     for p, (qk, _) in enumerate(contexts):
                         pending[p, stage] = qk(stage)
-                if stage == min(count, depth) - 1:
+                if stage == min(count, depth) - 1 and topk is None:
                     # The previous group's masks fill this group's MXU fill.
                     finish_previous()
                 if stage >= depth:
@@ -307,8 +426,13 @@ def _kernel(
         # Shorter pairs score stale K past their limit; their masks drop it.
         span = reduce(jnp.maximum, [limit(query) for query in group])
         live = span > 0
+        if topk is not None:
+            # One copy of the top-k epilogue rather than one per branch; the
+            # following groups' K loads are already in flight.
+            finish_previous()
         pl.when(live)(lambda: lax.switch(pl.cdiv(span, prefix * mxu) - 1, branches))
-        pl.when(~live)(finish_previous)
+        if topk is None:
+            pl.when(~live)(finish_previous)
         following = list(tiles[pairs:])
         for _ in range(pairs):
             following.append(next_query(following[-1]))
@@ -332,8 +456,11 @@ def _kernel(
         (tuple(tiles), zero, placeholder),
     )
     # The first iteration finished empty placeholders; finish the last group.
-    for p, query in enumerate(last):
-        finish(query, slot_of(steps - 1, p))
+    if topk is None and not paired_store:
+        for p, query in enumerate(last):
+            finish(query, slot_of(steps - 1, p))
+    else:
+        finish_group(last, steps - 1)
     for slot in range(2 * pairs):
         release(slot)
 
@@ -360,6 +487,95 @@ def fp8_gathered_mqa_logits(
     rows = q.shape[0] if query_count is None else query_count
     if rows == 0 or output_width == 0:
         return jnp.empty((rows, output_width), jnp.float32)
+    return _gathered_call(
+        q, keys, weights, windows, query_start_loc, output_width, query_start, rows
+    )[:, :output_width]
+
+
+@jax.jit(
+    static_argnames=(
+        "output_width",
+        "k",
+        "block",
+        "query_count",
+        "debug_scores",
+        "tie_order",
+    )
+)
+def fp8_gathered_mqa_topk(
+    q: jax.Array,
+    keys: jax.Array,
+    weights: jax.Array,
+    windows: jax.Array,
+    tables: jax.Array,
+    *,
+    query_start_loc: jax.Array,
+    output_width: int,
+    k: int,
+    block: int,
+    query_start: jax.Array | int = 0,
+    query_count: int | None = None,
+    debug_scores: bool = False,
+    tie_order: tuple[tuple[int, int], ...] | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """`fp8_gathered_mqa_logits` with its top-k fused: int32 [rows, k] logical
+    token IDs of each row's k highest finite scores, valid IDs ascending then
+    -1. Scores stay in VMEM.
+
+    ``tables``: `fused_topk.candidate_byte_table` of the queries' candidate
+    block IDs (``block`` tokens each). ``tie_order``: output-column runs
+    (start, size) in the order ties at the k-th score are taken, e.g.
+    `streaming_topk.unordered_visit_order`; None takes them by column.
+    ``debug_scores`` also returns the scores `fp8_gathered_mqa_logits` would.
+    """
+    rows = q.shape[0] if query_count is None else query_count
+    if k < PAGE_RECORDS or k % PAGE_RECORDS or k & (k - 1):
+        raise ValueError("Fused top-k needs k a power of two, multiple of 128")
+    if rows == 0:
+        ids = jnp.empty((rows, k), jnp.int32)
+        scores = jnp.empty((rows, output_width), jnp.float32)
+        return (ids, scores) if debug_scores else ids
+    result = _gathered_call(
+        q,
+        keys,
+        weights,
+        windows,
+        query_start_loc,
+        output_width,
+        query_start,
+        rows,
+        tables=tables,
+        topk=k,
+        block=block,
+        debug_scores=debug_scores,
+        tie_order=tie_order,
+    )
+    return (result[0], result[1][:, :output_width]) if debug_scores else result
+
+
+def _paired_store() -> bool:
+    """SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE.get())
+
+
+def _gathered_call(
+    q,
+    keys,
+    weights,
+    windows,
+    query_start_loc,
+    output_width,
+    query_start,
+    rows,
+    *,
+    tables=None,
+    topk=None,
+    block=None,
+    debug_scores=False,
+    tie_order=None,
+):
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
     groups = query_start_loc.shape[0] - 1
     group_rows = keys.shape[0] // groups
@@ -396,14 +612,51 @@ def fp8_gathered_mqa_logits(
         pltpu.SemaphoreType.DMA((slots,)),
     )
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
-    return pl.pallas_call(
-        partial(_kernel, config=config, info=info, resident=resident),
-        out_shape=jax.ShapeDtypeStruct((rows, width), jnp.float32),
+    scores = jax.ShapeDtypeStruct((rows, width), jnp.float32)
+    inputs = (q, weights, keys)
+    in_specs = (vmem if resident else hbm, vmem, hbm)
+    out_shape, out_specs, name = scores, hbm, "fp8_gathered_mqa_logits"
+    if topk is not None:
+        per_row = PAGE_RECORDS // block
+        if tables.shape != (q.shape[0], 3 * per_row, width // PAGE_RECORDS):
+            raise ValueError("Candidate byte tables must cover every query row")
+        inputs, in_specs = inputs + (tables,), in_specs + (vmem,)
+        scratch += (
+            pltpu.VMEM((slots, q_tile, topk), jnp.int32),
+            # Order keys of one group's rows, read by every bisection step.
+            pltpu.VMEM(
+                (
+                    PACKED_FP8_PREPARED_PAIRS * q_tile,
+                    width // PAGE_RECORDS,
+                    PAGE_RECORDS,
+                ),
+                jnp.int32,
+            ),
+        )
+        ids = jax.ShapeDtypeStruct((rows, topk), jnp.int32)
+        out_shape, out_specs = ids, hbm
+        if debug_scores:
+            scratch += (pltpu.SemaphoreType.DMA((slots, q_tile)),)
+            out_shape, out_specs = (ids, scores), (hbm, hbm)
+        name = "fp8_gathered_mqa_topk"
+    result = pl.pallas_call(
+        partial(
+            _kernel,
+            config=config,
+            info=info,
+            resident=resident,
+            topk=topk,
+            block=block,
+            score_width=width,
+            tie_order=tie_order,
+            paired_store=_paired_store(),
+        ),
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=3,
             grid=(1,),
-            in_specs=((vmem if resident else hbm, vmem, hbm),),
-            out_specs=hbm,
+            in_specs=(in_specs,),
+            out_specs=out_specs,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -411,11 +664,12 @@ def fp8_gathered_mqa_logits(
             vmem_limit_bytes=info.vmem_capacity_bytes,
             disable_bounds_checks=True,
         ),
-        name="fp8_gathered_mqa_logits",
+        name=name,
     )(
         query_start_loc,
         # Flatten to avoid padding each four-int row to an SMEM lane boundary.
         windows.reshape(-1),
         jnp.asarray(query_start, jnp.int32),
-        (q, weights, keys),
-    )[:, :output_width]
+        inputs,
+    )
+    return result
