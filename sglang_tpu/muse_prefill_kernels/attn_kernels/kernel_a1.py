@@ -3542,7 +3542,7 @@ def pallas_a1_chunk_1way(
                     )
                 )
                 and tm_eff < 128
-                and h_sub % 192 != 0
+                and (h_sub % 192 != 0 or (ag_spec is not None and h_sub >= 960))
                 and h_sub >= 288
                 and (h_sub % 64 == 32 or h_sub % 128 == 64)
             )
@@ -3604,7 +3604,11 @@ def pallas_a1_chunk_1way(
                 else (
                     _pad32_chunk(h_sub, (128, 192, 448))
                     if h_sub % 64 == 32
-                    else _next_chunk_pad(h_sub, (512, 448, 384, 320, 256))
+                    else (
+                        2304
+                        if (ag_spec is not None and h_sub == 2112)
+                        else _next_chunk_pad(h_sub, (512, 448, 384, 320, 256))
+                    )
                 )
             )
         )
