@@ -1485,6 +1485,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             normalized.append(provided or embedded)
         obj.mm_content_hashes = normalized
 
+    def serves_media(self) -> bool:
+        """Whether this server serves requests with image, video or audio input.
+        A subclass whose server gets the media's token ids from elsewhere can
+        serve them with a text-only model."""
+        return self.model_config.is_multimodal
+
     def _validate_one_request(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput], input_ids: List[int]
     ) -> None:
