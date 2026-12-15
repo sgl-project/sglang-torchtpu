@@ -12,6 +12,7 @@ from sglang.srt.layers.sampler import sampling_from_probs_torch
 from sglang.srt.runtime_context import get_context
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.sampler import (
     Sampler,
     TpuOutputLogprobProcessor,
@@ -277,6 +278,7 @@ class TestSampledTokenLogprobFromProbs(unittest.TestCase):
             ("original_logprob", {"original": True}, False),
             ("top_logprobs", {"top_nums": [0, 3]}, False),
             ("token_ids_logprobs", {"token_ids": [None, [1]]}, False),
+            ("true_on_policy", {"true_on_policy": True}, False),
         ]
     )
     def test_eligibility(self, _name, case, expected):
@@ -288,9 +290,14 @@ class TestSampledTokenLogprobFromProbs(unittest.TestCase):
             is_all_greedy=case.get("is_all_greedy", False),
             sampling_mask_batch_indices=case.get("sampling_mask_batch_indices"),
         )
-        with patch(
-            "sglang_tpu.sampler.SGLANG_RETURN_ORIGINAL_LOGPROB",
-            case.get("original", False),
+        with (
+            patch(
+                "sglang_tpu.sampler.SGLANG_RETURN_ORIGINAL_LOGPROB",
+                case.get("original", False),
+            ),
+            tpu_envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.override(
+                case.get("true_on_policy", False)
+            ),
         ):
             result = TpuSampler._sampled_logprob_from_probs(
                 sampler,

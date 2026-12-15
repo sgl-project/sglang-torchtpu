@@ -765,6 +765,8 @@ class TpuSampler(Sampler):
             and not self.enable_deterministic
             and self.rl_on_policy_target is None
             and not SGLANG_RETURN_ORIGINAL_LOGPROB
+            # True on-policy mode scores the tokens in its Sampler.forward hook.
+            and not envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
             and _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
         )
 
