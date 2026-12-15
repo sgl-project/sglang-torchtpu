@@ -28,7 +28,9 @@ def warmup_host_sampling(sampler, buckets, vocab_size, device, *, make_logits):
     width = min(MAX_DISTRIBUTED_TOP_K, vocab_size)
     for rows in buckets:
         positions = torch.zeros(rows, dtype=torch.int64, device=device)
-        for greedy, top_k, top_p, min_p, mixed_k in _sampling_variants():
+        # Sampled-token logprobs (RL rollouts) keep the padded path too.
+        variants = product(_sampling_variants(), (False, True))
+        for (greedy, top_k, top_p, min_p, mixed_k), return_logprob in variants:
             # Use the real eager LM head when it lives outside the decoder graph.
             logits = make_logits(rows)
             k = 1 if greedy else width if top_k else TOP_K_ALL
@@ -51,12 +53,15 @@ def warmup_host_sampling(sampler, buckets, vocab_size, device, *, make_logits):
                 uniform_top_k=None if mixed_k else k,
                 sampling_params_on_cpu=True,
             )
+            output = LogitsProcessorOutput(next_token_logits=logits)
             result = sampler(
-                LogitsProcessorOutput(next_token_logits=logits),
+                output,
                 info,
-                False,
-                None,
-                None,
+                return_logprob,
+                [0] * rows,
+                [None] * rows,
                 positions,
             )
             result.cpu()
+            if return_logprob:
+                output.next_token_logprobs.cpu()

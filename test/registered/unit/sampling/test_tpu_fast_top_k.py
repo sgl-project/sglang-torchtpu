@@ -1440,8 +1440,14 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
 
     def _warmup_infos(self, warmup_module):
         captured = []
+
+        def sampler(output, info, *_):
+            captured.append(info)
+            output.next_token_logprobs = torch.zeros(len(info))
+            return torch.zeros(1)
+
         warmup_module.warmup_host_sampling(
-            lambda _logits, info, *_: captured.append(info) or torch.zeros(1),
+            sampler,
             [1, 4],
             self.VOCAB,
             "cpu",
@@ -1477,6 +1483,47 @@ class TestHostSamplingWarmupCoverage(CustomTestCase):
         warmed = self._kernel_calls(self._warmup_infos)
         served = self._kernel_calls(self._serving_infos)
         self.assertLessEqual(served, warmed)
+
+    def test_every_variant_is_warmed_with_sampled_token_logprobs(self):
+        from sglang.srt.layers.logprob_processor import OutputLogprobProcessor
+        from sglang_tpu.sampler import _DeviceParamCache, only_sampled_token_logprob
+        from sglang_tpu.sampling import warmup as warmup_module
+
+        sampler = object.__new__(TpuSampler)
+        torch.nn.Module.__init__(sampler)
+        sampler.rl_on_policy_target = None
+        sampler.enable_deterministic = False
+        sampler.use_log_softmax_logprob = False
+        sampler.use_ascend_backend = False
+        sampler.output_logprob_processor = OutputLogprobProcessor()
+        sampler._device_params = _DeviceParamCache()
+        calls = []
+
+        def record(output, info, return_logprob, top_nums, token_ids, positions):
+            tokens = sampler(
+                output, info, return_logprob, top_nums, token_ids, positions
+            )
+            variant = (info.is_all_greedy, info.need_top_k_sampling, info.uniform_top_k)
+            variant += (info.need_top_p_sampling, info.need_min_p_sampling)
+            if return_logprob:
+                self.assertTrue(only_sampled_token_logprob(top_nums, token_ids))
+                self.assertEqual(output.next_token_logprobs.shape, (len(info),))
+            calls.append((len(info), variant, return_logprob))
+            return tokens
+
+        cpu_top_k = lambda probs, width: torch.topk(probs, width, dim=-1)  # noqa: E731
+        with patch.object(tpu_top_k_module, "tpu_top_k", cpu_top_k):
+            warmup_module.warmup_host_sampling(
+                record,
+                [1, 4],
+                self.VOCAB,
+                "cpu",
+                make_logits=lambda rows: torch.randn(rows, self.VOCAB),
+            )
+        plain = {(r, v) for r, v, lp in calls if not lp}
+        with_logprobs = {(r, v) for r, v, lp in calls if lp}
+        self.assertEqual({r for r, _ in plain}, {1, 4})
+        self.assertEqual(plain, with_logprobs)
 
 
 def _argmax_shard(width: int, world_size: int, rank: int, **overrides) -> TpuVocabShard:

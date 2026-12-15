@@ -213,10 +213,13 @@ def true_on_policy_sampler(
     token_ids = original(
         self, logits_output, sampling_info, return_logprob, *args, **kwargs
     )
-    # An all-greedy batch keeps its sampling parameters on the host.
-    temperature = sampling_info.temperatures.reshape(-1).to(
-        logits.device, torch.float32
-    )
+    # An all-greedy batch keeps its sampling parameters on the host, at live rows.
+    temperature = sampling_info.temperatures.reshape(-1)
+    if temperature.shape[0] < logits.shape[0]:
+        temperature = torch.nn.functional.pad(
+            temperature, (0, logits.shape[0] - temperature.shape[0]), value=1.0
+        )
+    temperature = temperature.to(logits.device, torch.float32)
     logits_output.next_token_logprobs = logprob_kernel.logprob(
         logits, temperature, token_ids.to(torch.int32)
     )
