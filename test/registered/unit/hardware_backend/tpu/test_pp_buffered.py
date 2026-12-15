@@ -1758,6 +1758,7 @@ class TestWireTilesWiring(unittest.TestCase):
                     "dtype",
                     "hidden_input",
                     "hidden_output",
+                    "residual_output",
                     "stream_inputs",
                     "argument_layouts",
                     "pp_wire_tiles",
@@ -1773,6 +1774,7 @@ class TestWireTilesWiring(unittest.TestCase):
                 "dtype": "float32",
                 "hidden_input": 2,
                 "hidden_output": 0,
+                "residual_output": 1,
                 "stream_inputs": [1, 2],
                 "argument_layouts": [[], [], [1, 0]],
                 "pp_wire_tiles": True,
@@ -1954,6 +1956,19 @@ class TestWireTilesWiring(unittest.TestCase):
         for stage in (0, 1):
             with self.assertRaisesRegex(RuntimeError, "disk full"):
                 self._record(tmp.name, [("w0", [], None), state], stage=stage)
+
+    def test_any_capture_failure_is_kept_for_the_handoff_build(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        trace = self._trace()
+
+        def no_text():
+            raise RuntimeError("cannot serialize")
+
+        trace.stablehlo_text = no_text
+        with self.assertLogs("sglang_tpu.pp_wire", level="ERROR"):
+            self._capture(tmp.name)(trace)
+        self.assertIn("RuntimeError: cannot serialize", pp_wire._capture_errors[0])
 
     def test_a_clean_launch_records_its_writers(self):
         tmp = tempfile.TemporaryDirectory()

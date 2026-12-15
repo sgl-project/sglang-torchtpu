@@ -969,8 +969,10 @@ class WireCapture:
             return
         try:
             self._write(trace)
-        except (OSError, ValueError) as exc:
-            _capture_errors.append(f"stage {self.sidecar['stage']}: {exc}")
+        except Exception as exc:
+            _capture_errors.append(
+                f"stage {self.sidecar['stage']}: {type(exc).__name__}: {exc}"
+            )
             logger.error("SGLANG_TPU_PP_WIRE_TILES_CAPTURE: %s", _capture_errors[0])
 
     def _write(self, trace: "LoweredTrace") -> None:
@@ -980,6 +982,11 @@ class WireCapture:
         hidden_output = _activation_index(
             trace.output_index, trace.result_tensors, width=self.width
         )
+        residuals = _paths_at(
+            trace.output_index, trace.result_tensors, key="residual", width=self.width
+        )
+        if len(residuals) > 1:
+            raise ValueError(f"several residual outputs at {residuals}")
         found = [
             tensors[index]
             for tensors, index in (
@@ -1011,6 +1018,9 @@ class WireCapture:
             "dtype": str(dtype).removeprefix("torch."),
             "hidden_input": hidden_input,
             "hidden_output": hidden_output,
+            # The residual handed on next to it (summed into the wire form
+            # when the table is on).
+            "residual_output": residuals[0] if residuals else None,
             # The received hidden state and residual.
             "stream_inputs": sorted(
                 index

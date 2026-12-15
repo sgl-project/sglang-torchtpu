@@ -288,9 +288,9 @@ def apply_serving_interface(
 ) -> str:
     """``text`` with serving's compile interface on ``@main``'s arguments: each
     donated one marked ``jax.buffer_donor`` (unless the module already aliases
-    it), each layout serving gives as ``mhlo.layout_mode``. An explicit
-    row-major layout is a constraint too; only ``[]`` leaves the compiler
-    free. Results need nothing: donated ones alias their argument's layout,
+    it), each layout serving gives as ``mhlo.layout_mode``: an explicit one
+    as given, ``[]`` as ``default``, the PJRT client's default layout for the
+    shape, which TorchTPU means by ``[]``. Results need nothing: donated ones alias their argument's layout,
     fresh ones carry none, and a module passing an argument through is not
     replayed (``read_module``)."""
     donated = set(donated_inputs)
@@ -313,8 +313,16 @@ def apply_serving_interface(
         ):
             added.append("jax.buffer_donor = true")
         layout = argument_layouts[index] if index < len(argument_layouts) else []
-        if layout and "mhlo.layout_mode" not in attributes:
-            added.append(f'mhlo.layout_mode = "{{{",".join(map(str, layout))}}}"')
+        if "mhlo.layout_mode" not in attributes:
+            # [] is the PJRT client's default layout for the shape, which
+            # TorchTPU binds an unmaterialized argument in (and not always
+            # the descending order: f32[256,2] defaults to {0,1:T(2,128)}).
+            mode = ",".join(map(str, layout))
+            added.append(
+                f'mhlo.layout_mode = "{{{mode}}}"'
+                if layout
+                else 'mhlo.layout_mode = "default"'
+            )
         merged = ", ".join(part for part in (attributes, *added) if part)
         if merged:
             pieces.append(f" {{{merged}}}")
@@ -1144,11 +1152,37 @@ def partition_reason(run: Mapping, readings: Sequence[ModuleReading]) -> str | N
     return None
 
 
+_ARG_LAYOUT_MODES = re.compile(r'arg_layout_modes="([^"]*)"')
+
+
+def _default_layout_error(
+    hlo: str, argument_layouts: Sequence[Sequence[int]]
+) -> str | None:
+    """Why an argument serving binds in the default layout (``[]``) did not
+    compile in the default layout mode, or None."""
+    match = _ARG_LAYOUT_MODES.search(hlo)
+    if match is None:
+        return "the compiled module records no argument layout modes"
+    modes = match.group(1).split(";")
+    if len(modes) != len(argument_layouts):
+        return (
+            f"{len(modes)} argument layout modes for {len(argument_layouts)} arguments"
+        )
+    for index, (layout, mode) in enumerate(zip(argument_layouts, modes)):
+        if not layout and mode != "default":
+            return (
+                f"argument {index} compiled in layout mode {mode!r}, serving "
+                "binds the default"
+            )
+    return None
+
+
 def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
     """Both boundary readings of one stage module's optimized HLO."""
     module = parse_module(hlo)
     rows, width = int(sidecar["rows"]), int(sidecar["width"])
-    error = _replay_error(module, sidecar["argument_layouts"])
+    layouts = sidecar["argument_layouts"]
+    error = _replay_error(module, layouts) or _default_layout_error(hlo, layouts)
     if sidecar["passthrough_results"]:
         # torch_tpu pins such a result to its argument's layout, which the
         # replay does not reproduce.
@@ -1163,6 +1197,14 @@ def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
         send = read_send(
             module, output_index=sidecar["hidden_output"], rows=rows, width=width
         )
+        if sidecar["residual_output"] is not None:
+            send = _with_residual(
+                module,
+                send,
+                output_index=sidecar["residual_output"],
+                rows=rows,
+                width=width,
+            )
     if sidecar["hidden_input"] is not None:
         receive = read_receive(
             module, input_index=sidecar["hidden_input"], rows=rows, width=width
@@ -1170,20 +1212,63 @@ def read_module(hlo: str, sidecar: Mapping, module_name: str) -> ModuleReading:
     return ModuleReading(sidecar["stage"], rows, module_name, send, receive, None)
 
 
+def _with_residual(
+    module: HloModule, send: Reading, *, output_index: int, rows: int, width: int
+) -> Reading:
+    """The send reading of a stage that also hands on a residual: with the
+    table on, the forward encodes hidden + residual, which keeps the hidden's
+    layout only if the residual's agrees. A residual broadcast from a scalar
+    (the zeros a forward that folds the residual in returns) takes any layout
+    for free, so it agrees with either."""
+    if send.order is None or _uniform_output(module, output_index):
+        return send
+    residual = read_send(module, output_index=output_index, rows=rows, width=width)
+    if residual.order == send.order:
+        return send
+    return Reading(
+        None,
+        f"{send.evidence}; the residual output reads {residual.order} "
+        f"({residual.evidence})",
+    )
+
+
+def _uniform_output(module: HloModule, output_index: int) -> bool:
+    """Whether output ``output_index`` is a constant or a broadcast of a
+    scalar: a uniform value with no layout of its own to keep."""
+    root = next((op for op in module.entry.values() if op.root), None)
+    if root is None or root.opcode != "tuple" or output_index >= len(root.operands):
+        return False
+    op = module.entry.get(root.operands[output_index])
+    if op is None:
+        return False
+    if op.opcode == "constant":
+        return True
+    scalar = re.search(r"dimensions=\{\s*\}", op.attributes) is not None
+    return op.opcode == "broadcast" and scalar
+
+
+# The brace that opens a function body ends its line; an attribute dict
+# (result attributes, ``attributes {...}``) does not.
+_BODY_BRACE = re.compile(r"\{[ \t]*\n")
+
+
 def returned_arguments(text: str, *, donated: Iterable[int]) -> list[int]:
     """The ``@main`` arguments a StableHLO module returns as they are, less
-    the donated ones."""
+    the donated ones. Raises when ``@main`` has no top-level ``return`` this
+    reader finds (a generic-form return, say), so the module is not read."""
     _, end = _main_arguments(text)
-    rest = text[end + 1 :]
-    arrow = rest.index("->") + 2
-    head = rest[arrow:].lstrip()
-    offset = end + 1 + arrow + len(rest[arrow:]) - len(head)
-    if head.startswith("("):
-        offset += _closing(head, 0) + 1
-    start = text.index("{", offset)
-    body = text[start : _closing(text, start)]
+    position = end + 1
+    while True:
+        brace = text.index("{", position)
+        if _BODY_BRACE.match(text, brace):
+            break
+        position = _closing(text, brace) + 1
+    body = text[brace : _closing(text, brace)]
+    returns = re.findall(r"(?m)^\s*(?:func\.)?return\s+([^:\n]*)", body)
+    if not returns:
+        raise ValueError("@main has no top-level return")
     returned = set()
-    for operands in re.findall(r"(?m)^\s*(?:func\.)?return\s+([^:\n]*)", body):
+    for operands in returns:
         returned.update(int(n) for n in re.findall(r"%arg(\d+)\b", operands))
     return sorted(returned - set(donated))
 
@@ -1283,6 +1368,7 @@ SIDECAR_KEYS = (
     "module_sha256",
     "writer",
     "passthrough_results",
+    "residual_output",
 )
 TP_REPLAY_UNSUPPORTED = (
     "diagnostic only: TP > 1 replay unsupported (modules compile for one chip, "

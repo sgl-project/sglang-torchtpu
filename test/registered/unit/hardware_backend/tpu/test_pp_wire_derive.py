@@ -1028,6 +1028,7 @@ def _sidecar(stage, rows, text, **overrides):
         "argument_layouts": [[]] * 140,
         "donated_inputs": [],
         "passthrough_results": [],
+        "residual_output": None,
         "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "writer": WRITER,
         **overrides,
@@ -1065,8 +1066,11 @@ class TestCaptureToTable(unittest.TestCase):
         on_topology=lambda: None,
         launch=lambda stage: {"launch": WRITER, "writers": [WRITER]},
         returned=lambda stage, rows: "%0",
+        layout_mode=lambda index, layout: "default",
+        snippets=None,
     ):
         compiled = []
+        snippets = snippets or self.SNIPPETS
 
         def topology_device_kind(topology):
             on_topology()
@@ -1080,7 +1084,17 @@ class TestCaptureToTable(unittest.TestCase):
             name = text.split("@")[1].split()[0]
             if name in failing:
                 raise RuntimeError(f"cannot compile {name}")
-            return self.SNIPPETS[name]
+            # The layout mode each argument compiled in, as XLA records it.
+            layouts = interface["argument_layouts"]
+            modes = ";".join(
+                layout_mode(index, layout) if not layout else "{}"
+                for index, layout in enumerate(layouts)
+            )
+            return snippets[name].replace(
+                "HloModule jit_forward",
+                f'HloModule jit_forward, frontend_attributes={{arg_layout_modes="{modes}"}}',
+                1,
+            )
 
         with tempfile.TemporaryDirectory() as tmp:
             for stage in stages:
@@ -1442,6 +1456,64 @@ class TestCaptureToTable(unittest.TestCase):
         )
         self.assertEqual(derive.returned_arguments(text, donated=[2]), [1])
 
+    def test_an_argument_off_the_default_layout_is_not_replayed(self):
+        report, _ = self.derive(
+            layout_mode=lambda index, layout: "auto" if index == 7 else "default"
+        )
+        for rows in ("8192", "4096"):
+            self.assertIsNone(report["rows"][rows]["order"])
+            self.assertIn(
+                "argument 7 compiled in layout mode 'auto'",
+                report["rows"][rows]["reason"],
+            )
+
+    def test_the_send_order_needs_the_residual_output_to_agree(self):
+        residual = lambda stage, rows: {"residual_output": None if stage == 2 else 1}
+        # Output 1 is a broadcast of a scalar: any layout.
+        hlo_4096 = HLO_4096.replace(
+            "  ROOT %tuple.202",
+            "  %broadcast.311 = f32[4096,8192]{1,0:T(8,128)} broadcast(%constant.2), "
+            "dimensions={}\n  ROOT %tuple.202",
+        )
+        report, _ = self.derive(
+            residual, snippets={"m8192": HLO_8192, "m4096": hlo_4096}
+        )
+        self.assertEqual(report["table"], f"compiler={_tag()};8192:col,4096:row")
+        # A computed row-major residual next to a token-minor hidden state.
+        computed = HLO_8192.replace(
+            "broadcast(%constant.2), dimensions={}",
+            "fusion(%Arg_138.1), kind=kLoop, calls=%fused_compute",
+        )
+        report, _ = self.derive(
+            residual, snippets={"m8192": computed, "m4096": hlo_4096}
+        )
+        self.assertIsNone(report["rows"]["8192"]["order"])
+        self.assertIn("the residual output reads row", json.dumps(report["modules"]))
+        self.assertEqual(report["table"], f"compiler={_tag()};4096:row")
+
+    def test_returned_arguments_skips_attribute_dicts_before_the_body(self):
+        body = " {\n    return %arg0 : tensor<8xf32>\n  }\n}"
+        head = "module @m {\n  func.func public @main(%arg0: tensor<8xf32>) -> "
+        for signature in (
+            '(tensor<8xf32>) attributes {mhlo.frontend_attributes = {a = "{"}}',
+            'tensor<8xf32> {jax.result_info = "r"}',
+            '(tensor<8xf32> {jax.result_info = "r"}) attributes {x = 1 : i32}',
+        ):
+            with self.subTest(signature=signature):
+                self.assertEqual(
+                    derive.returned_arguments(head + signature + body, donated=[]),
+                    [0],
+                )
+
+    def test_a_main_without_a_top_level_return_is_refused(self):
+        text = (
+            "module @m {\n  func.func public @main(%arg0: tensor<8xf32>) -> "
+            '(tensor<8xf32>) {\n    "func.return"(%arg0) : (tensor<8xf32>) -> ()\n'
+            "  }\n}"
+        )
+        with self.assertRaisesRegex(ValueError, "no top-level return"):
+            derive.returned_arguments(text, donated=[])
+
     def test_a_module_passing_an_argument_through_is_not_replayed(self):
         report, _ = self.derive(
             lambda stage, rows: (
@@ -1652,8 +1724,11 @@ class TestServingInterface(unittest.TestCase):
             donated_inputs=[1, 2],
         )
         self.assertIn('%arg0: tensor<8x128xf32> {mhlo.layout_mode = "{0,1}"}', text)
-        # Already donated: unchanged; [] leaves the layout free.
-        self.assertIn("%arg1: tensor<64x128xi8> {jax.buffer_donor = true},", text)
+        # Already donated; [] is the client's default layout.
+        self.assertIn(
+            '%arg1: tensor<64x128xi8> {jax.buffer_donor = true, mhlo.layout_mode = "default"},',
+            text,
+        )
         # An explicit row-major layout is a constraint too.
         self.assertIn(
             '%arg2: tensor<64x128xi8> {jax.buffer_donor = true, mhlo.layout_mode = "{1,0}"}',
