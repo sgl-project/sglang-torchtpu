@@ -3,16 +3,18 @@
 `deepseek_v41_flash_dspark_c<N>.py` is the AgentX serving recipe for concurrency N
 (c1 … c256) on one tpu7x 2x2x1 host with DSpark. Two layouts:
 
-- c1, c4, c8: attention TP8 with EP4 local MoE (layout 2,
+- c1, c4, c8, c16, c32: attention TP8 with EP4 local MoE (layout 2,
   `deepseek_v41_flash_layout2_*.py`). Few requests run at once, so every chip
-  works on every request.
-- c16 … c256: attention DP8 / EP8. Each builds on
+  works on every request. c16 and c32 add the layout-2 env above c8
+  (`deepseek_v41_flash_layout2_wide_env.py`).
+- c64 … c256: attention DP8 / EP8. Each builds on
   `deepseek_v41_flash_dspark_agentx.py` (AgentX sizing),
   `deepseek_v41_flash_dspark.py` (DSpark on `deepseek_v41_flash.py`) and the
   shared env set in `deepseek_v41_flash_dspark_universal.py`, and overrides only
   what its concurrency needs.
 
-`*_c4_dp8.py` and `*_c8_dp8.py` keep the earlier DP8 recipes at those points.
+`*_c4_dp8.py`, `*_c8_dp8.py`, `*_c16_dp8.py` and `*_c32_dp8.py` keep the earlier DP8
+recipes at those points.
 
     python3 -m benchmark.tpu.launch_server \
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c64.py

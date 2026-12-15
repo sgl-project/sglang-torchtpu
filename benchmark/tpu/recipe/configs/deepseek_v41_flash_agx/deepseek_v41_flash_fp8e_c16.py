@@ -3,12 +3,12 @@
     python3 -m benchmark.tpu.launch_server \\
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_fp8e_c16.py
 
-deepseek_v41_flash_dspark_c16.py with the FP8 Engram variant
+deepseek_v41_flash_dspark_c16_dp8.py (DP8) with the FP8 Engram variant
 (deepseek_v41_flash_fp8_engram.apply_fp8_engram); mem_fraction_static as shipped
 (0.83).
 """
 
-from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16 import (
+from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspark_c16_dp8 import (
     CONFIG as _C16,
 )
 from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_fp8_engram import (
