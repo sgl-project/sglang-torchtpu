@@ -4498,7 +4498,7 @@ def pallas_ulysses_gate_fuse_wo(
     k_dim, n_dim = wo_fp8.shape
     assert g_rows == c_k and n_full == tp_deg * q_local and k_dim == n_full and q_local % 128 == 0
     c_orig = c_k
-    if 96 <= c_k <= 1024 and c_k % 8 == 0 and c_k % 128 != 0 and c_k != 192:
+    if 96 <= c_k <= 2560 and c_k % 8 == 0 and c_k % 128 != 0 and c_k != 192:
         pad_len = (128 - (c_k % 128)) % 128
         if pad_len > 0:
             attn_3d = jnp.pad(attn_3d, ((0, 0), (0, pad_len), (0, 0)))
