@@ -11,6 +11,7 @@ are scaled and summed on the VPU.
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _DN = (((1,), (0,)), ((), ()))
@@ -31,6 +32,63 @@ def gate_up_dot(x: jax.Array, w_ref, scale_ref) -> jax.Array:
     -> bf16 ``[R, 2C]`` (rounded like a bf16 linear layer)."""
     acc = jax.lax.dot_general(x, w_ref[...], _DN, preferred_element_type=jnp.float32)
     return (acc * scale_ref[...]).astype(jnp.bfloat16)
+
+
+def gate_up_dot_fp4(x: jax.Array, packed_ref, exp_ref) -> jax.Array:
+    """``x`` bf16 ``[R, K]``, ``packed_ref`` u8 ``[K/2, 2C]`` (packed MXFP4),
+    ``exp_ref`` u8 ``[K/32, 2C]`` (E8M0 exponents) -> bf16 ``[R, 2C]``.
+    Chunks K in 512-row tiles with direct fp4->bf16 cast (minimal VPU ops)."""
+    rows, k = x.shape
+    n = exp_ref.shape[-1]
+    chunk_k = 512 if k % 512 == 0 else 256
+    assert k % chunk_k == 0, f"K={k} must be divisible by {chunk_k}"
+    packed_u32 = packed_ref.bitcast(jnp.uint32)  # [K/8, 2C]
+    u32_chunk = chunk_k // 8
+    grp_chunk = chunk_k // 32
+    acc = jnp.zeros((rows, n), jnp.float32)
+    for c in range(k // chunk_k):
+        w = pltpu.bitcast(
+            packed_u32[pl.ds(c * u32_chunk, u32_chunk), :], jnp.float4_e2m1fn
+        ).astype(jnp.bfloat16)
+        sc = _e8m0_to_f32(exp_ref[pl.ds(c * grp_chunk, grp_chunk), :]).astype(
+            jnp.bfloat16
+        )
+        sc = jnp.broadcast_to(sc[:, None, :], (grp_chunk, 32, n)).reshape(chunk_k, n)
+        acc = acc + jax.lax.dot_general(
+            x[:, c * chunk_k : (c + 1) * chunk_k],
+            w * sc,
+            _DN,
+            preferred_element_type=jnp.float32,
+        )
+    return acc.astype(jnp.bfloat16)
+
+
+def gate_up_dot_fp4_qblock(
+    x: jax.Array, packed_ref, scale_ref, block: int = 256
+) -> jax.Array:
+    """``x`` bf16 ``[R, K]``, ``packed_ref`` u8 ``[K/2, 2C]`` (packed FP4),
+    ``scale_ref`` f32 ``[>=K/block, 2C]`` -> bf16 ``[R, 2C]``.
+    Pushes raw E2M1 codes straight to the MXU as e4m3 (2x BF16xE4M3 speed)
+    and scales each block's [R, 2C] partial after the dot (zero VPU w*sc!)."""
+    _, k = x.shape
+    assert k % block == 0, f"K={k} must be divisible by {block}"
+    u32_blk = block // 8
+    packed_u32 = packed_ref.bitcast(jnp.uint32)  # [K/8, 2C]
+    scales = scale_ref[: k // block]  # [K/block, 2C] f32
+    acc = None
+    for c in range(k // block):
+        w = pltpu.bitcast(
+            packed_u32[pl.ds(c * u32_blk, u32_blk), :], jnp.float4_e2m1fn
+        ).astype(jnp.float8_e4m3fn)
+        part = jax.lax.dot_general(
+            x[:, c * block : (c + 1) * block],
+            w,
+            _DN,
+            preferred_element_type=jnp.float32,
+        )
+        term = part * scales[c : c + 1, :]
+        acc = term if acc is None else acc + term
+    return acc.astype(jnp.bfloat16)
 
 
 def _e8m0_to_f32(exponents: jax.Array) -> jax.Array:
@@ -108,13 +166,42 @@ def down_dot(a: jax.Array, packed_ref, exp_ref) -> jax.Array:
     return jnp.sum(part * _e8m0_to_f32(_scale_rows(exp_ref, groups))[None], axis=1)
 
 
+def down_dot_fp4_qblock(
+    a: jax.Array, packed_ref, scale_ref, block: int = 128
+) -> jax.Array:
+    """``a`` bf16 ``[R, C]``, ``packed_ref`` u8 ``[C/2, N]`` (packed FP4),
+    ``scale_ref`` f32 ``[>=C/block, N]`` -> f32 ``[R, N]`` partial.
+    Pushes raw E2M1 codes straight to the MXU as e4m3 (2x BF16xE4M3 speed)
+    and scales each block's [R, N] partial after the dot (zero 12x row expansion
+    and zero VPU w*sc!)."""
+    _, c = a.shape
+    assert c % block == 0, f"C={c} must be divisible by {block}"
+    u32_blk = block // 8
+    packed_u32 = packed_ref.bitcast(jnp.uint32)  # [C/8, N]
+    scales = scale_ref[: c // block]  # [C/block, N] f32
+    acc = None
+    for b in range(c // block):
+        w = pltpu.bitcast(
+            packed_u32[pl.ds(b * u32_blk, u32_blk), :], jnp.float4_e2m1fn
+        ).astype(jnp.float8_e4m3fn)
+        part = jax.lax.dot_general(
+            a[:, b * block : (b + 1) * block],
+            w,
+            _DN,
+            preferred_element_type=jnp.float32,
+        )
+        term = part * scales[b : b + 1, :]
+        acc = term if acc is None else acc + term
+    return acc
+
+
 def down_dot_dequant(a: jax.Array, packed_ref, exp_ref) -> jax.Array:
     """``down_dot`` with the e8m0 group scales applied to the weights (bf16, exact: FP4 values times
     powers of two) and one M=R dot; the f32 sum over K runs in the MXU's order instead of per group."""
     rows, c = a.shape
     groups = c // 32
     w = pltpu.bitcast(packed_ref.bitcast(jnp.uint32)[...], jnp.float4_e2m1fn)
-    w = w.astype(jnp.float8_e4m3fn).astype(jnp.bfloat16)
+    w = w.astype(jnp.bfloat16)
     scale = _e8m0_to_f32(_scale_rows(exp_ref, groups)).astype(
         jnp.bfloat16
     )  # [groups, N]
