@@ -135,20 +135,25 @@ tpu_dsv41_hasher_forward
        is correct under attention DP.
 
 allow_tpu_dsv41_encoder_replay
-  Why: validate_deepseek_v41_features rejects --enable-encoder-swa-bounded-replay
-       on hardware other than CUDA and gfx950 with one inline check, so the TPU
-       request window and folded replay rows cannot be enabled. Every other check
-       (prefill graphs, CP, ROCm DP, PD, mixed chunk, LoRA, radix sessions) must
-       still apply.
-  How: AROUND the validator; for a V4.1 model on TPU with the flag it runs the
-       original with the module's get_platform reporting CUDA and not ROCm, the
-       only two platform facts the validator reads. Since the validator also
-       turns decoder SWA bounded replay on by default on CUDA, which the TPU
-       attention backend does not serve, an unset
-       --enable-decoder-swa-bounded-replay is declared off first.
-  Upstream PR or issue: not filed (V4.1 TPU bring-up, PR3).
-  Remove when: the validator asks current_platform whether it folds encoder
-       SWA replay.
+  Why: validate_deepseek_v41_features has two inline checks that reject
+       supported TPU V4.1 setups: (1) --enable-encoder-swa-bounded-replay is
+       restricted to CUDA and gfx950, and (2) DSpark P/D hard-codes the
+       transfer-backend allow-list to ("mooncake", "nixl", "mori"), rejecting
+       TPU's tpu-sync backend (and its deprecated raiden alias). Every other
+       check (prefill graphs, CP, DCP, ROCm DP, mixed chunk, LoRA, radix
+       sessions, and encoder replay on PD decode) must still apply.
+  How: AROUND the validator; for a V4.1 model on TPU: (1) when encoder SWA
+       replay is set, declares an unset --enable-decoder-swa-bounded-replay
+       off first (CUDA defaults it on, which DSV41TPUAttnBackend does not
+       serve) and patches the module's get_platform to report CUDA and not
+       ROCm; (2) for DSpark P/D using a tpu-sync transfer backend
+       (is_tpu_sync_transfer_backend), wraps validator.resolving_view with
+       _AsTransferBackend(..., "mooncake") so the transfer-backend allow-list
+       (the only read of disaggregation_transfer_backend in the validator)
+       passes while leaving all other checks intact.
+  Upstream PR or issue: not filed (V4.1 TPU bring-up, PR3 / PR #2760).
+  Remove when: the validator queries current_platform for encoder SWA replay
+       support and for supported DSpark P/D transfer backends.
 
 fold_tpu_dsv41_encoder_replay
   Why: encoder_swa_replay._fold_batch concatenates each hit's replay rows with
@@ -291,6 +296,7 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
     from sglang.srt.arg_groups import deepseek_v4_hook as validator
     from sglang.srt.arg_groups.overrides import declare_resolution
     from sglang.srt.runtime_context import get_platform
+    from sglang_tpu.disaggregation import is_tpu_sync_transfer_backend
 
     cfg = validator.resolving_view(server_args)
     if (
@@ -304,7 +310,9 @@ def allow_tpu_dsv41_encoder_replay(original, server_args):
         getattr(cfg, "disaggregation_mode", "null") != "null"
         and spec_algo is not None
         and str(spec_algo).upper() == "DSPARK"
-        and getattr(cfg, "disaggregation_transfer_backend", None) == "raiden"
+        and is_tpu_sync_transfer_backend(
+            getattr(cfg, "disaggregation_transfer_backend", None)
+        )
     )
     if not encoder_replay and not dspark_raiden_pd:
         return original(server_args)

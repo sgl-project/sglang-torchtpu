@@ -2295,35 +2295,37 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
                 )
             return resolutions
 
-        # Prefill with encoder SWA replay + DSpark + Raiden passes cleanly.
-        p_res = _run(
-            _make_cfg(
-                disaggregation_mode="prefill",
-                enable_encoder_swa_bounded_replay=True,
-                disaggregation_transfer_backend="raiden",
-            )
-        )
-        self.assertIs(p_res.get("enable_decoder_swa_bounded_replay"), False)
-
-        # Decode with paged SWA + DSpark + Raiden passes cleanly.
-        d_res = _run(
-            _make_cfg(
-                disaggregation_mode="decode",
-                enable_encoder_swa_bounded_replay=False,
-                disaggregation_transfer_backend="raiden",
-            )
-        )
-        self.assertIs(d_res.get("enable_decoder_swa_bounded_replay"), False)
-
-        # Encoder replay on PD decode is still rejected.
-        with self.assertRaisesRegex(ValueError, "PD decode"):
-            _run(
-                _make_cfg(
-                    disaggregation_mode="decode",
-                    enable_encoder_swa_bounded_replay=True,
-                    disaggregation_transfer_backend="raiden",
+        for backend in ("tpu-sync", "raiden"):
+            with self.subTest(backend=backend):
+                # Prefill with encoder SWA replay + DSpark passes cleanly.
+                p_res = _run(
+                    _make_cfg(
+                        disaggregation_mode="prefill",
+                        enable_encoder_swa_bounded_replay=True,
+                        disaggregation_transfer_backend=backend,
+                    )
                 )
-            )
+                self.assertIs(p_res.get("enable_decoder_swa_bounded_replay"), False)
+
+                # Decode with paged SWA + DSpark passes cleanly.
+                d_res = _run(
+                    _make_cfg(
+                        disaggregation_mode="decode",
+                        enable_encoder_swa_bounded_replay=False,
+                        disaggregation_transfer_backend=backend,
+                    )
+                )
+                self.assertIs(d_res.get("enable_decoder_swa_bounded_replay"), False)
+
+                # Encoder replay on PD decode is still rejected.
+                with self.assertRaisesRegex(ValueError, "PD decode"):
+                    _run(
+                        _make_cfg(
+                            disaggregation_mode="decode",
+                            enable_encoder_swa_bounded_replay=True,
+                            disaggregation_transfer_backend=backend,
+                        )
+                    )
 
         # Unsupported transfer backend (e.g. fake) is still rejected for DSpark PD.
         with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1 DSpark PD"):
