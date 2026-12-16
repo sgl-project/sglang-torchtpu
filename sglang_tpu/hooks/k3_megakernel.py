@@ -206,9 +206,14 @@ def _check_server_args(dsa: bool = False) -> None:
         problems.append(
             f"--max-running-requests <= 16 (got {schedule.max_running_requests})"
         )
-    if schedule.max_running_requests > 1 and schedule.prefill_max_requests != 1:
+    if schedule.max_running_requests > 1 and (
+        schedule.prefill_max_requests is None
+        or schedule.prefill_max_requests < 1
+        or (schedule.prefill_max_requests != 1 and not dsa)
+        or (dsa and schedule.prefill_max_requests > 4)
+    ):
         problems.append(
-            f"--prefill-max-requests 1 when max_running_requests > 1 (got {schedule.prefill_max_requests})"
+            f"--prefill-max-requests 1..4 (DSA) or 1 when max_running_requests > 1 (got {schedule.prefill_max_requests})"
         )
     if get_spec().speculative_algorithm not in _SPEC_ALGORITHMS:
         problems.append(
@@ -275,7 +280,15 @@ def _eligible(
     # Prefill through the kernel only when sglang has no layer weights to run it.
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
-    return owns and mode == ForwardMode.EXTEND and _real_batch_size(forward_batch) == 1
+    cfg = getattr(model, "config", None)
+    max_extend_bs = 4 if getattr(cfg, "dsa_config", None) is not None else 1
+    padded_bs = int(forward_batch.batch_size)
+    return (
+        owns
+        and mode == ForwardMode.EXTEND
+        and 1 <= _real_batch_size(forward_batch) <= max_extend_bs
+        and 1 <= padded_bs <= max_extend_bs
+    )
 
 
 def _real_batch_size(forward_batch) -> int:
