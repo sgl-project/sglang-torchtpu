@@ -783,10 +783,15 @@ class RaidenPoolTransfer:
         manager = self.manager
         if manager.attn_cp_size != 1:
             raise ValueError("Raiden pipeline transfer requires attention CP=1")
-        if self.producer and manager.attn_tp_size == 1 and manager.pp_size <= 1:
-            raise ValueError(
-                "Raiden pipeline transfer requires a pipeline producer with "
-                "attention TP=1, or a tensor-parallel one"
+        # Each attention-DP rank of a prefill is a producer of its own: it holds
+        # its requests' KV whole, hosts its own controller, and the decode
+        # hears only the rank that served the request (the common rank
+        # mapping). A pipeline of attention-DP ranks has no such mapping.
+        if self.producer and manager.attn_dp_size > 1 and manager.pp_size > 1:
+            raise NotImplementedError(
+                "Raiden pipeline transfer does not move from a pipeline-parallel "
+                "prefill with attention DP; run the prefill with --pp-size 1 or "
+                "without --enable-dp-attention"
             )
         if manager.attn_tp_size != 1 and manager.pp_size != 1 and not self.producer:
             raise ValueError(

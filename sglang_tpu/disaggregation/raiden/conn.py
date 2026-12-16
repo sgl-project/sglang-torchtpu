@@ -240,15 +240,12 @@ class RaidenKVManager(
         self.raiden_endpoint: Optional[str] = None
         self.swa_raiden_endpoint: Optional[str] = None
         self._pipeline = None
-        # Pipeline stages always transfer by named layer pools; a DP or TP
-        # decode opts in to consume from a pipeline prefill, and a
-        # tensor-parallel prefill with its decode to transfer that way too.
-        self._pipeline_enabled = self.pp_size > 1 or (
-            tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
-            and (
-                disaggregation_mode == DisaggregationMode.DECODE
-                or self.attn_tp_size > 1
-            )
+        # Pipeline stages always transfer by named layer pools; any other
+        # prefill or decode opts in with SGLANG_RAIDEN_PIPELINE_TRANSFER, which
+        # both engines set, so one side never asks for a transfer the other
+        # cannot serve.
+        self._pipeline_enabled = (
+            self.pp_size > 1 or tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.get()
         )
         self._pipeline_init_lock = threading.Lock()
         self._pipeline_messages = []
@@ -1489,8 +1486,7 @@ class RaidenKVManager(
             if not self._pipeline_enabled:
                 raise ValueError(
                     "Raiden pipeline transfer requires a pipeline-parallel prefill, "
-                    "or a tensor-parallel one with "
-                    f"{tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name}"
+                    f"or {tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.name} on the prefill"
                 )
             with self._pipeline_init_lock:
                 if self._pipeline is None:
