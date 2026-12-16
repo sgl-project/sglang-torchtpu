@@ -2377,12 +2377,17 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
         and valid_tokens_1d is None
         and d_order is None
         and bn == 1024
-        and 384 <= t_shard <= 1920
         and t_shard % 128 == 0
-        and t_shard % 512 != 0
-        and t_shard != 768
     ):
-        pad_len = (512 - (t_shard % 512)) % 512
+        if 384 <= t_shard <= 1920 and t_shard % 512 != 0 and t_shard != 768:
+            pad_to = 512
+        elif 2304 <= t_shard <= 2944:
+            pad_to = 3072
+        elif 3200 <= t_shard <= 3968:
+            pad_to = 4096
+        else:
+            pad_to = 0
+        pad_len = (pad_to - (t_shard % pad_to)) % pad_to if pad_to else 0
         if pad_len > 0:
             q_local_3d = jnp.pad(q_local_3d, ((0, 0), (0, pad_len), (0, 0)))
             t_shard = t_orig + pad_len
