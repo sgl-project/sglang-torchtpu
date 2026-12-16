@@ -4175,10 +4175,12 @@ def pallas_ulysses_norm_fp8_range(
                 )
             )
         pad_len = (pad_to - (row_count % pad_to)) % pad_to if pad_to else 0
-        if pad_len > 0:
-            raw_3d = jnp.pad(
-                raw_3d[:, row_start : row_start + row_count, :],
-                ((0, 0), (0, pad_len), (0, 0)),
+        if pad_len > 0 or (row_start > 0 and row_count >= 768 and row_count % 256 == 0):
+            slice_3d = raw_3d[:, row_start : row_start + row_count, :]
+            raw_3d = (
+                jnp.pad(slice_3d, ((0, 0), (0, pad_len), (0, 0)))
+                if pad_len > 0
+                else slice_3d
             )
             row_start = 0
             row_count = rc_orig + pad_len
