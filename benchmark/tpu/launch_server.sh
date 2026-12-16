@@ -283,16 +283,17 @@ if [[ "$WORLD_SIZE_DEVICES" == "1" ]]; then
     # process-group init (process_group_tpu.cc: "expected exactly one TPU
     # device per PyTorch process."). On a multichip host the PjRt client would
     # otherwise see all chiplets — pin to chiplet 0 with single-chip bounds.
-    export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS:-0}
+    export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS:-${TPU_VISIBLE_DEVICES:-0}}
+    export TPU_VISIBLE_DEVICES=${TPU_VISIBLE_DEVICES:-$TPU_VISIBLE_CHIPS}
     export TPU_CHIPS_PER_HOST_BOUNDS=${TPU_CHIPS_PER_HOST_BOUNDS:-1,1,1}
     export TPU_HOST_BOUNDS=${TPU_HOST_BOUNDS:-1,1,1}
 else
     # tp*pp>1: leave all chiplets visible. hardware_backend/tpu/patches.py::
     # _prepare_tpu_env(world_size=TP_SIZE*PP_SIZE) sets TORCH_TPU_TOPOLOGY and
     # TORCH_TPU_SLICEBUILDER_ADDRESSES per-worker, so do NOT pin
-    # TPU_VISIBLE_CHIPS / TPU_CHIPS_PER_HOST_BOUNDS — that would mask chiplets
-    # and break the slicebuilder handshake.
-    unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS 2>/dev/null || true
+    # TPU_VISIBLE_CHIPS / TPU_VISIBLE_DEVICES / TPU_CHIPS_PER_HOST_BOUNDS —
+    # that would mask chiplets and break the slicebuilder handshake.
+    unset TPU_VISIBLE_CHIPS TPU_VISIBLE_DEVICES TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS 2>/dev/null || true
 fi
 
 # SGLANG_PLATFORM / SGLANG_TPU_OVERLAP_PROFILE / MATERIALIZE_COLLECTIVE_TENSORS

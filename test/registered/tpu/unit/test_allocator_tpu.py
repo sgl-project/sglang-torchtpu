@@ -4,8 +4,9 @@ from sglang.test.ci.ci_register import register_tpu_ci
 
 register_tpu_ci(est_time=15, suite="stage-a-test-tpu-unit", chips=1)
 
+import os
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -501,6 +502,74 @@ class TestAllocExtend(CustomTestCase):
         )
         self.assertEqual(len(a.free_pages), 8 - 1)
 
+    def test_extend_aligned_prefix_never_reads_device_last_loc(self):
+        # A meta last_loc raises on .cpu(), so these pass only if an all-aligned
+        # batch skips the last_loc D2H read and still picks the right pages.
+        page_size = 8
+        cases = [
+            ([0], [5], list(range(8, 13))),
+            (
+                [0, 8, 16],
+                [3, 12, 20],
+                [8, 9, 10, 16, 17, 18, 19, 24, 25, 26, 27],
+            ),
+            ([], [], []),
+        ]
+        for prefix, seq, expected in cases:
+            with self.subTest(prefix=prefix):
+                a = _make_allocator(size=64, page_size=page_size)
+                prefix_t = torch.tensor(prefix, dtype=torch.int32)
+                seq_t = torch.tensor(seq, dtype=torch.int32)
+                out = a.alloc_extend(
+                    prefix_t,
+                    prefix_t.clone(),
+                    seq_t,
+                    seq_t.clone(),
+                    torch.empty(len(prefix), dtype=torch.int64, device="meta"),
+                    extend_num_tokens=len(expected),
+                )
+                self.assertTrue(
+                    torch.equal(out, torch.tensor(expected, dtype=torch.int32))
+                )
+                self.assertEqual(
+                    len(a.free_pages),
+                    8 - _expected_new_pages(prefix, seq, page_size),
+                )
+
+    def test_extend_unaligned_prefix_reads_last_loc(self):
+        # Any partial page in the batch needs last_loc: a meta last_loc must
+        # fail, and a host last_loc must continue each partial page in place.
+        for prefix in ([4, 6], [0, 4]):
+            with self.subTest(prefix=prefix):
+                a = _make_allocator(size=64, page_size=8)
+                prefix_t = torch.tensor(prefix, dtype=torch.int32)
+                seq_t = torch.tensor([8, 8], dtype=torch.int32)
+                with self.assertRaises(NotImplementedError):
+                    a.alloc_extend(
+                        prefix_t,
+                        prefix_t.clone(),
+                        seq_t,
+                        seq_t.clone(),
+                        torch.empty(2, dtype=torch.int64, device="meta"),
+                        extend_num_tokens=int((seq_t - prefix_t).sum()),
+                    )
+
+        a = _make_allocator(size=64, page_size=8)
+        prefix_t = torch.tensor([4, 6], dtype=torch.int32)
+        seq_t = torch.tensor([8, 8], dtype=torch.int32)
+        out = a.alloc_extend(
+            prefix_t,
+            prefix_t.clone(),
+            seq_t,
+            seq_t.clone(),
+            torch.tensor([19, 29], dtype=torch.int64),
+            extend_num_tokens=6,
+        )
+        self.assertTrue(
+            torch.equal(out, torch.tensor([20, 21, 22, 23, 30, 31], dtype=torch.int32))
+        )
+        self.assertEqual(len(a.free_pages), 8)
+
     def test_extend_varied_inputs_preserve_invariants(self):
         # Sweep page sizes / lengths / batch sizes (all prefix=0 so each
         # request allocates only fresh pages — no cross-request overlap in
@@ -540,6 +609,110 @@ class TestAllocExtend(CustomTestCase):
                 self.assertGreaterEqual(int(out.min()), 0)
                 self.assertLess(int(out.max()), 256)
                 self.assertEqual(len(a.free_pages), free_before - pages)
+
+
+class TestSwaAllocExtendLastLoc(CustomTestCase):
+    """Real ``SWATokenToKVPoolAllocator`` over TPU inner allocators, with the
+    full pool one page ahead so full and SWA locations differ."""
+
+    def _make_swa_allocator(self, *, debug_mode: bool):
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.base_swa_memory_pool import BaseSWAKVPool
+        from sglang.srt.platforms import current_platform
+        from sglang_tpu.allocator_tpu import TpuPagedTokenToKVPoolAllocator
+
+        pool = Mock(
+            spec=BaseSWAKVPool,
+            full_kv_pool=None,
+            swa_kv_pool=None,
+            swa_req_ring_size=None,
+        )
+        debug_env = {"SGLANG_DEBUG_MEMORY_POOL": "1" if debug_mode else "0"}
+        with (
+            patch.dict(os.environ, debug_env),
+            patch.object(
+                current_platform,
+                "get_paged_allocator_cls",
+                return_value=TpuPagedTokenToKVPoolAllocator,
+            ),
+        ):
+            allocator = SWATokenToKVPoolAllocator(
+                size=64,
+                size_swa=64,
+                page_size=8,
+                dtype=torch.bfloat16,
+                device="cpu",
+                kvcache=pool,
+                need_sort=False,
+            )
+        self.assertEqual(allocator.swa_attn_allocator.debug_mode, debug_mode)
+        pool.full_to_swa_index_mapping = allocator.full_to_swa_index_mapping
+        pool.translate_loc_from_full_to_swa.side_effect = lambda loc: (
+            allocator.full_to_swa_index_mapping[loc]
+        )
+        # Full page 1 is taken, so full page k pairs with SWA page k - 1.
+        allocator.full_attn_allocator.alloc(8)
+        return allocator, pool.translate_loc_from_full_to_swa
+
+    def _extend(self, allocator, prefix, seq, last_loc):
+        prefix_t = torch.tensor(prefix, dtype=torch.int64)
+        seq_t = torch.tensor(seq, dtype=torch.int64)
+        return allocator.alloc_extend(
+            prefix_t,
+            prefix_t.clone(),
+            seq_t,
+            seq_t.clone(),
+            last_loc,
+            extend_num_tokens=int((seq_t - prefix_t).sum()),
+        )
+
+    def test_aligned_prefix_never_reads_last_loc(self):
+        allocator, translate = self._make_swa_allocator(debug_mode=False)
+        out = self._extend(
+            allocator,
+            [0, 8],
+            [3, 12],
+            torch.empty(2, dtype=torch.int64, device="meta"),
+        )
+        self.assertEqual(out.tolist(), [16, 17, 18, 24, 25, 26, 27])
+        self.assertEqual(
+            allocator.full_to_swa_index_mapping[out.long()].tolist(),
+            [8, 9, 10, 16, 17, 18, 19],
+        )
+        translate.assert_not_called()
+
+    def test_aligned_prefix_passes_debug_check_untranslated(self):
+        # debug_mode checks last_loc against prefix_lens on both pools; a full
+        # last_loc at a page end satisfies the SWA-side check untranslated.
+        allocator, translate = self._make_swa_allocator(debug_mode=True)
+        first = self._extend(allocator, [0], [8], torch.tensor([-1], dtype=torch.int64))
+        self.assertEqual(first.tolist(), list(range(16, 24)))
+        out = self._extend(
+            allocator, [8, 0], [12, 3], torch.tensor([23, -1], dtype=torch.int64)
+        )
+        translate.assert_not_called()
+        self.assertEqual(out.tolist(), [24, 25, 26, 27, 32, 33, 34])
+        self.assertEqual(
+            allocator.full_to_swa_index_mapping[out.long()].tolist(),
+            [16, 17, 18, 19, 24, 25, 26],
+        )
+
+    def test_partial_page_continues_translated_swa_page(self):
+        allocator, translate = self._make_swa_allocator(debug_mode=True)
+        first = self._extend(allocator, [0], [4], torch.tensor([-1], dtype=torch.int64))
+        self.assertEqual(first.tolist(), [16, 17, 18, 19])
+
+        # Request 0 continues its partial page; request 1 is aligned. The SWA
+        # side must continue at SWA slot 12, not at full slot 20.
+        out = self._extend(
+            allocator, [4, 0], [12, 3], torch.tensor([19, -1], dtype=torch.int64)
+        )
+        translate.assert_called_once()
+        self.assertEqual(out.tolist(), [20, 21, 22, 23, 24, 25, 26, 27, 32, 33, 34])
+        self.assertEqual(
+            allocator.full_to_swa_index_mapping[out.long()].tolist(),
+            [12, 13, 14, 15, 16, 17, 18, 19, 24, 25, 26],
+        )
 
 
 class TestNeedSortMergePath(CustomTestCase):
@@ -779,6 +952,37 @@ class TestAllocatorOnTpuDevice(CustomTestCase):
         self.assertEqual(out_tpu.device.type, "tpu")
         self.assertEqual(out_tpu.dtype, torch.int32)
         self.assertTrue(torch.equal(out_tpu.cpu(), out_cpu))
+
+    def test_extend_device_last_loc_matches_cpu(self):
+        # Aligned nonzero prefixes take the skip-D2H path; mixed ones read the
+        # device last_loc. Both must match a host-last_loc CPU allocator.
+        cases = [
+            ([0, 4, 8], [3, 6, 10], [-1, 3, 11]),
+            ([0, 6], [3, 8], [-1, 9]),
+        ]
+        for prefix, seq, last_loc in cases:
+            with self.subTest(prefix=prefix):
+                extend = sum(s - p for p, s in zip(prefix, seq))
+                cpu_a = _make_allocator(size=64, page_size=4, device="cpu")
+                tpu_a = _make_allocator(size=64, page_size=4, device="tpu")
+                out_cpu = cpu_a.alloc_extend(
+                    torch.tensor(prefix, dtype=torch.int32),
+                    torch.tensor(prefix, dtype=torch.int32),
+                    torch.tensor(seq, dtype=torch.int32),
+                    torch.tensor(seq, dtype=torch.int32),
+                    torch.tensor(last_loc, dtype=torch.int32),
+                    extend_num_tokens=extend,
+                )
+                out_tpu = tpu_a.alloc_extend(
+                    torch.tensor(prefix, dtype=torch.int32, device="tpu"),
+                    torch.tensor(prefix, dtype=torch.int32),
+                    torch.tensor(seq, dtype=torch.int32, device="tpu"),
+                    torch.tensor(seq, dtype=torch.int32),
+                    torch.tensor(last_loc, dtype=torch.int32, device="tpu"),
+                    extend_num_tokens=extend,
+                )
+                self.assertEqual(out_tpu.device.type, "tpu")
+                self.assertTrue(torch.equal(out_tpu.cpu(), out_cpu))
 
     def test_alloc_device_matches_cpu(self):
         cpu_a = _make_allocator(size=32, page_size=4, device="cpu")

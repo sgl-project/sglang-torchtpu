@@ -374,7 +374,13 @@ class SWATokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
                 **full_alloc_kwargs,
             )
 
-        swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        # A page-aligned prefix leaves no partial page to continue, so the inner
+        # allocator never reads last_loc; skip the translate, a D2H read when the
+        # mapping lives on the host.
+        if bool((prefix_lens_cpu % self.page_size).any()):
+            swa_last_loc = self.translate_loc_from_full_to_swa(last_loc)
+        else:
+            swa_last_loc = last_loc
         swa_alloc_kwargs = {"num_new_pages": num_new_pages, **host_kwargs}
         if out_indices_cpu is not None:
             # Host SWA locations as well, so the mapping update below reads

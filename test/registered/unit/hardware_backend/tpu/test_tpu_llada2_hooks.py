@@ -3,11 +3,14 @@
 
 from __future__ import annotations
 
+import pkgutil
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.plugins.hook_registry import HookType
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks import HOOKS
 from sglang_tpu.hooks.llada2 import hook_specs, llada2_moe_apply_routed_scaling
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -34,6 +37,25 @@ class TestTpuLLaDA2Hooks(CustomTestCase):
                 )
             ],
         )
+
+    def test_registered_in_tpu_hooks_on_a_resolvable_target(self):
+        # A dropped spec or a renamed target only logs "Failed to apply hooks"
+        # in a server, and the routed experts silently run 2.5x too small.
+        specs = [
+            (target, hook_type)
+            for target, fn, hook_type in HOOKS
+            if fn is llada2_moe_apply_routed_scaling
+        ]
+        self.assertEqual(
+            specs,
+            [
+                (
+                    "sglang.srt.models.llada2.LLaDA2MoeSparseMoeBlock.__init__",
+                    HookType.AFTER,
+                )
+            ],
+        )
+        self.assertTrue(callable(pkgutil.resolve_name(specs[0][0])))
 
     def test_folds_non_unit_scale_into_topk(self):
         moe = _moe(2.5)

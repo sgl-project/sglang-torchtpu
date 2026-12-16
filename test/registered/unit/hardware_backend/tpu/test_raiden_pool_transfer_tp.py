@@ -419,14 +419,31 @@ def test_a_rank_and_the_decode_agree_on_pools_and_fingerprints():
 
 
 def test_pools_a_tensor_parallel_worker_cannot_move_are_refused():
-    """A tensor-parallel prefill rank holds only its heads of per-head KV; a
+    """A tensor-parallel prefill rank either sends its heads of per-head KV
+    pages or its stripe of pages it holds whole, never both; a
     tensor-parallel decode takes whole pages and state from a pipeline stage."""
     t = object.__new__(pl.RaidenPoolTransfer)
     t.producer = True
-    t.manager = SimpleNamespace(attn_tp_size=TP)
+    t.manager = SimpleNamespace(attn_tp_size=TP, pp_size=1)
     t.pools = [dict(tag="fa.l0")]
-    with pytest.raises(NotImplementedError, match="per-head KV"):
+    t._check_pools(None)
+    t.pools = [dict(tag="fa.l0"), dict(tag="mla.nope.l1")]
+    with pytest.raises(NotImplementedError, match="not both"):
         t._check_pools(None)
+    # Per-head KV moves only from a prefill whose every rank sends its heads of
+    # every page: not from stages of several ranks, not with a window engine
+    # whose idle ranks would never report, not as block-major rows.
+    t.pools = [dict(tag="fa.l0")]
+    with pytest.raises(NotImplementedError, match="sliding-window"):
+        t._check_pools(ps.SWA)
+    t._check_pools(ps.STATE)
+    t.pools = [dict(tag="fa.l0+3")]
+    with pytest.raises(NotImplementedError, match="block-major"):
+        t._check_pools(None)
+    t.manager.pp_size, t.pools = 2, [dict(tag="fa.l0")]
+    with pytest.raises(NotImplementedError, match="pipeline stage"):
+        t._check_pools(None)
+    t.manager.pp_size = 1
     t.producer = False
     t.pools = [dict(tag="mla.nope.l0")]
     t._check_pools(ps.STATE)
