@@ -708,7 +708,7 @@ def pallas_a3_wo_kdeep_ccs_last_a2a(
         if (
             prev_rows % 8 == 0
             and prev_rows % 128 != 0
-            and 352 <= prev_rows <= 2048
+            and 352 <= prev_rows <= 3072
             and (prev_rows % 64 != 0 or prev_rows >= 832)
         )
         else prev_rows
@@ -718,7 +718,7 @@ def pallas_a3_wo_kdeep_ccs_last_a2a(
         if (
             last_rows % 8 == 0
             and last_rows % 128 != 0
-            and 160 <= last_rows <= 1600
+            and 160 <= last_rows <= 2048
             and last_rows != 192
             and (last_rows % 64 != 0 or last_rows >= 544)
         )
