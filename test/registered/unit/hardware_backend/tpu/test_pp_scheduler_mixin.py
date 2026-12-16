@@ -576,6 +576,29 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
         self.assertEqual(self._iteration(scheduler, 2), 0)
         self._assert_sent_once(scheduler)
 
+    @parameterized.expand(
+        [
+            # Each launch waits for the forward before it (no throttle queue).
+            ("width_1", False, False, 1),
+            # The throttle waits depth launches back at depth 2: the sent slot's
+            # forward is still unwaited, so a send before the launch would block.
+            ("depth_2_width_2", True, False, 0),
+            # A wider throttle waited for the sent slot's forward but not for a
+            # later one: only the sent forward decides.
+            ("width_3", False, True, 1),
+        ]
+    )
+    def test_sends_before_the_launch_only_outputs_of_a_waited_forward(
+        self, _, sent_unwaited, later_unwaited, sent_before_launch
+    ):
+        scheduler = self._scheduler()
+        scheduler._pp_unwaited_forwards = (
+            *((self.sent_event,) if sent_unwaited else ()),
+            *((MagicMock(),) if later_unwaited else ()),
+        )
+        self.assertEqual(self._iteration(scheduler, 2), sent_before_launch)
+        self._assert_sent_once(scheduler)
+
     def test_other_loops_send_after_the_launch(self):
         scheduler = self._scheduler()
         self.assertEqual(self._iteration(scheduler, 2, in_loop=False), 0)

@@ -147,6 +147,10 @@ class SchedulerPPMixin:
     # The TPU stage hand-off (the ICI wave, or the buffered hand-off);
     # init_pp_loop_state builds it on TPU only.
     _pp_wave = None
+    # Forwards launched before the newest one that the host has not waited for,
+    # oldest first. Empty unless a launch throttle waits further back than the
+    # forward before each launch.
+    _pp_unwaited_forwards: Tuple[torch.Event, ...] = ()
     # Side stream of `_pp_result_done_event`; made on first use.
     _pp_skip_output_stream = None
     # Unified memory under PP with invariant checks: the allocator whose decisions

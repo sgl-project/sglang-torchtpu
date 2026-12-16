@@ -15,8 +15,9 @@ How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
      outputs. AROUND Scheduler._pp_send_deferred_output then skips the send
      after the launch. It applies wherever Scheduler.event_loop_pp runs,
      including a P/D prefill loop built on it. Depth 1, the disaggregated PP
-     loops that do not run it, and outputs of the newest forward keep the send
-     after the launch. pp_output_copy's launch-time host copies supply the send
+     loops that do not run it, outputs of the newest forward, and outputs of a
+     forward in Scheduler._pp_unwaited_forwards keep the send after the
+     launch. pp_output_copy's launch-time host copies supply the send
      either way.
 Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
 Remove when: the deferred send moves into sglang_tpu with the wave.
@@ -46,9 +47,9 @@ def mark_event_loop_pp(original, scheduler: Scheduler, *args, **kwargs):
 
 def _sends_before_launch(scheduler: Scheduler, next_first_rank_mb_id: int) -> bool:
     """Whether the outputs this iteration sends came from an older forward than
-    the newest launch. On TPU a launch's dispatch waits for the forward before
-    it (about one forward of the last stage's launch time in profiles), so
-    these are usually complete. The send waits for their host copy either way;
+    the newest launch that a launch has waited for. On TPU a launch's dispatch
+    waits for the forward before it (about one forward of the last stage's
+    launch time in profiles), so these are usually complete. The send waits for their host copy either way;
     a copy still running delays this launch while the forward launched last
     iteration keeps the device busy."""
     if (
@@ -64,8 +65,12 @@ def _sends_before_launch(scheduler: Scheduler, next_first_rank_mb_id: int) -> bo
             "PP last stage: the queued outputs belong to another micro-batch"
         )
     # When the micro-batches launched since were all empty, these outputs come
-    # from the newest forward: send after the launch.
-    return ready_event is not scheduler.launch_event
+    # from the newest forward: send after the launch. So do outputs of a forward
+    # no launch has waited for, whose send would block before the launch.
+    # Identity, unlike polling the event, decides alike on every rank.
+    return ready_event is not scheduler.launch_event and not any(
+        ready_event is forward for forward in scheduler._pp_unwaited_forwards
+    )
 
 
 def send_older_outputs_before_launch(
