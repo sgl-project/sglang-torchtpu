@@ -21,6 +21,8 @@ Usage:
     )
 """
 
+from __future__ import annotations
+
 import contextvars
 import functools
 import logging
@@ -173,6 +175,7 @@ class HookRegistry:
         that silently failed would run the core implementation on a platform
         that cannot.
         """
+        index = _PatchPropagationIndex()
         sorted_items = sorted(cls._hooks.items(), key=cls._target_sort_key)
         for target, hooks in sorted_items:
             if target in cls._patched or target in cls._substituted:
@@ -182,7 +185,7 @@ class HookRegistry:
                 cls._substituted.add(target)
                 continue
             try:
-                cls._apply_target(target, hooks)
+                cls._apply_target(target, hooks, propagation_index=index)
                 cls._patched.add(target)
             except Exception:
                 logger.exception("Failed to apply hooks to %s", target)
@@ -228,7 +231,12 @@ class HookRegistry:
         return (0 if has_class_replace else 1, _target)
 
     @classmethod
-    def _apply_target(cls, target: str, hooks: list):
+    def _apply_target(
+        cls,
+        target: str,
+        hooks: list,
+        propagation_index: _PatchPropagationIndex | None = None,
+    ):
         """Resolve target, build wrapper chain, and replace the original."""
         parts = target.rsplit(".", 1)
         if len(parts) != 2:
@@ -329,11 +337,12 @@ class HookRegistry:
                 wrapped = _wrap_fn(wrapped, hook, hook_type)
 
         # Restore classmethod/staticmethod decorator if the original had one.
+        raw_wrapped = wrapped
         if is_classmethod:
-            wrapped = classmethod(wrapped)
+            wrapped = classmethod(raw_wrapped)
             logger.debug("Preserved @classmethod decorator for %s", target)
         elif is_staticmethod:
-            wrapped = staticmethod(wrapped)
+            wrapped = staticmethod(raw_wrapped)
             logger.debug("Preserved @staticmethod decorator for %s", target)
 
         setattr(obj, attr_name, wrapped)
@@ -342,11 +351,13 @@ class HookRegistry:
         # via ``from source_module import name``.  Python's ``from X import Y``
         # copies the reference at import time; patching X alone leaves
         # importers with a stale binding.
-        if wrapped is not original:
-            extra = _propagate_patch(original, wrapped, obj)
+        if raw_wrapped is not original:
+            extra = _propagate_patch(
+                original, raw_wrapped, obj, index=propagation_index
+            )
             if extra:
                 logger.debug(
-                    "Propagated patch for %s to %d additional module(s)",
+                    "Propagated patch for %s to %d additional binding(s)",
                     target,
                     extra,
                 )
@@ -372,34 +383,134 @@ def _is_oot_replacement(hook: object) -> bool:
     return isinstance(hook, type) and issubclass(hook, OotReplaceable)
 
 
-def _propagate_patch(original: object, wrapped: object, source_module: object) -> int:
-    """Propagate a monkey-patch to all modules holding a stale ``from X import Y`` binding.
+def _is_type_from_pytype(obj_type: type) -> bool:
+    return obj_type is type or issubclass(obj_type, type)
 
-    After ``setattr(source_module, name, wrapped)`` updates the defining module,
-    other modules that did ``from source_module import name`` still hold a direct
-    reference to the old *original* object.  This walks ``sys.modules`` and
-    replaces every such stale binding with *wrapped*.
 
-    Returns the number of additional module attributes that were patched.
+def _is_patchable_value_type(obj_type: type) -> bool:
+    """True for functions, callables, and classes without invoking descriptors."""
+    return (
+        obj_type is types.FunctionType
+        or _is_type_from_pytype(obj_type)
+        or hasattr(obj_type, "__call__")
+    )
+
+
+class _PatchPropagationIndex:
+    """Incremental reverse index of module and class bindings in ``sys.modules``.
+
+    Indexing once per ``apply_hooks()`` run (updating only newly imported modules
+    between targets) avoids rescanning thousands of third-party modules/classes
+    on every hook while catching class-body ``staticmethod``/``classmethod``
+    aliases such as ``Scheduler.resolve_forward_inputs``.
     """
-    patched_count = 0
-    for mod in list(sys.modules.values()):
-        if mod is source_module or mod is None:
-            continue
-        if not isinstance(mod, types.ModuleType):
-            continue
+
+    def __init__(self) -> None:
+        self._seen_mods: set[int] = set()
+        self._seen_classes: set[int] = set()
+        self._refs: dict[int, list[tuple[object, str, type | None]]] = {}
+
+    def _sync_sys_modules(self) -> None:
+        for mod in list(sys.modules.values()):
+            if mod is None or not isinstance(mod, types.ModuleType):
+                continue
+            mod_id = id(mod)
+            if mod_id in self._seen_mods:
+                continue
+            self._seen_mods.add(mod_id)
+            try:
+                mod_items = list(vars(mod).items())
+            except TypeError:
+                continue
+            for attr_name, attr_value in mod_items:
+                val_type = type(attr_value)
+                if _is_type_from_pytype(val_type):
+                    self._refs.setdefault(id(attr_value), []).append(
+                        (mod, attr_name, None)
+                    )
+                    self._index_class(attr_value)
+                elif _is_patchable_value_type(val_type):
+                    self._refs.setdefault(id(attr_value), []).append(
+                        (mod, attr_name, None)
+                    )
+
+    def _index_class(self, cls: type) -> None:
+        cls_id = id(cls)
+        if cls_id in self._seen_classes:
+            return
+        self._seen_classes.add(cls_id)
         try:
-            mod_vars = vars(mod)
-        except TypeError:
-            continue
-        for attr_name, attr_value in list(mod_vars.items()):
-            if attr_value is original:
-                try:
-                    setattr(mod, attr_name, wrapped)
-                    patched_count += 1
-                except (AttributeError, TypeError):
-                    pass
-    return patched_count
+            cls_items = list(cls.__dict__.items())
+        except (AttributeError, TypeError):
+            return
+        for attr_name, raw_val in cls_items:
+            raw_type = type(raw_val)
+            if raw_type is staticmethod or raw_type is classmethod:
+                self._refs.setdefault(id(raw_val.__func__), []).append(
+                    (cls, attr_name, raw_type)
+                )
+            elif _is_patchable_value_type(raw_type):
+                self._refs.setdefault(id(raw_val), []).append((cls, attr_name, None))
+
+    def propagate(self, original: object, wrapped: object, source_obj: object) -> int:
+        self._sync_sys_modules()
+        patched_count = 0
+        orig_id = id(original)
+        wrapped_id = id(wrapped)
+
+        remaining = []
+        for container, attr_name, wrapper_type in self._refs.pop(orig_id, ()):
+            if container is source_obj:
+                remaining.append((container, attr_name, wrapper_type))
+                continue
+            try:
+                is_cls = _is_type_from_pytype(type(container))
+                raw_val = (
+                    container.__dict__.get(attr_name)
+                    if is_cls
+                    else getattr(container, attr_name, None)
+                )
+                matches = (
+                    raw_val is original
+                    if wrapper_type is None
+                    else type(raw_val) is wrapper_type and raw_val.__func__ is original
+                )
+                if not matches:
+                    continue
+                new_val = wrapped if wrapper_type is None else wrapper_type(wrapped)
+                setattr(container, attr_name, new_val)
+                patched_count += 1
+                self._refs.setdefault(wrapped_id, []).append(
+                    (container, attr_name, wrapper_type)
+                )
+            except (AttributeError, TypeError):
+                pass
+        if remaining:
+            self._refs[orig_id] = remaining
+
+        return patched_count
+
+
+def _propagate_patch(
+    original: object,
+    wrapped: object,
+    source_obj: object,
+    *,
+    index: _PatchPropagationIndex | None = None,
+) -> int:
+    """Propagate a monkey-patch to modules and classes holding stale bindings.
+
+    After ``setattr(source_obj, name, wrapped)`` updates the defining module
+    or class, other modules that did ``from source_module import name`` — and
+    classes in those modules that bound it directly or via ``staticmethod`` /
+    ``classmethod`` — still hold a direct reference to *original*.  Walk
+    ``sys.modules`` and replace every stale binding with *wrapped*.
+
+    Returns the number of additional bindings that were patched.
+    """
+    if index is None:
+        index = _PatchPropagationIndex()
+    return index.propagate(original, wrapped, source_obj)
 
 
 def _wrap_fn(original_fn: Callable, hook: Callable, hook_type: HookType) -> Callable:
