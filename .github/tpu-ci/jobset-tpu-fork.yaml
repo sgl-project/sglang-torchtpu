@@ -67,7 +67,10 @@ spec:
                     volumeAttributes:
                       bucketName: sglang-torchtpu-ci-fork-compile-cache
                       mountOptions: "implicit-dirs"
-${WEIGHTS_VOLUME}
+                - name: weights
+                  persistentVolumeClaim:
+                    claimName: model-weights-filestore
+                    readOnly: true
               containers:
                 - name: test
                   image: ${IMAGE}
@@ -112,4 +115,6 @@ ${WEIGHTS_VOLUME}
                       mountPath: /dev/shm
                     - name: tmp
                       mountPath: /tmp
-${WEIGHTS_MOUNT}
+                    - name: weights
+                      mountPath: /weights
+                      readOnly: true

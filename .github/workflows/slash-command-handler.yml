@@ -69,7 +69,7 @@ jobs:
 
   # Fork-PR TPU CI approval: strictly ignores `edited` comments, uses
   # `comment.user.login` (not triggering_actor), requires write/maintain/admin,
-  # and requires an explicit 40-hex commit SHA matching the PR's current head.
+  # and requires a 7..40-hex commit SHA prefix matching the PR's current head.
   approve_tpu_fork_ci:
     if: >-
       github.event.issue.pull_request &&
@@ -83,7 +83,7 @@ jobs:
       actions: write
     steps:
       - name: Validate /approve-ci <sha> and dispatch fork TPU lane
-        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        uses: actions/github-script@v8
         env:
           PR_NUMBER: ${{ github.event.issue.number }}
           COMMENT_ID: ${{ github.event.comment.id }}
@@ -99,7 +99,7 @@ jobs:
 
             const lineMatch = body.match(/^\s*\/approve-ci(?:\s+(\S+))?/m);
             if (!lineMatch) return;
-            const requestedSha = (lineMatch[1] || "").trim();
+            const requestedSha = (lineMatch[1] || "").trim().toLowerCase();
 
             const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
               owner, repo, username: author,
@@ -130,13 +130,13 @@ jobs:
               });
               return;
             }
-            if (!/^[0-9a-f]{40}$/.test(requestedSha) || requestedSha !== pr.head.sha) {
+            if (!/^[0-9a-f]{7,40}$/.test(requestedSha) || !pr.head.sha.startsWith(requestedSha)) {
               await github.rest.reactions.createForIssueComment({
                 owner, repo, comment_id: commentId, content: "confused",
               });
               await github.rest.issues.createComment({
                 owner, repo, issue_number: prNumber,
-                body: `⛔ \`/approve-ci\` must specify the exact 40-character current head SHA.\nRun: \`/approve-ci ${pr.head.sha}\``,
+                body: `⛔ \`/approve-ci\` must specify the current head SHA (7–40 hex chars).\nRun: \`/approve-ci ${pr.head.sha.slice(0, 12)}\``,
               });
               return;
             }
@@ -148,7 +148,8 @@ jobs:
               ref: "main",
               inputs: {
                 pr_number: String(prNumber),
-                head_sha: requestedSha,
+                head_sha: pr.head.sha,
+                comment_id: String(commentId),
               },
             });
             await github.rest.reactions.createForIssueComment({

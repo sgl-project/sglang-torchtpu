@@ -36,11 +36,6 @@ import os
 import re
 import sys
 
-# Support isolated mode (`python3 -I`) where the script directory is not on sys.path.
-_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SCRIPT_DIR not in sys.path:
-    sys.path.insert(0, _SCRIPT_DIR)
-
 import ci_topology
 import yaml
 from ci_register_loader import ci_register as _ci_register
@@ -444,10 +439,7 @@ def main():
             ap.error("--fork supports single-host PR-gate suites only")
         if not a.image.startswith(_FORK_IMAGE_PREFIX):
             ap.error(f"--fork image must start with {_FORK_IMAGE_PREFIX}")
-        if a.weights_pvc not in ("", "model-weights-filestore"):
-            ap.error(f"--fork weights PVC not allowlisted: {a.weights_pvc!r}")
-        active_deadline = min(active_deadline, _FORK_MAX_DEADLINE)
-        vals["ACTIVE_DEADLINE"] = str(active_deadline)
+        vals["ACTIVE_DEADLINE"] = str(min(active_deadline, _FORK_MAX_DEADLINE))
 
     tpl_name = "jobset-tpu-fork.yaml" if a.fork else "jobset-tpu.yaml"
     tpl = open(f"{a.dir}/{tpl_name}").read()

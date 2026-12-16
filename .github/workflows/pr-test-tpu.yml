@@ -190,6 +190,7 @@ jobs:
               - 'docker/tpu-base.Dockerfile'
               - 'docker/cloudbuild.tpu.yaml'
               - 'docker/cloudbuild.tpu-base.yaml'
+              - 'docker/cloudbuild.tpu-fork.yaml'
               - 'test/registered/tpu/**'
               - 'test/registered/unit/hardware_backend/tpu/**'
               - 'test/registered/unit/layers/attention/pallas/**'
@@ -200,6 +201,7 @@ jobs:
               - '.github/workflows/_tpu-build.yml'
               - '.github/workflows/_tpu-test.yml'
               - '.github/workflows/pr-test-tpu.yml'
+              - '.github/workflows/pr-test-tpu-fork.yml'
               - '.github/workflows/nightly-test-tpu.yml'
               - '.github/workflows/feature-validation-tpu.yml'
               - '.github/workflows/accuracy-test-tpu.yml'
@@ -256,7 +258,11 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           FORK_STATE: ${{ steps.fork_status.outputs.state || 'missing' }}
         run: |
-          echo "::error::Fork PR requires maintainer approval to run isolated TPU CI (status tpu-fork-ci/pr-gate=${FORK_STATE}). A maintainer with write access must inspect the diff and comment: /approve-ci ${HEAD_SHA}"
+          if [[ "$FORK_STATE" == "pending" ]]; then
+            echo "::error::Isolated fork TPU CI is currently running for ${HEAD_SHA}; this check will re-run automatically when it finishes."
+          else
+            echo "::error::Fork PR requires maintainer approval to run isolated TPU CI (status tpu-fork-ci/pr-gate=${FORK_STATE}). A maintainer with write access must inspect the diff and comment: /approve-ci ${HEAD_SHA:0:12}"
+          fi
           exit 1
 
       # Posted once per PR; later pushes find the marker and stay quiet. Fork PRs
