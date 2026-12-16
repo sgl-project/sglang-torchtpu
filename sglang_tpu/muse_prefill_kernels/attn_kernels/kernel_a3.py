@@ -4120,16 +4120,22 @@ def pallas_ulysses_norm_fp8_range(
         and (t <= 512 or t * bytes_per_row <= max_vmem_bytes)
     )
     rc_orig = row_count
-    if row_count % 8 == 0 and row_count >= 960 and tm_eff <= 128:
-        pad_to = (
-            512
-            if (row_count % 512) in (128, 384)
-            else (
-                256
-                if row_count <= 2048 and tm_eff <= 64 and (row_count % 256) != 0
-                else 0
+    if row_count % 8 == 0 and (
+        (row_count >= 960 and tm_eff <= 128)
+        or (352 <= row_count < 960 and row_count != 384 and (tm_eff <= 64 or row_start > 0))
+    ):
+        if row_count < 960:
+            pad_to = 256 if (row_count % 256) != 0 else 0
+        else:
+            pad_to = (
+                512
+                if (row_count % 512) in (128, 384)
+                else (
+                    256
+                    if row_count <= 2048 and tm_eff <= 64 and (row_count % 256) != 0
+                    else 0
+                )
             )
-        )
         pad_len = (pad_to - (row_count % pad_to)) % pad_to if pad_to else 0
         if pad_len > 0:
             raw_3d = jnp.pad(
