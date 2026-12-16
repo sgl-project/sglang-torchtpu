@@ -4250,6 +4250,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             kn_kw["strip_unroll_2x"] = True
             if hasattr(base_cfg, "fast_plan"):
                 kn_kw["fast_plan"] = 1
+        if scale_block_kn >= 256 and rows in (32, 64):
+            # Wave-150 (0-ULP): ensure K=N B=32/64 uses 0-sbr fast_gs=True + adaptive N-strips
+            # even when DECODE_FAST_GS/DECODE_STRIP_MODE are unset, and enable k256_dual_mode="dual"
+            # at m_rows=32 on TP=8 (+0.0KB IMEM, -22..-53.5us on B=64 1K, -9.6..-34.4us on B=32 1K).
+            if hasattr(base_cfg, "fast_gs"):
+                kn_kw["fast_gs"] = True
+            if hasattr(base_cfg, "k256_strip_mode"):
+                kn_kw["k256_strip_mode"] = "adaptive"
+            if world_size == 8 and hasattr(base_cfg, "k256_dual_mode"):
+                kn_kw["k256_dual_mode"] = "dual"
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
