@@ -509,7 +509,7 @@ def pallas_a3_wo_kdeep_static_fp8(
     tp_deg, t_shard, k_local = q_3d.shape
     _, _, n_dim = wo_xor_3d.shape
     t_orig = t_shard
-    if t_shard % 8 == 0 and t_shard % 128 != 0 and (224 <= t_shard <= 2048 or t_shard == 160):
+    if t_shard % 8 == 0 and t_shard % 128 != 0 and (224 <= t_shard <= 4096 or t_shard == 160):
         pad_len = (128 - (t_shard % 128)) % 128
         if pad_len > 0:
             q_3d = jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0)))
