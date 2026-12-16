@@ -61,7 +61,6 @@ from sglang_tpu.hooks.glm5_next_vision import (
     forward_glm5_next_multimodal,
 )
 from sglang_tpu.hooks.glm_flash_megakernel import route_glm_flash_megakernel
-from sglang_tpu.hooks.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
 from sglang_tpu.hooks.hicache_swa_metrics import hook_specs as hicache_swa_metrics_hooks
 from sglang_tpu.hooks.host_padding import hook_specs as host_padding_hooks
 from sglang_tpu.hooks.hyperconnection import eager_gated_residual
@@ -139,6 +138,7 @@ from sglang_tpu.models.inkling2_small.hooks import (
     inkling2_swa_kv_pool,
 )
 from sglang_tpu.rl.fp8_reload import hook_specs as fp8_reload_hooks
+from sglang_tpu.rl.gpt_oss_bf16_ep import hook_specs as gpt_oss_bf16_ep_hooks
 
 logger = logging.getLogger(__name__)
 

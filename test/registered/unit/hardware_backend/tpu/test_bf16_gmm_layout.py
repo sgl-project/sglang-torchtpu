@@ -215,7 +215,18 @@ class TestBf16GmmLayout(CustomTestCase):
         self.assertFalse(bf16_gmm_layout.uses_bf16_gmm_layout(torch.nn.Module()))
 
     def test_gpt_oss_bf16_ep_hook_slices_full_and_keeps_local(self):
-        from sglang_tpu.hooks.gpt_oss_bf16_ep import slice_bf16_experts_for_ep
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+        from sglang_tpu.rl.gpt_oss_bf16_ep import slice_bf16_experts_for_ep
+
+        self.assertIn(
+            (
+                "sglang.srt.models.gpt_oss.GptOssForCausalLM._load_normal_weights",
+                slice_bf16_experts_for_ep,
+                HookType.AROUND,
+            ),
+            HOOKS,
+        )
 
         experts = torch.nn.Module()
         experts.num_experts = 8
