@@ -37,6 +37,7 @@ from .kernel_b1 import (
 )
 from .kernel_b2 import (
     dequant_both_halves_gmm_layout,
+    dequant_chunk_gmm_layout,
     dequant_half0_new_buffer,
     dequant_half_gmm_layout,
     dequant_into_half_packed_1way,
@@ -2970,13 +2971,21 @@ def fused_moe_full_bridge_and_ffn(
             )
             else _pipe_chunks_raw
         )
+        _b2_deq_pipe_ok = bool(
+            not _use_pq_lhs_fp8
+            and not _b2_direct_fp8_1pass
+            and not ep_tp2_mode
+            and b2_pack_bf16_sc
+            and not dequant_1pass
+            and _pipe_chunks_spec not in ("", "auto", "legacy", "pow2", "fused")
+        )
         _pipe_chunks = (
             None
             if _use_fused_b2_ag
             else (
                 _resolve_b2_pipe_chunks(_eff_pipe_spec, t_local, ep_size=ep_size)
                 if (
-                    (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass)
+                    (_b2_deq_pipe_ok or (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass))
                     and fused_b1_b2_mode in (3, 4)
                     and _pipe_chunks_env is not None
                 )
@@ -3728,7 +3737,7 @@ def fused_moe_full_bridge_and_ffn(
             elif _pipe_chunks is not None:
                 _prep_rm = (
                     "bf16_hilo_pre"
-                    if router_mode in ("bf16_hilo_pre", "bf16_pre")
+                    if router_mode in ("bf16_hilo_pre", "bf16_pre", "bf16_hilo")
                     else router_mode
                 )
                 _b1_vecs_p, _bias_p, _w_hi_p, _ = prepare_b1_static_inputs(
@@ -3740,7 +3749,11 @@ def fused_moe_full_bridge_and_ffn(
                     else prepare_b2_static_inputs(wp_sc, pe_w)
                 )
                 _b2_prescaled_p = False
-                if _static_fp8_lhs_scale > 0.0 and _eff_ag_fp4_scale <= 0.0:
+                if (
+                    _b2_direct_fp8_2half
+                    and _static_fp8_lhs_scale > 0.0
+                    and _eff_ag_fp4_scale <= 0.0
+                ):
                     _b2_vecs_p = _b2_vecs_p.at[1].set(
                         (
                             _b2_vecs_p[1].astype(jnp.float32)
@@ -3855,41 +3868,67 @@ def fused_moe_full_bridge_and_ffn(
                             att_in, st_in, smid, _ = jax.lax.optimization_barrier(
                                 (attn_s, stream_s_b2, smid, prev_i8)
                             )
-                        fp8_c, sc_c, smid_out, tk_u8_c, tk_w_c = (
-                            pallas_fused_b1_b2_wpool_quant(
-                                att_in,
-                                st_in,
-                                _b1_vecs_p,
-                                b_attn,
-                                pffn_w,
-                                _w_hi_p,
-                                _bias_p,
-                                wp_fp8,
-                                _b2_vecs_p,
-                                pe_w,
-                                router_mode=router_mode,
-                                fp8_wpool=fp8_wp,
-                                half_idx=None,
-                                row_range=(off, off + ck),
-                                full_stream_mid=(idx == 0),
-                                stream_mid_prev=smid,
-                                topk=topk,
-                                stream_bf16=eff_stream_bf16,
-                                emit_fp8_gmm=True,
-                                static_fp8_scale=(
-                                    _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
-                                ),
-                                b2_vecs_prescaled=_b2_prescaled_p,
-                                wpool_layer_idx=wp_layer_idx,
-                                **_b2_fp4_kw,
+                        if _b2_direct_fp8_2half:
+                            fp8_c, sc_c, smid_out, tk_u8_c, tk_w_c = (
+                                pallas_fused_b1_b2_wpool_quant(
+                                    att_in,
+                                    st_in,
+                                    _b1_vecs_p,
+                                    b_attn,
+                                    pffn_w,
+                                    _w_hi_p,
+                                    _bias_p,
+                                    wp_fp8,
+                                    _b2_vecs_p,
+                                    pe_w,
+                                    router_mode=router_mode,
+                                    fp8_wpool=fp8_wp,
+                                    half_idx=None,
+                                    row_range=(off, off + ck),
+                                    full_stream_mid=(idx == 0),
+                                    stream_mid_prev=smid,
+                                    topk=topk,
+                                    stream_bf16=eff_stream_bf16,
+                                    emit_fp8_gmm=True,
+                                    static_fp8_scale=(
+                                        _static_fp8_lhs_scale if _use_static_fp8_lhs else 0.0
+                                    ),
+                                    b2_vecs_prescaled=_b2_prescaled_p,
+                                    wpool_layer_idx=wp_layer_idx,
+                                    **_b2_fp4_kw,
+                                )
                             )
-                        )
+                            i8_c = (
+                                fp8_c
+                                if (sc_c is None and fp8_c.ndim == 3)
+                                else fp8_c.reshape(ck * k_grp, 128)
+                            )
+                        else:
+                            sc_c = None
+                            i8_c, smid_out, tk_u8_c, tk_w_c = (
+                                pallas_fused_b1_b2_wpool_quant(
+                                    att_in,
+                                    st_in,
+                                    _b1_vecs_p,
+                                    b_attn,
+                                    pffn_w,
+                                    _w_hi_p,
+                                    _bias_p,
+                                    wp_fp8,
+                                    _b2_vecs_p,
+                                    pe_w,
+                                    router_mode=router_mode,
+                                    fp8_wpool=fp8_wp,
+                                    half_idx=None,
+                                    row_range=(off, off + ck),
+                                    full_stream_mid=(idx == 0),
+                                    stream_mid_prev=smid,
+                                    topk=topk,
+                                    stream_bf16=eff_stream_bf16,
+                                    wpool_layer_idx=wp_layer_idx,
+                                )
+                            )
                         smid = smid_out
-                        i8_c = (
-                            fp8_c
-                            if (sc_c is None and fp8_c.ndim == 3)
-                            else fp8_c.reshape(ck * k_grp, 128)
-                        )
                         if sc_c is not None:
                             i8_c, smid, tk_u8_c, tk_w_c, sc_c = jax.lax.optimization_barrier(
                                 (i8_c, smid, tk_u8_c, tk_w_c, sc_c)
@@ -3982,35 +4021,70 @@ def fused_moe_full_bridge_and_ffn(
                         ).reshape(-1)
                     else:
                         hidden_states_scale = None
-                    local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
-                        (local_topk_ids_u8, global_topk_u8, prev_i8)
-                    )
-                    (
-                        raw_local_topk_ids,
-                        local_topk_ids,
-                        global_topk_ids,
-                        inv_perm_c,
-                        local_topk_weights,
-                        active_cnt_local,
-                        pipe_cm_plan,
-                        local_t_recv,
-                        precomputed_routing,
-                        hs_4d,
-                    ) = _finish_stage2_routing(
-                        local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
-                    )
-                    if len(ag_chunks) == 1:
-                        hidden_states = ag_chunks[0][2].reshape(
-                            ep_size * t_local, k_grp, 128
+                    if _b2_direct_fp8_2half:
+                        local_topk_ids_u8_b, global_topk_u8_b, _ = jax.lax.optimization_barrier(
+                            (local_topk_ids_u8, global_topk_u8, prev_i8)
                         )
+                        (
+                            raw_local_topk_ids,
+                            local_topk_ids,
+                            global_topk_ids,
+                            inv_perm_c,
+                            local_topk_weights,
+                            active_cnt_local,
+                            pipe_cm_plan,
+                            local_t_recv,
+                            precomputed_routing,
+                            hs_4d,
+                        ) = _finish_stage2_routing(
+                            local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, None
+                        )
+                        if len(ag_chunks) == 1:
+                            hidden_states = ag_chunks[0][2].reshape(
+                                ep_size * t_local, k_grp, 128
+                            )
+                        else:
+                            hidden_states = jnp.concatenate(
+                                [
+                                    ag_c.reshape(ep_size, ck_c * k_grp, 128)
+                                    for _, ck_c, ag_c, _ in ag_chunks
+                                ],
+                                axis=1,
+                            ).reshape(ep_size * t_local, k_grp, 128)
                     else:
-                        hidden_states = jnp.concatenate(
-                            [
-                                ag_c.reshape(ep_size, ck_c * k_grp, 128)
-                                for _, ck_c, ag_c, _ in ag_chunks
-                            ],
-                            axis=1,
-                        ).reshape(ep_size * t_local, k_grp, 128)
+                        hs_4d = None
+                        for _off_c, _ck_c, _ag_c, _ in ag_chunks[:-1]:
+                            hs_4d = dequant_chunk_gmm_layout(
+                                _ag_c,
+                                hs_4d,
+                                row_offset=_off_c,
+                                total_tok=t_local,
+                            )
+                        local_topk_ids_u8_b, global_topk_u8_b, hs_4d, _ = jax.lax.optimization_barrier(
+                            (local_topk_ids_u8, global_topk_u8, hs_4d, prev_i8)
+                        )
+                        (
+                            raw_local_topk_ids,
+                            local_topk_ids,
+                            global_topk_ids,
+                            inv_perm_c,
+                            local_topk_weights,
+                            active_cnt_local,
+                            pipe_cm_plan,
+                            local_t_recv,
+                            precomputed_routing,
+                            hs_4d,
+                        ) = _finish_stage2_routing(
+                            local_topk_ids_u8_b, global_topk_u8_b, local_topk_weights, hs_4d
+                        )
+                        _off_last, _ck_last, _ag_last, _ = ag_chunks[-1]
+                        hs_4d = dequant_chunk_gmm_layout(
+                            _ag_last,
+                            hs_4d,
+                            row_offset=_off_last,
+                            total_tok=t_local,
+                        )
+                        hidden_states = hs_4d.reshape(ep_size * t_local, he_dim // 128, 128)
             elif (
                 (fused_b1_b2_mode in (1, 2) and (t_local % 128 == 0))
                 or (
