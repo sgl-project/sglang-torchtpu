@@ -177,11 +177,12 @@ def prepare_k3_capture_kernels(
     runtime = causal_lm.model.__dict__.get("_k3_megakernel")
     if runtime is None:
         return
-    from sglang.srt.runtime_context import get_spec
+    from sglang.srt.runtime_context import get_exec, get_spec
 
     # Verify rows per request: the draft block plus the bonus row.
     rows = get_spec().speculative_num_draft_tokens
-    runtime.prepare(tuple(sorted(layer_ids)), verify_rows=rows)
+    bs_list = tuple(get_exec().graph.tpu_compile_bs or [1])
+    runtime.prepare(tuple(sorted(layer_ids)), verify_rows=rows, batch_sizes=bs_list)
 
 
 def _check_server_args(dsa: bool = False) -> None:
@@ -201,12 +202,14 @@ def _check_server_args(dsa: bool = False) -> None:
 
     schedule, parallel = get_schedule(), get_parallel()
     problems = []
-    if schedule.max_running_requests != 1:
+    if schedule.max_running_requests > 16:
         problems.append(
-            f"--max-running-requests 1 (got {schedule.max_running_requests})"
+            f"--max-running-requests <= 16 (got {schedule.max_running_requests})"
         )
-    if not get_memory().disable_radix_cache:
-        problems.append("--disable-radix-cache")
+    if schedule.max_running_requests > 1 and schedule.prefill_max_requests != 1:
+        problems.append(
+            f"--prefill-max-requests 1 when max_running_requests > 1 (got {schedule.prefill_max_requests})"
+        )
     if get_spec().speculative_algorithm not in _SPEC_ALGORITHMS:
         problems.append(
             "no speculative decoding other than DSPARK / DFLASH "
@@ -244,8 +247,8 @@ def _check_server_args(dsa: bool = False) -> None:
         if backend not in _ATTENTION_BACKENDS:
             problems.append(f"--attention-backend pallas_tpu_mla (got {backend})")
     compile_bs = get_exec().graph.tpu_compile_bs
-    if compile_bs not in (None, [1]):
-        problems.append(f"TPU compile batch sizes [1] (got {compile_bs})")
+    if compile_bs is not None and any(b > 16 for b in compile_bs):
+        problems.append(f"TPU compile batch sizes <= 16 (got {compile_bs})")
     if problems:
         raise ValueError(
             "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL=1 (the megakernel owns the decoder weights) "
@@ -267,8 +270,8 @@ def _eligible(
         return False
     if mode.is_decode():
         return (input_ids if input_ids is not None else inputs_embeds).shape[0] == 1
-    if mode.is_target_verify():  # DSpark / DFlash: one request's verify rows
-        return owns and _real_batch_size(forward_batch) == 1
+    if mode.is_target_verify():  # DSpark / DFlash: batched verify rows (bs <= 16)
+        return owns and 1 <= _real_batch_size(forward_batch) <= 16
     # Prefill through the kernel only when sglang has no layer weights to run it.
     from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
