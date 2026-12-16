@@ -187,29 +187,28 @@ class TestTpuSplashAttentionNumerics(CustomTestCase):
         """``got`` against float32 attention: rel-L2 < 1e-2, max abs < 2e-2.
 
         The bounds are fixed, so only the kernel decides the verdict; torch_tpu
-        bf16 SDPA's error on the same inputs is reported for comparison.
+        bf16 SDPA's error is computed only on failure for comparison.
         """
         if k.shape[1] != q.shape[1]:
             k = k.repeat_interleave(q.shape[1] // k.shape[1], dim=1)
             v = v.repeat_interleave(q.shape[1] // v.shape[1], dim=1)
         want = _reference(q, k, v, scale, is_causal)
-        sdpa = F.scaled_dot_product_attention(
-            q.to("tpu"), k.to("tpu"), v.to("tpu"), scale=scale, is_causal=is_causal
-        ).to("cpu")
         self.assertEqual(got.shape, want.shape)
         self.assertEqual(got.dtype, torch.bfloat16)
         self.assertFalse(torch.isnan(got).any().item())
-        rel, sdpa_rel = _rel_l2(got, want), _rel_l2(sdpa, want)
+        rel = _rel_l2(got, want)
         err = (got.float() - want).abs().max().item()
-        sdpa_err = (sdpa.float() - want).abs().max().item()
-        print(
-            f"{self._testMethodName}: rel-L2 {rel:.3e} (sdpa {sdpa_rel:.3e}), "
-            f"max abs {err:.3e} (sdpa {sdpa_err:.3e})"
-        )
+        print(f"{self._testMethodName}: rel-L2 {rel:.3e}, max abs {err:.3e}")
         # Relative L2 over the whole output: a padded key taking softmax weight
         # stays under a max-abs bound but moves rel-L2 by ~1e-1.
-        self.assertLess(rel, 1e-2, f"rel-L2 (bf16 SDPA {sdpa_rel:.3e})")
-        self.assertLess(err, 2e-2, f"max abs (bf16 SDPA {sdpa_err:.3e})")
+        if not (rel < 1e-2 and err < 2e-2):
+            sdpa = F.scaled_dot_product_attention(
+                q.to("tpu"), k.to("tpu"), v.to("tpu"), scale=scale, is_causal=is_causal
+            ).to("cpu")
+            sdpa_rel = _rel_l2(sdpa, want)
+            sdpa_err = (sdpa.float() - want).abs().max().item()
+            self.assertLess(rel, 1e-2, f"rel-L2 (bf16 SDPA {sdpa_rel:.3e})")
+            self.assertLess(err, 2e-2, f"max abs (bf16 SDPA {sdpa_err:.3e})")
 
     # Custom kernel: non-causal, q_seq >= 256, kv_seq >= 512.
     def test_custom_two_blocks_and_a_ragged_tail(self):
