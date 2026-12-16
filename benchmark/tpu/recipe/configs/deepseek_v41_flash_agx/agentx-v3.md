@@ -72,14 +72,15 @@ one, unchanged: `deepseek_v41_flash_agx_v2_c32` (MXFP4, R-171, tree `b4-mk2-cov-
 | Conc | Recipe | Run | Trial | Tree | Host | tok/s/chip | p50 / p90 interactivity | p90 TTFT (s) | p90 E2E (s) | Against (same settings without it) |
 |---|---|---|---|---|---|---:|---:|---:|---:|---|
 | c4 | `c4_n2` | R-211 | T-521 | `v14-n2` | tpuq | 11,764 | 1008.2 / 837.7 | 0.40 | 4.2 | R-206 (the c4 default): 11,403 @ 837.8: +3.2% tok/s, flat p90 |
-| c8 | `c8_n2` | R-209 | T-518 | `v14-n2` | tpuq | 17,876 | 920.2 / 687.9 | 0.81 | 4.2 | R-200: 18,052 @ 676.6: -1.0% tok/s, +1.7% p90 |
+| c8 | `c8_n2` | R-213 | T-522 | `v14-n2` | tpuq | 17,816 | 896.4 / 665.5 | 0.70 | 4.1 | R-210 (the c8 default): 17,907 @ 672.7: -0.5% tok/s, -1.1% p90 |
 | c16 | `c16_n2` | R-207 | T-512 | `v14-n2` | dev | 28,616 | 812.7 / 599.3 | 7.31 | 9.9 | R-198: 28,549 @ 607.1: +0.2% tok/s, -1.3% p90 |
 | c16 | `c16_split` | R-205 | T-503 | `v14-split` | dev | 29,256 | 650.4 / 549.6 | 4.74 | 7.8 | R-198: 28,549 @ 607.1: +2.5% tok/s, -9.5% p90 |
 
 - **N2** measured flat on p90 at every concurrency (same-config windows vary by about +-4% in tok/s and ~2% in p90).
-  `c4_n2` is the c4 default plus N2 (T-521). The c8 and c16 N2 trials ran without the segment token cache, so `c8_n2`
-  and `c16_n2` are their default **without** the cache, plus N2. Without the cache at c4, N2 (T-500, R-204) gave
-  11,084 at p90 837.5 against 10,709 at p90 835.7 (R-201). The c8 default plus N2 (T-522) is still running.
+  `c4_n2` and `c8_n2` are the default plus N2 (T-521, T-522). The c16 N2 trial ran without the segment token cache,
+  so `c16_n2` is the c16 default **without** the cache, plus N2. Without the cache, N2 gave at c4 11,084 at p90 837.5
+  (T-500, R-204) against 10,709 at p90 835.7 (R-201), and at c8 17,876 at p90 687.9 (T-518, R-209) against 18,052 at
+  p90 676.6 (R-200).
 - **Engram split** (`c16_split`): layer 14's FP8 table stays on the host (`ENGRAM_HBM=first`, the verify cut before it,
   its rows staged early, `ENGRAM_STAGE_IN_VERIFY=0`), which leaves an 11.36M-token pool and MXFP4-like prefix hits. It
   wins tok/s and TTFT but loses 9.5% p90 interactivity: the split adds ~1 ms of host work per decode step (two launches
@@ -92,12 +93,13 @@ one, unchanged: `deepseek_v41_flash_agx_v2_c32` (MXFP4, R-171, tree `b4-mk2-cov-
 |---|---|
 | FP8 Engram c4 (T-502, R-203, tpuq) | 1278 / 1273 / 1275 of 1319 (96.89 / 96.51 / 96.66%, mean 96.69%); real AL 4.268 / 4.266 / 4.267; megakernel 8 of 8 segments engaged; checks ok |
 | r15n-m MXFP4 c4, reference (T-436, R-181) | 1278 / 1279 / 1279; real AL 4.280 / 4.264 / 4.264 |
-| Second FP8 gate (T-526, same config as T-502) | running when this branch was cut |
+| FP8 Engram c4, second boot (T-526, R-212, tpuq, same config as T-502) | 1275 / 1275 / 1274 (96.66 / 96.66 / 96.59%); real AL 4.256 / 4.287 / 4.270; megakernel 8 of 8 segments engaged; checks ok |
 
-The FP8 gate ran T-491's settings without `mem_fraction_static` 0.87 (pool size only) and without the token cache
-(bitwise, host only). Perf Lab recorded it as a provisional pass (-0.05 pt against the r15n-m MXFP4 family). The gate
-runs the c4 recipe (`max_running_requests` 4, verify buckets up to 24 rows), so the c8 / c16 buckets (36+ rows,
-megakernel unfused) have no GSM8K gate, nor does the split.
+Over both FP8 boots: 7,650 of 7,914 (96.66%), against R-181's 3,836 of 3,957 (96.94%), -0.28 pt (about 4 questions
+per pass); Perf Lab recorded T-502 as a provisional pass (-0.05 pt against the r15n-m MXFP4 family). Both FP8 gates
+ran T-491's settings without `mem_fraction_static` 0.87 (pool size only) and without the token cache (bitwise, host
+only). The gate runs the c4 recipe (`max_running_requests` 4, verify buckets up to 24 rows), so the c8 / c16 buckets
+(36+ rows, megakernel unfused) have no GSM8K gate, nor does the split.
 
 ## Pending (not on this branch)
 
@@ -105,12 +107,14 @@ As of 2026-12-16 ~02:00 UTC:
 
 - **DSv4.1 HiCache** (host-RAM KV tier for c16): branches `agentx/A-1697-dsv41-hicache` (`81164e6ca0`) and
   `agentx/A-1706-dsv41-hicache2` (`35ebbc3a40`, Perf Lab tree `v14-hicache2`), flags `SGLANG_TPU_DSV41_HICACHE*`
-  default off, CPU-proven. Its c16 window T-528 (FP8 + HiCache, 6M host tokens per rank, write-through) is queued on
-  tpuq behind the c16 FP8 reference T-527. Left out until T-528 has booted, served and been measured.
+  default off, CPU-proven. Its c16 window T-528 (FP8 + HiCache, 6M host tokens per rank, write-through) started on
+  tpuq at 01:59 UTC (its tpuq reference T-527, c16 FP8 both-in-HBM, failed: the benchmark exited 6). Left out until
+  T-528 has booted, served and been measured.
 - **Engram split-fix ladder** (Perf Lab workers A-1723 / A-1724 / A-1725, started 01:09 UTC): worker-issued H2D,
-  prefill host hash + prefetch, and the layer-14 hash in the draft program with one verify program. Builds and rung-1
-  step arms (T-534 / T-536 baselines, T-537 / T-538 queued) are running; no measured result yet.
-- **N2 with the token cache at c8:** T-522 (the c8 default plus N2), running.
+  prefill host hash + prefetch, and the layer-14 hash in the draft program with one verify program, each a default-off
+  flag on its own branch off `v14-split` (e.g. `a1723/v14-split-w1`). The builds are done; their step-harness arms
+  (T-539, T-540 running, T-541 queued) and the baselines (T-534 both-in-HBM, T-536 split) have no result yet, and no
+  AgentX window has run on them.
 
 ## Recipes
 
@@ -126,17 +130,17 @@ Each recipe is its source trial as one launcher config (`deepseek_v41_flash_agx_
    ~3.96M tokens), so it changes nothing; the recipes keep it because the kit passed it.
 
 `SOURCE` names the trial, run, tree and base recipe. `KIT_SETTINGS` holds the kit-side settings that are not in the
-server config: `CPU_PIN=main-isolate`, the 3600 s window and, on `c8` and `c4_n2`, `DSV41_TIER2=shm`, which places
-the kit's compile cache (boot only) and did not take effect on T-519 or T-521 (Perf Lab passes it to the kit from
-2026-12-16 01:33 UTC).
+server config: `CPU_PIN=main-isolate`, the 3600 s window and, on `c8`, `c4_n2` and `c8_n2`, `DSV41_TIER2=shm`, which
+places the kit's compile cache (boot only) and did not take effect on T-519, T-521 or T-522 (Perf Lab passes it to the
+kit from 2026-12-16 01:33 UTC).
 
 | Recipe | Env on top of the base (`SGLANG_TPU_DSV41_` prefix left out) | Server args |
 |---|---|---|
 | `c4` | `V3_ENV` + `SEGMENT_TOKEN_CACHE=1` | FP8, pdi 32, max_total_tokens 10800128 |
 | `c8` | `V3_ENV` + `L2_VERIFY_MK_EXPECT=none` + `SEGMENT_TOKEN_CACHE=1` | FP8, pdi 48 |
 | `c16` | `V3_ENV` + `L2_VERIFY_MK_EXPECT=none` + `SEGMENT_TOKEN_CACHE=1` | FP8, pdi 64, max_running 16, `tpu_compile_bs` [1, 2, 4, 8, 16], `torch_compile_max_bs` 16 |
-| `c4_n2` | as `c4`, plus `SGLANG_OPT_STREAM_BEFORE_RETIRE=1` | as `c4` |
-| `c8_n2` / `c16_n2` | as `c8` / `c16` without `SEGMENT_TOKEN_CACHE`, plus `SGLANG_OPT_STREAM_BEFORE_RETIRE=1` | as `c8` / `c16` |
+| `c4_n2` / `c8_n2` | as `c4` / `c8`, plus `SGLANG_OPT_STREAM_BEFORE_RETIRE=1` | as `c4` / `c8` |
+| `c16_n2` | as `c16` without `SEGMENT_TOKEN_CACHE`, plus `SGLANG_OPT_STREAM_BEFORE_RETIRE=1` | as `c16` |
 | `c16_split` | as `c16` without `SEGMENT_TOKEN_CACHE`, plus `SPLIT_ENV` (`ENGRAM_HBM=first`, `ENGRAM_HBM_DEVICE_HASH=1`, `ENGRAM_SPLIT_CUT=1`, `ENGRAM_SPLIT_STAGING_EARLY=1`, `ENGRAM_STAGE_IN_VERIFY=0`) | as `c16` |
 
 `V3_ENV` = `R11X_ENV` + `R15N_M_ENV` (the v2 c4 default's seven r15n-m keys) + `V2_LOGIC_ENV` + `FP8_ENV`.
@@ -153,7 +157,7 @@ recorded for the trial (`recipe_tree` in `agentx_v3_trials.json`; all seven tria
 then the kit's patches, the trial's `--env` / `--set` overrides and the c4 pool pin. It then renders the v3 recipe at
 HEAD and diffs every server arg and env key, including the Engram table dir and the tree-logic switches, and compares
 the kit-side keys with `KIT_SETTINGS`. The trial configs are in `agentx_v3_trials.json`, copied from the Perf Lab
-database (read 2026-12-16 ~01:50 UTC), with the comparison points under `references`. The v3 trials ran kit
+database (read 2026-12-16 ~02:00 UTC), with the comparison points under `references`. The v3 trials ran kit
 pod-r33 / pod-t10, whose `render_config.py` is byte-identical to pod-r30's, which v2 checked against a real as-run
 render (R-112); the c4 pin logic is unchanged.
 
@@ -163,7 +167,7 @@ render (R-112); the c4 pin logic is unchanged.
     deepseek_v41_flash_agx_v3_c16          <- T-520 (R-208, base-4ab73fc910 4ab73fc910): EMPTY DIFF (45 server args, 177 env keys compared)
     deepseek_v41_flash_agx_v3_c16_split    <- T-503 (R-205, v14-split 85b67f65f1): EMPTY DIFF (45 server args, 178 env keys compared)
     deepseek_v41_flash_agx_v3_c4_n2        <- T-521 (R-211, v14-n2 17d3ac9071): EMPTY DIFF (45 server args, 177 env keys compared)
-    deepseek_v41_flash_agx_v3_c8_n2        <- T-518 (R-209, v14-n2 17d3ac9071): EMPTY DIFF (45 server args, 170 env keys compared)
+    deepseek_v41_flash_agx_v3_c8_n2        <- T-522 (R-213, v14-n2 17d3ac9071): EMPTY DIFF (45 server args, 171 env keys compared)
     deepseek_v41_flash_agx_v3_c16_n2       <- T-512 (R-207, v14-n2 17d3ac9071): EMPTY DIFF (45 server args, 177 env keys compared)
     7 of 7 recipes match their trial
 
