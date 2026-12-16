@@ -95,13 +95,15 @@ def test_w142_muse_spark_routing_and_prewarm():
     for pps_sh in (4, 68, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_sh, is_shared_ful=True) == 1024
 
-    # TP=16 and non-{32,64,128} batches stay unfused (TP=8 B=32 promoted to 512 in w143)
+    # TP=16 and B in {256, 384, 512} stay unfused by default
     for b_v in (32, 64, 128, 256, 384, 512):
         for pps_v in (4, 18, 68, 544):
             for sh_v in (False, True):
                 assert _select_kn_fused_lm_head_tn(tp=16, n_tok=b_v, pps_ful=pps_v, is_shared_ful=sh_v) is None
-                if b_v not in (32, 64, 128):
+                if b_v in (256, 384, 512):
                     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_v, pps_ful=pps_v, is_shared_ful=sh_v) is None
+    for sg_384 in (0, 32, 64, 128, 256):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=384, pps_ful=544, is_shared_ful=True, sh_grp_ful=sg_384) is None
 
     # Verify _prewarm_step_c_kn_lm_head_ops exports tn=1024, tn=512, and tn=256 (incl. l0_attn_first & free_params)
     gen = object.__new__(MuseSparkForConditionalGeneration)
@@ -292,13 +294,11 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
         assert "_fnlmh_" in nm and "_l0" in nm, nm
         assert 0.0 < im_kb <= cap_kb, (tp_i, b_i, pf_i, sg_i, exp_tn, im_kb, cap_kb)
 
-    # Negative guards: 3-scope B=128 <=5pps must reject fused lmh; TP=16 stays unfused
-    raised = False
-    try:
-        _run_case(8, 128, 4, 4, sh_grp=0, lhs_fp8=True, with_lmh=True, lmh_tn=512, compile_aot=False)
-    except ValueError:
-        raised = True
-    assert raised, "Expected ValueError for 3-scope TP=8 B=128 1K with lmh_w8k"
+    # Policy + 3-scope contract (w154): _select_kn_fused_lm_head_tn returns None for TP=8 B=128 <=5pps,
+    # while explicit lmh_w8k lowers cleanly via 3-scope _fnlmh_; TP=16 stays unfused
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None
+    kw_s3, nm_s3, _ = _run_case(8, 128, 4, 4, sh_grp=0, lhs_fp8=True, with_lmh=True, lmh_tn=512, compile_aot=False)
+    assert kw_s3["use_3scope"] is True and kw_s3["fuse_lm_head_argmax"] is True and "_fnlmh_" in nm_s3
 
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=64, pps_ful=544, is_shared_ful=False) is None
     kw16, nm16, im16 = _run_case(16, 64, 544, 544, sh_grp=0, lhs_fp8=False, with_lmh=False, compile_aot=True)

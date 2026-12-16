@@ -67,10 +67,14 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=4, is_shared_ful=False) == 256
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=544, is_shared_ful=True) == 512
 
-    for tp_bad in (8, 16):
-        for b_bad in (256, 384, 512):
-            assert _select_kn_fused_lm_head_tn(tp=tp_bad, n_tok=b_bad, pps_ful=18, is_shared_ful=False) is None
-            assert _select_kn_fused_lm_head_tn(tp=tp_bad, n_tok=b_bad, pps_ful=544, is_shared_ful=True) is None
+    for b_bad in (256, 384, 512):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_bad, pps_ful=4, is_shared_ful=False) is None
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_bad, pps_ful=18, is_shared_ful=False) is None
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_bad, pps_ful=544, is_shared_ful=True) is None
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_bad, pps_ful=544, is_shared_ful=True, sh_grp_ful=32) is None
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_bad, pps_ful=544, is_shared_ful=True, sh_grp_ful=128) is None
+        assert _select_kn_fused_lm_head_tn(tp=16, n_tok=b_bad, pps_ful=18, is_shared_ful=False) is None
+        assert _select_kn_fused_lm_head_tn(tp=16, n_tok=b_bad, pps_ful=544, is_shared_ful=True) is None
 
     # 2. b1_moe_ops: schema limit <=37 with ALL optional args + lmh, distinct cache keys,
     #    14-tuple prewarm, ValueError guards, and packed -> (B, 1) unpack.
@@ -283,6 +287,7 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
     from jax.experimental import pallas as pl
     from jax.experimental import topologies
     from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+    from sglang_tpu.kernels.fp8_lm_head_fused import fp8_lm_head_argmax_pack_rows
     from sglang_tpu.muse_megakernel.decode import (
         b1_moe_b2_k2_kernel as mkk2,
         b1_moe_b2_kn_kernel as mkkn,
@@ -428,8 +433,9 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
                 )
             ).lower(*sh)
             if with_lmh:
-                assert lowered.out_info[0].shape == (8, 128) and lowered.out_info[0].dtype == jnp.float32
-                assert lowered.out_info[1].shape == (8, 128) and lowered.out_info[1].dtype == jnp.int32
+                exp_pr = fp8_lm_head_argmax_pack_rows(B_w)
+                assert lowered.out_info[0].shape == (exp_pr, 128) and lowered.out_info[0].dtype == jnp.float32
+                assert lowered.out_info[1].shape == (exp_pr, 128) and lowered.out_info[1].dtype == jnp.int32
                 assert lowered.out_info[2].shape == (k_qkv, B_w, 1, 4, 128)
             if compile_aot:
                 comp = lowered.compile()
@@ -440,13 +446,10 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
         gc.collect()
         return seen_pc[0], seen_names[0], im_kb
 
-    # Negative guards: mismatched w/scale, fnorm=False, and 3-scope hard gate
+    # Negative guards: mismatched w/scale and fnorm=False raise ValueError; 3-scope now supports fused lmh (w154)
     for bad_args in (
         dict(tp=8, B_w=128, pps_f=18, fnorm=True, with_lmh=False, lmh_only_w=True),
         dict(tp=8, B_w=128, pps_f=18, fnorm=False, with_lmh=True),
-        dict(tp=8, B_w=256, pps_f=18, fnorm=True, with_lmh=True),
-        dict(tp=8, B_w=128, pps_f=4, fnorm=True, with_lmh=True),
-        dict(tp=16, B_w=128, pps_f=18, fnorm=True, with_lmh=True),
     ):
         raised = False
         try:
@@ -454,6 +457,15 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
         except ValueError:
             raised = True
         assert raised, f"Expected ValueError for {bad_args}"
+
+    for s3_args in (
+        dict(tp=8, B_w=256, pps_f=18, fnorm=True, with_lmh=True),
+        dict(tp=8, B_w=128, pps_f=4, fnorm=True, with_lmh=True),
+        dict(tp=16, B_w=128, pps_f=18, fnorm=True, with_lmh=True),
+    ):
+        kw_s3, nm_s3, _ = _run_case(**s3_args, K_tot=4, lhs_fp8=True, compile_aot=False)
+        assert kw_s3["fuse_lm_head_argmax"] is True and kw_s3["use_3scope"] is True
+        assert "_fnlmh_" in nm_s3, nm_s3
 
     # fast_plan=2->1 demotion active win on TP=16 B=512 1K_w4 (w133 Pillar 1 upgrades both fnorm=True/False)
     kw_384_fn, _, _ = _run_case(8, 384, 18, lhs_fp8=True, fnorm=True, compile_aot=False)

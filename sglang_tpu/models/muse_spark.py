@@ -7040,8 +7040,8 @@ def _select_kn_fused_lm_head_tn(
       ``0-ULP``) or shared ``sh_grp_ful >= 64`` (SH64..256: ``-494..-648us`` with ``m_buckets=(16,)``),
       ``tn=256`` for non-shared ``0 < pps_ful <= 5`` (1K..2K), and ``tn=512`` across
       ``5 < pps_ful <= 8``, ``>= 20K``, and ``SH32`` (-173..-183.5KB IMEM).
-    All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=5``, TP=16 B=128 ``pps>=8``)
-    and TP=16 stay unfused (return None).
+    All 3-scope regimes (``B in {256, 384, 512}``, TP=8 B=128 non-shared ``pps<=5``,
+    TP=16 B=128 ``pps>=8``) and TP=16 stay unfused by default (return None).
     """
     if tp == 8 and n_tok == 128:
         if is_shared_ful:
@@ -7441,6 +7441,10 @@ class MuseSparkTextModel(nn.Module):
             or not has_kn_weight(next_attn, "_w7_wgate_w8k")
             or "_w7_sqkv" not in next_attn._buffers
             or "_w7_sgate" not in next_attn._buffers
+            or (
+                "_fused_decode_norm" not in mlp._buffers
+                and "_fused_decode_norm_2d" not in mlp._buffers
+            )
         ):
             return None
         pre_ff_gain = lyr.pre_feedforward_layernorm.gain()
@@ -8954,6 +8958,30 @@ class MuseSparkTextModel(nn.Module):
                     layer_idx += 1
                     continue
             if use_cross_layer_norm or use_w7_relay:
+                kn_st_fwd = self.__dict__.get("_w75_step_c_kn_state")
+                if (
+                    use_w7_relay
+                    and use_chip_sharded_relay
+                    and self.__dict__.get("_w75_step_c_kn_ready", False)
+                    and kn_st_fwd is not None
+                    and forward_batch is not None
+                    and forward_batch.forward_mode.is_decode()
+                    and carried_gated is None
+                    and layer_idx == kn_st_fwd["start_layer"]
+                    and not kn_st_fwd.get("l0_attn_first", False)
+                    and (carried_prepared_qkvg is not None or carried_qkv_gate is not None)
+                ):
+                    carried_gated = self.layers[layer_idx].self_attn(
+                        positions,
+                        None,
+                        forward_batch,
+                        precomputed_qkv_gate=carried_qkv_gate,
+                        precomputed_prepared_qkvg=carried_prepared_qkvg,
+                        return_gated_attn=True,
+                        **cs_layer_kw,
+                    )
+                    carried_prepared_qkvg = None
+                    carried_qkv_gate = None
                 if (
                     use_w7_relay
                     and use_chip_sharded_relay
@@ -10570,22 +10598,29 @@ class MuseSparkForConditionalGeneration(nn.Module):
                         u_swa = sum(1 for r in kn_state_obj["expected_meta_rows"] if r[0] == 0)
                         u_ful = sum(1 for r in kn_state_obj["expected_meta_rows"] if r[0] == 1)
                         kn_has_l0 = bool(kn_state_obj.get("l0_attn_first", False))
-                        if not kn_has_l0:
-                            l0_sw = getattr(l0_sa.attn, "sliding_window_size", None)
-                            if l0_sw is not None and l0_sw > 0:
+                        kn_s_uni = int(kn_state_obj.get("start_layer", self.start_layer))
+                        kn_e_uni = int(kn_state_obj.get("kn_end", self.end_layer))
+                        n_lead_ext = max(0, kn_s_uni - self.start_layer) + (0 if kn_has_l0 else 1)
+                        for ext_idx in range(self.start_layer, min(self.end_layer, self.start_layer + n_lead_ext)):
+                            ext_sa = self.model.layers[ext_idx].self_attn
+                            ext_sw = getattr(ext_sa.attn, "sliding_window_size", None)
+                            if ext_sw is not None and ext_sw > 0:
                                 u_swa += 1
                             else:
                                 u_ful += 1
                         kn_has_fnorm = bool(kn_state_obj.get("final_norm_only_last", False))
-                        if (not kn_has_fnorm) and fnorm_k2_cfg is not None:
+                        tail_ext = bool(
+                            (not kn_has_fnorm)
+                            and fnorm_k2_cfg is not None
+                            and kn_e_uni < self.end_layer - 1
+                        )
+                        if tail_ext:
                             if fnorm_k2_cfg[2] is not None:
                                 u_swa += 1
                             else:
                                 u_ful += 1
                         if u_swa >= 1 and u_ful >= 1:
-                            n_ext = (0 if kn_has_l0 else 1) + (
-                                1 if ((not kn_has_fnorm) and fnorm_k2_cfg is not None) else 0
-                            )
+                            n_ext = n_lead_ext + (1 if tail_ext else 0)
                             step_c_uni_cfgs.append((u_swa, u_ful, n_ext))
                             if n_ext != 1 and not kn_has_l0:
                                 step_c_uni_cfgs.append((u_swa, u_ful, 1))
@@ -11025,6 +11060,26 @@ class MuseSparkForConditionalGeneration(nn.Module):
             or getattr(pk, "eplb_controller", None) is not None
         ):
             return _kn_unarmed("online EPLB calibration/controller is active")
+        def _is_kn_eligible_layer(lyr_obj) -> bool:
+            if "_w9_step_c_vecs_f32_chip" not in lyr_obj._buffers:
+                return False
+            m_obj = getattr(lyr_obj, "mlp", None)
+            if m_obj is None:
+                return False
+            fmode = str(m_obj.__dict__.get("_fused_decode_mode", ""))
+            if fmode in ("fp8_sparse", "sparse_fp8") or ("_fused_decode_fp8_s1" in m_obj._buffers):
+                return False
+            ex_obj = getattr(m_obj, "experts", None)
+            w13_obj = getattr(ex_obj, "w13_weight", None) if ex_obj is not None else None
+            if w13_obj is not None and w13_obj.dtype in (
+                torch.float8_e4m3fn,
+                torch.float8_e5m2,
+                torch.bfloat16,
+                torch.float16,
+            ):
+                return False
+            return True
+
         use_l61 = (
             self.pp_group.is_last_rank
             and fuse_l61_pw is not None
@@ -11033,6 +11088,18 @@ class MuseSparkForConditionalGeneration(nn.Module):
         use_fnorm_last = bool(use_l61 and getattr(self.model, "norm", None) is not None)
         kn_start = self.start_layer
         kn_end = self.end_layer if use_fnorm_last else (self.end_layer - (2 if use_l61 else 1))
+        while kn_start < kn_end and not _is_kn_eligible_layer(self.model.layers[kn_start]):
+            kn_start += 1
+        if (
+            use_fnorm_last
+            and kn_end == self.end_layer
+            and kn_end - 1 > kn_start
+            and not _is_kn_eligible_layer(self.model.layers[kn_end - 1])
+        ):
+            use_fnorm_last = False
+            kn_end = self.end_layer - 1
+        while kn_end - 1 > kn_start and not _is_kn_eligible_layer(self.model.layers[kn_end - 1]):
+            kn_end -= 1
         kn_k = kn_end - kn_start
         n_kv = (kn_k - 1) if use_fnorm_last else kn_k
         if kn_k < 4:
@@ -11048,11 +11115,18 @@ class MuseSparkForConditionalGeneration(nn.Module):
             return _kn_unarmed("per-layer norm/attention scalars differ")
 
         swa_rope = ful_rope = sw_swa = rm_swa = rm_ful = None
-        # Seed SWA/Full KV pool ordinals from layers[kn_start] (Layer 0 on PP=1) so
-        # next_attns (layers[kn_start+1..]) align with SWAKVPool.layers_mapping (#13323).
+        # Seed SWA/Full KV pool ordinals across all leading layers [start_layer..kn_start]
+        # so next_attns (layers[kn_start+1..]) align with SWAKVPool.layers_mapping even when
+        # leading FP8 boundary layers (e.g. L0 under QUANT_BOUNDARY_MOE_FP4=0) are trimmed.
+        swa_ord = 0
+        ful_ord = 0
         sw0_raw = getattr(self.model.layers[kn_start].self_attn.attn, "sliding_window_size", None)
-        swa_ord = 1 if (sw0_raw is not None and sw0_raw > 0) else 0
-        ful_ord = 0 if swa_ord else 1
+        for ord_idx in range(self.start_layer, kn_start + 1):
+            sw_ord_raw = getattr(self.model.layers[ord_idx].self_attn.attn, "sliding_window_size", None)
+            if sw_ord_raw is not None and sw_ord_raw > 0:
+                swa_ord += 1
+            else:
+                ful_ord += 1
         meta_rows: list[tuple[int, int, int, int]] = []
         for na in next_attns:
             sw_raw = getattr(na.attn, "sliding_window_size", None)
@@ -11507,6 +11581,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         kn_state = dict(
             tp=warm_tp,
             start_layer=kn_start,
+            kn_end=kn_end,
             k_layers=kn_k,
             rank=mlp0._fused_decode_rank,
             layer_meta_i32=layer_meta_i32,
@@ -12072,7 +12147,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         """Return fused ``kn_k62_fnorm -> fp8_lm_head_argmax`` context when all serving guards pass."""
         if (
             autotune_run_lm_head is False
-            or n_tok not in (32, 64, 128)
+            or n_tok not in (32, 64, 128, 384)
             or not self.pp_group.is_last_rank
             or self.capture_aux_hidden_states
             or self.model.layers_to_capture
