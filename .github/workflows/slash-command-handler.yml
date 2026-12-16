@@ -66,3 +66,91 @@ jobs:
           CI_WRITE_ACCESS_CAN_TAG: "false"
         run: |
           python scripts/ci/utils/slash_command_handler.py
+
+  # Fork-PR TPU CI approval: strictly ignores `edited` comments, uses
+  # `comment.user.login` (not triggering_actor), requires write/maintain/admin,
+  # and requires an explicit 40-hex commit SHA matching the PR's current head.
+  approve_tpu_fork_ci:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.action == 'created' &&
+      contains(github.event.comment.body, '/approve-ci')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+      actions: write
+    steps:
+      - name: Validate /approve-ci <sha> and dispatch fork TPU lane
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b  # v7
+        env:
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_AUTHOR: ${{ github.event.comment.user.login }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const prNumber = Number(process.env.PR_NUMBER);
+            const commentId = Number(process.env.COMMENT_ID);
+            const author = process.env.COMMENT_AUTHOR;
+            const body = process.env.COMMENT_BODY || "";
+
+            const lineMatch = body.match(/^\s*\/approve-ci(?:\s+(\S+))?/m);
+            if (!lineMatch) return;
+            const requestedSha = (lineMatch[1] || "").trim();
+
+            const { data: perm } = await github.rest.repos.getCollaboratorPermissionLevel({
+              owner, repo, username: author,
+            });
+            if (!["admin", "maintain", "write"].includes(perm.permission)) {
+              await github.rest.reactions.createForIssueComment({
+                owner, repo, comment_id: commentId, content: "-1",
+              });
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `⛔ @${author} does not have write/maintain/admin permission to approve fork TPU CI.`,
+              });
+              return;
+            }
+
+            const { data: pr } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+            if (pr.state !== "open") {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `⛔ PR #${prNumber} is not open.`,
+              });
+              return;
+            }
+            if (!pr.head.repo || pr.head.repo.full_name === `${owner}/${repo}`) {
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `ℹ️ PR #${prNumber} is not a fork PR; use \`/tag-and-rerun-ci\` instead.`,
+              });
+              return;
+            }
+            if (!/^[0-9a-f]{40}$/.test(requestedSha) || requestedSha !== pr.head.sha) {
+              await github.rest.reactions.createForIssueComment({
+                owner, repo, comment_id: commentId, content: "confused",
+              });
+              await github.rest.issues.createComment({
+                owner, repo, issue_number: prNumber,
+                body: `⛔ \`/approve-ci\` must specify the exact 40-character current head SHA.\nRun: \`/approve-ci ${pr.head.sha}\``,
+              });
+              return;
+            }
+
+            await github.rest.actions.createWorkflowDispatch({
+              owner,
+              repo,
+              workflow_id: "pr-test-tpu-fork.yml",
+              ref: "main",
+              inputs: {
+                pr_number: String(prNumber),
+                head_sha: requestedSha,
+              },
+            });
+            await github.rest.reactions.createForIssueComment({
+              owner, repo, comment_id: commentId, content: "+1",
+            });

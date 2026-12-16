@@ -42,10 +42,12 @@ def _log(*a: object) -> None:
     print(*a, file=sys.stderr, flush=True)
 
 
-def _load_config(path: str) -> dict:
+def _load_config(path: str, *, allow_pip_fallback: bool = True) -> dict:
     try:
         import yaml
     except ImportError:  # not guaranteed on the runner
+        if not allow_pip_fallback:
+            raise
         import subprocess
 
         subprocess.run(
@@ -154,6 +156,21 @@ def main() -> None:
     ap.add_argument("--config", required=True, help="Cloud Build config YAML")
     ap.add_argument("--bucket", required=True, help="GCS bucket of the staged source")
     ap.add_argument("--object", required=True, help="GCS object of the staged source")
+    ap.add_argument(
+        "--generation",
+        default="",
+        help="Pin storageSource.generation to an exact GCS object generation",
+    )
+    ap.add_argument(
+        "--expected-service-account",
+        default="",
+        help="Fail closed unless config serviceAccount matches this exact value",
+    )
+    ap.add_argument(
+        "--no-pip-fallback",
+        action="store_true",
+        help="Fail if PyYAML is not already installed instead of running pip",
+    )
     ap.add_argument("--tag", required=True, help="value for the _TAG substitution")
     ap.add_argument(
         "--substitutions",
@@ -194,15 +211,26 @@ def main() -> None:
             except Exception:
                 return e.code, {"error": e.read().decode()[:500]}
 
-    cfg = _load_config(args.config)
+    cfg = _load_config(args.config, allow_pip_fallback=not args.no_pip_fallback)
+    if args.expected_service_account:
+        actual_sa = cfg.get("serviceAccount", "")
+        if actual_sa != args.expected_service_account:
+            _log(
+                f"serviceAccount mismatch: config has {actual_sa!r}, "
+                f"expected {args.expected_service_account!r}"
+            )
+            sys.exit(1)
     subs = dict(cfg.get("substitutions", {}))
     subs["_TAG"] = args.tag
     for item in args.substitutions:
         if "=" in item:
             k, v = item.split("=", 1)
             subs[k] = v
+    storage_source: dict[str, object] = {"bucket": args.bucket, "object": args.object}
+    if args.generation:
+        storage_source["generation"] = str(args.generation)
     build = {
-        "source": {"storageSource": {"bucket": args.bucket, "object": args.object}},
+        "source": {"storageSource": storage_source},
         "steps": cfg["steps"],
         "images": cfg.get("images", []),
         "options": cfg.get("options", {}),
