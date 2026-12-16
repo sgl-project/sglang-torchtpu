@@ -82,6 +82,7 @@ def dflash_draft_block(
     kv: Sequence[jax.Array],
     *,
     b: int,
+    block_size: int = 4,
     conv_slice: bool = False,
     tp: int = 8,
     axis_name: str = "model",
@@ -98,20 +99,22 @@ def dflash_draft_block(
       x: Step input mapping containing emb, cos, sin, kv_lens, page_indices.
       kv: Sequence of n_layers per-layer draft KV pool arrays in fused layout
         ``[num_pages, page_size, kv_heads_packed, kv_packing, head_dim]``.
-      b: Number of active requests (1..16).
+      b: Number of active requests (1..64 // block_size).
+      block_size: Tokens per DFlash block (4 or 8).
       conv_slice: Enable Stage 4 column-sliced kernel_projection + all-gather.
       tp: Tensor-parallel world size (default 8).
       axis_name: Mesh axis name for TP collectives (default "model").
       cfg: Optional explicit DFlashMKConfig; defaults to DFlashMKConfig.for_muse_spark.
 
     Returns:
-      Tuple ``((cand_ids [3*b, k], cand_vals [3*b, k], draft_h [3*b, H]), list(kv))``.
+      Tuple ``((cand_ids [gamma*b, k], cand_vals [gamma*b, k], draft_h [gamma*b, H]), list(kv))``.
     """
     resolved_cfg = (
         cfg.validate()
         if cfg is not None
         else DFlashMKConfig.for_muse_spark(
             b=b,
+            block_size=block_size,
             conv_slice=conv_slice,
             tp=tp,
             kv_dtype="fp8_e4m3" if kv[0].dtype == jnp.float8_e4m3fn else "bfloat16",
@@ -258,6 +261,7 @@ def dflash_draft_block_ref(
     kv: Sequence[jax.Array],
     *,
     b: int,
+    block_size: int = 4,
     tp: int = 1,
     axis_name: str = "model",
     cfg: DFlashMKConfig | None = None,
@@ -271,18 +275,20 @@ def dflash_draft_block_ref(
       x: Step input mapping (emb, cos, sin, kv_lens, page_indices).
       kv: Sequence of per-layer fused KV pool buffers.
       b: Number of active requests.
+      block_size: Tokens per DFlash block (4 or 8).
       tp: Tensor-parallel world size (1 for CPU unit tests, 8 for TPU).
       axis_name: Mesh axis name when tp > 1.
       cfg: Optional explicit DFlashMKConfig.
 
     Returns:
-      Tuple (cand_ids [3*b, k] int32, cand_vals [3*b, k] f32, draft_h [3*b, H] bf16).
+      Tuple (cand_ids [gamma*b, k] int32, cand_vals [gamma*b, k] f32, draft_h [gamma*b, H] bf16).
     """
     c = (
         cfg.validate()
         if cfg is not None
         else DFlashMKConfig.for_muse_spark(
             b=b,
+            block_size=block_size,
             tp=tp,
             kv_dtype="fp8_e4m3" if kv[0].dtype == jnp.float8_e4m3fn else "bfloat16",
         )
@@ -411,6 +417,7 @@ class DFlashDraftMegakernel:
         *,
         packed_weights: DFlashPackedWeights,
         tp: int = 8,
+        block_size: int = 4,
         conv_slice: bool = True,
         kv_dtype: str = "fp8_e4m3",
         axis_name: str = "model",
@@ -421,6 +428,7 @@ class DFlashDraftMegakernel:
             )
         self.packed_weights = packed_weights
         self.tp = tp
+        self.block_size = block_size
         self.conv_slice = conv_slice
         self.kv_dtype = kv_dtype
         self.axis_name = axis_name
@@ -431,6 +439,7 @@ class DFlashDraftMegakernel:
         if b not in self._configs:
             self._configs[b] = DFlashMKConfig.for_muse_spark(
                 b=b,
+                block_size=self.block_size,
                 conv_slice=self.conv_slice,
                 tp=self.tp,
                 kv_dtype=self.kv_dtype,
@@ -451,6 +460,7 @@ class DFlashDraftMegakernel:
             x,
             kv,
             b=b,
+            block_size=self.block_size,
             conv_slice=self.conv_slice,
             tp=self.tp,
             axis_name=self.axis_name,

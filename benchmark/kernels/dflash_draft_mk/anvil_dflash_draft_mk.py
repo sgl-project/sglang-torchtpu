@@ -100,6 +100,7 @@ COLL_PROBE_ID = 21
 FP8 = jnp.float8_e4m3fn
 
 _VALID_ARMS = frozenset({0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 101, 102, 104, 106, 110})
+_VALID_BLOCK_SIZES = frozenset({4, 8})
 
 
 @dataclass(frozen=True, order=True)
@@ -110,7 +111,10 @@ class DraftBucket(Bucket):
         "0=today full, 12=today draft_fwd, 13=today kv_write, 1=K3, 2=K2, 3=K2+slice, "
         "4=K1, 5=K1+K2, 10/101/102/104=HBM DMA probe, 11/110=Coll AR probe"
     )
-    b: int = bucket_param("requests per step (rows = 4 * b): 1, 2, 4, 8, 12, 16")
+    b: int = bucket_param(
+        "requests per step (rows = block_size * b): 1..64 // block_size"
+    )
+    block_size: int = bucket_param("tokens per DFlash block: 4 or 8")
     numerics: int = bucket_param("0=timed outputs, 1=error and rank-parity metrics")
     swa: int = run_param("cached draft SWA KV tokens per request: 64, 512, 2048")
 
@@ -118,14 +122,25 @@ class DraftBucket(Bucket):
         super().__post_init__()
         if self.arm not in _VALID_ARMS:
             raise ValueError(f"Unknown arm={self.arm}; valid: {sorted(_VALID_ARMS)}")
-        if self.b < 1 or self.b > MAX_BATCH:
-            raise ValueError(f"b={self.b} out of range 1..{MAX_BATCH}")
+        if self.block_size not in _VALID_BLOCK_SIZES:
+            raise ValueError(
+                f"block_size={self.block_size} must be in {sorted(_VALID_BLOCK_SIZES)}"
+            )
+        max_b = 64 // self.block_size
+        if self.b < 1 or self.b > max_b:
+            raise ValueError(
+                f"b={self.b} out of range 1..{max_b} for block_size={self.block_size}"
+            )
         if self.numerics not in (0, 1):
             raise ValueError(f"numerics={self.numerics} must be 0 or 1")
 
     @property
+    def gamma(self) -> int:
+        return self.block_size - 1
+
+    @property
     def rows(self) -> int:
-        return self.b * BLOCK_SIZE
+        return self.b * self.block_size
 
 
 def _spec(
@@ -490,7 +505,13 @@ def _coll_reduction_probe(
     )(x.astype(jnp.bfloat16))
 
 
-def _kv_write_today(w: dict[str, Any], x: dict[str, Any], kv_bufs: list[jax.Array]):
+def _kv_write_today(
+    w: dict[str, Any],
+    x: dict[str, Any],
+    kv_bufs: list[jax.Array],
+    *,
+    block_size: int = BLOCK_SIZE,
+):
     """Today's origin/main draft KV write in JAX (fc + AR + norm + 5x full QKV + fused rope write)."""
     from sglang_tpu.kernels.twoshot_all_reduce import twoshot_all_reduce
     from sglang_tpu.kv_fused_rope_write import fused_rope_write_kv_jax
@@ -527,13 +548,18 @@ def _kv_write_today(w: dict[str, Any], x: dict[str, Any], kv_bufs: list[jax.Arra
             x["cos"],
             x["sin"],
             *kv_bufs,
-            max_span_len=BLOCK_SIZE,
+            max_span_len=block_size,
         )
     return list(new_kv)
 
 
 def _draft_fwd_today(
-    w: dict[str, Any], x: dict[str, Any], kv_bufs: list[jax.Array], b: int
+    w: dict[str, Any],
+    x: dict[str, Any],
+    kv_bufs: list[jax.Array],
+    b: int,
+    *,
+    block_size: int = BLOCK_SIZE,
 ):
     """Today's origin/main DFlash2 draft forward in JAX (embed AR + 5 layers + head + top-16 + sel)."""
     from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
@@ -541,7 +567,8 @@ def _draft_fwd_today(
     )
     from sglang_tpu.kernels.twoshot_all_reduce import twoshot_all_reduce
 
-    rows = b * BLOCK_SIZE
+    gamma = block_size - 1
+    rows = b * block_size
     with jax.named_scope("dflash_draft_fwd"):
         # Embed all-reduce (1 of 11 two-shot ARs in today's draft program).
         h = twoshot_all_reduce(x["emb"], world_size=TP)
@@ -562,7 +589,9 @@ def _draft_fwd_today(
             c_attn = _fp8_matmul_jax_local(
                 h, w["attn_conv_w"][l], w["attn_conv_s"][l]
             ).reshape(rows, 2, CONV_TAPS, CONV_GROUPS)
-            h_conv = _grouped_conv_jax(h, c_attn[:, 0], w["attn_conv_base0"][l])
+            h_conv = _grouped_conv_jax(
+                h, c_attn[:, 0], w["attn_conv_base0"][l], block_size=block_size
+            )
 
             # QKV + QK-norm + RoPE + RPA v3 non-causal SWA.
             qkv = _fp8_matmul_jax_local(h_conv, w["qkv_w"][l], w["qkv_s"][l]).astype(
@@ -592,7 +621,7 @@ def _draft_fwd_today(
                 causal=0,
                 sm_scale=SM_SCALE,
                 sliding_window=SWA_WINDOW,
-                decode_query_size=BLOCK_SIZE,
+                decode_query_size=block_size,
             )
             new_kv.append(kv_out)
 
@@ -601,7 +630,9 @@ def _draft_fwd_today(
                 attn_out.reshape(rows, O_IN_LOCAL), w["o_w"][l], w["o_s"][l]
             ).astype(jnp.bfloat16)
             o_out = twoshot_all_reduce(o_local, world_size=TP)
-            o_out = _grouped_conv_jax(o_out, c_attn[:, 1], w["attn_conv_base1"][l])
+            o_out = _grouped_conv_jax(
+                o_out, c_attn[:, 1], w["attn_conv_base1"][l], block_size=block_size
+            )
             residual = (
                 residual.astype(jnp.float32) + o_out.astype(jnp.float32)
             ).astype(jnp.bfloat16)
@@ -611,7 +642,9 @@ def _draft_fwd_today(
             c_mlp = _fp8_matmul_jax_local(
                 h, w["mlp_conv_w"][l], w["mlp_conv_s"][l]
             ).reshape(rows, 2, CONV_TAPS, CONV_GROUPS)
-            h_mlp = _grouped_conv_jax(h, c_mlp[:, 0], w["mlp_conv_base0"][l])
+            h_mlp = _grouped_conv_jax(
+                h, c_mlp[:, 0], w["mlp_conv_base0"][l], block_size=block_size
+            )
             gu = _fp8_matmul_jax_local(h_mlp, w["gate_up_w"][l], w["gate_up_s"][l])
             act = (jax.nn.silu(gu[:, :INTER_LOCAL]) * gu[:, INTER_LOCAL:]).astype(
                 jnp.bfloat16
@@ -620,16 +653,18 @@ def _draft_fwd_today(
                 jnp.bfloat16
             )
             d_out = twoshot_all_reduce(d_local, world_size=TP)
-            h = _grouped_conv_jax(d_out, c_mlp[:, 1], w["mlp_conv_base1"][l])
+            h = _grouped_conv_jax(
+                d_out, c_mlp[:, 1], w["mlp_conv_base1"][l], block_size=block_size
+            )
 
         residual = (residual.astype(jnp.float32) + h.astype(jnp.float32)).astype(
             jnp.bfloat16
         )
         h_final = _rmsnorm(residual, w["final_norm_w"])
 
-        # Draft rows: slots 1, 2, 3 of each 4-token block -> [3*b, 8192].
-        draft_h = h_final.reshape(b, BLOCK_SIZE, HIDDEN)[:, 1:, :].reshape(
-            b * GAMMA, HIDDEN
+        # Draft rows: slots 1..block_size-1 of each block -> [gamma*b, 8192].
+        draft_h = h_final.reshape(b, block_size, HIDDEN)[:, 1:, :].reshape(
+            b * gamma, HIDDEN
         )
 
         # Target lm_head fp8 + local top-16 + all-gather + global top-16.
@@ -745,6 +780,7 @@ class DFlashDraftMK(JaxBenchCase):
     GRID: ClassVar[dict[str, list[Any]]] = {
         "arm": [0, 12, 13, 101, 102, 104, 11, 110],
         "b": [1, 2, 4, 8, 12, 16],
+        "block_size": [4],
         "numerics": [0],
         "swa": [2048],
         "llo": ["all"],
@@ -762,12 +798,18 @@ class DFlashDraftMK(JaxBenchCase):
             )
         if shape.arm == 2 and shape.rows > 32:
             raise Unsupported(
-                f"arm=2 (K2 untiled) supports R <= 32 (b <= 8), got b={shape.b}"
+                f"arm=2 (K2 untiled) supports R <= 32, got rows={shape.rows}"
             )
         if shape.arm in (1, 2, 3, 4, 5):
             # Verify pluggable kernel module exists at plan time so missing stages fail loudly.
             self._resolve_pluggable(shape.arm)
-        return DraftBucket(arm=shape.arm, b=shape.b, numerics=shape.numerics, swa=0)
+        return DraftBucket(
+            arm=shape.arm,
+            b=shape.b,
+            block_size=shape.block_size,
+            numerics=shape.numerics,
+            swa=0,
+        )
 
     @staticmethod
     def _resolve_pluggable(arm: int) -> Any:
@@ -990,13 +1032,14 @@ class DFlashDraftMK(JaxBenchCase):
     ) -> dict[str, Any]:
         swa = jnp.asarray(run_params["swa"], dtype=jnp.int32)
         b = bucket.b
+        bs = bucket.block_size
         rows = bucket.rows
         specs = self.input_specs(mesh, bucket)
 
         # Per-rank identical metadata stacked TP times along axis 0.
-        kv_lens_1 = jnp.full((b,), swa + BLOCK_SIZE, dtype=jnp.int32)
+        kv_lens_1 = jnp.full((b,), swa + bs, dtype=jnp.int32)
         pages_1 = jnp.arange(b * MAX_PAGES_PER_REQ, dtype=jnp.int32)
-        cu_q_1 = jnp.arange(b + 1, dtype=jnp.int32) * jnp.int32(BLOCK_SIZE)
+        cu_q_1 = jnp.arange(b + 1, dtype=jnp.int32) * jnp.int32(bs)
         cu_kv_1 = jnp.arange(b + 1, dtype=jnp.int32) * jnp.int32(
             MAX_PAGES_PER_REQ * PAGE_SIZE
         )
@@ -1004,9 +1047,9 @@ class DFlashDraftMK(JaxBenchCase):
         # Write spans land in the tail slots of each request's SWA window (distinct pages).
         dst_starts_1 = jnp.arange(b, dtype=jnp.int32) * jnp.int32(
             MAX_PAGES_PER_REQ * PAGE_SIZE
-        ) + jnp.minimum(swa, jnp.int32(SWA_WINDOW - BLOCK_SIZE))
-        src_starts_1 = jnp.arange(b, dtype=jnp.int32) * jnp.int32(BLOCK_SIZE)
-        span_lens_1 = jnp.full((b,), BLOCK_SIZE, dtype=jnp.int32)
+        ) + jnp.minimum(swa, jnp.int32(SWA_WINDOW - bs))
+        src_starts_1 = jnp.arange(b, dtype=jnp.int32) * jnp.int32(bs)
+        span_lens_1 = jnp.full((b,), bs, dtype=jnp.int32)
 
         def tile_tp(arr: jax.Array) -> jax.Array:
             return jnp.concatenate([arr] * TP, axis=0)
@@ -1044,6 +1087,8 @@ class DFlashDraftMK(JaxBenchCase):
     ) -> tuple[Any, dict[str, Any]]:
         arm = bucket.arm
         b = bucket.b
+        bs = bucket.block_size
+        gamma = bucket.gamma
         rows = bucket.rows
         numerics = bucket.numerics
 
@@ -1052,7 +1097,7 @@ class DFlashDraftMK(JaxBenchCase):
 
             if arm in (10, 101, 102, 104, 106):
                 n_dma = 4 if arm in (10, 104) else (arm - 100)
-                draft_h = x["emb"][: b * GAMMA]
+                draft_h = x["emb"][: b * gamma]
                 out = _hbm_stream_probe(draft_h, w["head_w"], w["head_s"], n_dma=n_dma)
                 return out, kv
 
@@ -1062,11 +1107,11 @@ class DFlashDraftMK(JaxBenchCase):
                 return out, kv
 
             if arm == 13:
-                new_kv = _kv_write_today(w, x, kv)
+                new_kv = _kv_write_today(w, x, kv, block_size=bs)
                 return new_kv[-1][0, 0, 0, 0, :8], new_kv
 
             if arm == 12:
-                outs, new_kv = _draft_fwd_today(w, x, kv, b)
+                outs, new_kv = _draft_fwd_today(w, x, kv, b, block_size=bs)
                 if numerics:
                     cand_ids, cand_vals, draft_h, _ = outs
                     ref_ids, ref_vals = _draft_head_f32_ref(
@@ -1081,8 +1126,8 @@ class DFlashDraftMK(JaxBenchCase):
                 return outs, new_kv
 
             if arm == 0:
-                kv1 = _kv_write_today(w, x, kv)
-                outs, kv2 = _draft_fwd_today(w, x, kv1, b)
+                kv1 = _kv_write_today(w, x, kv, block_size=bs)
+                outs, kv2 = _draft_fwd_today(w, x, kv1, b, block_size=bs)
                 if numerics:
                     cand_ids, cand_vals, draft_h, _ = outs
                     ref_ids, ref_vals = _draft_head_f32_ref(
@@ -1098,7 +1143,7 @@ class DFlashDraftMK(JaxBenchCase):
 
             if arm == 1:
                 fp8_head_topk = self._resolve_pluggable(1)
-                draft_h = x["emb"][: b * GAMMA]
+                draft_h = x["emb"][: b * gamma]
                 cand_ids, cand_vals = fp8_head_topk(
                     draft_h,
                     w["head_w"],
@@ -1143,9 +1188,9 @@ class DFlashDraftMK(JaxBenchCase):
             if arm == 4:
                 dflash_kv_writer = self._resolve_pluggable(4)
                 kv_copy = [jnp.array(k) for k in kv] if numerics else kv
-                new_kv = list(dflash_kv_writer(w, x, kv))
+                new_kv = list(dflash_kv_writer(w, x, kv, max_span_len=bs))
                 if numerics:
-                    ab_kv = _kv_write_today(w, x, kv_copy)
+                    ab_kv = _kv_write_today(w, x, kv_copy, block_size=bs)
                     diffs = [
                         (a.astype(jnp.float32) - c.astype(jnp.float32))
                         for a, c in zip(new_kv, ab_kv)
@@ -1182,10 +1227,12 @@ class DFlashDraftMK(JaxBenchCase):
             if arm in (2, 3):
                 dflash_draft_block = self._resolve_pluggable(arm)
                 kv_copy = [jnp.array(k) for k in kv] if numerics else kv
-                outs, new_kv = dflash_draft_block(w, x, kv, b=b, conv_slice=False)
+                outs, new_kv = dflash_draft_block(
+                    w, x, kv, b=b, block_size=bs, conv_slice=False
+                )
                 if numerics:
                     cand_ids, cand_vals, draft_h = outs[:3]
-                    ab_outs, _ = _draft_fwd_today(w, x, kv_copy, b)
+                    ab_outs, _ = _draft_fwd_today(w, x, kv_copy, b, block_size=bs)
                     ab_ids, ab_vals, ab_h, _ = ab_outs
                     ref_ids, ref_vals = _draft_head_f32_ref(
                         ab_h, w["head_w"], w["head_s"]
@@ -1211,12 +1258,14 @@ class DFlashDraftMK(JaxBenchCase):
             if arm == 5:
                 dflash_kv_writer, dflash_draft_block = self._resolve_pluggable(5)
                 kv_copy = [jnp.array(k) for k in kv] if numerics else kv
-                kv1 = list(dflash_kv_writer(w, x, kv))
-                outs, kv2 = dflash_draft_block(w, x, kv1, b=b, conv_slice=False)
+                kv1 = list(dflash_kv_writer(w, x, kv, max_span_len=bs))
+                outs, kv2 = dflash_draft_block(
+                    w, x, kv1, b=b, block_size=bs, conv_slice=False
+                )
                 if numerics:
                     cand_ids, cand_vals, draft_h = outs[:3]
-                    ab_kv1 = _kv_write_today(w, x, kv_copy)
-                    ab_outs, _ = _draft_fwd_today(w, x, ab_kv1, b)
+                    ab_kv1 = _kv_write_today(w, x, kv_copy, block_size=bs)
+                    ab_outs, _ = _draft_fwd_today(w, x, ab_kv1, b, block_size=bs)
                     ab_ids, ab_vals, ab_h, _ = ab_outs
                     ref_ids, ref_vals = _draft_head_f32_ref(
                         ab_h, w["head_w"], w["head_s"]
@@ -1334,4 +1383,4 @@ class DFlashDraftMK(JaxBenchCase):
             11: f"probe(coll_11x,{'few' if b.rows <= 8 else 'rsag'})",
             110: "probe(coll_11x,rsag)",
         }
-        return f"{labels.get(b.arm, f'arm{b.arm}')} b={b.b} R={b.rows} swa={b.swa} num={b.numerics}"
+        return f"{labels.get(b.arm, f'arm{b.arm}')} b={b.b} bs={b.block_size} R={b.rows} swa={b.swa} num={b.numerics}"

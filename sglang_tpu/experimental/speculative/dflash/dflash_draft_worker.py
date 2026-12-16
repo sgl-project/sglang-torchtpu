@@ -73,19 +73,19 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         self.draft_megakernel, self.fused_kv_writer = _step_kernel_flags(
             draft_model=draft_model, draft_config=draft_config
         )
+        # ServerArgs resolves it from --speculative-dflash-block-size or the draft config.
+        block_size = get_spec().speculative_num_draft_tokens
+        assert block_size is not None
         if self.draft_megakernel or self.fused_kv_writer:
             from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
-                MAX_DRAFT_REQUESTS,
+                max_draft_requests,
             )
 
-            self.step_kernel_max_requests = MAX_DRAFT_REQUESTS
+            self.step_kernel_max_requests = max_draft_requests(block_size)
         self._draft_step_op: Callable[..., DraftStep] | None = None
         # The last uploaded window plan; it changes when a request crosses a page.
         self._window_plan_cpu: torch.Tensor | None = None
         self._window_plan_dev: torch.Tensor | None = None
-        # ServerArgs resolves it from --speculative-dflash-block-size or the draft config.
-        block_size = get_spec().speculative_num_draft_tokens
-        assert block_size is not None
         # The grouped convs and the in-graph argmax index the block at this size.
         draft_model.set_block_size(block_size)
         self.num_drafts = block_size - 1

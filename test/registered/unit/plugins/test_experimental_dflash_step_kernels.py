@@ -65,6 +65,7 @@ from sglang_tpu.megakernels.dflash_megakernel.torch_ops import (
     check_draft_model,
     draft_config,
     draft_window_plan,
+    max_draft_requests,
     pack_draft_smalls,
     window_plan_slack,
 )
@@ -576,7 +577,7 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
         [
             (f"len_{host_len}_lead_{lead}", host_len, lead)
             for host_len in (0, 1, 255, 2047, 2048, 2049, 2303, 2304, 5000, 100000)
-            for lead in (0, 4)
+            for lead in (0, 4, 8)
         ]
     )
     def test_draft_window_plan_matches_reference(
@@ -1011,22 +1012,65 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("n_req_0", 0, torch.float8_e4m3fn, None),
-            ("n_req_17", 17, torch.float8_e4m3fn, None),
-            ("fp8", 4, torch.float8_e4m3fn, "fp8_e4m3"),
-            ("bf16", 4, torch.bfloat16, "bfloat16"),
+            ("n_req_0", 0, 4, torch.float8_e4m3fn, None),
+            ("n_req_17", 17, 4, torch.float8_e4m3fn, None),
+            ("bs8_n_req_9", 9, 8, torch.float8_e4m3fn, None),
+            ("bad_bs_6", 1, 6, torch.float8_e4m3fn, None),
+            ("fp8_bs4", 4, 4, torch.float8_e4m3fn, "fp8_e4m3"),
+            ("bf16_bs4", 4, 4, torch.bfloat16, "bfloat16"),
+            ("fp8_bs8_b1", 1, 8, torch.float8_e4m3fn, "fp8_e4m3"),
+            ("fp8_bs8_b2", 2, 8, torch.float8_e4m3fn, "fp8_e4m3"),
+            ("fp8_bs8_b8", 8, 8, torch.float8_e4m3fn, "fp8_e4m3"),
         ]
     )
     def test_draft_config_bounds_and_kv_dtype(
-        self, _name: str, n_req: int, kv_dtype: torch.dtype, expected_kv: str | None
+        self,
+        _name: str,
+        n_req: int,
+        block_size: int,
+        kv_dtype: torch.dtype,
+        expected_kv: str | None,
     ):
         if expected_kv is None:
             with self.assertRaises(NotImplementedError):
-                draft_config(n_req=n_req, tp=8, kv_dtype=kv_dtype)
+                draft_config(
+                    n_req=n_req, tp=8, kv_dtype=kv_dtype, block_size=block_size
+                )
         else:
-            cfg = draft_config(n_req=n_req, tp=8, kv_dtype=kv_dtype)
+            cfg = draft_config(
+                n_req=n_req, tp=8, kv_dtype=kv_dtype, block_size=block_size
+            )
             self.assertEqual(cfg.n_req, n_req)
+            self.assertEqual(cfg.block_size, block_size)
             self.assertEqual(cfg.kv_dtype, expected_kv)
+
+    def test_max_draft_requests_and_check_draft_model_block_size_8(self):
+        """block_size=8 caps step kernels at 8 requests (R<=64), passes check_draft_model
+        with host_len_slack=8, and unsupported block sizes fail loudly."""
+        self.assertEqual(max_draft_requests(4), 16)
+        self.assertEqual(max_draft_requests(8), 8)
+        for bad_bs in (2, 6, 16):
+            with self.assertRaises(NotImplementedError):
+                max_draft_requests(bad_bs)
+
+        cfg = DFlashMKConfig.for_muse_spark(b=1, block_size=8)
+        draft = _check_draft_model_stub(cfg)
+        pages = torch.empty((3, cfg.page_size, 1, 4, cfg.head_dim), device="meta")
+        kv_pool_ok = SimpleNamespace(
+            store_dtype=torch.float8_e4m3fn,
+            kv_pack_heads=1,
+            page_size=cfg.page_size,
+            kv_buffer=[pages],
+        )
+        with patch(
+            "sglang_tpu.megakernels.dflash_megakernel.torch_ops.get_group_rank_size",
+            return_value=(3, 8),
+        ):
+            geom = check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=8)
+            self.assertEqual(geom.block_size, 8)
+            draft.block_size = 6
+            with self.assertRaisesRegex(NotImplementedError, "block_size"):
+                check_draft_model(draft, kv_pool=kv_pool_ok, host_len_slack=6)
 
     def test_check_draft_model_rejects_packed_kv_and_excess_slack(self):
         """check_draft_model enforces unpacked fp8 KV and host_len_slack <= 258."""
@@ -1155,12 +1199,23 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             expected = _rms_normalize(expected, norm_eps).to(table.dtype)
         self.assertEqual(reduced.tolist(), expected.float().tolist())
 
-    @parameterized.expand([("untiled_b1", 1), ("row_tiled_b8", 8)])
+    @parameterized.expand(
+        [
+            ("untiled_b1_bs4", 1, 4),
+            ("row_tiled_b8_bs4", 8, 4),
+            ("bs8_b1", 1, 8),
+            ("bs8_b2", 2, 8),
+        ]
+    )
     @unittest.skipUnless(_HAS_PALLAS_EXPORT, "requires JAX and TorchTPU")
-    def test_draft_op_exports_from_serving_operands(self, _name: str, n_req: int):
+    def test_draft_op_exports_from_serving_operands(
+        self, _name: str, n_req: int, block_size: int
+    ):
         """The draft megakernel program builds from per-rank operands shaped like the
         ones the draft step passes, and returns one row per draft slot."""
-        cfg = draft_config(n_req=n_req, tp=8, kv_dtype=torch.float8_e4m3fn)
+        cfg = draft_config(
+            n_req=n_req, tp=8, kv_dtype=torch.float8_e4m3fn, block_size=block_size
+        )
         rows = n_req * cfg.block_size
         fp8 = torch.float8_e4m3fn
         layer_shapes = {
@@ -1475,6 +1530,8 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             draft_variants = (
                 draft_config(n_req=8, tp=8, kv_dtype=torch.float8_e4m3fn),
                 draft_config(n_req=4, tp=8, kv_dtype=torch.bfloat16),
+                # Same total rows (R=16), different block_size (8 vs 4): must not collide.
+                draft_config(n_req=2, tp=8, kv_dtype=torch.float8_e4m3fn, block_size=8),
                 DFlashMKConfig.for_muse_spark(
                     b=4, conv_slice=True, tp=8, kv_dtype="fp8_e4m3"
                 ),
@@ -1664,6 +1721,40 @@ class TestExperimentalDflashStepKernels(CustomTestCase):
             parsed[0][0] = bad
             with self.assertRaisesRegex(AssertionError, "outside ref top-K"):
                 case._assert_parity(parsed, greedy=True)
+
+    def test_draft_from_candidates_block_size_8_gamma_7(self):
+        """draft_from_candidates infers gamma=7 from [pbs*7, K] megakernel outputs
+        and emits [pbs, 7] drafts plus [pbs*8] verify tokens."""
+        bs, gamma = 2, 7
+        model = _selector_model()
+        model.block_size = 8
+        torch.manual_seed(8)
+        draft_hidden = torch.randn(bs * gamma, _SELECTOR_HIDDEN)
+        candidate_ids, unary_logits = model.compute_candidates(draft_hidden)
+        bonus = torch.tensor([3, 11], dtype=torch.int64)
+        temps = torch.ones(bs, dtype=torch.float32)
+        top_ks = torch.ones(bs, dtype=torch.int32)
+        rng_step = torch.zeros(1, dtype=torch.int64)
+
+        out = draft_from_candidates(
+            model,
+            candidate_ids=candidate_ids.to(torch.int32),
+            unary_logits=unary_logits.float(),
+            draft_hidden=draft_hidden,
+            bonus_tokens=bonus,
+            temperatures=temps,
+            top_ks=top_ks,
+            rng_step=rng_step,
+        )
+        self.assertEqual(tuple(out.draft_tokens.shape), (bs, gamma))
+        self.assertEqual(tuple(out.candidate_ids.shape), (bs, gamma, _SELECTOR_TOP_K))
+        self.assertEqual(
+            tuple(out.candidate_logits.shape), (bs, gamma, _SELECTOR_TOP_K)
+        )
+        self.assertEqual(tuple(out.verify_tokens.shape), (bs * (gamma + 1),))
+        verify_2d = out.verify_tokens.view(bs, gamma + 1)
+        self.assertEqual(verify_2d[:, 0].tolist(), bonus.tolist())
+        self.assertEqual(verify_2d[:, 1:].tolist(), out.draft_tokens.tolist())
 
 
 if __name__ == "__main__":

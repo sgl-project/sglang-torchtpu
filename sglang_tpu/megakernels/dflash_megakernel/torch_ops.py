@@ -40,8 +40,22 @@ from sglang_tpu.megakernels.dflash_megakernel.weights import (
 from sglang_tpu.twoshot_all_reduce import TwoShotAllReduceLinear
 
 _OP_NS = "sglang_tpu_pallas"
-# Batch buckets the draft megakernel is built for; a row count is 4 x requests.
+# Batch buckets the draft megakernel is built for (total block rows <= 64).
+MAX_DRAFT_ROWS = 64
 MAX_DRAFT_REQUESTS = 16
+SUPPORTED_BLOCK_SIZES = (4, 8)
+
+
+def max_draft_requests(block_size: int) -> int:
+    """Maximum requests per step bucket for block_size (keeps total block rows <= 64)."""
+    if block_size not in SUPPORTED_BLOCK_SIZES:
+        raise NotImplementedError(
+            "the DFlash draft megakernel supports block_size in "
+            f"{SUPPORTED_BLOCK_SIZES}, got {block_size}"
+        )
+    return MAX_DRAFT_ROWS // block_size
+
+
 # Step inputs ahead of the weights in the draft op's operand list.
 _N_DRAFT_STEP_ARGS = 9
 # Operands ahead of the per-layer lists in the writer op's operand list.
@@ -63,6 +77,7 @@ class DraftGeometry(msgspec.Struct, frozen=True):
       pages_per_req: Window pages the megakernel reads per request.
       aux_start: First column of this rank's slice of the target aux hidden.
       aux_width: Width of that slice, the row-parallel fc's local input.
+      block_size: Tokens per DFlash block (4 or 8).
     """
 
     tp: int
@@ -76,17 +91,22 @@ class DraftGeometry(msgspec.Struct, frozen=True):
     pages_per_req: int
     aux_start: int
     aux_width: int
+    block_size: int = 4
 
 
-def draft_config(*, n_req: int, tp: int, kv_dtype: torch.dtype) -> DFlashMKConfig:
+def draft_config(
+    *, n_req: int, tp: int, kv_dtype: torch.dtype, block_size: int = 4
+) -> DFlashMKConfig:
     """The megakernel variant of a batch bucket; raises past the largest built one."""
-    if not 1 <= n_req <= MAX_DRAFT_REQUESTS:
+    max_reqs = max_draft_requests(block_size)
+    if not 1 <= n_req <= max_reqs:
         raise NotImplementedError(
-            f"the DFlash draft megakernel is built for 1..{MAX_DRAFT_REQUESTS} "
-            f"requests, got {n_req}"
+            f"the DFlash draft megakernel is built for 1..{max_reqs} "
+            f"requests at block_size={block_size}, got {n_req}"
         )
     return DFlashMKConfig.for_muse_spark(
         b=n_req,
+        block_size=block_size,
         tp=tp,
         kv_dtype="fp8_e4m3" if kv_dtype == torch.float8_e4m3fn else "bfloat16",
     )
@@ -184,7 +204,12 @@ class DFlashMegakernel(torch.nn.Module):
         geometry = check_draft_model(
             draft_model, kv_pool=kv_pool, host_len_slack=host_len_slack
         )
-        cfg = draft_config(n_req=1, tp=geometry.tp, kv_dtype=kv_pool.store_dtype)
+        cfg = draft_config(
+            n_req=1,
+            tp=geometry.tp,
+            kv_dtype=kv_pool.store_dtype,
+            block_size=geometry.block_size,
+        )
         smalls, final_norm = pack_draft_smalls(draft_model, cfg)
         _register_ops()
         return cls(smalls=smalls, final_norm=final_norm, geometry=geometry)
@@ -354,6 +379,7 @@ def draft_block(
         kv_bufs,
         n_req,
         megakernel.geometry.tp,
+        megakernel.geometry.block_size,
     )
 
 
@@ -441,7 +467,11 @@ def check_draft_model(
             f"the DFlash draft megakernel needs an fp8 draft KV pool, got {kv_pool.store_dtype}"
         )
     # One request's config carries every per-rank width.
-    cfg = draft_config(n_req=1, tp=tp, kv_dtype=kv_pool.store_dtype)
+    block_size = int(draft_model.block_size)
+    max_draft_requests(block_size)
+    cfg = draft_config(
+        n_req=1, tp=tp, kv_dtype=kv_pool.store_dtype, block_size=block_size
+    )
     if kv_pool.kv_pack_heads > 1:
         raise NotImplementedError(
             "the DFlash draft megakernel does not read a packed KV pool "
@@ -533,6 +563,7 @@ def check_draft_model(
         pages_per_req=cfg.max_pages_per_req,
         aux_start=tp_rank * fc.input_size_per_partition,
         aux_width=fc.input_size_per_partition,
+        block_size=cfg.block_size,
     )
 
 
@@ -718,11 +749,12 @@ def _draft_callable(cfg: DFlashMKConfig):
         n_kv=0,
         n_out=3,
         tag=(
-            f"dflash_draft_block_b{cfg.n_req}_r{cfg.rows}_tp{cfg.tp}"
+            f"dflash_draft_block_b{cfg.n_req}_bs{cfg.block_size}_r{cfg.rows}_tp{cfg.tp}"
             f"_{cfg.kv_dtype}_cs{int(cfg.conv_slice)}"
         ),
         key_meta={
             "n_req": cfg.n_req,
+            "block_size": cfg.block_size,
             "rows": cfg.rows,
             "tp": cfg.tp,
             "kv_dtype": cfg.kv_dtype,
@@ -833,10 +865,13 @@ def _register_ops() -> None:
         kv: list[torch.Tensor],
         n_req: int,
         tp: int,
+        block_size: int = 4,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
 
-        cfg = draft_config(n_req=n_req, tp=tp, kv_dtype=kv[0].dtype)
+        cfg = draft_config(
+            n_req=n_req, tp=tp, kv_dtype=kv[0].dtype, block_size=block_size
+        )
         callable_ = _draft_callable(cfg)
         with tpu_info_for_cpu_export():
             outs = callable_(
@@ -869,8 +904,11 @@ def _register_ops() -> None:
         kv,
         n_req,
         tp,
+        block_size=4,
     ):
-        cfg = draft_config(n_req=n_req, tp=tp, kv_dtype=kv[0].dtype)
+        cfg = draft_config(
+            n_req=n_req, tp=tp, kv_dtype=kv[0].dtype, block_size=block_size
+        )
         rows = cfg.draft_rows
         return (
             emb.new_empty((rows, cfg.top_k), dtype=torch.int32),
