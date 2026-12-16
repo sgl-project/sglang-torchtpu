@@ -380,7 +380,8 @@ class TestMuseW9DecRpaW131(unittest.TestCase):
 
         for lbl, tp, b_a, pps_a, sh_g, fp8, max_kb, max_d_kb in (
             ("TP8_SH_D2_BF256_B256", 8, 256, 544, 256, False, 5950.0, 800.0),
-            ("TP16_SH_BD4_SH256_B256", 16, 256, 544, 256, True, 5500.0, 620.0),
+            # dec-rpa-w139 adds +41.5KB from _fold128_max_df on TP=16 SH256 B=256 (5413.0 <= 5500.0KB).
+            ("TP16_SH_BD4_SH256_B256", 16, 256, 544, 256, True, 5500.0, 650.0),
             ("TP8_SH_D2_BF128_B128_GUARD", 8, 128, 544, 128, False, 5450.0, 0.0),
             ("TP8_SH_D2_BF128_B256_GUARD", 8, 256, 544, 128, False, 5450.0, 0.0),
             ("TP8_SH_D2_SH256_B256_GUARD", 8, 256, 544, 256, True, 5950.0, 0.0),

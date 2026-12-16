@@ -59,6 +59,7 @@ _ENABLE_W135_PG1_DFMAX_64K = True
 _ENABLE_W136_B64_PG1_LC = True
 _ENABLE_W137_D2_PG1 = True
 _ENABLE_W138_BD4_PG1 = True
+_ENABLE_W139_BD4_WIN = True
 _ENABLE_W140_BD4_B64_RG_QK_ST4 = True
 
 
@@ -10487,9 +10488,22 @@ def _run_rpad_vmem_core(
                 width_s_sm = sub_w_sm // 2
                 n_full_b = jnp.maximum((end_token - first_page * page_size) // max_ring_rows, 0)
 
+                _n_quads_bd4 = (q_heads // q_head_rows) // 128
+
                 def _bd4_sm_q(s_e, s_o, sc_t, cm):
+                    s_mx_q = jnp.maximum(s_e, s_o)
                     blk_m = _broadcast_minor_128(
-                        jnp.max(_fold128_op(jnp.maximum(s_e, s_o), jnp.maximum), axis=1, keepdims=True)
+                        jnp.max(
+                            _fold128_max_df(s_mx_q)
+                            if (
+                                bool(_ENABLE_W139_BD4_WIN)
+                                and (_n_quads_bd4 == 2)
+                                and (cfg.chunk_sz >= 8192)
+                            )
+                            else _fold128_op(s_mx_q, jnp.maximum),
+                            axis=1,
+                            keepdims=True,
+                        )
                     )
                     m_s = jnp.maximum(cm, blk_m)
                     al_s = jnp.exp2((cm - m_s) * sc_t)
@@ -10531,7 +10545,7 @@ def _run_rpad_vmem_core(
                     and (sub_w_sm == 4096)
                     and (max_ring_rows > sub_w_sm)
                 )
-                if max_num_tokens == 384:
+                if max_num_tokens == 384 and (_n_quads_bd4 == 1 or not bool(_ENABLE_W139_BD4_WIN)):
                     # Wave-116 (dec-rpa-w116): On TP=16 BD4 shfp8 shared128 B=384, fuse all four
                     # 32-seq Q tiles per K/V unpack (4x32 lazy-state pipeline + compact fori_loop
                     # partial guard, strict 0-ULP: -0.57ms SH480P / -0.28ms SH256P over w115,
@@ -11838,7 +11852,15 @@ def _run_rpad_vmem_core(
                                 )
                                 return _to_bd4_q(qu)
 
-                            if (max_num_tokens in (256, 384)) and ((_n_qt % 4) == 0):
+                            if (
+                                (max_num_tokens in (256, 384))
+                                or (
+                                    bool(_ENABLE_W139_BD4_WIN)
+                                    and (max_num_tokens == 128)
+                                    and _w119_sh_c16k_h1
+                                    and (_sw == 4 * page_size)
+                                )
+                            ) and ((_n_qt % 4) == 0):
                                 # Wave-116 (dec-rpa-w116): On TP=16 BD4 BF16 shared128/256 B in
                                 # (256, 384), fuse 4x32-seq Q tiles per K/V unpack via lazy-state
                                 # lax.fori_loop + compact pair-first partial guard (strict 0-ULP,
@@ -11930,7 +11952,10 @@ def _run_rpad_vmem_core(
                                                     if (
                                                         _ENABLE_W126_DF_FOLD_SWA_LEAN
                                                         and _pre_qsc
-                                                        and (max_num_tokens == 256)
+                                                        and (
+                                                            (max_num_tokens == 256)
+                                                            or (bool(_ENABLE_W139_BD4_WIN) and (max_num_tokens == 128))
+                                                        )
                                                     )
                                                     else None
                                                 )
@@ -12404,7 +12429,10 @@ def _run_rpad_vmem_core(
                             (_h1_fast_d2_multi and (max_num_tokens >= 256) and (_n_qt == 4))
                             or (
                                 _h1_fast_bd4_multi
-                                and (max_num_tokens in (256, 384))
+                                and (
+                                    (max_num_tokens in (256, 384))
+                                    or (bool(_ENABLE_W139_BD4_WIN) and (max_num_tokens == 128))
+                                )
                                 and ((_n_qt % 4) == 0)
                             )
                         )
