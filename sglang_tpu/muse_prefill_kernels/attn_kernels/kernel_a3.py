@@ -4282,25 +4282,29 @@ def pallas_ulysses_wo_local(
         t_orig = t_total
         c_origs: list[int] | None = None
         c_pads: list[int] | None = None
-        if bm is None and bn is None and len(parts) == 1 and 1024 < t_total <= 3072 and t_total % 128 != 0:
-            pad_len = (128 - (t_total % 128)) % 128
+        if bm is None and bn is None and len(parts) == 1 and t_total <= 3072 and t_total % 128 != 0:
+            pad_to = 256 if 288 <= t_total <= 1024 else (128 if t_total > 1024 else 0)
+            pad_len = (pad_to - (t_total % pad_to)) % pad_to if pad_to else 0
             if pad_len > 0:
                 parts = (jnp.pad(parts[0], ((0, pad_len), (0, 0))),)
                 t_total = t_orig + pad_len
-        elif (
-            bm is None
-            and bn is None
-            and len(parts) == 2
-            and any(p.shape[0] == 2496 for p in parts)
-            and sum(2560 if p.shape[0] == 2496 else p.shape[0] for p in parts) <= 3072
-        ):
-            c_origs = [p.shape[0] for p in parts]
-            c_pads = [2560 if p.shape[0] == 2496 else p.shape[0] for p in parts]
-            parts = tuple(
-                jnp.pad(p, ((0, 64), (0, 0))) if p.shape[0] == 2496 else p
-                for p in parts
-            )
-            t_total = sum(c_pads)
+        elif bm is None and bn is None and len(parts) == 2:
+            def _wo_part_pad(c: int) -> int:
+                if c == 2496:
+                    return 2560
+                if 288 <= c <= 1024 and c % 128 != 0:
+                    return ((c + 255) // 256) * 256
+                return c
+
+            cand_pads = [_wo_part_pad(p.shape[0]) for p in parts]
+            if any(cp != p.shape[0] for cp, p in zip(cand_pads, parts)) and sum(cand_pads) <= 3072:
+                c_origs = [p.shape[0] for p in parts]
+                c_pads = cand_pads
+                parts = tuple(
+                    jnp.pad(p, ((0, cp - p.shape[0]), (0, 0))) if cp != p.shape[0] else p
+                    for cp, p in zip(c_pads, parts)
+                )
+                t_total = sum(c_pads)
         bm_req = 512 if bm is None else bm
         bn_req = 1024 if bn is None else bn
         vmem_req = 48 if vmem_limit_mb is None else vmem_limit_mb
