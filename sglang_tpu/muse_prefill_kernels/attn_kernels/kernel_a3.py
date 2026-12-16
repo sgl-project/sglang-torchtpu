@@ -4479,6 +4479,13 @@ def pallas_ulysses_gate_fuse_wo(
     g_rows, n_full = gate_2d.shape
     k_dim, n_dim = wo_fp8.shape
     assert g_rows == c_k and n_full == tp_deg * q_local and k_dim == n_full and q_local % 128 == 0
+    c_orig = c_k
+    if 96 <= c_k <= 1024 and c_k % 8 == 0 and c_k % 128 != 0 and c_k != 192:
+        pad_len = (128 - (c_k % 128)) % 128
+        if pad_len > 0:
+            attn_3d = jnp.pad(attn_3d, ((0, 0), (0, pad_len), (0, 0)))
+            gate_2d = jnp.pad(gate_2d, ((0, pad_len), (0, 0)))
+            c_k = c_orig + pad_len
     eff_bm_g = next(t for t in (bm_g, 256, 128, 64, 32, 16, 8) if t <= c_k and c_k % t == 0)
     eff_bm_w = next(
         t for t in (bm_w, 1024, 768, 512, 256, 128, 64, 32, 16, 8) if t <= c_k and c_k % t == 0
@@ -4635,7 +4642,7 @@ def pallas_ulysses_gate_fuse_wo(
             ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _kernel,
         grid=(1,),
         in_specs=[
@@ -4663,3 +4670,4 @@ def pallas_ulysses_gate_fuse_wo(
         ),
         name=f"pallas_ulysses_gate_wo_c{c_k}_q{q_local}_bn{eff_bn}",
     )(attn_3d, gate_2d, wo_fp8, wo_scale_2d)
+    return out[:c_orig] if c_k != c_orig else out
