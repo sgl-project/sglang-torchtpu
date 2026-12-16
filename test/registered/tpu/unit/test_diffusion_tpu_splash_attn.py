@@ -950,6 +950,45 @@ class TestTpuSplashDispatch(CustomTestCase):
                     (even_bq, 2048, 2048),
                 )
 
+    def test_flash_call_resolves_mxu_penalty_from_generation(self):
+        import jax.numpy as jnp
+        from jax.experimental.pallas import tpu as pltpu
+
+        from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
+
+        # (chip, mxus_per_core, mxu_lockstep_penalty): only v7x is penalized.
+        for chip, mxus_per_core, mxu_lockstep_penalty in (
+            (pltpu.ChipVersion.TPU_7X, 2, 0.185),
+            (pltpu.ChipVersion.TPU_V6E, 1, 0.0),
+        ):
+            info = pltpu.get_tpu_info_for_chip(chip, 1)
+            with (
+                self.subTest(chip=chip.name),
+                patch.object(pltpu, "get_tpu_info", lambda info=info: info),
+                patch.object(
+                    tsa, "_autotune_block_sizes", wraps=tsa._autotune_block_sizes
+                ) as autotune,
+            ):
+                tsa._flash_call(
+                    4096,
+                    4096,
+                    128,
+                    128**-0.5,
+                    num_rows=1,
+                    heads=1,
+                    kv_heads=1,
+                    out_dtype=jnp.bfloat16,
+                )
+                autotune.assert_called_once_with(
+                    4096,
+                    4096,
+                    128,
+                    info.vmem_capacity_bytes,
+                    0,
+                    mxus_per_core=mxus_per_core,
+                    mxu_lockstep_penalty=mxu_lockstep_penalty,
+                )
+
     def test_live_length_kernel_selection(self):
         from sglang_tpu.multimodal_gen.tpu_splash_attn import _live_length_kernel
 
