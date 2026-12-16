@@ -388,9 +388,9 @@ def prefill_rows(chunked_prefill_size: int | None, prefill_mode: str) -> int:
             "SGLANG_TPU_ENABLE_K3_DECODE_MEGAKERNEL=1 needs --chunked-prefill-size > 0 (the kernel's "
             f"prefill rows; got {chunked_prefill_size})"
         )
-    if prefill_mode not in ("auto", "rows", "loop"):
+    if prefill_mode not in ("auto", "rows", "loop", "layer"):
         raise ValueError(
-            f"SGLANG_TPU_K3_MEGAKERNEL_PREFILL must be auto, rows or loop (got {prefill_mode!r})"
+            f"SGLANG_TPU_K3_MEGAKERNEL_PREFILL must be auto, rows, loop or layer (got {prefill_mode!r})"
         )
     block = _prefill_block()
     if prefill_mode == "rows" and chunked_prefill_size % block:
@@ -561,6 +561,10 @@ class K3MegakernelRuntime:
         if self.capacity:
             self._alloc_own_pools()
         self._layer_prefill = None
+        if self.prefill_mode == "layer":
+            from sglang_tpu.megakernels.k3_megakernel.prefill import K3LayerPrefill
+
+            self._layer_prefill = K3LayerPrefill(self)
         logger.info(
             "K3 megakernel: rank %d/%d, %s, %d layers (MLA %s), relax %s, kernel options %s, prefill "
             "rows %d (block %d); weights on device: prefetch %.1f GiB %.0fs, dense %.0fs, experts %.0fs.",

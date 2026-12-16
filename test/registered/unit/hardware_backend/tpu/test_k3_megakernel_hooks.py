@@ -87,7 +87,26 @@ class TestK3MegakernelHooks(CustomTestCase):
             with self.subTest(mode=mode, bs=bs), self.assertRaises(NotImplementedError):
                 _forward(model, mode, bs, tokens)
 
-        # Multi-request DSA EXTEND is added in the follow-up layer-prefill PR.
+        dsa_model = _model_with_kernel(dsa=True)
+        for bs in (1, 2, 4):
+            with self.subTest(dsa=True, bs=bs):
+                self.assertEqual(
+                    _forward(dsa_model, ForwardMode.EXTEND, bs=bs, tokens=17), "kernel"
+                )
+        with self.assertRaises(NotImplementedError):
+            _forward(dsa_model, ForwardMode.EXTEND, bs=5, tokens=17)
+        # Padded batch_size > max_extend_bs (e.g. DP attention cap) must also be rejected cleanly.
+        padded_batch = SimpleNamespace(
+            forward_mode=ForwardMode.EXTEND, batch_size=8, _tpu_real_b=2
+        )
+        with self.assertRaises(NotImplementedError):
+            hooks.k3_megakernel_forward(
+                MagicMock(return_value="sglang"),
+                dsa_model,
+                torch.zeros(17, dtype=torch.long),
+                None,
+                padded_batch,
+            )
 
     def test_startup_rejects_configs_the_kernel_cannot_run(self):
         ok = dict(
@@ -135,18 +154,20 @@ class TestK3MegakernelHooks(CustomTestCase):
         k31 = dict(attention_backend="pallas_tpu_mla_sparse", context_length=8192)
         check(dsa=True, **k31)
         check(dsa=True, kv_cache_dtype="fp8_e4m3", **k31)
-        check(
-            dsa=True,
-            max_running_requests=12,
-            prefill_max_requests=1,
-            tpu_compile_bs=[2, 4, 8, 12],
-            **k31,
-        )
+        for pmr in (1, 2, 4):
+            check(
+                dsa=True,
+                max_running_requests=12,
+                prefill_max_requests=pmr,
+                tpu_compile_bs=[2, 4, 8, 12],
+                **k31,
+            )
         for kw, needle in (
             ({"attention_backend": "pallas_tpu_mla"}, "pallas_tpu_mla_sparse"),
             ({"context_length": None}, "--context-length"),
             ({"max_running_requests": 12, "prefill_max_requests": None}, "--prefill-max-requests"),
-            ({"max_running_requests": 12, "prefill_max_requests": 2}, "--prefill-max-requests"),
+            ({"max_running_requests": 12, "prefill_max_requests": 0}, "--prefill-max-requests"),
+            ({"max_running_requests": 12, "prefill_max_requests": 5}, "--prefill-max-requests"),
         ):
             with (
                 self.subTest(dsa=True, **kw),
