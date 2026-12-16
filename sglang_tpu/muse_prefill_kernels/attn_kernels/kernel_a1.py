@@ -4308,11 +4308,11 @@ def pallas_sp_kv_local_bf16_rpal(
     if (
         _allow_pad
         and vmem_limit_mb == 60
-        and tp_deg <= 8
+        and tp_deg <= 16
         and k_dim <= 8192
         and tm >= 128
         and tm_eff < 128
-        and t_shard >= 288
+        and t_shard >= (224 if tp_deg == 16 else 288)
         and t_shard % 64 == 32
         and cos_shard.shape[0] == t_shard
         and sin_shard.shape[0] == t_shard
@@ -5607,7 +5607,7 @@ def pallas_quant_chunk0_s8_unsliced(
     _allow_pad: bool = True,
 ) -> jax.Array:
     """Quantizes `x_full_bf16[:c0_rows]` to `int8[c0_rows, k_dim + 128]` directly without slicing `x_full_bf16`."""
-    if _allow_pad and c0_rows >= 704 and c0_rows % 128 == 64:
+    if _allow_pad and c0_rows >= 704 and (c0_rows % 128 == 64 or c0_rows % 64 == 32):
         c_pad = ((c0_rows + 255) // 256) * 256
         x_in = (
             x_full_bf16
@@ -5739,11 +5739,11 @@ def pallas_sp_kv_local_bf16_fkvq(
     if (
         _allow_pad
         and vmem_limit_mb == 60
-        and tp_deg <= 8
+        and tp_deg <= 16
         and k_dim <= 8192
         and tm >= 128
         and tm_eff < 128
-        and t_shard >= 352
+        and t_shard >= (224 if tp_deg == 16 else 352)
         and t_shard % 64 == 32
         and cos_2d.shape[0] == tp_deg * t_shard
         and sin_2d.shape[0] == tp_deg * t_shard
