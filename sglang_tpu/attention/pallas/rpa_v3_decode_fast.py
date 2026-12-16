@@ -59,6 +59,7 @@ _ENABLE_W135_PG1_DFMAX_64K = True
 _ENABLE_W136_B64_PG1_LC = True
 _ENABLE_W137_D2_PG1 = True
 _ENABLE_W138_BD4_PG1 = True
+_ENABLE_W140_BD4_B64_RG_QK_ST4 = True
 
 
 @dataclass(frozen=True)
@@ -8379,6 +8380,12 @@ def _run_rpad_vmem_core(
                         )
                     )
                     or ((n_sub_1 == 4) and kv_pack_dense2)
+                    or (
+                        bool(_ENABLE_W140_BD4_B64_RG_QK_ST4)
+                        and init_from_hoist
+                        and kv_pack_bd4
+                        and (max_num_tokens == 64)
+                    )
                 )
             )
 
