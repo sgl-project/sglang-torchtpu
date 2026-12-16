@@ -1652,7 +1652,9 @@ def _ops(
         + (f"_df8q{d_fp8_unpool}" if d_fp8_unpool > 0 else "")
         + ("_dc16" if d_t64_c16 else "")
         + ("_spt" if short_pt else "")
-        + (f"_fq4_{fp4_qbs}" if fp4_qbs != 0 else "")
+        + (
+            f"_fq4_{str(fp4_qbs).replace('-', 'm')}" if fp4_qbs != 0 else ""
+        )
         + (f"_sn{strip_n}" if strip_n > 0 else "")
         + (f"_kf{kp_fp8}" if kp_fp8 > 0 else "")
         + (f"_knc{kp_nc}" if kp_nc > 0 else "")

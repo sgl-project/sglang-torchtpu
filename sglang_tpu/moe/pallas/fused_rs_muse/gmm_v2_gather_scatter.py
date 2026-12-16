@@ -363,6 +363,27 @@ def _flush_g2_amax_m128(
         prequant_lhs_scale_ref[slot, :, :] = m128_bf16.astype(jnp.float32)
 
 
+def _append_scaled_rhs_64_chunk(
+    out_slices: list[jax.Array],
+    sub_rhs_bf16: jax.Array,
+    blk_scale: jax.Array,
+    chunk_idx: int,
+    rhs_block_size: int,
+) -> None:
+    """Scale one 64-row BF16 RHS chunk by per-block scales and append slices."""
+    if rhs_block_size >= 64:
+        s_idx = (chunk_idx * 64) // rhs_block_size
+        out_slices.append(sub_rhs_bf16 * blk_scale[s_idx : s_idx + 1])
+        return
+    sub_per_64 = 64 // rhs_block_size
+    g_base = chunk_idx * sub_per_64
+    for g in range(sub_per_64):
+        out_slices.append(
+            sub_rhs_bf16[g * rhs_block_size : (g + 1) * rhs_block_size]
+            * blk_scale[g_base + g : g_base + g + 1]
+        )
+
+
 def inner_kernel(
     # In
     tiled_lhs_ref: jax.Array,
@@ -1495,12 +1516,13 @@ def inner_kernel(
                                         if packing > 1
                                         else raw_w
                                     ).astype(jnp.bfloat16)
-                                    g_base = c * 4
-                                    for g in range(4):
-                                        scaled_rhs_slices.append(
-                                            sub_rhs_bf16[g * 16 : (g + 1) * 16]
-                                            * blk_scale[g_base + g : g_base + g + 1]
-                                        )
+                                    _append_scaled_rhs_64_chunk(
+                                        scaled_rhs_slices,
+                                        sub_rhs_bf16,
+                                        blk_scale,
+                                        c,
+                                        rhs_qbs,
+                                    )
                                 block_rhs_for_matmul = jnp.concatenate(
                                     scaled_rhs_slices, axis=0
                                 )
@@ -1527,9 +1549,17 @@ def inner_kernel(
                         rhs_online_scale = r_sub
                     else:
                         if cfgs.rhs_cfgs.has_scale and not apply_rhs_scale_after_matmul:
-                            blk_scale = _hoisted_rhs_scale[
-                                start_k // rhs_qbs : end_k // rhs_qbs, start_n:end_n
-                            ]
+                            if _hoisted_rhs_scale.ndim == 2:
+                                blk_scale = _hoisted_rhs_scale[
+                                    start_k // rhs_qbs : end_k // rhs_qbs,
+                                    start_n:end_n,
+                                ]
+                            else:
+                                blk_scale = _hoisted_rhs_scale[
+                                    start_k // rhs_qbs : end_k // rhs_qbs,
+                                    :,
+                                    start_n:end_n,
+                                ].reshape((end_k - start_k) // rhs_qbs, col_size)
                             if vectorized_dequant:
                                 block_rhs_for_quant = tiled_rhs[
                                     start_k:end_k, start_n:end_n
@@ -1543,12 +1573,13 @@ def inner_kernel(
                                     sub_rhs_bf16 = tiled_rhs[
                                         k0 : k0 + 64, start_n:end_n
                                     ].astype(jnp.bfloat16)
-                                    g_base = c * 4
-                                    for g in range(4):
-                                        scaled_rhs_slices.append(
-                                            sub_rhs_bf16[g * 16 : (g + 1) * 16]
-                                            * blk_scale[g_base + g : g_base + g + 1]
-                                        )
+                                    _append_scaled_rhs_64_chunk(
+                                        scaled_rhs_slices,
+                                        sub_rhs_bf16,
+                                        blk_scale,
+                                        c,
+                                        rhs_qbs,
+                                    )
                                 block_rhs_for_quant = jnp.concatenate(
                                     scaled_rhs_slices, axis=0
                                 )
