@@ -2370,6 +2370,22 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
 
     tp_deg, t_shard, k_local = q_local_3d.shape
     _, _, n_dim = wo_fp8_xor_3d.shape
+    t_orig = t_shard
+    if (
+        opt_wo
+        and not stage_sends
+        and valid_tokens_1d is None
+        and d_order is None
+        and bn == 1024
+        and 384 <= t_shard <= 1920
+        and t_shard % 128 == 0
+        and t_shard % 512 != 0
+        and t_shard != 768
+    ):
+        pad_len = (512 - (t_shard % 512)) % 512
+        if pad_len > 0:
+            q_local_3d = jnp.pad(q_local_3d, ((0, 0), (0, pad_len), (0, 0)))
+            t_shard = t_orig + pad_len
     ss_env = getattr(_tpu_envs, "SGLANG_TPU_MUSE_KERNEL_A3_STAGE_SENDS", None)
     eff_stage_mode = (
         int(stage_sends_mode)
@@ -2827,7 +2843,7 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
         ss_tag = f"_ss{eff_stage_mode}" if eff_stage_mode > 0 else ""
         r2_tag = "_r2" if use_ring2 else ""
         if not has_skip:
-            return pl.pallas_call(
+            out = pl.pallas_call(
                 _opt_wo_kernel,
                 grid=(num_t_half, tp_deg, num_j),
                 in_specs=[
@@ -2843,6 +2859,7 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
                 compiler_params=cp,
                 name=f"pallas_a3_wo_v16_opt_bn{bn_eff}{ss_tag}{r2_tag}",
             )(src_4d, wo_fp8_xor_3d, wo_scale_2d)
+            return out[:t_orig] if t_shard != t_orig else out
 
         return pl.pallas_call(
             _opt_wo_kernel,
