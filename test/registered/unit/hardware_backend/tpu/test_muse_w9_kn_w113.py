@@ -161,11 +161,11 @@ def test_w113_kn_tp8_b128_w4a8_su2_and_nodb2_aot_and_guards():
     rm8_lc = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,c8192,swanoz,noquest"
     rm16_8k = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
 
-    # 1. TP=8 B=128 W4A8 1K/8K -> strip_unroll_2x=True, unroll_strips=False; 256K -> su2=False, us1=True; all defer_b2_weights=False
+    # 1. TP=8 B=128 W4A8 1K/8K -> strip_unroll_2x=True, unroll_strips=True; 256K -> su2=True, us1=False (w153); all defer_b2_weights=False
     for pps_s, pps_f, rs_c, rf_c, max_im, exp_su2, exp_us1 in (
-        (5, 5, rm8_1k, rm8_1k, 4600.0, True, False),
-        (20, 20, rm8_8k, rm8_8k, 5100.0, True, False),
-        (20, 544, rm8_8k, rm8_lc, 4600.0, False, True),
+        (5, 5, rm8_1k, rm8_1k, 4600.0, True, True),
+        (20, 20, rm8_8k, rm8_8k, 5100.0, True, True),
+        (20, 544, rm8_8k, rm8_lc, 4600.0, True, False),
     ):
         kw, im = _run_kn(8, 128, pps_s, pps_f, rm_s=rs_c, rm_f=rf_c, lhs_fp8=True, compile_aot=True)
         assert kw["cfg"].lhs_fp8 is True
@@ -174,10 +174,10 @@ def test_w113_kn_tp8_b128_w4a8_su2_and_nodb2_aot_and_guards():
         assert kw["cfg"].unroll_strips is exp_us1, (pps_f, kw["cfg"].unroll_strips)
         assert 0.0 < im < max_im, (pps_f, im)
 
-    # 2. TP=8 B=128 BF16 1K -> defer_b2_weights=False, unroll_strips=False
+    # 2. TP=8 B=128 BF16 1K -> defer_b2_weights=False, unroll_strips=True
     kw8_1k_bf, im8_1k_bf = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=False, compile_aot=True)
     assert kw8_1k_bf["defer_b2_weights"] is False
-    assert kw8_1k_bf["cfg"].unroll_strips is False
+    assert kw8_1k_bf["cfg"].unroll_strips is True
     assert 0.0 < im8_1k_bf < 4600.0, im8_1k_bf
 
     # 3. Negative guards

@@ -3315,7 +3315,9 @@ def _kn_chip_sharded_impl(
                     and (not alloc_eff_cs)
                     and (need_dyn_cs or (has_rope_swa == has_rope_ful))
                 )
-                hoist_split_b2 = _hoist_b2_raw
+                hoist_split_b2 = _hoist_b2_raw and (
+                    not (skip_post_ff and (static_is_full is False) and (not split_b2_rpad_swa))
+                )
                 if hoist_split_b2:
                     hoist_has_rope = has_rope_any if need_dyn_cs else has_rope_swa
                     hoist_cs_ref = cos_sin_ref if hoist_has_rope else None
@@ -3918,6 +3920,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         _run_chip_b1_vmem_core,
     )
     from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
+        _validate_sparse_decode_m_buckets,
         default_sparse_decode_config,
         run_muse_sparse_experts_and_rs_from_vmem,
     )
@@ -3988,19 +3991,32 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             # TP=16 W4A8 4K(pps=8), >=32K/shared and other batches stay nc1024_small_m=True.
             is_w4a8_nc = bool(getattr(base_cfg, "lhs_fp8", False))
             b128_nc_off = (
-                rows == 128
-                and scale_block_kn >= 256
+                scale_block_kn >= 256
                 and (
-                    ((not is_w4a8_nc) and (world_size in (8, 16)))
-                    or (
-                        is_w4a8_nc
+                    (
+                        rows == 128
                         and (
-                            world_size == 8
+                            ((not is_w4a8_nc) and (world_size in (8, 16)))
                             or (
-                                world_size == 16
-                                and (pps_chk_nc <= 5 or (8 < pps_chk_nc < 60 and is_non_shared_kn))
+                                is_w4a8_nc
+                                and (
+                                    world_size == 8
+                                    or (
+                                        world_size == 16
+                                        and (
+                                            pps_chk_nc <= 5
+                                            or (8 < pps_chk_nc < 60 and is_non_shared_kn)
+                                        )
+                                    )
+                                )
                             )
                         )
+                    )
+                    or (
+                        rows == 64
+                        and world_size == 8
+                        and is_non_shared_kn
+                        and ((5 < pps_chk_nc <= 8) or (pps_chk_nc >= 200))
                     )
                 )
             )
@@ -4089,13 +4105,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         if hasattr(base_cfg, "unroll_strips"):
             is_w4a8_us = bool(getattr(base_cfg, "lhs_fp8", False))
-            # Wave-140: enable unroll_strips=True on TP=16 B=128 1K BF16 (pps<=5: -115.7us 25/25),
-            # and disable unroll_strips=False on TP=16 B=128 BF16 32K (-421.8us, -223KB, 21/25)
-            # and SH128 shfp8 (-259..-457us, -223KB, 19-24/25).
+            # Wave-140/153: enable unroll_strips=True on TP=16 B=128 1K BF16/W4A8, disable on TP=8
+            # B=128 W4A8 >=20K (pps>=40) & SH256 (Wave-153: -236..-353us, -229..-238KB IMEM).
             kn_kw["unroll_strips"] = bool(
                 rows == 128
                 and (
-                    world_size == 8
+                    (
+                        world_size == 8
+                        and (
+                            (not is_w4a8_us)
+                            or (not ((is_non_shared_kn and pps_chk_nc >= 40) or (_sh_grp_cfg >= 256)))
+                        )
+                    )
                     or (
                         world_size == 16
                         and (
@@ -4108,10 +4129,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if hasattr(base_cfg, "strip_unroll_2x"):
             # Enable strip_unroll_2x=True on:
             # - B in {128,256,384} TP in {8,16} BF16 (K>=256) with tile_m==64 and <=2 m_buckets, OR
-            # - TP=8 B=128 (W4A8 & BF16, K>=256, tile_m==64, non-shared or shfp8 shared; Wave-140:
-            #   extends su2=True to 16K & >=128K/SH64/SH128 saving -253..-691us 19-25/25 0-ULP), OR
-            # - TP=16 B=128 W4A8 excluding 32K & SH128 shfp8 (Wave-140: su2=False saves -171..-340us
-            #   and -316KB IMEM 19-25/25 0-ULP).
+            # - TP=8 B=128 (W4A8 & BF16 <32K, K>=256, tile_m==64, non-shared or shfp8 shared;
+            #   Wave-153 disables su2 on TP=8 B=128 >=32K BF16 saving -304..-356us & -98..-99KB IMEM), OR
+            # - TP=16 B=128 W4A8 excluding 32K & SH128 shfp8.
             is_w4a8_su2 = bool(getattr(base_cfg, "lhs_fp8", False))
             kn_kw["strip_unroll_2x"] = (
                 scale_block_kn >= 256
@@ -4128,10 +4148,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         and (
                             (
                                 world_size == 8
-                                and (
-                                    is_non_shared_kn
-                                    or ("shfp8" in _ful_toks_cfg)
-                                )
+                                and (is_non_shared_kn or ("shfp8" in _ful_toks_cfg))
+                                and (not ((not is_w4a8_su2) and is_non_shared_kn and pps_chk_nc >= 60))
                             )
                             or (
                                 world_size == 16
@@ -4168,18 +4186,49 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         ):
             # Wave-114/115: B=128 W4A8 2-bucket (16, 64) saves IMEM & latency across TP=8/16.
             kn_kw["m_buckets"] = (16, 64)
+        elif (
+            world_size == 8
+            and rows == 32
+            and scale_block_kn >= 256
+        ):
+            # Wave-153: TP=8 B=32 tile_m=16, 1-bucket (16,) saves -222..-232KB IMEM & wins -197..-550us on shared.
+            # Must shrink tile_m -> 16 alongside m_buckets=(16,) so r_e > 16 splits cleanly into 2 tiles (no NaN tail).
+            kn_kw["tile_m"] = 16
+            kn_kw["m_buckets"] = (16,)
+        elif (
+            world_size == 8
+            and rows == 256
+            and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+            and scale_block_kn >= 256
+        ):
+            # Wave-153: TP=8 B=256 BF16 tile_m=64 + 2-bucket (16, 64) saves -207KB IMEM & wins -246..-300us (0-ULP).
+            kn_kw["tile_m"] = 64
+            kn_kw["m_buckets"] = (16, 64)
+            if int(getattr(base_cfg, "tile_m", 0)) > 64 and int(getattr(base_cfg, "replica_tile_m", 0)) == 0:
+                kn_kw["replica_tile_m"] = int(base_cfg.tile_m)
         if hasattr(base_cfg, "fast_plan"):
             is_w4a8_fp = bool(getattr(base_cfg, "lhs_fp8", False))
             use_fp1 = (
                 (
                     world_size == 8
                     and (
-                        (rows == 128 and ((not is_w4a8_fp) or pps_chk_nc <= 24 or (60 <= pps_chk_nc < 200)))
+                        (rows == 32 and is_non_shared_kn and (5 < pps_chk_nc <= 32))
+                        or (rows == 64 and is_non_shared_kn and pps_chk_nc >= 200)
+                        or (
+                            rows == 128
+                            and (
+                                (not is_w4a8_fp)
+                                or pps_chk_nc <= 24
+                                or (60 <= pps_chk_nc < 200)
+                                or (_sh_grp_cfg == 64)
+                            )
+                        )
                         or (
                             rows == 256
-                            and int(distribution_full.shape[0]) <= 3
+                            and is_non_shared_kn
                             and ((is_w4a8_fp and pps_chk_nc >= 60) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100)))
                         )
+                        or (rows == 384 and (not is_w4a8_fp) and pps_chk_nc <= 5)
                         or (rows == 512 and pps_chk_nc > 5)
                     )
                 )
@@ -4248,7 +4297,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 kn_kw["replica_tile_m"] = int(base_cfg.tile_m)
             kn_kw["strip_unroll_2x"] = True
             if hasattr(base_cfg, "fast_plan"):
-                kn_kw["fast_plan"] = 1
+                kn_kw["fast_plan"] = (
+                    2 if (world_size == 8 and rows == 512 and pps_chk_nc <= 8) else 1
+                )
         if scale_block_kn >= 256 and rows in (32, 64):
             # Wave-150 (0-ULP): ensure K=N B=32/64 uses 0-sbr fast_gs=True + adaptive N-strips
             # even when DECODE_FAST_GS/DECODE_STRIP_MODE are unset, and enable k256_dual_mode="dual"
@@ -4266,6 +4317,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             bridge_ag=(world_size == 16) or base_cfg.bridge_ag,
             **kn_kw,
         )
+        _validate_sparse_decode_m_buckets(eff_cfg, rows)
 
     # Layer-0 local slices to resolve shared B1/MoE/B2 buffer shapes via _prepare_chip_b1_moe_b2_setup.
     vecs0 = vecs_stack[0, 0, :].astype(jnp.float32)
@@ -4288,7 +4340,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and _sharded_pre
             and (
                 (world_size == 16 and _pps_ful_pre >= 8)
-                or (world_size == 8 and _pps_ful_pre <= 24 and int(distribution_full.shape[0]) <= 3)
+                or (world_size == 8 and _pps_ful_pre <= 5 and int(distribution_full.shape[0]) <= 3)
             )
         )
         else None

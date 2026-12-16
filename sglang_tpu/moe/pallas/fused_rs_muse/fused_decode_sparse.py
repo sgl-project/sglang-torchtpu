@@ -139,6 +139,20 @@ class SparseDecodeConfig:
     debug_stop_after: str = ""  # "", "route", "plan", "pack", "experts", "rs"
 
 
+def _validate_sparse_decode_m_buckets(
+    cfg: SparseDecodeConfig, batch_size: int
+) -> None:
+    """Ensure ``max(cfg.m_buckets) >= min(cfg.tile_m, batch_size)`` on sparse loop32=False paths."""
+    if cfg.row_mode != "dense" and not cfg.loop32_in_tile:
+        req_m = min(int(cfg.tile_m), int(batch_size))
+        if not cfg.m_buckets or int(max(cfg.m_buckets)) < req_m:
+            raise ValueError(
+                f"SparseDecodeConfig invalid for batch_size={batch_size}: "
+                f"max(m_buckets)={max(cfg.m_buckets) if cfg.m_buckets else None} < "
+                f"min(tile_m={cfg.tile_m}, batch_size={batch_size})"
+            )
+
+
 def _env_bool_fallback(name: str, default: bool) -> bool:
     import os
 
@@ -2579,6 +2593,7 @@ def plan_and_prime_muse_sparse_from_vmem(
     Cold-W3 slabs packed in place by ``quantize_cold_slots_inplace_torch``.
     """
     has_replicas = num_replicas > 0
+    _validate_sparse_decode_m_buckets(cfg, batch_size)
     is_k256 = scale_block >= 256
     is_dense = cfg.row_mode == "dense"
     w_mode = (
@@ -2987,6 +3002,7 @@ def run_muse_sparse_experts_and_rs_from_vmem(
         (``[B, 32, 128]``) when ``return_sharded=False``.
     """
     is_dense = plan_res.is_dense
+    _validate_sparse_decode_m_buckets(cfg, batch_size)
     is_k256 = plan_res.is_k256
     w_mode = plan_res.w_mode
     use_bd = plan_res.use_bd
@@ -6390,6 +6406,7 @@ def _sparse_decode_kernel(
     has_w3_mask_arg: bool = False,
 ):
     has_replicas = num_replicas > 0
+    _validate_sparse_decode_m_buckets(cfg, batch_size)
     is_k256 = scale_block >= 256
     is_dense = cfg.row_mode == "dense"
     w_mode = (
@@ -6624,6 +6641,7 @@ def build_muse_sparse_scratch_shapes(
     interpret: bool = False,
 ) -> list:
     """Build exact Pallas scratch shapes matching ``_sparse_decode_kernel``."""
+    _validate_sparse_decode_m_buckets(config, batch_size)
     vmem = pltpu.VMEM
     smem = pltpu.SMEM
     sem = pltpu.SemaphoreType.DMA
@@ -6918,6 +6936,8 @@ def fused_decode_sparse_from_logits(
     if ep not in (8, 16):
         raise ValueError(f"Sparse fused decode supports ep in (8, 16), got {ep}")
     batch_size = x.shape[0]
+    if config is not None:
+        _validate_sparse_decode_m_buckets(config, batch_size)
     valid_batches = (8, 16, 32, 64, 128, 256, 384, 512) if ep == 16 else (8, 16, 32, 64, 128, 256, 384)
     if batch_size not in valid_batches:
         raise ValueError(

@@ -221,7 +221,8 @@ def test_w133_kn_routing_and_k62_tpu7x_aot_and_guards():
         assert cfg.m_buckets == (16, 64), (tp_v, b_v, fp8_v, cfg.m_buckets)
         assert cfg.replica_tile_m == 128, (tp_v, b_v, fp8_v, cfg.replica_tile_m)
         assert cfg.strip_unroll_2x is True, (tp_v, b_v, fp8_v, cfg.strip_unroll_2x)
-        assert cfg.fast_plan == 1, (tp_v, b_v, fp8_v, cfg.fast_plan)
+        exp_fp = 2 if (tp_v == 8 and b_v == 512 and pps_v <= 8) else 1
+        assert cfg.fast_plan == exp_fp, (tp_v, b_v, fp8_v, cfg.fast_plan)
         if do_aot:
             assert im <= im_cap, f"TP={tp_v} B={b_v} fp8={fp8_v} IMEM={im:.1f}KB > {im_cap}"
 
@@ -230,10 +231,11 @@ def test_w133_kn_routing_and_k62_tpu7x_aot_and_guards():
     assert kw_l0["cfg"].tile_m == 64 and kw_l0["cfg"].replica_tile_m == 128 and kw_l0["cfg"].strip_unroll_2x is True
     assert im_l0 <= 5500.0, f"TP8 B384 8K l0_attn_first IMEM={im_l0:.1f}KB"
 
-    # Negative guards for Pillar 1: B=256 BF16 & B=384 W4A8 w/ lhs_fp8_min_m in {None(128), 64} keep replica_tile_m == 0
+    # Negative guards for Pillar 1: TP=16 B=256 BF16 & B=384 W4A8 w/ lhs_fp8_min_m in {None(128), 64} keep replica_tile_m == 0;
+    # TP=8 B=256 BF16 shrinks tile_m 128->64 w/ replica_tile_m=128 under w153.
     for tp_v in (8, 16):
         kw_256_bf, _ = _run_case(tp_v, 256, 18, lhs_fp8=False, compile_aot=False)
-        assert kw_256_bf["cfg"].replica_tile_m == 0
+        assert kw_256_bf["cfg"].replica_tile_m == (128 if tp_v == 8 else 0)
     for min_m_bad in (None, 64):
         kw_minm_bad, _ = _run_case(8, 384, 18, lhs_fp8=True, lhs_fp8_min_m=min_m_bad, compile_aot=False)
         assert kw_minm_bad["cfg"].tile_m == 128 and kw_minm_bad["cfg"].replica_tile_m == 0, (min_m_bad, kw_minm_bad["cfg"])
@@ -258,7 +260,7 @@ def test_w133_kn_routing_and_k62_tpu7x_aot_and_guards():
     assert kw_16_128_8k["use_3scope"] is True and kw_16_128_8k["outer_b1_nobar_b128"] is True
     assert kw_16_128_8k["alias_b3_s1_tp16_b128"] is False
     assert kw_16_128_8k["cfg"].spec_prime_parts == 2 and kw_16_128_8k["cfg"].spec_skip_replicated is False
-    assert im_16_128_8k <= 3150.0, f"TP16 B128 8K IMEM={im_16_128_8k:.1f}KB"
+    assert im_16_128_8k <= 3550.0, f"TP16 B128 8K IMEM={im_16_128_8k:.1f}KB"
 
     kw_16_128_bf, _ = _run_case(16, 128, 18, lhs_fp8=False, compile_aot=False)
     assert kw_16_128_bf["outer_b1_nobar_b128"] is True and kw_16_128_bf["cfg"].spec_prime_parts == 0

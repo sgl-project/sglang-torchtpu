@@ -35,13 +35,13 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn, updated by w142)
-    #    (w132 promoted TP=8 B=128 non-shared <=24pps to 3-scope; w142 widens B=64 1K->512 / >=8K->1024 & B=128 >24pps->512)
+    # 1. Exact silicon-gated 2-scope routing matrix (_select_kn_fused_lm_head_tn, updated by w142/w153)
+    #    (w153 promotes TP=8 B=128 non-shared 5<pps<=8 -> 1024 & >8 -> 512; <=5 stays 3-scope)
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) is None  # 3-scope (w132)!
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) is None  # 3-scope (w132)!
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) is None  # 3-scope (w132)!
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=8, is_shared_ful=False) is None  # 3-scope!
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=18, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=9, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=24, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=8, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=4, is_shared_ful=False) is None  # 3-scope!
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=25, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=128, is_shared_ful=False) == 512
@@ -446,7 +446,6 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
         dict(tp=8, B_w=128, pps_f=18, fnorm=False, with_lmh=True),
         dict(tp=8, B_w=256, pps_f=18, fnorm=True, with_lmh=True),
         dict(tp=8, B_w=128, pps_f=4, fnorm=True, with_lmh=True),
-        dict(tp=8, B_w=128, pps_f=18, fnorm=True, with_lmh=True),  # 3-scope (w132)
         dict(tp=16, B_w=128, pps_f=18, fnorm=True, with_lmh=True),
     ):
         raised = False
