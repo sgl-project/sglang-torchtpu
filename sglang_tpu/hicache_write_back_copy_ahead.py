@@ -28,11 +28,11 @@ How: ``WriteBackCopyAhead`` keeps the next ``copy_ahead_tokens`` of KV in
      UnifiedRadixCache.writing_check and REPLACE
      UnifiedRadixCache.backup_node_for_write_back (a synchronous write_back
      wait skips window copies it does not depend on). Only TPU DMA write_back
-     caches take the new arms.
-Upstream PR or issue: not filed. The tree core walks its own eviction orders
+     caches take the new arms. The tree core walks its own eviction orders
      and hands the window over in batches through a ``CopyAheadTreeView``
      registered for its type; the Python tree core's view is registered here,
      and a tree core without one keeps the synchronous policy.
+Upstream PR or issue: not filed.
 Remove when: core backs up the eviction frontier asynchronously itself.
 
 Every Full host copy of a node inside the window is pinned, whoever made it, or
@@ -381,10 +381,9 @@ class WriteBackCopyAhead:
         cache: UnifiedRadixCache,
         copy_ahead_tokens: int,
         swa_copy_ahead_tokens: Optional[int] = None,
-        view: Optional[CopyAheadTreeView] = None,
     ) -> None:
         self._cache = cache
-        self.view = copy_ahead_view_of(cache) if view is None else view
+        self.view = copy_ahead_view_of(cache)
         assert self.view is not None, type(cache.tree_core).__name__
         self.copy_ahead_tokens = copy_ahead_tokens
         self.swa_copy_ahead_tokens = swa_copy_ahead_tokens
@@ -591,8 +590,7 @@ def attach_copy_ahead(
             "evictions back up their victims synchronously."
         )
         return
-    view = copy_ahead_view_of(cache)
-    if view is None:
+    if copy_ahead_view_of(cache) is None:
         logger.warning(
             "HiCache write_back copy-ahead has no view of %s; evictions back up "
             "their victims synchronously.",
@@ -623,7 +621,6 @@ def attach_copy_ahead(
         cache=cache,
         copy_ahead_tokens=copy_ahead_tokens,
         swa_copy_ahead_tokens=swa_copy_ahead_tokens,
-        view=view,
     )
     logger.info(
         "HiCache write_back copy-ahead: %d tokens copied to host ahead of eviction.",

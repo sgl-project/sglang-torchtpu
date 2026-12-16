@@ -550,6 +550,29 @@ class TestWriteBackCopyAhead(CustomTestCase):
         self.assertEqual(_node(cache, b).component_data[FULL].lock_ref, 0)
         self.assertIn(_node(cache, b), cache.tree_core.evictable_device_leaves)
 
+    def test_a_victim_is_pinned_before_the_copy_behind_it_takes_host_slots(self):
+        """A batch [a PIN, b COPY] pins a before b's copy allocates host slots:
+        with the host full, the allocation would otherwise reclaim a's host copy
+        as a duplicate, and a's eviction would back it up synchronously."""
+        cache, allocator = _build_cache()
+        controller = _attach_write_back(cache, host_capacity=8, copy_ahead_tokens=16)
+        a = _insert(cache, allocator, [1] * 8)
+        b = _insert(cache, allocator, [2] * 8)
+        copy_ahead = cache._write_back_copy_ahead
+        cache.check_hicache_events()
+        controller.land_all()
+        cache.check_hicache_events()
+        self.assertTrue(cache.tree_core.is_backuped(a))
+        self.assertFalse(cache.tree_core.is_backuped(b))
+        # a's copy is on host but no longer pinned: the next walk pins it again.
+        cache.dec_host_lock_ref(a, copy_ahead._host_locks.pop(a))
+
+        copy_ahead.refill()
+
+        self.assertTrue(cache.tree_core.is_backuped(a))
+        self.assertIn(a, copy_ahead._host_locks)
+        self.assertFalse(cache.tree_core.is_backuped(b))
+
     def test_synchronous_backup_waits_for_its_own_ack_not_the_window(self):
         """A victim past the window is backed up synchronously; that wait must
         not also block on window copies still in flight."""
