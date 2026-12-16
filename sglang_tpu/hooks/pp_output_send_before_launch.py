@@ -17,8 +17,8 @@ How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
      including a P/D prefill loop built on it. Depth 1, the disaggregated PP
      loops that do not run it, outputs of the newest forward, and outputs of a
      forward a launch throttle has not waited for (set_unwaited_forwards) keep
-     the send after the launch. pp_output_copy's launch-time host copies supply the send
-     either way.
+     the send after the launch. pp_output_copy's launch-time host copies
+     supply the send either way.
 Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
 Remove when: the deferred send moves into sglang_tpu with the wave.
 """
@@ -95,7 +95,7 @@ def send_older_outputs_before_launch(
     *,
     before_forward: bool = False,
 ):
-    # At depth >= 1 event_loop_pp exchanges only before the forward.
+    # An exchange after the forward runs after the launch: nothing moves ahead.
     early = before_forward and _sends_before_launch(scheduler, next_first_rank_mb_id)
     received = original(
         scheduler, next_first_rank_mb_id, next_mb_id, before_forward=before_forward

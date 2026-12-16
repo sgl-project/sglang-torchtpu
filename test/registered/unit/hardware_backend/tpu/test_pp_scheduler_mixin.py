@@ -458,7 +458,7 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
 
     # pp_size 2, depth 2: four slots. Iteration mb_id 0 sends slot 2's outputs
     # (launched two iterations ago); slot 3 is the newest launch.
-    SEND_SLOT, NEWEST_SLOT = 2, 3
+    SEND_SLOT = 2
 
     def setUp(self):
         super().setUp()
@@ -471,7 +471,7 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
     def _target(self):
         return SimpleNamespace(forward_mode=SimpleNamespace(is_prebuilt=lambda: False))
 
-    def _scheduler(self, *, newest_launch_is_sent_slot=False):
+    def _scheduler(self, *, newest_launch_is_sent_slot=False, depth=2):
         scheduler = _single_queue_scheduler(is_last_rank=True)
         scheduler.device = "tpu"
         scheduler._pp_output_send_deferred = lambda: True
@@ -490,13 +490,18 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
             )
         )
         scheduler.pp_outputs = None
-        scheduler.mbs = [None] * 4
-        scheduler.mb_metadata = [None] * 4
+        # pp_size 2: pp_size + depth slots. At depth 3 slot 3 launched between
+        # the sent slot and the newest, slot 4.
+        scheduler.mbs = [None] * (2 + depth)
+        scheduler.mb_metadata = [None] * (2 + depth)
         scheduler.last_rank_comm_queue = deque()
         self.sent_event, self.newest_event = MagicMock(), MagicMock()
+        self.middle_event = MagicMock()
         launched = [(self.SEND_SLOT, self.sent_event)]
+        if depth == 3:
+            launched.append((3, self.middle_event))
         if not newest_launch_is_sent_slot:
-            launched.append((self.NEWEST_SLOT, self.newest_event))
+            launched.append((1 + depth, self.newest_event))
         for slot, event in launched:
             scheduler.mbs[slot] = self._target()
             scheduler.mb_metadata[slot] = SimpleNamespace(forward_done=event)
@@ -588,24 +593,21 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
         [
             # The throttle waits depth launches back at depth 2: the sent slot's
             # forward is still unwaited, so a send before the launch would block.
-            ("depth_2_width_2", True, False, 0),
-            # A wider throttle waited for the sent slot's forward but not for a
-            # later one: only the sent forward decides.
-            ("width_3", False, True, 1),
+            ("depth_2_width_2", 2, ["sent"], 0),
+            # At depth 3 a throttle waited for the sent slot's forward but not for
+            # the one launched after it: only the sent forward decides.
+            ("depth_3_later_unwaited", 3, ["middle"], 1),
         ]
     )
     def test_sends_before_the_launch_only_outputs_of_a_waited_forward(
-        self, _, sent_unwaited, later_unwaited, sent_before_launch
+        self, _, depth, unwaited, sent_before_launch
     ):
-        scheduler = self._scheduler()
+        scheduler = self._scheduler(depth=depth)
         pp_output_send_before_launch.set_unwaited_forwards(
             scheduler,
-            [
-                *([self.sent_event] if sent_unwaited else []),
-                *([MagicMock()] if later_unwaited else []),
-            ],
+            [{"sent": self.sent_event, "middle": self.middle_event}[n] for n in unwaited],
         )
-        self.assertEqual(self._iteration(scheduler, 2), sent_before_launch)
+        self.assertEqual(self._iteration(scheduler, depth), sent_before_launch)
         self._assert_sent_once(scheduler)
 
     def test_other_loops_send_after_the_launch(self):
