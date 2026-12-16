@@ -3682,6 +3682,7 @@ class _LayerWeights(torch.nn.Module):
         a1_variant: str = "v1",
         next_norm_weight: Optional[torch.Tensor] = None,
         tp16_owner_a1: bool = False,
+        a1_v10_sharded_gate: bool = False,
     ) -> None:
         super().__init__()
         from sglang_tpu.fp8_moe import _own_storage
@@ -3747,17 +3748,20 @@ class _LayerWeights(torch.nn.Module):
             )
             wqkvg_scale = _own_storage(gather(wqkv_sc_loc[None]))
             wg_loc, wg_sc_loc = _fp8_k_major(attn.gate_proj.weight)
-            w_gate = _own_storage(
-                gather(wg_loc.t().contiguous().view(torch.uint8))
-                .view(torch.float8_e4m3fn)
-                .t()
-                .contiguous()
-            )
+            w_gate_t_u8 = _own_storage(wg_loc.t().contiguous().view(torch.uint8))
             w_gate_scale = _own_storage(gather(wg_sc_loc))
             a1_act_scale = float(kernel_a1.STATIC_A1_ACT_SCALE)
+            if a1_v10_sharded_gate:
+                gate_bufs = {"w_gate_t_u8": w_gate_t_u8}
+            else:
+                gate_bufs = {
+                    "w_gate": _own_storage(
+                        gather(w_gate_t_u8).view(torch.float8_e4m3fn).t().contiguous()
+                    )
+                }
             hybrid_buffers = {
                 "wqkvg_scale_3d": _own_storage(wqkvg_scale[:, None, :] * a1_act_scale),
-                "w_gate": w_gate,
+                **gate_bufs,
                 "w_gate_scale": w_gate_scale,
                 "w_gate_scale_2d": _own_storage(w_gate_scale[None] * a1_act_scale),
             }
@@ -4078,6 +4082,10 @@ class MusePrefillKernels(torch.nn.Module):
         self.ulysses_rev_bf16 = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_REV_BF16.get()
         self._a3_fp8_mult = float(kernel_a3.STATIC_A3_ACT_MULT)
         self.ulysses_async_a2a = tpu_envs.SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A.get()
+        self.a1_v10_sharded_gate = (
+            self.a1_variant == "v10_sp"
+            and tpu_envs.SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_GATE.get()
+        )
         self.topk_prune_spec = (
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or ""
         ).strip()
@@ -4282,6 +4290,7 @@ class MusePrefillKernels(torch.nn.Module):
                 if i + 1 < end
                 else self.no_next_norm,
                 tp16_owner_a1=self.tp16_owner_a1,
+                a1_v10_sharded_gate=self.a1_v10_sharded_gate,
             )
             for i in range(start, end)
         )
@@ -5899,13 +5908,21 @@ class MusePrefillKernels(torch.nn.Module):
             w_gate_sc = weights.w_gate_scale[None] * float(
                 kernel_a1.STATIC_A1_ACT_SCALE
             )
+        w_gate = getattr(weights, "w_gate", None)
+        if w_gate is None:
+            w_gate = (
+                self.ops.gather(weights.w_gate_t_u8)
+                .view(torch.float8_e4m3fn)
+                .t()
+                .contiguous()
+            )
         return (
             eff_chunks,
             eff_rope_chunks,
             eff_metas,
             in_slices,
             wqkvg_sc3d,
-            weights.w_gate,
+            w_gate,
             w_gate_sc,
         )
 
