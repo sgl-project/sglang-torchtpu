@@ -900,7 +900,10 @@ class TestEarlySendDuringLoadBack(CustomTestCase):
             pkgutil.resolve_name(spec[0]),
             SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
         )
-        self.assertNotIn("maybe_send_cached_prefix_chunk", vars(Scheduler))
+        self.assertIs(
+            Scheduler.maybe_send_cached_prefix_chunk,
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+        )
 
 
 if __name__ == "__main__":
