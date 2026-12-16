@@ -116,3 +116,96 @@ class Inkling2MMConfig(InklingMMConfig):
         if isinstance(stub, dict) and stub.get("quant_method") in ("modelopt", "fp8"):
             del kwargs["quantization_config"]
         PretrainedConfig.__init__(self, **kwargs)
+
+
+class Inkling2MTPConfig(PretrainedConfig):
+    model_type = "inkling2_mtp"
+
+    @classmethod
+    def from_target(cls, config: Inkling2MMConfig) -> "Inkling2MTPConfig":
+        if config.mtp_config is None:
+            raise ValueError("Inkling2 speculative decoding requires mtp_config")
+        text = config.text_config
+        draft = dict(config.mtp_config)
+        required = {
+            "max_position_embeddings",
+            "hidden_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "q_bias",
+            "o_bias",
+            "intermediate_size",
+            "rms_norm_eps",
+            "rope_theta",
+            "local_layer_ids",
+            "sliding_window_size",
+            "block_size",
+            "markov_rank",
+            "markov_head_type",
+            "target_layer_ids",
+        }
+        missing = required - draft.keys()
+        if missing:
+            raise ValueError(f"Inkling2 mtp_config is missing {sorted(missing)}")
+        if any(
+            draft[key] != "bfloat16" for key in ("dtype", "torch_dtype") if key in draft
+        ):
+            raise ValueError("Inkling2 MTP requires bfloat16 precision")
+        draft.setdefault("torch_dtype", "bfloat16")
+        if draft["hidden_size"] != text.hidden_size:
+            raise ValueError("Inkling2 MTP and target hidden sizes must match")
+        if draft["markov_head_type"] != "rnn_hidden":
+            raise ValueError("Inkling2 MTP requires markov_head_type='rnn_hidden'")
+        if draft["markov_rank"] <= 0 or draft["block_size"] < 2:
+            raise ValueError("Inkling2 MTP needs positive rank and block_size >= 2")
+        num_layers = draft["num_hidden_layers"]
+        local = draft["local_layer_ids"]
+        if (
+            num_layers <= 0
+            or len(set(local)) != len(local)
+            or any(i < 0 or i >= num_layers for i in local)
+        ):
+            raise ValueError("MTP local_layer_ids must be unique valid layer indices")
+        features = draft["target_layer_ids"]
+        if (
+            len(features) < 2
+            or features != sorted(set(features))
+            or features[-1] != text.num_hidden_layers
+            or any(i < 0 or i >= text.num_hidden_layers for i in features[:-1])
+        ):
+            raise ValueError(
+                "MTP target_layer_ids must contain sorted unique target layer indices "
+                "followed by the final-norm sentinel num_hidden_layers"
+            )
+        if draft["num_attention_heads"] % draft["num_key_value_heads"]:
+            raise ValueError("MTP query heads must be divisible by KV heads")
+        draft.update(
+            architectures=["Inkling2ForConditionalGenerationMTP"],
+            vocab_size=text.vocab_size,
+            unpadded_vocab_size=text.vocab_size,
+            padded_vocab_size=text.padded_vocab_size,
+            target_num_hidden_layers=text.num_hidden_layers,
+            final_logit_softcapping=text.final_logit_softcapping,
+            hidden_act="silu",
+            tie_word_embeddings=False,
+            is_causal=False,
+            sample_from_anchor=False,
+            is_hybrid_swa=bool(local),
+            hybrid_layer_pattern=[int(i in local) for i in range(num_layers)],
+            layer_types=[
+                "sliding_attention" if i in local else "full_attention"
+                for i in range(num_layers)
+            ],
+            sliding_window=draft["sliding_window_size"],
+            dspark_block_size=draft["block_size"] - 1,
+            dspark_target_layer_ids=list(features),
+            mask_token_id=0,
+            dflash_config=dict(
+                block_size=draft["block_size"],
+                num_target_layers=text.num_hidden_layers,
+                target_layer_ids=list(features[:-1]),
+            ),
+        )
+        return cls(**draft)

@@ -114,7 +114,8 @@ def process_fp8_moe_after_load(original_fn, self, layer):
 def hook_specs() -> list[tuple]:
     return [
         (
-            "sglang.srt.layers.quantization.fp8.Fp8LinearMethod.process_weights_after_loading",
+            # TPU builds this replacement; its block and online FP8 paths skip the base method.
+            "sglang_tpu.quantization.dense_fp8.TpuDenseFp8LinearMethod.process_weights_after_loading",
             record_fp8_linear_before_process,
             HookType.BEFORE,
         ),
