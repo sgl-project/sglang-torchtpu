@@ -12,7 +12,8 @@ How: AROUND SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk
      load-backs fill (hicache_load_page_ids) and PP is off; a non-last send reads
      only full-attention pages. Under PP an earlier microbatch's forward may still
      write matched pages that neither that list nor the overlap clip covers.
-Upstream PR or issue: none.
+Upstream PR or issue: none; the policy rests on the TPU-only clips in
+     sglang_tpu/prefill_early_send.py.
 Remove when: core keeps the early send for pages outside a pending load-back.
 """
 
@@ -20,16 +21,13 @@ from __future__ import annotations
 
 
 def keep_early_send_during_load_back(
-    original, scheduler, req, *args, allow_send=True, **kwargs
+    original, scheduler, req, hicache_load_page_ids=None, allow_send=True
 ):
-    hicache_load_page_ids = kwargs.get(
-        "hicache_load_page_ids", args[0] if args else None
-    )
     if not allow_send and hicache_load_page_ids is not None:
         from sglang.srt.runtime_context import get_parallel
 
         allow_send = get_parallel().pp_size == 1
-    return original(scheduler, req, *args, allow_send=allow_send, **kwargs)
+    return original(scheduler, req, hicache_load_page_ids, allow_send)
 
 
 def hook_specs():

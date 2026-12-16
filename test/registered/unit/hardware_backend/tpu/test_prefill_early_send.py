@@ -864,17 +864,35 @@ class TestEarlySendDuringLoadBack(CustomTestCase):
         )
         scheduler.send_kv_chunk.assert_not_called()
 
+    def test_positional_arguments_reach_the_original(self):
+        """A caller that forwards the original's arguments positionally, as a
+        subclass calling super() may, gets the same decision as a keyword call."""
+        original = Mock()
+        pages = torch.tensor([1], dtype=torch.int64)
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=1),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, False)
+        original.assert_called_once_with("sched", "req", pages, True)
+
     def test_hook_is_registered_on_the_early_send_method(self):
-        """The hook only takes effect while its target names the method run_batch
-        calls; a rename in core must fail here, not silently drop the hook."""
-        ((target, hook, _),) = early_send_load_back_hook_specs()
-        self.assertIs(hook, keep_early_send_during_load_back)
-        mixin = SchedulerDisaggregationPrefillMixin
-        self.assertEqual(
-            target,
-            f"{mixin.__module__}.{mixin.__qualname__}.maybe_send_cached_prefix_chunk",
+        """The hook only takes effect while the plugin registers it on the method
+        run_batch calls; a rename, a dropped registration or an override in
+        Scheduler must fail here, not silently drop the hook."""
+        import pkgutil
+
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+
+        (spec,) = early_send_load_back_hook_specs()
+        self.assertIn(spec, HOOKS)
+        self.assertIs(spec[2], HookType.AROUND)
+        self.assertIs(
+            pkgutil.resolve_name(spec[0]),
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
         )
-        self.assertIn("maybe_send_cached_prefix_chunk", vars(mixin))
+        self.assertNotIn("maybe_send_cached_prefix_chunk", vars(Scheduler))
 
 
 if __name__ == "__main__":
