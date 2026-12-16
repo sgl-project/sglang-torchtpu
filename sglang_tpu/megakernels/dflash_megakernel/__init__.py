@@ -9,6 +9,11 @@ from sglang_tpu.megakernels.dflash_megakernel.config import (
     DFlashMKConfig,
     dflash_vmem_budget_bytes,
 )
+from sglang_tpu.megakernels.dflash_megakernel.ops import (
+    DFlashDraftMegakernel,
+    dflash_draft_block,
+    dflash_draft_block_ref,
+)
 from sglang_tpu.megakernels.dflash_megakernel.weights import (
     DFlashPackedWeights,
     dflash_layer_tiles,
@@ -21,8 +26,11 @@ __all__ = [
     "DFLASH_KV_WRITER_COLLECTIVE_ID",
     "DFLASH_SMALL",
     "DFLASH_SMALL_ROWS",
+    "DFlashDraftMegakernel",
     "DFlashMKConfig",
     "DFlashPackedWeights",
+    "dflash_draft_block",
+    "dflash_draft_block_ref",
     "dflash_layer_tiles",
     "dflash_vmem_budget_bytes",
     "pack_dflash_smalls",
