@@ -1,18 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Unified 5-bucket global-sorted multi-row Sparse MLA for DCP decode.
+"""Batched Ragged Sparse Attention for DCP (width <= 4096).
+In DCP, each query token has a different number of KV tokens (ragged).
 
-Replaces the 3-way split (`use_ragged` / `use_trimmed` / `fallback_2048`) with
-a single unified path that is bit-exact and handles arbitrary decode batch sizes
-and skewed per-rank owned-row distributions up to 4096 (e.g. 2048, or 2176
-with kpool=4):
-1. Global bucket sort ONCE across all T tokens into 5 static width buckets:
-   (256, 384, 512, 1024, max(2048, width)) + empty bucket 5.
-2. One SparseCore `dsa_gather` per 64-token chunk with `num_row_subchunks=None`
-   packing all live 128-row blocks contiguously in bucket order.
-3. One Pallas kernel (`MLA-bucketed-5b`) that skips empty buckets and runs each
-   non-empty bucket in fixed-size multi-row batches sharing a single 32-block
-   (4,096-row) ping-pong VMEM buffer with statically unrolled single-pass
-   QK/Softmax + PV interleaving and in-place `input_output_aliases` on `(q, lse)`.
+1. Global sort tokens by KV length bucket so in a batch contain multiple
+same query tokens with same KV length bucket.
+2. Run SparseCore `dsa_gather` per chunk (a chunk may contain queries from
+   different buckets).
+3. Run batched single-pass sparse attention per non-empty bucket inside each
+   chunk, sharing one 32-block (4,096-row) VMEM buffer.
 """
 
 import functools
@@ -498,7 +493,7 @@ def sparse_attention_ragged(
     gather_rope: bool = True,
     chunk_rows: int = CHUNK_ROWS,
 ) -> tuple[jax.Array, jax.Array]:
-    """Unified 5-bucket global-sorted multi-row Sparse MLA (width <= 4096)."""
+    """Batched ragged sparse attention over 5 KV width buckets (width <= 4096)."""
     num_rows, num_heads, head_dim = q.shape
     width = topk_indices.shape[1]
     if width % _BASE_BLOCK:

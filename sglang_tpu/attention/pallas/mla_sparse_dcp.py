@@ -333,9 +333,7 @@ def sparse_mla_attention_dcp(
             topk_indices, rank, dcp_size=dcp_size, interleave_size=page_size
         )
 
-    # Unified 5-bucket global-sorted multi-row Sparse MLA (256/384/512/1024/width):
-    # replaces the previous ragged / trimmed / fallback split across all decode
-    # batch sizes and skewed owned-row distributions up to width <= 4096.
+    # width <= 4096 is to make sure VMEM is enough for the ragged kernel
     if width % 128 == 0 and width <= 4096:
         out, lse = sparse_attention_ragged(
             jnp.concatenate([ql_nope, q_pe], axis=-1),
