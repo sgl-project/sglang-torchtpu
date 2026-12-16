@@ -352,6 +352,10 @@ class TpuEnvs:
     # TpuPagedTokenToKVPoolAllocator.alloc_decode: when no request crosses a
     # page boundary, out_cache_loc = last_loc + 1 without the full host formula.
     SGLANG_TPU_ALLOC_DECODE_FAST_PATH = EnvBool(False)
+    # TpuPagedTokenToKVPoolAllocator: two-ended contiguous page allocation
+    # (>=4-page allocs prefer contiguous runs from the low end; smaller allocs
+    # and decode pop from the high end). False restores legacy front-pop.
+    SGLANG_TPU_CONTIGUOUS_ALLOC = EnvBool(True)
     # Two-level one-shot Pallas all-reduce for single-token TP decode tensors
     # (twolevel_allreduce.py): host-local exchange, then cross-host. Applies
     # when TP spans the whole world; everything else keeps XLA's all-reduce.
