@@ -502,11 +502,34 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertIn("fp8_qk", swa_opts)
             self.assertIn("sw2048_fuse", swa_opts)
             self.assertEqual(kw["m_block_sizes"][:2], (512, 2048))
-            # Verify `nofull_fp8_qk` keeps <=32K Full-Attn on bf16 QK while enabling unrolled `mk128` (#2518 §1).
+            # Verify `nofull_fp8_qk` routes <=32K Full-Attn to exact BF16 bq_256_256
+            # gqa8+staged_qo instead of stripping fp8_qk off mk128 (#27274/#27277).
             pi_std_full = SimpleNamespace(shape=(64 * 36,))
             kw_full_bf16 = _call_invoke(q_tp8, k_tp8, None, c_d2, kl, pi_std_full, sw=None, prepared=True, d2=True, a3_out=2)
-            self.assertIn("mk128", kw_full_bf16["_prefill_opts"])
-            self.assertNotIn("fp8_qk", kw_full_bf16["_prefill_opts"])
+            full_opts = kw_full_bf16["_prefill_opts"]
+            self.assertNotIn("mk128", full_opts)
+            self.assertNotIn("fp8_qk", full_opts)
+            self.assertNotIn("prefix_fast", full_opts)
+            self.assertNotIn("bf16_pop", full_opts)
+            self.assertNotIn("sub8_l", full_opts)
+            self.assertNotIn("la2", full_opts)
+            self.assertNotIn("unroll_up", full_opts)
+            self.assertIn("gqa8", full_opts)
+            self.assertIn("staged_qo", full_opts)
+            self.assertEqual(kw_full_bf16["m_block_sizes"][:2], (256, 4096))
+            # Verify `nofull_fp8_qk` also keeps >32K LC Full-Attn off BF16 mk128.
+            q_tp8_4k_nofull = SimpleNamespace(ndim=5, shape=(1, 4096, 8, 2, 128), dtype="bfloat16")
+            kw_lc_bf16 = _call_invoke(q_tp8_4k_nofull, k_tp8, None, c_d2, kl, pi_lc, sw=None, prepared=True, d2=True, a3_out=2)
+            lc_bf16_opts = kw_lc_bf16["_prefill_opts"]
+            self.assertNotIn("mk128", lc_bf16_opts)
+            self.assertNotIn("fp8_qk", lc_bf16_opts)
+            self.assertNotIn("bf16_pop", lc_bf16_opts)
+            self.assertNotIn("sub8_l", lc_bf16_opts)
+            self.assertNotIn("la2", lc_bf16_opts)
+            self.assertNotIn("unroll_up", lc_bf16_opts)
+            self.assertIn("gqa8", lc_bf16_opts)
+            self.assertIn("staged_qo", lc_bf16_opts)
+            self.assertIn("prefix_fast", lc_bf16_opts)
 
         # 2. Verify `SGLANG_TPU_RPA_V3_PREFILL_W9=1` activates `mk128` even under `run_e2e.py` `force_runtime_env`!
         with patch.dict(

@@ -587,6 +587,11 @@ def _invoke_v3_kernel(
         all_prefill_toks = w7_prefill_toks | scoped_lc_toks
         use_w8_preset = ("w8" in all_prefill_toks) and not use_w9_preset
         use_w7_preset = ("w7" in all_prefill_toks) or use_w8_preset or use_w9_preset
+        use_w9_full_bf16 = (
+            use_w9_preset
+            and sliding_window is None
+            and "nofull_fp8_qk" in raw_all_toks
+        )
         is_tp16_sq_target = bool(allow_tp16_sq and is_tp16_sq_shape)
         raw_ptk_for_lc = (
             int(topk_slices_override)
@@ -674,7 +679,7 @@ def _invoke_v3_kernel(
                                 and (
                                     per_seq_kv_capacity > 32768
                                     or "full_bq512" in all_prefill_toks
-                                    or use_w7_preset
+                                    or (use_w7_preset and not use_w9_full_bf16)
                                 )
                             )
                             or (
@@ -792,10 +797,11 @@ def _invoke_v3_kernel(
                 or "nofull_fp8_qk" not in raw_all_toks
             ):
                 prefill_opts.add("fp8_qk")
-            if "nobf16_pop" not in raw_all_toks:
-                prefill_opts.add("bf16_pop")
-            if "nosub8_l" not in raw_all_toks:
-                prefill_opts.add("sub8_l")
+            if not use_w9_full_bf16:
+                if "nobf16_pop" not in raw_all_toks:
+                    prefill_opts.add("bf16_pop")
+                if "nosub8_l" not in raw_all_toks:
+                    prefill_opts.add("sub8_l")
             if sliding_window is not None:
                 if sliding_window == 2048 and "nosw2048_fuse" not in raw_all_toks:
                     prefill_opts.add("sw2048_fuse")
@@ -813,6 +819,20 @@ def _invoke_v3_kernel(
                     )
                 ):
                     prefill_opts.add("mk128")
+            elif use_w9_full_bf16:
+                # Route W9+nofull_fp8_qk Full-Attn to the exact BF16 bq_256_256
+                # staged_qo+gqa8 path rather than stripping fp8_qk off mk128.
+                if not is_lc_full:
+                    if (
+                        "nostaged_qo" not in raw_all_toks
+                        and "full_nostaged_qo" not in raw_all_toks
+                    ):
+                        prefill_opts.add("staged_qo")
+                    if (
+                        "nogqa8" not in raw_all_toks
+                        and "full_nogqa8" not in raw_all_toks
+                    ):
+                        prefill_opts.add("gqa8")
             else:
                 if "nomk128" not in raw_all_toks:
                     prefill_opts.add("mk128")
@@ -885,6 +905,8 @@ def _invoke_v3_kernel(
             prefill_opts.difference_update(("vreg_acc", "vreg_acc1", "mrb1"))
         if "nogqa8" in all_prefill_toks:
             prefill_opts.discard("gqa8")
+        if use_w9_full_bf16:
+            prefill_opts.discard("fp8_qk")
         if (
             not (allow_tp16_sq and is_tp16_sq_shape)
             and envs.SGLANG_TPU_RPA_V3_TP16_NATIVE_PREFILL.get()
