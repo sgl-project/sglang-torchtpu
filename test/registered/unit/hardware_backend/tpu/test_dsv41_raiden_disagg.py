@@ -599,7 +599,7 @@ class TestDSV41RaidenDisaggregation(CustomTestCase):
 
         # Unsupported P/D transfer backends are rejected up front.
         with self.assertRaisesRegex(
-            ValueError, "disaggregation-transfer-backend raiden"
+            ValueError, "disaggregation-transfer-backend tpu-sync"
         ):
             _make_dsv41_pool(
                 self,

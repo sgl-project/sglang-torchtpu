@@ -26,7 +26,7 @@ backend when ``SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION=1`` (opt-in; off keeps
 
 from __future__ import annotations
 
-from sglang.srt.layers.attention.vision import VisionTpuAttention
+from sglang_tpu.attention.vision import VisionTpuAttention
 
 
 class VisionTpuSplashAttention(VisionTpuAttention):

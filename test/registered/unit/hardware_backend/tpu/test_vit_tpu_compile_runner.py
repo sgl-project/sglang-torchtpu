@@ -7,12 +7,9 @@ import torch
 from torch import nn
 
 from sglang.srt.environ import envs
-from sglang.srt.layers.attention.vision import (
-    VisionTpuAttention,
-    _build_tpu_segment_ids,
-)
 from sglang.srt.observability.compile_timing import CompileTimingRecorder
 from sglang.test.ci.ci_register import register_tpu_ci
+from sglang_tpu.attention.vision import VisionTpuAttention, _build_tpu_segment_ids
 from sglang_tpu.compilation import direct_compile
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.graph_runner import vit_tpu_compile_runner as vit_runner
@@ -55,6 +52,15 @@ def _unset(field):
     """
     with field.override(""):
         field.clear()
+        yield
+
+
+@contextlib.contextmanager
+def _mock_vision_flash_op(flash_op):
+    # The constructor imports this optional Pallas provider lazily. Stub the
+    # kernel boundary without importing JAX on CPU-only test hosts.
+    provider = SimpleNamespace(_get_vision_flash_op=lambda _scale: flash_op)
+    with patch.dict("sys.modules", {"sglang_tpu.attention_pallas": provider}):
         yield
 
 
@@ -720,13 +726,7 @@ class TestViTTpuCompileRunner(unittest.TestCase):
 
     def test_shared_tpu_attention_supports_batched_flattened_callers(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
-        with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
-            patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
-                return_value=flash_op,
-            ),
-        ):
+        with _mock_vision_flash_op(flash_op):
             attention = VisionTpuAttention(
                 head_dim=4,
                 num_heads=1,
@@ -744,13 +744,7 @@ class TestViTTpuCompileRunner(unittest.TestCase):
         self.assertTrue(torch.all(segment_ids[:, 3:] == 1))
 
     def test_shared_tpu_attention_delegates_explicit_masks_to_sdpa(self):
-        with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
-            patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
-                return_value=MagicMock(),
-            ),
-        ):
+        with _mock_vision_flash_op(MagicMock()):
             attention = VisionTpuAttention(
                 head_dim=4,
                 num_heads=2,
@@ -783,13 +777,7 @@ class TestViTTpuCompileRunner(unittest.TestCase):
 
     def test_shared_tpu_attention_uses_pallas_for_fp32_softmax(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
-        with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
-            patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
-                return_value=flash_op,
-            ),
-        ):
+        with _mock_vision_flash_op(flash_op):
             attention = VisionTpuAttention(
                 head_dim=4,
                 num_heads=1,
@@ -808,13 +796,7 @@ class TestViTTpuCompileRunner(unittest.TestCase):
 
     def test_shared_tpu_attention_expands_kv_heads(self):
         flash_op = MagicMock(side_effect=lambda q, k, v, ids: torch.zeros_like(q))
-        with (
-            patch("sglang.srt.layers.attention.vision._is_tpu", True),
-            patch(
-                "sglang.srt.layers.attention.vision._get_vision_flash_op",
-                return_value=flash_op,
-            ),
-        ):
+        with _mock_vision_flash_op(flash_op):
             attention = VisionTpuAttention(
                 head_dim=4,
                 num_heads=2,
