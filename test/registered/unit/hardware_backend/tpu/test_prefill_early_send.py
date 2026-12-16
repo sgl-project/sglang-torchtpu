@@ -875,6 +875,14 @@ class TestEarlySendDuringLoadBack(CustomTestCase):
         ):
             keep_early_send_during_load_back(original, "sched", "req", pages, False)
         original.assert_called_once_with("sched", "req", pages, True)
+        # A batch without a load-back keeps its send under PP too.
+        original.reset_mock()
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=2),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, True)
+        original.assert_called_once_with("sched", "req", pages, True)
 
     def test_hook_is_registered_on_the_early_send_method(self):
         """The hook only takes effect while the plugin registers it on the method
