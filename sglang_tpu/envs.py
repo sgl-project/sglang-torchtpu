@@ -1629,6 +1629,10 @@ class TpuEnvs:
     # Wave-14 Ulysses attention (A1_VARIANT="v10_sp", TP>=8, q_size<=512, c_k>=128): fuse A1
     # QKV+Norm+RoPE, local Gate, and 16-slot Pallas async P2P A2A with 1x x_fp8 read (0-ULP exact).
     SGLANG_TPU_MUSE_KERNEL_ULYSSES_ASYNC_A2A = EnvBool(True)
+    # Opt-in HBM-saving mode for Ulysses attention (A1_VARIANT="v10_sp"): keep each layer's
+    # w_gate sharded ([H/tp, H] uint8 view of FP8) instead of replicating [H, H] across TP ranks,
+    # gathering per layer for 0-ULP identity (+3.39 GiB/dev on TP=8, +3.64 GiB/dev on TP=16).
+    SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_GATE = EnvBool(False)
     # Wave-8 prefill SP Entry: Pallas async remote-copy A2A + fused Pallas embed RMSNorm.
     SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A = EnvBool(False)
     # Wave-8 prefill Kernel A3 (v16 opt_wo): unlock bn=2048 at T=16384 (num_t_half=2, 60 MiB VMEM).
