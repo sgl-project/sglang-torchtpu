@@ -362,6 +362,39 @@ def alloc_paged_token_slots_extend(
         **host_alloc_kwargs,
     )
 
+    if (
+        out_cache_loc is None
+        and tree_cache is not None
+        and getattr(
+            tree_cache.token_to_kv_pool_allocator,
+            "requires_lane_aligned_evict_retry",
+            False,
+        )
+    ):
+        # Lane-aligned DCP allocators may fail when one lane is empty even while
+        # total evictable_size() > 0; evict additional radix leaves until all lanes replenish.
+        evict_tokens = max(extend_num_tokens, 4096)
+        while out_cache_loc is None and tree_cache.evictable_size() > 0:
+            before = tree_cache.evictable_size()
+            cur_avail = tree_cache.token_to_kv_pool_allocator.available_size()
+            evict_from_tree_cache(tree_cache, cur_avail + evict_tokens)
+            out_cache_loc = _storage(tree_cache).take_extend(
+                rows=req_pool_indices,
+                prefix_lens=prefix_lens,
+                prefix_lens_cpu=prefix_lens_cpu,
+                seq_lens=seq_lens,
+                seq_lens_cpu=seq_lens_cpu,
+                last_loc=last_loc,
+                num_tokens=extend_num_tokens,
+                make_room=_room_in(tree_cache),
+                tree_cache=tree_cache,
+                batch=batch,
+                **host_alloc_kwargs,
+            )
+            if tree_cache.evictable_size() >= before:
+                break
+            evict_tokens *= 2
+
     if out_cache_loc is None:
         error_msg = (
             f"Prefill out of memory. Try to lower your batch size.\n"

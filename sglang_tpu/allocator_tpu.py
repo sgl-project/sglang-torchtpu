@@ -30,6 +30,8 @@ The fix only affects the TPU subclass; the parent
 
 from __future__ import annotations
 
+import os
+
 import torch
 
 from sglang.srt.mem_cache.allocator import PagedTokenToKVPoolAllocator
@@ -150,6 +152,14 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         # second release would let a later allocation hand it to two owners.
         self.page_is_free = torch.ones(self.num_pages + 1, dtype=torch.bool)
         self.page_is_free[0] = False
+        from sglang_tpu.envs import envs as tpu_envs
+
+        lane_mod = int(tpu_envs.SGLANG_TPU_K3_MK_DCP_LANE_ALIGNED.get() or 0)
+        self._dcp_lane_mod_val = lane_mod if lane_mod > 1 else 0
+
+    @property
+    def requires_lane_aligned_evict_retry(self) -> bool:
+        return self._dcp_lane_mod_val > 1
 
     def available_size(self):
         return super().available_size() + self.held_pages.num_pages * self.page_size
@@ -182,6 +192,70 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
+    def _dcp_lane_mod(self) -> int:
+        return self._dcp_lane_mod_val
+
+    def _take_lane_aligned_pages(self, target_lanes: list[int]) -> torch.Tensor | None:
+        """Allocate pages such that out[i] % lane_mod == target_lanes[i].
+
+        Guarantees that the k-th logical page of any sequence lands on DCP lane
+        k % lane_mod on both Prefill and Decode independently, enabling 1-to-1
+        rank-symmetric Raiden DMA without cross-rank resharding.
+        """
+        lane_mod = self._dcp_lane_mod()
+        n = len(target_lanes)
+        if n == 0:
+            return torch.empty((0,), dtype=torch.int32, device="cpu")
+        need: dict[int, int] = {}
+        for l in target_lanes:
+            need[l] = need.get(l, 0) + 1
+
+        def _try_pick():
+            fp = self.free_pages
+            if len(fp) < n:
+                return None
+            lanes = fp % lane_mod
+            picked_idx_per_lane: dict[int, torch.Tensor] = {}
+            for l, c in need.items():
+                idx = torch.nonzero(lanes == l, as_tuple=False).reshape(-1)
+                if idx.numel() < c:
+                    return None
+                picked_idx_per_lane[l] = idx[:c]
+            all_idx = torch.cat(list(picked_idx_per_lane.values()))
+            keep = torch.ones(len(fp), dtype=torch.bool)
+            keep[all_idx] = False
+            # Assemble output in exact target_lanes order
+            lane_vals = {l: fp[idx].tolist() for l, idx in picked_idx_per_lane.items()}
+            cursors = {l: 0 for l in need}
+            out_list = []
+            for l in target_lanes:
+                cur = cursors[l]
+                out_list.append(lane_vals[l][cur])
+                cursors[l] = cur + 1
+            self.free_pages = fp[keep]
+            return torch.tensor(out_list, dtype=torch.int32, device="cpu")
+
+        res = _try_pick()
+        if res is not None:
+            return res
+        # Merge staged pages and drain held pages if any lane is short.
+        self.merge_and_sort_free()
+        res = _try_pick()
+        if res is not None:
+            return res
+        if self.held_pages.num_pages > 0:
+            if (
+                self.kv_free_fence is not None
+                and not self.kv_free_fence.in_forward_write_target
+            ):
+                self.kv_free_fence.wait_for_in_flight()
+                self.merge_and_sort_free()
+            else:
+                borrowed = self.held_pages.borrow(self.held_pages.num_pages)
+                self.free_pages = torch.cat((borrowed, self.free_pages))
+            return _try_pick()
+        return None
+
     def alloc(self, need_size: int, *, return_host: bool = False):
         # DMA consumers can keep the indices on the host; forward allocations
         # retain the device-return contract. Both paths share ownership/fences.
@@ -189,11 +263,18 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             "The allocation size should be page-aligned"
         )
         num_pages = need_size // self.page_size
-        if not self._ensure_free_pages(num_pages):
-            return None
-
-        out_pages = self.free_pages[:num_pages]
-        self.free_pages = self.free_pages[num_pages:]
+        lane_mod = self._dcp_lane_mod()
+        if lane_mod > 1:
+            out_pages = self._take_lane_aligned_pages(
+                [i % lane_mod for i in range(num_pages)]
+            )
+            if out_pages is None:
+                return None
+        else:
+            if not self._ensure_free_pages(num_pages):
+                return None
+            out_pages = self.free_pages[:num_pages]
+            self.free_pages = self.free_pages[num_pages:]
         self._mark_handed_out(out_pages)
 
         # Expand to per-token indices on CPU, uploading only for device consumers.
@@ -233,18 +314,25 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         else:
             num_new_pages_item = num_new_pages
 
-        if not self._ensure_free_pages(num_new_pages_item):
-            return None
-
-        # Compute the per-token page indices entirely on host, then do a
-        # single H2D copy. Batch-wide tensor operations avoid the per-request
-        # Python loop in ``alloc_extend_naive``. ``prefix_lens_cpu`` and
-        # ``seq_lens_cpu`` are already mirrors of the device tensors, so only
-        # ``last_loc`` needs a D2H copy when it is not already on the host.
-        if num_new_pages_item > 0:
-            free_pages_cpu = self.free_pages[:num_new_pages_item]
+        lane_mod = self._dcp_lane_mod()
+        if lane_mod > 1:
+            ps = self.page_size
+            target_lanes: list[int] = []
+            for p_l, s_l in zip(prefix_lens_cpu.tolist(), seq_lens_cpu.tolist()):
+                start_p = (int(p_l) + ps - 1) // ps
+                end_p = (int(s_l) + ps - 1) // ps
+                for k in range(start_p, end_p):
+                    target_lanes.append(k % lane_mod)
+            free_pages_cpu = self._take_lane_aligned_pages(target_lanes)
+            if free_pages_cpu is None:
+                return None
         else:
-            free_pages_cpu = torch.empty((0,), dtype=torch.int32, device="cpu")
+            if not self._ensure_free_pages(num_new_pages_item):
+                return None
+            if num_new_pages_item > 0:
+                free_pages_cpu = self.free_pages[:num_new_pages_item]
+            else:
+                free_pages_cpu = torch.empty((0,), dtype=torch.int32, device="cpu")
 
         if out_indices_cpu is None:
             out_indices_cpu = torch.empty(
@@ -269,7 +357,8 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
-        self.free_pages = self.free_pages[num_new_pages_item:]
+        if lane_mod <= 1:
+            self.free_pages = self.free_pages[num_new_pages_item:]
         self._mark_handed_out(free_pages_cpu)
         return out_indices.int()
 
@@ -296,8 +385,21 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         need_new_pages = (seq_lens_cpu % self.page_size == 1).to(torch.int32)
         num_new_pages = int(need_new_pages.sum())
 
-        if not self._ensure_free_pages(num_new_pages):
-            return None
+        lane_mod = self._dcp_lane_mod()
+        if lane_mod > 1 and num_new_pages > 0:
+            ps = self.page_size
+            target_lanes = [
+                ((int(s_l) - 1) // ps) % lane_mod
+                for s_l, flag in zip(seq_lens_cpu.tolist(), need_new_pages.tolist())
+                if flag
+            ]
+            new_page_ids = self._take_lane_aligned_pages(target_lanes)
+            if new_page_ids is None:
+                return None
+        else:
+            if not self._ensure_free_pages(num_new_pages):
+                return None
+            new_page_ids = None
 
         bs = int(seq_lens.shape[0])
         # ``per_req_new_page[i]`` = page-ID assigned to req i if it
@@ -312,11 +414,12 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             None if fast else torch.zeros(bs, dtype=torch.int32, device="cpu")
         )
         if num_new_pages > 0:
-            new_page_ids = self.free_pages[:num_new_pages]
+            if new_page_ids is None:
+                new_page_ids = self.free_pages[:num_new_pages]
+                self.free_pages = self.free_pages[num_new_pages:]
             start_new_pages = torch.cumsum(need_new_pages, 0) - need_new_pages
             mask = need_new_pages.to(torch.bool)
             per_req_new_page[mask] = new_page_ids[start_new_pages[mask].long()]
-            self.free_pages = self.free_pages[num_new_pages:]
             self._mark_handed_out(new_page_ids)
 
         #   need_new_pages[i] == 1  →  out_indices[i] = new_page * page_size

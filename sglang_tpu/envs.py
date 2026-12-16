@@ -423,6 +423,10 @@ class TpuEnvs:
     # hold their expert set in host memory at once (lower it when host RAM peaks during load).
     SGLANG_TPU_K3_MEGAKERNEL_EXPERT_LOAD_PROCS = EnvInt(8)
     SGLANG_TPU_K3_MEGAKERNEL_EXPERT_LOAD_SLOTS = EnvInt(4)
+    # Kimi-K3 megakernel DCP lane-aligned KV page allocation: when > 1 (e.g. 8
+    # for dcp_lanes=8), each sequence's k-th logical page is allocated with
+    # physical_page_id % lane_mod == k % lane_mod. 0 disables alignment.
+    SGLANG_TPU_K3_MK_DCP_LANE_ALIGNED = EnvInt(0)
     # "layer": copy each MoE layer's experts into a preallocated device array (host peak ~2 layers
     # per rank); "whole": build the rank's whole expert set in host memory, upload once.
     SGLANG_TPU_K3_MEGAKERNEL_EXPERT_UPLOAD = EnvStr("layer")
