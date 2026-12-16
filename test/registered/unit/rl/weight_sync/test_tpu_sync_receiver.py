@@ -20,6 +20,8 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     _WeightUpdateSession,
 )
+from sglang.srt.models.gpt_oss import GptOssForCausalLM
+from sglang.srt.models.inkling import InklingForConditionalGeneration
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -216,23 +218,69 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
             spec_bias.sharding_spec, ["tp", ""] if ep_size > 1 else ["", ""]
         )
 
-    def test_uses_fused_expert_loader(self) -> None:
-        def weight_loader_fused(*args, **kwargs):
-            pass
+    def test_gpt_oss_accepts_grouped_expert_keys(self) -> None:
+        model = MagicMock(spec=GptOssForCausalLM)
+        self.assertTrue(tpu_sync_receiver._accepts_grouped_expert_keys(model))
 
-        fused_model = torch.nn.Module()
-        fused_model.experts = torch.nn.Module()
-        p = torch.nn.Parameter(torch.empty(2, 4, 4), requires_grad=False)
-        p.weight_loader = weight_loader_fused
-        fused_model.experts.w13_weight = p
-        self.assertTrue(tpu_sync_receiver._uses_fused_expert_loader(fused_model))
-
-        plain_model = torch.nn.Module()
-        plain_model.experts = torch.nn.Module()
-        plain_model.experts.w13_weight = torch.nn.Parameter(
-            torch.empty(2, 4, 4), requires_grad=False
+    def test_inkling_fused_parameters_receive_per_expert_updates(self) -> None:
+        # Exercise the real loader with only the two local experts on EP rank 1.
+        model = InklingForConditionalGeneration.__new__(InklingForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.text_config = SimpleNamespace(
+            n_routed_experts=4, inference_moe_w13_interleaved=False
         )
-        self.assertFalse(tpu_sync_receiver._uses_fused_expert_loader(plain_model))
+        model.llm = torch.nn.Module()
+        model.llm.mlp = torch.nn.Module()
+        experts = model.llm.mlp.experts = torch.nn.Module()
+        experts.moe_ep_size = 2
+        experts.moe_ep_rank = 1
+        experts.moe_tp_rank = 0
+        experts.w13_weight = torch.nn.Parameter(torch.zeros(2, 4, 3))
+        experts.w2_weight = torch.nn.Parameter(torch.zeros(2, 3, 2))
+
+        def weight_loader_fused(*args, **kwargs):
+            self.fail("Inkling loads online updates by expert id")
+
+        experts.w13_weight.weight_loader = weight_loader_fused
+        prefix = "model.llm.mlp.experts"
+        shapes = {f"{prefix}.down_proj": [4, 3, 2], f"{prefix}.gate_up_proj": [4, 4, 3]}
+        with (
+            patch.object(
+                tpu_sync_receiver, "_new_weight_synchronizer", _FakeSynchronizer
+            ),
+            patch.object(tpu_sync_receiver, "_controller_client"),
+            patch.object(tpu_sync_receiver, "_unit_id"),
+            patch.object(tpu_sync_receiver, "_variable_metadata"),
+        ):
+            receiver = tpu_sync_receiver.TpuSyncReceiver(
+                model=model,
+                controller_address="localhost:50000",
+                job_name="engine",
+                weight_shapes=shapes,
+                weight_dtypes={name: "float32" for name in shapes},
+                parallelism=1,
+                tp_size=2,
+                tp_rank=1,
+                ep_size=2,
+                ep_rank=1,
+                bind_ip="127.0.0.1",
+            )
+        self.addCleanup(receiver.shutdown)
+        down = torch.arange(12.0).reshape(2, 3, 2)
+        gate_up = torch.arange(24.0).reshape(2, 4, 3)
+        receiver._staging[0].copy_(down)
+        receiver._staging[1].copy_(gate_up)
+        weights = receiver.receive_weights(sync_uuid=1)
+        with patch(
+            "sglang.srt.models.inkling.lora_compatible_layout_enabled",
+            return_value=False,
+        ):
+            loaded = model.load_weights(weights)
+        self.assertEqual(
+            loaded, {"llm.mlp.experts.w13_weight", "llm.mlp.experts.w2_weight"}
+        )
+        torch.testing.assert_close(experts.w13_weight, gate_up)
+        torch.testing.assert_close(experts.w2_weight, down)
 
     def test_missing_weight_dtype_fails_loudly(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)

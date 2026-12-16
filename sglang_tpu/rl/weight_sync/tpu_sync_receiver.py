@@ -6,8 +6,8 @@ Design highlights:
     dt_bias alongside bfloat16 projection weights).
   - Supports 3D grouped MoE expert tensors (`.experts.gate_up_proj` /
     `.experts.down_proj`) with EP dim-0 sharding: each EP rank receives only its
-    own `E // ep_size` local experts and unrolls them into per-expert HF names
-    (`experts.{id}.{gate,up,down}_proj.weight`) for SGLang's online loader.
+    own `E // ep_size` experts. GPT-OSS loads grouped HF keys directly. Other
+    loaders receive per-expert names (`experts.{id}.{gate,up,down}_proj.weight`).
   - Zero resident HBM staging overhead during rollout generation: staging
     tensors are bound only during the active weight-sync window (so tpu-sync's
     ON_ARRIVAL / PRE_TILED tree broadcast has valid device layouts; see
@@ -40,14 +40,12 @@ _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
 _GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
 
 
-def _uses_fused_expert_loader(model: torch.nn.Module) -> bool:
-    """True when the model's FusedMoE parameters expect fused grouped expert keys (e.g. GPT-OSS)."""
-    for name, param in model.named_parameters():
-        if name.endswith(".w13_weight"):
-            loader = getattr(param, "weight_loader", None)
-            if getattr(loader, "__name__", None) == "weight_loader_fused":
-                return True
-    return False
+def _accepts_grouped_expert_keys(model: torch.nn.Module) -> bool:
+    # Inkling also uses weight_loader_fused internally, but its load_weights
+    # requires per-expert HF names for online updates.
+    from sglang.srt.models.gpt_oss import GptOssForCausalLM
+
+    return isinstance(model, GptOssForCausalLM)
 
 
 class ReceiveSpec(msgspec.Struct, frozen=True):
@@ -184,7 +182,7 @@ class TpuSyncReceiver:
         self._staging: list[torch.Tensor] | None = None
 
         names = sorted(weight_shapes)
-        unroll_grouped_experts = not _uses_fused_expert_loader(model)
+        unroll_grouped_experts = not _accepts_grouped_expert_keys(model)
         self._specs = [
             build_receive_spec(
                 name,
