@@ -9423,6 +9423,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 _env_get("SGLANG_TPU_MUSE_DECODE_PALLAS_EMBED", False)
             ):
                 self._prepare_decode_collective_bridges(col_bridges)
+            self._log_decode_batch_cap_status()
         if (
             _env_get("SGLANG_TPU_MUSE_FP8_LM_HEAD", False)
             or _env_get("SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK", False)
@@ -10614,6 +10615,116 @@ class MuseSparkForConditionalGeneration(nn.Module):
         )
         self.model._w75_step_c_kn_state = kn_state_obj
         self.model._w75_step_c_kn_ready = bool(prewarm_ok and kn_state_obj is not None)
+
+    def _log_decode_batch_cap_status(self) -> None:
+        """Log active fused/bridge decode batch caps and warn if configured buckets exceed them."""
+        fused_batches_set: set[int] = set()
+        for layer_idx in range(self.start_layer, self.end_layer):
+            mlp = self.model.layers[layer_idx].mlp
+            if mlp.__dict__.get("_fused_decode_op") is not None:
+                fused_batches_set.update(mlp.__dict__.get("_fused_decode_batches", ()))
+        fused_decode_batches = tuple(sorted(fused_batches_set))
+
+        dec_max_tok = _decode_max_tokens()
+        br_max_tok = _decode_bridge_max_tokens()
+        explicit_br_cap = int(
+            _env_get("SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS", 0) or 0
+        )
+        chip_br_max_tok = (
+            br_max_tok if explicit_br_cap > 0 else max(br_max_tok, dec_max_tok)
+        )
+        col_bridges = int(self.model.__dict__.get("_decode_col_bridges", 0) or 0)
+        chip_sh_batches = tuple(
+            self.model.__dict__.get("_w9_chip_sharded_batches", ())
+        )
+        step_c_kn_ready = bool(self.model.__dict__.get("_w75_step_c_kn_ready", False))
+        if not fused_decode_batches and col_bridges <= 0 and not step_c_kn_ready:
+            return
+
+        logger.info(
+            "Muse decode batch caps: fused_decode_batches=%s, chip_sharded_batches=%s, "
+            "decode_max_tokens=%d, bridge_max_tokens=%d, chip_br_max_tok=%d, step_c_kn_ready=%s",
+            fused_decode_batches,
+            chip_sh_batches,
+            dec_max_tok,
+            br_max_tok,
+            chip_br_max_tok,
+            step_c_kn_ready,
+        )
+
+        from sglang.srt.runtime_context import get_exec, get_schedule
+
+        try:
+            sched = get_schedule()
+            ex = get_exec()
+            par = get_parallel()
+        except Exception:
+            return
+        ex_graph = getattr(ex, "graph", None) or ex
+        attn_dp = max(int(getattr(par, "attn_dp_size", 1) or 1), 1)
+        tcbs = getattr(ex_graph, "tpu_compile_bs", None) or getattr(
+            ex, "tpu_compile_bs", None
+        )
+        tcmb = getattr(ex_graph, "torch_compile_max_bs", None) or getattr(
+            ex, "torch_compile_max_bs", None
+        )
+        mrr = getattr(sched, "max_running_requests", None)
+
+        candidates: list[int] = []
+        if tcbs:
+            candidates.extend(int(b) for b in tcbs if int(b) > 0)
+        else:
+            if tcmb is not None and int(tcmb) > 0:
+                candidates.append(int(tcmb))
+            elif mrr is not None and int(mrr) > 0:
+                candidates.append(max(int(mrr) // attn_dp, 1))
+        if not candidates:
+            return
+
+        use_chip_br = bool(
+            self.model.__dict__.get("_w9_chip_sharded_bridges", False)
+            and self.model.__dict__.get("_w9_all_layers_chip_sharded_ready", False)
+        )
+        if step_c_kn_ready or use_chip_br:
+            eff_cap = min(dec_max_tok, chip_br_max_tok)
+        elif col_bridges > 0:
+            eff_cap = min(dec_max_tok, br_max_tok)
+        else:
+            eff_cap = (
+                max(fused_decode_batches) if fused_decode_batches else dec_max_tok
+            )
+
+        uncapped = sorted({b for b in candidates if b > eff_cap})
+        if not uncapped:
+            return
+
+        max_uncapped = uncapped[-1]
+        hints: list[str] = []
+        if max_uncapped >= 512 and dec_max_tok < 512:
+            hints.append("SGLANG_TPU_MUSE_DECODE_B512=1")
+        elif max_uncapped > 256 and dec_max_tok < 384:
+            hints.append("SGLANG_TPU_MUSE_DECODE_B384=1")
+        if col_bridges > 0 and (
+            (use_chip_br and chip_br_max_tok < max_uncapped)
+            or ((not use_chip_br) and br_max_tok < max_uncapped)
+        ):
+            target_br = 512 if max_uncapped >= 512 else 384
+            hints.append(f"SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS={target_br}")
+        hint_str = (
+            " / ".join(hints)
+            if hints
+            else "SGLANG_TPU_MUSE_DECODE_B384=1 / SGLANG_TPU_MUSE_DECODE_BRIDGE_MAX_TOKENS=384"
+        )
+        logger.warning(
+            "Muse decode batch bucket(s) %s exceed active fused/bridge cap %d "
+            "(fused_decode_batches=%s, chip_br_max_tok=%d) and will silently fall back "
+            "to unfused per-layer ops! Enable with: %s",
+            uncapped,
+            eff_cap,
+            fused_decode_batches,
+            chip_br_max_tok,
+            hint_str,
+        )
 
     def _prepare_step_c_kn_state(
         self,
