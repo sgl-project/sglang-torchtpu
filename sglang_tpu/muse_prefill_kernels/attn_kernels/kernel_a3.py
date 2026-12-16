@@ -4334,12 +4334,12 @@ def pallas_ulysses_wo_local(
                     return 256
                 if 288 <= c <= 1024 and c % 128 != 0:
                     return ((c + 255) // 256) * 256
+                if 1024 < c <= 3072 and c % 8 == 0 and c % 128 != 0:
+                    return ((c + 127) // 128) * 128
                 return c
 
             if len(parts) == 1:
                 cp = _wo_part_pad(t_total)
-                if cp == t_total and 1024 < t_total <= 3072 and t_total % 128 != 0:
-                    cp = ((t_total + 127) // 128) * 128
                 if cp > t_total:
                     parts = (jnp.pad(parts[0], ((0, cp - t_total), (0, 0))),)
                     t_total = cp
@@ -4419,14 +4419,26 @@ def pallas_ulysses_wo_local(
         ),
     )
     if bm is None and bn is None and (
-        (t_total > 3072 and t_blk < 512)
+        (t_total > 3072 and t_total % 8 == 0 and t_blk < 512)
         or (5120 < t_total < 8192 and t_total % 1024 == 512)
     ):
-        pad_len = (1024 - (t_total % 1024)) % 1024
+        if 5120 < t_total < 8192 and t_total % 1024 == 512:
+            t_pad = ((t_total + 1023) // 1024) * 1024
+        else:
+            c0 = ((t_total + 127) // 128) * 128
+            t_pad = next(
+                (
+                    c
+                    for c in range(c0, t_total + 1025, 128)
+                    if any(c % d == 0 for d in range(1024, 511, -128))
+                ),
+                ((t_total + 1023) // 1024) * 1024,
+            )
+        pad_len = t_pad - t_total
         if pad_len > 0:
             q_cat = jnp.pad(q_cat, ((0, pad_len), (0, 0)))
             t_total = t_orig + pad_len
-            t_blk = 1024
+            t_blk = next(t for t in range(1024, 0, -128) if t_total % t == 0)
     bm_eff = next(
         t for t in (bm_req, 512, 256, 128, 64, 32, 16, 8) if t <= t_blk and t_blk % t == 0
     )
