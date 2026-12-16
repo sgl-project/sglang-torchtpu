@@ -320,12 +320,12 @@ def test_w144_kn_contracts_and_aot():
         gc.collect()
         return seen[0], names[0], im_kb
 
-    # Pillar 1: TP=16 B=512 32K BF16 unroll_m16_gmm2=True + 16K/64K/128K BF16 False guards
+    # Pillar 1: TP=16 B=512 32K BF16 unroll_m16_gmm2=True + 16K False guard (Wave-148 enables 64K/128K ug2=True)
     for ps_i, pf_i, exp_ug2, do_aot, cap_kb in (
         (68, 68, True, True, 7600.0),
         (32, 32, False, False, 0.0),
-        (68, 132, False, False, 0.0),
-        (68, 260, False, False, 0.0),
+        (68, 132, True, False, 0.0),
+        (68, 260, True, False, 0.0),
     ):
         kw, _, im_kb = _run_case(
             16, 512, ps_i, pf_i, sh_grp=0, lhs_fp8=False, with_lmh=False, compile_aot=do_aot

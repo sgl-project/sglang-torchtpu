@@ -3894,7 +3894,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                     and (
                                         bool(getattr(base_cfg, "lhs_fp8", False))
                                         or pps_chk_nc <= 24
-                                        or (is_non_shared_kn and (60 <= pps_chk_nc < 100))
+                                        or (is_non_shared_kn and (pps_chk_nc >= 60))
                                         or (not is_non_shared_kn)
                                     )
                                 )
@@ -6121,27 +6121,38 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and final_norm_only_last
         and (not is_w4a8_cim)
         and (world_size == 16)
-        and (rows == 384)
+        and (not any_quest)
         and (
             (
-                (not has_sh_ful)
+                rows == 384
                 and (
-                    (24 < _max_pps_cim < 60)
-                    or (100 <= _max_pps_cim < 400)
+                    (
+                        (not has_sh_ful)
+                        and (
+                            (24 < _max_pps_cim < 60)
+                            or (100 <= _max_pps_cim < 400)
+                        )
+                    )
+                    or (
+                        has_sh_ful
+                        and (
+                            (sh_grp_ful == 64)
+                            or ((sh_grp_ful >= 128) and ("shfp8" in _ful_toks_cim))
+                        )
+                    )
                 )
+                and (not split_b2_rpad_swa)
+                and (not split_b2_rpad_ful)
+                and (num_rep <= 8)
             )
             or (
-                has_sh_ful
-                and (
-                    (sh_grp_ful == 64)
-                    or ((sh_grp_ful >= 128) and ("shfp8" in _ful_toks_cim))
-                )
+                rows == 512
+                and (not has_sh_ful)
+                and (_max_pps_cim >= 400)
+                and (not split_b2_rpad_swa)
+                and (num_rep <= 4)
             )
         )
-        and (not split_b2_rpad_swa)
-        and (not split_b2_rpad_ful)
-        and (not any_quest)
-        and (num_rep <= 8)
     )
     _tp8_bf_fnorm_b2_nocim = bool(
         (not interpret)
