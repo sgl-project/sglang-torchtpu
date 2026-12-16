@@ -136,6 +136,11 @@ class InsertParams:
     # values belong to (stamped onto new tree nodes; None when sharding is
     # off). See UnifiedTreeNode.rotation_base.
     rotation_base: Optional[int] = None
+    # The node ending the request's protected prefix [0, prev_prefix_len) (its
+    # locked last node). A tree core may walk that path by parent links instead
+    # of matching the key from the root; it falls back when the node does not
+    # end there.
+    anchor_node_id: Optional[int] = None
 
     def get_evicted_seqlen(self, component_type: ComponentType) -> int:
         return self.component_evicted_seqlens.get(component_type, 0)
