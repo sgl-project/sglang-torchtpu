@@ -3302,7 +3302,7 @@ def _kn_chip_sharded_impl(
                             split_b2_rpad_ful
                             and (not split_b2_rpad_swa)
                             and (
-                                (rows == 256 and (not scoped_b3_w1_active))
+                                (rows == 256)
                                 or (
                                     world_size == 8
                                     and rpa_kv_pack_dense2
@@ -3664,11 +3664,9 @@ def _kn_chip_sharded_impl(
 
         _skip_rpad_l0 = skip_post_ff and (static_is_full is False) and (not split_b2_rpad_swa)
         if scoped_b3_body_active and (
-            (not _skip_rpad_l0) or (scoped_b3_w1_active and (world_size == 16))
+            (not _skip_rpad_l0) or scoped_b3_w1_active
         ):
-            if _skip_rpad_l0:
-                pl.run_scoped(lambda w1: _exec_b3_body(w_pre_outer, w1), scoped_b3_w1_shape)
-            elif scoped_b3_wpre_active and scoped_b3_w1_active:
+            if scoped_b3_wpre_active and scoped_b3_w1_active:
                 pl.run_scoped(
                     lambda wp, w1: _exec_b3_body(wp, w1),
                     scoped_b3_wpre_shape,
@@ -3687,7 +3685,7 @@ def _kn_chip_sharded_impl(
                                 split_b2_rpad_ful
                                 and (not split_b2_rpad_swa)
                                 and (
-                                    (rows == 256 and (not scoped_b3_w1_active))
+                                    (rows == 256)
                                     or (
                                         world_size == 8
                                         and rpa_kv_pack_dense2
@@ -4471,7 +4469,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if cand_pg_hbm_swa
         else 0
     )
-    if cand_pg_hbm_ful:
+    _d2_b128_keep_pg_smem = bool(
+        world_size == 8
+        and kv_pack_dense2
+        and rows == 128
+        and (not plan_ful["has_quest"])
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
+    )
+    if cand_pg_hbm_ful and (not _d2_b128_keep_pg_smem):
         pg_ful_stride = int(
             _pg_stride_fn(
                 plan_ful,
@@ -4811,7 +4816,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and ((rows == 384 and pps_ful >= 32) or (rows == 256 and pps_ful >= 64))
             and _cf_121.chunk_sz in (4096, 8192)
         ):
-            _c_121, _s_121, _g_121 = 16384, 3, 2
+            _c_121, _s_121, _g_121 = 16384, 4, 2
         elif (
             use_3scope
             and world_size == 8
@@ -4821,7 +4826,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and pps_ful >= 32
             and _cf_121.chunk_sz == 4096
         ):
-            _c_121, _s_121, _g_121 = 16384, 3, 2
+            _c_121, _s_121, _g_121 = 16384, 5, 2
         elif (
             use_3scope
             and world_size == 8
@@ -4965,7 +4970,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         )
             elif world_size == 8 and kv_pack_dense2:
                 if sh_grp_ful == 64 and (_is_shfp8_122 or _is_bf16_122):
-                    _sh_upd_122 = (4096, _cf_sh122.sh_sub_chunk, 2, 16, 3)
+                    _sh_upd_122 = (
+                        4096,
+                        (
+                            _cf_sh122.sh_sub_chunk
+                            if (_ful_toks_121 & {"shsub1k", "shsub512", "noshsub"})
+                            else 2048
+                        ),
+                        2,
+                        16,
+                        (3 if eff_tp2_wo_fp8_a2a else 4),
+                    )
                 elif (
                     sh_grp_ful in (128, 256)
                     and (_is_shfp8_122 or _is_bf16_122)
@@ -5054,7 +5069,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and _pbp_cur_127 == 16
                 and _cf_sh122.num_slots == 3
             ):
-                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 4)
+                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 5)
             elif (
                 rows == 256
                 and sh_grp_ful in (128, 256)
@@ -5065,7 +5080,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and (_pg_cur_127 * _pbp_cur_127 == 32)
                 and (sh_grp_ful == 128 or (not eff_tp2_wo_fp8_a2a))
             ):
-                _s_256_127 = 3 if (sh_grp_ful == 256 and _is_shfp8_122) else 4
+                _s_256_127 = (
+                    5
+                    if (sh_grp_ful == 128 and _is_bf16_122)
+                    else (3 if (sh_grp_ful == 256 and _is_shfp8_122) else 4)
+                )
                 if (_cf_sh122.chunk_sz, _cf_sh122.num_slots) != (16384, _s_256_127):
                     _sh_upd_122 = (16384, 2048, _pg_cur_127, _pbp_cur_127, _s_256_127)
             elif (
@@ -5090,9 +5109,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and _cf_sh122.num_slots == 3
                 and (_pg_cur_127 * _pbp_cur_127 == 32)
             ):
-                # Wave-128 (STRICT 0-ULP): B=384 BF64/SH64 s=3->4 (+ spl=(0,1) hoist_split_b2:
-                # BF64 -973us P544 / -1.602ms MIX544 / -406us 64K; SH64 -803us P544 / -1.494ms MIX544 / -324us 64K).
-                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 4)
+                # Wave-128/142 (STRICT 0-ULP): B=384 BF64/SH64 s=3->5 via scoped_b3_w1 (-2.09%..-4.56%).
+                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 5)
             elif (
                 (not use_3scope)
                 and rows == 128
@@ -5756,6 +5774,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (
                 (_bkv_ful_b_124 > 20 * 1024**2)
                 or (sh_grp_ful >= 128 and plan_ful["slot_pg"] >= 32)
+                or (
+                    sh_grp_ful == 64
+                    and plan_ful["slot_pg"] >= 32
+                    and plan_ful["cfg"].num_slots >= 4
+                )
             )
         )
         if (
@@ -5770,8 +5793,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             or (
                 world_size == 8
                 and kv_pack_dense2
-                and rows >= 512
-                and sh_grp_ful >= 128
+                and (
+                    rows >= 512
+                    or (rows in (256, 384) and sh_grp_ful <= 128)
+                )
                 and split_b2_rpad_ful
                 and plan_ful["cfg"].num_slots >= 4
             )
