@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU tests for the MiniMax-H3 flat unit schedule (sglang_tpu minimax_h3/decode.py)
-and the decode stage's streamed MP4 on those ranks.
+"""CPU tests for the MiniMax-H3 flat unit schedule (sglang_tpu minimax_h3/decode.py),
+the decode stage's streamed MP4 on those ranks, and the MiniMax-H3-Image tile
+split and row assembly (minimax_h3/image_vae.py).
 
 Ranks run as threads joined by in-process collectives, each with its own copy
 of the VAE and the stage, as each worker process holds its own.
@@ -16,7 +17,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 # Host-CPU tests: in the TPU image the diffusion platform and JAX would
 # otherwise select the TPU.
@@ -33,6 +34,9 @@ from sglang.multimodal_gen.configs.task_type import DataType
 from sglang.multimodal_gen.runtime import distributed as sgl_distributed
 from sglang.multimodal_gen.runtime.entrypoints import utils as entry_utils
 from sglang.multimodal_gen.runtime.managers import gpu_worker
+from sglang.multimodal_gen.runtime.models.vaes.fast_path_gate import (
+    VaeFastPathGate,
+)
 from sglang.multimodal_gen.runtime.models.vaes.minimax_h3 import (
     MiniMaxH3ImageVAE,
     MiniMaxH3VideoVAE,
@@ -72,6 +76,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 
 from sglang_tpu.multimodal_gen.minimax_h3 import decode as hd  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import image_vae as hi  # noqa: E402
 
 STOCK_DECODE_TEMPORAL = MiniMaxH3VideoVAE.decode_temporal
 
@@ -124,6 +129,63 @@ def _tiny_video_vae(
             block.scale2.fill_(0.3)
     # The decode stage's video VAE class, which the platform installs on.
     vae.__class__ = MiniMaxH3VideoVAE
+    return vae
+
+
+def _tiny_image_vae() -> MiniMaxH3ImageVAE:
+    """The H3-Image VAE's tiled decode (2D ViT decoder, 256 px tiles, 64 px
+    minimum overlap, 64 tiles a call under the gate) on a small decoder."""
+    torch.manual_seed(0)
+    vae = AutoencoderKLLegacy(
+        in_channels=3,
+        out_ch=3,
+        ch=32,
+        embed_dim=24,
+        z_channels=24,
+        use_3d_conv=True,
+        ch_mult=[1, 1, 1, 1, 1, 1],
+        space_down=[2, 2, 2, 2, 1, 1],
+        space_up=[1, 2, 2, 2, 2, 1],
+        time_down=[1, 2, 2, 1, 1, 1],
+        padding_mode="reflect",
+        use_t_isolated_gn=True,
+        causal_encoder=True,
+        causal_decoder=False,
+        use_vit_decoder=True,
+        vit_decoder_2d=True,
+        vit_decoder_kwargs=dict(
+            dim_head=16,
+            ffn_activation_fn="silu",
+            ffn_use_gated=True,
+            heads=2,
+            norm_affine=True,
+            norm_type="rms_norm",
+            num_layers=1,
+            qk_norm_affine=False,
+            qk_norm_type="rms_norm",
+            rope_dim_ratio=0.5,
+            rope_theta=100.0,
+        ),
+        clip_length=17,
+        token_drop=0,
+        encoder_tiling=True,
+        decoder_tiling=True,
+        parallel_tiling=False,
+        decoder_tile_batch=64,
+        tile_size=256,
+        tile_overlap_min=64,
+    ).eval()
+    with torch.no_grad():
+        for block in vae.decoder.transformer_blocks:
+            block.scale1.fill_(0.3)
+            block.scale2.fill_(0.3)
+    vae.__class__ = MiniMaxH3ImageVAE
+    # What MiniMaxH3VideoVAE / MiniMaxH3ImageVAE.__init__ add for the
+    # released config (use_parallel_tiling on, vae_parallel_tiling 0).
+    vae.sglang_config = SimpleNamespace(use_parallel_tiling=True)
+    vae.use_parallel_decode = True
+    vae.parallel_decode_mode = "tiled"
+    vae._sgl_gate = vae.decode_fast_path_gate = VaeFastPathGate()
     return vae
 
 
@@ -833,19 +895,203 @@ class TestStreamGate(CustomTestCase):
             self.assertEqual(eligible, not compiles)
 
 
+def _image_decode(vae, raw, *, gate: bool):
+    """decode_image_raw as the decode stage runs it at quality "lossless"
+    (gate on) or "exact" (gate off)."""
+    vae.decode_fast_path_gate.enabled = gate
+    try:
+        return vae.decode_image_raw(raw)
+    finally:
+        vae.decode_fast_path_gate.enabled = False
+
+
+def _installed_image_decode(vae, raw, world, *, gate=True):
+    """Every rank's pixels, and its decoder calls, decoded tiles and gathers,
+    ranks as threads, each with its own installed copy of ``vae``."""
+    copies = [copy.deepcopy(vae) for _ in range(world)]
+    seen = [{"calls": 0, "tiles": 0, "gathers": 0} for _ in range(world)]
+    for rank, copy_ in enumerate(copies):
+        hi.install(copy_)
+        stock_decode, stock_gather = copy_.decode, copy_._all_gather_tiled_results
+
+        def decode(z, stock=stock_decode, count=seen[rank]):
+            count["calls"] += 1
+            count["tiles"] += int(z.shape[0])
+            return stock(z)
+
+        def gather(*args, stock=stock_gather, count=seen[rank]):
+            count["gathers"] += 1
+            return stock(*args)
+
+        copy_.decode, copy_._all_gather_tiled_results = decode, gather
+    world_ = _World(world)
+    with world_.installed():
+        outputs, errors = world_.run(
+            lambda rank: _image_decode(copies[rank], raw, gate=gate)
+        )
+    for error in errors:
+        if error is not None:
+            raise error
+    return outputs, seen
+
+
+def _num_tiles(vae, raw) -> int:
+    height, width = (side * vae.vae_ratio for side in raw.shape[-2:])
+    return len(vae.split_tiles(height, True)[0]) * len(vae.split_tiles(width, True)[0])
+
+
+class TestImageTileSplit(CustomTestCase):
+    # Latent (H, W): 42x52 is 672x832 px, 4x4 tiles with overlaps (128, 112,
+    # 112) and (64, 64, 64); 16x40 is one row of 3 tiles.
+    SHAPES = ((42, 52), (16, 40))
+
+    def setUp(self):
+        torch.set_num_threads(1)
+        self.vae = _tiny_image_vae()
+
+    def test_bit_identical_to_the_stock_decode(self):
+        torch.manual_seed(3)
+        for height, width in self.SHAPES:
+            raw = torch.randn(1, 24, 1, height, width)
+            reference = _image_decode(self.vae, raw, gate=True)
+            for world in (2, 3, 8):
+                if world > _num_tiles(self.vae, raw):
+                    continue
+                outputs, _ = _installed_image_decode(self.vae, raw, world)
+                for rank, output in enumerate(outputs):
+                    self.assertTrue(
+                        torch.equal(output, reference),
+                        f"{height}x{width} world={world} rank={rank}",
+                    )
+
+    def test_each_rank_decodes_its_share_and_gathers_once(self):
+        raw = torch.randn(1, 24, 1, 42, 52)
+        _, seen = _installed_image_decode(self.vae, raw, 3)
+        # 16 tiles dealt round-robin over 3 ranks, each share one decoder call.
+        self.assertEqual(
+            seen, [{"calls": 1, "tiles": n, "gathers": 1} for n in (6, 5, 5)]
+        )
+
+    def test_parallel_decode_switches_turn_the_split_off(self):
+        # The only server-wide ways to turn the split off.
+        raw = torch.randn(1, 24, 1, 42, 52)
+        reference = _image_decode(self.vae, raw, gate=True)
+        for owner, name in (
+            (self.vae, "use_parallel_decode"),
+            (self.vae.sglang_config, "use_parallel_tiling"),
+        ):
+            with self.subTest(name), patch.object(owner, name, False):
+                outputs, seen = _installed_image_decode(self.vae, raw, 3)
+                self.assertEqual(
+                    [(s["tiles"], s["gathers"]) for s in seen], [(16, 0)] * 3
+                )
+                for output in outputs:
+                    self.assertTrue(torch.equal(output, reference))
+
+    def test_other_tile_tasks_return_what_was_asked_for(self):
+        # Encoder tiles, a caller's own subset, and a decode that the stock
+        # code splits itself (parallel_tiling): each rank runs exactly the
+        # tiles it was given and no gather joins them.
+        tiles = [torch.full((1, 2), float(i)) for i in range(6)]
+        for name, forward, indices, attrs in (
+            ("encoder tiles", "encode", list(range(6)), {}),
+            ("a subset", "decode", [0, 2, 4], {}),
+            (
+                "split by the stock code",
+                "decode",
+                list(range(6)),
+                {"parallel_tiling": True},
+            ),
+        ):
+            vae = copy.deepcopy(self.vae)
+            vae.decode, vae.encode = (lambda z: z + 100), (lambda z: z + 200)
+            for key, value in attrs.items():
+                setattr(vae, key, value)
+            vae.decode_fast_path_gate.enabled = True
+            gather = MagicMock()
+            vae._all_gather_tiled_results = gather
+            world = _World(2)
+            with self.subTest(name), world.installed():
+                outputs, errors = world.run(
+                    lambda rank: hi.run_tile_tasks(
+                        vae, tiles, indices, getattr(vae, forward), tile_batch=64
+                    )
+                )
+                self.assertEqual(errors, [None, None])
+                gather.assert_not_called()
+                offset = 100 if forward == "decode" else 200
+                for output in outputs:
+                    self.assertEqual(
+                        [int(t[0, 0]) for t in output], [i + offset for i in indices]
+                    )
+
+    def test_exact_requests_and_small_canvases_decode_every_tile(self):
+        torch.manual_seed(4)
+        for (height, width), world, gate in (
+            ((42, 52), 3, False),  # quality "exact": the stock decode
+            ((16, 40), 4, True),  # 3 tiles on 4 ranks: no empty share
+        ):
+            raw = torch.randn(1, 24, 1, height, width)
+            reference = _image_decode(self.vae, raw, gate=gate)
+            outputs, seen = _installed_image_decode(self.vae, raw, world, gate=gate)
+            tiles = _num_tiles(self.vae, raw)
+            self.assertEqual(
+                [(s["tiles"], s["gathers"]) for s in seen], [(tiles, 0)] * world
+            )
+            for output in outputs:
+                self.assertTrue(torch.equal(output, reference))
+
+
+class TestImageRowAssembly(CustomTestCase):
+    def test_bit_identical_to_the_stock_loop(self):
+        """Every product canvas geometry: split_tiles widens the first
+        overlaps, so an axis has two runs of overlaps (or one, or none)."""
+        vae = _tiny_image_vae()
+        vae.decode_fast_path_gate.enabled = True
+        torch.manual_seed(5)
+        for width, height in (
+            (2048, 2048),
+            (2720, 1536),
+            (3168, 1312),
+            (672, 832),
+            (256, 640),
+            (640, 256),
+            (256, 256),
+        ):
+            _, _, y_overlap = vae.split_tiles(height, True)
+            _, _, x_overlap = vae.split_tiles(width, True)
+            for dtype in (torch.bfloat16, torch.float32):
+                rows = [
+                    [
+                        torch.rand(1, 3, 1, 256, 256).to(dtype)
+                        for _ in range(len(x_overlap) + 1)
+                    ]
+                    for _ in range(len(y_overlap) + 1)
+                ]
+                stock = MiniMaxH3ImageVAE._assemble_tiles(
+                    vae, rows, y_overlap, x_overlap
+                )
+                output = hi.assemble_rows(vae, rows, y_overlap, x_overlap)
+                self.assertEqual(output.shape, (1, 3, 1, height, width))
+                self.assertTrue(torch.equal(output, stock), f"{width}x{height} {dtype}")
+
+
 class TestInstall(CustomTestCase):
-    def test_platform_installs_on_the_h3_video_vae_only(self):
+    def test_platform_installs_per_h3_vae_class(self):
         from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
 
         vae = _tiny_video_vae()
         self.assertIs(TpuOOTPlatform.optimize_vae(vae), vae)
         self.assertIsNone(vars(vae)["_tpu_flat_state"])
-        image = _tiny_video_vae()
-        image.__class__ = MiniMaxH3ImageVAE
+        self.assertIsNot(vars(vae)["_run_tile_tasks"].__func__, hi.run_tile_tasks)
+        image = _tiny_image_vae()
+        self.assertIs(TpuOOTPlatform.optimize_vae(image), image)
+        self.assertIs(vars(image)["_run_tile_tasks"].__func__, hi.run_tile_tasks)
+        self.assertIs(vars(image)["_assemble_tiles"].__func__, hi.assemble_tiles)
+        self.assertNotIn("decode_temporal", vars(image))
         other = torch.nn.Linear(2, 2)
-        for module in (image, other):
-            self.assertIs(TpuOOTPlatform.optimize_vae(module), module)
-            self.assertNotIn("decode_temporal", vars(module))
+        self.assertIs(TpuOOTPlatform.optimize_vae(other), other)
+        self.assertFalse({"decode_temporal", "_run_tile_tasks"} & set(vars(other)))
 
 
 if __name__ == "__main__":

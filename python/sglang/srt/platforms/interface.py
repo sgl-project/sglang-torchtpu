@@ -80,14 +80,21 @@ class PlatformCapabilities(msgspec.Struct, frozen=True, kw_only=True):
     # DP gather/scatter supports only equal per-rank blocks (DpPaddingMode.MAX_LEN).
     uniform_dp_padding: bool = False
     # Compiled programs must be identical on every rank; no rank-dependent branches.
+    # Requires uniform_dp_padding: rank-uniform gather/scatter use equal slots.
     rank_uniform_graphs: bool = False
     # Device tensors can be sent point-to-point without a host copy.
     device_p2p: bool = True
-    # Dynamo can trace raw torch.distributed (c10d functional) collectives.
-    traces_raw_collectives: bool = True
+    # all_reduce goes straight to the registered in-place custom op, ahead of
+    # every device communicator and fast path: Dynamo cannot trace a raw
+    # torch.distributed (c10d functional) all-reduce on the device (e.g. TPU).
+    all_reduce_via_registered_op: bool = False
     # maybe_compile leaves free-standing tensor helpers eager instead of
     # torch.compile-ing them.
     eager_helpers: bool = False
+
+    def __post_init__(self):
+        if self.rank_uniform_graphs and not self.uniform_dp_padding:
+            raise ValueError("rank_uniform_graphs requires uniform_dp_padding")
 
 
 class WeightUpdateReceiver:
@@ -547,6 +554,10 @@ class SRTPlatform(DeviceMixin):
         that space at ``page_size`` rather than ``page_size * attn_dcp_size``.
         The pool then pads ``attn_dcp_size - 1`` extra pages for the allocator's
         reserved widened page 0 (KVCacheConfigurator.pool_pad_tokens)."""
+        return False
+
+    def dcp_shards_dsa_draft(self) -> bool:
+        """Whether a DSA EAGLE/NEXTN draft shards its KV like the DCP target."""
         return False
 
     def dcp_replicates_q_heads(self) -> bool:
