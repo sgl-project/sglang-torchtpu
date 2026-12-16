@@ -291,14 +291,18 @@ all of them into every decode rank.
 
 ### Attention-DP prefill
 
-An attention-DP prefill (`--tp-size 8 --dp-size 8 --enable-dp-attention`, or
-a prefill of attention TP 1) feeds a decode of any attention TP: TP8, TP4,
-or attention DP. Set `SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines.
+An attention-DP prefill (`--tp-size 8 --dp-size 8 --enable-dp-attention`,
+`--dp-size 2` for attention TP 4, or a prefill of attention TP 1) feeds a
+decode of any attention TP: TP8, TP4, or attention DP. Set
+`SGLANG_RAIDEN_PIPELINE_TRANSFER=1` on both engines.
 
-- Each DP rank serves its own requests and holds their KV whole, so it is a
-  producer of attention TP 1: it hosts its own controller and sends its heads
-  (all of them) of every page to the decode ranks that hold them, and its
-  full-width state rows cut into the decode ranks' shares.
+- Each DP rank serves its own requests and is a producer of its own, with its
+  own controller (hosted by its attention-TP rank 0). A DP rank of attention
+  TP 1 holds its requests' KV whole: it sends every head of every page to the
+  decode ranks that hold them, its window pages on the second engine with
+  hybrid SWA memory, and its full-width state rows cut into the decode ranks'
+  shares. A DP rank of attention TP > 1 sends as a tensor-parallel prefill
+  does (above), with the same limits.
 - For each request a decode rank bootstraps only the DP rank that served it
   (by the request's prefill DP rank, as on the pull path), and decode rank 0
   coordinates the transfer at that rank's controller.
