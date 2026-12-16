@@ -306,7 +306,7 @@ class TestGemma4ContextLifecycle(unittest.TestCase):
                 token_to_kv_pool_allocator=SimpleNamespace(index_dtype=torch.int64)
             ),
         )
-        reused = _alloc_extend_loc_with_kv_reuse(
+        reused, reused_host = _alloc_extend_loc_with_kv_reuse(
             alloc_batch,
             [True],
             [req_to_token[slot, :context_len]],
@@ -316,9 +316,10 @@ class TestGemma4ContextLifecycle(unittest.TestCase):
             torch.tensor([slot]),
             block_size,
         )
-        torch.testing.assert_close(
-            reused, req_to_token[slot, context_len : context_len + block_size]
-        )
+        expected = req_to_token[slot, context_len : context_len + block_size]
+        torch.testing.assert_close(reused, expected)
+        # req_to_token is on the host, so its write gets the host rows.
+        torch.testing.assert_close(reused_host, expected)
 
     def test_finished_context_model_never_inserts_canvas_kv(self):
         scheduler = _Scheduler(fdfo=False)

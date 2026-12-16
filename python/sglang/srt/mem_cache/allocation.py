@@ -543,7 +543,7 @@ def alloc_for_extend(
     alloc_page_size = _alloc_page_size(batch)
     out_cache_loc_host = None
     if reuse_kv is not None and any(reuse_kv):
-        out_cache_loc = _alloc_extend_loc_with_kv_reuse(
+        out_cache_loc, out_cache_loc_host = _alloc_extend_loc_with_kv_reuse(
             batch,
             reuse_kv,
             prefix_tensors,
@@ -713,9 +713,19 @@ def _alloc_extend_loc_with_kv_reuse(
     extend_lens_cpu: torch.Tensor,
     req_pool_indices_device: torch.Tensor,
     alloc_page_size: int,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Slots for an extend that reuses some requests' retained FDFO blocks.
+
+    Returns ``(out_cache_loc, out_cache_loc_host)``. With a host-resident
+    ``req_to_token``, ``out_cache_loc_host`` holds the same slots on the host
+    for the ``req_to_token`` write, so it never reads ``out_cache_loc`` back;
+    otherwise it is None.
+    """
     device = batch.device
     req_to_token = batch.req_to_token_pool.req_to_token
+    # The reused rows are read from req_to_token itself, and a paged allocator
+    # fills a host copy of its fresh slots, as in alloc_for_extend.
+    host_write = req_to_token.device.type == "cpu" and not is_cp_sharded_padded()
 
     for i, req in enumerate(batch.reqs):
         if not reuse_kv[i]:
@@ -734,6 +744,7 @@ def _alloc_extend_loc_with_kv_reuse(
     alloc_extend_num_tokens = sum(alloc_extend_lens)
 
     fresh_slots = None
+    fresh_slots_host = None
     if alloc_extend_num_tokens > 0:
         if alloc_page_size == 1:
             fresh_slots = alloc_token_slots(batch.tree_cache, alloc_extend_num_tokens)
@@ -754,6 +765,10 @@ def _alloc_extend_loc_with_kv_reuse(
                 (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=last_loc_device))
                 for t in prefix_tensors
             ]
+            if host_write and batch.req_to_token_pool.host_resident:
+                fresh_slots_host = torch.empty(
+                    (alloc_extend_num_tokens,), dtype=torch.int32
+                )
             fresh_slots = alloc_paged_token_slots_extend(
                 tree_cache=batch.tree_cache,
                 prefix_lens=prefix_lens_cpu.to(device, non_blocking=True),
@@ -764,6 +779,7 @@ def _alloc_extend_loc_with_kv_reuse(
                 extend_num_tokens=alloc_extend_num_tokens,
                 req_pool_indices=req_pool_indices_device,
                 batch=batch,
+                out_cache_loc_host=fresh_slots_host,
             )
 
     # Reused slots must match what a fresh allocation would return.
@@ -775,35 +791,42 @@ def _alloc_extend_loc_with_kv_reuse(
             "cpu" if batch.input_tensor_device == "cpu" else device
         )
         reuse_dtype = batch.tree_cache.token_to_kv_pool_allocator.index_dtype
-        reused_parts = [
-            req_to_token[
-                int(req_pool_indices_cpu[i]),
-                int(prefix_lens_cpu[i]) : int(prefix_lens_cpu[i])
-                + int(extend_lens_cpu[i]),
+        reused = torch.cat(
+            [
+                req_to_token[
+                    int(req_pool_indices_cpu[i]),
+                    int(prefix_lens_cpu[i]) : int(prefix_lens_cpu[i])
+                    + int(extend_lens_cpu[i]),
+                ]
+                for i in range(len(reuse_kv))
             ]
-            for i in range(len(reuse_kv))
-        ]
-        return torch.cat(reused_parts).to(
-            device=out_device, dtype=reuse_dtype, non_blocking=True
         )
+        out = reused.to(device=out_device, dtype=reuse_dtype, non_blocking=True)
+        return out, (reused if host_write else None)
 
     parts: list[torch.Tensor] = []
+    host_parts: Optional[list[torch.Tensor]] = (
+        [] if fresh_slots_host is not None else None
+    )
     fresh_ptr = 0
     for i in range(len(reuse_kv)):
         prefix_len = int(prefix_lens_cpu[i])
         extend_len = int(extend_lens_cpu[i])
         if reuse_kv[i]:
             req_idx = int(req_pool_indices_cpu[i])
+            row = req_to_token[req_idx, prefix_len : prefix_len + extend_len]
             parts.append(
-                req_to_token[req_idx, prefix_len : prefix_len + extend_len].to(
-                    device=out_device, dtype=reuse_dtype, non_blocking=True
-                )
+                row.to(device=out_device, dtype=reuse_dtype, non_blocking=True)
             )
+            if host_parts is not None:
+                host_parts.append(row.to(fresh_slots_host.dtype))
         else:
             parts.append(fresh_slots[fresh_ptr : fresh_ptr + extend_len])
+            if host_parts is not None:
+                host_parts.append(fresh_slots_host[fresh_ptr : fresh_ptr + extend_len])
             fresh_ptr += extend_len
 
-    return torch.cat(parts)
+    return torch.cat(parts), (torch.cat(host_parts) if host_parts is not None else None)
 
 
 def alloc_paged_token_slots_decode(
