@@ -199,11 +199,6 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
         self._full = cache.components[BASE_COMPONENT_TYPE]
         self._swa = cache.components.get(ComponentType.SWA)
 
-    def _device_key(self, node: UnifiedTreeNode) -> tuple:
-        # The device walk's key, which skips session coverage when it is
-        # host-only; ties go to the earlier access, as nodes compare.
-        return (self._full._device_eviction_key(node), node.last_access_time)
-
     def _entry(
         self, node: UnifiedTreeNode, full_tokens: int, swa_host: bool
     ) -> WindowEntry:
@@ -228,27 +223,21 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             )
         return WindowEntry(node.id, full_tokens, action, unbacked)
 
-    def _joins_device_walk(self, node: Optional[UnifiedTreeNode]) -> bool:
-        return not (
-            node is None
-            or node is self._core.root_node
-            or node.evicted
-            or any(cd.lock_ref > 0 for cd in node.component_data)
-        )
-
     def full_window(self, budget: int, *, swa_host: bool) -> WindowWalk:
         core = self._core
-        heap = [(self._device_key(n), n.id) for n in core.evictable_device_leaves]
+        # The device walk's own heap and key, which skips session coverage
+        # when it is host-only.
+        priority = self._full._device_eviction_key
+        heap = [(priority(n), n) for n in core.evictable_device_leaves]
         heapq.heapify(heap)
         taken: set[int] = set()
         covered = 0
         batch: list[WindowEntry] = []
         while heap and covered < budget:
-            _, node_id = heapq.heappop(heap)
-            if node_id in taken:
+            _, node = heapq.heappop(heap)
+            if node.id in taken:
                 continue
-            taken.add(node_id)
-            node = core.node_by_id(node_id)
+            taken.add(node.id)
             value = node.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 continue
@@ -264,12 +253,18 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             # The parent is the next victim once its last device child is gone;
             # read after the copy, whose lock keeps it waiting.
             parent = node.parent
-            if self._joins_device_walk(parent) and all(
-                child.id in taken
-                for child in parent.children.values()
-                if child.component_data[BASE_COMPONENT_TYPE].value is not None
+            if (
+                parent is not None
+                and parent is not core.root_node
+                and not parent.evicted
+                and all(cd.lock_ref == 0 for cd in parent.component_data)
+                and all(
+                    child.id in taken
+                    or child.component_data[BASE_COMPONENT_TYPE].value is None
+                    for child in parent.children.values()
+                )
             ):
-                heapq.heappush(heap, (self._device_key(parent), parent.id))
+                heapq.heappush(heap, (priority(parent), parent))
         yield batch
 
     def swa_window(
