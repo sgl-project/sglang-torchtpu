@@ -179,7 +179,12 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, mine, None, layer, None, topk_indices=rows
+                backend,
+                mine,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -244,7 +249,12 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, mine, None, layer, None, topk_indices=rows
+                backend,
+                mine,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -318,7 +328,13 @@ class TestForwardSparseMlaDcp(CustomTestCase):
             )
             layer = SimpleNamespace(tp_q_head_num=heads, v_head_dim=dim)
             out = TpuPallasSparseMlaAttnBackend._forward_mla_dcp(
-                backend, q_all, None, layer, None, q_rope=q_pe_all, topk_indices=rows
+                backend,
+                q_all,
+                None,
+                layer,
+                SimpleNamespace(spec_info=None),
+                q_rope=q_pe_all,
+                topk_indices=rows,
             )
             return out.view(tokens, heads, dim)
 
@@ -422,7 +438,9 @@ class TestIndexPageIndices(CustomTestCase):
         TpuPallasSparseMlaAttnBackend._rebind_dcp_metadata(backend)
         self.assertIs(md.page_indices, stripe)
         self.assertIs(md.kv_lens, local_kv)
-        self.assertIs(_index_kv_lens(backend, None), global_kv)
+        self.assertIs(
+            _index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv
+        )
         expected = index_page_indices(stripe, num_seqs=2, dcp=4)
         torch.testing.assert_close(_index_page_indices(backend), expected)
 
@@ -456,7 +474,9 @@ class TestIndexPageIndices(CustomTestCase):
         self.assertIsNone(md.dcp_index_page_indices)
         self.assertIs(md.page_indices, stripe)
         self.assertIs(md.kv_lens, local_kv)
-        self.assertIs(_index_kv_lens(backend, None), global_kv)
+        self.assertIs(
+            _index_kv_lens(backend, SimpleNamespace(spec_info=None)), global_kv
+        )
         self.assertIs(_index_page_indices(backend), stripe)
 
 
@@ -567,7 +587,9 @@ class TestShardedIndexDecodeMerge(CustomTestCase):
             return TpuPallasSparseMlaAttnBackend._index_topk_dcp_shards(
                 backend,
                 forward_batch=SimpleNamespace(
-                    forward_mode=ForwardMode.DECODE, reuse_dsa_topk_indices=True
+                    forward_mode=ForwardMode.DECODE,
+                    reuse_dsa_topk_indices=True,
+                    spec_info=None,
                 ),
                 layer_id=0,
                 query=torch.zeros(len(lens), 2, 4),
@@ -712,7 +734,7 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                     backend, **kw
                 )
             )
-            fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND)
+            fb = SimpleNamespace(forward_mode=ForwardMode.EXTEND, spec_info=None)
             out = TpuPallasSparseMlaAttnBackend._index_topk_kpool_dcp(
                 backend,
                 forward_batch=fb,
@@ -834,6 +856,84 @@ class TestKpoolShardedIndexBackend(CustomTestCase):
                 self.assertFalse(
                     fn(attn, SimpleNamespace(forward_mode=ForwardMode.DRAFT_EXTEND_V2))
                 )
+
+
+class TestDcpShardDraftFlag(unittest.TestCase):
+    def test_dsa_nextn_respects_env_flag_and_keeps_dflash_unsharded(self):
+        from unittest.mock import patch
+
+        from sglang.srt.configs.model_config import (
+            dsa_draft_shards_under_dcp,
+            mla_attention_dcp_size,
+        )
+        from sglang.srt.mem_cache.kv_cache_configurator import draft_loc_space_scale
+        from sglang_tpu.tpu_platform import TpuSRTPlatform
+
+        dsa_cfg = SimpleNamespace(
+            architectures=["GlmMoeDsaForCausalLMNextN"],
+            index_topk=2048,
+        )
+        dflash_cfg = SimpleNamespace(architectures=["DFlashDraftModel"])
+        tpu_plat = TpuSRTPlatform()
+
+        # Default (SGLANG_TPU_DCP_SHARD_DRAFT=True): DSA NEXTN shards with target.
+        with (
+            patch("sglang.srt.configs.model_config.current_platform", tpu_plat),
+            tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.override(True),
+        ):
+            self.assertTrue(dsa_draft_shards_under_dcp(dsa_cfg, 8))
+            self.assertEqual(
+                mla_attention_dcp_size(dsa_cfg, dcp_size=8, is_nextn=True), 8
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dsa_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                1,
+            )
+            # DFlash / non-DSA remains unsharded under dcp_draft_pool_uses_token_pages.
+            self.assertEqual(
+                mla_attention_dcp_size(dflash_cfg, dcp_size=8, is_nextn=True), 1
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dflash_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                8,
+            )
+
+        # Disabled (SGLANG_TPU_DCP_SHARD_DRAFT=False): A/B fallback to unsharded draft.
+        with (
+            patch("sglang.srt.configs.model_config.current_platform", tpu_plat),
+            tpu_envs.SGLANG_TPU_DCP_SHARD_DRAFT.override(False),
+        ):
+            self.assertFalse(dsa_draft_shards_under_dcp(dsa_cfg, 8))
+            self.assertEqual(
+                mla_attention_dcp_size(dsa_cfg, dcp_size=8, is_nextn=True), 1
+            )
+            self.assertEqual(
+                draft_loc_space_scale(
+                    hf_config=dsa_cfg, use_mla_backend=True, dcp_size=8
+                ),
+                8,
+            )
+
+    def test_dcp_global_kv_lens_prefers_rpa_draft_kv_lens(self):
+        from sglang_tpu.attention_pallas_mla_sparse import _dcp_global_kv_lens
+
+        base_lens = torch.tensor([128, 256], dtype=torch.int32)
+        draft_lens = torch.tensor([129, 257], dtype=torch.int32)
+        backend = SimpleNamespace(
+            forward_metadata=SimpleNamespace(dcp_kv_lens_global=base_lens)
+        )
+        fb_no_spec = SimpleNamespace(spec_info=None)
+        self.assertIs(_dcp_global_kv_lens(backend, fb_no_spec), base_lens)
+        fb_plain = SimpleNamespace(spec_info=SimpleNamespace(rpa_draft_kv_lens=None))
+        self.assertIs(_dcp_global_kv_lens(backend, fb_plain), base_lens)
+        fb_draft = SimpleNamespace(
+            spec_info=SimpleNamespace(rpa_draft_kv_lens=draft_lens)
+        )
+        self.assertIs(_dcp_global_kv_lens(backend, fb_draft), draft_lens)
 
 
 if __name__ == "__main__":

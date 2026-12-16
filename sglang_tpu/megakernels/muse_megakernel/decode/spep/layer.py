@@ -402,10 +402,15 @@ def _ring(step: EPLayerStep, p: EPPlan):
     if step.kind == "fp4":
         return S["w13"], S["w13s"], S["w2"]
     n = p.slots("fp8")
+    W13, W2 = S["w13"], S["w2"]
+    if p.nslot % 2:
+        # an odd fp4 slot count: fp8 slot pairs leave the last slot out
+        W13 = W13.at[pl.ds(0, 2 * n)]
+        W2 = W2.at[pl.ds(0, 2 * n)]
     return (
-        S["w13"].reshape(n, He // 4, 2 * CI),
+        W13.reshape(n, He // 4, 2 * CI),
         S["w13s"],
-        S["w2"].reshape(n, CI // 4, He),
+        W2.reshape(n, CI // 4, He),
     )
 
 
