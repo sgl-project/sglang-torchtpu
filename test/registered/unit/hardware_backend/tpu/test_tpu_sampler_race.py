@@ -3,7 +3,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import torch
-from parameterized import parameterized
 
 from sglang.srt.environ import envs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -161,8 +160,7 @@ def _logprobs(device: str) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 class TestTpuOutputLogprobProcessor(unittest.TestCase):
-    @parameterized.expand(["cpu", "tpu"])
-    def test_sampled_token_only_matches_the_base_processor(self, device):
+    def _check_sampled_token_only_matches_the_base_processor(self, device):
         if device == "tpu" and not _tpu_available():
             self.skipTest("torch_tpu is not installed")
         logprobs, token_ids = _logprobs(device)
@@ -181,13 +179,12 @@ class TestTpuOutputLogprobProcessor(unittest.TestCase):
         self.assertIsNone(result.top_logprobs_val)
         self.assertIsNone(result.token_ids_logprobs_val)
 
-    @parameterized.expand(
-        [
-            ("top_logprobs", [0, 2, 0, 0, 0], [None] * 5),
-            ("token_ids_logprobs", [0] * 5, [None, [1, 2], None, None, None]),
-        ]
-    )
-    def test_other_logprob_requests_keep_the_base_path(
+    def test_sampled_token_only_matches_the_base_processor(self):
+        for device in ("cpu", "tpu"):
+            with self.subTest(device=device):
+                self._check_sampled_token_only_matches_the_base_processor(device)
+
+    def _check_other_logprob_requests_keep_the_base_path(
         self, _name, top_nums, token_id_lists
     ):
         logprobs, token_ids = _logprobs("cpu")
@@ -205,6 +202,14 @@ class TestTpuOutputLogprobProcessor(unittest.TestCase):
             processor, logprobs, top_nums, token_id_lists, token_ids
         )
         self.assertEqual(result, "base")
+
+    def test_other_logprob_requests_keep_the_base_path(self):
+        for case in [
+            ("top_logprobs", [0, 2, 0, 0, 0], [None] * 5),
+            ("token_ids_logprobs", [0] * 5, [None, [1, 2], None, None, None]),
+        ]:
+            with self.subTest(case=case):
+                self._check_other_logprob_requests_keep_the_base_path(*case)
 
 
 def _sampling_info(bs, vocab, top_p):
@@ -224,8 +229,7 @@ def _sampling_info(bs, vocab, top_p):
 
 
 class TestSampledTokenLogprobFromProbs(unittest.TestCase):
-    @parameterized.expand([("plain", 1.0), ("top_p", 0.8)])
-    def test_matches_the_full_vocabulary_log(self, _name, top_p):
+    def _check_matches_the_full_vocabulary_log(self, _name, top_p):
         bs, vocab = 5, 97
         torch.manual_seed(0)
         logits = torch.randn(bs, vocab) * 4
@@ -268,20 +272,12 @@ class TestSampledTokenLogprobFromProbs(unittest.TestCase):
         self.assertTrue(torch.equal(results[True][0], results[False][0]))
         self.assertTrue(torch.equal(results[True][1], results[False][1]))
 
-    @parameterized.expand(
-        [
-            ("sampled_only", {}, True),
-            ("greedy", {"is_all_greedy": True}, False),
-            ("sampling_mask", {"sampling_mask_batch_indices": [0]}, False),
-            ("deterministic", {"enable_deterministic": True}, False),
-            ("rl_on_policy", {"rl_on_policy_target": "fsdp"}, False),
-            ("original_logprob", {"original": True}, False),
-            ("top_logprobs", {"top_nums": [0, 3]}, False),
-            ("token_ids_logprobs", {"token_ids": [None, [1]]}, False),
-            ("true_on_policy", {"true_on_policy": True}, False),
-        ]
-    )
-    def test_eligibility(self, _name, case, expected):
+    def test_matches_the_full_vocabulary_log(self):
+        for case in [("plain", 1.0), ("top_p", 0.8)]:
+            with self.subTest(case=case):
+                self._check_matches_the_full_vocabulary_log(*case)
+
+    def _check_eligibility(self, _name, case, expected):
         sampler = SimpleNamespace(
             enable_deterministic=case.get("enable_deterministic", False),
             rl_on_policy_target=case.get("rl_on_policy_target"),
@@ -306,6 +302,21 @@ class TestSampledTokenLogprobFromProbs(unittest.TestCase):
                 case.get("token_ids", [None, None]),
             )
         self.assertEqual(result, expected)
+
+    def test_eligibility(self):
+        for case in [
+            ("sampled_only", {}, True),
+            ("greedy", {"is_all_greedy": True}, False),
+            ("sampling_mask", {"sampling_mask_batch_indices": [0]}, False),
+            ("deterministic", {"enable_deterministic": True}, False),
+            ("rl_on_policy", {"rl_on_policy_target": "fsdp"}, False),
+            ("original_logprob", {"original": True}, False),
+            ("top_logprobs", {"top_nums": [0, 3]}, False),
+            ("token_ids_logprobs", {"token_ids": [None, [1]]}, False),
+            ("true_on_policy", {"true_on_policy": True}, False),
+        ]:
+            with self.subTest(case=case):
+                self._check_eligibility(*case)
 
 
 if __name__ == "__main__":
