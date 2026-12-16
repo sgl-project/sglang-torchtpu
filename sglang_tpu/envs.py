@@ -643,6 +643,10 @@ class TpuEnvs:
     # Muse Wave-7B: allow DECODE_REPLICA_SLOTS > 0 alongside PREFILL_EPLB_STATS_PATH when
     # PrefillEplbManager._refresh_decode_replicas keeps _fused_decode_rep_* synchronized.
     SGLANG_TPU_MUSE_KERNEL_DECODE_SYNC_PREFILL_EPLB = EnvBool(False)
+    # Batch-dependent Step (c) K=N replica cutoff: drop preloaded replicas to R=0 when
+    # decode bucket n_tok >= cutoff (-1 = auto: 384 on TP=16, 0/off on TP!=16;
+    # 0 = disabled; >0 = explicit n_tok cutoff).
+    SGLANG_TPU_MUSE_DECODE_KN_R0_MIN_TOKENS = EnvInt(-1)
     # Muse decode Wave-5: extend decode/verify fused batch caps from 256 -> 384
     # (64 seqs x dq=6 DFlash d=6 verify & draft) across MuseSparkMoE fuse-all decode,
     # decode_norm_router, decode_qkv_epilogue, bridge_all_reduce, and DFlash FP8 draft.
