@@ -3140,7 +3140,8 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
     for qp in q_parts:
         assert qp.shape[0] == tp_deg and qp.shape[2] == k_local
         chunk_sizes.append(int(qp.shape[1]))
-    t_shard = sum(chunk_sizes)
+    t_orig = sum(chunk_sizes)
+    t_shard = t_orig
     if any(c < 64 or c % 64 != 0 for c in chunk_sizes):
         return pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
             jnp.concatenate(q_parts, axis=1),
@@ -3153,6 +3154,20 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
             d_order=d_order,
             stage_sends_mode=stage_sends_mode,
         )
+    if d_order is None and bn == 1024 and t_orig % 128 == 0:
+        if 384 <= t_orig <= 1920 and t_orig % 512 != 0 and not (t_orig == 768 and tp_deg == 8):
+            pad_to = 512
+        elif 2304 <= t_orig <= 2944:
+            pad_to = 3072
+        elif 3200 <= t_orig <= 3968:
+            pad_to = 4096
+        else:
+            pad_to = 0
+        pad_len = (pad_to - (t_orig % pad_to)) % pad_to if pad_to else 0
+        if pad_len > 0:
+            q_parts = (*q_parts[:-1], jnp.pad(q_parts[-1], ((0, 0), (0, pad_len), (0, 0))))
+            chunk_sizes[-1] = chunk_sizes[-1] + pad_len
+            t_shard = t_orig + pad_len
 
     num_parts = len(q_parts)
     _, _, n_dim = wo_fp8_xor_3d.shape
@@ -3569,7 +3584,7 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
     ss_tag = f"_ss{eff_stage_mode}" if eff_stage_mode > 0 else ""
     r2_tag = "_r2" if use_ring2 else ""
     chunk_tag = "_".join(str(c) for c in chunk_sizes)
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _opt_wo_nchunk_kernel,
         grid=(num_t_half, tp_deg, num_j),
         in_specs=[
@@ -3585,6 +3600,7 @@ def pallas_option3d_nchunk_async_a2a_wo_3d_static_fp8(
         compiler_params=cp,
         name=f"pallas_a3_wo_{num_parts}chunk_c{chunk_tag}_bn{bn_eff}{ss_tag}{r2_tag}",
     )(*q_parts, wo_fp8_xor_3d, wo_scale_2d)
+    return out[:t_orig] if t_shard != t_orig else out
 
 
 def pallas_option3d_2chunk_async_a2a_wo_3d_static_fp8(
