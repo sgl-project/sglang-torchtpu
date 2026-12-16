@@ -4,10 +4,11 @@
 Why: Over the wave the last stage sends a forward's outputs after it has
      launched the next forward (Scheduler._pp_output_send_deferred). At
      ``--pp-async-batch-depth`` d >= 2 the outputs sent in an iteration come
-     from the micro-batch launched d iterations ago, and this iteration's
-     launch first waits for the forward before it. Sending after the launch
-     then holds outputs that were ready a forward earlier, and the first stage
-     waits on them once per lap of the ring.
+     from the micro-batch launched d iterations ago. Their host copy starts at
+     that forward's own launch (pp_output_copy), so it is usually done by this
+     iteration's exchange. Sending after the launch then holds outputs that
+     were ready a forward earlier, and the first stage waits on them once per
+     lap of the ring.
 How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
      AROUND Scheduler._pp_commit_send_output_work_and_preprocess_output_tensors
      issues the deferred send right after the pre-forward exchange, before the
@@ -16,9 +17,9 @@ How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
      after the launch. It applies wherever Scheduler.event_loop_pp runs,
      including a P/D prefill loop built on it. Depth 1, the disaggregated PP
      loops that do not run it, outputs of the newest forward, and outputs of a
-     forward a launch throttle has not waited for (set_unwaited_forwards) keep
-     the send after the launch. pp_output_copy's launch-time host copies
-     supply the send either way.
+     forward named by set_unwaited_forwards (one a launch throttle has not
+     waited for) keep the send after the launch. pp_output_copy's launch-time
+     host copies supply the send either way.
 Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
 Remove when: the deferred send moves into sglang_tpu with the wave.
 """
@@ -38,8 +39,8 @@ _in_event_loop_pp: weakref.WeakSet[Scheduler] = weakref.WeakSet()
 # Schedulers whose current iteration already sent its outputs before the launch.
 _sent_before_launch: weakref.WeakSet[Scheduler] = weakref.WeakSet()
 # Per scheduler, the forwards before its newest launch that its launch throttle
-# has not waited for. Absent means each launch waits for the forward before it,
-# as torch_tpu's dispatch does.
+# has not waited for. Absent, every forward before the newest launch may send
+# early: if it is still running, the send blocks the host until its copy lands.
 _unwaited_forwards: weakref.WeakKeyDictionary[Scheduler, tuple[torch.Event, ...]] = (
     weakref.WeakKeyDictionary()
 )
@@ -63,9 +64,10 @@ def mark_event_loop_pp(original, scheduler: Scheduler, *args, **kwargs):
 
 def _sends_before_launch(scheduler: Scheduler, next_first_rank_mb_id: int) -> bool:
     """Whether the outputs this iteration sends came from an older forward than
-    the newest launch, one that a launch has waited for. The send waits for
-    their host copy; a copy still running delays this launch while the forward
-    launched last iteration keeps the device busy."""
+    the newest launch, one not named by set_unwaited_forwards. The send waits
+    for their host copy, started at that forward's launch; a copy still running
+    delays this launch, while the device can still run the most recently
+    launched forward."""
     if (
         scheduler not in _in_event_loop_pp
         or get_parallel().pp_async_batch_depth < 2
@@ -80,7 +82,7 @@ def _sends_before_launch(scheduler: Scheduler, next_first_rank_mb_id: int) -> bo
         )
     # When the micro-batches launched since were all empty, these outputs come
     # from the newest forward: send after the launch. So do outputs of a forward
-    # no launch has waited for, whose send would block before the launch.
+    # named by set_unwaited_forwards, whose send could block before the launch.
     # Identity, unlike polling the event, decides alike on every rank.
     return ready_event is not scheduler.launch_event and not any(
         ready_event is forward for forward in _unwaited_forwards.get(scheduler, ())
