@@ -13,9 +13,11 @@ How: AROUND Scheduler.event_loop_pp marks the schedulers running that loop.
      issues the deferred send right after the pre-forward exchange, before the
      launch, when an older forward than the newest launch produced the queued
      outputs. AROUND Scheduler._pp_send_deferred_output then skips the send
-     after the launch. Depth 1, the disaggregated PP loops, and outputs of the
-     newest forward keep the send after the launch. pp_output_copy's
-     launch-time host copies supply the send either way.
+     after the launch. It applies wherever Scheduler.event_loop_pp runs,
+     including a P/D prefill loop built on it. Depth 1, the disaggregated PP
+     loops that do not run it, and outputs of the newest forward keep the send
+     after the launch. pp_output_copy's launch-time host copies supply the send
+     either way.
 Upstream PR or issue: not filed; the wave and its deferred send are TPU only.
 Remove when: the deferred send moves into sglang_tpu with the wave.
 """
