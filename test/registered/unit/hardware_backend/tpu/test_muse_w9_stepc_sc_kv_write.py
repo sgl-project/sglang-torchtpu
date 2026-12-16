@@ -43,8 +43,10 @@ def test_step_c_sc_routing_guards_and_tpu7x_aot_hlo():
         assume_q1: bool = True,
         has_ksum: bool = False,
         phys_override: int | None = None,
+        nb_override: int | None = None,
     ):
-        n_swa, n_ful, n_stack, nb = 46, 16, 60, max(32, B + 8)
+        n_swa, n_ful, n_stack = 46, 16, 60
+        nb = nb_override if nb_override is not None else max(32, B + 8)
         phys = phys_override if phys_override is not None else (256 if d2 else 128)
         pps = 544
         ks_s = jax.ShapeDtypeStruct((n_stack, t_toks, 1, 4, 128), f8)
@@ -176,6 +178,21 @@ def test_step_c_sc_routing_guards_and_tpu7x_aot_hlo():
         )
         assert not seen_sc, (B, aq1, phys_ov, has_ks, seen_sc)
         assert any(n.startswith("StepC_write_kv_unified_6d_stack_") for n in seen_tc), seen_tc
+
+    # 3. >16 GiB per-tensor SparseCore cap falls back cleanly to TC (0-copy, <=16 GiB stays on SC).
+    # 6272 * 46 * 128 * 4 * 128 = 18,907,922,432 bytes (~17.61 GiB > 16 GiB).
+    for B_lg, nb_lg, expect_sc in (
+        (64, 5696, True),   # 5696 * 46 * 65536 = 17,170,432,000 (~15.99 GiB <= 16 GiB)
+        (64, 6272, False),  # 17.61 GiB > 16 GiB -> clean TC fallback
+        (384, 6272, False),
+    ):
+        comp, seen_tc, seen_sc = _run_aot(B_lg, B_lg, nb_override=nb_lg)
+        if expect_sc:
+            assert len(seen_sc) == 1 and not seen_tc, (B_lg, nb_lg, seen_sc, seen_tc)
+        else:
+            assert not seen_sc, (B_lg, nb_lg, seen_sc)
+            assert any(n.startswith("StepC_write_kv_unified_6d_stack_") for n in seen_tc), seen_tc
+            assert comp.memory_analysis().temp_size_in_bytes < 64 * 1024 * 1024
 
 
 def test_step_c_wave_scalar_interpret_0ulp_parity():

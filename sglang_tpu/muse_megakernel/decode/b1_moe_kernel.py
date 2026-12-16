@@ -2446,6 +2446,9 @@ def write_decode_kv_unified_6d_stack_jax(
     sub_toks = page_size // ksum_n_sub
     interpret_mode = interpret is not False
     tpu_version = 0 if interpret_mode else get_tpu_version()
+    _sc_max_hbm_bytes = 1 << 34  # SparseCore TecLoweringEmitter 16 GiB per-tensor HBM limit.
+    c_swa_bytes = int(c_swa.size) * int(c_swa.dtype.itemsize)
+    c_ful_bytes = int(c_ful.size) * int(c_ful.dtype.itemsize)
     if (
         not interpret_mode
         and not has_ksum
@@ -2456,6 +2459,8 @@ def write_decode_kv_unified_6d_stack_jax(
         and kv_tail_shape == (1, 4, 128)
         and cache_dtype == jnp.float8_e4m3fn
         and (phys_page_size % 2) == 0
+        and c_swa_bytes <= _sc_max_hbm_bytes
+        and c_ful_bytes <= _sc_max_hbm_bytes
     ):
         sc_info = pltpu.get_tpu_info().sparse_core
         if sc_info is not None:
