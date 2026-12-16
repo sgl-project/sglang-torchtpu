@@ -6168,6 +6168,46 @@ def gmm_v2_fused_rs(
         size_k2 // lhs2_quant_block_size,
     )
 
+    _raw_stg_slots = (
+        int(
+            getattr(envs, "SGLANG_TPU_MUSE_KERNEL_GMM_STAGING_SLOTS", None).get()
+            or 0
+        )
+        if getattr(envs, "SGLANG_TPU_MUSE_KERNEL_GMM_STAGING_SLOTS", None) is not None
+        else 0
+    )
+    _stg_base_ok = (
+        not fp8_direct_write
+        and _eo_raw_g2 == 0
+        and _g2a_val in (1, 2, 4, 6)
+        and tile_m <= 256
+        and not eff_hot_interleave
+    )
+    _stg_vmem_safe = (
+        _stg_base_ok
+        and not enable_chipmate
+        and num_w1_bufs * tile_n1 <= 4096
+    )
+    _eff_stg_slots = (
+        _raw_stg_slots
+        if (
+            2 <= _raw_stg_slots <= 8
+            and _stg_vmem_safe
+        )
+        else (
+            8
+            if (eff_static_fp8_rs > 0.0 and _stg_base_ok and not enable_chipmate)
+            else (
+                6
+                if (
+                    _raw_stg_slots == 0
+                    and _stg_vmem_safe
+                    and ep_size == 8
+                )
+                else 4
+            )
+        )
+    )
     scratch_shapes = [
         # metadata_ref
         MetadataRef(
@@ -6210,24 +6250,10 @@ def gmm_v2_fused_rs(
             out_dtype,
         ),
         # scatter_staging_3x_ref — 4D: 8-slot staging under static FP8 RS (1 MiB/slot, reuses
-        # existing 8-slot sems & tiled_out_1x VMEM headroom to absorb ICI RS jitter); 4-slot otherwise.
+        # existing 8-slot sems & tiled_out_1x VMEM headroom to absorb ICI RS jitter); 6-slot
+        # default under VMEM-safe BF16 RS (4D weights / no chipmate, tile_m<=256, ep_size==8); 4 otherwise.
         pltpu.VMEM(
-            (
-                8
-                if (
-                    eff_static_fp8_rs > 0.0
-                    and not fp8_direct_write
-                    and _eo_raw_g2 == 0
-                    and _g2a_val in (1, 2, 4, 6)
-                    and tile_m <= 256
-                    and not eff_hot_interleave
-                    and not enable_chipmate
-                )
-                else 4,
-                tile_m,
-                n2_cols,
-                num_lanes,
-            ),
+            (_eff_stg_slots, tile_m, n2_cols, num_lanes),
             stg_payload_dtype,
         ),
         # partial_out1_ref: 2D (tile_m, padded_k1) LHS VMEM cache for W4A16, FP8 LHS cache for W8A8, or FP8 W2 cache
@@ -6995,6 +7021,7 @@ def gmm_v2_fused_rs(
         f"{_kc_tag}"
         f"{_sfp8_tag}"
         f"{'-ikm' if use_in_kernel_bs_meta else ''}"
+        f"{f'-stg{_eff_stg_slots}' if _eff_stg_slots != 4 and eff_static_fp8_rs == 0.0 else ''}"
     )
     kernel_kwargs = dict(
         fused_dims=fused_dims,
