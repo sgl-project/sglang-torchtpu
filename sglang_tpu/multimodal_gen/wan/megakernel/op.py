@@ -83,11 +83,12 @@ def build_stack_op(
 ):
     """Register the torch op; call on every rank after distributed init.
     ``trace``: ``kernel.stack``'s xprof regions (SGLANG_TPU_MK_TRACE_REGIONS)."""
-    from torch_tpu._internal.pallas import get_pallas_mesh
+    import torch
+    import torch_tpu  # noqa: F401
 
     from sglang_tpu.pallas_jax_op import cpu_export_jax_op
 
-    mesh = get_pallas_mesh(AXES, (cfg_ranks, sp))
+    mesh = torch.tpu.pallas.get_pallas_mesh(AXES, (cfg_ranks, sp))
     sharded = sharded_stack(mesh, cfg, tiling, sp, trace)
 
     def stack(

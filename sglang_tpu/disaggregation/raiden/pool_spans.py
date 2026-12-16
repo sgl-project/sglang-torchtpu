@@ -8,11 +8,15 @@ import hashlib
 from types import SimpleNamespace
 from typing import Any, NamedTuple, Optional, Sequence
 
-from sglang.srt.disaggregation.utils import compute_mamba_state_slice_blocks
 from sglang_tpu.disaggregation.raiden.reshard_schedule import (
     ReshardGeometry,
     head_bytes,
     head_slice_params,
+)
+from sglang_tpu.disaggregation.raiden.state_sharding import (
+    ConvShardGroup,
+    compute_state_slice_blocks,
+    resolve_conv_shard_groups,
 )
 
 # Two per-layer KV page layouts can cross a pipeline transfer:
@@ -82,9 +86,10 @@ class StateShard(NamedTuple):
     layer_id: int
     # The head-sharded axis of a row; None for state every rank holds whole.
     axis: Optional[int]
-    # Full extents of the sub-blocks of that axis that are sharded one by one
-    # (a conv row is [query | key | value]); None when it is sharded as a whole.
-    groups: Optional[list[int]] = None
+    # Full extents (plain int or (full_dim, head_dim) head-granularity pair) of
+    # the sub-blocks of that axis that are sharded one by one (a conv row is
+    # [query | key | value]); None when it is sharded as a whole.
+    groups: Optional[list[ConvShardGroup]] = None
 
 
 def _producer_tensor_kv_heads(tensor: Any) -> int:
@@ -161,11 +166,10 @@ def state_shard_spans(
     ``[rank * ratio, (rank + 1) * ratio)``, ``ratio = dst_attn_tp // workers``,
     and cuts its share into theirs.
     Each pool's ``shard`` (pool_transfer.state_pools) gives the row geometry,
-    and compute_mamba_state_slice_blocks, which the other transfer backends
-    follow too, says where each share of each sub-block goes: one span per
-    sub-block (and destination rank), repeated over the rows before the
-    sharded axis (the taps of a conv row). The spans are page-indexed: offsets
-    inside the one destination row.
+    and state_sharding.compute_state_slice_blocks says where each share of each
+    sub-block goes: one span per sub-block (and destination rank), repeated over
+    the rows before the sharded axis (the taps of a conv row). The spans are
+    page-indexed: offsets inside the one destination row.
     """
     dst_ranks = range(dst_attn_tp)
     if workers > 1 and dst_attn_tp > 1:
@@ -181,27 +185,45 @@ def state_shard_spans(
         dst_ranks = range(rank * ratio, (rank + 1) * ratio)
         for pool in pools:
             shard = pool["shard"]
-            extents = shard["groups"] or [shard["full_dim"]]
-            if any(extent % dst_attn_tp for extent in extents):
+            if shard["groups"]:
+                try:
+                    resolve_conv_shard_groups(shard["groups"], dst_attn_tp)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Raiden pipeline transfer: the state row of {pool['tag']} "
+                        f"(sub-blocks of {shard['groups']} units) does not shard "
+                        f"evenly over attention TP {dst_attn_tp}"
+                    ) from exc
+            elif shard["full_dim"] % dst_attn_tp:
                 raise ValueError(
                     f"Raiden pipeline transfer: the state row of {pool['tag']} "
-                    f"(sub-blocks of {extents} units) does not shard evenly "
-                    f"over attention TP {dst_attn_tp}"
+                    f"(sub-blocks of {[shard['full_dim']]} units) does not shard "
+                    f"evenly over attention TP {dst_attn_tp}"
                 )
     result = []
     for pool in pools:
         shard = pool["shard"]
         dim, unit, outer = shard["dim"], shard["unit_bytes"], shard["outer"]
-        if (dim * workers) % dst_attn_tp:
-            raise ValueError(
-                f"Raiden pipeline state pool {pool['tag']} has width "
-                f"{dim * workers} (dim={dim}, workers={workers}), which is not "
-                f"divisible by decode attention TP {dst_attn_tp}"
-            )
-        dst_dim = dim * workers // dst_attn_tp
+        if shard["groups"]:
+            try:
+                dst_dim, _ = resolve_conv_shard_groups(shard["groups"], dst_attn_tp)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} with sub-blocks "
+                    f"{shard['groups']} is not compatible with decode attention TP "
+                    f"{dst_attn_tp}"
+                ) from exc
+        else:
+            if (dim * workers) % dst_attn_tp:
+                raise ValueError(
+                    f"Raiden pipeline state pool {pool['tag']} has width "
+                    f"{dim * workers} (dim={dim}, workers={workers}), which is not "
+                    f"divisible by decode attention TP {dst_attn_tp}"
+                )
+            dst_dim = dim * workers // dst_attn_tp
         spans = []
         for dst_rank in dst_ranks:
-            blocks = compute_mamba_state_slice_blocks(
+            blocks = compute_state_slice_blocks(
                 src_dim=dim,
                 dst_dim=dst_dim,
                 src_attn_tp_size=workers,
@@ -245,15 +267,71 @@ def fanout_spans(
     swa: list[int],
     dst_attn_tp: int,
     page_shards: dict | None = None,
+    page_stripes: dict | None = None,
+    start: int = 0,
 ) -> list[Any]:
     """Pages of pools without a kv-head axis, for every rank of a
     ``dst_attn_tp``-wide consumer: each rank holds every such page, or for a
-    kind in ``page_shards`` (ranks per split) its share, the byte range
-    ``rank % ranks`` of the page's ``ranks`` equal parts."""
+    kind in ``page_shards`` (ranks per split) its share, or for a kind in
+    ``page_stripes`` (DCP size) whole pages striped round-robin by page index
+    across ranks ``rank % stripes``."""
     result = []
     for pool in pools:
         blocks = swa if is_swa_pool(pool["tag"]) else full
-        shards = (page_shards or {}).get(pool_kind(pool["tag"]), 1)
+        kind = pool_kind(pool["tag"])
+        shards = (page_shards or {}).get(kind, 1)
+        stripes = (page_stripes or {}).get(kind, 1)
+        if stripes > 1:
+            if shards > 1:
+                raise ValueError(
+                    f"Pool {pool['tag']} cannot set both page_shards ({shards}) "
+                    f"and page_stripes ({stripes})"
+                )
+            if dst_attn_tp % stripes:
+                raise ValueError(
+                    f"Raiden page-striped pool {pool['tag']} (stripes={stripes}) "
+                    f"requires dst_attn_tp ({dst_attn_tp}) divisible by stripes"
+                )
+            if start % stripes:
+                raise ValueError(
+                    f"Raiden page-striped transfer of {pool['tag']} requires "
+                    f"stripe-aligned start (start={start}, stripes={stripes})"
+                )
+            stride = pool["block_stride_bytes"]
+            num_stripes = (len(blocks) + stripes - 1) // stripes
+            spans = []
+            for rank in range(dst_attn_tp):
+                dcp_rank = rank % stripes
+                for s in range(num_stripes):
+                    src_index = s * stripes + dcp_rank
+                    if src_index >= len(blocks):
+                        # Partial tail stripe: unused rank slots still need uniform
+                        # coverage for tpu-sync's ValidateSpanCoverage; fill with the
+                        # last real page (never read by decode before being overwritten).
+                        src_index = len(blocks) - 1
+                    spans.append(
+                        SimpleNamespace(
+                            src_block_ordinal=src_index,
+                            src_offset_bytes=0,
+                            dst_block_index=0,
+                            dst_offset_bytes=s * stride,
+                            size_bytes=stride,
+                            src_stride_bytes=0,
+                            dst_stride_bytes=0,
+                            count=1,
+                            dst_unit_ordinal=rank,
+                        )
+                    )
+            result.append(
+                SimpleNamespace(
+                    tag=pool["tag"],
+                    block_ids=list(blocks),
+                    declared_bytes=len(spans) * stride,
+                    dst_space_version=1,
+                    spans=spans,
+                )
+            )
+            continue
         if pool["block_stride_bytes"] % shards:
             raise ValueError(f"A page of {pool['tag']} does not split {shards} ways")
         stride = pool["block_stride_bytes"] // shards
@@ -547,6 +625,8 @@ def part_spans(
     with_swa: bool,
     stripe: tuple[int, int] | None = None,
     page_shards: dict | None = None,
+    page_stripes: dict | None = None,
+    start: int = 0,
 ) -> list[Any]:
     """Spans of one transfer over the full-attention pools and, when with_swa
     (a closing transfer, which holds the request's last page), the
@@ -578,6 +658,8 @@ def part_spans(
             swa,
             dst_attn_tp,
             page_shards,
+            page_stripes,
+            start=start,
         )
         + (
             head_slice_spans(
@@ -618,8 +700,14 @@ def part_destination_blocks(
     for pool in pools:
         if only_tags is not None and pool["tag"] not in only_tags:
             continue
+        stripes = int(pool.get("stripes", 1))
         if is_last_page_pool(pool["tag"]):
-            local = list(full)[start : start + count]
+            if stripes > 1:
+                local = list(full)[
+                    start // stripes : (start + count + stripes - 1) // stripes
+                ]
+            else:
+                local = list(full)[start : start + count]
             if last_page and local:
                 tags.append(pool["tag"])
                 blocks.append(int(local[-1]))
@@ -631,6 +719,11 @@ def part_destination_blocks(
             continue
         if is_swa:
             local, remote_count = list(swa)[:source_swa_count], source_swa_count
+        elif stripes > 1:
+            stripe_start = start // stripes
+            stripe_count = (count + stripes - 1) // stripes
+            local = list(full)[stripe_start : stripe_start + stripe_count]
+            remote_count = stripe_count
         else:
             local, remote_count = list(full)[start : start + count], count
         if not local:

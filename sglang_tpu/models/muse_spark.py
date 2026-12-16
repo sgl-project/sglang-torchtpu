@@ -43,9 +43,8 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.moe.fused_moe_triton.layer import FusedMoE
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.fp8 import Fp8Config, Fp8MoEMethod, fp8_dtype
+from sglang.srt.layers.quantization.fp8 import Fp8Config, fp8_dtype
 from sglang.srt.layers.quantization.modelopt_quant import ModelOptQuantConfig
-from sglang.srt.layers.quantization.unquant import UnquantizedFusedMoEMethod
 from sglang.srt.layers.radix_attention import RadixAttention
 from sglang.srt.layers.utils import PPMissingLayer, copy_or_rebind_param
 from sglang.srt.layers.utils.common import add_prefix
@@ -67,6 +66,7 @@ from sglang_tpu.moe.router_topk_tpu import (
     register_router_topk_op,
     sigmoid_router_topk,
 )
+from sglang_tpu.quantization.moe import TpuFp8MoEMethod, TpuUnquantizedFusedMoEMethod
 
 logger = logging.getLogger(__name__)
 
@@ -351,7 +351,7 @@ def _uses_quantized_experts(
     )
 
 
-class _HostQuantizedFp8MoEMethod(Fp8MoEMethod):
+class _HostQuantizedFp8MoEMethod(TpuFp8MoEMethod):
     """Per-expert dynamic FP8 MoE whose BF16 checkpoint weights are quantized on
     host during streaming load so single-device PP stages never hold both the
     BF16 and FP8 expert stacks in HBM."""
@@ -439,7 +439,7 @@ class _HostQuantizedFp8Config(Fp8Config):
         return super().get_quant_method(layer, prefix)
 
 
-class MuseTpuBf16MoEMethod(UnquantizedFusedMoEMethod):
+class MuseTpuBf16MoEMethod(TpuUnquantizedFusedMoEMethod):
     """Runs BF16 experts on fused-RS, which applies Muse's post-expert norm.
 
     Only expert TP is supported, because the BF16 kernel does not compile under

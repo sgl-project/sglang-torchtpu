@@ -541,6 +541,7 @@ def compute_metadata(
         q_sz_task,
         k_len,
         q_len,
+        num_q,
         end_k_idx,
     ):
         count = carry.count
@@ -640,9 +641,15 @@ def compute_metadata(
         bkv_sz_cache = jnp.minimum(kv_left_frm_cache, cfgs.bkv_sz)
         new_sz = jnp.minimum(cfgs.bkv_sz - bkv_sz_cache, kv_left_frm_new)
 
-        # Writeback logic: each new k block is written back by the first q block
-        # that attends to it.
-        q_wb = jnp.maximum(0, (kv_len_start - (k_len - q_len))) // cfgs.bq_sz
+        # Writeback logic: each new k block is written back by the last q block
+        # of the sequence that attends to it, after every earlier q block's
+        # lookahead fetch of any shared cached-prefix boundary page has completed.
+        q_wb = num_q - 1
+        if (sliding_window := cfgs.model.sliding_window) is not None:
+            max_q_offset = (
+                (k_idx + 1) * cfgs.bkv_sz + sliding_window - 2 - (k_len - q_len)
+            )
+            q_wb = jnp.minimum(q_wb, jnp.maximum(0, max_q_offset) // cfgs.bq_sz)
 
         do_writeback = jnp.where((new_sz > 0) & (q_idx == q_wb), 1, 0)
         if cfgs.serve.skip_kv_write:
@@ -776,7 +783,17 @@ def compute_metadata(
 
     @jax.named_scope("q_loop")
     def q_loop(
-        q_idx, carry, *, s_idx, q_start, q_end, k_len, q_len, num_k, q_global_start
+        q_idx,
+        carry,
+        *,
+        s_idx,
+        q_start,
+        q_end,
+        k_len,
+        q_len,
+        num_q,
+        num_k,
+        q_global_start,
     ):
         q_src = q_start + q_idx * cfgs.bq_sz
         q_sz_task = jnp.clip(q_end - q_src, 0, cfgs.bq_sz)
@@ -843,6 +860,7 @@ def compute_metadata(
             q_sz_task=q_sz_task,
             k_len=k_len,
             q_len=q_len,
+            num_q=num_q,
             end_k_idx=end_k_idx,
         )
 
@@ -869,6 +887,7 @@ def compute_metadata(
             q_end=q_end,
             k_len=k_len,
             q_len=q_len,
+            num_q=num_q,
             num_k=num_k,
             q_global_start=q_global_start,
         )

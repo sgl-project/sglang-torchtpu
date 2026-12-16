@@ -63,13 +63,19 @@ def _probe_that_acks(make_ack, *, lose_cancel=False, bump_tstamp=False):
     return generate_request
 
 
-class TestHealthGenerateCompletionAck(CustomTestCase):
+class _HealthGenerateHarness(CustomTestCase):
     def setUp(self):
         super().setUp()
         enter_scope(self, published_topology(role="tokenizer"))
 
     def call_health_generate(
-        self, generate_request, *, health_progress=None, timeout=0.5
+        self,
+        generate_request,
+        *,
+        health_progress=None,
+        timeout=0.5,
+        dp_size=1,
+        attn_dp_enabled=False,
     ):
         tokenizer_manager = TokenizerManager.__new__(TokenizerManager)
         tokenizer_manager.gracefully_exit = False
@@ -101,7 +107,16 @@ class TestHealthGenerateCompletionAck(CustomTestCase):
             SimpleNamespace(tokenizer_manager=tokenizer_manager)
         )
         try:
-            with patch.object(http_server, "HEALTH_CHECK_TIMEOUT", timeout):
+            with (
+                patch.object(http_server, "HEALTH_CHECK_TIMEOUT", timeout),
+                patch.object(
+                    http_server,
+                    "get_parallel",
+                    return_value=SimpleNamespace(
+                        dp_size=dp_size, attn_dp_enabled=attn_dp_enabled
+                    ),
+                ),
+            ):
                 response = asyncio.run(run())
         finally:
             http_server._global_state = prior_state
@@ -109,6 +124,8 @@ class TestHealthGenerateCompletionAck(CustomTestCase):
         self.assertEqual(tokenizer_manager.rid_to_state, {})
         return response, tokenizer_manager, unretrieved
 
+
+class TestHealthGenerateCompletionAck(_HealthGenerateHarness):
     def test_completion_ack_for_the_probe_passes(self):
         response, tokenizer_manager, unretrieved = self.call_health_generate(
             _probe_that_acks(lambda rid: _ack(rid, seq=7))
@@ -297,6 +314,83 @@ class TestHealthGenerateCompletionAck(CustomTestCase):
                 ):
                     asyncio.run(drive())
                 tm._init_req_state.assert_not_called()
+
+
+def _probe_acking_ranks(ack_ranks, seen):
+    """generate_request stand-in: records each probe and acks it as its pinned
+    DP rank when that rank is in ack_ranks; the others never complete."""
+
+    async def generate_request(obj, request=None, *, is_health_check=False):
+        assert is_health_check
+        seen.append(obj)
+        tokenizer_manager = http_server.get_global_state().tokenizer_manager
+        dp_rank = 0 if obj.routed_dp_rank is None else obj.routed_dp_rank
+        if dp_rank in ack_ranks:
+            tokenizer_manager._handle_health_check_output(
+                _ack(obj.rid, dp_rank=dp_rank)
+            )
+        await asyncio.Event().wait()
+        yield
+
+    return generate_request
+
+
+class TestHealthGenerateEveryDpRank(_HealthGenerateHarness):
+    """/health_generate passes only when every DP rank completes its own probe.
+
+    Under follow_bootstrap_room an unpinned P/D prefill probe (bootstrap_room 0)
+    reached DP0 only, so a hung DP1 stayed in rotation.
+    """
+
+    def call_prefill(self, generate_request, **kwargs):
+        with patch.object(
+            http_server,
+            "get_disagg",
+            return_value=SimpleNamespace(
+                disaggregation_mode=DisaggregationMode.PREFILL.value
+            ),
+        ):
+            return self.call_health_generate(generate_request, **kwargs)
+
+    def test_each_rank_gets_a_pinned_probe_and_all_acks_pass(self):
+        seen = []
+        response, tokenizer_manager, _ = self.call_prefill(
+            _probe_acking_ranks({0, 1, 2}, seen), dp_size=3
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(sorted(obj.routed_dp_rank for obj in seen), [0, 1, 2])
+        self.assertTrue(all(obj.bootstrap_room == obj.routed_dp_rank for obj in seen))
+        self.assertEqual(len({obj.rid for obj in seen}), 3)
+        self.assertEqual(set(tokenizer_manager.health_progress), {0, 1, 2})
+
+    def test_rank_that_never_acks_fails_and_is_named(self):
+        seen = []
+        with self.assertLogs(http_server.logger, level="ERROR") as logs:
+            response, tokenizer_manager, _ = self.call_prefill(
+                _probe_acking_ranks({0}, seen), dp_size=2
+            )
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(tokenizer_manager.server_status, ServerStatus.UnHealthy)
+        failure = "\n".join(logs.output)
+        self.assertIn("(dp_rank 1)", failure)
+        self.assertNotIn("(dp_rank 0)", failure)
+
+    def test_single_rank_probe_is_unpinned(self):
+        seen = []
+        response, _, _ = self.call_prefill(_probe_acking_ranks({0}, seen), dp_size=1)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0].routed_dp_rank)
+        self.assertEqual(seen[0].bootstrap_room, 0)
+
+    def test_attention_dp_sends_one_unpinned_probe(self):
+        seen = []
+        response, _, _ = self.call_prefill(
+            _probe_acking_ranks({0}, seen), dp_size=2, attn_dp_enabled=True
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNone(seen[0].routed_dp_rank)
 
 
 if __name__ == "__main__":

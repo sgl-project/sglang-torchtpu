@@ -8,6 +8,8 @@ each of those into a red PR instead:
 
   * one GitHub job <-> one test file, and every nightly-registered test is
     reachable from exactly one job (a red job must name its test);
+  * an external-cluster P/D test is wired as a `pd` group, so its pods are
+    told their roles;
   * nightly-accuracy / nightly-perf MODEL_CONFIGs carry the required identity
     fields (`id`, `display_name`, `model`), ids are unique, and perf measures
     through a recipe launch + bench_serving sweep only;
@@ -26,7 +28,7 @@ import sys
 import unittest
 from pathlib import Path
 
-from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.ci.ci_register import collect_tests, register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang.test.tpu.evals import model_config
 
@@ -136,7 +138,18 @@ def _config_modules(subdir: str):
         yield path, mod
 
 
-def _external_group_files() -> list:
+def _external_groups() -> list:
+    """Every group the external-cluster nightly runs, across all its slices."""
+    return [
+        group
+        for row in _discover(
+            "external/render_external_jobset.py", "--list-groups", "--nightly"
+        )
+        for group in row["groups"]
+    ]
+
+
+def _external_group_files(groups: list) -> list:
     """Files reached by the external-cluster nightly, one entry per file.
 
     The external pipeline (`external-nightly-*` suites) is a job source of its
@@ -148,14 +161,7 @@ def _external_group_files() -> list:
     file that failed and the one-job-one-test attribution survives the
     bundling.
     """
-    return [
-        file
-        for row in _discover(
-            "external/render_external_jobset.py", "--list-groups", "--nightly"
-        )
-        for group in row["groups"]
-        for file in group["files"].split()
-    ]
+    return [file for group in groups for file in group["files"].split()]
 
 
 def _static_pd_files() -> list:
@@ -202,7 +208,8 @@ class TestJobMapsToOneTest(CustomTestCase):
             "discover_multihost.py", "--suite", "nightly-tpu-multihost-ondemand"
         )
         cls.static_pd = _static_pd_files()
-        cls.external = _external_group_files()
+        cls.external_groups = _external_groups()
+        cls.external = _external_group_files(cls.external_groups)
 
     def test_multihost_groups_carry_exactly_one_file(self):
         # `files` is space-separated by contract; a group bundling two files
@@ -345,6 +352,25 @@ class TestJobMapsToOneTest(CustomTestCase):
             parts = value.split()
             self.assertEqual(len(parts), 1, f"P/D job bundles files: {value}")
             self.assertTrue((REPO / parts[0]).is_file(), f"missing file: {value}")
+
+    def test_external_pd_tests_are_wired_as_pd_groups(self):
+        # Without its `pd:` key a `commands` entry still renders, as an exec group:
+        # no pod gets CI_PD_ROLE and the test fails only once the slice is up.
+        exec_files = [
+            str(REPO / file)
+            for group in self.external_groups
+            if group["mode"] == "exec"
+            for file in group["files"].split()
+        ]
+        roleless = [
+            str(Path(test.filename).relative_to(REPO))
+            for test in collect_tests(exec_files, sanity_check=False)
+            if "pd" in test.labels
+        ]
+        self.assertFalse(
+            roleless,
+            f"P/D tests with no `pd:` key in external-topology.yaml: {roleless}",
+        )
 
     def test_every_nightly_registration_reaches_exactly_one_job(self):
         # Render every job's file, then check the multiset: each registered
