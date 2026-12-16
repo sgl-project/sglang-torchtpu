@@ -30,6 +30,7 @@ import torch.distributed as dist
 
 from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
+from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
     host_pages,
     is_live_host_backed_leaf,
@@ -44,6 +45,13 @@ from sglang_tpu.disaggregation.decode_dram_offload.radix_host_ops import (
 from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     DramOffloadWorkerContext,
     push_manifest,
+)
+from sglang_tpu.disaggregation.decode_dram_offload.verify_log import (
+    SKIP_INFLIGHT_CAP,
+    SKIP_NO_PRESSURE,
+    SKIP_NOT_SERVING,
+    full_host_tokens,
+    is_victim_marked,
 )
 
 logger = logging.getLogger(__name__)
@@ -119,6 +127,8 @@ class PrefillDramVictimPusher:
         self._window_tokens = ctx.window_tokens
         self._page_size = ctx.page_size
         self._lockstep = ctx.lockstep
+        # Log only (verify_log.py); None unless switched on, on rank 0.
+        self._verify = ctx.verify
         # Incarnation shared by this prefill's ranks: independent prefills and
         # restarts cannot alias push labels on one decode.
         epoch = self._lockstep.reduce([[secrets.randbits(62)]], dist.ReduceOp.MIN)[0][0]
@@ -174,6 +184,10 @@ class PrefillDramVictimPusher:
             ).page_aligned(self._page_size)
             match = self._cache.match_prefix(MatchPrefixParams(key=key))
             node_id = match.best_match_node
+        if self._verify is not None:
+            self._verify.note_reaccess(
+                self._path_nodes(self._cache.tree_core.node_by_id(node_id))
+            )
         node = leaf_of(self._cache, node_id)
         if node is not None and peer is not None:
             tokens = path_tokens(self._cache, node)
@@ -195,7 +209,98 @@ class PrefillDramVictimPusher:
         self.retire_settled_pushes()
         if serving and selection_agreed:
             self._start_push_if_agreed(serving=serving)
+        elif self._verify is not None:
+            # The shared vote that skips the selection is the pressure vote.
+            self._verify.note_selection(
+                SKIP_NO_PRESSURE if serving else SKIP_NOT_SERVING
+            )
         log_offload_stats(self.stats, "push", self._last_log)
+        if self._verify is not None:
+            self._log_verification()
+
+    def _log_verification(self) -> None:
+        verify = self._verify
+        for stats, what in (
+            (verify.evict, "evict-verify"),
+            (verify.skips, "push-skip"),
+            (verify.copy_life, "push-copy-life"),
+        ):
+            log_offload_stats(stats, what, verify.last_log[what])
+        verify.gauge("prefill", interval_s=_LOG_INTERVAL_S, read=self._gauge)
+
+    def _gauge(self) -> Dict[str, int]:
+        """What the prefill holds now. Walks the held-prefix record: called
+        once per log interval, with the verification log on."""
+        core = self._cache.tree_core
+        held_host = held_device = held_nodes = marked = 0
+        for node in list(self._held_by):
+            if not self._held_by.get(node) or not self._is_live(node):
+                continue
+            held_nodes += 1
+            tokens = len(node.key.token_ids)
+            if full_host_tokens(node):
+                held_host += tokens
+                marked += tokens if is_victim_marked(node) else 0
+            elif node.component_data[ComponentType.FULL].value is not None:
+                held_device += tokens
+        host = self._host_pool
+        return {
+            "host_used_tokens": host.size - host.available_size(),
+            "host_size_tokens": host.size,
+            "held_by_decode_host_tokens": held_host,
+            "held_by_decode_device_tokens": held_device,
+            "held_by_decode_nodes": held_nodes,
+            "victim_marked_host_tokens": marked,
+            "marked_copies": self._verify.marked_copies(),
+            "duplicate_tokens": sum(
+                len(node.key.token_ids)
+                for node in list(getattr(core, "full_host_duplicates", {}).values())
+            ),
+            "routes": len(self._routes),
+            "pushes_inflight": len(self._pushes),
+        }
+
+    def _is_live(self, node: Any) -> bool:
+        try:
+            return self._cache.tree_core.node_by_id(node.id) is node
+        except KeyError:
+            return False
+
+    def held_to_end(self, node: Any) -> bool:
+        """Whether the record says a decode holds the path to ``node``'s end."""
+        held = self._held_by.get(node)
+        return bool(held) and max(held.values()) >= path_token_count(self._cache, node)
+
+    def host_drop_facts(self, node: Any) -> Dict[str, bool]:
+        """What this pusher knows of a node whose host copy the tree is about
+        to drop, as verify_log.classify_host_drop takes it. Reads only; for
+        the verification log."""
+        facts = {
+            "held_to_end": self.held_to_end(node),
+            "push_in_flight": any(
+                node is n
+                for push in self._pushes.values()
+                for n in self._path_nodes(push.leaf)
+            ),
+            "route_known": node in self._routes,
+            "pushed_at_this_length": self._pushed_len.get(node)
+            == path_token_count(self._cache, node),
+        }
+        if facts["route_known"] and not facts["held_to_end"]:
+            facts["path_in_host"] = (
+                host_pages(self._cache, self._host_pool, node) is not None
+            )
+            facts["window_in_host"] = (
+                window_host_pages(
+                    self._cache,
+                    self._swa_host_pool,
+                    node,
+                    tokens=path_token_count(self._cache, node),
+                    window_tokens=self._window_tokens,
+                )
+                is not None
+            )
+        return facts
 
     def _under_host_pressure(self) -> bool:
         host_free = self._cache.cache_controller.mem_pool_host.available_size()
@@ -224,12 +329,16 @@ class PrefillDramVictimPusher:
         now = time.monotonic()
         pushes = list(self._pushes.values())
         rows = []
+        # This rank's own view of each push, for the verification log.
+        local = {}
         for push in pushes:
             if push.stored is None:
                 push.stored = self._channel.victim_reply(push.seq)
                 if push.stored is None and now - push.sent_at > _ACK_TIMEOUT_S:
                     push.stored = False
                     push.no_reply = True
+            if self._verify is not None and push.stored is not None:
+                self._verify.push_replied(push.seq)
             if push.stored is False:
                 self._channel.cancel_unposted_sources(push.read_ids)
             # Accepted registrations drain even when another one was refused.
@@ -239,6 +348,7 @@ class PrefillDramVictimPusher:
             if sent is False:
                 push.stored = False
             settled = push.stored is not None and sent is not None
+            local[push.seq] = (push.stored, sent)
             missing = bool(push.first_page) and self._channel.victim_prefix_missing(
                 push.seq
             )
@@ -262,6 +372,28 @@ class PrefillDramVictimPusher:
                     prefix_missing=bool(missing),
                     no_reply=bool(no_reply),
                 )
+                self._log_push_done(
+                    push, local[push.seq], bool(ok), bool(missing), bool(no_reply)
+                )
+
+    def _log_push_done(
+        self,
+        push: _PushInFlight,
+        local: Tuple[Optional[bool], Optional[bool]],
+        stored: bool,
+        prefix_missing: bool,
+        no_reply: bool,
+    ) -> None:
+        if self._verify is None:
+            return
+        self._verify.push_done(
+            push.seq,
+            stored=stored,
+            prefix_missing=bool(push.first_page) and prefix_missing,
+            no_reply=no_reply,
+            local_reply=local[0],
+            local_read_ok=local[1],
+        )
 
     def _finish_push(
         self,
@@ -282,6 +414,8 @@ class PrefillDramVictimPusher:
             self._victim_stamp = mark_next_victim(
                 self._cache, push.leaf.id, self._victim_stamp
             )
+            if self._verify is not None:
+                self._verify.note_stored_push(push.leaf)
         elif push.first_page and prefix_missing:
             # The decode dropped the prefix: push the session whole next time.
             self.stats["prefix_missing"] += 1
@@ -331,13 +465,19 @@ class PrefillDramVictimPusher:
     def _start_push_if_agreed(self, *, serving: bool) -> None:
         """Start a push in a step where every rank serves requests, is under
         host pressure, picked the same leaf and holds it whole in host RAM."""
-        picked = (
-            self._pick_coldest_host_leaf()
-            if serving
-            and len(self._pushes) < MAX_INFLIGHT
-            and self._under_host_pressure()
+        # Why this rank's selection does not run, in the order it is tested.
+        skip = (
+            SKIP_NOT_SERVING
+            if not serving
+            else SKIP_INFLIGHT_CAP
+            if len(self._pushes) >= MAX_INFLIGHT
             else None
+            if self._under_host_pressure()
+            else SKIP_NO_PRESSURE
         )
+        if self._verify is not None:
+            self._verify.note_selection(skip)
+        picked = self._pick_coldest_host_leaf() if skip is None else None
         # [picked, the leaf's fingerprint (2 values), its tokens, its host
         # pages, its window pages, the pages the decode holds]
         row = [0, 0, 0, 0, 0, 0, 0]
@@ -353,7 +493,12 @@ class PrefillDramVictimPusher:
             ]
         low, high = self._lockstep.min_max(row)
         # Every rank leaves out the shortest held prefix of any rank.
-        if not low[0] or low[:-1] != high[:-1]:
+        agreed = bool(low[0]) and low[:-1] == high[:-1]
+        if self._verify is not None and skip is None:
+            self._verify.note_selection_outcome(
+                picked=picked is not None, agreed=agreed
+            )
+        if not agreed:
             return
         first_page = low[-1]
         pages = pages[first_page:]
@@ -375,6 +520,16 @@ class PrefillDramVictimPusher:
         if first_page:
             self.stats["tail_pushes"] += 1
             self.stats["tail_pages_skipped"] += first_page
+        if self._verify is not None:
+            self._verify.push_started(
+                seq,
+                tail=bool(first_page),
+                path_tokens=len(path),
+                pushed_tokens=len(pages) * self._page_size,
+                skipped_tokens=first_page * self._page_size,
+                swa_tokens=len(swa_pages) * self._page_size,
+                inflight=len(self._pushes),
+            )
         # Snapshot under the same host pin as the KV read. A metadata owner may
         # need to resolve an outstanding seal before the page can leave.
         metadata = swa_metadata = None
@@ -385,6 +540,7 @@ class PrefillDramVictimPusher:
             logger.exception("Cannot export host metadata for victim push %s", seq)
         if not self._lockstep.all(metadata is not None and swa_metadata is not None):
             push.stored = False
+            self._note_not_sent(push)
             return
         push.registered = self._register_leaf_pages(push, uuid, pages, swa_pages)
         if not self._lockstep.all(push.registered) or not (
@@ -404,6 +560,11 @@ class PrefillDramVictimPusher:
             )
         ):
             push.stored = False
+            self._note_not_sent(push)
+
+    def _note_not_sent(self, push: _PushInFlight) -> None:
+        if self._verify is not None:
+            self._verify.push_not_sent(push.seq)
 
     def _register_leaf_pages(
         self, push: _PushInFlight, uuid: int, pages: List[int], swa_pages: List[int]
@@ -429,12 +590,25 @@ class PrefillDramVictimPusher:
         and window, is in host RAM now. A leaf whose backup is still pending
         is a candidate again once it completed."""
         busy = {push.leaf for push in self._pushes.values()}
+        # Counts, per step, the tracked leaves passed over; log only.
+        skipped = (
+            self._verify.note_candidate_skip
+            if self._verify is not None
+            else lambda reason: None
+        )
         candidates = []
         for node, (peer, fingerprint) in list(self._routes.items()):
             pushable = is_live_host_backed_leaf(self._cache, node)
             if pushable is None:
                 self._routes.pop(node, None)
             if not pushable or node in busy:
+                skipped(
+                    "dropped_by_tree"
+                    if pushable is None
+                    else "not_a_host_leaf"
+                    if not pushable
+                    else "push_in_flight"
+                )
                 continue
             pushed_tokens = self._pushed_len.get(node)
             # Revisited routes commonly have no new tokens to push. Check
@@ -442,6 +616,7 @@ class PrefillDramVictimPusher:
             if pushed_tokens is not None and pushed_tokens == path_token_count(
                 self._cache, node
             ):
+                skipped("pushed_at_this_length")
                 continue
             candidates.append((node.last_access_time, fingerprint, peer, node))
         # Coldest first, and only up to the first whole one: each later check
@@ -460,9 +635,11 @@ class PrefillDramVictimPusher:
                 window_tokens=self._window_tokens,
             )
             if swa_pages is None:
+                skipped("window_not_in_host")
                 continue
             pages = host_pages(self._cache, self._host_pool, node)
             if pages is None:
+                skipped("path_not_in_host")
                 continue
             return peer, node, path_tokens(self._cache, node), pages, swa_pages
         return None

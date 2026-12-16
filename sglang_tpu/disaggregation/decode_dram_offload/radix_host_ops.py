@@ -423,6 +423,25 @@ def host_backed_prefix(cache: Any, key: RadixKey, num_tokens: int, page_size: in
     return node, have, indices[::-1]
 
 
+def device_resident_tokens(
+    cache: Any, key: RadixKey, start: int, end: int, page_size: int
+) -> int:
+    """Tokens of ``key[start:end]`` whose FULL KV is on the device now, along
+    the nodes the tree holds for ``key``. Reads only."""
+    core = cache.tree_core
+    node, at, count = core.root_node, 0, 0
+    while at < end:
+        child = node.children.get(key.child_key_at(at, page_size))
+        if child is None or child.key.match(key[at:], page_size=page_size) != len(
+            child.key
+        ):
+            break
+        if child.component_data[_FULL].value is not None:
+            count += max(0, min(at + len(child.key), end) - max(at, start))
+        node, at = child, at + len(child.key)
+    return count
+
+
 def deepest_host_backed_path(
     cache: Any,
     host_pool: Any,

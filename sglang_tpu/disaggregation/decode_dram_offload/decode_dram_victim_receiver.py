@@ -25,6 +25,7 @@ from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang_tpu.disaggregation.decode_dram_offload.prefill_dram_victim_pusher import (
+    _LOG_INTERVAL_S,
     MAX_INFLIGHT,
     log_offload_stats,
     victim_transfer_id,
@@ -41,6 +42,7 @@ from sglang_tpu.disaggregation.decode_dram_offload.rank_lockstep import (
     alloc_host_pages_agreed,
     push_manifest,
 )
+from sglang_tpu.disaggregation.decode_dram_offload.verify_log import CAUSE_LANDING
 
 logger = logging.getLogger(__name__)
 
@@ -77,6 +79,8 @@ class DecodeDramVictimReceiver:
         self._swa_host_pool = ctx.swa_host_pool
         self._window_tokens = ctx.window_tokens
         self._lockstep = ctx.lockstep
+        # Log only (verify_log.py); None unless switched on, on rank 0.
+        self._verify = ctx.verify
         self._iterations = 0
         self._rounds = 0
         # Round a received push was first seen in, by (prefill, seq).
@@ -117,6 +121,28 @@ class DecodeDramVictimReceiver:
         self._admit_agreed_pushes()
         self.finish_agreed_landings()
         log_offload_stats(self.stats, "landing", self._last_log)
+        if self._verify is not None:
+            log_offload_stats(
+                self._verify.landing_evict,
+                "landing-evict",
+                self._verify.last_log["landing-evict"],
+            )
+            self._verify.gauge("decode", interval_s=_LOG_INTERVAL_S, read=self._gauge)
+
+    def _gauge(self) -> Dict[str, int]:
+        """What the decode's offload pool holds now; for the verification log."""
+        host, swa = self._host_pool, self._swa_host_pool
+        duplicates = getattr(self._cache.tree_core, "full_host_duplicates", {})
+        return {
+            "host_used_tokens": host.size - host.available_size(),
+            "host_size_tokens": host.size,
+            "swa_used_tokens": 0 if swa is None else swa.size - swa.available_size(),
+            "swa_size_tokens": 0 if swa is None else swa.size,
+            "duplicate_tokens": sum(
+                len(node.key.token_ids) for node in list(duplicates.values())
+            ),
+            "landings_inflight": len(self._landings),
+        }
 
     def _admit_agreed_pushes(self) -> None:
         received = {
@@ -234,6 +260,13 @@ class DecodeDramVictimReceiver:
         """Evict until every rank has room for the push in each host pool. The
         manifest agreement made the push's tokens and blocks the same on every
         rank; collective maxima find the room any rank is short of."""
+        if self._verify is None:
+            self._evict_host_for_landing(num_tokens, swa_tokens)
+            return
+        with self._verify.evicting_for(CAUSE_LANDING):
+            self._evict_host_for_landing(num_tokens, swa_tokens)
+
+    def _evict_host_for_landing(self, num_tokens: int, swa_tokens: int) -> None:
         pool, swa_pool = self._host_pool, self._swa_host_pool
         short, swa_short = self._lockstep.reduce(
             [
