@@ -175,9 +175,9 @@ def test_w141_kn_contracts_and_aot():
         (16, 64, 34, 544, 64, True, True, True, True, True, 4850.0),
         (16, 64, 34, 544, 64, False, False, True, True, True, 4450.0),
         (16, 64, 34, 544, 128, True, True, True, True, True, 4350.0),
-        # TP=16 guards: B=64 1K (pps<=5) keeps hoist_2s=False & defer_b2=True; B=128 1K keeps hoist_2s=False
+        # TP=16 guards: B=64 1K (pps<=5) keeps hoist_2s=False & defer_b2=True; Wave-149 enables B=128 1K hoist_2s=True
         (16, 64, 4, 4, 0, True, True, False, True, False, 0.0),
-        (16, 128, 4, 4, 0, True, True, False, False, False, 0.0),
+        (16, 128, 4, 4, 0, True, True, True, False, False, 0.0),
         # Pillar 2: TP=8 B=64/128 shared hoist_2s_b2=True
         (8, 64, 34, 544, 64, True, True, True, True, True, 6450.0),
         (8, 64, 34, 544, 64, True, False, True, True, False, 0.0),
@@ -185,10 +185,10 @@ def test_w141_kn_contracts_and_aot():
         (8, 128, 34, 544, 64, True, True, True, True, True, 6450.0),
         (8, 128, 34, 544, 64, False, True, True, True, False, 0.0),
         (8, 128, 34, 544, 128, True, True, True, True, True, 6250.0),
-        # TP=8 guards: B=64 BF64 bf, B=128 SH128 bf, and B=64 1K stay hoist_2s=False
+        # TP=8 guards: B=64 BF64 bf & B=128 SH128 bf stay hoist_2s=False; Wave-149 enables B=64 1K hoist_2s=True
         (8, 64, 34, 544, 64, False, False, False, True, False, 0.0),
         (8, 128, 34, 544, 128, True, False, False, True, False, 0.0),
-        (8, 64, 4, 4, 0, True, True, False, True, False, 0.0),
+        (8, 64, 4, 4, 0, True, True, True, True, False, 0.0),
     ]
     for tp_i, b_i, ps_i, pf_i, sg_i, shfp8_i, fp8_i, exp_h2s, exp_db2, do_aot, cap_kb in cases:
         kw, im_kb = _run_case(

@@ -59,6 +59,66 @@ from sglang_tpu.muse_megakernel.decode.b1_moe_kernel import (
 )
 
 
+def _can_share_swabatch_y3_cfg(
+    *,
+    rpa_cfg_swa,
+    rpa_cfg_ful,
+    rpa_grp_vec_swa: bool,
+    rpa_grp_vec_ful: bool,
+    rpa_one_blk_swa: bool,
+    rpa_one_blk_ful: bool,
+    rpa_short_cfg_swa,
+    rpa_short_cfg_ful,
+    rpa_has_quest_swa: bool,
+    rpa_has_quest_ful: bool,
+    rpa_sliding_window_swa: int | None,
+    step_c_scope2_swa: tuple,
+    step_c_scope2_ful: tuple,
+    rpa_sm_scale_swa: float,
+    rpa_sm_scale_ful: float,
+    rpa_out_norm_eps_swa: float,
+    rpa_out_norm_eps_ful: float,
+    kv_swa_phys_rows: int,
+    kv_ful_phys_rows: int,
+    pg_ful_in_hbm: bool,
+    pg_swa_in_hbm: bool,
+    use_swa_compact: bool,
+    bkv_swa_sp: int,
+) -> bool:
+    """Return True when SWA and Full can share one ``swabatch`` RPAd kernel via ``alt_source``."""
+    return bool(
+        (rpa_cfg_swa.loop_kind == "swabatch")
+        and (rpa_cfg_ful.loop_kind == "swabatch")
+        and rpa_grp_vec_swa
+        and rpa_grp_vec_ful
+        and rpa_one_blk_swa
+        and rpa_one_blk_ful
+        and (not getattr(rpa_cfg_swa, "u4_flat", False))
+        and (not getattr(rpa_cfg_ful, "u4_flat", False))
+        and (rpa_cfg_swa.shared_group_size == 0)
+        and (rpa_cfg_ful.shared_group_size == 0)
+        and (rpa_short_cfg_swa is None)
+        and (rpa_short_cfg_ful is None)
+        and (not rpa_has_quest_swa)
+        and (not rpa_has_quest_ful)
+        and (rpa_sliding_window_swa is not None)
+        and (step_c_scope2_swa[3:] == step_c_scope2_ful[3:])
+        and (rpa_sm_scale_swa == rpa_sm_scale_ful)
+        and (rpa_out_norm_eps_swa == rpa_out_norm_eps_ful)
+        and (kv_swa_phys_rows == kv_ful_phys_rows)
+        and (rpa_cfg_ful.max_ring_pages <= rpa_cfg_swa.max_ring_pages)
+        and (rpa_cfg_swa.pv_bf16 == rpa_cfg_ful.pv_bf16)
+        and (rpa_cfg_swa.fold_col == rpa_cfg_ful.fold_col)
+        and (rpa_cfg_swa.in_vmem_pack2 == rpa_cfg_ful.in_vmem_pack2)
+        and (rpa_cfg_swa.duo_sink_tokens == 0)
+        and (rpa_cfg_ful.duo_sink_tokens == 0)
+        and (not pg_ful_in_hbm)
+        and (not pg_swa_in_hbm)
+        and (not use_swa_compact)
+        and (rpa_cfg_swa.swabatch_group_size * rpa_cfg_swa.max_ring_pages <= bkv_swa_sp)
+    )
+
+
 def _should_l0_bypass_swa(
     *,
     skip_post_ff: bool,
@@ -1586,15 +1646,62 @@ def _kn_chip_sharded_impl(
                 if _hoist_2s_y1:
                     _h2y_has_rope = has_rope_any if need_dyn_cs else has_rope_swa
                     _h2y_cs_ref = cos_sin_ref if _h2y_has_rope else None
-                    _max_2s_sp = max(
-                        int(_bkv_2s_swa.shape[0]) * int(_bkv_2s_swa.shape[1]),
-                        int(_bkv_2s_ful.shape[0]) * int(_bkv_2s_ful.shape[1]),
+                    _bkv_2s_sp = int(_bkv_2s_swa.shape[1]) if len(_bkv_2s_swa.shape) >= 2 else 0
+                    _can_share_2s_y3 = (world_size == 8) and _can_share_swabatch_y3_cfg(
+                        rpa_cfg_swa=rpa_cfg_swa,
+                        rpa_cfg_ful=rpa_cfg_ful,
+                        rpa_grp_vec_swa=rpa_grp_vec_swa,
+                        rpa_grp_vec_ful=rpa_grp_vec_ful,
+                        rpa_one_blk_swa=rpa_one_blk_swa,
+                        rpa_one_blk_ful=rpa_one_blk_ful,
+                        rpa_short_cfg_swa=rpa_short_cfg_swa,
+                        rpa_short_cfg_ful=rpa_short_cfg_ful,
+                        rpa_has_quest_swa=rpa_has_quest_swa,
+                        rpa_has_quest_ful=rpa_has_quest_ful,
+                        rpa_sliding_window_swa=rpa_sliding_window_swa,
+                        step_c_scope2_swa=step_c_scope2_swa,
+                        step_c_scope2_ful=step_c_scope2_ful,
+                        rpa_sm_scale_swa=rpa_sm_scale_swa,
+                        rpa_sm_scale_ful=rpa_sm_scale_ful,
+                        rpa_out_norm_eps_swa=rpa_out_norm_eps_swa,
+                        rpa_out_norm_eps_ful=rpa_out_norm_eps_ful,
+                        kv_swa_phys_rows=int(kv_swa_bundle.shape[2]),
+                        kv_ful_phys_rows=int(kv_ful_bundle.shape[2]),
+                        pg_ful_in_hbm=pg_ful_in_hbm,
+                        pg_swa_in_hbm=pg_swa_in_hbm,
+                        use_swa_compact=use_swa_compact,
+                        bkv_swa_sp=_bkv_2s_sp,
                     )
-                    _y1_2s_bkv_sh = (
-                        _bkv_2s_swa
-                        if _bkv_2s_same
-                        else pltpu.VMEM((_max_2s_sp, *_bkv_2s_swa.shape[2:]), _bkv_2s_swa.dtype)
-                    )
+                    if _can_share_2s_y3:
+                        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+                            _run_rpad_vmem_core,
+                            prepare_and_start_rpad_dmas,
+                        )
+
+                        _y3_2s_swa_lid = jnp.where(is_full_li == 0, kv_lid, jnp.int32(0))
+                        _y3_2s_ful_lid = jnp.where(is_full_li != 0, kv_lid, jnp.int32(0))
+                        _y3_2s_alt = (
+                            is_full_li != 0,
+                            kv_ful_bundle.at[_y3_2s_ful_lid],
+                            pg_ful_ref,
+                            dist_ful_ref,
+                        )
+                        _y3_2s_bkv_sems = (
+                            rpad_bkv_sems_max
+                            if rpa_cfg_swa.num_slots == max_slots
+                            else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg_swa.num_slots)]
+                        )
+                        _y1_2s_bkv_sh = _bkv_2s_swa
+                    else:
+                        _max_2s_sp = max(
+                            int(_bkv_2s_swa.shape[0]) * int(_bkv_2s_swa.shape[1]),
+                            int(_bkv_2s_ful.shape[0]) * int(_bkv_2s_ful.shape[1]),
+                        )
+                        _y1_2s_bkv_sh = (
+                            _bkv_2s_swa
+                            if _bkv_2s_same
+                            else pltpu.VMEM((_max_2s_sp, *_bkv_2s_swa.shape[2:]), _bkv_2s_swa.dtype)
+                        )
                     _use_ici_2s_swa = (
                         (not rpa_kv_pack_dense2 or rpa_grp_vec_swa)
                         and (world_size != 16 or rpa_cfg_swa.num_slots <= 4)
@@ -1667,14 +1774,40 @@ def _kn_chip_sharded_impl(
                             pre_h = []
 
                             def _sb():
-                                pre_h.append(
-                                    lax.cond(
-                                        is_full_li != 0,
-                                        lambda _: _start_2s_bkv(is_full=True, bkv_raw_ref=bkv_raw_ref),
-                                        lambda _: _start_2s_bkv(is_full=False, bkv_raw_ref=bkv_raw_ref),
-                                        None,
+                                if _can_share_2s_y3:
+                                    pre_h.append(
+                                        prepare_and_start_rpad_dmas(
+                                            kv_lens_ref=kv_lens_ref,
+                                            page_indices_ref=pg_swa_ref,
+                                            cu_q_lens_ref=cu_q_lens_ref,
+                                            cu_kv_lens_ref=cu_kv_lens_ref,
+                                            distribution_ref=dist_swa_ref,
+                                            kv_cache_hbm_ref=kv_swa_bundle.at[_y3_2s_swa_lid],
+                                            bkv_vmem_ref=bkv_raw_ref,
+                                            bkv_sems=_y3_2s_bkv_sems,
+                                            sliding_window=rpa_sliding_window_swa,
+                                            cfg=rpa_cfg_swa,
+                                            one_block_per_seq=True,
+                                            decode_query_size=1,
+                                            kv_pack_dense2=rpa_kv_pack_dense2,
+                                            interpret_mode=interpret_mode,
+                                            b_tokens=rows,
+                                            init_sv_vmem_ref=bkv_raw_ref,
+                                            use_grp_vec=True,
+                                            kv_pack_bd4=rpa_kv_pack_bd4,
+                                            alt_source=_y3_2s_alt,
+                                            swabatch_thresh=None,
+                                        )
                                     )
-                                )
+                                else:
+                                    pre_h.append(
+                                        lax.cond(
+                                            is_full_li != 0,
+                                            lambda _: _start_2s_bkv(is_full=True, bkv_raw_ref=bkv_raw_ref),
+                                            lambda _: _start_2s_bkv(is_full=False, bkv_raw_ref=bkv_raw_ref),
+                                            None,
+                                        )
+                                    )
 
                             ni_use = ni_s2 if ni_s2 is not None else next_in_outer
                             b2_core_fn(
@@ -1860,12 +1993,59 @@ def _kn_chip_sharded_impl(
 
                             pl.run_scoped(_rp_in_y1, *tail_shapes)
 
-                        lax.cond(
-                            is_full_li != 0,
-                            lambda _: _tail_2s_y1(is_full=True),
-                            lambda _: _tail_2s_y1(is_full=False),
-                            None,
-                        )
+                        if _can_share_2s_y3:
+                            def _rp_2s_y3(*tail_refs) -> None:
+                                state_vmem_ref, o_vmem_ref, init_sv_vmem_ref = tail_refs
+                                q_for_rpa = rpad_q_vmem.at[:, pl.ds(0, 8), :] if (world_size == 16 and not rpa_kv_pack_bd4) else rpad_q_vmem
+                                _run_rpad_vmem_core(
+                                    kv_lens_ref=kv_lens_ref,
+                                    page_indices_ref=pg_swa_ref,
+                                    cu_q_lens_ref=cu_q_lens_ref,
+                                    cu_kv_lens_ref=cu_kv_lens_ref,
+                                    distribution_ref=dist_swa_ref,
+                                    q_vmem_ref=q_for_rpa,
+                                    kv_merged_vmem_ref=kv_stage_vmem,
+                                    gate_vmem_ref=rpad_gate_vmem,
+                                    kv_cache_hbm_ref=kv_swa_bundle.at[_y3_2s_swa_lid],
+                                    o_out_vmem_ref=out_gated_ref,
+                                    updated_kv_cache_hbm_ref=None,
+                                    bkv_vmem_ref=bkv_raw_ref,
+                                    state_vmem_ref=state_vmem_ref,
+                                    o_vmem_ref=o_vmem_ref,
+                                    kv_write_vmem_ref=None,
+                                    init_sv_vmem_ref=init_sv_vmem_ref,
+                                    written_cnt_smem_ref=written_cnt_smem_ref,
+                                    bkv_sems=_y3_2s_bkv_sems,
+                                    cache_write_sem=None,
+                                    sm_scale=rpa_sm_scale_swa,
+                                    k_scale=k_scale,
+                                    v_scale=v_scale,
+                                    decode_query_size=1,
+                                    in_kernel_pack2=True,
+                                    has_gate=True,
+                                    out_norm_eps=rpa_out_norm_eps_swa,
+                                    kv_pack_dense2=rpa_kv_pack_dense2,
+                                    interpret_mode=interpret_mode,
+                                    skip_kv_write=True,
+                                    kv_pack_bd4=rpa_kv_pack_bd4,
+                                    sliding_window=rpa_sliding_window_swa,
+                                    cfg=rpa_cfg_swa,
+                                    one_block_per_seq=True,
+                                    prestarted_bkv_state=pre_st_norm,
+                                    use_grp_vec=True,
+                                    alt_source=_y3_2s_alt,
+                                    swabatch_thresh=None,
+                                )
+
+                            _t_sh_y3 = step_c_scope2_swa[3:-1] if _has_tail_ni_2s else step_c_scope2_swa[3:]
+                            pl.run_scoped(_rp_2s_y3, *_t_sh_y3)
+                        else:
+                            lax.cond(
+                                is_full_li != 0,
+                                lambda _: _tail_2s_y1(is_full=True),
+                                lambda _: _tail_2s_y1(is_full=False),
+                                None,
+                            )
                         pltpu.make_async_copy(kv_stage_vmem, out_kv_merged_hbm.at[_kv_out_li], kv_out_sem.at[0]).wait()
 
                         @pl.when(li + 1 < k_layers)
@@ -2666,36 +2846,30 @@ def _kn_chip_sharded_impl(
                 )
                 if can_hoist_b2_y1:
                     _bkv_swa_sp = int(bkv_swa_sh.shape[1]) if len(bkv_swa_sh.shape) >= 2 else 0
-                    can_share_swabatch_y3 = (
-                        (rpa_cfg_swa.loop_kind == "swabatch")
-                        and (rpa_cfg_ful.loop_kind == "swabatch")
-                        and rpa_grp_vec_swa
-                        and rpa_grp_vec_ful
-                        and rpa_one_blk_swa
-                        and rpa_one_blk_ful
-                        and (not getattr(rpa_cfg_swa, "u4_flat", False))
-                        and (not getattr(rpa_cfg_ful, "u4_flat", False))
-                        and (rpa_cfg_swa.shared_group_size == 0)
-                        and (rpa_cfg_ful.shared_group_size == 0)
-                        and (rpa_short_cfg_swa is None)
-                        and (rpa_short_cfg_ful is None)
-                        and (not rpa_has_quest_swa)
-                        and (not rpa_has_quest_ful)
-                        and (rpa_sliding_window_swa is not None)
-                        and (step_c_scope2_swa[3:] == step_c_scope2_ful[3:])
-                        and (rpa_sm_scale_swa == rpa_sm_scale_ful)
-                        and (rpa_out_norm_eps_swa == rpa_out_norm_eps_ful)
-                        and (int(kv_swa_bundle.shape[2]) == int(kv_ful_bundle.shape[2]))
-                        and (rpa_cfg_ful.max_ring_pages <= rpa_cfg_swa.max_ring_pages)
-                        and (rpa_cfg_swa.pv_bf16 == rpa_cfg_ful.pv_bf16)
-                        and (rpa_cfg_swa.fold_col == rpa_cfg_ful.fold_col)
-                        and (rpa_cfg_swa.in_vmem_pack2 == rpa_cfg_ful.in_vmem_pack2)
-                        and (rpa_cfg_swa.duo_sink_tokens == 0)
-                        and (rpa_cfg_ful.duo_sink_tokens == 0)
-                        and (not pg_ful_in_hbm)
-                        and (not pg_swa_in_hbm)
-                        and (not use_swa_compact)
-                        and (rpa_cfg_swa.swabatch_group_size * rpa_cfg_swa.max_ring_pages <= _bkv_swa_sp)
+                    can_share_swabatch_y3 = _can_share_swabatch_y3_cfg(
+                        rpa_cfg_swa=rpa_cfg_swa,
+                        rpa_cfg_ful=rpa_cfg_ful,
+                        rpa_grp_vec_swa=rpa_grp_vec_swa,
+                        rpa_grp_vec_ful=rpa_grp_vec_ful,
+                        rpa_one_blk_swa=rpa_one_blk_swa,
+                        rpa_one_blk_ful=rpa_one_blk_ful,
+                        rpa_short_cfg_swa=rpa_short_cfg_swa,
+                        rpa_short_cfg_ful=rpa_short_cfg_ful,
+                        rpa_has_quest_swa=rpa_has_quest_swa,
+                        rpa_has_quest_ful=rpa_has_quest_ful,
+                        rpa_sliding_window_swa=rpa_sliding_window_swa,
+                        step_c_scope2_swa=step_c_scope2_swa,
+                        step_c_scope2_ful=step_c_scope2_ful,
+                        rpa_sm_scale_swa=rpa_sm_scale_swa,
+                        rpa_sm_scale_ful=rpa_sm_scale_ful,
+                        rpa_out_norm_eps_swa=rpa_out_norm_eps_swa,
+                        rpa_out_norm_eps_ful=rpa_out_norm_eps_ful,
+                        kv_swa_phys_rows=int(kv_swa_bundle.shape[2]),
+                        kv_ful_phys_rows=int(kv_ful_bundle.shape[2]),
+                        pg_ful_in_hbm=pg_ful_in_hbm,
+                        pg_swa_in_hbm=pg_swa_in_hbm,
+                        use_swa_compact=use_swa_compact,
+                        bkv_swa_sp=_bkv_swa_sp,
                     )
                     if can_share_swabatch_y3:
                         from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
@@ -5133,20 +5307,35 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 world_size == 8
                 and kv_pack_dense2
                 and sh_grp_swa == 0
-                and pps_ful > 5
                 and (
-                    sh_grp_ful == 0
-                    or (
-                        rows == 64
-                        and sh_grp_ful in (64, 128)
-                        and bool(plan_ful["cfg"].shared_fp8_qkpv)
+                    (
+                        sh_grp_ful == 0
+                        and (
+                            pps_ful > 5
+                            or (rows == 64 and pps_ful > 0)
+                            or (
+                                rows == 32
+                                and pps_ful > 0
+                                and bool(_ful_toks_121 & {"batchfull", "dyn4k", "dyn2k"})
+                            )
+                        )
                     )
                     or (
-                        rows == 128
-                        and sh_grp_ful in (64, 128)
+                        pps_ful > 5
                         and (
-                            bool(getattr(st["config"], "lhs_fp8", False))
-                            or (sh_grp_ful == 64 and bool(plan_ful["cfg"].shared_fp8_qkpv))
+                            (
+                                rows == 64
+                                and sh_grp_ful in (64, 128)
+                                and bool(plan_ful["cfg"].shared_fp8_qkpv)
+                            )
+                            or (
+                                rows == 128
+                                and sh_grp_ful in (64, 128)
+                                and (
+                                    bool(getattr(st["config"], "lhs_fp8", False))
+                                    or (sh_grp_ful == 64 and bool(plan_ful["cfg"].shared_fp8_qkpv))
+                                )
+                            )
                         )
                     )
                 )
@@ -5154,8 +5343,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             or (
                 world_size == 16
                 and kv_pack_bd4
-                and rows == 64
-                and pps_ful > 5
+                and (
+                    (rows == 64 and pps_ful > 5)
+                    or (rows == 128 and pps_ful > 0)
+                )
             )
         )
     )
