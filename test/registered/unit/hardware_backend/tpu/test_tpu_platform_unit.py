@@ -20,6 +20,9 @@ import torch
 import torch.compiler.config as compiler_config
 
 from sglang.srt.arg_groups.hicache_hook import handle_hicache
+from sglang.srt.arg_groups.kv_cache_hook import (
+    validate_prefill_only_disable_kv_cache_args,
+)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -213,6 +216,7 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
             ):
                 run_hook(handle_pd_disaggregation, args)
                 apply_muse_spark_env_defaults(args)
+                run_hook(validate_prefill_only_disable_kv_cache_args, args)
             return (
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set(),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get(),
