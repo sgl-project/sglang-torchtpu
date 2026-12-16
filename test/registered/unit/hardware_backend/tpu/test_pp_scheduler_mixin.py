@@ -456,8 +456,9 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
     launch. At depth 1, outside event_loop_pp, or when they come from the newest
     forward, the send stays after the launch."""
 
-    # pp_size 2, depth 2: four slots. Iteration mb_id 0 sends slot 2's outputs
-    # (launched two iterations ago); slot 3 is the newest launch.
+    # pp_size 2 gives pp_size + depth slots, and iteration mb_id 0 sends slot 2's
+    # outputs. At depth 2 slot 3 is the newest launch; at depth 3 slot 3 launched
+    # after slot 2, and slot 4 is the newest.
     SEND_SLOT = 2
 
     def setUp(self):
@@ -490,8 +491,6 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
             )
         )
         scheduler.pp_outputs = None
-        # pp_size 2: pp_size + depth slots. At depth 3 slot 3 launched between
-        # the sent slot and the newest, slot 4.
         scheduler.mbs = [None] * (2 + depth)
         scheduler.mb_metadata = [None] * (2 + depth)
         scheduler.last_rank_comm_queue = deque()
@@ -511,8 +510,8 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
             scheduler.last_rank_comm_queue.append((event, outputs))
             self.copies.start(outputs)
             scheduler.launch_event = event
-        # Only the sent slot's copy has landed: waiting on the newest forward's
-        # copy fails the test.
+        # Only the sent slot's copy has landed: waiting on a later forward's copy
+        # fails the test.
         self.host = torch.tensor([self.SEND_SLOT])
         self.worker.copies[0][1].set_result(self.host)
         return scheduler
@@ -535,9 +534,7 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
             return sent_before_launch
 
         with (
-            get_parallel().override(
-                pp_rank=1, pp_size=2, pp_async_batch_depth=depth
-            ),
+            get_parallel().override(pp_rank=1, pp_size=2, pp_async_batch_depth=depth),
             patch(
                 "sglang.srt.managers.scheduler_pp_mixin._pp_can_skip_output_comm",
                 return_value=skip,
@@ -603,9 +600,9 @@ class TestLastStageSendBeforeLaunch(_StreamPatchedTestCase):
         self, _, depth, unwaited, sent_before_launch
     ):
         scheduler = self._scheduler(depth=depth)
+        events = {"sent": self.sent_event, "middle": self.middle_event}
         pp_output_send_before_launch.set_unwaited_forwards(
-            scheduler,
-            [{"sent": self.sent_event, "middle": self.middle_event}[n] for n in unwaited],
+            scheduler, [events[name] for name in unwaited]
         )
         self.assertEqual(self._iteration(scheduler, depth), sent_before_launch)
         self._assert_sent_once(scheduler)
