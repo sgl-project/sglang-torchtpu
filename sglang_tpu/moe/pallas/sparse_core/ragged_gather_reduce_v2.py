@@ -128,7 +128,7 @@ def _fallback_implementation(
     out = x[indices] * topk_weights[:, None].astype(jnp.float32)
     out = jnp.where(valid_rows_mask[:, None], out, 0)
     out = out.reshape(-1, reduce_group_size, out.shape[-1])
-    out = jnp.sum(out, axis=1).astype(jnp.bfloat16)
+    out = jnp.sum(out, axis=1).astype(x.dtype)
     return out
 
 
@@ -691,7 +691,12 @@ def ragged_gather_reduce(
     # kernel indexes by core id over this grid.
     assert num_row_partitions * num_column_partitions == num_cores
     if num_row_partitions > num_simd_lanes:
-        # A narrow hidden size cannot fill enough column partitions.
+        # The column-partition search stops before splitting a partition below
+        # preferred_num_stages lane tiles, so on v7x a hidden size under 1024
+        # or not a multiple of 256 keeps more row partitions than SIMD lanes.
+        # TensorCore gather-reduce is the intended path for these (narrow,
+        # mostly dummy-model) sizes rather than an under-pipelined SparseCore
+        # tiling.
         _warn_narrow_hidden_fallback(hidden_size, num_row_partitions, num_simd_lanes)
         return _fallback_implementation(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
