@@ -17,7 +17,7 @@ import numpy as np
 def test_w114_kn_tp8_b256_w4a8_mbkt3_u4g2_and_b2_lhs_fp8_aot():
     """Verify w114 TPU7x AOT contracts, negative guards & B2 lhs_fp8_w4a8 wiring:
     1. TP=8 B=256 W4A8 pps>5 (8K/256K): m_buckets=(16, 64, 128) & unroll_m16_gmm2=True (<4.6 MB).
-    2. Negative guards: TP=8 B=256 W4A8 1K (pps<=5) keeps m_buckets=(16, 32, 64, 128) & u4g2=False;
+    2. Negative guards: TP=8 B=256 W4A8 1K (pps<=5) keeps m_buckets=(16, 32, 64, 128) & enables u4g2=True (w152);
        TP=8 B=256 BF16 8K keeps unroll_m16_gmm2=False.
     3. Guarded B2 lhs_fp8_w4a8 wiring: all 3 b2_core_fn call sites (2-scope & 3-scope) pass
        lhs_fp8_w4a8=bool(cfg.lhs_fp8) when supported in _run_chip_b2_vmem_core signature, and omit it
@@ -200,10 +200,10 @@ def test_w114_kn_tp8_b256_w4a8_mbkt3_u4g2_and_b2_lhs_fp8_aot():
         assert kw["cfg"].unroll_m16_gmm2 is True, (pps_f, kw["cfg"].unroll_m16_gmm2)
         assert 0.0 < im < 4900.0, (pps_f, im)
 
-    # 2. Negative guards: 1K (pps<=5) W4A8 keeps 4 buckets & u4g2=False; BF16 8K keeps u4g2=False
+    # 2. Negative guards: 1K (pps<=5) W4A8 keeps 4 buckets & enables u4g2=True (w152); BF16 8K keeps u4g2=False
     kw_1k, _ = _run_kn(256, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, lhs_fp8=True, compile_aot=False)
     assert kw_1k["cfg"].m_buckets == (16, 32, 64, 128), kw_1k["cfg"].m_buckets
-    assert kw_1k["cfg"].unroll_m16_gmm2 is False
+    assert kw_1k["cfg"].unroll_m16_gmm2 is True
 
     kw_bf, _ = _run_kn(256, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=False, compile_aot=False)
     assert kw_bf["cfg"].unroll_m16_gmm2 is False
@@ -216,12 +216,12 @@ def test_w114_kn_tp8_b256_w4a8_mbkt3_u4g2_and_b2_lhs_fp8_aot():
         assert kw128["cfg"].strip_unroll_2x is True
         assert 0.0 < im128 < 4800.0, (pps_f, im128)
 
-    # 3. Guarded B2 lhs_fp8_w4a8 wiring across both 2-scope (B=256) and 3-scope (B=128)
+    # 3. Guarded B2 lhs_fp8_w4a8 wiring across B=256 and B=128 (2-scope w140 calls _b2_call once)
     for B_chk, lfp8, exp_calls in (
-        (256, True, 1),   # _b2_call (line 810)
+        (256, True, 1),   # _b2_call
         (256, False, 1),
-        (128, True, 2),   # _b2_y1_exec (line 1742) + _b3_b2_exec (line 1958)
-        (128, False, 2),
+        (128, True, 1),
+        (128, False, 1),
     ):
         seen_vals: list[bool] = []
         _run_kn(B_chk, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=lfp8, compile_aot=False, spy_b2_lhs_fp8=seen_vals)

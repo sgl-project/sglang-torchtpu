@@ -18,7 +18,7 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
     """Verify w109 TPU7x AOT contracts & guards:
     1. TP=8 B=128 W4A8 (LHS_FP8=1) disables nc1024_small_m across 1K, 8K, and 256K LC (<4.5 MB zero-spill).
     2. B in (256, 384) W4A8 enables unroll_m16_gmm2=True on TP=16 B=256/384 and TP=8 B=384 (<4.6 MB zero-spill).
-    3. Negative guards: TP=8 B=256 W4A8 & BF16 B=256/384 stay unroll_m16_gmm2=False; TP=16 B=128 W4A8 stays nc1024_small_m=True.
+    3. Negative guards: BF16 B=256/384 stay unroll_m16_gmm2=False; TP=8 B=256 W4A8 <=4K enables u4g2=True (w152); TP=16 B=128 W4A8 stays nc1024_small_m=False.
     """
     import jax
     import jax.numpy as jnp
@@ -201,7 +201,7 @@ def test_w109_kn_w4a8_nc0_and_u4g2_aot_and_guards():
         kw16_384_bf, _ = _run_kn(16, 384, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
         kw8_384_w4, _ = _run_kn(8, 384, 544, rm_s=rm8_8k, rm_f=rm8_256k, lhs_fp8=True, compile_aot=False)
     assert kw16_128["cfg"].nc1024_small_m is False
-    assert kw8_256_w4["cfg"].unroll_m16_gmm2 is False
+    assert kw8_256_w4["cfg"].unroll_m16_gmm2 is True
     assert kw16_256_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(256, 16, False)]
     assert kw8_384_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(384, 8, False)]
     assert kw16_384_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(384, 16, False)]

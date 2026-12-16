@@ -18,7 +18,7 @@ def test_w108_kn_b128_w4a8_u4g2_aot_and_guards():
     """Verify w108 TPU7x AOT contracts & guards:
     1. B=128 W4A8 (LHS_FP8=1) enables unroll_m16_gmm2=True across both TP=8 (1K/8K/256K) and TP=16 (1K/8K/256K)
        with zero spills and bounded IMEM (<4.8 MB).
-    2. TP=8 B=128 BF16 & B!=128 (B=64/256) stay guarded at unroll_m16_gmm2=False.
+    2. TP=8 B=128 BF16 & B=64 stay guarded at unroll_m16_gmm2=False; TP=8 B=256 W4A8 1K enables u4g2=True (w152).
     """
     import jax
     import jax.numpy as jnp
@@ -199,7 +199,7 @@ def test_w108_kn_b128_w4a8_u4g2_aot_and_guards():
     assert kw8_w4["cfg"].unroll_m16_gmm2 is True
     assert kw16_w4["cfg"].unroll_m16_gmm2 is True
     assert kw8_bf["cfg"].unroll_m16_gmm2 is seen_base_u4[(128, 8, False)]
-    assert kw8_256["cfg"].unroll_m16_gmm2 is False
+    assert kw8_256["cfg"].unroll_m16_gmm2 is True
     if has_u4g2:
         assert kw16_64["cfg"].unroll_m16_gmm2 is True
         assert getattr(kw16_64["cfg"], "unroll_m16_gmm1", False) is True
