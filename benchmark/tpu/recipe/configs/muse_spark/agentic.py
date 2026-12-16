@@ -5,11 +5,20 @@ applies its _Patch: KV layout (bf16 at c4/c8, fp8 1M-context elsewhere), running
 requests, prefill/decode interval and megakernel row cap. The mode picks the engine:
 
 - mixed: one TP8 server, prefill and decode together.
-- prefill / decode: one Raiden P/D engine each, a PP2 x TP4 prefill host feeding a TP8
-  megakernel decode host.
+- prefill / decode: one Raiden P/D engine each on agentx.py's AgentX profile for the
+  concurrency, a PP2 x TP4 prefill host feeding a TP8 megakernel decode host
+  (MUSE_PD_PREFILL_TP8=1: a TP8 prefill host instead).
 
 Every mode serves DFlash on the experimental spec worker, the only one that runs it on
 a PP prefill.
+
+P/D environment knobs:
+
+- MUSE_PD_PROFILE="running:verify:interval" replaces the concurrency's AgentX profile.
+- MUSE_PD_QBLOCK / MUSE_PD_MK_PREFILL=1 pass agentx.py's mk_qblock / mk_prefill.
+- MUSE_PD_PREFILL_TP8=1 serves the prefill on one TP8 engine.
+- MUSE_PD_ARGS_JSON / MUSE_PD_ENV_JSON: JSON objects merged over the rendered
+  server_args / runtime_env (any mode); a null value drops the key.
 
 The fp8 pool assumes a windowed draft: a DFlash2 config declaring is_hybrid_swa and
 an all-SWA hybrid_layer_pattern keeps the draft's KV in the target's SWA slots;
@@ -31,9 +40,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
+from benchmark.tpu.recipe.configs.muse_spark import agentx
 from benchmark.tpu.recipe.configs.muse_spark.server import CONFIG as SERVER_CONFIG
 
 # 7 proposals + the anchor; SIMULATED_ACC_LEN is InferenceX's reference for 8-token verify.
@@ -201,6 +212,9 @@ _PD: dict[str, dict] = {
         "PORT": None,
         # Each engine is rank 0 of its own one-host group, whatever TPU_WORKER_ID its pod has.
         "SGLANG_LAUNCHER_RANK": "0",
+        # The decode builds the draft KV from the prefill's shipped hidden rows;
+        # both ends must agree (layout fingerprint).
+        "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL": "1",
     },
 }
 
@@ -225,6 +239,8 @@ _ROLES: dict[str, dict[str, dict]] = {
     "decode": {
         "server_args": {
             "disaggregation_mode": "decode",
+            # HiCache needs the radix tree, which a decode only keeps when asked.
+            "disaggregation_decode_enable_radix_cache": True,
             # The decode HiCache (pd_decode_swa_hicache) rejects host_pool retraction.
             "disaggregation_decode_retraction_backup": "cpu_tensor",
         },
@@ -234,16 +250,64 @@ _ROLES: dict[str, dict[str, dict]] = {
 }
 
 
+# MUSE_PD_PREFILL_TP8: both engines are plain TP8, with no pipeline producer. The hidden-row
+# draft path needs a prefill that holds every KV head per stage, so a TP8 prefill ships the
+# draft KV itself, from the fused draft pool of pallas_tpu_rpa_v3.
+_TP8_ROLES: dict[str, dict[str, dict]] = {
+    "prefill": {"server_args": {"disaggregation_mode": "prefill"}, "runtime_env": {}},
+    "decode": {"server_args": _ROLES["decode"]["server_args"], "runtime_env": {}},
+}
+_TP8_DRAFT: dict[str, dict] = {
+    "server_args": {"speculative_draft_attention_backend": "pallas_tpu_rpa_v3"},
+    "runtime_env": {"SGLANG_TPU_PD_DECODE_DRAFT_PREFILL": "0"},
+}
+
+
+def _pd_config(concurrency: int) -> dict:
+    """agentx.py's AgentX config for the concurrency, or the MUSE_PD_PROFILE override."""
+    profile = os.environ.get("MUSE_PD_PROFILE")
+    if profile:
+        running, verify, interval = map(int, profile.split(":"))
+        agentx.PROFILES[concurrency] = (running, verify, interval)
+        # Host pool GB per rank for the fixed-width experimental worker.
+        agentx.EXP_WORKER_HICACHE_GB[concurrency] = 56
+    # Both engines take the decode megakernel's Waves 1-4 and stacked expert grouping.
+    return agentx.config_for(
+        concurrency,
+        mk_prefill=os.environ.get("MUSE_PD_MK_PREFILL") == "1",
+        mk_decode=True,
+        mk_qblock=int(os.environ.get("MUSE_PD_QBLOCK") or 0),
+    )
+
+
+def _apply_overrides(config: dict) -> None:
+    for section, var in (
+        ("server_args", "MUSE_PD_ARGS_JSON"),
+        ("runtime_env", "MUSE_PD_ENV_JSON"),
+    ):
+        for key, value in json.loads(os.environ.get(var) or "{}").items():
+            if value is None:
+                config[section].pop(key, None)
+            else:
+                config[section][key] = value
+
+
 def get_config(concurrency: int, mode: str = "mixed", mk_prefill: bool = False) -> dict:
-    if concurrency not in _PATCHES_BY_CONCURRENCY:
-        raise ValueError(
-            f"no patch for concurrency {concurrency}; defined: {sorted(_PATCHES_BY_CONCURRENCY)}"
-        )
     if mode not in MODES:
         raise ValueError(f"mode {mode!r} is not one of {MODES}")
-    config = _apply(_PATCHES_BY_CONCURRENCY[concurrency])
-    if mode != "mixed":
-        for patch in (_PD, _ROLES[mode]):
+    if mode == "mixed":
+        if concurrency not in _PATCHES_BY_CONCURRENCY:
+            raise ValueError(
+                f"no patch for concurrency {concurrency}; defined: {sorted(_PATCHES_BY_CONCURRENCY)}"
+            )
+        config = _apply(_PATCHES_BY_CONCURRENCY[concurrency])
+    else:
+        config = _pd_config(concurrency)
+        if os.environ.get("MUSE_PD_PREFILL_TP8") == "1":
+            patches = (_PD, _TP8_ROLES[mode], _TP8_DRAFT)
+        else:
+            patches = (_PD, _ROLES[mode])
+        for patch in patches:
             for section, overrides in patch.items():
                 config[section].update(deepcopy(overrides))
         # One engine on this host; launch_server starts no router for it.
@@ -300,6 +364,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     if args.mode == "mixed":
         config["server_args"].update(host="0.0.0.0", port=PORT)
+    _apply_overrides(config)
     print(json.dumps(config, indent=1))
     if args.dry_run:
         return 0
