@@ -1740,7 +1740,13 @@ class SchedulerDisaggregationPrefillMixin:
 
         # allow_send=False: a HiCache load-back from this build may still be writing
         # pages matched as device prefix; the post-forward send covers them (#44070).
-        if req.pending_bootstrap or not allow_send:
+        # When the build lists the full-attention pages its loads fill, the clip below
+        # stops before them instead; a non-last send reads only full-attention pages.
+        # PP keeps the skip: an earlier microbatch's forward may still write pages here.
+        if req.pending_bootstrap or (
+            not allow_send
+            and (hicache_load_page_ids is None or get_parallel().pp_size > 1)
+        ):
             return
 
         # Device-resident prefix only; page-aligned so start_send_idx stays exact.

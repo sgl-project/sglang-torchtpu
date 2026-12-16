@@ -1524,6 +1524,75 @@ class TestCachedPrefixEarlySend(CustomTestCase):
                 else:
                     scheduler.send_kv_chunk.assert_not_called()
 
+    def _run_tpu_load_back_batch(self, *, hicache_load_page_ids, pp_size=1):
+        """run_batch on a batch whose build started a load-back, with two 64-token
+        prefix pages (slots 0-63 are page 0, slots 64-127 page 1)."""
+        from sglang_tpu.prefill_early_send import tpu_clip_hicache_load_send_end
+
+        scheduler = _EarlySendScheduler()
+        scheduler.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(128, dtype=torch.int64).unsqueeze(0)
+        )
+        req = _Request(
+            prefix_len=128,
+            host_hit_length=0,
+            start_send_idx=0,
+            pending_bootstrap=False,
+            early_send_prefix_end=None,
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            add_inflight_step=Mock(),
+            hicache_consumer_index=0,
+            hicache_load_page_ids=hicache_load_page_ids,
+            extend_num_tokens=32,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            chunked_req=None,
+        )
+        with (
+            patch("sglang.srt.disaggregation.prefill._is_tpu", True),
+            patch(
+                "sglang.srt.disaggregation.prefill.tpu_clip_hicache_load_send_end",
+                tpu_clip_hicache_load_send_end,
+                create=True,
+            ),
+            patch(
+                "sglang.srt.disaggregation.prefill.get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ),
+            envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.override(True),
+        ):
+            with self.assertRaises(_ForwardLaunched):
+                Scheduler.run_batch(scheduler, batch)
+        return scheduler, req
+
+    def test_load_back_batch_early_sends_the_prefix_before_loading_pages(self):
+        """With the build's load pages listed, the early send stays on but must stop
+        before the first page a load-back is still filling (page 1 here)."""
+        scheduler, req = self._run_tpu_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64)
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(
+            req, last_chunk=False, end_idx=64
+        )
+
+    def test_load_back_batch_without_load_page_list_does_not_early_send(self):
+        """A load-back with no listed pages (no full-attention load) gives the clip
+        nothing to stop at, so the batch keeps the skip."""
+        scheduler, _ = self._run_tpu_load_back_batch(hicache_load_page_ids=None)
+        scheduler.send_kv_chunk.assert_not_called()
+
+    def test_pp_load_back_batch_does_not_early_send(self):
+        """Under PP an earlier microbatch's forward may still write matched pages,
+        which the load page list does not cover, so the batch keeps the skip."""
+        scheduler, _ = self._run_tpu_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64), pp_size=2
+        )
+        scheduler.send_kv_chunk.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
