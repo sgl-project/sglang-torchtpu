@@ -99,9 +99,13 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
         )
         self._install_draft_recompilation_checker()
 
-    def compile_draft_op(self, fn: Callable) -> Callable:
+    def compile_draft_op(self, fn: Callable, *, uses_kv_pool: bool = False) -> Callable:
         """fn compiled through this policy's tracer with the draft model's tensors as
-        graph inputs, one program per input shape; the caller warms every bucket."""
+        graph inputs, one program per input shape; the caller warms every bucket.
+
+        uses_kv_pool lifts the draft KV pool's buffers as donated state, for an op
+        that reads or writes them.
+        """
         fn = torch.no_grad()(fn)
         if self.tracer != "direct":
             return torch.compile(
@@ -116,6 +120,7 @@ class TpuBlockSpecDecodeCompilePolicyMixin(TpuSpecDecodeCompilePolicyMixin):
             specialization_key=_shape_key,
             model=self.model_runner.model,
             model_extra_tensor_attrs=self.get_model_extra_tensor_attrs(),
+            kv_pool=self.model_runner.token_to_kv_pool if uses_kv_pool else None,
         )
 
     def _install_draft_recompilation_checker(self) -> None:

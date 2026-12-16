@@ -7,6 +7,7 @@ with the anchor as slot 0's only predecessor; slot j draws from score[b, j, i_{j
 from __future__ import annotations
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -26,6 +27,22 @@ CandidateChooser = Callable[[torch.Tensor, int], torch.Tensor]
 DraftLattice = tuple[torch.Tensor, torch.Tensor]
 
 
+class CandidateDrafts(NamedTuple):
+    """One walk over the lattice of precomputed candidates.
+
+    Attributes:
+      draft_tokens: [pbs, gamma] drafts.
+      candidate_ids: [pbs, gamma, K] candidate token ids.
+      candidate_logits: [pbs, gamma, K] float32 score rows q was drawn from.
+      verify_tokens: flat [pbs * (gamma + 1)] verify input [r, d_1, ..., d_gamma].
+    """
+
+    draft_tokens: torch.Tensor
+    candidate_ids: torch.Tensor
+    candidate_logits: torch.Tensor
+    verify_tokens: torch.Tensor
+
+
 def build_lattice(
     model: DFlash2DraftModel, draft_hidden: torch.Tensor, anchor_tokens: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -34,8 +51,29 @@ def build_lattice(
     candidate_ids, unary_logits = model.compute_candidates(
         draft_hidden.reshape(bs * gamma, -1)
     )
-    candidate_ids = candidate_ids.view(bs, gamma, -1)
-    selector = model.candidate_selector
+    return score_lattice(
+        model.candidate_selector,
+        draft_hidden=draft_hidden,
+        candidate_ids=candidate_ids.view(bs, gamma, -1),
+        unary_logits=unary_logits,
+        anchor_tokens=anchor_tokens,
+    )
+
+
+def score_lattice(
+    selector: CandidateSelector,
+    *,
+    draft_hidden: torch.Tensor,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    anchor_tokens: torch.Tensor,
+) -> DraftLattice:
+    """The lattice of given candidates: ids [pbs, gamma, K] and scores [pbs, gamma, K, K].
+
+    unary_logits are the candidates' [pbs * gamma, K] head logits after the output
+    multiplier and soft cap, from compute_candidates or the draft megakernel.
+    """
+    bs, gamma = draft_hidden.shape[:2]
     assert isinstance(selector, CandidateSelector)
     # Core's _score_edges without its torch.compile / mark_static, which the TPU trace
     # cannot take; table lookups go through embedding, not advanced indexing.
@@ -162,6 +200,46 @@ def sample_drafts(
     )
     q_logits = dense_logits(candidate_ids, rows, vocab_size) if dense else rows
     return draft_tokens, q_logits, verify_tokens_of(bonus_tokens, draft_tokens)
+
+
+def draft_from_candidates(
+    model: DFlash2DraftModel,
+    *,
+    candidate_ids: torch.Tensor,
+    unary_logits: torch.Tensor,
+    draft_hidden: torch.Tensor,
+    bonus_tokens: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_ks: torch.Tensor,
+    rng_step: torch.Tensor,
+) -> CandidateDrafts:
+    """Drafts walked over the lattice of the draft megakernel's candidates.
+
+    candidate_ids and unary_logits are [pbs * gamma, K], draft_hidden the final-normed
+    [pbs * gamma, H] rows of the gamma draft slots. Rows with top_k <= 1 walk the
+    argmax, so one program serves greedy and sampled batches.
+    """
+    bs = bonus_tokens.shape[0]
+    gamma = candidate_ids.shape[0] // bs
+    candidate_ids, scores = score_lattice(
+        model.candidate_selector,
+        draft_hidden=draft_hidden.view(bs, gamma, -1),
+        # Token ids travel as the anchor's dtype, as compute_candidates' do.
+        candidate_ids=candidate_ids.view(bs, gamma, -1).to(bonus_tokens.dtype),
+        unary_logits=unary_logits,
+        anchor_tokens=bonus_tokens,
+    )
+    draft_tokens, candidate_logits, verify_tokens = sample_drafts(
+        candidate_ids,
+        scores,
+        bonus_tokens,
+        temperatures,
+        top_ks,
+        rng_step,
+        0,
+        dense=False,
+    )
+    return CandidateDrafts(draft_tokens, candidate_ids, candidate_logits, verify_tokens)
 
 
 def sample_draft_tokens(
