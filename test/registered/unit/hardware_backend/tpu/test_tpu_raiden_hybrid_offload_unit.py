@@ -1129,6 +1129,241 @@ class TestHostOnlyStateCheckpoint(CustomTestCase):
         self.assertIsNone(freed())
 
 
+class _RowCopyTransfer:
+    """CPU stand-in for a DMA engine bound to a pool's page-major tensors."""
+
+    def __init__(self, tensors, num_host_pages: int):
+        self.device = tensors
+        self.host = [
+            torch.zeros((num_host_pages, *t.shape[1:]), dtype=t.dtype) for t in tensors
+        ]
+
+    def backup(self, device_pages, host_pages):
+        from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
+
+        for device, host in zip(self.device, self.host, strict=True):
+            host[host_pages] = device[device_pages]
+        return NOOP_EVENT
+
+    def load(self, host_pages, device_pages):
+        from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
+
+        for device, host in zip(self.device, self.host, strict=True):
+            device[device_pages] = host[host_pages]
+        return NOOP_EVENT
+
+
+class TestSwaStateOffload(CustomTestCase):
+    """Full + SWA KV with per-layer recurrent or conv-only state on TPU."""
+
+    @staticmethod
+    def _swa_kvcache(*, has_window: bool, state: object):
+        from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
+
+        kvcache = object.__new__(SWAKVPool)
+        kvcache.__dict__["layer_router"] = SimpleNamespace(
+            sub_pool=lambda name: object() if has_window else None,
+            part_view=lambda part: state,
+        )
+        return kvcache
+
+    def test_strategy_takes_tpu_state_with_a_window_under_a_dma_engine_only(self):
+        """The upstream SWA + state stack reads stacked CUDA-layout state, so a
+        TPU per-layer state pool must select the TPU stack instead."""
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang_tpu import hybrid_linear_hicache
+        from sglang_tpu.mamba_pool import TpuMambaPool
+
+        tpu_state = object.__new__(TpuMambaPool)
+        tpu = self._swa_kvcache(has_window=True, state=tpu_state)
+        all_three = {ComponentType.FULL, ComponentType.SWA, ComponentType.MAMBA}
+        cases = (
+            ("raiden", tpu, all_three, True),
+            ("torch_tpu", tpu, all_three, False),
+            (
+                "raiden",
+                self._swa_kvcache(has_window=True, state=object()),
+                all_three,
+                False,
+            ),
+            (
+                "raiden",
+                self._swa_kvcache(has_window=False, state=tpu_state),
+                all_three,
+                False,
+            ),
+            ("raiden", tpu, {ComponentType.FULL, ComponentType.MAMBA}, False),
+        )
+        for io_backend, kvcache, components, expected in cases:
+            with (
+                self.subTest(io_backend=io_backend, components=components),
+                patch.object(
+                    hybrid_linear_hicache,
+                    "get_memory",
+                    return_value=SimpleNamespace(hicache_io_backend=io_backend),
+                ),
+            ):
+                self.assertEqual(
+                    hybrid_linear_hicache.TpuDmaMambaSwaStrategy().matches(
+                        kvcache, components
+                    ),
+                    expected,
+                )
+        hybrid_linear_hicache.install()
+        with patch.object(
+            hybrid_linear_hicache,
+            "get_memory",
+            return_value=SimpleNamespace(hicache_io_backend="raiden"),
+        ):
+            selected = hybrid_pool_assembler._select_strategy(tpu, all_three)
+        self.assertIsInstance(selected, hybrid_linear_hicache.TpuDmaMambaSwaStrategy)
+
+    def test_strategy_builds_dma_host_pools_for_every_component(self):
+        from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
+        from sglang_tpu import hybrid_linear_hicache
+
+        memory = SimpleNamespace(
+            hicache_io_backend="raiden",
+            hicache_size=20,
+            hicache_ratio=2,
+            hicache_state_ratio=None,
+            hicache_swa_fraction=None,
+            hicache_mem_layout="page_first_fused",
+            hicache_write_policy="write_through",
+            hicache_host_memory_mode=None,
+        )
+
+        def pool(nbytes):
+            return SimpleNamespace(
+                host_capacity_bytes=None, get_kv_size_bytes=lambda: nbytes
+            )
+
+        full, swa = pool(6), pool(3)
+        state = SimpleNamespace(mamba_layer_ids=[0, 1, 2, 3], **vars(pool(1)))
+        slots = SimpleNamespace(alloc=MagicMock(), free=MagicMock())
+        allocator = SimpleNamespace(
+            state=SimpleNamespace(pool=state),
+            state_slots=slots,
+            swa_attn_allocator=SimpleNamespace(alloc=MagicMock(), free=MagicMock()),
+        )
+        # Every layer holds conv state; layer 2 is full attention, the rest SWA.
+        kvcache = SimpleNamespace(
+            full_kv_pool=full,
+            swa_kv_pool=swa,
+            start_layer=0,
+            layers_mapping={0: (0, True), 1: (1, True), 2: (0, False), 3: (2, True)},
+        )
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(),
+            mtp_draft_mamba_pools=(),
+            page_size=128,
+            token_to_kv_pool_allocator=allocator,
+            tp_cache_group=None,
+            attn_cp_cache_group=None,
+            attn_tp_cache_group=None,
+            pp_cache_group=None,
+        )
+        kv_hosts = {"full": MagicMock(), "swa": MagicMock()}
+        state_host = MagicMock()
+        with (
+            patch.object(hybrid_linear_hicache, "get_memory", return_value=memory),
+            patch.object(hybrid_pool_assembler, "get_memory", return_value=memory),
+            patch.object(
+                hybrid_pool_assembler,
+                "build_kv_host_pool",
+                side_effect=lambda **kw: kv_hosts[kw["pool_label"]],
+            ) as build_kv_host,
+            patch(
+                "sglang_tpu.kv_pool_host.tpu_dma_mamba_pool_host_cls",
+                return_value=MagicMock(return_value=state_host),
+            ) as state_host_cls,
+            patch.object(
+                hybrid_linear_hicache, "TpuDMAHybridCacheController"
+            ) as controller,
+        ):
+            result = hybrid_linear_hicache.TpuDmaMambaSwaStrategy().build(
+                cache=MagicMock(),
+                kvcache=kvcache,
+                params=params,
+                server_args=None,
+                load_cache_event=None,
+            )
+        create = controller.create_for_backend
+        self.assertIs(result.cache_controller, create.return_value)
+        self.assertEqual(create.call_args.kwargs["io_backend"], "raiden")
+        self.assertEqual(create.call_args.kwargs["transfer_layer_id_max"], 4)
+        self.assertEqual(
+            result.component_host_pools,
+            {
+                ComponentType.FULL: kv_hosts["full"],
+                ComponentType.SWA: kv_hosts["swa"],
+                ComponentType.MAMBA: state_host,
+            },
+        )
+        group = result.host_pool_group
+        self.assertEqual(
+            set(group.entry_map), {PoolName.KV, PoolName.SWA, PoolName.MAMBA}
+        )
+        self.assertTrue(result.loads_state_layer_wise)
+        # --hicache-size splits by device bytes: full 6, SWA 3, state 1 of 10.
+        sizes = {
+            c.kwargs["pool_label"]: c.kwargs["host_size"]
+            for c in build_kv_host.call_args_list
+        }
+        self.assertEqual(sizes, {"full": 12, "swa": 6})
+        state_host_cls.return_value.assert_called_once_with(
+            state, 2, 2, sync_fixed_size=True
+        )
+        mamba = group.entry_map[PoolName.MAMBA]
+        self.assertEqual([mamba.layer_mapper(i) for i in range(5)], [0, 1, 2, 3, None])
+        self.assertEqual(group.entry_map[PoolName.KV].layer_mapper(2), 0)
+        self.assertIsNone(group.entry_map[PoolName.KV].layer_mapper(1))
+        self.assertIs(mamba.device_alloc_fn, slots.alloc)
+
+    def test_conv_only_state_round_trips_through_host(self):
+        """A conv-only state pool has no recurrent tensors: its host page is the
+        conv rows alone, and a reload restores them into another slot."""
+        from sglang.srt.configs.inkling import (
+            InklingConvCacheParams,
+            InklingConvStateShape,
+        )
+        from sglang_tpu.kv_pool_host import TpuDMAMambaPoolHost
+        from sglang_tpu.mamba_pool import TpuMambaPool
+        from sglang_tpu.tpu_dma_hicache import page_major_tensors
+
+        pool = TpuMambaPool(
+            size=4,
+            spec_state_size=4,
+            cache_params=InklingConvCacheParams(
+                shape=InklingConvStateShape(conv=[(3, 16), (3, 8)], temporal=(0, 0, 0)),
+                layers=[0, 2],
+            ),
+            mamba_layer_ids=[0, 2],
+            device="cpu",
+        )
+        tensors = page_major_tensors(pool)
+        self.assertEqual(len(tensors), 2 * 2)
+        with patch(
+            "sglang_tpu.kv_pool_host.create_tpu_dma_kv_transfer",
+            side_effect=lambda backend, device_pool, pages, draft_pools=(): (
+                _RowCopyTransfer(page_major_tensors(device_pool), pages)
+            ),
+        ):
+            host = TpuDMAMambaPoolHost(pool, host_to_device_ratio=2, host_size=0)
+        self.assertEqual(host.size_per_token, sum(t[0].nbytes for t in tensors))
+        for tensor in tensors:
+            tensor.copy_(torch.randn(tensor.shape))
+        expected = [tensor[3].clone() for tensor in tensors]
+        host_slot = host.alloc(1)
+        host.backup_from_device_all_layer(pool, host_slot, torch.tensor([3]), "raiden")
+        for tensor in tensors:
+            tensor.zero_()
+        host.load_all_layer(pool, host_slot, torch.tensor([1]))
+        for tensor, rows in zip(tensors, expected, strict=True):
+            self.assertTrue(torch.equal(tensor[1], rows))
+            self.assertEqual(int(tensor[[0, 2, 3, 4]].count_nonzero()), 0)
+
+
 class TestDispatch(CustomTestCase):
     def test_raiden_io_backend_selects_tpu_hybrid_controller(self):
         with patch.object(
