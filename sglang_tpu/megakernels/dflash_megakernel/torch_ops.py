@@ -25,7 +25,7 @@ from sglang.srt.layers.rotary_embedding import MRotaryEmbedding
 from sglang.srt.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashAttention
 from sglang_tpu.dflash_draft_kv_write import get_contiguous_slot_spans
-from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
+from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool, TpuSeqAlongLaneKVPool
 from sglang_tpu.megakernels.dflash_megakernel.config import (
     DFLASH_SMALL,
     DFLASH_SMALL_ROWS,
@@ -465,6 +465,11 @@ def check_draft_model(
     if kv_pool.store_dtype != torch.float8_e4m3fn:
         raise NotImplementedError(
             f"the DFlash draft megakernel needs an fp8 draft KV pool, got {kv_pool.store_dtype}"
+        )
+    if isinstance(kv_pool, TpuSeqAlongLaneKVPool):
+        raise NotImplementedError(
+            "the DFlash draft megakernel reads token-major draft KV pools "
+            "(pallas_tpu_rpa_v3), not SEQ_ALONG_LANE pools"
         )
     # One request's config carries every per-rank width.
     block_size = int(draft_model.block_size)

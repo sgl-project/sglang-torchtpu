@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 from sglang.srt.lora.layers import unwrap_lora_layer
+from sglang.srt.managers.cache_controller import BatchDoneCounter
 from sglang.srt.model_executor.model_runner import ModelRunner
 from sglang.srt.models.dflash import DFlash2DraftModel, DFlashDraftModel
 from sglang.srt.models.dspark import (
@@ -32,6 +33,7 @@ from sglang.srt.speculative.dflash_utils import (
     parse_dflash_draft_config,
 )
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.experimental import pd_decode_draft_prefill
 from sglang_tpu.experimental.models.dflash2 import (
     build_lattice,
     draft_from_candidates,
@@ -57,6 +59,8 @@ from sglang_tpu.experimental.speculative.spec_utils import pad_rows, padded_h2d
 
 
 class TpuDflashDraftWorker(TpuBlockDraftWorker):
+    _reload_pools: tuple | None = None
+
     def __init__(self, target_runner: ModelRunner) -> None:
         super().__init__(target_runner)
         draft_model = self.model_runner.model
@@ -86,6 +90,8 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
         # The last uploaded window plan; it changes when a request crosses a page.
         self._window_plan_cpu: torch.Tensor | None = None
         self._window_plan_dev: torch.Tensor | None = None
+        # Distinct draft KV pools checked for HiCache reload waits/commits on draft_step.
+        self._reload_pools: tuple | None = None
         # The grouped convs and the in-graph argmax index the block at this size.
         draft_model.set_block_size(block_size)
         self.num_drafts = block_size - 1
@@ -259,6 +265,39 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
 
         self._draft_step_op = self.compile_step_op(draft_step)
 
+    def _resolve_reload_pools(self) -> tuple:
+        """Distinct draft KV pools whose HiCache reload gates draft_step must wait on."""
+        pools: list = []
+        for pool in (
+            self.model_runner.attn_backend.token_to_kv_pool,
+            self.model_runner.token_to_kv_pool,
+            self.draft_kv_pool(),
+        ):
+            if not any(pool is existing for existing in pools):
+                pools.append(pool)
+        self._reload_pools = tuple(pools)
+        return self._reload_pools
+
+    def _wait_for_hicache_reload(self) -> None:
+        """Gate the draft megakernel on HiCache DMA reloads and deferred commits.
+
+        The megakernel bypasses both CompiledForwardShim (whose reload wait only
+        checks the outer pool) and the draft attention backend's metadata init.
+        Hybrid HiCache attaches BatchGateCounter to the inner draft SWA sub-pool,
+        so wait and drain across both the outer pool and the inner draft KV pool.
+        """
+        pools = self._reload_pools
+        if pools is None:
+            pools = self._resolve_reload_pools()
+        waited: BatchDoneCounter | None = None
+        for pool in pools:
+            counter = pool.layer_transfer_counter
+            if counter is not None:
+                if counter is not waited and isinstance(counter, BatchDoneCounter):
+                    counter.wait()
+                    waited = counter
+                pool.tpu_commit_pending_loads()
+
     def draft_step(
         self,
         *,
@@ -273,9 +312,7 @@ class TpuDflashDraftWorker(TpuBlockDraftWorker):
     ) -> DraftStep:
         if self._draft_step_op is None:
             raise RuntimeError("build_draft_step must run before draft_step.")
-        # The megakernel reads the pool outside the draft attention backend, whose
-        # per-forward metadata init lands deferred HiCache reloads; land them here.
-        self.model_runner.attn_backend.token_to_kv_pool.tpu_commit_pending_loads()
+        self._wait_for_hicache_reload()
         with torch.no_grad():
             return self._draft_step_op(
                 verify_plan=verify_plan,
@@ -358,12 +395,16 @@ def _step_kernel_flags(
     if not (draft_megakernel or fused_kv_writer):
         return False, False
     parallel = get_parallel()
+    disagg_mode = get_disagg().disaggregation_mode
     unsupported = {
         "a tensor-parallel size other than 8": parallel.tp_size != 8,
         "DP attention": parallel.attn_dp_enabled,
         "pipeline parallelism": parallel.pp_size > 1,
         "decode context parallelism": parallel.attn_dcp_size > 1,
-        "P/D disaggregation": get_disagg().disaggregation_mode in ("prefill", "decode"),
+        "P/D prefill": disagg_mode == "prefill",
+        "P/D decode-side draft prefill (SGLANG_TPU_PD_DECODE_DRAFT_PREFILL)": (
+            disagg_mode == "decode" and pd_decode_draft_prefill()
+        ),
         "the draft KV ring (SGLANG_TPU_DFLASH_DRAFT_KV_RING)": (
             tpu_envs.SGLANG_TPU_DFLASH_DRAFT_KV_RING.get()
         ),
