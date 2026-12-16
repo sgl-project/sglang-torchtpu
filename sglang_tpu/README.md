@@ -50,8 +50,9 @@ Different arm, same outcome for every configuration that runs:
   needs the fa3/fa4 prefill backend).
 - DFLASH draft backend: mode B falls back to `pallas_tpu_rpa_v3` for a backend
   `speculative/draft_utils.py` cannot build on TPU; mode A fails at construction.
-- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B also records a torch
-  `PrivateUse1` trace, mode A records none; neither reaches xprof on that path.
+- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B records a torch
+  `PrivateUse1` trace (which reaches xprof through torch_tpu's Kineto plugin
+  on torch >= 2.12), while mode A records none.
 
 Unreachable today: MLA with hybrid SWA or an FP4 KV cache takes the plain OOT
 MLA builder in mode B and the generic builders in mode A; no TPU model uses

@@ -1038,6 +1038,8 @@ class _SharedPagesAllocator(TpuPagedTokenToKVPoolAllocator):
 
     def clear(self) -> None:
         super().clear()
+        # _take_group_pages assumes front-slice allocation (primary = before[:num_taken]).
+        self._contiguous_alloc = False
         self.allocated_pages = 0
 
 
