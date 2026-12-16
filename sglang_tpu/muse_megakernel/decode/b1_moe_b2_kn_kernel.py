@@ -477,7 +477,7 @@ def _kn_chip_sharded_impl(
     rank_ref = next(it)
     layer_meta_smem = next(it)  # (K, 4) i32: [is_full, kv_lid, full_ord, has_rope]
     rep_meta_stack = next(it) if num_replicas > 0 else None  # (K, 4, tp * n_rep)
-    spec_slot_stack = next(it) if has_spec_slot_arg else None  # (K,)
+    spec_slot_stack = next(it) if has_spec_slot_arg else None  # (K, 1)
     free_params_stack = next(it) if has_free_params_arg else None  # (K, 4)
     use_swa_compact = swa_compact_w_pg is not None
     eff_pg_swa_input_hbm = (
@@ -4205,10 +4205,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if use_fp1:
                 kn_kw["fast_plan"] = 1
         if (
-            world_size in (8, 16)
-            and rows == 128
+            (
+                (world_size in (8, 16) and rows == 128 and bool(getattr(base_cfg, "lhs_fp8", False)))
+                or (world_size == 16 and rows == 64)
+            )
             and scale_block_kn >= 256
-            and bool(getattr(base_cfg, "lhs_fp8", False))
             and is_non_shared_kn
             and pps_chk_nc < 200
             and spec_home_slot_stack is None
@@ -4217,9 +4218,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and hasattr(base_cfg, "spec_prime_parts")
             and hasattr(base_cfg, "spec_skip_replicated")
         ):
-            # Wave-132/133: speculative 2-part slot-0 weight prime with spec_skip_replicated=False
-            # guarantees identical expert execution order (0-ULP across all replica maps) and
-            # wins across TP=8 & TP=16 B=128 W4A8 non-shared 1K..64K (+0..2KB IMEM).
+            # Wave-132/133 (B=128 W4A8 TP=8/16) & Wave-151 (B=64 TP=16): speculative 2-part slot-0
+            # weight prime with spec_skip_replicated=False guarantees identical expert execution
+            # order (0-ULP across all replica maps), winning on B=128 W4A8 non-shared 1K..64K and
+            # TP=16 B=64 non-shared 1K..64K (-52..-84.5us 16K, -54.1us 64K, +7.0KB IMEM).
             kn_kw["spec_prime_parts"] = 2
             kn_kw["spec_skip_replicated"] = False
         if (
@@ -6071,7 +6073,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     if num_rep > 0:
         scalar_args.append(replica_meta_stack)
     if has_spec:
-        scalar_args.append(spec_home_slot_stack.reshape(-1).astype(jnp.int32))
+        # Keep (K, 1) so spec_slot_stack.at[post_li] stays a 1D (1,) ref for spec_slot_ref[0].
+        scalar_args.append(spec_home_slot_stack.reshape(-1, 1).astype(jnp.int32))
     if has_fp:
         scalar_args.append(free_params_stack.astype(jnp.float32))
     scalar_args.extend([
