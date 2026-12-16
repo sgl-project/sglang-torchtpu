@@ -12,7 +12,8 @@ A HiCache load-back has the same problem within one batch, with or without
 overlap: its pages enter the radix tree when it is queued, and a request
 admitted later in the same pass matches them as device-resident. The batch's
 forward waits for the load, but the early send runs before the forward, so it
-stops at those pages too.
+stops at those pages too. Once the batch's load-backs have landed, the loaded
+part goes out right after the forward launch.
 """
 
 import contextlib
@@ -35,6 +36,12 @@ from sglang_tpu.hooks.early_send_load_back import (
 )
 from sglang_tpu.hooks.early_send_load_back import (
     keep_early_send_during_load_back,
+)
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    hook_specs as early_send_loaded_prefix_hook_specs,
+)
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    send_loaded_prefix_after_launch,
 )
 from sglang_tpu.prefill_early_send import (
     _collect_prefill_write_page_ids,
@@ -904,6 +911,193 @@ class TestEarlySendDuringLoadBack(CustomTestCase):
             Scheduler.maybe_send_cached_prefix_chunk,
             SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
         )
+
+
+class _ForwardingLoadBackScheduler(_LoadBackScheduler):
+    """Runs run_batch through an embedding forward and logs each KV send, the
+    forward and each wait on the load event, in order."""
+
+    def __init__(self, *, cache_controller, log):
+        super().__init__()
+        self.future_map = None
+        self.resolve_forward_inputs = Mock()
+        self.enable_unified_cache_external_linker = False
+        self._maybe_report_active_ranks = Mock()
+        self.tree_cache = SimpleNamespace(cache_controller=cache_controller)
+        self.tpu_inflight_kv_write_page_ids = None
+        # The overlap embedding path, without separate streams.
+        self.record_batch_in_overlap = Mock()
+        self.forward_stream_ctx = contextlib.nullcontext()
+        self.use_overlap_streams = False
+        self.enable_unified_memory = False
+
+        def send_kv_chunk(req, last_chunk, end_idx):
+            log.append(("send", end_idx))
+            req.start_send_idx = end_idx
+
+        self.send_kv_chunk = Mock(side_effect=send_kv_chunk)
+
+        def forward(batch):
+            log.append(("forward",))
+            return SimpleNamespace(embeddings=[], pooled_hidden_states=None), False
+
+        self.tp_worker = SimpleNamespace(forward_batch_embedding=forward)
+
+    @property
+    def is_generation(self):
+        return False
+
+
+def _controller(cls, log):
+    """A controller of ``cls`` whose consumer slot 0 holds the batch's load event."""
+    controller = object.__new__(cls)
+    event = SimpleNamespace(synchronize=lambda: log.append(("loads landed",)))
+    controller.layer_done_counter = SimpleNamespace(events=[event, None])
+    return controller
+
+
+class TestEarlySendLoadedPrefix(CustomTestCase):
+    """Prefix pages 0 and 1 hold 64 tokens each; the build's load-back fills page
+    1, so the early send before the forward stops at token 64."""
+
+    def _run(
+        self,
+        *,
+        controller_cls=None,
+        prefix_len=128,
+        pending_bootstrap=False,
+        enable_staging=False,
+        enable_overlap=False,
+        inflight_page_ids=None,
+        tree_cache=None,
+        pp_size=1,
+    ):
+        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+        log = []
+        scheduler = _ForwardingLoadBackScheduler(
+            cache_controller=_controller(
+                controller_cls or TpuDMAHiCacheController, log
+            ),
+            log=log,
+        )
+        scheduler.enable_staging = enable_staging
+        scheduler.enable_overlap = enable_overlap
+        scheduler.tpu_inflight_kv_write_page_ids = inflight_page_ids
+        if tree_cache is not None:
+            scheduler.tree_cache = tree_cache
+        req = SimpleNamespace(
+            prefix_len=prefix_len,
+            host_hit_length=64,
+            start_send_idx=0,
+            pending_bootstrap=pending_bootstrap,
+            early_send_prefix_end=None,
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            add_inflight_step=Mock(),
+            hicache_consumer_index=0,
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64),
+            extend_num_tokens=32,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            chunked_req=None,
+        )
+        with (
+            _platform(is_tpu=True),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ),
+        ):
+            send_loaded_prefix_after_launch(Scheduler.run_batch, scheduler, batch)
+        return log
+
+    def test_loaded_prefix_goes_early_once_the_loads_land(self):
+        """The loaded part is sent only after the forward launch and the wait on
+        the build's load event, never before the copy can have landed."""
+        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
+            TpuDMAHybridCacheController,
+        )
+
+        for cls in (TpuDMAHiCacheController, TpuDMAHybridCacheController):
+            with self.subTest(cls.__name__):
+                self.assertEqual(
+                    self._run(controller_cls=cls),
+                    [("send", 64), ("forward",), ("loads landed",), ("send", 128)],
+                )
+
+    def test_torch_tpu_controller_keeps_the_loaded_prefix_for_the_final_send(self):
+        """The torch_tpu controller's load event fires before its deferred scatter
+        writes the pages, so waiting on it does not make them safe to send."""
+        from sglang.srt.managers.cache_controller import TpuHiCacheController
+
+        self.assertEqual(
+            self._run(controller_cls=TpuHiCacheController),
+            [("send", 64), ("forward",)],
+        )
+
+    def test_declined_load_back_stops_at_the_device_prefix(self):
+        """A declined load-back adds nothing to prefix_len, so the send after the
+        forward covers the device prefix and never reaches into the host hit."""
+        self.assertEqual(
+            self._run(prefix_len=64), [("forward",), ("loads landed",), ("send", 64)]
+        )
+
+    def test_overlap_holds_back_pages_the_previous_forward_writes(self):
+        """Under overlap the previous forward may still write a matched page; the
+        send after the launch stops before it, like the send before the launch."""
+        self.assertEqual(
+            self._run(
+                enable_overlap=True,
+                inflight_page_ids=torch.tensor([1], dtype=torch.int64),
+            ),
+            [("send", 64), ("forward",), ("loads landed",)],
+        )
+
+    def test_unsupported_setups_do_not_wait_or_send_after_the_forward(self):
+        """Staging sends into slots fixed at the first batch, PP stages share no
+        load ordering with this send, and a cache linker numbers its own loads;
+        none of them waits on the controller or sends the loaded part early."""
+        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+
+        linker_tree = object.__new__(UnifiedRadixCache)
+        linker_tree.cache_controller = _controller(TpuDMAHiCacheController, [])
+        linker_tree.linker = Mock()
+        cases = {
+            "staging": {"enable_staging": True},
+            "pp": {"pp_size": 2},
+            "linker": {"tree_cache": linker_tree},
+        }
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                log = self._run(**kwargs)
+                self.assertNotIn(("loads landed",), log)
+                self.assertNotIn(("send", 128), log)
+
+    def test_request_awaiting_bootstrap_is_not_sent(self):
+        """A request whose decode side has not bootstrapped has no transfer to
+        send into yet, so it gets no send before or after the forward."""
+        self.assertEqual(
+            self._run(pending_bootstrap=True), [("forward",), ("loads landed",)]
+        )
+
+    def test_hook_is_registered_on_run_batch(self):
+        """The hook only takes effect while the plugin registers it on the method
+        the event loops call; a rename or a dropped registration must fail here."""
+        import pkgutil
+
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+
+        (spec,) = early_send_loaded_prefix_hook_specs()
+        self.assertIn(spec, HOOKS)
+        self.assertIs(spec[2], HookType.AROUND)
+        self.assertIs(pkgutil.resolve_name(spec[0]), Scheduler.run_batch)
 
 
 if __name__ == "__main__":
