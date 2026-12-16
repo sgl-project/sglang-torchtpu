@@ -114,6 +114,8 @@ class _Ops(NamedTuple):
     moe_fp8_4d: object = None
     moe_agd_4d: object = None
     moe_fp8_agd_4d: object = None
+    gather_fp8_3d: object = None
+    gather_fp8_3d_gated: object = None
     # Wave-25 pre-short-w25 L61 KV-only + 128/256-row pruned Q/Gate Ulysses ops.
     a1_ulysses_l61_kv_only: object = None
     a1_ulysses_l61_kv_only_nope: object = None
@@ -1310,6 +1312,28 @@ def _ops(
 
     def gather(x: jax.Array) -> jax.Array:
         return gather_sm(x)
+
+    gather_fp8_3d_sm = shard(
+        lambda x: lax.all_gather(x, _AXIS, axis=0, tiled=False),
+        1,
+        1,
+    )
+
+    def gather_fp8_3d(x: jax.Array) -> jax.Array:
+        return gather_fp8_3d_sm(x)
+
+    def _gather_fp8_3d_gated_body(
+        x_fp8: jax.Array, dep: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        x_b, dep_b = lax.optimization_barrier((x_fp8, dep))
+        return lax.all_gather(x_b, _AXIS, axis=0, tiled=False), dep_b
+
+    gather_fp8_3d_gated_sm = shard(_gather_fp8_3d_gated_body, 2, 2)
+
+    def gather_fp8_3d_gated(
+        x: jax.Array, dep: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return gather_fp8_3d_gated_sm(x, dep)
 
     ccs_tag = (
         "_ccs"
@@ -2786,7 +2810,11 @@ def _ops(
                 w_q_sc = lax.dynamic_index_in_dim(
                     wqkvg_sc3d, me, axis=0, keepdims=False
                 )[:, :q_size]
-                w_g = lax.dynamic_slice(w_gate, (0, me * q_size), (w_gate.shape[0], q_size))
+                w_g = (
+                    lax.dynamic_index_in_dim(w_gate, me, axis=0, keepdims=False)
+                    if w_gate.ndim == 3
+                    else lax.dynamic_slice(w_gate, (0, me * q_size), (w_gate.shape[0], q_size))
+                )
                 w_g_sc = lax.dynamic_slice(w_gate_sc, (0, me * q_size), (1, q_size))
                 return kernel_a1.pallas_a1_l61_qg_128(
                     x_fp8_128,
@@ -3457,6 +3485,8 @@ def _ops(
     return _Ops(
         a1_owner=owner_op,
         gather=export("gather", gather, 1, 1),
+        gather_fp8_3d=export("gather_fp8_3d", gather_fp8_3d, 1, 1),
+        gather_fp8_3d_gated=export("gather_fp8_3d_gated", gather_fp8_3d_gated, 2, 2),
         # The default variants keep their original op names (compile-cache keys).
         a1=export(a1_name, a1, a1_n_in, 3),
         a3=export(
@@ -3683,6 +3713,7 @@ class _LayerWeights(torch.nn.Module):
         next_norm_weight: Optional[torch.Tensor] = None,
         tp16_owner_a1: bool = False,
         a1_v10_sharded_gate: bool = False,
+        a1_v10_keep_3d_replicated_gate: bool = False,
     ) -> None:
         super().__init__()
         from sglang_tpu.fp8_moe import _own_storage
@@ -3748,12 +3779,20 @@ class _LayerWeights(torch.nn.Module):
             )
             wqkvg_scale = _own_storage(gather(wqkv_sc_loc[None]))
             wg_loc, wg_sc_loc = _fp8_k_major(attn.gate_proj.weight)
-            w_gate_t_u8 = _own_storage(wg_loc.t().contiguous().view(torch.uint8))
             w_gate_scale = _own_storage(gather(wg_sc_loc))
             a1_act_scale = float(kernel_a1.STATIC_A1_ACT_SCALE)
             if a1_v10_sharded_gate:
-                gate_bufs = {"w_gate_t_u8": w_gate_t_u8}
+                gate_bufs = {"w_gate_fp8": _own_storage(wg_loc)}
+            elif a1_v10_keep_3d_replicated_gate:
+                gate_bufs = {
+                    "w_gate": _own_storage(
+                        gather(wg_loc.view(torch.uint8))
+                        .view(torch.float8_e4m3fn)
+                        .reshape(-1, *wg_loc.shape)
+                    )
+                }
             else:
+                w_gate_t_u8 = _own_storage(wg_loc.t().contiguous().view(torch.uint8))
                 gate_bufs = {
                     "w_gate": _own_storage(
                         gather(w_gate_t_u8).view(torch.float8_e4m3fn).t().contiguous()
@@ -4290,7 +4329,10 @@ class MusePrefillKernels(torch.nn.Module):
                 if i + 1 < end
                 else self.no_next_norm,
                 tp16_owner_a1=self.tp16_owner_a1,
-                a1_v10_sharded_gate=self.a1_v10_sharded_gate,
+                a1_v10_sharded_gate=(self.a1_v10_sharded_gate and i > start),
+                a1_v10_keep_3d_replicated_gate=(
+                    self.a1_v10_sharded_gate and i == start
+                ),
             )
             for i in range(start, end)
         )
@@ -4738,7 +4780,29 @@ class MusePrefillKernels(torch.nn.Module):
             and t_total > l61_pad_bs
             and hasattr(get_attn_backend(), "write_kv_only")
         )
+        prefetched_w_gate = (
+            self.ops.gather_fp8_3d(self.weights[0].w_gate_fp8)
+            if (
+                self.a1_v10_sharded_gate
+                and len(self.weights) > 0
+                and getattr(self.weights[0], "w_gate", None) is None
+                and getattr(self.weights[0], "w_gate_fp8", None) is not None
+            )
+            else None
+        )
         for offset, weights in enumerate(self.weights):
+            next_w_gate_fp8 = (
+                self.weights[offset + 1].w_gate_fp8
+                if (
+                    self.a1_v10_sharded_gate
+                    and offset + 1 < len(self.weights)
+                    and getattr(self.weights[offset + 1], "w_gate_fp8", None)
+                    is not None
+                    and not (use_l61_prune and self.start + offset == self.end - 1)
+                    and not self.eplb_calib_active
+                )
+                else None
+            )
             idx = self.start + offset
             layer = decoder.layers[idx]
             layer_rope = (
@@ -4771,6 +4835,7 @@ class MusePrefillKernels(torch.nn.Module):
                     chunk_metas=chunk_metas,
                     trap_ctx=trap_ctx,
                     layer_idx=idx,
+                    prefetched_w_gate=prefetched_w_gate,
                 )
                 self._emit_nan_trap(trap_ctx)
                 return out_l61
@@ -4801,12 +4866,18 @@ class MusePrefillKernels(torch.nn.Module):
                 chunk_metas=chunk_metas,
                 trap_ctx=trap_ctx,
                 layer_idx=idx,
+                prefetched_w_gate=prefetched_w_gate,
+                next_w_gate_fp8=next_w_gate_fp8,
             )
             if self.eplb_calib_active:
                 stream_shard, attn_in, layer_hist = layer_out
                 calib_hists.append(layer_hist)
+                prefetched_w_gate = None
+            elif len(layer_out) == 3:
+                stream_shard, attn_in, prefetched_w_gate = layer_out
             else:
                 stream_shard, attn_in = layer_out
+                prefetched_w_gate = None
             if trap_ctx is not None:
                 _record_nan_trap(
                     trap_ctx,
@@ -4943,6 +5014,7 @@ class MusePrefillKernels(torch.nn.Module):
         chunk_metas=None,
         trap_ctx=None,
         layer_idx: int = -1,
+        prefetched_w_gate=None,
     ) -> torch.Tensor:
         """Exact L61 pruning: run A1 + KV write for all T rows, then slice Q and residual
         to ``last_token_indices`` (padded to 128) before RPAm -> o_proj -> MoE."""
@@ -4986,6 +5058,7 @@ class MusePrefillKernels(torch.nn.Module):
                 trap_ctx=trap_ctx,
                 layer_idx=layer_idx,
                 pad_bs=pad_bs,
+                prefetched_w_gate=prefetched_w_gate,
             )
         elif chunk_metas is not None and chunks is not None and rope_chunks is not None:
             if isinstance(attn_in, tuple):
@@ -5570,6 +5643,8 @@ class MusePrefillKernels(torch.nn.Module):
         chunk_metas=None,
         trap_ctx=None,
         layer_idx: int = -1,
+        prefetched_w_gate=None,
+        next_w_gate_fp8=None,
     ):
         """``attn_in`` is a tensor, or (AG_UNDER_D) the previous layer's (gathered A1 part 0,
         remaining rows); ``gather_next`` returns this layer's next input in that form."""
@@ -5589,8 +5664,9 @@ class MusePrefillKernels(torch.nn.Module):
         a3_extra = (valid_tokens,) if self._a3_skip else ()
         q_tok_dim = 1 if self.a1_rpa_layout else 0
         attn_out_shard = None
+        prefetched_next_w_gate = None
         if self.a1_variant == "v10_sp":
-            attn_out_shard = self._forward_ulysses_v10(
+            v10_out = self._forward_ulysses_v10(
                 attn=attn,
                 weights=weights,
                 wo=wo,
@@ -5603,7 +5679,13 @@ class MusePrefillKernels(torch.nn.Module):
                 forward_batch=forward_batch,
                 trap_ctx=trap_ctx,
                 layer_idx=layer_idx,
+                prefetched_w_gate=prefetched_w_gate,
+                next_w_gate_fp8=next_w_gate_fp8,
             )
+            if isinstance(v10_out, tuple):
+                attn_out_shard, prefetched_next_w_gate = v10_out
+            else:
+                attn_out_shard = v10_out
         elif (
             chunk_metas is not None
             and chunks is not None
@@ -5871,14 +5953,32 @@ class MusePrefillKernels(torch.nn.Module):
                 is_fp8_expert=is_fp8_expert, gather_next=True, is_4d=is_4d
             )(*moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx))
             return stream_shard, (gathered, rest)
-        return self._moe_op(
+        moe_out = self._moe_op(
             is_fp8_expert=is_fp8_expert, gather_next=False, is_4d=is_4d
         )(
             *moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx)
         )
+        if prefetched_next_w_gate is not None:
+            return moe_out[0], moe_out[1], prefetched_next_w_gate
+        return moe_out
+
+    def _gather_w_gate_3d(self, w_gate_fp8: torch.Tensor) -> torch.Tensor:
+        return (
+            self.ops.gather(w_gate_fp8.view(torch.uint8))
+            .view(torch.float8_e4m3fn)
+            .reshape(self.tp_size, *w_gate_fp8.shape)
+        )
 
     def _prepare_ulysses_chunks(
-        self, weights, attn_in, rope, chunks, rope_chunks, chunk_metas
+        self,
+        weights,
+        attn_in,
+        rope,
+        chunks,
+        rope_chunks,
+        chunk_metas,
+        *,
+        prefetched_w_gate=None,
     ):
         """Returns `(eff_chunks, eff_rope_chunks, eff_metas, in_slices, wqkvg_sc3d, w_gate, w_gate_sc)`."""
         if chunk_metas is not None and chunks is not None and rope_chunks is not None:
@@ -5910,12 +6010,10 @@ class MusePrefillKernels(torch.nn.Module):
             )
         w_gate = getattr(weights, "w_gate", None)
         if w_gate is None:
-            w_gate = (
-                self.ops.gather(weights.w_gate_t_u8)
-                .view(torch.float8_e4m3fn)
-                .t()
-                .contiguous()
-            )
+            if prefetched_w_gate is not None:
+                w_gate = prefetched_w_gate
+            else:
+                w_gate = self._gather_w_gate_3d(weights.w_gate_fp8)
         return (
             eff_chunks,
             eff_rope_chunks,
@@ -6011,7 +6109,9 @@ class MusePrefillKernels(torch.nn.Module):
         forward_batch,
         trap_ctx=None,
         layer_idx: int = -1,
-    ) -> torch.Tensor:
+        prefetched_w_gate=None,
+        next_w_gate_fp8=None,
+    ):
         """Static-FP8 Ulysses sequence-parallel CCS (and single-chunk fallback) path."""
         be = get_attn_backend()
         (
@@ -6023,11 +6123,30 @@ class MusePrefillKernels(torch.nn.Module):
             w_gate,
             w_gate_sc,
         ) = self._prepare_ulysses_chunks(
-            weights, attn_in, rope, chunks, rope_chunks, chunk_metas
+            weights,
+            attn_in,
+            rope,
+            chunks,
+            rope_chunks,
+            chunk_metas,
+            prefetched_w_gate=prefetched_w_gate,
         )
         can_fp8_q = self._can_use_compact_2d_fp8_q_v10(attn.attn)
         is_nope = hasattr(attn, "rotary_emb") and attn.rotary_emb is None
         a1_full_op = _pick_v10_op(self.ops, "a1_ulysses_full", is_nope=is_nope)
+        next_prefetched_w_gate = None
+
+        def _maybe_prefetch_next_w_gate(gate_k):
+            nonlocal next_prefetched_w_gate
+            if (
+                next_w_gate_fp8 is not None
+                and next_prefetched_w_gate is None
+                and self.ops.gather_fp8_3d_gated is not None
+            ):
+                next_prefetched_w_gate, gate_k = self.ops.gather_fp8_3d_gated(
+                    next_w_gate_fp8, gate_k
+                )
+            return gate_k
 
         if (
             len(eff_chunks) == 1
@@ -6057,6 +6176,7 @@ class MusePrefillKernels(torch.nn.Module):
                 eff_rope_chunks[0][0],
                 eff_rope_chunks[0][1],
             )
+            gate_k = _maybe_prefetch_next_w_gate(gate_k)
             fp8_kw = (
                 {
                     "a3_out_norm_eps": self.head_norm_eps,
@@ -6073,7 +6193,12 @@ class MusePrefillKernels(torch.nn.Module):
                 if (out_k.ndim > 2 and out_k.shape[0] == 1)
                 else out_k
             )
-            return self.ops.a3_ulysses_full(out_tok, gate_k, wo, wo_scale)
+            attn_out = self.ops.a3_ulysses_full(out_tok, gate_k, wo, wo_scale)
+            return (
+                (attn_out, next_prefetched_w_gate)
+                if next_prefetched_w_gate is not None
+                else attn_out
+            )
 
         if self._can_use_a1_ulysses_full_chunks(eff_chunks, trap_ctx):
             use_a3_full = (
@@ -6105,6 +6230,7 @@ class MusePrefillKernels(torch.nn.Module):
                     eff_rope_chunks[k][0],
                     eff_rope_chunks[k][1],
                 )
+                gate_k = _maybe_prefetch_next_w_gate(gate_k)
                 fp8_kw = (
                     {
                         "a3_out_norm_eps": self.head_norm_eps,
@@ -6131,10 +6257,15 @@ class MusePrefillKernels(torch.nn.Module):
                         self.ops.a3_ulysses_gate_fuse_chunk(attn_fp8_k, gate_k)
                     )
             if use_a3_full:
-                return (
+                attn_out = (
                     out_parts[0]
                     if len(out_parts) == 1
                     else torch.cat(out_parts, dim=0)
+                )
+                return (
+                    (attn_out, next_prefetched_w_gate)
+                    if next_prefetched_w_gate is not None
+                    else attn_out
                 )
         else:
             a2a_pack_2d_op = getattr(self.ops, "a1_ulysses_a2a_pack_chunk_2d", None)
@@ -6191,6 +6322,7 @@ class MusePrefillKernels(torch.nn.Module):
                 )
                 q_k, kv_k = pack_op(q3_cur, kv3_cur)
                 gate_k = self.ops.a1_ulysses_gate_chunk(x_fp8_cur, w_gate, w_gate_sc)
+                gate_k = _maybe_prefetch_next_w_gate(gate_k)
                 if attn_fp8_prev is not None:
                     q_parts.append(
                         self.ops.a3_ulysses_gate_fuse_chunk(attn_fp8_prev, gate_prev)
@@ -6252,9 +6384,17 @@ class MusePrefillKernels(torch.nn.Module):
                     )
 
         if len(q_parts) == 2 and self.ops.a3_ulysses_wo_2chunk is not None:
-            return self.ops.a3_ulysses_wo_2chunk(q_parts[0], q_parts[1], wo, wo_scale)
-        q_all_fp8 = q_parts[0] if len(q_parts) == 1 else torch.cat(q_parts, dim=0)
-        return self.ops.a3_ulysses_wo(q_all_fp8, wo, wo_scale)
+            attn_out = self.ops.a3_ulysses_wo_2chunk(
+                q_parts[0], q_parts[1], wo, wo_scale
+            )
+        else:
+            q_all_fp8 = q_parts[0] if len(q_parts) == 1 else torch.cat(q_parts, dim=0)
+            attn_out = self.ops.a3_ulysses_wo(q_all_fp8, wo, wo_scale)
+        return (
+            (attn_out, next_prefetched_w_gate)
+            if next_prefetched_w_gate is not None
+            else attn_out
+        )
 
     def _l61_pruned_ulysses_v10_attn_inputs(
         self,
@@ -6278,6 +6418,7 @@ class MusePrefillKernels(torch.nn.Module):
         trap_ctx=None,
         layer_idx: int = -1,
         pad_bs: int = 128,
+        prefetched_w_gate=None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Writes KV & gathers pruned L61 `(q_pruned, gate_pruned, kv_pruned)` for `v10_sp`."""
         (
@@ -6289,7 +6430,13 @@ class MusePrefillKernels(torch.nn.Module):
             w_gate,
             w_gate_sc,
         ) = self._prepare_ulysses_chunks(
-            weights, attn_in, rope, chunks, rope_chunks, chunk_metas
+            weights,
+            attn_in,
+            rope,
+            chunks,
+            rope_chunks,
+            chunk_metas,
+            prefetched_w_gate=prefetched_w_gate,
         )
 
         is_nope = hasattr(attn, "rotary_emb") and attn.rotary_emb is None
@@ -6628,7 +6775,13 @@ class MusePrefillKernels(torch.nn.Module):
         assert q_last_loc is not None
         return self.ops.a3_kdeep_ccs(q_prev_xor, q_last_loc, wo, wo_scale)
 
-    def _moe_op(self, *, is_fp8_expert: bool, gather_next: bool, is_4d: bool = False):
+    def _moe_op(
+        self,
+        *,
+        is_fp8_expert: bool,
+        gather_next: bool,
+        is_4d: bool = False,
+    ):
         use_eplb = self.eplb_moe_op is not None
         if use_eplb and is_4d:
             ops = (

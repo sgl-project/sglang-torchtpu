@@ -97,6 +97,16 @@ class TestMuseW9V10ShardedGate(unittest.TestCase):
 
         def _make_gather(rank_id: int):
             def _gather(t: torch.Tensor) -> torch.Tensor:
+                if t.dtype == torch.uint8 and t.shape == (h_dim, q_loc):
+                    from sglang_tpu.muse_prefill_kernels.integration import _fp8_k_major
+
+                    return torch.cat(
+                        [
+                            _fp8_k_major(gate_shards[r])[0].view(torch.uint8)
+                            for r in range(tp_size)
+                        ],
+                        dim=0,
+                    )
                 if t.dtype == torch.uint8 and t.shape == (q_loc, h_dim):
                     # Reconstruct full [tp*q_loc, h_dim] in rank order from gate_shards.
                     parts = [
@@ -142,7 +152,26 @@ class TestMuseW9V10ShardedGate(unittest.TestCase):
             a1_v10_sharded_gate=False,
         )
         self.assertTrue(hasattr(lw_rep, "w_gate"))
-        self.assertFalse(hasattr(lw_rep, "w_gate_t_u8"))
+        self.assertFalse(hasattr(lw_rep, "w_gate_fp8"))
+
+        lw_l0_3d = _LayerWeights(
+            _Layer(0),
+            _make_gather(0),
+            "v16",
+            tp_rank=0,
+            a1_variant="v10_sp",
+            a1_v10_sharded_gate=False,
+            a1_v10_keep_3d_replicated_gate=True,
+        )
+        self.assertTrue(hasattr(lw_l0_3d, "w_gate"))
+        self.assertFalse(hasattr(lw_l0_3d, "w_gate_fp8"))
+        self.assertEqual(tuple(lw_l0_3d.w_gate.shape), (tp_size, h_dim, q_loc))
+        self.assertTrue(
+            torch.equal(
+                lw_l0_3d.w_gate.movedim(0, 1).reshape(h_dim, tp_size * q_loc).view(torch.uint8),
+                lw_rep.w_gate.view(torch.uint8),
+            )
+        )
 
         lw_sg_ranks = [
             _LayerWeights(
@@ -157,19 +186,20 @@ class TestMuseW9V10ShardedGate(unittest.TestCase):
         ]
         for lw_sg in lw_sg_ranks:
             self.assertFalse(hasattr(lw_sg, "w_gate"))
-            self.assertTrue(hasattr(lw_sg, "w_gate_t_u8"))
-            self.assertEqual(lw_sg.w_gate_t_u8.dtype, torch.uint8)
-            self.assertEqual(tuple(lw_sg.w_gate_t_u8.shape), (q_loc, h_dim))
-            self.assertIsNone(lw_sg.w_gate_t_u8._base)
+            self.assertTrue(hasattr(lw_sg, "w_gate_fp8"))
+            self.assertEqual(lw_sg.w_gate_fp8.dtype, torch.float8_e4m3fn)
+            self.assertEqual(tuple(lw_sg.w_gate_fp8.shape), (h_dim, q_loc))
+            self.assertIsNone(lw_sg.w_gate_fp8._base)
 
-        # Verify _prepare_ulysses_chunks produces bit-exact w_gate vs replicated w_gate.
+        # Verify _prepare_ulysses_chunks produces bit-exact 3D w_gate vs replicated w_gate.
         pk = MusePrefillKernels.__new__(MusePrefillKernels)
+        pk.tp_size = tp_size
 
         class _FakeOps:
             @staticmethod
             def gather(t: torch.Tensor) -> torch.Tensor:
-                self.assertEqual(tuple(t.shape), (q_loc, h_dim))
-                return torch.cat([lw.w_gate_t_u8 for lw in lw_sg_ranks], dim=0)
+                self.assertEqual(tuple(t.shape), (h_dim, q_loc))
+                return torch.cat([lw.w_gate_fp8.view(torch.uint8) for lw in lw_sg_ranks], dim=0)
 
         pk.ops = _FakeOps()
         attn_in = torch.randn((4, h_dim), dtype=torch.bfloat16)
@@ -180,7 +210,13 @@ class TestMuseW9V10ShardedGate(unittest.TestCase):
         _, _, _, _, _, w_gate_sg, w_gate_sc_sg = pk._prepare_ulysses_chunks(
             lw_sg_ranks[0], attn_in, rope, None, None, None
         )
-        self.assertTrue(torch.equal(w_gate_sg.view(torch.uint8), w_gate_rep.view(torch.uint8)))
+        self.assertEqual(tuple(w_gate_sg.shape), (tp_size, h_dim, q_loc))
+        self.assertTrue(
+            torch.equal(
+                w_gate_sg.movedim(0, 1).reshape(h_dim, tp_size * q_loc).view(torch.uint8),
+                w_gate_rep.view(torch.uint8),
+            )
+        )
         self.assertTrue(torch.equal(w_gate_sc_sg, w_gate_sc_rep))
 
         # Verify boundary-layer per-rank slice equivalence (muse_spark.py _pk_qkvg_ctx path).
@@ -192,13 +228,100 @@ class TestMuseW9V10ShardedGate(unittest.TestCase):
                 torch.matmul(xf, lw_rep.w_gate[:, c0:c1].to(xf.dtype)).float()
                 * lw_rep.w_gate_scale[c0:c1]
             ).to(xf.dtype)
+            gate_l0_3d = (
+                torch.matmul(xf, lw_l0_3d.w_gate[r].to(xf.dtype)).float()
+                * lw_l0_3d.w_gate_scale[c0:c1]
+            ).to(xf.dtype)
             gate_sg = (
                 torch.matmul(
-                    xf, lw_sg_ranks[r].w_gate_t_u8.view(torch.float8_e4m3fn).t().to(xf.dtype)
+                    xf, lw_sg_ranks[r].w_gate_fp8.to(xf.dtype)
                 ).float()
                 * lw_sg_ranks[r].w_gate_scale[c0:c1]
             ).to(xf.dtype)
+            self.assertTrue(torch.equal(gate_l0_3d.view(torch.uint16), gate_rep.view(torch.uint16)))
             self.assertTrue(torch.equal(gate_sg.view(torch.uint16), gate_rep.view(torch.uint16)))
+
+    def test_pallas_a1_3d_gate_aot_and_interpret_0ulp(self):
+        from unittest import mock
+        import jax
+        from jax import lax
+        from jax.experimental import pallas as pl, topologies
+        from jax.experimental.pallas import tpu as pltpu
+        import jax.numpy as jnp
+        from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+
+        from sglang_tpu.muse_prefill_kernels.attn_kernels import kernel_a1
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        with (
+            mock.patch(
+                "sglang_tpu.pallas_export.get_torch_tpu_device_kind",
+                return_value="TPU v7",
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            topo8 = topologies.get_topology_desc(platform="tpu", topology_name="tpu7x=2x2x1")
+            mesh8 = Mesh(np.array(topo8.devices).reshape(8), ("model",))
+            sds = lambda s, dt, p=P("model"): jax.ShapeDtypeStruct(
+                s, dt, sharding=NamedSharding(mesh8, p)
+            )
+            for ck in (64, 192, 1024):
+                sm_a1 = jax.shard_map(
+                    lambda x, wq, wqs, wg, wgs, cs, sn: kernel_a1.pallas_a1_ulysses_qkv_gate_async_a2a(
+                        x, wq, wqs, wg, wgs, cs, sn,
+                        h_q_local=16, h_kv_local=2, q_out_dtype=jnp.float8_e4m3fn, tp_axis="model",
+                    ),
+                    mesh=mesh8,
+                    in_specs=(P("model"), P(), P(), P(), P(), P("model"), P("model")),
+                    out_specs=(P("model"), P("model"), P("model")),
+                    check_vma=False,
+                )
+                compiled = jax.jit(sm_a1).lower(
+                    sds((8 * ck, 8192), jnp.float8_e4m3fn),
+                    sds((8, 8192, 1280), jnp.float8_e4m3fn, P()),
+                    sds((8, 1, 1280), jnp.float32, P()),
+                    sds((8, 8192, 1024), jnp.float8_e4m3fn, P()),
+                    sds((1, 8192), jnp.float32, P()),
+                    sds((8 * ck, 128), jnp.float32),
+                    sds((8 * ck, 128), jnp.float32),
+                ).compile()
+                self.assertGreater(compiled.memory_analysis().generated_code_size_in_bytes, 0)
+
+            sm_ag = jax.shard_map(
+                lambda x, dep: (
+                    lambda xb, db: (lax.all_gather(xb, "model", axis=0, tiled=False), db)
+                )(*lax.optimization_barrier((x, dep))),
+                mesh=mesh8,
+                in_specs=(P("model"), P("model")),
+                out_specs=(P("model"), P("model")),
+                check_vma=False,
+            )
+            hlo_ag = (
+                jax.jit(sm_ag)
+                .lower(
+                    sds((8 * 8192, 1024), jnp.float8_e4m3fn),
+                    sds((8 * 1024, 1024), jnp.bfloat16),
+                )
+                .compile()
+                .as_text()
+            )
+            self.assertIn("f8e4m3fn[65536,1024]", hlo_ag)
+
+        orig_pc = pl.pallas_call
+        interp_race = pltpu.InterpretParams(
+            dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan"
+        )
+        rng = np.random.default_rng(20261216)
+        tp_deg, k_dim, q_loc, c_k = 4, 256, 128, 64
+        x = jnp.asarray((rng.standard_normal((c_k, k_dim)) * 0.4).astype(np.float32), dtype=jnp.float8_e4m3fn)
+        wg_3d = jnp.asarray((rng.standard_normal((tp_deg, k_dim, q_loc)) * 0.1).astype(np.float32), dtype=jnp.float8_e4m3fn)
+        wg_2d = jnp.moveaxis(wg_3d, 0, 1).reshape(k_dim, tp_deg * q_loc)
+        wg_sc = jnp.ones((1, tp_deg * q_loc), dtype=jnp.float32) * 0.05
+        with mock.patch.object(pl, "pallas_call", lambda *a, **kw: orig_pc(*a, **{**kw, "interpret": interp_race})):
+            out_2d = jax.jit(lambda a, w, s: kernel_a1.pallas_ulysses_local_gate(a, w, s, bn=128))(x, wg_2d, wg_sc)
+            out_3d = jax.jit(lambda a, w, s: kernel_a1.pallas_ulysses_local_gate(a, w, s, bn=128))(x, wg_3d, wg_sc)
+        self.assertEqual(int(jnp.sum(out_2d.view(jnp.uint16) != out_3d.view(jnp.uint16))), 0)
 
 
 if __name__ == "__main__":

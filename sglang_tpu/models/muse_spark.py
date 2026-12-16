@@ -1474,11 +1474,15 @@ class MuseSparkAttention(nn.Module):
                     torch.matmul(xf, pk_w.wqkvg[pk_rank].to(xf.dtype)).float()
                     * pk_w.wqkvg_scale[pk_rank]
                 ).to(xf.dtype)
-                w_g_t_u8 = getattr(pk_w, "w_gate_t_u8", None)
+                w_g_fp8 = getattr(pk_w, "w_gate_fp8", None)
                 w_g_loc = (
-                    w_g_t_u8.view(torch.float8_e4m3fn).t()
-                    if w_g_t_u8 is not None
-                    else pk_w.w_gate[:, c0:c1]
+                    w_g_fp8
+                    if w_g_fp8 is not None
+                    else (
+                        pk_w.w_gate[pk_rank]
+                        if pk_w.w_gate.ndim == 3
+                        else pk_w.w_gate[:, c0:c1]
+                    )
                 )
                 gate = (
                     torch.matmul(xf, w_g_loc.to(xf.dtype)).float()

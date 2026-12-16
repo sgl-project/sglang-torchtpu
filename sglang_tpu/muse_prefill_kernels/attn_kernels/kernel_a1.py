@@ -8185,7 +8185,12 @@ def pallas_ulysses_local_gate(
     so `x_fp8_shard` and `w_gate_fp8` are each read once from HBM.
     """
     c_k, k_dim = x_fp8_shard.shape
-    w_k, n_dim = w_gate_fp8.shape
+    if w_gate_fp8.ndim == 3:
+        wg_tp, w_k, wg_q = w_gate_fp8.shape
+        n_dim = wg_tp * wg_q
+        w_gate_fp8 = jnp.moveaxis(w_gate_fp8, 0, 1).reshape(w_k, n_dim)
+    else:
+        w_k, n_dim = w_gate_fp8.shape
     assert w_k == k_dim
     eff_vmem_mb = vmem_limit_mb
     eff_bn_req = bn
@@ -8593,11 +8598,18 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     assert h_kv_local in (1, 2) and h_q_local % 2 == 0
     c_k, k_dim = x_fp8_shard.shape
     tp_deg, w_k, qkv_cols = w_qkv_3d.shape
-    wg_k, n_dim = w_gate_fp8.shape
+    wg_3d = w_gate_fp8.ndim == 3
+    if wg_3d:
+        wg_tp, wg_k, wg_q = w_gate_fp8.shape
+        n_dim = wg_tp * wg_q
+    else:
+        wg_k, n_dim = w_gate_fp8.shape
     assert w_k == k_dim and wg_k == k_dim
     q_size = h_q_local * HEAD_DIM
     kv_cols = 2 * h_kv_local * HEAD_DIM
     assert qkv_cols == q_size + kv_cols and n_dim == tp_deg * q_size
+    if wg_3d:
+        assert wg_tp == tp_deg and wg_q == q_size
     assert (
         (q_size <= 512 or (tp_deg == 8 and q_size <= 1024))
         and c_k >= 64
@@ -9495,14 +9507,20 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
                 @pl.when(blk == 0)
                 def _start_wg():
-                    pltpu.make_async_copy(
-                        wg_ref.at[:, pl.ds(idx * q_size, q_size)], w_g_vmem, wg_sem
-                    ).start()
+                    src = (
+                        wg_ref.at[pl.ds(idx, 1), :, :]
+                        if wg_3d
+                        else wg_ref.at[:, pl.ds(idx * q_size, q_size)]
+                    )
+                    pltpu.make_async_copy(src, w_g_vmem, wg_sem).start()
 
             else:
-                pltpu.make_async_copy(
-                    wg_ref.at[:, pl.ds(idx * q_size, q_size)], w_g_vmem, wg_sem
-                ).start()
+                src = (
+                    wg_ref.at[pl.ds(idx, 1), :, :]
+                    if wg_3d
+                    else wg_ref.at[:, pl.ds(idx * q_size, q_size)]
+                )
+                pltpu.make_async_copy(src, w_g_vmem, wg_sem).start()
 
         @pl.when(idx == 0)
         def _load_x_and_signal():
@@ -9605,7 +9623,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
             w_qkv_tile = wqkv_ref[0, :, :]
         w_sc_vec = wqkv_sc_ref[0, :, :]
         if inline_gate:
-            w_g_tile = wg_ref[:, :]
+            w_g_tile = wg_ref[0, :, :] if wg_3d else wg_ref[:, :]
             wg_sc_vec = wg_sc_ref[:, :]
 
         def _emit_q_slice(q_acc_128, sc0: int, sc1: int, m0: int, m1: int, cos_m, sin_m):
@@ -9843,18 +9861,24 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
 
                     @pl.when(blk == 0)
                     def _wait_wg():
-                        pltpu.make_async_copy(
-                            wg_ref.at[:, pl.ds(0, q_size)], w_g_vmem, wg_sem
-                        ).wait()
+                        src = (
+                            wg_ref.at[pl.ds(0, 1), :, :]
+                            if wg_3d
+                            else wg_ref.at[:, pl.ds(0, q_size)]
+                        )
+                        pltpu.make_async_copy(src, w_g_vmem, wg_sem).wait()
 
                 else:
-                    pltpu.make_async_copy(
-                        wg_ref.at[:, pl.ds(0, q_size)], w_g_vmem, wg_sem
-                    ).wait()
+                    src = (
+                        wg_ref.at[pl.ds(0, 1), :, :]
+                        if wg_3d
+                        else wg_ref.at[:, pl.ds(0, q_size)]
+                    )
+                    pltpu.make_async_copy(src, w_g_vmem, wg_sem).wait()
 
-                w_g_tile = w_g_vmem[:, :]
+                w_g_tile = w_g_vmem[0, :, :] if wg_3d else w_g_vmem[:, :]
             else:
-                w_g_tile = wg_ref[:, :]
+                w_g_tile = wg_ref[0, :, :] if wg_3d else wg_ref[:, :]
             wg_sc_vec = wg_sc_ref[:, :]
             if gate_col_outer:
                 for c0 in range(0, q_size, sub_n_gate):
@@ -9969,13 +9993,15 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         grid = (tp_deg, num_blk)
         x_map = lambda idx, blk, peers: (blk, 0)
         wq_map = lambda idx, blk, peers: (peers[idx], 0, 0)
-        wg_map = lambda idx, blk, peers: (0, idx)
+        wg_map = (lambda idx, blk, peers: (idx, 0, 0)) if wg_3d else (lambda idx, blk, peers: (0, idx))
+        wg_sc_map = lambda idx, blk, peers: (0, idx)
         go_map = lambda idx, blk, peers: (blk, idx)
     else:
         grid = (num_blk, tp_deg)
         x_map = lambda blk, idx, peers: (blk, 0)
         wq_map = lambda blk, idx, peers: (peers[idx], 0, 0)
-        wg_map = lambda blk, idx, peers: (0, idx)
+        wg_map = (lambda blk, idx, peers: (idx, 0, 0)) if wg_3d else (lambda blk, idx, peers: (0, idx))
+        wg_sc_map = lambda blk, idx, peers: (0, idx)
         go_map = lambda blk, idx, peers: (blk, idx)
     in_specs = [
         pl.BlockSpec((t_blk, k_dim), x_map)
@@ -9983,8 +10009,8 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         else any_spec,
         any_spec if wqkv_one_buf else pl.BlockSpec((1, k_dim, qkv_cols), wq_map),
         pl.BlockSpec((1, 1, qkv_cols), wq_map),
-        any_spec if wg_one_buf else pl.BlockSpec((k_dim, q_size), wg_map),
-        pl.BlockSpec((1, q_size), wg_map),
+        any_spec if wg_one_buf else pl.BlockSpec((1, k_dim, q_size) if wg_3d else (k_dim, q_size), wg_map),
+        pl.BlockSpec((1, q_size), wg_sc_map),
     ]
     call_args = [
         peers_1d,
@@ -10050,7 +10076,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
     if wg_one_buf:
         scratches.extend(
             [
-                pltpu.VMEM((k_dim, q_size), w_gate_fp8.dtype),
+                pltpu.VMEM((1, k_dim, q_size) if wg_3d else (k_dim, q_size), w_gate_fp8.dtype),
                 pltpu.SemaphoreType.DMA,
             ]
         )
