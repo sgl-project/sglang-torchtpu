@@ -878,3 +878,72 @@ class RowScatterAllReduce:
     def __call__(self, x: jax.Array) -> jax.Array:
         self.start(x)
         return self.finish()
+
+
+class AllToAllSpec(msgspec.Struct, frozen=True):
+    """One-shot all-to-all of ``lanes`` blocks of ``[rows, 128]`` across ``me ^ (stride * off)``."""
+
+    topo: Topology
+    rows: int
+    transport: object = jnp.float32
+    stride: int = 1
+
+    def __post_init__(self):
+        if self.topo.hosts != 1 or self.rows % 8:
+            raise ValueError(
+                f"AllToAllSpec needs hosts==1 and rows%8==0 (got {self.topo}, rows={self.rows})"
+            )
+
+    def scratch_shapes(self) -> list:
+        t, r, n = self.transport, self.rows, self.topo.lanes
+        return [
+            pltpu.VMEM((n, r, LANE), t),  # send_buf [dst_lane, rows, 128]
+            pltpu.VMEM((2, n, r, LANE), t),  # recv_buf [slot, src_lane, rows, 128]
+            pltpu.SemaphoreType.DMA((2,)),  # send [slot]
+            pltpu.SemaphoreType.DMA((2,)),  # recv [slot]
+            pltpu.SMEM((1,), jnp.int32),  # round counter
+        ]
+
+
+class AllToAll:
+    """Binds an ``AllToAllSpec`` to its scratch refs inside the kernel body."""
+
+    def __init__(self, spec: AllToAllSpec, me, *scratch):
+        self.spec, self.me = spec, me
+        self.send_buf, self.recv_buf, self.send, self.recv, self.counter = scratch
+
+    def init(self) -> None:
+        self.counter[0] = 0
+
+    def __call__(self, blocks: list[jax.Array]) -> jax.Array:
+        """``blocks[j]`` is the ``[rows, 128]`` block to send to peer ``j``.
+        Returns ``[lanes, rows, 128]`` f32 where index ``j`` arrived from peer ``j``."""
+        rnd = self.counter[0]
+        self.counter[0] = rnd + 1
+        slot = rnd % 2
+        lane, _ = _coords(self.me, self.spec.topo, self.spec.stride)
+        t = self.spec.transport
+        stride = self.spec.stride
+        for j, blk in enumerate(blocks):
+            self.send_buf[j] = blk.astype(t)
+        copies = [
+            pltpu.make_async_remote_copy(
+                self.send_buf.at[lane ^ off],
+                self.recv_buf.at[slot, lane],
+                self.send.at[slot],
+                self.recv.at[slot],
+                device_id=(self.me ^ (stride * off),),
+                device_id_type=_MESH,
+            )
+            for off in self.spec.topo.local_offsets
+        ]
+        for cp in copies:
+            cp.start()
+        self.recv_buf[slot, lane] = self.send_buf[lane]
+        _wait(
+            copies,
+            self.send.at[slot],
+            self.recv.at[slot],
+            _peer_views(self.recv_buf.at[slot], self.spec.topo.lanes - 1),
+        )
+        return self.recv_buf[slot].astype(jnp.float32)

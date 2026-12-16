@@ -25,6 +25,22 @@ def _is_pow2(n: int) -> bool:
     return n >= 1 and (n & (n - 1)) == 0
 
 
+def select_dsa_bs(batch_size: int, dcp_lanes: int) -> int:
+    """Select the DSA indexer batch group size for batched verify/decode.
+
+    With DCP (``dcp_lanes > 1``) and ``batch_size > 1``:
+    - ``batch_size <= 4``: process the entire batch in one group.
+    - ``batch_size > 4``: use 4 when divisible by 4 (e.g. 8, 12), otherwise 3
+      (``MlaStage`` handles the trailing remainder group via
+      ``min(g_step, batch_size - b0)``).
+    """
+    if batch_size <= 1 or dcp_lanes <= 1:
+        return 1
+    if batch_size <= 4:
+        return batch_size
+    return 4 if batch_size % 4 == 0 else 3
+
+
 class Topology(msgspec.Struct, frozen=True):
     """``hosts`` x ``lanes`` ranks; TP8 is (1, 8), two hosts (2, 8), TP32 (4, 8).
     Tests split one host's 8 cores into fake hosts, e.g. (2, 4)."""
@@ -88,6 +104,8 @@ class MoeLayout(msgspec.Struct, frozen=True):
     dims: K3Dims
     topo: Topology
     replicas: int = 0
+    # Expert-parallelism degree (0 = default topo.hosts, e.g. 4 on 4x8; set 16 for EP16/TP2).
+    expert_ep: int = 0
     # Weight loading only: ``ckpt_blocks[h]`` = the checkpoint's expert block (of E/H experts) that kernel
     # host h serves, for EP-local checkpoints whose hosts hold their blocks in another order than the
     # kernel's host order. Kernel expert e then is checkpoint
@@ -96,16 +114,41 @@ class MoeLayout(msgspec.Struct, frozen=True):
     ckpt_blocks: tuple = ()
 
     def __post_init__(self):
+        if self.expert_ep:
+            if not _is_pow2(self.expert_ep) or self.topo.world % self.expert_ep != 0:
+                raise ValueError(
+                    f"expert_ep={self.expert_ep} must be a power of two dividing world={self.topo.world}"
+                )
+            if self.dims.num_experts % self.expert_ep != 0:
+                raise ValueError(
+                    f"num_experts={self.dims.num_experts} not divisible by expert_ep={self.expert_ep}"
+                )
+            if self.replicas:
+                raise ValueError("expert_replicas is not supported with custom expert_ep")
         if not 0 <= self.replicas <= self.experts_per_host:
             raise ValueError(
                 f"expert replicas {self.replicas} not in [0, {self.experts_per_host}]"
             )
         if self.ckpt_blocks and sorted(self.ckpt_blocks) != list(
-            range(self.topo.hosts)
+            range(self.ep_size)
         ):
             raise ValueError(
-                f"ckpt_blocks {self.ckpt_blocks} is not a permutation of {self.topo.hosts} host blocks"
+                f"ckpt_blocks {self.ckpt_blocks} is not a permutation of {self.ep_size} ep blocks"
             )
+
+    @property
+    def ep_size(self) -> int:
+        return self.expert_ep if self.expert_ep else self.topo.hosts
+
+    @property
+    def expert_tp(self) -> int:
+        return self.topo.world // self.ep_size
+
+    def expert_ep_rank(self, rank: int) -> int:
+        return rank // self.expert_tp
+
+    def expert_tp_rank(self, rank: int) -> int:
+        return rank % self.expert_tp
 
     def ckpt_expert(self, expert: int) -> int:
         """Checkpoint id of kernel expert ``expert``."""
@@ -122,12 +165,12 @@ class MoeLayout(msgspec.Struct, frozen=True):
 
     @property
     def experts_per_host(self) -> int:
-        return self.dims.num_experts // self.topo.hosts
+        return self.dims.num_experts // self.ep_size
 
     @property
     def replica_count(self) -> int:
         """Replicated experts per host (none on a single host: there is no other host)."""
-        return self.replicas if self.topo.hosts > 1 else 0
+        return self.replicas if self.ep_size > 1 else 0
 
     @property
     def expert_slots(self) -> int:
@@ -135,22 +178,22 @@ class MoeLayout(msgspec.Struct, frozen=True):
         return self.experts_per_host + self.replica_count
 
     def slot_experts(self, host: int) -> list[int]:
-        """Global expert id held in each expert slot of ``host``."""
+        """Global expert id held in each expert slot of EP group ``host``."""
         eh = self.experts_per_host
-        prev = (host - 1) % self.topo.hosts
+        prev = (host - 1) % self.ep_size
         return [host * eh + j for j in range(eh)] + [
             prev * eh + j for j in range(self.replica_count)
         ]
 
     def expert_slot(self, host: int, expert: int) -> int | None:
-        """Slot of global ``expert`` on ``host``, or None when the host does not hold it."""
+        """Slot of global ``expert`` on EP group ``host``, or None when it does not hold it."""
         eh = self.experts_per_host
         owner, local = divmod(expert, eh)
         if owner == host:
             return local
         if (
             self.replica_count
-            and owner == (host - 1) % self.topo.hosts
+            and owner == (host - 1) % self.ep_size
             and local < self.replica_count
         ):
             return eh + local
@@ -158,7 +201,7 @@ class MoeLayout(msgspec.Struct, frozen=True):
 
     @property
     def lane_inter(self) -> int:
-        return self.dims.expert_inter // self.topo.lanes
+        return self.dims.expert_inter // self.expert_tp
 
     @property
     def router_cols(self) -> int:
@@ -200,9 +243,13 @@ class Relax(msgspec.Struct, frozen=True):
     """
 
     dense_fp8: bool = False
+    gu_fp4: bool = False
+    gu_qblock: int = 0
+    down_qblock: int = 0
     bf16_transport: bool = False
     host_bf16: bool = False
     expert_replicas: int = 0
+    expert_ep: int = 0
     pair_oproj: bool = False
     oproj_flat: bool = False
 
@@ -222,9 +269,35 @@ class Relax(msgspec.Struct, frozen=True):
 
     @classmethod
     def from_env(cls) -> "Relax":
+        import os
+
         from sglang_tpu.envs import envs
 
-        return cls.parse(envs.SGLANG_TPU_OPT_K3_MEGAKERNEL_RELAX.get())
+        r = cls.parse(envs.SGLANG_TPU_OPT_K3_MEGAKERNEL_RELAX.get())
+        qb = int(os.environ.get("SGLANG_TPU_K3_MK_GU_QBLOCK", "0") or "0")
+        if qb > 0 and not r.gu_qblock:
+            r = msgspec.structs.replace(r, gu_qblock=qb, gu_fp4=True)
+        elif r.gu_qblock > 0 and not r.gu_fp4:
+            r = msgspec.structs.replace(r, gu_fp4=True)
+        if os.environ.get("SGLANG_TPU_K3_MK_GU_FP4", "0") == "1" and not r.gu_fp4:
+            r = msgspec.structs.replace(r, gu_fp4=True)
+        dqb = int(os.environ.get("SGLANG_TPU_K3_MK_DOWN_QBLOCK", "0") or "0")
+        if dqb > 0 and not r.down_qblock:
+            r = msgspec.structs.replace(r, down_qblock=dqb)
+        return r
+
+    @property
+    def gu_scale_rows(self) -> int:
+        if self.gu_qblock:
+            n = 3584 // self.gu_qblock
+            return ((n + 15) // 16) * 16
+        return 3584 // 32 if self.gu_fp4 else 1
+
+    def down_scale_rows(self, lane_inter: int) -> int:
+        if self.down_qblock:
+            n = lane_inter // self.down_qblock
+            return ((n + 15) // 16) * 16
+        return ((lane_inter // 32 + 15) // 16) * 16
 
     @property
     def transport(self):
