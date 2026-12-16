@@ -23,12 +23,14 @@ from typing import Dict, List, Optional, Set, Tuple
 from unittest.mock import MagicMock, Mock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.disaggregation import prefill
 from sglang.srt.disaggregation.mode import DisaggregationMode
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
 from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
+from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.hooks.early_send_load_back import (
@@ -51,6 +53,8 @@ from sglang_tpu.prefill_early_send import (
     tpu_hicache_load_page_ids,
     tpu_update_inflight_kv_write_pages,
 )
+from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -948,6 +952,10 @@ class _ForwardingLoadBackScheduler(_LoadBackScheduler):
         return False
 
 
+def _name_by_class(func, _num, params):
+    return f"{func.__name__}_{params.args[0].__name__}"
+
+
 def _controller(cls, log):
     """A controller of ``cls`` whose consumer slot 0 holds the batch's load event."""
     controller = object.__new__(cls)
@@ -972,8 +980,6 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
         tree_cache=None,
         pp_size=1,
     ):
-        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
-
         log = []
         scheduler = _ForwardingLoadBackScheduler(
             cache_controller=_controller(
@@ -1015,20 +1021,17 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
             send_loaded_prefix_after_launch(Scheduler.run_batch, scheduler, batch)
         return log
 
-    def test_loaded_prefix_goes_early_once_the_loads_land(self):
+    @parameterized.expand(
+        [(TpuDMAHiCacheController,), (TpuDMAHybridCacheController,)],
+        name_func=_name_by_class,
+    )
+    def test_loaded_prefix_goes_early_once_the_loads_land(self, controller_cls):
         """The loaded part is sent only after the forward launch and the wait on
         the build's load event, never before the copy can have landed."""
-        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
-        from sglang_tpu.tpu_dma_hybrid_cache_controller import (
-            TpuDMAHybridCacheController,
+        self.assertEqual(
+            self._run(controller_cls=controller_cls),
+            [("send", 64), ("forward",), ("loads landed",), ("send", 128)],
         )
-
-        for cls in (TpuDMAHiCacheController, TpuDMAHybridCacheController):
-            with self.subTest(cls.__name__):
-                self.assertEqual(
-                    self._run(controller_cls=cls),
-                    [("send", 64), ("forward",), ("loads landed",), ("send", 128)],
-                )
 
     def test_torch_tpu_controller_keeps_the_loaded_prefix_for_the_final_send(self):
         """The torch_tpu controller's load event fires before its deferred scatter
@@ -1058,26 +1061,23 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
             [("send", 64), ("forward",), ("loads landed",)],
         )
 
-    def test_unsupported_setups_do_not_wait_or_send_after_the_forward(self):
+    @parameterized.expand(["staging", "pp", "linker"])
+    def test_unsupported_setups_do_not_wait_or_send_after_the_forward(self, setup):
         """Staging sends into slots fixed at the first batch, PP stages share no
         load ordering with this send, and a cache linker numbers its own loads;
         none of them waits on the controller or sends the loaded part early."""
-        from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-        from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
-
-        linker_tree = object.__new__(UnifiedRadixCache)
-        linker_tree.cache_controller = _controller(TpuDMAHiCacheController, [])
-        linker_tree.linker = Mock()
-        cases = {
-            "staging": {"enable_staging": True},
-            "pp": {"pp_size": 2},
-            "linker": {"tree_cache": linker_tree},
-        }
-        for name, kwargs in cases.items():
-            with self.subTest(name):
-                log = self._run(**kwargs)
-                self.assertNotIn(("loads landed",), log)
-                self.assertNotIn(("send", 128), log)
+        if setup == "staging":
+            kwargs = {"enable_staging": True}
+        elif setup == "pp":
+            kwargs = {"pp_size": 2}
+        else:
+            linker_tree = object.__new__(UnifiedRadixCache)
+            linker_tree.cache_controller = _controller(TpuDMAHiCacheController, [])
+            linker_tree.linker = Mock()
+            kwargs = {"tree_cache": linker_tree}
+        log = self._run(**kwargs)
+        self.assertNotIn(("loads landed",), log)
+        self.assertNotIn(("send", 128), log)
 
     def test_request_awaiting_bootstrap_is_not_sent(self):
         """A request whose decode side has not bootstrapped has no transfer to
