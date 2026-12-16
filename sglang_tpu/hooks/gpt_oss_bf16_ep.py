@@ -40,12 +40,19 @@ def _iter_ep_sliced(
             except AttributeError:
                 experts = None
             if experts is not None:
-                if (
-                    experts.num_local_experts < experts.num_experts
-                    and tensor.shape[0] == experts.num_experts
-                ):
-                    ep_start = experts._expert_storage_rank * experts.num_local_experts
-                    tensor = tensor[ep_start : ep_start + experts.num_local_experts]
+                if experts.num_local_experts < experts.num_experts:
+                    if tensor.shape[0] == experts.num_experts:
+                        ep_start = (
+                            experts._expert_storage_rank * experts.num_local_experts
+                        )
+                        tensor = tensor[ep_start : ep_start + experts.num_local_experts]
+                    elif tensor.shape[0] != experts.num_local_experts:
+                        raise NotImplementedError(
+                            "BF16 GPT-OSS EP loading does not support redundant experts "
+                            f"({name}: checkpoint has {tensor.shape[0]} experts, "
+                            f"layer expects {experts.num_experts} total / "
+                            f"{experts.num_local_experts} local)"
+                        )
                 if name.endswith(".down_proj_bias") and experts.moe_tp_rank != 0:
                     tensor = torch.zeros_like(tensor)
         yield name, tensor

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.managers.io_struct import PluginWeightUpdateReqInput
 from sglang.srt.managers.scheduler_components.weight_updater import (
@@ -173,43 +174,49 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 ep_rank=0,
             )
 
-    def test_gpt_oss_fused_moe_ep_receive_specs(self) -> None:
+    @parameterized.expand(
+        [
+            ("ep1", 1, 0, 32),
+            ("ep4", 4, 2, 8),
+        ]
+    )
+    def test_gpt_oss_fused_moe_ep_receive_specs(
+        self, _name: str, ep_size: int, ep_rank: int, expected_local: int
+    ) -> None:
         # 3D weights and 2D biases are EP-sharded on dim 0 without per-expert unrolling.
-        for ep_size, ep_rank, expected_local in ((1, 0, 32), (4, 2, 8)):
-            spec_gu = tpu_sync_receiver.build_receive_spec(
-                "model.layers.0.mlp.experts.gate_up_proj",
-                [32, 2880, 5760],
-                "bfloat16",
-                ep_size=ep_size,
-                ep_rank=ep_rank,
-                unroll_grouped_experts=False,
-            )
-            self.assertEqual(spec_gu.local_shape, [expected_local, 2880, 5760])
-            self.assertIsNone(spec_gu.first_expert)
-            self.assertEqual(
-                spec_gu.mesh_shape, [ep_size, 1, 1] if ep_size > 1 else [1, 1, 1]
-            )
-            self.assertEqual(
-                spec_gu.sharding_spec, ["tp", "", ""] if ep_size > 1 else ["", "", ""]
-            )
+        spec_gu = tpu_sync_receiver.build_receive_spec(
+            "model.layers.0.mlp.experts.gate_up_proj",
+            [32, 2880, 5760],
+            "bfloat16",
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            unroll_grouped_experts=False,
+        )
+        self.assertEqual(spec_gu.local_shape, [expected_local, 2880, 5760])
+        self.assertIsNone(spec_gu.first_expert)
+        self.assertEqual(
+            spec_gu.mesh_shape, [ep_size, 1, 1] if ep_size > 1 else [1, 1, 1]
+        )
+        self.assertEqual(
+            spec_gu.sharding_spec, ["tp", "", ""] if ep_size > 1 else ["", "", ""]
+        )
 
-            spec_bias = tpu_sync_receiver.build_receive_spec(
-                "model.layers.0.mlp.experts.gate_up_proj_bias",
-                [32, 5760],
-                "bfloat16",
-                ep_size=ep_size,
-                ep_rank=ep_rank,
-                unroll_grouped_experts=False,
-            )
-            self.assertEqual(spec_bias.local_shape, [expected_local, 5760])
-            self.assertIsNone(spec_bias.first_expert)
-            self.assertEqual(
-                spec_bias.mesh_shape, [ep_size, 1] if ep_size > 1 else [1, 1]
-            )
-            self.assertEqual(
-                spec_bias.sharding_spec, ["tp", ""] if ep_size > 1 else ["", ""]
-            )
+        spec_bias = tpu_sync_receiver.build_receive_spec(
+            "model.layers.0.mlp.experts.gate_up_proj_bias",
+            [32, 5760],
+            "bfloat16",
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            unroll_grouped_experts=False,
+        )
+        self.assertEqual(spec_bias.local_shape, [expected_local, 5760])
+        self.assertIsNone(spec_bias.first_expert)
+        self.assertEqual(spec_bias.mesh_shape, [ep_size, 1] if ep_size > 1 else [1, 1])
+        self.assertEqual(
+            spec_bias.sharding_spec, ["tp", ""] if ep_size > 1 else ["", ""]
+        )
 
+    def test_uses_fused_expert_loader(self) -> None:
         def weight_loader_fused(*args, **kwargs):
             pass
 
