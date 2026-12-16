@@ -131,7 +131,14 @@ from sglang.srt.runtime_context import (
     get_serving,
     override_platform,
 )
-from sglang.srt.server_args import PortArgs, ServerArgs, prepare_server_args
+from sglang.srt.server_args import (
+    NCCL_PORT_DELTA,
+    PortArgs,
+    ServerArgs,
+    default_nccl_port,
+    prepare_server_args,
+)
+from sglang.srt.utils.network import bind_port, get_free_port_below_ephemeral
 from sglang.srt.utils.server_args_config_parser import ConfigArgumentMerger
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import (
@@ -1264,6 +1271,25 @@ class TestTokenSpaceProcessorArgs(CustomTestCase):
 
                 with self.assertRaisesRegex(ValueError, "encoder disaggregation"):
                     pd_disaggregation_hook.handle_encoder_disaggregation(server_args)
+
+
+class TestLanguageModelOnlyArchitectures(CustomTestCase):
+    @staticmethod
+    def _handle(architecture):
+        from sglang.srt.arg_groups.model_hook import handle_language_model_only
+
+        server_args = ServerArgs(model_path="dummy", language_model_only=True)
+        server_args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(architectures=[architecture])
+        )
+        handle_language_model_only(server_args)
+
+    def test_accepts_qwen4_exp(self):
+        self._handle("Qwen4ExpForConditionalGeneration")
+
+    def test_rejects_an_unlisted_architecture(self):
+        with self.assertRaisesRegex(ValueError, "does not support"):
+            self._handle("LlamaForCausalLM")
 
 
 class TestMultimodalFeatureTransport(CustomTestCase):
@@ -2782,6 +2808,47 @@ class TestPortArgs(unittest.TestCase):
         self.assertIsInstance(port_args.nccl_port, int)
 
     @patch("sglang.srt.server_args.tempfile.NamedTemporaryFile")
+    def test_init_new_derives_the_default_nccl_port_from_the_server_port(
+        self, mock_temp_file
+    ):
+        # Servers that share a host have distinct --port, so they must never
+        # draw the same rendezvous port; the derived port is stable across calls.
+        mock_temp_file.return_value.name = "temp_file"
+        free_ports = {get_free_port_below_ephemeral()}
+        while len(free_ports) < 2:
+            free_ports.add(get_free_port_below_ephemeral())
+        nccl_ports = []
+        for port in (p - NCCL_PORT_DELTA for p in free_ports):
+            server_args = ServerArgs(model_path="dummy")
+            server_args.port = port
+            server_args.nccl_port = None
+            first = PortArgs.init_new(server_args).nccl_port
+            self.assertEqual(first, port + NCCL_PORT_DELTA)
+            self.assertEqual(PortArgs.init_new(server_args).nccl_port, first)
+            nccl_ports.append(first)
+        self.assertEqual(len(set(nccl_ports)), 2)
+
+    @patch("sglang.srt.server_args.tempfile.NamedTemporaryFile")
+    def test_init_new_does_not_reuse_a_taken_nccl_port(self, mock_temp_file):
+        # launch_dp_schedulers holds each rank's nccl_port and calls init_new
+        # again for the next rank, which must get a different port.
+        mock_temp_file.return_value.name = "temp_file"
+        server_args = ServerArgs(model_path="dummy")
+        server_args.port = get_free_port_below_ephemeral() - NCCL_PORT_DELTA
+        server_args.nccl_port = None
+
+        first = PortArgs.init_new(server_args).nccl_port
+        sock = bind_port(first)
+        try:
+            second = PortArgs.init_new(server_args).nccl_port
+        finally:
+            sock.close()
+
+        self.assertEqual(first, server_args.port + NCCL_PORT_DELTA)
+        self.assertNotEqual(second, first)
+        self.assertIsInstance(second, int)
+
+    @patch("sglang.srt.server_args.tempfile.NamedTemporaryFile")
     def test_init_new_builds_decoupled_spec_ipc_config(self, mock_temp_file):
         mock_temp_file.return_value.name = "temp_file"
 
@@ -2944,6 +3011,87 @@ class TestPortArgs(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             PortArgs.init_new(server_args)
+
+
+class TestDefaultNcclPort(unittest.TestCase):
+    """default_nccl_port under the default sysctl (ephemeral range from 32768),
+    with the free-port probe replaced so the result does not depend on the host."""
+
+    def _derive(self, port, taken=()):
+        # The random fallback lives in sglang.srt.utils.network, so patch both modules.
+        def free(p):
+            return p not in taken
+
+        with (
+            patch("sglang.srt.server_args.ephemeral_port_low", return_value=32768),
+            patch("sglang.srt.server_args.is_free_ipv4_port", side_effect=free),
+            patch("sglang.srt.utils.network.ephemeral_port_low", return_value=32768),
+            patch("sglang.srt.utils.network.is_free_ipv4_port", side_effect=free),
+        ):
+            return default_nccl_port(port)
+
+    def test_port_30000_uses_port_plus_delta_without_logging(self):
+        with self.assertNoLogs("sglang.srt.server_args", level="INFO"):
+            self.assertEqual(self._derive(30000), 30000 + NCCL_PORT_DELTA)
+
+    def test_port_32302_mirrors_below_when_plus_delta_is_ephemeral(self):
+        # 32302 + 466 = 32768, the first ephemeral port.
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            self.assertEqual(self._derive(32302), 32302 - NCCL_PORT_DELTA)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("ephemeral range", logs.output[0])
+
+    def test_port_40000_mirrors_below(self):
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            self.assertEqual(self._derive(40000), 40000 - NCCL_PORT_DELTA)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_port_65000_mirrors_below(self):
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            self.assertEqual(self._derive(65000), 65000 - NCCL_PORT_DELTA)
+        self.assertEqual(len(logs.output), 1)
+
+    def test_port_65535_mirrors_below_when_plus_delta_exceeds_65535(self):
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            self.assertEqual(self._derive(65535), 65535 - NCCL_PORT_DELTA)
+        self.assertIn("above 65535", logs.output[0])
+
+    def test_distinct_ports_get_distinct_nccl_ports(self):
+        for ports in ((30000, 30001), (40000, 40001), (65000, 65001)):
+            self.assertNotEqual(self._derive(ports[0]), self._derive(ports[1]))
+
+    def test_port_30000_mirrors_below_when_plus_delta_is_taken(self):
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            self.assertEqual(
+                self._derive(30000, taken={30000 + NCCL_PORT_DELTA}),
+                30000 - NCCL_PORT_DELTA,
+            )
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("taken", logs.output[0])
+
+    def test_random_fallback_when_both_derived_ports_are_taken(self):
+        taken = {30000 + NCCL_PORT_DELTA, 30000 - NCCL_PORT_DELTA}
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            port = self._derive(30000, taken=taken)
+        self.assertNotIn(port, taken)
+        self.assertGreaterEqual(port, 22000)
+        self.assertLess(port, 32768)
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("random port", logs.output[0])
+
+    def test_random_fallback_when_the_mirror_is_below_1024(self):
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            port = self._derive(1200, taken={1200 + NCCL_PORT_DELTA})
+        self.assertNotIn(port, (1200 + NCCL_PORT_DELTA, 1200 - NCCL_PORT_DELTA))
+        self.assertIn("below 1024", logs.output[0])
+
+    def test_random_fallback_when_plus_delta_is_privileged(self):
+        # --port 80: 80 + 466 = 546 is privileged and 80 - 466 is negative.
+        with self.assertLogs("sglang.srt.server_args", level="INFO") as logs:
+            port = self._derive(80)
+        self.assertGreaterEqual(port, 22000)
+        self.assertLess(port, 32768)
+        self.assertIn("546 is below 1024", logs.output[0])
 
 
 class TestSSLArgs(unittest.TestCase):
@@ -3184,6 +3332,28 @@ class TestHiCacheArgs(CustomTestCase):
                     enable_hierarchical_cache=True,
                     hicache_size=size,
                     hicache_swa_fraction=fraction,
+                )
+                if error is None:
+                    handle_hicache(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, error):
+                        handle_hicache(args)
+
+    def test_hicache_state_ratio_validation(self):
+        """--hicache-state-ratio must be finite > 0 and cannot combine with --hicache-size."""
+        for ratio, size, error in (
+            (3.5, 0, None),
+            (0.0, 0, "finite number > 0"),
+            (-1.0, 0, "finite number > 0"),
+            (float("nan"), 0, "finite number > 0"),
+            (float("inf"), 0, "finite number > 0"),
+            (3.5, 56, "cannot be combined with --hicache-size"),
+        ):
+            with self.subTest(ratio=ratio, size=size):
+                args = self._make_args(
+                    enable_hierarchical_cache=True,
+                    hicache_size=size,
+                    hicache_state_ratio=ratio,
                 )
                 if error is None:
                     handle_hicache(args)
@@ -3476,17 +3646,21 @@ class TestHiCacheArgs(CustomTestCase):
         with self.assertRaisesRegex(ValueError, "hybrid sliding-window"):
             handle_hicache(args)
 
-    def test_raiden_io_backend_accepts_hybrid_swa(self):
-        # raiden builds one host pool + engine per SWAKVPool sub-pool, so the
-        # hybrid combination is admitted.
-        args = self._make_tpu_offload_args("raiden", is_hybrid_swa=True)
-        handle_hicache(args)
-        self.assertEqual(args.hicache_io_backend, "raiden")
+    def test_tpu_sync_io_backend_accepts_hybrid_swa(self):
+        # tpu-sync (and its deprecated alias raiden) builds one host pool +
+        # engine per SWAKVPool sub-pool, so the hybrid combination is admitted.
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_tpu_offload_args(io_backend, is_hybrid_swa=True)
+                handle_hicache(args)
+                self.assertEqual(args.hicache_io_backend, io_backend)
 
     def test_tpu_io_backend_accepts_non_hybrid(self):
-        args = self._make_tpu_offload_args("raiden", is_hybrid_swa=False)
-        handle_hicache(args)
-        self.assertEqual(args.hicache_io_backend, "raiden")
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_tpu_offload_args(io_backend, is_hybrid_swa=False)
+                handle_hicache(args)
+                self.assertEqual(args.hicache_io_backend, io_backend)
 
     def test_tpu_io_backend_follows_kv_pool(self):
         # Offload support is read from the KV pool class the base backend
@@ -3540,7 +3714,7 @@ class TestHiCacheArgs(CustomTestCase):
         ):
             check("raiden", "oot_backend")
             check("torch_tpu", "oot_backend", message="RaidenOnlyPool")
-            for io_backend in ("raiden", "torch_tpu"):
+            for io_backend in ("tpu-sync", "raiden", "torch_tpu"):
                 check(io_backend, "pallas_tpu_rpa_v3")
                 check(io_backend, "pallas_tpu_rpa_batched")
                 check(io_backend, "pallas_tpu_rpa_batched", seq_along_lane=True)
@@ -3631,15 +3805,17 @@ class TestHiCacheArgs(CustomTestCase):
             handle_cache_compatibility(args)
 
     def test_tpu_host_pool_retraction_accepts_coherent_hicache_config(self):
-        args = self._make_args(
-            device="tpu",
-            disaggregation_mode="decode",
-            disaggregation_decode_retraction_backup="host_pool",
-            hicache_io_backend="raiden",
-            hicache_mem_layout="page_first_fused",
-        )
+        for io_backend in ("tpu-sync", "raiden"):
+            with self.subTest(io_backend=io_backend):
+                args = self._make_args(
+                    device="tpu",
+                    disaggregation_mode="decode",
+                    disaggregation_decode_retraction_backup="host_pool",
+                    hicache_io_backend=io_backend,
+                    hicache_mem_layout="page_first_fused",
+                )
 
-        handle_cache_compatibility(args)
+                handle_cache_compatibility(args)
 
 
 class TestNgramExternalSamArgs(CustomTestCase):

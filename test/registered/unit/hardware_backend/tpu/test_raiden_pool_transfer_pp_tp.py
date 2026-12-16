@@ -1013,6 +1013,54 @@ def test_state_shard_spans_rejects_non_divisible_width():
         ps.state_shard_spans(bad_pools, [0], rank=0, workers=1, dst_attn_tp=4)
 
 
+def test_state_shard_spans_replicated_head_granularity_groups():
+    from sglang_tpu.disaggregation.raiden.pool_spans import StateShard
+
+    # Replicated Q/K head-granularity conv groups: 2 Q/K heads (width 8, head_dim 4)
+    # and 8 V heads (width 32, head_dim 4) -> full_dim=48, TP=4 local_dim=4+4+8=16.
+    groups = [(8, 4), (8, 4), (32, 4)]
+    shard = StateShard(kind="conv", layer_id=0, axis=1, groups=groups)
+    src_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 48, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=1,
+    )
+    assert src_pools[0]["shard"]["groups"] == [[8, 4], [8, 4], [32, 4]]
+
+    # Scatter PP TP=1 -> TP=4: pairs of decode ranks (0,1) and (2,3) receive the
+    # same Q/K head slice while each rank receives its distinct V slice.
+    entries = ps.state_shard_spans(src_pools, [0], rank=0, workers=1, dst_attn_tp=4)
+    by_dst = {}
+    for sp in entries[0].spans:
+        by_dst.setdefault(sp.dst_unit_ordinal, []).append(
+            (sp.src_offset_bytes, sp.dst_offset_bytes, sp.size_bytes)
+        )
+    assert by_dst[0] == [(0, 0, 8), (16, 8, 8), (32, 16, 16)]
+    assert by_dst[1] == [(0, 0, 8), (16, 8, 8), (48, 16, 16)]
+    assert by_dst[2] == [(8, 0, 8), (24, 8, 8), (64, 16, 16)]
+    assert by_dst[3] == [(8, 0, 8), (24, 8, 8), (80, 16, 16)]
+
+    # Aggregation TP=4 -> TP=1: only one rank per replicated Q/K pair writes Q/K.
+    agg_pools = pl.state_pools(
+        SimpleNamespace(
+            state=[torch.zeros(2, 3, 16, dtype=torch.bfloat16)],
+            state_shards=[shard],
+        ),
+        attn_tp_size=4,
+    )
+    agg_even = ps.state_shard_spans(agg_pools, [0], rank=0, workers=4, dst_attn_tp=1)
+    agg_odd = ps.state_shard_spans(agg_pools, [0], rank=1, workers=4, dst_attn_tp=1)
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes)
+        for s in agg_even[0].spans
+    ] == [(0, 0, 8), (8, 16, 8), (16, 32, 16)]
+    assert [
+        (s.src_offset_bytes, s.dst_offset_bytes, s.size_bytes) for s in agg_odd[0].spans
+    ] == [(16, 48, 16)]
+
+
 def test_decode_early_parts_rejected_with_decode_radix_cache():
     from unittest.mock import patch
 
@@ -1668,6 +1716,270 @@ def test_a_pipeline_decode_hears_every_rank_of_every_tensor_parallel_stage():
     assert mapped(pp_size=4) == [0]
     assert mapped(mode=PREFILL) == [0]
     assert mapped(src_cp=2) == [0]
+
+
+def _make_dcp_sharded_world(*, ring: bool, tp: int = TP):
+    """PP2 prefill (dcp=1) -> TP+DCP decode with TpuDcpSplitMLATokenToKVPool and
+    SGLANG_TPU_DCP_SHARDED_INDEX=1."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+
+    w = SimpleNamespace(
+        bus={"queue": []}, kv=TpStore(), state=TpStore(), ringkv=TpStore()
+    )
+    w.split, w.ring = False, ring
+    TpStore.stores = w.stores = dict(
+        pkv=w.kv, dkv=w.kv, pstate=w.state, dstate=w.state, dring=w.ringkv
+    )
+    w.client_type = lambda address: w.stores[address].client()
+    w.stages = [
+        make(w, PREFILL, stage, f"p{stage}", tp=tp) for stage in range(len(STAGES))
+    ]
+    parallel_ctx = SimpleNamespace(attn_dcp_size=tp)
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True),
+        patch("sglang.srt.runtime_context.get_parallel", return_value=parallel_ctx),
+        patch(f"{__name__}.TpuSplitMLATokenToKVPool", TpuDcpSplitMLATokenToKVPool),
+    ):
+        w.decodes = [
+            make(w, DECODE, rank, f"d{rank}", split=False, ring=ring, tp=tp)
+            for rank in range(tp)
+        ]
+    actors = {f"p{s}": t for s, t in enumerate(w.stages)}
+    actors |= {f"d{r}": t for r, t in enumerate(w.decodes)}
+
+    def pump():
+        while w.bus["queue"]:
+            name, frames = w.bus["queue"].pop(0)
+            actors[name].on_message(frames)
+
+    w.pump = pump
+    w.infos = [
+        dict(pp_rank=s, rank_ip=t.manager.local_ip, rank_port=t.manager.rank_port)
+        for s, t in enumerate(w.stages)
+    ]
+    return w
+
+
+@pytest.mark.parametrize("ring", [False, True])
+@pytest.mark.parametrize("num_pages", [8, 9, 3])
+def test_dcp_sharded_index_page_striped_transfer(ring, num_pages):
+    """PP2 prefill -> TP4+DCP4 decode with SGLANG_TPU_DCP_SHARDED_INDEX=1:
+    global page g lands whole on rank g % 4 at stripe page g // 4, including
+    partial tail stripes (num_pages=9) and short requests (num_pages=3 < DCP)."""
+    w = _make_dcp_sharded_world(ring=ring)
+    src_pages = list(range(2, 2 + num_pages))
+    num_stripes = (num_pages + TP - 1) // TP
+    dst_stripes = [20 - i for i in range(num_stripes)]
+    ring_page = 3 if ring else None
+    request(w, src_pages, dst_stripes, ring_page=ring_page)
+
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert all(ROOM in t.done_send for t in w.stages)
+    assert all(ROOM in d.done_recv for d in w.decodes)
+
+    # Check every striped KV & sharded-index page landed on its owner rank.
+    for stage in w.stages:
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
+        for tag, src in src_by_tag.items():
+            if pl.is_last_page_pool(tag):
+                owner = (num_pages - 1) % TP
+                dst_rank = w.decodes[owner]
+                if ring:
+                    dst_by_tag = {
+                        p["tag"]: blocks_of(x)
+                        for p, x in zip(dst_rank.ring.pools, dst_rank.ring.tensors)
+                    }
+                    assert torch.equal(dst_by_tag[tag][ring_page], src[src_pages[-1]])
+                else:
+                    dst_by_tag = {
+                        p["tag"]: blocks_of(x)
+                        for p, x in zip(dst_rank.pools, dst_rank.tensors)
+                    }
+                    assert torch.equal(
+                        dst_by_tag[tag][dst_stripes[-1]], src[src_pages[-1]]
+                    )
+            else:
+                for g, src_id in enumerate(src_pages):
+                    owner = g % TP
+                    stripe_id = dst_stripes[g // TP]
+                    dst_rank = w.decodes[owner]
+                    dst_by_tag = {
+                        p["tag"]: blocks_of(x)
+                        for p, x in zip(dst_rank.pools, dst_rank.tensors)
+                    }
+                    assert torch.equal(dst_by_tag[tag][stripe_id], src[src_id]), (
+                        tag,
+                        g,
+                        owner,
+                        stripe_id,
+                    )
+
+
+def test_dcp_sharded_index_capped_transfer_and_prefix_cache():
+    """Capped multi-part transfers align to DCP stripes and still land the raw
+    ring; decode prefix cache skips whole DCP stripes and rejects unaligned ones."""
+    w = _make_dcp_sharded_world(ring=True)
+    # Cap of 5 aligns down to 4 (DCP=4): 10 pages -> 2 parts of 4 + closing 2.
+    for stage in w.stages:
+        stage.max_transfer_pages = 5
+    src_pages = list(range(1, 11))
+    dst_stripes = [15, 16, 17]
+    request(w, src_pages, dst_stripes, ring_page=5)
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    w.pump()
+    for t in (*w.stages, *w.decodes):
+        harness.poll(t)
+    assert all(ROOM in t.done_send for t in w.stages)
+    assert all(ROOM in d.done_recv for d in w.decodes)
+    for stage in w.stages:
+        assert len(stage.early[ROOM]["parts"]) == 2
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
+        for tag, src in src_by_tag.items():
+            if pl.is_last_page_pool(tag):
+                owner = (len(src_pages) - 1) % TP
+                rlink = w.decodes[owner].ring
+                dst_by_tag = {
+                    p["tag"]: blocks_of(x) for p, x in zip(rlink.pools, rlink.tensors)
+                }
+                assert torch.equal(dst_by_tag[tag][5], src[src_pages[-1]])
+            else:
+                for g, src_id in enumerate(src_pages):
+                    dst_rank = w.decodes[g % TP]
+                    dst_by_tag = {
+                        p["tag"]: blocks_of(x)
+                        for p, x in zip(dst_rank.pools, dst_rank.tensors)
+                    }
+                    assert torch.equal(
+                        dst_by_tag[tag][dst_stripes[g // TP]], src[src_id]
+                    )
+
+    # Decode prefix cache: 1 stripe (4 prefill pages) already cached on decode.
+    w2 = _make_dcp_sharded_world(ring=True)
+    for stage in w2.stages:
+        stage.manager.kv_args.page_size = PAGE_TOKENS
+    prefix_pages = 4  # 1 DCP stripe
+    src_pages2 = list(range(1, 10))  # 9 pages total -> 5 pages transferred -> 2 stripes
+    dst_stripes2 = [25, 26]
+    request(
+        w2,
+        src_pages2,
+        dst_stripes2,
+        ring_page=6,
+        prefix_len=prefix_pages * PAGE_TOKENS,
+    )
+    for t in (*w2.stages, *w2.decodes):
+        harness.poll(t)
+    w2.pump()
+    for t in (*w2.stages, *w2.decodes):
+        harness.poll(t)
+    assert all(ROOM in t.done_send for t in w2.stages)
+    assert all(ROOM in d.done_recv for d in w2.decodes)
+    for stage in w2.stages:
+        src_by_tag = {
+            p["tag"]: blocks_of(x) for p, x in zip(stage.pools, stage.tensors)
+        }
+        for tag, src in src_by_tag.items():
+            if pl.is_last_page_pool(tag):
+                continue
+            for rel_g, src_id in enumerate(src_pages2[prefix_pages:]):
+                dst_rank = w2.decodes[rel_g % TP]
+                dst_by_tag = {
+                    p["tag"]: blocks_of(x)
+                    for p, x in zip(dst_rank.pools, dst_rank.tensors)
+                }
+                assert torch.equal(
+                    dst_by_tag[tag][dst_stripes2[rel_g // TP]], src[src_id]
+                )
+
+    # Unaligned prefix (2 prefill pages != multiple of DCP=4) is rejected.
+    w3 = _make_dcp_sharded_world(ring=True)
+    for stage in w3.stages:
+        stage.manager.kv_args.page_size = PAGE_TOKENS
+    with pytest.raises(ValueError, match="does not end on a page of"):
+        request(
+            w3,
+            src_pages2,
+            dst_stripes2,
+            ring_page=6,
+            prefix_len=2 * PAGE_TOKENS,
+        )
+
+
+def test_dcp_raw_ring_page_and_platform_validation():
+    """TpuDcpSplitMLATokenToKVPool.raw_ring_page strides by page_size * dcp_size,
+    and _validate_decode_context_parallel allows decode P/D only with sharded index."""
+    from sglang.srt.environ import envs as srt_envs
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.kv_pool import TpuDcpSplitMLATokenToKVPool
+    from sglang_tpu.tpu_platform import _validate_decode_context_parallel
+
+    pool = object.__new__(TpuDcpSplitMLATokenToKVPool)
+    pool.page_size = 128
+    pool.raw_ring_pages_cnt = 4
+    with patch(
+        "sglang.srt.runtime_context.get_parallel",
+        return_value=SimpleNamespace(attn_dcp_size=8),
+    ):
+        # page_stride = 128 * 8 = 1024; token 1023 -> stripe 0, token 1024 -> stripe 1.
+        assert pool.raw_ring_page(2, 1023) == 2 * 4 + 0
+        assert pool.raw_ring_page(2, 1024) == 2 * 4 + 1
+        assert pool.raw_ring_page(2, 4 * 1024) == 2 * 4 + 0
+
+    def cfg(
+        mode: str, backend: str = "pallas_tpu_mla_sparse", transfer: str = "raiden"
+    ):
+        return SimpleNamespace(
+            dcp_size=8,
+            attn_dcp_size=8,
+            tp_size=8,
+            pp_size=1,
+            attn_tp_size=8,
+            attn_dp_size=1,
+            ep_size=1,
+            enable_dp_attention=False,
+            dp_size=1,
+            attention_backend=backend,
+            speculative_algorithm=None,
+            attn_cp_size=1,
+            enable_prefill_cp=False,
+            disaggregation_mode=mode,
+            disaggregation_transfer_backend=transfer,
+            enable_hierarchical_cache=False,
+            dcp_comm_backend="ag_rs",
+            enable_torch_compile=True,
+            tpu_compile_tracer="dynamo",
+            kv_cache_dtype="fp8_e4m3",
+            enable_mixed_chunk=False,
+            chunked_prefill_size=4096,
+            page_size=128,
+        )
+
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(True),
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
+        srt_envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.override(True),
+    ):
+        _validate_decode_context_parallel(cfg("decode"))
+        with pytest.raises(ValueError, match="requires --disaggregation-mode decode"):
+            _validate_decode_context_parallel(cfg("prefill"))
+
+    with (
+        tpu_envs.SGLANG_TPU_DCP_SHARDED_INDEX.override(False),
+        tpu_envs.SGLANG_RAIDEN_PIPELINE_TRANSFER.override(True),
+        srt_envs.SGLANG_TPU_REQ_TO_TOKEN_ON_HOST.override(True),
+    ):
+        with pytest.raises(ValueError, match="SGLANG_TPU_DCP_SHARDED_INDEX=1"):
+            _validate_decode_context_parallel(cfg("decode"))
 
 
 if __name__ == "__main__":

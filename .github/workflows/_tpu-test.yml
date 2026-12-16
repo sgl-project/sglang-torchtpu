@@ -64,6 +64,12 @@ on:
         required: false
         type: number
         default: 0
+      # Keep torch_tpu tier-3 executables in the compile-cache bucket across runs
+      # (single-host suites).
+      persistent_tier3:
+        required: false
+        type: boolean
+        default: false
       partition_id:
         required: false
         type: number
@@ -165,6 +171,7 @@ jobs:
           IN_TIMEOUT_PER_FILE: ${{ inputs.timeout_per_file }}
           IN_EXECUTION_BUDGET_MINUTES: ${{ inputs.execution_budget_minutes }}
           IN_TPU_CHIP_WORKERS: ${{ inputs.tpu_chip_workers }}
+          IN_PERSISTENT_TIER3: ${{ inputs.persistent_tier3 && '--persistent-tier3' || '' }}
           IN_PARTITION_ID: ${{ inputs.partition_id }}
           IN_PARTITION_SIZE: ${{ inputs.partition_size }}
           IN_RUN_NAME: ${{ inputs.run_name }}
@@ -199,6 +206,7 @@ jobs:
             --name "$IN_RUN_NAME" \
             --platform "$IN_PLATFORM" \
             --service-account "$TPU_CI_POD_KSA" \
+            ${IN_PERSISTENT_TIER3:+"$IN_PERSISTENT_TIER3"} \
             ${IN_NIGHTLY_FLAG:+"$IN_NIGHTLY_FLAG"} > /tmp/job.yaml
           echo "== rendered (key fields) =="
           grep -nE 'completions:|gke-tpu-topology:|ci-tpu-pool:|claimName:|bash "benchmark|for f in|run_suite.py' /tmp/job.yaml | head

@@ -14,7 +14,6 @@
 #   SGLANG_HOST_IP=<pod ip>          # default: auto from `hostname -i`
 #   # Multi-node TP (only if ONE engine spans multiple pods; default 1 pod/16 chips):
 #   NNODES=1  NODE_RANK=0  DIST_INIT_ADDR=<node0_ip>:<port>
-#   # KV-transfer optimization knobs (default on): SGLANG_TPU_KV_CHANNELS, _ASYNC, _STATS_EVERY
 #   EXTRA_ARGS="..."                 # any extra launch_server flags
 set -u
 

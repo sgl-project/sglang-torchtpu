@@ -307,9 +307,18 @@ def _has_zero_rope(hf_config) -> bool:
     return rope_dim == 0
 
 
+def _dcp_global_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
+    # The fused draft loop runs every step on step 0's metadata and passes
+    # each step's absolute (global) KV length in-graph.
+    draft_kv_lens = getattr(forward_batch.spec_info, "rpa_draft_kv_lens", None)
+    if draft_kv_lens is not None:
+        return draft_kv_lens
+    return backend.forward_metadata.dcp_kv_lens_global
+
+
 def _index_kv_lens(backend, forward_batch: ForwardBatch) -> torch.Tensor:
     if backend._dcp > 1:
-        return backend.forward_metadata.dcp_kv_lens_global
+        return _dcp_global_kv_lens(backend, forward_batch)
     return backend._kv_lens(forward_batch)
 
 
@@ -407,6 +416,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
     # Set by _init_dcp_sharded_index under SGLANG_TPU_DCP_SHARDED_INDEX.
     _dcp_sharded_index = False
     runs_own_dcp_forward = True
+    # Target verify needs nothing of its own under DCP. Its W rows per request
+    # reach _forward_mla_dcp as ragged queries (cu_q_lens), as an extend's do:
+    # the indexer selects global positions <= seq_len + i for each row, and
+    # sparse_mla_attention_dcp writes the rows' latents at seq_len + i in the
+    # owning stripe before attending. The global lengths must count the rows
+    # (_build_metadata_host).
+    runs_dcp_target_verify = True
 
     def __init__(
         self, model_runner: "ModelRunner", speculative_step_id: int = 0
@@ -555,7 +571,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         super().init_forward_metadata(forward_batch)
         if self.raw_ring_pages_cnt:
-            self.forward_metadata.raw_page_base = self._raw_page_base(forward_batch)
+            self.forward_metadata.raw_ring_slots = self._raw_ring_slots(forward_batch)
         if self._dcp > 1:
             self._rebind_dcp_metadata()
 
@@ -573,8 +589,8 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             dcp=self._dcp,
         )
 
-    def _raw_page_base(self, forward_batch: ForwardBatch) -> torch.Tensor:
-        """i32[rows]: each row's first raw-ring page, its request slot times the ring."""
+    def _raw_ring_slots(self, forward_batch: ForwardBatch) -> torch.Tensor:
+        """[rows] request slots on device; _raw_ring_args scales them in-graph."""
         from sglang_tpu.cp_forward import get_tpu_cp_layout
 
         if get_tpu_cp_layout(forward_batch) is not None:
@@ -582,18 +598,17 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
                 "The pooled indexer's raw ring addresses one row per request; "
                 "prefill context parallelism runs two pseudo-rows per request."
             )
-        rows = forward_batch.req_pool_indices_cpu
-        if rows is None:
-            rows = forward_batch.req_pool_indices
-        base = rows.to(torch.int32) * self.raw_ring_pages_cnt
-        return base.to(forward_batch.seq_lens.device, non_blocking=True)
+        return forward_batch.req_pool_indices.to(
+            forward_batch.seq_lens.device, non_blocking=True
+        )
 
     def _raw_ring_args(self) -> tuple[torch.Tensor, int]:
         """(raw_page_base, raw_ring_pages_cnt) for the pooled indexer ops. Without a
         ring the op ignores the base, so kv_lens stands in as an i32[rows] input."""
         metadata = self.forward_metadata
         if self.raw_ring_pages_cnt:
-            return metadata.raw_page_base, self.raw_ring_pages_cnt
+            base = metadata.raw_ring_slots.to(torch.int32) * self.raw_ring_pages_cnt
+            return base, self.raw_ring_pages_cnt
         return metadata.kv_lens, 0
 
     def _init_indexer_token_split(self) -> None:
@@ -912,10 +927,16 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
         this forward: the forward's own, or target verify's rows as one-token
         sequences (dcp_verify_rows)."""
         md = self.forward_metadata
-        raw_base = md.raw_page_base if getattr(self, "raw_ring_pages_cnt", 0) else None
-        if not forward_batch.forward_mode.is_target_verify():
+        raw_base = (
+            self._raw_ring_args()[0] if getattr(self, "raw_ring_pages_cnt", 0) else None
+        )
+        global_lens = _dcp_global_kv_lens(self, forward_batch)
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            or md.decode_query_size > 1
+        ):
             return DcpIndexRows(
-                seq_lens=md.dcp_kv_lens_global,
+                seq_lens=global_lens,
                 page_indices=md.page_indices,
                 cu_q_lens=md.cu_q_lens,
                 distribution=md.distribution,
@@ -924,7 +945,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         assert forward_batch.spec_info is not None
         return dcp_verify_rows(
-            global_lens=md.dcp_kv_lens_global,
+            global_lens=global_lens,
             page_indices=md.page_indices,
             distribution=md.distribution,
             width=forward_batch.spec_info.num_tokens_per_req,
@@ -958,6 +979,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             weight_scale,
             self._topk,
             rows.segments,
+            decode_query_size=self.forward_metadata.decode_query_size,
         )
         # A rank that owns no key of a row returns it all -1; its scores go to
         # -inf before they cross the group, so they never displace a winner.
@@ -1168,10 +1190,13 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             rows.raw_page_base if rows.raw_page_base is not None else rows.seq_lens
         )
         n_pick = self._topk // kpool
-        # Each expanded verify row is a 1-token sequence, so max_query_length=1.
+        # Expanded verify rows (when decode_query_size == 1) are 1-token sequences.
         max_q = (
             1
-            if forward_batch.forward_mode.is_target_verify()
+            if (
+                forward_batch.forward_mode.is_target_verify()
+                and md.decode_query_size == 1
+            )
             else _kpool_query_bound(md, num_tokens=query.shape[0])
         )
         pool_indices, scores = self._kpool_topk_dcp_op(
@@ -1192,6 +1217,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             self._topk,
             kpool,
             rows.segments,
+            md.decode_query_size,
             max_q,
             raw_ring_pages_cnt,
         )
@@ -1224,7 +1250,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             )
         return self._kpool_expand_op(
             picked,
-            md.dcp_kv_lens_global,
+            _dcp_global_kv_lens(self, forward_batch),
             md.cu_q_lens,
             md.distribution,
             self._topk,
@@ -1305,7 +1331,7 @@ class TpuPallasSparseMlaAttnBackend(TpuPallasMlaAttnBackend):
             forward_batch=forward_batch,
             q_rope=q_rope,
             k_rope=k_rope,
-            kv_lens=md.dcp_kv_lens_global,
+            kv_lens=_dcp_global_kv_lens(self, forward_batch),
             page_indices=md.page_indices,
             q_head_num=full_q_heads if q_replicated else layer.tp_q_head_num,
         )

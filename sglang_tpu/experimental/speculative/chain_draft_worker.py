@@ -28,12 +28,15 @@ from sglang_tpu.experimental.speculative.chain_draft_input import (
     chain_draft_forward_input,
 )
 from sglang_tpu.experimental.speculative.draft_worker import TpuDraftWorker
+from sglang_tpu.experimental.speculative.spec_ops import STREAM_DRAFT, hash_uniforms
 from sglang_tpu.host_upload import device_scalar
 
 # (forward_batch, carry, req_pool_indices, positions, cache_locs, seq_lens,
-#  temperatures, top_ks, uniforms, dsa_seed_topk_table)
-#  -> (drafts [pbs, N], dense logits [pbs, N, V] | None).
-FusedDraft = Callable[..., tuple[torch.Tensor, torch.Tensor | None]]
+#  temperatures, top_ks, rng_step, dsa_seed_topk_table)
+#  -> (drafts [pbs, N], dense logits [pbs, N, V] | None, next rng_step | None).
+FusedDraft = Callable[
+    ..., tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]
+]
 
 
 class TpuChainDraftWorker(TpuDraftWorker):
@@ -207,9 +210,10 @@ class TpuChainDraftWorker(TpuDraftWorker):
         seq_lens: torch.Tensor,
         temperatures: torch.Tensor | None,
         top_ks: torch.Tensor | None,
-        uniforms: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Drafts [pbs, N] (and dense q logits when sampling) from one compiled program."""
+        rng_step: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Drafts [pbs, N] (and dense q logits and the advanced rng_step when sampling)
+        from one compiled program."""
         assert self._fused_draft is not None, "precompile_draft has not run"
         shim = self._compile_policy().compiled_forward_shim
         assert shim is not None
@@ -232,7 +236,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 seq_lens,
                 temperatures,
                 top_ks,
-                uniforms,
+                rng_step,
                 self.dsa_seed_topk_table,
             )
 
@@ -246,10 +250,18 @@ class TpuChainDraftWorker(TpuDraftWorker):
         seq_lens: torch.Tensor,
         temperatures: torch.Tensor | None,
         top_ks: torch.Tensor | None,
-        uniforms: torch.Tensor | None,
+        rng_step: torch.Tensor | None,
         dsa_seed_topk_table: torch.Tensor | None,
-    ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        """Traced once per (batch bucket, sampled): d_1 from the carry, then N - 1 draft forwards."""
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """Traced once per (batch bucket, sampled, N): d_1 from the carry, then N - 1 draft forwards."""
+        # N from the verify rows: a draft-step schedule runs several per bucket.
+        num_drafts = positions.shape[1] - 1
+        # Every rank holds the same rng_step, so ranks draw alike without a broadcast.
+        uniforms = (
+            None
+            if rng_step is None
+            else hash_uniforms(rng_step, STREAM_DRAFT, (seq_lens.shape[0], num_drafts))
+        )
         spec_info = forward_batch.spec_info
         assert isinstance(spec_info, ChainDraftForwardInput)
         model = self.model_runner.model
@@ -265,7 +277,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
             forward_batch.reuse_dsa_topk_indices = True
         tokens: list[torch.Tensor] = []
         dense_logits: list[torch.Tensor] = []
-        for step in range(self.num_drafts):
+        for step in range(num_drafts):
             if step > 0:
                 # Step s reads d_s at verify row s - 1 and writes its draft KV there;
                 # RPA writes at kv_len - 1, so kv_len is the absolute seq_lens + s.
@@ -297,6 +309,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
         return (
             torch.stack(tokens, dim=1),
             torch.stack(dense_logits, dim=1) if dense_logits else None,
+            None if rng_step is None else rng_step + 1,
         )
 
     def _choose_token(
@@ -315,15 +328,17 @@ class TpuChainDraftWorker(TpuDraftWorker):
             dense.float() / temperatures.clamp_min(1e-5)[:, None], dim=-1
         )
         # Inverse CDF with one uniform per row; ranks share the uniforms, so no sync.
-        drawn = (probs.cumsum(dim=-1) < uniforms[:, None]).sum(dim=-1)
+        # Counting the bins at or below u * total skips zero-probability tokens (a
+        # target token outside the draft vocabulary) at u = 0 and at the top edge.
+        cumulative = probs.cumsum(dim=-1)
+        drawn = (cumulative <= uniforms[:, None] * cumulative[:, -1:]).sum(dim=-1)
         drawn = drawn.clamp_max(dense.shape[-1] - 1)
         token = torch.where(top_ks <= 1, torch.argmax(dense, dim=-1), drawn)
         return token, dense
 
-    def _warmup_fused_draft(self, bs: int, sampled: bool) -> None:
-        """One fused draft call per (batch bucket, sampled) on the dummy KV slot."""
+    def _warmup_fused_draft(self, bs: int, sampled: bool, width: int) -> None:
+        """One fused draft call per (batch bucket, sampled, verify width) on the dummy KV slot."""
         device = self.model_runner.device
-        width = self.num_drafts + 1
         # Pool row 1 and slot 1 are the policies' dummy request and KV slot.
         self.model_runner.req_to_token_pool.req_to_token[1, :width] = 1
         ones = torch.ones((bs,), dtype=torch.int64, device=device)
@@ -337,13 +352,13 @@ class TpuChainDraftWorker(TpuDraftWorker):
             out_cache_loc=ones,
         )
         grid = torch.ones((bs, width), dtype=torch.int64, device=device)
-        temperatures = top_ks = uniforms = None
+        temperatures = top_ks = rng_step = None
         if sampled:
             temperatures = torch.ones((bs,), dtype=torch.float32, device=device)
             top_ks = torch.ones((bs,), dtype=torch.int32, device=device)
-            uniforms = torch.rand((bs, self.num_drafts), device=device)
+            rng_step = torch.zeros((1,), dtype=torch.int64, device=device)
         with torch.no_grad():
-            tokens, dense = self.run_fused_draft(
+            tokens, dense, _ = self.run_fused_draft(
                 forward_batch,
                 req_pool_indices=ones,
                 positions=grid - 1,
@@ -351,7 +366,7 @@ class TpuChainDraftWorker(TpuDraftWorker):
                 seq_lens=torch.zeros((bs,), dtype=torch.int64, device=device),
                 temperatures=temperatures,
                 top_ks=top_ks,
-                uniforms=uniforms,
+                rng_step=rng_step,
             )
         tokens.cpu()
         if dense is not None:

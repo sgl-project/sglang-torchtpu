@@ -25,6 +25,8 @@ from sglang_tpu.kv_pool_host import (
 )
 from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
+    TPU_HICACHE_IO_BACKEND,
+    create_tpu_dma_kv_transfer,
     is_tpu_dma_hicache_backend,
     register_tpu_dma_hicache_backend,
 )
@@ -154,10 +156,23 @@ class TestTpuDMAKVTransfer(CustomTestCase):
                 self.assertEqual(table.export([0, 1]), [b"", b"kept"])
 
     def test_registration(self):
-        self.assertTrue(is_tpu_dma_hicache_backend("raiden"))
+        for name in ("tpu-sync", "raiden"):
+            with self.subTest(name=name):
+                self.assertTrue(is_tpu_dma_hicache_backend(name))
+                self.assertIs(tpu_dma_host_kv_pool_cls(name), TpuDMAHostKVPool)
+        self.assertEqual(TpuDMAHostKVPool.io_backend, TPU_HICACHE_IO_BACKEND)
         self.assertFalse(is_tpu_dma_hicache_backend("torch_tpu"))
+        self.assertFalse(is_tpu_dma_hicache_backend("tpu"))
+        with patch("sglang_tpu.raiden_transfer.RaidenKVTransfer") as raiden_cls:
+            for name in ("tpu-sync", "raiden"):
+                create_tpu_dma_kv_transfer(name, "pool", 8)
+            self.assertEqual(raiden_cls.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "not one of"):
+            create_tpu_dma_kv_transfer("tpu", "pool", 8)
         with self.assertRaisesRegex(ValueError, "already registered"):
             register_tpu_dma_hicache_backend(ENGINE, _Engine)
+        with self.assertRaisesRegex(ValueError, "already registered"):
+            register_tpu_dma_hicache_backend("raiden", _Engine)
 
     def test_engines_select_the_tpu_controllers(self):
         with (
