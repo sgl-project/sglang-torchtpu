@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -178,21 +179,24 @@ def token_sink_rows(r_full: jax.Array) -> jax.Array:
 
 
 def ref_rel_bias(
-    rel_r: jax.Array,  # [q_len, Hq, rel_dim]
-    rel_proj: jax.Array,  # [rel_dim, extent]
+    rel_r: jax.Array | np.ndarray,  # [q_len, Hq, rel_dim]
+    rel_proj: jax.Array | np.ndarray,  # [rel_dim, extent]
     *,
-    q_pos: jax.Array,  # [q_len] absolute positions
+    q_pos: jax.Array | np.ndarray,  # [q_len] absolute positions
     kv_len: int,
-) -> jax.Array:
-    """Reference bias [Hq, q_len, kv_len] f32."""
-    extent = rel_proj.shape[1]
-    rel = jnp.einsum(
-        "qhf,fe->hqe", rel_r.astype(jnp.float32), rel_proj.astype(jnp.float32)
-    )
-    dist = q_pos[:, None] - jnp.arange(kv_len)[None, :]
+) -> np.ndarray:
+    """Reference bias [Hq, q_len, kv_len] f32 (computed on CPU in NumPy)."""
+    rel_r_np = np.asarray(rel_r).astype(np.float32, copy=False)
+    rel_proj_np = np.asarray(rel_proj).astype(np.float32, copy=False)
+    q_pos_np = np.asarray(q_pos, dtype=np.int32)
+    extent = rel_proj_np.shape[1]
+    rel = np.matmul(rel_r_np.transpose(1, 0, 2), rel_proj_np)
+    dist = q_pos_np[:, None] - np.arange(kv_len, dtype=np.int32)[None, :]
     in_extent = (dist >= 0) & (dist < extent)
-    idx = jnp.clip(dist, 0, extent - 1)
-    bias = jnp.take_along_axis(
-        rel, jnp.broadcast_to(idx[None], (rel.shape[0], *idx.shape)), axis=-1
+    idx = np.clip(dist, 0, extent - 1)
+    bias = np.take_along_axis(
+        rel, np.broadcast_to(idx[None], (rel.shape[0], *idx.shape)), axis=-1
     )
-    return jnp.where(in_extent[None], bias, 0.0)
+    return np.where(in_extent[None], bias, np.float32(0.0)).astype(
+        np.float32, copy=False
+    )
