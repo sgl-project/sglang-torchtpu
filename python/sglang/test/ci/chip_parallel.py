@@ -15,12 +15,17 @@ libtpu/JAX); without a pin every process opens every chip and they collide on
 /dev/vfio and /tmp/libtpu_lockfile. Each worker also gets private TMPDIR and
 compilation-cache roots, since the shared ones would race. A persistent tier-3
 root is shared instead: torch_tpu renames each entry into place.
+
+With `batch_short_files`, short files run several to a preloaded batch_runner
+process, a fork per file, so the torch import is paid once per batch; a file
+that fails there is rerun alone before it counts.
 """
 
 import json
 import logging
 import os
 import queue
+import select
 import shutil
 import subprocess
 import tempfile
@@ -69,6 +74,35 @@ def _devices_per_chip(pci_devices_dir: str = _PCI_DEVICES_DIR) -> int:
 
 def _single_device_bounds(devices_per_chip: int) -> str:
     return "1,1,1,1" if devices_per_chip > 1 else "1,1,1"
+
+# Per-worker cache dirs wiped between files; see _reset_worker_caches.
+_RESET_DIRS = ("tier3", "inductor")
+
+_BATCH_RUNNER_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "batch_runner.py"
+)
+# Files registered at or under this share a batch; their wall time is mostly
+# the per-process import and TPU init. Arbitrary cut.
+_BATCH_MAX_EST_SECONDS = 60.0
+# Arbitrary; bounds the work one bad preload can send back for reruns.
+_BATCH_MAX_FILES = 8
+# Lines of a batched failure's output kept next to its rerun.
+_BATCH_TAIL_LINES = 40
+
+
+def _plan_units(pinned: List, batch_short_files: bool) -> List[List]:
+    """What each worker runs per process: one file, or a batch of short ones.
+
+    Largest unit first, so a long one does not start last and run alone at the end.
+    """
+    by_est = sorted(pinned, key=lambda test: -test.est_time)
+    cut = _BATCH_MAX_EST_SECONDS if batch_short_files else -1.0
+    short = [t for t in by_est if t.est_time <= cut]
+    units = [[t] for t in by_est if t.est_time > cut]
+    units += [
+        short[i : i + _BATCH_MAX_FILES] for i in range(0, len(short), _BATCH_MAX_FILES)
+    ]
+    return sorted(units, key=lambda unit: -sum(t.est_time for t in unit))
 
 
 def default_root_dir() -> str:
@@ -128,7 +162,7 @@ def _reset_worker_caches(workdir: str) -> None:
     ci_utils._clear_compilation_caches() removes shared paths, which several
     workers would race on; each worker owns these instead.
     """
-    for name in ("tier3", "inductor"):
+    for name in _RESET_DIRS:
         shutil.rmtree(os.path.join(workdir, name), ignore_errors=True)
 
 
@@ -167,6 +201,79 @@ def _run_one(
         return returncode, time.perf_counter() - tic, log.read()
 
 
+class _BatchRunner:
+    """A batch_runner.py process on one chip, serving files one at a time."""
+
+    def __init__(
+        self,
+        chip: int,
+        workdir: str,
+        log,
+        guard: bool,
+        *,
+        devices_per_chip: Optional[int] = None,
+    ) -> None:
+        read_fd, write_fd = os.pipe()
+        command = ["python3", _BATCH_RUNNER_PATH, "--result-fd", str(write_fd)]
+        if guard:
+            command.append("--guard")
+        for name in _RESET_DIRS:
+            command += ["--reset-dir", os.path.join(workdir, name)]
+        self._process = subprocess.Popen(
+            command,
+            stdin=subprocess.PIPE,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            env=_worker_env(chip, workdir, devices_per_chip=devices_per_chip),
+            text=True,
+            pass_fds=(write_fd,),
+        )
+        os.close(write_fd)
+        self._results = os.fdopen(read_fd)
+        self.served = 0
+
+    def run(self, filename: str, timeout: float) -> Optional[Tuple[int, float]]:
+        """(returncode, elapsed) of one file, or None if the runner is gone.
+
+        A timeout kills the runner with the file, as _run_one does.
+        """
+        tic = time.perf_counter()
+        try:
+            self._process.stdin.write(json.dumps({"filename": filename}) + "\n")
+            self._process.stdin.flush()
+        except OSError:
+            return None
+        ready, _, _ = select.select([self._results], [], [], timeout)
+        if not ready:
+            kill_process_tree(self._process.pid)
+            return 124, time.perf_counter() - tic
+        line = self._results.readline()
+        if not line:
+            return None
+        self.served += 1
+        result = json.loads(line)
+        return int(result["returncode"]), float(result["elapsed"])
+
+    def close(self) -> None:
+        try:
+            if self._process.poll() is None:
+                self._process.stdin.write(json.dumps({"command": "stop"}) + "\n")
+            self._process.stdin.close()
+            self._process.wait(timeout=60)
+        except (OSError, subprocess.TimeoutExpired):
+            kill_process_tree(self._process.pid)
+        self._process.wait()
+        self._results.close()
+
+
+def _batch_tail(log_path: str, filename: str) -> str:
+    """The end of one file's section of a batch log."""
+    with open(log_path, errors="ignore") as log:
+        section = log.read().split(f"[batch] >>> {filename}")[-1]
+    section = section.split("[batch] >>> ")[0]
+    return "\n".join(section.splitlines()[-_BATCH_TAIL_LINES:])
+
+
 def _flush_metrics(filename: str, passed: bool, elapsed: float) -> None:
     """Append this file's verdict to SGLANG_TEST_METRICS_FILE.
 
@@ -203,13 +310,14 @@ def run_files_chip_parallel(
     derive_timeout,
     continue_on_error: bool = False,
     fail_on_all_skipped: bool = False,
+    batch_short_files: bool = False,
 ) -> Tuple[bool, List[str], List[Tuple[str, str]], dict]:
     """Run every `chips=1` file across `workers` chip-pinned processes.
 
     Returns (ok, passed, failed, elapsed_by_file). Files that are not
     `chips=1` are not run here -- the caller runs those sequentially.
     `fail_on_all_skipped` runs each file through skip_guard, as
-    run_unittest_files does.
+    run_unittest_files does. A batched file's elapsed excludes the preload.
     """
     pinned = [f for f in files if getattr(f, "chips", 0) == 1]
     if not pinned:
@@ -228,10 +336,14 @@ def run_files_chip_parallel(
                 time.sleep(wait)
             last_launch[0] = time.monotonic()
 
+    def file_timeout(test) -> float:
+        if timeout_per_file is not None:
+            return timeout_per_file
+        return derive_timeout(test.est_time)
+
     work: queue.Queue = queue.Queue()
-    # Longest first, so a long file does not start last and run alone at the end.
-    for test in sorted(pinned, key=lambda test: -test.est_time):
-        work.put(test)
+    for unit in _plan_units(pinned, batch_short_files):
+        work.put(unit)
 
     passed: List[str] = []
     failed: List[Tuple[str, str]] = []
@@ -239,46 +351,92 @@ def run_files_chip_parallel(
     results_lock = threading.Lock()
     stop = threading.Event()
 
+    def record(chip: int, test, returncode: int, elapsed: float, output: str) -> None:
+        _flush_metrics(test.filename, returncode == 0, elapsed)
+        with results_lock:
+            elapsed_by_file[test.filename] = elapsed
+            if returncode == 0:
+                passed.append(test.filename)
+                logger.info(f"✓ chip {chip}: {test.filename} ({elapsed:.0f}s)")
+                return
+            failed.append((test.filename, f"exit code {returncode}"))
+            # Only a failure gets its output replayed, which is what
+            # keeps four concurrent workers readable.
+            logger.info(
+                f"\n✗ chip {chip}: {test.filename} "
+                f"exit {returncode} after {elapsed:.0f}s\n"
+                f"{'-' * 70}\n{output}{'-' * 70}\n"
+            )
+            if not continue_on_error:
+                stop.set()
+
+    def run_single(chip: int, workdir: str, test) -> None:
+        space_launches()
+        returncode, elapsed, output = _run_one(
+            test.filename,
+            chip,
+            workdir,
+            file_timeout(test),
+            fail_on_all_skipped,
+            devices_per_chip=devices_per_chip,
+        )
+        record(chip, test, returncode, elapsed, output)
+
+    def run_batch(chip: int, workdir: str, tests: List) -> None:
+        """Passes count at once; every failure is rerun alone and that run counts."""
+        stem = os.path.basename(tests[0].filename)
+        log_path = os.path.join(workdir, f"batch-{stem}.log")
+        rerun: List = []
+        with open(log_path, "w") as log:
+            runner = None
+            for index, test in enumerate(tests):
+                if stop.is_set():
+                    break
+                if runner is None:
+                    runner = _BatchRunner(
+                        chip,
+                        workdir,
+                        log,
+                        fail_on_all_skipped,
+                        devices_per_chip=devices_per_chip,
+                    )
+                space_launches()
+                result = runner.run(test.filename, file_timeout(test))
+                if result is None and runner.served == 0:
+                    # The preload failed or leaked; nothing here can be batched.
+                    rerun.extend(tests[index:])
+                    break
+                if result is not None and result[0] == 0:
+                    record(chip, test, 0, result[1], "")
+                    continue
+                rerun.append(test)
+                if result is None or result[0] == 124:
+                    runner.close()
+                    runner = None
+            if runner is not None:
+                runner.close()
+        for test in rerun:
+            if stop.is_set():
+                break
+            logger.info(
+                f"~ chip {chip}: {test.filename} failed in a batch; rerunning alone"
+                f"\n{'-' * 70}\n{_batch_tail(log_path, test.filename)}\n{'-' * 70}"
+            )
+            run_single(chip, workdir, test)
+
     def worker(chip: int) -> None:
         workdir = os.path.join(root_dir, f"chip{chip}")
         shutil.rmtree(workdir, ignore_errors=True)
         os.makedirs(workdir, exist_ok=True)
         while not stop.is_set():
             try:
-                test = work.get_nowait()
+                unit = work.get_nowait()
             except queue.Empty:
                 return
-            timeout = (
-                timeout_per_file
-                if timeout_per_file is not None
-                else derive_timeout(test.est_time)
-            )
-            space_launches()
-            returncode, elapsed, output = _run_one(
-                test.filename,
-                chip,
-                workdir,
-                timeout,
-                fail_on_all_skipped,
-                devices_per_chip=devices_per_chip,
-            )
-            _flush_metrics(test.filename, returncode == 0, elapsed)
-            with results_lock:
-                elapsed_by_file[test.filename] = elapsed
-                if returncode == 0:
-                    passed.append(test.filename)
-                    logger.info(f"✓ chip {chip}: {test.filename} ({elapsed:.0f}s)")
-                else:
-                    failed.append((test.filename, f"exit code {returncode}"))
-                    # Only a failure gets its output replayed, which is what
-                    # keeps four concurrent workers readable.
-                    logger.info(
-                        f"\n✗ chip {chip}: {test.filename} "
-                        f"exit {returncode} after {elapsed:.0f}s\n"
-                        f"{'-' * 70}\n{output}{'-' * 70}\n"
-                    )
-                    if not continue_on_error:
-                        stop.set()
+            if len(unit) == 1:
+                run_single(chip, workdir, unit[0])
+            else:
+                run_batch(chip, workdir, unit)
 
     threads = [
         threading.Thread(target=worker, args=(chip,), daemon=True)

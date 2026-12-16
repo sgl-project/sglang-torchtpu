@@ -93,7 +93,9 @@ pull_request ─▶ decide ─▶ build ─┬─▶ unit  (stage-a-test-tpu-uni
 4. **`unit` and `e2e` run in parallel**, each as one JobSet in `tpu-prgate-1h` (the
    shared 2x2x1 pool), with `SGLANG_PLATFORM=tpu_oot`:
    - `unit` runs every file registered to `stage-a-test-tpu-unit`. Files registered with
-     `chips=1` run four at a time, one per chip; the rest run one after another.
+     `chips=1` run four at a time, one per chip; the rest run one after another. Short
+     `chips=1` files (est_time <= 60 s) run eight to a preloaded interpreter, a fork per
+     file; a file that fails there is rerun alone, and that run is its verdict.
    - `e2e` runs every file registered to `stage-b-test-tpu-4-v7`, with the shared model
      weights mounted.
    - A PR run stops at its first failing file.
