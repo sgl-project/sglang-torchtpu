@@ -5,8 +5,9 @@ experts loaded as 128x128 block FP8 (requantized to channelwise by the default
 --tpu-fp8-runtime), Pallas ragged paged attention with an FP8 KV cache, Pallas
 short convolutions and the full 1M-token window. DSpark drafts 7 tokens per step
 (8 verify rows) from the bundled MTP head on the experimental TPU spec worker.
-The prefix cache is off. Grammar-constrained requests are not supported with
-speculative decoding on TPU; the grammar backend stays off.
+The prefix cache keeps conv-state checkpoints every 512 tokens. Grammar-constrained
+requests are not supported with speculative decoding on TPU; the grammar backend
+stays off.
 
 Sample usage (from the repo root):
 
@@ -37,8 +38,9 @@ CONFIG["server_args"].update(
         "chunked_prefill_size": 8192,
         "max_running_requests": 64,
         "mem_fraction_static": 0.85,
-        # DSpark is not validated with the prefix cache yet.
-        "disable_radix_cache": True,
+        # Conv-state checkpoints on the page grid; 5 state slots per running request.
+        "mamba_track_interval": 512,
+        "max_mamba_cache_size": 352,
         "swa_full_tokens_ratio": 0.05,
         "enable_torch_compile": True,
         # The Dynamo tracer miscompiles this model.

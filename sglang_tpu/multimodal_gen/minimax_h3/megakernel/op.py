@@ -58,53 +58,84 @@ STACK_TILING = dataclasses.replace(
 STACK_KWARGS = types.MappingProxyType(
     {"fixed_heads": None, "return_peaks": False, "narrow_tail": False}
 )
-# A structured op runs a static structure at these (devices, rows a device),
-# the row counts it was compiled and checked at (VMEM, loop sizes), and the
-# generic walk at any other.
-STRUCTURED_SHAPES = frozenset(
-    {(16, 2432), (8, 4992), (8, 4864), (4, 9600), (2, 19456), (2, 19200)}
-)
+# The generic walk's (no static structure) phase B options: the structured
+# calls' mask_scores and cast_first levers, which keep the bits, at any rows.
+GENERIC_KWARGS = types.MappingProxyType({"mask_scores": True, "cast_first": True})
 # Row counts a structured server pads to in place of padded_rows': 19,456
-# rows at 2 devices take 2,432-row query tiles, not 512-row ones.
-STRUCTURED_ROWS = {(2, 18944): 19456}
-# A structured call's own tiling at some shapes (others STACK_TILING): 2 x
-# 19,200 rows run 4 x 9,600's 3,200-row query tiles and 640-row phase tiles
-# with 2,048-key tiles.
-STRUCTURED_TILINGS = {
-    (2, 19200): dataclasses.replace(STACK_TILING, block_q=3200, key_tile=2048)
+# rows at 2 devices take 2,432-row query tiles, not 512-row ones. At 8 devices
+# the rule has no tiling for these four; its call at the next count it covers
+# is 2-11% faster than the generic walk at them.
+STRUCTURED_ROWS = {
+    (2, 18944): 19456,
+    (8, 8448): 8704,
+    (8, 9856): 9984,
+    (8, 14336): 14592,
+    (8, 14848): 14976,
 }
-# The kernel levers and the shapes each was checked at; the structured calls
-# at those shapes take it, every other call runs without it. Each maps to
-# kernel.stack's option of the same idea (see its docstring): lean_cut
-# cut_kv_compute, split_items, epilogue_chunks epilogue_chunk, wide_kv
-# kv_group 2, wide_kv_online kv_group (1, 2) (the two are exclusive),
-# modulate_pieces, prefetch_down (back on at 4 x 9,600, where stack_kwargs
-# turns it off), uniform_adaln, zero_ahead, mask_scores, cast_first,
-# step_tables, slab_modulate (with uniform_adaln only); sum_vouch: sum_bounds
-# (the vouched op only). All but sum_vouch keep the bits.
-# 16 x 2,432 rows (8 x 4,864's rows over 16 devices, the 56 heads padded to
-# 64: pack.padded_heads) takes 8 x 4,864's levers.
-_ALL = frozenset({(16, 2432), (8, 4864), (4, 9600), (2, 19456), (2, 19200)})
-LEVER_SHAPES = {
-    **{
-        lever: _ALL
-        for lever in (
-            "lean_cut",
-            "split_items",
-            "modulate_pieces",
-            "uniform_adaln",
-            "zero_ahead",
-            "mask_scores",
-            "sum_vouch",
-            "cast_first",
-            "step_tables",
-            "slab_modulate",
-        )
-    },
-    "epilogue_chunks": frozenset({(16, 2432), (8, 4864), (2, 19456)}),
+# The structured shapes (devices, rows a device) structured_tiling's rule does
+# not give, with the tiling each was measured with. 2 x 19,200 rows run 4 x
+# 9,600's 3,200-row query tiles and 640-row phase tiles with 2,048-key tiles.
+STRUCTURED_TILINGS = {
+    (16, 2432): STACK_TILING,
+    (8, 4864): STACK_TILING,
+    (4, 9600): STACK_TILING,
+    (2, 19456): STACK_TILING,
+    (2, 19200): dataclasses.replace(STACK_TILING, block_q=3200, key_tile=2048),
+}
+# The row counts the rule's tiling was timed at, by device count: 1-17% faster
+# than the generic walk at each, 2.6x at 14,208. It applies at no other.
+RULE_ROWS = {
+    8: frozenset(
+        {
+            *(1792, 2048, 2304, 2560, 2688, 3072, 3584, 3840, 4096, 4352, 4992),
+            *(5120, 5376, 5632, 5760, 6144, 6272, 6400, 6528, 6656, 7168, 7424),
+            *(6912, 7296, 7680, 7936, 8064, 8704, 8832, 8960, 9216, 9600, 9728),
+            *(9984, 10240, 10368, 10752, 11136, 11264, 11520, 12288, 12544),
+            *(13056, 13440, 13824, 14208, 14592, 14976),
+        }
+    )
+}
+# The kernel levers of the structured calls (lever_applies says which calls
+# take each). Each maps to kernel.stack's option of the same idea (see its
+# docstring): lean_cut cut_kv_compute, split_items, epilogue_chunks
+# epilogue_chunk, wide_kv kv_group 2, wide_kv_online kv_group (1, 2) (the two
+# are exclusive), modulate_pieces, prefetch_down, uniform_adaln, zero_ahead,
+# mask_scores, cast_first, step_tables, slab_modulate (with uniform_adaln
+# only); sum_vouch: sum_bounds (the vouched op only). All but sum_vouch keep
+# the bits.
+LEVERS = frozenset(
+    {
+        "lean_cut",
+        "split_items",
+        "epilogue_chunks",
+        "wide_kv",
+        "wide_kv_online",
+        "modulate_pieces",
+        "prefetch_down",
+        "uniform_adaln",
+        "zero_ahead",
+        "mask_scores",
+        "sum_vouch",
+        "cast_first",
+        "step_tables",
+        "slab_modulate",
+    }
+)
+# Key grouping goes with a measured tiling, so no rule gives it: the shapes
+# each flag was measured at.
+KV_GROUP_SHAPES = {
     "wide_kv": frozenset({(16, 2432), (8, 4864), (2, 19456), (2, 19200)}),
-    "wide_kv_online": _ALL,
-    "prefetch_down": frozenset({(4, 9600)}),
+    "wide_kv_online": frozenset(
+        {
+            (16, 2432),
+            (8, 4864),
+            (8, 4352),
+            (8, 2048),
+            (4, 9600),
+            (2, 19456),
+            (2, 19200),
+        }
+    ),
 }
 # sum_vouch: the margin (log2 units) inside kernel.sum_safe_heads' window a
 # head's sums need to be tried at a fixed max the next step.
@@ -113,10 +144,18 @@ SUM_VOUCH_MARGIN = 8.0
 CUT_KV_COMPUTE = 256
 EPILOGUE_CHUNK = 64
 KV_GROUP = 2
-# A structured call's static structure is the first live length of the
-# 128-row step that holds the call's live length (query tiles start on
-# multiples of 128, so a structure never spans two steps).
+# Scoped VMEM (bytes) tiling overrides leave free by kernel.scoped_vmem, which
+# is an estimate.
+OVERRIDE_VMEM_MARGIN = 2**20
+# A structured call's static structure is the first live length of the step
+# that holds the call's live length, and one program serves the step. 128 rows
+# (query tiles start on multiples of 128) at the STRUCTURED_TILINGS shapes; at
+# the rule's rows structure_step's, at most 512: each step's first request
+# compiles for 25-40 s, while the generic walk compiles once a row count. The
+# padding rows and keys a step of 512 adds cost up to 1.1% of a call, one of
+# 1,024 up to 3.3%.
 STRUCTURE_STEP = 128
+MAX_STRUCTURE_STEP = 512
 
 
 # Tiling bounds a structured call's overrides may set (parse_tiling).
@@ -161,21 +200,137 @@ def parse_tiling(text: str | None) -> tuple:
     return tuple(sorted(pairs.items()))
 
 
+def _rule_tiling(
+    devices: int, rows: int, tiling: tl.Tiling, config: ref.Config, group: int
+) -> tl.Tiling | None:
+    """The rule's tiling at ``rows`` a device: the fewest query tiles a device
+    that fit VMEM over whole 1,024 / 512-key sub-blocks, with (measured)
+    3,072-key tiles under query tiles past 5,376 rows where they fit, else
+    2,048."""
+    for tiles in (1, 2, 3):
+        if rows % (128 * tiles):
+            continue
+        block_q = rows // tiles
+        for key_tile in (3072, 2048) if block_q > 5376 else (2048,):
+            own = dataclasses.replace(
+                tiling,
+                block_q=block_q,
+                key_tile=key_tile,
+                block_kv_compute=1024,
+                block_kv_compute_online=512,
+            )
+            fitted = own.fit(config, rows, devices)
+            if _whole_sub_blocks(own, fitted) and (
+                kernel.scoped_vmem(config, fitted, group)
+                <= fitted.vmem_limit_bytes - kernel.SCOPED_VMEM_RESERVED
+            ):
+                return own
+    return None
+
+
+def _whole_sub_blocks(tiling: tl.Tiling, fitted: tl.Tiling) -> bool:
+    """Whether ``fitted`` (``tiling`` fitted) keeps its key sub-blocks."""
+    computes = (tiling.block_kv_compute, tiling.block_kv_compute_online)
+    return all(fitted.block_kv % compute == 0 for compute in computes)
+
+
 def structured_tiling(
-    devices: int, rows: int, tiling: tl.Tiling = STACK_TILING, overrides=()
-):
+    devices: int,
+    rows: int,
+    tiling: tl.Tiling = STACK_TILING,
+    overrides=(),
+    config: ref.Config | None = None,
+) -> tl.Tiling | None:
     """The tiling of a structured call (a nonzero static structure) at
-    ``rows`` a device: ``STRUCTURED_TILINGS``' at its shapes, else
-    ``tiling``, with ``overrides`` (``parse_tiling``'s pairs)."""
-    base = STRUCTURED_TILINGS.get((devices, rows), tiling)
-    return dataclasses.replace(base, **dict(overrides)) if overrides else base
+    ``rows`` a device, or None: the generic walk only.
+
+    ``STRUCTURED_TILINGS``' or, at ``RULE_ROWS``, the rule's, with
+    ``overrides`` (``parse_tiling``'s pairs) unless the call would then be
+    over VMEM (``OVERRIDE_VMEM_MARGIN``) or, at the rule's rows, lose its
+    query tiles or whole key sub-blocks.
+    """
+    config = config or ref.Config()
+    group = pack.tile_widths(config)["qkv_heads"]
+    own = STRUCTURED_TILINGS.get((devices, rows))
+    ruled = own is None and rows in RULE_ROWS.get(devices, ())
+    if ruled:
+        own = _rule_tiling(devices, rows, tiling, config, group)
+    if own is None or not overrides:
+        return own
+    asked = dataclasses.replace(own, **dict(overrides))
+    before, after = (each.fit(config, rows, devices) for each in (own, asked))
+    if ruled and not (
+        after.block_q == before.block_q and _whole_sub_blocks(asked, after)
+    ):
+        return own
+    # No test compiles a user's bounds: they leave a margin or take no more
+    # than the tiles they replace.
+    limit = after.vmem_limit_bytes - kernel.SCOPED_VMEM_RESERVED
+    room = max(limit - OVERRIDE_VMEM_MARGIN, kernel.scoped_vmem(config, before, group))
+    return asked if kernel.scoped_vmem(config, after, group) <= room else own
 
 
-def cut_kv_compute(devices: int, rows: int | None, levers=frozenset()) -> int:
-    """kernel.stack's cut_kv_compute for a structured call at ``rows`` a
-    device (0: off), also what its loop structure takes."""
-    on = "lean_cut" in levers and (devices, rows) in LEVER_SHAPES["lean_cut"]
-    return CUT_KV_COMPUTE if on else 0
+def structure_step(devices: int, rows: int) -> int:
+    """The live lengths one structured program serves at ``rows`` a device: at
+    the rule's rows the largest power of two up to 1/64 of the packed rows,
+    from STRUCTURE_STEP to MAX_STRUCTURE_STEP."""
+    if (devices, rows) in STRUCTURED_TILINGS:
+        return STRUCTURE_STEP
+    step = STRUCTURE_STEP
+    while step < MAX_STRUCTURE_STEP and 128 * step <= rows * devices:
+        step *= 2
+    return step
+
+
+def structure_span(used: int, step: int, fitted: tl.Tiling) -> tuple[int, int]:
+    """The first and last live length of the ``step``-row step that holds
+    ``used``, within ``used``'s query tile and key tile (which the packed rows
+    are whole numbers of, in the dense walk: query tiles)."""
+    tiles = (step, fitted.block_q, fitted.block_kv)
+    return (
+        max((used - 1) // tile * tile for tile in tiles) + 1,
+        min(((used - 1) // tile + 1) * tile for tile in tiles),
+    )
+
+
+def structured_rows(devices: int) -> list[int]:
+    """The rows a device whose calls may take a static structure."""
+    table = {rows for count, rows in STRUCTURED_TILINGS if count == devices}
+    return sorted(table | set(RULE_ROWS.get(devices, ())))
+
+
+def leaves_query_tile(
+    used: int,
+    devices: int,
+    rows: int,
+    config: ref.Config,
+    overrides=(),
+    tiling: tl.Tiling = STACK_TILING,
+) -> bool:
+    """Whether a structured call at ``rows`` a device would have a query tile
+    of padding alone for ``used`` live rows, at a device count the rule
+    covers. Such a call is not the dense walk: measured 1.2x to 3.2x the
+    generic walk's time."""
+    if devices not in RULE_ROWS:
+        return False
+    own = structured_tiling(devices, rows, tiling, overrides, config)
+    if own is None:
+        return False
+    return rows * devices - used >= own.fit(config, rows, devices).block_q
+
+
+def lever_applies(lever: str, devices: int, rows: int, fitted: tl.Tiling) -> bool:
+    """Whether a structured call at ``rows`` a device takes ``lever``;
+    ``fitted``: the call's tiling, fitted to the rows."""
+    if lever in KV_GROUP_SHAPES:
+        return (devices, rows) in KV_GROUP_SHAPES[lever]
+    if lever == "epilogue_chunks":
+        # A row tile of whole chunks already runs its epilogue in them.
+        return fitted.qkv_rows % EPILOGUE_CHUNK != 0
+    if lever == "prefetch_down":
+        # stack_kwargs turns the prefetch off at 4 devices only.
+        return devices == 4
+    return True
 
 
 def modulate_pieces(
@@ -183,9 +338,10 @@ def modulate_pieces(
 ) -> int:
     """kernel.stack's modulate_pieces for a structured call at ``rows`` a
     device: one piece a chunk of its phase A row tile (``tiling``: the call's,
-    default ``structured_tiling``'s), at most one a head group step."""
+    default the structured call's), at most one a head group step."""
     config = config or ref.Config()
-    tiling = (tiling or structured_tiling(devices, rows)).fit(config, rows, devices)
+    tiling = tiling or call_tiling(devices, rows, 1, config=config)
+    tiling = tiling.fit(config, rows, devices)
     chunks = tiling.qkv_rows // tiling.chunk_rows
     groups = config.heads // pack.tile_widths(config)["qkv_heads"]
     return max(p for p in range(1, min(chunks, groups) + 1) if chunks % p == 0)
@@ -194,16 +350,16 @@ def modulate_pieces(
 def check_levers(levers) -> None:
     """Refuses lever sets no call takes: wide_kv and wide_kv_online are
     exclusive (each sets the call's key groups), and every lever is one of
-    ``LEVER_SHAPES``.
+    ``LEVERS``.
 
     Raises:
       ValueError: If ``levers`` holds both, or an unknown lever.
     """
-    unknown = set(levers) - set(LEVER_SHAPES)
+    unknown = set(levers) - LEVERS
     if unknown:
         raise ValueError(
             f"MiniMax H3 megakernel levers {sorted(unknown)} are not among"
-            f" {sorted(LEVER_SHAPES)}"
+            f" {sorted(LEVERS)}"
         )
     if {"wide_kv", "wide_kv_online"} <= set(levers):
         raise ValueError(
@@ -238,23 +394,29 @@ def stack_kwargs(
     generic walk). A structured op also passes narrow_tail, which only a
     static structure shapes, and at 4 devices turns off the phase C
     down-weight prefetch (VMEM headroom at 9,600 rows a device; the same
-    bits). And each of ``levers`` (``LEVER_SHAPES``' names) that covers
-    ``rows`` a device; ``tiling`` and ``config``: the call's
-    (``modulate_pieces``)."""
+    bits). And each of ``levers`` that ``lever_applies`` to the call;
+    ``tiling`` and ``config``: the call's."""
     check_levers(levers)
     if structure is None:
-        return STACK_KWARGS
+        return types.MappingProxyType(dict(STACK_KWARGS, **GENERIC_KWARGS))
     kwargs = dict(STACK_KWARGS, narrow_tail=True, static_structure=structure or None)
+    if not structure:
+        kwargs.update(GENERIC_KWARGS)
     if devices == 4:
         kwargs["prefetch_down"] = False
     # Only a static structure's calls (the generic walk keeps its program).
-    on = {
-        lever
-        for lever in levers
-        if structure and (devices, rows) in LEVER_SHAPES[lever]
-    }
+    if not structure or rows is None:
+        return kwargs
+    config = config or ref.Config()
+    tiling = tiling or call_tiling(devices, rows, structure, config=config)
+    fitted = tiling.fit(config, rows, devices)
+    step = structure_step(devices, rows)
+    if step > STRUCTURE_STEP:
+        first, last = structure_span(structure, step, fitted)
+        kwargs["structure_rows"] = last - first + 1
+    on = {lever for lever in levers if lever_applies(lever, devices, rows, fitted)}
     if "lean_cut" in on:
-        kwargs["cut_kv_compute"] = cut_kv_compute(devices, rows, levers)
+        kwargs["cut_kv_compute"] = CUT_KV_COMPUTE
     if "split_items" in on:
         kwargs["split_items"] = True
     if "epilogue_chunks" in on:
@@ -285,15 +447,35 @@ def stack_kwargs(
 
 
 def call_tiling(
-    devices: int, rows: int, structure: int | None, tiling=STACK_TILING, overrides=()
-):
+    devices: int,
+    rows: int,
+    structure: int | None,
+    tiling: tl.Tiling = STACK_TILING,
+    overrides=(),
+    span_q_tiles: bool = False,
+    config: ref.Config | None = None,
+) -> tl.Tiling:
     """The tiling of one call at ``rows`` a device: a structured call's
     (``structured_tiling``, with the overrides), else ``tiling``. The
     overrides tune the structured shapes they were measured at; the generic
-    walk (structure 0 or None) keeps the default tiling."""
-    if structure:
-        return structured_tiling(devices, rows, tiling, overrides)
-    return tiling
+    walk (structure 0 or None) keeps the default tiling, with query tiles of
+    several devices' rows only under ``span_q_tiles``, which changes
+    rounding.
+
+    Raises:
+      ValueError: On a structure at rows no structured call takes.
+    """
+    if not structure:
+        if span_q_tiles:
+            return dataclasses.replace(tiling, span_q_tiles=True)
+        return tiling
+    own = structured_tiling(devices, rows, tiling, overrides, config)
+    if own is None:
+        raise ValueError(
+            f"MiniMax H3 megakernel has no structured tiling for {rows} rows a"
+            f" device on {devices} devices"
+        )
+    return own
 
 
 @dataclasses.dataclass(frozen=True)
@@ -313,12 +495,15 @@ def call_plan(
     overrides=(),
     config=None,
     tiling: tl.Tiling = STACK_TILING,
+    span_q_tiles: bool = False,
 ) -> CallPlan:
     """The call at ``rows`` a device with static structure ``structure``
     (``stack_kwargs``): its tiling from ``call_tiling`` and its options from
     ``stack_kwargs``, the plan of the op's programs and of
     :func:`static_structure`."""
-    tiling_ = call_tiling(devices, rows, structure, tiling, overrides)
+    tiling_ = call_tiling(
+        devices, rows, structure, tiling, overrides, span_q_tiles, config
+    )
     options = stack_kwargs(
         devices, structure, rows=rows, levers=levers, tiling=tiling_, config=config
     )
@@ -341,17 +526,25 @@ def static_structure(
     serves every live length of the structure (the live length itself stays
     a traced operand, the masks).
 
-    0, the generic walk, where the kernel takes no static structure: a shape
-    outside ``STRUCTURED_SHAPES``, or a key tile that does not divide the rows
-    (``kernel.stack`` runs one only in the dense walk) with a structure that
-    leaves a query tile of padding.
+    0, the generic walk, where the kernel takes no static structure: rows
+    ``structured_tiling`` has no tiling for, padding :func:`leaves_query_tile`
+    refuses, or a key tile that does not divide the rows (``kernel.stack``
+    runs one only in the dense walk) with a structure that leaves a query tile
+    of padding.
     """
-    if (devices, rows) not in STRUCTURED_SHAPES:
+    if structured_tiling(devices, rows, tiling, overrides, config) is None:
         return 0
     total = rows * devices
     if not 0 < used <= total:
         raise ValueError(f"static_structure takes 0 < used <= {total}; got {used}")
+    if leaves_query_tile(used, devices, rows, config, overrides, tiling):
+        return 0
     plan = call_plan(devices, rows, total, levers, overrides, config, tiling)
+    fitted = plan.tiling.fit(config, rows, devices)
+    step = structure_step(devices, rows)
+    if step > STRUCTURE_STEP:
+        # The rule's rows: the dense walk only (leaves_query_tile).
+        return structure_span(used, step, fitted)[0]
     cut = plan.options.get("cut_kv_compute", 0)
 
     def structure(value: int) -> tuple[int, ...]:
@@ -369,7 +562,6 @@ def static_structure(
             last = middle
         else:
             first = middle + 1
-    fitted = plan.tiling.fit(config, rows, devices)
     if total % fitted.block_kv and total - first >= fitted.block_q:
         return 0
     return first
@@ -383,8 +575,8 @@ def check_structured(
     overrides=(),
 ) -> None:
     """Runs ``kernel.check_options`` on the structured call at each of
-    ``devices``' ``STRUCTURED_SHAPES`` (:func:`call_plan` with the
-    ``overrides`` and ``levers``): a bound that does not fit fails here, at
+    ``structured_rows`` (:func:`call_plan` with the ``overrides`` and
+    ``levers``): a bound the kernel refuses fails here, at
     registration, rather than at a request's first call after the blocks
     were packed.
 
@@ -399,10 +591,10 @@ def check_structured(
         "kv_group",
         "step_tables",
     )
-    for count, rows in sorted(STRUCTURED_SHAPES):
-        if count != devices:
-            continue
+    for rows in structured_rows(devices):
         try:
+            if structured_tiling(devices, rows, tiling, overrides, config) is None:
+                continue
             # Any nonzero structure: the structured tiling and levers.
             plan = call_plan(
                 devices, rows, rows * devices, levers, overrides, config, tiling
@@ -645,12 +837,14 @@ def op_name(
     vouched: bool = False,
     levers=frozenset(),
     tiled: bool = False,
+    span_q_tiles: bool = False,
     trace: int = 0,
 ) -> str:
     name = f"sglang_tpu_pallas::minimax_h3_stack_sp{devices}_L{config.layers}"
     name += ("_vouch" if vouched else "") + ("_structured" if structured else "")
     name += "".join(f"_{lever}" for lever in sorted(levers))
-    return name + ("_tiled" if tiled else "") + (f"_trace{trace}" if trace else "")
+    name += ("_tiled" if tiled else "") + ("_span_q" if span_q_tiles else "")
+    return name + (f"_trace{trace}" if trace else "")
 
 
 def traced(options: Mapping, trace: int = 0) -> Mapping:
@@ -695,6 +889,7 @@ def stack_function(
     structured: bool = False,
     levers=frozenset(),
     overrides=(),
+    span_q_tiles: bool = False,
     trace: int = 0,
 ):
     """The op's JAX function over ``mesh``: one ``sharded_stack`` program (or
@@ -704,7 +899,9 @@ def stack_function(
 
     @functools.lru_cache(maxsize=None)
     def program(structure, rows):
-        plan = call_plan(devices, rows, structure, levers, overrides, config, tiling)
+        plan = call_plan(
+            devices, rows, structure, levers, overrides, config, tiling, span_q_tiles
+        )
         options = traced(plan.options, trace)
         if margin is None:
             return sharded_stack(mesh, config, plan.tiling, options=options)
@@ -728,6 +925,7 @@ def build_stack_op(
     vouch_margin: float | None = None,
     levers=frozenset(),
     tiling_overrides=(),
+    span_q_tiles: bool = False,
     trace: int = 0,
 ):
     """Register the torch op; call on every rank, after distributed init.
@@ -738,10 +936,12 @@ def build_stack_op(
     program per value. With ``vouch_margin`` the op is the vouched variant
     (``local_vouched_stack``): it takes the heads to try and the tally after
     the live length and returns the rows, the vouched heads and the tally.
-    ``levers``: the kernel levers of the structured calls (``LEVER_SHAPES``'
-    names, ``effective_levers``); ``tiling_overrides``: their tiling bounds
-    (``parse_tiling``). ``trace``: the kernel's xprof trace regions
-    (``kernel.stack``'s ``trace``; profiling only).
+    ``levers``: the kernel levers of the structured calls (of ``LEVERS``,
+    ``effective_levers``); ``tiling_overrides``: their tiling bounds
+    (``parse_tiling``). ``span_q_tiles``: the generic walk's calls may take
+    query tiles of several devices' rows (``call_tiling``). ``trace``: the
+    kernel's xprof trace regions (``kernel.stack``'s ``trace``; profiling
+    only).
     """
     # At registration (server start), before any call is traced.
     check_levers(levers)
@@ -765,6 +965,7 @@ def build_stack_op(
             vouched=vouched,
             levers=levers,
             tiled=bool(overrides),
+            span_q_tiles=span_q_tiles,
             trace=trace,
         ),
         stack_function(
@@ -776,6 +977,7 @@ def build_stack_op(
             structured=structured,
             levers=levers,
             overrides=overrides,
+            span_q_tiles=span_q_tiles,
             trace=trace,
         ),
         mesh=mesh,

@@ -64,9 +64,11 @@ from sglang_tpu.disaggregation.decode_dram_offload.host_page_metadata import (
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.tpu_dma_hicache import (
     NOOP_EVENT,
+    TPU_HICACHE_IO_BACKEND,
     CombinedFutureEvent,
     TpuDMAKVTransfer,
     TransferEvent,
+    canonical_tpu_dma_hicache_backend,
     create_tpu_dma_kv_transfer,
     is_tpu_dma_hicache_backend,
     page_major_tensors,
@@ -393,7 +395,7 @@ class TpuDMAHostKVPool(HostKVCache):
     """
 
     # The --hicache-io-backend engine; tpu_dma_host_kv_pool_cls binds another.
-    io_backend = "raiden"
+    io_backend = TPU_HICACHE_IO_BACKEND
 
     device_pool: TpuFusedMHATokenToKVPool
     # The hybrid HostPoolGroup reads this directly off every entry; the JIT
@@ -462,6 +464,28 @@ class TpuDMAHostKVPool(HostKVCache):
             return 1
         assert page_size % device_page == 0, (page_size, device_page)
         return page_size // device_page
+
+    def _partition_draft_pools(self, device_pool) -> tuple[tuple, tuple]:
+        """Split draft pools into those sharing device_pool's widened page
+        indexing (same dim-0 page count, or non-DCP) vs unsharded DCP draft
+        pools that hold dcp_size token pages per widened page."""
+        if self._dcp_pages <= 1 or not self.draft_pools:
+            return self.draft_pools, ()
+        target_tensors = page_major_tensors(device_pool)
+        target_pages = target_tensors[0].shape[0] if target_tensors else None
+        sharded = []
+        unsharded = []
+        for pool in self.draft_pools:
+            tensors = page_major_tensors(pool)
+            if (
+                target_pages is not None
+                and tensors
+                and tensors[0].shape[0] == target_pages
+            ):
+                sharded.append(pool)
+            else:
+                unsharded.append(pool)
+        return tuple(sharded), tuple(unsharded)
 
     def _draft_pages(self, pages: List[int]) -> List[int]:
         """Widened page ids -> the draft's token page ids, in order."""
@@ -537,20 +561,22 @@ class TpuDMAHostKVPool(HostKVCache):
             requested_bytes / 1e9,
         )
 
-        draft_pools = self.draft_pools
+        sharded_drafts, unsharded_drafts = self._partition_draft_pools(device_pool)
         self.draft_transfer = None
-        if self._dcp_pages > 1 and draft_pools:
-            # A draft page is not the target's page: give the drafts an engine
-            # of their own over dcp_size host pages per target host page.
+        if unsharded_drafts:
+            # An unsharded draft page is not the target's widened page: give it
+            # an engine of its own over dcp_size host pages per target host page.
             self.draft_transfer = create_tpu_dma_kv_transfer(
                 self.io_backend,
-                draft_pools[0],
+                unsharded_drafts[0],
                 self.page_num * self._dcp_pages,
-                draft_pools=draft_pools[1:],
+                draft_pools=unsharded_drafts[1:],
             )
-            draft_pools = ()
         self.transfer = create_tpu_dma_kv_transfer(
-            self.io_backend, device_pool, self.page_num, draft_pools=draft_pools
+            self.io_backend,
+            device_pool,
+            self.page_num,
+            draft_pools=sharded_drafts,
         )
 
         self.lock = threading.RLock()
@@ -585,9 +611,12 @@ class TpuDMAHostKVPool(HostKVCache):
                 for t in page_major_tensors(pool)
             )
 
+        sharded_drafts, unsharded_drafts = self._partition_draft_pools(self.device_pool)
         f = self._dcp_pages
-        page_bytes = pool_page_bytes(self.device_pool) + f * sum(
-            pool_page_bytes(pool) for pool in self.draft_pools
+        page_bytes = (
+            pool_page_bytes(self.device_pool)
+            + sum(pool_page_bytes(pool) for pool in sharded_drafts)
+            + f * sum(pool_page_bytes(pool) for pool in unsharded_drafts)
         )
         return page_bytes // self.page_size
 
@@ -729,12 +758,13 @@ class TpuDMAHostKVPool(HostKVCache):
 @functools.cache
 def tpu_dma_host_kv_pool_cls(io_backend: str) -> type[TpuDMAHostKVPool]:
     """The ``TpuDMAHostKVPool`` class whose instances copy with ``io_backend``."""
-    if io_backend == TpuDMAHostKVPool.io_backend:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical == TpuDMAHostKVPool.io_backend:
         return TpuDMAHostKVPool
     return type(
-        f"TpuDMAHostKVPool[{io_backend}]",
+        f"TpuDMAHostKVPool[{canonical}]",
         (TpuDMAHostKVPool,),
-        {"io_backend": io_backend},
+        {"io_backend": canonical},
     )
 
 
@@ -772,12 +802,13 @@ class TpuDMAMambaPoolHost(TpuDMAHostKVPool):
 
 def tpu_dma_mamba_pool_host_cls(io_backend: str) -> type[TpuDMAMambaPoolHost]:
     """The ``TpuDMAMambaPoolHost`` class whose instances copy with ``io_backend``."""
-    if io_backend == TpuDMAMambaPoolHost.io_backend:
+    canonical = canonical_tpu_dma_hicache_backend(io_backend)
+    if canonical == TpuDMAMambaPoolHost.io_backend:
         return TpuDMAMambaPoolHost
     return type(
-        f"TpuDMAMambaPoolHost[{io_backend}]",
+        f"TpuDMAMambaPoolHost[{canonical}]",
         (TpuDMAMambaPoolHost,),
-        {"io_backend": io_backend},
+        {"io_backend": canonical},
     )
 
 
@@ -1260,7 +1291,7 @@ class _TpuUnifiedSwaStrategy(StackStrategy):
         if not is_tpu_dma_hicache_backend(memory.hicache_io_backend):
             raise ValueError(
                 "TpuUnifiedSWAKVPool with --enable-hierarchical-cache requires "
-                "a TPU DMA --hicache-io-backend (e.g. 'raiden'), got "
+                "a TPU DMA --hicache-io-backend (e.g. 'tpu-sync'), got "
                 f"{memory.hicache_io_backend!r}."
             )
         full_layer_mapping, swa_layer_mapping = _unified_swa_layer_mappings(kvcache)

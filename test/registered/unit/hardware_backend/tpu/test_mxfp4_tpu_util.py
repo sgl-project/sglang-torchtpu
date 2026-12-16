@@ -57,7 +57,9 @@ def _fake_layer(
         torch.randn(num_experts, hidden, generator=g, dtype=torch.bfloat16),
         requires_grad=False,
     )
-    layer.moe_runner_config = types.SimpleNamespace(activation=activation)
+    layer.moe_runner_config = types.SimpleNamespace(
+        activation=activation, is_gated=True
+    )
     return layer
 
 
