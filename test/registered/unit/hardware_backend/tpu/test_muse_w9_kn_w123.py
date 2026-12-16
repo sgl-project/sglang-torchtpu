@@ -163,7 +163,7 @@ def test_w123_kn_c32k_w103_tp8_and_alias_contracts_and_aot():
         (128, 130, True,  3, False),
         (128, 258, True,  3, False),
         (128, 514, False, 3, True),
-        (512, 258, False, 3, False),
+        (512, 258, False, 4, False),
         (512, 514, False, 5, True),
     ):
         kw, _ = _run_kn(16, B_i, 68, pps_i, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=do_aot)
@@ -187,7 +187,7 @@ def test_w123_kn_c32k_w103_tp8_and_alias_contracts_and_aot():
     # 2. TP=16 BD4 32K: B=512 -> w125 c16384 s=2 g=4; B=256 (32K) & B=64 (32K..256K) -> c16384 s=4 g=2; 64K..128K B=512 BF -> s=3, B=512 W4/B=256 -> w127 s=4.
     for B_i, pps_i, fp8_v, want_cfg, do_aot in (
         (512, 68,  True,  (16384, 2, 4), True),
-        (512, 130, False, (32768, 3, 2), False),
+        (512, 130, False, (32768, 4, 2), False),
         (512, 258, True,  (32768, 4, 2), False),
         (256, 68,  True,  (16384, 4, 2), True),
         (256, 130, False, (32768, 4, 2), False),

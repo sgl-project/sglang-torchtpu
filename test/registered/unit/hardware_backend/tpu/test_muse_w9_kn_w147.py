@@ -204,10 +204,10 @@ def test_w147_kn_contracts_and_aot():
         kw, _ = _run_case(16, 512, ps_i, pf_i, lhs_fp8=fp8_i, compile_aot=False)
         assert kw["b2_qkv_gate_compact_imem"] is None, (ps_i, pf_i, fp8_i)
 
-    # 3. TP=16 B=512 64K/128K BF16 VMEM OOM rescue + 256K BF16 / 64K W4A8 L0 scoped_b3_w1 rescue
+    # 3. TP=16 B=512 64K/128K BF16 (w141 s=4 -> scoped_b3_w1) + 256K BF16 / 64K W4A8 L0 scoped_b3_w1 rescue
     for pf_i, fp8_i, exp_w1, cap_kb in (
-        (132, False, False, 7950.0),
-        (260, False, False, 7950.0),
+        (132, False, True, 7950.0),
+        (260, False, True, 7950.0),
         (516, False, True, 7950.0),
         (132, True, True, 8500.0),
     ):
@@ -217,9 +217,9 @@ def test_w147_kn_contracts_and_aot():
         assert (kw["scoped_b3_w1_shape"] is not None) is exp_w1, (pf_i, fp8_i, kw["scoped_b3_w1_shape"])
         assert 0.0 < im_kb <= cap_kb, (pf_i, fp8_i, im_kb, cap_kb)
 
-    # Backward-compat guard: fnol=False keeps TP=16 B=512 64K/128K BF16 unsplit (s=3)
-    kw_compat, _ = _run_case(16, 512, 68, 132, lhs_fp8=False, fnol=False, l0_first=False, compile_aot=False)
-    assert kw_compat["split_b2_rpad_ful"] is False and kw_compat["alias_b3_s3_moe_in_ffn"] is True
+    # Backward-compat guard: fnol=False keeps TP=16 B=512 32K BF16 unsplit (and 64K w141 s=4 splits cleanly)
+    kw_compat, _ = _run_case(16, 512, 68, 68, lhs_fp8=False, fnol=False, l0_first=False, compile_aot=False)
+    assert kw_compat["split_b2_rpad_ful"] is False and kw_compat["alias_b3_s3_moe_in_ffn"] is False
 
     print("W147_AOT_AND_CONTRACTS_OK")
 

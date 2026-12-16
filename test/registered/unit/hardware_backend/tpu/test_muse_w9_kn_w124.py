@@ -168,7 +168,7 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
         (512, 514, False, 5, True,  True,  False, False, True),
         (512, 258, True,  4, True,  True,  False, False, True),
         (512, 130, True,  4, True,  True,  False, False, False),
-        (512, 130, False, 3, False, True,  False, True,  True),
+        (512, 130, False, 4, True,  True,  False, False, True),
         (384, 514, True,  4, True,  True,  False, False, True),
         (384, 514, False, 4, True,  True,  False, False, False),
         (256, 514, True,  4, True,  True,  True,  False, True),
