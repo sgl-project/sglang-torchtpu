@@ -298,10 +298,18 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 dtype=torch.int32,
                 device="cpu",
             )
+        # A page-aligned prefix leaves no partial page to continue, so last_loc is
+        # never read; skip its D2H copy, which waits for the in-flight forward.
+        if last_loc.device.type != "cpu" and not bool(
+            (prefix_lens_cpu % self.page_size).any()
+        ):
+            last_loc_cpu = torch.zeros(prefix_lens_cpu.shape, dtype=torch.int64)
+        else:
+            last_loc_cpu = last_loc.cpu()
         alloc_extend_vectorized_cpu(
             prefix_lens_cpu,
             seq_lens_cpu,
-            last_loc.cpu(),
+            last_loc_cpu,
             free_pages_cpu,
             out_indices_cpu,
             self.page_size,
