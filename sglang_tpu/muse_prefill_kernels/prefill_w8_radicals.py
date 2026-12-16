@@ -702,6 +702,41 @@ def pallas_a3_wo_kdeep_ccs_last_a2a(
     """CCS Mode-2 K-Deep `Wo`: overlaps final chunk's `5.25 MiB` A2A under `j=0` prefix MXU dots."""
     tp_deg, prev_rows, k_local = q_prev_xor_3d.shape
     _, last_rows, _ = q_last_local_3d.shape
+    p_orig, l_orig = prev_rows, last_rows
+    p_pad = (
+        ((prev_rows + 127) // 128) * 128
+        if (
+            prev_rows % 8 == 0
+            and prev_rows % 128 != 0
+            and 352 <= prev_rows <= 2048
+            and (prev_rows % 64 != 0 or prev_rows >= 832)
+        )
+        else prev_rows
+    )
+    l_pad = (
+        ((last_rows + 127) // 128) * 128
+        if (
+            last_rows % 8 == 0
+            and last_rows % 128 != 0
+            and 160 <= last_rows <= 1600
+            and last_rows != 192
+            and (last_rows % 64 != 0 or last_rows >= 544)
+        )
+        else last_rows
+    )
+    if (p_pad != prev_rows or l_pad != last_rows) and (
+        p_orig + l_orig > 3584 or p_pad + l_pad <= 3584 or bn <= 512 or w4_qbs > 0
+    ):
+        if p_pad != prev_rows:
+            q_prev_xor_3d = jnp.pad(
+                q_prev_xor_3d, ((0, 0), (0, p_pad - prev_rows), (0, 0))
+            )
+            prev_rows = p_pad
+        if l_pad != last_rows:
+            q_last_local_3d = jnp.pad(
+                q_last_local_3d, ((0, 0), (0, l_pad - last_rows), (0, 0))
+            )
+            last_rows = l_pad
     t_shard = prev_rows + last_rows
     _, _, n_dim = wo_xor_3d.shape
     bn = 512 if (bn > 512 and t_shard > 3584 and w4_qbs == 0) else bn
@@ -838,7 +873,7 @@ def pallas_a3_wo_kdeep_ccs_last_a2a(
                     ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _ccs_kdeep_kernel,
         grid=(num_j,),
         in_specs=[
@@ -863,6 +898,11 @@ def pallas_a3_wo_kdeep_ccs_last_a2a(
         ),
         name=f"pallas_a3_wo_kdeep_ccs_p{prev_rows}_l{last_rows}_bn{bn}{w_tag}{'_ps' if use_ps else ''}",
     )(q_prev_xor_3d, q_last_local_3d, wo_xor_3d, wo_scale)
+    if prev_rows != p_orig:
+        return jnp.concatenate(
+            [out[:p_orig], out[prev_rows : prev_rows + l_orig]], axis=0
+        )
+    return out[: p_orig + l_orig] if last_rows != l_orig else out
 
 
 def a3_v16_kdeep_sp(
