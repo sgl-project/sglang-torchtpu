@@ -508,6 +508,12 @@ def pallas_a3_wo_kdeep_static_fp8(
     """
     tp_deg, t_shard, k_local = q_3d.shape
     _, _, n_dim = wo_xor_3d.shape
+    t_orig = t_shard
+    if t_shard % 8 == 0 and t_shard % 128 != 0 and (224 <= t_shard <= 2048 or t_shard == 160):
+        pad_len = (128 - (t_shard % 128)) % 128
+        if pad_len > 0:
+            q_3d = jnp.pad(q_3d, ((0, 0), (0, pad_len), (0, 0)))
+            t_shard = t_orig + pad_len
     if bn > 1024 and (t_shard > 1536 and not (w4_qbs > 0 and t_shard <= 2048)):
         bn = 1024
     if bn > 512 and t_shard > 3584 and w4_qbs == 0:
@@ -543,7 +549,7 @@ def pallas_a3_wo_kdeep_static_fp8(
                         k_local=k_local,
                     )
 
-        return pl.pallas_call(
+        out = pl.pallas_call(
             _pre_exchanged_kernel,
             grid=(num_j,),
             in_specs=[
@@ -559,6 +565,7 @@ def pallas_a3_wo_kdeep_static_fp8(
             ),
             name=f"pallas_a3_wo_kdeep_pre_bn{bn}{w_tag}",
         )(q_3d, wo_xor_3d, wo_scale)
+        return out[:t_orig] if t_shard != t_orig else out
 
     def _fused_a2a_kdeep_kernel(
         src_hbm_ref,
@@ -653,7 +660,7 @@ def pallas_a3_wo_kdeep_static_fp8(
                     ).wait()
 
     any_spec = pl.BlockSpec(memory_space=getattr(pltpu, "ANY", pltpu.HBM))
-    return pl.pallas_call(
+    out = pl.pallas_call(
         _fused_a2a_kdeep_kernel,
         grid=(num_j,),
         in_specs=[
@@ -677,6 +684,7 @@ def pallas_a3_wo_kdeep_static_fp8(
         ),
         name=f"pallas_a3_wo_kdeep_bn{bn}{w_tag}{'_ps' if use_ps else ''}",
     )(q_3d, wo_xor_3d, wo_scale)
+    return out[:t_orig] if t_shard != t_orig else out
 
 
 def pallas_a3_wo_kdeep_ccs_last_a2a(
