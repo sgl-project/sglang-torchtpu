@@ -2058,6 +2058,8 @@ def pallas_fused_b1_b2_wpool_quant(
             and he_dim % 512 == 0
         ):
             sub_n = 512
+        elif not use_in_kernel_ag and not use_nvfp4_e2m1 and use_b12_fast and he_dim % 1024 == 0:
+            sub_n = 1024
         elif use_in_kernel_ag and use_b12_fast and he_dim % 1024 == 0:
             sub_n = 1024
         else:
@@ -2093,8 +2095,24 @@ def pallas_fused_b1_b2_wpool_quant(
         and bm % 32 == 0
         and h_dim % 1024 == 0
     )
-    p12_rb = 32 if use_ep8_p12_32_1k else (64 if use_ep8_ag_p12 else row_blk)
-    p12_sw = 1024 if use_ep8_p12_32_1k else (512 if use_ep8_ag_p12 else strip_w)
+    use_chunked_p12_1k = bool(
+        not use_in_kernel_ag
+        and not use_bm256
+        and not use_2d_out
+        and use_b12_fast
+        and bm >= 128
+        and h_dim % 1024 == 0
+    )
+    p12_rb = (
+        32
+        if use_ep8_p12_32_1k
+        else (64 if (use_ep8_ag_p12 or use_chunked_p12_1k) else row_blk)
+    )
+    p12_sw = (
+        1024
+        if (use_ep8_p12_32_1k or use_chunked_p12_1k)
+        else (512 if use_ep8_ag_p12 else strip_w)
+    )
     p12_ns = h_dim // p12_sw
     use_ag_drain_last = bool(
         use_in_kernel_ag
@@ -2127,7 +2145,11 @@ def pallas_fused_b1_b2_wpool_quant(
         if use_in_kernel_ag
         else 0
     )
-    ep_sub_n = 256 if use_b12_fast else 1024
+    ep_sub_n = (
+        512
+        if (not use_in_kernel_ag and use_b12_fast and he_dim % 512 == 0)
+        else (256 if use_b12_fast else 1024)
+    )
     f256_sfx = "_f256" if use_b12_fast else ""
     dbl_sfx = "_dbl" if use_dbl_stream else ""
     inv_h = 1.0 / float(h_dim)
@@ -3012,34 +3034,41 @@ def pallas_fused_b1_b2_wpool_quant(
                     )
         else:
             if emit_fp8_gmm:
-                if use_dbl_stream:
-                    for k_c in range(he_dim // LANE):
-                        x_moe_fp8_out_ref[:, k_c, :] = jnp.clip(
-                            u_scratch_ref[:, k_c * LANE : (k_c + 1) * LANE] * inv_fp8,
-                            -448.0,
-                            448.0,
-                        ).astype(jnp.float8_e4m3fn)
+                if use_b12_fast and bm % 64 == 0 and he_dim % 4096 == 0:
+                    _dqm, _dqw = 64, 4096
+                elif bm % 32 == 0 and he_dim % 2048 == 0:
+                    _dqm, _dqw = 32, 2048
                 else:
-                    for m0 in range(0, bm, 32):
-                        inv_m = inv_fp8[m0 : m0 + 32, :]
+                    _dqm, _dqw = 0, 0
+                if _dqm > 0:
+                    _dqg = _dqw // LANE
+                    for m0 in range(0, bm, _dqm):
+                        inv_m = inv_fp8[m0 : m0 + _dqm, :]
                         q_parts = [
                             jnp.clip(
                                 u_scratch_ref[
-                                    m0 : m0 + 32, kh * 2048 : (kh + 1) * 2048
+                                    m0 : m0 + _dqm, kh * _dqw : (kh + 1) * _dqw
                                 ]
                                 * inv_m,
                                 -448.0,
                                 448.0,
                             )
                             .astype(jnp.float8_e4m3fn)
-                            .reshape(32, 16, LANE)
-                            for kh in range(he_dim // 2048)
+                            .reshape(_dqm, _dqg, LANE)
+                            for kh in range(he_dim // _dqw)
                         ]
-                        x_moe_fp8_out_ref[pl.ds(m0, 32), :, :] = (
+                        x_moe_fp8_out_ref[pl.ds(m0, _dqm), :, :] = (
                             q_parts[0]
                             if len(q_parts) == 1
                             else jnp.concatenate(q_parts, axis=1)
                         )
+                else:
+                    for k_c in range(he_dim // LANE):
+                        x_moe_fp8_out_ref[:, k_c, :] = jnp.clip(
+                            u_scratch_ref[:, k_c * LANE : (k_c + 1) * LANE] * inv_fp8,
+                            -448.0,
+                            448.0,
+                        ).astype(jnp.float8_e4m3fn)
             else:
                 row_sc = (row_amax * jnp.float32(1.0 / 127.0)).astype(jnp.bfloat16)
                 row_sc = jnp.where(row_amax == 0, jnp.zeros_like(row_sc), row_sc)
