@@ -828,7 +828,7 @@ def bridge_all_reduce_jax(
     *,
     world_size: int,
     rs_wire_dtype: str = "bfloat16",
-    pipe2: bool = False,
+    pipe2: bool | None = None,
     chipmate_xor: int = TPU7X_CHIPMATE_XOR,
     collective_id: int = _DEFAULT_COLLECTIVE_ID,
 ):
@@ -845,7 +845,11 @@ def bridge_all_reduce_jax(
         raise ValueError(
             f"bridge_all_reduce requires B % 16 == 0 and H % (128*P) == 0, got {(tokens, hidden)}"
         )
-    use_pipe2 = pipe2 and tokens >= 32 and (tokens % 32 == 0)
+    use_pipe2 = (
+        (64 <= tokens <= 128 and tokens % 32 == 0)
+        if pipe2 is None
+        else (bool(pipe2) and tokens >= 32 and tokens % 32 == 0)
+    )
     num_chips = world_size // 2
     half_h = hidden // 2
     chunk = hidden // world_size
