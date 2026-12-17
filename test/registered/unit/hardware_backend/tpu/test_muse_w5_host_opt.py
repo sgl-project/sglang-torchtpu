@@ -673,14 +673,23 @@ def test_nonspec_d1_host_padding_future_map_direct_handoff():
         assert len(index_copy_calls) == 0
         assert torch.equal(out, vals)
 
-        # Step 2 -> Step 3 composition change (filtered row 5 dropped): flushes cleanly!
+        # Step 2 -> Step 3 shrink turnover (filtered row 5 dropped): stays 1-op overlay!
         vals2 = torch.tensor([404, 505, 606, 0], dtype=torch.int64)
         fm.stash_bonus_tokens(idx, vals2)
         assert len(index_copy_calls) == 0
         idx_filtered = torch.tensor([2, 7], dtype=torch.int64)
         out_filtered = fm.gather(idx_filtered)
-        assert len(index_copy_calls) == 1
+        assert len(index_copy_calls) == 0
         assert torch.equal(out_filtered[:2], torch.tensor([404, 606], dtype=torch.int64))
+
+        # Step 3 -> Step 4 unseen request not in prev_indices/_cpu_pending: flushes cleanly!
+        vals3 = torch.tensor([707, 808, 909, 0], dtype=torch.int64)
+        fm.stash_bonus_tokens(idx, vals3)
+        assert len(index_copy_calls) == 0
+        idx_unseen = torch.tensor([2, 9], dtype=torch.int64)
+        out_unseen = fm.gather(idx_unseen)
+        assert len(index_copy_calls) == 1
+        assert torch.equal(out_unseen[:2], torch.tensor([707, 0], dtype=torch.int64))
 
 
 def test_nonspec_d1_distributed_greedy_topk1_routing():

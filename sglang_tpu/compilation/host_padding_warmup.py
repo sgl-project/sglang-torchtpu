@@ -28,13 +28,18 @@ def warmup_host_relay(runner, bucketer, max_live, *, extend_cap):
     # Prefill sampling can return any live count, without decode bucket padding.
     widths = set(bucketer.buckets) | {extend_cap}
     widths.update(range(1, min(extend_cap, max_live) + 1))
-    for rows in sorted(widths):
-        live = min(rows, max_live)
-        indices = torch.arange(1, live + 1, dtype=torch.int64)
-        for dtype in (torch.int64, torch.int32):
-            values = torch.arange(rows, dtype=dtype).to(runner.device)
-            relay.stash(indices, RelayPayload(bonus_tokens=values))
-            relay.gather(indices).cpu()
+    orig_direct_handoff = relay._direct_handoff_enabled
+    relay._direct_handoff_enabled = False
+    try:
+        for rows in sorted(widths):
+            live = min(rows, max_live)
+            indices = torch.arange(1, live + 1, dtype=torch.int64)
+            for dtype in (torch.int64, torch.int32):
+                values = torch.arange(rows, dtype=dtype).to(runner.device)
+                relay.stash(indices, RelayPayload(bonus_tokens=values))
+                relay.gather(indices).cpu()
+    finally:
+        relay._direct_handoff_enabled = orig_direct_handoff
     for rows in sorted(bucketer.buckets):
         pos = torch.zeros(rows, dtype=torch.int64).to(runner.device)
         overlay = torch.full((rows,), -1, dtype=torch.int64).to(runner.device)

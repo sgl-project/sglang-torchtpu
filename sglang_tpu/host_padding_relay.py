@@ -146,8 +146,7 @@ class HostPaddingFutureMap(FutureMap):
                 self._direct_handoff = None
                 return prev_values.to(self.output_tokens_buf.dtype)
             if (
-                self._cpu_pending
-                and self._direct_handoff_enabled
+                self._direct_handoff_enabled
                 and not overlap_utils._DEBUG_ASSERT
                 and len(prev_values) == width
                 and len(indices) > 0
