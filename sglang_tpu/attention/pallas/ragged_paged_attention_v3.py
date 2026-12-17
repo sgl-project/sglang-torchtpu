@@ -3587,6 +3587,294 @@ def _stationary_q_v2_process(
                             col_ok, acc_ref[g_sl, :, t_sl] + a_sum, acc_ref[g_sl, :, t_sl]
                         )
 
+        def _run_nomk_full_tp16_4p(
+            s_unm_hi, s_hi, q_first, max_valid_kv, valid_rows, unm_blk=16
+        ):
+            """Fuse Q-unpack, mask-free below-diagonal loop, and A3 epilogue for TP=16 full-causal."""
+            q_u32_ref = _get_bq_u32_ref()
+            t_sl = pl.ds(0, tq_sz)
+            q_row_ok = lax.broadcasted_iota(jnp.int32, (tq_sz, 128), 0) < valid_rows
+            z_bf = jnp.bfloat16(0.0)
+            ni_bf = jnp.bfloat16(-jnp.inf)
+            is_aligned_lt = jnp.logical_and(
+                valid_rows == tq_sz,
+                jnp.logical_and(
+                    (q_first & 255) == 0,
+                    q_first + tq_sz <= max_valid_kv,
+                ),
+            )
+            qts8 = []
+            for s_p in range(4):
+                u_s = jnp.where(
+                    q_row_ok,
+                    _bq_pair_u32(q_u32_ref, bq_sem_idx, 0, s_p),
+                    q_zero_val,
+                )
+                p_s = _decode_q_pair(u_s, 0, is_lo_ep)
+                qts8.append(p_s[:64, :][None, :, :])
+                qts8.append(p_s[64:, :][None, :, :])
+            qts8 = tuple(qts8)
+
+            def _run_unm_chunk4(s_start_c, n_c, first_c):
+                mrb_d = []
+                rdy_d = None
+
+                def _adv_u():
+                    nonlocal rdy_d
+                    qk0, qk1, s_pair, loc_s, vt_s = mrb_d.pop(0)
+                    g0 = 2 * s_pair
+                    g1 = g0 + 1
+                    p0, ps0, psc0 = _sm_eval(qk0, "none", None)
+                    p1, ps1, psc1 = _sm_eval(qk1, "none", None)
+                    if loc_s == 0:
+                        l_ref[pl.ds(g0, 1), :, t_sl] = jnp.where(
+                            first_c, ps0, l_ref[pl.ds(g0, 1), :, t_sl] + ps0
+                        )
+                        l_ref[pl.ds(g1, 1), :, t_sl] = jnp.where(
+                            first_c, ps1, l_ref[pl.ds(g1, 1), :, t_sl] + ps1
+                        )
+                    else:
+                        l_ref[pl.ds(g0, 1), :, t_sl] = (
+                            l_ref[pl.ds(g0, 1), :, t_sl] + ps0
+                        )
+                        l_ref[pl.ds(g1, 1), :, t_sl] = (
+                            l_ref[pl.ds(g1, 1), :, t_sl] + ps1
+                        )
+                    rdy_d = (p0, p1, s_pair, loc_s, vt_s, psc0, psc1)
+
+                def _fl_u():
+                    nonlocal rdy_d
+                    p0, p1, s_pair, loc_s, vt_s, psc0, psc1 = rdy_d
+                    g0 = 2 * s_pair
+                    g1 = g0 + 1
+                    vp0 = _vp_scaled(vt_s, p0, psc0)
+                    vp1 = _vp_scaled(vt_s, p1, psc1)
+                    if loc_s == 0:
+                        acc_ref[pl.ds(g0, 1), :, t_sl] = jnp.where(
+                            first_c, vp0, acc_ref[pl.ds(g0, 1), :, t_sl] + vp0
+                        )
+                        acc_ref[pl.ds(g1, 1), :, t_sl] = jnp.where(
+                            first_c, vp1, acc_ref[pl.ds(g1, 1), :, t_sl] + vp1
+                        )
+                    else:
+                        acc_ref[pl.ds(g0, 1), :, t_sl] = (
+                            acc_ref[pl.ds(g0, 1), :, t_sl] + vp0
+                        )
+                        acc_ref[pl.ds(g1, 1), :, t_sl] = (
+                            acc_ref[pl.ds(g1, 1), :, t_sl] + vp1
+                        )
+                    rdy_d = None
+
+                for loc_s in range(n_c):
+                    s_ring = (s_start_c + loc_s) & ring_s_mask
+                    ks = k_sub_ref[0, s_ring][:, :64][None, :, :]
+                    vts = vt_sub_ref[pl.ds(0, 1), s_ring]
+                    for s_pair in range(4):
+                        qk0 = _kq_dot(ks, qts8[2 * s_pair])
+                        qk1 = _kq_dot(ks, qts8[2 * s_pair + 1])
+                        if rdy_d is not None:
+                            _fl_u()
+                        mrb_d.append((qk0, qk1, s_pair, loc_s, vts))
+                        if len(mrb_d) >= mrb_depth:
+                            _adv_u()
+                while mrb_d:
+                    if rdy_d is not None:
+                        _fl_u()
+                    _adv_u()
+                if rdy_d is not None:
+                    _fl_u()
+
+            @pl.when(s_hi == 0)
+            def _empty_4p():
+                for s_pair in range(4):
+                    _write_sw9_pair_out(
+                        jnp.zeros((64, tq_sz), jnp.float32),
+                        jnp.zeros((64, tq_sz), jnp.float32),
+                        jnp.zeros((8, tq_sz), jnp.float32),
+                        jnp.zeros((8, tq_sz), jnp.float32),
+                        s_pair,
+                        0,
+                    )
+
+            @pl.when(s_hi > 0)
+            def _nonempty_4p():
+                n_u = s_unm_hi // unm_blk
+                s_cur = n_u * unm_blk
+                rem_u = s_unm_hi - s_cur
+
+                @pl.loop(0, n_u, unroll=False)
+                def _unm_loop(i_blk):
+                    _run_unm_chunk4(i_blk * unm_blk, unm_blk, i_blk == 0)
+
+                if unm_blk >= 24:
+                    has16 = rem_u >= 16
+
+                    @pl.when(has16)
+                    def _unm_rem16():
+                        _run_unm_chunk4(s_cur, 16, s_cur == 0)
+
+                    s_cur = s_cur + jnp.where(has16, jnp.int32(16), jnp.int32(0))
+                    rem_u = rem_u - jnp.where(has16, jnp.int32(16), jnp.int32(0))
+                if unm_blk >= 16:
+                    has8 = rem_u >= 8
+
+                    @pl.when(has8)
+                    def _unm_rem8():
+                        _run_unm_chunk4(s_cur, 8, s_cur == 0)
+
+                    s_cur = s_cur + jnp.where(has8, jnp.int32(8), jnp.int32(0))
+                    rem_u = rem_u - jnp.where(has8, jnp.int32(8), jnp.int32(0))
+                has4 = (rem_u & 4) != 0
+
+                @pl.when(has4)
+                def _unm_rem4():
+                    _run_unm_chunk4(s_cur, 4, s_cur == 0)
+
+                s_cur = s_cur + jnp.where(has4, jnp.int32(4), jnp.int32(0))
+                has2 = (rem_u & 2) != 0
+
+                @pl.when(has2)
+                def _unm_rem2():
+                    _run_unm_chunk4(s_cur, 2, s_cur == 0)
+
+                s_cur2 = s_cur + jnp.where(has2, jnp.int32(2), jnp.int32(0))
+                has1 = (rem_u & 1) != 0
+
+                @pl.when(has1)
+                def _unm_rem1():
+                    _run_unm_chunk4(s_cur2, 1, s_cur2 == 0)
+
+                @pl.when(is_aligned_lt)
+                def _diag_lt_ep():
+                    s_ring = s_unm_hi & ring_s_mask
+                    ks = k_sub_ref[0, s_ring][:, :64][None, :, :]
+                    vts = vt_sub_ref[pl.ds(0, 1), s_ring]
+                    mrb_l = []
+                    rdy_l = None
+                    first_lt = s_unm_hi == 0
+
+                    def _adv_l():
+                        nonlocal rdy_l
+                        qk0, qk1, s_pair = mrb_l.pop(0)
+                        g0 = 2 * s_pair
+                        g1 = g0 + 1
+                        p0, ps0, psc0 = _sm_eval(qk0, "lt", None)
+                        p1, ps1, psc1 = _sm_eval(qk1, "lt", None)
+                        l0 = jnp.where(
+                            first_lt, ps0, l_ref[pl.ds(g0, 1), :, t_sl] + ps0
+                        )
+                        l1 = jnp.where(
+                            first_lt, ps1, l_ref[pl.ds(g1, 1), :, t_sl] + ps1
+                        )
+                        rdy_l = (p0, p1, s_pair, l0, l1, psc0, psc1)
+
+                    def _fl_l():
+                        nonlocal rdy_l
+                        p0, p1, s_pair, l0, l1, psc0, psc1 = rdy_l
+                        g0 = 2 * s_pair
+                        g1 = g0 + 1
+                        vp0 = _vp_scaled(vts, p0, psc0)
+                        vp1 = _vp_scaled(vts, p1, psc1)
+                        a0 = jnp.where(
+                            first_lt,
+                            vp0[0],
+                            acc_ref[pl.ds(g0, 1), :, t_sl][0] + vp0[0],
+                        )
+                        a1 = jnp.where(
+                            first_lt,
+                            vp1[0],
+                            acc_ref[pl.ds(g1, 1), :, t_sl][0] + vp1[0],
+                        )
+                        _write_sw9_pair_out(a0, a1, l0[0], l1[0], s_pair, 0)
+                        rdy_l = None
+
+                    for s_pair in range(4):
+                        qk0 = _kq_dot(ks, qts8[2 * s_pair])
+                        qk1 = _kq_dot(ks, qts8[2 * s_pair + 1])
+                        if rdy_l is not None:
+                            _fl_l()
+                        mrb_l.append((qk0, qk1, s_pair))
+                        if len(mrb_l) >= mrb_depth:
+                            _adv_l()
+                    while mrb_l:
+                        if rdy_l is not None:
+                            _fl_l()
+                        _adv_l()
+                    if rdy_l is not None:
+                        _fl_l()
+
+                @pl.when(jnp.logical_not(is_aligned_lt))
+                def _diag_dyn_ep():
+                    @pl.loop(s_unm_hi, s_hi, unroll=False)
+                    def _dyn_diag_lp(s_d):
+                        bs_d = jnp.where(
+                            _make_dyn_mask(q_first, s_d * 256, max_valid_kv),
+                            z_bf,
+                            ni_bf,
+                        )
+                        s_ring = s_d & ring_s_mask
+                        ks = k_sub_ref[0, s_ring][:, :64][None, :, :]
+                        vts = vt_sub_ref[pl.ds(0, 1), s_ring]
+                        mrb_t = []
+                        rdy_t = None
+
+                        def _adv_t():
+                            nonlocal rdy_t
+                            qk0, qk1, s_pair = mrb_t.pop(0)
+                            g0 = 2 * s_pair
+                            g1 = g0 + 1
+                            p0, ps0, psc0 = _sm_eval(qk0, bs_d, None)
+                            p1, ps1, psc1 = _sm_eval(qk1, bs_d, None)
+                            l_ref[pl.ds(g0, 1), :, t_sl] = jnp.where(
+                                s_d == 0, ps0, l_ref[pl.ds(g0, 1), :, t_sl] + ps0
+                            )
+                            l_ref[pl.ds(g1, 1), :, t_sl] = jnp.where(
+                                s_d == 0, ps1, l_ref[pl.ds(g1, 1), :, t_sl] + ps1
+                            )
+                            rdy_t = (p0, p1, s_pair, psc0, psc1)
+
+                        def _fl_t():
+                            nonlocal rdy_t
+                            p0, p1, s_pair, psc0, psc1 = rdy_t
+                            g0 = 2 * s_pair
+                            g1 = g0 + 1
+                            vp0 = _vp_scaled(vts, p0, psc0)
+                            vp1 = _vp_scaled(vts, p1, psc1)
+                            acc_ref[pl.ds(g0, 1), :, t_sl] = jnp.where(
+                                s_d == 0, vp0, acc_ref[pl.ds(g0, 1), :, t_sl] + vp0
+                            )
+                            acc_ref[pl.ds(g1, 1), :, t_sl] = jnp.where(
+                                s_d == 0, vp1, acc_ref[pl.ds(g1, 1), :, t_sl] + vp1
+                            )
+                            rdy_t = None
+
+                        for s_pair in range(4):
+                            qk0 = _kq_dot(ks, qts8[2 * s_pair])
+                            qk1 = _kq_dot(ks, qts8[2 * s_pair + 1])
+                            if rdy_t is not None:
+                                _fl_t()
+                            mrb_t.append((qk0, qk1, s_pair))
+                            if len(mrb_t) >= mrb_depth:
+                                _adv_t()
+                        while mrb_t:
+                            if rdy_t is not None:
+                                _fl_t()
+                            _adv_t()
+                        if rdy_t is not None:
+                            _fl_t()
+
+                    for s_pair in range(4):
+                        g0 = 2 * s_pair
+                        g1 = g0 + 1
+                        _write_sw9_pair_out(
+                            acc_ref[pl.ds(g0, 1), :, t_sl][0],
+                            acc_ref[pl.ds(g1, 1), :, t_sl][0],
+                            l_ref[pl.ds(g0, 1), :, t_sl][0],
+                            l_ref[pl.ds(g1, 1), :, t_sl][0],
+                            s_pair,
+                            0,
+                        )
+
         def _run_slice_range(
             q_first,
             s_lo,
@@ -6889,6 +7177,51 @@ def _stationary_q_v2_process(
                         pl.ds(0, tq_sz),
                     )
                     _emit_unfused_epilogue_and_send()
+
+                return
+
+            can_fuse_nomk_tp16_4p = (
+                ("nomk_full_4p16" in prefill_opts or "nomk_full_4p24" in prefill_opts)
+                and use_fuse_qe
+                and sq_kv_heads == 1
+                and sliding_window is None
+                and ring_covers_all
+                and (not can_shared_prefix_batch_ring)
+                and (not use_mk128)
+                and (not use_fp8_qk)
+                and (not use_fp8_qk_dyn)
+                and use_a3_out
+                and bq_sz == 256
+                and tq_sz == 256
+                and use_causal_mask
+                and (not use_staged_qo)
+                and (mask_lt_ref is not None)
+                and probe != "nocompute"
+            )
+            if can_fuse_nomk_tp16_4p:
+                wait_fetch_bq(seq_idx, bq_idx, bq_sem_idx)
+                wait_send_bo(bo_sem_idx)
+                q_first_nf = processed_q_len
+                s_hi_nf = cdiv(jnp.minimum(kv_len, q_first_nf + valid_bq_rows), 256)
+                s_unm_hi_nf = jnp.clip(
+                    jnp.minimum(kv_len, q_first_nf + 1) // 256, 0, s_hi_nf
+                )
+                _run_nomk_full_tp16_4p(
+                    s_unm_hi_nf,
+                    s_hi_nf,
+                    q_first_nf,
+                    kv_len,
+                    valid_bq_rows,
+                    unm_blk=24 if "nomk_full_4p24" in prefill_opts else 16,
+                )
+
+                @pl.when(valid_bq_rows == tq_sz)
+                def _send_nf_full():
+                    _send_fused_bo()
+
+                @pl.when(valid_bq_rows < tq_sz)
+                def _send_nf_tail():
+                    _send_fused_bo(valid_bq_rows)
 
                 return
 
@@ -18369,6 +18702,8 @@ def ragged_paged_attention(
                 "staged_qo",
                 "sw_unalign_fuse",
                 "sw_tail_clamp",
+                "nomk_full_4p16",
+                "nomk_full_4p24",
                 "nobq1024",
                 "sw_bkv1024",
                 *_STATIONARY_Q_V2_OPTS,
