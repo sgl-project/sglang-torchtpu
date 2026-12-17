@@ -156,21 +156,42 @@ class TestCheckEngaged(CustomTestCase):
             tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.override(True),
             tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(True),
         ):
+            from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
             for why, make in (
                 ("not marked", unhooked),
                 ("local expert loop", lambda: _build(True)),
                 ("fused EP", lambda: _build(True)),
+                ("checkpoint layout", lambda: _build(True)),
             ):
                 moe = make()
                 if why == "local expert loop":
                     setattr(moe.experts, local_expert_moe.READY_ATTR, True)
                 if why == "fused EP":
                     setattr(moe, fused_ep_op.READY_ATTR, True)
+                if why == "checkpoint layout":
+                    setattr(moe.experts, k32z.PENDING_ATTR, True)
                 with self.subTest(why=why):
                     with self.assertRaisesRegex(RuntimeError, why):
                         ddp.check_engaged(_Draft(moe))
             with self.assertRaisesRegex(RuntimeError, "no NextN MoE layer"):
                 ddp.check_engaged(_Draft(_build(False)))
+
+    def test_dp8_alone_checks_the_gmm_layout(self):
+        """DP8 sets only DRAFT_SHARED_EXPERT_TP: a draft layer whose K32Z deferral
+        was not finished as K512 still fails."""
+        from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+        with (
+            envs.SGLANG_SHARED_EXPERT_TP1.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(False),
+        ):
+            moe = _build(True)
+            ddp.check_engaged(_Draft(moe))
+            setattr(moe.experts, k32z.PENDING_ATTR, True)
+            with self.assertRaisesRegex(RuntimeError, "checkpoint layout"):
+                ddp.check_engaged(_Draft(moe))
 
     def test_no_check_when_both_switches_are_off(self):
         with (

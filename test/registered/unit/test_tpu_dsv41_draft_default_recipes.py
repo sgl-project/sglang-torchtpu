@@ -112,12 +112,21 @@ class TestDraftDefaultRecipes(unittest.TestCase):
             "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16": "1",
             "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS": "0",
         }
+        layout2_parent = {
+            "SGLANG_TPU_DSV41_FUSED_EP": "1",
+            "SGLANG_TPU_DSV41_EXPERT_FORMAT": "k32z",
+            "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS": "1",
+        }
+        dp8_parent = {"SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE": "1"}
         for point, base_name in POINTS.items():
             with self.subTest(point=point):
                 runtime = _mod(f"deepseek_v41_flash_draft_default_{point}").CONFIG[
                     "runtime_env"
                 ]
-                env = child_env(parent, runtime)
+                extra = layout2_parent if point in LAYOUT2 else dp8_parent
+                env = child_env({**parent, **extra}, runtime)
+                for key in extra:
+                    self.assertNotIn(key, env, key)
                 for key in (
                     "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE",
                     "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT",
@@ -140,6 +149,22 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                     self.assertEqual(
                         env["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"], "1"
                     )
+
+    def test_cleared_keys_never_override_a_base_setting(self):
+        """A cleared key changes the target only where intended: the mHC dispatch
+        threshold; every other cleared key is unset in the served base recipe."""
+        common = _mod("deepseek_v41_flash_draft_default_common")
+        for point, base_name in POINTS.items():
+            with self.subTest(point=point):
+                base_env = _mod(base_name).CONFIG["runtime_env"]
+                env = (
+                    common.LAYOUT2_DRAFT_DEFAULT_ENV
+                    if point in LAYOUT2
+                    else common.DP8_DRAFT_DEFAULT_ENV
+                )
+                for key, value in env.items():
+                    if value is None and key != "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS":
+                        self.assertIsNone(base_env.get(key), key)
 
     def test_the_keys_are_known_switches(self):
         from sglang_tpu.envs import envs as tpu_envs

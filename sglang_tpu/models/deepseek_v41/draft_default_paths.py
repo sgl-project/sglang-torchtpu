@@ -103,6 +103,7 @@ def check_engaged(draft_model: torch.nn.Module) -> None:
     want_moe, want_tp = default_moe_enabled(), shared_expert_tp_enabled()
     if not (want_moe or want_tp):
         return
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
     from sglang_tpu.models.deepseek_v41 import fused_ep_op, local_expert_moe
 
     layers = [
@@ -119,8 +120,14 @@ def check_engaged(draft_model: torch.nn.Module) -> None:
             problems.append(f"layer {lid}: experts not marked (hook not installed?)")
         if want_moe and getattr(moe.experts, local_expert_moe.READY_ATTR, False):
             problems.append(f"layer {lid}: runs the local expert loop")
-        if want_moe and getattr(moe, fused_ep_op.READY_ATTR, False):
+        # Every requested default draft layer runs gmm_v2: not fused EP, and its
+        # experts converted to the gmm layout (a K32Z deferral finished as K512).
+        if getattr(moe, fused_ep_op.READY_ATTR, False) or (
+            getattr(moe, "dp_local_forward", None) is not None
+        ):
             problems.append(f"layer {lid}: runs fused EP")
+        if k32z.is_deferred(moe.experts):
+            problems.append(f"layer {lid}: experts still in the checkpoint layout")
         if (
             want_tp
             and getattr(moe, "shared_experts", None) is not None

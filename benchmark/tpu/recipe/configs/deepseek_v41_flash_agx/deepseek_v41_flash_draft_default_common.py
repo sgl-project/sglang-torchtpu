@@ -33,12 +33,18 @@ DRAFT_DEFAULT_ENV: dict[str, str | None] = {
 LAYOUT2_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     **DRAFT_DEFAULT_ENV,
     "SGLANG_SHARED_EXPERT_TP1": None,
+    # DP8-only settings the TP8 layout refuses (cleared against an inherited value).
+    "SGLANG_TPU_DSV41_FUSED_EP": None,
+    "SGLANG_TPU_DSV41_EXPERT_FORMAT": None,
+    "SGLANG_TPU_DSV41_MARKOV_LIVE_ROWS": None,
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "0",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0",
     "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE": "1",
 }
 DP8_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     **DRAFT_DEFAULT_ENV,
+    # The layout-2 local expert loop, which fused EP refuses.
+    "SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE": None,
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "0",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0",
     "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP": "1",
