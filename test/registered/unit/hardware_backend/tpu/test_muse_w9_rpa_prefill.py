@@ -15853,5 +15853,148 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
             self.assertLessEqual(imem_kb, 2400.0, f"w9_off_full_nomk_k2 IMEM {imem_kb:.1f}KB > 2400KB")
 
+    def test_w9_off_tp8_16k_bkv4096_0ulp_and_aot(self):
+        """Verify W9=0 TP=8 dense2 16K Full-Attn selects bkv=4096 (0-ULP vs bkv=2048) while 8K/SWA/TP=16/W9=1 stay untouched."""
+        from types import SimpleNamespace
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        from sglang_tpu import attention_pallas_rpa_v3 as rpa_wrap_mod
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+
+        def _cap(q_tok, qh, pps, *, sw=None, d2=True, bd4=False, w9="0", w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp"):
+            captured = {}
+
+            def _fake(*args, **kwargs):
+                captured.update(kwargs)
+                return ("o", "c")
+
+            env = {
+                "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+                "SGLANG_TPU_RPA_V3_PREFILL_A3_LAYOUT": "1",
+                "SGLANG_TPU_RPA_V3_SKIP_EMPTY_DECODE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT": "1",
+                "SGLANG_TPU_KV_PACK_HEADS": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_W9": w9,
+                "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": w7_opts,
+                "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": "",
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                rpa_wrap_mod._invoke_v3_kernel(
+                    _fake,
+                    queries=SimpleNamespace(ndim=5, shape=(1, q_tok, qh, 2, 128), dtype="bfloat16"),
+                    keys=SimpleNamespace(ndim=4, shape=(q_tok, 1, 4, 128), dtype="float8_e4m3fn"),
+                    values=None,
+                    kv_cache_fused=SimpleNamespace(shape=(2048, 256 if d2 else 128, 1, 4, 128), dtype="float8_e4m3fn"),
+                    kv_lens=SimpleNamespace(shape=(16,)),
+                    page_indices=SimpleNamespace(shape=(16 * pps,)),
+                    cu_q_lens=SimpleNamespace(shape=(17,)),
+                    cu_kv_lens=SimpleNamespace(shape=(17,)),
+                    distribution=SimpleNamespace(shape=(3,)),
+                    attention_sink=None,
+                    sm_scale=0.125,
+                    sliding_window=sw,
+                    soft_cap=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    prepared_inputs=True,
+                    skip_decode=True,
+                    a3_out_layout=-2,
+                    kv_pack_dense2=d2,
+                    kv_pack_bd4=bd4,
+                )
+            return captured
+
+        # 16K (pps=32 -> 16384) with q_tok=8192 promotes to bkv=4096 while 8K (pps=16) stays bkv=2048.
+        self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(4096, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 8, 32, sw=2048)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,nobkv4096")["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,full_nobkv4k")["m_block_sizes"], (256, 2048, 256, 512))
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_16K_BKV4096", False):
+            self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 2048, 256, 512))
+
+        # Strict 0-ULP eager race-detected Interpret parity (bkv=4096 vs bkv=2048 at >4K KV with nomk_k2).
+        rng = np.random.default_rng(28652)
+        interp = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "bkv_full_unroll", "nomk_k2"))
+        phys_pg, page_sz = 16, 512
+        kv_len, q_len = 4608, 512
+        q_np = rng.standard_normal((q_len, 1024)) * 0.25
+        kv_np = np.clip(rng.standard_normal((q_len, 256)) * 0.25, -4.0, 4.0)
+        kc_np = np.clip(rng.standard_normal((phys_pg, 256, 1, 4, 128)) * 0.25, -4.0, 4.0)
+        pps_i = (kv_len + page_sz - 1) // page_sz
+        kl_i = jnp.array([kv_len], dtype=jnp.int32)
+        pi_i = jnp.arange(pps_i, dtype=jnp.int32) % phys_pg
+        cq_i = jnp.array([0, q_len], dtype=jnp.int32)
+        ckv_i = jnp.array([0, pps_i * page_sz], dtype=jnp.int32)
+        dist = jnp.array([0, 0, 1], dtype=jnp.int32)
+        with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
+            o_2k, _ = rpa_v3_mod.ragged_paged_attention(
+                jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
+                jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts,
+                _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
+                _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                _kv_pack_dense2=True, _kv_pack_bd4=False, _interpret=interp,
+            )
+            o_4k, _ = rpa_v3_mod.ragged_paged_attention(
+                jnp.asarray(q_np, jnp.bfloat16), jnp.asarray(kv_np, jnp.float8_e4m3fn), None,
+                jnp.asarray(kc_np, jnp.float8_e4m3fn), kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                m_block_sizes=(256, 4096, 256, 512), _prefill_opts=opts,
+                _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
+                _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                _kv_pack_dense2=True, _kv_pack_bd4=False, _interpret=interp,
+            )
+        self.assertEqual(
+            int(np.count_nonzero(
+                np.asarray(lax.bitcast_convert_type(o_2k, jnp.uint16))
+                != np.asarray(lax.bitcast_convert_type(o_4k, jnp.uint16))
+            )),
+            0,
+        )
+
+        # TPU7x AOT IMEM guard on 16K q=8192 bkv=4096.
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        sh = SingleDeviceSharding(t221)
+        avals = (
+            jax.ShapeDtypeStruct((8192, 1024), jnp.bfloat16, sharding=sh),
+            jax.ShapeDtypeStruct((8192, 256), jnp.float8_e4m3fn, sharding=sh),
+            jax.ShapeDtypeStruct((512, 256, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+            jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((32,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+            jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+        )
+        with (
+            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+            tpu_info_for_cpu_export(),
+        ):
+            comp = jax.jit(
+                lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                    q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    m_block_sizes=(256, 4096, 256, 512), _prefill_opts=opts,
+                    _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
+                    _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                    _kv_pack_dense2=True, _kv_pack_bd4=False,
+                ),
+                donate_argnums=(2,),
+            ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+            imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+            self.assertLessEqual(imem_kb, 2400.0, f"w9_off_tp8_16k_bkv4096 IMEM {imem_kb:.1f}KB > 2400KB")
+
 if __name__ == "__main__":
     unittest.main()
