@@ -110,8 +110,8 @@ class TpuOOTPlatform(TpuSRTPlatform):
         return _DEFAULT_DRAFT_ATTENTION_BACKEND
 
     def get_torch_profiler_activity_str(self) -> str:
-        # The name profiler_manager routes to xprof; not a torch.profiler attribute,
-        # so the torch activity list stays as in mode A.
+        # Activity name routed by profiler_manager; torch_tpu aliases
+        # ProfilerActivity.TPU to PrivateUse1 on torch >= 2.12.
         return "TPU"
 
     def get_torch_profiler_activity(self) -> torch.profiler.ProfilerActivity:

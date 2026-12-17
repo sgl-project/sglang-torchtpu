@@ -72,6 +72,7 @@ from sglang_tpu.compilation.compiled_forward_shim import (
     _restore_forward_batch_inputs,
     build_bucketers,
     forward_pad_shape,
+    needs_input_logprob,
     speculative_tokens_per_req,
 )
 from sglang_tpu.compilation.frame_stack import (
@@ -1276,7 +1277,10 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         return False
 
     def keep_outputs_padded(self, batch: ForwardBatch) -> bool:
-        from sglang_tpu.sampler import supports_padded_sampling
+        from sglang_tpu.sampler import (
+            only_sampled_token_logprob,
+            supports_padded_sampling,
+        )
 
         # EAGLE warmup and serving have different sampling_info values. Avoid
         # guarding that metadata in compiled paths which cannot use this mode.
@@ -1285,6 +1289,12 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
         info = getattr(batch, "sampling_info", None)
         if info is None or not supports_padded_sampling(info):
             return False
+        if batch.return_logprob:
+            sampled_token_only = only_sampled_token_logprob(
+                batch.top_logprobs_nums, batch.token_ids_logprobs
+            )
+            if not sampled_token_only or needs_input_logprob(batch):
+                return False
         observer = getattr(self.model_runner, "sampling_observer", None)
         return (
             # Beam-member tails are sliced by the worker before sampling.
@@ -1294,7 +1304,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 or batch.forward_mode.is_extend_without_speculative()
             )
             and not batch.is_prefill_only
-            and not batch.return_logprob
             and batch.capture_hidden_mode == CaptureHiddenMode.NULL
             and not batch.return_pooled_hidden_states
             and not batch.return_hidden_states_before_norm

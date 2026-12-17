@@ -82,9 +82,10 @@ class DecodeDramPrefixOfferer:
         """
         if len(self.offers) == len(self._released):
             return
-        owned = {dr.req.bootstrap_room for dr in self._queue.queue}
+        owned = {dr.req.bootstrap_room for dr in self._queue.queue.items()}
         owned.update(
-            entry[0].req.bootstrap_room for entry in self._queue._deferred_releases
+            entry[0].req.bootstrap_room
+            for entry in self._queue._deferred_releases.items()
         )
         for room in self.offers:
             if room not in owned and room not in self._released:
