@@ -9469,6 +9469,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 )
             self._prewarm_step_c_kn_lm_head_ops()
         if not self._megakernel_enabled:
+            self._release_fp8_lm_head_bf16_weight()
             return
         from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
         from sglang_tpu.muse_megakernel.ops import MuseMegakernel
@@ -9479,6 +9480,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             getattr(self.lm_head, "quant_method", None), TpuFp8LmHeadMethod
         ):
             self.lm_head.quant_method = TpuFp8LmHeadMethod(self.lm_head)
+        self._release_fp8_lm_head_bf16_weight()
 
     def _convert_boundary_fp8_experts(self, q_bound: int) -> None:
         """Convert boundary FP8 MoE layers (``L0`` / ``L61``) to NVFP4 either as a
@@ -9656,6 +9658,75 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 freed_bytes / 2**30,
                 pk.start,
                 pk.end,
+            )
+        return freed_bytes
+
+    def _release_fp8_lm_head_bf16_weight(self) -> int:
+        """Drop idle BF16 ``lm_head.weight`` once ``TpuFp8LmHeadMethod`` owns FP8 buffers."""
+        from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
+
+        lm_head = getattr(self, "lm_head", None)
+        if (
+            lm_head is None
+            or not isinstance(getattr(lm_head, "quant_method", None), TpuFp8LmHeadMethod)
+            or "fp8_w8k" not in getattr(lm_head, "_buffers", {})
+            or "fp8_scale" not in getattr(lm_head, "_buffers", {})
+            or getattr(getattr(self, "text_config", None), "tie_word_embeddings", False)
+            or getattr(self, "capture_aux_hidden_states", False)
+            or getattr(getattr(self, "logits_processor", None), "rl_on_policy_target", None) is not None
+            or (hasattr(lm_head, "set_lora") and hasattr(lm_head, "apply_lora"))
+        ):
+            return 0
+        try:
+            from sglang.srt.runtime_context import get_lora
+
+            lora_cfg = get_lora()
+            if bool(getattr(lora_cfg, "enable_lora", False)) or bool(
+                getattr(lora_cfg, "lora_paths", None)
+            ):
+                return 0
+        except Exception:
+            pass
+        try:
+            from sglang.srt.runtime_context import get_exec
+
+            if (
+                getattr(
+                    getattr(get_exec(), "features", None),
+                    "aux_hidden_state_capture",
+                    None,
+                )
+                is not None
+            ):
+                return 0
+        except Exception:
+            pass
+        try:
+            from sglang.srt.runtime_context import get_spec
+
+            spec_algo = getattr(get_spec(), "speculative_algorithm", None)
+        except Exception:
+            spec_algo = None
+        if spec_algo is not None and str(spec_algo).upper() != "NONE":
+            return 0
+        w = getattr(lm_head, "weight", None)
+        if not isinstance(w, nn.Parameter) or w.shape[0] == 0 or w.device.type == "meta":
+            return 0
+        embed = getattr(getattr(self, "model", None), "embed_tokens", None)
+        ew = getattr(embed, "weight", None)
+        if (
+            isinstance(ew, torch.Tensor)
+            and w.untyped_storage().data_ptr() == ew.untyped_storage().data_ptr()
+        ):
+            return 0
+        freed_bytes = w.numel() * w.element_size()
+        _free_param_storage(lm_head)
+        if freed_bytes > 0:
+            if torch.accelerator.is_available():
+                torch.accelerator.synchronize()
+            logger.info(
+                "Muse FP8 lm_head BF16-weight release: freed %.2f GiB per device",
+                freed_bytes / 2**30,
             )
         return freed_bytes
 
