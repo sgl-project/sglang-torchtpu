@@ -3626,17 +3626,6 @@ def get_lossless_distributed_topk_vmem_ag_op(world_size: int) -> Callable:
                 k: int,
             ) -> tuple[jax.Array, jax.Array]:
                 local_width = int(local_logits.shape[1])
-                if int(k) == 1:
-                    return distributed_top_k_fast_jax(
-                        local_logits,
-                        world_size=world_size,
-                        local_width=local_width,
-                        org_vocab_size=org_vocab_size,
-                        global_vocab_size=global_vocab_size,
-                        org_vocab_padded_count=org_vocab_padded_count,
-                        k=1,
-                        exact_tie_break=True,
-                    )
                 return distributed_topk_vmem_ag_jax(
                     local_logits,
                     world_size=world_size,
@@ -3645,6 +3634,7 @@ def get_lossless_distributed_topk_vmem_ag_op(world_size: int) -> Callable:
                     global_vocab_size=global_vocab_size,
                     org_vocab_padded_count=org_vocab_padded_count,
                     k=k,
+                    exact_tie_break=True,
                     use_xor_butterfly=True,
                 )
 

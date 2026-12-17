@@ -1844,8 +1844,11 @@ class TestMuseFp8LmHead(unittest.TestCase):
         from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
         from sglang_tpu.kernels import fp8_lm_head_fused as lmh
 
-        # 1. Verify get_lossless_distributed_topk_vmem_ag_op routes k==1 -> fast_k1 and k>1 -> xbf=True.
+        # 1. Verify get_lossless_distributed_topk_vmem_ag_op routes k==1 and k>1 through
+        # distributed_topk_vmem_ag_jax (exact_tie_break=True, use_xor_butterfly=True) so
+        # no outer lax.axis_index("model") emits HLO partition-id().
         seen_routes = []
+        fast_calls = []
         mesh8 = Mesh(np.array(jax.devices()[:8]), ("model",))
         with (
             mock.patch.object(lmh, "_LOSSLESS_TOPK_OPS", {}),
@@ -1859,7 +1862,7 @@ class TestMuseFp8LmHead(unittest.TestCase):
                 lmh,
                 "distributed_top_k_fast_jax",
                 side_effect=lambda l, **kw: (
-                    seen_routes.append(("fast_k1", int(kw["k"]), bool(kw.get("exact_tie_break")))),
+                    fast_calls.append(int(kw["k"])),
                     (jnp.zeros((l.shape[0], 1), jnp.float32), jnp.zeros((l.shape[0], 1), jnp.int32)),
                 )[1],
             ),
@@ -1867,7 +1870,12 @@ class TestMuseFp8LmHead(unittest.TestCase):
                 lmh,
                 "distributed_topk_vmem_ag_jax",
                 side_effect=lambda l, **kw: (
-                    seen_routes.append(("vmem_ag", int(kw["k"]), bool(kw.get("use_xor_butterfly")))),
+                    seen_routes.append((
+                        "vmem_ag",
+                        int(kw["k"]),
+                        bool(kw.get("exact_tie_break")),
+                        bool(kw.get("use_xor_butterfly")),
+                    )),
                     (jnp.zeros((l.shape[0], int(kw["k"])), jnp.float32), jnp.zeros((l.shape[0], int(kw["k"])), jnp.int32)),
                 )[1],
             ),
@@ -1876,9 +1884,13 @@ class TestMuseFp8LmHead(unittest.TestCase):
             logits_d = jnp.zeros((64, 512), jnp.bfloat16)
             op(logits_d, 4000, 4096, 500, 1)
             op(logits_d, 4000, 4096, 500, 64)
-        self.assertEqual(seen_routes, [("fast_k1", 1, True), ("vmem_ag", 64, True)])
+        self.assertEqual(fast_calls, [])
+        self.assertEqual(
+            seen_routes,
+            [("vmem_ag", 1, True, True), ("vmem_ag", 64, True, True)],
+        )
 
-        # 2. TPU7x AOT zero-spill checks for TP=8/TP=16 B=64/256/384/512.
+        # 2. TPU7x AOT zero-spill & zero-partitionId checks for TP=8/TP=16 B=64/128/256/384/512.
         SD = jax.ShapeDtypeStruct
         for ws, topo_name in ((8, "tpu7x=2x2x1"), (16, "tpu7x=2x2x2")):
             topo = topologies.get_topology_desc(platform="tpu", topology_name=topo_name)
@@ -1886,28 +1898,34 @@ class TestMuseFp8LmHead(unittest.TestCase):
             lw = 25600 if ws == 8 else 12800
             op_cnt = 25088 if ws == 8 else 12544
             with jax.set_mesh(mesh):
-                for b_aot in (64, 256, 384, 512):
-                    for fn_aot in (
-                        jax.shard_map(
-                            lambda l, _ws=ws, _lw=lw, _op=op_cnt: lmh.distributed_top_k_fast_jax(
-                                l, world_size=_ws, local_width=_lw, org_vocab_size=200704,
-                                global_vocab_size=202048, org_vocab_padded_count=_op, k=1, exact_tie_break=True,
+                for b_aot in (64, 128, 256, 384, 512):
+                    for k_aot in (1, 64):
+                        fn_aot = jax.shard_map(
+                            lambda l, _ws=ws, _lw=lw, _op=op_cnt, _k=k_aot: lmh.distributed_topk_vmem_ag_jax(
+                                l,
+                                world_size=_ws,
+                                local_width=_lw,
+                                org_vocab_size=200704,
+                                global_vocab_size=202048,
+                                org_vocab_padded_count=_op,
+                                k=_k,
+                                exact_tie_break=True,
+                                use_xor_butterfly=True,
                             ),
-                            mesh=mesh, in_specs=(P(None, "model"),), out_specs=(P(), P()), check_vma=False,
-                        ),
-                        jax.shard_map(
-                            lambda l, _ws=ws, _lw=lw, _op=op_cnt: lmh.distributed_topk_vmem_ag_jax(
-                                l, world_size=_ws, local_width=_lw, org_vocab_size=200704,
-                                global_vocab_size=202048, org_vocab_padded_count=_op, k=64, use_xor_butterfly=True,
-                            ),
-                            mesh=mesh, in_specs=(P(None, "model"),), out_specs=(P(), P()), check_vma=False,
-                        ),
-                    ):
-                        comp = jax.jit(fn_aot).trace(
-                            SD((b_aot, ws * lw), jnp.bfloat16, sharding=NamedSharding(mesh, P(None, "model")))
-                        ).lower(lowering_platforms=("tpu",)).compile()
+                            mesh=mesh,
+                            in_specs=(P(None, "model"),),
+                            out_specs=(P(), P()),
+                            check_vma=False,
+                        )
+                        arg_sd = SD((b_aot, ws * lw), jnp.bfloat16, sharding=NamedSharding(mesh, P(None, "model")))
+                        jitted = jax.jit(fn_aot)
+                        exp_ir = jax.export.export(jitted, platforms=("tpu",))(arg_sd)
+                        self.assertNotIn("partition_id", str(exp_ir.mlir_module()), f"ws={ws} B={b_aot} k={k_aot}")
+                        low = jitted.trace(arg_sd).lower(lowering_platforms=("tpu",))
+                        self.assertNotIn("partition-id", low.as_text(), f"ws={ws} B={b_aot} k={k_aot}")
+                        comp = low.compile()
                         ma = comp.memory_analysis()
-                        self.assertEqual(int(getattr(ma, "temp_size_in_bytes", -1)), 0, f"ws={ws} B={b_aot}")
+                        self.assertEqual(int(getattr(ma, "temp_size_in_bytes", -1)), 0, f"ws={ws} B={b_aot} k={k_aot}")
         jax.clear_caches()
 
         # 3. CPU Interpret (on_wait + detect_races) parity incl. org_vocab + added_vocab gap & exact tie-breaks.
@@ -1943,9 +1961,10 @@ class TestMuseFp8LmHead(unittest.TestCase):
                 with jax.set_mesh(mesh):
                     got_k1_v, got_k1_i = jax.jit(
                         jax.shard_map(
-                            lambda l: lmh.distributed_top_k_fast_jax(
+                            lambda l: lmh.distributed_topk_vmem_ag_jax(
                                 l, world_size=ws, local_width=lw, org_vocab_size=org_v,
-                                global_vocab_size=glob_v, org_vocab_padded_count=org_pad, k=1, exact_tie_break=True,
+                                global_vocab_size=glob_v, org_vocab_padded_count=org_pad,
+                                k=1, exact_tie_break=True, use_xor_butterfly=True,
                             ),
                             mesh=mesh, in_specs=(P(None, "model"),), out_specs=(P(), P()), check_vma=False,
                         )
@@ -1954,7 +1973,8 @@ class TestMuseFp8LmHead(unittest.TestCase):
                         jax.shard_map(
                             lambda l: lmh.distributed_topk_vmem_ag_jax(
                                 l, world_size=ws, local_width=lw, org_vocab_size=org_v,
-                                global_vocab_size=glob_v, org_vocab_padded_count=org_pad, k=64, use_xor_butterfly=True,
+                                global_vocab_size=glob_v, org_vocab_padded_count=org_pad,
+                                k=64, exact_tie_break=True, use_xor_butterfly=True,
                             ),
                             mesh=mesh, in_specs=(P(None, "model"),), out_specs=(P(), P()), check_vma=False,
                         )
