@@ -517,11 +517,11 @@ class TestMuseW24PreShort(unittest.TestCase):
 
         expected_tp8_q1024 = [
             (512, "pallas_a1_ulysses_qkvg_async_a2a_c512_q1024_kv256_tb256_ns16"),
-            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1_wq1"),
             (1536, "pallas_a1_ulysses_qkvg_async_a2a_c1536_q1024_kv256_tb512_ns12"),
             (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns6_snq512_sng512_co_gco_wg1"),
             (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1"),
-            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns12"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1_wq1"),
         ]
         for c_k, exp_name in expected_tp8_q1024:
             with self.subTest(tp8_q1024_aot_ck=c_k):
@@ -928,7 +928,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 True,
             ),
             (
-                "tp8_c1024_bf16_default",
+                "tp8_c1024_bf16_wg1_wq1_ns12",
                 mesh8,
                 8,
                 1024,
@@ -936,7 +936,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 2,
                 jnp.bfloat16,
                 None,
-                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12",
+                "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1_wq1",
                 False,
             ),
             (
@@ -1827,7 +1827,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb1024_ns8_fq8_snq512_sng512_co_gco_tg1024_wg1",
             ),
             (
-                "tp8_c4096_bf16_unchanged",
+                "tp8_c4096_bf16_wg1_wq1_ns8",
                 mesh8,
                 8,
                 4096,
@@ -1835,7 +1835,7 @@ class TestMuseW24PreShort(unittest.TestCase):
                 2,
                 jnp.bfloat16,
                 None,
-                "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns12",
+                "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1_wq1",
             ),
             (
                 "tp16_c3072_unchanged",
