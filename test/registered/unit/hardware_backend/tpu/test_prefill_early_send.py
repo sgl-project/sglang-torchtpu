@@ -30,6 +30,12 @@ from sglang.srt.environ import envs
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.hooks.early_send_load_back import (
+    hook_specs as early_send_load_back_hook_specs,
+)
+from sglang_tpu.hooks.early_send_load_back import (
+    keep_early_send_during_load_back,
+)
 from sglang_tpu.prefill_early_send import (
     _collect_prefill_write_page_ids,
     _find_safe_prefix_send_end,
@@ -755,6 +761,149 @@ class TestEarlySendSkipsHiCacheLoadPages(CustomTestCase):
             for rid, expected in (("A", [1, 2, 3, 4, 5]), ("B", [1, 2, 3, 4, 6])):
                 sent = [p for pages in harness.sends_of(rid) for p in pages]
                 self.assertEqual(sent, expected, (rid, enable_overlap))
+
+
+class _ForwardLaunched(Exception):
+    pass
+
+
+class _LoadBackScheduler(SchedulerDisaggregationPrefillMixin):
+    """Just enough Scheduler state for run_batch to reach the forward launch, with
+    the plugin's early-send hook around maybe_send_cached_prefix_chunk."""
+
+    _on_step_launch = Scheduler._on_step_launch
+
+    def __init__(self):
+        self.scheduler_stage_metrics = None
+        self.metrics_reporter = SimpleNamespace(record_scheduler_active=Mock())
+        self.invariant_checker = Mock()
+        self.forward_ct = 0
+        self._sched_idled = False
+        self.processed_tokens_counter = 0
+        self.scripted_scheduler_hook = None
+        self.profiler_manager = SimpleNamespace(_profile_batch_predicate=Mock())
+        self.forward_sleep_time = None
+        self.disaggregation_mode = DisaggregationMode.PREFILL
+        self.enable_staging = False
+        self.enable_overlap = False
+        self.token_to_kv_pool_allocator = SimpleNamespace(page_size=64)
+        # Two 64-token prefix pages: slots 0-63 are page 0, slots 64-127 page 1.
+        self.req_to_token_pool = SimpleNamespace(
+            req_to_token=torch.arange(128, dtype=torch.int64).unsqueeze(0)
+        )
+        self.send_kv_chunk = Mock()
+
+    def maybe_send_cached_prefix_chunk(self, req, *args, **kwargs):
+        return keep_early_send_during_load_back(
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+            self,
+            req,
+            *args,
+            **kwargs,
+        )
+
+    @property
+    def is_generation(self):
+        raise _ForwardLaunched
+
+
+class TestEarlySendDuringLoadBack(CustomTestCase):
+    def _run_load_back_batch(self, *, hicache_load_page_ids, pp_size=1):
+        scheduler = _LoadBackScheduler()
+        req = SimpleNamespace(
+            prefix_len=128,
+            host_hit_length=0,
+            start_send_idx=0,
+            pending_bootstrap=False,
+            early_send_prefix_end=None,
+            kv=SimpleNamespace(req_pool_idx=0),
+        )
+        batch = SimpleNamespace(
+            reqs=[req],
+            add_inflight_step=Mock(),
+            hicache_consumer_index=0,
+            hicache_load_page_ids=hicache_load_page_ids,
+            extend_num_tokens=32,
+            forward_mode=SimpleNamespace(
+                is_prebuilt=lambda: False, is_extend=lambda: True
+            ),
+            chunked_req=None,
+        )
+        with (
+            _platform(is_tpu=True),
+            patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(pp_size=pp_size),
+            ),
+        ):
+            with self.assertRaises(_ForwardLaunched):
+                Scheduler.run_batch(scheduler, batch)
+        return scheduler, req
+
+    def test_load_back_batch_early_sends_the_prefix_before_loading_pages(self):
+        """A batch that starts a load-back keeps the early send, but it must stop
+        before the first page a load-back is still filling (page 1 here)."""
+        scheduler, req = self._run_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64)
+        )
+        scheduler.send_kv_chunk.assert_called_once_with(
+            req, last_chunk=False, end_idx=64
+        )
+
+    def test_load_back_batch_without_load_page_list_does_not_early_send(self):
+        """A load-back with no listed pages gives the clip nothing to stop at, so
+        the batch keeps the skip."""
+        scheduler, _ = self._run_load_back_batch(hicache_load_page_ids=None)
+        scheduler.send_kv_chunk.assert_not_called()
+
+    def test_pp_load_back_batch_does_not_early_send(self):
+        """Under PP an earlier microbatch's forward may still write matched pages,
+        which the load page list does not cover, so the batch keeps the skip."""
+        scheduler, _ = self._run_load_back_batch(
+            hicache_load_page_ids=torch.tensor([1], dtype=torch.int64), pp_size=2
+        )
+        scheduler.send_kv_chunk.assert_not_called()
+
+    def test_positional_arguments_reach_the_original(self):
+        """A caller that forwards the original's arguments positionally, as a
+        subclass calling super() may, gets the same decision as a keyword call."""
+        original = Mock()
+        pages = torch.tensor([1], dtype=torch.int64)
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=1),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, False)
+        original.assert_called_once_with("sched", "req", pages, True)
+        # A batch without a load-back keeps its send under PP too.
+        original.reset_mock()
+        with patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=2),
+        ):
+            keep_early_send_during_load_back(original, "sched", "req", pages, True)
+        original.assert_called_once_with("sched", "req", pages, True)
+
+    def test_hook_is_registered_on_the_early_send_method(self):
+        """The hook only takes effect while the plugin registers it on the method
+        run_batch calls; a rename, a dropped registration or an override in
+        Scheduler must fail here, not silently drop the hook."""
+        import pkgutil
+
+        from sglang.srt.plugins.hook_registry import HookType
+        from sglang_tpu.hooks import HOOKS
+
+        (spec,) = early_send_load_back_hook_specs()
+        self.assertIn(spec, HOOKS)
+        self.assertIs(spec[2], HookType.AROUND)
+        self.assertIs(
+            pkgutil.resolve_name(spec[0]),
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+        )
+        self.assertIs(
+            Scheduler.maybe_send_cached_prefix_chunk,
+            SchedulerDisaggregationPrefillMixin.maybe_send_cached_prefix_chunk,
+        )
 
 
 if __name__ == "__main__":

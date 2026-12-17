@@ -321,17 +321,16 @@ class TestTpuOOTPlatformContract(CustomTestCase):
 
     # -- profiler ----------------------------------------------------------
 
-    def test_profiler_activity_str_is_the_xprof_name_not_a_torch_activity(self):
-        """profiler_manager maps the name only if torch.profiler has it; "TPU" is xprof's."""
+    def test_profiler_activity_str_and_activity(self):
+        """Activity name is "TPU" and maps to PrivateUse1 (aliased as TPU by torch_tpu)."""
         import torch
 
         name = self.platform.get_torch_profiler_activity_str()
+        activity = self.platform.get_torch_profiler_activity()
         self.assertEqual(name, "TPU")
-        self.assertFalse(hasattr(torch.profiler.ProfilerActivity, name))
-        self.assertIsInstance(
-            self.platform.get_torch_profiler_activity(),
-            torch.profiler.ProfilerActivity,
-        )
+        self.assertIs(activity, torch.profiler.ProfilerActivity.PrivateUse1)
+        if hasattr(torch.profiler.ProfilerActivity, name):
+            self.assertIs(getattr(torch.profiler.ProfilerActivity, name), activity)
 
     # -- activation and packaging -----------------------------------------
 
