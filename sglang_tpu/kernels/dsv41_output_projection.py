@@ -729,10 +729,10 @@ def _extend_tile_352(total: int) -> bool:
 
 
 def _tile_384(total: int) -> bool:
-    """SGLANG_TPU_DSV41_OPROJ_TILE_384, for the fused range past the chain
-    (total >= TWO_TILE_MIN): output windows in y and a 384-row tile cap. Read
-    at trace time; the env is fixed per process."""
-    if total < TWO_TILE_MIN:
+    """SGLANG_TPU_DSV41_OPROJ_TILE_384, for inputs above MAX_TILE: output
+    windows in y and a 384-row tile cap. Read at trace time; the env is fixed
+    per process."""
+    if total <= MAX_TILE:
         return False
     from sglang_tpu.envs import envs as tpu_envs
 

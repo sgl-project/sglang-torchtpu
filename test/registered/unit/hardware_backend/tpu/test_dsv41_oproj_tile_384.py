@@ -22,6 +22,8 @@ register_cpu_ci(est_time=10, suite="base-a-test-cpu")
         (4224, True, (11, 384, 0)),
         (4352, True, (11, 384, 128)),
         (300, False, None),
+        (320, False, None),
+        (384, True, (1, 384, 0)),
     ],
 )
 def test_gate_and_tiling(total, saves, tiles):
@@ -32,9 +34,33 @@ def test_gate_and_tiling(total, saves, tiles):
             assert k.token_tiles(total, tile_384=True) == tiles
 
 
+@pytest.mark.parametrize(
+    "total,saves,tiles",
+    [
+        (192, False, (0, 0, 192)),
+        (320, False, (0, 0, 320)),
+        (352, True, (1, 352, 0)),
+        (384, True, (1, 384, 0)),
+        (1024, True, (2, 352, 320)),
+        (2048, True, (5, 352, 288)),
+    ],
+)
+def test_gate_and_tiling_default_cap_320(total, saves, tiles):
+    """With EXTEND_TILE_352 off (default), OPROJ_TILE_384 collapses T=384 to
+    1 tile, T=1024 to 3 tiles, and T=2048 to 6 tiles, while T <= MAX_TILE (320)
+    stays off."""
+    with tpu_envs.SGLANG_TPU_DSV41_OPROJ_EXTEND_TILE_352.override(False):
+        with tpu_envs.SGLANG_TPU_DSV41_OPROJ_TILE_384.override(True):
+            assert k._tile_384(total) is saves
+            assert k.token_tiles(total, tile_384=saves) == tiles
+        with tpu_envs.SGLANG_TPU_DSV41_OPROJ_TILE_384.override(False):
+            assert not k._tile_384(total)
+
+
 def test_flag_defaults_off(monkeypatch):
     monkeypatch.delenv("SGLANG_TPU_DSV41_OPROJ_TILE_384", raising=False)
     assert not tpu_envs.SGLANG_TPU_DSV41_OPROJ_TILE_384.get()
+    assert not k._tile_384(384)
     assert not k._tile_384(4096)
 
 
