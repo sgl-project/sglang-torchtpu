@@ -2249,6 +2249,7 @@ def _tc_combine_bf16_4chunk(
     """Zero-spill 4-chunk _tc_combine_bf16 producing u_bf16 [chunk_size, 4096]."""
     chunk_size, topk = inv_perm_c.shape
     n2_cols, lanes = out_buf_3d.shape[1], out_buf_3d.shape[2]
+    in_buf_dtype = out_buf_3d.dtype
     hidden_size = n2_cols * lanes
     tok_tile_eff = min(tok_tile, chunk_size)
     num_steps = chunk_size // tok_tile_eff
@@ -2294,6 +2295,8 @@ def _tc_combine_bf16_4chunk(
             vals_sub = buf_2x_ref[slot, :, c0:c1, :].reshape(
                 tok_tile_eff, topk, 8, lanes
             )
+            if jnp.dtype(in_buf_dtype) != jnp.bfloat16:
+                vals_sub = vals_sub.astype(jnp.bfloat16)
             out_ref[:, c0 * lanes : c1 * lanes] = jnp.sum(
                 vals_sub * w_tok, axis=1
             ).reshape(tok_tile_eff, 8 * lanes)
