@@ -47,6 +47,8 @@ __all__ = [
 
 # Atomic kill switch for W9=0 TP=16 <=32K Full-Attn 4-pair 16-slice fused QE (`nomk_full_4p16`).
 _ENABLE_W9_OFF_TP16_FULL_4P16 = True
+# Atomic kill switch for W9=0 TP=16 <=32K Full-Attn 4-pair 24-slice fused QE (`nomk_full_4p24`).
+_ENABLE_W9_OFF_TP16_FULL_4P24 = True
 # Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K) bq=4096 + staged_qo.
 _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
 # Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K, >=8K Q) bq=8192 + bkv=2048 + s2 + staged_qo.
@@ -59,6 +61,8 @@ _ENABLE_W9_OFF_SW2048_FUSE = True
 _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 # Atomic kill switch for W9=0 TP=8 dense2 16K Full-Attn bkv=4096.
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
+# Atomic kill switch for W9=0 TP=16 <=32K Full-Attn bkv=4096.
+_ENABLE_W9_OFF_TP16_16K_BKV4096 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
 _ENABLE_W9_OFF_TP16_LC_BQ8192 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bkv=8192 + s2.
@@ -906,12 +910,20 @@ def _invoke_v3_kernel(
                     num_q_tokens >= 16384
                     or per_seq_kv_capacity > 18432
                     or (
-                        _ENABLE_W9_OFF_TP8_16K_BKV4096
+                        (
+                            (
+                                _ENABLE_W9_OFF_TP8_16K_BKV4096
+                                and is_tp8_sq_shape
+                                and use_dense2
+                                and not use_bd4
+                            )
+                            or (
+                                _ENABLE_W9_OFF_TP16_16K_BKV4096
+                                and is_tp16_sq_target
+                            )
+                        )
                         and not use_w9_preset
                         and not is_lc_full
-                        and is_tp8_sq_shape
-                        and use_dense2
-                        and not use_bd4
                         and per_seq_kv_capacity >= 16384
                         and num_q_tokens >= 4096
                         and "nobkv4096" not in raw_all_toks
@@ -1335,8 +1347,7 @@ def _invoke_v3_kernel(
             if topk_tail_local_val > 0:
                 extra["_prefill_topk_tail_local"] = topk_tail_local_val
         if (
-            _ENABLE_W9_OFF_TP16_FULL_4P16
-            and not use_w9_preset
+            not use_w9_preset
             and sliding_window is None
             and not is_lc_full
             and topk_slices == 0
@@ -1348,11 +1359,21 @@ def _invoke_v3_kernel(
             and "staged_qo" not in prefill_opts
             and "fp8_qk_dyn" not in prefill_opts
             and "fp8_qk" not in prefill_opts
-            and "nonomk_full_4p16" not in raw_all_toks
-            and "nofull_nomk_4p16" not in raw_all_toks
-            and "nomk_full_4p24" not in prefill_opts
         ):
-            prefill_opts.add("nomk_full_4p16")
+            if (
+                _ENABLE_W9_OFF_TP16_FULL_4P24
+                and "nomk_full_4p16" not in prefill_opts
+                and "nonomk_full_4p24" not in raw_all_toks
+                and "nofull_nomk_4p24" not in raw_all_toks
+            ):
+                prefill_opts.add("nomk_full_4p24")
+            elif (
+                _ENABLE_W9_OFF_TP16_FULL_4P16
+                and "nonomk_full_4p16" not in raw_all_toks
+                and "nofull_nomk_4p16" not in raw_all_toks
+                and "nomk_full_4p24" not in prefill_opts
+            ):
+                prefill_opts.add("nomk_full_4p16")
     else:
         if mixed_blocks:
             extra["m_block_sizes"] = mixed_blocks

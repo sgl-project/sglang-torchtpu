@@ -68,19 +68,35 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
                 )
             return captured
 
-        # TP=16 W9=0 <=32K dense Full-Attn -> nomk_full_4p16 ON
+        # TP=16 W9=0 <=32K dense Full-Attn -> nomk_full_4p24 ON (4p16 fallback on opt-out/kill-switch)
         for pps_short in (16, 32, 64):
-            self.assertIn("nomk_full_4p16", _cap(8192, 4, pps_short)["_prefill_opts"])
+            opts_s = _cap(8192, 4, pps_short)["_prefill_opts"]
+            self.assertIn("nomk_full_4p24", opts_s)
+            self.assertNotIn("nomk_full_4p16", opts_s)
 
-        # TP=8, SWA, >32K LC, W9=1, opt-outs, and kill switch stay OFF
-        self.assertNotIn("nomk_full_4p16", _cap(8192, 8, 16, d2=True, bd4=False)["_prefill_opts"])
-        self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16, sw=2048)["_prefill_opts"])
-        self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 128)["_prefill_opts"])
-        self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16, w9="1")["_prefill_opts"])
-        for tok in ("nonomk_full_4p16", "nofull_nomk_4p16", "nomk_full_4p24"):
-            self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"])
-        with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P16", False):
-            self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16)["_prefill_opts"])
+        # TP=8, SWA, >32K LC, W9=1 stay OFF for both 4p24 and 4p16
+        for kw_off in (
+            dict(d2=True, bd4=False),
+            dict(sw=2048),
+            dict(pps=128),
+            dict(w9="1"),
+        ):
+            pps_i = kw_off.pop("pps", 16)
+            opts_off = _cap(8192, 4 if "d2" not in kw_off else 8, pps_i, **kw_off)["_prefill_opts"]
+            self.assertNotIn("nomk_full_4p24", opts_off)
+            self.assertNotIn("nomk_full_4p16", opts_off)
+        for tok in ("nonomk_full_4p24", "nofull_nomk_4p24", "nomk_full_4p16"):
+            opts_fb = _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"]
+            self.assertNotIn("nomk_full_4p24", opts_fb)
+            self.assertIn("nomk_full_4p16", opts_fb)
+        with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P24", False):
+            opts_k24 = _cap(8192, 4, 16)["_prefill_opts"]
+            self.assertNotIn("nomk_full_4p24", opts_k24)
+            self.assertIn("nomk_full_4p16", opts_k24)
+            for tok in ("nonomk_full_4p16", "nofull_nomk_4p16"):
+                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"])
+            with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P16", False):
+                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16)["_prefill_opts"])
 
     def test_w9_off_tp16_full_4p16_interpret_0ulp_and_aot(self):
         rng = np.random.default_rng(28834)
@@ -98,7 +114,8 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
             "bkv_full_unroll",
             "tp16_sq",
         )
-        new_opts = (*base_opts, "nomk_full_4p16")
+        opts_4p16 = (*base_opts, "nomk_full_4p16")
+        opts_4p24 = (*base_opts, "nomk_full_4p24")
         interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
 
         for seqs, norm_eps, label in (
@@ -107,15 +124,19 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
             ([(512, 257)], None, "tp16_r255_tail1"),
             ([(128, 128)], None, "tp16_short_q128"),
             ([(512, 512)], 1e-6, "tp16_a3_norm"),
+            ([(6912, 257)], None, "tp16_gt24s_27"),
         ):
             total_q = sum(ql for _, ql in seqs)
             pad_q = max(512, ((total_q + 31) // 32) * 32)
             q_a = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
             q_b = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
+            q_c = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
             kv_a = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
             kv_b = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
+            kv_c = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
             kc_a = jnp.asarray(kc_np, jnp.float8_e4m3fn)
             kc_b = jnp.asarray(kc_np, jnp.float8_e4m3fn)
+            kc_c = jnp.asarray(kc_np, jnp.float8_e4m3fn)
             pps_i = (max(kl for kl, _ in seqs) + page_sz - 1) // page_sz
             kl_i = jnp.array([kl for kl, _ in seqs], dtype=jnp.int32)
             pi_i = jnp.arange(len(seqs) * pps_i, dtype=jnp.int32) % phys_pg
@@ -137,19 +158,32 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
                     _a3_out_fp8_mult=None, _kv_pack_dense2=False, _kv_pack_bd4=True,
                     _interpret=interp,
                 )
-                o_new, _ = rpa_v3_mod.ragged_paged_attention(
+                o_16, _ = rpa_v3_mod.ragged_paged_attention(
                     q_b, kv_b, None, kc_b, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
                     sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=new_opts,
+                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts_4p16,
+                    _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
+                    _a3_out_layout=True, _a3_out_norm_eps=norm_eps,
+                    _a3_out_fp8_mult=None, _kv_pack_dense2=False, _kv_pack_bd4=True,
+                    _interpret=interp,
+                )
+                o_24, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_c, kv_c, None, kc_c, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts_4p24,
                     _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
                     _a3_out_layout=True, _a3_out_norm_eps=norm_eps,
                     _a3_out_fp8_mult=None, _kv_pack_dense2=False, _kv_pack_bd4=True,
                     _interpret=interp,
                 )
             u_old = np.asarray(lax.bitcast_convert_type(o_old[:total_q], jnp.uint16))
-            u_new = np.asarray(lax.bitcast_convert_type(o_new[:total_q], jnp.uint16))
+            u_16 = np.asarray(lax.bitcast_convert_type(o_16[:total_q], jnp.uint16))
+            u_24 = np.asarray(lax.bitcast_convert_type(o_24[:total_q], jnp.uint16))
             self.assertEqual(
-                int(np.count_nonzero(u_old != u_new)), 0, f"{label} broke 0-ULP"
+                int(np.count_nonzero(u_old != u_16)), 0, f"{label} 4p16 broke 0-ULP"
+            )
+            self.assertEqual(
+                int(np.count_nonzero(u_old != u_24)), 0, f"{label} 4p24 broke 0-ULP"
             )
 
         try:
@@ -160,33 +194,40 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
 
         t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
         sh = SingleDeviceSharding(t221)
-        avals = (
-            jax.ShapeDtypeStruct((1024, 512), jnp.bfloat16, sharding=sh),
-            jax.ShapeDtypeStruct((1024, 128), jnp.float8_e4m3fn, sharding=sh),
-            jax.ShapeDtypeStruct((512, 128, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
-            jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
-        )
-        with (
-            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
-            tpu_info_for_cpu_export(),
+        for is_5d, opt_set, bkv_sz, cap_kb, tag in (
+            (False, opts_4p16, 2048, 2100.0, "4p16_2d_b2k"),
+            (False, opts_4p24, 4096, 3100.0, "4p24_2d_b4k"),
+            (True, opts_4p24, 4096, 3100.0, "4p24_5d_b4k"),
         ):
-            comp = jax.jit(
-                lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
-                    q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
-                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=new_opts,
-                    _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
-                    _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
-                    _kv_pack_dense2=False, _kv_pack_bd4=True,
-                ),
-                donate_argnums=(2,),
-            ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
-            imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
-            self.assertLessEqual(imem_kb, 2100.0, f"4p16 IMEM {imem_kb:.1f}KB > 2100KB")
+            q_sh = (1, 1024, 4, 2, 128) if is_5d else (1024, 512)
+            kv_sh = (1024, 1, 4, 128) if is_5d else (1024, 128)
+            avals = (
+                jax.ShapeDtypeStruct(q_sh, jnp.bfloat16, sharding=sh),
+                jax.ShapeDtypeStruct(kv_sh, jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((512, 128, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((64,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+            )
+            with (
+                patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                comp = jax.jit(
+                    lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d, o=opt_set, bkv=bkv_sz: rpa_v3_mod.ragged_paged_attention(
+                        q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                        sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, bkv, 256, 512), _prefill_opts=o,
+                        _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=False, _kv_pack_bd4=True,
+                    ),
+                    donate_argnums=(2,),
+                ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                self.assertLessEqual(imem_kb, cap_kb, f"{tag} IMEM {imem_kb:.1f}KB > {cap_kb}KB")
 
 
 if __name__ == "__main__":
