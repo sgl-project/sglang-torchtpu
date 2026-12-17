@@ -978,16 +978,31 @@ def dequant_half_gmm_layout(
     With `buf_5d=None` it allocates the buffer and writes half 0; otherwise it writes half 1 into `buf_5d`
     in place. Merging the major dims then gives `[tok, hidden // 128, 128]` with no XLA relayout copy.
     When `ag_sc_2d=None`, unpacks exact 16-bit bf16 scales from columns `[hidden:hidden+128]` of `ag_i8_3d`.
-    Row-tiled by `row_tile <= 512` so VMEM stays <= 16 MiB at T=28k/32k/48k/64k.
+    Row-tiled up to `row_tile <= 2048` (`t_step=256` for `row_tile >= 1024`) when
+    `ag_sc_2d=None`, and `row_tile <= 512` (`t_step=128`) otherwise.
     """
     ep_sz, half_tok, raw_cols = ag_i8_3d.shape
     packed_sc = ag_sc_2d is None
     hidden_sz = (raw_cols - LANE) if packed_sc else raw_cols
     half_idx = 0 if buf_5d is None else 1
-    col_step = 256 if zero_spill_256 else 1024
+    col_step = 256 if (zero_spill_256 or hidden_sz % 1024 != 0) else 1024
     blocks_per_step = col_step // 128
-    row_tile = _select_dequant_row_tile(half_tok, 512)
+    row_tile = (
+        _select_dequant_single_row_tile(half_tok, raw_cols, hidden_sz)
+        if packed_sc
+        else _select_dequant_row_tile(half_tok, 512)
+    )
     num_rt = half_tok // row_tile
+    t_step = (
+        256
+        if (packed_sc and row_tile >= 1024 and row_tile % 256 == 0)
+        else (128 if row_tile >= 128 and row_tile % 128 == 0 else row_tile)
+    )
+    vmem_limit = (
+        56 * 1024 * 1024
+        if (packed_sc and row_tile >= 768)
+        else 32 * 1024 * 1024
+    )
 
     def _k(*refs):
         if packed_sc:
@@ -996,30 +1011,30 @@ def dequant_half_gmm_layout(
         else:
             i8_ref, sc_ref, dst_out_ref = refs[-3:]
             r = pl.program_id(0)
-            mask_r = jax.lax.broadcasted_iota(jnp.int32, (ep_sz, 128), 0) == r
-        for t_blk in range(row_tile // 128):
-            r0, r1 = t_blk * 128, (t_blk + 1) * 128
+            mask_r = jax.lax.broadcasted_iota(jnp.int32, (ep_sz, t_step), 0) == r
+        for t_blk in range(row_tile // t_step):
+            r0, r1 = t_blk * t_step, (t_blk + 1) * t_step
             if packed_sc:
                 ps = i8_ref[0, r0:r1, hidden_sz : hidden_sz + LANE]
                 lo_u16 = ps[:, 0:1].astype(jnp.int32) & jnp.int32(0xFF)
                 hi_u16 = (ps[:, 64:65].astype(jnp.int32) & jnp.int32(0xFF)) << 8
-                sc_128x1 = jax.lax.bitcast_convert_type(
+                sc_tx1 = jax.lax.bitcast_convert_type(
                     (lo_u16 | hi_u16).astype(jnp.uint16), jnp.bfloat16
                 )
             else:
-                sc_1x128 = jnp.sum(
+                sc_1xt = jnp.sum(
                     jnp.where(mask_r, sc_ref[:, r0:r1].astype(jnp.float32), 0.0),
                     axis=0,
                     keepdims=True,
                 ).astype(jnp.bfloat16)
-                sc_128x1 = jnp.swapaxes(jnp.broadcast_to(sc_1x128, (128, 128)), 0, 1)[
+                sc_tx1 = jnp.swapaxes(jnp.broadcast_to(sc_1xt, (128, t_step)), 0, 1)[
                     :, :1
                 ]
             for c_blk in range(hidden_sz // col_step):
                 c0, c1 = c_blk * col_step, (c_blk + 1) * col_step
-                val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_128x1
+                val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_tx1
                 dst_out_ref[0, 0, r0:r1, c0 // 128 : c1 // 128, :] = val.reshape(
-                    128, blocks_per_step, 128
+                    t_step, blocks_per_step, 128
                 )
 
     in_specs = [pl.BlockSpec((1, row_tile, raw_cols), lambda r, rt: (r, rt, 0))]
@@ -1047,7 +1062,7 @@ def dequant_half_gmm_layout(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=vmem_limit,
         ),
         name=f"dequant_half{half_idx}_gmm_layout{suffix}",
     )(*args)
