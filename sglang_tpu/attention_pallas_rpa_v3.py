@@ -45,6 +45,9 @@ __all__ = [
     "TpuPallasRpaV3AttnBackend",
 ]
 
+# Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K) bq=4096 + staged_qo.
+_ENABLE_W9_OFF_TP8_LC_BQ4096 = True
+
 
 def _import_v3_kernel():
     from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
@@ -665,6 +668,29 @@ def _invoke_v3_kernel(
                 and "full_nogqa8" not in raw_all_toks
             ):
                 eff_lc_toks.add("gqa8")
+        if (
+            _ENABLE_W9_OFF_TP8_LC_BQ4096
+            and not use_w9_preset
+            and is_lc_full
+            and is_tp8_sq_shape
+            and use_dense2
+            and not use_bd4
+            and "nobq4096" not in raw_all_toks
+            and "nobq4096" not in eff_lc_toks
+            and not (
+                eff_lc_toks
+                & {"bq256", "bq512", "bq1024", "bq2048", "bq4096", "bq8192"}
+            )
+            and "full_bq512" not in all_prefill_toks
+            and "full_bq1024" not in all_prefill_toks
+        ):
+            eff_lc_toks.add("bq4096")
+            if (
+                num_q_tokens >= 1024
+                and "nostaged_qo" not in eff_lc_toks
+                and "nostaged_qo" not in raw_all_toks
+            ):
+                eff_lc_toks.add("staged_qo")
         if stationary_q_blocks:
             bq_sz = stationary_q_blocks[0]
             extra["m_block_sizes"] = stationary_q_blocks
