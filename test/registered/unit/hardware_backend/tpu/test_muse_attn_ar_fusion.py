@@ -21,6 +21,7 @@ from sglang_tpu.models.muse_spark import (
     MuseSparkDecoderLayer,
     MuseSparkGatedResidual,
     MuseSparkRMSNorm,
+    MuseSparkTextConfig,
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm import (
     TPU7X_CHIPMATE_XOR,
@@ -469,6 +470,102 @@ class TestMuseAttnArFusion(CustomTestCase):
                             x_sds, q8_sds, qs_sds
                         )
                         self.assertIn("stablehlo.custom_call", exp4.mlir_module())
+
+    def test_decoder_layer_init_prewarms_fused_o_proj_ar_via_tp_group(self):
+        cfg_small = MuseSparkTextConfig(
+            vocab_size=256,
+            hidden_size=1024,
+            intermediate_size=1024,
+            moe_intermediate_size=256,
+            moe_hidden_size=256,
+            num_hidden_layers=1,
+            num_attention_heads=16,
+            num_key_value_heads=2,
+            head_dim=128,
+            num_experts=16,
+            num_experts_per_tok=2,
+            layer_types=["full_attention"],
+            layer_rope_theta=[10000.0],
+            rms_norm_eps=1e-5,
+            post_norm_eps=1e-8,
+            residual_gate_temperature=1.0,
+        )
+
+        class _StubAttnNoTpSize(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.o_proj = SimpleNamespace(tp_group="tp8")
+                self._fp8_attn_proj = False
+
+        fake_tpar = Mock()
+        fake_bar = Mock()
+        fake_tail = Mock()
+        with (
+            patch(
+                "sglang_tpu.models.muse_spark.MuseSparkAttention",
+                side_effect=lambda *a, **kw: _StubAttnNoTpSize(),
+            ),
+            patch(
+                "sglang_tpu.models.muse_spark.MuseSparkMoE",
+                return_value=nn.Identity(),
+            ),
+            patch(
+                "sglang_tpu.models.muse_spark.get_group_rank_size",
+                return_value=(0, 8),
+            ),
+            patch(
+                "sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm.get_muse_decode_tp_ar_res_norm_op",
+                fake_tpar,
+            ),
+            patch(
+                "sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm.get_muse_decode_bridge_ar_op",
+                fake_bar,
+            ),
+            patch(
+                "sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm.get_muse_decode_attn_tail_ar_res_norm_op",
+                fake_tail,
+            ),
+        ):
+            with tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSED_O_PROJ_AR.override(1):
+                MuseSparkDecoderLayer(cfg_small, 0, None, None, "l")
+            fake_tpar.assert_called_once_with(8)
+
+            with tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSED_O_PROJ_AR.override(2):
+                MuseSparkDecoderLayer(cfg_small, 0, None, None, "l")
+            fake_bar.assert_called_once_with(8)
+
+            fake_bar.reset_mock()
+            with (
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSED_O_PROJ_AR.override(0),
+                tpu_envs.SGLANG_TPU_MUSE_DECODE_ATTN_QKV_TPAR.override(True),
+                tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_NORM_LAYOUT.override(5),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router.get_muse_decode_rmsnorm_op",
+                    Mock(),
+                ),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router.get_muse_decode_res_norm_op",
+                    Mock(),
+                ),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router.get_muse_decode_res_only_op",
+                    Mock(),
+                ),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router.get_muse_decode_tp_ag_res_only_op",
+                    Mock(),
+                ),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.decode_norm_router.get_muse_decode_tp_ag_res_norm_op",
+                    Mock(),
+                ),
+            ):
+                MuseSparkDecoderLayer(cfg_small, 0, None, None, "l")
+            fake_bar.assert_called_once_with(8)
+
+            with tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSED_O_PROJ_AR.override(3):
+                MuseSparkDecoderLayer(cfg_small, 0, None, None, "l")
+            fake_tail.assert_called_once_with(8, fp8_wo=False)
 
 
 if __name__ == "__main__":
