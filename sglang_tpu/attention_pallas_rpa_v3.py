@@ -51,6 +51,8 @@ _ENABLE_W9_OFF_TP16_FULL_4P16 = True
 _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
 # Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K, >=8K Q) bq=8192 + bkv=2048 + s2 + staged_qo.
 _ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048 = True
+# Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K, 4K..8K Q) bq=4096 + bkv=2048 + s2 + staged_qo.
+_ENABLE_W9_OFF_TP8_LC_BQ4096_BKV2048 = True
 # Atomic kill switch for W9=0 SWA-2048 fused query-epilogue (`sw2048_fuse`).
 _ENABLE_W9_OFF_SW2048_FUSE = True
 # Atomic kill switch for W9=0 TP=8 dense2 <=32K Full-Attn K/V 2x-reuse (`nomk_k2`).
@@ -698,12 +700,8 @@ def _invoke_v3_kernel(
             and "full_bq512" not in all_prefill_toks
             and "full_bq1024" not in all_prefill_toks
         ):
-            use_tp8_lc_b8k_b2k = (
-                _ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048
-                and num_q_tokens >= 8192
-                and "nobq8192" not in raw_all_toks
-                and "nobq8192" not in eff_lc_toks
-                and "nobkv2048" not in raw_all_toks
+            no_explicit_bkv_b2k = (
+                "nobkv2048" not in raw_all_toks
                 and "nobkv2048" not in eff_lc_toks
                 and "nobkv2k" not in raw_all_toks
                 and "nobkv2k" not in eff_lc_toks
@@ -721,6 +719,19 @@ def _invoke_v3_kernel(
                     }
                 )
             )
+            use_tp8_lc_b8k_b2k = (
+                _ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048
+                and num_q_tokens >= 8192
+                and "nobq8192" not in raw_all_toks
+                and "nobq8192" not in eff_lc_toks
+                and no_explicit_bkv_b2k
+            )
+            use_tp8_lc_b4k_b2k = (
+                _ENABLE_W9_OFF_TP8_LC_BQ4096_BKV2048
+                and not use_tp8_lc_b8k_b2k
+                and num_q_tokens >= 4096
+                and no_explicit_bkv_b2k
+            )
             if use_tp8_lc_b8k_b2k:
                 eff_lc_toks.add("bq8192")
                 eff_lc_toks.add("bkv2048")
@@ -730,6 +741,12 @@ def _invoke_v3_kernel(
                     eff_lc_toks.add("s2")
             else:
                 eff_lc_toks.add("bq4096")
+                if use_tp8_lc_b4k_b2k:
+                    eff_lc_toks.add("bkv2048")
+                    if not (
+                        (eff_lc_toks | raw_all_toks) & {"s3", "mixed_s3", "nos2"}
+                    ):
+                        eff_lc_toks.add("s2")
             if (
                 num_q_tokens >= 1024
                 and "nostaged_qo" not in eff_lc_toks

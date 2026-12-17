@@ -15343,7 +15343,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # >32K Full (64K, 128K, 256K) with >=8K Q: bq=8192, bkv=2048, s2 (no mixed_s3), staged_qo ON.
+        # >32K Full (64K, 128K, 256K): >=8K Q -> (8192, 2048, s2); 4K..8K Q (and nobq8192) -> (4096, 2048, s2).
         for pps_lc in (128, 256, 512):
             kw = _cap(8192, 8, pps_lc)
             self.assertEqual(kw["m_block_sizes"], (8192, 2048, 256, 512))
@@ -15351,12 +15351,23 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertNotIn("mixed_s3", kw["_prefill_opts"])
             self.assertNotIn("mk128", kw["_prefill_opts"])
             self.assertNotIn("fp8_qk", kw["_prefill_opts"])
+            for q_mid in (4096, 6144):
+                kw_m = _cap(q_mid, 8, pps_lc)
+                self.assertEqual(kw_m["m_block_sizes"], (4096, 2048, 256, 512))
+                self.assertIn("staged_qo", kw_m["_prefill_opts"])
+                self.assertNotIn("mixed_s3", kw_m["_prefill_opts"])
 
-        # Opt-outs and kill switch fall back cleanly to bq=4096, bkv=4096, mixed_s3; s3 keeps (8192, 2048).
+        kw_nobq8 = _cap(8192, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobq8192")
+        self.assertEqual(kw_nobq8["m_block_sizes"], (4096, 2048, 256, 512))
+        self.assertIn("staged_qo", kw_nobq8["_prefill_opts"])
+        self.assertNotIn("mixed_s3", kw_nobq8["_prefill_opts"])
+
+        # Opt-outs and kill switches fall back cleanly to bq=4096, bkv=4096, mixed_s3; s3 keeps bkv=2048.
         for kw_fb in (
-            _cap(8192, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobq8192"),
             _cap(8192, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobkv2048"),
+            _cap(4096, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobkv2048"),
             _cap(8192, 8, 128, lc_opts="bkv4096"),
+            _cap(4096, 8, 128, lc_opts="bkv4096"),
             _cap(8192, 8, 128, lc_opts="bq4096"),
         ):
             self.assertEqual(kw_fb["m_block_sizes"], (4096, 4096, 256, 512))
@@ -15364,11 +15375,20 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             self.assertIn("mixed_s3", kw_fb["_prefill_opts"])
         with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048", False):
             kw_k8 = _cap(8192, 8, 128)
-            self.assertEqual(kw_k8["m_block_sizes"], (4096, 4096, 256, 512))
-            self.assertIn("mixed_s3", kw_k8["_prefill_opts"])
-        kw_s3 = _cap(8192, 8, 128, lc_opts="s3")
-        self.assertEqual(kw_s3["m_block_sizes"], (8192, 2048, 256, 512))
-        self.assertIn("mixed_s3", kw_s3["_prefill_opts"])
+            self.assertEqual(kw_k8["m_block_sizes"], (4096, 2048, 256, 512))
+            self.assertNotIn("mixed_s3", kw_k8["_prefill_opts"])
+            with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_LC_BQ4096_BKV2048", False):
+                kw_k4 = _cap(8192, 8, 128)
+                self.assertEqual(kw_k4["m_block_sizes"], (4096, 4096, 256, 512))
+                self.assertIn("mixed_s3", kw_k4["_prefill_opts"])
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_LC_BQ4096_BKV2048", False):
+            kw_4k_off = _cap(4096, 8, 128)
+            self.assertEqual(kw_4k_off["m_block_sizes"], (4096, 4096, 256, 512))
+            self.assertIn("mixed_s3", kw_4k_off["_prefill_opts"])
+        for q_s3, exp_bq in ((8192, 8192), (4096, 4096)):
+            kw_s3 = _cap(q_s3, 8, 128, lc_opts="s3")
+            self.assertEqual(kw_s3["m_block_sizes"], (exp_bq, 2048, 256, 512))
+            self.assertIn("mixed_s3", kw_s3["_prefill_opts"])
 
         # Clamp: 1024/2048 tokens on >32K keep staged_qo (staying below 4MB IMEM); <1024 drops staged_qo.
         kw_2k = _cap(2048, 8, 128)
@@ -15450,6 +15470,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         dist = jnp.array([0, 0, 1], dtype=jnp.int32)
         interp_cases = [
             (128, 4096, 4608, 4096, 4096, new_opts, "64K_bq4096"),
+            (128, 4096, 4608, 4096, 2048, new_s2_opts, "64K_bq4096_bkv2048_s2"),
             (256, 1024, 8704, 1024, 4096, new_opts, "128K_multi_bkv"),
             (512, 1024, 8704, 1024, 4096, new_opts, "256K_multi_bkv"),
             (128, 1536, 4608, 1024, 4096, new_opts, "partial_tail_1536"),
@@ -15497,6 +15518,8 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         sh = SingleDeviceSharding(t221)
         for dim_lbl, q_sh, k_sh, mb_aot, opts_aot, lim_kb in (
             ("2d_bq4k", (4096, 1024), (4096, 256), (4096, 4096, 256, 512), new_opts, 3950.0),
+            ("2d_bq4k_b2k_s2", (4096, 1024), (4096, 256), (4096, 2048, 256, 512), new_s2_opts, 2950.0),
+            ("5d_bq4k_b2k_s2", (1, 4096, 8, 2, 128), (4096, 1, 4, 128), (4096, 2048, 256, 512), new_s2_opts, 2950.0),
             ("2d_bq8k_b2k_s2", (8192, 1024), (8192, 256), (8192, 2048, 256, 512), new_s2_opts, 3100.0),
             ("5d_bq8k_b2k_s2", (1, 8192, 8, 2, 128), (8192, 1, 4, 128), (8192, 2048, 256, 512), new_s2_opts, 3100.0),
         ):
