@@ -176,4 +176,6 @@ def tp_gather(hidden_states: torch.Tensor, forward_batch: ForwardBatch) -> torch
 
 def attn_tp_slice(tensor: torch.Tensor) -> torch.Tensor:
     parallel = get_parallel()
-    return tensor.tensor_split(parallel.attn_tp_size)[parallel.attn_tp_rank]
+    from sglang.srt.layers.dp_attention import attn_tp_rows
+
+    return attn_tp_rows(tensor, parallel.attn_tp_size, parallel.attn_tp_rank)

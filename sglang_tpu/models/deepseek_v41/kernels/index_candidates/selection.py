@@ -201,6 +201,7 @@ def select_indices_and_blocks(
     score_width: int,
     *,
     query_start_loc: jax.Array | None = None,
+    page_stride: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Score the paged cache densely and optionally publish candidate blocks."""
     dense = functools.partial(
@@ -216,6 +217,7 @@ def select_indices_and_blocks(
         unordered,
         score_width,
         query_start_loc=query_start_loc,
+        page_stride=page_stride,
     )
     if not candidate_write or candidates.shape[1] * block_size >= score_width:
         return dense(), candidates
@@ -240,11 +242,20 @@ def prepare_candidate_keys(
     requests: jax.Array,
     block: int,
     width: int,
+    *,
+    page_stride: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """Gather published candidate rows, whose IDs ascend before -1 padding."""
     return tuple(
         prepare_candidates(
-            cache, page_table, candidates, requests, block, width, ascending=True
+            cache,
+            page_table,
+            candidates,
+            requests,
+            block,
+            width,
+            ascending=True,
+            page_stride=page_stride,
         )
     )
 

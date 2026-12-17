@@ -111,10 +111,8 @@ def prepare_fused_moe_rs(layer: torch.nn.Module) -> None:
 
 @functools.cache
 def _get_mesh():
-    from torch_tpu._internal.pallas import get_pallas_mesh
-
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    return get_pallas_mesh(("data", "model"), (1, world_size))
+    return torch.tpu.pallas.get_pallas_mesh(("data", "model"), (1, world_size))
 
 
 def _build_fused_moe_rs_op():
@@ -124,7 +122,6 @@ def _build_fused_moe_rs_op():
 
     import jax
     from jax.sharding import PartitionSpec as P
-    from torch_tpu._internal.pallas import jax_op
 
     from sglang_tpu.moe.pallas.fused_rs.fused_moe import fused_moe_func_rs
 
@@ -188,7 +185,7 @@ def _build_fused_moe_rs_op():
     # Forward the mesh's device assignment while preserving the Torch-local
     # shapes: the kernel already consumes local expert weights and returns a
     # local token shard.
-    custom_op = jax_op(
+    custom_op = torch.tpu.pallas.jax_op(
         _FUSED_MOE_RS_OP_NAME,
         _wrapped,
         mesh=mesh,

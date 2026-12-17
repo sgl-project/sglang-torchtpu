@@ -13,6 +13,7 @@ Reuses the GDN skeleton (metadata, buffered refs, state selection, conv1d) with
 `GDNConfig.conv_only`: no recurrent state, gates or activation.
 """
 
+import dataclasses
 import functools
 
 import jax
@@ -185,6 +186,8 @@ def fused_sconv(
     seq_lens: jax.Array,  # [num_seqs], including this call's tokens
     dyn: jax.Array | None = None,  # [T, n_heads, K] lag-major
     read_offsets: jax.Array | None = None,  # [num_seqs]
+    track_indices: jax.Array | None = None,  # [num_seqs] radix snapshot slots
+    track_end: jax.Array | None = None,  # [num_seqs] packed end offsets, -1 = none
     *,
     use_residual: bool = True,
     num_spec_tokens: int = 0,
@@ -198,9 +201,13 @@ def fused_sconv(
     Sequences `[0, distribution[0])` run batched (one token, or a verify
     window of `num_spec_tokens + 1` writing one state per position); the rest
     up to `distribution[2]` run one sequence per tile. Rows past them are 0.
+    A row with `track_end` >= 0 also writes the state at that offset, which must end
+    a tile, into `track_indices` (as fused_conv1d_gdn).
     """
     if batched_only and prefill_only:
         raise ValueError("batched_only and prefill_only are mutually exclusive")
+    if track_indices is not None and num_spec_tokens:
+        raise ValueError("Radix snapshots require non-speculative states")
     dynamic = dyn is not None
     batch_size, dim = x.shape
     kernel_size = weight.shape[0] if dynamic else weight.shape[-1]
@@ -273,6 +280,8 @@ def fused_sconv(
                 state_indices=state_indices,
                 read_offsets=read_offsets.astype(jnp.int32),
                 distribution=distribution,
+                track_indices=track_indices,
+                track_end=track_end,
             ),
         )
 
@@ -295,9 +304,11 @@ def _metadata(
     state_indices: jax.Array,
     read_offsets: jax.Array,
     distribution: jax.Array,
+    track_indices: jax.Array | None,
+    track_end: jax.Array | None,
 ) -> memory_ref.MetadataRef:
     if cfg.mode == config.GDNMode.PER_SEQ:
-        return metadata.compute_per_seq_metadata(
+        metadata_obj = metadata.compute_per_seq_metadata(
             cfg=cfg,
             seq_lens=seq_lens,
             query_start_loc=query_start_loc,
@@ -306,13 +317,23 @@ def _metadata(
             start_seq=distribution[0],
             end_seq=distribution[-1],
         )
-    return metadata.compute_batched_seq_metadata(
-        cfg=cfg,
-        seq_lens=seq_lens,
-        query_start_loc=query_start_loc,
-        state_indices=state_indices,
-        read_offsets=read_offsets,
-        end_seq=distribution[0],
+    else:
+        metadata_obj = metadata.compute_batched_seq_metadata(
+            cfg=cfg,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            read_offsets=read_offsets,
+            end_seq=distribution[0],
+        )
+    if track_indices is None:
+        return metadata_obj
+    # PER_SEQ rotates sequences past the batched segment; route snapshots the same way.
+    shift = -distribution[0] if cfg.mode == config.GDNMode.PER_SEQ else 0
+    return dataclasses.replace(
+        metadata_obj,
+        s_idx_to_track_indices=jnp.roll(track_indices, shift),
+        s_idx_to_track_end=jnp.roll(track_end, shift),
     )
 
 

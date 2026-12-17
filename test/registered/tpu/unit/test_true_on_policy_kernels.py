@@ -61,7 +61,6 @@ def _gdn_decode_step_op():
     """The engine kernel on its decode path: one token of one request, state slot 1."""
     import jax
     import jax.numpy as jnp
-    from torch_tpu._internal import pallas
 
     from sglang_tpu.attention.pallas.gdn import fused_conv1d_gdn
     from sglang_tpu.pallas_export import tpu_info_for_cpu_export
@@ -101,7 +100,9 @@ def _gdn_decode_step_op():
             )
         return conv_state, recurrent_state, out
 
-    return pallas.jax_op("sglang_tpu_true_on_policy_test::gdn_decode_step", decode_step)
+    return torch.tpu.pallas.jax_op(
+        "sglang_tpu_true_on_policy_test::gdn_decode_step", decode_step
+    )
 
 
 @unittest.skipIf(not _TPU, "needs a TPU")
@@ -168,6 +169,45 @@ class TestTrueOnPolicyKernels(CustomTestCase):
             1, target.long()[:, None]
         )[:, 0]
         self.assertLess((out.double() - ref).abs().max().item(), 1e-5)
+
+    def test_sampler_hook_scores_padded_rows_of_a_greedy_batch(self):
+        from types import SimpleNamespace
+
+        from sglang_tpu.rl.true_on_policy.hooks import true_on_policy_sampler
+
+        # Padded greedy sampling keeps live-row (3) temperatures on the host.
+        logits = _rnd(8, 5000, scale=3.0)
+        tokens = torch.randint(0, 5000, (8,)).to("tpu")
+        output = SimpleNamespace(next_token_logits=logits)
+        info = SimpleNamespace(temperatures=torch.ones(3, 1))
+        sample = lambda *args, **kwargs: tokens  # noqa: E731
+        self.assertIs(true_on_policy_sampler(sample, None, output, info, True), tokens)
+        ref = torch.log_softmax(logits.cpu().double(), dim=-1)
+        ref = ref.gather(1, tokens.cpu()[:, None])[:, 0]
+        actual = output.next_token_logprobs.cpu().double()
+        self.assertEqual(actual.shape, (8,))
+        self.assertLess((actual - ref).abs().max().item(), 1e-5)
+
+    def test_sampler_hook_scores_live_and_bucket_temperatures(self):
+        from types import SimpleNamespace
+
+        from sglang_tpu.rl.true_on_policy.hooks import true_on_policy_sampler
+
+        logits = _rnd(8, 5000, scale=3.0)
+        tokens = torch.randint(0, 5000, (8,)).to("tpu")
+        live = torch.tensor([[0.7], [1.0], [1.3]])
+        bucket = torch.cat([live, torch.ones(5, 1)]).to("tpu")
+        expected = torch.cat([live, torch.ones(5, 1)])[:, 0].double()
+        ref = torch.log_softmax(logits.cpu().double() / expected[:, None], dim=-1)
+        ref = ref.gather(1, tokens.cpu()[:, None])[:, 0]
+        # Live-row host temperatures (greedy) and bucket-row device ones (sampled).
+        for temperatures in (live, bucket):
+            output = SimpleNamespace(next_token_logits=logits)
+            info = SimpleNamespace(temperatures=temperatures)
+            sample = lambda *args, **kwargs: tokens  # noqa: E731
+            true_on_policy_sampler(sample, None, output, info, True)
+            actual = output.next_token_logprobs.cpu().double()
+            self.assertLess((actual - ref).abs().max().item(), 1e-5)
 
     def test_rms_norm_rounds_where_forward_native_rounds(self):
         x, r, w = _rnd(1024, 1024), _rnd(1024, 1024, seed=1), _rnd(1024, seed=2)

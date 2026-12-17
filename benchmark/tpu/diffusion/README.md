@@ -7,7 +7,13 @@ text encoder, the highest TPU clock and a 65536 KiB scoped-VMEM limit for XLA fu
 recipe compiles per transformer block (`--regional-compile`), which keeps each block's collectives inside its program,
 and runs Ulysses across the two cores of a chip with a K/V all-gather ring across chips. The MiniMax-H3 recipe runs each
 denoise step's DiT blocks as one Pallas megakernel call instead of compiled blocks, on 1, 2 or 4 chips of a host or on
-8 chips of a 2x2x2 slice over two hosts.
+8 chips of a 2x2x2 slice over two hosts. The Wan2.2 megakernel recipe runs the 40 DiT blocks of a forward as one Pallas
+call (`SGLANG_TPU_ENABLE_WAN_MEGAKERNEL`), CFG-parallel x Ulysses over every core with no ring; on one chip its text
+encoder's weights stay in host memory and move to the TPU for each use, leaving HBM for the 1280x720 VAE decode. With
+`SGLANG_TPU_OPT_WAN_VAE_CONV_OUT_CHANNELS=128` the Wan VAE's last convolution runs at 128 output channels (zero-padded
+weights, the 3 real channels kept), and with
+`SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS=xla_tpu_enable_offloading_copy_to_sparsecore=false` the decode's relayout copies run
+on the TensorCores.
 
 | Recipe | Model | Cores | Parallelism |
 | :--- | :--- | :---: | :--- |
@@ -15,6 +21,7 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 | `flux2_dev.sh` | `black-forest-labs/FLUX.2-dev` | 8 | Ulysses = cores (48 heads) |
 | `zimage_turbo.sh` | `Tongyi-MAI/Z-Image-Turbo` | 8 or 1 | Ulysses = cores (30 heads, padded to 32) |
 | `wan22_a14b.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8 | CFG 2 x Ulysses 2 x ring 2 |
+| `wan22_a14b_megakernel.sh` | `Wan-AI/Wan2.2-T2V-A14B-Diffusers`, `Wan-AI/Wan2.2-I2V-A14B-Diffusers` | 8, 4 or 2; 16 on two hosts | CFG 2 x Ulysses (cores / 2), DiT megakernel |
 | `ltx2.sh` | `Lightricks/LTX-2` | 8 | Ulysses 8 (32 heads) |
 | `pika_h3_flex.sh` | `Pika-Labs/Pika-H3-Flex` | 8 | Ulysses 8, LoRA adapters unmerged |
 | `qwen_image.sh` | `Qwen/Qwen-Image`, `Qwen/Qwen-Image-Edit-2511`, `FireRedTeam/FireRed-Image-Edit-1.1` | 1 or 8 | Ulysses = cores (24 heads) |
@@ -31,7 +38,8 @@ denoise step's DiT blocks as one Pallas megakernel call instead of compiled bloc
 Override `NUM_GPUS`, `PARALLEL_ARGS`, `MODEL_ARGS`, `HOST` (default `127.0.0.1`) or `PORT` from the environment
 (an empty `PARALLEL_ARGS`/`MODEL_ARGS` drops the recipe's flags). Flags in `LIBTPU_INIT_ARGS` are kept; the clock and
 scoped-VMEM defaults are benchmark settings, added unless it sets them. Extra arguments are passed to the server,
-e.g. `./ltx2.sh --warmup-resolutions 1280x704`.
+e.g. `./ltx2.sh --warmup-resolutions 1280x704`. `SGLANG_DIFFUSION_WAN_VAE_DECODE_CHUNK_FRAMES=5 ./wan22_a14b.sh` decodes
+the Wan VAE five latent frames per decoder call after the first frame, instead of one.
 
 ## Performance
 
@@ -152,6 +160,8 @@ curl -s -X POST http://localhost:30000/v1/videos -H "Content-Type: application/j
   "size": "1280x720", "num_frames": 81, "num_inference_steps": 40, "guidance_scale": 4.0, "seed": 42
 }'
 ```
+
+`wan22_a14b_megakernel.sh` takes the same request, at the size it warms up.
 
 Wan2.2-Animate-2-14B (`wan_animate_2.sh`; `input_reference` is the image to animate, `video_path` the motion video
 the server reads, and `size` a pixel-area budget the output fits at the image's aspect ratio):

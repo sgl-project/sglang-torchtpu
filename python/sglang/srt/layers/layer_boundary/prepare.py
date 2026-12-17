@@ -31,6 +31,8 @@ from sglang.srt.layers.cp.interleave import (
 from sglang.srt.layers.dp_attention import (
     attn_rank0_scale,
     attn_tp_all_gather_into_tensor,
+    attn_tp_rows,
+    attn_tp_rows_add_inplace,
     dp_scatter,
     get_moe_cp_size,
     is_allocation_symmetric,
@@ -549,7 +551,7 @@ def _tp_reduce_scatter_update_read_gather(
     parallel = get_parallel()
     if hidden_states.shape[0] == 0:
         return hidden_states, hidden_states
-    shard = hidden_states.tensor_split(parallel.tp_size)[parallel.tp_rank]
+    shard = attn_tp_rows(hidden_states, parallel.tp_size, parallel.tp_rank)
     if reduces:
         parallel.tp_group.reduce_scatter_tensor(shard, hidden_states)
     else:
@@ -640,8 +642,9 @@ def _tp_all_reduce_with_scattered_residual(
     if hidden_states.shape[0] == 0:
         return hidden_states, hidden_states
 
-    scattered_states = hidden_states.tensor_split(parallel.tp_size)[parallel.tp_rank]
-    scattered_states += residual
+    attn_tp_rows_add_inplace(
+        hidden_states, parallel.tp_size, parallel.tp_rank, residual
+    )
     residual = tensor_model_parallel_all_reduce(hidden_states)
     return read.read(residual, norm)
 

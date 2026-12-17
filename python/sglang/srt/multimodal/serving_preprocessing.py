@@ -6,11 +6,10 @@ import torch
 from transformers import BaseImageProcessor
 
 from sglang.srt import platforms
-from sglang.srt.utils import is_cpu, is_npu, is_tpu, is_xpu
+from sglang.srt.utils import is_cpu, is_npu, is_xpu
 
 _is_cpu = is_cpu()
 _is_npu = is_npu()
-_is_tpu = is_tpu()
 _is_xpu = is_xpu()
 
 
@@ -71,10 +70,6 @@ def fast_image_processor_device(
         return "cpu"
     if _is_xpu:
         return "xpu"
-    if _is_tpu:
-        # transformers image processors don't support TPU as a device.
-        # Preprocess on CPU; the model runner will move tensors to TPU.
-        return "cpu"
     if _is_npu:
         return None if processor.__class__.__name__ == "Glm4vProcessor" else "npu"
     platform = platforms.current_platform
