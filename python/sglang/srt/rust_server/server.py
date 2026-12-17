@@ -30,7 +30,7 @@ import psutil
 
 from sglang.srt.disaggregation.kv_events import select_kv_publisher_dp_rank
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import GenerateReqInput, ShutdownReq
+from sglang.srt.managers.io_struct import AbortReq, GenerateReqInput, ShutdownReq
 from sglang.srt.managers.load_snapshot import IntakeCounter
 from sglang.srt.managers.scheduler_components.dp_attn import DRAIN_STATE_NO_LISTENER
 from sglang.srt.managers.utils import (
@@ -83,7 +83,7 @@ from sglang.srt.utils.json_response import ORJSON_RESPONSE_OPTIONS
 from sglang.srt.utils.network import NetworkAddress, get_local_ip_auto
 
 if TYPE_CHECKING:
-    from sglang.srt.managers.io_struct import AbortReq, BatchTokenIDOutput
+    from sglang.srt.managers.io_struct import BatchTokenIDOutput
     from sglang.srt.managers.req_types import MultimodalProcessorOutput
     from sglang.srt.managers.schedule_batch import Req
     from sglang.srt.managers.scheduler import Scheduler
@@ -101,6 +101,18 @@ _EXTRAS_HEADER_COLS = 12
 DRAIN_DRAINING = 1
 DRAIN_FORCE_REQUESTED = 2
 DRAIN_CLOSED = 4
+
+
+class AdmissionAbortError(Exception):
+    """Raised by a subclass's ``_admit_ext`` to end the request on an abort
+    frame carrying ``finished_reason`` (a ``FINISH_ABORT`` dict), as the
+    scheduler ends one, instead of on a plain error."""
+
+    finished_reason: dict
+
+    def __init__(self, finished_reason: dict):
+        super().__init__(finished_reason.get("message"))
+        self.finished_reason = finished_reason
 
 
 def _is_loopback(host: str) -> bool:
@@ -934,7 +946,15 @@ class RustServer:
                 type(e).__name__,
                 e,
             )
-            self.server.push_error(obj.rid, f"invalid request: {e}")
+            if isinstance(e, AdmissionAbortError):
+                self._push_abort_frame(
+                    AbortReq(rid=obj.rid, finished_reason=e.finished_reason),
+                    prompt_tokens=len(obj.input_ids),
+                    cached_tokens=0,
+                    reasoning_tokens=0,
+                )
+            else:
+                self.server.push_error(obj.rid, f"invalid request: {e}")
             raise
         return obj
 
@@ -1016,6 +1036,20 @@ class RustServer:
         reset the ones a stream already reported. The frame is marked as ended
         outside the stream: like ``_handle_abort_req``, the frontend records no
         request metrics for it."""
+        self._push_abort_frame(
+            abort,
+            prompt_tokens=len(req.origin_input_ids),
+            cached_tokens=req.cached_tokens,
+            reasoning_tokens=req.reasoning_tokens,
+        )
+
+    def _push_abort_frame(
+        self,
+        abort: AbortReq,
+        prompt_tokens: int,
+        cached_tokens: int,
+        reasoning_tokens: int,
+    ) -> None:
         finish_reason = abort.finished_reason or {
             "type": "abort",
             "message": abort.abort_message or "Abort in waiting queue",
@@ -1023,10 +1057,10 @@ class RustServer:
         header_cols = [
             [abort.rid],
             [finish_reason],
-            [len(req.origin_input_ids)],
+            [prompt_tokens],
             [0],
-            [req.cached_tokens],
-            [req.reasoning_tokens],
+            [cached_tokens],
+            [reasoning_tokens],
         ]
         header_cols += [[]] * _EXTRAS_HEADER_COLS
         header_cols += [

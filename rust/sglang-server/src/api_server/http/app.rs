@@ -115,6 +115,8 @@ pub async fn serve(
     http_layer: Option<HttpLayer>,
     generate_hook: Option<Arc<dyn GenerateHook>>,
     generate_body_hook: Option<Arc<dyn GenerateBodyHook>>,
+    // Whether native `/generate` keeps the bodies the MM processor asks for.
+    keep_received_body: bool,
     // The runtime's shutdown signal, shared with every worker stage: it fires
     // (disconnects) when `Runtime::request_shutdown` drops the sender, at
     // which point `serve` stops accepting and its in-flight handlers are
@@ -195,7 +197,7 @@ pub async fn serve(
         app,
         &server_args.deployment_info,
         server_args.enable_request_header_overrides,
-        core,
+        core.clone(),
     ) {
         Ok(app) => app,
         Err(error) => {
@@ -207,6 +209,9 @@ pub async fn serve(
     };
     // Outside the embedding package's layers, so they read decompressed bodies.
     app = request_decompression::apply(app, &server_args);
+    if keep_received_body {
+        app = request_decompression::keep_received_bodies(app, core);
+    }
     // Outside the extension layer, so its routes are keyed too. The bootstrap
     // registry below stays open, as Python serves it on its own server. Auth
     // runs before decompression, so an unauthenticated body is never inflated.

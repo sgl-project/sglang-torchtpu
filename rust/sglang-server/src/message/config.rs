@@ -89,6 +89,9 @@ pub struct RuntimeConfig {
     /// scheduler field is reported: the state also carries the launch
     /// arguments, credentials included.
     pub server_info_state_keys: Vec<String>,
+    /// Keep native `/generate` bodies as received for the MM processor that
+    /// asks for them (`MmProcessor::keeps_received_body`).
+    pub keep_received_body: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -101,6 +104,7 @@ impl Default for RuntimeConfig {
             generate_validator: None,
             abort_hook: None,
             server_info_state_keys: Vec::new(),
+            keep_received_body: false,
         }
     }
 }

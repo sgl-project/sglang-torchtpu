@@ -403,9 +403,9 @@ impl CoreHandle {
         // no deadline: the pool starts during launch, and runtime shutdown
         // cancels a waiting handler with the api runtime.
         let processor = if self.inner.multimodal {
-            Some(self.inner.mm_processor.wait().await)
+            Some(self.wait_mm_processor().await)
         } else {
-            self.inner.mm_processor.get()
+            self.mm_processor()
         };
         prefetch::prefetch_all(requests, &self.inner.mm_limits, processor)
             .await
@@ -487,6 +487,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,
@@ -562,6 +563,7 @@ impl CoreCall {
                 generation: None,
                 last_output: LastOutput::default(),
                 abort_deadline: None,
+                request_end: None,
             },
             None,
             None,

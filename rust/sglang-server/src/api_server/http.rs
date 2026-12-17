@@ -8,7 +8,7 @@ mod hicache;
 mod info;
 mod loads;
 mod metrics;
-mod native_api;
+pub(crate) mod native_api;
 mod openai;
 pub(crate) mod pre_generate;
 mod request_decompression;
