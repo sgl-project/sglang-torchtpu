@@ -3,8 +3,8 @@
 SGLANG_TPU_RPA_V3_DECODE_SHARED32_PG1 = EnvBool(False):
 - Default OFF (False): 100% strict 0-ULP and +0.0KB IMEM preserved across all workloads.
 - Opt-in ON (True): enables repacked 1-sequence (pg=2, pbp=16, sub_pg=8) _run_repacked_pg1
-  for BF32 shared32 dense2 (B <= 128), cutting -21.24%..-52.28% latency at <=1-ULP
-  (mad0 <= 6.1e-5) while leaving SH32, B>=256, shared>=64, and TP=16 BD4 untouched.
+  for BF32 shared32 dense2 (B <= 384), cutting -20.43%..-54.96% latency at <=1-ULP
+  (mad0 <= 6.1e-5) while leaving SH32, B>=512, shared>=64, and TP=16 BD4 untouched.
 """
 
 from __future__ import annotations
@@ -164,7 +164,7 @@ class TestMuseW9DecRpaW144(unittest.TestCase):
             self.assertEqual((cfg_off.priv_group_size, cfg_off.priv_blk_pages, slot_off), (1, 0, 8))
 
             os.environ["SGLANG_TPU_RPA_V3_DECODE_SHARED32_PG1"] = "1"
-            for b_ok in (32, 64, 128):
+            for b_ok in (32, 64, 128, 256, 384):
                 cfg_on, _, slot_on, _, ok_on = mk_base.resolve_step_c_rpa_plan(
                     rm_bf32,
                     sliding_window=None,
@@ -182,22 +182,22 @@ class TestMuseW9DecRpaW144(unittest.TestCase):
                 self.assertTrue(ok_on)
                 self.assertEqual((cfg_on.priv_group_size, cfg_on.priv_blk_pages, slot_on), (2, 16, 32))
 
-            # Guards with flag ON: B=256, SH32, TP=16 BD4 stay untouched.
-            cfg_256, _, slot_256, _, _ = mk_base.resolve_step_c_rpa_plan(
+            # Guards with flag ON: B=512, SH32, TP=16 BD4 stay untouched.
+            cfg_512, _, slot_512, _, _ = mk_base.resolve_step_c_rpa_plan(
                 rm_bf32,
                 sliding_window=None,
                 pages_per_seq=256,
                 phys_page_rows=256,
                 kv_pack_dense2=True,
                 kv_pack_bd4=False,
-                b_tokens=256,
-                max_num_seqs=256,
+                b_tokens=512,
+                max_num_seqs=512,
                 shared_group_size=32,
                 has_shared_prefix=True,
                 allow_large_b=True,
                 world_size=8,
             )
-            self.assertEqual((cfg_256.priv_group_size, cfg_256.priv_blk_pages, slot_256), (1, 0, 8))
+            self.assertEqual((cfg_512.priv_group_size, cfg_512.priv_blk_pages, slot_512), (1, 0, 8))
             cfg_sh, _, slot_sh, _, _ = mk_base.resolve_step_c_rpa_plan(
                 rm_sh32,
                 sliding_window=None,
@@ -445,7 +445,9 @@ class TestMuseW9DecRpaW144(unittest.TestCase):
             ("TP8_D2_B32_256K_BF32_SH32", 8, 32, 512, 32, False, True),
             ("TP8_D2_B64_256K_BF32_SH32", 8, 64, 512, 32, False, True),
             ("TP8_D2_B128_256K_BF32_SH32", 8, 128, 512, 32, False, True),
-            ("GUARD_TP8_D2_B256_256K_BF32_SH32", 8, 256, 512, 32, False, False),
+            ("TP8_D2_B256_256K_BF32_SH32", 8, 256, 512, 32, False, True),
+            ("TP8_D2_B384_256K_BF32_SH32", 8, 384, 512, 32, False, True),
+            ("GUARD_TP8_D2_B512_256K_BF32_SH32", 8, 512, 512, 32, False, False),
             ("GUARD_TP8_D2_B128_256K_SH32", 8, 128, 512, 32, True, False),
             ("GUARD_TP8_D2_B64_256K_BF64", 8, 64, 512, 64, False, False),
             ("GUARD_TP16_BD4_B128_256K_BF32_SH32", 16, 128, 512, 32, False, False),
