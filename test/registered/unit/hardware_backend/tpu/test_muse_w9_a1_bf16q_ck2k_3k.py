@@ -28,10 +28,10 @@ class TestMuseW9A1Bf16qCk2k3k(unittest.TestCase):
         q_size, kv_cols = h_q * 64, 2 * h_kv * 64
 
         expected = (
-            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12"),
+            (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1_wq1"),
             (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns6_snq512_sng512_co_gco_wg1"),
             (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1"),
-            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns12"),
+            (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1_wq1"),
         )
         try:
             with (
@@ -119,7 +119,7 @@ class TestMuseW9A1Bf16qCk2k3k(unittest.TestCase):
                 mock.patch.object(pl, "pallas_call", _eager_interp),
                 jax.default_device(devs[0]),
             ):
-                for c_k in (2048, 3072):
+                for c_k in (1024, 2048, 3072, 4096):
                     with self.subTest(c_k=c_k):
                         x_i = jnp.asarray(rng.normal(0, 0.25, (8, c_k, k_dim)), jnp.float8_e4m3fn)
                         wq_i = jnp.asarray(rng.normal(0, 0.05, (8, 8, k_dim, q_size + kv_cols)), jnp.float8_e4m3fn)
