@@ -980,6 +980,8 @@ def build_eplb_moe_op(
     topk_prune: bool = False,
     stack_4d: bool = False,
     stream_bf16: bool = False,
+    extra_ag_n: int = 0,
+    wgate_ag_overlap_mode: int = 0,
 ):
     """Export a dedicated Torch custom op for prefill MoE when EPLB or skip-pad is enabled.
 
@@ -1024,16 +1026,22 @@ def build_eplb_moe_op(
     )
     ccs_op_sfx = ccs_sfx if (ccs_sfx and ccs_sfx not in op_extra_tag) else ""
     stack_sfx = "_4d" if stack_4d else ""
+    ag_mode_sfx = "_d" if wgate_ag_overlap_mode == 2 else ""
+    ag_sfx = f"_ag{extra_ag_n}{ag_mode_sfx}" if extra_ag_n > 0 else ""
     sbf16_sfx = "_sbf16" if (stream_bf16 and "_sbf16" not in op_extra_tag) else ""
-    op_name = f"sglang_tpu_pallas::muse_prefill_moe{stack_sfx}{glue}{op_extra_tag}{sbf16_sfx}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
+    op_name = f"sglang_tpu_pallas::muse_prefill_moe{stack_sfx}{ag_sfx}{glue}{op_extra_tag}{sbf16_sfx}{ccs_op_sfx}{eplb_sfx}{spad_sfx}{cal_sfx}{tkp_sfx}_q{h_q_local}_kv{h_kv_local}"
     has_real_tok_arg = eplb_calib or skip_pad_tokens
 
     def _moe_body(*xs):
         moe_xs = xs[:22]
-        vt_arg = xs[22] if skip_pad_tokens else None
-        tkp_arg = xs[-1] if topk_prune else None
+        _idx = 22
+        vt_arg = xs[_idx] if skip_pad_tokens else None
+        _idx += int(has_real_tok_arg)
+        tkp_arg = xs[_idx] if topk_prune else None
+        _idx += int(topk_prune)
+        extra_ag_xs = xs[_idx:]
         rows0 = next_in_gather_rows_fn(xs[0].shape[0]) if next_in_gather_rows_fn else 0
-        new_stream, next_attn_in, raw_local_ids, _, *gathered = (
+        new_stream, next_attn_in, raw_local_ids, _, *tail = (
             fused_moe_full_bridge_and_ffn(
                 *moe_xs,
                 mesh=mesh,
@@ -1058,12 +1066,16 @@ def build_eplb_moe_op(
                 causal_chunk_spec=causal_chunk_spec,
                 topk_prune_cfg=tkp_arg,
                 stream_bf16=stream_bf16,
+                extra_ag_inputs=extra_ag_xs,
+                wgate_ag_overlap_mode=wgate_ag_overlap_mode,
             )
         )
+        gathered_ag = tail[:1] if rows0 else ()
+        extra_ag_outs = tail[1:] if rows0 else tail
         if rows0:
-            return new_stream, gathered[0], next_attn_in
+            return new_stream, gathered_ag[0], next_attn_in, *extra_ag_outs
         if not eplb_calib:
-            return new_stream, next_attn_in
+            return (new_stream, next_attn_in, *extra_ag_outs)
         real_tokens = xs[22][0]
         my_rank = lax.axis_index(axis_name)
         t_loc = raw_local_ids.shape[0]
@@ -1093,10 +1105,10 @@ def build_eplb_moe_op(
         masked_ids = jnp.where(active_mask, raw_local_ids, jnp.int32(-1)).reshape(-1, 1)
         local_hist = jnp.sum((masked_ids == expert_iota).astype(jnp.int32), axis=0)
         global_hist = lax.psum(local_hist, axis_name=axis_name)
-        return new_stream, next_attn_in, global_hist
+        return new_stream, next_attn_in, global_hist, *extra_ag_outs
 
-    n_in = 22 + (1 if has_real_tok_arg else 0) + (1 if topk_prune else 0)
-    n_out = 3 if (eplb_calib or next_in_gather_rows_fn is not None) else 2
+    n_in = 22 + (1 if has_real_tok_arg else 0) + (1 if topk_prune else 0) + extra_ag_n
+    n_out = (3 if (eplb_calib or next_in_gather_rows_fn is not None) else 2) + extra_ag_n
     in_specs = tuple(
         P(None, axis_name) if (stack_4d and i in (10, 11, 12, 13)) else P(axis_name)
         for i in range(n_in)
@@ -1108,7 +1120,7 @@ def build_eplb_moe_op(
         out_specs=(P(axis_name),) * n_out,
         check_vma=False,
     )
-    if next_in_gather_rows_fn is not None or topk_prune:
+    if next_in_gather_rows_fn is not None or topk_prune or extra_ag_n > 0:
         import inspect
 
         def moe_agd(*xs):

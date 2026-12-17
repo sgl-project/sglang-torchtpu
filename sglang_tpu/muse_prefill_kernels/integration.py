@@ -114,6 +114,14 @@ class _Ops(NamedTuple):
     moe_fp8_4d: object = None
     moe_agd_4d: object = None
     moe_fp8_agd_4d: object = None
+    moe_ag1: object = None
+    moe_fp8_ag1: object = None
+    moe_ag1_4d: object = None
+    moe_fp8_ag1_4d: object = None
+    moe_ag2: object = None
+    moe_fp8_ag2: object = None
+    moe_ag2_4d: object = None
+    moe_fp8_ag2_4d: object = None
     gather_fp8_3d: object = None
     gather_fp8_3d_gated: object = None
     # Wave-25 pre-short-w25 L61 KV-only + 128/256-row pruned Q/Gate Ulysses ops.
@@ -1241,6 +1249,8 @@ def _ops(
     b2_static_fp8_wpool: float = 0.0,
     stream_bf16: bool = False,
     prescaled_a1_scales: bool = False,
+    moe_extra_ag_max: int = 0,
+    moe_overlap_wgate_ag_mode: int = 0,
 ) -> _Ops:
     """Per-rank torch ops: every tensor is this rank's block (P("model") on dim 0)."""
     import jax
@@ -1557,10 +1567,12 @@ def _ops(
         else ""
     )
 
-    def moe_body(*xs, next_in_gather_rows=0):
+    def moe_body(*xs, next_in_gather_rows=0, extra_ag_count=0):
         # The pipeline's BF16 track (handoff: cosine 1.0 vs its reference).
         moe_xs = xs[:22]
         tkp_arg = xs[22] if topk_prune else None
+        extra_xs = xs[22 + (1 if topk_prune else 0) :]
+        assert len(extra_xs) == extra_ag_count
         outs = fused_moe_full_bridge_and_ffn(
             *moe_xs,
             mesh=mesh,
@@ -1584,9 +1596,13 @@ def _ops(
             causal_chunk_spec=causal_chunk_spec,
             stream_bf16=stream_bf16,
             topk_prune_cfg=tkp_arg,
+            extra_ag_inputs=extra_xs,
+            wgate_ag_overlap_mode=moe_overlap_wgate_ag_mode,
         )
         # AG_UNDER_D: (stream, the next layer's gathered A1 part 0, its other rows).
-        return (outs[0], outs[4], outs[1]) if next_in_gather_rows else outs[:2]
+        if next_in_gather_rows:
+            return (outs[0], outs[4], outs[1], *outs[5:])
+        return (outs[0], outs[1], *outs[4:])
 
     moe_n_in = 22 + (1 if topk_prune else 0)
     moe_sm = shard(moe_body, moe_n_in, 2)
@@ -3484,6 +3500,63 @@ def _ops(
 
         owner_op = export("a1_owner", owner_a1, 5, 3)
 
+    def _build_moe_ag_variant(n_extra: int, *, is_4d: bool):
+        n_in_ag = moe_n_in + n_extra
+        n_out_ag = 2 + n_extra
+        in_sp = tuple(
+            P(None, _AXIS) if (is_4d and i in (10, 11, 12, 13)) else P(_AXIS)
+            for i in range(n_in_ag)
+        )
+        sm = shard(
+            functools.partial(moe_body, extra_ag_count=n_extra),
+            n_in_ag,
+            n_out_ag,
+            in_specs=in_sp,
+        )
+
+        def _fn(*args: jax.Array):
+            return sm(*args)
+
+        fixed_arity(_fn, n_in_ag, tuple[(jax.Array,) * n_out_ag])
+        return _fn, n_in_ag, n_out_ag, in_sp
+
+    extra_moe_ops: dict[str, object] = {}
+    _ag_mode_sfx = "_d" if moe_overlap_wgate_ag_mode == 2 else ""
+    for _nag in range(1, max(0, int(moe_extra_ag_max)) + 1):
+        _fn_2d, _nin, _nout, _ = _build_moe_ag_variant(_nag, is_4d=False)
+        _fn_4d, _, _, _isp4 = _build_moe_ag_variant(_nag, is_4d=True)
+        extra_moe_ops[f"moe_ag{_nag}"] = export(
+            f"moe_ag{_nag}{_ag_mode_sfx}" + moe_suffix, _fn_2d, _nin, _nout
+        )
+        extra_moe_ops[f"moe_fp8_ag{_nag}"] = (
+            export(
+                f"moe_fp8_ag{_nag}{_ag_mode_sfx}" + moe_suffix + fp8_extra,
+                _fn_2d,
+                _nin,
+                _nout,
+            )
+            if fp8_layers
+            else None
+        )
+        extra_moe_ops[f"moe_ag{_nag}_4d"] = export(
+            f"moe_ag{_nag}_4d{_ag_mode_sfx}" + moe_suffix,
+            _fn_4d,
+            _nin,
+            _nout,
+            in_specs=_isp4,
+        )
+        extra_moe_ops[f"moe_fp8_ag{_nag}_4d"] = (
+            export(
+                f"moe_fp8_ag{_nag}_4d{_ag_mode_sfx}" + moe_suffix + fp8_extra,
+                _fn_4d,
+                _nin,
+                _nout,
+                in_specs=_isp4,
+            )
+            if fp8_layers
+            else None
+        )
+
     return _Ops(
         a1_owner=owner_op,
         gather=export("gather", gather, 1, 1),
@@ -3569,6 +3642,7 @@ def _ops(
         a1_ulysses_l61_qg_128_nope=a1_ulysses_l61_qg_128_nope_op,
         a1_ulysses_l61_qg_256=a1_ulysses_l61_qg_256_op,
         a1_ulysses_l61_qg_256_nope=a1_ulysses_l61_qg_256_nope_op,
+        **extra_moe_ops,
         **agd_ops,
     )
 
@@ -4138,6 +4212,24 @@ class MusePrefillKernels(torch.nn.Module):
             self.a1_variant == "v10_sp"
             and tpu_envs.SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_QKV.get()
         )
+        _wgate_ovl_mode = int(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_MOE_OVERLAP_WGATE_AG.get() or 0
+        )
+        self.moe_overlap_wgate_ag_mode = (
+            _wgate_ovl_mode
+            if (
+                self.a1_variant == "v10_sp"
+                and (self.a1_v10_sharded_gate or self.a1_v10_sharded_qkv)
+                and _wgate_ovl_mode > 0
+            )
+            else 0
+        )
+        self.moe_overlap_wgate_ag = self.moe_overlap_wgate_ag_mode > 0
+        self._moe_extra_ag_max = (
+            int(self.a1_v10_sharded_gate) + int(self.a1_v10_sharded_qkv)
+            if self.moe_overlap_wgate_ag
+            else 0
+        )
         self.topk_prune_spec = (
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_TOPK_PRUNE.get() or ""
         ).strip()
@@ -4200,6 +4292,8 @@ class MusePrefillKernels(torch.nn.Module):
             ),
             stream_bf16=self.stream_bf16,
             prescaled_a1_scales=True,
+            moe_extra_ag_max=self._moe_extra_ag_max,
+            moe_overlap_wgate_ag_mode=self.moe_overlap_wgate_ag_mode,
         )
         self.a3_kdeep_wo = int(
             tpu_envs.SGLANG_TPU_MUSE_KERNEL_A3_KDEEP_WO.get() or 0
@@ -5720,7 +5814,9 @@ class MusePrefillKernels(torch.nn.Module):
                 trap_ctx=trap_ctx,
                 layer_idx=layer_idx,
                 prefetched_w_gate=prefetched_w_gate,
-                next_w_gate_fp8=next_w_gate_fp8,
+                next_w_gate_fp8=(
+                    None if self.moe_overlap_wgate_ag else next_w_gate_fp8
+                ),
                 prefetched_wqkvg=prefetched_wqkvg,
             )
             if isinstance(v10_out, tuple):
@@ -5959,7 +6055,8 @@ class MusePrefillKernels(torch.nn.Module):
         kn_idx = resolve_kn_layer_idx(experts) if is_4d else None
         prefetched_next_wqkvg = None
         if (
-            next_wqkv_fp8 is not None
+            not self.moe_overlap_wgate_ag
+            and next_wqkv_fp8 is not None
             and not gather_next
             and self.ops.gather_fp8_3d_gated is not None
         ):
@@ -6003,11 +6100,29 @@ class MusePrefillKernels(torch.nn.Module):
                 is_fp8_expert=is_fp8_expert, gather_next=True, is_4d=is_4d
             )(*moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx))
             return stream_shard, (gathered, rest)
-        moe_out = self._moe_op(
-            is_fp8_expert=is_fp8_expert, gather_next=False, is_4d=is_4d
-        )(
-            *moe_args, *self._moe_real_tokens_arg(), *self._moe_topk_prune_arg(layer_idx)
+        extra_ag_args = (
+            tuple(x for x in (next_w_gate_fp8, next_wqkv_fp8) if x is not None)
+            if self.moe_overlap_wgate_ag
+            else ()
         )
+        moe_out = self._moe_op(
+            is_fp8_expert=is_fp8_expert,
+            gather_next=False,
+            is_4d=is_4d,
+            extra_ag_n=len(extra_ag_args),
+        )(
+            *moe_args,
+            *self._moe_real_tokens_arg(),
+            *self._moe_topk_prune_arg(layer_idx),
+            *extra_ag_args,
+        )
+        if extra_ag_args:
+            ag_idx = 2
+            if next_w_gate_fp8 is not None:
+                prefetched_next_w_gate = moe_out[ag_idx]
+                ag_idx += 1
+            if next_wqkv_fp8 is not None:
+                prefetched_next_wqkvg = moe_out[ag_idx]
         if prefetched_next_w_gate is not None or prefetched_next_wqkvg is not None:
             return moe_out[0], moe_out[1], (prefetched_next_w_gate, prefetched_next_wqkvg)
         return moe_out
@@ -6843,8 +6958,18 @@ class MusePrefillKernels(torch.nn.Module):
         is_fp8_expert: bool,
         gather_next: bool,
         is_4d: bool = False,
+        extra_ag_n: int = 0,
     ):
         use_eplb = self.eplb_moe_op is not None
+        if extra_ag_n > 0 and not gather_next:
+            if use_eplb:
+                op_std = self.eplb_moe_ag_ops.get((extra_ag_n, False, is_4d))
+                op_fp8 = self.eplb_moe_ag_ops.get((extra_ag_n, True, is_4d))
+                return op_fp8 if (is_fp8_expert and op_fp8 is not None) else op_std
+            sfx = "_4d" if is_4d else ""
+            op_std = getattr(self.ops, f"moe_ag{extra_ag_n}{sfx}")
+            op_fp8 = getattr(self.ops, f"moe_fp8_ag{extra_ag_n}{sfx}")
+            return op_fp8 if (is_fp8_expert and op_fp8 is not None) else op_std
         if use_eplb and is_4d:
             ops = (
                 (self.eplb_moe_agd_4d_op, self.eplb_moe_fp8_agd_4d_op)
@@ -6907,6 +7032,7 @@ class MusePrefillKernels(torch.nn.Module):
         self.eplb_moe_fp8_4d_op = None
         self.eplb_moe_agd_4d_op = None
         self.eplb_moe_fp8_agd_4d_op = None
+        self.eplb_moe_ag_ops = {}
         self.eplb_manager = None
         self.eplb_controller = None
         self.eplb_calib_active = False
@@ -7157,6 +7283,7 @@ class MusePrefillKernels(torch.nn.Module):
             causal_chunk_spec=self.causal_chunk_spec,
             topk_prune=self.topk_prune_enabled,
             stream_bf16=self.stream_bf16,
+            wgate_ag_overlap_mode=self.moe_overlap_wgate_ag_mode,
         )
         self.eplb_moe_op = build_moe_op(op_extra_tag=eplb_extra)
         self.eplb_moe_4d_op = build_moe_op(op_extra_tag=eplb_extra, stack_4d=True)
@@ -7167,6 +7294,22 @@ class MusePrefillKernels(torch.nn.Module):
             self.eplb_moe_fp8_4d_op = build_moe_op(
                 op_extra_tag=eplb_extra + "_fp8" + fp8_extra, stack_4d=True
             )
+        for _nag in range(1, self._moe_extra_ag_max + 1):
+            self.eplb_moe_ag_ops[(_nag, False, False)] = build_moe_op(
+                op_extra_tag=eplb_extra, extra_ag_n=_nag
+            )
+            self.eplb_moe_ag_ops[(_nag, False, True)] = build_moe_op(
+                op_extra_tag=eplb_extra, stack_4d=True, extra_ag_n=_nag
+            )
+            if self.fp8_layers:
+                self.eplb_moe_ag_ops[(_nag, True, False)] = build_moe_op(
+                    op_extra_tag=eplb_extra + "_fp8" + fp8_extra, extra_ag_n=_nag
+                )
+                self.eplb_moe_ag_ops[(_nag, True, True)] = build_moe_op(
+                    op_extra_tag=eplb_extra + "_fp8" + fp8_extra,
+                    stack_4d=True,
+                    extra_ag_n=_nag,
+                )
         if (
             self.a1_ag_under_d or self.causal_chunk_stream
         ) and self.a1_variant != "v10_sp":

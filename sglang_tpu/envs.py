@@ -1646,6 +1646,9 @@ class TpuEnvs:
     # Opt-in HBM-saving mode for Ulysses attention (A1_VARIANT="v10_sp"): shard Layers 1..N
     # wqkvg ([H, Q+2*KV] fp8) and prefetch asynchronously across MoE (+4.13 GiB/dev on TP=8).
     SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_QKV = EnvBool(False)
+    # Overlap sharded Ulysses next-layer w_gate / wqkvg all-gathers inside MoE:
+    # 0 = disabled, 1 = post-B2/GMM overlap, 2 = Kernel D overlap (0-ULP exact).
+    SGLANG_TPU_MUSE_KERNEL_MOE_OVERLAP_WGATE_AG = EnvInt(2)
     # Wave-8 prefill SP Entry: Pallas async remote-copy A2A + fused Pallas embed RMSNorm.
     SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A = EnvBool(False)
     # Wave-8 prefill Kernel A3 (v16 opt_wo): unlock bn=2048 at T=16384 (num_t_half=2, 60 MiB VMEM).
