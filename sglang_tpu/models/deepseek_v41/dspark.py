@@ -103,7 +103,10 @@ def tpu_compute_base_logits(
             )
         from sglang_tpu.envs import envs as tpu_envs
 
-        bf16 = tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get()
+        bf16 = (
+            not tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
+            or tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get()
+        )
         return vocab_parallel_logits(lm_head, x, bf16=bf16), x_post_hc
     weight = lm_head.weight
     # As core _logits_from_x_post_hc: SGLANG_DSPARK_FP32_LM_HEAD projects in fp32.

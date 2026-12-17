@@ -14,8 +14,8 @@ With ``SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8=1`` each rank keeps its contiguous
 forwards (2-D BF16 inputs of at most ``MAX_SPLIT_ROWS`` rows), each rank
 computes its local ``[T, 640]`` slice and gathers all 8 slices in rank order
 into ``[T, 5120]`` via one ``all_to_all`` of copies (SPMD-safe without
-``partition_id``, and async-overlappable under
-``--xla_tpu_enable_async_all_to_all``). Prefill / extend forwards above
+``partition_id``, and asynchronously overlappable with independent compute).
+Prefill / extend forwards above
 ``MAX_SPLIT_ROWS`` keep the replicated projection to avoid large-M collective
 traffic.
 
@@ -61,8 +61,7 @@ def gather_columns_local(part, *, world: int):
 
     Uses an ``all_to_all`` of ``world`` copies rather than XLA ``all_gather``:
     it needs no rank id (no ``partition_id`` under shared SPMD compilation) and
-    overlaps independent TensorCore work under
-    ``--xla_tpu_enable_async_all_to_all``.
+    can overlap independent TensorCore work asynchronously.
     """
     import jax
     import jax.numpy as jnp

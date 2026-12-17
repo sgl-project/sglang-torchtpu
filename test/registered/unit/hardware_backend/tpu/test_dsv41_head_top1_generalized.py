@@ -667,6 +667,60 @@ class TestGeneralizedHeadTop1(CustomTestCase):
             d_off = compile_cache.tpu_kernel_inputs_digest()
         self.assertNotEqual(d_on, d_off)
 
+    # Test 6: Audit Finding #4 (dspark.py BF16 draft head fallback guard) &
+    # Audit Finding #5 (dspark_main_proj_tp8.py docstring hygiene).
+    def test_6_dspark_bf16_draft_guard_and_docstring_hygiene(self):
+        from pathlib import Path
+
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import (
+            dspark,
+            dspark_main_proj_tp8,
+            vocab_parallel_head as vph,
+        )
+
+        head = vph.VocabParallelLMHead.__new__(vph.VocabParallelLMHead)
+        torch.nn.Module.__init__(head)
+        head.weight = torch.nn.Parameter(torch.zeros((8, 4), dtype=torch.bfloat16))
+        head.weight_fp8 = torch.zeros((8, 4), dtype=torch.float8_e4m3fn)
+        head.weight_fp8_scale = torch.ones((8,), dtype=torch.float32)
+
+        calls = []
+        head.head_op = lambda x, w: calls.append("bf16") or torch.zeros(
+            (x.shape[0], 8), dtype=torch.bfloat16
+        )
+        head.head_op_fp8 = lambda x, w, s: calls.append("fp8") or torch.zeros(
+            (x.shape[0], 8), dtype=torch.bfloat16
+        )
+
+        draft = SimpleNamespace(
+            lm_head=head,
+            collapse_hc_head=lambda x: x,
+            stages=[SimpleNamespace(norm=lambda x: x)],
+            _use_fp32_lm_head=False,
+        )
+        hidden = torch.zeros((2, 4), dtype=torch.bfloat16)
+
+        cases = [
+            # (MARKOV_FP8_HEAD, DRAFT_BF16_LOGITS) -> expected head path
+            ((False, False), "bf16"),  # Finding #4: MARKOV_FP8_HEAD=0 forces BF16
+            ((False, True), "bf16"),
+            ((True, True), "bf16"),
+            ((True, False), "fp8"),
+        ]
+        for (markov_fp8, draft_bf16), want in cases:
+            calls.clear()
+            with (
+                tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.override(markov_fp8),
+                tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(draft_bf16),
+            ):
+                dspark.tpu_compute_base_logits(draft, hidden)
+            self.assertEqual(calls, [want], (markov_fp8, draft_bf16))
+
+        # Finding #5: zero stray XLA CLI flag references in dspark_main_proj_tp8.py.
+        src = Path(dspark_main_proj_tp8.__file__).read_text()
+        self.assertNotRegex(src, r"--xla_[a-z0-9_]+")
+
 
 if __name__ == "__main__":
     unittest.main()
