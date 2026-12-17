@@ -230,9 +230,20 @@ class _Moe(torch.nn.Module):
         self.config = SimpleNamespace(num_experts_per_tok=TOPK, norm_topk_prob=True)
 
 
-def test_warmups_are_not_counted_and_lines_parse(monkeypatch, caplog):
-    """N = 1: the warmup's call (before WarmupQueue.wait returns) is discarded by
-    the re-arm, and the one line and the summary report the served call alone."""
+# Where each warmup mode ends: asynchronous warmups join in WarmupQueue.wait;
+# with SGLANG_DIRECT_COMPILE_ASYNC=0 there is no queue, and both modes end in
+# Scheduler.init_all_cuda_graphs.
+WARMUP_END = {
+    "async": "sglang_tpu.compilation.warmup_queue.WarmupQueue.wait",
+    "sync": "sglang.srt.managers.scheduler.Scheduler.init_all_cuda_graphs",
+}
+
+
+@pytest.mark.parametrize("mode", sorted(WARMUP_END))
+def test_warmups_are_not_counted_and_lines_parse(monkeypatch, caplog, mode):
+    """N = 1: the warmup's call is discarded by the re-arm the registered hook
+    runs where that warmup mode ends, and the one line and the summary report
+    the served call alone."""
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "1")
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "1")
     logits, bias = _logits()
@@ -247,7 +258,8 @@ def test_warmups_are_not_counted_and_lines_parse(monkeypatch, caplog):
     # Warmup: a wrong routing (all mismatches), then the warmup queue finishes.
     rc.record(moe, logits, torch.full_like(ids, E), torch.zeros_like(w), num_real)
     assert rc.HOLDER.stats[0, 4] == LIVE
-    rc.after_warmup_wait(None, object())
+    (hook,) = [fn for t, fn, _ in rc.hook_specs() if t == WARMUP_END[mode]]
+    hook(None, object())
     assert not rc.HOLDER.stats.any()
     runner = SimpleNamespace(model=model)
     caplog.set_level("INFO", rc.logger.name)
@@ -293,7 +305,12 @@ def test_startup_refuses_the_check_without_the_matched_mode(monkeypatch):
     mm.check_env()
     assert rc.hook_specs() == []
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "4")
-    assert len(rc.hook_specs()) == 2
+    targets = {t for t, _, _ in rc.hook_specs()}
+    assert targets == {
+        "sglang.srt.model_executor.model_runner.ModelRunner.forward",
+        "sglang_tpu.compilation.warmup_queue.WarmupQueue.wait",
+        "sglang.srt.managers.scheduler.Scheduler.init_all_cuda_graphs",
+    }
 
 
 @pytest.mark.parametrize("pad", [0, 8])
@@ -495,3 +512,171 @@ def test_custom_op_schema_through_torch_registration(checked):
     args = [torch.zeros(4, 8)] + [torch.zeros(1)] * (len(torch_sig.parameters) - 1)
     out = op(*args)
     assert (len(out) == 3) if checked else isinstance(out, torch.Tensor)
+
+
+def _bias_tie(logits):
+    """Row 2: experts 2 and 3 tie exactly on the biased score although their
+    unbiased scores differ (bias = the difference), behind experts 0 and 1."""
+    logits = logits.clone()
+    logits[2] = torch.tensor([4.0, 3.0, 0.5, 1.0, -4, -4, -4, -4])
+    b = logits[2:3].to(torch.bfloat16)
+    s = torch.nn.functional.softplus(b).sqrt().float()[0]
+    bias = torch.zeros(E)
+    bias[2] = s[3] - s[2]
+    assert s[2] != s[3] and s[2] + bias[2] == s[3]
+    return logits, bias
+
+
+def _route_with(logits, bias, choose, renormalize):
+    """Routing in the op's form for an explicit id set per row (default router's
+    scores, BF16 weights normalized or not)."""
+    b = logits.to(torch.bfloat16)
+    scores = torch.nn.functional.softplus(b).sqrt()
+    ids = torch.tensor(choose, dtype=torch.int64)
+    g = torch.gather(scores, 1, ids)
+    if renormalize:
+        g = g / (g.sum(-1, keepdim=True, dtype=torch.float32) + 1e-20)
+    return _op_form(ids, g.to(torch.bfloat16).float())
+
+
+def test_bias_tie_with_different_unbiased_scores_recomputes_all_weights():
+    """A correction-bias tie whose experts' unbiased scores differ changes the
+    renormalization: the swapped set is a tie only with ALL k weights
+    recomputed for it; the default set's weights on the swapped ids mismatch."""
+    logits, _ = _logits()
+    logits, bias = _bias_tie(logits)
+    fb_ids, fb_w = _default_routing(logits, bias)
+    chosen = sorted(fb_ids[2].tolist())
+    other = 3 if 2 in chosen else 2
+    swapped = [x if x not in (2, 3) else other for x in chosen]
+    rows = [sorted(r.tolist()) for r in fb_ids[:LIVE]]
+    rows += [[0, 1, 2]] * (logits.shape[0] - LIVE)  # non-live: masked to (E, 0)
+    rows[2] = swapped
+    ids, w = _route_with(logits, bias, rows, True)
+    got = _stats(logits, bias, ids, w)
+    assert got["ties"] == 1 and got["mismatch"] == 0
+    stale = w.clone()
+    stale[2] = fb_w[2]  # the default set's weights (other denominator)
+    got = _stats(logits, bias, ids, stale)
+    assert got["mismatch"] == 1 and got["ties"] == 0
+
+
+def test_normalization_follows_the_layer_config():
+    """norm_topk_prob=False: unnormalized weights are exact and a boundary swap
+    a tie; normalized weights mismatch. The configured value is read from the
+    layer's TopK config (as the default router runs) before the model config."""
+    from sglang.srt.layers.moe import topk as topk_module
+
+    logits, bias = _logits()
+    b = logits.to(torch.bfloat16)
+    w, ids = topk_module.biased_topk_impl(
+        b, b, bias, TOPK, False, scoring_func="sqrtsoftplus"
+    )
+    ids, w = _op_form(ids, w.to(torch.bfloat16).float())
+    live = _live()
+
+    def stats(i, ww, renorm):
+        got = rc.compare(
+            _padded(logits), bias, i, ww, live, topk=TOPK, renormalize=renorm
+        )
+        return dict(zip(rc.FIELDS, got.tolist()))
+
+    assert stats(ids, w, False)["exact"] == LIVE
+    tied = ids.clone()
+    tied[1] = torch.where(tied[1] == 4, 5, torch.where(tied[1] == 5, 4, tied[1]))
+    assert stats(tied, w, False)["ties"] == 1
+    n_ids, n_w = _default_routing(logits, bias)  # normalized weights
+    assert stats(n_ids, n_w, False)["mismatch"] == LIVE  # normalized: wrong here
+    assert stats(n_ids, n_w, True)["exact"] == LIVE
+    moe = _Moe(bias)
+    moe.config.norm_topk_prob = True
+    moe.topk = SimpleNamespace(topk_config=SimpleNamespace(renormalize=False))
+    assert rc._renormalize(moe) is False
+    del moe.topk
+    assert rc._renormalize(moe) is True
+
+
+def test_draft_pool_bound_after_allocation(monkeypatch):
+    """The real TpuDsparkDraftWorker constructor and allocation order (model load
+    stubbed): the constructor runs before the draft KV pool exists, so nothing
+    reads it there; alloc_memory_pool binds the pool, with the check on only.
+    Off, draft_router_check is never touched."""
+    import contextlib
+
+    from sglang.srt.configs.draft_parallel import DraftTPExecution
+    from sglang_tpu.experimental.speculative import draft_worker as dw
+    from sglang_tpu.experimental.speculative.dspark import dspark_draft_worker as dsw
+
+    class FakeDraftModel:
+        gamma, sample_from_anchor = 4, False
+
+    class FakeRunner:
+        """ModelRunner after construction: no token_to_kv_pool until allocated."""
+
+        def __init__(self, **kwargs):
+            self.model = FakeDraftModel()
+            self.model_config = SimpleNamespace(hf_config=None)
+
+        def alloc_memory_pool(self, config):
+            self.token_to_kv_pool = SimpleNamespace()
+
+    monkeypatch.setattr(dw, "ModelRunner", FakeRunner)
+    monkeypatch.setattr(
+        dw.ModelConfig, "from_server_args", staticmethod(lambda *a, **k: None)
+    )
+    monkeypatch.setattr(dw, "resolve_draft_parallel_layout", lambda spec: None)
+    monkeypatch.setattr(dw, "get_spec", lambda: SimpleNamespace(
+        speculative_draft_model_path=None, speculative_draft_model_revision=None))  # fmt: skip
+    monkeypatch.setattr(
+        dw, "get_schedule", lambda: SimpleNamespace(mem_fraction_static=0.5)
+    )
+    monkeypatch.setattr(dw.TpuDraftWorker, "draft_context", contextlib.nullcontext)
+    monkeypatch.setattr(dsw, "DSparkDraftModel", FakeDraftModel)
+    monkeypatch.setattr(
+        dsw, "get_spec", lambda: SimpleNamespace(speculative_num_draft_tokens=5)
+    )
+    monkeypatch.setattr(
+        dsw,
+        "resolve_runtime_config",
+        lambda **k: SimpleNamespace(gamma=4, mask_token_id=1),
+    )
+    monkeypatch.setattr(dsw, "_attach_target_vocab", lambda **k: None)
+    monkeypatch.setattr(
+        dsw.TpuDsparkDraftWorker, "_draft_tp_execution",
+        lambda self: DraftTPExecution.SINGLE_GROUP,
+    )  # fmt: skip
+    target = SimpleNamespace(
+        server_args=None,
+        model_config=SimpleNamespace(
+            context_len=64, vocab_size=128, hf_text_config=None
+        ),
+        model=torch.nn.Module(),
+    )
+    alloc = dict(memory_pool_config=None, req_to_token_pool=object(),
+                 token_to_kv_pool_allocator=object())  # fmt: skip
+    # Off: the constructor and the allocation never reach the check.
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "0")
+    touched = []
+    monkeypatch.setattr(rc, "bind_pool", lambda pool: touched.append(pool))
+    worker = dsw.TpuDsparkDraftWorker(target)
+    worker.alloc_memory_pool(**alloc)
+    assert not touched
+    monkeypatch.setattr(rc, "bind_pool", _real_bind_pool)
+    # On: bound at allocation, after the constructor. (The engagement checks the
+    # matched mode turns on need a real draft model; not what this checks.)
+    from sglang_tpu.models.deepseek_v41 import draft_default_paths
+
+    monkeypatch.setattr(draft_default_paths, "check_engaged", lambda model: None)
+    monkeypatch.setattr(op_mod, "check_draft_fused_ep_engaged", lambda model: None)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "1")
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "1")
+    rc.attach(_Moe(torch.zeros(E)), ep_rank=0, device="cpu")
+    worker = dsw.TpuDsparkDraftWorker(target)
+    assert not hasattr(worker.model_runner, "token_to_kv_pool")
+    worker.alloc_memory_pool(**alloc)
+    pool = worker.model_runner.token_to_kv_pool
+    assert getattr(pool, rc.POOL_ATTR) is True
+    assert rc.state_slots(pool) == [(rc.HOLDER, "stats", None)]
+
+
+_real_bind_pool = rc.bind_pool

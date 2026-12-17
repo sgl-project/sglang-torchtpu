@@ -18,8 +18,10 @@ op actually ran with the default path's router on the same device logits:
   weights, matched by id, are the default router's BF16 weights;
 - else a TIE only under the strict rule: k unique valid ids, every expert scored
   strictly above the default router's k-th biased score selected, the others
-  exactly at that score, and the BF16 weights equal the default formula
-  recomputed for that set; anything else is a MISMATCH;
+  exactly at that score, and all k BF16 weights equal the default formula
+  recomputed for that set (a bias tie between experts of different unbiased
+  scores changes the renormalization), normalized or not as the layer's TopK
+  is configured; anything else is a MISMATCH;
 - a non-live row (padding, push padding) must carry the sentinel id E and zero
   weights, else it is a MISMATCH;
 - one int32 [layers, 5] tensor accumulates [calls, rows, exact, ties, mismatch]
@@ -30,7 +32,11 @@ op actually ran with the default path's router on the same device logits:
 Compiles: all of it is part of the draft forward's own graph, so the draft
 warmups compile it. The warmups also run it, so the counters are re-armed
 (replaced by a fresh zero tensor, a host-to-device copy) after every
-WarmupQueue.wait: only served forwards count.
+WarmupQueue.wait and after Scheduler.init_all_cuda_graphs, where the
+synchronous (SGLANG_DIRECT_COMPILE_ASYNC=0) and asynchronous warmups both end:
+only served forwards count. The draft pool is bound when the draft worker
+allocates it (TpuDraftWorker.alloc_memory_pool); with the check off nothing is
+touched.
 
 Host side (AFTER ModelRunner.forward of the draft model's runner only): each
 read is one device-to-host copy of the [layers, 5] tensor (a sync), at most N
@@ -201,9 +207,13 @@ def compare(
     picked = torch.gather(choice, 1, safe)
     at_or_above = (picked >= kth).all(dim=-1)
     keeps_higher = (picked > kth).sum(dim=-1) == (choice > kth).sum(dim=-1)
+    # All k weights recomputed for the chosen set, normalized as configured.
     gathered = torch.gather(scores, 1, safe)
-    total = gathered.sum(dim=-1, keepdim=True, dtype=torch.float32)
-    recomputed = (gathered / (total + 1e-20)).to(torch.bfloat16).float()
+    if renormalize:
+        total = gathered.sum(dim=-1, keepdim=True, dtype=torch.float32)
+        recomputed = (gathered / (total + 1e-20)).to(torch.bfloat16).float()
+    else:
+        recomputed = gathered.to(torch.bfloat16).float()
     same_recomputed = (recomputed == weights).all(dim=-1)
     ties = (
         live
@@ -228,6 +238,15 @@ def compare(
             mismatch.sum().to(torch.int32),
         ]
     )
+
+
+def _renormalize(moe) -> bool:
+    """The normalization the layer's default router runs with: its TopK config
+    (DeepseekV2MoE.topk.topk_config.renormalize), else the model config's."""
+    config = getattr(getattr(moe, "topk", None), "topk_config", None)
+    if config is not None and getattr(config, "renormalize", None) is not None:
+        return bool(config.renormalize)
+    return bool(moe.config.norm_topk_prob)
 
 
 def record(moe, logits, ids, weights, num_real) -> None:
@@ -255,7 +274,7 @@ def record(moe, logits, ids, weights, num_real) -> None:
         weights,
         live,
         topk=int(moe.config.num_experts_per_tok),
-        renormalize=bool(moe.config.norm_topk_prob),
+        renormalize=_renormalize(moe),
     )
     buf = HOLDER.stats
     layer = (torch.arange(buf.shape[0], device=buf.device) == index).to(torch.int32)[
@@ -308,7 +327,9 @@ def after_model_forward(result, runner=None, *args, **kwargs):
 
 
 def after_warmup_wait(result, *args, **kwargs):
-    """AFTER WarmupQueue.wait: the warmups ran the compiled draft forwards."""
+    """AFTER WarmupQueue.wait (asynchronous warmups) and AFTER
+    Scheduler.init_all_cuda_graphs (where the synchronous and asynchronous
+    warmups both end): the warmups ran the compiled draft forwards."""
     arm()
     return result
 
@@ -326,6 +347,11 @@ def hook_specs():
         ),
         (
             "sglang_tpu.compilation.warmup_queue.WarmupQueue.wait",
+            after_warmup_wait,
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.managers.scheduler.Scheduler.init_all_cuda_graphs",
             after_warmup_wait,
             HookType.AFTER,
         ),

@@ -105,6 +105,12 @@ class TpuDraftWorker(ABC):
         self.model_runner.req_to_token_pool = req_to_token_pool
         self.model_runner.token_to_kv_pool_allocator = token_to_kv_pool_allocator
         self.model_runner.alloc_memory_pool(memory_pool_config)
+        if tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK.get():
+            from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+            # The router check's counters ride the draft's KV pool only, bound as
+            # soon as it exists (before any compile lists its state).
+            draft_router_check.bind_pool(self.model_runner.token_to_kv_pool)
 
     def init_attention_backends(self) -> None:
         with self.draft_context():

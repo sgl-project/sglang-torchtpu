@@ -71,11 +71,6 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         from sglang_tpu.models.deepseek_v41.draft_default_paths import check_engaged
 
         check_engaged(draft_model)
-        from sglang_tpu.models.deepseek_v41 import draft_router_check
-
-        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: the counters ride
-        # the draft's KV pool only.
-        draft_router_check.bind_pool(self.model_runner.token_to_kv_pool)
         _attach_target_vocab(
             draft_model=draft_model,
             target_model=cast(nn.Module, target_runner.model),
