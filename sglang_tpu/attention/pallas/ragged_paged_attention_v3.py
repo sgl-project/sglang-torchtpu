@@ -5385,6 +5385,164 @@ def _stationary_q_v2_process(
             if ready_p is not None:
                 _fl_f()
 
+        def _run_nomk_sw_dyn_qe(
+            s_lo, s_hi, s_unm_lo, s_unm_hi, q_first, max_valid_kv, valid_rows
+        ):
+            q_u32_ref = _get_bq_u32_ref()
+            t_sl = pl.ds(0, tq_sz)
+            q_row_ok = lax.broadcasted_iota(jnp.int32, (tq_sz, 128), 0) < valid_rows
+            n_s = s_hi - s_lo
+            z_bf = jnp.bfloat16(0.0)
+            ni_bf = jnp.bfloat16(-jnp.inf)
+
+            def _bf_mask(s_idx):
+                return jnp.where(
+                    _make_dyn_mask(q_first, s_idx * 256, max_valid_kv),
+                    z_bf,
+                    ni_bf,
+                )
+
+            def _mask_for_loc(loc_s):
+                if loc_s == 0:
+                    return jnp.where(
+                        s_lo < s_unm_lo, _bf_mask(s_lo), z_bf
+                    )
+                if loc_s == 1:
+                    return jnp.where(
+                        (s_lo + 1) < s_unm_lo, _bf_mask(s_lo + 1), z_bf
+                    )
+                if loc_s < 6:
+                    return "none"
+                if loc_s == 6:
+                    return jnp.where(n_s == 8, _bf_mask(s_lo + 6), z_bf)
+                if loc_s == 7:
+                    return jnp.where(n_s <= 9, _bf_mask(s_lo + 7), z_bf)
+                if loc_s == 8:
+                    return jnp.where(n_s == 8, ni_bf, _bf_mask(s_lo + 8))
+                return jnp.where(n_s == 10, _bf_mask(s_lo + 9), ni_bf)
+
+            def _run_one_gp2(kv_h, gp2, b_specs_override=None):
+                s0 = kv_h * 4 + 2 * gp2
+                s1 = s0 + 1
+                u_a = jnp.where(
+                    q_row_ok, _bq_pair_u32(q_u32_ref, bq_sem_idx, 0, s0), q_zero_val
+                )
+                u_b = jnp.where(
+                    q_row_ok, _bq_pair_u32(q_u32_ref, bq_sem_idx, 0, s1), q_zero_val
+                )
+                p_a = _decode_q_pair(u_a, kv_h * 4, is_lo_ep)
+                p_b = _decode_q_pair(u_b, kv_h * 4, is_lo_ep)
+                qts4 = (
+                    p_a[:64, :][None, :, :],
+                    p_a[64:, :][None, :, :],
+                    p_b[:64, :][None, :, :],
+                    p_b[64:, :][None, :, :],
+                )
+                mrb_d = []
+                rdy_d = None
+
+                def _adv_d():
+                    nonlocal rdy_d
+                    qk0, qk1, s_pair, loc_s, vt_s = mrb_d.pop(0)
+                    g0 = 2 * s_pair
+                    g1 = g0 + 1
+                    bs_loc = (
+                        b_specs_override[loc_s]
+                        if b_specs_override is not None
+                        else _mask_for_loc(loc_s)
+                    )
+                    p0, ps0, psc0 = _sm_eval(qk0, bs_loc, None)
+                    p1, ps1, psc1 = _sm_eval(qk1, bs_loc, None)
+                    if loc_s == 0:
+                        l_ref[pl.ds(g0, 1), :, t_sl] = ps0
+                        l_ref[pl.ds(g1, 1), :, t_sl] = ps1
+                    else:
+                        l_ref[pl.ds(g0, 1), :, t_sl] = l_ref[pl.ds(g0, 1), :, t_sl] + ps0
+                        l_ref[pl.ds(g1, 1), :, t_sl] = l_ref[pl.ds(g1, 1), :, t_sl] + ps1
+                    rdy_d = (p0, p1, s_pair, loc_s, vt_s, psc0, psc1)
+
+                def _fl_d():
+                    nonlocal rdy_d
+                    p0, p1, s_pair, loc_s, vt_s, psc0, psc1 = rdy_d
+                    g0 = 2 * s_pair
+                    g1 = g0 + 1
+                    vp0 = _vp_scaled(vt_s, p0, psc0)
+                    vp1 = _vp_scaled(vt_s, p1, psc1)
+                    if loc_s == 0:
+                        acc_ref[pl.ds(g0, 1), :, t_sl] = vp0
+                        acc_ref[pl.ds(g1, 1), :, t_sl] = vp1
+                    elif loc_s < 9:
+                        acc_ref[pl.ds(g0, 1), :, t_sl] = acc_ref[pl.ds(g0, 1), :, t_sl] + vp0
+                        acc_ref[pl.ds(g1, 1), :, t_sl] = acc_ref[pl.ds(g1, 1), :, t_sl] + vp1
+                    else:
+                        a0 = acc_ref[pl.ds(g0, 1), :, t_sl][0] + vp0[0]
+                        a1 = acc_ref[pl.ds(g1, 1), :, t_sl][0] + vp1[0]
+                        l0 = l_ref[pl.ds(g0, 1), :, t_sl][0]
+                        l1 = l_ref[pl.ds(g1, 1), :, t_sl][0]
+                        _write_sw9_pair_out(a0, a1, l0, l1, s_pair, kv_h)
+                    rdy_d = None
+
+                for loc_s in range(10):
+                    s_ring = jnp.minimum(s_lo + loc_s, s_hi - 1) & ring_s_mask
+                    ks = k_sub_ref[kv_h, s_ring][:, :64][None, :, :]
+                    vts = vt_sub_ref[pl.ds(kv_h, 1), s_ring]
+                    for p_i in range(2):
+                        s_pair = s0 + p_i
+                        qk0 = _kq_dot(ks, qts4[2 * p_i])
+                        qk1 = _kq_dot(ks, qts4[2 * p_i + 1])
+                        if rdy_d is not None:
+                            _fl_d()
+                        mrb_d.append((qk0, qk1, s_pair, loc_s, vts))
+                        if len(mrb_d) >= mrb_depth:
+                            _adv_d()
+                while mrb_d:
+                    if rdy_d is not None:
+                        _fl_d()
+                    _adv_d()
+                if rdy_d is not None:
+                    _fl_d()
+
+            if sq_kv_heads == 1:
+                m_all_zero = jnp.broadcast_to(z_bf, (1, 256, tq_sz))
+                m_all_neg = jnp.broadcast_to(ni_bf, (1, 256, tq_sz))
+                m_ut0 = jnp.where(s_lo < s_unm_lo, _bf_mask(s_lo), m_all_zero)
+                m_ut1 = jnp.where(
+                    (s_lo + 1) < s_unm_lo, _bf_mask(s_lo + 1), m_all_zero
+                )
+                m_lt_a = _bf_mask(s_hi - 2)
+                m_lt_b = _bf_mask(s_hi - 1)
+                m_6 = jnp.where(n_s == 8, m_lt_a, m_all_zero)
+                m_7 = jnp.where(
+                    n_s == 8, m_lt_b, jnp.where(n_s == 9, m_lt_a, m_all_zero)
+                )
+                m_8 = jnp.where(
+                    n_s == 8, m_all_neg, jnp.where(n_s == 9, m_lt_b, m_lt_a)
+                )
+                m_9 = jnp.where(n_s == 10, m_lt_b, m_all_neg)
+                b_specs_1 = (
+                    m_ut0,
+                    m_ut1,
+                    "none",
+                    "none",
+                    "none",
+                    "none",
+                    m_6,
+                    m_7,
+                    m_8,
+                    m_9,
+                )
+                for gp2 in range(2):
+                    _run_one_gp2(0, gp2, b_specs_override=b_specs_1)
+            elif is_compact_2d_qkv:
+                @pl.loop(0, sq_kv_heads * 2, unroll=False)
+                def _nomk_sw10_loop(kv_gp2):
+                    _run_one_gp2(kv_gp2 // 2, kv_gp2 % 2)
+            else:
+                for kv_h in range(sq_kv_heads):
+                    @pl.loop(0, 2, unroll=False)
+                    def _nomk_sw10_gp2(gp2, kv_h=kv_h):
+                        _run_one_gp2(kv_h, gp2)
+
         if ring_covers_all:
             prev_unpacked = sem_ids_ref[3]
             if can_shared_prefix_batch_ring:
@@ -7133,14 +7291,84 @@ def _stationary_q_v2_process(
                                     )
                             _send_fused_bo()
 
+                use_nomk_sw10 = (
+                    ("nomk_sw10" in prefill_opts)
+                    and (not use_mk128)
+                    and (not use_fp8_qk_dyn)
+                    and sliding_window == 2048
+                )
+                is_nomk_sw10_0 = (
+                    jnp.logical_and(
+                        valid_bq_rows == tq_sz,
+                        jnp.logical_and(
+                            (q_first_0 & 255) != 0,
+                            jnp.logical_and(
+                                q_first_0 >= 2048,
+                                q_first_0 + tq_sz <= kv_len,
+                            ),
+                        ),
+                    )
+                    if use_nomk_sw10
+                    else jnp.bool_(False)
+                )
+                is_nomk_sw_tail_0 = (
+                    jnp.logical_and(
+                        valid_bq_rows < tq_sz,
+                        jnp.logical_and(
+                            valid_bq_rows > 0,
+                            jnp.logical_and(
+                                q_first_0 >= 2048,
+                                q_first_0 + valid_bq_rows <= kv_len,
+                            ),
+                        ),
+                    )
+                    if use_nomk_sw10
+                    else jnp.bool_(False)
+                )
+                if use_nomk_sw10:
+                    @pl.when(jnp.logical_or(is_nomk_sw10_0, is_nomk_sw_tail_0))
+                    def _do_nomk_sw10_or_tail():
+                        s_hi_n10 = cdiv(q_first_0 + valid_bq_rows, 256)
+                        s_lo_n10 = (q_first_0 - 2047) // 256
+                        s_unm_lo_n10 = jnp.clip(
+                            cdiv(q_first_0 + valid_bq_rows - 2048, 256),
+                            s_lo_n10,
+                            s_hi_n10,
+                        )
+                        s_unm_hi_n10 = jnp.clip(
+                            (q_first_0 + 1) // 256,
+                            s_unm_lo_n10,
+                            s_hi_n10,
+                        )
+                        _run_nomk_sw_dyn_qe(
+                            s_lo_n10,
+                            s_hi_n10,
+                            s_unm_lo_n10,
+                            s_unm_hi_n10,
+                            q_first_0,
+                            kv_len,
+                            valid_bq_rows,
+                        )
+
+                        @pl.when(valid_bq_rows == tq_sz)
+                        def _send_n10_full():
+                            _send_fused_bo()
+
+                        @pl.when(valid_bq_rows < tq_sz)
+                        def _send_n10_tail():
+                            _send_fused_bo(valid_bq_rows)
+
                 @pl.when(
                     jnp.logical_not(
                         jnp.logical_or(
                             jnp.logical_or(
-                                is_sw9_fast_0,
-                                jnp.logical_or(is_sw10_fast_0, is_sw_tail_0),
+                                jnp.logical_or(
+                                    is_sw9_fast_0,
+                                    jnp.logical_or(is_sw10_fast_0, is_sw_tail_0),
+                                ),
+                                is_sw_short_0,
                             ),
-                            is_sw_short_0,
+                            jnp.logical_or(is_nomk_sw10_0, is_nomk_sw_tail_0),
                         )
                     )
                 )
@@ -18706,6 +18934,7 @@ def ragged_paged_attention(
                 "nomk_full_4p24",
                 "nobq1024",
                 "sw_bkv1024",
+                "nomk_sw10",
                 *_STATIONARY_Q_V2_OPTS,
             }
         use_stationary_q_v2 = bool(

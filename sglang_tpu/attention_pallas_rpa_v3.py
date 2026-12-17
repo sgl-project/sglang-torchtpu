@@ -57,6 +57,8 @@ _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
 _ENABLE_W9_OFF_TP16_LC_BQ8192 = True
+# Atomic kill switch for W9=0 SWA-2048 unaligned/tail fused QE (`nomk_sw10`).
+_ENABLE_W9_OFF_SWA_NOMK_SW10 = True
 
 
 def _import_v3_kernel():
@@ -946,6 +948,7 @@ def _invoke_v3_kernel(
             "f32_exp",
             "staged_qo",
             "nomk_k2",
+            "nomk_sw10",
         ):
             if w7_opt in all_prefill_toks:
                 prefill_opts.add(w7_opt)
@@ -1051,6 +1054,20 @@ def _invoke_v3_kernel(
             and "nofull_nomk_k2" not in raw_all_toks
         ):
             prefill_opts.add("nomk_k2")
+        if (
+            _ENABLE_W9_OFF_SWA_NOMK_SW10
+            and not use_w9_preset
+            and sliding_window == 2048
+            and prefill_mode in _STATIONARY_Q_V2_MODES
+            and (is_tp16_sq_target or use_bd4)
+            and "sw2048_fuse" in prefill_opts
+            and "mk128" not in prefill_opts
+            and "staged_qo" not in prefill_opts
+            and "fp8_qk_dyn" not in prefill_opts
+            and "nonomk_sw10" not in raw_all_toks
+            and "nosw2048_fuse" not in raw_all_toks
+        ):
+            prefill_opts.add("nomk_sw10")
         raw_ptk = (
             int(topk_slices_override)
             if topk_slices_override is not None
