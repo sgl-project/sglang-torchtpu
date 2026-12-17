@@ -20,9 +20,6 @@ from jax import tree_util
 from torch._dynamo import eval_frame
 from torch._dynamo.utils import dynamo_timed
 from torch.nn.utils.stateless import _reparametrize_module
-from torch_tpu._internal import execution_mode, sync
-from torch_tpu._internal.compile import tpu_torch_compile
-from torch_tpu._internal.sync.sync import synchronize
 
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
@@ -321,7 +318,7 @@ def direct_compile(
 def _input_spec(tensor: torch.Tensor) -> tuple:
     """(shape, dtype, device, device layout) a compiled executable binds."""
     layout = (
-        torch.tpu.get_device_layout_if_materialized(tensor)
+        torch.tpu.get_device_layout_if_materialized_or_default(tensor)
         if tensor.device.type == "tpu"
         else None
     )
@@ -413,28 +410,14 @@ class CompiledFunction:
         shared = (
             self._spmd_safe and queue is not None and queue.spmd_compiler is not None
         )
-        # Shared compilation validates real input layouts on every rank.
-        if async_compile and not shared:
-            tensors = [
-                value
-                for value in tree_util.tree_leaves((args, kwargs))
-                if _is_tpu_tensor(value)
-            ]
-            if tensors:
-                # Submit eager input preparation without waiting for buffers.
-                # Symbolic arguments keep layout queries from blocking compilation.
-                synchronize(tensors, wait=False)
-                args, placeholders = tree_util.tree_map(
-                    lambda value: (
-                        tpu_torch_compile.placeholder_like(value)
-                        if _is_tpu_tensor(value)
-                        else value
-                    ),
-                    (args, kwargs),
-                )
-                # tree_map sorts dict keys; keep the caller's keyword order.
-                kwargs = {name: placeholders[name] for name in kwargs}
-        artifact = self._get_artifact(args, kwargs, async_compile=async_compile)
+        # Shared compilation validates real input layouts on every rank; for
+        # local async precompile without a store, skip layout waits.
+        artifact = self._get_artifact(
+            args,
+            kwargs,
+            async_compile=async_compile,
+            record_layouts=not (async_compile and not shared),
+        )
         return PendingCall(artifact.wait_for_compile)
 
     def release_model_inputs(self) -> None:
@@ -516,6 +499,7 @@ class CompiledFunction:
         kwargs: dict[str, Any],
         *,
         async_compile: bool = False,
+        record_layouts: bool = True,
     ) -> _CompiledArtifact:
         key = self.specialization_key(*args, **kwargs)
         queue = current_warmup_queue() if async_compile and self._spmd_safe else None
@@ -565,6 +549,7 @@ class CompiledFunction:
                 spmd_compiler=spmd_compiler,
                 graph=graph,
                 store=store,
+                record_layouts=record_layouts,
             )
             if (
                 spmd_compiler is not None
@@ -584,6 +569,7 @@ class CompiledFunction:
         spmd_compiler: SPMDCompiler | None = None,
         graph: str | None = None,
         store: FileLoweredGraphStore | None = None,
+        record_layouts: bool = True,
     ) -> _CompiledArtifact:
         """Compile one specialization into a PJRT executable; ``store`` (with
         ``graph`` as its identity) reuses and records lowered graphs."""
@@ -683,8 +669,10 @@ class CompiledFunction:
         kv_pool_input_start = model_input_count
         kv_pool_input_stop = kv_pool_input_start + len(kv_pool_inputs)
         flat_inputs = [*model_inputs, *kv_pool_inputs, *tensor_leaves]
-        if spmd_compiler is not None:
-            sync.synchronize(flat_inputs)
+        if (spmd_compiler is not None or store is not None) and any(
+            t.device.type == "tpu" for t in flat_inputs
+        ):
+            torch.accelerator.synchronize()
         bindings = _InputBindings(
             registered_model_inputs=registered_model_inputs,
             extra_model_inputs=extra_model_inputs,
@@ -790,294 +778,278 @@ class CompiledFunction:
 
         # Step 2: We've figured out all of our args. Now, we can create
         # placeholders for them. These will all be inputs to the MLIR graph.
-        graph_inputs = [tpu_torch_compile.placeholder_like(t) for t in flat_inputs]
-        trace_inputs = list(graph_inputs)
-        trace_leaves = [leaf for _, leaf in path_leaves]
-
-        # Clone mutated KV inputs; XLA will optimize these away. At runtime the
-        # donated inputs come back as outputs in the same HBM, and rebind_tensor
-        # points each live tensor at its output (the KV pool buffers are base
-        # tensors of their storage dtype; see kv_pool._zeros_kv_buffer).
-        for input_index in range(kv_pool_input_start, kv_pool_input_stop):
-            trace_inputs[input_index] = graph_inputs[input_index].clone()
-        kv_pool_trace_inputs = trace_inputs[kv_pool_input_start:kv_pool_input_stop]
-        mutated_leaf_positions: set[int] = set()
-        for position, (input_index, leaf_index) in enumerate(
-            zip(
-                range(
-                    kv_pool_input_stop, kv_pool_input_stop + len(tensor_leaf_indices)
-                ),
-                tensor_leaf_indices,
-            )
-        ):
-            if tensor_inputs_key_paths[position] in self._mutated_input_paths:
-                # Trace in-place writes on a clone: a mutated placeholder would
-                # carry deferred ops into argument binding.
-                trace_inputs[input_index] = graph_inputs[input_index].clone()
-                mutated_leaf_positions.add(position)
-            trace_leaves[leaf_index] = trace_inputs[input_index]
-        explicit_trace_inputs = trace_inputs[
-            kv_pool_input_stop : kv_pool_input_stop + len(tensor_leaf_indices)
-        ]
-        explicit_versions = [_tensor_version(t) for t in explicit_trace_inputs]
-
-        rng_device = flat_inputs[0].device if self._uses_rng else None
-        rng_output = None
-
         # Step 3: Lower to MLIR via literally running the function against the
         # placeholders. The goal is to get a flat list of output Tensors.
-        with (
-            dynamo_timed("direct_compile_trace"),
-            execution_mode.set_eager_mode(
-                execution_mode.EagerMode._INTERNAL_COMPILE_FX_GRAPH
-            ),
-            ExitStack() as stack,
-        ):
-            if rng_device is not None:
-                generator = torch.tpu.default_generators[rng_device.index or 0]
-                trace_generator = tpu_torch_compile.make_export_mode_device_generator(
-                    generator
-                )
-                tpu_torch_compile.set_export_mode_default_device_generator(
-                    trace_generator
-                )
-                stack.callback(
-                    tpu_torch_compile.clear_export_mode_default_device_generators
-                )
-                graph_inputs.append(
-                    tpu_torch_compile.get_device_state_tensor(trace_generator)
-                )
-
-            # Respect torch.compiler.is_compiling() during tracing by returning True.
-            previous_is_compiling = torch.compiler._is_compiling_flag
-            torch.compiler._is_compiling_flag = True
-            stack.callback(
-                setattr,
-                torch.compiler,
-                "_is_compiling_flag",
-                previous_is_compiling,
-            )
-            if rank_input_index is not None:
-                stack.enter_context(trace_rank(graph_inputs[rank_input_index]))
-            if self._model is not None:
-                parameters_and_buffers = {
-                    name: graph_inputs[input_index]
-                    for name, input_index in registered_model_inputs
-                }
-                # Need to temporarily yeet the placeholder params/buffers onto
-                # the nn.Modules
-                # Restore in LIFO order so shared module aliases do not retain
-                # placeholders.
-                stack.enter_context(
-                    _reparametrize_module(
-                        self._model,
-                        parameters_and_buffers,
-                        tie_weights=True,
-                        stack_weights=True,
-                    )
-                )
-                # We can't pass these directly to _reparametrize_module because
-                # it requires every intermediate dotted-path component to be an
-                # nn.Module. Explicit extras may live on ordinary helper objects,
-                # so swap those attributes directly and restore them before
-                # registered model state.
-                for parent, attr_name, input_index in extra_model_inputs:
-                    previous_value = getattr(parent, attr_name)
-                    setattr(parent, attr_name, graph_inputs[input_index])
-                    stack.callback(setattr, parent, attr_name, previous_value)
-            if self._kv_pool is not None:
-                previous_state = self._kv_pool.get_state()
-                self._kv_pool.set_state(kv_pool_trace_inputs)
-                stack.callback(self._kv_pool.set_state, previous_state)
-            trace_arguments = tree_util.tree_unflatten(input_treespec, trace_leaves)
-            stack.enter_context(_trace_forward_context(call, trace_arguments))
-            with _collect_callbacks() as inserted_callbacks:
-                outputs = self.fn(*trace_arguments[0], **trace_arguments[1])
-            if rng_device is not None:
-                rng_output = tpu_torch_compile.get_device_state_tensor(trace_generator)
-
-        newly_mutated = {
-            tensor_inputs_key_paths[position]
-            for position, (tensor, version) in enumerate(
-                zip(explicit_trace_inputs, explicit_versions, strict=True)
-            )
-            if position not in mutated_leaf_positions
-            and version is not None
-            and _tensor_version(tensor) != version
-        }
-        if newly_mutated:
-            if spmd_compiler is not None:
-                raise NotImplementedError(
-                    "Shared TPU compilation does not support in-place writes to "
-                    f"explicit inputs: {[tree_util.keystr(p) for p in newly_mutated]}"
-                )
-            logger.info(
-                "[direct_compile] retracing: fn writes explicit inputs in place: %s",
-                [tree_util.keystr(p) for p in newly_mutated],
-            )
-            self._mutated_input_paths |= newly_mutated
-            return self._compile(
-                args,
-                kwargs,
-                async_compile=async_compile,
-                spmd_compiler=spmd_compiler,
-                graph=graph,
-                store=store,
-            )
-        # Paths and graph outputs must line up; keep them in input order.
-        ordered_mutated_positions = sorted(mutated_leaf_positions)
-        mutated_input_paths = tuple(
-            tensor_inputs_key_paths[position] for position in ordered_mutated_positions
+        effective_record_layouts = (
+            True if (spmd_compiler is not None or store is not None) else record_layouts
         )
-        mutated_trace_inputs = [
-            explicit_trace_inputs[position] for position in ordered_mutated_positions
-        ]
-
-        output_leaves, output_treespec = tree_util.tree_flatten(outputs)
-        if not all(_is_tpu_tensor(leaf) for leaf in output_leaves):
-            raise TypeError("All direct_compile output leaves must be TPU tensors")
-        result_tensors = output_leaves + kv_pool_trace_inputs + mutated_trace_inputs
-        # Forward hooks see Torch tensors here, not JAX values, and JAX export
-        # cannot serialize host callbacks. Preserve callback values as extra
-        # executable outputs, then invoke their Python callbacks after execute.
-        result_tensors.extend(entry.tensor for entry in inserted_callbacks)
-        if rng_output is not None:
-            result_tensors.append(rng_output)
-        # A mutation-only fn (the DFlash draft KV appender) returns None and has
-        # no output leaves; the KV-pool copy-back is then the graph's only effect.
-        if not result_tensors:
-            raise TypeError(
-                "direct_compile requires TPU tensor outputs or KV-pool mutations"
-            )
-
-        live_model_indices = tuple(range(model_input_count))
-        if self._prune_unused_inputs:
-            # Only immutable model state can be dropped. Keep every explicit input
-            # (and its runtime shape check), KV input/output, and callback output.
-            # Compute liveness after collecting all three kinds of graph roots.
-            with dynamo_timed("direct_compile_prune_model_inputs"):
-                live_model_indices = _live_model_input_indices(
-                    result_tensors, graph_inputs, model_input_count
-                )
-            retained_indices = (
-                *live_model_indices,
-                *range(model_input_count, len(graph_inputs)),
-            )
-            model_inputs = [model_inputs[index] for index in live_model_indices]
-            model_input_sources = [
-                model_input_sources[index] for index in live_model_indices
-            ]
-            graph_inputs = [graph_inputs[index] for index in retained_indices]
-            flat_inputs = [
-                flat_inputs[index]
-                for index in retained_indices
-                if index < len(flat_inputs)
-            ]
-            logger.info(
-                "[direct_compile] retained %d/%d model inputs",
-                len(model_inputs),
-                model_input_count,
-            )
-
-        # Step 4: Finish lowering to MLIR, then compile it.
-        logger.info(
-            "[direct_compile] lowering %d inputs, %d outputs, %d mutations, "
-            "and %d callbacks",
-            len(graph_inputs),
-            len(output_leaves),
-            len(kv_pool_inputs) + len(mutated_trace_inputs),
-            len(inserted_callbacks),
-        )
-        argument_layouts = _argument_layouts(flat_inputs)
-        if rng_device is not None:
-            argument_layouts.append([])
-        callbacks = tuple(entry.callback for entry in inserted_callbacks)
-        callback_factories = NO_CALLBACKS
-        factories = tuple(entry.callback_factory for entry in inserted_callbacks)
-        if shared:
-            if any(factory is None for factory in factories):
-                raise ValueError(
-                    "Shared TPU callbacks require a callback_factory for local binding"
-                )
-            # Fail during tracing, before interface collectives, if a factory
-            # accidentally captures an unpicklable recorder or local closure.
-            callback_factories = pickle.dumps(factories)
-            callbacks = tuple(factory(self._model) for factory in factories)
-        if binding_input_digest is not None:
-            # Published to shared-compile consumers, and stored with the
-            # factories (the store keeps them as references, not this pickle).
-            interface = ExecutableInterface(
-                input_digest=binding_input_digest,
-                input_specs=_tensor_specs(flat_inputs),
-                argument_layouts=argument_layouts,
-                model_indices=live_model_indices,
-                output_treespec=output_treespec,
-                callback_factories=callback_factories,
-            )
-        record = None
-        if store is not None and any(factory is None for factory in factories):
-            logger.info(
-                "[direct_compile] %s inserts a callback without a "
-                "callback_factory; not storing it",
-                graph,
-            )
-        elif store is not None:
-            record = functools.partial(
-                _record_lowered_graph,
-                store,
-                request,
-                interface,
-                tuple(ordered_mutated_positions),
-                factories,
-            )
         pending_compile = None
         executable = None
-        donated_inputs = list(
-            range(len(model_inputs), len(model_inputs) + len(kv_pool_inputs))
-        )
-        start = time.perf_counter()
-        if async_compile:
-            with dynamo_timed("direct_compile_async_submit"):
-                if spmd_compiler is None:
-                    pending_compile = tpu_torch_compile.async_traverse_and_compile(
-                        result_tensors,
-                        graph_inputs,
-                        argument_layouts=argument_layouts,
-                        donated_inputs=donated_inputs,
-                    )
-                else:
-                    pending_compile = spmd_compiler.compile(
-                        result_tensors,
-                        graph_inputs,
-                        argument_layouts=argument_layouts,
-                        interface=interface,
-                        graph=graph,
-                        donated_inputs=donated_inputs,
-                    )
-            logger.info(
-                "[direct_compile] native async submission %.3fs",
-                time.perf_counter() - start,
+        record = None
+        with ExitStack() as trace_stack:
+            trace = trace_stack.enter_context(
+                torch.tpu.compiler.trace_context(uses_rng=self._uses_rng)
             )
-            if record is not None and spmd_compiler is None:
-                pending_compile = _RecordingPendingCompile(pending_compile, record)
-            elif record is not None:
-                # The owner records with the bytes it serializes for distribution.
-                pending_compile.record = record
-        else:
-            with dynamo_timed("direct_compile_traverse_and_compile"):
-                compile_result = tpu_torch_compile.traverse_and_compile(
-                    result_tensors,
-                    graph_inputs,
-                    argument_layouts=argument_layouts,
-                    donated_inputs=donated_inputs,
+            graph_inputs = list(
+                trace.prepare_inputs(
+                    flat_inputs, record_layouts=effective_record_layouts
                 )
-            executable = compile_result.executable
-            logger.info(
-                "[direct_compile] synchronous compilation %.3fs",
-                time.perf_counter() - start,
             )
-            if record is not None:
-                record(executable)
+            trace_inputs = list(graph_inputs)
+            trace_leaves = [leaf for _, leaf in path_leaves]
+
+            # Clone mutated KV inputs; XLA will optimize these away. At runtime the
+            # donated inputs come back as outputs in the same HBM, and rebind_tensor
+            # points each live tensor at its output (the KV pool buffers are base
+            # tensors of their storage dtype; see kv_pool._zeros_kv_buffer).
+            for input_index in range(kv_pool_input_start, kv_pool_input_stop):
+                trace_inputs[input_index] = graph_inputs[input_index].clone()
+            kv_pool_trace_inputs = trace_inputs[kv_pool_input_start:kv_pool_input_stop]
+            mutated_leaf_positions: set[int] = set()
+            for position, (input_index, leaf_index) in enumerate(
+                zip(
+                    range(
+                        kv_pool_input_stop,
+                        kv_pool_input_stop + len(tensor_leaf_indices),
+                    ),
+                    tensor_leaf_indices,
+                )
+            ):
+                if tensor_inputs_key_paths[position] in self._mutated_input_paths:
+                    # Trace in-place writes on a clone: a mutated placeholder would
+                    # carry deferred ops into argument binding.
+                    trace_inputs[input_index] = graph_inputs[input_index].clone()
+                    mutated_leaf_positions.add(position)
+                trace_leaves[leaf_index] = trace_inputs[input_index]
+            explicit_trace_inputs = trace_inputs[
+                kv_pool_input_stop : kv_pool_input_stop + len(tensor_leaf_indices)
+            ]
+            explicit_versions = [_tensor_version(t) for t in explicit_trace_inputs]
+
+            with (
+                dynamo_timed("direct_compile_trace"),
+                ExitStack() as stack,
+            ):
+                if rank_input_index is not None:
+                    stack.enter_context(trace_rank(graph_inputs[rank_input_index]))
+                if self._model is not None:
+                    parameters_and_buffers = {
+                        name: graph_inputs[input_index]
+                        for name, input_index in registered_model_inputs
+                    }
+                    # Need to temporarily yeet the placeholder params/buffers onto
+                    # the nn.Modules
+                    # Restore in LIFO order so shared module aliases do not retain
+                    # placeholders.
+                    stack.enter_context(
+                        _reparametrize_module(
+                            self._model,
+                            parameters_and_buffers,
+                            tie_weights=True,
+                            stack_weights=True,
+                        )
+                    )
+                    # We can't pass these directly to _reparametrize_module because
+                    # it requires every intermediate dotted-path component to be an
+                    # nn.Module. Explicit extras may live on ordinary helper objects,
+                    # so swap those attributes directly and restore them before
+                    # registered model state.
+                    for parent, attr_name, input_index in extra_model_inputs:
+                        previous_value = getattr(parent, attr_name)
+                        setattr(parent, attr_name, graph_inputs[input_index])
+                        stack.callback(setattr, parent, attr_name, previous_value)
+                if self._kv_pool is not None:
+                    previous_state = self._kv_pool.get_state()
+                    self._kv_pool.set_state(kv_pool_trace_inputs)
+                    stack.callback(self._kv_pool.set_state, previous_state)
+                trace_arguments = tree_util.tree_unflatten(input_treespec, trace_leaves)
+                stack.enter_context(_trace_forward_context(call, trace_arguments))
+                with _collect_callbacks() as inserted_callbacks:
+                    outputs = self.fn(*trace_arguments[0], **trace_arguments[1])
+
+            newly_mutated = {
+                tensor_inputs_key_paths[position]
+                for position, (tensor, version) in enumerate(
+                    zip(explicit_trace_inputs, explicit_versions, strict=True)
+                )
+                if position not in mutated_leaf_positions
+                and version is not None
+                and _tensor_version(tensor) != version
+            }
+            if newly_mutated:
+                if spmd_compiler is not None:
+                    raise NotImplementedError(
+                        "Shared TPU compilation does not support in-place writes to "
+                        f"explicit inputs: {[tree_util.keystr(p) for p in newly_mutated]}"
+                    )
+                logger.info(
+                    "[direct_compile] retracing: fn writes explicit inputs in place: %s",
+                    [tree_util.keystr(p) for p in newly_mutated],
+                )
+                self._mutated_input_paths |= newly_mutated
+                trace_stack.close()
+                return self._compile(
+                    args,
+                    kwargs,
+                    async_compile=async_compile,
+                    spmd_compiler=spmd_compiler,
+                    graph=graph,
+                    store=store,
+                    record_layouts=record_layouts,
+                )
+
+            # Paths and graph outputs must line up; keep them in input order.
+            ordered_mutated_positions = sorted(mutated_leaf_positions)
+            mutated_input_paths = tuple(
+                tensor_inputs_key_paths[position]
+                for position in ordered_mutated_positions
+            )
+            mutated_trace_inputs = [
+                explicit_trace_inputs[position]
+                for position in ordered_mutated_positions
+            ]
+
+            output_leaves, output_treespec = tree_util.tree_flatten(outputs)
+            if not all(_is_tpu_tensor(leaf) for leaf in output_leaves):
+                raise TypeError("All direct_compile output leaves must be TPU tensors")
+            result_tensors = (
+                output_leaves + kv_pool_trace_inputs + mutated_trace_inputs
+            )
+            # Forward hooks see Torch tensors here, not JAX values, and JAX export
+            # cannot serialize host callbacks. Preserve callback values as extra
+            # executable outputs, then invoke their Python callbacks after execute.
+            result_tensors.extend(entry.tensor for entry in inserted_callbacks)
+            # A mutation-only fn (the DFlash draft KV appender) returns None and has
+            # no output leaves; the KV-pool copy-back is then the graph's only effect.
+            if not result_tensors:
+                raise TypeError(
+                    "direct_compile requires TPU tensor outputs or KV-pool mutations"
+                )
+
+            live_model_indices = tuple(range(model_input_count))
+            if self._prune_unused_inputs:
+                # Only immutable model state can be dropped. Keep every explicit input
+                # (and its runtime shape check), KV input/output, and callback output.
+                # Compute liveness after collecting all three kinds of graph roots.
+                with dynamo_timed("direct_compile_prune_model_inputs"):
+                    live_model_indices = _live_model_input_indices(
+                        result_tensors,
+                        graph_inputs,
+                        model_input_count,
+                        trace,
+                        uses_rng=self._uses_rng,
+                    )
+                retained_indices = (
+                    *live_model_indices,
+                    *range(model_input_count, len(graph_inputs)),
+                )
+                model_inputs = [model_inputs[index] for index in live_model_indices]
+                model_input_sources = [
+                    model_input_sources[index] for index in live_model_indices
+                ]
+                graph_inputs = [graph_inputs[index] for index in retained_indices]
+                flat_inputs = [flat_inputs[index] for index in retained_indices]
+                logger.info(
+                    "[direct_compile] retained %d/%d model inputs",
+                    len(model_inputs),
+                    model_input_count,
+                )
+
+            # Step 4: Finish lowering to MLIR, then compile it.
+            logger.info(
+                "[direct_compile] lowering %d inputs, %d outputs, %d mutations, "
+                "and %d callbacks",
+                len(graph_inputs),
+                len(output_leaves),
+                len(kv_pool_inputs) + len(mutated_trace_inputs),
+                len(inserted_callbacks),
+            )
+            callbacks = tuple(entry.callback for entry in inserted_callbacks)
+            callback_factories = NO_CALLBACKS
+            factories = tuple(entry.callback_factory for entry in inserted_callbacks)
+            if shared:
+                if any(factory is None for factory in factories):
+                    raise ValueError(
+                        "Shared TPU callbacks require a callback_factory for local binding"
+                    )
+                # Fail during tracing, before interface collectives, if a factory
+                # accidentally captures an unpicklable recorder or local closure.
+                callback_factories = pickle.dumps(factories)
+            argument_layouts: list[list[int]] = []
+            if spmd_compiler is not None or store is not None:
+                argument_layouts = _argument_layouts(flat_inputs)
+            if binding_input_digest is not None:
+                # Published to shared-compile consumers, and stored with the
+                # factories (the store keeps them as references, not this pickle).
+                interface = ExecutableInterface(
+                    input_digest=binding_input_digest,
+                    input_specs=_tensor_specs(flat_inputs),
+                    argument_layouts=argument_layouts,
+                    model_indices=live_model_indices,
+                    output_treespec=output_treespec,
+                    callback_factories=callback_factories,
+                )
+            if store is not None and any(factory is None for factory in factories):
+                logger.info(
+                    "[direct_compile] %s inserts a callback without a "
+                    "callback_factory; not storing it",
+                    graph,
+                )
+            elif store is not None:
+                record = functools.partial(
+                    _record_lowered_graph,
+                    store,
+                    request,
+                    interface,
+                    tuple(ordered_mutated_positions),
+                    factories,
+                )
+            donated_inputs = list(
+                range(len(model_inputs), len(model_inputs) + len(kv_pool_inputs))
+            )
+            start = time.perf_counter()
+            if async_compile:
+                with dynamo_timed("direct_compile_async_submit"):
+                    if spmd_compiler is None:
+                        pending_compile = trace.compile_async(
+                            result_tensors,
+                            graph_inputs,
+                            donated_inputs=donated_inputs,
+                        )
+                    else:
+                        pending_compile = spmd_compiler.compile(
+                            trace,
+                            result_tensors,
+                            graph_inputs,
+                            argument_layouts=argument_layouts,
+                            interface=interface,
+                            graph=graph,
+                            donated_inputs=donated_inputs,
+                        )
+                logger.info(
+                    "[direct_compile] native async submission %.3fs",
+                    time.perf_counter() - start,
+                )
+                if record is not None and spmd_compiler is None:
+                    pending_compile = _RecordingPendingCompile(pending_compile, record)
+                elif record is not None:
+                    # The owner records with the bytes it serializes for distribution.
+                    pending_compile.record = record
+            else:
+                with dynamo_timed("direct_compile_traverse_and_compile"):
+                    executable = trace.compile(
+                        result_tensors,
+                        graph_inputs,
+                        donated_inputs=donated_inputs,
+                    )
+                logger.info(
+                    "[direct_compile] synchronous compilation %.3fs",
+                    time.perf_counter() - start,
+                )
+        if shared:
+            callbacks = tuple(factory(self._model) for factory in factories)
+        if not async_compile and record is not None:
+            record(executable)
         return _CompiledArtifact(
             executable=executable,
             model_inputs=tuple(model_inputs),
@@ -1090,7 +1062,6 @@ class CompiledFunction:
             mutated_input_paths=mutated_input_paths,
             callbacks=callbacks,
             pending_compile=pending_compile,
-            rng_device=rng_device,
         )
 
     def _store_identity(self, key: Hashable) -> str | None:
@@ -1246,7 +1217,7 @@ class CompiledFunction:
                 executable = load_serialized_executable(
                     stored.executable, stored.subslice_origin
                 )
-            fingerprint = executable.fingerprint_executable()
+            fingerprint = executable.fingerprint
         except Exception:
             logger.error(
                 "[direct_compile] loading the stored executable for %s failed; tracing",
@@ -1328,8 +1299,8 @@ class _RecordingPendingCompile:
         self._pending = pending
         self._record = record
 
-    def get(self) -> Any:
-        executable = self._pending.get()
+    def result(self) -> Any:
+        executable = self._pending.result()
         self._record(executable)
         return executable
 
@@ -1351,14 +1322,14 @@ def _record_lowered_graph(
         with dynamo_timed("direct_compile_lowered_graph_record"):
             if serialized is None:
                 serialized = serialize_executable(executable)
-            fingerprint = executable.fingerprint_executable()
+            fingerprint = executable.fingerprint
         store.record(
             request,
             LoweredGraph(
                 interface=interface,
                 executable=serialized,
                 fingerprint=fingerprint,
-                subslice_origin=executable.subslice_origin(),
+                subslice_origin=executable.subslice_origin,
                 mutated_inputs=mutated_inputs,
                 callback_factories=callback_factories,
             ),
@@ -1374,20 +1345,12 @@ def _record_lowered_graph(
 def _device_layout(tensor: torch.Tensor) -> Any:
     if tensor.device.type != "tpu":
         return None
-    return torch.tpu.get_device_layout_if_materialized(tensor)
+    return torch.tpu.get_device_layout_if_materialized_or_default(tensor)
 
 
 def _keyed_layout(tensor: torch.Tensor) -> Any:
-    """The layout an executable is compiled for, whether or not it is materialized.
-
-    An unmaterialized buffer compiles with the default layout (``[]``), so it
-    keys like a materialized buffer that has the default layout. Otherwise the
-    key would depend on whether eager work reached the buffer before tracing.
-    """
-    layout = _device_layout(tensor)
-    if layout is None and tensor.device.type == "tpu":
-        layout = tpu_torch_compile.get_default_layout(tensor.dtype, tensor.shape)
-    return layout
+    """The materialized device layout an executable is compiled for."""
+    return _device_layout(tensor)
 
 
 def _argument_layouts(tensors: Sequence[torch.Tensor]) -> list[list[int]]:
@@ -1402,25 +1365,10 @@ def _argument_layouts(tensors: Sequence[torch.Tensor]) -> list[list[int]]:
 def _layouts_match(
     expected: Sequence[Sequence[int]], tensors: Sequence[torch.Tensor]
 ) -> bool:
-    """Whether ``tensors`` have the layouts an executable was compiled for.
-
-    ``[]`` compiles to the default layout, so it matches a buffer that has the
-    default layout, as in ``_keyed_layout``.
-    """
+    """Whether ``tensors`` have the physical layouts an executable expects."""
     if len(expected) != len(tensors):
         return False
-    for layout, tensor, actual in zip(expected, tensors, _argument_layouts(tensors)):
-        layout = list(layout)
-        if layout == actual:
-            continue
-        if tensor.device.type != "tpu":
-            return False
-        default = list(
-            tpu_torch_compile.get_default_layout(tensor.dtype, tensor.shape)[0]
-        )
-        if (layout or default) != (actual or default):
-            return False
-    return True
+    return [list(layout) for layout in expected] == _argument_layouts(tensors)
 
 
 def _interface_mismatch(
@@ -1556,7 +1504,6 @@ class _CompiledArtifact:
     mutated_input_paths: tuple[tree_util.KeyPath, ...] = ()
     callbacks: tuple[Callable[[torch.Tensor], None], ...] = ()
     pending_compile: Any | None = None
-    rng_device: torch.device | None = None
     # Aligned with model_inputs: ("module", name) | ("attr", owner, name) | ("keep",).
     model_input_sources: tuple = ()
     # (shape, dtype, device, layout) per model input while released.
@@ -1568,7 +1515,7 @@ class _CompiledArtifact:
     def wait_for_compile(self) -> None:
         if self.pending_compile is not None:
             start = time.perf_counter()
-            self.executable = self.pending_compile.get()
+            self.executable = self.pending_compile.result()
             self.pending_compile = None
             logger.info(
                 "[direct_compile] native async resolution %.3fs",
@@ -1615,15 +1562,7 @@ class _CompiledArtifact:
                 )
             inputs.append(value)
 
-        if self.rng_device is None:
-            outputs = tpu_torch_compile.execute(self.executable, inputs)
-        else:
-            generator = torch.tpu.default_generators[self.rng_device.index or 0]
-            with tpu_torch_compile.MultiGeneratorLocker([generator]):
-                inputs.append(tpu_torch_compile.get_device_state_tensor(generator))
-                outputs = tpu_torch_compile.execute(self.executable, inputs)
-                tpu_torch_compile.set_device_state_tensor(generator, outputs[-1])
-                outputs = outputs[:-1]
+        outputs = self.executable(inputs)
 
         # A short output list would otherwise skip KV rebinds silently; the
         # executable may come from a store rather than this trace.
@@ -1669,6 +1608,9 @@ def _live_model_input_indices(
     result_tensors: list[torch.Tensor],
     graph_inputs: list[torch.Tensor],
     model_input_count: int,
+    trace: torch.tpu.compiler.trace_context,
+    *,
+    uses_rng: bool = False,
 ) -> tuple[int, ...]:
     """Find model arguments used by the deferred graph, once per specialization.
 
@@ -1686,18 +1628,20 @@ def _live_model_input_indices(
     from jaxlib.mlir import ir
     from jaxlib.mlir.dialects import stablehlo
 
-    lowered = tpu_torch_compile.build_mlir(result_tensors, graph_inputs)
     # TorchTPU and JAXlib can embed different MLIR/CHLO versions. Native
     # bytecode is not a portable interchange format (e.g. top_k's is_stable
     # property changed its encoding). TorchTPU's versioned export legalizes
     # CHLO before serializing; deserialize it into JAXlib's own dialect version.
-    bytecode = tpu_torch_compile.serialize_mlir_portable_artifact(lowered)
-    del lowered
+    bytecode = trace.export_mlir_portable(result_tensors, graph_inputs)
     with mlir.make_ir_context() as context:
         module = stablehlo.deserialize_portable_artifact(context, bytecode)
         entry = ir.SymbolTable(module.operation)["main"]
         arguments = entry.regions[0].blocks[0].arguments
-        if len(arguments) != len(graph_inputs):
+        if not (
+            len(graph_inputs)
+            <= len(arguments)
+            <= len(graph_inputs) + int(uses_rng)
+        ):
             raise RuntimeError(
                 "TorchTPU MLIR input count changed during model-input pruning: "
                 f"expected {len(graph_inputs)}, got {len(arguments)}"
@@ -1715,7 +1659,7 @@ def _live_model_input_indices(
         # For example, integer isnan lowers to a constant but its deferred node
         # still references the integer input. Validate before traverse_and_compile,
         # whose argument validation can abort the process on a missing dependency.
-        lowered = tpu_torch_compile.build_mlir(result_tensors, compact_inputs)
+        trace.export_mlir_text(result_tensors, compact_inputs)
     except RuntimeError as error:
         if "identified an argument that was not provided" not in str(error):
             raise
@@ -1725,7 +1669,6 @@ def _live_model_input_indices(
             model_input_count,
         )
         return tuple(range(model_input_count))
-    del lowered
     return live_model_indices
 
 

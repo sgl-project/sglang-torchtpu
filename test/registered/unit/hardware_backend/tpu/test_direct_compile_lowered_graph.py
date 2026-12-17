@@ -3,10 +3,11 @@
 import dataclasses
 import functools
 import pickle
+import sys
 import unittest
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 import zstandard
@@ -19,19 +20,67 @@ from sglang_tpu.compilation.graph_identity import graph_name
 
 register_tpu_ci(est_time=5, suite="stage-a-test-tpu-unit", chips=1)
 
-_SERIALIZED = b"serialized-executable"
+
+_EXECUTE_HOOK = None
 
 
-class _Executable(str):
-    """A fake executable: its name selects outputs; every one has one fingerprint."""
+class _Executable:
+    """A fake CompiledExecutable whose name selects its outputs."""
 
-    origin = None
+    def __init__(
+        self,
+        name="traced",
+        *,
+        fingerprint="fp",
+        subslice_origin=None,
+        uses_rng=False,
+    ):
+        self.name = name
+        self.fingerprint = fingerprint
+        self.subslice_origin = subslice_origin
+        self.uses_rng = uses_rng
 
-    def fingerprint_executable(self):
-        return "fp"
+    def serialize(self) -> bytes:
+        return self.name.encode("utf-8")
 
-    def subslice_origin(self):
-        return self.origin
+    def __call__(self, inputs):
+        fn = _EXECUTE_HOOK if _EXECUTE_HOOK is not None else _execute
+        return fn(self.name, inputs)
+
+    def __eq__(self, other):
+        if isinstance(other, _Executable):
+            return self.name == other.name
+        return self.name == other
+
+
+class _FakeTraceContext:
+    """Minimal CPU double for ``torch.tpu.compiler.trace_context``."""
+
+    def __init__(self, executable):
+        self.executable = executable
+        self.uses_rng_calls = []
+
+    def __call__(self, *, uses_rng=False):
+        self.uses_rng_calls.append(uses_rng)
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def prepare_inputs(self, inputs, *, record_layouts=True):
+        del record_layouts
+        return [tensor.detach().clone() for tensor in inputs]
+
+    def compile(self, outputs, inputs, **kwargs):
+        del outputs, inputs, kwargs
+        return self.executable
+
+    def compile_async(self, outputs, inputs, **kwargs):
+        del outputs, inputs, kwargs
+        return SimpleNamespace(result=lambda: self.executable)
 
 
 class _Model(torch.nn.Module):
@@ -149,12 +198,27 @@ def _execute(executable, inputs):
 class TestDirectCompileLoweredGraph(CustomTestCase):
     @contextmanager
     def _cpu_compile(self, store, *, executable="traced", origin=None):
-        compiler = direct_compile.tpu_torch_compile
-        executable = _Executable(executable)
-        executable.origin = origin
-        pending = SimpleNamespace(get=lambda: executable)
+        execute_mock = MagicMock(side_effect=_execute)
+        trace_ctx = _FakeTraceContext(
+            _Executable(executable, subslice_origin=origin)
+        )
+        serialize_mock = MagicMock(wraps=spmd_compiler.serialize_executable)
+
+        def fake_deserialize(raw_bytes, *, uses_rng=False, subslice_origin=None):
+            name = raw_bytes.decode("utf-8")
+            return _Executable(
+                "reused-callback" if name.endswith("callback") else "reused",
+                subslice_origin=(
+                    tuple(subslice_origin) if subslice_origin is not None else None
+                ),
+                uses_rng=uses_rng,
+            )
+
+        deserialize_mock = MagicMock(side_effect=fake_deserialize)
+
         with ExitStack() as stack:
             enter = stack.enter_context
+            enter(patch.object(sys.modules[__name__], "_EXECUTE_HOOK", execute_mock))
             enter(
                 patch.object(
                     direct_compile, "current_lowered_graph_store", return_value=store
@@ -167,42 +231,31 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                     side_effect=lambda value: isinstance(value, torch.Tensor),
                 )
             )
+            enter(patch.object(torch.tpu.compiler, "trace_context", trace_ctx))
             enter(
                 patch.object(
-                    direct_compile.execution_mode,
-                    "set_eager_mode",
-                    return_value=nullcontext(),
+                    torch.tpu.compiler,
+                    "CompiledExecutable",
+                    SimpleNamespace(deserialize=deserialize_mock),
+                    create=True,
                 )
             )
-            enter(patch.object(compiler, "placeholder_like", side_effect=torch.clone))
-            enter(
+            enter(patch.object(direct_compile, "serialize_executable", serialize_mock))
+            enter(patch.object(spmd_compiler, "serialize_executable", serialize_mock))
+            load_mock = enter(
                 patch.object(
-                    compiler,
-                    "traverse_and_compile",
-                    return_value=SimpleNamespace(executable=executable),
+                    direct_compile,
+                    "load_serialized_executable",
+                    wraps=spmd_compiler.load_serialized_executable,
                 )
             )
-            enter(
-                patch.object(
-                    compiler, "async_traverse_and_compile", return_value=pending
-                )
+            yield SimpleNamespace(
+                execute=execute_mock,
+                serialize=serialize_mock,
+                load=load_mock,
+                deserialize=deserialize_mock,
+                trace_ctx=trace_ctx,
             )
-            mocks = SimpleNamespace(
-                execute=enter(patch.object(compiler, "execute", side_effect=_execute)),
-                serialize=enter(
-                    patch.object(
-                        compiler, "serialize_executable", return_value=_SERIALIZED
-                    )
-                ),
-                load=enter(
-                    patch.object(
-                        compiler,
-                        "load_serialized_executable",
-                        return_value=_Executable("reused"),
-                    )
-                ),
-            )
-            yield mocks
 
     def _seed(self, store):
         """Trace once, as the first boot would, and return the recorded graph."""
@@ -218,7 +271,7 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
             with self.subTest(async_compile=async_compile):
                 store = _MemoryStore()
                 graph = self._seed(store)
-                self.assertEqual(_raw(graph.executable), _SERIALIZED)
+                self.assertEqual(_raw(graph.executable), b"traced")
                 self.assertEqual(graph.fingerprint, "fp")
                 interface = graph.interface
                 self.assertEqual(interface.model_indices, (0, 1))
@@ -248,7 +301,10 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                 self.assertEqual(len(store.records), 1)
                 torch.testing.assert_close(result["out"], torch.full((2,), 6.0))
                 torch.testing.assert_close(pool.value, torch.full((2,), 3.0))
-                mocks.load.assert_called_once_with(_SERIALIZED, subslice_origin=None)
+                mocks.load.assert_called_once_with(graph.executable, None)
+                mocks.deserialize.assert_called_once_with(
+                    b"traced", subslice_origin=None
+                )
                 executable, inputs = mocks.execute.call_args.args
                 self.assertEqual(executable, "reused")
                 self.assertIs(inputs[0], model.weight)
@@ -305,7 +361,9 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         with self._cpu_compile(store) as mocks:
             _compiled(_Model(), _KVPool(), traces)(torch.ones(2))
         self.assertEqual(traces, [])
-        mocks.load.assert_called_once_with(_SERIALIZED, subslice_origin=(1, 0, 0))
+        mocks.deserialize.assert_called_once_with(
+            b"traced", subslice_origin=(1, 0, 0)
+        )
 
     def test_async_compiles_are_recorded_once_at_join(self):
         store, traces = _MemoryStore(), []
@@ -317,7 +375,7 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
             compiled(torch.ones(2))
         self.assertEqual(traces, [(2,)])
         (graph,) = store.records
-        self.assertEqual(_raw(graph.executable), _SERIALIZED)
+        self.assertEqual(_raw(graph.executable), b"traced")
         mocks.serialize.assert_called_once()
 
     def test_short_output_list_fails_instead_of_skipping_kv(self):
@@ -333,28 +391,18 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                 compiled(torch.ones(2))
         torch.testing.assert_close(pool.value, torch.zeros(2))
 
-    def test_unmaterialized_buffers_key_with_their_default_layout(self):
-        compiler = direct_compile.tpu_torch_compile
+    def test_keyed_layout_queries_device_layout(self):
         default = ([1, 0], [[8, 128], [2, 1]], 0)
         tensor = SimpleNamespace(
             device=SimpleNamespace(type="tpu"), dtype=torch.bfloat16, shape=(64, 2048)
         )
-        with (
-            patch.object(compiler, "get_default_layout", return_value=default),
-            patch.object(
-                torch.tpu,
-                "get_device_layout_if_materialized",
-                return_value=None,
-            ),
-        ):
-            unmaterialized = direct_compile._keyed_layout(tensor)
         with patch.object(
             torch.tpu,
-            "get_device_layout_if_materialized",
+            "get_device_layout_if_materialized_or_default",
             return_value=default,
+            create=True,
         ):
-            materialized = direct_compile._keyed_layout(tensor)
-        self.assertEqual(unmaterialized, materialized)
+            self.assertEqual(direct_compile._keyed_layout(tensor), default)
         self.assertIsNone(direct_compile._keyed_layout(torch.ones(2)))
 
     def test_store_requires_name(self):
@@ -376,41 +424,11 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
     def test_rng_functions_are_always_traced(self):
         # Stored graphs carry no generator-state input or output.
         store, traces = _MemoryStore(), []
-        state = torch.zeros(1)
-        compiler = direct_compile.tpu_torch_compile
-        tpu = SimpleNamespace(default_generators=[object()])
-
-        def execute(executable, inputs):
-            return [*_execute(executable, inputs), inputs[-1] + 1]
-
-        with ExitStack() as stack:
-            enter = stack.enter_context
-            mocks = enter(self._cpu_compile(store))
-            mocks.execute.side_effect = execute
-            enter(patch.object(torch, "tpu", tpu, create=True))
-            for name in (
-                "make_export_mode_device_generator",
-                "set_export_mode_default_device_generator",
-                "clear_export_mode_default_device_generators",
-                "set_device_state_tensor",
-            ):
-                enter(patch.object(compiler, name, create=True))
-            enter(
-                patch.object(
-                    compiler, "get_device_state_tensor", create=True, return_value=state
-                )
-            )
-            enter(
-                patch.object(
-                    compiler,
-                    "MultiGeneratorLocker",
-                    create=True,
-                    side_effect=lambda generators: nullcontext(),
-                )
-            )
+        with self._cpu_compile(store) as mocks:
             compiled = _compiled(_Model(), _KVPool(), traces, uses_rng=True)
             result = compiled(torch.ones(2))
         torch.testing.assert_close(result["out"], torch.full((2,), 2.0))
+        self.assertEqual(mocks.trace_ctx.uses_rng_calls, [True])
         self.assertEqual((traces, store.lookups, store.records), ([(2,)], [], []))
 
     def test_callbacks_without_a_factory_are_not_recorded(self):
@@ -456,8 +474,7 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         model, traces = _Model(), []
         compiled = self._receipt_compiled(model, traces)
         value = torch.full((2,), 5.0)
-        with self._cpu_compile(store) as mocks:
-            mocks.load.return_value = _Executable("reused-callback")
+        with self._cpu_compile(store):
             result = compiled(value)
             compiled(value)
         self.assertEqual(traces, [])
@@ -539,15 +556,15 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         self._seed(store)
         failures = {
             "load": RuntimeError("incompatible executable"),
-            "fingerprint": _Executable("other"),
+            "fingerprint": _Executable("other", fingerprint="other-fp"),
         }
         for name, failure in failures.items():
             with self.subTest(name), self._cpu_compile(store) as mocks:
                 if isinstance(failure, Exception):
                     mocks.load.side_effect = failure
                 else:
+                    mocks.load.side_effect = None
                     mocks.load.return_value = failure
-                    failure.fingerprint_executable = lambda: "other-fp"
                 traces = []
                 _compiled(_Model(), _KVPool(), traces)(torch.ones(2))
                 self.assertEqual(traces, [(2,)])
@@ -579,12 +596,11 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                     return_value=SimpleNamespace(spmd_compiler=compiler, verify=False),
                 )
             )
-            enter(patch.object(direct_compile.sync, "synchronize"))
             yield mocks
 
     def test_shared_compile_owner_reuses_and_distributes_a_stored_graph(self):
         store = _MemoryStore()
-        self._seed(store)
+        graph = self._seed(store)
         compiler = _shared_compiler(rank=0)
         traces = []
         compiled = _compiled(_Model(), _KVPool(), traces, spmd_safe=True)
@@ -592,13 +608,13 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
             pending = compiled.warmup_async(torch.ones(2))
             (submission,) = compiler.submissions.values()
             self.assertEqual(traces, [])
-            mocks.load.assert_called_once_with(_SERIALIZED, subslice_origin=None)
+            mocks.load.assert_called_once_with(graph.executable, None)
             # Distribution serializes the owner's executable as for a compile.
             executable, serialized = spmd_compiler._prepare_executable(
                 submission, serialize=True
             )
             self.assertEqual(executable, "reused")
-            self.assertEqual(_raw(serialized), _SERIALIZED)
+            self.assertEqual(_raw(serialized), b"reused")
             submission.executable = executable
             result = pending.wait()
         interface = submission.interface
@@ -617,8 +633,7 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
         compiler = _shared_compiler(rank=0)
         model, traces = _Model(), []
         compiled = self._receipt_compiled(model, traces, spmd_safe=True)
-        with self._shared(store, compiler) as mocks:
-            mocks.load.return_value = _Executable("reused-callback")
+        with self._shared(store, compiler):
             pending = compiled.warmup_async(torch.ones(2))
             (submission,) = compiler.submissions.values()
             self.assertEqual(traces, [])
@@ -646,7 +661,7 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
             mocks.serialize.assert_called_once()
         (graph,) = store.records
         self.assertIs(graph.executable, serialized)
-        self.assertEqual(_raw(graph.executable), _SERIALIZED)
+        self.assertEqual(_raw(graph.executable), b"traced")
 
     def test_shared_compile_consumers_never_consult_the_store(self):
         store = _MemoryStore()
@@ -715,28 +730,26 @@ class TestDirectCompileLoweredGraph(CustomTestCase):
                 ):
                     submission.bind(dataclasses.replace(interface, **change))
 
-    def test_compiled_for_default_layout_matches_a_default_layout_buffer(self):
-        compiler = direct_compile.tpu_torch_compile
+    def test_layouts_match_compares_materialized_layouts(self):
         default = ([1, 0], [[8, 128], [2, 1]], 0)
         tensor = SimpleNamespace(
             device=SimpleNamespace(type="tpu"), dtype=torch.bfloat16, shape=(64, 2048)
         )
-        with patch.object(compiler, "get_default_layout", return_value=default):
-            for materialized, expected, matches in (
-                (default, [], True),
-                (None, [1, 0], True),
-                (None, [], True),
-                (([0, 1], [], 0), [], False),
-                (([0, 1], [], 0), [1, 0], False),
+        for materialized, expected, matches in (
+            (default, [1, 0], True),
+            (None, [], True),
+            (([0, 1], [], 0), [], False),
+            (([0, 1], [], 0), [1, 0], False),
+        ):
+            with patch.object(
+                torch.tpu,
+                "get_device_layout_if_materialized_or_default",
+                return_value=materialized,
+                create=True,
             ):
-                with patch.object(
-                    torch.tpu,
-                    "get_device_layout_if_materialized",
-                    return_value=materialized,
-                ):
-                    self.assertEqual(
-                        direct_compile._layouts_match([expected], [tensor]), matches
-                    )
+                self.assertEqual(
+                    direct_compile._layouts_match([expected], [tensor]), matches
+                )
         self.assertTrue(direct_compile._layouts_match([[]], [torch.ones(2)]))
         self.assertFalse(direct_compile._layouts_match([[0]], [torch.ones(2)]))
         self.assertFalse(direct_compile._layouts_match([], [torch.ones(2)]))

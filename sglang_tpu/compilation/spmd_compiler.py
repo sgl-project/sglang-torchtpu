@@ -18,7 +18,6 @@ import torch
 import torch.distributed as dist
 import zstandard
 from jax import tree_util
-from torch_tpu._internal.compile import tpu_torch_compile as tc
 from torch_tpu._internal.distributed import device_mesh
 
 from sglang_tpu._logging import get_logger
@@ -84,7 +83,7 @@ class Submission:
     executable: Any = None
     """Locally compiled or loaded executable available after distribution."""
 
-    def get(self) -> Any:
+    def result(self) -> Any:
         if self.executable is None:
             raise RuntimeError("Shared compilation must finish before graph execution")
         return self.executable
@@ -92,16 +91,14 @@ class Submission:
 
 def serialize_executable(executable: Any) -> bytes:
     """Serialize an executable for another process: zstd-compressed TorchTPU bytes."""
-    return zstandard.ZstdCompressor(level=1).compress(
-        tc.serialize_executable(executable)
-    )
+    return zstandard.ZstdCompressor(level=1).compress(executable.serialize())
 
 
 def load_serialized_executable(serialized: bytes, subslice_origin: Any = None) -> Any:
     """Load an executable written by ``serialize_executable``. The bytes omit
     the TPU subslice's chip coordinates: pass the original executable's
-    ``subslice_origin()``."""
-    return tc.load_serialized_executable(
+    ``subslice_origin``."""
+    return torch.tpu.compiler.CompiledExecutable.deserialize(
         zstandard.ZstdDecompressor().decompress(serialized),
         subslice_origin=subslice_origin,
     )
@@ -113,7 +110,7 @@ class _LoadedExecutable:
     def __init__(self, executable: Any) -> None:
         self._executable = executable
 
-    def get(self) -> Any:
+    def result(self) -> Any:
         return self._executable
 
 
@@ -121,7 +118,7 @@ def _prepare_executable(
     submission: Submission, serialize: bool
 ) -> tuple[Any, bytes | None]:
     try:
-        executable = submission.pending.get()
+        executable = submission.pending.result()
     finally:
         submission.pending = None
     serialized = None
@@ -263,6 +260,7 @@ class SPMDCompiler:
 
     def compile(
         self,
+        trace,
         outputs,
         inputs,
         *,
@@ -273,8 +271,9 @@ class SPMDCompiler:
     ) -> Submission | SPMDCompiler:
         """Capture MLIR/layouts for verification or submit the owner's compilation."""
         if self.verify_spmd_safe:
-            module = tc.build_mlir(outputs, inputs)
-            self.mlirs[graph] = tc.serialize_mlir_text(module, enable_debug_info=False)
+            self.mlirs[graph] = trace.export_mlir_text(
+                outputs, inputs, donated_inputs=donated_inputs
+            )
             self.argument_layouts[graph] = argument_layouts
             return self
         submission = self.submissions[graph]
@@ -283,10 +282,9 @@ class SPMDCompiler:
         if submission.owner != self.rank:
             raise ValueError(f"Invalid TPU compile owner: {graph}")
         submission.interface = interface
-        submission.pending = tc.async_traverse_and_compile(
+        submission.pending = trace.compile_async(
             outputs,
             inputs,
-            argument_layouts=interface.argument_layouts,
             donated_inputs=donated_inputs,
         )
         return submission
@@ -303,7 +301,7 @@ class SPMDCompiler:
         submission.pending = _LoadedExecutable(executable)
         return submission
 
-    def get(self) -> Any:
+    def result(self) -> Any:
         """Raise if an async caller tries to retrieve a verification executable.
 
         ``finish`` must exit or raise before the warmup queue waits on its calls.
@@ -445,7 +443,7 @@ class SPMDCompiler:
                     header[0] = (
                         True,
                         len(serialized) if serialized is not None else None,
-                        executable.subslice_origin(),
+                        executable.subslice_origin,
                     )
                 except Exception as caught:
                     header[0] = (
@@ -486,7 +484,7 @@ class SPMDCompiler:
         for item in self.submissions.values():
             if item.pending is not None:
                 try:
-                    item.pending.get()
+                    item.pending.result()
                 except Exception:
                     logger.exception("TPU compilation failed during cleanup")
             item.pending = item.bind = item.interface = None
