@@ -120,6 +120,17 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS",
         # The Engram HBM lookup op's name carries it (d).
         "SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP",
+        # Host-side decode tail fixes (same compiled graphs and bound inputs).
+        "SGLANG_TPU_DSV41_LEAN_VERIFY_TABLE_SOURCES",
+        "SGLANG_TPU_DSV41_DECODE_ALLOC_HOST_ONLY",
+        "SGLANG_TPU_DEFER_DECODE_GC",
+        "SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE",
+        "SGLANG_TPU_DSV41_HOST_CEILING_CUT",
+        "SGLANG_TPU_DSV41_HOST_CUT_CIV_MEMO",
+        "SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY",
+        "SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK",
+        "SGLANG_TPU_DSV41_INGEST_STRIDE",
+        "SGLANG_TPU_DSV41_HOST3_FAST",
     }
 )
 

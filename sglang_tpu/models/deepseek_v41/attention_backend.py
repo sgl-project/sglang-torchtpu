@@ -1060,6 +1060,126 @@ class _SlotTableEntry(NamedTuple):
     # uploaded on its own (not a view of a pack): (slots, table columns, device,
     # int32 host table, its upload, the upload's _version). None otherwise.
     ring: Optional[tuple] = None
+    # Cut #2 (page_write_gen): (req_to_token.data_ptr(), page_write_gen) when
+    # ``starts`` was last verified against ``req_to_token``, or None.
+    page_gen: Optional[tuple[int, int]] = None
+
+
+class _PageWriteTracker:
+    """Monotonic page-start write generation tracker for one host req_to_token.
+
+    Coupled with ``req_to_token._version`` so EVERY PyTorch write is observed:
+    non-page-crossing decode slot writes reported via ``note_req_to_token_write``
+    advance ``version`` without bumping ``page_write_gen``; any page-crossing
+    write or any untracked write (extend, eviction, HiCache load-back, direct
+    tensor mutation) bumps ``page_write_gen`` and forces full revalidation.
+    """
+
+    __slots__ = ("data_ptr", "shape", "stride", "dtype", "version", "page_write_gen")
+
+    def __init__(
+        self,
+        data_ptr: int,
+        shape: tuple,
+        stride: tuple,
+        dtype: torch.dtype,
+        version: int,
+        page_write_gen: int,
+    ):
+        self.data_ptr = data_ptr
+        self.shape = shape
+        self.stride = stride
+        self.dtype = dtype
+        self.version = version
+        self.page_write_gen = page_write_gen
+
+
+_PAGE_WRITE_TRACKERS: Dict[int, _PageWriteTracker] = {}
+_PAGE_WRITE_GEN_SEQ: list[int] = [0]
+_PAGE_WRITE_TRACKERS_MAX = 16
+
+
+def _slot_carry_cut_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host_ceiling_cut_flag
+
+    return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+
+
+def _next_page_write_gen() -> int:
+    _PAGE_WRITE_GEN_SEQ[0] += 1
+    return _PAGE_WRITE_GEN_SEQ[0]
+
+
+def note_req_to_token_write(
+    req_to_token: torch.Tensor,
+    v_before: int,
+    v_after: int,
+    *,
+    crosses_page_start: bool,
+) -> None:
+    """Record a host ``req_to_token`` write transitioning ``v_before -> v_after``.
+
+    Only a contiguous non-page-start write whose ``v_before`` matches the
+    tracker's last observed ``version`` keeps ``page_write_gen`` unchanged; any
+    page-start write or unobserved intervening write bumps ``page_write_gen``.
+    """
+    if req_to_token.device.type != "cpu" or req_to_token.is_inference():
+        return
+    tid = id(req_to_token)
+    data_ptr = req_to_token.data_ptr()
+    shape = tuple(req_to_token.shape)
+    stride = req_to_token.stride()
+    dtype = req_to_token.dtype
+    tracker = _PAGE_WRITE_TRACKERS.get(tid)
+    if (
+        tracker is not None
+        and tracker.data_ptr == data_ptr
+        and tracker.shape == shape
+        and tracker.stride == stride
+        and tracker.dtype == dtype
+        and tracker.version == v_before
+        and not crosses_page_start
+    ):
+        tracker.version = v_after
+        return
+    gen = _next_page_write_gen()
+    if tracker is None and len(_PAGE_WRITE_TRACKERS) >= _PAGE_WRITE_TRACKERS_MAX:
+        _PAGE_WRITE_TRACKERS.clear()
+    _PAGE_WRITE_TRACKERS[tid] = _PageWriteTracker(
+        data_ptr, shape, stride, dtype, v_after, gen
+    )
+
+
+def _current_page_write_gen(req_to_token: torch.Tensor) -> Optional[tuple[int, int]]:
+    """Return ``(data_ptr, page_write_gen)`` for ``req_to_token``, bumping
+    ``page_write_gen`` if ``req_to_token._version`` moved via any untracked
+    write. Returns None for tensors without version tracking."""
+    if req_to_token.device.type != "cpu" or req_to_token.is_inference():
+        return None
+    cur_ver = req_to_token._version
+    tid = id(req_to_token)
+    data_ptr = req_to_token.data_ptr()
+    shape = tuple(req_to_token.shape)
+    stride = req_to_token.stride()
+    dtype = req_to_token.dtype
+    tracker = _PAGE_WRITE_TRACKERS.get(tid)
+    if (
+        tracker is not None
+        and tracker.data_ptr == data_ptr
+        and tracker.shape == shape
+        and tracker.stride == stride
+        and tracker.dtype == dtype
+        and tracker.version == cur_ver
+    ):
+        return (data_ptr, tracker.page_write_gen)
+    gen = _next_page_write_gen()
+    if tracker is None and len(_PAGE_WRITE_TRACKERS) >= _PAGE_WRITE_TRACKERS_MAX:
+        _PAGE_WRITE_TRACKERS.clear()
+    _PAGE_WRITE_TRACKERS[tid] = _PageWriteTracker(
+        data_ptr, shape, stride, dtype, cur_ver, gen
+    )
+    return (data_ptr, gen)
 
 
 def _host_starts_equal(
@@ -1136,6 +1256,8 @@ _SLOT_TABLE_CACHE_STATS: Dict[str, int] = {
     # handed to the torch gather check.
     "host_checked": 0,
     "host_fallback": 0,
+    # Lookups decided in O(1) by page_write_gen (Cut #2).
+    "gen_hit": 0,
 }
 
 
@@ -1222,6 +1344,20 @@ def _cached_slot_tables(
     )
     starts = None
     entry = cache.get(key)
+    use_page_gen = _slot_carry_cut_enabled()
+    cur_page_gen = _current_page_write_gen(req_to_token) if use_page_gen else None
+    if (
+        use_page_gen
+        and entry is not None
+        and cur_page_gen is not None
+        and entry.page_gen == cur_page_gen
+        and _slot_table_versions(entry.tables) == entry.versions
+    ):
+        cache.move_to_end(key)
+        _SLOT_TABLE_CACHE_STATS["hit"] += 1
+        _SLOT_TABLE_CACHE_STATS["gen_hit"] += 1
+        _log_slot_table_cache()
+        return entry.tables
     # SLOT_TABLE_REVALIDATE_MEMO: the page starts this step's earlier prepare
     # read for the same slots and width (nothing wrote req_to_token since).
     memo = slot_metadata.validation_scope()
@@ -1281,6 +1417,8 @@ def _cached_slot_tables(
                 "place; rebuilt"
             )
         else:
+            if use_page_gen and cur_page_gen is not None and entry.page_gen != cur_page_gen:
+                cache[key] = entry._replace(page_gen=cur_page_gen)
             cache.move_to_end(key)
             _SLOT_TABLE_CACHE_STATS["hit"] += 1
             if memo is not None:
@@ -1331,6 +1469,7 @@ def _cached_slot_tables(
         _slot_table_versions(tables),
         _starts_rows(starts),
         ring,
+        cur_page_gen if use_page_gen else None,
     )
     cache[key] = entry
     if memo is not None:
@@ -3912,6 +4051,25 @@ def _swa_slot_values(swa: Optional[torch.Tensor], slots: tuple) -> Optional[tupl
     return tuple(values[s] for s in slots)
 
 
+def _slot_table_versions_match(tables: SlotTables, expected: tuple) -> bool:
+    tensors = _slot_table_tensors(tables)
+    if len(tensors) != len(expected):
+        return False
+    for t, v in zip(tensors, expected):
+        if t._version != v:
+            return False
+    return True
+
+
+def _buffer_versions_match(buffers: tuple, expected: tuple) -> bool:
+    if len(buffers) != len(expected):
+        return False
+    for t, v in zip(buffers, expected):
+        if t._version != v:
+            return False
+    return True
+
+
 def _row_plan_stale(
     plan: _RowPlan,
     forward_batch: ForwardBatch,
@@ -3920,6 +4078,7 @@ def _row_plan_stale(
     slots: tuple,
     *,
     allow_new_tables: bool = False,
+    longest_kv: Optional[int] = None,
 ) -> Tuple[Optional[str], _RowPlan]:
     """(why the plan cannot serve this forward or None, the plan to keep)."""
     if plan.tables is not slot_tables:
@@ -3939,9 +4098,9 @@ def _row_plan_stale(
             or tuple(slot_tables.index_pages) != plan.ratios
         ):
             return "tables", plan
-    elif _slot_table_versions(slot_tables) != plan.table_versions:
+    elif not _slot_table_versions_match(slot_tables, plan.table_versions):
         return "written", plan
-    if tuple(t._version for t in plan.buffers) != plan.buffer_versions:
+    if not _buffer_versions_match(plan.buffers, plan.buffer_versions):
         return "written", plan
     if swa is not plan.swa:
         return "valid_from", plan
@@ -3954,10 +4113,13 @@ def _row_plan_stale(
     bound = slot_tables.bound_tokens
     gate = plan.ring_gate_tokens
     if bound is not None or gate is not None:
-        seq = forward_batch.seq_lens_cpu
-        if not isinstance(seq, torch.Tensor) or seq.numel() == 0 or seq.dim() != 1:
-            return "kv_bound", plan
-        longest = max(seq.tolist())
+        if longest_kv is not None:
+            longest = longest_kv
+        else:
+            seq = forward_batch.seq_lens_cpu
+            if not isinstance(seq, torch.Tensor) or seq.numel() == 0 or seq.dim() != 1:
+                return "kv_bound", plan
+            longest = max(seq.tolist())
         if (bound is not None and longest > bound) or (
             gate is not None and longest > gate
         ):
@@ -3980,7 +4142,7 @@ def row_plan(backend, row_key: tuple) -> Optional[_RowPlan]:
 class _LeanRowFields(NamedTuple):
     """The batch fields _row_plan_stale and _row_plan_servable read."""
 
-    seq_lens_cpu: torch.Tensor
+    seq_lens_cpu: Optional[torch.Tensor]
     positions: Optional[torch.Tensor]
 
 
@@ -3989,9 +4151,10 @@ def lean_row_plan(
     *,
     row_key: tuple,
     slots: tuple,
-    seq_lens_cpu: torch.Tensor,
+    seq_lens_cpu: Optional[torch.Tensor] = None,
     positions: Optional[torch.Tensor] = None,
     allow_new_tables: bool = False,
+    longest_kv: Optional[int] = None,
 ) -> Tuple[Optional[str], Optional[_RowPlan]]:
     """SGLANG_TPU_DSV41_LEAN_VERIFY: (why not, None) or (None, the plan) that a
     verify forward's _row_plan_metadata would serve from on the slot tables
@@ -4009,6 +4172,7 @@ def lean_row_plan(
         backend.token_to_kv_pool.swa_valid_from,
         slots,
         allow_new_tables=allow_new_tables,
+        longest_kv=longest_kv,
     )
     if why is None and positions is not None and not _row_plan_servable(plan, fields):
         why = "unwarmed"

@@ -36,9 +36,59 @@ class _Split(NamedTuple):
     static: tuple
 
 
+_FLAT_LEAF_TYPES = (torch.Tensor, int, float, bool, str)
+_FLAT_TUPLE_SPECS: dict[tuple[bool, ...], Any] = {}
+_DTYPE_STR: dict[torch.dtype, str] = {
+    torch.int32: "torch.int32",
+    torch.int64: "torch.int64",
+    torch.bfloat16: "torch.bfloat16",
+    torch.float32: "torch.float32",
+    torch.float16: "torch.float16",
+    torch.bool: "torch.bool",
+    torch.uint8: "torch.uint8",
+    torch.int8: "torch.int8",
+}
+
+
+def _slot_carry_cut_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+    return host3_fast_enabled() or host_ceiling_cut_flag(
+        tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY
+    )
+
+
 def _split(value: Any) -> _Split:
     # JAX's tree utilities: a hashable treedef (the static part is pytree aux data
     # and a specialization-key part); torch tensors are leaves to it.
+    if _slot_carry_cut_enabled() and type(value) is tuple:
+        flat = True
+        for x in value:
+            if x is not None and not isinstance(x, _FLAT_LEAF_TYPES):
+                flat = False
+                break
+        if flat:
+            mask = tuple(x is None for x in value)
+            spec = _FLAT_TUPLE_SPECS.get(mask)
+            if spec is None:
+                from jax import tree_util
+
+                spec = tree_util.tree_structure(
+                    tuple(None if is_none else 0 for is_none in mask)
+                )
+                _FLAT_TUPLE_SPECS[mask] = spec
+            tensors_list = []
+            rest_list = []
+            for x in value:
+                if x is None:
+                    continue
+                if isinstance(x, torch.Tensor):
+                    tensors_list.append(x)
+                    rest_list.append(None)
+                else:
+                    rest_list.append(x)
+            return _Split(tuple(tensors_list), (spec, tuple(rest_list)))
     from jax import tree_util
 
     leaves, spec = tree_util.tree_flatten(value)
@@ -216,7 +266,10 @@ def _signature(tensors) -> tuple:
 def _flat_signature(tensors: tuple) -> tuple:
     """_signature of a flat tuple of tensors (its pytree leaves are the tensors
     themselves, in order), without the pytree walk."""
-    return tuple((tuple(t.shape), str(t.dtype)) for t in tensors)
+    dstr = _DTYPE_STR
+    return tuple(
+        (tuple(t.shape), dstr.get(t.dtype) or str(t.dtype)) for t in tensors
+    )
 
 
 def _rs_signature(carry: StepStartCarry) -> tuple:

@@ -9,6 +9,7 @@ import torch
 
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.utils.device import is_pin_memory_available
+from sglang_tpu.envs import host3_fast_enabled
 
 _PARAM_FILLS = {
     "temperatures": 1.0,
@@ -109,3 +110,17 @@ class HostPaddedSamplingInfo(SamplingBatchInfo):
             if (value := getattr(self, name)) is not None
         }
         return dataclasses.replace(self, **moved)
+
+    def copy_for_forward(self):
+        if host3_fast_enabled() and type(self) is HostPaddedSamplingInfo:
+            orch = self.penalizer_orchestrator
+            if orch is not None and orch.is_required:
+                self.update_penalties()
+            else:
+                self.acc_additive_penalties = None
+                self.acc_scaling_penalties = None
+            new = object.__new__(HostPaddedSamplingInfo)
+            new.__dict__ = self.__dict__.copy()
+            new.penalizer_orchestrator = None
+            return new
+        return super().copy_for_forward()

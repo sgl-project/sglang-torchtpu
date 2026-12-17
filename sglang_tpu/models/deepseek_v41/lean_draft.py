@@ -195,6 +195,7 @@ class _LeanEntry:
         "per_step",
         "slots",
         "aliases",
+        "distinct_only",
         "fb_key",
         "fb_entry",
         "plan_tables",
@@ -228,6 +229,7 @@ class _LeanEntry:
         self.per_step = tuple((pos, slot) for pos, slot in enumerate(slots) if slot >= 0)
         self.slots = slots
         self.aliases = aliases
+        self.distinct_only = aliases == tuple(range(len(aliases)))
         self.fb_key = fb_key
         self.fb_entry = fb_entry
         self.plan_tables = plan.tables
@@ -270,11 +272,12 @@ class _LeanEntry:
     def bind(self, sources: Sequence[torch.Tensor]) -> Optional[list]:
         inputs = list(self.inputs)
         shapes = self.artifact.tensor_inputs_traced_shapes
+        n_sources = len(sources)
         for pos, slot in self.per_step:
-            if slot >= len(sources):
+            if slot >= n_sources:
                 return None
             tensor = sources[slot]
-            if not isinstance(tensor, torch.Tensor) or tuple(tensor.shape) != shapes[pos]:
+            if not isinstance(tensor, torch.Tensor) or tensor.shape != shapes[pos]:
                 return None
             inputs[pos] = tensor
         return inputs
@@ -376,11 +379,24 @@ def _aliases(sources) -> tuple:
     return tuple(first.setdefault(id(t), index) for index, t in enumerate(sources))
 
 
+_SLOT_TABLE_SOURCES_CACHE: list = [None, None]
+
+
+def _slot_carry_cut_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host_ceiling_cut_flag
+
+    return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+
+
 def _slot_table_sources(slot_tables: Any) -> list[torch.Tensor]:
     """Device tensors (and their packed ._base upload buffers under
     LIFT_PACKED_VIEWS) from prepared SlotTables, in deterministic order."""
     if slot_tables is None:
         return []
+    use_cache = _slot_carry_cut_enabled()
+    if use_cache and _SLOT_TABLE_SOURCES_CACHE[0] is slot_tables:
+        return _SLOT_TABLE_SOURCES_CACHE[1]
     out: list[torch.Tensor] = []
 
     def add(tensor: Any) -> None:
@@ -394,6 +410,9 @@ def _slot_table_sources(slot_tables: Any) -> list[torch.Tensor]:
         add(slot_tables.swa_pages)
     for ratio in sorted(slot_tables.index_pages):
         add(slot_tables.index_pages[ratio])
+    if use_cache:
+        _SLOT_TABLE_SOURCES_CACHE[0] = slot_tables
+        _SLOT_TABLE_SOURCES_CACHE[1] = out
     return out
 
 
@@ -562,6 +581,15 @@ def _log_unstable(entry: _LeanEntry, why: str) -> None:
     _count("lean_replaced:" + kind)
 
 
+class _LeanHit:
+    """Zero-overhead return handle for steady-decode HOST3_FAST lean draft hits."""
+
+    __slots__ = ("out",)
+
+    def __init__(self, out: Any) -> None:
+        self.out = out
+
+
 def lean_draft(
     *,
     key: tuple,
@@ -574,7 +602,8 @@ def lean_draft(
     kv_lens_cpu: Callable[[], torch.Tensor],
     policy: Any,
     label: str = "",
-) -> LeanStep:
+    longest_kv: Optional[int] = None,
+) -> LeanStep | _LeanHit:
     """A carried busy step's draft under standalone ``SGLANG_TPU_DSV41_LEAN_DRAFT``.
 
     Appends prepared ``backend._slot_tables`` device tensors (and their packed
@@ -582,8 +611,57 @@ def lean_draft(
     crossings without triggering the ``tables -> fb_entry -> unconfirmed`` miss
     cascade.
     """
+    from sglang_tpu.envs import host3_fast_enabled
+
     full_sources = [*sources, *_slot_table_sources(backend._slot_tables)]
     step_label = label or f"bs{fb_key[0]}"
+    if host3_fast_enabled():
+        entry = _LEAN.get(key) if _STANDALONE_LEAN_ON[0] else None
+        if entry is not None and entry.confirmed >= LEAN_CONFIRMATIONS:
+            why, plan = _lean_stale(
+                entry,
+                sources=full_sources,
+                backend=backend,
+                fb_memo=fb_memo,
+                inputs=inputs,
+                spec_info=spec_info,
+                kv_lens_cpu=kv_lens_cpu,
+                longest_kv=longest_kv,
+            )
+            if why is None:
+                step_inputs = entry.bind(full_sources)
+                if step_inputs is not None and not (
+                    _STANDALONE_LEAN_CHECK[0]
+                    and _LEAN_CHECKS.get(entry.draft_key, 0) < CHECK_LAUNCHES
+                ):
+                    from sglang_tpu.models.deepseek_v41 import attention_backend
+
+                    fb_memo.served_without_batch(
+                        entry.fb_entry,
+                        policy=policy,
+                        req_pool_indices=full_sources[0],
+                    )
+                    attention_backend.lean_skip_metadata(
+                        backend,
+                        row_key=entry.fb_entry.row_key,
+                        plan=plan,
+                        dp_rows_uniform=entry.dp_rows_uniform,
+                    )
+                    raw_out = entry.artifact(None, leaves=step_inputs)
+                    out = entry.finish(raw_out)
+                    _count("lean_standalone")
+                    _LEAN.move_to_end(key)
+                    entry.launches += 1
+                    _count("lean")
+                    if entry.launches == 1:
+                        logger.info(
+                            "[dsv41] site=lean_draft used=True step=%s inputs=%d per_step=%d records=%d",
+                            step_label,
+                            len(step_inputs),
+                            len(entry.per_step),
+                            len(_LEAN),
+                        )
+                    return _LeanHit(out)
     step = LeanStep(
         key=key,
         sources=full_sources,
@@ -608,6 +686,7 @@ def lean_draft(
         inputs=inputs,
         spec_info=spec_info,
         kv_lens_cpu=kv_lens_cpu,
+        longest_kv=longest_kv,
     )
     if why is not None:
         _count("lean_miss:" + why.partition(":")[0])
@@ -647,12 +726,29 @@ def lean_draft(
     return step
 
 
-def _lean_stale(entry, *, sources, backend, fb_memo, inputs, spec_info, kv_lens_cpu):
+def _lean_stale(
+    entry,
+    *,
+    sources,
+    backend,
+    fb_memo,
+    inputs,
+    spec_info,
+    kv_lens_cpu,
+    longest_kv: Optional[int] = None,
+):
     """(why the record cannot serve this step, None) or (None, the row plan)."""
     from sglang_tpu.experimental.speculative.idle_step import in_idle_step
     from sglang_tpu.models.deepseek_v41 import attention_backend
 
-    if _aliases(sources) != entry.aliases:
+    if (
+        _slot_carry_cut_enabled()
+        and entry.distinct_only
+        and len(sources) == len(entry.aliases)
+    ):
+        if len({id(t) for t in sources}) != len(sources):
+            return "step_sources", None
+    elif _aliases(sources) != entry.aliases:
         return "step_sources", None
     fb_entry = fb_memo.entry(entry.fb_key)
     if fb_entry is not entry.fb_entry:
@@ -665,8 +761,9 @@ def _lean_stale(entry, *, sources, backend, fb_memo, inputs, spec_info, kv_lens_
         backend,
         row_key=fb_entry.row_key,
         slots=fb_entry.row_slots,
-        seq_lens_cpu=kv_lens_cpu(),
+        seq_lens_cpu=None if longest_kv is not None else kv_lens_cpu(),
         allow_new_tables=True,
+        longest_kv=longest_kv,
     )
     if why is not None:
         return "row_plan_" + why, None

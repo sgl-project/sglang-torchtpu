@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import sys
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -1711,44 +1712,102 @@ class TpuSpecWorker(BaseSpecWorker):
             self._step_host_rows = self._new_step_host_rows(
                 seq_lens=bucket.state.seq_lens, verify_input=verify_input
             )
-            with contextlib.ExitStack() as commit_window:
+            from sglang_tpu.envs import host3_fast_enabled
+
+            if host3_fast_enabled():
+                commit_cm = None
+                commit_entered = False
+                exc_info: tuple = (None, None, None)
                 try:
-                    with host_input_memo.step_scope(verify_input):
-                        draft_result = self.draft(batch, bucket, rows, verify_input)
-                        if rows is None:
-                            # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
-                            # ran the step-start op and returned the rows; the verify
-                            # builds its row fields in its own program.
-                            rows = self._step_start.rows
-                            self._rows_in_trace_step = True
-                        commit_window.enter_context(
-                            self._commit_in_verify_window(bucket, rows, draft_result)
+                    try:
+                        with host_input_memo.step_scope(verify_input):
+                            draft_result = self.draft(batch, bucket, rows, verify_input)
+                            if rows is None:
+                                rows = self._step_start.rows
+                                self._rows_in_trace_step = True
+                            commit_cm = self._commit_in_verify_window(
+                                bucket, rows, draft_result
+                            )
+                            if commit_cm is not _NO_WINDOW:
+                                commit_cm.__enter__()
+                                commit_entered = True
+                            if self._accept_in_writer:
+                                logits_output, accept = self.verify(
+                                    batch,
+                                    bucket,
+                                    rows,
+                                    draft_result,
+                                    verify_input,
+                                    grammar_barrier=grammar_barrier,
+                                    defer_accept=True,
+                                )
+                            else:
+                                logits_output, accept = self.verify(
+                                    batch,
+                                    bucket,
+                                    rows,
+                                    draft_result,
+                                    verify_input,
+                                    grammar_barrier=grammar_barrier,
+                                )
+                    finally:
+                        self._step_host_rows = None
+                        self._rows_in_trace_step = False
+                    if self._target_has_linear_attn:
+                        self._commit_linear_attn_states(
+                            batch=batch,
+                            accept=accept,
+                            pre_verify_lens=bucket.state.seq_lens,
+                            verify_input=verify_input,
                         )
-                        logits_output, accept = self.verify(
-                            batch,
-                            bucket,
-                            rows,
-                            draft_result,
-                            verify_input,
-                            grammar_barrier=grammar_barrier,
-                            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
-                            **(
-                                {"defer_accept": True} if self._accept_in_writer else {}
-                            ),
-                        )
-                finally:
-                    self._step_host_rows = None
-                    self._rows_in_trace_step = False
-                if self._target_has_linear_attn:
-                    self._commit_linear_attn_states(
-                        batch=batch,
-                        accept=accept,
-                        pre_verify_lens=bucket.state.seq_lens,
-                        verify_input=verify_input,
+                    committed = self.commit(
+                        batch, bucket.state, rows, verify_input, logits_output, accept
                     )
-                committed = self.commit(
-                    batch, bucket.state, rows, verify_input, logits_output, accept
-                )
+                except BaseException:
+                    exc_info = sys.exc_info()
+                    raise
+                finally:
+                    if commit_entered:
+                        commit_cm.__exit__(*exc_info)
+            else:
+                with contextlib.ExitStack() as commit_window:
+                    try:
+                        with host_input_memo.step_scope(verify_input):
+                            draft_result = self.draft(batch, bucket, rows, verify_input)
+                            if rows is None:
+                                # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
+                                # ran the step-start op and returned the rows; the verify
+                                # builds its row fields in its own program.
+                                rows = self._step_start.rows
+                                self._rows_in_trace_step = True
+                            commit_window.enter_context(
+                                self._commit_in_verify_window(bucket, rows, draft_result)
+                            )
+                            logits_output, accept = self.verify(
+                                batch,
+                                bucket,
+                                rows,
+                                draft_result,
+                                verify_input,
+                                grammar_barrier=grammar_barrier,
+                                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
+                                **(
+                                    {"defer_accept": True} if self._accept_in_writer else {}
+                                ),
+                            )
+                    finally:
+                        self._step_host_rows = None
+                        self._rows_in_trace_step = False
+                    if self._target_has_linear_attn:
+                        self._commit_linear_attn_states(
+                            batch=batch,
+                            accept=accept,
+                            pre_verify_lens=bucket.state.seq_lens,
+                            verify_input=verify_input,
+                        )
+                    committed = self.commit(
+                        batch, bucket.state, rows, verify_input, logits_output, accept
+                    )
             if isinstance(accept, PendingAccept) or _is_tail_writer_accept(accept):
                 # Realised by commit's draft KV writer (or, WRITER_IN_TAIL, by the
                 # verify program's): the step's AcceptResult.
@@ -3288,6 +3347,21 @@ class TpuSpecWorker(BaseSpecWorker):
         if lean is not None and host_rows is None and not lean_chain:
             # SGLANG_TPU_DSV41_LEAN_VERIFY: the chain below (lean_chain), or a
             # replay of its launch.
+            from sglang_tpu.envs import host3_fast_enabled
+
+            if host3_fast_enabled():
+                return lean.forward(
+                    batch=batch,
+                    bucket_state=bucket_state,
+                    verify_tokens=verify_tokens,
+                    rows=rows,
+                    verify_input=verify_input,
+                    spec_info=spec_info,
+                    logits_output_mode=logits_output_mode,
+                    rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                    chain=None,
+                    chain_target=self._forward_target_verify,
+                )
             return lean.forward(
                 batch=batch,
                 bucket_state=bucket_state,
@@ -3371,16 +3445,57 @@ class TpuSpecWorker(BaseSpecWorker):
         logits_output: LogitsProcessorOutput,
         accept: AcceptResult,
     ) -> GenerationBatchResult:
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+        fast_pack = host_ceiling_cut_flag(
+            tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK
+        ) or (
+            host3_fast_enabled()
+            and not tpu_envs.SGLANG_TPU_DSV41_HOST_CEILING_CUT.is_set()
+            and not tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK.is_set()
+        )
         # The scheduler relays and accounts per live request, so cut the bucket rows here.
         if self._fresh_relay_rows:
             next_token_ids, accept_lens, bonus_tokens, new_seq_lens = (
                 self._live_relay_rows(accept, next_state, bs)
             )
+        elif fast_pack:
+            next_token_ids, accept_lens = self._live_result_rows(accept, bs)
+            bonus_tokens = (
+                next_state.bonus_tokens
+                if next_state.bonus_tokens.shape[0] == bs
+                else next_state.bonus_tokens[:bs]
+            )
+            new_seq_lens = (
+                next_state.seq_lens
+                if next_state.seq_lens.shape[0] == bs
+                else next_state.seq_lens[:bs]
+            )
         else:
             next_token_ids, accept_lens = self._live_result_rows(accept, bs)
             bonus_tokens = next_state.bonus_tokens[:bs]
             new_seq_lens = next_state.seq_lens[:bs]
-        logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
+        if (
+            not fast_pack
+            or logits_output.next_token_logits is not None
+            or logits_output.has_next_token_global_top_k
+        ):
+            logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
+        if fast_pack:
+            req_pool = (
+                next_state.req_pool_indices
+                if next_state.req_pool_indices.shape[0] == bs
+                else next_state.req_pool_indices[:bs]
+            )
+            carry = next_state.draft_carry
+            if carry is not None:
+                carry = map_carry(
+                    carry, lambda t: t if t.shape[0] == bs else t[:bs]
+                )
+        else:
+            req_pool = next_state.req_pool_indices[:bs]
+            carry = map_carry(next_state.draft_carry, lambda t: t[:bs])
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=next_token_ids,
@@ -3390,8 +3505,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 SpecState(
                     bonus_tokens=bonus_tokens,
                     seq_lens=new_seq_lens,
-                    req_pool_indices=next_state.req_pool_indices[:bs],
-                    draft_carry=map_carry(next_state.draft_carry, lambda t: t[:bs]),
+                    req_pool_indices=req_pool,
+                    draft_carry=carry,
                 )
             ),
             can_run_cuda_graph=False,
@@ -3462,16 +3577,19 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
-        filters = host_input_memo.sampled_row_filters(
-            sampling_info, _sampled_row_filters
-        )
-        if not self._bsearch_filtering and (
-            filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
-        ):
-            raise NotImplementedError(
-                "TpuSpecWorker needs SGLANG_TPU_ENABLE_BSEARCH_SAMPLING for "
-                "top-k/top-p/min-p sampling."
+        from sglang_tpu.envs import host3_fast_enabled
+
+        if not self._bsearch_filtering or not host3_fast_enabled():
+            filters = host_input_memo.sampled_row_filters(
+                sampling_info, _sampled_row_filters
             )
+            if not self._bsearch_filtering and (
+                filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
+            ):
+                raise NotImplementedError(
+                    "TpuSpecWorker needs SGLANG_TPU_ENABLE_BSEARCH_SAMPLING for "
+                    "top-k/top-p/min-p sampling."
+                )
         # Processors expect len(sampling_info) live rows, not bucket rows.
         if sampling_info.has_custom_logit_processor:
             raise NotImplementedError(

@@ -16,13 +16,16 @@ from typing import Any, Callable, Dict, Optional
 import torch
 
 _PREPARERS: Dict[type, Callable[..., None]] = {}
+_PREPARER_CACHE: Dict[type, Optional[Callable[..., None]]] = {}
 # The open validation scope (SGLANG_TPU_DSV41_SLOT_TABLE_REVALIDATE_MEMO), or None.
 _SCOPE: list = [None]
 _SCOPE_TOKENS = itertools.count(1)
+_NULL_SCOPE = contextlib.nullcontext()
 
 
 def register(backend_cls: type, prepare: Callable[..., None]) -> None:
     _PREPARERS[backend_cls] = prepare
+    _PREPARER_CACHE.clear()
 
 
 def prepare(
@@ -40,8 +43,29 @@ def prepare(
     No-op unless SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA and the backend registered.
     """
     from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host3_fast_enabled
 
     if not tpu_envs.SGLANG_TPU_SPEC_PREBUILD_SLOT_METADATA.get():
+        return
+    if host3_fast_enabled():
+        btype = type(attn_backend)
+        preparer = _PREPARER_CACHE.get(btype)
+        if preparer is None and btype not in _PREPARER_CACHE:
+            for cls in btype.__mro__:
+                preparer = _PREPARERS.get(cls)
+                if preparer is not None:
+                    break
+            _PREPARER_CACHE[btype] = preparer
+        if preparer is not None:
+            if kv_len_bound is None:
+                preparer(attn_backend, req_pool_indices_cpu, reuse=reuse)
+            else:
+                preparer(
+                    attn_backend,
+                    req_pool_indices_cpu,
+                    reuse=reuse,
+                    kv_len_bound=kv_len_bound,
+                )
         return
     for cls in type(attn_backend).__mro__:
         preparer = _PREPARERS.get(cls)
@@ -52,6 +76,14 @@ def prepare(
 
 
 @contextlib.contextmanager
+def _shared_validation_ctx():
+    _SCOPE[0] = {"token": next(_SCOPE_TOKENS), "thread": threading.get_ident()}
+    try:
+        yield
+    finally:
+        _SCOPE[0] = None
+
+
 def shared_validation():
     """One spec step's back-to-back prepares (draft, then target backend), between
     which nothing writes the page table: a backend may reuse the page-start
@@ -68,13 +100,8 @@ def shared_validation():
     ):
         # Off, off the scheduler's (main) thread, or nested: no scope (each
         # prepare validates on its own); never touches an open scope.
-        yield
-        return
-    _SCOPE[0] = {"token": next(_SCOPE_TOKENS), "thread": threading.get_ident()}
-    try:
-        yield
-    finally:
-        _SCOPE[0] = None
+        return _NULL_SCOPE
+    return _shared_validation_ctx()
 
 
 def validation_scope() -> Optional[dict]:

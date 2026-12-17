@@ -1140,8 +1140,11 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if why is not None:
             lean_verify.log_decision(False, why)
             return None
+        table_sources = lean_verify.table_sources_enabled()
+        suffix = " table_sources=True" if table_sources else ""
         lean_verify.log_decision(
-            True, f"verify_fb_memo buckets={sorted(buckets)} check={mode == 'check'}"
+            True,
+            f"verify_fb_memo buckets={sorted(buckets)} check={mode == 'check'}{suffix}",
         )
         return lean_verify.LeanVerify(
             program=program,
@@ -1150,6 +1153,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             buckets=buckets,
             width=self.num_verify_rows,
             check=mode == "check",
+            table_sources=table_sources,
         )
 
     def _lean_draft_decision(self) -> bool:
@@ -1243,13 +1247,18 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         hidden, target, _ = stand_ins
         accept = self._pending_accept_on(variant, bucket, draft_result, target)
         win.begin_plan(rows=ring, accept=accept)
+        use_memo = commit_in_verify.plan_memo_enabled()
+        padded_bs = int(bucket.state.seq_lens.shape[0])
+        if use_memo and win.try_memo_plan(variant, padded_bs):
+            return
         try:
             with self._block_draft_worker.draft_context():
                 self._write_fused_accept_draft_kv(
                     target_hidden=hidden, rows=ring, accept=accept
                 )
         except commit_in_verify.Planned:
-            pass
+            if use_memo:
+                win.record_plan_memo(variant, padded_bs)
 
     def _warmup_commit_in_verify(self) -> None:
         """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: per selected bucket and fused accept
@@ -1666,22 +1675,38 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             live_mask=live_mask,
             req_pool_indices=req_pool_indices,
         )
-        _require_device(
-            self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+        slot_carry_cut = host3_fast_enabled() or host_ceiling_cut_flag(
+            tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY
         )
+        use_step_carry = self._carry_memo or slot_carry_cut
         carry = _carry_tuple
-        if self._carry_memo:
-            # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: the same tuple, split once.
+        if use_step_carry:
+            # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO / Cut #2: the same tuple, split once.
             from sglang_tpu.models.deepseek_v41 import draft_step_start
 
             carry = draft_step_start.step_carry
+        if not slot_carry_cut:
+            _require_device(
+                self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
+            )
         relay = relay_pad.served_map() if self._relay_at_step_start else None
         held = None if relay is None else relay.held()
         if held is None:
-            return DeferredStepStart(carry(None, None, "", step_args), relay=None)
+            built = carry(None, None, "", step_args)
+            if slot_carry_cut:
+                _require_device(self.device, built.base.step_tensors)
+            return DeferredStepStart(built, relay=None)
         relay_args, shares, commit, mm_pad_shift = _share_held_relay(
             relay, held, step_args
         )
+        if slot_carry_cut:
+            built = carry(relay_args, (commit, mm_pad_shift), shares, step_args)
+            _require_device(self.device, built.base.step_tensors)
+            relay.require_device(*built.base.relay_tensors)
+            return DeferredStepStart(built, relay=relay)
         relay.require_device(
             *(
                 t
@@ -2463,7 +2488,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
 
     def state_to_spec_info(self, state: SpecState) -> HostPaddedBlockDraftInput:
-        if eager_int32():
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host_ceiling_cut_flag
+
+        if (
+            host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK)
+            and getattr(self, "_spec_int_dtype", None) == torch.int32
+            and state.bonus_tokens.dtype == torch.int32
+        ) or eager_int32():
             # The carried int32 rows as they are: a cast here would be an eager
             # program at the live request count. The FutureMap's stores cast to
             # its buffers' dtype; the relay pad's buffers are int32 too.
@@ -2612,12 +2644,36 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             False,
             tuple(verify_input.req_pool_indices_cpu.tolist()),
         )
-        relay_args, _, _, step_args = carry
-        sources = [state.req_pool_indices]
-        sources.extend(
-            t
-            for t in torch.utils._pytree.tree_leaves((relay_args, step_args))
-            if isinstance(t, torch.Tensor)
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+        from sglang_tpu.experimental.speculative import host_input_memo
+        from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+        host3 = host3_fast_enabled()
+        if (
+            host3
+            or host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+        ) and isinstance(carry, draft_step_start.StepCarry):
+            base = carry.base
+            sources = [
+                state.req_pool_indices,
+                *base.relay_tensors,
+                *base.step_tensors,
+            ]
+        else:
+            relay_args, _, _, step_args = carry
+            sources = [state.req_pool_indices]
+            sources.extend(
+                t
+                for t in torch.utils._pytree.tree_leaves((relay_args, step_args))
+                if isinstance(t, torch.Tensor)
+            )
+        longest_kv = (
+            host_input_memo.max_kv_len_after_rows(
+                verify_input, width, int(verify_input.req_pool_indices_cpu.shape[0])
+            )
+            if host3
+            else None
         )
         return lean_draft.lean_draft(
             key=(fb_key, _carry_step_key(carry)),
@@ -2628,6 +2684,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             inputs=inputs,
             spec_info=self._draft_block_spec_info,
             kv_lens_cpu=lambda: verify_input.padded_kv_lens_after_rows(width)[0],
+            longest_kv=longest_kv,
             policy=self._draft_runner.compile_policy,
             label=f"bs{int(state.req_pool_indices.shape[0])}",
         )

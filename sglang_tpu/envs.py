@@ -1325,6 +1325,12 @@ class TpuEnvs:
     # (default) off.
     # Host-side only (not in the lowered-graph key). Logs site=lean_verify.
     SGLANG_TPU_DSV41_LEAN_VERIFY = EnvStr("")
+    # With SGLANG_TPU_DSV41_LEAN_VERIFY: include prepared backend._slot_tables
+    # device tensors (and their packed upload bases under LIFT_PACKED_VIEWS) as
+    # per-step sources so lean verify replays across KV page-boundary slot-table
+    # refreshes instead of falling back to the full chain (full:tables).
+    # Same executable and bound inputs (bitwise); host-side only. Default off.
+    SGLANG_TPU_DSV41_LEAN_VERIFY_TABLE_SOURCES = EnvBool(False)
     # Standalone lean draft replay: skip the carried draft's host chain on steps
     # DRAFT_FB_MEMO and the row-plan memo would serve, launching the draft's own
     # executable directly on recorded bound inputs.
@@ -2496,6 +2502,19 @@ class TpuEnvs:
     # cast into a fresh int64 tensor instead of a 1-element row list + torch.stack.
     # Same values, dtype, shape and ownership; host glue only. Read once.
     SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW = EnvBool(False)
+    # TpuSpecWorker decode prep (HostPaddedDraftInput.prepare_for_decode): when
+    # reserving new KV pages for a host-resident req_to_token pool, keep the
+    # allocated token indices on host (return_host=True, skipping the unused H2D
+    # upload) and write contiguous CPU row slices into req_to_token. Same pool
+    # writes and allocator state (bitwise); host-side only. Default off.
+    SGLANG_TPU_DSV41_DECODE_ALLOC_HOST_ONLY = EnvBool(False)
+    # Defer automatic CPython cyclic GC out of the decode critical path after
+    # post-warmup handle_freeze_gc (defer_decode_gc.py): disable automatic GC
+    # once warmed up, run deterministic lockstep collections at the start of
+    # process_batch_result (overlapping device execution) and full collections
+    # on scheduler on_idle, and re-enable on shutdown. Bitwise identical;
+    # host-side only. Default off.
+    SGLANG_TPU_DEFER_DECODE_GC = EnvBool(False)
     # Scheduler._forward_isolation from a per-class attrgetter: one shared field
     # snapshot (also the overlap record) and on exit only fields that no longer
     # hold their snapshot object are set back. Same state and record buffer;
@@ -2621,6 +2640,34 @@ class TpuEnvs:
     # Does NOT enable HOST_CEILING_CUT or INGEST_STRIDE. Keyed in compile_cache
     # and lowered_graph_cache (changes compiled kernels). Default off.
     SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE = EnvBool(False)
+    # Preset enabling the 3 winning bitwise host-tail switches in one env var:
+    # SGLANG_TPU_DSV41_LEAN_VERIFY_TABLE_SOURCES,
+    # SGLANG_TPU_DSV41_DECODE_ALLOC_HOST_ONLY, and SGLANG_TPU_DEFER_DECODE_GC.
+    # Leaves the 3 older SLOT_TABLE_* flags OFF. Individual flags explicitly set
+    # to 0 or 1 take precedence over the bundle. Host-side only; default off.
+    SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE = EnvBool(False)
+    # Master toggle for the 3 bitwise steady-decode host-ceiling cuts:
+    # SGLANG_TPU_DSV41_HOST_CUT_CIV_MEMO, SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY,
+    # and SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK. Explicit per-cut overrides win.
+    # Host-side only; default off. Does NOT enable INGEST_STRIDE (> 1) and is
+    # NOT silently enabled by MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_HOST_CEILING_CUT = EnvBool(False)
+    # Cut #1: memoize COMMIT_IN_VERIFY fused-program binding on steady decode.
+    SGLANG_TPU_DSV41_HOST_CUT_CIV_MEMO = EnvBool(False)
+    # Cut #2: carry pre-extracted tensor tuples on StepCarry and cache
+    # _slot_table_sources + distinct-source alias fast check.
+    SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY = EnvBool(False)
+    # Cut #3a: hoist steady-decode scheduler packing / on_publish partial /
+    # NOOP_EVENT on sync main-thread packed reads.
+    SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK = EnvBool(False)
+    # Cut #3b (explicit opt-in): steady-decode ingest_requests() poll stride.
+    # Values < 2 (default 1) poll every step. Never implicitly enabled by
+    # HOST_CEILING_CUT or MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_INGEST_STRIDE = EnvInt(1)
+    # Bitwise host-only steady-decode fast path + cross-rank NUMA/thread
+    # affinity fix (direct_compile, kv_handback, slot_metadata, base_spec_worker,
+    # lean_verify, lean_draft, cpu_pinning, lean_forward_isolation). Default off.
+    SGLANG_TPU_DSV41_HOST3_FAST = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
@@ -2651,3 +2698,56 @@ def mega_v4_bitwise_flag(field: EnvBool) -> bool:
     if field.is_set():
         return False
     return bool(envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get())
+
+
+def c4_host_tail_flag(field: EnvBool) -> bool:
+    """Resolve one of the three winning bitwise host-tail flags, falling back to
+    ``SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE`` when the individual flag is unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return bool(envs.SGLANG_TPU_DSV41_C4_HOST_TAIL_BUNDLE.get())
+
+
+def host3_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_HOST3_FAST`` (bitwise host-only steady-decode
+    fast path + cross-rank NUMA/thread affinity fix) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_HOST3_FAST.get())
+
+
+def host_ceiling_cut_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_HOST_CEILING_CUT`` is active.
+
+    Explicitly opt-in (NOT implicitly enabled by ``MEGA_V4_BITWISE_BUNDLE``).
+    """
+    return bool(envs.SGLANG_TPU_DSV41_HOST_CEILING_CUT.get())
+
+
+def host_ceiling_cut_flag(field: EnvBool) -> bool:
+    """Resolve one of the three bitwise host-ceiling cut flags, falling back to
+    ``host_ceiling_cut_enabled()`` when the per-cut flag is unset.
+
+    Explicitly setting the per-cut flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return host_ceiling_cut_enabled()
+
+
+def host_ceiling_ingest_stride() -> int:
+    """Effective steady-decode ``ingest_requests`` stride (>= 1).
+
+    Always defaults to 1 (disabled) unless ``SGLANG_TPU_DSV41_INGEST_STRIDE``
+    is explicitly set to an integer >= 2. Never implicitly enabled by
+    ``HOST_CEILING_CUT`` or ``MEGA_V4_BITWISE_BUNDLE``.
+    """
+    if envs.SGLANG_TPU_DSV41_INGEST_STRIDE.is_set():
+        val = int(envs.SGLANG_TPU_DSV41_INGEST_STRIDE.get() or 0)
+        return val if val >= 2 else 1
+    return 1

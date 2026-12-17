@@ -984,6 +984,17 @@ def _patch_env_freeze() -> None:
     env_freeze.install()
 
 
+def _patch_defer_decode_gc() -> None:
+    """Defer automatic CPython cyclic GC out of decode critical path after warmup,
+    under SGLANG_TPU_DEFER_DECODE_GC.
+
+    See ``defer_decode_gc``.
+    """
+    from sglang_tpu import defer_decode_gc
+
+    defer_decode_gc.install()
+
+
 def _patch_profile_auto() -> None:
     """Arm a staged xprof capture at launch under SGLANG_TPU_ENABLE_PROFILE_AUTO.
 
@@ -1092,5 +1103,6 @@ def apply_tpu_patches() -> None:
     install_benchmark_batch_gate()
     _patch_host_heap_trim()
     _patch_env_freeze()
+    _patch_defer_decode_gc()
     _patch_profile_auto()
     _patch_scheduler_reject_unservable_requests()

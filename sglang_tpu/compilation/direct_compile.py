@@ -2275,7 +2275,12 @@ class _CompiledArtifact:
                 if leaves is None:
                     leaves = []
                     self._append_tensor_inputs(call, leaves)
-            inputs = model_inputs + tuple(kv_pool_inputs) + tuple(leaves)
+            from sglang_tpu.envs import host3_fast_enabled
+
+            if host3_fast_enabled():
+                inputs = (*model_inputs, *kv_pool_inputs, *leaves)
+            else:
+                inputs = model_inputs + tuple(kv_pool_inputs) + tuple(leaves)
             del leaves
             self._log_prefix(None, len(model_inputs), len(inputs))
         else:
@@ -2334,7 +2339,7 @@ class _CompiledArtifact:
             )
 
         # Hand the updated KV state back to the live pool tensors.
-        with torch.no_grad():
+        if not torch.is_grad_enabled():
             kv_outputs = outputs[self.output_count :]
             if self.kv_handback is not None:
                 # The handback reads reference counts: drop this call's own
@@ -2356,6 +2361,29 @@ class _CompiledArtifact:
                     else given[self.tensor_inputs_key_paths.index(path)]
                 )
                 target.copy_(replacement)
+        else:
+            with torch.no_grad():
+                kv_outputs = outputs[self.output_count :]
+                if self.kv_handback is not None:
+                    # The handback reads reference counts: drop this call's own
+                    # second list of the pool tensors first.
+                    del inputs
+                    self.kv_handback(kv_pool_inputs, kv_outputs[: len(kv_pool_inputs)])
+                else:
+                    for tensor, replacement in zip(kv_pool_inputs, kv_outputs):
+                        tensor.copy_(replacement)
+                mutated_start = self.output_count + len(kv_pool_inputs)
+                for path, replacement in zip(
+                    self.mutated_input_paths,
+                    outputs[mutated_start : mutated_start + len(self.mutated_input_paths)],
+                    strict=True,
+                ):
+                    target = (
+                        _get_path(call, path)
+                        if given is None
+                        else given[self.tensor_inputs_key_paths.index(path)]
+                    )
+                    target.copy_(replacement)
 
         callback_outputs = outputs[
             self.output_count + len(kv_pool_inputs) + len(self.mutated_input_paths) :

@@ -122,6 +122,100 @@ def mode() -> str:
     return value
 
 
+def table_sources_enabled() -> bool:
+    """Whether SGLANG_TPU_DSV41_LEAN_VERIFY_TABLE_SOURCES is enabled."""
+    from sglang_tpu.envs import c4_host_tail_flag
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return c4_host_tail_flag(tpu_envs.SGLANG_TPU_DSV41_LEAN_VERIFY_TABLE_SOURCES)
+
+
+def _slot_table_sources(slot_tables: Any) -> tuple[torch.Tensor, ...]:
+    """Device tensors (and their packed ``._base`` upload buffers under
+    LIFT_PACKED_VIEWS) from prepared SlotTables, in deterministic order."""
+    if slot_tables is None:
+        return ()
+    out: list[torch.Tensor] = []
+
+    def add(tensor: Any) -> None:
+        if isinstance(tensor, torch.Tensor):
+            out.append(tensor)
+            if tensor._base is not None:
+                out.append(tensor._base)
+
+    add(slot_tables.full_pages_device)
+    if slot_tables.swa_pages is not None:
+        add(slot_tables.swa_pages)
+    for ratio in sorted(slot_tables.index_pages):
+        add(slot_tables.index_pages[ratio])
+    return tuple(out)
+
+
+def _tensor_geom(tensor: Any) -> Any:
+    if not isinstance(tensor, torch.Tensor):
+        return None
+    base = tensor._base
+    base_sig = (
+        None
+        if base is None
+        else (base.dtype, tuple(base.shape), base.storage_offset())
+    )
+    return (
+        tensor.dtype,
+        tuple(tensor.shape),
+        tensor.stride(),
+        tensor.storage_offset(),
+        base_sig,
+    )
+
+
+_SLOT_TABLES_META_CACHE: list = [None, None, None]  # [tables, sig, sources]
+
+
+def _slot_carry_cut_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+    return host3_fast_enabled() or host_ceiling_cut_flag(
+        tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY
+    )
+
+
+def _slot_tables_meta(
+    slot_tables: Any,
+) -> tuple[Optional[tuple], tuple[torch.Tensor, ...]]:
+    """Cached ``(_slot_tables_sig, _slot_table_sources)`` for an immutable
+    ``SlotTables`` instance (O(1) hit across steady decode steps)."""
+    if slot_tables is None:
+        return None, ()
+    use_cache = _slot_carry_cut_enabled()
+    if use_cache and _SLOT_TABLES_META_CACHE[0] is slot_tables:
+        return _SLOT_TABLES_META_CACHE[1], _SLOT_TABLES_META_CACHE[2]
+    sources = _slot_table_sources(slot_tables)
+    sig = _slot_tables_sig(slot_tables)
+    if use_cache:
+        _SLOT_TABLES_META_CACHE[0] = slot_tables
+        _SLOT_TABLES_META_CACHE[1] = sig
+        _SLOT_TABLES_META_CACHE[2] = sources
+    return sig, sources
+
+
+def _slot_tables_sig(slot_tables: Any) -> Optional[tuple]:
+    """Structural geometry signature of ``slot_tables`` device tensors and any
+    packed ``._base`` upload buffer: equal signatures guarantee identical
+    ``lift_views`` offsets/bases and traced input shapes."""
+    if slot_tables is None:
+        return None
+    ratios = tuple(sorted(slot_tables.index_pages))
+    return (
+        _tensor_geom(slot_tables.full_pages_device),
+        None
+        if slot_tables.swa_pages is None
+        else _tensor_geom(slot_tables.swa_pages),
+        tuple((r, _tensor_geom(slot_tables.index_pages[r])) for r in ratios),
+    )
+
+
 def log_decision(used: bool, why: str) -> None:
     logger.info(
         "[dsv41] site=%s mode=%s used=%s why=%s", SITE, mode() or "off", used, why
@@ -220,12 +314,78 @@ def _source_paths(roots: Sequence[Any]) -> dict[int, list[tuple]]:
 
 def _getter(source: tuple) -> Callable[[Sequence[Any]], Any]:
     root, path = source
+    n = len(path)
+    if n == 0:
 
-    def get(roots: Sequence[Any]) -> Any:
-        value = roots[root]
-        for kind, key in path:
-            value = getattr(value, key) if kind == "a" else value[key]
-        return value
+        def get(roots: Sequence[Any]) -> Any:
+            return roots[root]
+
+    elif n == 1:
+        k0, key0 = path[0]
+        if k0 == "a":
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                return None if v is None else getattr(v, key0)
+
+        else:
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                return None if (v is None or key0 >= len(v)) else v[key0]
+
+    elif n == 2:
+        (k0, key0), (k1, key1) = path
+        if k0 == "a" and k1 == "a":
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                if v is None:
+                    return None
+                v = getattr(v, key0)
+                return None if v is None else getattr(v, key1)
+
+        elif k0 == "a" and k1 == "i":
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                if v is None:
+                    return None
+                v = getattr(v, key0)
+                return None if (v is None or key1 >= len(v)) else v[key1]
+
+        elif k0 == "i" and k1 == "a":
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                if v is None or key0 >= len(v):
+                    return None
+                v = v[key0]
+                return None if v is None else getattr(v, key1)
+
+        else:
+
+            def get(roots: Sequence[Any]) -> Any:
+                v = roots[root]
+                if v is None or key0 >= len(v):
+                    return None
+                v = v[key0]
+                return None if (v is None or key1 >= len(v)) else v[key1]
+
+    else:
+
+        def get(roots: Sequence[Any]) -> Any:
+            value = roots[root]
+            for kind, key in path:
+                if value is None:
+                    return None
+                if kind == "a":
+                    value = getattr(value, key)
+                else:
+                    if key >= len(value):
+                        return None
+                    value = value[key]
+            return value
 
     get.source = source
     return get
@@ -248,6 +408,7 @@ _ROOT_NAMES = (
     "batch",
     "engram",
     "commit_unwired",
+    "slot_tables",
 )
 _BATCH_ROOT = _ROOT_NAMES.index("batch")
 _ENGRAM_ROOT = _ROOT_NAMES.index("engram")
@@ -426,6 +587,7 @@ class _Record:
         "plan_tables",
         "plan_buffers",
         "layout",
+        "slot_tables_sig",
         "dp_rows_uniform",
         "confirmed",
         "from_double_hit",
@@ -442,6 +604,7 @@ class _Record:
         dp_rows_uniform,
         unwired_len: int = 0,
         from_double_hit: bool = True,
+        slot_tables_sig: Optional[tuple] = None,
     ):
         self.artifact = launch.artifact
         self.fused = launch.fused
@@ -475,6 +638,7 @@ class _Record:
         self.plan_tables = plan.tables
         self.plan_buffers = plan.buffers
         self.layout = plan.layout_str
+        self.slot_tables_sig = slot_tables_sig
         self.dp_rows_uniform = dp_rows_uniform
         self.confirmed = 0
         self.from_double_hit = from_double_hit
@@ -509,6 +673,8 @@ class _Record:
             or other.layout != self.layout
         ):
             return "plan"
+        if other.slot_tables_sig != self.slot_tables_sig:
+            return "tables"
         if other.dp_rows_uniform != self.dp_rows_uniform:
             return "backend"
         if other.sources != self.sources:
@@ -581,7 +747,8 @@ class _Record:
         """This verify's inputs, or None when its sources do not alias as
         recorded or a source has another shape than traced."""
         for a, b in self.aliases:
-            if a(roots) is not b(roots):
+            av = a(roots)
+            if av is None or av is not b(roots):
                 return None
         inputs = list(self.inputs)
         shapes = self.artifact.tensor_inputs_traced_shapes
@@ -668,6 +835,7 @@ class LeanVerify:
         buckets: frozenset,
         width: int,
         check: bool,
+        table_sources: Optional[bool] = None,
     ):
         self.program = program
         self.memo = memo
@@ -678,6 +846,9 @@ class LeanVerify:
         self.buckets = buckets
         self.width = width
         self.check = check
+        self.table_sources = (
+            table_sources_enabled() if table_sources is None else bool(table_sources)
+        )
         self.records: collections.OrderedDict = collections.OrderedDict()
         # Misses per record key (LRU, as records) and across keys.
         self._key_misses: collections.OrderedDict = collections.OrderedDict()
@@ -703,22 +874,55 @@ class LeanVerify:
         spec_info: Any,
         logits_output_mode: Any,
         rows_in_trace: bool,
-        chain: Callable[[], Any],
+        chain: Optional[Callable[[], Any]] = None,
+        chain_target: Optional[Callable[..., Any]] = None,
     ) -> Any:
         """The verify's LogitsProcessorOutput: replayed from a record, else from
         ``chain`` (the full host chain), recorded or checked on the way."""
+        def _run_chain():
+            if chain is not None:
+                return chain()
+            return chain_target(
+                batch=batch,
+                bucket_state=bucket_state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=logits_output_mode,
+                lean_chain=True,
+            )
+
         padded_bs = int(bucket_state.seq_lens.shape[0])
         if padded_bs not in self.buckets or in_idle_step():
-            return chain()
+            return _run_chain()
         self._count("steps")
+        from sglang_tpu.envs import host3_fast_enabled
+
+        host3 = host3_fast_enabled()
         win = commit_in_verify.armed_window()
         plan_key = None if win is None else (win.plan.key, win.plan.wires)
+        req_cpu = verify_input.req_pool_indices_cpu
+        if host3 and not req_cpu.is_inference():
+            cached_rc = getattr(self, "_req_cpu_cache", None)
+            rc_ver = req_cpu._version
+            if (
+                cached_rc is not None
+                and cached_rc[0] is req_cpu
+                and cached_rc[1] == rc_ver
+            ):
+                req_slots = cached_rc[2]
+            else:
+                req_slots = tuple(req_cpu.tolist())
+                self._req_cpu_cache = (req_cpu, rc_ver, req_slots)
+        else:
+            req_slots = tuple(req_cpu.tolist())
         memo_key = (
             padded_bs,
             int(verify_input.seq_lens_cpu.shape[0]),
             self.width,
             rows_in_trace,
-            tuple(verify_input.req_pool_indices_cpu.tolist()),
+            req_slots,
             tuple(req.rid for req in batch.reqs),
         )
         key = (
@@ -726,6 +930,11 @@ class LeanVerify:
             if plan_key is None
             else (memo_key, logits_output_mode, plan_key)
         )
+        prepared_tables = self.backend._slot_tables if self.table_sources else None
+        if self.table_sources:
+            slot_tables_sig, slot_table_srcs = _slot_tables_meta(prepared_tables)
+        else:
+            slot_tables_sig, slot_table_srcs = None, None
         roots = (
             spec_info,
             rows,
@@ -735,13 +944,27 @@ class LeanVerify:
             batch,
             self._engram_owner(),
             None if win is None else win.plan.unwired,
+            slot_table_srcs,
         )
         record = self.records.get(key)
-        why, plan = (
-            self._servable(record, memo_key, verify_input, spec_info)
-            if win is None
-            else self._servable(record, memo_key, verify_input, spec_info, win=win)
-        )
+        longest_kv = None
+        if host3 and record is not None:
+            from sglang_tpu.experimental.speculative import host_input_memo
+
+            longest_kv = host_input_memo.max_kv_len_after_rows(
+                verify_input, self.width, int(req_cpu.shape[0])
+            )
+        self._step_slot_tables_sig = slot_tables_sig
+        self._step_longest_kv = longest_kv
+        try:
+            why, plan = (
+                self._servable(record, memo_key, verify_input, spec_info)
+                if win is None
+                else self._servable(record, memo_key, verify_input, spec_info, win=win)
+            )
+        finally:
+            self._step_slot_tables_sig = None
+            self._step_longest_kv = None
         inputs = None
         if why is None:
             inputs = record.bind(roots)
@@ -753,11 +976,25 @@ class LeanVerify:
                 # Recording missed too often: the chain alone, as with the flag off.
                 self._count("stopped")
                 self._summarize()
-                return chain()
-            return self._full(key, memo_key, roots, chain, win=win, probe=None)
+                return _run_chain()
+            return self._full(
+                key,
+                memo_key,
+                roots,
+                _run_chain,
+                win=win,
+                probe=None,
+                slot_tables_sig=slot_tables_sig,
+            )
         if self.check and self.checks.get(id(record.artifact), 0) < CHECK_LAUNCHES:
             return self._full(
-                key, memo_key, roots, chain, win=win, probe=(record, inputs, padded_bs)
+                key,
+                memo_key,
+                roots,
+                _run_chain,
+                win=win,
+                probe=(record, inputs, padded_bs),
+                slot_tables_sig=slot_tables_sig,
             )
         if win is None:
             return self._lean(
@@ -771,6 +1008,8 @@ class LeanVerify:
 
     def _servable(self, record, memo_key, verify_input, spec_info, win=None):
         """(why the record cannot serve this verify, None) or (None, its plan)."""
+        slot_tables_sig = getattr(self, "_step_slot_tables_sig", None)
+        longest_kv = getattr(self, "_step_longest_kv", None)
         if record is None:
             return "first", None
         if record.confirmed < CONFIRMATIONS:
@@ -802,7 +1041,15 @@ class LeanVerify:
         # VerifyFbMemo.reuse's checks.
         if self.memo.entry(memo_key) is not fb_entry:
             return "fb_entry", None
-        if self.backend._slot_tables is not fb_entry.tables:
+        if self.table_sources:
+            sig = (
+                slot_tables_sig
+                if slot_tables_sig is not None
+                else _slot_tables_meta(self.backend._slot_tables)[0]
+            )
+            if self.backend._slot_tables is None or sig != record.slot_tables_sig:
+                return "tables", None
+        elif self.backend._slot_tables is not fb_entry.tables:
             return "tables", None
         # _row_plan_metadata's checks, on the batch's host KV lengths
         # (_bucket_view's) and positions.
@@ -810,13 +1057,19 @@ class LeanVerify:
             self.backend,
             row_key=fb_entry.row_key,
             slots=fb_entry.row_slots,
-            seq_lens_cpu=verify_input.padded_kv_lens_after_rows(self.width)[0],
+            seq_lens_cpu=(
+                None
+                if longest_kv is not None
+                else verify_input.padded_kv_lens_after_rows(self.width)[0]
+            ),
             positions=spec_info.positions,
+            allow_new_tables=self.table_sources,
+            longest_kv=longest_kv,
         )
         if why is not None:
             return "row_plan_" + why, None
         if (
-            plan.tables is not record.plan_tables
+            (not self.table_sources and plan.tables is not record.plan_tables)
             or plan.buffers is not record.plan_buffers
             or plan.layout_str != record.layout
         ):
@@ -860,7 +1113,10 @@ class LeanVerify:
         )
         self.shim.wait_for_hicache_reload()
         # ModelRunner.forward's step span (build_step_span_name), for profiles.
-        with profile_range(f"step[VERIFY bs={int(bucket_state.seq_lens.shape[0])}]"):
+        if torch.autograd._profiler_enabled():
+            with profile_range(f"step[VERIFY bs={int(bucket_state.seq_lens.shape[0])}]"):
+                out = record.artifact(None, leaves=inputs)
+        else:
             out = record.artifact(None, leaves=inputs)
         if win is not None:
             out = win.complete_lean_launch(record.fused, out)
@@ -891,7 +1147,17 @@ class LeanVerify:
 
     # The full chain --------------------------------------------------------------------
 
-    def _full(self, key, memo_key, roots, chain, *, win, probe):
+    def _full(
+        self,
+        key,
+        memo_key,
+        roots,
+        chain,
+        *,
+        win,
+        probe,
+        slot_tables_sig: Optional[tuple] = None,
+    ):
         """The full chain under the router capture; then a _check probe's
         comparison, and a record learned, refreshed or confirmed."""
         stats = verify_fb_memo.STATS
@@ -932,6 +1198,7 @@ class LeanVerify:
                 launch=launch,
                 unwired_len=0 if win is None else len(win.plan.unwired),
                 double_hit=double_hit,
+                slot_tables_sig=slot_tables_sig,
             )
         else:
             self._count("unrecorded:" + why.partition(":")[0])
@@ -970,6 +1237,7 @@ class LeanVerify:
         launch,
         unwired_len: int,
         double_hit: bool,
+        slot_tables_sig: Optional[tuple] = None,
     ) -> None:
         if fb_entry is None or plan is None:
             self._count("unrecorded:entry")
@@ -984,6 +1252,7 @@ class LeanVerify:
             dp_rows_uniform=self.backend.dp_rows_uniform,
             unwired_len=unwired_len,
             from_double_hit=double_hit,
+            slot_tables_sig=slot_tables_sig,
         )
         unguarded = fresh.unguarded()
         if unguarded is not None:
@@ -1014,6 +1283,10 @@ class LeanVerify:
         ):
             fresh.confirmed = record.confirmed
             fresh.from_double_hit = True
+            if self.table_sources and record.launches > 0:
+                # Already logged on first lean launch: avoid repeated rank-wide
+                # info logs after a memo/table refresh.
+                fresh.launches = record.launches
             self.records[key] = fresh
             self.records.move_to_end(key)
             self._count("refresh")

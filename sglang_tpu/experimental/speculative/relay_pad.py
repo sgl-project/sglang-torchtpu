@@ -633,6 +633,23 @@ def unshare_step_args(relay_args: tuple, shares: str, step_args: tuple) -> list:
 def share_step_args(relay_args: tuple, step_args: tuple) -> tuple[tuple, str]:
     """(relay args without the tensors that are step-start arguments, shares):
     relay_step_rows_op's dedup of its two argument lists, by identity."""
+    from sglang_tpu.envs import host3_fast_enabled
+
+    if host3_fast_enabled():
+        step_ids: dict[int, int] = {}
+        for i, arg in enumerate(step_args):
+            if isinstance(arg, torch.Tensor):
+                step_ids.setdefault(id(arg), i)
+        if not step_ids:
+            return relay_args, ""
+        kept, shares = [], []
+        for at, value in enumerate(relay_args):
+            source = step_ids.get(id(value)) if isinstance(value, torch.Tensor) else None
+            if source is None:
+                kept.append(value)
+            else:
+                shares.append(f"{at}={source}")
+        return tuple(kept), ",".join(shares)
     kept, shares = [], []
     for at, value in enumerate(relay_args):
         source = None

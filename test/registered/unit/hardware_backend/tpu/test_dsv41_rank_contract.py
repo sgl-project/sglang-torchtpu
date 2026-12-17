@@ -993,6 +993,15 @@ ALLOW = {
     (D41 + "qb_rope_pair.py", "prepare_model", "get_rank"): Entry(
         "load", 1, "chip-pair id row built at load into a device tensor"
     ),
+    (D41 + "dspark_main_proj_tp8.py", "split_reason", "attn_tp_rank"): Entry(
+        "load", 2, "boot gate checks attention-TP rank matches global rank"
+    ),
+    (D41 + "dspark_main_proj_tp8.py", "split_reason", "get_rank"): Entry(
+        "load", 2, "boot gate checks attention-TP rank matches global rank"
+    ),
+    (D41 + "dspark_main_proj_tp8.py", "prepare_model", "get_rank"): Entry(
+        "load", 1, "column-shard slice chosen once at load"
+    ),
 }
 
 # Invariants nothing refuses yet: pinned so a change is noticed; close each with
