@@ -561,6 +561,8 @@ def fused_ep_moe_v2(
     hash_topk_weights=None,
     axis_name=None,
     weight_offset=None,
+    bq_tile_k=None,
+    shared_k_shards=0,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -602,7 +604,14 @@ def fused_ep_moe_v2(
     K32Z (weight_format=WeightFormat.K32Z, either dispatch): w1/w2 are
     float4 codes as FP4's, the scales the uint8 shift tables flat,
     [E * rows1, cols1] and [E * rows2, cols2] of host.k32z_table_geometry;
-    the gate/up field width follows from cols1."""
+    the gate/up field width follows from cols1.
+
+    FP4_BQ (weight_format=WeightFormat.FP4_BQ, push only): FP4's operands, with
+    the default gmm_v2 path's activation arithmetic (kernel.expert_ffn_blockquant)
+    at bq_tile_k = (GEMM1, GEMM2) k tiles, BF16 rows on the dispatch and the wire,
+    and BF16-rounded router weights in the combine. shared_k_shards (push, folded
+    in-op shared expert): its down weight s2 is [shards, H], quantized per K
+    shard (fp8_swiglu_mlp.fp8_swiglu_mlp_k_shards)."""
     push_kw = _check_dispatch(
         dispatch,
         push_options=push_options,
@@ -620,6 +629,12 @@ def fused_ep_moe_v2(
         raise ValueError('axis_name (a multi-axis mesh) needs dispatch="push"')
     if push_kw is None and weight_offset is not None:
         raise ValueError('weight_offset needs dispatch="push"')
+    if push_kw is None and (
+        bq_tile_k is not None
+        or shared_k_shards
+        or WeightFormat(weight_format) == WeightFormat.FP4_BQ
+    ):
+        raise ValueError('FP4_BQ and shared_k_shards need dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -663,6 +678,8 @@ def fused_ep_moe_v2(
             ),
             **({} if axis_name is None else {"axis_name": axis_name}),
             **({} if weight_offset is None else {"weight_offset": weight_offset}),
+            **({} if bq_tile_k is None else {"bq_tile_k": bq_tile_k}),
+            **({"shared_k_shards": shared_k_shards} if shared_k_shards else {}),
             **push_kw,
         )
     form = weight_form(weight_format)

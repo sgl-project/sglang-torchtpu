@@ -61,6 +61,9 @@ AXIS = "d"
 QCHUNK = 512
 # Output columns the four-bit FFN contracts at a time.
 FP4_OUTPUT_CHUNK = 256
+# The clamp of an FP4_BQ build's activation (gmm_v2's "silu_and_mul_clamp:10",
+# DeepSeek-V4's swiglu_limit; the act_fn is "silu_and_mul_with_clamp").
+BQ_SWIGLU_LIMIT = 10.0
 # A logical intermediate trim is whole 128-lane tiles: a width that is not a
 # multiple of FP4_OUTPUT_CHUNK ends inside one chunk, which is cut there.
 LOGICAL_TRIM_GRAIN = 128
@@ -503,6 +506,152 @@ def expert_ffn_blockscale(
     )
     acc2 = contract(mid_q, w2_block, w2s_blocks, n_blocks2, hidden, down=True)
     return acc2, mid_scale
+
+
+# --------------------------------------------------------------------------- #
+# FP4_BQ expert compute (host.WeightFormat.FP4_BQ): gmm_v2's quantized-lhs
+# arithmetic on the FP4 block-512 weights.
+# --------------------------------------------------------------------------- #
+def quant_lhs_blocks(x, qb):
+    """gmm_v2's lhs quantization (gmm_v2.py, quantized-lhs path): per row and
+    per ``qb`` columns, absmax in x's dtype (BF16), scale = absmax / 448 and
+    its inverse (0 where the scale is 0) in that dtype, q = (x * inverse) cast
+    to fp8. Returns (q [m, k] fp8, scales [one [m, 1] per block])."""
+    q_blocks, scales = [], []
+    for k0 in range(0, x.shape[-1], qb):
+        block = x[:, k0 : k0 + qb]
+        scale = jnp.max(jnp.abs(block), axis=1, keepdims=True) / FP8_MAX
+        inv = jnp.where(scale == 0, 0, 1 / scale)
+        q_blocks.append((block * inv).astype(FP8))
+        scales.append(scale)
+    return jnp.concatenate(q_blocks, axis=-1), scales
+
+
+def clamped_swiglu_bf16(gate, up, limit):
+    """gmm_v2.apply_act_fn "silu_and_mul_clamp:<limit>" on the BF16 GEMM1
+    output: clamp in BF16, SiLU of the gate in f32, product cast to BF16."""
+    gate = jnp.minimum(gate, limit)
+    up = jnp.clip(up, -limit, limit)
+    return (jax.nn.silu(gate.astype(jnp.float32)) * up).astype(gate.dtype)
+
+
+def bq_tile_blocks(tile_k, k, qb):
+    """Blocks per k tile of a gmm_v2 contraction of width k at k tile tile_k."""
+    if tile_k % qb or k % tile_k:
+        raise ValueError(f"k tile {tile_k} must be a multiple of {qb} dividing {k}")
+    return tile_k // qb
+
+
+def bq_contract(
+    q, lhs_scales, rhs_block, w_scales, *, qb, tile_k, n_out, live=None, down_k=None
+):
+    """One gmm_v2 quantized-lhs GEMM over block readers, BF16 [m, n_out]: per
+    block, the f32 dot cast to BF16, times the lhs block scale, times the weight
+    block scale cast to BF16 (gmm_v2._scale_quantized_partial in its BF16
+    accumulator dtype); blocks summed from zero in order within each tile_k
+    tile, each tile's sum added to the earlier tiles' (acc = tile_sum + acc).
+
+    Output columns go FP4_OUTPUT_CHUNK at a time (the block readers' order:
+    chunk outer, block inner). live(n_start, n_end) is the end of the chunk's
+    computed columns (the rest are zero; None: all); down_k is the contraction's
+    logical width, past which rows are padding and not read (None: all)."""
+    n_blocks = w_scales.shape[0]
+    per_tile = bq_tile_blocks(tile_k, n_blocks * qb, qb)
+    chunks = []
+    for n_start in range(0, n_out, FP4_OUTPUT_CHUNK):
+        n_end = min(n_start + FP4_OUTPUT_CHUNK, n_out)
+        live_end = n_end if live is None else live(n_start, n_end)
+        if live_end <= n_start:
+            chunks.append(jnp.zeros((q.shape[0], n_end - n_start), jnp.bfloat16))
+            continue
+        total = None
+        for t0 in range(0, n_blocks, per_tile):
+            tile = jnp.zeros((q.shape[0], live_end - n_start), jnp.bfloat16)
+            for b in range(t0, t0 + per_tile):
+                active_k = qb if down_k is None else min(qb, down_k - b * qb)
+                if active_k <= 0:
+                    continue  # a block of padding rows only: it adds zeros
+                if active_k < qb:
+                    rhs = rhs_block(b, n_start, live_end, block_rows=active_k)
+                else:
+                    rhs = rhs_block(b, n_start, live_end)
+                part = lax.dot_general(
+                    q[:, b * qb : b * qb + active_k],
+                    rhs,
+                    DN,
+                    preferred_element_type=jnp.float32,
+                ).astype(jnp.bfloat16)
+                scaled = part * lhs_scales[b]
+                scaled = scaled * w_scales[b : b + 1, n_start:live_end].astype(
+                    jnp.bfloat16
+                )
+                tile = tile + scaled
+            total = tile if total is None else tile + total
+        chunks.append(total)
+        if live_end < n_end:
+            chunks.append(jnp.zeros((q.shape[0], n_end - live_end), jnp.bfloat16))
+    return jnp.concatenate(chunks, axis=-1)
+
+
+def expert_ffn_blockquant(
+    act_rows,
+    w1_block,
+    w2_block,
+    w1s_blocks,
+    w2s_blocks,
+    *,
+    qb=QB4,
+    tile_k1,
+    tile_k2,
+    act_limit,
+    logical_intermediate_size=None,
+):
+    """One expert's FFN with the default (gmm_v2) path's arithmetic on the same
+    FP4 block-512 weights, per (row, expert) (the reference is
+    sglang_tpu/models/deepseek_v41/draft_moe_matched_ref.expert_ffn):
+
+    - act_rows BF16 [m, hidden] are quantized per row and per qb columns
+      (quant_lhs_blocks);
+    - GEMM1 is bq_contract at gmm_v2's GEMM1 k tile (tile_k1); its BF16 output
+      goes through clamped_swiglu_bf16;
+    - the BF16 intermediate (padded columns zero) is quantized per qb columns
+      the same way, and GEMM2 (bq_contract at tile_k2) gives the expert's BF16
+      output row.
+
+    Returns (BF16 [m, hidden], None): there is no row scale left to apply.
+
+    The weight readers are expert_ffn_blockscale's and are called in the same
+    order (output chunk outer, contraction block inner), so a streamed slab is
+    waited and retired where that body does it; the logical-intermediate trim
+    reads the same gate/up columns and down rows as that body (the padded ones
+    are zero in the gmm layout, so leaving them out adds only zeros).
+    """
+    inter = w1s_blocks.shape[-1] // 2
+    hidden = w2s_blocks.shape[-1]
+    live = None
+    if logical_intermediate_size is not None:
+
+        def live(n_start, n_end):
+            half_start = 0 if n_start < inter else inter
+            return min(n_end, half_start + logical_intermediate_size)
+
+    q1, s1 = quant_lhs_blocks(act_rows.astype(jnp.bfloat16), qb)
+    gate_up = bq_contract(
+        q1, s1, w1_block, w1s_blocks, qb=qb, tile_k=tile_k1, n_out=2 * inter, live=live
+    )
+    mid = clamped_swiglu_bf16(gate_up[:, :inter], gate_up[:, inter:], act_limit)
+    q2, s2 = quant_lhs_blocks(mid, qb)
+    out = bq_contract(
+        q2,
+        s2,
+        w2_block,
+        w2s_blocks,
+        qb=qb,
+        tile_k=tile_k2,
+        n_out=hidden,
+        down_k=logical_intermediate_size,
+    )
+    return out, None
 
 
 # --------------------------------------------------------------------------- #

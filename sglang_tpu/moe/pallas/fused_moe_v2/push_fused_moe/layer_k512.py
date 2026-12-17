@@ -32,10 +32,12 @@ from sglang_tpu.fp8_swiglu_mlp import (
     fp8_swiglu_down,
     fp8_swiglu_gate_up,
     fp8_swiglu_mlp,
+    fp8_swiglu_mlp_k_shards,
 )
 from sglang_tpu.fp8_swiglu_mlp import is_supported as shared_expert_fused
 from sglang_tpu.moe.pallas.fused_moe_v2 import host as _host
 from sglang_tpu.moe.pallas.fused_moe_v2.host import (
+    BLOCK_FP4_FORMATS,
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
     QB4,
@@ -363,7 +365,7 @@ def w1_trim_columns(weight_format, inter, logical_intermediate_size) -> int:
     on and the build streams padded FP4 gate/up columns it never reads, else 0."""
     if not (
         w1_trim_on()
-        and weight_format == WeightFormat.FP4
+        and weight_format in BLOCK_FP4_FORMATS
         and logical_intermediate_size is not None
         and int(logical_intermediate_size) < inter
     ):
@@ -779,6 +781,8 @@ def fused_ep_moe_push(
     shared_output_scale=None,
     shared_absmax_reuse=False,
     weight_offset=None,
+    bq_tile_k=None,
+    shared_k_shards=0,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -899,6 +903,21 @@ def fused_ep_moe_push(
     has_shared = shared_expert is not None
     if has_shared and (len(shared_expert) != 4 or shared_limit is None):
         raise ValueError("shared_expert is (w13, s13, w2, s2) with a shared_limit")
+    if (bq_tile_k is not None) != (weight_format == WeightFormat.FP4_BQ):
+        raise ValueError("bq_tile_k (gmm_v2's two k tiles) is set exactly for FP4_BQ")
+    if bq_tile_k is not None:
+        bq_tile_k = (int(bq_tile_k[0]), int(bq_tile_k[1]))
+    shared_k_shards = int(shared_k_shards)
+    if shared_k_shards and (
+        not has_shared
+        or shared_output_scale is None
+        or tuple(shared_expert[3].shape) != (shared_k_shards, hidden)
+        or shared_expert[2].shape[0] % shared_k_shards
+    ):
+        raise ValueError(
+            "shared_k_shards takes the folded in-op shared expert with its down "
+            f"weight quantized per K shard: s2 [{shared_k_shards}, {hidden}]"
+        )
     if shared_output_scale is not None and not has_shared:
         raise ValueError(
             "shared_output_scale scales the routed output for a shared add"
@@ -1184,6 +1203,7 @@ def fused_ep_moe_push(
         # Only when on, so every default build keeps its memo key and name.
         **({"tables_ep_major": True} if tables_ep_major else {}),
         **({"weight_offset": True} if has_weight_offset else {}),
+        **({"bq_tile_k": bq_tile_k} if bq_tile_k is not None else {}),
         # K32Z's FFN body; passed only for K32Z, so other builds keep their key.
         **(
             {}
@@ -1349,6 +1369,9 @@ def fused_ep_moe_push(
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
         if routed_scaling_factor != 1.0 and hash_w_l is None:
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
+        if bq_tile_k is not None:
+            # FP4_BQ: the default path's combine takes BF16 router weights.
+            topk_weights = topk_weights.astype(jnp.bfloat16).astype(jnp.float32)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
         local_blocks = topk_idx.astype(jnp.int32).reshape(
@@ -1873,6 +1896,7 @@ def fused_ep_moe_push(
             and exchange_row_gather
             and exchange_tables
             and shared_l is not None
+            and not shared_k_shards
             and not shared_expert_fused(x_l, *shared_l)
         )
         trims = None
@@ -1904,6 +1928,18 @@ def fused_ep_moe_push(
             )
             if split_shared:
                 shared_fn = functools.partial(fp8_swiglu_down, w2=w2, s2=s2, **floor_kw)
+            elif shared_k_shards:
+                # The down projection's K shards, as the TP-sharded layer has them.
+                shared_fn = functools.partial(
+                    fp8_swiglu_mlp_k_shards,
+                    w13=w13,
+                    s13=s13,
+                    w2=w2,
+                    s2=s2,
+                    limit=shared_limit,
+                    **floor_kw,
+                    **x_kw,
+                )
             else:
                 shared_fn = functools.partial(
                     fp8_swiglu_mlp,
@@ -2160,6 +2196,10 @@ def fused_ep_moe_push(
         key += (("large_schedule", tuple(sorted(large.items()))),)
     if pair_tables_v2_on():
         key += (("pair_tables_v2", True),)
+    if bq_tile_k is not None:
+        key += (("bq_tile_k", bq_tile_k),)
+    if shared_k_shards:
+        key += (("shared_k_shards", shared_k_shards),)
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
         (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)

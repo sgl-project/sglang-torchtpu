@@ -46,6 +46,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.host import (
 from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     _REF_BITCAST_JAX_VERSION,
     ACT_FNS,
+    BQ_SWIGLU_LIMIT,
     COLLECTIVE_ID,
     LOGICAL_TRIM_GRAIN,
     N_PREFETCH,
@@ -61,6 +62,7 @@ from sglang_tpu.moe.pallas.fused_moe_v2.kernel import (
     _slot_copy,
     _tile_row_scales,
     expert_ffn_bf16,
+    expert_ffn_blockquant,
     expert_ffn_blockscale,
     expert_ffn_colscale,
     expert_ffn_colscale_rolled,
@@ -164,6 +166,7 @@ def _build_push_moe_kernel(
     w1_trim=0,
     tables_ep_major=False,
     weight_offset=False,
+    bq_tile_k=None,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -274,7 +277,7 @@ def _build_push_moe_kernel(
             f"dispatch_ahead {dispatch_ahead} must be at least 1: a visit "
             "position is pushed before the visit that reads it"
         )
-    if pad_scale_rows and weight_format != host.WeightFormat.FP4:
+    if pad_scale_rows and weight_format not in host.BLOCK_FP4_FORMATS:
         raise ValueError(
             "pad_scale_rows describes the four-bit block-scale tables; "
             f"weight format {weight_format!r} has none"
@@ -288,8 +291,19 @@ def _build_push_moe_kernel(
     # (arrival rows, arrival scales f32). The element type of the staging and
     # of the wire is the weight format's, not a literal here.
     form = host.weight_form(weight_format)
-    rhs_packed4 = weight_format == host.WeightFormat.FP4
+    rhs_packed4 = weight_format in host.BLOCK_FP4_FORMATS
     k32z = weight_format == host.WeightFormat.K32Z
+    # FP4_BQ: gmm_v2's (GEMM1, GEMM2) k tiles set its block-sum grouping.
+    block_quant = weight_format == host.WeightFormat.FP4_BQ
+    if block_quant != (bq_tile_k is not None):
+        raise ValueError("bq_tile_k (gmm_v2's two k tiles) is set exactly for FP4_BQ")
+    if block_quant and (
+        act_fn != "silu_and_mul_with_clamp" or has_w1_bias or has_w2_bias
+    ):
+        raise ValueError(
+            "FP4_BQ runs gmm_v2's clamped SwiGLU (act_fn silu_and_mul_with_clamp) "
+            "with no expert biases"
+        )
     # Both stream their e2m1 codes as packed u32 words.
     packed4 = rhs_packed4 or k32z
     if k32z:
@@ -1643,20 +1657,36 @@ def _build_push_moe_kernel(
                                 else None
                             ),
                         )
-                        acc2, mid_scale = expert_ffn_blockscale(
-                            act_rows,
-                            act_scales,
-                            w1_block,
-                            w2_block,
-                            w1s_blocks,
-                            w2s_blocks,
-                            qb=rhs_qb,
-                            act_fn=act_fn,
-                            w1b=w1b_row,
-                            logical_intermediate_size=(
-                                effective_inter if trim_gate_up_padding else None
-                            ),
-                        )
+                        if block_quant:
+                            acc2, mid_scale = expert_ffn_blockquant(
+                                act_rows,
+                                w1_block,
+                                w2_block,
+                                w1s_blocks,
+                                w2s_blocks,
+                                qb=rhs_qb,
+                                tile_k1=bq_tile_k[0],
+                                tile_k2=bq_tile_k[1],
+                                act_limit=BQ_SWIGLU_LIMIT,
+                                logical_intermediate_size=(
+                                    effective_inter if trim_gate_up_padding else None
+                                ),
+                            )
+                        else:
+                            acc2, mid_scale = expert_ffn_blockscale(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                w1s_blocks,
+                                w2s_blocks,
+                                qb=rhs_qb,
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                                logical_intermediate_size=(
+                                    effective_inter if trim_gate_up_padding else None
+                                ),
+                            )
                     elif k32z:
                         assert w1s_vm is not None and w2s_vm is not None
                         assert tab_vm is not None and col_vm is not None
@@ -2333,6 +2363,9 @@ def _build_push_moe_kernel(
             host.WeightFormat.FP4: "_fp4w",
             host.WeightFormat.INT8: "_int8w",
             host.WeightFormat.BF16: "_bf16w",
+            host.WeightFormat.FP4_BQ: (
+                f"_fp4bqw_k{bq_tile_k[0]}_{bq_tile_k[1]}" if block_quant else ""
+            ),
             host.WeightFormat.K32Z: (
                 "_k32zw"
                 if k32z_gate_up_bits == host.K32Z_GATE_UP_BITS[0]

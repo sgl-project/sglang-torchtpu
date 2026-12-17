@@ -321,6 +321,11 @@ class WeightFormat(str, enum.Enum):
     # per-column shift tables (see the K32Z section below). Its weights are
     # float4 like FP4's, so it is only ever selected by name.
     K32Z = "k32z"
+    # FP4's block-512 weights with the default (gmm_v2) path's activation
+    # arithmetic: BF16 token rows on the dispatch, quantized at the expert per
+    # row and per 512 columns, BF16 block sums and a BF16 wire
+    # (kernel.expert_ffn_blockquant). Selected by name only, like K32Z.
+    FP4_BQ = "fp4_bq"
 
     def __str__(self):
         return self.value
@@ -397,7 +402,14 @@ WEIGHT_FORMS = {
     WeightFormat.K32Z: WeightForm(
         WeightFormat.K32Z, FP4, FP8, FP8_MAX, "column_shift", FP8
     ),
+    WeightFormat.FP4_BQ: WeightForm(
+        WeightFormat.FP4_BQ, FP4, BF16, None, "per_contraction_block", BF16
+    ),
 }
+
+# The formats whose weights are FP4 block-512 codes with f32 block scales
+# (packed u32 words, the same staging and readers): FP4 and FP4_BQ.
+BLOCK_FP4_FORMATS = (WeightFormat.FP4, WeightFormat.FP4_BQ)
 
 WEIGHT_FORMAT_NAMES = tuple(WEIGHT_FORMS)
 
@@ -422,7 +434,7 @@ def weight_format_of_dtype(dtype):
     element type and is never derived: float4 weights are FP4 unless named.
     """
     for weight_format, form in WEIGHT_FORMS.items():
-        if weight_format == WeightFormat.K32Z:
+        if weight_format in (WeightFormat.K32Z, WeightFormat.FP4_BQ):
             continue
         if jnp.dtype(form.weight_dtype) == jnp.dtype(dtype):
             return WeightFormat(weight_format)
@@ -1985,7 +1997,7 @@ def vmem_scratch_arrays(
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
-    if weight_format == WeightFormat.FP4:
+    if weight_format in BLOCK_FP4_FORMATS:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
         weights = [
@@ -2156,7 +2168,7 @@ def vmem_tile_body_arrays(
     # sixteen-bit wire ships down_bf16 itself and materializes nothing.
     if form.wire_dtype is FP8:
         arrays.append(("wire_rows", (tile_m, hidden), FP8))
-    if weight_format == WeightFormat.FP4:
+    if weight_format in BLOCK_FP4_FORMATS:
         arrays.append(
             (
                 "widened_weight_block",

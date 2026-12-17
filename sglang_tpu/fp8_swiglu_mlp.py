@@ -484,3 +484,39 @@ def fp8_swiglu_down(
 ) -> jax.Array:
     """The second half of fp8_swiglu_mlp's unfused form."""
     return xla_quantized_matmul(h, w2, s2, scale_floor=scale_floor)
+
+
+def fp8_swiglu_mlp_k_shards(
+    x: jax.Array,
+    w13: jax.Array,
+    s13: jax.Array,
+    w2: jax.Array,
+    s2: jax.Array,
+    *,
+    limit: float,
+    scale_floor: float | None = None,
+    x_absmax: jax.Array | None = None,
+) -> jax.Array:
+    """fp8_swiglu_mlp with the down projection quantized the way a TP-sharded
+    shared expert quantizes it, computed on replicated rows: w2 [I, H] fp8 holds
+    tp = s2.shape[0] K shards of I / tp rows, each quantized with its own
+    per-output-channel scale s2[r] [H]. Each shard's activation is quantized per
+    row on its own, its BF16 partial is formed as fp8_swiglu_down's, and the
+    partials are summed in f32 in shard order and cast to BF16 (the TP
+    all-reduce). The gate_up half is column parallel under TP, so its per-row
+    activation and per-output-channel weight scales are the replicated ones."""
+    h = fp8_swiglu_gate_up(
+        x, w13, s13, limit=limit, scale_floor=scale_floor, x_absmax=x_absmax
+    )
+    tp = s2.shape[0]
+    shard = w2.shape[0] // tp
+    total = None
+    for r in range(tp):
+        part = xla_quantized_matmul(
+            h[:, r * shard : (r + 1) * shard],
+            w2[r * shard : (r + 1) * shard],
+            s2[r],
+            scale_floor=scale_floor,
+        ).astype(jnp.float32)
+        total = part if total is None else total + part
+    return total.astype(h.dtype)
