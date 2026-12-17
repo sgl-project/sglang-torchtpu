@@ -42,6 +42,9 @@ from sglang_tpu.hooks.dsv4 import (
 from sglang_tpu.hooks.early_send_load_back import (
     hook_specs as early_send_load_back_hooks,
 )
+from sglang_tpu.hooks.early_send_loaded_prefix import (
+    hook_specs as early_send_loaded_prefix_hooks,
+)
 from sglang_tpu.hooks.encoder import (
     bootstrap_encoder_worker,
     encode_indices_within_patch_budget,
@@ -572,6 +575,8 @@ HOOKS.extend(qwen4_ple_batch_hooks())
 HOOKS.extend(hicache_swa_metrics_hooks())
 
 HOOKS.extend(early_send_load_back_hooks())
+
+HOOKS.extend(early_send_loaded_prefix_hooks())
 
 HOOKS.extend(swa_miss_metrics_hooks())
 
