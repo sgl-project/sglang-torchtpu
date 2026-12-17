@@ -45,6 +45,8 @@ __all__ = [
     "TpuPallasRpaV3AttnBackend",
 ]
 
+# Atomic kill switch for W9=0 TP=16 <=32K Full-Attn 4-pair 16-slice fused QE (`nomk_full_4p16`).
+_ENABLE_W9_OFF_TP16_FULL_4P16 = True
 # Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K) bq=4096 + staged_qo.
 _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
 # Atomic kill switch for W9=0 SWA-2048 fused query-epilogue (`sw2048_fuse`).
@@ -914,6 +916,8 @@ def _invoke_v3_kernel(
             "mrb1",
             "mrb3",
             "mrb4",
+            "nomk_full_4p16",
+            "nomk_full_4p24",
             "f32_exp",
             "staged_qo",
             "nomk_k2",
@@ -1196,6 +1200,25 @@ def _invoke_v3_kernel(
             )
             if topk_tail_local_val > 0:
                 extra["_prefill_topk_tail_local"] = topk_tail_local_val
+        if (
+            _ENABLE_W9_OFF_TP16_FULL_4P16
+            and not use_w9_preset
+            and sliding_window is None
+            and not is_lc_full
+            and topk_slices == 0
+            and static_sink_only_slices == 0
+            and prefill_mode in _STATIONARY_Q_V2_MODES
+            and (is_tp16_sq_target or use_bd4)
+            and not is_tp8_sq_shape
+            and "mk128" not in prefill_opts
+            and "staged_qo" not in prefill_opts
+            and "fp8_qk_dyn" not in prefill_opts
+            and "fp8_qk" not in prefill_opts
+            and "nonomk_full_4p16" not in raw_all_toks
+            and "nofull_nomk_4p16" not in raw_all_toks
+            and "nomk_full_4p24" not in prefill_opts
+        ):
+            prefill_opts.add("nomk_full_4p16")
     else:
         if mixed_blocks:
             extra["m_block_sizes"] = mixed_blocks
