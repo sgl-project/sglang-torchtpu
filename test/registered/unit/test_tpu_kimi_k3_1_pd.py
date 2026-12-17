@@ -3,6 +3,7 @@
 import argparse
 import sys
 import unittest
+from copy import deepcopy
 from pathlib import Path
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -17,6 +18,7 @@ from benchmark.tpu.launch_server import load_recipe, plan_launch  # noqa: E402
 from benchmark.tpu.recipe.configs.kimi_k3_1.pd import (  # noqa: E402
     DECODE_CONFIG,
     PREFILL_CONFIG,
+    roles,
 )
 from benchmark.tpu.recipe.configs.kimi_k3_1.server import (  # noqa: E402
     CONFIG as SERVER_CONFIG,
@@ -68,6 +70,12 @@ class TestKimiK31PdRecipe(unittest.TestCase):
         # retracted request up with.
         self.assertEqual(decode["disaggregation_decode_retraction_backup"], "none")
         self.assertNotIn("disaggregation_decode_retraction_backup", prefill)
+
+    def test_roles_copy_the_server_config(self):
+        server = deepcopy(SERVER_CONFIG)
+        prefill, decode = roles(server)
+        self.assertEqual(server, SERVER_CONFIG)
+        self.assertEqual((prefill, decode), (PREFILL_CONFIG, DECODE_CONFIG))
 
     def test_each_engine_plans_one_rank_of_a_four_host_server(self):
         from sglang.srt.server_args import ServerArgs
