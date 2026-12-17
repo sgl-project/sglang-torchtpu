@@ -15502,5 +15502,198 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
             self.assertLessEqual(imem_kb, 3950.0, f"w9_off_tp8_lc_bq4096 IMEM {imem_kb:.1f}KB > 3950KB")
 
+    def test_w9_off_sw2048_fuse_default_on_0ulp_and_aot(self):
+        """Verify W9=0 SWA-2048 enables sw2048_fuse by default (0-ULP on TP=8 & TP=16) with kill switches."""
+        from types import SimpleNamespace
+        from jax.experimental import topologies
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import SingleDeviceSharding
+        from sglang_tpu import attention_pallas_rpa_v3 as rpa_wrap_mod
+        from sglang_tpu.attention.pallas import ragged_paged_attention_v3 as rpa_v3_mod
+        from sglang_tpu.envs import envs
+
+        def _cap(
+            q_tok,
+            qh,
+            pps,
+            *,
+            sw=2048,
+            d2=True,
+            bd4=False,
+            w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp",
+            lc_opts="",
+            sw_env=None,
+        ):
+            captured = {}
+
+            def _fake_kernel(*args, **kwargs):
+                captured.update(kwargs)
+                return ("out", "kvc")
+
+            env = {
+                "SGLANG_TPU_RPA_V3_PREFILL_KERNEL_MODE": "m0_ring_fuse",
+                "SGLANG_TPU_RPA_V3_PREFILL_A3_LAYOUT": "1",
+                "SGLANG_TPU_RPA_V3_SKIP_EMPTY_DECODE": "1",
+                "SGLANG_TPU_MUSE_KERNEL_A1_RPA_LAYOUT": "1",
+                "SGLANG_TPU_KV_PACK_HEADS": "1",
+                "SGLANG_TPU_RPA_V3_PREFILL_W9": "0",
+                "SGLANG_TPU_RPA_V3_PREFILL_W7_OPTS": w7_opts,
+                "SGLANG_TPU_RPA_V3_PREFILL_LC_OPTS": lc_opts,
+                "SGLANG_TPU_KV_PACK_DENSE2": "1" if d2 else "0",
+                "SGLANG_TPU_KV_PACK_BD4": "1" if bd4 else "0",
+            }
+            with patch.dict(os.environ, env, clear=False):
+                if sw_env is None:
+                    os.environ.pop("SGLANG_TPU_RPA_V3_PREFILL_SW2048_FUSE", None)
+                else:
+                    os.environ["SGLANG_TPU_RPA_V3_PREFILL_SW2048_FUSE"] = sw_env
+                rpa_wrap_mod._invoke_v3_kernel(
+                    _fake_kernel,
+                    queries=SimpleNamespace(ndim=5, shape=(1, q_tok, qh, 2, 128), dtype="bfloat16"),
+                    keys=SimpleNamespace(ndim=4, shape=(q_tok, 1, 4, 128), dtype="float8_e4m3fn"),
+                    values=None,
+                    kv_cache_fused=SimpleNamespace(
+                        shape=(2048, 256 if d2 else 128, 1, 4, 128), dtype="float8_e4m3fn"
+                    ),
+                    kv_lens=SimpleNamespace(shape=(16,)),
+                    page_indices=SimpleNamespace(shape=(16 * pps,)),
+                    cu_q_lens=SimpleNamespace(shape=(17,)),
+                    cu_kv_lens=SimpleNamespace(shape=(17,)),
+                    distribution=SimpleNamespace(shape=(3,)),
+                    attention_sink=None,
+                    sm_scale=0.125,
+                    sliding_window=sw,
+                    soft_cap=None,
+                    k_scale=1.0,
+                    v_scale=1.0,
+                    prepared_inputs=True,
+                    skip_decode=True,
+                    a3_out_layout=-2,
+                    kv_pack_dense2=d2,
+                    kv_pack_bd4=bd4,
+                )
+            return captured
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("SGLANG_TPU_RPA_V3_PREFILL_SW2048_FUSE", None)
+            self.assertFalse(envs.SGLANG_TPU_RPA_V3_PREFILL_SW2048_FUSE.get())
+
+        # Default ON for W9=0 SWA-2048 on both TP=8 dense2 and TP=16 bd4.
+        kw_tp8 = _cap(8192, 8, 16, sw=2048, d2=True, bd4=False)
+        self.assertIn("sw2048_fuse", kw_tp8["_prefill_opts"])
+        self.assertEqual(kw_tp8["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertNotIn("mk128", kw_tp8["_prefill_opts"])
+
+        kw_tp16 = _cap(8192, 4, 16, sw=2048, d2=False, bd4=True)
+        self.assertIn("sw2048_fuse", kw_tp16["_prefill_opts"])
+        self.assertEqual(kw_tp16["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertIn("tp16_sq", kw_tp16["_prefill_opts"])
+        self.assertNotIn("mk128", kw_tp16["_prefill_opts"])
+
+        # Full-Attn and non-Muse dense/unpacked TP=8 paths remain untouched.
+        kw_full = _cap(8192, 8, 16, sw=None, d2=True, bd4=False)
+        self.assertNotIn("sw2048_fuse", kw_full["_prefill_opts"])
+        kw_non_muse = _cap(8192, 8, 16, sw=2048, d2=False, bd4=False)
+        self.assertNotIn("sw2048_fuse", kw_non_muse["_prefill_opts"])
+
+        # Kill switches: env=0, nosw2048_fuse token, and module flag False.
+        self.assertNotIn("sw2048_fuse", _cap(8192, 8, 16, sw_env="0")["_prefill_opts"])
+        self.assertNotIn("sw2048_fuse", _cap(8192, 4, 16, d2=False, bd4=True, sw_env="0")["_prefill_opts"])
+        self.assertNotIn(
+            "sw2048_fuse",
+            _cap(8192, 8, 16, w7_opts="sw_w8,nosw2048_fuse")["_prefill_opts"],
+        )
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_SW2048_FUSE", False):
+            self.assertNotIn("sw2048_fuse", _cap(8192, 8, 16)["_prefill_opts"])
+            self.assertNotIn("sw2048_fuse", _cap(8192, 4, 16, d2=False, bd4=True)["_prefill_opts"])
+
+        # Strict 0-ULP (neq=0) Interpret parity across TP=8 (dense2) and TP=16 (bd4),
+        # covering both >2048kv (sw9 fused epilogue) and <=2048kv (sw_short).
+        rng = np.random.default_rng(28368)
+        interp = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
+        base_opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3"))
+        new_opts = base_opts | frozenset(("sw2048_fuse",))
+        phys_pg, page_sz = 16, 512
+        for label, d2, bd4, q_cols, kv_cols, c_rows, extra_opts in (
+            ("tp8_d2", True, False, 1024, 256, 256, frozenset()),
+            ("tp16_bd4", False, True, 512, 128, 128, frozenset(("tp16_sq",))),
+        ):
+            q_np = rng.standard_normal((512, q_cols)) * 0.25
+            kv_np = np.clip(rng.standard_normal((512, kv_cols)) * 0.25, -4.0, 4.0)
+            kc_np = np.clip(rng.standard_normal((phys_pg, c_rows, 1, 4, 128)) * 0.25, -4.0, 4.0)
+            for case_tag, kvl_i in (("gt2k", 3072), ("le2k", 1536)):
+                pps_cap = 8
+                q_a = jnp.asarray(q_np, jnp.bfloat16)
+                q_b = jnp.asarray(q_np, jnp.bfloat16)
+                kv_a = jnp.asarray(kv_np, jnp.float8_e4m3fn)
+                kv_b = jnp.asarray(kv_np, jnp.float8_e4m3fn)
+                kc_a = jnp.asarray(kc_np, jnp.float8_e4m3fn)
+                kc_b = jnp.asarray(kc_np, jnp.float8_e4m3fn)
+                kl_i = jnp.array([kvl_i], dtype=jnp.int32)
+                pi_i = jnp.arange(pps_cap, dtype=jnp.int32) % phys_pg
+                cq_i = jnp.array([0, 512], dtype=jnp.int32)
+                ckv_i = jnp.array([0, pps_cap * page_sz], dtype=jnp.int32)
+                dist_i = jnp.array([0, 0, 1], dtype=jnp.int32)
+                with patch.object(rpa_v3_mod, "get_tpu_version", return_value=7):
+                    o_old, _ = rpa_v3_mod.ragged_paged_attention(
+                        q_a, kv_a, None, kc_a, kl_i, pi_i, cq_i, ckv_i, dist_i, None, None,
+                        sm_scale=0.125, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, 2048, 256, 512), _prefill_opts=base_opts | extra_opts,
+                        _fused_out_pack=2 if d2 else 1, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=d2, _kv_pack_bd4=bd4, _interpret=interp,
+                    )
+                    o_new, _ = rpa_v3_mod.ragged_paged_attention(
+                        q_b, kv_b, None, kc_b, kl_i, pi_i, cq_i, ckv_i, dist_i, None, None,
+                        sm_scale=0.125, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, 2048, 256, 512), _prefill_opts=new_opts | extra_opts,
+                        _fused_out_pack=2 if d2 else 1, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=d2, _kv_pack_bd4=bd4, _interpret=interp,
+                    )
+                u_old = np.asarray(lax.bitcast_convert_type(o_old, jnp.uint16))
+                u_new = np.asarray(lax.bitcast_convert_type(o_new, jnp.uint16))
+                self.assertEqual(int(np.count_nonzero(u_old != u_new)), 0, f"{label}_{case_tag} broke 0-ULP")
+
+        # TPU7x AOT IMEM guard for both TP=8 dense2 and TP=16 bd4 with sw2048_fuse.
+        try:
+            from jax._src import tpu_info as _tpu_info  # noqa: F401
+        except ImportError:
+            self.skipTest("jax._src.tpu_info not available in lightweight CPU venv")
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+        t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
+        sh = SingleDeviceSharding(t221)
+        for label, d2, bd4, q_cols, kv_cols, c_rows, extra_opts, max_kb in (
+            ("tp8_d2_sw2048", True, False, 1024, 256, 256, frozenset(), 3500.0),
+            ("tp16_bd4_sw2048", False, True, 512, 128, 128, frozenset(("tp16_sq",)), 2500.0),
+        ):
+            avals = (
+                jax.ShapeDtypeStruct((4096, q_cols), jnp.bfloat16, sharding=sh),
+                jax.ShapeDtypeStruct((4096, kv_cols), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((256, c_rows, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((8,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+            )
+            with (
+                patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                comp = jax.jit(
+                    lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
+                        q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                        sm_scale=0.125, sliding_window=2048, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=(256, 2048, 256, 512), _prefill_opts=new_opts | extra_opts,
+                        _fused_out_pack=2 if d2 else 1, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=d2, _kv_pack_bd4=bd4,
+                    ),
+                    donate_argnums=(2,),
+                ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                self.assertLessEqual(imem_kb, max_kb, f"{label} IMEM {imem_kb:.1f}KB > {max_kb}KB")
+
 if __name__ == "__main__":
     unittest.main()

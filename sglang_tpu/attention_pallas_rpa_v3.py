@@ -47,6 +47,8 @@ __all__ = [
 
 # Atomic kill switch for W9=0 TP=8 dense2 long-context (>32K) bq=4096 + staged_qo.
 _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
+# Atomic kill switch for W9=0 SWA-2048 fused query-epilogue (`sw2048_fuse`).
+_ENABLE_W9_OFF_SW2048_FUSE = True
 
 
 def _import_v3_kernel():
@@ -968,10 +970,24 @@ def _invoke_v3_kernel(
         if sliding_window is None and prefill_mode in _STATIONARY_Q_M0_MODES:
             prefill_opts.add("bkv_full_unroll")
         sw2048_fuse_env = getattr(envs, "SGLANG_TPU_RPA_V3_PREFILL_SW2048_FUSE", None)
+        sw2048_fuse_explicit_off = (
+            sw2048_fuse_env is not None
+            and sw2048_fuse_env.is_set()
+            and not sw2048_fuse_env.get()
+        )
         if (
             sliding_window == 2048
-            and sw2048_fuse_env is not None
-            and sw2048_fuse_env.get()
+            and not sw2048_fuse_explicit_off
+            and "nosw2048_fuse" not in raw_all_toks
+            and (
+                (sw2048_fuse_env is not None and sw2048_fuse_env.get())
+                or (
+                    _ENABLE_W9_OFF_SW2048_FUSE
+                    and not use_w9_preset
+                    and prefill_mode in _STATIONARY_Q_V2_MODES
+                    and (use_dense2 or use_bd4 or is_tp16_sq_target)
+                )
+            )
         ):
             prefill_opts.add("sw2048_fuse")
         raw_ptk = (
