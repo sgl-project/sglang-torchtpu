@@ -602,12 +602,6 @@ class _DeviceParamCache:
         return replace(info, sampling_params_on_cpu=False, **params)
 
 
-def _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs) -> bool:
-    return not any(x > 0 for x in top_logprobs_nums) and all(
-        x is None for x in token_ids_logprobs
-    )
-
-
 def _sampled_token_logprobs(
     values: torch.Tensor, batch_next_token_ids: torch.Tensor, *, from_probs=False
 ) -> torch.Tensor:
@@ -642,7 +636,7 @@ class TpuOutputLogprobProcessor(OutputLogprobProcessor):
         token_ids_logprobs: List[List[int]],
         batch_next_token_ids: torch.Tensor,
     ) -> LogprobResult:
-        if not _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs):
+        if not only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs):
             return super().compute_logprobs(
                 logprobs, top_logprobs_nums, token_ids_logprobs, batch_next_token_ids
             )
@@ -782,7 +776,7 @@ class TpuSampler(Sampler):
             and not SGLANG_RETURN_ORIGINAL_LOGPROB
             # True on-policy mode scores the tokens in its Sampler.forward hook.
             and not envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get()
-            and _only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
+            and only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs)
         )
 
     def _sync_token_ids_across_tp(
