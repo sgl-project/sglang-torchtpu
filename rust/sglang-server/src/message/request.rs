@@ -18,6 +18,7 @@ use super::types::{OneOrMany, OneOrManyItem, TokenIds};
 use super::wire;
 use crate::message::config::ServerArgs;
 use crate::message::ids::{HEALTH_CHECK_RID_PREFIX, Rid};
+use crate::tokenizer_manager::channel::Unpushed;
 use crate::utils::fsm::RequestState;
 use crate::utils::{environ::env_i64, error::Error};
 use sglang_api_types::api::v1 as api_v1;
@@ -518,9 +519,10 @@ pub fn into_requests(
                 kv_hints,
                 mm: pack_mm(image_data, video_data, audio_data),
                 mm_buffers: Vec::new(),
-                // Native `/generate` sets it from an HTTP layer's extension.
+                // Native `/generate` sets it from a request extension.
                 ext: None,
                 dispatch_finish_time: DispatchFinishTime::default(),
+                unpushed: None,
             }
         },
     )
@@ -599,6 +601,32 @@ pub enum RequestKind {
     /// through the request's own sink with one `TokenIds` payload. It never
     /// reaches a detok shard, so it is not registered with one.
     Tokenize(TokenizeInput),
+    /// Internal service call: run a generate request's multimodal processing
+    /// and nothing after it. Walks a generate request's FSM (its ids given,
+    /// so `Tokenizing` is a no-op) through the MM pool and the final-id
+    /// checks to `Queued`, where intake answers it through its own sink with
+    /// one `Processed` (the expanded ids and the feature buffers) instead of
+    /// pushing it to the scheduler. It never reaches a detok shard, so it is
+    /// not registered with one.
+    ProcessMultimodal { request: Box<GenerateRequest> },
+}
+
+impl RequestKind {
+    /// The generate request of a `Generate` or a `ProcessMultimodal`.
+    pub fn generate(&self) -> Option<&GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// [`Self::generate`], mutably.
+    pub fn generate_mut(&mut self) -> Option<&mut GenerateRequest> {
+        match self {
+            Self::Generate(request) | Self::ProcessMultimodal { request, .. } => Some(request),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -739,12 +767,17 @@ pub struct GenerateRequest {
     /// per-item metadata, already placed inline or in shm. Pushed to the scheduler channel
     /// with the request by [`take_buffers`](Self::take_buffers).
     pub mm_buffers: Vec<Buffer>,
-    /// An HTTP layer's data for the scheduler (see [`crate::GenerateExt`]),
+    /// A layer's or body hook's data for the scheduler (see [`crate::GenerateExt`]),
     /// sent as the `ext` buffer by [`take_buffers`](Self::take_buffers).
     pub ext: Option<crate::GenerateExt>,
     /// When the request was handed to the scheduler, set by the stage that
     /// pushes it.
     pub dispatch_finish_time: DispatchFinishTime,
+    /// Counts the request, with the input ids it was accepted with, as
+    /// accepted and not pushed yet in `/v1/loads` (`num_unreceived_*`), from
+    /// its acceptance until the stage that pushes it takes it, or until the
+    /// request is dropped before that.
+    pub unpushed: Option<Unpushed>,
 }
 
 /// When a request was handed to the scheduler channel: Python's
@@ -882,6 +915,127 @@ pub struct MmData {
     /// Cancelled by intake when the request is aborted while the MM pool
     /// holds it, so the processor can stop work nobody will read.
     pub cancellation: MmCancellation,
+    /// What this server attached on the way in; empty unless a processor
+    /// asked for it.
+    pub ingress: MmIngress,
+}
+
+/// A request's media context only this server sets: read by a processor,
+/// never decoded from a client's body.
+#[derive(Clone, Debug, Default)]
+pub struct MmIngress {
+    pub(crate) received_body: Option<ReceivedBody>,
+    pub(crate) context: Option<Arc<dyn std::any::Any + Send + Sync>>,
+    pub(crate) request_end: Option<RequestEndToken>,
+}
+
+impl MmIngress {
+    /// The native `/generate` body as the client sent it, when the processor
+    /// asked for it ([`crate::MmProcessor::keeps_received_body`]).
+    pub fn received_body(&self) -> Option<&ReceivedBody> {
+        self.received_body.as_ref()
+    }
+
+    /// What a body hook attached for the processor ([`crate::MmRequestContext`]).
+    pub fn context(&self) -> Option<&Arc<dyn std::any::Any + Send + Sync>> {
+        self.context.as_ref()
+    }
+
+    /// Fires once the request's call ends, when the processor offloads
+    /// ([`crate::MmProcessor::offload_limit`]).
+    pub fn request_end(&self) -> Option<&RequestEndToken> {
+        self.request_end.as_ref()
+    }
+}
+
+/// A request body's bytes as received, before any decompression, with the
+/// `x-body-compressed` header that names their encoding.
+#[derive(Clone, Debug)]
+pub struct ReceivedBody {
+    bytes: Bytes,
+    compression: Option<http::HeaderValue>,
+}
+
+impl ReceivedBody {
+    pub(crate) fn new(bytes: Bytes, compression: Option<http::HeaderValue>) -> Self {
+        Self { bytes, compression }
+    }
+
+    pub fn bytes(&self) -> &Bytes {
+        &self.bytes
+    }
+
+    pub fn compression(&self) -> Option<&http::HeaderValue> {
+        self.compression.as_ref()
+    }
+}
+
+/// Fired when a request's call ends, however it ends (finished, failed, or
+/// dropped by its client), shared by its clones. Callbacks registered with
+/// [`Self::on_end`] run once, on the thread that fires (at once if it
+/// already has), so they must not block. A callback that panics is logged
+/// and does not stop the others: the call fires from its drop.
+#[derive(Clone, Default)]
+pub struct RequestEndToken(Arc<Mutex<RequestEndState>>);
+
+#[derive(Default)]
+struct RequestEndState {
+    ended: bool,
+    callbacks: Vec<Box<dyn FnOnce() + Send>>,
+}
+
+impl RequestEndToken {
+    /// Idempotent: the first call runs the callbacks.
+    pub(crate) fn fire(&self) {
+        let callbacks = {
+            let mut state = self.lock();
+            if state.ended {
+                return;
+            }
+            state.ended = true;
+            std::mem::take(&mut state.callbacks)
+        };
+        for callback in callbacks {
+            run_end_callback(callback);
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.lock().ended
+    }
+
+    pub fn on_end(&self, callback: impl FnOnce() + Send + 'static) {
+        let mut state = self.lock();
+        if state.ended {
+            drop(state);
+            run_end_callback(Box::new(callback));
+        } else {
+            state.callbacks.push(Box::new(callback));
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, RequestEndState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn run_end_callback(callback: Box<dyn FnOnce() + Send>) {
+    if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = message, "a request-end callback panicked");
+    }
+}
+
+impl std::fmt::Debug for RequestEndToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestEndToken")
+            .field("ended", &self.is_ended())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A request's cancellation, shared by its clones. Callbacks registered with
@@ -1204,6 +1358,29 @@ mod tests {
 
     fn requests(body: &str) -> Result<(Vec<GenerateRequest>, bool), Error> {
         requests_with_policy(body, &GenerationPolicy::default())
+    }
+
+    /// A request-end callback that panics, on the fire or registered after
+    /// it, leaves the others to run and the caller unaffected.
+    #[test]
+    fn request_end_callbacks_survive_a_panicking_one() {
+        let end = RequestEndToken::default();
+        let ran = Arc::new(AtomicU64::new(0));
+        end.on_end(|| panic!("first callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert!(end.is_ended());
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        end.on_end(|| panic!("late callback panicked"));
+        let counted = ran.clone();
+        end.on_end(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        end.fire();
+        assert_eq!(ran.load(Ordering::SeqCst), 2);
     }
 
     fn requests_with_policy(
