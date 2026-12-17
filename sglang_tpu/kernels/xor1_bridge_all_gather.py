@@ -1995,7 +1995,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
 
     Supports both ``TP=16`` (``2x2x2``, ``c_k <= 8192``) and ``TP=8`` (``2x2x1``, ``c_k <= 8192``),
     overlapping ``(tp_deg - 1)``-peer ``make_async_remote_copy`` All-to-All directly inside
-    ``lax.fori_loop`` K-major VMEM accumulation (``sub_n=1024`` when ``n_dim % 1024 == 0``),
+    ``lax.fori_loop`` K-major VMEM accumulation (``sub_n=512`` when ``n_dim % 512 == 0``),
     paired-peer ``k_sub=1024`` on ``TP=16 c_k >= 1024`` and ``TP=8``, early next-pass ``W/G``
     prefetch, and double-buffered ``out_bm in (128, 256)`` to stay <= 63 MiB VMEM and <= 1.0 MiB IMEM.
     """
@@ -2072,7 +2072,7 @@ def pallas_ulysses_xor_a2a_gate_wo(
 
     bn = n_dim
     bm = 128
-    sub_n = 1024 if (bn >= 1024 and bn % 1024 == 0) else 512
+    sub_n = 512 if (bn >= 512 and bn % 512 == 0) else bn
     out_bm = (
         256
         if (
