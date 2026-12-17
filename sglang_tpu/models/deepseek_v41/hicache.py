@@ -133,12 +133,63 @@ def page_bytes(specs: Sequence[PageTensor]) -> int:
     return sum(spec.rows_per_page * spec.row_bytes() for spec in specs)
 
 
+def _page_runs(
+    src_pages: Sequence[int], dst_pages: Sequence[int]
+) -> tuple[list[int], list[int], list[int]]:
+    """Coalesce consecutive (src, dst) page pairs once per transfer using
+    vectorized NumPy diff for long transfers (>= 64 pages)."""
+    n = len(src_pages)
+    if n == 0:
+        return [], [], []
+    if n < 64:
+        src_off, dst_off, sizes = [], [], []
+        for src, dst in zip(src_pages, dst_pages, strict=True):
+            if (
+                sizes
+                and src == src_off[-1] + sizes[-1]
+                and dst == dst_off[-1] + sizes[-1]
+            ):
+                sizes[-1] += 1
+            else:
+                src_off.append(src)
+                dst_off.append(dst)
+                sizes.append(1)
+        return src_off, dst_off, sizes
+    import numpy as np
+
+    src_a = np.asarray(src_pages, dtype=np.int64)
+    dst_a = np.asarray(dst_pages, dtype=np.int64)
+    if src_a.shape[0] != dst_a.shape[0]:
+        raise ValueError("src_pages and dst_pages must have equal length")
+    breaks = np.empty(n, dtype=bool)
+    breaks[0] = True
+    breaks[1:] = (np.diff(src_a) != 1) | (np.diff(dst_a) != 1)
+    starts = np.flatnonzero(breaks)
+    ends = np.empty_like(starts)
+    ends[:-1] = starts[1:]
+    ends[-1] = n
+    return (
+        src_a[starts].tolist(),
+        dst_a[starts].tolist(),
+        (ends - starts).tolist(),
+    )
+
+
 def _segments(
     src_pages: Sequence[int], dst_pages: Sequence[int], rows: int
 ) -> tuple[list[int], list[int], list[int]]:
     """Raiden (src block, dst block, block count) runs copying ``src_pages[i]`` to
     ``dst_pages[i]`` at ``rows`` blocks per page; pages consecutive on both sides
     share one run."""
+    from sglang_tpu.envs import extend_host_fast_enabled
+
+    if extend_host_fast_enabled() and len(src_pages) >= 64:
+        src_runs, dst_runs, counts = _page_runs(src_pages, dst_pages)
+        return (
+            [s * rows for s in src_runs],
+            [d * rows for d in dst_runs],
+            [c * rows for c in counts],
+        )
     src_off, dst_off, sizes = [], [], []
     for src, dst in zip(src_pages, dst_pages, strict=True):
         if (
@@ -315,12 +366,25 @@ class DSV41RaidenKVTransfer:
                 )
 
     def _issue(self, op: str, src_pages, dst_pages) -> TransferEvent:
+        from sglang_tpu.envs import extend_host_fast_enabled
         from sglang_tpu.raiden_transfer import RaidenFutureEvent
 
         self._check_bound()
         if not src_pages:
             return NOOP_EVENT
         events = []
+        if extend_host_fast_enabled():
+            src_runs, dst_runs, counts = _page_runs(src_pages, dst_pages)
+            for group in self.groups:
+                r = group.rows_per_page
+                args = (
+                    [s * r for s in src_runs],
+                    [d * r for d in dst_runs],
+                    [c * r for c in counts],
+                )
+                future = getattr(group.manager, op)(*args)
+                events.append(RaidenFutureEvent(future))
+            return CombinedFutureEvent(events)
         for group in self.groups:
             args = _segments(src_pages, dst_pages, group.rows_per_page)
             future = getattr(group.manager, op)(*args)

@@ -2693,6 +2693,19 @@ class TpuEnvs:
     # affinity fix (direct_compile, kv_handback, slot_metadata, base_spec_worker,
     # lean_verify, lean_draft, cpu_pinning, lean_forward_isolation). Default off.
     SGLANG_TPU_DSV41_HOST3_FAST = EnvBool(False)
+    # Bitwise host-only extend chunk prep & long-prompt admission fast path
+    # (default off; host-only Python/NumPy, unkeyed in compile_cache and
+    # lowered_graph_cache; zero compiled-graph or Pallas changes).
+    # Enables the existing bitwise extend metadata cuts (EXTEND_SLOT_MIRROR,
+    # EXTEND_SLOT_ROW_CACHE, EXTEND_HOST_ROWS, IDLE_EXTEND_METADATA,
+    # ZERO_TAIL_LEAVES, SHARED_EXTEND_POSITIONS, TAIL_TABLES_ONE_REPLACE,
+    # PREPARE_EXTEND_FILL_SLICE) unless overridden individually, plus:
+    # - O(1) holds_kv prefix skip in alloc_for_extend / write_cache_indices;
+    # - zero-copy NumPy SIMD RadixKey.match_at & HiRadixCache offset walk;
+    # - vectorized single-pass HiCache Raiden page-segment coalescing;
+    # - fast NumPy plan_tail_rows, slot-mirror validation, window pages, and
+    #   single-request mid-prompt draft-KV ring row skip.
+    SGLANG_TPU_DSV41_EXTEND_HOST_FAST = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
@@ -2742,6 +2755,25 @@ def host3_fast_enabled() -> bool:
     """Whether ``SGLANG_TPU_DSV41_HOST3_FAST`` (bitwise host-only steady-decode
     fast path + cross-rank NUMA/thread affinity fix) is active. Default off."""
     return bool(envs.SGLANG_TPU_DSV41_HOST3_FAST.get())
+
+
+def extend_host_fast_enabled() -> bool:
+    """Whether ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST`` (bitwise host-only extend
+    chunk prep & long-prompt admission fast path) is active. Default off."""
+    return bool(envs.SGLANG_TPU_DSV41_EXTEND_HOST_FAST.get())
+
+
+def extend_host_fast_flag(field: EnvBool) -> bool:
+    """Resolve one of the bitwise extend-host switches, falling back to
+    ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST`` when the individual flag is unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return extend_host_fast_enabled()
 
 
 def host_ceiling_cut_enabled() -> bool:

@@ -87,9 +87,9 @@ def extend_fill_ids(original, reqs):
 
 def hook_specs() -> list[tuple]:
     from sglang.srt.plugins.hook_registry import HookType
-    from sglang_tpu.envs import envs
+    from sglang_tpu.envs import envs, extend_host_fast_flag
 
-    if not envs.SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE.get():
+    if not extend_host_fast_flag(envs.SGLANG_TPU_PREPARE_EXTEND_FILL_SLICE):
         return []
     return [
         (

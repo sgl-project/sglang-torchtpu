@@ -2954,11 +2954,13 @@ def _attach_tail_metadata(
         full_to_swa_index_mapping=full_to_swa_index_mapping,
         device=device,
     )
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
     # _tail_slot_tables already took the main index pages; TAIL_TABLES_ONE_REPLACE
     # skips this second, equal replacement.
-    if reuse and not tpu_envs.SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE.get():
+    if reuse and not extend_host_fast_flag(
+        tpu_envs.SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE
+    ):
         # The same full pages and ratio give the main tables' index pages (read-only forward inputs, as full_pages).
         tail_tables = msgspec.structs.replace(
             tail_tables,
@@ -3034,6 +3036,17 @@ def _tail_slot_tables(
     tables (the main tables' when they may be shared). With the slot-row cache's
     host indexer tables at hand, copies of them are uploaded instead of a
     rebuild (the same values: one function of the same full pages)."""
+    if reuse and request_window is not None:
+        from sglang_tpu.envs import extend_host_fast_enabled
+
+        if extend_host_fast_enabled():
+            return SlotTables(
+                req_pool_indices=tables.req_pool_indices,
+                full_pages=tables.full_pages,
+                full_pages_device=tables.full_pages_device,
+                swa_pages=None,
+                index_pages={r: tables.index_pages[r] for r in decoder_low_ratios},
+            )
     index_host = None
     if (
         not reuse

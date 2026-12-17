@@ -134,6 +134,14 @@ def _write_req_to_token_vectorized(
         _scatter_segments(prefix_vals, req_pool_indices, prefix_lens, None)
 
 
+def _extend_host_fast_on() -> bool:
+    try:
+        from sglang_tpu.envs import extend_host_fast_enabled
+    except ImportError:
+        return False
+    return extend_host_fast_enabled()
+
+
 def write_cache_indices(
     out_cache_loc: torch.Tensor,
     req_pool_indices_tensor: torch.Tensor,
@@ -208,10 +216,14 @@ def write_cache_indices(
             seq_len = seq_lens_cpu[i].item()
             extend_len = extend_lens_cpu[i].item()
 
-            req_to_token_pool.write(
-                (req_idx, slice(0, prefix_len)),
-                prefix_tensors[i],
-            )
+            # Under SGLANG_TPU_DSV41_EXTEND_HOST_FAST, a continuing chunk whose
+            # row already holds its prefix (holds_kv) passes prefix_tensors[i]=None
+            # to avoid copying & rewriting all 200K-800K prefix entries in place.
+            if prefix_tensors[i] is not None:
+                req_to_token_pool.write(
+                    (req_idx, slice(0, prefix_len)),
+                    prefix_tensors[i],
+                )
             req_to_token_pool.write(
                 (req_idx, slice(prefix_len, seq_len)),
                 out_cache_loc[pt : pt + extend_len],
@@ -501,11 +513,27 @@ def alloc_for_extend(
     # free out-of-window swa tokens
     batch.maybe_evict_swa()
 
-    prefix_tensors = [_prefix_kv_indices(batch, r) for r in batch.reqs]
-
     reuse_kv = None
     if batch.is_dllm():
         reuse_kv = [r.kv.holds_kv and bool(r.dllm_incomplete_ids) for r in batch.reqs]
+
+    _skip_held_prefix = (
+        _extend_host_fast_on()
+        and batch.req_to_token_pool.host_resident
+        and batch.req_to_token_pool.req_to_token.device.type == "cpu"
+        and not is_cp_sharded_padded()
+        and (reuse_kv is None or not any(reuse_kv))
+    )
+    if _skip_held_prefix:
+        # For requests that already hold their host-resident row (continuing
+        # chunks), skip copying all 200K-800K prefix slots to int64 and writing
+        # them back into the exact same row; only read the 1-element last_loc
+        # below when paged allocation needs it.
+        prefix_tensors = [
+            None if r.kv.holds_kv else _prefix_kv_indices(batch, r) for r in batch.reqs
+        ]
+    else:
+        prefix_tensors = [_prefix_kv_indices(batch, r) for r in batch.reqs]
 
     # Create tensors for allocation
     pin_memory = is_pin_memory_available(batch.device)
@@ -565,10 +593,30 @@ def alloc_for_extend(
         # Paged allocation - build last_loc. The empty-prefix sentinel must
         # match the prefix slices' device so torch.cat stays single-device.
         _last_loc_dev = batch.req_to_token_pool.req_to_token.device
-        last_loc = [
-            (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=_last_loc_dev))
-            for t in prefix_tensors
-        ]
+        if _skip_held_prefix:
+            _r2t = batch.req_to_token_pool.req_to_token
+            last_loc = []
+            for r, t in zip(batch.reqs, prefix_tensors):
+                if t is None:
+                    if r.prefix_len > 0:
+                        last_loc.append(
+                            _r2t[r.kv.req_pool_idx, r.prefix_len - 1 : r.prefix_len].to(
+                                torch.int64
+                            )
+                        )
+                    else:
+                        last_loc.append(torch.full((1,), -1, device=_last_loc_dev))
+                else:
+                    last_loc.append(
+                        t[-1:]
+                        if len(t) > 0
+                        else torch.full((1,), -1, device=_last_loc_dev)
+                    )
+        else:
+            last_loc = [
+                (t[-1:] if len(t) > 0 else torch.full((1,), -1, device=_last_loc_dev))
+                for t in prefix_tensors
+            ]
         # Capacity views are separate from the logical lengths written below.
         alloc_prefix_lens = prefix_lens_device
         alloc_prefix_lens_cpu = prefix_lens_cpu

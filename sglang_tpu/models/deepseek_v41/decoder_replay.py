@@ -318,6 +318,79 @@ def plan_tail_rows(
             replay_starts=torch.zeros(bs, dtype=torch.int64),
             num_real=0,
         )
+    from sglang_tpu.envs import extend_host_fast_enabled
+
+    if extend_host_fast_enabled() and query_start_loc.device.type == "cpu":
+        import numpy as np
+
+        qsl_np = query_start_loc.numpy()
+        pos_np = positions.numpy()
+        valid_np = valid.numpy()
+        floors_np = floors.numpy()
+        counts_np = qsl_np[1:] - qsl_np[:-1]
+        live = [b for b in range(bs) if int(counts_np[b]) > 0]
+        starts = [int(pos_np[int(qsl_np[b])]) for b in live]
+        ext = [int(counts_np[b]) for b in live]
+        fills = fill_lens_or_ends(
+            None if fill_lens is None else [fill_lens[b] for b in live], starts, ext
+        )
+        plan = plan_decoder_rows(
+            starts=starts,
+            extend_lens=ext,
+            fill_lens=fills,
+            floors=[int(floors_np[b]) for b in live],
+        )
+        tail_counts_np = np.zeros(bs, dtype=np.int64)
+        replay_starts_np = np.zeros(bs, dtype=np.int64)
+        row_parts: List[np.ndarray] = []
+        for b, kept, replay in zip(live, plan.kept, plan.replay_starts):
+            end = int(qsl_np[b + 1])
+            start_r = end - kept
+            if kept > 0:
+                v_slice = valid_np[start_r:end]
+                if v_slice.all():
+                    idx_np = np.arange(start_r, end, dtype=np.int64)
+                else:
+                    idx_np = np.flatnonzero(v_slice).astype(np.int64) + start_r
+                row_parts.append(idx_np)
+                tail_counts_np[b] = idx_np.shape[0]
+            replay_starts_np[b] = replay
+        if len(row_parts) == 1:
+            real_np = row_parts[0]
+        elif row_parts:
+            real_np = np.concatenate(row_parts)
+        else:
+            real_np = np.empty(0, dtype=np.int64)
+        num_real = int(real_np.shape[0])
+        size = num_real if bucket is None else int(bucket)
+        if num_real > size:
+            raise RuntimeError(
+                f"{num_real} decoder rows on this rank exceed the shared bucket {size}; "
+                "the MLP-sync decoder row count disagrees with the attention backend"
+            )
+        pad = size - num_real
+        if pad:
+            if num_real == 0:
+                spare = num_tokens - 1 if num_tokens > 0 else 0
+            elif real_np[-1] < num_tokens - 1:
+                spare = num_tokens - 1
+            else:
+                kept_mask = np.zeros(num_tokens, dtype=bool)
+                kept_mask[real_np] = True
+                spare_idx = np.flatnonzero(~kept_mask)
+                spare = int(spare_idx[-1]) if spare_idx.size else 0
+            gather_np = np.empty(size, dtype=np.int64)
+            if num_real:
+                gather_np[:num_real] = real_np
+            gather_np[num_real:] = spare
+        else:
+            gather_np = real_np
+        return TailRows(
+            gather=torch.from_numpy(gather_np),
+            counts=torch.from_numpy(tail_counts_np),
+            replay_starts=torch.from_numpy(replay_starts_np),
+            num_real=num_real,
+        )
     counts = (query_start_loc[1:] - query_start_loc[:-1]).tolist()
     live = [b for b in range(bs) if counts[b] > 0]
     starts = [int(positions[query_start_loc[b]]) for b in live]

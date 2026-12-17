@@ -2355,12 +2355,22 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             full_to_swa = self._block_draft_worker.full_to_swa
             if ring_pool is not None:
                 assert not self.ships_pd_hidden, "PD does not serve a draft SWA ring"
-                cache_loc_cpu = _extend_ring_rows(
-                    ring_pool=ring_pool, batch=batch, positions=positions_cpu
-                )
-                cache_loc_cpu = self._skip_rows_below_decoder_replay(
-                    batch, positions_cpu, cache_loc_cpu
-                ).to(batch.out_cache_loc.dtype)
+                from sglang_tpu.envs import extend_host_fast_enabled
+
+                fast_skip = None
+                if extend_host_fast_enabled():
+                    fast_skip = self._try_skip_all_extend_ring_rows(
+                        batch, positions_cpu, ring_pool=ring_pool
+                    )
+                if fast_skip is not None:
+                    cache_loc_cpu = fast_skip
+                else:
+                    cache_loc_cpu = _extend_ring_rows(
+                        ring_pool=ring_pool, batch=batch, positions=positions_cpu
+                    )
+                    cache_loc_cpu = self._skip_rows_below_decoder_replay(
+                        batch, positions_cpu, cache_loc_cpu
+                    ).to(batch.out_cache_loc.dtype)
             elif full_to_swa is not None and not self.ships_pd_hidden:
                 cache_loc_cpu = full_to_swa[cache_loc_cpu].to(cache_loc_cpu.dtype)
         # The forward's padded host positions when shared: pad_rows of the
@@ -2410,6 +2420,34 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         result.next_draft_input = next_draft_input
         return result
 
+    def _try_skip_all_extend_ring_rows(
+        self, batch: ScheduleBatch, positions: torch.Tensor, *, ring_pool=None
+    ) -> torch.Tensor | None:
+        """Fast path under SGLANG_TPU_DSV41_EXTEND_HOST_FAST: when every extend
+        row falls below its decoder replay start (mid-prompt chunk under prompt
+        rule), apply any ``encoder_swa_reset`` on ``ring_pool``, skip
+        ``_extend_ring_rows`` and return ``-1`` directly (bitwise)."""
+        backend = self.target_worker.model_runner.attn_backend
+        if (
+            not getattr(backend, "decoder_replay", False)
+            or batch.forward_mode != ForwardMode.EXTEND
+        ):
+            return None
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            scheduled_decoder_plan,
+        )
+
+        plan = scheduled_decoder_plan(batch, folds=False)
+        if plan.num_rows == 0:
+            if ring_pool is None:
+                draft_worker = getattr(self, "_block_draft_worker", None)
+                ring_pool = getattr(draft_worker, "swa_ring_pool", None)
+            _apply_encoder_swa_reset(ring_pool, batch)
+            return torch.full(
+                (positions.shape[0],), -1, dtype=batch.out_cache_loc.dtype
+            )
+        return None
+
     def _skip_rows_below_decoder_replay(
         self, batch: ScheduleBatch, positions: torch.Tensor, ring_rows: torch.Tensor
     ) -> torch.Tensor:
@@ -2422,12 +2460,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             or batch.forward_mode != ForwardMode.EXTEND
         ):
             return ring_rows
+        from sglang_tpu.envs import extend_host_fast_enabled
         from sglang_tpu.models.deepseek_v41.decoder_replay import (
             scheduled_decoder_plan,
         )
 
         # The plan of the unfolded batch: its rows are the ones the draft sees.
         plan = scheduled_decoder_plan(batch, folds=False)
+        if extend_host_fast_enabled() and len(plan.replay_starts) == 1:
+            return torch.where(positions >= plan.replay_starts[0], ring_rows, -1)
         starts = torch.repeat_interleave(
             torch.tensor(plan.replay_starts, dtype=torch.int64),
             torch.tensor(batch.extend_lens, dtype=torch.int64),
@@ -3456,17 +3497,25 @@ def _device_ring_rows(rows: VerifyRows, req_pool_indices: torch.Tensor) -> Verif
     return draft_ring_rows(rows, req_pool_indices, *_ring_constants())
 
 
+def _apply_encoder_swa_reset(ring_pool, batch: ScheduleBatch) -> None:
+    """Restart the draft SWA ring of each newly placed request at its cached
+    prefix: replayed rows' hidden states never reach the draft, so the ring
+    holds nothing below ``prefix_lens[i]``."""
+    if ring_pool is None or batch.encoder_swa_reset is None:
+        return
+    placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+    if placed:
+        ring_pool.set_swa_valid_from(
+            batch.req_pool_indices_cpu[placed],
+            torch.tensor([batch.prefix_lens[i] for i in placed], dtype=torch.int64),
+        )
+
+
 def _extend_ring_rows(*, ring_pool, batch: ScheduleBatch, positions: torch.Tensor):
     """[T] int64 draft ring rows of an extend's tokens. Restarts the ring of each
     newly placed request at its cached prefix: the replayed rows' hidden states
     never reach the draft, so the ring holds nothing below it."""
-    if batch.encoder_swa_reset is not None:
-        placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
-        if placed:
-            ring_pool.set_swa_valid_from(
-                batch.req_pool_indices_cpu[placed],
-                torch.tensor([batch.prefix_lens[i] for i in placed], dtype=torch.int64),
-            )
+    _apply_encoder_swa_reset(ring_pool, batch)
     lens = torch.tensor(batch.extend_lens, dtype=torch.int64)
     slots = torch.repeat_interleave(batch.req_pool_indices_cpu.to(torch.int64), lens)
     ends = torch.repeat_interleave(
