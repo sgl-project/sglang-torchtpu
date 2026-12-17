@@ -936,14 +936,26 @@ class TestTiling(CustomTestCase):
 
     def test_vmem_estimate(self):
         # phase_scratch is what the kernel asks run_scoped for, traced at H3's
-        # widths. scoped_vmem's verdict on tilings libtpu's compile-only tpu7x
-        # client refused (used MiB in the comments) and compiled.
+        # widths. Its phase C is the one-pass phase C: 768-row tiles (7 at
+        # 5,376 rows, which 4-tile groups do not divide) take that path. The
+        # 640-row bound's 448-row tiles (12) take the two-pass phase C
+        # (kernel _use_c_2x), which holds less here. scoped_vmem's verdict on
+        # tilings libtpu's compile-only tpu7x client refused (used MiB in the
+        # comments) and compiled.
         config = ref.Config(layers=1)
-        tiling = _whole_tiling(5376)
-        held = _scratch_held(config, tiling, 5376, used=5300)
-        want = mk.phase_scratch(config, tiling.fit(config, 5376, 1), 2)
+        one_pass = dataclasses.replace(_whole_tiling(5376), mlp_rows=768)
+        held = _scratch_held(config, one_pass, 5376, used=5300)
+        want = mk.phase_scratch(config, one_pass.fit(config, 5376, 1), 2)
         self.assertLessEqual(set(want), held)
         self.assertEqual(max(want), max(held))
+        tiling = _whole_tiling(5376)
+        held = _scratch_held(config, tiling, 5376, used=5300)
+        phase_a, phase_b, phase_c = mk.phase_scratch(
+            config, tiling.fit(config, 5376, 1), 2
+        )
+        self.assertLessEqual({phase_a, phase_b}, held)
+        self.assertEqual(max(held), phase_a)
+        self.assertLess(max(held - {phase_a}), phase_c)
         limit = tiling.vmem_limit_bytes - mk.SCOPED_VMEM_RESERVED
         self.assertEqual(limit, 67_043_328)
         for rows, changes, fits in (
@@ -1895,12 +1907,15 @@ class TestKernelLevers(CustomTestCase):
                     self.assertLess(worst, _MAX)
 
     def test_wide_phase_c_match_reference(self):
-        # Exercises the wide phase C path's first pass (pass1_proj_wide with
-        # hoisted b_stage, wo_0 prefetch, and cross-column deferred residual,
-        # and duplicate uniform AdaLN row-fill skipping across row tiles) on
-        # both grp=1 (rows=512, p_tiles_n=1) and grp=4 (rows=2048, p_tiles_n=2,
-        # cross-tile residual drain), including uniform, mixed, and high-bank
-        # (row >= 8) AdaLN tiles under the race detector.
+        # Exercises the two-pass wide phase C path (pass1_proj_wide with
+        # hoisted b_stage, wo_0 prefetch, and cross-column deferred residual;
+        # unified up_4x act_keep ring at q_tiles_ffn=2; down_4x bitcast acc0
+        # with w2_0 prefetch, F32-accumulator deferred Pass B residual folded
+        # into mm_a and the tail matmul, and paired mm_tail_half; and duplicate
+        # uniform AdaLN row-fill skipping across row tiles) on both grp=1
+        # (rows=512, p_tiles_n=1) and grp=4 (rows=2048, p_tiles_n=2, cross-tile
+        # residual drain), including uniform, mixed, and high-bank (row >= 8)
+        # AdaLN tiles under the race detector.
         pack = {"qkv_heads": 2, "out_cols": 256, "ffn_cols": 128, "down_cols": 256}
         for rows, used, layers, bq, bkv in (
             (512, 475, 2, 256, 128),
