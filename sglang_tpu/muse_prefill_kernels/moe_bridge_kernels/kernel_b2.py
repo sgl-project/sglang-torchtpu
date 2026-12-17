@@ -2073,6 +2073,14 @@ def pallas_fused_b1_b2_wpool_quant(
             and he_dim % 512 == 0
         ):
             sub_n = 512
+        elif (
+            not use_in_kernel_ag
+            and not use_nvfp4_e2m1
+            and use_b12_fast
+            and out_rows <= 1152
+            and he_dim % 2048 == 0
+        ):
+            sub_n = 2048
         elif not use_in_kernel_ag and not use_nvfp4_e2m1 and use_b12_fast and he_dim % 1024 == 0:
             sub_n = 1024
         elif use_in_kernel_ag and use_b12_fast and he_dim % 1024 == 0:
@@ -2125,7 +2133,11 @@ def pallas_fused_b1_b2_wpool_quant(
     )
     p12_sw = (
         1024
-        if (use_ep8_p12_32_1k or use_chunked_p12_1k)
+        if (
+            use_ep8_p12_32_1k
+            or use_chunked_p12_1k
+            or (use_ep8_ag_p12 and h_dim % 1024 == 0)
+        )
         else (512 if use_ep8_ag_p12 else strip_w)
     )
     p12_ns = h_dim // p12_sw
@@ -2161,8 +2173,8 @@ def pallas_fused_b1_b2_wpool_quant(
         else 0
     )
     ep_sub_n = (
-        512
-        if (not use_in_kernel_ag and use_b12_fast and he_dim % 512 == 0)
+        1024
+        if (use_b12_fast and he_dim % 1024 == 0)
         else (256 if use_b12_fast else 1024)
     )
     f256_sfx = "_f256" if use_b12_fast else ""
@@ -2764,29 +2776,26 @@ def pallas_fused_b1_b2_wpool_quant(
                 ).wait()
 
             # Quantize into 3D-compatible [bm * out_grp, 128] fp8 staging:
-            # 128x4096 (EP=8 >=4 steps, EP=16 >=12 steps), 64x4096 (or 32x2048) for static_fp8, 8x512 for nvfp4/dynamic.
+            # 128x4096 (EP=8 >=4 steps, EP=16 >=12 steps), 64x4096 (or 32x2048) for static/dynamic fp8, 8x512 for nvfp4/fallback.
             if (
-                use_static_fp8
-                and not use_nvfp4_e2m1
+                not use_nvfp4_e2m1
                 and ((ag_ep_size == 8 and num_steps >= 4) or (ag_ep_size == 16 and num_steps >= 12))
                 and bm % 128 == 0
                 and he_dim % 4096 == 0
             ):
                 _qm, _qw = 128, 4096
             elif (
-                use_static_fp8
-                and not use_nvfp4_e2m1
+                not use_nvfp4_e2m1
                 and ag_ep_size == 16
                 and num_steps >= 12
                 and bm % 128 == 0
                 and he_dim % 2048 == 0
             ):
                 _qm, _qw = 128, 2048
-            elif use_static_fp8 and not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
+            elif not use_nvfp4_e2m1 and bm % 64 == 0 and he_dim % 4096 == 0:
                 _qm, _qw = 64, 4096
             elif (
-                use_static_fp8
-                and not use_nvfp4_e2m1
+                not use_nvfp4_e2m1
                 and bm % 32 == 0
                 and he_dim % 2048 == 0
             ):
