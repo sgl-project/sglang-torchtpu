@@ -288,15 +288,37 @@ class _TraceRecord:
     are put back into), the paths of its unwired inputs, the wired paths with
     the verify output field each reads, and the writer's forward context."""
 
-    __slots__ = ("target_fn", "writer_fn", "template", "paths", "wired", "writer_ctx")
+    __slots__ = (
+        "target_fn",
+        "writer_fn",
+        "template",
+        "paths",
+        "wired",
+        "writer_ctx",
+        "writer_model",
+        "writer_kv_pool",
+    )
 
-    def __init__(self, *, target_fn, writer_fn, template, paths, wired, writer_ctx):
+    def __init__(
+        self,
+        *,
+        target_fn,
+        writer_fn,
+        template,
+        paths,
+        wired,
+        writer_ctx,
+        writer_model=None,
+        writer_kv_pool=None,
+    ):
         self.target_fn = target_fn
         self.writer_fn = writer_fn
         self.template = template
         self.paths = tuple(paths)
         self.wired = tuple(wired)
         self.writer_ctx = writer_ctx
+        self.writer_model = writer_model
+        self.writer_kv_pool = writer_kv_pool
 
 
 def _fused_forward(commit_in_verify_writer: tuple, *args: Any, **kwargs: Any) -> Any:
@@ -310,14 +332,19 @@ def _fused_forward(commit_in_verify_writer: tuple, *args: Any, **kwargs: Any) ->
         raise RuntimeError(
             "COMMIT_IN_VERIFY: the fused program traced outside its warmup"
         )
-    verify_out = record.target_fn(*args, **kwargs)
-    replacements = dict(zip(record.paths, commit_in_verify_writer, strict=True))
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+    with sc_wait_fills.armed_commit_front(
+        record, commit_in_verify_writer, _WRITER_SCOPE[0]
+    ) as cf:
+        verify_out = record.target_fn(*args, **kwargs)
+    replacements = dict(zip(record.paths, cf.fenced_unwired, strict=True))
     for path, field in record.wired:
         replacements[path] = getattr(verify_out, field)
     writer_call = _with_leaves(record.template, replacements)
     previous = set_forward_context(record.writer_ctx)
     try:
-        with _WRITER_SCOPE[0]():
+        with _WRITER_SCOPE[0](), sc_wait_fills.use_commit_front(cf.result):
             writer_out = record.writer_fn(*writer_call[0], **writer_call[1])
     finally:
         set_forward_context(previous)
@@ -940,6 +967,8 @@ class _Recorder:
             paths=[tuple(p) for i, p in enumerate(paths) if i not in wired_positions],
             wired=[(tuple(paths[position]), field) for position, field in self.wires],
             writer_ctx=writer.ctx,
+            writer_model=getattr(writer.compiled, "_model", None),
+            writer_kv_pool=getattr(writer.compiled, "_kv_pool", None),
         )
         verify_key = target.specialization_key(*args, **kwargs)
         _TRACE_KEY[0] = ("commit_in_verify", verify_key, writer.key, self.wires)

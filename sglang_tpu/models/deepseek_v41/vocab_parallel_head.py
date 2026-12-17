@@ -397,6 +397,62 @@ def _top1_local_rows(*, world: int, tp: int) -> bool:
     return used
 
 
+def _top1_pallas(*, world: int, tp: int, local_rows: bool) -> bool:
+    """SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS, where it applies: TP8 local-rows top-1."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    wanted = mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS)
+    used = bool(wanted and local_rows and tp == world)
+    if wanted:
+        logger.info(
+            "[dsv41] site=head_top1_pallas used=%s world=%d tp=%d local_rows=%s",
+            used,
+            world,
+            tp,
+            local_rows,
+        )
+    return used
+
+
+@functools.cache
+def _build_head_op_fp8_top1_pallas(
+    world: int, vocab: int, width: int, tp: int, *, k_major_tiled: bool = True
+) -> Callable:
+    """The torch op of ``make_pallas_head_fp8_top1``; built at load time."""
+    import jax
+    from jax.sharding import PartitionSpec as P
+    from torch_tpu._internal.pallas import get_pallas_mesh
+
+    from sglang_tpu.models.deepseek_v41.fused_ep_mesh_check import check_pallas_mesh
+    from sglang_tpu.models.deepseek_v41.kernels.fp8_lmhead_top1 import (
+        make_pallas_head_fp8_top1,
+    )
+    from sglang_tpu.pallas_jax_op import cpu_export_jax_op
+
+    mesh = get_pallas_mesh((_AXIS,), (world,))
+    check_pallas_mesh(mesh, site="vocab_head_fp8_top1_pallas", whole_chips=False)
+    head = make_pallas_head_fp8_top1(
+        mesh, world, vocab, width, k_major_tiled=k_major_tiled
+    )
+
+    def _wrapped(
+        x: jax.Array, w_pad: jax.Array, ws_pad: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return head(x, w_pad, ws_pad)
+
+    w_spec = P(_AXIS, None, None) if k_major_tiled else P(_AXIS, None)
+    layout = "km" if k_major_tiled else "nm"
+    return cpu_export_jax_op(
+        f"sglang_tpu_pallas::dsv41_vocab_parallel_head_fp8_top1_pallas_{layout}"
+        f"_w{world}_t{tp}_v{vocab}_d{width}",
+        _wrapped,
+        mesh=mesh,
+        input_partition_specs=(P(_AXIS, None), w_spec, P(_AXIS)),
+        output_partition_specs=(P(_AXIS, None), P(_AXIS, None)),
+    )
+
+
 @functools.cache
 def _log_fp8_rows(rows: int) -> None:
     logger.info("[dsv41] site=vocab_parallel_fp8 rows=%d used=True", rows)
@@ -631,13 +687,29 @@ def shard_lm_head(model) -> bool:
         lm_head.register_buffer("weight_fp8", w8, persistent=False)
         lm_head.register_buffer("weight_fp8_scale", scale, persistent=False)
         lm_head.head_op_fp8 = _build_head_op_fp8(world, vocab, width, tp)
-        lm_head.head_op_fp8_top1 = (
-            _build_head_op_fp8_top1(
-                world, vocab, width, tp, _top1_local_rows(world=world, tp=tp)
-            )
-            if verify_top1_wanted()
-            else None
+        local_rows = _top1_local_rows(world=world, tp=tp)
+        use_pallas_top1 = verify_top1_wanted() and _top1_pallas(
+            world=world, tp=tp, local_rows=local_rows
         )
+        if use_pallas_top1:
+            from sglang_tpu.models.deepseek_v41.kernels.fp8_lmhead_top1 import (
+                pack_fp8_head_slice_torch,
+            )
+
+            w_p, ws_p = pack_fp8_head_slice_torch(w8, scale, k_major_tiled=True)
+            lm_head.register_buffer("weight_fp8_top1_w", w_p, persistent=False)
+            lm_head.register_buffer("weight_fp8_top1_scale", ws_p, persistent=False)
+            lm_head.head_op_fp8_top1 = _build_head_op_fp8_top1_pallas(
+                world, vocab, width, tp, k_major_tiled=True
+            )
+            lm_head._top1_pallas = True
+        else:
+            lm_head.head_op_fp8_top1 = (
+                _build_head_op_fp8_top1(world, vocab, width, tp, local_rows)
+                if verify_top1_wanted()
+                else None
+            )
+            lm_head._top1_pallas = False
         # The BF16 slice stays only for the DSpark Markov head; with its FP8 head
         # every reader takes the FP8 slice, and dropping it frees HBM for the KV pool.
         if drop:
@@ -774,4 +846,10 @@ def vocab_parallel_top1(
             "vocab-parallel FP8 head under simulated real-draft-token acceptance)"
         )
     _log_top1_rows(int(hidden.shape[0]))
+    if getattr(lm_head, "_top1_pallas", False):
+        return op(
+            hidden.to(torch.bfloat16),
+            lm_head.weight_fp8_top1_w,
+            lm_head.weight_fp8_top1_scale,
+        )
     return op(hidden.to(torch.bfloat16), lm_head.weight_fp8, lm_head.weight_fp8_scale)

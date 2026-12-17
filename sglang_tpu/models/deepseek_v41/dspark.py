@@ -269,7 +269,10 @@ def write_target_hidden_kv(
     positions = positions.to(torch.int32)
     records = swa_loc.to(torch.int32)
     planned = _draft_kv_swa_plan(records)
-    plans: dict = {}
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+    front = sc_wait_fills.active_commit_front()
+    plans: dict = dict(front.swa_plans) if front is not None and front.swa_plans else {}
     for stage in model.stages:
         attn = stage.self_attn
         kv, _ = attn.wkv(main_x)

@@ -83,6 +83,7 @@ def csa2_pipeline(
     from sglang_tpu.envs import envs as tpu_envs
 
     exact_rows = tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get()
+    dual_sc = tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_DUAL_SC.get()
     # The deep gather skips the gathers of all-padding query rows (same bits).
     live_rows = bool(deep_gather)
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
@@ -103,6 +104,7 @@ def csa2_pipeline(
             deep=deep_gather,
             exact_rows=exact_rows,
             live_rows=live_rows,
+            dual_sc=dual_sc,
         )
         output = csa2(
             q,
@@ -132,6 +134,7 @@ def csa2_pipeline(
         deep=deep_gather,
         exact_rows=exact_rows,
         live_rows=live_rows,
+        dual_sc=dual_sc,
     )
     for offset in range(0, q.shape[0], chunk_size):
         end = min(offset + chunk_size, q.shape[0])
@@ -154,6 +157,7 @@ def csa2_pipeline(
                 deep=deep_gather,
                 exact_rows=exact_rows,
                 live_rows=live_rows,
+                dual_sc=dual_sc,
             )
             if end < q.shape[0]
             else None

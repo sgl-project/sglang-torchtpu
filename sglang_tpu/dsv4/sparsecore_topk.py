@@ -99,10 +99,10 @@ def _topk_body(
     write_empty: bool,
     return_scores: bool,
     local_idxs_hbm: Any = None,
+    num_sc_cores: int = 2,
 ):
     dcp_merge = local_idxs_hbm is not None
     num_subcores = 16
-    num_sc_cores = 2
     core = lax.axis_index("core")
     sub = lax.axis_index("subcore")
     flat = core * num_subcores + sub
@@ -680,7 +680,14 @@ def _sc_topk_direct(
         if scores.dtype == jnp.int32
         else jax.lax.bitcast_convert_type(scores, jnp.int32)
     )
-    groups_per_chip = 32 // p
+    num_sc_cores = (
+        min(sc.num_cores, _cdiv(b * p, sc.num_subcores))
+        if _single_core_enabled()
+        else sc.num_cores
+    )
+    if _single_core_enabled():
+        _log_single_core(b, n, k, p, num_sc_cores)
+    groups_per_chip = (num_sc_cores * sc.num_subcores) // p
     slice_len = _align_to(n // p, LANES)
     num_waves = _cdiv(b, groups_per_chip)
     padded_b = num_waves * groups_per_chip
@@ -706,7 +713,7 @@ def _sc_topk_direct(
         extra_inputs = (local_words.reshape(-1),)
 
     mesh = plsc.VectorSubcoreMesh(
-        num_cores=sc.num_cores,
+        num_cores=num_sc_cores,
         num_subcores=sc.num_subcores,
         core_axis_name="core",
         subcore_axis_name="subcore",
@@ -749,6 +756,7 @@ def _sc_topk_direct(
         num_waves=num_waves,
         write_empty=write_empty,
         return_scores=return_scores,
+        num_sc_cores=num_sc_cores,
     )
     if local_idxs is not None:
         orig_body = body_fn
@@ -764,7 +772,8 @@ def _sc_topk_direct(
         ),
         scratch_types=scratch_types,
         mesh=mesh,
-        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}",
+        name=f"sc_topk_direct_b{b}_n{n}_k{k}_p{p}"
+        + ("_c1" if num_sc_cores == 1 else ""),
     )(words.reshape(-1), lengths_2d.reshape(-1), *extra_inputs)
     if scheduling_group_id is not None:
         out = xla_metadata.set_xla_metadata(
@@ -1114,6 +1123,33 @@ def _short_rows_fast_path() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.get()
+
+
+def _single_core_enabled() -> bool:
+    # Read at trace time; SGLANG_TPU_SCTOPK_SINGLE_CORE (default off).
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_SCTOPK_SINGLE_CORE.get())
+
+
+_LOGGED_SINGLE_CORE = set()
+
+
+def _log_single_core(b: int, n: int, k: int, p: int, num_sc_cores: int) -> None:
+    key = (b, n, k, p, num_sc_cores)
+    if key not in _LOGGED_SINGLE_CORE:
+        _LOGGED_SINGLE_CORE.add(key)
+        import logging
+
+        logging.getLogger(__name__).info(
+            "[dsv41] site=sctopk_single_core used=%s b=%d n=%d k=%d p=%d num_cores=%d",
+            num_sc_cores == 1,
+            b,
+            n,
+            k,
+            p,
+            num_sc_cores,
+        )
 
 
 @functools.partial(

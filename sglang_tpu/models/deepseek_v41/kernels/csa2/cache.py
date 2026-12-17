@@ -14,6 +14,10 @@ import jax.numpy as jnp
 
 MIN_KV_AMAX = 1e-4
 
+# Dual-SC gather row cap: only split when rows <= 16 (row_split > 1 on 32-subcore
+# TPU7x), leaving r24+ on the unchanged baseline gather path with zero IR change.
+DUAL_SC_GATHER_MAX_ROWS = 16
+
 
 @jax.jit
 def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -36,7 +40,9 @@ def encode_csa2_kv(latent: jax.Array) -> tuple[jax.Array, jax.Array]:
     return jax.lax.bitcast_convert_type(words, jnp.int32), scales
 
 
-@functools.partial(jax.jit, static_argnames=("deep", "exact_rows", "live_rows"))
+@functools.partial(
+    jax.jit, static_argnames=("deep", "exact_rows", "live_rows", "dual_sc")
+)
 def gather_csa2_kv_sc(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
@@ -45,18 +51,26 @@ def gather_csa2_kv_sc(
     deep: bool = False,
     exact_rows: bool = False,
     live_rows: bool = False,
+    dual_sc: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """SparseCore producer; invalid rows are zeroed once before any reuse.
 
     ``deep`` keeps three staging slots in flight and zeroes invalid rows with
     a masked DMA instead of clearing every slot with vector stores.
     ``exact_rows`` (SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS): the work is one
-    512-id query row per vector subcore, padded to a whole wave of subcores;
-    subcores past the last real row skip their gathers and writes, and the
+    unit per vector subcore, padded to a whole wave of subcores;
+    subcores past the last real unit skip their gathers and writes, and the
     outputs are exactly ``records.size`` rows. The real rows are unchanged.
-    ``live_rows`` (deep only; csa2_pipeline's deep gather sets it): a query
-    row whose ids are all negative skips its gathers and writes zeroed staging
+    ``live_rows`` (deep only; csa2_pipeline's deep gather sets it): a unit
+    whose ids are all negative skips its gathers and writes zeroed staging
     rows instead of gathered zero rows; the output bits are the same.
+    ``dual_sc`` (SGLANG_TPU_DSV41_CSA2_GATHER_DUAL_SC): gated to
+    ``rows <= DUAL_SC_GATHER_MAX_ROWS`` (16 on TPU7x, ``row_split > 1``);
+    splits each 512-id query row across 2 or 4 subcores, interleaves logical
+    workers across both SparseCores (SC0 + SC1), and elides index padding when
+    ``exact_rows`` is set. For ``rows > 16`` (r24+), falls back to the exact
+    unchanged baseline path with zero IR change. Bitwise identical to
+    ``dual_sc=False``.
     """
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
@@ -86,9 +100,35 @@ def gather_csa2_kv_sc(
         _log_live_rows(int(records.shape[0]))
     if deep:
         return _gather_sc_banked_deep(
-            banks, scale_banks, records, exact_rows, live_rows
+            banks, scale_banks, records, exact_rows, live_rows, dual_sc
         )
-    return _gather_sc_banked(banks, scale_banks, records, exact_rows)
+    return _gather_sc_banked(banks, scale_banks, records, exact_rows, dual_sc)
+
+
+def _sc_gather_split(rows: int, cores: int) -> int:
+    """Sub-units per 512-id query row (1, 2, or 4) to utilize both SparseCores.
+
+    Keeps steps = (512 // split) // (lanes * streams) >= 2 on TPU7x
+    (lanes=16, streams<=4), preserving the deep three-slot gather prologue
+    while balancing small verify batches symmetrically across SC0 and SC1.
+    """
+    if rows * 4 <= cores:
+        return 4
+    if rows * 2 <= cores:
+        return 2
+    return 1
+
+
+@functools.cache
+def _log_dual_sc(rows: int, split: int) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[csa2] SC gather dual-SC engaged: %d query rows (split=%d, units=%d)",
+        rows,
+        split,
+        rows * split,
+    )
 
 
 @functools.cache
@@ -111,7 +151,7 @@ def _log_exact_rows(rows: int) -> None:
     )
 
 
-def _gather_sc_banked(words, scales, records, exact_rows=False):
+def _gather_sc_banked(words, scales, records, exact_rows=False, dual_sc=False):
     """Masked DMA into shared VMEM; no concatenated HBM cache.
 
     Two streams follow the latest epic banked gather's v7x DMA concurrency
@@ -125,17 +165,28 @@ def _gather_sc_banked(words, scales, records, exact_rows=False):
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, subchunks = (4 if len(words) == 1 else 2), 512 // lanes
+    row_split = (
+        _sc_gather_split(records.shape[0], cores)
+        if (dual_sc and records.shape[0] <= DUAL_SC_GATHER_MAX_ROWS)
+        else 1
+    )
+    use_dual_sc = dual_sc and row_split > 1
+    if use_dual_sc:
+        _log_dual_sc(int(records.shape[0]), row_split)
+    streams, subchunks = (4 if len(words) == 1 else 2), (512 // row_split) // lanes
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
-    indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
-    # One unit = one subcore's lanes * subchunks (= 512) ids = one query row.
-    assert count % (lanes * subchunks) == 0, "ids must be whole 512-id query rows"
+    # One unit = one subcore's lanes * subchunks ids (512 // row_split).
+    assert count % (lanes * subchunks) == 0, "ids must be whole query-row units"
     units = count // (lanes * subchunks)
-    # Without padding every subcore has a real row: the served program as is.
+    # Without padding every subcore has a real unit: the served program as is.
     exact_rows = exact_rows and padding > 0
     rows_out = count if exact_rows else count + padding
+    if use_dual_sc and (exact_rows or padding == 0):
+        indices = records.reshape(-1)
+    else:
+        indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=info.num_cores,
         num_subcores=info.num_subcores,
@@ -154,7 +205,12 @@ def _gather_sc_banked(words, scales, records, exact_rows=False):
         read_sem,
         write_sem,
     ):
-        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        if use_dual_sc:
+            sc = jax.lax.axis_index(mesh.core_axis_name)
+            subcore = jax.lax.axis_index(mesh.subcore_axis_name)
+            core = subcore * info.num_cores + sc
+        else:
+            core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         split = word_refs[0].shape[0]
         steps = subchunks // streams
 
@@ -221,12 +277,20 @@ def _gather_sc_banked(words, scales, records, exact_rows=False):
             gather(jnp.int32(0))
             jax.lax.fori_loop(0, steps, step, None)
 
+        if use_dual_sc and exact_rows:
+            in_spec = pl.BlockSpec(
+                (lanes * subchunks,),
+                lambda b: (jnp.minimum(b * cores + core, units - 1),),
+            )
+        else:
+            in_spec = pl.BlockSpec(
+                (lanes * subchunks,),
+                lambda b: (b * cores + core,),
+            )
         pltpu.emit_pipeline(
             outer,
             grid=((count + padding) // block,),
-            in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
-            ),
+            in_specs=(in_spec,),
         )(ids_ref)
 
     out, scale_out = cast(
@@ -262,7 +326,9 @@ def _gather_sc_banked(words, scales, records, exact_rows=False):
     )
 
 
-def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=False):
+def _gather_sc_banked_deep(
+    words, scales, records, exact_rows=False, live_rows=False, dual_sc=False
+):
     """``_gather_sc_banked`` with three slots and DMA-zeroed invalid rows.
 
     The gather for step i + 2 is issued while step i's rows are written, so
@@ -280,17 +346,32 @@ def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=F
     assert info is not None
     lanes = info.num_lanes
     cores = info.num_cores * info.num_subcores
-    streams, subchunks, slots = (4 if len(words) == 1 else 2), 512 // lanes, 3
+    row_split = (
+        _sc_gather_split(records.shape[0], cores)
+        if (dual_sc and records.shape[0] <= DUAL_SC_GATHER_MAX_ROWS)
+        else 1
+    )
+    use_dual_sc = dual_sc and row_split > 1
+    if use_dual_sc:
+        _log_dual_sc(int(records.shape[0]), row_split)
+    streams, subchunks, slots = (
+        (4 if len(words) == 1 else 2),
+        (512 // row_split) // lanes,
+        3,
+    )
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
-    indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
-    # One unit = one subcore's lanes * subchunks (= 512) ids = one query row.
-    assert count % (lanes * subchunks) == 0, "ids must be whole 512-id query rows"
+    # One unit = one subcore's lanes * subchunks ids (512 // row_split).
+    assert count % (lanes * subchunks) == 0, "ids must be whole query-row units"
     units = count // (lanes * subchunks)
-    # Without padding every subcore has a real row: the served program as is.
+    # Without padding every subcore has a real unit: the served program as is.
     exact_rows = exact_rows and padding > 0
     rows_out = count if exact_rows else count + padding
+    if use_dual_sc and (exact_rows or padding == 0):
+        indices = records.reshape(-1)
+    else:
+        indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     # One zero row per (subcore, stream, lane): concurrent invalid lanes read
     # distinct rows. When every lane gathered row 0, each negative id cost
     # ~40 ns (v7x); one row per lane shared by all subcores still cost ~5 ns.
@@ -317,7 +398,12 @@ def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=F
         read_sem,
         write_sem,
     ):
-        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        if use_dual_sc:
+            sc = jax.lax.axis_index(mesh.core_axis_name)
+            subcore = jax.lax.axis_index(mesh.subcore_axis_name)
+            core = subcore * info.num_cores + sc
+        else:
+            core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         split = word_refs[0].shape[0]
         steps = subchunks // streams
 
@@ -453,12 +539,20 @@ def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=F
 
             jax.lax.fori_loop(0, steps, step, None)
 
+        if use_dual_sc and exact_rows:
+            in_spec = pl.BlockSpec(
+                (lanes * subchunks,),
+                lambda b: (jnp.minimum(b * cores + core, units - 1),),
+            )
+        else:
+            in_spec = pl.BlockSpec(
+                (lanes * subchunks,),
+                lambda b: (b * cores + core,),
+            )
         pltpu.emit_pipeline(
             outer,
             grid=((count + padding) // block,),
-            in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
-            ),
+            in_specs=(in_spec,),
         )(ids_ref)
 
     out, scale_out = cast(
@@ -496,13 +590,355 @@ def _gather_sc_banked_deep(words, scales, records, exact_rows=False, live_rows=F
     )
 
 
-@functools.partial(jax.jit, donate_argnums=(0, 1))
+# TensorCore tile-RMW publish constants (TPU7x: (8, 128) 2D word tile,
+# 1024-element 1D scale tile; main KV pools are multiples of 128 records).
+TC_PUBLISH_WORD_TILE = 8
+TC_PUBLISH_SCALE_TILE = 1024
+TC_PUBLISH_MIN_BANK_ALIGN = 128
+TC_PUBLISH_DEFAULT_MAX_ROWS = 64
+
+
+@functools.cache
+def _log_publish_tc_dma(
+    rows: int, bank_rows: tuple[int, ...], used: bool, why: str
+) -> None:
+    import logging
+
+    logging.getLogger(__name__).info(
+        "[csa2] TC DMA publish: rows=%d bank_rows=%s used=%s why=%s",
+        rows,
+        bank_rows,
+        used,
+        why,
+    )
+
+
+def _publish_bank_tc_dma(
+    words: jax.Array,
+    scales: jax.Array,
+    records: jax.Array,
+    encoded_words: jax.Array,
+    encoded_scales: jax.Array,
+    *,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Publish ``records`` [N] into one donated ``(words [R,128], scales [R])`` bank
+    via a single TensorCore tile-RMW Pallas DMA kernel.
+
+    Deduplicates touched 8-row word tiles and 1024-element scale tiles (plus
+    the optional 128-aligned tail tile when ``R % 1024 != 0``), issues all HBM
+    reads concurrently, merges in VMEM, and writes all modified tiles back in
+    one burst while aliasing both pool operands in place.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+
+    from sglang_tpu.pallas_hbm_pin import with_hbm_pins
+
+    num_records = words.shape[0]
+    count = records.shape[0]
+    word_tile = TC_PUBLISH_WORD_TILE
+    scale_tile = TC_PUBLISH_SCALE_TILE
+    full_end = (num_records // scale_tile) * scale_tile
+    tail = num_records - full_end
+    has_full = full_end > 0
+    has_tail = tail > 0
+
+    def kernel(
+        rec_ref,
+        es_ref,
+        ew_ref,
+        _w_in,
+        _s_in,
+        w_out,
+        s_out,
+        w_buf,
+        wsem,
+        *scale_refs,
+    ):
+        idx = 0
+        if has_full:
+            s_buf, ssem = scale_refs[idx], scale_refs[idx + 1]
+            idx += 2
+        if has_tail:
+            s_tail_buf, s_tail_sem = scale_refs[idx], scale_refs[idx + 1]
+
+        recs = [rec_ref[t] for t in range(count)]
+        valid = [(r >= 0) & (r < num_records) for r in recs]
+
+        # Word tile deduplication (8-row tiles along [R, 128]).
+        wkey = [
+            jnp.where(v, r // word_tile, -1 - t)
+            for t, (r, v) in enumerate(zip(recs, valid))
+        ]
+        wlead = []
+        for t in range(count):
+            lead = jnp.int32(t)
+            for u in range(t - 1, -1, -1):
+                lead = jnp.where(valid[u] & (wkey[u] == wkey[t]), jnp.int32(u), lead)
+            wlead.append(lead)
+        is_wlead = [valid[t] & (wlead[t] == t) for t in range(count)]
+
+        if has_full:
+            svalid_full = [v & (r < full_end) for r, v in zip(recs, valid)]
+            skey = [
+                jnp.where(v, r // scale_tile, -1 - t)
+                for t, (r, v) in enumerate(zip(recs, svalid_full))
+            ]
+            slead = []
+            for t in range(count):
+                lead = jnp.int32(t)
+                for u in range(t - 1, -1, -1):
+                    lead = jnp.where(
+                        svalid_full[u] & (skey[u] == skey[t]), jnp.int32(u), lead
+                    )
+                slead.append(lead)
+            is_slead = [svalid_full[t] & (slead[t] == t) for t in range(count)]
+
+        if has_tail:
+            svalid_tail = [v & (r >= full_end) for r, v in zip(recs, valid)]
+            any_tail = jnp.bool_(False)
+            for vt in svalid_tail:
+                any_tail = any_tail | vt
+
+        def wcopy(t, read):
+            start = pl.multiple_of(recs[t] - recs[t] % word_tile, word_tile)
+            hbm = w_out.at[pl.ds(start, word_tile), :]
+            if read:
+                return pltpu.make_async_copy(hbm, w_buf.at[t], wsem.at[t])
+            return pltpu.make_async_copy(w_buf.at[t], hbm, wsem.at[t])
+
+        def scopy(t, read):
+            start = pl.multiple_of(recs[t] - recs[t] % scale_tile, scale_tile)
+            hbm = s_out.at[pl.ds(start, scale_tile)]
+            vmem = s_buf.at[pl.ds(t * scale_tile, scale_tile)]
+            if read:
+                return pltpu.make_async_copy(hbm, vmem, ssem.at[t])
+            return pltpu.make_async_copy(vmem, hbm, ssem.at[t])
+
+        # Issue all HBM -> VMEM reads concurrently.
+        for t in range(count):
+
+            @pl.when(is_wlead[t])
+            def _():
+                wcopy(t, True).start()
+
+            if has_full:
+
+                @pl.when(is_slead[t])
+                def _():
+                    scopy(t, True).start()
+
+        if has_tail:
+
+            @pl.when(any_tail)
+            def _():
+                pltpu.make_async_copy(
+                    s_out.at[pl.ds(full_end, tail)], s_tail_buf, s_tail_sem.at[0]
+                ).start()
+
+        # Wait for all reads before VMEM merge.
+        for t in range(count):
+
+            @pl.when(is_wlead[t])
+            def _():
+                wcopy(t, True).wait()
+
+            if has_full:
+
+                @pl.when(is_slead[t])
+                def _():
+                    scopy(t, True).wait()
+
+        if has_tail:
+
+            @pl.when(any_tail)
+            def _():
+                pltpu.make_async_copy(
+                    s_out.at[pl.ds(full_end, tail)], s_tail_buf, s_tail_sem.at[0]
+                ).wait()
+
+        # Merge new words into their leader 8-row tiles.
+        wsub = jax.lax.broadcasted_iota(jnp.int32, (word_tile, 128), 0)
+        for t in range(count):
+
+            @pl.when(valid[t])
+            def _():
+                mask = wsub == (recs[t] % word_tile)
+                row = jnp.broadcast_to(ew_ref[pl.ds(t, 1), :], (word_tile, 128))
+                w_buf[wlead[t]] = jnp.where(mask, row, w_buf[wlead[t]])
+
+        # Merge new scales into their leader 1024-element tiles.
+        if has_full:
+            ssub = jax.lax.broadcasted_iota(jnp.int32, (scale_tile,), 0)
+            for t in range(count):
+
+                @pl.when(svalid_full[t])
+                def _():
+                    mask = ssub == (recs[t] % scale_tile)
+                    val = jnp.full((scale_tile,), es_ref[t], jnp.float32)
+                    slot_off = pl.multiple_of(slead[t] * scale_tile, scale_tile)
+                    tile_ref = s_buf.at[pl.ds(slot_off, scale_tile)]
+                    tile_ref[...] = jnp.where(mask, val, tile_ref[...])
+
+        if has_tail:
+            tsub = jax.lax.broadcasted_iota(jnp.int32, (tail,), 0)
+            for t in range(count):
+
+                @pl.when(svalid_tail[t])
+                def _():
+                    mask = tsub == (recs[t] - full_end)
+                    val = jnp.full((tail,), es_ref[t], jnp.float32)
+                    s_tail_buf[...] = jnp.where(mask, val, s_tail_buf[...])
+
+        # Issue all VMEM -> HBM writes concurrently.
+        for t in range(count):
+
+            @pl.when(is_wlead[t])
+            def _():
+                wcopy(t, False).start()
+
+            if has_full:
+
+                @pl.when(is_slead[t])
+                def _():
+                    scopy(t, False).start()
+
+        if has_tail:
+
+            @pl.when(any_tail)
+            def _():
+                pltpu.make_async_copy(
+                    s_tail_buf, s_out.at[pl.ds(full_end, tail)], s_tail_sem.at[0]
+                ).start()
+
+        # Wait for all writes to complete.
+        for t in range(count):
+
+            @pl.when(is_wlead[t])
+            def _():
+                wcopy(t, False).wait()
+
+            if has_full:
+
+                @pl.when(is_slead[t])
+                def _():
+                    scopy(t, False).wait()
+
+        if has_tail:
+
+            @pl.when(any_tail)
+            def _():
+                pltpu.make_async_copy(
+                    s_tail_buf, s_out.at[pl.ds(full_end, tail)], s_tail_sem.at[0]
+                ).wait()
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    pinned = jax.ShapeDtypeStruct if interpret else pltpu.HBM
+    scratch = [
+        pltpu.VMEM((count, word_tile, 128), jnp.int32),
+        pltpu.SemaphoreType.DMA((count,)),
+    ]
+    if has_full:
+        scratch.extend(
+            [
+                pltpu.VMEM((count * scale_tile,), jnp.float32),
+                pltpu.SemaphoreType.DMA((count,)),
+            ]
+        )
+    if has_tail:
+        scratch.extend(
+            [
+                pltpu.VMEM((tail,), jnp.float32),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
+        )
+    call = pl.pallas_call(
+        kernel,
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=2,
+            grid=(),
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM), hbm, hbm],
+            out_specs=[hbm, hbm],
+            scratch_shapes=scratch,
+        ),
+        out_shape=[
+            pinned(words.shape, words.dtype),
+            pinned(scales.shape, scales.dtype),
+        ],
+        input_output_aliases={3: 0, 4: 1},
+        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True),
+        name=f"csa2_publish_words_scales_tc_dma_n{count}",
+        **(
+            {"interpret": pltpu.InterpretParams(detect_races=True)}
+            if interpret
+            else {}
+        ),
+    )
+    if not interpret:
+        call = with_hbm_pins(call, (3, 4))
+    return call(
+        records,
+        encoded_scales.reshape(-1),
+        encoded_words,
+        words,
+        scales,
+    )
+
+
+def _publish_csa2_kv_tc_dma(
+    banks: tuple[jax.Array, ...],
+    scale_banks: tuple[jax.Array, ...],
+    records: jax.Array,
+    encoded_words: jax.Array,
+    encoded_scales: jax.Array,
+    *,
+    interpret: bool = False,
+) -> tuple[tuple[jax.Array, ...], tuple[jax.Array, ...]]:
+    if len(banks) == 1:
+        w, s = _publish_bank_tc_dma(
+            banks[0],
+            scale_banks[0],
+            records,
+            encoded_words,
+            encoded_scales,
+            interpret=interpret,
+        )
+        return (w,), (s,)
+    out_words, out_scales = [], []
+    base = 0
+    for bank, scale_bank in zip(banks, scale_banks, strict=True):
+        size = bank.shape[0]
+        local = jnp.where((records >= base) & (records < base + size), records - base, -1)
+        w, s = _publish_bank_tc_dma(
+            bank,
+            scale_bank,
+            local,
+            encoded_words,
+            encoded_scales,
+            interpret=interpret,
+        )
+        out_words.append(w)
+        out_scales.append(s)
+        base += size
+    return tuple(out_words), tuple(out_scales)
+
+
+@functools.partial(
+    jax.jit,
+    donate_argnums=(0, 1),
+    static_argnames=("tc_dma", "tc_dma_max_rows", "interpret"),
+)
 def publish_csa2_kv(
     words: jax.Array | tuple[jax.Array, jax.Array],
     scales: jax.Array | tuple[jax.Array, jax.Array],
     records: jax.Array,
     encoded_words: jax.Array,
     encoded_scales: jax.Array,
+    *,
+    tc_dma: bool = False,
+    tc_dma_max_rows: int = TC_PUBLISH_DEFAULT_MAX_ROWS,
+    interpret: bool = False,
 ) -> tuple[
     jax.Array | tuple[jax.Array, jax.Array], jax.Array | tuple[jax.Array, jax.Array]
 ]:
@@ -513,6 +949,12 @@ def publish_csa2_kv(
     stores. Valid record IDs must be unique and in range. Arrays retain their
     shared owner's physical row geometry; no full-cache concatenation or
     intermediate expanded KV is produced.
+
+    ``tc_dma`` (SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA): for decode/verify
+    batches up to ``tc_dma_max_rows`` rows on 128-aligned banks, replaces the
+    SparseCore scatter with a TensorCore tile-RMW DMA kernel (bitwise
+    identical, zero SparseCore contention); larger prefill/extend batches stay
+    on the SparseCore path.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -540,6 +982,27 @@ def publish_csa2_kv(
         raise ValueError("Encoded publication has incompatible shapes")
     if not records.size:
         return words, scales
+    if tc_dma:
+        bank_rows = tuple(int(b.shape[0]) for b in banks)
+        if records.shape[0] > tc_dma_max_rows:
+            _log_publish_tc_dma(
+                int(records.shape[0]), bank_rows, False, "rows_above_cap"
+            )
+        elif any(r % TC_PUBLISH_MIN_BANK_ALIGN != 0 for r in bank_rows):
+            _log_publish_tc_dma(
+                int(records.shape[0]), bank_rows, False, "bank_alignment"
+            )
+        else:
+            _log_publish_tc_dma(int(records.shape[0]), bank_rows, True, "on")
+            out_words, out_scales = _publish_csa2_kv_tc_dma(
+                banks,
+                scale_banks,
+                records,
+                encoded_words,
+                encoded_scales,
+                interpret=interpret,
+            )
+            return (out_words, out_scales) if banked else (out_words[0], out_scales[0])
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores

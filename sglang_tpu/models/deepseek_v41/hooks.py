@@ -1864,6 +1864,33 @@ def engram_tp8_split_hook_specs():
     ]
 
 
+def prepare_tpu_dsv41_dspark_main_proj_tp8(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: column-shard DSpark
+    stage-0 main_proj across the TP8 layout and build its gather op."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.dspark_main_proj_tp8 import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def dspark_main_proj_tp8_hook_specs():
+    """The TP8 layout's DSpark main_proj split, only with
+    SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_dspark_main_proj_tp8,
+            HookType.AFTER,
+        ),
+    ]
+
+
 # SGLANG_TPU_DSV41_ENGRAM_PREFILL_GATE, read once when the hooks are built.
 _ENGRAM_PREFILL_GATE = [False]
 
@@ -2297,6 +2324,7 @@ def hook_specs():
         *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),
         *engram_tp8_split_hook_specs(),
+        *dspark_main_proj_tp8_hook_specs(),
         *engram_prefill_gate_hook_specs(),
         *qb_rope_pair_hook_specs(),
         *qb_rope_head_hook_specs(),

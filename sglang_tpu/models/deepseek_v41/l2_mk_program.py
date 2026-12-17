@@ -841,14 +841,61 @@ def build_body(static: SegmentStatic):
             )
         else:
             from sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment import (
+                EXPERTS,
+                LANE,
+                MAX_SELECTED,
+                StepOperands,
                 prepare_step,
             )
 
             positions, rope_table, inv_rope, starts, swa_meta, _, scales, counts = (
                 step_inputs
             )
-            extra = dict(
-                step=prepare_step(
+            trow = bool(dict(static.knobs).get("mk_trow_in", 0))
+            t = positions.shape[0]
+            g = -(-t // 16) * 16
+            if rope_table.ndim == 2 and rope_table.shape == (g, 64):
+                import jax.numpy as jnp
+
+                i32 = jnp.int32
+                pad = ((0, g - t),)
+                live = (
+                    starts[-1:]
+                    if n_live is None
+                    else jnp.asarray(n_live, i32).reshape(1)
+                )
+                scal = jnp.concatenate([
+                    positions.astype(i32),
+                    starts.astype(i32),
+                    swa_meta.astype(i32).reshape(-1),
+                    jnp.zeros((t,), i32) if counts is None else counts.astype(i32),
+                    live.astype(i32),
+                ])
+                inv_padded = (
+                    inv_rope.astype(jnp.float32)
+                    if inv_rope.shape[0] == g
+                    else jnp.pad(
+                        inv_rope.astype(jnp.float32), (*pad, (0, 0), (0, 0))
+                    )
+                )
+                mscale = (
+                    scales.astype(jnp.float32).reshape(
+                        t * (MAX_SELECTED // LANE), LANE
+                    )
+                    if trow
+                    else jnp.pad(scales.astype(jnp.float32), (*pad, (0, 0)))
+                )
+                step = StepOperands(
+                    scal=scal,
+                    cos_sin=rope_table.astype(jnp.float32),
+                    inv_rope=inv_padded,
+                    mscale=mscale,
+                    rbias=jnp.zeros((t, EXPERTS), jnp.float32),
+                    counts_given=counts is not None,
+                    swa_cols=swa_meta.shape[1] - 2,
+                )
+            else:
+                step = prepare_step(
                     positions,
                     rope_table,
                     inv_rope,
@@ -857,8 +904,10 @@ def build_body(static: SegmentStatic):
                     scales,
                     counts,
                     n_live=n_live,
-                    trow=bool(dict(static.knobs).get("mk_trow_in", 0)),
-                ),
+                    trow=trow,
+                )
+            extra = dict(
+                step=step,
                 cfg=dict(static.knobs),
             )
             if static.stack_96r:

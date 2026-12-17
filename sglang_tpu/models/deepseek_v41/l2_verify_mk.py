@@ -302,7 +302,13 @@ def build_plan(config, *, current_mode: str) -> Plan:
         ),
         trow=bool(tpu_envs.SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS.get()),
         l01=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01.get()),
-        l01_parity=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY.get()),
+        l01_parity=bool(
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY.get()
+            or (
+                not tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY.is_set()
+                and tpu_envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get()
+            )
+        ),
     )
 
 
@@ -1113,7 +1119,9 @@ def _try_l01(plan: Plan, layer, state, forward_batch):
         return None
     _STAND_INS.clear()
     _ENGRAM_DONE.clear()
-    shared, pool = _l01_step_inputs(model, forward_batch, rows)
+    shared, pool = _l01_step_inputs(
+        model, forward_batch, rows, use_padded_rope=(plan.kernel != "stub")
+    )
     streams = state.residual
     state.release()
     # The entry gates are unread (layer 0's K-9 writes them): the identity seam's.
@@ -1165,7 +1173,9 @@ def _try_l01(plan: Plan, layer, state, forward_batch):
     return stand_in
 
 
-def _l01_step_inputs(model, forward_batch, rows: int):
+def _l01_step_inputs(
+    model, forward_batch, rows: int, *, use_padded_rope: bool = False
+):
     """_step_inputs for the L0 + L1 call: layer 0's RoPE table, no gathered group
     (ratio-0 layers read no records: placeholders the kernel never reads)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -1176,6 +1186,19 @@ def _l01_step_inputs(model, forward_batch, rows: int):
     md = backend.get_or_create_metadata(forward_batch)
     backend._swa_metadata(md)
     table = _rope_table(model.layers[0])
+    rope_operand = table
+    inv_operand = None
+    if use_padded_rope:
+        padded_fn = getattr(backend, "_shared_rope_rows_padded", None)
+        if padded_fn is not None:
+            padded_rope = padded_fn(table, md)
+            if padded_rope is not None:
+                rope_operand = padded_rope
+                inv_pad_fn = getattr(backend, "_attention_cos_sin_padded", None)
+                if inv_pad_fn is not None:
+                    inv_operand = inv_pad_fn(table, md)
+    if inv_operand is None:
+        inv_operand = backend._attention_cos_sin(table, md)
     device = md.positions.device
     i32 = torch.int32
     live = local_expert_moe._moe_row_bound()
@@ -1184,8 +1207,8 @@ def _l01_step_inputs(model, forward_batch, rows: int):
     step = {
         "rank": twoshot_all_reduce._rank_tensor(device),
         "positions": md.positions.to(i32),
-        "rope_table": table,
-        "inv_rope": backend._attention_cos_sin(table, md),
+        "rope_table": rope_operand,
+        "inv_rope": inv_operand,
         "starts": md.query_start_loc.to(i32),
         "swa_meta": md.swa_meta.to(i32),
         "main_words": torch.zeros((1, 8, 128), dtype=i32, device=device),
@@ -1269,9 +1292,14 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
         if engram is None:  # logged: the call closes before the Engram layer
             exit_layer = None
     if _leads(plan, segment):
+        from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
         enter = "attention"
         fill = _topk_fill(plan, segment)
-        with topk_fill.armed(fill):
+        with (
+            topk_fill.armed(fill),
+            sc_wait_fills.engram_exit_context(engram is not None),
+        ):
             residual, entry = _index_entry(layer, state, positions, forward_batch)
         if fill is not None:
             _log_fill(segment, rows, fill.why)
@@ -1428,6 +1456,7 @@ def _index_entry(layer, state, positions, forward_batch) -> tuple:
     attends with its own SWA window."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.models import deepseek_v4_mhc as mhc
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
 
     attn, hc = layer.self_attn, layer.attn_hc
     residual = state.residual
@@ -1436,9 +1465,26 @@ def _index_entry(layer, state, positions, forward_batch) -> tuple:
     state.release()
     backend = get_attn_backend()
     rows, mult = residual.shape[0], prog.MULT
+    model = _MODEL[0]() if _MODEL else None
+    plan = _PLAN[0] if _PLAN else None
+    engram_exit_fused_active = bool(
+        plan is not None
+        and plan.engram_exit_fused
+        and rows <= _engram_max_rows()
+        and _EXIT_ENGRAM_BUILT
+    )
+    x, sc_fill = sc_wait_fills.before_index_prepare(
+        model,
+        layer,
+        x,
+        forward_batch,
+        engram_exit_fused_active=engram_exit_fused_active,
+    )
     with publish_defer.armed(layer.layer_id, rows) as pending:
         with attn.maybe_use_decode_attn_tp(forward_batch):
             q, kv = attn._forward_prepare(x, positions, forward_batch, backend)
+    if sc_fill is not None:
+        sc_fill.finish(backend, forward_batch, attn.compress_ratio)
     backend.gather_main_group(
         layer_id=layer.layer_id,
         compress_ratio=attn.compress_ratio,
@@ -1789,7 +1835,9 @@ def _entry(state) -> tuple:
     return "pending_y", dict(y=y, post=post, comb=comb, pre=state.pre)
 
 
-def _step_inputs(model, segment: tuple, forward_batch):
+def _step_inputs(
+    model, segment: tuple, forward_batch, *, use_padded_rope: bool = False
+):
     """The forward's operands every call of the segment shares, and the gathered
     group it consumes (released after its last reader, as _attend_main does)."""
     from sglang.srt.model_executor.forward_context import get_attn_backend
@@ -1804,6 +1852,19 @@ def _step_inputs(model, segment: tuple, forward_batch):
     if segment[-1] >= last:
         md.gathered_main.pop(first)
     table = _rope_table(model.layers[segment[0]])
+    rope_operand = table
+    inv_operand = None
+    if use_padded_rope:
+        padded_fn = getattr(backend, "_shared_rope_rows_padded", None)
+        if padded_fn is not None:
+            padded_rope = padded_fn(table, md)
+            if padded_rope is not None:
+                rope_operand = padded_rope
+                inv_pad_fn = getattr(backend, "_attention_cos_sin_padded", None)
+                if inv_pad_fn is not None:
+                    inv_operand = inv_pad_fn(table, md)
+    if inv_operand is None:
+        inv_operand = backend._attention_cos_sin(table, md)
     i32 = torch.int32
     # The real verify rows: the forward's MoE row bound (what the unfused
     # LOCAL_EXPERT_LIVE_ROWS path masks with), else csa2's starts[-1].
@@ -1813,8 +1874,8 @@ def _step_inputs(model, segment: tuple, forward_batch):
     step = {
         "rank": twoshot_all_reduce._rank_tensor(words.device),
         "positions": md.positions.to(i32),
-        "rope_table": table,
-        "inv_rope": backend._attention_cos_sin(table, md),
+        "rope_table": rope_operand,
+        "inv_rope": inv_operand,
         "starts": md.query_start_loc.to(i32),
         "swa_meta": md.swa_meta.to(i32),
         "main_words": words,
@@ -1839,7 +1900,9 @@ def _run(
     model = _MODEL[0]()
     _STAND_INS.clear()
     _ENGRAM_DONE.clear()
-    shared, pool = _step_inputs(model, segment, forward_batch)
+    shared, pool = _step_inputs(
+        model, segment, forward_batch, use_padded_rope=(plan.kernel != "stub")
+    )
     rows = residual.shape[0]
     carried = dict(entry, residual=residual.flatten(1))
     captured = model.dspark_layers_to_capture
@@ -2291,6 +2354,9 @@ def skip_applied_engram(original, engram, x, *args, **kwargs):
     ):
         return original(engram, x, *args, **kwargs)
     _ENGRAM_DONE[0] = done._replace(skipped=True)
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+    sc_wait_fills._ENGRAM_STASH.pop(id(engram), None)
     return x
 
 
@@ -2656,6 +2722,19 @@ def hook_specs() -> list:
     ):
         # The L0 + L1 or fused exit-Engram call applied Engram in-kernel: the model loop's is a pass-through.
         engram = [skip]
+    wait_fills = []
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    if mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_SC_WAIT_FILLS):
+        from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+        wait_fills = [
+            (
+                "sglang.srt.layers.engram.Engram.forward",
+                sc_wait_fills.engram_forward_hook,
+                HookType.AROUND,
+            ),
+        ]
     return [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
@@ -2678,6 +2757,7 @@ def hook_specs() -> list:
             HookType.AFTER,
         ),
         *flush,
+        *wait_fills,
         *engram,
     ]
 

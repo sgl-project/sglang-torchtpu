@@ -25,6 +25,20 @@ __all__ = ["TpuEnvs", "envs"]
 EnvField._allow_set_name = True
 
 
+class _MegaV4BundledEnvBool(EnvBool):
+    """EnvBool that falls back to SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE when unset.
+
+    Explicitly setting the individual env var to 0 or 1 always takes precedence.
+    """
+
+    def get(self) -> bool:
+        if super().get():
+            return True
+        if self.is_set():
+            return False
+        return bool(envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get())
+
+
 class TpuEnvs:
     # Parent-selected rendezvous port for the host-wide DP replica process group.
     SGLANG_TPU_DP_SESSION_PORT = EnvInt(None)
@@ -368,6 +382,11 @@ class TpuEnvs:
     # equal while every rank holds the same head rows (the TP8 residual is
     # replicated); other layouts ignore it. Read at load; the op name carries it.
     SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS = EnvBool(False)
+    # With VOCAB_PARALLEL_FP8 + VERIFY_TOP1 + HEAD_TOP1_LOCAL_ROWS under TP8 (tp == world):
+    # run the fused Pallas FP8 LM head with online (max, argmax) reduction in Vregs
+    # (zero HBM logit write) and 96B in-kernel remote DMA exchange across the 8 TP8 ranks.
+    # Default off; inert unless HEAD_TOP1_LOCAL_ROWS is active.
+    SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS = EnvBool(False)
 
     # Speculative decoding
     # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
@@ -451,6 +470,12 @@ class TpuEnvs:
     # selected set per row (order may differ).
     # 0 = off. Read at trace time.
     SGLANG_TPU_SCTOPK_ROW_GROUPS = EnvInt(0)
+    # SparseCore top-k (dsv4/sparsecore_topk.py): when b * p fits on one SparseCore
+    # (<= 16 subcores, e.g. verify buckets b=6/12 at p=1), run on num_cores=1 instead
+    # of claiming both SparseCores. Bitwise identical (rows 0..b-1 already ran on
+    # core 0) and leaves the second SparseCore free for concurrent 1-core SC calls
+    # (e.g. L20 block_topk alongside PUBLISH_TOPK_SLICE k2048). Read at trace time.
+    SGLANG_TPU_SCTOPK_SINGLE_CORE = EnvBool(False)
     # Expert-TP fused-RS as a two-level reduce-scatter: the two cores of a chip add their
     # partials on-chip, then send one chip sum per row to another chip's owner, halving
     # off-chip bytes (one extra bf16 rounding).
@@ -724,6 +749,17 @@ class TpuEnvs:
     # resident head, chip pair) and the qa-chain epilogue kv RoPE, instead of each
     # gathering its own rows. Same rows, so bitwise; read once at backend init.
     SGLANG_TPU_DSV41_SHARED_ROPE_ROWS = EnvBool(False)
+    # DeepSeek-V4.1 H1 Pre-L01 RoPE dedup: gather each distinct lane-packed RoPE
+    # table once per verify step via a single Pallas DMA kernel, deriving exact
+    # [T, 64] rows, ratio-2 even-position rows (group_pos = pos - (pos & 1)),
+    # [g, 64] padded MK prepare_step rows, and [g, 2, 128] inverse rotations
+    # without redundant HBM gathers (100% bitwise; default off).
+    SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP = EnvBool(False)
+    # DeepSeek-V4.1 H1 Pre-L01 verify metadata prep: fuse verify row fields,
+    # closed-form ring SWA metadata (no [B, ring_columns] table materialization
+    # or window-block DMA launch), and Engram device-history verify hashing into
+    # one TensorCore Pallas prologue kernel (100% bitwise; default off).
+    SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED = EnvBool(False)
     # DeepSeek-V4.1 CSA2 SWA write records: take each token's block from the
     # request's window pages (one-hot matmul + select) instead of a per-token
     # block-table gather, latency-bound on XLA:TPU (bitwise; read at trace).
@@ -837,19 +873,21 @@ class TpuEnvs:
     SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD = EnvBool(False)
     # With CSA2_PACKED_OPERANDS: the sink rides in the packed SMEM operand as
     # int32 bits instead of its own HBM operand and DMA (bitwise). Off: the sink
-    # stays in HBM.
-    SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM = EnvBool(False)
+    # stays in HBM. Enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM = _MegaV4BundledEnvBool(False)
     # DSV4.1 FP8 gathered scorer: compute both rows' masked scores, then store row
     # 0 and row 1 (the fused top-k's order); off: mask and store row 1 first.
-    # Same stored values.
-    SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE = EnvBool(False)
+    # Same stored values. Enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE = _MegaV4BundledEnvBool(False)
     # Two-shot all-reduce kernel: start each peer's reduce-scatter DMA as soon as
     # that peer signals it is resident (one bit per peer on the barrier semaphore)
     # instead of after a full barrier. Same sums. Off: the full barrier.
-    SGLANG_TPU_TWOSHOT_PER_PEER_READY = EnvBool(False)
+    # Enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_TWOSHOT_PER_PEER_READY = _MegaV4BundledEnvBool(False)
     # DSV4.1 dense indexer scorer: trace the prefetch's live-page bound only when
     # page skipping is on (it is unused otherwise). Same scores. Off: traced always.
-    SGLANG_TPU_DSV41_DENSE_LIVE_PAGES_ONLY_WITH_SKIP = EnvBool(False)
+    # Enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_DENSE_LIVE_PAGES_ONLY_WITH_SKIP = _MegaV4BundledEnvBool(False)
     # DSV4.1 decoder-replay tail tables with index-page reuse: one replacement of
     # the tail tables' index pages instead of two equal ones (same tables).
     SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE = EnvBool(False)
@@ -977,6 +1015,21 @@ class TpuEnvs:
     # T x 512 rows instead of padded to a whole subcore wave (16,384 ids: 81 %
     # padding at T=6). Same real rows; less SparseCore DMA and HBM writes.
     SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS = EnvBool(False)
+    # DSV4.1 CSA2 SparseCore KV gather: gated to rows <= 16 (split > 1 on
+    # TPU7x); split each 512-id query row across 2 or 4 subcores, interleave
+    # workers across both SparseCores (SC0 + SC1) instead of packing units
+    # 0..15 onto SC0 alone, and elide the wave-padding copy when exact_rows is
+    # on. Rows > 16 (r24+) keep the unchanged baseline path. Bitwise identical.
+    SGLANG_TPU_DSV41_CSA2_GATHER_DUAL_SC = EnvBool(False)
+    # DSV4.1 CSA2 main KV publish: replace the SparseCore scatter (which pads
+    # small verify batches to 512 rows) with a single TensorCore tile-RMW DMA
+    # kernel for batches up to SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA_MAX_ROWS
+    # rows (keeping prefill/extend on SparseCore). Runs concurrently with
+    # SparseCore top-k and preserves the exact KV pool layout bitwise.
+    SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA = EnvBool(False)
+    # Row cap for SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA (larger extend/prefill
+    # publishes stay on the SparseCore scatter).
+    SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA_MAX_ROWS = EnvInt(64)
     # DSV4.1 fused Q-B + RoPE: write exactly the real token rows for any token
     # count (the ragged last tile copies its whole 8-row tiles, then the rest),
     # not only multiples of 8, so T=6/12 skip the [32] -> [T] slice of Q.
@@ -1080,6 +1133,12 @@ class TpuEnvs:
     # sends one copy to every rank; no ids all-to-all and 1/W of the gathered rows.
     # Same rows. Read at load; the op name carries it.
     SGLANG_TPU_DSV41_ENGRAM_HBM_TP8_DEDUP = EnvBool(False)
+    # With packed HBM Engram word shards (MXFP4 or FP8 words): for small verify
+    # buckets (T <= 24, below SC_MIN_TOKENS), replace XLA gather_packed (2x
+    # gather_fusion + 64-way one-hot sum) with a single 4 MiB VMEM Pallas
+    # aligned 8-row async-DMA gather + 128-lane VPU shuffle (bit-exact, V-847).
+    # Default off; enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_ENGRAM_HBM_GATHER_V1 = EnvBool(False)
     # SC_GATHER only for lookups of at least this many hash rows per rank (a
     # program's static token count): below it the SparseCore's fixed cost loses.
     SGLANG_TPU_DSV41_ENGRAM_HBM_SC_MIN_TOKENS = EnvInt(256)
@@ -1387,6 +1446,9 @@ class TpuEnvs:
     # (c4 verify: 6/12/18/24) run unpadded: the kernel stages the rows in VMEM
     # instead of wrapper row pads, 128-lane gate pads and output slices.
     SGLANG_TPU_DSV41_MHC_SIX_ROWS = EnvBool(False)
+    # With MHC_SIX_ROWS: also serve the 10-row DSpark bs=2 draft seams unpadded.
+    # Enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.
+    SGLANG_TPU_DSV41_MHC_SIX_ROWS_10 = _MegaV4BundledEnvBool(False)
     # With MHC_SIX_ROWS: also serve the 40-row DSpark draft seams unpadded.
     SGLANG_TPU_DSV41_MHC_SIX_ROWS_40 = EnvBool(False)
     # The TPU mhc_combine (hc_mult 4, BF16 streams) sums the four D-wide column
@@ -1451,12 +1513,25 @@ class TpuEnvs:
     # and the page-id custom call. Integer ops only: bitwise.
     # Logs site=main_records_small.
     SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED = EnvBool(False)
+    # With MAIN_RECORDS_SMALL_FUSED: run the low-VMEM (2 MiB) pipelined variant of
+    # dsv41_main_records_masked (HBM-pinned page-table async DMA overlapped with
+    # preamble, direct VPU row select, precomputed page_hi/page_lo lookup, 2-block
+    # early stop) to eliminate XLA MSA copy-done stalls and 32 MiB VMEM evictions.
+    # Bit-exact.
+    SGLANG_TPU_DSV41_MAIN_RECORDS_PIPELINED = EnvBool(False)
     # Index layers at verify sizes (<= 24 rows): the main wq_b reads q_lora through an
     # XLA optimization barrier (models/deepseek_v41/main_q_fence.py), so XLA no longer
     # merges its quantization and dequantization with the indexer's wq_b and may run
     # the main q projection inside the SparseCore top-k / gather waits. Same values;
     # logs site=idx_main_q_fence per layer and rows.
     SGLANG_TPU_DSV41_IDX_MAIN_Q_FENCE = EnvBool(False)
+    # Dense-index compressor layers (L2, L8, L14, L20) at verify sizes (<= 64
+    # rows): issue csa2_publish_words_scales before write_index_k and fence
+    # (q, new_scales) through an XLA optimization barrier before
+    # indexer_ops.select (models/deepseek_v41/early_csa2_publish.py). Prevents
+    # XLA from delaying the 2-core SparseCore publish behind block_topk.
+    # Bitwise identical; logs site=early_csa2_publish per layer and rows.
+    SGLANG_TPU_DSV41_EARLY_CSA2_PUBLISH = EnvBool(False)
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)
@@ -1576,6 +1651,17 @@ class TpuEnvs:
     # policy and restores request-order reclaim; >= 1 disables the cap while
     # keeping Full-first reclaim).
     SGLANG_TPU_UNIFIED_HICACHE_SWA_SHARE = EnvFloat(0.3)
+    # DeepSeek-V4.1 verify SparseCore wait fills (sc_wait_fills.py): hide L14
+    # Engram HBM lookup inside L2's block_topk wait, L14 Engram wkv inside L8's
+    # block_topk wait, and COMMIT_IN_VERIFY's target-independent commit_front
+    # prefix inside L14's block_topk wait via optimization barriers. Bit-exact.
+    SGLANG_TPU_DSV41_SC_WAIT_FILLS = EnvBool(False)
+    # DeepSeek-V4.1 L20 folded index selection (dual_sc_topk.py): run SC0
+    # folded 16-key block_topk (k=512) and SC1 8-key candidate publication
+    # (k=2048, with in-VMEM newest_block_forced) concurrently in one 2-core
+    # SparseCore Pallas kernel for rows <= 16 (6r/12r). Bit-exact; >262K uses
+    # outer lax.cond fallback.
+    SGLANG_TPU_DSV41_L20_DUAL_SC_TOPK = EnvBool(False)
 
     # Sampling
     # Keep the repetition-penalty state padded to the power-of-two logits row
@@ -1722,9 +1808,32 @@ class TpuEnvs:
     # V-307). Same IDs as the SparseCore path: ties at the k-th score are taken in
     # streaming_topk's scan order, as it takes them. 0 = off; logs site=idx_fused_topk.
     SGLANG_TPU_DSV41_IDX_FUSED_TOPK_MAX_ROWS = EnvInt(0)
+    # Fast TensorCore top-k epilogue for fp8_gathered_mqa_topk (Perf Lab OPT-119
+    # V-612): batched 4-row cross-lane counts over a straight 32-step bisection,
+    # lane-aligned [8, 128] sublane-packed MXU prefix (dropping the ones dots),
+    # and batched first+total counts. Bit-exact to V-324 and SparseCore top-k.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_FAST = EnvBool(False)
+    # Interleaved and accelerated fused TensorCore top-k epilogue for
+    # fp8_gathered_mqa_topk (Perf Lab P-210 Lever #3 / V-566 on top of V-612):
+    # overlaps the previous group's masking/order_keys (and bisection steps)
+    # with the next group's QK MXU pipeline, skips dead pairs on the final group,
+    # and accelerates post-bisection compaction/merge. Bit-exact to V-612 and
+    # SparseCore streaming_topk (LF-0066 scan-order ties); L36 still yields to SC
+    # under SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL=1.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE = EnvBool(False)
+    # When SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL arms a consumer layer (e.g. L36
+    # hiding the SWA writer under SC streaming_topk), yield that layer back to
+    # select_prepared_fenced instead of refusing the fill, while other consumers
+    # (L24/28/32) keep fused TC top-k. Bit-exact.
+    SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL = EnvBool(False)
     # DSV4.1 indexer decode: the dense scorer also reduces block maxima, which
     # the maxima-based block top-k consumes (and folds for the 1M publishing layer).
     SGLANG_TPU_DSV41_IDX_MAXIMA = EnvBool(False)
+    # Cooperative multi-subcore partitioning (p=2/p=4) for block_topk_maxima on
+    # small verify batches (<= 16 rows): splits Stage-1 block-maxima DMA/radix
+    # and Stage-2 block fetch/selection across p subcores per row via VMEM_SHARED.
+    # Bit-exact to p=1 (preserving newest_block_forced and ascending tie order).
+    SGLANG_TPU_DSV41_IDX_BLOCK_TOPK_PAR = EnvBool(False)
     # Which IDX_MAXIMA sites engage: "all", "block_topk" (512K plain decode layers)
     # or "folded_1m" (the 1M publishing layer), for per-site attribution.
     SGLANG_TPU_DSV41_IDX_MAXIMA_SITES = EnvStr("all")
@@ -1851,6 +1960,14 @@ class TpuEnvs:
     # gate's sums are split over ranks). Prefill and other layouts keep the replicated
     # wkv. Read when the plugin hooks are built; False registers nothing.
     SGLANG_TPU_DSV41_ENGRAM_TP8_SPLIT = EnvBool(False)
+    # DeepSeek-V4.1 TP8 layout: column-shard DSpark stage-0 main_proj
+    # (15360 -> 5120, 78.64 MB -> 9.83 MB/rank in FP8) across the 8 TP ranks
+    # (models/deepseek_v41/dspark_main_proj_tp8.py, +9.83 MB/rank). Decode /
+    # verify / commit forwards (<= 64 rows) project only the local 640 columns
+    # and gather across ranks via one all-to-all of copies (bit-identical to
+    # the replicated projection). Prefill and other layouts keep the replicated
+    # main_proj. Read when plugin hooks are built; False registers nothing.
+    SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8 = EnvBool(False)
     # DeepSeek-V4.1 Engram gate for prefill rows as one Pallas pass
     # (models/deepseek_v41/engram_prefill_gate.py): forwards of at least
     # ..._MIN_ROWS rows (a multiple of 32) read x / kv once and write the gated rows
@@ -2463,6 +2580,24 @@ class TpuEnvs:
     # An even divisor of the page (e.g. 128) recovers the sub-page cut floor; the
     # next chunk then resumes mid-page in its own KV page (sglang_tpu/chunk_grid.py).
     SGLANG_TPU_CHUNK_GRID = EnvInt(0)
+    # Preset enabling the verified bitwise mega-v4/v5 kernel wins in one env var:
+    # SGLANG_TPU_DSV41_SC_WAIT_FILLS, SGLANG_TPU_DSV41_L20_DUAL_SC_TOPK,
+    # SGLANG_TPU_DSV41_HEAD_TOP1_PALLAS, SGLANG_TPU_DSV41_MAIN_RECORDS_PIPELINED,
+    # SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP, SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED,
+    # SGLANG_TPU_DSV41_IDX_BLOCK_TOPK_PAR,
+    # SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE,
+    # SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY,
+    # SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD,
+    # SGLANG_TPU_DSV41_ENGRAM_HBM_GATHER_V1,
+    # SGLANG_TPU_DSV41_CSA2_SINK_IN_SMEM,
+    # SGLANG_TPU_DSV41_SPARSE_LOGITS_PAIRED_STORE,
+    # SGLANG_TPU_TWOSHOT_PER_PEER_READY,
+    # SGLANG_TPU_DSV41_DENSE_LIVE_PAGES_ONLY_WITH_SKIP, and
+    # SGLANG_TPU_DSV41_MHC_SIX_ROWS_10.
+    # Individual flags explicitly set to 0 or 1 take precedence over the bundle.
+    # Does NOT enable HOST_CEILING_CUT or INGEST_STRIDE. Keyed in compile_cache
+    # and lowered_graph_cache (changes compiled kernels). Default off.
+    SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE = EnvBool(False)
 
     @classmethod
     def names(cls) -> list[str]:
@@ -2479,3 +2614,17 @@ def dev_int(field: EnvInt, default: int) -> int:
     """A kernel-sweep knob: its value if set, else the tuned default."""
     value = field.get()
     return default if value is None else value
+
+
+def mega_v4_bitwise_flag(field: EnvBool) -> bool:
+    """Resolve one of the verified bitwise kernel switches, falling back to
+    ``SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE`` when the individual flag is
+    unset.
+
+    Explicitly setting the individual flag (``=1`` or ``=0``) always wins.
+    """
+    if field.get():
+        return True
+    if field.is_set():
+        return False
+    return bool(envs.SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE.get())

@@ -28,6 +28,7 @@ _INT_MAX = 2**31 - 1
 # Order-preserving key of -inf: its bits 0xFF800000 ^ 0x7FFFFFFF.
 _NEG_INF_KEY = -2139095041
 _ID_BYTES = 3
+_SUBLANES = 8
 
 
 def candidate_byte_table(candidate_block_ids: jax.Array, block: int) -> jax.Array:
@@ -62,6 +63,40 @@ def _count(mask):
     return jnp.sum(rows, axis=1, keepdims=True)
 
 
+def _count_batch(masks):
+    """(len(masks), 1) f32 count of set elements per mask via one cross-lane sum."""
+    col_sums = jnp.concatenate(
+        [jnp.sum(_mask(m), axis=0, keepdims=True) for m in masks], axis=0
+    )
+    return jnp.sum(col_sums, axis=1, keepdims=True)
+
+
+def _pack_sublane_rows(prefixes, lanes, height):
+    """Pack row totals (last column of each [height, lanes] prefix) into [P, height] bf16
+    with P = ceil(rows / 8) * 8, using only lane-aligned axis-0 slices/concat."""
+    rows = len(prefixes)
+    padded = pl.cdiv(rows, _SUBLANES) * _SUBLANES
+    parts = [p.T[lanes - 1 : lanes, :] for p in prefixes]
+    if padded > rows:
+        parts.append(jnp.zeros((padded - rows, height), jnp.float32))
+    return jnp.concatenate(parts, axis=0).astype(jnp.bfloat16)
+
+
+def _use_fast_topk() -> bool:
+    """SGLANG_TPU_DSV41_IDX_FUSED_TOPK_FAST, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_FAST.get())
+
+
+def _use_interleave_topk() -> bool:
+    """SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    return mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_INTERLEAVE)
+
+
 def _dot(a, b):
     return lax.dot(a, b, preferred_element_type=jnp.float32)
 
@@ -73,7 +108,7 @@ def order_keys(scores):
 
 
 def _bitonic_merge(chunks):
-    """Ascending sort of a bitonic sequence held as (1, 128) int32 chunks."""
+    """Ascending sort of a bitonic sequence held as (B, 128) int32 chunks."""
     count = len(chunks)
     lane = lax.broadcasted_iota(jnp.int32, (1, PAGE_RECORDS), 1)
     distance = count * PAGE_RECORDS // 2
@@ -103,6 +138,387 @@ def _bitonic_merge(chunks):
     return chunks
 
 
+def _bitonic_merge_batched(row_values, k, lanes):
+    """Sort all rows' bitonic sequences simultaneously in (rows, 128) chunks."""
+    stacked = jnp.concatenate(row_values, axis=0)  # [rows, k]
+    chunks = [stacked[:, c : c + lanes] for c in range(0, k, lanes)]
+    merged = _bitonic_merge(chunks)
+    merged = [jnp.where(v == _INT_MAX, -1, v) for v in merged]
+    rows = len(row_values)
+    return [[ch[r : r + 1, :] for ch in merged] for r in range(rows)]
+
+
+def bisect_thresholds_1bit(keys_list, k):
+    """Exact 32-step batched 1-bit threshold search over signed order keys."""
+    rows = len(keys_list)
+
+    def bisect_step(bit_idx, thresholds):
+        bit = lax.shift_left(jnp.int32(1), 31 - bit_idx)
+        cands = [t | bit for t in thresholds]
+        counts = _count_batch(
+            [keys_list[r] >= (cands[r] ^ jnp.int32(_INT_MIN)) for r in range(rows)]
+        )
+        return tuple(
+            jnp.where(counts[r : r + 1] >= k, cands[r], thresholds[r])
+            for r in range(rows)
+        )
+
+    start = tuple(jnp.zeros((1, 1), jnp.int32) for _ in range(rows))
+    return lax.fori_loop(0, 32, bisect_step, start)
+
+
+def bisect_thresholds_radix2(keys_list, k):
+    """Exact 16-step 2-bit packed uint32 radix threshold search over signed order keys.
+
+    Resolves 2 bits per pass (4 buckets: d in {0, 1, 2, 3}), packing the counts
+    for d in {0, 1, 2, 3} into bytes 0..3 of a single uint32 column accumulator
+    (each column has 128 rows <= 128 < 255, so bytes never carry; logical right
+    shift extracts unsigned 0..128 cleanly). Halves VMEM scans, axis-0
+    reductions, and loop-carried cross-lane reductions versus 1-bit bisection
+    while producing bit-identical thresholds on all inputs.
+    """
+    rows = len(keys_list)
+    u_list = [
+        (keys_list[r] ^ jnp.int32(_INT_MIN)).astype(jnp.uint32) for r in range(rows)
+    ]
+
+    def step(it, state):
+        prefixes, rems = state
+        shift = (jnp.int32(30) - lax.shift_left(it, jnp.int32(1))).astype(jnp.uint32)
+        col_sums = []
+        for r in range(rows):
+            q = lax.shift_right_logical(u_list[r], shift)
+            p_sh = lax.shift_left(prefixes[r].astype(jnp.uint32), jnp.uint32(2))
+            diff = q ^ p_sh
+            inc = jnp.where(
+                diff < jnp.uint32(4),
+                lax.shift_left(jnp.uint32(1), lax.shift_left(diff, jnp.uint32(3))),
+                jnp.uint32(0),
+            )
+            col_sums.append(
+                jnp.sum(inc.astype(jnp.int32), axis=0, keepdims=True).astype(jnp.uint32)
+            )
+        rows_b = []
+        for cs in col_sums:
+            rows_b.append(
+                (lax.shift_right_logical(cs, jnp.uint32(8)) & jnp.uint32(0xFF)).astype(
+                    jnp.float32
+                )
+            )
+            rows_b.append(
+                (lax.shift_right_logical(cs, jnp.uint32(16)) & jnp.uint32(0xFF)).astype(
+                    jnp.float32
+                )
+            )
+            rows_b.append(
+                lax.shift_right_logical(cs, jnp.uint32(24)).astype(jnp.float32)
+            )
+        counts = jnp.sum(
+            jnp.concatenate(rows_b, axis=0), axis=1, keepdims=True
+        ).astype(jnp.int32)
+        new_p, new_r = [], []
+        for r in range(rows):
+            c1 = counts[3 * r : 3 * r + 1]
+            c2 = counts[3 * r + 1 : 3 * r + 2]
+            c3 = counts[3 * r + 2 : 3 * r + 3]
+            rem = rems[r]
+            c32 = c3 + c2
+            c321 = c32 + c1
+            dig = jnp.where(
+                rem <= c3,
+                jnp.int32(3),
+                jnp.where(
+                    rem <= c32,
+                    jnp.int32(2),
+                    jnp.where(rem <= c321, jnp.int32(1), jnp.int32(0)),
+                ),
+            )
+            rem_next = jnp.where(
+                rem <= c3,
+                rem,
+                jnp.where(
+                    rem <= c32,
+                    rem - c3,
+                    jnp.where(rem <= c321, rem - c32, rem - c321),
+                ),
+            )
+            new_p.append(lax.shift_left(prefixes[r], jnp.int32(2)) | dig)
+            new_r.append(rem_next)
+        return tuple(new_p), tuple(new_r)
+
+    init = (
+        tuple(jnp.zeros((1, 1), jnp.int32) for _ in range(rows)),
+        tuple(jnp.full((1, 1), k, jnp.int32) for _ in range(rows)),
+    )
+    prefixes, _ = lax.fori_loop(0, 16, step, init)
+    return prefixes
+
+
+def select_rows_from_thresholds(
+    keys_list,
+    thresholds,
+    splits,
+    tables,
+    *,
+    k,
+    block,
+    visit_order=None,
+    batched_bitonic: bool = True,
+    direct_pick: bool = False,
+    fused_dot: bool = False,
+    mxu_lane: bool = False,
+):
+    """Post-bisection tie resolution, compaction, and batched bitonic merge.
+
+    Preserves exact SparseCore scan-order tie-breaking (LF-0066): skips the 5
+    tie-prefix MXU matmuls via lax.cond whenever no row has ties overflowing k
+    (common case on continuous f32 serving scores), reuses ends_t[:, -1] for
+    total counts instead of re-summing chosen masks, and batches bitonic merge
+    across all rows simultaneously.
+    """
+    rows = len(keys_list)
+    height, lanes = keys_list[0].shape
+    per_row = lanes // block
+    shift = block.bit_length() - 1
+    row = lax.broadcasted_iota(jnp.int32, (height, lanes), 0)
+    lane = lax.broadcasted_iota(jnp.int32, (height, lanes), 1)
+    column = row * lanes + lane
+
+    def iotas(shape):
+        return (lax.broadcasted_iota(jnp.int32, shape, d) for d in (0, 1))
+
+    i, j = iotas((lanes, lanes))
+    inclusive_lanes = _mask(i <= j).astype(jnp.bfloat16)
+    i, j = iotas((height, height))
+    earlier = _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (1, height), 1), visit_order, height
+    ) < _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (height, 1), 0), visit_order, height
+    )
+    before_rows_t = _mask(earlier).astype(jnp.bfloat16).T
+    through_rows_t = _mask(j <= i).astype(jnp.bfloat16).T
+
+    slots = lax.broadcasted_iota(jnp.int32, (1, k), 1)
+    sub_rows = lax.broadcasted_iota(jnp.int32, (height, k), 0).astype(jnp.float32)
+    sub_lanes = lax.broadcasted_iota(jnp.int32, (lanes, k), 0).astype(jnp.float32)
+    sub_blocks = lax.broadcasted_iota(jnp.int32, (per_row, k), 0)
+    lane_iota_8 = (
+        jnp.concatenate(
+            [
+                lax.broadcasted_iota(jnp.int32, (1, lanes), 1).astype(jnp.bfloat16),
+                jnp.zeros((7, lanes), jnp.bfloat16),
+            ],
+            axis=0,
+        )
+        if mxu_lane
+        else None
+    )
+    zeros6 = jnp.zeros((6, height), jnp.bfloat16) if fused_dot else None
+    id_rows = _ID_BYTES * per_row
+
+    kths = [thresholds[r] ^ jnp.int32(_INT_MIN) for r in range(rows)]
+    aboves = [keys_list[r] > kths[r] for r in range(rows)]
+    tieds = [keys_list[r] == kths[r] for r in range(rows)]
+    # Batch aboves + tieds into one 2*rows (<= 8 sublane) cross-lane reduction.
+    above_and_tied = _count_batch(aboves + tieds)
+    above_counts = above_and_tied[:rows]
+    tied_counts = above_and_tied[rows:]
+    need_tie_break = jnp.any((above_counts + tied_counts) > k)
+
+    def _with_tie_break():
+        tied_prefixes = [
+            _dot(_mask(tieds[r]).astype(jnp.bfloat16), inclusive_lanes)
+            for r in range(rows)
+        ]
+        tied_totals_t = _pack_sublane_rows(tied_prefixes, lanes, height)
+        tied_before_t = _dot(tied_totals_t, before_rows_t)
+        out = []
+        for r in range(rows):
+            tied_before_2d = jnp.broadcast_to(
+                tied_before_t[r : r + 1, :], (lanes, height)
+            ).T
+            tie_rank = tied_prefixes[r] + tied_before_2d
+            chosen = aboves[r] | (tieds[r] & (tie_rank <= k - above_counts[r : r + 1]))
+            out.append(_mask(chosen & (keys_list[r] > _NEG_INF_KEY)))
+        return tuple(out)
+
+    def _no_tie_break():
+        return tuple(
+            _mask((aboves[r] | tieds[r]) & (keys_list[r] > _NEG_INF_KEY))
+            for r in range(rows)
+        )
+
+    chosen_f32s = lax.cond(need_tie_break, _with_tie_break, _no_tie_break)
+    chosen_prefixes = [
+        _dot(chosen_f32s[r].astype(jnp.bfloat16), inclusive_lanes)
+        for r in range(rows)
+    ]
+
+    chosen_totals_t = _pack_sublane_rows(chosen_prefixes, lanes, height)
+    ends_t = _dot(chosen_totals_t, through_rows_t)  # [P, height] f32
+    # Sum chosen_totals_t ([P, 128] -> [P, 1]) in 1 VREG instead of rescanning [4, 128, 128],
+    # avoiding any non-zero lane slice on [128, 1].
+    total_counts = jnp.sum(
+        chosen_totals_t.astype(jnp.float32), axis=1, keepdims=True
+    )
+    first_col_sums = jnp.concatenate(
+        [
+            jnp.sum(
+                jnp.where(column < splits[r], chosen_f32s[r], 0.0),
+                axis=0,
+                keepdims=True,
+            )
+            for r in range(rows)
+        ],
+        axis=0,
+    )
+    first_counts = jnp.sum(first_col_sums, axis=1, keepdims=True)
+
+    row_values = []
+    for r in range(rows):
+        rank = chosen_f32s[r] * chosen_prefixes[r]
+        totals = jnp.broadcast_to(
+            chosen_totals_t[r : r + 1, :].astype(jnp.float32), (lanes, height)
+        ).T[:, :1]
+        ends = jnp.broadcast_to(ends_t[r : r + 1, :], (lanes, height)).T[:, :1]
+        first = first_counts[r : r + 1].astype(jnp.int32)
+        second = total_counts[r : r + 1].astype(jnp.int32) - first
+
+        target = jnp.where(
+            slots < first,
+            slots + 1,
+            jnp.where(slots >= k - second, first + k - slots, 0),
+        )
+        wanted = target.astype(jnp.float32)
+        if direct_pick:
+            tot_1d = chosen_totals_t[r : r + 1, :].astype(jnp.float32)
+            end_1d = ends_t[r : r + 1, :]
+            start_1d = end_1d - tot_1d
+            starts = jnp.broadcast_to(start_1d, (lanes, height)).T[:, :1]
+            pick_bool = (starts < wanted) & (wanted <= ends)
+            pick = _mask(pick_bool).astype(jnp.bfloat16)  # [R, k]
+            if fused_dot:
+                start_i32 = start_1d.astype(jnp.int32)
+                start_lo = (start_i32 & jnp.int32(0xFF)).astype(jnp.bfloat16)
+                start_hi = lax.shift_right_logical(start_i32, jnp.int32(8)).astype(
+                    jnp.bfloat16
+                )
+                lhs = jnp.concatenate(
+                    [rank.T.astype(jnp.bfloat16), tables[r], start_lo, start_hi, zeros6],
+                    axis=0,
+                )
+                fused = _dot(lhs, pick)
+                lane_ranks = fused[:lanes]
+                id_bytes = fused[lanes : lanes + id_rows]
+                row_start = (
+                    fused[lanes + id_rows : lanes + id_rows + 1]
+                    + 256.0 * fused[lanes + id_rows + 1 : lanes + id_rows + 2]
+                )
+            else:
+                row_start = jnp.sum(
+                    jnp.where(pick_bool, starts, 0.0), axis=0, keepdims=True
+                )
+                lane_ranks = _dot(rank.T.astype(jnp.bfloat16), pick)  # [128, k]
+                id_bytes = _dot(tables[r], pick)  # [3 * per_row, k]
+        else:
+            earlier_mask = ends < wanted  # [R, k]
+            source_row = jnp.sum(_mask(earlier_mask), axis=0, keepdims=True)
+            row_start = jnp.sum(
+                jnp.where(earlier_mask, totals, 0.0), axis=0, keepdims=True
+            )
+            pick = _mask(sub_rows == source_row).astype(jnp.bfloat16)  # [R, k]
+            lane_ranks = _dot(rank.T.astype(jnp.bfloat16), pick)  # [128, k]
+            id_bytes = _dot(tables[r], pick)  # [3 * per_row, k]
+
+        hit = (lane_ranks == wanted - row_start) & (target > 0)
+        if mxu_lane:
+            source_lane = _dot(lane_iota_8, _mask(hit).astype(jnp.bfloat16))[:1].astype(
+                jnp.int32
+            )
+        else:
+            source_lane = jnp.sum(
+                jnp.where(hit, sub_lanes, 0.0), axis=0, keepdims=True
+            ).astype(jnp.int32)
+
+        in_row = sub_blocks == (source_lane >> shift)
+        if direct_pick:
+            packed = (
+                id_bytes[:per_row]
+                + 256.0 * id_bytes[per_row : 2 * per_row]
+                + 65536.0 * id_bytes[2 * per_row : 3 * per_row]
+            )
+            block_id = (
+                jnp.sum(jnp.where(in_row, packed, 0.0), axis=0, keepdims=True).astype(
+                    jnp.int32
+                )
+                - 1
+            )
+        else:
+            block_id = (
+                sum(
+                    float(256**b)
+                    * jnp.sum(
+                        jnp.where(in_row, id_bytes[b * per_row : (b + 1) * per_row], 0.0),
+                        axis=0,
+                        keepdims=True,
+                    )
+                    for b in range(_ID_BYTES)
+                ).astype(jnp.int32)
+                - 1
+            )
+        logical = block_id * block + (source_lane & (block - 1))
+        values = jnp.where((target > 0) & (block_id >= 0), logical, _INT_MAX)
+        row_values.append(values)
+
+    if batched_bitonic and rows > 1:
+        return _bitonic_merge_batched(row_values, k, lanes)
+    return [
+        [
+            jnp.where(v == _INT_MAX, -1, v)
+            for v in _bitonic_merge([vals[:, c : c + lanes] for c in range(0, k, lanes)])
+        ]
+        for vals in row_values
+    ]
+
+
+def select_rows_accelerated(
+    key_buffer,
+    splits,
+    tables,
+    *,
+    k,
+    block,
+    visit_order=None,
+    radix2: bool = False,
+    batched_bitonic: bool = True,
+    active_rows: int | None = None,
+    direct_pick: bool = False,
+    fused_dot: bool = False,
+    mxu_lane: bool = False,
+):
+    """Accelerated bit-exact TC top-k epilogue (P-210 Lever #3 on top of V-612)."""
+    rows = key_buffer.shape[0] if active_rows is None else active_rows
+    keys_list = [key_buffer[r] for r in range(rows)]
+    thresholds = (
+        bisect_thresholds_radix2(keys_list, k)
+        if radix2
+        else bisect_thresholds_1bit(keys_list, k)
+    )
+    return select_rows_from_thresholds(
+        keys_list,
+        thresholds,
+        splits[:rows],
+        tables[:rows],
+        k=k,
+        block=block,
+        visit_order=visit_order,
+        batched_bitonic=batched_bitonic,
+        direct_pick=direct_pick,
+        fused_dot=fused_dot,
+        mxu_lane=mxu_lane,
+    )
+
+
 def _visit_positions(rows, visit_order, height):
     """Where each score row (128 columns) falls in ``visit_order``."""
     if visit_order is None:
@@ -129,7 +545,141 @@ def _visit_positions(rows, visit_order, height):
     return positions
 
 
-def select_rows(key_buffer, splits, tables, *, k, block, visit_order=None):
+def _select_rows_fast(key_buffer, splits, tables, *, k, block, visit_order=None):
+    """Fast TensorCore top-k epilogue (Perf Lab OPT-119 V-612).
+
+    Batches all ``rows`` cross-lane counts per bisection step over a straight
+    32-step loop, packs row totals along sublanes into a lane-aligned
+    ``[ceil(rows/8)*8, height]`` BF16 matrix for two MXU prefix passes (dropping
+    all ``ones`` dots), and combines ``first`` + ``total`` into one 8-sublane
+    cross-lane reduction. Bit-exact to ``select_rows`` and SparseCore top-k.
+    """
+    rows, height, lanes = key_buffer.shape
+    per_row = lanes // block
+    shift = block.bit_length() - 1
+    row = lax.broadcasted_iota(jnp.int32, (height, lanes), 0)
+    lane = lax.broadcasted_iota(jnp.int32, (height, lanes), 1)
+    column = row * lanes + lane
+
+    def iotas(shape):
+        return (lax.broadcasted_iota(jnp.int32, shape, d) for d in (0, 1))
+
+    # 0/1 BF16 operands: every prefix count below is an exact MXU pass.
+    i, j = iotas((lanes, lanes))
+    inclusive_lanes = _mask(i <= j).astype(jnp.bfloat16)
+    i, j = iotas((height, height))
+    # Transpose of before_rows / through_rows so [P, height] @ [height, height]
+    # keeps the lane dimension aligned to 128 everywhere.
+    earlier = _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (1, height), 1), visit_order, height
+    ) < _visit_positions(
+        lax.broadcasted_iota(jnp.int32, (height, 1), 0), visit_order, height
+    )
+    before_rows_t = _mask(earlier).astype(jnp.bfloat16).T
+    through_rows_t = _mask(j <= i).astype(jnp.bfloat16).T
+
+    keys_list = [key_buffer[r] for r in range(rows)]
+
+    def bisect_step(bit_idx, thresholds):
+        bit = lax.shift_left(jnp.int32(1), 31 - bit_idx)
+        cands = [t | bit for t in thresholds]
+        counts = _count_batch(
+            [keys_list[r] >= (cands[r] ^ jnp.int32(_INT_MIN)) for r in range(rows)]
+        )
+        return tuple(
+            jnp.where(counts[r : r + 1] >= k, cands[r], thresholds[r])
+            for r in range(rows)
+        )
+
+    start = tuple(jnp.zeros((1, 1), jnp.int32) for _ in range(rows))
+    thresholds = lax.fori_loop(0, 32, bisect_step, start)
+
+    slots = lax.broadcasted_iota(jnp.int32, (1, k), 1)
+    sub_rows = lax.broadcasted_iota(jnp.int32, (height, k), 0).astype(jnp.float32)
+    sub_lanes = lax.broadcasted_iota(jnp.int32, (lanes, k), 0).astype(jnp.float32)
+    sub_blocks = lax.broadcasted_iota(jnp.int32, (per_row, k), 0)
+
+    kths = [thresholds[r] ^ jnp.int32(_INT_MIN) for r in range(rows)]
+    aboves = [keys_list[r] > kths[r] for r in range(rows)]
+    tieds = [keys_list[r] == kths[r] for r in range(rows)]
+    above_counts = _count_batch(aboves)
+
+    tied_prefixes = [
+        _dot(_mask(tieds[r]).astype(jnp.bfloat16), inclusive_lanes) for r in range(rows)
+    ]
+    tied_totals_t = _pack_sublane_rows(tied_prefixes, lanes, height)
+    tied_before_t = _dot(tied_totals_t, before_rows_t)  # [P, height] f32
+
+    chosens = []
+    chosen_prefixes = []
+    for r in range(rows):
+        tied_before_2d = jnp.broadcast_to(
+            tied_before_t[r : r + 1, :], (lanes, height)
+        ).T
+        tie_rank = tied_prefixes[r] + tied_before_2d
+        chosen = aboves[r] | (tieds[r] & (tie_rank <= k - above_counts[r : r + 1]))
+        chosen &= keys_list[r] > _NEG_INF_KEY
+        chosens.append(chosen)
+        chosen_prefixes.append(
+            _dot(_mask(chosen).astype(jnp.bfloat16), inclusive_lanes)
+        )
+
+    chosen_totals_t = _pack_sublane_rows(chosen_prefixes, lanes, height)
+    ends_t = _dot(chosen_totals_t, through_rows_t)  # [P, height] f32
+    # Pack first + total counts into one 2*rows (= 8 sublane) cross-lane reduction.
+    first_and_total = _count_batch(
+        [chosens[r] & (column < splits[r]) for r in range(rows)] + chosens
+    )
+
+    selected = []
+    for r in range(rows):
+        rank = jnp.where(chosens[r], chosen_prefixes[r], 0.0)
+        totals = jnp.broadcast_to(
+            chosen_totals_t[r : r + 1, :].astype(jnp.float32), (lanes, height)
+        ).T[:, :1]
+        ends = jnp.broadcast_to(ends_t[r : r + 1, :], (lanes, height)).T[:, :1]
+        first = first_and_total[r : r + 1].astype(jnp.int32)
+        second = first_and_total[rows + r : rows + r + 1].astype(jnp.int32) - first
+
+        # Slot targets (global ranks from 1): run 1 ascending from slot 0,
+        # run 2 descending into the last slots, 0 (empty) between.
+        target = jnp.where(
+            slots < first,
+            slots + 1,
+            jnp.where(slots >= k - second, first + k - slots, 0),
+        )
+        wanted = target.astype(jnp.float32)
+        earlier_mask = ends < wanted  # [R, k]
+        source_row = jnp.sum(_mask(earlier_mask), axis=0, keepdims=True)
+        row_start = jnp.sum(jnp.where(earlier_mask, totals, 0.0), axis=0, keepdims=True)
+        pick = _mask(sub_rows == source_row).astype(jnp.bfloat16)  # [R, k]
+        lane_ranks = _dot(rank.T.astype(jnp.bfloat16), pick)  # [128, k]
+        hit = (lane_ranks == wanted - row_start) & (target > 0)
+        source_lane = jnp.sum(jnp.where(hit, sub_lanes, 0.0), axis=0, keepdims=True)
+        source_lane = source_lane.astype(jnp.int32)
+
+        id_bytes = _dot(tables[r], pick)  # [3 * per_row, k]
+        in_row = sub_blocks == (source_lane >> shift)
+        block_id = sum(
+            float(256**b)
+            * jnp.sum(
+                jnp.where(in_row, id_bytes[b * per_row : (b + 1) * per_row], 0.0),
+                axis=0,
+                keepdims=True,
+            )
+            for b in range(_ID_BYTES)
+        )
+        block_id = block_id.astype(jnp.int32) - 1
+        logical = block_id * block + (source_lane & (block - 1))
+        values = jnp.where((target > 0) & (block_id >= 0), logical, _INT_MAX)
+        merged = _bitonic_merge([values[:, c : c + lanes] for c in range(0, k, lanes)])
+        selected.append([jnp.where(v == _INT_MAX, -1, v) for v in merged])
+    return selected
+
+
+def select_rows(
+    key_buffer, splits, tables, *, k, block, visit_order=None, fast: bool | None = None
+):
     """Top-k logical IDs of the rows whose keys fill ``key_buffer``.
 
     Args:
@@ -140,10 +690,16 @@ def select_rows(key_buffer, splits, tables, *, k, block, visit_order=None):
         block: Tokens per candidate block.
         visit_order: Column runs (start, size) starting on 128-column rows, in
             the order ties at the k-th score are taken; None: column order.
+        fast: When True (or None with SGLANG_TPU_DSV41_IDX_FUSED_TOPK_FAST=1),
+            runs the V-612 batched straight-32-step + sublane-packed MXU path.
 
     Returns:
         Per row, k / 128 int32 (1, 128) chunks: valid IDs ascending, then -1.
     """
+    if _use_fast_topk() if fast is None else fast:
+        return _select_rows_fast(
+            key_buffer, splits, tables, k=k, block=block, visit_order=visit_order
+        )
     rows, height, lanes = key_buffer.shape
     per_row = lanes // block
     shift = block.bit_length() - 1
