@@ -3016,22 +3016,21 @@ def fused_moe_full_bridge_and_ffn(
             _b2_deq_pipe_base
             and _pipe_chunks_spec not in ("", "auto", "legacy", "pow2", "fused")
         )
-        _b2_deq_auto_768 = (
-            (768, 768, 768, 768)
-            if (
-                _b2_deq_pipe_base
-                and _pipe_chunks_spec == ""
-                and ep_size == 8
-                and t_local == 3072
+        _b2_deq_auto_chunks = (
+            (
+                (768, 768, 768, 768)
+                if t_local == 3072
+                else ((1024, 1024, 1024, 1024) if t_local == 4096 else None)
             )
+            if (_b2_deq_pipe_base and _pipe_chunks_spec == "" and ep_size == 8)
             else None
         )
         _pipe_chunks = (
             None
             if _use_fused_b2_ag
             else (
-                _b2_deq_auto_768
-                if _b2_deq_auto_768 is not None
+                _b2_deq_auto_chunks
+                if _b2_deq_auto_chunks is not None
                 else (
                     _resolve_b2_pipe_chunks(_eff_pipe_spec, t_local, ep_size=ep_size)
                     if (
