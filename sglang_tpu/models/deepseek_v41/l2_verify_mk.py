@@ -65,7 +65,7 @@ call the op takes the serving router weight as is, the slab, the tables and
 n_live (the forward's MoE row bound). With SGLANG_TPU_DSV41_L2_MK_REPLICAS each
 built call also gets its replica operands on its first layer (l2_mk_replicas,
 one TP all-gather per layer; boot line ``site=l2_mk_replicas used=True``) and
-every kernel call runs mk_replicas.
+every kernel call runs mk_replicas, except the L0 + L1 call (L01_KNOBS).
 
 Engages only with attention TP 8, attention DP 1, the local EP4 expert loop,
 TPU7x and verify rows 6/12/18/24 (boot: ``site=l2_verify_mk used=...``); per
@@ -74,6 +74,14 @@ segment, no SWA window plan, and no Engram, decoder stop or loop end inside the
 segment (logged once per segment, rows and reason). Everything
 else keeps the original path. Kernel env flags are read through ``envs`` in
 sglang_tpu, so compile_cache keys them (F-0086).
+
+Layers 0 and 1 (SGLANG_TPU_DSV41_L2_VERIFY_MK_L01, l2_mk_l01): at layer 0 of a
+verify the hook runs both as one call from the embedding rows, with layer 1's
+Engram in the kernel; it returns a stand-in that the model loop's Engram on
+layer 1 passes through (skip_applied_engram), and layer 1 closes the pending
+MoE output with its serving boundary into layer 2, as the unfused layer does.
+Its SWA rows go to the call writer. Logs site=l2_mk_l01 at boot, per rows
+bucket and after warmup.
 
 Expected engagement (SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT, on by default with the
 flag on): ``prepare`` fails the boot when its plan holds no built call of an
@@ -140,6 +148,7 @@ _FLUSH_OP: list = []
 # applied its exit layer's Engram until that layer takes its state.
 _HASH_IDS: list = []
 _ENGRAM_DONE: list = []
+_EXIT_ENGRAM_BUILT: list = []  # exit layer ids whose fused wkv slice was installed at boot
 
 
 class Plan(msgspec.Struct, frozen=True):
@@ -162,11 +171,23 @@ class Plan(msgspec.Struct, frozen=True):
     # SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT: an exit layer with Engram is
     # taken too, its gate applied in the call (rows <= ENGRAM_MAX_ROWS).
     engram_exit: bool = False
+    # SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED: fuse an Engram exit layer
+    # in-kernel (4-slab FP8 / 8-slab MXFP4 decode + RS-hidden wkv GEMV + TP8 AG).
+    engram_exit_fused: bool = False
     # SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS: every kernel call adds mk_trow_in=1.
     trow: bool = False
-    # SGLANG_TPU_DSV41_L2_MK_REPLICAS: every kernel call adds mk_replicas=<this>
-    # (replica slots, l2_mk_replicas.HotSet.slots) and takes the replica operands.
+    # SGLANG_TPU_DSV41_L2_MK_REPLICAS: every kernel call but the L0 + L1 one adds
+    # mk_replicas=<this> (replica slots, l2_mk_replicas.HotSet.slots) and takes the
+    # replica operands.
     replicas: int = 0
+    # SGLANG_TPU_DSV41_L2_VERIFY_MK_L01: layers 0 + 1 run as one call (l2_mk_l01),
+    # its load buffers built (False after prepare when the boot refused it).
+    l01: bool = False
+    # SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY: V-619 + V-631 bitwise knob parity
+    # on L01 (mk_att_pipe=0 restoring stage_par at 12 rows) and L2 _xpre exit under
+    # index="split".
+    l01_parity: bool = False
+    l01_exit: Optional[int] = None
 
 
 class Expect(NamedTuple):
@@ -276,7 +297,12 @@ def build_plan(config, *, current_mode: str) -> Plan:
         index=index,
         index_layers=index_layers(config),
         engram_exit=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get()),
+        engram_exit_fused=bool(
+            tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED.get()
+        ),
         trow=bool(tpu_envs.SGLANG_TPU_DSV41_L2_MK_TROW_OPERANDS.get()),
+        l01=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01.get()),
+        l01_parity=bool(tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY.get()),
     )
 
 
@@ -330,7 +356,12 @@ def resolve_index(model, plan: Plan) -> Plan:
         layer = model.layers[following]
         why = None
         if layer.engram is not None:
-            why = _engram_exit_reason(plan, layer) if plan.engram_exit else "engram"
+            if plan.engram_exit_fused:
+                why = _engram_exit_fused_reason(plan, layer)
+            elif plan.engram_exit:
+                why = _engram_exit_reason(plan, layer)
+            else:
+                why = "engram"
         why = why or _layer_reason(layer, index_ok=True)
         if why is None:
             exits.append(((segment[0], segment[-1]), following))
@@ -379,10 +410,16 @@ def prepare(result, model, target_device):
         model.model, build_plan(model.model.config, current_mode=current_mode)
     )
     built, stacked_bytes = build_buffers(model.model, plan)
+    _EXIT_ENGRAM_BUILT.clear()
+    if plan.engram_exit_fused:
+        _build_engram_exits(model.model, plan)
     hot = replica_hot_set(plan, [unit for unit, _ in _BUILT])
     if hot is not None:
         plan = msgspec.structs.replace(plan, replicas=hot.slots)
-        _install_replicas(model.model, hot)
+        _install_replicas(model.model, hot, plan)
+    if plan.l01:
+        l01_ok, l01_exit = _build_l01(model.model, plan)
+        plan = msgspec.structs.replace(plan, l01=l01_ok, l01_exit=l01_exit)
     _PLAN[:] = [plan]
     _MODEL[:] = [weakref.ref(model.model)]
     logger.info(
@@ -409,7 +446,15 @@ def prepare(result, model, target_device):
         )
         or "none",
         plan.trow,
-        f" replicas={plan.replicas}" if plan.replicas else "",
+        (f" replicas={plan.replicas}" if plan.replicas else "")
+        + (
+            (
+                f" l01=True"
+                + ("(parity" + (f">pre{plan.l01_exit}" if plan.l01_exit is not None else "") + ")" if plan.l01_parity else "")
+            )
+            if plan.l01
+            else ""
+        ),
     )
     check_boot(expect, plan, built)
     return result
@@ -605,6 +650,7 @@ def after_warmup(result, runner, *_args, **_kwargs):
     if model is not None and runner.model.model is model:
         check_engagement()
         check_writer()
+        _check_l01()
     return result
 
 
@@ -711,6 +757,15 @@ def refresh_buffers(*_args, **_kwargs) -> None:
             padded = getattr(layer, _SH13_ATTR)
             w13 = layer.mlp.shared_experts.gate_up_proj.weight
             padded.copy_(sh13_padded(w13).to(padded.device))
+    if _PLAN and _PLAN[0].l01:
+        from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+        l2_mk_l01.refresh(model.layers[0], model.layers[1].engram)
+    if _EXIT_ENGRAM_BUILT:
+        from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+        for layer_id in _EXIT_ENGRAM_BUILT:
+            l2_mk_l01.refresh(model.layers[layer_id], model.layers[layer_id].engram)
 
 
 def call_buffers(model, layer_ids: tuple) -> list:
@@ -738,12 +793,28 @@ def _buffers_reason(plan: Plan, model, segment: tuple) -> Optional[str]:
 
     for unit in prog.calls(segment, plan.mode):
         first = model.layers[unit[0]]
+        stack_96r = bool(plan.replicas) and bool(
+            dict(_call_knobs(plan, unit)).get("mk_att_stack_96r", 0)
+        )
+        stride = (
+            l2_mk_replicas.N_LOCAL + plan.replicas // l2_mk_replicas.EP
+            if stack_96r
+            else None
+        )
         if getattr(first, _SLAB_ATTR, None) is None or (
             len(unit) > 1
-            and not lem.stacked_together([model.layers[i].mlp.experts for i in unit])
+            and not lem.stacked_together(
+                [model.layers[i].mlp.experts for i in unit], stride=stride
+            )
         ):
             return f"no_buffers@{unit[0]}"
-        if plan.replicas and None in l2_mk_replicas.operands(first):
+        if stack_96r:
+            if (
+                getattr(first.mlp.experts, lem.W1).shape[0] != len(unit) * stride
+                or l2_mk_replicas.flex_operand(first) is None
+            ):
+                return f"no_replicas@{unit[0]}"
+        elif plan.replicas and None in l2_mk_replicas.operands(first):
             return f"no_replicas@{unit[0]}"
     return None
 
@@ -777,23 +848,35 @@ def replica_hot_set(plan: Plan, units):
     return l2_mk_replicas.load(path, layers, expert_layout.active_layout())
 
 
-def build_replicas(model, hot, me: int, gather, upload) -> tuple:
+def build_replicas(
+    model, hot, me: int, gather, upload, plan: Optional[Plan] = None
+) -> tuple:
     """Each built call's replica operands on its first layer (after
     build_buffers stacked its tables); every rank enters ``gather`` alike.
-    Returns (calls, bytes per device)."""
+    When a call's knobs enable mk_att_stack_96r, interleaves the R replica rows
+    directly into the call's expert tables ([L * (96 + R), ...]) and stores only
+    rflex. Returns (calls, bytes per device)."""
     from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
 
     calls = held = 0
     for unit, _ in _BUILT:
         first = model.layers[unit[0]]
-        held += l2_mk_replicas.install(
-            first, first.mlp.experts, unit, hot, me, gather, upload
+        stack_96r = plan is not None and bool(
+            dict(_call_knobs(plan, unit)).get("mk_att_stack_96r", 0)
         )
+        if stack_96r:
+            held += l2_mk_replicas.install_stacked(
+                [model.layers[i] for i in unit], unit, hot, me, gather, upload
+            )
+        else:
+            held += l2_mk_replicas.install(
+                first, first.mlp.experts, unit, hot, me, gather, upload
+            )
         calls += 1
     return calls, held
 
 
-def _install_replicas(model, hot) -> None:
+def _install_replicas(model, hot, plan: Optional[Plan] = None) -> None:
     """build_replicas over the TP group (rank tables via one all-gather per layer)."""
     import time
 
@@ -812,8 +895,306 @@ def _install_replicas(model, hot) -> None:
         me,
         l2_mk_replicas.tp_gather(me, prog.WORLD, device),
         lambda host: _upload(host, device),
+        plan=plan,
     )
     l2_mk_replicas.log_boot(hot, calls, held, time.perf_counter() - start)
+
+
+# --------------------------------------------------------------------------- #
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_L01: layers 0 + 1 as one call (l2_mk_l01).
+# --------------------------------------------------------------------------- #
+_L01_NOTE = "dsv41.l2_verify_mk.l01"
+_L01_SEEN: dict = {}  # rows -> why (None: engaged), this process's traces and replays
+
+
+def _l01_layers_reason(plan: Plan, model) -> Optional[str]:
+    """Why the boot cannot build the L0 + L1 call (load-time facts), or None."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+    if plan.kernel != _KERNEL:
+        return f"kernel={plan.kernel}"
+    if len(model.layers) < 3 or model.end_layer < 3:
+        return "layers"
+    l0, l1 = model.layers[0], model.layers[1]
+    if l0.engram is not None or l1.engram is None:
+        return "engram_layers"
+    if (l0.self_attn.compress_ratio, l1.self_attn.compress_ratio) != (0, 0):
+        return "ratios"
+    for layer in (l0, l1):
+        attn = layer.self_attn
+        if layer.layer_id in plan.index_layers or (
+            attn.compressor is not None or attn.indexer is not None
+        ):
+            return f"index_layer@{layer.layer_id}"
+        why = _layer_form_reason(layer)
+        if why is not None:
+            return f"{why}@{layer.layer_id}"
+    if _constants(l0) != _constants(l1):
+        return "constants"
+    if _rope_table(l0) is not _rope_table(l1):
+        return "rope_tables"
+    return l2_mk_l01.engram_reason(l1.engram, _serves_images())
+
+
+def _l01_exit_layer(plan: Plan, model) -> Optional[int]:
+    """With SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY and index='split', layer 2
+    when its K-9 seam + qa epilogue can run as the L0 + L1 call's exit."""
+    if not plan.l01_parity or plan.index != "split":
+        return None
+    following = prog.L01_LAYERS[-1] + 1
+    if following not in plan.index_layers or following >= len(model.layers):
+        return None
+    layer = model.layers[following]
+    why = (
+        "engram"
+        if layer.engram is not None
+        else _layer_reason(layer, index_ok=True)
+        or _exit_structure_reason(model, prog.L01_LAYERS[0], following)
+    )
+    if why is None:
+        return following
+    logger.info(
+        "[dsv41] site=l2_mk_l01 exit=%d used=False why=%s",
+        following,
+        why,
+    )
+    return None
+
+
+def _build_l01(model, plan: Plan) -> tuple:
+    """The L0 + L1 call's load buffers (build_buffers' slab, padded shared w13 and
+    stacked expert tables for (0, 1), and layer 1's wkv slice in the kernel's
+    layout), registered for refresh_buffers. Returns (built, exit_layer)."""
+    import time
+
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    why = _l01_layers_reason(plan, model)
+    if why is not None:
+        l2_mk_l01.log_boot(False, why)
+        return False, None
+    start = time.perf_counter()
+    unit = prog.L01_LAYERS
+    exit_layer = _l01_exit_layer(plan, model)
+    slab_ids = unit + ((exit_layer,) if exit_layer is not None else ())
+    layers = [model.layers[i] for i in unit]
+    device = layers[0].input_layernorm.weight.device
+    setattr(
+        layers[0],
+        _SLAB_ATTR,
+        _upload(slab_rows([model.layers[i] for i in slab_ids]), device),
+    )
+    for layer in layers:
+        w13 = layer.mlp.shared_experts.gate_up_proj.weight
+        to = w13.device if w13.device.type == "meta" else device
+        setattr(layer, _SH13_ATTR, _upload(sh13_padded(w13), to))
+    lem.stack_layers([layer.mlp.experts for layer in layers])
+    nbytes = l2_mk_l01.install(
+        layers[0], layers[1].engram, lambda host: _upload(host, device)
+    )
+    _BUILT.append((unit, slab_ids))
+    l2_mk_l01.log_boot(
+        True,
+        None,
+        nbytes,
+        time.perf_counter() - start,
+        mxfp4=bool(getattr(layers[1].engram.embed, "mxfp4", False)),
+        parity=plan.l01_parity,
+        trow=plan.trow,
+        exit_layer=exit_layer,
+    )
+    return True, exit_layer
+
+
+def _l01_reason(plan: Plan, model, state, forward_batch, rows: int) -> Optional[str]:
+    """Why this forward keeps layers 0 and 1 unfused, or None."""
+    from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+
+    if not forward_batch.forward_mode.is_target_verify():
+        return "not_verify"
+    streams = state.streams
+    if not isinstance(streams, torch.Tensor) or state.pre is not None:
+        return "state"  # layer 0's entry: the broadcast embedding, no pre yet
+    if (
+        streams.device.type != "tpu"
+        or streams.dtype != torch.bfloat16
+        or tuple(streams.shape[1:]) != (prog.MULT, prog.HIDDEN)
+    ):
+        return "residual"
+    why = prog.rows_reason(rows, plan.loop_max_rows)
+    if why is not None:
+        return why
+    if is_batch_invariant_mode_enabled():
+        return "batch_invariant"
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    l0, l1 = (model.layers[i] for i in prog.L01_LAYERS)
+    if l1.engram.image_token_id is not None:
+        return "engram_image_tokens"  # the gate still masks them; the kernel has no mask
+    if getattr(l0, _SLAB_ATTR, None) is None or not lem.stacked_together(
+        [l0.mlp.experts, l1.mlp.experts]
+    ):
+        return "no_buffers"
+    backend = get_attn_backend()
+    stop = backend.decoder_stop_layer
+    if stop is not None and stop <= prog.L01_LAYERS[-1]:
+        return "decoder_stop"
+    md = backend.get_or_create_metadata(forward_batch)
+    if md.swa_window_plan is not None:
+        return "swa_window_plan"
+    if md.positions.shape[0] != rows:
+        return f"metadata_rows={md.positions.shape[0]}"
+    return None
+
+
+def _log_l01(rows: int, why: Optional[str]) -> None:
+    """The per-rows engagement line (first time per rows and reason)."""
+    if why is None or rows not in _L01_SEEN:
+        _L01_SEEN[rows] = why
+    key = ("l01", rows, why)
+    if key in _LOGGED:
+        return
+    _LOGGED.add(key)
+    logger.info(
+        "[dsv41] site=l2_mk_l01 rows=%d used=%s%s",
+        rows,
+        why is None,
+        "" if why is None else f" why={why}",
+    )
+
+
+def _note_l01(rows: int, why: Optional[str]) -> None:
+    _log_l01(rows, why)
+    trace_notes.record(_L01_NOTE, [rows, why])
+
+
+trace_notes.register_replay(_L01_NOTE, lambda note: _log_l01(*note))
+
+
+def _check_l01() -> None:
+    """After warmup (every rank): one line with each verify rows bucket's outcome."""
+    if not _PLAN or not _PLAN[0].l01:
+        return
+    logger.info(
+        "[dsv41] site=l2_mk_l01 warm rows=%s",
+        ",".join(
+            f"{rows}:{'used' if why is None else why}"
+            for rows, why in sorted(_L01_SEEN.items())
+        )
+        or "none",
+    )
+
+
+def _try_l01(plan: Plan, layer, state, forward_batch):
+    """At layer 0 of a verify: the L0 + L1 call, returning layer 1's stand-in (its
+    Engram marked applied, so the model loop's is a pass-through); None to run
+    layer 0 unfused."""
+    from sglang.srt.models.deepseek_v4_mhc import HcState
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+    model = _MODEL[0]() if _MODEL else None
+    if model is None or layer.layer_id != 0 or model.layers[0] is not layer:
+        return None
+    rows = (
+        int(state.streams.shape[0]) if isinstance(state.streams, torch.Tensor) else 0
+    )
+    why = _l01_reason(plan, model, state, forward_batch, rows)
+    operands = None
+    if why is None:
+        engram = model.layers[1].engram
+        operands, why = l2_mk_l01.forward_operands(
+            layer, engram, forward_batch, rows, _engram_gate_weight(engram)
+        )
+    if why != "not_verify":
+        _note_l01(rows, why)
+    if why is not None:
+        return None
+    _STAND_INS.clear()
+    _ENGRAM_DONE.clear()
+    shared, pool = _l01_step_inputs(model, forward_batch, rows)
+    streams = state.residual
+    state.release()
+    # The entry gates are unread (layer 0's K-9 writes them): the identity seam's.
+    post = torch.zeros((rows, prog.MULT), dtype=torch.float32, device=streams.device)
+    eye = torch.eye(prog.MULT, dtype=torch.float32, device=streams.device)
+    carried = dict(
+        y=streams[:, 0].contiguous(),  # hc_broadcast's copies: the embedding rows
+        residual=streams.flatten(1),
+        post=post,
+        comb=eye.expand(rows, prog.MULT, prog.MULT).contiguous(),
+        pre=torch.zeros_like(post),
+    )
+    exit_layer = plan.l01_exit
+    if exit_layer is not None:
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        if (
+            exit_layer >= model.end_layer
+            or get_attn_backend().decoder_stop_layer == exit_layer
+        ):
+            exit_layer = None
+    (y, flat, post, comb, pre), _, exits = _call(
+        plan,
+        model,
+        prog.L01_LAYERS,
+        "pending_y",
+        shared,
+        pool,
+        carried,
+        exit_layer=exit_layer,
+        l01=operands,
+    )
+    pending = _Pending(
+        next_layer=1,
+        last_layer=1,
+        y=y,
+        residual=flat.view(rows, prog.MULT, prog.HIDDEN),
+        post=post,
+        comb=comb,
+        pre=pre,
+        captures={},
+        exit=exits,
+    )
+    # Layer 1's Engram reads the stand-in's streams before layer 1 runs:
+    # skip_applied_engram passes them through, forward_layer then takes the stand-in.
+    stand_in = HcState(flat)
+    _STAND_INS[id(stand_in)] = (stand_in, pending)
+    _ENGRAM_DONE[:] = [_EngramDone(1, stand_in)]
+    return stand_in
+
+
+def _l01_step_inputs(model, forward_batch, rows: int):
+    """_step_inputs for the L0 + L1 call: layer 0's RoPE table, no gathered group
+    (ratio-0 layers read no records: placeholders the kernel never reads)."""
+    from sglang.srt.model_executor.forward_context import get_attn_backend
+    from sglang_tpu import twoshot_all_reduce
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe
+
+    backend = get_attn_backend()
+    md = backend.get_or_create_metadata(forward_batch)
+    backend._swa_metadata(md)
+    table = _rope_table(model.layers[0])
+    device = md.positions.device
+    i32 = torch.int32
+    live = local_expert_moe._moe_row_bound()
+    if live is None:
+        live = md.query_start_loc[-1:]
+    step = {
+        "rank": twoshot_all_reduce._rank_tensor(device),
+        "positions": md.positions.to(i32),
+        "rope_table": table,
+        "inv_rope": backend._attention_cos_sin(table, md),
+        "starts": md.query_start_loc.to(i32),
+        "swa_meta": md.swa_meta.to(i32),
+        "main_words": torch.zeros((1, 8, 128), dtype=i32, device=device),
+        "main_scales": torch.zeros((rows, 512), dtype=torch.float32, device=device),
+        "main_counts": torch.zeros((rows,), dtype=i32, device=device),
+        "swa_records": md.swa_write_records.to(i32),
+        "n_live": live.reshape(1).to(i32),
+    }
+    return step, backend.token_to_kv_pool
 
 
 # --------------------------------------------------------------------------- #
@@ -832,11 +1213,19 @@ def forward_layer(original, layer, *args, **kwargs):
         return _continue(layer, pending)
     if _ENGRAM_DONE:
         state = _take_engram_exit(layer, state)
+        # The L0 + L1 call's stand-in, back through layer 1's skipped Engram.
+        pending = _take_stand_in(state)
+        if pending is not None:
+            return _continue(layer, pending)
         if "state" in kwargs:
             kwargs["state"] = state
         else:
             args = (*args[:1], state, *args[2:])
     if _PLAN:
+        if _PLAN[0].l01:
+            out = _try_l01(_PLAN[0], layer, state, bound["forward_batch"])
+            if out is not None:
+                return out
         out = _try_segment(
             _PLAN[0], layer, state, bound["forward_batch"], bound["positions"]
         )
@@ -873,7 +1262,10 @@ def _try_segment(plan: Plan, layer, state, forward_batch, positions):
     exit_layer = _exit_of(plan, segment, forward_batch, rows)
     engram = None
     if exit_layer is not None and _MODEL[0]().layers[exit_layer].engram is not None:
-        engram = _engram_exit_operands(segment, exit_layer, forward_batch, rows)
+        if plan.engram_exit_fused:
+            engram = _engram_exit_fused_operands(segment, exit_layer, forward_batch, rows)
+        else:
+            engram = _engram_exit_operands(segment, exit_layer, forward_batch, rows)
         if engram is None:  # logged: the call closes before the Engram layer
             exit_layer = None
     if _leads(plan, segment):
@@ -1101,13 +1493,19 @@ def _structural_reason(model, segment: tuple, leads: bool = False) -> Optional[s
 def _layer_reason(layer, index_ok: bool = False) -> Optional[str]:
     """``index_ok``: the layer may be an index layer (it leads its call, which
     enters at its attention; its compressor and indexer run before the call)."""
-    from sglang_tpu.models.deepseek_v41 import local_expert_moe, tp8_wo_a
-
-    attn, cfg = layer.self_attn, layer.hc_cfg
+    attn = layer.self_attn
     if attn.compress_ratio not in (1, 2):
         return f"ratio={attn.compress_ratio}"
     if not index_ok and (attn.compressor is not None or attn.indexer is not None):
         return "index_layer"
+    return _layer_form_reason(layer)
+
+
+def _layer_form_reason(layer) -> Optional[str]:
+    """_layer_reason past the layer kind: mHC, attention path and weight forms."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe, tp8_wo_a
+
+    attn, cfg = layer.self_attn, layer.hc_cfg
     if not cfg.pre_from_prev or (cfg.mult, cfg.hidden) != (prog.MULT, prog.HIDDEN):
         return "mhc"
     if attn.use_mega_attention or not attn.fuse_wqa_wkv:
@@ -1290,21 +1688,34 @@ def _static(
     captures: tuple = (),
     exit_layer: Optional[int] = None,
     exit_engram: Optional[tuple] = None,
+    l01: Optional[tuple] = None,
 ) -> prog.SegmentStatic:
     # The op selects its program by this key: an exit layer's Engram form is the
     # same in every forward of the boot (its rows bound drops the exit instead).
+    # The L0 + L1 call (l01) is the only call over layers (0, 1).
     key = (layer_ids, enter, captures, exit_layer)
     static = _STATICS.get(key)
-    if static is not None and static.exit_engram != exit_engram:
+    if static is not None and (
+        static.exit_engram != exit_engram or static.l01 != l01
+    ):
         raise RuntimeError(
             f"L2 verify megakernel: call {prog.segment_name(layer_ids)} > {exit_layer} "
-            f"with Engram {exit_engram}, built with {static.exit_engram}"
+            f"with Engram {exit_engram} / L01 {l01}, built with {static.exit_engram} / "
+            f"{static.l01}"
         )
     if static is None:
         layer = model.layers[layer_ids[0]]
         sm_scale, rms_eps, hc_eps, sinkhorn, norm_eps, qa_eps, logical = _constants(
             layer
         )
+        knobs = (
+            _call_knobs(plan, layer_ids)
+            if l01 is None
+            else prog.l01_knobs(l01, parity=plan.l01_parity, trow=plan.trow)
+        )
+        eg_mode = prog.exit_engram_mode(exit_engram)
+        if eg_mode:
+            knobs = tuple(sorted({**dict(knobs), "mk_exit_engram": eg_mode}.items()))
         static = prog.SegmentStatic(
             layers=layer_ids,
             kinds=tuple(model.layers[i].self_attn.compress_ratio for i in layer_ids),
@@ -1322,10 +1733,11 @@ def _static(
             writer=plan.writer,
             enter=enter,
             stacked=len(layer_ids) > 1,
-            knobs=_call_knobs(plan, layer_ids),
+            knobs=knobs,
             captures=captures,
             exit_layer=exit_layer,
             exit_engram=exit_engram,
+            l01=l01,
         )
         _STATICS[key] = static
     return static
@@ -1478,25 +1890,45 @@ def _call(
     captures: tuple = (),
     exit_layer: Optional[int] = None,
     engram: Optional["_EngramExit"] = None,
+    l01=None,
 ):
     """One op call over ``layer_ids``; writes the new SWA pages back (a deferred
     writer: hands its rows to the flush). Returns the shifted state
     (``prog.OUTPUTS``), the capture [T, len(captures) * H] (None without
     captures) and, with ``exit_layer``, (exit_layer, its q_lora, its kv, whether
-    the call applied its Engram)."""
+    the call applied its Engram). ``l01``: the L0 + L1 call's
+    l2_mk_l01.Operands."""
     exit_engram = None if engram is None else engram.static
     static = _static(
-        plan, model, layer_ids, enter, captures, exit_layer, exit_engram=exit_engram
+        plan,
+        model,
+        layer_ids,
+        enter,
+        captures,
+        exit_layer,
+        exit_engram=exit_engram,
+        l01=None if l01 is None else l01.static,
     )
     by_name = dict(shared, **state)
     step = [by_name[name] for name in prog.step_names(enter)]
     weights = [t for i in layer_ids for t in big_weights(model.layers[i])]
     if exit_layer is not None:
         weights += exit_weights(model.layers[exit_layer])
-    if engram is not None:  # prog.EXIT_ENGRAM, after the exit weights
-        weights += [engram.kv, engram.weight]
+    if engram is not None:  # prog.EXIT_ENGRAM or fused prog.L01_ENGRAM, after the exit weights
+        if prog.exit_engram_mode(exit_engram) > 0:
+            weights += list(engram.engram)
+        else:
+            weights += [engram.kv, engram.weight]
+    if l01 is not None:  # prog.L01_ENGRAM, after the layers' weights
+        weights += list(l01.engram)
     weights += call_buffers(model, layer_ids)
-    if plan.replicas:  # the call's knobs carry mk_replicas (_call_knobs)
+    # Keyed on the built program, not the plan: the L0 + L1 call's L01_KNOBS carry
+    # no mk_replicas, and build_replicas leaves its layer 0 without replica tables.
+    if getattr(static, "stack_96r", False):
+        from sglang_tpu.models.deepseek_v41 import l2_mk_replicas
+
+        weights += [l2_mk_replicas.flex_operand(model.layers[layer_ids[0]])]
+    elif static.replicas:
         weights += replica_buffers(model, layer_ids)
     pages = [pool.get_swa_pages(i) for i in layer_ids]
     outs = _op()(
@@ -1642,6 +2074,74 @@ def _engram_exit_reason(plan: Plan, layer) -> Optional[str]:
     return None
 
 
+def _engram_exit_fused_reason(plan: Plan, layer) -> Optional[str]:
+    """Why an Engram exit layer cannot use in-kernel fused decode + wkv + AG."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+    if plan.kernel != _KERNEL:
+        return f"engram_kernel={plan.kernel}"
+    return l2_mk_l01.engram_reason(layer.engram, _serves_images(), require_hbm=False)
+
+
+def _build_engram_exits(model, plan: Plan) -> None:
+    """Install the laid-out wkv slice and column scales on each Engram exit layer."""
+    import time
+
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+    seen = set()
+    for _, exit_id in plan.exits:
+        if exit_id in seen:
+            continue
+        layer = model.layers[exit_id]
+        if layer.engram is None:
+            continue
+        seen.add(exit_id)
+        start = time.perf_counter()
+        device = layer.input_layernorm.weight.device
+        nbytes = l2_mk_l01.install(
+            layer, layer.engram, lambda host, d=device: _upload(host, d)
+        )
+        _EXIT_ENGRAM_BUILT.append(exit_id)
+        mxfp4 = bool(getattr(layer.engram.embed, "mxfp4", False))
+        logger.info(
+            "[dsv41] site=%s_engram_exit_fused used=True exit=%d fmt=%s wkv_mib=%.2f build_s=%.1f",
+            SITE,
+            exit_id,
+            "mxfp4" if mxfp4 else "fp8",
+            nbytes / 2**20,
+            time.perf_counter() - start,
+        )
+
+
+def _engram_exit_fused_operands(
+    segment: tuple, exit_layer: int, forward_batch, rows: int
+):
+    """Fused in-kernel Engram exit operands (l2_mk_l01.Operands) for ``exit_layer``."""
+    from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+    model = _MODEL[0]()
+    layer = model.layers[exit_layer]
+    engram = layer.engram
+    if engram.image_token_id is not None:
+        _log_engram_exit(segment, exit_layer, rows, "engram_image_tokens")
+        return None
+    operands, why = l2_mk_l01.forward_operands(
+        layer,
+        engram,
+        forward_batch,
+        rows,
+        _engram_gate_weight(engram),
+        require_hbm=False,
+        as_exit=True,
+    )
+    if why is not None:
+        _log_engram_exit(segment, exit_layer, rows, why)
+        return None
+    _log_engram_exit(segment, exit_layer, rows, None, operands.static[2])
+    return operands
+
+
 def _serves_images() -> bool:
     """Whether this boot serves multimodal prompts. The plan is built at load, while
     a V4.1 vision checkpoint's Engram layers still hold image_token_id; on a
@@ -1759,7 +2259,11 @@ def _log_engram_exit(segment, exit_layer, rows, why, kv_world=0) -> None:
         why is None,
         f" why={why}"
         if why is not None
-        else f" kv={'whole' if kv_world == 1 else f'split{kv_world}'}",
+        else (
+            f" mode=fused_{kv_world}"
+            if isinstance(kv_world, str)
+            else f" kv={'whole' if kv_world == 1 else f'split{kv_world}'}"
+        ),
     )
 
 
@@ -2130,6 +2634,11 @@ def hook_specs() -> list:
             )
         ]
     engram = []
+    skip = (
+        "sglang.srt.layers.engram.Engram.forward",
+        skip_applied_engram,
+        HookType.AROUND,
+    )
     if tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT.get():
         # The call before an Engram exit layer looks up its rows early (the hash
         # ids), and the model loop's Engram on that layer is then a pass-through.
@@ -2139,12 +2648,14 @@ def hook_specs() -> list:
                 stash_hash_ids,
                 HookType.AFTER,
             ),
-            (
-                "sglang.srt.layers.engram.Engram.forward",
-                skip_applied_engram,
-                HookType.AROUND,
-            ),
+            skip,
         ]
+    elif (
+        tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01.get()
+        or tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED.get()
+    ):
+        # The L0 + L1 or fused exit-Engram call applied Engram in-kernel: the model loop's is a pass-through.
+        engram = [skip]
     return [
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",

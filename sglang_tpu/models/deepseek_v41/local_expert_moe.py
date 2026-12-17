@@ -511,14 +511,16 @@ def stack_layers(experts: list) -> list:
     return stacks
 
 
-def stacked_together(experts: list) -> bool:
+def stacked_together(experts: list, stride: Optional[int] = None) -> bool:
     """Whether ``experts`` (consecutive layers) read one stack of exactly their
-    tables, as ``stack_layers(experts)`` left them (the bases are not read:
-    no device sync)."""
+    tables, as ``stack_layers(experts)`` (or ``l2_mk_replicas.install_stacked``
+    with per-layer expert ``stride = n_local + R``) left them (the bases are not
+    read: no device sync)."""
     first = experts[0]
     n_local = getattr(first, _KEY_ATTR)[0]
+    per_layer = n_local if stride is None else int(stride)
     w1 = getattr(first, W1)
-    return w1.shape[0] == len(experts) * n_local and all(
+    return w1.shape[0] == len(experts) * per_layer and all(
         getattr(module, STACK_BASE) is not None and getattr(module, W1) is w1
         for module in experts
     )

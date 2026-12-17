@@ -1749,6 +1749,23 @@ def staged_lookup(embedding, indices, staged) -> torch.Tensor:
     return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)
 
 
+def staged_packed_rows(embedding, tokens: int, heads: int, staged) -> torch.Tensor:
+    """The packed int32 words [tokens * row_words] staged_lookup unpacks, for a
+    consumer that decodes them itself (SGLANG_TPU_DSV41_L2_VERIFY_MK_L01's kernel):
+    an HBM layer's lookup, else the host-staged rows."""
+    mxfp4 = getattr(embedding, "mxfp4", False)
+    row_words = packed_row_words(heads, embedding.dim, 1, mxfp4=mxfp4)
+    if embedding.tpu_hbm_op is not None and hbm_serves(tokens):
+        packed = _hbm_packed_rows(embedding, staged[embedding.tpu_hash_index], heads)
+    else:
+        packed = staged[embedding.tpu_hash_index]
+    if packed.numel() != tokens * row_words:
+        raise RuntimeError(
+            f"Engram packed rows: {packed.numel()} words for {tokens} x {row_words}"
+        )
+    return packed
+
+
 def hbm_serves(padded_tokens: int) -> bool:
     """Whether an HBM Engram layer's rows for this token bucket come from HBM;
     the coordinator and staged_lookup must agree, and every DP rank shares the bucket."""

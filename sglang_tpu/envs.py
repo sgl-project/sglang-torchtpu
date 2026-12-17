@@ -1949,6 +1949,13 @@ class TpuEnvs:
     # and wkv, gathered over TP8 when split) and the model loop skips that layer's
     # Engram. 18 / 24 rows keep the plain exit. Not bitwise (the gate's f32 sums).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK_INDEX=split: fuse an Engram exit layer
+    # (e.g. L14 in 8-13 > 14) inside the segment megakernel using in-kernel
+    # 4-slab FP8 (or 8-slab MXFP4) decode, o-proj RS-hidden piece-streamed wkv
+    # GEMV, and in-kernel TP8 remote-DMA AG, eliminating Seam 1/2 XLA unpack,
+    # wkv scaled_mm, and all-to-all. Independent of L2_VERIFY_MK_ENGRAM_EXIT
+    # (which stays 0); non-bitwise (same FP8 Engram family as L01); default off.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED = EnvBool(False)
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: every l2_mk_segment call takes its entry q / kv
     # at the verify rows and the record scales as [T * 4, 128] (kernel knob mk_trow_in),
     # so XLA runs no pad per call in the index hand-off windows. Bitwise; logs
@@ -1962,6 +1969,24 @@ class TpuEnvs:
     # copy that evens the ranks' expert counts. +R * 0.46 GB per device. Not
     # bitwise where an expert moves (bf16 partials). Empty = off.
     SGLANG_TPU_DSV41_L2_MK_REPLICAS = EnvStr("")
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK: layers 0 and 1 of a verify (6 / 12 / 18 / 24 rows)
+    # as one l2_mk_segment call (Perf Lab K-25 v24 OPT-101 V-534): layer 0 enters from
+    # the embedding rows, both run ratio-0 (SWA-only) attention, and layer 1's Engram
+    # (MXFP4 decode, the TP8 split wkv GEMV under layer 0's o-proj reduce-scatter, the
+    # split gate) runs in the kernel; the call hands layer 1's MoE output to layer 2's
+    # serving front as the unfused layer does, and its SWA rows go to the call writer.
+    # Needs the Engram TP8 split and HBM rows; +19.7 MB per device (layer 1's wkv
+    # slice in the kernel's layout). Not bitwise (fused f32 sums). Logs
+    # site=l2_mk_l01 at boot and per rows bucket.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_L01 = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_VERIFY_MK_L01: bring the L0 + L1 megakernel call to
+    # V-619 + V-631 bitwise knob parity (slab_split, ar1_topo, c1_bf16, trow_out,
+    # drop_shw13t, hide_cmeta, hoist_cs, att_flat_u32; att_pipe=0 freeing dead
+    # dec2 VMEM to restore stage_par at 12 rows; inherits mk_trow_in when
+    # L2_MK_TROW_OPERANDS is on) and, with L2_VERIFY_MK_INDEX=split, run layer 2's
+    # K-9 seam + qa epilogue as its exit (exit_mode="index_pre"). 100% bitwise vs
+    # L2_VERIFY_MK_L01=1 alone; default off.
+    SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY = EnvBool(False)
     # With SGLANG_TPU_DSV41_L2_VERIFY_MK: the segments the boot must engage, else it
     # fails (at load for the boot plan, after warmup for every verify rows bucket,
     # naming each missing segment and its why). Empty = the _SEGMENTS list, or
