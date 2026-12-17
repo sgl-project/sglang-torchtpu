@@ -508,7 +508,9 @@ class TestHiCacheLoadPageIds(CustomTestCase):
 
 def _inflight_batch(s, hicache_load_page_ids=None):
     """A launched batch writing pages 5 and 7, whose load-backs use slot 0."""
-    req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8)
+    req = SimpleNamespace(
+        kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8
+    )
     s.req_to_token_pool.req_to_token[1, :8] = _slots([5, 7]).to(torch.int32)
     return SimpleNamespace(
         reqs=[req],

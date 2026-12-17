@@ -127,7 +127,9 @@ def tpu_update_inflight_kv_write_pages(
     scheduler.tpu_inflight_kv_write_page_ids = page_ids
 
 
-def tpu_hicache_loads_land_by_launch(scheduler: Scheduler, batch: ScheduleBatch) -> bool:
+def tpu_hicache_loads_land_by_launch(
+    scheduler: Scheduler, batch: ScheduleBatch
+) -> bool:
     """Whether a PD prefill batch's HiCache load-backs land before its forward
     launch returns, the same on every rank.
 
