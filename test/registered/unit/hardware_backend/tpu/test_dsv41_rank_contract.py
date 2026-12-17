@@ -944,6 +944,22 @@ ALLOW = {
         "boot check that this rank sits at its TP-group position; the int is "
         "dropped (the traced rank is twoshot_all_reduce._rank_tensor, lifted)",
     ),
+    (D41 + "l2_draft_mk.py", "_boot_reason", "attn_tp_rank"): Entry(
+        "load",
+        2,
+        "boot engage/refusal check (comparison + refusal message): runs from "
+        "prepare, the postprocess_weights hook, before any trace; the traced "
+        "rank is the lifted tensor in try_draft_forward",
+    ),
+    (D41 + "l2_draft_mk.py", "_boot_reason", "moe_ep_rank"): Entry(
+        "load", 2, "the same boot check's other side"
+    ),
+    (D41 + "l2_draft_mk.py", "prepare", "_mesh_rank"): Entry(
+        "load",
+        1,
+        "boot check that this rank sits at its TP-group position; the int is "
+        "dropped (the traced rank is twoshot_all_reduce._rank_tensor, lifted)",
+    ),
     # The layout-2 verify megakernel recipes' paths (classified with the merge;
     # they were unclassified on their own tree too).
     (D41 + "commit_in_verify.py", "check_pair", "_lift_rank"): Entry(

@@ -1994,6 +1994,20 @@ class TpuEnvs:
     # "2-7,8-13" = those; "N" = at least N per rows bucket; "none" = no check.
     # Host-side only (not in the compile-cache key).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT = EnvStr("")
+    # DeepSeek-V4.1 Layout 2: single-call whole-draft megakernel (models/deepseek_v41/
+    # l2_draft_mk.py, kernels/l2_mk_draft.py): fuses entry embedding expand, all 3
+    # DSpark MoE stages (ratio-0 non-causal SWA-128 attention, BF16 wo_a in 2 halves,
+    # FP8 wo_b + 1a RS+AG, K-10, 128-expert top-3 router + EP4xTP2 local expert loop
+    # + 1b mk_combine1), final mHC exit + norm, FP8 LM head GEMM, and 5-step greedy
+    # Markov walk into one remote-DMA Pallas call + local SWA pool writer for
+    # bs in {1, 2, 3, 4} (T=5, 10, 15, 20). Default off (registers no hook).
+    SGLANG_TPU_DSV41_L2_DRAFT_MK = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_DRAFT_MK: local writer for the 3 stages' new SWA rows
+    # after the remote-DMA call (F-0134): "pallas_rmw" (default), "xla", or "sparsecore".
+    SGLANG_TPU_DSV41_L2_DRAFT_MK_WRITER = EnvStr("pallas_rmw")
+    # With SGLANG_TPU_DSV41_L2_DRAFT_MK: force the BF16 LM-head vocab slice inside
+    # the whole-draft megakernel (also auto-selected whenever MARKOV_FP8_HEAD=0).
+    SGLANG_TPU_DSV41_L2_DRAFT_MK_BF16_HEAD = EnvBool(False)
     # Under the TP8 layout: bind each attention layer's local sink
     # also as an f32 (1, heads) row buffer, which csa2 takes as is and turns into its
     # (heads, 1) column inside the kernel, instead of slicing the padded per-rank sink

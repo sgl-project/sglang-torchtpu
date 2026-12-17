@@ -2415,7 +2415,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
-    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor,
+        DraftLattice | None,
+        torch.Tensor | None,
+    ]:
         """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts,
         lattice and the verify tokens the draft program returned (or None)."""
         padded_bs = state.seq_lens.shape[0]
@@ -2481,7 +2486,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         packed_result.issue_pending_reads()
         hidden = logits_output.hidden_states
         draft_tokens = logits_output.next_draft_tokens
-        if hidden is None or draft_tokens is None:
+        if draft_tokens is None or (hidden is None and self._sampled_drafts):
             raise RuntimeError("Draft forward returned no hidden or draft tokens.")
         verify_tokens = None
         if self._emits_verify_tokens():
@@ -2489,7 +2494,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
             verify_tokens = draft_verify_tokens.emitted(logits_output)
         return (
-            hidden.view(padded_bs, width, -1),
+            None if hidden is None else hidden.view(padded_bs, width, -1),
             draft_tokens,
             logits_output.next_draft_lattice,
             verify_tokens,

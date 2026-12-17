@@ -1766,6 +1766,10 @@ def _l2_verify_mk_hook_specs():
     return hook_specs()
 
 
+def _l2_draft_mk_hook_specs():
+    from sglang_tpu.models.deepseek_v41.l2_draft_mk import hook_specs
+
+    return hook_specs()
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -2309,4 +2313,5 @@ def hook_specs():
         # weights (router bias, sink rows, scales) that the hooks above rewrite
         # after postprocess_weights (the expert-layout router permutation).
         *_l2_verify_mk_hook_specs(),
+        *_l2_draft_mk_hook_specs(),
     ]
