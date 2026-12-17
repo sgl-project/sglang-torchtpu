@@ -35,6 +35,45 @@ def prepare_d_static_inputs(
     )
 
 
+class _Tree2048Acc:
+    """Accumulates [rows, LANE] squared norms in exact 2048-col VPU binary-tree order."""
+
+    def __init__(self, rows: int, col_step: int) -> None:
+        self.sq = jnp.zeros((rows, LANE), dtype=jnp.float32)
+        self.n_per = max(1, 2048 // col_step)
+        self.stack: list[jax.Array | None] = []
+        self.idx = 0
+
+    def add(self, x_sq: jax.Array) -> None:
+        cur = x_sq if x_sq.shape[1] == LANE else vpu_tree_sum_128(x_sq)
+        pos = self.idx
+        lvl = 0
+        while (pos >> lvl) & 1:
+            prev = self.stack[lvl]
+            assert prev is not None
+            cur = prev + cur
+            self.stack[lvl] = None
+            lvl += 1
+        if lvl == len(self.stack):
+            self.stack.append(cur)
+        else:
+            self.stack[lvl] = cur
+        self.idx += 1
+        if self.idx == self.n_per:
+            root = self.stack[-1]
+            assert root is not None
+            self.sq = self.sq + root
+            self.stack.clear()
+            self.idx = 0
+
+    def finish(self) -> jax.Array:
+        rem: jax.Array | None = None
+        for v in self.stack:
+            if v is not None:
+                rem = v if rem is None else (v + rem)
+        return self.sq if rem is None else (self.sq + rem)
+
+
 def pallas_combine_unpool_residual_nextnorm_4slab(
     out_buf_3d: jax.Array,
     inv_perm_c: jax.Array,
@@ -329,7 +368,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         else tok_tile_eff
     )
     if use_d_w6_fast and h_dim % 1024 == 0:
-        _p3_rb_top, _p3_step_top = 64, 256
+        _p3_rb_top, _p3_step_top = 128, 256
     elif (
         tok_tile_eff == 128
         and d_fast_dma
@@ -1067,7 +1106,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
             )
 
             # Phase 3: Prefetched 4-slab stream_mid gated residual + next_in variance
-            sq_next_128 = jnp.zeros((tok_tile_eff, LANE), dtype=jnp.float32)
+            sq_acc_p3 = _Tree2048Acc(tok_tile_eff, p34_col_step)
             for s in range(num_slabs):
                 pltpu.make_async_copy(
                     src_ref=smid_2x_ref.at[s],
@@ -1113,11 +1152,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     fw_buf_ref[s, :, cn0:cn1] = new_s
                     if stream_bf16_out:
                         ns_2x_ref[s % 2, :, cn0:cn1] = new_s.astype(jnp.bfloat16)
-                    sq_next_128 = sq_next_128 + (
-                        new_s * new_s
-                        if p34_col_step == LANE
-                        else vpu_tree_sum_128(new_s * new_s)
-                    )
+                    sq_acc_p3.add(new_s * new_s)
 
                 if stream_bf16_out:
                     pltpu.make_async_copy(
@@ -1136,6 +1171,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sem=ns_sem_ref.at[s],
                     ).start()
 
+            sq_next_128 = sq_acc_p3.finish()
             inv_rms_next = jax.lax.rsqrt(
                 jnp.sum(sq_next_128, axis=1, keepdims=True) * jnp.float32(inv_h)
                 + jnp.float32(rms_eps)
@@ -1809,7 +1845,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             sem=out_dma_sem.at[_p3_bi],
                         ).wait()
                 ir_r = inv_rms_ffn[rb0:rb1, :]
-                sq_r = jnp.zeros((p3_rb, LANE), dtype=jnp.float32)
+                sq_acc_r = _Tree2048Acc(p3_rb, min(p_step, p3_step))
                 amax_r = (
                     jnp.zeros((p3_rb, LANE), dtype=jnp.float32)
                     if emit_fp8_attn_in
@@ -1836,9 +1872,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     if p3_step > p_step:
                         for k2 in range(0, p3_step, p_step):
                             ns_k = new_s[:, k2 : k2 + p_step]
-                            sq_r = sq_r + vpu_tree_sum_128(ns_k * ns_k)
+                            sq_acc_r.add(ns_k * ns_k)
                     else:
-                        sq_r = sq_r + vpu_tree_sum_128(new_s * new_s)
+                        sq_acc_r.add(new_s * new_s)
                     if emit_fp8_attn_in:
                         unscaled_next = new_s * vecs_ref[4:5, c0:c1]
                         amax_r = jnp.maximum(
@@ -1859,7 +1895,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             dst_ref=smid_vmem_ref.at[pl.ds(rb0, p3_rb), :],
                             sem=smid_dma_sem.at[_p3_bi],
                         ).start()
-                sq_parts.append(sq_r)
+                sq_parts.append(sq_acc_r.finish())
                 if emit_fp8_attn_in:
                     amax_parts.append(amax_r)
 
