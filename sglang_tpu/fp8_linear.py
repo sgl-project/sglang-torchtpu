@@ -149,9 +149,42 @@ def _requantize_tpu_block_fp8_to_channelwise(
         )
     weight_dequant = torch.cat(dequantized_shards, dim=0)
 
+    k_shards = int(getattr(layer, K_SHARDS_ATTR, 0) or 0)
+    if k_shards:
+        _set_k_shard_fp8_weight(layer, weight_dequant, weight.dtype, k_shards)
     _set_channelwise_fp8_weight(layer, weight_dequant, weight.dtype)
     _clear_replaced_param(layer, "weight_scale_inv")
     layer.weight_block_size = None
+
+
+# Set on a dense linear (before its weights load) to also keep its block-FP8
+# checkpoint weight quantized per K shard: the value is the shard count.
+K_SHARDS_ATTR = "_tpu_fp8_k_shards"
+
+
+def _set_k_shard_fp8_weight(
+    layer: Module, weight: torch.Tensor, dtype: torch.dtype, k_shards: int
+) -> None:
+    """Also store the dequantized ``[N, K]`` weight quantized the way a row-parallel
+    layer split ``k_shards`` ways quantizes its own K shard: one scale per (output
+    row, shard), each shard as ``_set_channelwise_fp8_weight`` quantizes a whole
+    weight. ``layer.weight_k_shards`` is ``[K, N]`` fp8 (the shards in K order) and
+    ``layer.weight_k_shard_scale`` ``[k_shards, N]`` float32."""
+    n, k = weight.shape
+    if k % k_shards:
+        raise ValueError(f"K={k} does not split into {k_shards} shards")
+    shard = k // k_shards
+    dtype_max = torch.finfo(dtype).max
+    codes, scales = [], []
+    for r in range(k_shards):
+        w = weight[:, r * shard : (r + 1) * shard].to(torch.float32)
+        scale = torch.clamp(w.abs().amax(dim=1, keepdim=True) / dtype_max, min=1e-12)
+        codes.append(torch.clamp(w / scale, min=-dtype_max, max=dtype_max).to(dtype))
+        scales.append(scale.reshape(1, n))
+    layer.weight_k_shards = Parameter(
+        torch.cat(codes, dim=1).t().contiguous(), requires_grad=False
+    )
+    layer.weight_k_shard_scale = Parameter(torch.cat(scales), requires_grad=False)
 
 
 def _set_channelwise_fp8_weight(
