@@ -4468,12 +4468,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if cand_pg_hbm_swa
         else 0
     )
+    _d2_keep_pg_smem_w142 = (
+        rows == 128
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
+    )
+    _d2_keep_pg_smem_w146 = (
+        rows in (256, 384, 512)
+        and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
+    )
     _d2_b128_keep_pg_smem = bool(
         world_size == 8
         and kv_pack_dense2
-        and rows == 128
         and (not plan_ful["has_quest"])
-        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
+        and (_d2_keep_pg_smem_w142 or _d2_keep_pg_smem_w146)
     )
     if cand_pg_hbm_ful and (not _d2_b128_keep_pg_smem):
         pg_ful_stride = int(
