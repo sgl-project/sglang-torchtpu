@@ -916,11 +916,30 @@ def _select_dequant_row_tile(
     rows: int,
     max_tile: int = 512,
     cands: tuple[int, ...] = (512, 256, 128),
+    *,
+    bytes_per_row: int = 0,
+    max_vmem_bytes: int = 52 * 1024 * 1024,
 ) -> int:
-    """Pick the largest 128-aligned row tile <= max_tile dividing rows to bound VMEM <= 16 MiB."""
+    """Pick the largest 128-aligned row tile <= max_tile dividing rows within VMEM budget."""
     for cand in cands:
-        if cand <= max_tile and cand <= rows and rows % cand == 0:
+        if (
+            cand <= max_tile
+            and cand <= rows
+            and rows % cand == 0
+            and (
+                bytes_per_row <= 0
+                or cand <= 512
+                or cand * bytes_per_row <= max_vmem_bytes
+            )
+        ):
             return cand
+    if (
+        bytes_per_row > 0
+        and rows > 512
+        and rows * bytes_per_row > max_vmem_bytes
+        and rows % 64 == 0
+    ):
+        return 64
     return rows
 
 
@@ -1098,16 +1117,25 @@ def dequant_chunk_gmm_layout(
     )
     blocks_per_step = col_step // 128
     align_rows = math.gcd(ck_tok, row_offset) if row_offset else ck_tok
+    bytes_per_row = 2 * (raw_cols + 2 * hidden_sz)
     row_tile = _select_dequant_row_tile(
-        align_rows, 512, cands=(512, 384, 256, 128)
+        align_rows,
+        2048,
+        cands=(2048, 1536, 1024, 768, 512, 384, 256, 128),
+        bytes_per_row=bytes_per_row,
     )
     num_rt = ck_tok // row_tile
     rt_offset = row_offset // row_tile
+    t_step = (
+        256
+        if (row_tile >= 1024 and row_tile % 256 == 0)
+        else (128 if (row_tile >= 128 and row_tile % 128 == 0) else row_tile)
+    )
 
     def _k(*refs):
         i8_ref, dst_out_ref = refs[-2:]
-        for t_blk in range(row_tile // 128):
-            r0, r1 = t_blk * 128, (t_blk + 1) * 128
+        for t_blk in range(row_tile // t_step):
+            r0, r1 = t_blk * t_step, (t_blk + 1) * t_step
             ps = i8_ref[0, r0:r1, hidden_sz : hidden_sz + LANE]
             lo_u16 = ps[:, 0:1].astype(jnp.int32) & jnp.int32(0xFF)
             hi_u16 = (ps[:, 64:65].astype(jnp.int32) & jnp.int32(0xFF)) << 8
@@ -1118,7 +1146,7 @@ def dequant_chunk_gmm_layout(
                 c0, c1 = c_blk * col_step, (c_blk + 1) * col_step
                 val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_128x1
                 dst_out_ref[0, r0:r1, c0 // 128 : c1 // 128, :] = val.reshape(
-                    128, blocks_per_step, 128
+                    t_step, blocks_per_step, 128
                 )
 
     in_specs = [pl.BlockSpec((1, row_tile, raw_cols), lambda r, rt: (r, rt, 0))]
@@ -1142,7 +1170,7 @@ def dequant_chunk_gmm_layout(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel", "parallel"),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=(56 * 1024 * 1024 if row_tile >= 768 else 32 * 1024 * 1024),
         ),
         name=f"dequant_chunk_gmm_layout_psc{suffix}",
     )(*args)
