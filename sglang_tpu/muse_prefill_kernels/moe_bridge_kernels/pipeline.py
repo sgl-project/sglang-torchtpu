@@ -2663,6 +2663,8 @@ def fused_moe_full_bridge_and_ffn(
     stream_bf16: bool = False,
     topk_prune_cfg: jax.Array | None = None,
     ag_fp4_scale: float = 0.0,
+    extra_ag_inputs: tuple[jax.Array, ...] = (),
+    wgate_ag_overlap_mode: int | None = None,
 ) -> tuple[jax.Array, ...]:
     """End-to-end unified shard_map: Kernel B1 + Overlapped B2/AG/Routing + Kernel C + Kernel D.
 
@@ -2718,8 +2720,19 @@ def fused_moe_full_bridge_and_ffn(
             vt_arg = valid_tokens
         if not in_shard_map and topk_prune_cfg is not None:
             tkp_cfg = extra_args[_extra_idx]
+            _extra_idx += 1
         else:
             tkp_cfg = topk_prune_cfg
+        eff_extra_ag_n = len(extra_ag_inputs)
+        extra_ag_xs = (
+            extra_args[_extra_idx : _extra_idx + eff_extra_ag_n]
+            if eff_extra_ag_n
+            else ()
+        )
+        if len(extra_ag_xs) != eff_extra_ag_n:
+            raise ValueError(
+                f"Expected {eff_extra_ag_n} extra_ag inputs, got {len(extra_ag_xs)}"
+            )
         _has_topk_prune = tkp_cfg is not None
         if _has_topk_prune and topk > 8:
             raise ValueError(f"PREFILL_TOPK_PRUNE requires topk <= 8, got {topk}")
@@ -4887,6 +4900,36 @@ def fused_moe_full_bridge_and_ffn(
             and t_local < 256
         )
 
+        if wgate_ag_overlap_mode is None:
+            _wgate_ovl_env = getattr(
+                envs, "SGLANG_TPU_MUSE_KERNEL_MOE_OVERLAP_WGATE_AG", None
+            )
+            _wgate_ovl_mode = (
+                int(_wgate_ovl_env.get() or 0) if _wgate_ovl_env is not None else 0
+            )
+        else:
+            _wgate_ovl_mode = int(wgate_ag_overlap_mode)
+        extra_ag_outs: tuple[jax.Array, ...] = ()
+        if extra_ag_xs and _wgate_ovl_mode != 2:
+            # Gate post-B2 AG so extra static weight AGs overlap GMM_1+GMM_2 without B2 AG contention.
+            if hidden_states is not None:
+                _ag_locked = jax.lax.optimization_barrier((*extra_ag_xs, hidden_states))
+                _ag_ins, hidden_states = _ag_locked[:-1], _ag_locked[-1]
+            elif _w82_half_payload is not None:
+                _ag0_locked = jax.lax.optimization_barrier((*extra_ag_xs, _w82_half_payload[0][0]))
+                _ag_ins = _ag0_locked[:-1]
+                _w82_half_payload = (
+                    (_ag0_locked[-1], *_w82_half_payload[0][1:]),
+                    *_w82_half_payload[1:],
+                )
+            else:
+                _ag_locked = jax.lax.optimization_barrier((*extra_ag_xs, attn_s))
+                _ag_ins, attn_s = _ag_locked[:-1], _ag_locked[-1]
+            extra_ag_outs = tuple(
+                jax.lax.all_gather(x, axis_name=expert_axis, axis=0, tiled=False)
+                for x in _ag_ins
+            )
+
         with jax.named_scope("stage3_kernel_c_gmm_fused_rs"):
             if ep_tp2_mode:
                 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_op import (
@@ -6018,6 +6061,28 @@ def fused_moe_full_bridge_and_ffn(
                         out_buf_3d, inv_perm_c = _run_1pass_moe()
 
         with jax.named_scope("stage4_kernel_d_combine_unpool_norms"):
+            if extra_ag_xs and _wgate_ovl_mode == 2:
+                # Gate extra static weight AGs behind GMM_1+GMM_2 so they overlap Kernel D without MoE RS contention.
+                if _w82_half_outs is not None:
+                    _ag_locked = jax.lax.optimization_barrier(
+                        (*extra_ag_xs, _w82_half_outs[-1][0])
+                    )
+                    _ag_ins = _ag_locked[:-1]
+                    _w82_half_outs = (
+                        *_w82_half_outs[:-1],
+                        (_ag_locked[-1], *_w82_half_outs[-1][1:]),
+                    )
+                else:
+                    _ag_locked = jax.lax.optimization_barrier(
+                        (*extra_ag_xs, out_buf_3d)
+                    )
+                    _ag_ins, out_buf_3d = _ag_locked[:-1], _ag_locked[-1]
+                extra_ag_outs = tuple(
+                    jax.lax.all_gather(
+                        x, axis_name=expert_axis, axis=0, tiled=False
+                    )
+                    for x in _ag_ins
+                )
             d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)
             d_opt_val = int(d_opt_env.get()) if d_opt_env is not None else 0
             eff_emit_static_fp8 = d_emit_static_fp8_attn_in or (
@@ -6222,15 +6287,18 @@ def fused_moe_full_bridge_and_ffn(
             if eff_stream_bf16 and not uses_native_4slab_d:
                 new_stream = new_stream.astype(jnp.bfloat16)
 
-        if next_in_gather_rows:
-            return (
+        base_ret = (
+            (
                 new_stream,
                 next_attn_in,
                 raw_local_topk_ids,
                 local_topk_weights,
                 next_in_gathered,
             )
-        return new_stream, next_attn_in, raw_local_topk_ids, local_topk_weights
+            if next_in_gather_rows
+            else (new_stream, next_attn_in, raw_local_topk_ids, local_topk_weights)
+        )
+        return (*base_ret, *extra_ag_outs)
 
     args = (
         attn_out_sharded,
@@ -6257,7 +6325,7 @@ def fused_moe_full_bridge_and_ffn(
         next_input_norm_w,
     )
     if in_shard_map:
-        return _full_body(*args)
+        return _full_body(*args, *extra_ag_inputs)
     assert not next_in_gather_rows, "next_in_gather_rows needs in_shard_map"
     base_in_specs = (
         P(expert_axis, None),  # attn_out_sharded
@@ -6289,16 +6357,20 @@ def fused_moe_full_bridge_and_ffn(
     if topk_prune_cfg is not None:
         base_in_specs = base_in_specs + (P(),)
         args = args + (topk_prune_cfg,)
+    if extra_ag_inputs:
+        base_in_specs = base_in_specs + (P(expert_axis),) * len(extra_ag_inputs)
+        args = args + tuple(extra_ag_inputs)
+    out_specs = (
+        P(expert_axis, None),
+        P(expert_axis, None),
+        P(expert_axis, None),
+        P(expert_axis, None),
+    ) + (P(expert_axis),) * len(extra_ag_inputs)
     return jax.shard_map(
         _full_body,
         mesh=mesh,
         in_specs=base_in_specs,
-        out_specs=(
-            P(expert_axis, None),
-            P(expert_axis, None),
-            P(expert_axis, None),
-            P(expert_axis, None),
-        ),
+        out_specs=out_specs,
         check_vma=False,
     )(*args)
 
