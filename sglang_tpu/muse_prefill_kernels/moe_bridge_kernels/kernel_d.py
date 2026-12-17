@@ -208,11 +208,27 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     num_fp8_kb = (he_dim // eff_fp8_qbs) if use_blk_fp8_unpool else 1
     use_salu_overlap = salu_overlap or envs.SGLANG_TPU_MUSE_KERNEL_D_SALU_OVERLAP.get()
     num_rows = chunk_size - row_start if num_rows is None else num_rows
+    d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)
+    eff_d_opt = int(d_opt_env.get()) if d_opt_env is not None else 0
+    d_fast_dma = (eff_d_opt & 1) != 0
+    d_mxu_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE", None)
+    d_mxu_ok = (
+        bool(d_mxu_env is not None and d_mxu_env.get())
+        and topk == 8
+        and LANE == 16 * topk
+        and chunk_size % 16 == 0
+        and num_rows % 16 == 0
+    )
+    allow_bf16_w6_fast = bool(
+        not stream_bf16_out
+        and d_fast_dma
+        and (not scrub_mxu_nan or d_mxu_ok)
+    )
     allow_4slab_bf16_next = bool(
         not emit_fp8_attn_in
         and not use_blk_fp8_unpool
         and fp8_unpool
-        and in_buf_is_fp8
+        and (in_buf_is_fp8 or allow_bf16_w6_fast)
     )
     use_zero_spill = (
         zero_spill
@@ -223,7 +239,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 tok_tile_eff == 128
                 and (emit_static_fp8_attn_in or allow_4slab_bf16_next)
                 and fp8_unpool
-                and in_buf_is_fp8
+                and (in_buf_is_fp8 or allow_bf16_w6_fast)
                 and num_rows >= 128
             )
         )
@@ -271,9 +287,6 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     )
 
     num_steps = num_rows // tok_tile_eff
-    d_opt_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_OPT", None)
-    eff_d_opt = int(d_opt_env.get()) if d_opt_env is not None else 0
-    d_fast_dma = (eff_d_opt & 1) != 0
     if (
         t64_sub_n == 512
         and not use_zero_spill
@@ -288,14 +301,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     d_fuse_p34 = (
         ((eff_d_opt & 2) != 0) and not emit_fp8_attn_in and tok_tile_eff <= 64
     )
-    d_mxu_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_D_MXU_COMBINE", None)
     eff_mxu_combine = (
-        bool(d_mxu_env is not None and d_mxu_env.get())
-        and topk == 8
-        and LANE == 16 * topk
-        and chunk_size % 16 == 0
+        d_mxu_ok
         and tok_tile_eff % 16 == 0
-        and num_rows % 16 == 0
         and not (use_zero_spill and kmajor_buf)
     )
     fuse_mxu_blk512_q16 = bool(
