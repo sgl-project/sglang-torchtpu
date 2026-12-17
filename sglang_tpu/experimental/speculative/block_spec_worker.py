@@ -534,7 +534,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         own = self._fused_accept_variant_of(
             padded_bs=pbs,
             has_top_k=(
-                self._verify_logits_output_mode(bucket, draft_result)
+                self._verify_logits_output_mode(bucket, draft_result, batch)
                 is LogitsOutputMode.DISTRIBUTED_TOP_K
             ),
             greedy=bucket.temperatures is None or bucket.top_ks is None,
@@ -576,12 +576,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         simulated accept, and the MLP sync's gathered is_tpu_sampled_in_batch (a
         served step fuses only when no rank samples; a rank missing the column
         reads True, never assuming its peers greedy)."""
-        if self._simulate_acc_len <= 0 and getattr(
-            batch, "is_tpu_sampled_in_batch", True
-        ):
+        sampled_anywhere = bool(getattr(batch, "is_tpu_sampled_in_batch", True))
+        if self._simulate_acc_len <= 0 and sampled_anywhere:
             return None
         return self._fused_accept_variant_of(
-            padded_bs=pbs, has_top_k=self._verify_top_k_width == 1, greedy=True
+            padded_bs=pbs,
+            has_top_k=self._verify_top_k_width == 1 and not sampled_anywhere,
+            greedy=True,
         )
 
     def _build_tail_writer_carry(
@@ -1177,13 +1178,19 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         return used
 
     def _commit_in_verify_window(
-        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ):
         """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step whose accept fuses into
         commit's writer runs the verify and that writer as one program
         (commit_in_verify.window); any other step as before."""
         if not self._commit_in_verify:
-            return super()._commit_in_verify_window(bucket, rows, draft_result)
+            return super()._commit_in_verify_window(
+                bucket, rows, draft_result, batch=batch
+            )
         if (
             self._commit_in_verify_skip_unselected
             and bucket.state.seq_lens.shape[0] not in self._commit_in_verify_buckets
@@ -1193,12 +1200,18 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             from sglang_tpu.models.deepseek_v41 import commit_in_verify
 
             commit_in_verify.count_unselected()
-            return super()._commit_in_verify_window(bucket, rows, draft_result)
-        return self._commit_in_verify_scope(bucket, rows, draft_result)
+            return super()._commit_in_verify_window(
+                bucket, rows, draft_result, batch=batch
+            )
+        return self._commit_in_verify_scope(bucket, rows, draft_result, batch=batch)
 
     @contextlib.contextmanager
     def _commit_in_verify_scope(
-        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ):
         from sglang_tpu.models.deepseek_v41 import commit_in_verify
 
@@ -1210,7 +1223,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             return
         variant = self._fused_accept_variant_of(
             padded_bs=padded_bs,
-            has_top_k=self._verify_logits_output_mode(bucket, draft_result)
+            has_top_k=self._verify_logits_output_mode(bucket, draft_result, batch)
             is LogitsOutputMode.DISTRIBUTED_TOP_K,
             greedy=bucket.temperatures is None or bucket.top_ks is None,
         )
@@ -2549,7 +2562,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._target_worker.model_runner.model
         )
         if width == 1:
-            # The vocab-parallel head's top-1, under simulation only.
+            # The vocab-parallel FP8 head's top-1 for eligible greedy verifies.
             return width
         if width is not None and width != TARGET_CANDIDATES:
             raise ValueError(

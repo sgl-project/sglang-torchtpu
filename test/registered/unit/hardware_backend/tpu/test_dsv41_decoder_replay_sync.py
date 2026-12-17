@@ -196,6 +196,61 @@ class TestSampledColumn(CustomTestCase):
             # A MIXED container votes for its attached verify batch too.
             self.assertEqual(sync._local_sampled(self._batch(True, False)), 1)
             self.assertEqual(sync._local_sampled(None), 0)
+        # VERIFY_TOP1 with VOCAB_PARALLEL_FP8 also activates the vote (even with
+        # WRITER_IN_TAIL=0) so attention-DP ranks agree on top-1 vs full logits,
+        # and full-logits transforms (logprobs, grammar, penalties, logit bias,
+        # per-request min_new_tokens) vote 1 consistently with can_use_greedy_top1.
+        with (
+            flag.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.override(True),
+        ):
+            self.assertEqual(sync._local_sampled(self._batch(True)), 0)
+            self.assertEqual(sync._local_sampled(self._batch(False)), 1)
+            self.assertEqual(sync._local_sampled(None), 0)
+            self.assertEqual(
+                sync._local_sampled(
+                    SimpleNamespace(
+                        return_logprob=True,
+                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                    )
+                ),
+                1,
+            )
+            self.assertEqual(
+                sync._local_sampled(
+                    SimpleNamespace(
+                        has_grammar=True,
+                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                    )
+                ),
+                1,
+            )
+            self.assertEqual(
+                sync._local_sampled(
+                    SimpleNamespace(
+                        sampling_info=SimpleNamespace(
+                            is_all_greedy=True, logit_bias=object()
+                        )
+                    )
+                ),
+                1,
+            )
+            self.assertEqual(
+                sync._local_sampled(
+                    SimpleNamespace(
+                        reqs=[
+                            SimpleNamespace(
+                                sampling_params=SimpleNamespace(
+                                    temperature=0.0, top_k=1, min_new_tokens=4
+                                )
+                            )
+                        ],
+                        sampling_info=SimpleNamespace(is_all_greedy=True),
+                    )
+                ),
+                1,
+            )
 
     def test_column_order_and_gather(self):
         width = _info()._get_local_tensor("cpu").numel()

@@ -372,8 +372,11 @@ class TpuEnvs:
     # Under the TP8 layout the FP8 head scores the TP group's first rank's rows, as
     # the BF16 head does.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 = EnvBool(False)
-    # With VOCAB_PARALLEL_FP8 under simulated real-draft-token acceptance, the target
-    # verify returns only each row's top-1 token. False returns the full logits.
+    # With VOCAB_PARALLEL_FP8, eligible greedy target verifies (real serving and
+    # simulated acceptance alike; all requests greedy with no logprobs, penalties,
+    # logit_bias, custom logit processors, or grammar) return only each row's
+    # top-1 token. Non-greedy or ineligible batches fall back to full logits.
+    # False disables the top-1 verify op altogether.
     SGLANG_TPU_DSV41_VERIFY_TOP1 = EnvBool(True)
     # The DSpark draft's base logits (compute_base_logits) score against the LM head's
     # BF16 vocab slice even when VOCAB_PARALLEL_FP8 gives the target the FP8 copy.
@@ -1274,8 +1277,9 @@ class TpuEnvs:
     # Under simulated acceptance (SGLANG_SIMULATE_ACC_LEN > 0) with
     # SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token, the TPU spec worker skips the
     # sampled accept and commits the real draft tokens plus the target's greedy bonus;
-    # the FP8 vocab-parallel head then returns only each verify row's top-1
-    # (SGLANG_TPU_DSV41_VERIFY_TOP1). On eligible DSpark steps (compiled simulation,
+    # eligible greedy verifies return only each verify row's top-1
+    # (SGLANG_TPU_DSV41_VERIFY_TOP1), while non-greedy batches keep full logits.
+    # On eligible DSpark steps (compiled simulation,
     # packed results) ACCEPT_IN_WRITER fuses this accept into the draft KV writer, and
     # WRITER_IN_TAIL runs that writer in the verify tail. Without simulation only
     # greedy accepts fuse; sampled accepts keep their own op.

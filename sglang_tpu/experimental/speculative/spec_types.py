@@ -87,6 +87,10 @@ class BucketState(NamedTuple):
       target_candidates: Every sampled row filters the target to top_k <=
         spec_ops.TARGET_CANDIDATES and nothing else, so acceptance can run on
         the target's top candidates instead of the whole vocabulary.
+      greedy_top1_eligible: True iff every active request in this verify batch
+        is strictly eligible for the top-1 greedy LM head (all greedy, no
+        logprobs, no penalties/min_new_tokens/logit_bias/custom logit
+        processors, and no grammar/structured output).
     """
 
     key: torch.Tensor
@@ -100,6 +104,7 @@ class BucketState(NamedTuple):
     need_top_p: bool = False
     need_min_p: bool = False
     target_candidates: bool = False
+    greedy_top1_eligible: bool = True
 
     @property
     def need_filters(self) -> bool:

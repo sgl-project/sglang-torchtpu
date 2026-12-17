@@ -70,9 +70,9 @@ def distributed_top_k_candidate_width(logits_processor, lm_head) -> Optional[int
     TPU-owned state.
     """
 
-    # The DSV4.1 vocab-parallel head under simulated real-draft-token acceptance reduces each
-    # row to its top-1 itself (a load-time op, no negotiation); only the
-    # simulated verify asks for it, and no sampling batch takes a width of 1.
+    # The DSV4.1 vocab-parallel FP8 head reduces each row to its top-1 itself
+    # (a load-time op, no negotiation); only eligible greedy verifies ask for
+    # it, and no non-speculative sampling batch takes a width of 1.
     if getattr(lm_head, "head_op_fp8_top1", None) is not None:
         return 1
 
@@ -237,6 +237,132 @@ def _is_speculative_batch(forward_batch) -> bool:
         return True
     spec_algorithm = getattr(forward_batch, "spec_algorithm", None)
     return spec_algorithm is not None and not spec_algorithm.is_none()
+
+
+def can_use_greedy_top1(batch, sampling_info=None) -> bool:
+    """Return True iff a verify batch is strictly eligible for the top-1 greedy LM head.
+
+    Every active request in the batch must be greedy (temperature == 0 / top_k == 1),
+    with no logprobs, no penalties (repetition / presence / frequency / min_new_tokens),
+    no logit bias, no custom logit processors, no sampling masks / watermarks, and
+    no grammar / structured-output constraints.
+
+    Applies identically in real production serving (SGLANG_SIMULATE_ACC_LEN == 0)
+    and under simulated acceptance (SGLANG_SIMULATE_ACC_LEN > 0): any non-greedy
+    (temp > 0) or otherwise ineligible batch falls back to full logits.
+    """
+    if batch is None and sampling_info is None:
+        return False
+    info = (
+        sampling_info
+        if sampling_info is not None
+        else getattr(batch, "sampling_info", None)
+    )
+    if info is None:
+        return False
+
+    # 1. Every active request must be greedy (temperature == 0 -> top_k == 1).
+    if not getattr(info, "is_all_greedy", False):
+        return False
+    top_ks = getattr(info, "top_ks", None)
+    if isinstance(top_ks, torch.Tensor) and top_ks.device.type == "cpu":
+        n_live = getattr(info, "real_batch_size", None)
+        live_top_ks = top_ks[:n_live] if n_live is not None else top_ks
+        if live_top_ks.numel() > 0 and bool((live_top_ks > 1).any()):
+            return False
+
+    # 2. No logprobs requested (batch-level flags).
+    if getattr(batch, "return_logprob", False):
+        return False
+    top_logprobs_nums = getattr(batch, "top_logprobs_nums", None)
+    if top_logprobs_nums and any(n and n > 0 for n in top_logprobs_nums):
+        return False
+    token_ids_logprobs = getattr(batch, "token_ids_logprobs", None)
+    if token_ids_logprobs and any(x for x in token_ids_logprobs):
+        return False
+
+    # 3. No grammar / structured output / sampling mask constraints.
+    if getattr(batch, "has_grammar", False):
+        return False
+    grammars = getattr(info, "grammars", None)
+    if grammars and any(g is not None for g in grammars):
+        return False
+    if getattr(info, "sampling_mask_batch_indices", None) is not None:
+        return False
+
+    # 4. No penalties, min_new_tokens, logit_bias, custom logit processors, or watermark.
+    if getattr(info, "logit_bias", None) is not None:
+        return False
+    if getattr(info, "acc_additive_penalties", None) is not None:
+        return False
+    if getattr(info, "acc_scaling_penalties", None) is not None:
+        return False
+    orch = getattr(info, "penalizer_orchestrator", None)
+    if orch is not None and getattr(orch, "is_required", False):
+        return False
+    if getattr(info, "has_custom_logit_processor", False):
+        return False
+    if getattr(info, "custom_logit_processor", None):
+        return False
+    if getattr(info, "has_watermark_candidates", False):
+        return False
+    wm = getattr(info, "watermark_enabled", None)
+    if wm is not None:
+        if isinstance(wm, torch.Tensor):
+            if wm.device.type != "cpu" or bool(wm.any()):
+                return False
+        elif bool(wm):
+            return False
+
+    # 5. Per-request checks when batch.reqs is populated (guards against
+    #    unnormalized SamplingParams, min_new_tokens, penalties, structured
+    #    output, and logprobs even if a penalizer orchestrator was not built).
+    reqs = getattr(batch, "reqs", None)
+    if reqs:
+        for req in reqs:
+            if getattr(req, "return_logprob", False):
+                return False
+            if (getattr(req, "top_logprobs_num", 0) or 0) > 0:
+                return False
+            if getattr(req, "token_ids_logprob", None):
+                return False
+            if getattr(req, "grammar", None) is not None:
+                return False
+            if getattr(req, "custom_logit_processor", None) is not None:
+                return False
+            sp = getattr(req, "sampling_params", None)
+            if sp is not None:
+                # SamplingParams.__init__ normalizes 0 <= temp < _SAMPLING_EPS
+                # to (temperature=1.0, top_k=1), so a normalized greedy request
+                # has top_k == 1 while an unnormalized greedy mock has temp == 0.
+                sp_top_k = getattr(sp, "top_k", None)
+                sp_temp = getattr(sp, "temperature", None)
+                if sp_top_k is not None:
+                    if sp_top_k > 1:
+                        return False
+                    if sp_top_k < 1 and (sp_temp is None or sp_temp > 0.0):
+                        return False
+                elif sp_temp is not None and sp_temp > 0.0:
+                    return False
+                if (getattr(sp, "min_new_tokens", 0) or 0) > 0:
+                    return False
+                if getattr(sp, "repetition_penalty", 1.0) != 1.0:
+                    return False
+                if getattr(sp, "presence_penalty", 0.0) != 0.0:
+                    return False
+                if getattr(sp, "frequency_penalty", 0.0) != 0.0:
+                    return False
+                if getattr(sp, "logit_bias", None) is not None:
+                    return False
+                if (
+                    getattr(sp, "json_schema", None) is not None
+                    or getattr(sp, "regex", None) is not None
+                    or getattr(sp, "ebnf", None) is not None
+                    or getattr(sp, "structural_tag", None) is not None
+                ):
+                    return False
+
+    return True
 
 
 def distributed_top_k_for_batch(

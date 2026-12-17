@@ -662,6 +662,9 @@ class TestTp8LayoutHead(CustomTestCase):
                     mock.patch.object(
                         vph, "_build_head_op_fp8", return_value=_FakeOp()
                     ) as build_fp8,
+                    mock.patch.object(
+                        vph, "_build_head_op_fp8_top1", return_value=_FakeOp()
+                    ),
                 ):
                     self.assertTrue(vph.shard_lm_head(model))
                     self.assertTrue(markov_shard._fp8_head(model))

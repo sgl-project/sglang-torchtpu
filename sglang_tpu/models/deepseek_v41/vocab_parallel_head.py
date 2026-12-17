@@ -364,19 +364,28 @@ def _build_head_op_fp8_top1(
 
 
 def verify_top1_wanted() -> bool:
-    """The FP8 head under simulated real-draft-token acceptance (SGLANG_SIMULATE_ACC_LEN
-    > 0, SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token): the only accept that reads
-    nothing but the target's top-1 token, so the verify returns just that.
-    SGLANG_TPU_DSV41_VERIFY_TOP1=0 keeps the full logits."""
-    from sglang.srt.environ import envs as core_envs
+    """Whether the FP8 vocab-parallel head builds its top-1 verify op.
+
+    Enabled whenever VOCAB_PARALLEL_FP8 and VERIFY_TOP1 are both set — in real
+    production serving and under simulated acceptance alike — so eligible greedy
+    verify batches (``can_use_greedy_top1``) can run top-1 (including
+    ``HEAD_TOP1_LOCAL_ROWS`` and ``HEAD_TOP1_PALLAS``) instead of materializing
+    full ``[T, V]`` logits. Non-greedy or otherwise ineligible verify batches
+    fall back to full logits. ``SGLANG_TPU_DSV41_VERIFY_TOP1=0`` disables the
+    top-1 op altogether."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    return (
+    return bool(
         tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
         and tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.get()
-        and core_envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
-        and core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.get() == "real-draft-token"
     )
+
+
+def can_use_greedy_top1(batch, sampling_info=None) -> bool:
+    """Delegate to ``sglang_tpu.sampler.can_use_greedy_top1``."""
+    from sglang_tpu.sampler import can_use_greedy_top1 as _can_use_greedy_top1
+
+    return _can_use_greedy_top1(batch, sampling_info)
 
 
 def _top1_local_rows(*, world: int, tp: int) -> bool:
@@ -842,8 +851,8 @@ def vocab_parallel_top1(
     op = getattr(lm_head, "head_op_fp8_top1", None)
     if op is None:
         raise RuntimeError(
-            "The LM head has no top-1 op (the simulated top-1 verify needs the "
-            "vocab-parallel FP8 head under simulated real-draft-token acceptance)"
+            "The LM head has no top-1 op (top-1 verify needs "
+            "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8 and SGLANG_TPU_DSV41_VERIFY_TOP1)"
         )
     _log_top1_rows(int(hidden.shape[0]))
     if getattr(lm_head, "_top1_pallas", False):

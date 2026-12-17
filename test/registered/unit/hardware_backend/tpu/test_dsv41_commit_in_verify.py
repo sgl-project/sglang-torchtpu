@@ -99,6 +99,7 @@ SIM_FLAGS = {
 # The accept variant each arm's batches fuse: (verify top-k width, simulated).
 VARIANTS = {
     "greedy_top_k": (spec_ops.TARGET_CANDIDATES, False),
+    "greedy_top1": (1, False),
     "sim_dev_top_k": (1, True),
     "greedy_logits": (None, False),
 }
@@ -716,12 +717,21 @@ def test_each_busy_step_launches_one_program_for_verify_and_writer(variant):
     assert on_counts.get("fused") == len(busy)
     assert not [k for k in on_counts if k.startswith("fallback")], on_counts
     assert "fused" not in off_counts
-    assert sorted(on_world.forms) == [f"bs{b}/{variant}" for b in RP.BUCKETS]
+    active_variant = "greedy_top_k" if variant == "greedy_top1" else variant
+    expected_variants = (
+        ("sim_dev_logits", "sim_dev_top_k")
+        if variant == "sim_dev_top_k"
+        else (active_variant,)
+    )
+    assert sorted(on_world.forms) == sorted(
+        f"bs{b}/{v}" for b in RP.BUCKETS for v in expected_variants
+    )
     for b in (1, 2, 4):  # 6, 12 and 24 rows (the script never reaches bucket 8)
-        assert on_world.forms[f"bs{b}/{variant}"].launches > 0, b
-    for entry in on_world.forms.values():
+        assert on_world.forms[f"bs{b}/{active_variant}"].launches > 0, b
+    for name, entry in on_world.forms.items():
+        form_variant = name.split("/", 1)[1]
         assert sorted(f for _, f in entry.wires) == sorted(
-            [civ.HIDDEN_FIELD, civ.target_field(variant)]
+            [civ.HIDDEN_FIELD, civ.target_field(form_variant)]
         )
 
 

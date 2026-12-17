@@ -1573,7 +1573,7 @@ def tpu_dsv41_vocab_parallel_lm_head(
 def tpu_dsv41_vocab_parallel_top1(original, processor, hidden_states, lm_head, top_k):
     """AROUND LogitsProcessor._get_distributed_top_k: a split head's top-1.
 
-    Only the simulated top-1 verify negotiates a width for the split head (1);
+    Greedy target verify negotiates width 1 for the split FP8 head;
     the head reduces each row before its last all-to-all (vocab_parallel_top1).
     """
     from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
