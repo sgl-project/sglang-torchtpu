@@ -172,6 +172,7 @@ def test_tile_k_under_the_recipe_gmm2_tiling(monkeypatch):
 
 def test_tile_k_override_must_be_the_resolved_tiling(monkeypatch):
     _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.delenv("SGLANG_TPU_FP4_GMM2_CALC_TILING", raising=False)
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "5120,512")
     assert mm.tile_k_override() == (5120, 512)
     assert mm.tile_k(5120, 2560, 16) == (5120, 512)
@@ -593,8 +594,7 @@ def test_routed_scale_is_a_bf16_multiply_of_the_combined_output(
     routes = jnp.ones((t,), bool)
     out = layer_k512._combine_arrivals_fs(
         arrivals, jnp.ones((8, 128), jnp.float32), pos, jnp.zeros_like(pos), weights,
-        jnp.bfloat16, fold=(routes, zeros, 1.5),
-    )  # fmt: skip
+        jnp.bfloat16, fold=(routes, zeros, 1.5), strict_bf16=True,)  # fmt: skip
     assert np.all(np.asarray(out, np.float32) == 0.451171875)
 
 
@@ -730,7 +730,10 @@ class MatchedStandIn:
             args = (arrivals, mirror, pos, jnp.zeros_like(pos), weights[lo:hi])
             outs.append(
                 layer_k512._combine_arrivals_fs(
-                    *args, jnp.bfloat16, fold=(routes, shared_out, scale)
+                    *args,
+                    jnp.bfloat16,
+                    fold=(routes, shared_out, scale),
+                    strict_bf16=True,
                 )
             )
             routed_only.append(
@@ -738,6 +741,7 @@ class MatchedStandIn:
                     *args,
                     jnp.bfloat16,
                     fold=(routes, jnp.zeros_like(shared_out), scale),
+                    strict_bf16=True,
                 )
             )
             shared_all.append(shared_out)
@@ -751,6 +755,7 @@ class MatchedStandIn:
                         w_o,
                         jnp.bfloat16,
                         fold=(routes, jnp.zeros_like(shared_out), scale),
+                        strict_bf16=True,
                     )
                 )
         self.owner_scaled = np.stack(
@@ -803,13 +808,16 @@ def test_matched_op_against_the_default_path_reference(
     routed_partial on independently masked weights, bitwise, with rows whose
     experts span three owners and rows with two experts on one owner.
 
-    The final output is precision-matched but reduced in a different order, so
-    it is reported against an error bound, not bitwise: the default path adds
-    each owner rank's scaled routed partial to its own shared shard partial in
-    BF16 and all-reduces the per-owner sums in f32 (emulated below, shard r with
-    owner r); the op sums a row's k outputs in f32 (one BF16 rounding), scales,
-    and adds the summed shared output once (_reduction_bound_ulps). Padding and
-    idle-rank rows return the shared expert alone on both."""
+    The stage checks above are the guarantee. The final output is reduced in a
+    different order (accepted): the default path adds each owner rank's scaled
+    routed partial to its own shared shard partial in BF16 and all-reduces the
+    per-owner sums in f32 (emulated below, shard r with owner r); the op sums a
+    row's k outputs in f32 (one BF16 rounding), scales, and adds the summed
+    shared output once. That difference has no useful analytic bound (under
+    cancellation it is unbounded relative to the result:
+    test_reduction_order_cancellation_example), so it is measured
+    (_reduction_ulps) and held to an EMPIRICAL tolerance on this test's
+    realistic rows (EMPIRICAL_TOL_ULPS). Padding and idle-rank rows return the shared expert alone on both."""
     _set_env(monkeypatch, MATCHED_ENV)
     to_jax = base._to_jax
     monkeypatch.setattr(
@@ -951,15 +959,15 @@ def test_matched_op_against_the_default_path_reference(
     shared_by_owner = [
         jnp.concatenate([p[o] for p in shard_partials]) for o in range(EP)
     ]
-    ulps, n_diff = _reduction_bound_ulps(
+    ulps, n_diff = _reduction_ulps(
         np.asarray(got, np.float32), routed, shared, owner_partials, shared_by_owner
     )
     print(
         f"matched op vs default-path reduction: max {ulps.max():.2f} BF16 ULP of "
-        f"the largest intermediate, {n_diff:.4f} of elements differ, bound "
-        f"{_bound(EP):.2f}"
+        f"the largest intermediate, {n_diff:.4f} of elements differ, empirical "
+        f"tolerance {EMPIRICAL_TOL_ULPS}"
     )
-    assert ulps.max() <= _bound(EP)
+    assert ulps.max() <= EMPIRICAL_TOL_ULPS
     got32 = np.asarray(got, np.float32)
     # Masked rows: padding and the idle rank carry the shared expert only.
     for r in range(EP):
@@ -967,18 +975,13 @@ def test_matched_op_against_the_default_path_reference(
         np.testing.assert_array_equal(got32[rows], shared[rows])
 
 
-def _bound(ep):
-    """The reduction-order bound in BF16 ULP of M (_reduction_bound_ulps).
-    Default path, per owner: the combine's BF16 rounding (1/2), scaled by 1.5
-    (3/4), the scale's rounding (1/2), the BF16 owner sum (1/2): 7/4 per owner;
-    the all-reduce's BF16 rounding (1/2). Op: the combine's rounding scaled
-    (3/4), the scale's rounding (1/2), the summed shared output's rounding (1/2),
-    the BF16 add (1/2). Every rounded value is at most M in magnitude, so each
-    half ULP is at most half an ULP of M; the f32 sums add < 2^-16 ULP of M."""
-    return 7 * ep / 4 + 1 / 2 + 9 / 4 + 1 / 64
+# The reduction-order difference allowed on realistic rows, in BF16 ULP of the
+# largest intermediate: an empirical tolerance (the whole-op test measures 2.5,
+# the review's 5-ULP example measures below it), not a bound.
+EMPIRICAL_TOL_ULPS = 6.0
 
 
-def _reduction_bound_ulps(got, routed, shared, owner_partials, shared_by_owner):
+def _reduction_ulps(got, routed, shared, owner_partials, shared_by_owner):
     """|op - default path| in BF16 ULP of M, the largest magnitude of every
     intermediate the two orders round (the scaled routed sum, the shared sum,
     each owner's scaled partial, shared shard partial and BF16 owner sum, and
@@ -992,29 +995,30 @@ def _reduction_bound_ulps(got, routed, shared, owner_partials, shared_by_owner):
     return np.abs(got - want) / _ulp(m), float(np.mean(got != want))
 
 
-def test_reduction_order_example_within_the_bound(_interpret_decode_combine):
-    """The review's case: three equal weights, one expert on each of three
-    owners (outputs 2.046875, 3.34375, -3.3125), shared shard partials
-    1.703125, 1.8046875, -1.859375, -1.7265625: the op gives 0.96875 and the
-    default path 0.9296875, 5 ULP of the output but within the bound in ULP of
-    the largest intermediate (an owner sum)."""
-    t, k = 16, 3
-    outs = np.zeros((t, k, H), np.float32)
-    outs[..., :] = np.asarray([2.046875, 3.34375, -3.3125], np.float32)[None, :, None]
-    w = jnp.full((t, k), 1.0 / 3.0, jnp.float32)
+def _reduction_example(outs, owners, weight, shard):
+    """One row pattern (repeated over 16 rows): expert slot j's output outs[j] on
+    owner owners[j], equal router weights, shared shard partials shard[o]. The
+    op's combine (interpreted) with the folded shared add, and the default
+    path's per-owner sums all-reduced. Returns (op, default path, ulps)."""
+    t, k = 16, len(outs)
+    full = np.zeros((t, k, H), np.float32)
+    full[..., :] = np.asarray(outs, np.float32)[None, :, None]
+    w = jnp.full((t, k), weight, jnp.float32)
     w_bf16 = w.astype(jnp.bfloat16).astype(jnp.float32)
-    shard = np.asarray([1.703125, 1.8046875, -1.859375, -1.7265625], np.float32)
     shared_by_owner = [jnp.full((t, H), v, jnp.bfloat16) for v in shard]
     shared = mref.fallback_reduce(jnp.stack(shared_by_owner))
-    arrivals = jnp.asarray(outs.reshape(t * k, H // 128, 128), jnp.bfloat16)
+    arrivals = jnp.asarray(full.reshape(t * k, H // 128, 128), jnp.bfloat16)
     pos = jnp.arange(t * k, dtype=jnp.int32).reshape(t, k)
     args = (arrivals, jnp.ones((8, 128), jnp.float32), pos, jnp.zeros_like(pos))
-    routes = jnp.ones((t,), bool)
     got = layer_k512._combine_arrivals_fs(
-        *args, w_bf16, jnp.bfloat16, fold=(routes, shared, base.SCALE)
+        *args,
+        w_bf16,
+        jnp.bfloat16,
+        fold=(jnp.ones((t,), bool), shared, base.SCALE),
+        strict_bf16=True,
     )
-    owners = np.arange(k)  # expert slot j on owner j; owner 3 has none
-    expert_out = jnp.asarray(outs, jnp.bfloat16)
+    expert_out = jnp.asarray(full, jnp.bfloat16)
+    owners = np.asarray(owners)
     owner_partials = [
         mref.routed_partial(
             expert_out, jnp.where(jnp.asarray(owners == o)[None], w, 0.0), base.SCALE
@@ -1023,13 +1027,45 @@ def test_reduction_order_example_within_the_bound(_interpret_decode_combine):
     ]
     routed = mref.routed_partial(expert_out, w, base.SCALE)
     got = np.asarray(got, np.float32)
-    assert got[0, 0] == 0.96875
     owner_sums = [r + s for r, s in zip(owner_partials, shared_by_owner)]
-    assert float(mref.fallback_reduce(jnp.stack(owner_sums))[0, 0]) == 0.9296875
-    ulps, _ = _reduction_bound_ulps(
-        got, routed, shared, owner_partials, shared_by_owner
+    want = np.asarray(mref.fallback_reduce(jnp.stack(owner_sums)), np.float32)
+    ulps, _ = _reduction_ulps(got, routed, shared, owner_partials, shared_by_owner)
+    return got, want, ulps
+
+
+def test_reduction_order_example_within_the_tolerance(_interpret_decode_combine):
+    """The second review's case: three equal weights, one expert on each of three
+    owners (outputs 2.046875, 3.34375, -3.3125), shared shard partials
+    1.703125, 1.8046875, -1.859375, -1.7265625: the op gives 0.96875 and the
+    default path 0.9296875, 5 ULP of the output, within the empirical tolerance
+    in ULP of the largest intermediate (an owner sum)."""
+    got, want, ulps = _reduction_example(
+        [2.046875, 3.34375, -3.3125],
+        [0, 1, 2],
+        1.0 / 3.0,
+        [1.703125, 1.8046875, -1.859375, -1.7265625],
     )
-    assert 0 < ulps.max() <= _bound(EP)
+    assert got[0, 0] == 0.96875 and want[0, 0] == 0.9296875
+    assert 0 < ulps.max() <= EMPIRICAL_TOL_ULPS
+
+
+def test_reduction_order_cancellation_example(_interpret_decode_combine):
+    """The accepted reduction-order deviation is unbounded relative to the
+    result under cancellation (third review): outputs 1, 2^-26, -1 on owners
+    0, 1, 0, equal weights, no shared output. The op's f32 row sum absorbs the
+    2^-26 term (0), the default path keeps it in owner 1's own partial. The
+    difference is far above the empirical tolerance in ULP of the largest
+    intermediate (128 here), and tiny in absolute terms."""
+    got, want, ulps = _reduction_example(
+        [1.0, 2.0**-26, -1.0], [0, 1, 0], 1.0 / 3.0, [0.0, 0.0, 0.0, 0.0]
+    )
+    print(
+        f"cancellation: op {got[0, 0]!r}, default path {want[0, 0]!r}, "
+        f"{ulps.max():.0f} ULP of the largest intermediate"
+    )
+    assert got[0, 0] == 0.0 and want[0, 0] != 0.0
+    assert abs(want[0, 0]) < 2.0**-26
+    assert ulps.max() > EMPIRICAL_TOL_ULPS
 
 
 def _k_shard_shared(mlp, x):
@@ -1233,9 +1269,34 @@ def test_real_push_op_traces_fp4_bq_with_k_shard_shared(monkeypatch):
             bq_tile_k=(5120, 512),
             shared_k_shards=8,
         )
-        jx = str(jax.make_jaxpr(lambda *a, w: op(*a, shared=w))(*args, w=shared))
+        closed = jax.make_jaxpr(lambda *a, w: op(*a, shared=w))(*args, w=shared)
+        jx = str(closed)
         keys = list(layer_k512._LAYER_SM_CACHE)
         layer_k512._LAYER_SM_CACHE.clear()
+        # The router check (draft_router_check) adds the routing outputs; off,
+        # the op has its one output and no key entry.
+        checked = fe.make_fused_ep_moe(
+            mesh,
+            topk=3,
+            expert_format=fe.EXPERT_FORMAT_K512_BQ,
+            dispatch=fe.DISPATCH_PUSH,
+            jit=False,
+            shared_limit=10.0,
+            bq_tile_k=(5120, 512),
+            shared_k_shards=8,
+            return_routing=True,
+        )
+        rc_closed = jax.make_jaxpr(lambda *a, w: checked(*a, shared=w))(*args, w=shared)
+        rc_keys = list(layer_k512._LAYER_SM_CACHE)
+        layer_k512._LAYER_SM_CACHE.clear()
+    assert len(closed.out_avals) == 1 and not any(
+        "return_routing" in str(k) for k in keys
+    )
+    out_aval, ids_aval, w_aval = rc_closed.out_avals
+    assert out_aval == closed.out_avals[0]
+    assert ids_aval.shape == w_aval.shape == (8 * rows, 3)
+    assert (ids_aval.dtype, w_aval.dtype) == (jnp.int32, jnp.float32)
+    assert all(("return_routing", True) in k for k in rc_keys)
     assert builds and all(
         kw["weight_format"] == host.WeightFormat.FP4_BQ for kw in builds
     )

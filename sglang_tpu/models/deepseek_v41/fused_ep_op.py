@@ -293,7 +293,9 @@ def _op_name(
         + ("_load" if with_load else "")
         + (f"_sh{_tag(shared_limit)}" if shared_limit else "")
         # Matched draft MoE (k512_bq): gmm_v2's k tiles and the shared K shards.
-        + ("_mt{}x{}_tp{}".format(*matched) if matched else "")
+        + ("_mt{}x{}_tp{}".format(*matched[:3]) if matched else "")
+        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: routing outputs too.
+        + ("_rc" if len(matched) == 4 and matched[3] else "")
     )
 
 
@@ -318,7 +320,11 @@ def _op_key(
         raise ValueError(f"dispatch must be one of {fe.DISPATCHES}, got {dispatch!r}")
     if bool(matched) != (expert_format == fe.EXPERT_FORMAT_K512_BQ) or (
         matched
-        and (len(matched) != 3 or not shared_limit or dispatch != fe.DISPATCH_PUSH)
+        and (
+            len(matched) not in (3, 4)
+            or not shared_limit
+            or dispatch != fe.DISPATCH_PUSH
+        )
     ):
         raise ValueError(
             "a matched op (k512_bq) is push with the in-op shared expert and "
@@ -412,7 +418,11 @@ def _make_jax_fn(
         push_max_rows=push_max_rows,
         shared_limit=shared_limit or None,
         **(
-            {"bq_tile_k": tuple(matched[:2]), "shared_k_shards": matched[2]}
+            {
+                "bq_tile_k": tuple(matched[:2]),
+                "shared_k_shards": matched[2],
+                **({"return_routing": True} if key_checks_router(matched) else {}),
+            }
             if matched
             else {}
         ),
@@ -525,13 +535,33 @@ def _make_jax_fn(
         if with_load:
             raise NotImplementedError("the in-op shared expert has no load output")
         if not placed:
-            return dsv41_fused_ep_shared, in_specs + (P(),) * 4, (rows,)
+            # A router-checked matched op also returns its ids and weights.
+            outs = (rows,) * (3 if key_checks_router(matched) else 1)
+            return dsv41_fused_ep_shared, in_specs + (P(),) * 4, outs
         return dsv41_fused_ep_placed_shared, in_specs + (P(),) * 5, (rows,)
     if not placed:
         return dsv41_fused_ep, in_specs, (rows,)
     if not with_load:
         return dsv41_fused_ep_placed, in_specs + (P(),), (rows,)
     return dsv41_fused_ep_placed_load, in_specs + (P(), P()), (rows, P())
+
+
+def key_checks_router(matched: tuple) -> bool:
+    """Whether a matched op's (tile_k1, tile_k2, shards[, check]) field asks for
+    the routing outputs (draft_router_check)."""
+    return len(matched) == 4 and bool(matched[3])
+
+
+def _fake_with_routing(topk: int):
+    def fake(x, *_args):
+        rows = x.shape[0]
+        return (
+            torch.empty_like(x),
+            x.new_empty((rows, topk), dtype=torch.int32),
+            x.new_empty((rows, topk), dtype=torch.float32),
+        )
+
+    return fake
 
 
 def _fake_like_x(x, *_args):
@@ -607,7 +637,10 @@ def _build_op(
         output_partition_specs=out_specs,
     )
     if hasattr(op, "register_fake"):
-        op.register_fake(_fake_like_x_and_load if with_load else _fake_like_x)
+        if key_checks_router(matched):
+            op.register_fake(_fake_with_routing(topk))
+        else:
+            op.register_fake(_fake_like_x_and_load if with_load else _fake_like_x)
     return op
 
 
@@ -1096,6 +1129,11 @@ def prepare_moe_layer_for_fused_ep(
             int(experts.w2_weight.shape[1]) * 2,
             int(experts.num_local_experts),
         ) + (matched_mod.shared_k_shards(moe),)
+        from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+        if draft_router_check.limit():
+            # The op also returns its routing for the router check.
+            matched_key += (1,)
     elif dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
         if moe.is_nextn:
             # A draft layer whose loaded shared expert is not the in-op FP8
@@ -1160,6 +1198,10 @@ def prepare_moe_layer_for_fused_ep(
         table = expert_layout.expert_slot_table(layout, layer_id, n_routed)
         experts.register_buffer(EXPERT_SLOT, table.to(device), persistent=False)
 
+    if key_matched(key) and key_checks_router(key[13]):
+        from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+        draft_router_check.attach(moe, ep_rank, device)
     setattr(moe, _KEY_ATTR, key)
     setattr(moe, _RANK_ATTR, int(ep_rank))
     setattr(moe, _DRAFT_ATTR, bool(moe.is_nextn))
@@ -1350,6 +1392,10 @@ def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
             ep_rank,
             len(layers) - len(prepared),
         )
+    if dspark_draft:
+        from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+        draft_router_check.register_model(model)
     # K32Z selected: whatever else still holds deferred checkpoint experts
     # keeps gmm_v2 and needs its block-512 layout.
     k32z.finish_deferred_as_k512(model)
@@ -1598,7 +1644,8 @@ def key_matched(key: tuple) -> bool:
 
 def _route_reason(key: tuple) -> str:
     if key_matched(key):
-        return matched_mod.reason(key[13][:2], key[13][2])
+        reason = matched_mod.reason(key[13][:2], key[13][2])
+        return reason + (" router_check" if key_checks_router(key[13]) else "")
     if len(key) < 10 or key[8] == fe.DISPATCH:
         return "all_gather"
     return str(key[8]) + ("+shared_inop" if key_has_shared(key) else "")
@@ -1785,14 +1832,25 @@ def forward_fused_ep_moe(
         # Padding rows: -inf logits route nowhere, so the kernel returns zeros
         # for them; the real rows are unchanged.
         pad = rows - t_local
-        out = apply_fused_ep(
+        result = apply_fused_ep(
             moe,
             torch.nn.functional.pad(hidden_states, (0, 0, 0, pad)),
             torch.nn.functional.pad(gating, (0, 0, 0, pad), value=float("-inf")),
             key=key,
-        )[:t_local]
+        )
     else:
-        out = apply_fused_ep(moe, hidden_states, gating, key=key)
+        result = apply_fused_ep(moe, hidden_states, gating, key=key)
+    if isinstance(result, tuple):
+        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: the op's routing,
+        # compared in this graph with the default router's on the same logits.
+        out, ids, weights = (r[:t_local] for r in result)
+        from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+        draft_router_check.record(moe, gating, ids, weights)
+    elif rows > t_local:
+        out = result[:t_local]
+    else:
+        out = result
     if key_has_shared(key):
         # The op ran the shared expert and added it inside its combine.
         return out

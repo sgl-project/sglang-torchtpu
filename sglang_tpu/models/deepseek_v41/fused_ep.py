@@ -280,6 +280,7 @@ def make_fused_ep_moe(
     axis_name: str | None = None,
     bq_tile_k: tuple[int, int] | None = None,
     shared_k_shards: int = 0,
+    return_routing: bool = False,
 ):
     """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
 
@@ -323,7 +324,8 @@ def make_fused_ep_moe(
     K quantized per shard as a TP-sharded shared expert quantizes it. A k512_bq
     op leaves the router weights unscaled and multiplies the combined routed
     output by ``routed_scaling_factor`` in BF16 before the shared add (the
-    default path's order); it needs the in-op shared expert.
+    default path's order); it needs the in-op shared expert. ``return_routing``
+    (k512_bq only, diagnostic): the op returns (out, top-k ids, combine weights).
     """
     import jax
     import jax.numpy as jnp
@@ -393,6 +395,10 @@ def make_fused_ep_moe(
         matched["bq_tile_k"] = tuple(int(t) for t in bq_tile_k)
     if shared_k_shards:
         matched["shared_k_shards"] = int(shared_k_shards)
+    if return_routing:
+        if bq_tile_k is None:
+            raise ValueError("return_routing is the matched (k512_bq) router check")
+        matched["return_routing"] = True
     # The push knobs (K512's, for either format) are read once, here, so every
     # shape this builder traces uses the same options (they are not in the
     # op's key).

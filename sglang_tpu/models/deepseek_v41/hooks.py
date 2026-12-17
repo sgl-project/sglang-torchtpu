@@ -1830,6 +1830,12 @@ def _draft_default_paths_hook_specs():
     return hook_specs()
 
 
+def _draft_router_check_hook_specs():
+    from sglang_tpu.models.deepseek_v41.draft_router_check import hook_specs
+
+    return hook_specs()
+
+
 def tp8_wo_a_hook_specs():
     """The TP8 FP8 wo_a, only when SGLANG_TPU_DSV41_TP8_WO_A_FP8=1."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2313,6 +2319,7 @@ def hook_specs():
         *fused_oproj_hook_specs(),
         *tp8_wo_a_hook_specs(),
         *_draft_default_paths_hook_specs(),
+        *_draft_router_check_hook_specs(),
         *_engram_release_hook_specs(),
         *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),

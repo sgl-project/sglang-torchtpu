@@ -488,6 +488,7 @@ def _combine_arrivals_fs(
     routes=None,
     skip_unrouted=False,
     fold_decode=False,
+    strict_bf16=False,
 ):
     """v2's `_combine_arrivals`, with the arrival-scale lookup done inside the
     combine kernel (see kernel._build_combine_fs_kernel) where that kernel
@@ -502,6 +503,9 @@ def _combine_arrivals_fs(
     `skip_unrouted` (decode combine only): tokens outside `routes` [t_local]
     bool (fold's keep where given) fetch nothing and come out zero; the other
     paths still read them, and their rows are left for the caller to zero."""
+    # FP4_BQ: an XLA fold rounds to BF16 explicitly (_fold_bf16); the Pallas
+    # combine kernels write BF16 outputs, so their roundings are real.
+    fold_fn = _fold_bf16 if strict_bf16 else _fold
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
     mirror_sublanes, tile_m = arrival_scales.shape
@@ -544,7 +548,7 @@ def _combine_arrivals_fs(
             )
         if not trims:
             combined = combine(*operands)
-            return combined if fold is None else _fold(combined, *fold)
+            return combined if fold is None else fold_fn(combined, *fold)
         if fold is not None:
             keep = fold[0]
         elif routes is not None:
@@ -554,7 +558,7 @@ def _combine_arrivals_fs(
         if "out_scale" in trims:
             return combine(*operands, keep=keep, addend=fold[1])
         combined = combine(*operands, keep=keep)
-        return combined if fold is None else _fold(combined, *fold)
+        return combined if fold is None else fold_fn(combined, *fold)
     if decode and decode_chunked_combine():
         chunked = decode_chunked_applies(t_local)
         _log_path(t_local, "decode_combine_chunked", chunked)
@@ -568,7 +572,7 @@ def _combine_arrivals_fs(
                 out_dtype=out_dtype,
             )
             combined = combine(arrivals, arrival_scales, scl, topk_weights, rows)
-            return combined if fold is None else _fold(combined, *fold)
+            return combined if fold is None else fold_fn(combined, *fold)
     # v2's step rule keeps its COMBINE_MIN_TOKENS floor; the fs kernel tiles
     # by its own chunk.
     if combine_step_tokens(t_local) and fs_combine_chunk(t_local, topk):
@@ -603,23 +607,41 @@ def _combine_arrivals_fs(
     combined = _combine_arrivals(
         arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
     )
-    return combined if fold is None else _fold(combined, *fold)
+    return combined if fold is None else fold_fn(combined, *fold)
+
+
+def bf16_round(x):
+    """x rounded to BF16 values, as f32: lax.reduce_precision on f32, which XLA
+    keeps even where excess precision lets it drop a BF16 convert (the served
+    torch_tpu export does not set xla_allow_excess_precision=false). FP4_BQ's
+    XLA arithmetic rounds through this wherever the default path rounds to BF16."""
+    return lax.reduce_precision(x.astype(jnp.float32), exponent_bits=8, mantissa_bits=7)
 
 
 def bq_router_scores(logits, scoring_fn):
     """FP4_BQ's routing scores (f32 holding BF16 values), as the default path's
     TPU router (topk.biased_topk_impl on BF16 gate logits) forms them:
     torch_tpu lowers softplus on a BF16 input as BF16 exp then BF16 log1p (no
-    f32 promotion; x above torch's threshold 20 passes through), and the square
-    root in BF16. The f32 correction bias is added to these for selection, and
+    f32 promotion; x strictly above torch's threshold 20 passes through), and
+    the square root in BF16. Each of those BF16 roundings is explicit
+    (bf16_round). The f32 correction bias is added to these for selection, and
     the selected experts' weights are these, renormalized in f32."""
     if scoring_fn != "sqrtsoftplus":
         raise NotImplementedError(
             f"FP4_BQ routes with sqrtsoftplus, not {scoring_fn!r}"
         )
-    x = logits.astype(jnp.bfloat16)
-    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x)))
-    return jnp.sqrt(softplus).astype(jnp.float32)
+    x = bf16_round(logits)
+    softplus = jnp.where(x > 20.0, x, bf16_round(jnp.log1p(bf16_round(jnp.exp(x)))))
+    return bf16_round(jnp.sqrt(softplus))
+
+
+def _fold_bf16(combined, keep, addend, scale):
+    """FP4_BQ's _fold with every BF16 rounding of the default path explicit
+    (bf16_round): the combined routed output, its product with the routed
+    scale, and the sum with the BF16 shared output."""
+    combined = jnp.where(keep[:, None], bf16_round(combined), 0.0)
+    scaled = bf16_round(combined * bf16_round(jnp.float32(scale)))
+    return bf16_round(bf16_round(addend) + scaled).astype(addend.dtype)
 
 
 def _fold(combined, keep, addend, scale):
@@ -799,6 +821,7 @@ def fused_ep_moe_push(
     weight_offset=None,
     bq_tile_k=None,
     shared_k_shards=0,
+    return_routing=False,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -924,6 +947,7 @@ def fused_ep_moe_push(
     if bq_tile_k is not None:
         bq_tile_k = (int(bq_tile_k[0]), int(bq_tile_k[1]))
     shared_k_shards = int(shared_k_shards)
+    return_routing = bool(return_routing)
     if shared_k_shards and (
         not has_shared
         or shared_output_scale is None
@@ -1397,7 +1421,7 @@ def fused_ep_moe_push(
             # FP4_BQ: the default path's combine takes BF16 router weights
             # (fp8_moe.apply_tpu_fp8_moe); its routed scale is applied to the
             # combined output (shared_output_scale), not here.
-            topk_weights = topk_weights.astype(jnp.bfloat16).astype(jnp.float32)
+            topk_weights = bf16_round(topk_weights)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
         local_blocks = topk_idx.astype(jnp.int32).reshape(
@@ -1861,6 +1885,7 @@ def fused_ep_moe_push(
             decode=decode_combine,
             fold=fold,
             **trim_kw,
+            **({"strict_bf16": True} if bq_tile_k is not None else {}),
         )
         if fold is None:
             combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
@@ -2060,7 +2085,7 @@ def fused_ep_moe_push(
         exchange, q_sorted, seg_start = lax.optimization_barrier(
             (exchange, q_sorted, seg_start)
         )
-        return compute_local(
+        out = compute_local(
             q_sorted,
             seg_start,
             exchange,
@@ -2083,6 +2108,15 @@ def fused_ep_moe_push(
             trims,
             weight_offset_l,
         )
+        if not return_routing:
+            return out
+        # The routing this call ran: ids in mesh order (e_total where a row
+        # routes nowhere) and the combine's weights, [t_local, topk] each.
+        routing = (
+            local_blocks.reshape(t_local, topk).astype(jnp.int32),
+            topk_weights.astype(jnp.float32),
+        )
+        return (out if isinstance(out, tuple) else (out,)) + routing
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
     scale_args = (w1_scale, w2_scale) if form.has_scales else ()
@@ -2226,9 +2260,16 @@ def fused_ep_moe_push(
         key += (("bq_tile_k", bq_tile_k),)
     if shared_k_shards:
         key += (("shared_k_shards", shared_k_shards),)
+    if return_routing:
+        if len(token_layout.groups[0]) != 1:
+            raise ValueError("return_routing needs unsplit token rows")
+        key += (("return_routing", True),)
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (
-        (P(ax),) + ((P(),) if has_expert_load else ()) + ((P(ax),) * returns_shared)
+        (P(ax),)
+        + ((P(),) if has_expert_load else ())
+        + ((P(ax),) * returns_shared)
+        + ((P(ax), P(ax)) if return_routing else ())
     )
     out_specs = out_specs if len(out_specs) > 1 else out_specs[0]
     sm = _LAYER_SM_CACHE.get(key)

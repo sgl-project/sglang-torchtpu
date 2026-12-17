@@ -563,6 +563,7 @@ def fused_ep_moe_v2(
     weight_offset=None,
     bq_tile_k=None,
     shared_k_shards=0,
+    return_routing=False,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -612,7 +613,9 @@ def fused_ep_moe_v2(
     the default router's precision (layer_k512.bq_router_scores, renormalized
     by sum + 1e-20) and BF16-rounded router weights in the combine. shared_k_shards (push, folded
     in-op shared expert): its down weight s2 is [shards, H], quantized per K
-    shard (fp8_swiglu_mlp.fp8_swiglu_mlp_k_shards)."""
+    shard (fp8_swiglu_mlp.fp8_swiglu_mlp_k_shards). return_routing (push,
+    diagnostic): also return the call's top-k ids (mesh order, E where a row
+    routes nowhere) and combine weights, [T, topk] each, after the outputs."""
     push_kw = _check_dispatch(
         dispatch,
         push_options=push_options,
@@ -633,6 +636,7 @@ def fused_ep_moe_v2(
     if push_kw is None and (
         bq_tile_k is not None
         or shared_k_shards
+        or return_routing
         or WeightFormat(weight_format) == WeightFormat.FP4_BQ
     ):
         raise ValueError('FP4_BQ and shared_k_shards need dispatch="push"')
@@ -681,6 +685,7 @@ def fused_ep_moe_v2(
             **({} if weight_offset is None else {"weight_offset": weight_offset}),
             **({} if bq_tile_k is None else {"bq_tile_k": bq_tile_k}),
             **({"shared_k_shards": shared_k_shards} if shared_k_shards else {}),
+            **({"return_routing": True} if return_routing else {}),
             **push_kw,
         )
     form = weight_form(weight_format)

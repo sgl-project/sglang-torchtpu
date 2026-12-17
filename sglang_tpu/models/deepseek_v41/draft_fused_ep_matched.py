@@ -38,10 +38,21 @@ owner rank's scaled routed partial (its local experts only) to that rank's
 shared shard partial in BF16 and all-reduces the per-rank sums; the matched op
 sums a row's k expert outputs in f32 with one BF16 rounding, scales once and
 adds the summed shared output once. Every per-expert output, the routing, each
-owner's scaled routed partial and each shared shard partial match bitwise; the
-final output differs within an analytic bound of (7 EP + 11) / 4 BF16 ULP of
-the largest intermediate, owner sums included (measured and asserted in
-test_dsv41_draft_fused_ep_matched_op.py).
+owner's scaled routed partial and each shared shard partial match bitwise (the
+guarantee); the final output's reduction-order difference has no useful
+analytic bound (under cancellation it is large relative to the result), so it
+is measured and held to an empirical tolerance on realistic rows in
+test_dsv41_draft_fused_ep_matched_op.py.
+
+Excess precision: XLA may keep f32 between BF16 ops and drop BF16 converts
+unless xla_allow_excess_precision is false, which the served torch_tpu export
+does not set. Every BF16 rounding of the matched path's XLA code (router scores,
+router weights, the combine fold with the routed scale, the shared expert's
+activation and partials) is a lax.reduce_precision on f32
+(layer_k512.bf16_round, fp8_swiglu_mlp._bf16_round), which XLA keeps. The expert
+body is a Pallas (Mosaic) kernel, whose BF16 converts are explicit.
+SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK (draft_router_check)
+checks the served routing against the default router on the device.
 """
 
 from __future__ import annotations
@@ -70,6 +81,9 @@ def enabled() -> bool:
 def check_env() -> None:
     """Startup check: the matched draft MoE runs only on the draft's push fused EP,
     with the K512 experts and gmm_v2's BF16 scales."""
+    from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+    draft_router_check.check_env()
     if not enabled():
         return
     from sglang_tpu import dsv4_mxfp4_k32z as k32z

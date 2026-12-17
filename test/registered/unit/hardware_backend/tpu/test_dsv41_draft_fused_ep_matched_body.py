@@ -27,6 +27,11 @@ import unittest
 
 if "jax" not in sys.modules:
     os.environ["JAX_PLATFORMS"] = "cpu"
+    # The body runs as a Pallas (Mosaic) kernel on the TPU, whose BF16 converts
+    # are explicit; jitted on CPU XLA it must not get excess precision either.
+    os.environ["XLA_FLAGS"] = (
+        os.environ.get("XLA_FLAGS", "") + " --xla_allow_excess_precision=false"
+    ).strip()
 
 try:
     from sglang.test.ci.ci_register import register_tpu_ci

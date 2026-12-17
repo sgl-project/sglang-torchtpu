@@ -2213,6 +2213,13 @@ class TpuEnvs:
     # shapes, and a set value that differs from them refuses the load. Empty: no
     # check.
     SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K = EnvStr("")
+    # Dev / parity runs: for the first N calls of each matched draft MoE layer
+    # (per rank), compare the matched op's routing (ids, padding masks, BF16
+    # weights) with the default router run on the same logits in the served
+    # draft forward, and log exact / tie / mismatch counts
+    # (models/deepseek_v41/draft_router_check.py). 0 = off. Needs
+    # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1.
+    SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK = EnvInt(0)
     # Static expert placement for fused EP, or for the TP8 layout's local MoE
     # (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE: a permutation with "gate" routing only): path
     # of a per-layer permutation JSON (models/deepseek_v41/expert_layout.py).

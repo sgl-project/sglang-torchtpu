@@ -43,18 +43,35 @@ SWIGLU_LIMIT = 10.0
 _DN = (((1,), (0,)), ((), ()))
 
 
+def bf16_round(x: jax.Array) -> jax.Array:
+    """x rounded to BF16 values, as f32. Every BF16 rounding below goes through
+    lax.reduce_precision on f32: XLA may drop a plain BF16 convert where excess
+    precision is allowed (its default), and these functions must give the same
+    bits under any flags."""
+    return lax.reduce_precision(x.astype(jnp.float32), exponent_bits=8, mantissa_bits=7)
+
+
+def _in(x: jax.Array, dtype) -> jax.Array:
+    """x rounded to dtype's values, as f32 (BF16 explicitly; f32 as is)."""
+    if jnp.dtype(dtype) == jnp.dtype(jnp.bfloat16):
+        return bf16_round(x)
+    return x.astype(jnp.float32)
+
+
 def quant_blocks(x: jax.Array, qb: int = QB) -> tuple[jax.Array, jax.Array]:
     """gmm_v2's lhs quantization: x [m, k] in its own dtype (BF16), k % qb == 0.
     Returns (q [m, k] fp8, scale [m, k // qb] in x's dtype)."""
     m, k = x.shape
     if k % qb:
         raise ValueError(f"width {k} is not a multiple of {qb}")
-    xb = x.reshape(m, k // qb, qb)
+    xb = _in(x.reshape(m, k // qb, qb), x.dtype)
     amax = jnp.max(jnp.abs(xb), axis=-1, keepdims=True)
-    scale = amax / FP8_MAX
-    inv = jnp.where(scale == 0, 0, 1 / scale)
-    q = (xb * inv).astype(FP8)
-    return q.reshape(m, k), scale[..., 0]
+    scale = _in(amax / FP8_MAX, x.dtype)
+    inv = jnp.where(
+        scale == 0, 0.0, _in(1 / jnp.where(scale == 0, 1.0, scale), x.dtype)
+    )
+    q = _in(xb * inv, x.dtype).astype(FP8)
+    return q.reshape(m, k), scale[..., 0].astype(x.dtype)
 
 
 def block_gemm(
@@ -78,28 +95,32 @@ def block_gemm(
         raise ValueError(f"tile_k {tile_k} must be a multiple of {qb} dividing {k}")
     total = None
     for t0 in range(0, k, tile_k):
-        tile = jnp.zeros((q.shape[0], w.shape[1]), acc_dtype)
+        tile = jnp.zeros((q.shape[0], w.shape[1]), jnp.float32)
         for k0 in range(t0, t0 + tile_k, qb):
             b = k0 // qb
-            part = lax.dot_general(
-                q[:, k0 : k0 + qb],
-                w[k0 : k0 + qb],
-                _DN,
-                preferred_element_type=jnp.float32,
-            ).astype(acc_dtype)
-            scaled = part.astype(sd) * lhs_scale[:, b : b + 1].astype(sd)
-            scaled = scaled * w_scale[b : b + 1].astype(sd)
-            tile = tile + scaled.astype(acc_dtype)
-        total = tile if total is None else tile + total
-    return total
+            part = _in(
+                lax.dot_general(
+                    q[:, k0 : k0 + qb],
+                    w[k0 : k0 + qb],
+                    _DN,
+                    preferred_element_type=jnp.float32,
+                ),
+                acc_dtype,
+            )
+            scaled = _in(_in(part, sd) * _in(lhs_scale[:, b : b + 1], sd), sd)
+            scaled = _in(scaled * _in(w_scale[b : b + 1], sd), sd)
+            tile = _in(tile + _in(scaled, acc_dtype), acc_dtype)
+        total = tile if total is None else _in(tile + total, acc_dtype)
+    return total.astype(acc_dtype)
 
 
 def clamped_swiglu(gate: jax.Array, up: jax.Array, limit: float = SWIGLU_LIMIT):
     """gmm_v2.apply_act_fn "silu_and_mul_clamp:<limit>": clamp in the input dtype,
     SiLU of the gate in f32, product cast back to the input dtype."""
-    gate = jnp.minimum(gate, limit)
-    up = jnp.clip(up, -limit, limit)
-    return (jax.nn.silu(gate.astype(jnp.float32)) * up).astype(gate.dtype)
+    dtype = gate.dtype
+    gate = jnp.minimum(_in(gate, dtype), limit)
+    up = jnp.clip(_in(up, dtype), -limit, limit)
+    return _in(jax.nn.silu(gate) * up, dtype).astype(dtype)
 
 
 def expert_ffn(
@@ -126,15 +147,15 @@ def expert_ffn(
 def combine(expert_out: jax.Array, weights: jax.Array) -> jax.Array:
     """expert_out [m, k, hidden] BF16, weights [m, k]: f32 weighted sum of the BF16
     outputs with BF16-rounded weights, cast to BF16."""
-    w = weights.astype(jnp.bfloat16).astype(jnp.float32)
-    total = jnp.sum(expert_out.astype(jnp.float32) * w[..., None], axis=1)
-    return total.astype(jnp.bfloat16)
+    w = bf16_round(weights)
+    total = jnp.sum(bf16_round(expert_out) * w[..., None], axis=1)
+    return bf16_round(total).astype(jnp.bfloat16)
 
 
 def fallback_reduce(rank_partials: jax.Array) -> jax.Array:
     """The default path's cross-rank step: per-rank BF16 partials [r, m, hidden]
     summed (an all-reduce; association order is the collective's)."""
-    return jnp.sum(rank_partials.astype(jnp.float32), axis=0).astype(jnp.bfloat16)
+    return bf16_round(jnp.sum(bf16_round(rank_partials), axis=0)).astype(jnp.bfloat16)
 
 
 # --------------------------------------------------------------------------- #
@@ -179,11 +200,10 @@ def shared_swiglu(gate: jax.Array, up: jax.Array, limit: float = SWIGLU_LIMIT):
     F.silu(gate) * up): torch_tpu's SiLU promotes the BF16 gate to f32, computes
     gate / (1 + exp(-gate)) and rounds to BF16; the product with the BF16 up is
     BF16."""
-    gate = jnp.minimum(gate, jnp.asarray(limit, gate.dtype))
-    up = jnp.clip(up, jnp.asarray(-limit, up.dtype), jnp.asarray(limit, up.dtype))
-    g32 = gate.astype(jnp.float32)
-    silu = (g32 / (1.0 + jnp.exp(-g32))).astype(gate.dtype)
-    return silu * up
+    g32 = jnp.minimum(bf16_round(gate), limit)
+    up = jnp.clip(bf16_round(up), -limit, limit)
+    silu = bf16_round(g32 / (1.0 + jnp.exp(-g32)))
+    return bf16_round(silu * up).astype(jnp.bfloat16)
 
 
 def shared_partials_from_codes(
@@ -208,11 +228,13 @@ def shared_partials_from_codes(
     for r in range(tp):
         cols = slice(r * shard, (r + 1) * shard)
         up_cols = slice(inter + r * shard, inter + (r + 1) * shard)
-        gate = fp8_linear(x, gu_q[:, cols], gu_scale[cols]).astype(jnp.bfloat16)
-        up = fp8_linear(x, gu_q[:, up_cols], gu_scale[up_cols]).astype(jnp.bfloat16)
+        gate = bf16_round(fp8_linear(x, gu_q[:, cols], gu_scale[cols]))
+        up = bf16_round(fp8_linear(x, gu_q[:, up_cols], gu_scale[up_cols]))
         mid = shared_swiglu(gate, up, limit)
         partials.append(
-            fp8_linear(mid, down_q[cols], down_scale[r]).astype(jnp.bfloat16)
+            bf16_round(fp8_linear(mid, down_q[cols], down_scale[r])).astype(
+                jnp.bfloat16
+            )
         )
     return partials
 
@@ -251,10 +273,10 @@ def fallback_route(
     selection, the selected unbiased scores renormalized in f32 by
     (sum + 1e-20). Returns (unscaled f32 weights [m, k], ids [m, k]); the routed
     scale is applied to the output (routed_partial)."""
-    x = logits.astype(jnp.bfloat16)
-    e = jnp.exp(x)  # BF16
-    softplus = jnp.where(x > 20.0, x, jnp.log1p(e))  # BF16
-    scores = jnp.sqrt(softplus)  # BF16
+    x = bf16_round(logits)
+    e = bf16_round(jnp.exp(x))  # BF16 exp
+    softplus = jnp.where(x > 20.0, x, bf16_round(jnp.log1p(e)))  # BF16 log1p
+    scores = bf16_round(jnp.sqrt(softplus))  # BF16 sqrt
     choice = scores.astype(jnp.float32) + bias.astype(jnp.float32)[None, :]
     _, ids = lax.top_k(choice, topk)
     weights = jnp.take_along_axis(scores, ids, axis=-1).astype(jnp.float32)
@@ -269,6 +291,7 @@ def routed_partial(
     """One owner's routed output on the default path: combine (BF16-rounded
     unscaled weights, f32 sum, BF16), then times the routed scale in BF16
     (deepseek_v2 forward_normal), before its BF16 shared partial is added."""
-    return combine(expert_out, weights) * jnp.asarray(
-        routed_scaling_factor, jnp.bfloat16
+    scale = bf16_round(jnp.float32(routed_scaling_factor))
+    return bf16_round(bf16_round(combine(expert_out, weights)) * scale).astype(
+        jnp.bfloat16
     )
