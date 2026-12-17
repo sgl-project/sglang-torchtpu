@@ -105,6 +105,9 @@ class DecodeFastConfig:
     quest_subpage: bool = False
 
 
+_ENABLE_W150_FLAT_PRIV_PIPE = True
+
+
 def _uses_swabatch_group(
     cfg: DecodeFastConfig,
     *,
@@ -11565,6 +11568,18 @@ def _run_rpad_vmem_core(
                         and (ahead_sh >= 1)
                         and (_n_sub >= 2)
                     )
+                    _h1_fast_d2_1qt = (
+                        bool(_ENABLE_W150_FLAT_PRIV_PIPE)
+                        and (not kv_pack_bd4)
+                        and kv_pack_dense2
+                        and (_n_qt == 1)
+                        and (group == 32)
+                        and (max_num_seqs >= 32)
+                        and (dq == 1)
+                        and (q_out_head_rows == q_head_rows)
+                        and (ahead_sh >= 1)
+                        and (_n_sub >= 2)
+                    )
                     _h1_fast_d2 = (
                         (not kv_pack_bd4)
                         and kv_pack_dense2
@@ -11574,7 +11589,7 @@ def _run_rpad_vmem_core(
                         and (q_out_head_rows == q_head_rows)
                         and (ahead_sh >= 1)
                         and (_n_sub >= 2)
-                    ) or _h1_fast_d2_multi
+                    ) or _h1_fast_d2_multi or _h1_fast_d2_1qt
                     _h1_fast_bd4_multi = (
                         kv_pack_bd4
                         and (max_num_tokens <= 384)
@@ -12066,19 +12081,20 @@ def _run_rpad_vmem_core(
                                         state_vmem_ref[2, l0_p, :] = ca0
                         elif _h1_fast_d2:
                             q_r0 = q_vmem_ref[pl.ds(first_row, _seqs_per_qt), :, :].reshape(_qt_h, 128)
-                            q_r1 = q_vmem_ref[
-                                pl.ds(first_row + _seqs_per_qt, _seqs_per_qt), :, :
-                            ].reshape(_qt_h, 128)
                             q_i0 = (
                                 (q_r0.astype(jnp.float32) * _exp2_f32).astype(jnp.bfloat16)
                                 if _pre_qsc
                                 else q_r0
                             )
-                            q_i1 = (
-                                (q_r1.astype(jnp.float32) * _exp2_f32).astype(jnp.bfloat16)
-                                if _pre_qsc
-                                else q_r1
-                            )
+                            if not _h1_fast_d2_1qt:
+                                q_r1 = q_vmem_ref[
+                                    pl.ds(first_row + _seqs_per_qt, _seqs_per_qt), :, :
+                                ].reshape(_qt_h, 128)
+                                q_i1 = (
+                                    (q_r1.astype(jnp.float32) * _exp2_f32).astype(jnp.bfloat16)
+                                    if _pre_qsc
+                                    else q_r1
+                                )
                             l0_h = pl.ds(0, _qt_out)
                             l1_h = pl.ds(_qt_out, _qt_out)
 
@@ -12140,36 +12156,6 @@ def _run_rpad_vmem_core(
                                     ca1 * al1 + (pv1 * _v_sc_f32 if _use_v_sc else pv1),
                                 )
 
-                            @pl.when(size > _seqs_per_qt)
-                            def _do_h1_d2_2qt():
-                                @pl.loop(0, n_full_sh)
-                                def _bp_d2(blk):
-                                    sl_sh = blk % num_slots
-
-                                    @pl.when(blk + ahead_sh < n_blocks_sh)
-                                    def _pf_d2():
-                                        _issue_sh(blk + ahead_sh)
-
-                                    wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
-                                    st = (
-                                        state_vmem_ref[0, l0_h, :],
-                                        state_vmem_ref[1, l0_h, :],
-                                        state_vmem_ref[2, l0_h, :],
-                                        state_vmem_ref[0, l1_h, :],
-                                        state_vmem_ref[1, l1_h, :],
-                                        state_vmem_ref[2, l1_h, :],
-                                    )
-                                    for si in range(_n_sub):
-                                        st = _step_h1_d2(sl_sh, si * _sw, st)
-                                    cm0, cl0, ca0, cm1, cl1, ca1 = st
-                                    state_vmem_ref[0, l0_h, :] = cm0
-                                    state_vmem_ref[1, l0_h, :] = cl0
-                                    state_vmem_ref[2, l0_h, :] = ca0
-                                    state_vmem_ref[0, l1_h, :] = cm1
-                                    state_vmem_ref[1, l1_h, :] = cl1
-                                    state_vmem_ref[2, l1_h, :] = ca1
-
-                            @pl.when(size <= _seqs_per_qt)
                             def _do_h1_d2_1qt():
                                 init_h1 = (
                                     state_vmem_ref[0, l0_h, :],
@@ -12222,7 +12208,9 @@ def _run_rpad_vmem_core(
                                             ca0 * al0 + (pv0 * _v_sc_f32 if _use_v_sc else pv0),
                                         )
 
-                                    if (_n_sub % 2) == 0 and _n_sub >= 2:
+                                    # Skip _s1_pp on _h1_fast_d2_1qt: avoids +2.69 MiB VMEM spill on TP=8 B=256 W4
+                                    # while cutting ~126 KB IMEM across BF32 shared32 common-prefix loops.
+                                    if (_n_sub % 2) == 0 and _n_sub >= 2 and (not _h1_fast_d2_1qt):
                                         # Wave-102 (dec-rpa-w102): Pipeline pairs of sub-chunks in D2 BF16
                                         # 1-QT partial path (-2.105ms PART24_B64, -2.204ms PART96_B256, 0-ULP).
                                         def _s1_pp(gi_u, st_u):
@@ -12263,6 +12251,42 @@ def _run_rpad_vmem_core(
                                 state_vmem_ref[0, l0_h, :] = cm0
                                 state_vmem_ref[1, l0_h, :] = cl0
                                 state_vmem_ref[2, l0_h, :] = ca0
+
+                            if _h1_fast_d2_1qt:
+                                _do_h1_d2_1qt()
+                            else:
+                                @pl.when(size > _seqs_per_qt)
+                                def _do_h1_d2_2qt():
+                                    @pl.loop(0, n_full_sh)
+                                    def _bp_d2(blk):
+                                        sl_sh = blk % num_slots
+
+                                        @pl.when(blk + ahead_sh < n_blocks_sh)
+                                        def _pf_d2():
+                                            _issue_sh(blk + ahead_sh)
+
+                                        wait_fetch_pages(jnp.int32(max_ring_pages), sl_sh)
+                                        st = (
+                                            state_vmem_ref[0, l0_h, :],
+                                            state_vmem_ref[1, l0_h, :],
+                                            state_vmem_ref[2, l0_h, :],
+                                            state_vmem_ref[0, l1_h, :],
+                                            state_vmem_ref[1, l1_h, :],
+                                            state_vmem_ref[2, l1_h, :],
+                                        )
+                                        for si in range(_n_sub):
+                                            st = _step_h1_d2(sl_sh, si * _sw, st)
+                                        cm0, cl0, ca0, cm1, cl1, ca1 = st
+                                        state_vmem_ref[0, l0_h, :] = cm0
+                                        state_vmem_ref[1, l0_h, :] = cl0
+                                        state_vmem_ref[2, l0_h, :] = ca0
+                                        state_vmem_ref[0, l1_h, :] = cm1
+                                        state_vmem_ref[1, l1_h, :] = cl1
+                                        state_vmem_ref[2, l1_h, :] = ca1
+
+                                @pl.when(size <= _seqs_per_qt)
+                                def _do_h1_d2_1qt_part():
+                                    _do_h1_d2_1qt()
                         elif _h1_fast_bd4_multi:
                             _ws_h = _sw // 2
 
@@ -13311,26 +13335,50 @@ def _run_rpad_vmem_core(
                                 written_cnt_smem_ref[off_m + 3] = loc_end | fl
 
                 total_priv_steps = written_cnt_smem_ref[1]
+                _use_flat_priv_pipe = bool(
+                    _ENABLE_W150_FLAT_PRIV_PIPE
+                    and (not kv_pack_bd4)
+                    and (q_head_rows == q_out_head_rows)
+                    and (cfg.sh_sub_chunk > 0)
+                    and ((max_ring_rows % cfg.sh_sub_chunk) == 0)
+                    and (max_ring_rows > cfg.sh_sub_chunk)
+                    and cfg.fold_col
+                    and cfg.fold_128
+                )
 
                 def _issue_priv_step(st_idx, slot):
                     om = meta_base_sh + 4 * st_idx
+                    _pg_sl_p = (written_cnt_smem_ref[om + 0] >> 16) & 1 if _use_flat_priv_pipe else (st_idx & 1)
                     start_fetch_pages(
                         written_cnt_smem_ref[om + 1],
                         written_cnt_smem_ref[om + 2],
                         slot,
-                        pg_slot=st_idx & 1,
+                        pg_slot=_pg_sl_p,
                     )
                     if pg_hbm_buf is not None:
                         nxt_st = st_idx + 1
+                        if _use_flat_priv_pipe:
+                            is_last_i = (written_cnt_smem_ref[om + 3] & jnp.int32(1 << 17)) != 0
 
-                        @pl.when(nxt_st < total_priv_steps)
-                        def _pf_priv_pg():
-                            nom = meta_base_sh + 4 * nxt_st
-                            prefetch_fetch_pages(
-                                written_cnt_smem_ref[nom + 1],
-                                written_cnt_smem_ref[nom + 2],
-                                pg_slot=nxt_st & 1,
-                            )
+                            @pl.when(is_last_i & (nxt_st < total_priv_steps))
+                            def _pf_priv_pg():
+                                nom = meta_base_sh + 4 * nxt_st
+                                nxt_seq = written_cnt_smem_ref[nom + 0] >> 16
+                                prefetch_fetch_pages(
+                                    written_cnt_smem_ref[nom + 1],
+                                    written_cnt_smem_ref[nom + 2],
+                                    pg_slot=nxt_seq & 1,
+                                )
+                        else:
+
+                            @pl.when(nxt_st < total_priv_steps)
+                            def _pf_priv_pg():
+                                nom = meta_base_sh + 4 * nxt_st
+                                prefetch_fetch_pages(
+                                    written_cnt_smem_ref[nom + 1],
+                                    written_cnt_smem_ref[nom + 2],
+                                    pg_slot=nxt_st & 1,
+                                )
 
                 if _ENABLE_SWA_LEAN_W121:
                     @pl.loop(0, jnp.minimum(total_priv_steps, ahead_sh))
@@ -13343,52 +13391,186 @@ def _run_rpad_vmem_core(
                         def _(si=st_init):
                             _issue_priv_step(si, si)
 
-                def _exec_priv(st_i, slot, fut_slot):
-                    fut_st = st_i + ahead_sh
+                if _use_flat_priv_pipe:
+                    _priv_sub_w = cfg.sh_sub_chunk
+                    _priv_n_sub = max_ring_rows // _priv_sub_w
+                    _priv_fp8_pv = cfg.shared_fp8_qkpv or cfg.shared_fp8_pv_only
+                    _priv_eff_sc = jnp.float32(exp2_scale)
 
-                    @pl.when(fut_st < total_priv_steps)
-                    def _pf_priv():
-                        _issue_priv_step(fut_st, fut_slot)
+                    def _priv_sm(s_sub, cm):
+                        blk_m_s = _broadcast_minor_128(
+                            jnp.max(_fold128_op(s_sub, jnp.maximum), axis=1, keepdims=True)
+                        )
+                        m_s = jnp.maximum(cm, blk_m_s)
+                        alpha_s = jnp.exp2((cm - m_s) * _priv_eff_sc)
+                        if _priv_fp8_pv:
+                            ref_s = blk_m_s
+                            beta_s = jnp.exp2((blk_m_s - m_s) * _priv_eff_sc)
+                            l_sc_s = beta_s
+                            pv_sc_s = beta_s * jnp.float32(v_scale_val / 448.0)
+                        else:
+                            ref_s = m_s
+                            l_sc_s = jnp.float32(1.0)
+                            pv_sc_s = jnp.float32(v_scale_val)
+                        p_s, l_s = _exp2_fold_col(s_sub, ref_s, _priv_eff_sc)
+                        if _priv_fp8_pv:
+                            p_d_s = (p_s * jnp.float32(448.0)).astype(jnp.float8_e4m3fn)
+                        elif cast_pv_bf16:
+                            p_d_s = p_s.astype(jnp.bfloat16)
+                        else:
+                            p_d_s = p_s
+                        return m_s, alpha_s, l_s, l_sc_s, pv_sc_s, p_d_s
 
-                    om = meta_base_sh + 4 * st_i
-                    packed_qr = written_cnt_smem_ref[om + 0]
-                    q_r = packed_qr & jnp.int32(0xFFFF)
-                    seq_id = packed_qr >> 16
-                    cur_pg = written_cnt_smem_ref[om + 2]
-                    packed_le = written_cnt_smem_ref[om + 3]
-                    loc_end = packed_le & jnp.int32(0xFFFF)
-                    is_last = (packed_le & jnp.int32(1 << 17)) != 0
-                    head_off = (seq_id - first) * q_out_head_rows
-                    lanes = pl.ds(head_off, q_out_head_rows)
+                    def _exec_priv_pipe(st_i, carry_all):
+                        m_c, l_c, a_c, q_c, sl, fut_sl = carry_all
+                        fut_st = st_i + ahead_sh
 
-                    wait_fetch_pages(cur_pg, slot)
-                    q_bf16 = q_vmem_ref[q_r]
+                        @pl.when(fut_st < total_priv_steps)
+                        def _pf_priv():
+                            _issue_priv_step(fut_st, fut_sl)
 
-                    @pl.when(loc_end >= max_ring_rows)
-                    def _full_priv_blk():
-                        _accum_shared_or_priv(q_bf16, head_off, slot, False, loc_end)
+                        om = meta_base_sh + 4 * st_i
+                        packed_qr = written_cnt_smem_ref[om + 0]
+                        q_r = packed_qr & jnp.int32(0xFFFF)
+                        seq_id = packed_qr >> 16
+                        cur_pg = written_cnt_smem_ref[om + 2]
+                        packed_le = written_cnt_smem_ref[om + 3]
+                        loc_end = packed_le & jnp.int32(0xFFFF)
+                        is_first = (packed_le & jnp.int32(1 << 16)) != 0
+                        is_last = (packed_le & jnp.int32(1 << 17)) != 0
+                        head_off = (seq_id - first) * q_out_head_rows
+                        lanes = pl.ds(head_off, q_out_head_rows)
 
-                    @pl.when(loc_end < max_ring_rows)
-                    def _tail_priv_blk():
-                        _accum_tail_shared_or_priv(
-                            q_bf16, head_off, slot, loc_end, tight_priv=True, n_pages=cur_pg
+                        wait_fetch_pages(cur_pg, sl)
+
+                        def _load_first_p(_):
+                            return (
+                                state_vmem_ref[0, lanes, :],
+                                state_vmem_ref[1, lanes, :],
+                                state_vmem_ref[2, lanes, :],
+                                q_vmem_ref[q_r],
+                            )
+
+                        m_c, l_c, a_c, q_c = lax.cond(
+                            is_first, _load_first_p, lambda _: (m_c, l_c, a_c, q_c), None
                         )
 
-                    @pl.when(is_last)
-                    def _fin_priv():
-                        o_vmem_ref[q_r] = finalize_out(
-                            state_vmem_ref[1, lanes, :], state_vmem_ref[2, lanes, :]
-                        )
-                        enqueue_kv_write(
-                            seq_id,
-                            q_r,
-                            jnp.bool_(True),
-                            kv_lens_ref[seq_id],
-                            slot,
-                            loc_end - 1,
+                        def _full_priv_pipe(_):
+                            k_p = _bkv_fp8_chunk(sl, 0, _priv_sub_w, kind="k", valid_tokens=None)
+                            s_p = jnp.matmul(q_c, k_p.T, preferred_element_type=jnp.float32)
+                            m_p, al_p, l_p, lsc_p, pvsc_p, pd_p = _priv_sm(s_p, m_c)
+                            cl, ca = l_c, a_c
+                            for si_p in range(1, _priv_n_sub):
+                                k_n = _bkv_fp8_chunk(
+                                    sl, si_p * _priv_sub_w, _priv_sub_w, kind="k", valid_tokens=None
+                                )
+                                s_n = jnp.matmul(q_c, k_n.T, preferred_element_type=jnp.float32)
+                                v_p = _bkv_fp8_chunk(
+                                    sl, (si_p - 1) * _priv_sub_w, _priv_sub_w, kind="v", valid_tokens=None
+                                )
+                                pv_p = jnp.matmul(pd_p, v_p, preferred_element_type=jnp.float32)
+                                cl = cl * al_p + l_p * lsc_p
+                                ca = ca * al_p + pv_p * pvsc_p
+                                m_p, al_p, l_p, lsc_p, pvsc_p, pd_p = _priv_sm(s_n, m_p)
+                            v_last = _bkv_fp8_chunk(
+                                sl, (_priv_n_sub - 1) * _priv_sub_w, _priv_sub_w, kind="v", valid_tokens=None
+                            )
+                            pv_last = jnp.matmul(pd_p, v_last, preferred_element_type=jnp.float32)
+                            return m_p, cl * al_p + l_p * lsc_p, ca * al_p + pv_last * pvsc_p
+
+                        def _tail_priv_pipe(_):
+                            state_vmem_ref[0, lanes, :] = m_c
+                            state_vmem_ref[1, lanes, :] = l_c
+                            state_vmem_ref[2, lanes, :] = a_c
+                            _accum_tail_shared_or_priv(
+                                q_c, head_off, sl, loc_end, tight_priv=True, n_pages=cur_pg
+                            )
+                            return (
+                                state_vmem_ref[0, lanes, :],
+                                state_vmem_ref[1, lanes, :],
+                                state_vmem_ref[2, lanes, :],
+                            )
+
+                        m_n, l_n, a_n = lax.cond(
+                            loc_end >= max_ring_rows, _full_priv_pipe, _tail_priv_pipe, None
                         )
 
-                _run_ring_slots(total_priv_steps, num_slots, ahead_sh, _exec_priv)
+                        @pl.when(is_last)
+                        def _fin_priv():
+                            o_vmem_ref[q_r] = finalize_out(l_n, a_n)
+                            enqueue_kv_write(
+                                seq_id,
+                                q_r,
+                                jnp.bool_(True),
+                                kv_lens_ref[seq_id],
+                                sl,
+                                loc_end - 1,
+                            )
+
+                        if _is_pow2(num_slots):
+                            nxt_sl = (sl + 1) & (num_slots - 1)
+                            nxt_fsl = (fut_sl + 1) & (num_slots - 1)
+                        else:
+                            nxt_sl = jnp.where(sl == num_slots - 1, jnp.int32(0), sl + 1)
+                            nxt_fsl = jnp.where(fut_sl == num_slots - 1, jnp.int32(0), fut_sl + 1)
+                        return m_n, l_n, a_n, q_c, nxt_sl, nxt_fsl
+
+                    _st_zp = jnp.zeros((q_out_head_rows, 128), jnp.float32)
+                    _q_zp = jnp.zeros((q_head_rows, 128), jnp.bfloat16)
+                    lax.fori_loop(
+                        0,
+                        total_priv_steps,
+                        _exec_priv_pipe,
+                        (_st_zp, _st_zp, _st_zp, _q_zp, jnp.int32(0), jnp.int32(ahead_sh % num_slots)),
+                    )
+                else:
+
+                    def _exec_priv(st_i, slot, fut_slot):
+                        fut_st = st_i + ahead_sh
+
+                        @pl.when(fut_st < total_priv_steps)
+                        def _pf_priv():
+                            _issue_priv_step(fut_st, fut_slot)
+
+                        om = meta_base_sh + 4 * st_i
+                        packed_qr = written_cnt_smem_ref[om + 0]
+                        q_r = packed_qr & jnp.int32(0xFFFF)
+                        seq_id = packed_qr >> 16
+                        cur_pg = written_cnt_smem_ref[om + 2]
+                        packed_le = written_cnt_smem_ref[om + 3]
+                        loc_end = packed_le & jnp.int32(0xFFFF)
+                        is_last = (packed_le & jnp.int32(1 << 17)) != 0
+                        head_off = (seq_id - first) * q_out_head_rows
+                        lanes = pl.ds(head_off, q_out_head_rows)
+
+                        wait_fetch_pages(cur_pg, slot)
+                        q_bf16 = q_vmem_ref[q_r]
+
+                        @pl.when(loc_end >= max_ring_rows)
+                        def _full_priv_blk():
+                            _accum_shared_or_priv(q_bf16, head_off, slot, False, loc_end)
+
+                        @pl.when(loc_end < max_ring_rows)
+                        def _tail_priv_blk():
+                            _accum_tail_shared_or_priv(
+                                q_bf16, head_off, slot, loc_end, tight_priv=True, n_pages=cur_pg
+                            )
+
+                        @pl.when(is_last)
+                        def _fin_priv():
+                            o_vmem_ref[q_r] = finalize_out(
+                                state_vmem_ref[1, lanes, :], state_vmem_ref[2, lanes, :]
+                            )
+                            enqueue_kv_write(
+                                seq_id,
+                                q_r,
+                                jnp.bool_(True),
+                                kv_lens_ref[seq_id],
+                                slot,
+                                loc_end - 1,
+                            )
+
+                    _run_ring_slots(total_priv_steps, num_slots, ahead_sh, _exec_priv)
             else:
                 if kv_pack_bd4 or kv_pack_dense2:
                     sh_n_b = cdiv(eff_shared, max_ring_pages)
