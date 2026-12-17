@@ -24,50 +24,23 @@ from __future__ import annotations
 
 
 def send_loaded_prefix_after_launch(original, scheduler, batch, *args, **kwargs):
+    from sglang_tpu.prefill_early_send import tpu_hicache_loads_land_by_launch
+
     result = original(scheduler, batch, *args, **kwargs)
-    if _loaded_prefix_sendable(scheduler, batch):
+    if tpu_hicache_loads_land_by_launch(scheduler, batch):
+        _wait_for_load_backs(
+            cache_controller=scheduler.tree_cache.cache_controller,
+            consumer_index=batch.hicache_consumer_index,
+        )
         for req in batch.reqs:
             _send_cached_prefix(scheduler, req)
     return result
 
 
-def _loaded_prefix_sendable(scheduler, batch) -> bool:
-    from sglang.srt.disaggregation.mode import DisaggregationMode
-    from sglang.srt.environ import envs
-    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
-    from sglang.srt.runtime_context import get_parallel
-
-    if (
-        scheduler.disaggregation_mode != DisaggregationMode.PREFILL
-        or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
-        or batch.hicache_consumer_index < 0
-        or scheduler.enable_staging
-        or get_parallel().pp_size > 1
-    ):
-        return False
-    tree_cache = scheduler.tree_cache
-    # A cache linker numbers its own loads; the index is not the controller's.
-    if isinstance(tree_cache, UnifiedRadixCache) and tree_cache.linker is not None:
-        return False
-    return _load_backs_landed(
-        cache_controller=tree_cache.cache_controller,
-        consumer_index=batch.hicache_consumer_index,
-    )
-
-
-def _load_backs_landed(*, cache_controller, consumer_index) -> bool:
-    """Wait for the batch's load-backs; False if the controller cannot tell."""
-    from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
-    from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
-
-    if not isinstance(
-        cache_controller, (TpuDMAHiCacheController, TpuDMAHybridCacheController)
-    ):
-        return False
+def _wait_for_load_backs(*, cache_controller, consumer_index) -> None:
     event = cache_controller.layer_done_counter.events[consumer_index]
     if event is not None:
         event.synchronize()
-    return True
 
 
 def _send_cached_prefix(scheduler, req) -> None:

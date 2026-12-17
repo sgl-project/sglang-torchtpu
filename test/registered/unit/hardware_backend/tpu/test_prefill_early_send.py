@@ -506,13 +506,40 @@ class TestHiCacheLoadPageIds(CustomTestCase):
         self.assertEqual(sorted(page_ids.tolist()), [0, 2])
 
 
+def _inflight_batch(s, hicache_load_page_ids=None):
+    """A launched batch writing pages 5 and 7, whose load-backs use slot 0."""
+    req = SimpleNamespace(kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8)
+    s.req_to_token_pool.req_to_token[1, :8] = _slots([5, 7]).to(torch.int32)
+    return SimpleNamespace(
+        reqs=[req],
+        hicache_consumer_index=0,
+        hicache_load_page_ids=hicache_load_page_ids,
+    )
+
+
+def _pd_prefill_scheduler(controller_cls, *, enable_staging=False):
+    s = _Scheduler(enable_overlap=True)
+    s.disaggregation_mode = DisaggregationMode.PREFILL
+    s.enable_staging = enable_staging
+    s.tree_cache = SimpleNamespace(cache_controller=object.__new__(controller_cls))
+    return s
+
+
+def _update_inflight_pages(s, batch, *, pp_size=1):
+    with (
+        _platform(is_tpu=True),
+        patch(
+            "sglang.srt.runtime_context.get_parallel",
+            return_value=SimpleNamespace(pp_size=pp_size),
+        ),
+    ):
+        tpu_update_inflight_kv_write_pages(s, batch)
+    return set(s.tpu_inflight_kv_write_page_ids.tolist())
+
+
 class TestUpdateInflightKvWritePages(CustomTestCase):
     def _batch(self, s, hicache_load_page_ids=None):
-        req = SimpleNamespace(
-            kv=SimpleNamespace(req_pool_idx=1), prefix_len=0, extend_end=8
-        )
-        s.req_to_token_pool.req_to_token[1, :8] = _slots([5, 7]).to(torch.int32)
-        return SimpleNamespace(reqs=[req], hicache_load_page_ids=hicache_load_page_ids)
+        return _inflight_batch(s, hicache_load_page_ids)
 
     def test_tracks_the_launched_batch(self):
         s = _Scheduler(enable_overlap=True)
@@ -524,11 +551,11 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
     def test_tracks_the_launched_batch_hicache_load_pages(self):
         # A torch_tpu load scatters on device with the forward, so a later
         # batch must not send its pages before that forward finishes either.
-        s = _Scheduler(enable_overlap=True)
+        from sglang.srt.managers.cache_controller import TpuHiCacheController
+
+        s = _pd_prefill_scheduler(TpuHiCacheController)
         batch = self._batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
-        with _platform(is_tpu=True):
-            tpu_update_inflight_kv_write_pages(s, batch)
-        self.assertEqual(set(s.tpu_inflight_kv_write_page_ids.tolist()), {3, 4, 5, 7})
+        self.assertEqual(_update_inflight_pages(s, batch), {3, 4, 5, 7})
 
     def test_no_inflight_batch_clears_the_write_page_ids(self):
         s = _Scheduler(enable_overlap=True)
@@ -536,6 +563,35 @@ class TestUpdateInflightKvWritePages(CustomTestCase):
         with _platform(is_tpu=True):
             tpu_update_inflight_kv_write_pages(s, None)
         self.assertIsNone(s.tpu_inflight_kv_write_page_ids)
+
+
+class TestUpdateInflightPagesAfterLandedLoads:
+    """A DMA controller's load-backs land before the forward launch returns, so
+    the next batch's early send need not avoid their pages."""
+
+    @pytest.mark.parametrize(
+        "controller_cls",
+        [TpuDMAHiCacheController, TpuDMAHybridCacheController],
+        ids=lambda cls: cls.__name__,
+    )
+    def test_landed_load_pages_are_not_held_back(self, controller_cls):
+        s = _pd_prefill_scheduler(controller_cls)
+        batch = _inflight_batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
+        assert _update_inflight_pages(s, batch) == {5, 7}
+
+    @pytest.mark.parametrize("setup", ["staging", "pp", "linker"])
+    def test_without_the_post_launch_wait_load_pages_stay_held_back(self, setup):
+        s = _pd_prefill_scheduler(
+            TpuDMAHiCacheController, enable_staging=setup == "staging"
+        )
+        if setup == "linker":
+            linker_tree = object.__new__(UnifiedRadixCache)
+            linker_tree.cache_controller = s.tree_cache.cache_controller
+            linker_tree.linker = Mock()
+            s.tree_cache = linker_tree
+        batch = _inflight_batch(s, hicache_load_page_ids=torch.tensor([3, 4]))
+        pp_size = 2 if setup == "pp" else 1
+        assert _update_inflight_pages(s, batch, pp_size=pp_size) == {3, 4, 5, 7}
 
 
 class TestMaybeSendCachedPrefixChunk(CustomTestCase):

@@ -16,7 +16,7 @@ unfinished forward may write. The scheduler tracks their physical page IDs in
   Pages it holds back go out with the request's next send.
 - After processing the previous result, ``tpu_update_inflight_kv_write_pages``
   replaces the tracked IDs with those of the newly launched forward, plus the
-  pages its HiCache load-backs fill.
+  pages its HiCache load-backs fill unless they landed before the launch.
 
 A HiCache load-back has the same problem within one batch, in every prefill
 loop. It commits its pages to the radix tree when it is queued, so a request
@@ -117,11 +117,49 @@ def tpu_update_inflight_kv_write_pages(
         req_to_token_table=scheduler.req_to_token_pool.req_to_token,
         page_size=scheduler.token_to_kv_pool_allocator.page_size,
     )
-    if inflight_batch.hicache_load_page_ids is not None:
+    if (
+        inflight_batch.hicache_load_page_ids is not None
+        and not tpu_hicache_loads_land_by_launch(scheduler, inflight_batch)
+    ):
         # A torch_tpu HiCache load scatters into these pages on device,
         # queued with the forward, so it may not have landed yet either.
         page_ids = torch.cat([page_ids, inflight_batch.hicache_load_page_ids])
     scheduler.tpu_inflight_kv_write_page_ids = page_ids
+
+
+def tpu_hicache_loads_land_by_launch(scheduler: Scheduler, batch: ScheduleBatch) -> bool:
+    """Whether a PD prefill batch's HiCache load-backs land before its forward
+    launch returns, the same on every rank.
+
+    True on the DMA controllers, whose load event covers the finished copy: the
+    forward's input gate waits on it, and the loaded-prefix early send
+    (hooks/early_send_loaded_prefix.py) waits on it again after the launch.
+    False for the torch_tpu controller, which scatters with the forward, and
+    under staging, PP or a cache linker, which keep the post-forward send.
+    """
+    from sglang.srt.disaggregation.mode import DisaggregationMode
+    from sglang.srt.environ import envs
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+    from sglang.srt.runtime_context import get_parallel
+    from sglang_tpu.tpu_dma_cache_controller import TpuDMAHiCacheController
+    from sglang_tpu.tpu_dma_hybrid_cache_controller import TpuDMAHybridCacheController
+
+    if (
+        scheduler.disaggregation_mode != DisaggregationMode.PREFILL
+        or not envs.SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX.get()
+        or batch.hicache_consumer_index < 0
+        or scheduler.enable_staging
+        or get_parallel().pp_size > 1
+    ):
+        return False
+    tree_cache = scheduler.tree_cache
+    # A cache linker numbers its own loads; the index is not the controller's.
+    if isinstance(tree_cache, UnifiedRadixCache) and tree_cache.linker is not None:
+        return False
+    return isinstance(
+        tree_cache.cache_controller,
+        (TpuDMAHiCacheController, TpuDMAHybridCacheController),
+    )
 
 
 def _find_safe_prefix_send_end(
