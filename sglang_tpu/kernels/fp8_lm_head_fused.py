@@ -1667,9 +1667,17 @@ def _fp8_lm_head_fused_topk64_kernel(
             )
 
         cur_sn = (
-            2048
-            if (b_pad >= 32 and tn >= 2048 and cols_w % 2048 == 0)
-            else (1024 if (b_pad >= 64 and cols_w % 1024 == 0) else 512)
+            256
+            if (n_m == 3 and bm_mxu == 128 and tn >= 2048)
+            else (
+                512
+                if ((bm_mxu > 128 or n_m > 1) and tn >= 2048)
+                else (
+                    2048
+                    if (b_pad >= 32 and tn >= 2048 and cols_w % 2048 == 0)
+                    else (1024 if (b_pad >= 64 and cols_w % 1024 == 0) else 512)
+                )
+            )
         )
         cur_subs = cols_w // cur_sn
 
@@ -1682,20 +1690,22 @@ def _fp8_lm_head_fused_topk64_kernel(
             r_m = pl.multiple_of(im_idx * bm_mxu, bm_mxu)
             m_base = pl.multiple_of(im_idx * 64, 64)
             a_base = pl.multiple_of(im_idx * 8, 8)
-            rs_m = pl.ds(r_m, bm_mxu)
             w_sl = w_buf[slot, :, pl.ds(0, cur_sn)] if is_z else w_buf[slot, :, pl.ds(c_sub, cur_sn)]
-            scaled_big = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
-            if isinstance(do_pf_after_dot, bool):
-                if do_pf_after_dot:
-                    _pf_next(tile_idx, slot, has_next_prefetch)
-            else:
-                @pl.when(do_pf_after_dot)
-                def _pf_traced():
-                    _pf_next(tile_idx, slot, has_next_prefetch)
+
+            def _maybe_pf(cond_flag) -> None:
+                if isinstance(cond_flag, bool):
+                    if cond_flag:
+                        _pf_next(tile_idx, slot, has_next_prefetch)
+                else:
+                    @pl.when(cond_flag)
+                    def _pf_traced():
+                        _pf_next(tile_idx, slot, has_next_prefetch)
 
             arg_st = st_in if use_vreg_carry else None
             if n_grp > 1:
-                scaled = scaled_big
+                rs_m = pl.ds(r_m, bm_mxu)
+                scaled = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
+                _maybe_pf(do_pf_after_dot)
                 n_q_tot = cur_sn // 128
                 if n_grp == 8:
                     st = jnp.concatenate(
@@ -1719,26 +1729,15 @@ def _fp8_lm_head_fused_topk64_kernel(
                         blk_t_buf[...] = st.T
                         arg_st = _merge_128_folded(c_pk, do_mask=do_mask, arg_state=arg_st)
             else:
-                for iv in range(n_v_128):
-                    scaled = scaled_big[iv * 128 : (iv + 1) * 128, :] if n_v_128 > 1 else scaled_big
-                    mb_v = (
-                        (pl.multiple_of(im_idx * (n_v_128 * 64), 64) + iv * 64)
-                        if n_v_128 > 1
-                        else m_base
-                    )
-                    ab_v = (
-                        (pl.multiple_of(im_idx * (n_v_128 * 8), 8) + iv * 8)
-                        if n_v_128 > 1
-                        else a_base
-                    )
+                def _emit_iv(scaled_v, mb_v, ab_v, arg_st_in):
                     for q in range(cur_sn // 128):
                         q_off = q * 128
-                        blk = scaled[:, q_off : q_off + 128]
+                        blk = scaled_v[:, q_off : q_off + 128]
                         if bm_mxu < 128:
                             blk = jnp.pad(blk, ((0, 128 - bm_mxu), (0, 0)), constant_values=-jnp.inf)
                         blk_t_buf[...] = blk.T
                         for h_off in (0, 64):
-                            arg_st = _v64_quad_stream_merge_64(
+                            arg_st_in = _v64_quad_stream_merge_64(
                                 blk_t_buf,
                                 h_off,
                                 c_base + jnp.int32(q_off + h_off),
@@ -1755,9 +1754,53 @@ def _fp8_lm_head_fused_topk64_kernel(
                                 org_vocab_padded_count=org_vocab_padded_count,
                                 exact_tie_break=exact_tie_break,
                                 do_mask=do_mask,
-                                arg_vreg=arg_st,
+                                arg_vreg=arg_st_in,
                             )
-            return arg_st
+                    return arg_st_in
+
+                if n_v_128 > 1 and (n_m > 1 or n_v_128 >= 3):
+                    # n_b128 >= 2 whenever n_v_128 > 1, so use_vreg_carry is False (arg_st is None).
+                    def _iv_body(iv, _):
+                        rs_v = pl.ds(pl.multiple_of((im_idx * n_v_128 + iv) * 128, 128), 128)
+                        scaled = jnp.dot(x_ref[rs_v, :], w_sl, preferred_element_type=jnp.float32) * s_vec
+                        is_last_iv = (
+                            (iv == (n_v_128 - 1))
+                            if isinstance(do_pf_after_dot, bool) and do_pf_after_dot
+                            else (
+                                False
+                                if isinstance(do_pf_after_dot, bool)
+                                else (do_pf_after_dot & (iv == (n_v_128 - 1)))
+                            )
+                        )
+                        _maybe_pf(is_last_iv)
+                        mb_v = pl.multiple_of(im_idx * (n_v_128 * 64), 64) + pl.multiple_of(iv * 64, 64)
+                        ab_v = pl.multiple_of(im_idx * (n_v_128 * 8), 8) + pl.multiple_of(iv * 8, 8)
+                        _emit_iv(scaled, mb_v, ab_v, None)
+                        return jnp.int32(0)
+
+                    lax.fori_loop(0, n_v_128, _iv_body, jnp.int32(0))
+                else:
+                    rs_m = pl.ds(r_m, bm_mxu)
+                    scaled_big = jnp.dot(x_ref[rs_m, :], w_sl, preferred_element_type=jnp.float32) * s_vec
+                    _maybe_pf(do_pf_after_dot)
+                    for iv in range(n_v_128):
+                        scaled_v = (
+                            scaled_big[iv * 128 : (iv + 1) * 128, :]
+                            if n_v_128 > 1
+                            else scaled_big
+                        )
+                        mb_v = (
+                            (pl.multiple_of(im_idx * (n_v_128 * 64), 64) + iv * 64)
+                            if n_v_128 > 1
+                            else m_base
+                        )
+                        ab_v = (
+                            (pl.multiple_of(im_idx * (n_v_128 * 8), 8) + iv * 8)
+                            if n_v_128 > 1
+                            else a_base
+                        )
+                        arg_st = _emit_iv(scaled_v, mb_v, ab_v, arg_st)
+            return arg_st if use_vreg_carry else st_in
 
         def _do_tile(do_m: bool, st_in):
             def _run_m_loop(c_sub, st_cur, is_last_sub):
@@ -2136,7 +2179,7 @@ def fp8_lm_head_fused_topk64_jax(
             sem((n_hops,)) if use_xor_butterfly else sem,
         ],
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=(48 if eff_tn >= 2048 else 32) * 1024**2,
+            vmem_limit_bytes=(48 if (eff_tn >= 2048 or bm_mxu > 128) else 32) * 1024**2,
             collective_id=collective_id + (8 if use_xor_butterfly else 0),
             disable_bounds_checks=True,
         ),
