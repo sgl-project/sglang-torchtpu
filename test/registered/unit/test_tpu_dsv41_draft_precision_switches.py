@@ -61,9 +61,10 @@ DRAFT_EXACT_KEYS = {
     # Carried in the layout-2 c32 trial env; no code reads it.
     "SGLANG_TPU_DSV41_DRAFT_QA_EPILOGUE",
 }
-# Draft keys that put the draft back on the default path (the switches of the
-# target settings in SHARED_DRAFT_NUMERICS).
+# Draft keys that put the draft back on the default path (switches of the target
+# settings above: the FP8 vocab copy, and SHARED_DRAFT_NUMERICS).
 DRAFT_DEFAULT_PATH_KEYS = {
+    "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS",
     "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE",
     "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP",
 }
