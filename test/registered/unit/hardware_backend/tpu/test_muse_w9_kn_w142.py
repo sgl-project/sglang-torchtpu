@@ -76,9 +76,9 @@ def test_w142_muse_spark_routing_and_prewarm():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # TP=8 B=64: <=5pps -> 512, >5pps (8K..256K) & shared -> 1024
+    # TP=8 B=64: <=5pps -> 256, >5pps (8K..256K) & shared -> 1024
     for pps_1k in (1, 4, 5):
-        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_1k, is_shared_ful=False) == 512
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_1k, is_shared_ful=False) == 256
     for pps_hi in (6, 8, 18, 24, 36, 68, 132, 260, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_hi, is_shared_ful=False) == 1024
     for pps_sh in (4, 68, 544):
@@ -101,7 +101,7 @@ def test_w142_muse_spark_routing_and_prewarm():
                 if b_v not in (32, 64, 128):
                     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=b_v, pps_ful=pps_v, is_shared_ful=sh_v) is None
 
-    # Verify _prewarm_step_c_kn_lm_head_ops exports both tn=1024 and tn=512 (incl. l0_attn_first & free_params)
+    # Verify _prewarm_step_c_kn_lm_head_ops exports tn=1024, tn=512, and tn=256 (incl. l0_attn_first & free_params)
     gen = object.__new__(MuseSparkForConditionalGeneration)
     torch.nn.Module.__init__(gen)
     m = object.__new__(MuseSparkTextModel)
@@ -149,7 +149,7 @@ def test_w142_muse_spark_routing_and_prewarm():
         ),
     ):
         gen._prewarm_step_c_kn_lm_head_ops()
-    assert {(512, False, False), (512, True, True), (1024, False, False), (1024, True, True)}.issubset(set(seen_cfgs)), seen_cfgs
+    assert {(256, False, False), (256, True, True), (512, False, False), (512, True, True), (1024, False, False), (1024, True, True)}.issubset(set(seen_cfgs)), seen_cfgs
     print("W142_ROUTING_AND_PREWARM_OK")
 
 
@@ -273,7 +273,7 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
 
     # Newly unlocked w142 2-scope _fnlmh_ K=62 TPU7x AOT contracts
     for tp_i, b_i, ps_i, pf_i, sg_i, fp8_i, exp_tn, cap_kb in (
-        (8, 64, 4, 4, 0, True, 512, 5100.0),
+        (8, 64, 4, 4, 0, True, 256, 5100.0),
         (8, 64, 68, 68, 0, True, 1024, 5100.0),
         (8, 64, 544, 544, 0, False, 1024, 6100.0),
         (8, 64, 34, 544, 64, True, 1024, 7100.0),

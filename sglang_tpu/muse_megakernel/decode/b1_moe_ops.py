@@ -1397,7 +1397,7 @@ def get_b1_moe_b2_rpad_kn_chip_sharded_op(
             int(lm_head_argmax_cfg[5]),
             bool(lm_head_argmax_cfg[6]),
         )
-        if eff_lmh_cfg[0] <= 0 or eff_lmh_cfg[4] <= 0.0 or eff_lmh_cfg[5] not in (512, 1024):
+        if eff_lmh_cfg[0] <= 0 or eff_lmh_cfg[4] <= 0.0 or eff_lmh_cfg[5] not in (256, 512, 1024):
             raise ValueError(f"Invalid lm_head_argmax_cfg: {eff_lmh_cfg}")
     eff_l0_first = bool(l0_attn_first)
     if eff_l0_first and ("l0_attn_first" not in inspect.signature(b1_moe_b2_rpad_kn_chip_sharded_jax).parameters):
