@@ -2,13 +2,13 @@
 """Resolve and forward TPU profiler options across SchedulerProfilerManager.
 
 Why: Upstream SchedulerProfilerManager._init_profile / _start_profile do not
-     yet forward backend-specific ``profiler_kwargs`` or ``opts:``-prefixed
+     yet forward backend-specific ``profiler_kwargs`` or ``;``/``:``-delimited
      ``profile_prefix`` options into ``start_tpu_profile`` (or parse
      ``SGLANG_TPU_PROFILE_OPTIONS``).
 How: AROUND hooks on ``SchedulerProfilerManager._profile`` (stash
      ``recv_req.profiler_kwargs``), ``SchedulerProfilerManager._init_profile``
      (parse/validate options via ``*args, **kwargs`` forwarding and strip
-     ``opts:...`` from ``profile_prefix``), and
+     embedded options from ``profile_prefix``), and
      ``SchedulerProfilerManager._start_profile`` (bind resolved options via
      ``scoped_profile_options`` and disarm armed counters on startup error).
 Upstream PR or issue: https://github.com/sgl-project/sglang/pull/53524
@@ -73,14 +73,12 @@ def init_tpu_profile_options(
                 success=False,
                 message="profiler_kwargs is not supported with SGLANG_PROFILE_V2.",
             )
-        if isinstance(profile_prefix, str) and profile_prefix.startswith(
-            tpu_profiler._PROFILE_PREFIX_OPTS_MARKER
-        ):
+        if tpu_profiler.has_prefix_options(profile_prefix):
             return ProfileReqOutput(
                 success=False,
                 message=(
-                    "profile_prefix 'opts:' options are not supported with "
-                    "SGLANG_PROFILE_V2."
+                    "profile_prefix embedded profiler options are not supported "
+                    "with SGLANG_PROFILE_V2."
                 ),
             )
         if tpu_envs.SGLANG_TPU_PROFILE_OPTIONS.get():

@@ -141,13 +141,14 @@ class TestProfilerOptionsHook(CustomTestCase):
             return mgr._profile(req)
 
         # Malformed options fail upfront before capture starts.
-        bad = _send("opts:host_tracer_level:x", start_step=5, num_steps=2)
+        bad = _send("run1;host_tracer_level:x", start_step=5, num_steps=2)
         self.assertFalse(bad.success)
         profile_mock.assert_not_called()
 
-        # Clean prefix + profiler_kwargs flows into TpuProfilerConfig with per-rank run_dir.
+        # Combined <prefix>;key:value + profiler_kwargs preserves <prefix> in run_dir
+        # while profiler_kwargs overrides overlapping keys.
         ok = _send(
-            "decode_counters",
+            "decode_counters;host_tracer_level:1;tpu_perf_counters:true",
             profiler_kwargs={
                 "host_tracer_level": 3,
                 "tpu_trace_mode": "TRACE_COMPUTE",
@@ -162,6 +163,7 @@ class TestProfilerOptionsHook(CustomTestCase):
         )
         self.assertEqual(cfg["host_tracer_level"], 3)
         self.assertEqual(cfg["experimental_options"]["tpu_trace_mode"], "TRACE_COMPUTE")
+        self.assertIs(cfg["experimental_options"]["tpu_perf_counters"], True)
 
         # While profile_in_progress is True, a rejected /start_profile must not
         # clobber the active capture's _tpu_profile_options.
@@ -246,17 +248,21 @@ class TestProfilerOptionsHook(CustomTestCase):
             self.assertFalse(rejected.success)
             self.assertIn("SGLANG_PROFILE_V2", rejected.message)
 
-            rejected_prefix = mgr_v2._profile(
-                ProfileReq(
-                    output_dir=str(self.tmp),
-                    num_steps=1,
-                    profile_by_stage=True,
-                    activities=["CPU"],
-                    profile_prefix="opts:host_tracer_level:2",
+            for bad_prefix in (
+                "host_tracer_level:2",
+                "decode;host_tracer_level:2",
+            ):
+                rejected_prefix = mgr_v2._profile(
+                    ProfileReq(
+                        output_dir=str(self.tmp),
+                        num_steps=1,
+                        profile_by_stage=True,
+                        activities=["CPU"],
+                        profile_prefix=bad_prefix,
+                    )
                 )
-            )
-            self.assertFalse(rejected_prefix.success)
-            self.assertIn("SGLANG_PROFILE_V2", rejected_prefix.message)
+                self.assertFalse(rejected_prefix.success)
+                self.assertIn("SGLANG_PROFILE_V2", rejected_prefix.message)
 
             with (
                 tpu_envs.SGLANG_TPU_PROFILE_OPTIONS.override("host_tracer_level:3"),
