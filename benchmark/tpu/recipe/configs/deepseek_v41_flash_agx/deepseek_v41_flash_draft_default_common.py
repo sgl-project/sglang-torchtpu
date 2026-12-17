@@ -67,5 +67,7 @@ DP8_DRAFT_MATCHED_ENV: dict[str, str | None] = {
     **DP8_DRAFT_DEFAULT_ENV,
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "1",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED": "1",
+    # The k tiles always come from gmm_v2's own tiling; no inherited check value.
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K": None,
     "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP": None,
 }

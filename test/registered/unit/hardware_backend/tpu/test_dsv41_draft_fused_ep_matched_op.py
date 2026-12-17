@@ -70,7 +70,6 @@ def _stub_torch_tpu():
 
 _stub_torch_tpu()
 
-import dsv41_fused_ep_reference as fref  # noqa: E402
 import jax.numpy as jnp  # noqa: E402
 import test_dsv41_fused_ep_op as base  # noqa: E402
 from test_dsv41_fused_ep_op import cpu_op  # noqa: E402,F401 (fixture)
@@ -94,7 +93,8 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512  # noqa
 # shared expert of 512 split 4 ways (128-wide K shards, block-FP8 128 x 128).
 EP, E, TOPK, H, I, IP = 4, 8, 3, 1024, 768, 1024
 SH_I, TP, BLOCK = 512, 4, 128
-TILES = (1024, 512)
+# gmm_v2's tiling at this geometry (GEMM2's K 1024 is one tile), as resolved.
+TILES = (1024, 1024)
 LIMIT = 10.0
 MATCHED_ENV = {
     "SGLANG_TPU_DSV41_FUSED_EP": "1",
@@ -109,6 +109,15 @@ MATCHED_ENV = {
 def _set_env(monkeypatch, env):
     for name, value in env.items():
         monkeypatch.setenv(name, value)
+
+
+@pytest.fixture(autouse=True)
+def _export_targets_tpu7x(monkeypatch):
+    """The k tiles resolve under pallas_export.tpu_info_for_cpu_export, whose
+    device kind comes from torch_tpu: a v7x here."""
+    from sglang_tpu import pallas_export
+
+    monkeypatch.setattr(pallas_export, "get_pallas_tpu_device_kind", lambda: "TPU7x")
 
 
 # --------------------------------------------------------------------------- #
@@ -140,9 +149,26 @@ def test_startup_accepts_the_matched_recipe(monkeypatch):
     mm.check_env()
     op_mod.check_dsv41_fused_ep_env()
     ddp.check_env()
+
+
+def test_tile_k_resolves_without_the_override(monkeypatch):
+    """gmm_v2's own tiling for the V4.1 draft's GEMMs (hidden 5120, padded
+    intermediate 2560), resolved with no TPU context set up yet, as at load."""
+    _set_env(monkeypatch, MATCHED_ENV)
+    for n_local in (16, 32):
+        assert mm.tile_k(5120, 2560, n_local) == (5120, 512)
+    assert mm.tile_k(H, IP, 2) == TILES
+
+
+def test_tile_k_override_must_be_the_resolved_tiling(monkeypatch):
+    _set_env(monkeypatch, MATCHED_ENV)
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "5120,512")
     assert mm.tile_k_override() == (5120, 512)
     assert mm.tile_k(5120, 2560, 16) == (5120, 512)
+    # Valid tiles of the shapes, but not the default path's grouping.
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "1024,512")
+    with pytest.raises(ValueError, match="not the default path's tiling"):
+        mm.tile_k(5120, 2560, 16)
 
 
 def test_matched_refuses_draft_shared_expert_tp(monkeypatch):
@@ -401,22 +427,22 @@ def test_shared_shard_partials_match_the_reference():
 
 
 def test_shared_expert_against_the_reference():
-    """fp8_swiglu_mlp_k_shards vs shared_expert_tp_equivalent on the dequantized
-    checkpoint weights: the same quantization structure (per-row gate_up, four
-    per-shard down scales), so they agree to FP8 rounding noise, not bitwise:
-    the in-op clamped SwiGLU is the shared MLP's TPU op order in BF16
-    (deepseek_v2.DeepseekV2MLP: clamp, then SiluAndMul on BF16;
-    fp8_swiglu_mlp.silu_and_mul_with_clamp), where the reference takes the SiLU
-    in f32 (most of the difference: about 5x the rest), and on CPU XLA
-    divides the reference's x / scale by a reciprocal multiply, unlike torch's
-    load-time quantizer (fp8_linear), so a few FP8 codes differ by one step.
-    The shard partials themselves are bitwise (test above). A whole-K down
-    scale is clearly worse here (one hot K block)."""
+    """fp8_swiglu_mlp_k_shards equals the reference's TP ranks (gate/up column
+    shards, the TPU module's activation, per-shard down) summed in f32, bitwise,
+    on the loaded codes. From the dequantized checkpoint weights the reference
+    requantizes itself, and on CPU XLA divides w / scale by a reciprocal multiply
+    (torch's load-time quantizer does not), so a few FP8 codes differ by a step:
+    close, not bitwise. A whole-K down scale is clearly worse (one hot K block)."""
     rng = np.random.default_rng(7)
     mlp, (wgu, wd) = _shared_mlp(rng)
     x = jnp.asarray(rng.normal(0, 1, (16, H)), jnp.bfloat16)
     ops = [_jx(t) for t in mm.shared_operands(SimpleNamespace(shared_experts=mlp))]
     got = fp8_swiglu_mlp_k_shards(x, *ops, limit=LIMIT, scale_floor=1e-12)
+    partials = mref.shared_partials_from_codes(x, *ops, tp=TP, limit=LIMIT)
+    np.testing.assert_array_equal(
+        np.asarray(got, np.float32),
+        np.asarray(mref.fallback_reduce(jnp.stack(partials)), np.float32),
+    )
     want = mref.shared_expert_tp_equivalent(
         x, jnp.asarray(wgu.numpy()), jnp.asarray(wd.numpy()), tp=TP
     )
@@ -424,11 +450,74 @@ def test_shared_expert_against_the_reference():
         x, jnp.asarray(wgu.numpy()), jnp.asarray(wd.numpy()), tp=1
     )
     got, want, whole_k = (np.asarray(a, np.float32) for a in (got, want, whole_k))
-    norm = np.abs(want).max(axis=1, keepdims=True)
-    err = np.abs(got - want) / norm
-    print(f"shared vs reference: max {err.max():.4f}, mean {err.mean():.5f} of row max")
-    assert err.max() < 0.06 and err.mean() < 4e-3
-    assert np.abs(whole_k - want).mean() > 2 * np.abs(got - want).mean()
+    err = np.abs(got - want) / np.abs(want).max(axis=1, keepdims=True)
+    print(
+        f"shared vs dequantized reference: max {err.max():.4f}, mean {err.mean():.5f}"
+    )
+    assert err.mean() < 1e-3
+    assert np.abs(whole_k - want).mean() > 4 * np.abs(got - want).mean()
+
+
+def test_shared_activation_rounds_after_the_silu():
+    """The matched shared expert's activation is the TPU shared MLP's: gate
+    1.3125, up 1.5 gives 1.546875 (the target's in-op helper gives 1.5625 and is
+    unchanged)."""
+    from sglang_tpu import fp8_swiglu_mlp as f
+
+    g = jnp.asarray([[1.3125]], jnp.bfloat16)
+    u = jnp.asarray([[1.5]], jnp.bfloat16)
+    assert float(f.silu_and_mul_with_clamp_torch_tpu(g, u, LIMIT)[0, 0]) == 1.546875
+    assert float(f.silu_and_mul_with_clamp(g, u, LIMIT)[0, 0]) == 1.5625
+    assert float(mref.shared_swiglu(g, u)[0, 0]) == 1.546875
+
+
+def test_router_scores_round_to_bf16_before_the_bias():
+    """layer_k512.bq_router_scores equals the default path's BF16 softplus and
+    sqrt (reference fallback_route) bitwise, and the near tie for the last slot
+    (logits 0 with bias 5e-4 vs 2^-8) selects the first, as the default path
+    does; f32 scores would select the second."""
+    rng = np.random.default_rng(4)
+    logits = jnp.asarray(rng.normal(0, 4, (64, E)), jnp.bfloat16).astype(jnp.float32)
+    logits = logits.at[0, 0].set(25.0).at[1].set(-jnp.inf)
+    scores = layer_k512.bq_router_scores(logits, "sqrtsoftplus")
+    x = logits.astype(jnp.bfloat16).astype(jnp.float32)
+    sp = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
+    want = jnp.sqrt(sp.astype(jnp.float32)).astype(jnp.bfloat16).astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(scores), np.asarray(want))
+    tie = jnp.asarray([[4.0, 3.0, 0.0, 0.00390625]], jnp.float32)
+    bias = jnp.asarray([0.0, 0.0, 0.0005, 0.0], jnp.float32)
+    picked = jax.lax.top_k(layer_k512.bq_router_scores(tie, "sqrtsoftplus") + bias, 3)[
+        1
+    ]
+    assert sorted(np.asarray(picked)[0].tolist()) == [0, 1, 2]
+    _, ref_ids = mref.fallback_route(tie, bias, topk=3)
+    assert sorted(np.asarray(ref_ids)[0].tolist()) == [0, 1, 2]
+    f32 = layer_k512._apply_scoring_fn(tie, "sqrtsoftplus") + bias
+    assert sorted(np.asarray(jax.lax.top_k(f32, 3)[1])[0].tolist()) == [0, 1, 3]
+
+
+def test_routed_scale_is_a_bf16_multiply_of_the_combined_output(
+    _interpret_decode_combine,
+):
+    """The op's combine with the routed scale folded (shared_output_scale 1.5,
+    router scale 1.0): weight 0.3 on a unit expert output gives 0.451171875, as
+    the default path's BF16 multiply of the combined output; scaling the weight
+    first would give 0.44921875."""
+    t, k = 16, TOPK
+    arrivals = jnp.ones((t * k, H // 128, 128), jnp.bfloat16)
+    pos = jnp.arange(t * k, dtype=jnp.int32).reshape(t, k)
+    weights = (
+        jnp.zeros((t, k), jnp.float32)
+        .at[:, 0]
+        .set(jnp.asarray(0.3, jnp.bfloat16).astype(jnp.float32))
+    )
+    zeros = jnp.zeros((t, H), jnp.bfloat16)
+    routes = jnp.ones((t,), bool)
+    out = layer_k512._combine_arrivals_fs(
+        arrivals, jnp.ones((8, 128), jnp.float32), pos, jnp.zeros_like(pos), weights,
+        jnp.bfloat16, fold=(routes, zeros, 1.5),
+    )  # fmt: skip
+    assert np.all(np.asarray(out, np.float32) == 0.451171875)
 
 
 # --------------------------------------------------------------------------- #
@@ -478,12 +567,17 @@ def _one_device(a):
 
 class MatchedStandIn:
     """fused_ep_moe_v2's push contract for FP4_BQ on global arrays, with the
-    kernel's arithmetic pieces: route (reference router), BF16-round the
-    weights as layer_k512.select_local does for FP4_BQ, run
-    kernel.expert_ffn_blockquant per expert on the BF16 rows routed to it (the
-    owner's slab), lay each rank's results out as the BF16 arrival buffer
-    (scale mirror of ones, as kernel.wire_row_and_scale ships a BF16 wire) and
-    combine them with layer_k512._combine_arrivals_fs, the shared expert folded."""
+    kernel's arithmetic pieces:
+    - route as layer_k512.select_local does for FP4_BQ (bq_router_scores, the
+      f32 bias added for selection, unbiased scores renormalized by
+      sum + 1e-20, rounded to BF16; the router scale must arrive as 1.0);
+    - kernel.expert_ffn_blockquant per expert on the BF16 rows routed to it;
+    - each rank's results laid out as the BF16 arrival buffer (scale mirror of
+      ones, as kernel.wire_row_and_scale ships a BF16 wire) and combined with
+      layer_k512._combine_arrivals_fs, folding shared + routed * scale with the
+      shared_output_scale the op passes (the routed scale, 1.5).
+    Records the routing, the expert outputs, the shared output and the scaled
+    routed output alone (the fold with a zero addend) for stage checks."""
 
     def __init__(self):
         self.calls = []
@@ -497,7 +591,9 @@ class MatchedStandIn:
         kw = dict(kw, score_bias=_one_device(kw["score_bias"]))
         kw["shared_expert"] = tuple(_one_device(a) for a in kw["shared_expert"])
         assert kw["weight_format"] == host.WeightFormat.FP4_BQ
-        assert kw["dispatch"] == "push" and kw["shared_output_scale"] == 1.0
+        assert kw["dispatch"] == "push"
+        assert kw["routed_scaling_factor"] == 1.0
+        scale = kw["shared_output_scale"]
         tk1, tk2 = kw["bq_tile_k"]
         shards = kw["shared_k_shards"]
         shared = kw["shared_expert"]
@@ -507,11 +603,13 @@ class MatchedStandIn:
         e_total, _, n1 = w1.shape
         ip = n1 // 2
         logical = kw["logical_intermediate_size"]
-        weights, ids, valid = fref.route(
-            gating, kw["score_bias"], topk=kw["topk"],
-            routed_scaling_factor=kw["routed_scaling_factor"],
-        )  # fmt: skip
+        scores = layer_k512.bq_router_scores(gating, kw["scoring_fn"])
+        _, ids = jax.lax.top_k(scores + kw["score_bias"], kw["topk"])
+        weights = jnp.take_along_axis(scores, ids, axis=-1)
+        weights = weights / (weights.sum(axis=-1, keepdims=True) + jnp.float32(1e-20))
         weights = weights.astype(jnp.bfloat16).astype(jnp.float32)
+        valid = jnp.isfinite(gating).any(axis=-1, keepdims=True)
+        weights = jnp.where(valid, weights, 0.0)
         self.routing = (np.asarray(ids), np.asarray(weights), np.asarray(valid))
         nb1, nb2 = hidden // 512, ip // 512
         rows1, rows2 = (
@@ -536,7 +634,7 @@ class MatchedStandIn:
             out_rows[sel[:, 0], sel[:, 1]] = np.asarray(got, np.float32)
         self.expert_out = out_rows
         t_local = t // ep
-        outs = []
+        outs, routed_only, shared_all = [], [], []
         for r in range(ep):
             lo, hi = r * t_local, (r + 1) * t_local
             arrivals = jnp.asarray(
@@ -549,11 +647,22 @@ class MatchedStandIn:
             shared_out = fp8_swiglu_mlp_k_shards(
                 x[lo:hi], *shared, limit=kw["shared_limit"], scale_floor=1e-12
             )
-            combined = layer_k512._combine_arrivals_fs(
-                arrivals, mirror, pos, jnp.zeros_like(pos), weights[lo:hi],
-                jnp.bfloat16, fold=(routes, shared_out, 1.0),
-            )  # fmt: skip
-            outs.append(combined)
+            args = (arrivals, mirror, pos, jnp.zeros_like(pos), weights[lo:hi])
+            outs.append(
+                layer_k512._combine_arrivals_fs(
+                    *args, jnp.bfloat16, fold=(routes, shared_out, scale)
+                )
+            )
+            routed_only.append(
+                layer_k512._combine_arrivals_fs(
+                    *args,
+                    jnp.bfloat16,
+                    fold=(routes, jnp.zeros_like(shared_out), scale),
+                )
+            )
+            shared_all.append(shared_out)
+        self.routed_scaled = np.asarray(jnp.concatenate(routed_only), np.float32)
+        self.shared = np.asarray(jnp.concatenate(shared_all), np.float32)
         return jnp.concatenate(outs)
 
 
@@ -586,21 +695,25 @@ def test_matched_op_against_the_default_path_reference(
     """EP4: rank 0 has 13 real rows of 16 (3 padding), rank 1 all 16, rank 2 none
     (idle), rank 3 5; the gate leans on ranks 0-1's experts, so the routed rows
     land unevenly and many rows send two or three of their experts to one rank.
+    The k tiles are resolved (no override), as at load.
 
-    Per (row, expert) the stand-in's FP4_BQ body equals draft_moe_matched_ref.
-    expert_ffn bitwise (asserted on every routed pair); the routed sum and the
-    shared add differ from the reference only in association: the reference
-    sums a row's BF16 expert outputs with jnp.sum and adds the shared expert's
-    BF16 output in f32 before one BF16 rounding, the op sums the k outputs in
-    slot order in f32, rounds to BF16, then adds the shared output in BF16. Each
-    of those roundings is half a BF16 ULP of its own operand, so the bound is
-    2 ULP of max(|routed|, |shared|, |out|) per element (cancellation between
-    routed and shared is why the operands' magnitude, not the output's, sets
-    it). Padding and idle-rank rows return the shared expert alone."""
+    Against the default path's reference (draft_moe_matched_ref), stage by stage
+    and bitwise: routing (fallback_route on the BF16 gate logits: ids and BF16
+    weights), each (row, expert) output (expert_ffn), each row's scaled routed
+    output (routed_partial: combine, BF16, times 1.5 in BF16) and the shared
+    expert (shared_partials_from_codes on the loaded codes, summed in f32).
+
+    The final output is precision-matched but reduced in a different order, so
+    it is reported, not bitwise: the default path adds each owner rank's scaled
+    routed partial to its own shared shard partial in BF16 and all-reduces the
+    per-owner sums in f32 (emulated below, shard r with owner r); the op sums a
+    row's k outputs in f32 (one BF16 rounding), scales, and adds the summed
+    shared output once. Every rounding either side makes is half a BF16 ULP of
+    its operand: at most EP + 2 on the default path and 3 on the op, all of
+    magnitude <= M = the largest intermediate of the row element, so the
+    difference is bounded by (EP + 5) / 2 ULP of M. Padding and idle-rank rows
+    return the shared expert alone on both."""
     _set_env(monkeypatch, MATCHED_ENV)
-    monkeypatch.setenv(
-        "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", f"{TILES[0]},{TILES[1]}"
-    )
     to_jax = base._to_jax
     monkeypatch.setattr(
         base,
@@ -642,6 +755,8 @@ def test_matched_op_against_the_default_path_reference(
         got = exported.fn(
             *base._global_args(exported.calls, exported.in_specs, exported.mesh)
         )
+    (call,) = kernel.calls
+    assert call["shared_output_scale"] == base.SCALE
     lines = [
         r.getMessage()
         for r in caplog.records
@@ -649,12 +764,25 @@ def test_matched_op_against_the_default_path_reference(
     ]
     assert lines and all(
         "used=True reason=matched act=block512 wire=bf16 weights=k512 shared=tp4eq "
-        "tile_k=1024,512" in line
+        f"tile_k={TILES[0]},{TILES[1]}" in line
         for line in lines
     )
-    # The reference: the default path's arithmetic on the same K512 values.
     x = jnp.concatenate([base._to_jax(t) for t in xs])
+    live = np.concatenate([np.arange(t_local) < n for n in real])
+    # Routing: the default path's router on the BF16 gate logits.
+    logits = jnp.asarray(
+        torch.nn.functional.linear(torch.cat(xs), gate.weight).float().numpy()
+    )
+    w_ref, ids_ref = mref.fallback_route(
+        logits, jnp.asarray(gate.e_score_correction_bias.numpy()), topk=TOPK
+    )
     ids, w_bf16, valid = kernel.routing
+    assert np.array_equal(valid[:, 0], live)
+    np.testing.assert_array_equal(ids[live], np.asarray(ids_ref)[live])
+    np.testing.assert_array_equal(
+        w_bf16[live], np.asarray(w_ref.astype(jnp.bfloat16), np.float32)[live]
+    )
+    # Per (row, expert): bitwise (unrouted slots stay zero on both sides).
     w1 = jnp.asarray(
         base._gmm_layout_dequant(
             gmm["w13_weight"], np.ones_like(gmm["w13_weight_scale"])
@@ -664,9 +792,10 @@ def test_matched_op_against_the_default_path_reference(
         base._gmm_layout_dequant(gmm["w2_weight"], np.ones_like(gmm["w2_weight_scale"]))
     )
     s1, s2 = gmm["w13_weight_scale"][:, :, 0], gmm["w2_weight_scale"][:, :, 0]
+    ids_ref = np.asarray(ids_ref)
     expert_out = np.zeros((EP * t_local, TOPK, H), np.float32)
     for e in range(E):
-        sel = np.argwhere((ids == e) & valid)
+        sel = np.argwhere((ids_ref == e) & live[:, None])
         if not len(sel):
             continue
         expert_out[sel[:, 0], sel[:, 1]] = np.asarray(
@@ -677,43 +806,66 @@ def test_matched_op_against_the_default_path_reference(
             ),
             np.float32,
         )  # fmt: skip
-    # Per (row, expert): bitwise (unrouted slots stay zero on both sides).
     np.testing.assert_array_equal(kernel.expert_out, expert_out)
-    routed = mref.combine(jnp.asarray(expert_out, jnp.bfloat16), jnp.asarray(w_bf16))
-    routed = jnp.where(jnp.asarray(valid), routed, 0)
-    # The shared expert's own arithmetic is checked against the reference
-    # above (FP8 noise: the reference's f32 SiLU); here it is the in-op one, so
-    # the comparison isolates the routed sum, the combine and the add.
-    shared = jnp.concatenate(
-        [_k_shard_shared(mlp, x[r * t_local : (r + 1) * t_local]) for r in range(EP)]
+    # Each row's scaled routed output (one owner's partial when all its k
+    # experts live there): bitwise.
+    w_live = jnp.where(jnp.asarray(live)[:, None], w_ref, 0.0)
+    routed = np.asarray(
+        mref.routed_partial(jnp.asarray(expert_out, jnp.bfloat16), w_live, base.SCALE),
+        np.float32,
     )
-    want = (routed.astype(jnp.float32) + shared.astype(jnp.float32)).astype(
-        jnp.bfloat16
+    np.testing.assert_array_equal(kernel.routed_scaled, routed)
+    # Shared expert: the TP ranks' partials from the loaded codes, summed.
+    down = mlp.down_proj
+    codes = (
+        _jx(mlp.gate_up_proj.weight),
+        _jx(mlp.gate_up_proj.weight_scale).reshape(-1),
+        _jx(down.weight_k_shards),
+        _jx(down.weight_k_shard_scale),
     )
-    got32, want32 = np.asarray(got, np.float32), np.asarray(want, np.float32)
-    scale = np.maximum(
-        np.maximum(
-            np.abs(np.asarray(routed, np.float32)),
-            np.abs(np.asarray(shared, np.float32)),
-        ),
-        np.abs(want32),
+    shard_partials = []
+    for r in range(EP):
+        rows = slice(r * t_local, (r + 1) * t_local)
+        shard_partials.append(
+            mref.shared_partials_from_codes(x[rows], *codes, tp=TP, limit=LIMIT)
+        )
+    shared = np.concatenate(
+        [
+            np.asarray(mref.fallback_reduce(jnp.stack(p)), np.float32)
+            for p in shard_partials
+        ]
     )
-    ulps = np.abs(got32 - want32) / _ulp(scale)
+    np.testing.assert_array_equal(kernel.shared, shared)
+    # Final output: the default path's per-owner sums, all-reduced (reported).
+    owner = ids_ref // (E // EP)
+    owner_sums, magnitudes = [], [np.abs(routed), np.abs(shared)]
+    for o in range(EP):
+        w_o = jnp.where(jnp.asarray(owner == o), w_live, 0.0)
+        r_o = mref.routed_partial(
+            jnp.asarray(expert_out, jnp.bfloat16), w_o, base.SCALE
+        )
+        sh_o = jnp.concatenate([p[o] for p in shard_partials])
+        owner_sums.append(r_o + sh_o)
+        magnitudes += [
+            np.abs(np.asarray(r_o, np.float32)),
+            np.abs(np.asarray(sh_o, np.float32)),
+        ]
+    want = np.asarray(mref.fallback_reduce(jnp.stack(owner_sums)), np.float32)
+    got32 = np.asarray(got, np.float32)
+    m = np.maximum.reduce(magnitudes + [np.abs(want), np.abs(got32)])
+    ulps = np.abs(got32 - want) / _ulp(m)
     print(
-        f"matched op vs reference: max abs {np.abs(got32 - want32).max():.3g}, "
-        f"max {ulps.max():.2f} BF16 ULP, {np.mean(ulps > 0):.4f} of elements differ"
+        f"matched op vs default-path reduction: max abs {np.abs(got32 - want).max():.3g}, "
+        f"max {ulps.max():.2f} BF16 ULP of the largest intermediate, "
+        f"{np.mean(got32 != want):.4f} of elements differ"
     )
-    assert ulps.max() <= 2
+    assert ulps.max() <= (EP + 5) / 2
     # Masked rows: padding and the idle rank carry the shared expert only.
     for r in range(EP):
         rows = slice(r * t_local + real[r], (r + 1) * t_local)
-        np.testing.assert_array_equal(
-            got32[rows], np.asarray(_k_shard_shared(mlp, x[rows]), np.float32)
-        )
-    # Routing: padding rows route nowhere; several rows put 2+ experts on one rank.
-    assert not valid[2 * t_local : 3 * t_local].any()
-    owners = ids[valid[:, 0]] // 2
-    assert any(len(set(o)) < TOPK for o in owners)
+        np.testing.assert_array_equal(got32[rows], shared[rows])
+    # Routing: several rows put 2+ of their experts on one owner.
+    assert any(len(set(o)) < TOPK for o in owner[live])
 
 
 def _k_shard_shared(mlp, x):
@@ -757,7 +909,6 @@ def test_target_layer_never_takes_the_matched_op(cpu_op, monkeypatch):  # noqa: 
 
 def test_draft_layer_without_k_shards_is_refused(cpu_op, monkeypatch):  # noqa: F811
     _set_env(monkeypatch, MATCHED_ENV)
-    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "1024,512")
     gmm = base._gmm_prepared(E, H, I)
     gate = base.FakeGate(
         torch.zeros(E, H, dtype=torch.bfloat16), torch.zeros(E), torch.zeros(E)
@@ -775,7 +926,6 @@ def test_k32z_target_draft_takes_k512(cpu_op, monkeypatch):  # noqa: F811
     """A deferred (K32Z-target) draft layer is finished as K512 before the
     matched op converts it."""
     _set_env(monkeypatch, MATCHED_ENV)
-    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "1024,512")
     gmm = base._gmm_prepared(E, H, I)
     gate = base.FakeGate(
         torch.zeros(E, H, dtype=torch.bfloat16), torch.zeros(E), torch.zeros(E)

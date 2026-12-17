@@ -184,6 +184,8 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                 )
                 self.assertEqual(m["SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED"], "1")
                 self.assertIsNone(m["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"])
+                self.assertIn("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", m)
+                self.assertIsNone(m["SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K"])
 
     def test_the_keys_are_known_switches(self):
         from sglang_tpu.envs import envs as tpu_envs

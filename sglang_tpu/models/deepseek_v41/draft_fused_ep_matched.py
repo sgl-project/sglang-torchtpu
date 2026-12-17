@@ -5,30 +5,41 @@ Opt-in with ``SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1`` on top of
 ``SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1`` (push dispatch). Target layers never take
 it, and with the switch off nothing here runs.
 
-A matched draft layer keeps the fused EP op's routing (top-k ids, weights and
-padding masks are the fused path's), its push dispatch and its combine, but
-each (row, expert) is computed as the default draft path computes it: gmm_v2 on
-the K512 experts (the reference is ``draft_moe_matched_ref``):
+A matched draft layer keeps the fused EP op's routing, push dispatch and combine
+(padding rows route nowhere as on the fused path), with the default draft path's
+arithmetic at every step (the reference is ``draft_moe_matched_ref``):
 
+- router: topk.biased_topk_impl's precision: softplus and its square root each
+  rounded to BF16, the f32 correction bias added for selection, the selected
+  unbiased scores renormalized in f32 by (sum + 1e-20) and rounded to BF16
+  (layer_k512.bq_router_scores); no routed scale in the weights;
 - weights: the K512 form (block-512 FP4, f32 block scales), also under
   ``SGLANG_TPU_DSV41_EXPERT_FORMAT=k32z``;
 - dispatch: the BF16 token rows (no FP8 on the wire); the expert quantizes them
   to FP8 per row and per 512 columns with gmm_v2's formula, and sums each
   GEMM's blocks in BF16 in gmm_v2's order and k tiles (:func:`tile_k`);
-- combine: the BF16 expert outputs (no FP8 on the wire), weighted by the
-  router weights rounded to BF16, summed in f32 and cast to BF16;
+- combine: the BF16 expert outputs (no FP8 on the wire) times the BF16 weights,
+  summed in f32 and cast to BF16, then times the routed scale in BF16
+  (deepseek_v2 forward_normal), then plus the BF16 shared output;
 - shared expert: inside the op on the rank's own rows, with the default
-  TP-sharded layer's quantization: gate_up as replicated (it is column
-  parallel), the down projection per K shard of I / tp columns (per-row
+  TP-sharded layer's quantization and activation: gate_up as replicated (it is
+  column parallel), the TPU module's clamped SwiGLU (SiLU rounded to BF16, then
+  times up), the down projection per K shard of I / tp columns (per-row
   activation scale and per-(output row, shard) weight scale, built at load from
   the dequantized block-FP8 checkpoint weight), the BF16 shard partials summed
   in f32 (fp8_swiglu_mlp.fp8_swiglu_mlp_k_shards).
 
 The kernel side is fused_moe_v2's ``WeightFormat.FP4_BQ``
-(``kernel.expert_ffn_blockquant``). What remains different from the default
-path is where the partial sums meet: the fused combine sums a row's k experts
-per row, the default path sums each rank's local experts and all-reduces the
-per-rank BF16 partials.
+(``kernel.expert_ffn_blockquant``).
+
+Reduction order (the one difference, by design): the default path adds each
+owner rank's scaled routed partial (its local experts only) to that rank's
+shared shard partial in BF16 and all-reduces the per-rank sums; the matched op
+sums a row's k expert outputs in f32 with one BF16 rounding, scales once and
+adds the summed shared output once. Every per-expert output, the routing, each
+single-owner routed partial and each shared shard partial match bitwise; the
+final output differs by a few BF16 ULP of its largest intermediate (measured in
+test_dsv41_draft_fused_ep_matched_op.py).
 """
 
 from __future__ import annotations
@@ -183,19 +194,28 @@ def resolve_gmm_tile_k(hidden: int, inter_padded: int, n_local: int):
 
 def tile_k(hidden: int, inter_padded: int, n_local: int) -> tuple[int, int]:
     """The (GEMM1, GEMM2) k tiles a matched layer groups its block sums by:
-    SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K, else gmm_v2's own tiling."""
+    gmm_v2's own tiling for the draft's shapes, resolved under the export's TPU
+    metadata (pallas_export.tpu_info_for_cpu_export: preparation runs before any
+    TPU context is set up). SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K, when
+    set, is a check: it must equal the resolved tiles (a different grouping would
+    no longer be the default path's arithmetic)."""
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
     override = tile_k_override()
-    if override is not None:
-        tiles = override
-    else:
-        try:
+    try:
+        with tpu_info_for_cpu_export():
             tiles = resolve_gmm_tile_k(hidden, inter_padded, n_local)
-        except Exception as exc:
-            raise ValueError(
-                "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED: could not resolve gmm_v2's "
-                "k tiles here; set SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K=k1,k2 "
-                f"({exc!r})"
-            ) from exc
+    except Exception as exc:
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED: could not resolve gmm_v2's k "
+            f"tiles for hidden {hidden}, intermediate {inter_padded} ({exc!r})"
+        ) from exc
+    if override is not None and tuple(override) != tuple(tiles):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K="
+            f"{override[0]},{override[1]} is not the default path's tiling "
+            f"{tiles[0]},{tiles[1]}; unset it"
+        )
     for t, k in zip(tiles, (hidden, inter_padded)):
         if t % QB or k % t:
             raise ValueError(

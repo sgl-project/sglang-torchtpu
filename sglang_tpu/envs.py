@@ -2208,9 +2208,10 @@ class TpuEnvs:
     # as the default TP-sharded layer does. Target layers are unchanged
     # (models/deepseek_v41/draft_fused_ep_matched.py).
     SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED = EnvBool(False)
-    # gmm_v2's (GEMM1, GEMM2) k tiles the matched draft MoE groups its block sums
-    # by, as "k1,k2" (e.g. "5120,512"). Empty: resolved at load from gmm_v2's own
-    # tiling for the draft's shapes (needs the TPU).
+    # A check of the matched draft MoE's k tiles, as "k1,k2" (e.g. "5120,512"): the
+    # tiles are always resolved at load from gmm_v2's own tiling for the draft's
+    # shapes, and a set value that differs from them refuses the load. Empty: no
+    # check.
     SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K = EnvStr("")
     # Static expert placement for fused EP, or for the TP8 layout's local MoE
     # (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE: a permutation with "gate" routing only): path
