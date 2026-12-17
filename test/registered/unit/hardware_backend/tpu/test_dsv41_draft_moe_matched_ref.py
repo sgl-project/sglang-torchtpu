@@ -51,6 +51,8 @@ class TestMatchedRef(CustomTestCase):
             jnp.asarray(w2, ref.FP8),
             jnp.asarray(s2, jnp.float32),
             inter_padded=inter,
+            tile_k1=512,
+            tile_k2=512,
         )
         w1f = w1 * np.repeat(s1, 512, axis=0)
         w2f = w2 * np.repeat(s2, 512, axis=0)
@@ -63,6 +65,49 @@ class TestMatchedRef(CustomTestCase):
         exact = mid @ w2f
         rel = np.abs(np.asarray(out, np.float32) - exact).max() / np.abs(exact).max()
         self.assertLess(rel, 0.08)
+
+    def test_bf16_scaling_matches_gmm_v2_not_f32(self):
+        """gmm_v2 casts each block dot to the BF16 accumulator and scales it in
+        BF16: x = e0, w[0, 0] = 6 (scale 0.01) gives 6 * 0.01 rounded the BF16 way
+        (0.06005859375), not the f32 product's BF16 (0.059814453125)."""
+        x = np.zeros((1, 5120), np.float32)
+        x[0, 0] = 1.0
+        q, s = ref.quant_blocks(jnp.asarray(x, jnp.bfloat16))
+        w = np.zeros((5120, 1), np.float32)
+        w[0, 0] = 6.0
+        ws = jnp.full((10, 1), 0.01, jnp.float32)
+        out = ref.block_gemm(q, s, jnp.asarray(w, ref.FP8), ws, tile_k=512)
+        self.assertEqual(float(out[0, 0]), 0.06005859375)
+        f32 = ref.block_gemm(
+            q,
+            s,
+            jnp.asarray(w, ref.FP8),
+            ws,
+            tile_k=512,
+            acc_dtype=jnp.float32,
+        ).astype(jnp.bfloat16)
+        self.assertEqual(float(f32[0, 0]), 0.059814453125)
+
+    def test_tile_grouping_changes_the_bf16_sum(self):
+        rng = np.random.default_rng(3)
+        x = jnp.asarray(rng.normal(0, 1, (8, 2048)), jnp.bfloat16)
+        w = jnp.asarray(rng.choice([-1, 1, 0.5, -0.5], (2048, 64)), ref.FP8)
+        ws = jnp.asarray(rng.uniform(0.5, 2, (4, 64)), jnp.float32)
+        q, s = ref.quant_blocks(x)
+        a = ref.block_gemm(q, s, w, ws, tile_k=512)
+        b = ref.block_gemm(q, s, w, ws, tile_k=1024)  # (b0+b1)+(b2+b3), not sequential
+        self.assertEqual(a.dtype, jnp.bfloat16)
+        self.assertFalse(bool(jnp.all(a == b)))  # the grouping is part of the spec
+
+    def test_activation_consumes_bf16_gate_up(self):
+        g = jnp.asarray([[3.0], [20.0]], jnp.bfloat16)
+        u = jnp.asarray([[0.5], [-30.0]], jnp.bfloat16)
+        out = ref.clamped_swiglu(g, u)
+        self.assertEqual(out.dtype, jnp.bfloat16)
+        exp = (np.array([3.0, 10.0]) / (1 + np.exp(-np.array([3.0, 10.0])))) * np.array(
+            [0.5, -10.0]
+        )
+        np.testing.assert_allclose(np.asarray(out, np.float32)[:, 0], exp, rtol=1e-2)
 
     def test_shared_tp_equivalent_split_matters_only_for_down(self):
         rng = np.random.default_rng(2)

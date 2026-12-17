@@ -4,17 +4,24 @@ the precision-matched fused draft EP.
 
 The default path at DP8 runs each rank's local experts on the DP-gathered rows
 through gmm_v2 with K512 (block-512 FP4) weights. Each GEMM quantizes its lhs to
-FP8 per row and per 512-column block. The quantization and the per-block scaling
-follow sglang_tpu/moe/pallas/gmm_v2.py exactly:
+FP8 per row and per 512-column block. The quantization, the per-block scaling and
+the accumulation follow the quantized-lhs path of sglang_tpu/moe/pallas/gmm_v2.py:
 - absmax in the lhs dtype (BF16);
 - scale = absmax / 448 and its inverse (0 where the scale is 0), both in that dtype;
 - q = (x * inverse) cast to float8_e4m3fn;
-- the block partial (f32 dot) times the lhs scale, then times the rhs scale, in
-  the scales dtype (gmm_v2._scale_quantized_partial), accumulated in f32.
+- the block partial: an f32 dot cast to the accumulator dtype, which is BF16 for a
+  quantized lhs (gmm_v2's acc_dtype default);
+- that partial times the lhs scale, then times the rhs scale, in the scales dtype
+  (the accumulator dtype unless SGLANG_TPU_FP8_MOE_FP32_SCALES), cast back to the
+  accumulator dtype (gmm_v2._scale_quantized_partial);
+- blocks summed in order from zero within one k tile; each tile's sum added to the
+  running total of the previous tiles (acc = tile_sum + acc_ref), in BF16.
 
-The GEMM1 output is the f32 accumulator through the activation, cast to BF16. The
-intermediate is quantized the same way, per 512 columns over its padded width.
-The GEMM2 output is cast to BF16. The combine sums the BF16 expert outputs times
+GEMM1 on packed FP4 with the clamped SwiGLU runs unfused (fused_moe_op): its BF16
+output goes through apply_act_fn "silu_and_mul_clamp:10" on the BF16 gate and up
+(clamp in BF16, SiLU of the gate in f32, product cast to BF16). The intermediate
+is quantized the same way, per 512 columns over its padded width. The GEMM2 output
+is BF16. The combine sums the BF16 expert outputs times
 BF16-rounded top-k weights in f32 and casts the sum to BF16.
 
 These functions run on any JAX backend. The matched fused kernel must reproduce
@@ -56,33 +63,43 @@ def block_gemm(
     w: jax.Array,
     w_scale: jax.Array,
     *,
+    tile_k: int,
     qb: int = QB,
-    scales_dtype=jnp.float32,
+    acc_dtype=jnp.bfloat16,
+    scales_dtype=None,
 ) -> jax.Array:
-    """sum_b ((dot(q_b, w_b) * lhs_scale_b) * w_scale_b), each term rounded to the
-    f32 accumulator. q [m, k] fp8, lhs_scale [m, nb], w [k, n] fp8 (FP4 values
-    widened exactly), w_scale [nb, n]. Returns f32 [m, n]."""
-    nb = q.shape[1] // qb
-    acc = jnp.zeros((q.shape[0], w.shape[1]), jnp.float32)
-    for b in range(nb):
-        part = lax.dot_general(
-            q[:, b * qb : (b + 1) * qb],
-            w[b * qb : (b + 1) * qb],
-            _DN,
-            preferred_element_type=jnp.float32,
-        )
-        scaled = part.astype(scales_dtype) * lhs_scale[:, b : b + 1].astype(
-            scales_dtype
-        )
-        scaled = scaled * w_scale[b : b + 1].astype(scales_dtype)
-        acc = acc + scaled.astype(jnp.float32)
-    return acc
+    """gmm_v2's quantized-lhs contraction. q [m, k] fp8, lhs_scale [m, nb],
+    w [k, n] fp8 (FP4 values widened exactly), w_scale [nb, n]; ``tile_k`` (a
+    multiple of qb dividing k) is the k tile gmm_v2 runs, which sets the grouping
+    of the sums. Returns [m, n] in ``acc_dtype``."""
+    sd = acc_dtype if scales_dtype is None else scales_dtype
+    k = q.shape[1]
+    if tile_k % qb or k % tile_k:
+        raise ValueError(f"tile_k {tile_k} must be a multiple of {qb} dividing {k}")
+    total = None
+    for t0 in range(0, k, tile_k):
+        tile = jnp.zeros((q.shape[0], w.shape[1]), acc_dtype)
+        for k0 in range(t0, t0 + tile_k, qb):
+            b = k0 // qb
+            part = lax.dot_general(
+                q[:, k0 : k0 + qb],
+                w[k0 : k0 + qb],
+                _DN,
+                preferred_element_type=jnp.float32,
+            ).astype(acc_dtype)
+            scaled = part.astype(sd) * lhs_scale[:, b : b + 1].astype(sd)
+            scaled = scaled * w_scale[b : b + 1].astype(sd)
+            tile = tile + scaled.astype(acc_dtype)
+        total = tile if total is None else tile + total
+    return total
 
 
 def clamped_swiglu(gate: jax.Array, up: jax.Array, limit: float = SWIGLU_LIMIT):
+    """gmm_v2.apply_act_fn "silu_and_mul_clamp:<limit>": clamp in the input dtype,
+    SiLU of the gate in f32, product cast back to the input dtype."""
     gate = jnp.minimum(gate, limit)
     up = jnp.clip(up, -limit, limit)
-    return jax.nn.silu(gate) * up
+    return (jax.nn.silu(gate.astype(jnp.float32)) * up).astype(gate.dtype)
 
 
 def expert_ffn(
@@ -93,15 +110,17 @@ def expert_ffn(
     w2_scale: jax.Array,
     *,
     inter_padded: int,
+    tile_k1: int,
+    tile_k2: int,
 ) -> jax.Array:
     """One expert on rows x [m, hidden] BF16: w1 [hidden, 2 * inter_padded] fp8
-    (gate | up), w2 [inter_padded, hidden] fp8, block-512 scales. BF16 [m, hidden]."""
+    (gate | up), w2 [inter_padded, hidden] fp8, block-512 scales; tile_k1 / tile_k2
+    are gmm_v2's k tiles for the two GEMMs. BF16 [m, hidden]."""
     q1, s1 = quant_blocks(x)
-    acc1 = block_gemm(q1, s1, w1, w1_scale)
-    mid = clamped_swiglu(acc1[:, :inter_padded], acc1[:, inter_padded:])
-    mid = mid.astype(jnp.bfloat16)
+    gu = block_gemm(q1, s1, w1, w1_scale, tile_k=tile_k1).astype(jnp.bfloat16)
+    mid = clamped_swiglu(gu[:, :inter_padded], gu[:, inter_padded:])
     q2, s2 = quant_blocks(mid)
-    return block_gemm(q2, s2, w2, w2_scale).astype(jnp.bfloat16)
+    return block_gemm(q2, s2, w2, w2_scale, tile_k=tile_k2).astype(jnp.bfloat16)
 
 
 def combine(expert_out: jax.Array, weights: jax.Array) -> jax.Array:
