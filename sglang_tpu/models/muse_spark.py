@@ -6875,26 +6875,29 @@ def _select_kn_fused_lm_head_tn(
     pps_ful: int,
     is_shared_ful: bool,
     hoist_2s_en: bool = False,
+    sh_grp_ful: int = 0,
 ) -> Optional[int]:
     """Return optimal ``lmh_tn`` (256, 512, or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
 
     Strictly gated to silicon-verified 2-scope (``use_3scope=False``) winning regimes:
     - TP=8 B=128: shared prefix (``tn=512`` when ``hoist_2s_en=True``, ``tn=1024`` otherwise)
-      or non-shared ``pps > 24`` (``tn=512``, beating unfused and ``tn=1024`` across 32K..256K
-      W4A8 & BF16); non-shared ``pps <= 24`` uses 3-scope (w132, beating 2-scope fused ``lm_head``
-      at K=62);
+      or non-shared ``5 < pps <= 8`` (3K..4K: ``tn=1024``) / ``pps > 8`` (5K..256K: ``tn=512``);
+      non-shared ``pps <= 5`` (1K..2K) uses 3-scope;
     - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
       or non-shared ``0 < pps <= 5`` (``tn=256``, covering 1K W4A8 & BF16);
     - TP=8 B=32: ``tn=1024`` for non-shared ``8 < pps_ful <= 32`` (6K..16K, ``-384..-483us``,
-      ``0-ULP``), ``tn=256`` for non-shared ``0 < pps_ful <= 5`` (1K..2K), and ``tn=512`` across
-      ``5 < pps_ful <= 8``, ``>= 20K``, and shared regimes (-173..-183.5KB IMEM).
-    All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``)
+      ``0-ULP``) or shared ``sh_grp_ful >= 64`` (SH64..256: ``-494..-648us`` with ``m_buckets=(16,)``),
+      ``tn=256`` for non-shared ``0 < pps_ful <= 5`` (1K..2K), and ``tn=512`` across
+      ``5 < pps_ful <= 8``, ``>= 20K``, and ``SH32`` (-173..-183.5KB IMEM).
+    All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=5``, TP=16 B=128 ``pps>=8``)
     and TP=16 stay unfused (return None).
     """
     if tp == 8 and n_tok == 128:
         if is_shared_ful:
             return 512 if hoist_2s_en else 1024
-        if pps_ful > 24:
+        if 5 < pps_ful <= 8:
+            return 1024
+        if pps_ful > 8:
             return 512
         return None
     if tp == 8 and n_tok == 64:
@@ -6908,6 +6911,8 @@ def _select_kn_fused_lm_head_tn(
             return 1024
         if (not is_shared_ful) and (0 < pps_ful <= 5):
             return 256
+        if is_shared_ful and sh_grp_ful >= 64:
+            return 1024
         if is_shared_ful or pps_ful > 0:
             return 512
         return None
@@ -8070,6 +8075,11 @@ class MuseSparkTextModel(nn.Module):
                 1, int(ctxs[0]["kv_lens"].shape[0])
             )
             is_sh_ful_kn = int(ref_ful["distribution"].shape[0]) > 3
+            sh_grp_ful_kn = (
+                get_shared_group_size(ref_ful["rpa_mode_str"])
+                if is_sh_ful_kn
+                else 0
+            )
             hoist_2s_kn = False
             if tp == 8 and n_tok == 128 and is_sh_ful_kn:
                 from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
@@ -8084,7 +8094,6 @@ class MuseSparkTextModel(nn.Module):
                     if int(ref_swa["distribution"].shape[0]) > 3
                     else 0
                 )
-                sh_grp_ful_kn = get_shared_group_size(ref_ful["rpa_mode_str"])
                 ful_toks_kn = set(
                     ref_ful["rpa_mode_str"]
                     .strip()
@@ -8121,6 +8130,7 @@ class MuseSparkTextModel(nn.Module):
                 pps_ful=pps_ful_kn,
                 is_shared_ful=is_sh_ful_kn,
                 hoist_2s_en=hoist_2s_kn,
+                sh_grp_ful=sh_grp_ful_kn,
             )
             if lmh_tn is not None:
                 lmh_cfg = (

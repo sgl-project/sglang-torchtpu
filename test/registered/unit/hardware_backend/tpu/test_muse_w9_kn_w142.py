@@ -85,10 +85,12 @@ def test_w142_muse_spark_routing_and_prewarm():
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_sh, is_shared_ful=True) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
-    # TP=8 B=128: <=24pps non-shared -> None (3-scope), >24pps non-shared -> 512, shared -> 1024
-    for pps_3s in (0, 1, 4, 8, 9, 18, 24):
+    # TP=8 B=128 (updated in w153): <=5pps non-shared -> None (3-scope), 5<pps<=8 -> 1024, >8pps -> 512, shared -> 1024
+    for pps_3s in (0, 1, 4, 5):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_3s, is_shared_ful=False) is None
-    for pps_2s in (25, 68, 132, 260, 544):
+    for pps_1k in (6, 8):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_1k, is_shared_ful=False) == 1024
+    for pps_2s in (9, 18, 24, 25, 68, 132, 260, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_2s, is_shared_ful=False) == 512
     for pps_sh in (4, 68, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=pps_sh, is_shared_ful=True) == 1024
@@ -290,13 +292,13 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
         assert "_fnlmh_" in nm and "_l0" in nm, nm
         assert 0.0 < im_kb <= cap_kb, (tp_i, b_i, pf_i, sg_i, exp_tn, im_kb, cap_kb)
 
-    # Negative guards: 3-scope B=128 <=24pps must reject fused lmh; TP=16 stays unfused
+    # Negative guards: 3-scope B=128 <=5pps must reject fused lmh; TP=16 stays unfused
     raised = False
     try:
-        _run_case(8, 128, 18, 18, sh_grp=0, lhs_fp8=True, with_lmh=True, lmh_tn=512, compile_aot=False)
+        _run_case(8, 128, 4, 4, sh_grp=0, lhs_fp8=True, with_lmh=True, lmh_tn=512, compile_aot=False)
     except ValueError:
         raised = True
-    assert raised, "Expected ValueError for 3-scope TP=8 B=128 8K with lmh_w8k"
+    assert raised, "Expected ValueError for 3-scope TP=8 B=128 1K with lmh_w8k"
 
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=64, pps_ful=544, is_shared_ful=False) is None
     kw16, nm16, im16 = _run_case(16, 64, 544, 544, sh_grp=0, lhs_fp8=False, with_lmh=False, compile_aot=True)

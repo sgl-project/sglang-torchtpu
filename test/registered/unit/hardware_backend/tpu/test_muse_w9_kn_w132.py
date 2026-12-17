@@ -33,11 +33,13 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
         b1_moe_b2_kn_kernel as mkkn,
     )
 
-    # 1. muse_spark _select_kn_fused_lm_head_tn alignment with w132 3-scope & w142 2-scope upgrades
+    # 1. muse_spark _select_kn_fused_lm_head_tn alignment with w132/w142/w153 routing
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=544, is_shared_ful=True) == 1024
-    for p_3s in (4, 8, 9, 12, 18, 24):
+    for p_3s in (4, 5):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_3s, is_shared_ful=False) is None
-    for p_2s in (32, 128, 544):
+    for p_1k in (6, 8):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_1k, is_shared_ful=False) == 1024
+    for p_2s in (9, 12, 18, 24, 32, 128, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=p_2s, is_shared_ful=False) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
@@ -191,22 +193,22 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
         gc.collect()
         return seen_pc[0], im_kb
 
-    # Pillar 1 + Pillar 2: TP=8 B=128 non-shared 6K/8K/12K (8 < pps <= 24) -> 3-scope + unroll_strips=True;
-    # W4A8 non-shared pps < 200 gets spec_prime_parts=2 + spec_skip_replicated=False; BF16/shared/pps>=200 keep sp=0!
+    # Pillar 1 + Pillar 2 (updated in w153): TP=8 B=128 non-shared 3K..12K (5 < pps <= 24) -> 2-scope,
+    # unroll_strips=True up to 16K (pps<=32) & False >=20K; W4A8 pps < 200 gets spec_prime_parts=2.
     kw_8k_w4, im_8k_w4 = _run_case(8, 128, 18, lhs_fp8=True, compile_aot=True)
-    assert kw_8k_w4["use_3scope"] is True
+    assert kw_8k_w4["use_3scope"] is False
     assert kw_8k_w4["cfg"].unroll_strips is True
     assert kw_8k_w4["cfg"].spec_prime_parts == 2 and kw_8k_w4["cfg"].spec_skip_replicated is False
     assert im_8k_w4 <= 3860.0, f"TP8 B128 8K_w4 IMEM={im_8k_w4:.1f}KB"
 
     kw_8k_bf, im_8k_bf = _run_case(8, 128, 18, lhs_fp8=False, compile_aot=True)
-    assert kw_8k_bf["use_3scope"] is True
+    assert kw_8k_bf["use_3scope"] is False
     assert kw_8k_bf["cfg"].unroll_strips is True
     assert kw_8k_bf["cfg"].spec_prime_parts == 0
     assert im_8k_bf <= 3800.0, f"TP8 B128 8K_bf IMEM={im_8k_bf:.1f}KB"
 
     kw_12k_w4, _ = _run_case(8, 128, 24, lhs_fp8=True, compile_aot=False)
-    assert kw_12k_w4["use_3scope"] is True and kw_12k_w4["cfg"].unroll_strips is True
+    assert kw_12k_w4["use_3scope"] is False and kw_12k_w4["cfg"].unroll_strips is True
     assert kw_12k_w4["cfg"].spec_prime_parts == 2 and kw_12k_w4["cfg"].spec_skip_replicated is False
 
     # Upper-bound & negative guards on TP=8 B=128
@@ -215,7 +217,7 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
     assert kw_16k_w4["cfg"].spec_prime_parts == 2 and kw_16k_w4["cfg"].spec_skip_replicated is False
 
     kw_64k_w4, im_64k_w4 = _run_case(8, 128, 128, lhs_fp8=True, compile_aot=True)
-    assert kw_64k_w4["use_3scope"] is False and kw_64k_w4["cfg"].unroll_strips is True
+    assert kw_64k_w4["use_3scope"] is False and kw_64k_w4["cfg"].unroll_strips is False
     assert kw_64k_w4["cfg"].spec_prime_parts == 2 and kw_64k_w4["cfg"].spec_skip_replicated is False
     # w82 #136 (l0_attn_first) added +6.5KB -> 3956.5KB (< 4096KB)
     assert im_64k_w4 <= 3970.0, f"TP8 B128 64K_w4 IMEM={im_64k_w4:.1f}KB"

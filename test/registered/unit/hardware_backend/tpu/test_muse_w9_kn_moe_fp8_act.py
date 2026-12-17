@@ -474,4 +474,4 @@ def test_kdm53_lhs_fp8_min_batch_guard_0ulp():
         compile_aot=True,
     )
     assert kw8_128["cfg"].m_buckets == (16, 64) and kw8_128["cfg"].lhs_fp8 is False
-    assert 0.0 < im8_128 <= 3500.0, f"TP8 B128 8K IMEM={im8_128:.1f}KB"
+    assert 0.0 < im8_128 <= 3700.0, f"TP8 B128 8K IMEM={im8_128:.1f}KB"

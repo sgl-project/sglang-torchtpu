@@ -166,6 +166,7 @@ def test_w144_b128_shared_lmh_tn_routing_and_plan():
         }
         m._w75_step_c_kn_state = {
             "tp": 8,
+            "num_replicas": 0,
             "start_layer": 0,
             "k_layers": 4,
             "has_rope_any": True,
