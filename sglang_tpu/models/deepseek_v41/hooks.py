@@ -522,6 +522,15 @@ prepare_tpu_dsv41_engram_columns
   Upstream PR or issue: not filed.
   Remove when: core grows a column-parallel seam for replicated linears.
 
+hicache.no_draft_host_copy (hicache.py; registered only with
+  SGLANG_TPU_DSV41_HICACHE=1, see hicache_hook_specs)
+  Why: with --enable-hierarchical-cache, BaseSpecWorker._build_hicache_draft_plan
+       makes the DSpark draft pool a host sidecar, but that pool is a per-request
+       ring with no kv_source page, rebuilt on any prefix hit like an HBM hit.
+  How: AROUND it returns the empty plan (no draft offload) for a V4.1 target.
+  Upstream PR or issue: not filed.
+  Remove when: the spec worker asks the draft pool whether it holds prefix pages.
+
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
   SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
@@ -2083,6 +2092,17 @@ def engram_seam_hook_specs():
     return mhc_engram_seam.hook_specs()
 
 
+def hicache_hook_specs():
+    """The host KV tier's draft plan, only with SGLANG_TPU_DSV41_HICACHE."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_HICACHE.get():
+        return []
+    from sglang_tpu.models.deepseek_v41 import hicache
+
+    return hicache.hook_specs()
+
+
 def engram_hbm_hook_specs():
     """The HBM Engram layers, only with SGLANG_TPU_DSV41_ENGRAM_HBM other than "off"."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2330,6 +2350,7 @@ def hook_specs():
         *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *engram_hbm_hook_specs(),
+        *hicache_hook_specs(),
         *exact_post_hook_specs(),
         *engram_seam_hook_specs(),
         *bake_small_constants_hook_specs(),

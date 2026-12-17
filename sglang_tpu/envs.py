@@ -897,6 +897,31 @@ class TpuEnvs:
     # otherwise overflow scoped VMEM. 0 keeps the kernel's own budget. Bitwise
     # identical.
     SGLANG_TPU_DSV41_CSA2_MAX_RESIDENT_ROWS = EnvInt(0)
+    # DSV4.1 host KV tier (sglang_tpu/models/deepseek_v41/hicache.py): turns on
+    # --enable-hierarchical-cache with the raiden engine over the kv_source FULL
+    # pages (main KV words, scales, index K). Off: no hook, strategy or arg change.
+    SGLANG_TPU_DSV41_HICACHE = EnvBool(False)
+    # Host pool size per rank in tokens (whole 256-token pages); 0 sizes it from
+    # --hicache-size (GB) or --hicache-ratio x the FULL pool.
+    SGLANG_TPU_DSV41_HICACHE_HOST_TOKENS = EnvInt(0)
+    # The --hicache-write-policy the tier resolves.
+    SGLANG_TPU_DSV41_HICACHE_WRITE_POLICY = EnvStr("write_through")
+    # Wait for in-flight forwards before a load-back's host-to-device copy, so the
+    # copy cannot race a forward's KV hand-back into the same buffers. One device
+    # sync per load round (a prefix hit on the host), not per step.
+    SGLANG_TPU_DSV41_HICACHE_LOAD_SYNC = EnvBool(True)
+    # Seconds between write-backs whose host rows are compared with what torch
+    # reads on the device (raiden keeps the HBM addresses it registered, which the
+    # pool keeps only while every program writing it donates it); a mismatch
+    # raises. The first write-backs are always checked; 0 checks every one, < 0
+    # turns the check off.
+    SGLANG_TPU_DSV41_HICACHE_ROW_CHECK_S = EnvFloat(60.0)
+    # Poll the HiCache ready counts (the per-step TP reduce in
+    # check_hicache_events) on every N-th step while no transfer is outstanding;
+    # a step whose poll agreed one was, or a step following a rank-agreed
+    # submission, polls immediately. 1 = every step, as without the flag.
+    # See sglang_tpu/hicache_poll_stride.py.
+    SGLANG_TPU_DSV41_HICACHE_POLL_STRIDE = EnvInt(1)
     # DSV4.1: the upstream Rust radix TreeCore with its native core on the host
     # (sglang_tpu/rust_tree_core.py) instead of the Python TreeCore.
     SGLANG_TPU_DSV41_RUST_TREE_CORE = EnvBool(False)

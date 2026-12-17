@@ -935,6 +935,17 @@ def _patch_hicache_async_ready_counts() -> None:
     hicache_async_ready_counts.install()
 
 
+def _patch_hicache_poll_stride() -> None:
+    """Skip the per-step HiCache ready-count poll while nothing is in flight.
+
+    See ``hicache_poll_stride``. Default off
+    (SGLANG_TPU_DSV41_HICACHE_POLL_STRIDE=1).
+    """
+    from sglang_tpu import hicache_poll_stride
+
+    hicache_poll_stride.install()
+
+
 def _patch_pd_decode_async_prefill_info() -> None:
     """Fetch PD prefill parallel info off the decode scheduler thread.
 
@@ -1096,6 +1107,7 @@ def apply_tpu_patches() -> None:
     _install_hybrid_linear_hicache()
     _patch_hicache_write_back_copy_ahead()
     _patch_hicache_async_ready_counts()
+    _patch_hicache_poll_stride()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
