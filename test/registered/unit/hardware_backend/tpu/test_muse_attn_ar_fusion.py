@@ -408,7 +408,7 @@ class TestMuseAttnArFusion(CustomTestCase):
                     self.assertIn("stablehlo.custom_call", exp1.mlir_module())
 
                     # 2. bridge_all_reduce (mode=2) & 8-op tail BF16/FP8 (mode=3) + FP8 QKVG
-                    if b in (16, 64, 256):
+                    if b in (16, 32, 64, 128, 256):
                         f2 = jax.jit(
                             jax.shard_map(
                                 functools.partial(bridge_all_reduce_jax, world_size=tp),
@@ -419,6 +419,8 @@ class TestMuseAttnArFusion(CustomTestCase):
                         )
                         exp2 = export.export(f2, platforms=["tpu"])(op_sds)
                         self.assertIn("stablehlo.custom_call", exp2.mlir_module())
+
+                    if b in (16, 64, 256):
 
                         a_sds = jax.ShapeDtypeStruct((tp * b, q_loc), jnp.bfloat16, sharding=s_mod)
                         wo_bf16 = jax.ShapeDtypeStruct((tp * q_loc, hidden), jnp.bfloat16, sharding=s_mod)
@@ -566,6 +568,100 @@ class TestMuseAttnArFusion(CustomTestCase):
             with tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSED_O_PROJ_AR.override(3):
                 MuseSparkDecoderLayer(cfg_small, 0, None, None, "l")
             fake_tail.assert_called_once_with(8, fp8_wo=False)
+
+    def test_bridge_all_reduce_auto_pipe2_policy_and_cpu_interpret_0ulp(self):
+        import jax
+        import jax.numpy as jnp
+        from jax import export, lax
+        from jax.experimental import pallas as pl
+        from jax.experimental.pallas import tpu as pltpu
+        from jax.sharding import AbstractMesh, Mesh, NamedSharding, PartitionSpec as P
+        import numpy as np
+        from sglang_tpu.moe.pallas.fused_rs_muse import attn_ar_res_norm as mod
+        from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+        devs = jax.devices("cpu")
+        if len(devs) < 8:
+            self.skipTest("Requires XLA_FLAGS=--xla_force_host_platform_device_count>=8")
+
+        mesh8 = Mesh(np.array(devs[:8]), ("model",))
+        ip_on_wait = pltpu.InterpretParams(
+            dma_execution_mode="on_wait",
+            detect_races=True,
+            uninitialized_memory="nan",
+        )
+        rng = np.random.default_rng(147)
+        hidden = 1024
+        orig_pallas = pl.pallas_call
+
+        with (
+            patch.object(
+                pl,
+                "pallas_call",
+                lambda *a, **kw: orig_pallas(*a, **{**kw, "interpret": ip_on_wait}),
+            ),
+            tpu_info_for_cpu_export(),
+        ):
+            for b in (32, 64, 128, 256):
+                with self.subTest(interpret_b=b):
+                    x = jax.device_put(
+                        jnp.asarray(
+                            (rng.standard_normal((8 * b, hidden)) * 0.25).astype(np.float32),
+                            jnp.bfloat16,
+                        ),
+                        NamedSharding(mesh8, P("model", None)),
+                    )
+                    outs = {}
+                    for mode, p2 in (("auto", None), ("off", False), ("on", True)):
+                        fn = jax.jit(
+                            jax.shard_map(
+                                functools.partial(
+                                    bridge_all_reduce_jax, world_size=8, pipe2=p2
+                                ),
+                                mesh=mesh8,
+                                in_specs=(P("model"),),
+                                out_specs=P(),
+                                check_vma=False,
+                            )
+                        )
+                        outs[mode] = np.asarray(lax.bitcast_convert_type(fn(x), jnp.uint16))
+                    self.assertEqual(int(np.sum(outs["auto"] != outs["off"])), 0)
+                    self.assertEqual(int(np.sum(outs["auto"] != outs["on"])), 0)
+
+        amesh = AbstractMesh((8,), ("model",))
+        s_mod = NamedSharding(amesh, P("model"))
+        for b, p2, expect_pipe2 in (
+            (16, None, False),
+            (32, None, False),
+            (64, None, True),
+            (128, None, True),
+            (256, None, False),
+            (32, True, True),
+            (64, False, False),
+        ):
+            with (
+                self.subTest(dispatch_b=b, pipe2=p2),
+                tpu_info_for_cpu_export(),
+                jax.sharding.use_abstract_mesh(amesh),
+                patch(
+                    "sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm._bridge_ar_pipe2_kernel",
+                    wraps=mod._bridge_ar_pipe2_kernel,
+                ) as spy_pipe2,
+            ):
+                op_sds = jax.ShapeDtypeStruct((8 * b, 8192), jnp.bfloat16, sharding=s_mod)
+                fn = jax.jit(
+                    jax.shard_map(
+                        functools.partial(
+                            bridge_all_reduce_jax, world_size=8, pipe2=p2
+                        ),
+                        in_specs=(P("model"),),
+                        out_specs=P(),
+                        check_vma=False,
+                    )
+                )
+                exp = export.export(fn, platforms=["tpu"])(op_sds)
+                self.assertIn("stablehlo.custom_call", exp.mlir_module())
+                self.assertEqual(spy_pipe2.call_count, 1 if expect_pipe2 else 0)
 
 
 if __name__ == "__main__":
