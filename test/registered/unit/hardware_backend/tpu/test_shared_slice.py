@@ -232,7 +232,7 @@ def _fake_torch_tpu(global_device_id):
 
 
 class TestJoinAcrossHosts(CustomTestCase):
-    def _join(self, shared, env, store):
+    def _join_slice(self, shared, env, store):
         seen = {}
 
         def global_device_id():
@@ -276,7 +276,7 @@ class TestJoinAcrossHosts(CustomTestCase):
             "LOCAL_RANK": "5",
             "LOCAL_WORLD_SIZE": "8",
         }
-        seen, after, receiver = self._join(
+        seen, after, receiver = self._join_slice(
             shared_slice.SharedSlice(24, 32, "h", 1), env, store
         )
         self.assertEqual(seen, {"RANK": "29", "LOCAL_RANK": "5", "WORLD_SIZE": "32"})
@@ -309,7 +309,7 @@ class TestJoinAcrossHosts(CustomTestCase):
             "LOCAL_RANK": "2",
             "LOCAL_WORLD_SIZE": "8",
         }
-        seen, after, _ = self._join(
+        seen, after, _ = self._join_slice(
             shared_slice.SharedSlice(32, 64, "h", 1), env, store
         )
         self.assertEqual(seen, {"RANK": "42", "LOCAL_RANK": "2", "WORLD_SIZE": "64"})
