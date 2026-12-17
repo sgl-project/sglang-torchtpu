@@ -8275,7 +8275,10 @@ class MuseSparkTextModel(nn.Module):
                     and sh_grp_swa_kn == 0
                     and pps_ful_kn > 5
                     and sh_grp_ful_kn in (64, 128)
-                    and (lhs_fp8_kn or (sh_grp_ful_kn == 64 and sh_fp8_ful_kn))
+                    and (
+                        lhs_fp8_kn
+                        or (sh_grp_ful_kn == 64 and (sh_fp8_ful_kn or n_tok == 128))
+                    )
                 )
             lmh_tn = _select_kn_fused_lm_head_tn(
                 tp=tp,

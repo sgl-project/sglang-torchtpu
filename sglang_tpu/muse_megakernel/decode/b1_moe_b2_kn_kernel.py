@@ -5639,7 +5639,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                 and sh_grp_ful in (64, 128)
                                 and (
                                     bool(getattr(st["config"], "lhs_fp8", False))
-                                    or (sh_grp_ful == 64 and bool(plan_ful["cfg"].shared_fp8_qkpv))
+                                    or (sh_grp_ful == 64)
                                 )
                             )
                         )
