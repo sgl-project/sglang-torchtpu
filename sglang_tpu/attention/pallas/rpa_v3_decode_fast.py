@@ -61,6 +61,7 @@ _ENABLE_W137_D2_PG1 = True
 _ENABLE_W138_BD4_PG1 = True
 _ENABLE_W139_BD4_WIN = True
 _ENABLE_W140_BD4_B64_RG_QK_ST4 = True
+_ENABLE_W143_D2_SEQ_PIPE = True
 
 
 @dataclass(frozen=True)
@@ -7883,6 +7884,82 @@ def _run_rpad_vmem_core(
                         o_e_list.append(o_bd_s[:8])
                         o_o_list.append(o_bd_s[8:])
                     pv_g = jnp.concatenate(o_e_list, axis=0) + _roll_lanes_fast(jnp.concatenate(o_o_list, axis=0), 64, interpret_mode=interpret_mode)
+                elif _ENABLE_W143_D2_SEQ_PIPE and kv_pack_dense2 and init_from_hoist and grp_sz >= 2:
+                    # Wave-143 (dec-rpa-w143, STRICT 0-ULP): Per-seq K_s+QK_s || V_{s-1}+PV_{s-1}
+                    # || SM_s pipeline for TP=8 D2 grouped ring4k (B=512, -2.0KB IMEM, up to -0.559ms).
+                    r_sub = q_grp_out_rows
+                    m_parts, al_parts, l_parts, pv_parts = [], [], [], []
+
+                    def _qk_seq(seq_idx: int):
+                        ke_s, ko_s = _load_bkv_fp8_split(
+                            bkv_vmem_ref,
+                            sl,
+                            seq_idx * blk_tok,
+                            blk_tok,
+                            kind="k",
+                            page_size=page_size,
+                            interpret_mode=interpret_mode,
+                        )
+                        se_s = jnp.matmul(q_g[seq_idx], ke_s.T, preferred_element_type=jnp.float32)
+                        so_s = jnp.matmul(q_g[seq_idx], ko_s.T, preferred_element_type=jnp.float32)
+                        if mask_bounds:
+                            se_s = jnp.where(col_sub_e < le_list[seq_idx], se_s, _MASK_LOGIT)
+                            so_s = jnp.where(col_sub_o < le_list[seq_idx], so_s, _MASK_LOGIT)
+                        return se_s, so_s
+
+                    def _sm_seq(se_s, so_s, seq_idx: int):
+                        m_s, al_s, pe_s, po_s, l_s = _bd4_softmax_reduce(
+                            se_s,
+                            so_s,
+                            m_prev_g[seq_idx * r_sub : (seq_idx + 1) * r_sub],
+                            exp2_scale,
+                            half_w,
+                            r_sub,
+                            use_page_reduce=True,
+                            pre_scaled_q=_rg_qsc,
+                            cast_bf16=cast_pv_bf16,
+                        )
+                        m_parts.append(m_s)
+                        al_parts.append(al_s)
+                        l_parts.append(l_s)
+                        return pe_s, po_s
+
+                    def _pv_seq(pe_s, po_s, seq_idx: int):
+                        ve_s, vo_s = _load_bkv_fp8_split(
+                            bkv_vmem_ref,
+                            sl,
+                            seq_idx * blk_tok,
+                            blk_tok,
+                            kind="v",
+                            page_size=page_size,
+                            interpret_mode=interpret_mode,
+                        )
+                        pe_d = (
+                            pe_s.astype(jnp.bfloat16)
+                            if (cast_pv_bf16 and pe_s.dtype != jnp.bfloat16)
+                            else pe_s
+                        )
+                        po_d = (
+                            po_s.astype(jnp.bfloat16)
+                            if (cast_pv_bf16 and po_s.dtype != jnp.bfloat16)
+                            else po_s
+                        )
+                        pv_parts.append(
+                            jnp.matmul(pe_d, ve_s, preferred_element_type=jnp.float32)
+                            + jnp.matmul(po_d, vo_s, preferred_element_type=jnp.float32)
+                        )
+
+                    se_p, so_p = _qk_seq(0)
+                    pe_p, po_p = _sm_seq(se_p, so_p, 0)
+                    for sub in range(1, grp_sz):
+                        se_c, so_c = _qk_seq(sub)
+                        _pv_seq(pe_p, po_p, sub - 1)
+                        pe_p, po_p = _sm_seq(se_c, so_c, sub)
+                    _pv_seq(pe_p, po_p, grp_sz - 1)
+                    m_new_g = jnp.concatenate(m_parts, axis=0)
+                    alpha_g = jnp.concatenate(al_parts, axis=0)
+                    l_add_g = jnp.concatenate(l_parts, axis=0)
+                    pv_g = jnp.concatenate(pv_parts, axis=0)
                 else:
                     k_e_g, k_o_g = _load_bkv_fp8_split(
                         bkv_vmem_ref, sl, 0, grp_sz * blk_tok, kind="k", page_size=page_size, interpret_mode=interpret_mode
