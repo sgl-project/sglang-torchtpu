@@ -377,6 +377,16 @@ class TestTierRowsCompileForTpu7x(CustomTestCase):
                 # The packed weights: 50 blocks of bf16 projections a device.
                 self.assertGreater(stats.argument_size_in_bytes, 38 * 10**9)
 
+    def test_a_32_row_mlp_tile_compiles(self):
+        # A 32-row MLP tile makes 128-row groups, under the wide phase C
+        # path's two 128-row matmul spans: the call takes the other path.
+        from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+        tiling = dataclasses.replace(op.STACK_TILING, mlp_rows=32)
+        used = int(_layout(47, 44, 80, 5, False)["cu_seqlens"][1])
+        structure, _ = _compile_for_tpu7x(4352, used, tiling=tiling)
+        self.assertGreater(structure, 0)
+
     def test_a_tiling_over_vmem_fails_to_compile(self):
         # Negative control: the compile above is the VMEM check. 1,088-row
         # phase tiles with 48 staging slots do not fit (op's own estimate, off
