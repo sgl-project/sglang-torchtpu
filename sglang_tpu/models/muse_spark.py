@@ -6875,7 +6875,7 @@ def _select_kn_fused_lm_head_tn(
     is_shared_ful: bool,
     hoist_2s_en: bool = False,
 ) -> Optional[int]:
-    """Return optimal ``lmh_tn`` (512 or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
+    """Return optimal ``lmh_tn`` (256, 512, or 1024) for 2-scope ``kn_k62_fnorm -> lm_head`` fusion, or None.
 
     Strictly gated to silicon-verified 2-scope (``use_3scope=False``) winning regimes:
     - TP=8 B=128: shared prefix (``tn=512`` when ``hoist_2s_en=True``, ``tn=1024`` otherwise)
@@ -6883,9 +6883,10 @@ def _select_kn_fused_lm_head_tn(
       W4A8 & BF16); non-shared ``pps <= 24`` uses 3-scope (w132, beating 2-scope fused ``lm_head``
       at K=62);
     - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
-      or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16);
+      or non-shared ``0 < pps <= 5`` (``tn=256``, covering 1K W4A8 & BF16);
     - TP=8 B=32: ``tn=1024`` for non-shared ``8 < pps_ful <= 32`` (6K..16K, ``-384..-483us``,
-      ``0-ULP``), ``tn=512`` across ``<= 4K``, ``>= 20K``, and shared regimes (-173..-183.5KB IMEM).
+      ``0-ULP``), ``tn=256`` for non-shared ``0 < pps_ful <= 5`` (1K..2K), and ``tn=512`` across
+      ``5 < pps_ful <= 8``, ``>= 20K``, and shared regimes (-173..-183.5KB IMEM).
     All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``)
     and TP=16 stay unfused (return None).
     """
@@ -6899,11 +6900,13 @@ def _select_kn_fused_lm_head_tn(
         if is_shared_ful or pps_ful > 5:
             return 1024
         if pps_ful > 0:
-            return 512
+            return 256
         return None
     if tp == 8 and n_tok == 32:
         if (not is_shared_ful) and (8 < pps_ful <= 32):
             return 1024
+        if (not is_shared_ful) and (0 < pps_ful <= 5):
+            return 256
         if is_shared_ful or pps_ful > 0:
             return 512
         return None
@@ -9454,7 +9457,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if (
             _env_get("SGLANG_TPU_MUSE_FP8_LM_HEAD", False)
             or _env_get("SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK", False)
-        ) and hasattr(self.lm_head, "weight"):
+        ) and hasattr(getattr(self, "lm_head", None), "weight"):
             from sglang_tpu.fp8_lm_head import TpuFp8LmHeadMethod
 
             if not isinstance(
@@ -11763,7 +11766,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             get_b1_moe_b2_rpad_kn_chip_sharded_op,
         )
 
-        tn_variants = (1024, 512)
+        tn_variants = (1024, 512, 256)
         fp_variants = (False, True) if has_free_params else (False,)
         kn_st_lmh = self.model.__dict__.get("_w75_step_c_kn_state") or {}
         l0f_variants = (

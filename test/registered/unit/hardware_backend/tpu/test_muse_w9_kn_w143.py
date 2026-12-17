@@ -81,7 +81,7 @@ def test_w143_b32_lmh_routing_and_ctx():
     )
 
     for pps_v in (1, 4, 18, 68, 544):
-        exp_ns = 1024 if (8 < pps_v <= 32) else 512
+        exp_ns = 1024 if (8 < pps_v <= 32) else (256 if pps_v <= 5 else 512)
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False) == exp_ns
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=True) == 512
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=0, is_shared_ful=False) is None

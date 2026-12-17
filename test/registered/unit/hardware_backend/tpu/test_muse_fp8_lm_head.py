@@ -63,7 +63,8 @@ def _make_fake_lm_head(
 class TestMuseFp8LmHead(unittest.TestCase):
     def test_default_off_flags(self):
         self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_FP8_LM_HEAD.default)
-        self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK.default)
+        self.assertTrue(tpu_envs.SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK.default)
+        self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT.default)
         self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_FAST_DISTRIBUTED_TOPK.default)
 
     def test_quantize_lm_head_fp8_k_major_accuracy_and_padding(self):

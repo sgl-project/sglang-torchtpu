@@ -68,7 +68,9 @@ def test_w152_b32_lmh_routing():
     from sglang_tpu.models.muse_spark import _select_kn_fused_lm_head_tn
 
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=0, is_shared_ful=False) is None
-    for pps_v in (1, 2, 4, 8, 40, 48, 64, 128, 544):
+    for pps_v in (1, 2, 4):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False) == 256, pps_v
+    for pps_v in (8, 40, 48, 64, 128, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False) == 512, pps_v
     for pps_v in (10, 12, 16, 24, 32):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False) == 1024, pps_v

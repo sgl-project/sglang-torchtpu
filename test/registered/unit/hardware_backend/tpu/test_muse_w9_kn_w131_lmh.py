@@ -51,8 +51,8 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=512, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 512
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 256
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 256
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=36, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
@@ -64,7 +64,7 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=64, pps_ful=18, is_shared_ful=False) is None
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=64, pps_ful=544, is_shared_ful=True) is None
 
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=4, is_shared_ful=False) == 512
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=4, is_shared_ful=False) == 256
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=544, is_shared_ful=True) == 512
 
     for tp_bad in (8, 16):
@@ -89,7 +89,7 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
         for bad_kw in (
             dict(final_norm_only_last=False, lm_head_argmax_cfg=lmh_cfg_1024),
             dict(final_norm_only_last=True, lm_head_argmax_cfg=(25256, 202048)),
-            dict(final_norm_only_last=True, lm_head_argmax_cfg=(25256, 202048, 202048, 25256, 0.5, 256, True)),
+            dict(final_norm_only_last=True, lm_head_argmax_cfg=(25256, 202048, 202048, 25256, 0.5, 128, True)),
             dict(final_norm_only_last=True, lm_head_argmax_cfg=(25256, 202048, 202048, 25256, 0.0, 1024, True)),
         ):
             raised = False
@@ -468,12 +468,14 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
     assert int(kw_512_no["cfg"].fast_plan) == 1
     assert kw_512_no["cfg"].tile_m == 64 and kw_512_no["cfg"].replica_tile_m == 128
 
-    # Fused 2-scope #19 lm_head_argmax K=62 TPU7x AOT contracts
+    # Fused 2-scope #19 lm_head_argmax K=62 TPU7x AOT contracts (incl. tn=256 for B<=64 pps<=5)
     for tp_i, B_i, pps_i, fp8_v, tn_i, im_cap in (
         (8, 128, 128, True, 512, 4250.0),
+        (8, 64, 4, False, 256, 3750.0),
         (8, 64, 18, False, 1024, 4220.0),
         # k-dec-moe-53: B=64 U1M16 adds +652KB (3670.5KB < 4096KB) for -2.25ms (-9.51%) 0-ULP win
         (8, 64, 128, False, 512, 3750.0),
+        (8, 32, 4, False, 256, 3750.0),
         (16, 128, 4, True, 1024, 4220.0),
     ):
         kw, nm, im = _run_case(
@@ -486,7 +488,7 @@ def test_w131_kn_lmh_and_fp1_k62_tpu7x_aot_and_guards():
 
 
 def test_w131_fused_lmh_epilogue_interpret_race_and_0ulp_parity():
-    """Verify race-checked NaN Interpret strict 0-ULP parity of _run_fused_lmh_epilogue (pf1 & pf0, tn=512/1024, B=64/128)."""
+    """Verify race-checked NaN Interpret strict 0-ULP parity of _run_fused_lmh_epilogue (pf1 & pf0, tn=256/512/1024, B=32/64/128)."""
     import jax
     import jax.numpy as jnp
     from jax.experimental import pallas as pl
@@ -524,7 +526,7 @@ def test_w131_fused_lmh_epilogue_interpret_race_and_0ulp_parity():
         return orig_pc(fn, *a, **kw)
 
     with mesh:
-        for b_pad, tn_v in ((64, 1024), (128, 1024), (128, 512)):
+        for b_pad, tn_v in ((32, 256), (64, 256), (64, 1024), (128, 1024), (128, 512)):
             x = jnp.asarray((rng.standard_normal((b_pad, H)) * 0.25).astype(np.float32), jnp.bfloat16)
 
             with mock.patch.object(pl, "pallas_call", side_effect=_pc_interp):

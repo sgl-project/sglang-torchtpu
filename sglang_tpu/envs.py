@@ -1541,7 +1541,7 @@ class TpuEnvs:
     # Single-kernel fused FP8 LM head + distributed exact argmax (k=1) / Top-K (k<=64)
     # with zero HBM logits materialization and 1-hop cyclic VMEM all-gather. Implies
     # SGLANG_TPU_MUSE_FP8_LM_HEAD and shares the same FP8 weight buffer across all call-sites.
-    SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK = EnvBool(False)
+    SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK = EnvBool(True)
     # Lossless vertical-bitonic + 1-hop cyclic VMEM all-gather replacement for the
     # 3-hop HBM ring in Pallas distributed TopK (works on BF16/FP32 logits, B <= 256).
     SGLANG_TPU_MUSE_FAST_DISTRIBUTED_TOPK = EnvBool(False)
