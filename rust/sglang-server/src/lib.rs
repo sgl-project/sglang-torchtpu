@@ -36,6 +36,9 @@ pub mod test_support {
     pub use crate::multi_modality::encoded::test_support::*;
     pub use crate::utils::runtime::test_support::*;
 }
+pub use api_server::http::multimodal_processing::{
+    MultimodalProcessing, ProcessedMultimodal, ProcessingError,
+};
 pub use message::buffers::ExternalBuffer;
 pub use message::config::{
     AuthLevel, DefaultSamplingParams, DisaggregationMode, Http2Config, MetricsConfig, MmFamily,
@@ -150,7 +153,10 @@ impl ShmBuffer {
 /// Hand one buffer across: the inline vector becomes a numpy array owning it,
 /// viewed with the buffer's shape; the shm segment becomes its name; an
 /// external buffer becomes the object its processor builds.
-fn buffer_to_py(py: Python<'_>, buffer: message::buffers::Buffer) -> PyResult<(String, Py<PyAny>)> {
+pub(crate) fn buffer_to_py(
+    py: Python<'_>,
+    buffer: message::buffers::Buffer,
+) -> PyResult<(String, Py<PyAny>)> {
     use message::buffers::{BufferData, BufferStore};
     use numpy::{IntoPyArray, PyArrayMethods};
 

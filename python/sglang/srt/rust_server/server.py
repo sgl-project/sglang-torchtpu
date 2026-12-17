@@ -981,21 +981,30 @@ class RustServer:
             # Wrapping the worker's buffers into tensors is the only Python
             # step of the Rust path; a text-only request on a multimodal
             # model carries no `mm.*` buffers.
-            obj.mm_inputs = self._wrap_mm_result(buffers)
-            if self._mm_cache_namespace is None:
-                raise RuntimeError("Rust multimodal cache namespace is not initialized")
-            for item in obj.mm_inputs.mm_items:
-                if item.identity is None or len(item.identity) != 32:
-                    raise ValueError(
-                        "Rust multimodal workers must return a full 32-byte identity"
-                    )
-                # Bind all wrappers, including external packages. Only the
-                # 32-byte worker digest is hashed on the scheduler thread.
-                item.bind_processor_fingerprint(self._mm_cache_namespace)
-            if obj.mm_inputs.padded_input_ids is not None:
-                obj.mm_inputs.padded_input_ids = obj.mm_inputs.build_padded_input_ids(
-                    obj.mm_inputs.input_ids, obj.mm_inputs.mm_items
+            obj.mm_inputs = self._processed_mm_inputs(buffers)
+
+    def _processed_mm_inputs(self, buffers: dict):
+        """One request's ``mm.*`` buffers as the scheduler's ``mm_inputs``:
+        wrapped (``_wrap_mm_result``), each item's identity bound to the
+        serving processor, and the padded ids rebuilt from the bound items. A
+        package's own request type that carries an in-process multimodal
+        processing's buffers takes them here, as a generate request does."""
+        mm_inputs = self._wrap_mm_result(buffers)
+        if self._mm_cache_namespace is None:
+            raise RuntimeError("Rust multimodal cache namespace is not initialized")
+        for item in mm_inputs.mm_items:
+            if item.identity is None or len(item.identity) != 32:
+                raise ValueError(
+                    "Rust multimodal workers must return a full 32-byte identity"
                 )
+            # Bind all wrappers, including external packages. Only the
+            # 32-byte worker digest is hashed on the scheduler thread.
+            item.bind_processor_fingerprint(self._mm_cache_namespace)
+        if mm_inputs.padded_input_ids is not None:
+            mm_inputs.padded_input_ids = mm_inputs.build_padded_input_ids(
+                mm_inputs.input_ids, mm_inputs.mm_items
+            )
+        return mm_inputs
 
     def push_control_output(self, recv_req, output) -> None:
         """Push a control-request response through the egress ring to the waiting

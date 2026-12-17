@@ -8,6 +8,7 @@ mod hicache;
 mod info;
 mod loads;
 mod metrics;
+pub(crate) mod multimodal_processing;
 pub(crate) mod native_api;
 mod openai;
 pub(crate) mod pre_generate;

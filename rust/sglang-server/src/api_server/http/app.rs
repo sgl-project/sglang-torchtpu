@@ -184,12 +184,13 @@ pub async fn serve(
 
     // No body limit, matching the Python server.
     let core = state.core.clone();
+    let processing = super::multimodal_processing::MultimodalProcessing(state.clone());
     let mut app = router
         .with_state(state)
         .merge(hicache::routes(hicache_manager))
         .layer(axum::extract::DefaultBodyLimit::disable());
     if let Some(http_layer) = http_layer {
-        app = pre_generate::apply(app, &http_layer, core.clone());
+        app = pre_generate::apply(app, &http_layer, core.clone(), processing);
     }
     // Outside the embedding package's layers, so a request naming another DP
     // rank goes to that rank's listener before any of its work here.

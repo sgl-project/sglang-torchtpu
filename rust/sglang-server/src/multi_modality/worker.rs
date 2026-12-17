@@ -78,6 +78,11 @@ pub struct MmRequestInfo<'a> {
     /// [`crate::GenerateRequest::rid`] a [`crate::GenerateHook`] saw.
     pub runtime_rid: &'a str,
     pub bootstrap_room: Option<i64>,
+    /// The request's [`MmIngress::context`](crate::MmIngress::context) (a
+    /// body hook's or an in-process multimodal processing's
+    /// [`crate::MmRequestContext`]), for the hooks that do not get its
+    /// [`MmData`]; never decoded from a client's body.
+    pub context: Option<&'a (dyn Any + Send + Sync)>,
 }
 
 /// Client/server class of a media preparation or processing failure,
@@ -666,15 +671,15 @@ fn finish_processed(
 /// client with the error's class.
 fn complete(ctx: &MmContext, req: &mut Request, processed: Result<Processed, Error>) {
     let outcome = processed.and_then(|processed| processed.into_buffers(ctx));
-    let event = match (outcome, &mut req.kind) {
-        (Ok((input_ids, buffers)), RequestKind::Generate(g)) => {
+    let event = match (outcome, req.kind.generate_mut()) {
+        (Ok((input_ids, buffers)), Some(g)) => {
             tracing::debug!(rid = %req.rid, tokens = input_ids.len(), "mm: processed");
             g.input_ids = Some(input_ids);
             g.mm_buffers = buffers;
             Event::EncodeDone
         }
         // Only a generate request gets processed.
-        (Ok(_), _) => Event::Error(Error::Internal(
+        (Ok(_), None) => Event::Error(Error::Internal(
             "non-generate request in the mm pool".into(),
         )),
         // Intake logs the failure when it fails the request.
@@ -754,17 +759,19 @@ impl MmWorker {
         // A request is never dropped here: a kind this pool cannot serve
         // goes back as `Failed`, so intake rejects it and releases its
         // tracking entry instead of leaving the client hung.
-        let processed = if let RequestKind::Generate(g) = &mut req.kind {
+        let processed = if let Some(g) = req.kind.generate_mut() {
             // Move the processor's inputs out: the unexpanded ids (always
             // present by `Encoding`; the expanded ids replace them) and the
             // media, so the processor owns the bytes without a copy. `text`
             // stays for the scheduler header; nothing reads `mm` after this.
             let input_ids = g.input_ids.take().unwrap_or_default();
             let mm = g.mm.take().map(|m| *m).unwrap_or_default();
+            let context = mm.ingress.context().cloned();
             let request = MmRequestInfo {
                 rid: req.rid.client_facing(),
                 runtime_rid: req.rid.as_str(),
                 bootstrap_room: g.bootstrap_room,
+                context: context.as_deref(),
             };
             process(&self.ctx, request, input_ids, mm)
         } else {
@@ -848,6 +855,8 @@ impl MmWorker {
         permits: &Arc<Semaphore>,
         resume_tx: &flume::Sender<Box<Resume>>,
     ) -> bool {
+        // An in-process multimodal processing has no request end to bound an
+        // offload by: it is processed here, and any other kind fails there.
         let RequestKind::Generate(g) = &mut req.kind else {
             return self.serve(req);
         };
@@ -857,10 +866,12 @@ impl MmWorker {
             return self.hand_on(req, Err(Error::Disconnected));
         }
         let bootstrap_room = g.bootstrap_room;
+        let context = mm.ingress.context().cloned();
         let request = MmRequestInfo {
             rid: req.rid.client_facing(),
             runtime_rid: req.rid.as_str(),
             bootstrap_room,
+            context: context.as_deref(),
         };
         let offload = self
             .ctx
@@ -941,10 +952,12 @@ impl MmWorker {
             OffloadOutcome::Dropped => Err(Error::Disconnected),
             OffloadOutcome::Resolved(Err(error)) => Err(Error::Encode(error)),
             OffloadOutcome::Resolved(Ok(offloaded)) => {
+                let context = mm.ingress.context().cloned();
                 let request = MmRequestInfo {
                     rid: req.rid.client_facing(),
                     runtime_rid: req.rid.as_str(),
                     bootstrap_room,
+                    context: context.as_deref(),
                 };
                 process_offloaded(&self.ctx, request, input_ids, mm, offloaded)
             }
@@ -1615,6 +1628,7 @@ mod tests {
         rid: "r",
         runtime_rid: "r",
         bootstrap_room: None,
+        context: None,
     };
 
     /// One request's ids and buffers, as the worker gets them: [`process`],
