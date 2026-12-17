@@ -22,8 +22,8 @@ op actually ran with the default path's router on the same device logits:
   recomputed for that set (a bias tie between experts of different unbiased
   scores changes the renormalization), normalized or not as the layer's TopK
   is configured; anything else is a MISMATCH;
-- a non-live row (padding, push padding) must carry the sentinel id E and zero
-  weights, else it is a MISMATCH;
+- a non-live row (padding, push padding) must carry the sentinel id E and +0
+  weights (bit pattern 0; -0 is a MISMATCH), else it is a MISMATCH;
 - one int32 [layers, 5] tensor accumulates [calls, rows, exact, ties, mismatch]
   per layer for its first N calls, in the compiled graph. direct_compile copies
   back only KV-pool state, so the tensor is a state slot of the DRAFT's V4.1 KV
@@ -46,6 +46,9 @@ summary:
 
     [moe] site=dsv41_draft_router_check layer=L rank=R calls=n rows=r exact=e ties=t mismatch=m
     [moe] site=dsv41_draft_router_check_summary rank=R layers=n calls=c rows=r exact=e ties=t mismatch=m
+
+Needs --skip-server-warmup (checked when the draft worker starts): the HTTP
+server's startup warmup request runs the served path and would otherwise count.
 
 Off (the default), no buffer exists, no pool lists it, the op keys and outputs
 are today's, and no draft module is scanned.
@@ -103,6 +106,20 @@ def check_env() -> None:
         raise ValueError(
             "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK needs "
             "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1."
+        )
+
+
+def check_server_args(server_args) -> None:
+    """Startup check (draft worker, scheduler process): the HTTP server's startup
+    warmup sends a generate request through the served speculative path before
+    the server is ready, which the scheduler cannot tell from a served request,
+    so it would count toward the first N calls. The check needs
+    --skip-server-warmup."""
+    if limit() and not getattr(server_args, "skip_server_warmup", False):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK needs "
+            "--skip-server-warmup: the server's startup warmup request would "
+            "count toward the checked calls."
         )
 
 
@@ -225,8 +242,10 @@ def compare(
         & keeps_higher
         & same_recomputed
     )
-    # Non-live rows (padding, push padding): the sentinel id and zero weights.
-    nowhere = ((ids == n_experts) & (weights == 0)).all(dim=-1)
+    # Non-live rows (padding, push padding): the sentinel id and +0 weights
+    # (bit pattern 0; -0 compares equal to 0 as a float, so compare the bits).
+    zero_bits = weights.contiguous().view(torch.int32) == 0  # weights are f32 here
+    nowhere = ((ids == n_experts) & zero_bits).all(dim=-1)
     mismatch = (live & ~exact & ~ties) | (~live & ~nowhere)
     one = torch.ones((), dtype=torch.int32, device=logits.device)
     return torch.stack(

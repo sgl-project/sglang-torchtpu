@@ -51,6 +51,10 @@ class TpuDraftWorker(ABC):
 
     def __init__(self, target_runner: ModelRunner) -> None:
         self._target_runner = target_runner
+        if tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK.get():
+            from sglang_tpu.models.deepseek_v41 import draft_router_check
+
+            draft_router_check.check_server_args(target_runner.server_args)
         _engage_pp_override_fast_path()
         # Resolved here, in the target scope, as EAGLEWorkerV2 resolves its own.
         self.parallel_layout = resolve_draft_parallel_layout(

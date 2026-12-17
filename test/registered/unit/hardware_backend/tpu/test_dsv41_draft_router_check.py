@@ -201,6 +201,22 @@ def test_boundary_tie_rows_do_not_hide_corruption(corruption):
     assert got["mismatch"] == 1 and got["ties"] == 0
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_padding_weights_must_be_positive_zero(dtype):
+    """Non-live rows carry +0 weights bitwise, as the op writes them; -0 (equal
+    to 0 as a float) on a forward-padding or push-padding row is a mismatch."""
+    logits, bias = _logits()
+    ids, w = _default_routing(logits, bias)
+    w = w.to(dtype)
+    assert _stats(logits, bias, ids, w)["mismatch"] == 0
+    for row in (11, 14):
+        neg = w.clone()
+        neg[row, 1] = -0.0
+        assert bool(neg[row, 1] == 0)
+        got = _stats(logits, bias, ids, neg)
+        assert got["mismatch"] == 1 and got["exact"] == LIVE
+
+
 def test_live_row_routed_nowhere_is_a_mismatch():
     """Live rows come from the device row count, so a live row returned as
     padding (sentinel, zero weights) is a mismatch, not padding."""
@@ -280,6 +296,17 @@ def test_warmups_are_not_counted_and_lines_parse(monkeypatch, caplog, mode):
     assert (line["exact"], line["ties"], line["mismatch"]) == ("10", "0", "0")
     (summary,) = [rc.SUMMARY_RE.match(x) for x in lines if "summary" in x]
     assert summary["calls"] == "1" and summary["mismatch"] == "0"
+
+
+def test_startup_needs_skip_server_warmup(monkeypatch):
+    """The HTTP startup warmup request runs the served path, so the check
+    refuses to start without --skip-server-warmup; off, nothing is checked."""
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "1")
+    with pytest.raises(ValueError, match="needs --skip-server-warmup"):
+        rc.check_server_args(SimpleNamespace(skip_server_warmup=False))
+    rc.check_server_args(SimpleNamespace(skip_server_warmup=True))
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "0")
+    rc.check_server_args(SimpleNamespace(skip_server_warmup=False))
 
 
 def test_attach_after_the_pool_listed_is_refused(monkeypatch):
@@ -646,7 +673,7 @@ def test_draft_pool_bound_after_allocation(monkeypatch):
         lambda self: DraftTPExecution.SINGLE_GROUP,
     )  # fmt: skip
     target = SimpleNamespace(
-        server_args=None,
+        server_args=SimpleNamespace(skip_server_warmup=False),
         model_config=SimpleNamespace(
             context_len=64, vocab_size=128, hf_text_config=None
         ),
@@ -654,7 +681,8 @@ def test_draft_pool_bound_after_allocation(monkeypatch):
     )
     alloc = dict(memory_pool_config=None, req_to_token_pool=object(),
                  token_to_kv_pool_allocator=object())  # fmt: skip
-    # Off: the constructor and the allocation never reach the check.
+    # Off: the constructor and the allocation never reach the check (server
+    # warmup on is fine).
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "0")
     touched = []
     monkeypatch.setattr(rc, "bind_pool", lambda pool: touched.append(pool))
@@ -671,6 +699,10 @@ def test_draft_pool_bound_after_allocation(monkeypatch):
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "1")
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "1")
     rc.attach(_Moe(torch.zeros(E)), ep_rank=0, device="cpu")
+    # The server's startup warmup would be counted: refused at construction.
+    with pytest.raises(ValueError, match="needs --skip-server-warmup"):
+        dsw.TpuDsparkDraftWorker(target)
+    target.server_args.skip_server_warmup = True
     worker = dsw.TpuDsparkDraftWorker(target)
     assert not hasattr(worker.model_runner, "token_to_kv_pool")
     worker.alloc_memory_pool(**alloc)
