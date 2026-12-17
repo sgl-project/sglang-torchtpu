@@ -76,6 +76,14 @@ def live_rows_enabled() -> bool:
     return is_enabled() and bool(tpu_envs.SGLANG_TPU_DSV41_LOCAL_EXPERT_LIVE_ROWS.get())
 
 
+def _prequant_enabled() -> bool:
+    return bool(
+        tpu_envs.SGLANG_TPU_DSV41_L2_SP_PREFILL.get()
+        and tpu_envs.SGLANG_TPU_DSV41_L2_SP_LOCAL_ROUTER.get()
+        and tpu_envs.SGLANG_TPU_DSV41_L2_SP_PREFILL_FP8_MOE_AG.get()
+    )
+
+
 def _moe_row_bound() -> Optional[torch.Tensor]:
     """The forward's MoE padded-row bound (core's topk reads the same one), or None."""
     from sglang.srt.model_executor.forward_context import (
@@ -222,10 +230,15 @@ def routing_operands(local_ids, weights, n_local: int):
     return gating, ids, w
 
 
-def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
+def _make_jax_fn(
+    mesh, n_local: int, logical: int, stacked: bool = False, prequant: bool = False
+):
     """The op body. ``stacked``: the four tables are a stack (stack_layers) and
     one more operand, ``base`` [1] i32 after them, is this layer's first row;
-    both kernels read the layer in place at base + e."""
+    both kernels read the layer in place at base + e. ``prequant``: the input
+    activations arrive as pre-quantized ``(x_q, x_scale)`` (float8_e4m3fn
+    ``[T, H]`` + float32 ``[T, 1]`` from ``rowquant_fp8``) so the push op skips
+    ``rowquant_fp8`` and emits bf16."""
     import jax
     import jax.numpy as jnp
     from jax.sharding import PartitionSpec as P
@@ -282,13 +295,19 @@ def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
         )
         return run(*operands)[:t]
 
-    def run(x, w1, w2, w1_scale, w2_scale, base, local_ids, weights):
+    def run(x, x_scale, w1, w2, w1_scale, w2_scale, base, local_ids, weights):
         t, k = local_ids.shape
-        if 0 < t <= loop_max_rows:
+        if x_scale is None and 0 < t <= loop_max_rows:
             return expert_loop(x, local_ids, weights, w1, w2, w1_scale, w2_scale, base)
+        if x_scale is not None and 0 < t <= loop_max_rows:
+            raise ValueError(
+                f"pre-quantized local_expert_moe requires t > {loop_max_rows}, got {t}"
+            )
         pad = -t % ROW_ALIGN
         if pad:  # padding rows: no local pick, so all -inf gating
             x = jnp.pad(x, ((0, pad), (0, 0)))
+            if x_scale is not None:
+                x_scale = jnp.pad(x_scale, ((0, pad), (0, 0)))
             local_ids = jnp.pad(local_ids, ((0, pad), (0, 0)), constant_values=-1)
             weights = jnp.pad(weights, ((0, pad), (0, 0)))
         gating, ids, w = routing_operands(local_ids, weights, n_local)
@@ -308,6 +327,11 @@ def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
             topk_ids=ids,
             topk_weights=w,
             **({"weight_offset": base} if stacked else {}),
+            **(
+                {"x_scale": x_scale, "out_dtype": jnp.bfloat16}
+                if x_scale is not None
+                else {}
+            ),
         )
         return out[:t]
 
@@ -320,7 +344,7 @@ def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
         local_ids: jax.Array,
         weights: jax.Array,
     ) -> jax.Array:
-        return run(x, w1, w2, w1_scale, w2_scale, None, local_ids, weights)
+        return run(x, None, w1, w2, w1_scale, w2_scale, None, local_ids, weights)
 
     def dsv41_local_expert_moe_stacked(
         x: jax.Array,
@@ -332,9 +356,38 @@ def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
         local_ids: jax.Array,
         weights: jax.Array,
     ) -> jax.Array:
-        return run(x, w1, w2, w1_scale, w2_scale, base, local_ids, weights)
+        return run(x, None, w1, w2, w1_scale, w2_scale, base, local_ids, weights)
+
+    def dsv41_local_expert_moe_prequant(
+        x_q: jax.Array,
+        x_scale: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        local_ids: jax.Array,
+        weights: jax.Array,
+    ) -> jax.Array:
+        return run(x_q, x_scale, w1, w2, w1_scale, w2_scale, None, local_ids, weights)
+
+    def dsv41_local_expert_moe_stacked_prequant(
+        x_q: jax.Array,
+        x_scale: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        base: jax.Array,
+        local_ids: jax.Array,
+        weights: jax.Array,
+    ) -> jax.Array:
+        return run(x_q, x_scale, w1, w2, w1_scale, w2_scale, base, local_ids, weights)
 
     rows = P(_AXIS)
+    if prequant:
+        if stacked:
+            return dsv41_local_expert_moe_stacked_prequant, (rows,) * 9, (rows,)
+        return dsv41_local_expert_moe_prequant, (rows,) * 8, (rows,)
     if stacked:
         return dsv41_local_expert_moe_stacked, (rows,) * 8, (rows,)
     return dsv41_local_expert_moe, (rows,) * 7, (rows,)
@@ -342,6 +395,10 @@ def _make_jax_fn(mesh, n_local: int, logical: int, stacked: bool = False):
 
 def _fake_like_x(x, *_args):
     return torch.empty_like(x)
+
+
+def _fake_like_x_prequant(x_q, *_args):
+    return x_q.new_empty(x_q.shape, dtype=torch.bfloat16)
 
 
 def _loop_max_rows() -> int:
@@ -355,18 +412,23 @@ def _loop_max_rows() -> int:
     return rows
 
 
-def _op_name(n_local: int, logical: int, stacked: bool = False) -> str:
+def _op_name(
+    n_local: int, logical: int, stacked: bool = False, prequant: bool = False
+) -> str:
     loop = _loop_max_rows()
     return (
         f"sglang_tpu_pallas::dsv41_local_expert_moe_g{n_local}_i{logical}"
         f"_c{fe.CAPACITY}_q{fe.RHS_QB}"
         + (f"_loop{loop}" if loop else "")
         + ("_stacked" if stacked else "")
+        + ("_prequant" if prequant else "")
     )
 
 
-def _get_op(n_local: int, logical: int, stacked: bool = False) -> Callable:
-    key = (n_local, logical, _loop_max_rows(), stacked)
+def _get_op(
+    n_local: int, logical: int, stacked: bool = False, prequant: bool = False
+) -> Callable:
+    key = (n_local, logical, _loop_max_rows(), stacked, prequant)
     op = _OPS.get(key)
     if op is not None:
         return op
@@ -374,16 +436,18 @@ def _get_op(n_local: int, logical: int, stacked: bool = False) -> Callable:
         op = _OPS.get(key)
         if op is None:
             mesh = _program_mesh()
-            fn, in_specs, out_specs = _make_jax_fn(mesh, n_local, logical, stacked)
+            fn, in_specs, out_specs = _make_jax_fn(
+                mesh, n_local, logical, stacked, prequant
+            )
             op = _export_op(
-                _op_name(n_local, logical, stacked),
+                _op_name(n_local, logical, stacked, prequant),
                 fn,
                 mesh=mesh,
                 input_partition_specs=in_specs,
                 output_partition_specs=out_specs,
             )
             if hasattr(op, "register_fake"):
-                op.register_fake(_fake_like_x)
+                op.register_fake(_fake_like_x_prequant if prequant else _fake_like_x)
             _OPS[key] = op
     return op
 
@@ -414,6 +478,8 @@ def prepare_layer(
     padded = 2 * int(layer.w2_weight.shape[1])
     # Build first (outside Dynamo): a failure leaves the weights as prepared.
     _get_op(n_local, logical)
+    if _prequant_enabled():
+        _get_op(n_local, logical, prequant=True)
     w1 = fused_ep_op._convert_weight(layer, "w13_weight")
     w2 = fused_ep_op._convert_weight(layer, "w2_weight")
     s1 = fused_ep_op._convert_scale(layer, "w13_weight_scale", k=hidden)
@@ -480,6 +546,8 @@ def stack_layers(experts: list) -> list:
             raise ValueError(f"stack_layers: {W1} holds other than {n_local} experts")
     # Built first (outside Dynamo): a failure leaves the tables as they are.
     _get_op(n_local, logical, stacked=True)
+    if _prequant_enabled():
+        _get_op(n_local, logical, stacked=True, prequant=True)
     stacks = []
     for name in TABLES:
         parts = [getattr(module, name) for module in experts]
@@ -535,10 +603,12 @@ def apply(
     activation: str,
     swiglu_limit: Optional[float],
     no_combine: bool,
+    pre_quant_input: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """This rank's routed partial ``sum_k w_k * expert_k(x)`` over its local
-    experts, in ``hidden_states``' dtype; ``topk_ids`` are global ids (-1 for
-    padding), ``topk_weights`` the router weights as gmm_v2 would take them."""
+    experts, in ``hidden_states``' dtype (or bf16 when ``pre_quant_input`` is
+    supplied); ``topk_ids`` are global ids (-1 for padding), ``topk_weights``
+    the router weights as gmm_v2 would take them."""
     from sglang.srt.runtime_context import get_parallel
     from sglang_tpu.moe.ep_rank import (
         mask_tpu_moe_non_local_experts,
@@ -565,11 +635,24 @@ def apply(
         weights, local_ids = mask_padding_rows(weights, local_ids, _moe_row_bound())
     tables = [getattr(layer, name) for name in TABLES]
     base = getattr(layer, STACK_BASE)
-    if base is None:
-        op = _get_op(n_local, logical)
-    else:  # the layer's rows of a stack, read in place (stack_layers)
-        op = _get_op(n_local, logical, stacked=True)
+    stacked = base is not None
+    if stacked:  # the layer's rows of a stack, read in place (stack_layers)
         tables.append(base)
+    if pre_quant_input is not None:
+        if len(pre_quant_input) != 2:
+            raise ValueError(
+                f"pre_quant_input must be (x_q, x_scale), got len {len(pre_quant_input)}"
+            )
+        x_q, x_scale = pre_quant_input
+        op = (
+            _get_op(n_local, logical, stacked=True, prequant=True)
+            if stacked
+            else _get_op(n_local, logical, prequant=True)
+        )
+        return op(
+            x_q, x_scale, *tables, local_ids.to(torch.int32), weights.to(torch.float32)
+        )
+    op = _get_op(n_local, logical, stacked=True) if stacked else _get_op(n_local, logical)
     return op(
         hidden_states, *tables, local_ids.to(torch.int32), weights.to(torch.float32)
     )

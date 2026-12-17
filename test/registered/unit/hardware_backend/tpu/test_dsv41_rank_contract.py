@@ -987,6 +987,21 @@ ALLOW = {
     (D41 + "l2_verify_mk.py", "_install_replicas", "_mesh_rank"): Entry(
         "load", 1, "replica tables built at load for this rank's mesh position"
     ),
+    (D41 + "sp_prefill.py", "_Forward.__init__", "rank"): Entry(
+        "lifted", 1, "the row offset from the lifted attention-TP rank tensor"
+    ),
+    (D41 + "sp_prefill.py", "_Forward.rows_of", "rank"): Entry(
+        "lifted", 1, "index_select of this rank's rows by the lifted rank tensor"
+    ),
+    (D41 + "sp_prefill.py", "_Forward.reduce_scatter", "rank"): Entry(
+        "lifted", 1, "the ring reduce-scatter's rank input (the lifted tensor)"
+    ),
+    (D41 + "sp_prefill.py", "prepare", "_mesh_rank"): Entry(
+        "load",
+        1,
+        "boot check that this rank sits at its TP-group position; the int is "
+        "dropped (the traced rank is dp_attention's lifted attn_tp tensor)",
+    ),
     (D41 + "output_projection.py", "_prepare_pair", "get_rank"): Entry(
         "load", 1, "chip-pair id row built at load into a device tensor"
     ),

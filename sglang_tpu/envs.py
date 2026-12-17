@@ -291,6 +291,13 @@ class TpuEnvs:
     # instead of the ids alone and an XLA gather of the scores after it. Bitwise
     # (each weight is one score plus exact zeros); one op fewer per MoE layer.
     SGLANG_TPU_DSV41_ROUTER_TOPK_CHOICE = EnvBool(False)
+    # DeepSeek-V4.1 prefill router top-k (rows > 64, 384 experts, sqrtsoftplus):
+    # replace XLA's full sort + 2D row gather (gather_fusion f32[T*k], ~1.63 ms
+    # across 20 encoder layers at 2048 rows) with k argmax-and-mask rounds and a
+    # bit-exact int32 one-hot score select (sglang_tpu/moe/router_topk_tpu.py).
+    # Decode/verify (rows <= 64) is untouched. Bitwise on finite distinct
+    # choices (exact ties pick the lowest expert id); default off.
+    SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER = EnvBool(False)
     # DSV4.1 TP8 layout: each rank's one-group wo_a as an FP8 GEMV (requantized at load,
     # BF16 copy released) instead of the BF16 einsum (models/deepseek_v41/tp8_wo_a.py).
     # Not bitwise to the einsum (FP8 activations); default off.
@@ -2165,6 +2172,74 @@ class TpuEnvs:
     # "2-7,8-13" = those; "N" = at least N per rows bucket; "none" = no check.
     # Host-side only (not in the compile-cache key).
     SGLANG_TPU_DSV41_L2_VERIFY_MK_EXPECT = EnvStr("")
+    # DeepSeek-V4.1 Layout 2: sequence-parallel prefill (models/deepseek_v41/
+    # sp_prefill.py). A pure extend of the 2048-row bucket runs the encoder layers
+    # [0, late_layer_start) with 256 rows per rank between layers: attention on the
+    # local rows with every head (each rank's TP8 wq_b / wo_a / wo_b shards gathered
+    # at load, +117 MB per layer per rank), the new KV rows all-gathered and
+    # published by every rank, the MoE on all-gathered rows with a ring
+    # reduce-scatter instead of its all-reduce. Not bitwise. Logs
+    # site=l2_sp_prefill used=... at boot and per traced extend; off registers no hook.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: run each encoder MoE layer's router
+    # (gate linear + top-k) on this rank's 256 local rows instead of replicating
+    # the 2048-row router on every rank, then all-gather the packed
+    # (topk_weights, topk_ids) pair ([256, 2*k] -> [2048, 2*k], ~98 KB) before
+    # the routed experts. Bitwise to the 2048-row router (row-independent ops and
+    # local-clamped padding bound); decode/verify untouched; default off.
+    SGLANG_TPU_DSV41_L2_SP_LOCAL_ROUTER = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: run each encoder kv_source layer's
+    # KV compressor projection on this rank's 256 local rows instead of
+    # all-gathering x (bf16[2048, 5120], 20 MB) and projecting all 2048 rows on
+    # every rank. Ratio-2 layers (L2/8/14) project local (kv, score) and
+    # all-gather packed f32[256, 1024] -> f32[2048, 1024] (8 MB) before
+    # _pool_pairs; ratio-1 layers compute local wkv/norm/wk/k_norm/rope and
+    # all-gather packed bf16[256, 640] (2.5 MB). Bitwise to L2_SP_PREFILL=1;
+    # decode/verify untouched; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_LOCAL_KV_COMP = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: keep the mHC residual narrowed at
+    # 256 local rows across encoder Engram layers (L1/L14, unless also a DSpark
+    # capture layer), eliminating both [2048, 4, 5120] residual all-gathers,
+    # slicing the Engram lookup's packed rows to this rank's 256 local rows
+    # before unpack_rows, and running unpack_rows, wkv, and engram_gate on 256
+    # local rows instead of 2048. Bitwise to L2_SP_PREFILL=1; decode/verify
+    # untouched; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_LOCAL_ENGRAM = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: eliminate the redundant second
+    # [256, 64, 512] row-validity mask in _project_output and defer the single
+    # mask from [256, 64, 512] in _attend to [256, 5120] (6.4x fewer bytes)
+    # after _project_output. Bitwise to L2_SP_PREFILL=1; decode/verify
+    # untouched; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_DEFER_OPROJ_MASK = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: replace the 7-hop ppermute ring
+    # reduce-scatter on the 20 encoder MoE layers (bf16[2048, 5120] -> [256, 5120])
+    # with a 2-level pure-JAX ppermute reduce-scatter over TPU7x 2x2x1 whole chips:
+    # Stage 1 intra-chip die-to-die pair swap ([1024, 5120]) + Stage 2 2-step 2D
+    # orthogonal 1-hop ICI butterfly ([512, 5120] -> [256, 5120], 3 collective
+    # permutes vs 7, 0 new Pallas kernels). Non-bitwise balanced binary-tree bf16
+    # reduction order (closer to f32 than the 7-hop ring); decode/verify untouched;
+    # excluded from MEGA_V4_BITWISE_BUNDLE; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_RS_2LEVEL = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1 and SGLANG_TPU_DSV41_L2_SP_LOCAL_ROUTER=1:
+    # row-quantize each rank's 256 local MoE input rows to FP8 (matching the
+    # push MoE kernel's rowquant_fp8) before the encoder MoE all-gather,
+    # all-gather (f8e4m3fn[256, 5120], f32[256, 1]) instead of bf16[256, 5120]
+    # (halving MoE AG ICI bytes and cutting activation quant work 16x), and
+    # feed the pre-quantized (x_q, x_scale) directly to both local_expert_moe
+    # (0.0 bitwise to post-AG rowquant_fp8) and the shared expert's FP8
+    # gate_up_proj (approximate: bf16 reciprocal scale vs f32 divide).
+    # Decode/verify untouched; excluded from MEGA_V4_BITWISE_BUNDLE; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_FP8_MOE_AG = EnvBool(False)
+    # With SGLANG_TPU_DSV41_L2_SP_PREFILL=1: run each encoder layer's 256-row
+    # attention output projection (wo_a + wo_b across all 64 heads) through the
+    # existing single-core fused Pallas kernel (dsv41_output_projection, 1 tile
+    # of 256 <= MAX_TILE=320) instead of the 8-group XLA FP8 linear loop, packing
+    # the load-time SP wo_a/wo_b copies into [4096, 8192] / [8192, 5120] with one
+    # global per-channel wo_b scale (0 B extra HBM, -140 KiB/layer). Non-bitwise
+    # to the 8-group loop (joint 8192-wide vs 8x1024-wide wo_b activation quant,
+    # matching DP8's FUSED_OPROJ=1); decode/verify untouched; excluded from
+    # MEGA_V4_BITWISE_BUNDLE; default off.
+    SGLANG_TPU_DSV41_L2_SP_PREFILL_FUSED_OPROJ = EnvBool(False)
     # DeepSeek-V4.1 Layout 2: single-call whole-draft megakernel (models/deepseek_v41/
     # l2_draft_mk.py, kernels/l2_mk_draft.py): fuses entry embedding expand, all 3
     # DSpark MoE stages (ratio-0 non-causal SWA-128 attention, BF16 wo_a in 2 halves,

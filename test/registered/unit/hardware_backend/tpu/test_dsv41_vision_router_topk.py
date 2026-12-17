@@ -393,5 +393,102 @@ class TestChoiceKernelBitExact(CustomTestCase):
             )
 
 
+class TestVisionRouterTopkPrefillNoGather(CustomTestCase):
+    """SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER: prefill rows (> MAX_TOKENS)
+    avoid XLA's sort and 2D gather (gather_fusion f32[T*k]) with bitwise-identical
+    ids and weights; decode/verify (<= MAX_TOKENS) stays 100% untouched."""
+
+    def setUp(self):
+        p = mock.patch.object(vl_routing, "is_cuda", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+        self.original = getattr(
+            vl_routing.vision_topk, "__wrapped__", vl_routing.vision_topk
+        )
+
+    def test_prefill_no_gather_is_bitwise_and_decode_untouched(self):
+        g = torch.Generator().manual_seed(11)
+        self.assertFalse(tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get())
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.override(True),
+        ):
+            # Decode/verify rows (<= MAX_TOKENS) must pass straight through to original.
+            for dec_rows in (1, 6, 12, 24, rt.MAX_TOKENS):
+                moe = _moe(dec_rows)
+                lg = torch.randn(dec_rows, E, generator=g)
+                orig = mock.Mock(return_value="decode_original")
+                self.assertEqual(hook.vision_topk(orig, moe, lg, None), "decode_original")
+                orig.assert_called_once()
+
+            # Prefill rows (> MAX_TOKENS: 256 SP local and 2048 full chunk) match bit for bit.
+            for prefill_rows in (256, 2048):
+                for renorm, shared, with_ids, padded in (
+                    (True, 0, True, False),
+                    (False, 0, True, False),
+                    (True, 1, True, True),
+                    (True, 0, False, True),
+                ):
+                    with self.subTest(
+                        rows=prefill_rows, renorm=renorm, shared=shared, ids=with_ids, padded=padded
+                    ):
+                        moe = _moe(prefill_rows, renormalize=renorm, shared=shared)
+                        logits = torch.randn(prefill_rows, E, generator=g) * 2.0
+                        ids = (
+                            torch.where(torch.rand(prefill_rows, generator=g) < 0.3, IMAGE, 7)
+                            if with_ids
+                            else None
+                        )
+                        real = (
+                            torch.tensor(prefill_rows - 13, dtype=torch.int32)
+                            if padded
+                            else None
+                        )
+                        want = self.original(moe, logits, ids, real)
+                        orig_guard = mock.Mock(side_effect=AssertionError("should not fall back"))
+                        got = hook.vision_topk(orig_guard, moe, logits, ids, real)
+                        self.assertTrue(torch.equal(got.topk_ids, want.topk_ids))
+                        self.assertTrue(
+                            torch.equal(
+                                got.topk_weights.view(torch.int32),
+                                want.topk_weights.view(torch.int32),
+                            )
+                        )
+                        self.assertEqual(
+                            (got.topk_weights - want.topk_weights).abs().max().item(), 0.0
+                        )
+
+    def test_prefill_no_gather_preserves_exceptional_bits_and_non_finite_rows(self):
+        tokens = 128
+        choice = torch.full((tokens, E), -1.0)
+        choice[:, :K] = torch.arange(K, 0, -1, dtype=torch.float32)
+        scores = torch.rand(tokens, E)
+        raw = scores.view(torch.int32)
+        raw[:, 0] = int(torch.tensor(-0.0).view(torch.int32))
+        raw[:, 1] = 0x7F801234
+        raw[:, 2] = 1
+        w, ids = rt._large_batch_pick_bit_exact(scores, choice, K)
+        want = scores.gather(-1, ids)
+        self.assertTrue(torch.equal(w.view(torch.int32), want.view(torch.int32)))
+
+        # Non-finite padding rows yield distinct valid ids before padding mask.
+        moe = _moe(99)
+        logits = torch.randn(tokens, E)
+        logits[-2] = float("nan")
+        logits[-1] = float("-inf")
+        real = torch.tensor(tokens - 2, dtype=torch.int32)
+        with tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.override(True):
+            got = hook.vision_topk(self.original, moe, logits, None, real)
+        want_out = self.original(moe, logits, None, real)
+        self.assertTrue(torch.equal(got.topk_ids, want_out.topk_ids))
+        self.assertTrue(
+            torch.equal(
+                got.topk_weights.view(torch.int32),
+                want_out.topk_weights.view(torch.int32),
+            )
+        )
+        self.assertTrue((got.topk_ids[-2:] == -1).all())
+
+
 if __name__ == "__main__":
     unittest.main()

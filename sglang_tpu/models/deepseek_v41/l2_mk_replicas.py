@@ -301,6 +301,8 @@ def install_stacked(
     if key is not None and getattr(experts_list[0], lem.STACK_BASE, None) is None:
         # Build the stacked op before replacing tables (handles 1-layer calls too).
         lem._get_op(*key, stacked=True)
+        if lem._prequant_enabled():
+            lem._get_op(*key, stacked=True, prequant=True)
     rep_rows = replica_rows(tables, layer_ids, hot, me, gather)
     held = 0
     for name, table, rep_u8 in zip(lem.TABLES, tables, rep_rows):

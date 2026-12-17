@@ -215,6 +215,67 @@ def _large_batch_eligible(
     )
 
 
+def _prefill_sqrtsoftplus_eligible(
+    gating_output, correction_bias, topk, num_fused_shared_experts
+) -> bool:
+    """SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER: prefill-sized
+    (> MAX_TOKENS) 384-expert sqrtsoftplus router without XLA's full sort or
+    2D row gather. Decode/verify (<= MAX_TOKENS) is never matched."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(
+        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get()
+        and num_fused_shared_experts == 0
+        and correction_bias is not None
+        and correction_bias.dim() == 1
+        and gating_output.dim() == 2
+        and correction_bias.numel() == gating_output.shape[1]
+        and correction_bias.device == gating_output.device
+        and gating_output.dtype in (torch.float32, torch.bfloat16)
+        and correction_bias.dtype in (torch.float32, torch.bfloat16)
+        and (
+            correction_bias.dtype == torch.float32
+            or gating_output.dtype == torch.float32
+        )
+        and gating_output.shape[0] > MAX_TOKENS
+        and gating_output.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS
+        and 0 < topk <= 8
+    )
+
+
+def _large_batch_pick_bit_exact(
+    scores: torch.Tensor, choice: torch.Tensor, topk: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Prefill-sized (rows > MAX_TOKENS) top-k over ``choice`` returning the
+    scores at the picked ids without XLA's sort (``topk``) or 2D row gather
+    (``gather_fusion f32[T*k]``).
+
+    Runs ``topk`` argmax-and-mask rounds over ``choice`` (finite-clamped so
+    non-finite padding rows still yield ``topk`` distinct valid ids) and
+    selects each pick's score via a one-hot int32 bit-pattern reduce, keeping
+    every IEEE-754 bit (-0.0, subnormals and NaN payloads). Matches
+    ``choice.topk(k)`` + ``scores.gather(-1, ids)`` bit for bit on finite
+    distinct choices; exact ties pick the lowest expert id."""
+    floor = torch.finfo(torch.float32).min
+    remaining = torch.nan_to_num(
+        choice.float(), nan=floor, posinf=-floor, neginf=floor
+    )
+    score_bits = scores.float().contiguous().view(torch.int32)
+    experts = torch.arange(scores.shape[1], device=scores.device, dtype=torch.int64)
+    picks, weights = [], []
+    for _ in range(topk):
+        pick = remaining.argmax(dim=-1, keepdim=True)
+        hit = experts == pick
+        picks.append(pick)
+        # Exactly one lane is True per row, so int32 sum recovers the exact bits.
+        picked_bits = torch.where(hit, score_bits, 0).sum(
+            dim=-1, keepdim=True, dtype=torch.int32
+        )
+        weights.append(picked_bits.view(torch.float32))
+        remaining = remaining.masked_fill(hit, float("-inf"))
+    return torch.cat(weights, dim=-1), torch.cat(picks, dim=-1)
+
+
 def _large_batch_topk(
     gating_output,
     correction_bias,
@@ -287,6 +348,31 @@ def biased_topk_around(
             apply_routed_scaling_factor_on_output,
             prescored=True,
         )
+    if (
+        scoring_func == "sqrtsoftplus"
+        and expert_location_dispatch_info is None
+        and _prefill_sqrtsoftplus_eligible(
+            gating_output, correction_bias, topk, num_fused_shared_experts
+        )
+    ):
+        from sglang.srt.layers.moe.topk import _RENORMALIZE_SUM_EPSILON
+
+        scores = torch.nn.functional.softplus(gating_output).sqrt()
+        choice = scores.view(scores.shape[0], -1) + correction_bias.view(
+            -1, scores.shape[1]
+        )
+        if choice.dtype == torch.float32:
+            topk_weights, topk_ids = _large_batch_pick_bit_exact(scores, choice, topk)
+            if renormalize:
+                topk_weights_sum = topk_weights.sum(
+                    dim=-1, keepdim=True, dtype=torch.float32
+                )
+                topk_weights = topk_weights / (
+                    topk_weights_sum + _RENORMALIZE_SUM_EPSILON
+                )
+            if apply_routed_scaling_factor_on_output:
+                topk_weights = topk_weights * routed_scaling_factor
+            return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
     if (
         scoring_func == "sigmoid"
         and expert_location_dispatch_info is None
@@ -453,7 +539,11 @@ def vision_topk_around(
             moe, logits, input_ids, num_token_non_padded, expert_location_dispatch_info
         )
 
-    if not tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get():
+    use_decode_kernel = bool(tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get())
+    use_prefill_no_gather = bool(
+        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get()
+    )
+    if not use_decode_kernel and not use_prefill_no_gather:
         return keep()
     bound, dispatch_info = moe.topk.routing_inputs()
     non_padded = bound if num_token_non_padded is None else num_token_non_padded
@@ -472,9 +562,20 @@ def vision_topk_around(
         return keep("mega_moe")
     if routing_simulation_enabled():
         return keep("routing_simulation")
-    refusal = _vision_refusal(logits, topk_routed)
-    if refusal is not None:
-        return keep(refusal)
+    is_prefill = logits.dim() == 2 and logits.shape[0] > MAX_TOKENS
+    if is_prefill:
+        if not (
+            use_prefill_no_gather
+            and logits.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS
+            and 0 < topk_routed <= 8
+        ):
+            return keep(f"rows_over_{MAX_TOKENS}" if use_decode_kernel else None)
+    else:
+        if not use_decode_kernel:
+            return keep()
+        refusal = _vision_refusal(logits, topk_routed)
+        if refusal is not None:
+            return keep(refusal)
     logits, correction_bias = transform_select_experts_inputs(
         logits, moe.gate.e_score_correction_bias, dispatch
     )
@@ -489,27 +590,31 @@ def vision_topk_around(
         )
     choice = scores + bias
     if choice.dtype != torch.float32:
-        # An f64 bias would rank in f64; the kernel ranks f32.
+        # An f64 bias would rank in f64; the kernel and prefill path rank f32.
         return keep(f"choice_{str(choice.dtype).removeprefix('torch.')}")
-    # The kernel needs finite choices (a NaN matches no maximum, a -inf one ties
-    # the picked mask): non-finite entries rank as the lowest finite value, so every
-    # row still gets distinct valid ids (padded rows are masked later). Identity on
-    # finite rows; fuses into the kernel's input.
-    floor = torch.finfo(torch.float32).min
-    choice = torch.nan_to_num(choice, nan=floor, posinf=-floor, neginf=floor)
-    if _CHOICE_OP:
-        # The kernel ranks the choice and returns the scores at the picked ids:
-        # what scores.gather(-1, ids) gives, bit for bit.
-        _log_vision_site(True, "kernel_choice", int(choice.shape[0]))
-        weights, ids = _CHOICE_OP[0](scores.contiguous(), choice, topk_routed)
-        indices = ids.long()
+    if is_prefill:
+        _log_vision_site(True, "prefill_no_gather", int(choice.shape[0]))
+        weights, indices = _large_batch_pick_bit_exact(scores, choice, topk_routed)
     else:
-        _log_vision_site(True, "kernel", int(choice.shape[0]))
-        zero = torch.zeros(choice.shape[1], dtype=torch.float32, device=choice.device)
-        _, ids = _OP[0](choice, zero, topk_routed, False, 0.0, 1.0, True)
-        indices = ids.long()
-        # From here on, vision_topk's own torch path on the kernel's ids.
-        weights = scores.gather(-1, indices)
+        # The kernel needs finite choices (a NaN matches no maximum, a -inf one ties
+        # the picked mask): non-finite entries rank as the lowest finite value, so every
+        # row still gets distinct valid ids (padded rows are masked later). Identity on
+        # finite rows; fuses into the kernel's input.
+        floor = torch.finfo(torch.float32).min
+        choice = torch.nan_to_num(choice, nan=floor, posinf=-floor, neginf=floor)
+        if _CHOICE_OP:
+            # The kernel ranks the choice and returns the scores at the picked ids:
+            # what scores.gather(-1, ids) gives, bit for bit.
+            _log_vision_site(True, "kernel_choice", int(choice.shape[0]))
+            weights, ids = _CHOICE_OP[0](scores.contiguous(), choice, topk_routed)
+            indices = ids.long()
+        else:
+            _log_vision_site(True, "kernel", int(choice.shape[0]))
+            zero = torch.zeros(choice.shape[1], dtype=torch.float32, device=choice.device)
+            _, ids = _OP[0](choice, zero, topk_routed, False, 0.0, 1.0, True)
+            indices = ids.long()
+            # From here on, vision_topk's own torch path on the kernel's ids.
+            weights = scores.gather(-1, indices)
     routed_sum = weights.sum(-1, keepdim=True, dtype=torch.float32)
     if config.num_shared_topk_slots:
         shared_ids = logits.shape[-1] + torch.arange(

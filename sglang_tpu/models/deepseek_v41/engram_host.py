@@ -1732,18 +1732,29 @@ def staged_lookup(embedding, indices, staged) -> torch.Tensor:
     dim = embedding.dim
     mxfp4 = getattr(embedding, "mxfp4", False)
     row_words = packed_row_words(heads, dim, 1, mxfp4=mxfp4)
-    if embedding.tpu_hbm_op is not None and hbm_serves(tokens):
+    sp_mod = sys.modules.get("sglang_tpu.models.deepseek_v41.sp_prefill")
+    sp_fwd = sp_mod.local_engram_forward(tokens) if sp_mod is not None else None
+    staged_tokens = sp_fwd.rows if sp_fwd is not None else tokens
+    if embedding.tpu_hbm_op is not None and hbm_serves(staged_tokens):
         packed = _hbm_packed_rows(embedding, staged[embedding.tpu_hash_index], heads)
-        # A late-layer tail selects rows of the last layers only, never these.
-        assert packed.numel() == tokens * row_words, "HBM Engram rows were sliced"
+        if sp_fwd is not None:
+            assert packed.numel() == sp_fwd.rows * row_words, (
+                f"HBM Engram rows {packed.numel()} != {sp_fwd.rows} * {row_words}"
+            )
+            packed = sp_fwd.rows_of(packed.view(sp_fwd.rows, row_words)).reshape(-1)
+        else:
+            # A late-layer tail selects rows of the last layers only, never these.
+            assert packed.numel() == tokens * row_words, "HBM Engram rows were sliced"
         return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)
     if getattr(embedding, "tpu_host_released", False):
         raise RuntimeError(
             "Engram host table was released (SGLANG_TPU_DSV41_ENGRAM_HBM_RELEASE_HOST_TABLES) "
-            f"but a {tokens}-token batch needs host-staged rows"
+            f"but a {staged_tokens}-token batch needs host-staged rows"
         )
     packed = staged[embedding.tpu_hash_index]
-    if packed.numel() != tokens * row_words:
+    if sp_fwd is not None and packed.numel() == sp_fwd.rows * row_words:
+        packed = sp_fwd.rows_of(packed.view(sp_fwd.rows, row_words)).reshape(-1)
+    elif packed.numel() != tokens * row_words:
         # A late-layer tail (or other row selection) sliced dim 0 of local_row_ids.
         packed = packed.view(-1, row_words)[indices[:, 0]].reshape(-1)
     return unpack_rows(packed, tokens=tokens, heads=heads, dim=dim, mxfp4=mxfp4)

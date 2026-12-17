@@ -573,6 +573,26 @@ mark_weights_loaded, refuse_direct_load, refuse_weight_reset
   Upstream PR or issue: not filed (DSV4.1 TPU launch-arity work, L2).
   Remove when: ModelRunner exposes a weights-loaded state and both writers
        check _unsupported_derived_weight_cache_error.
+
+sp_prefill.prepare, sp_prefill.forward_layers, sp_prefill.forward_layer,
+sp_prefill.attention_forward, sp_prefill.moe_forward
+  (registered only with SGLANG_TPU_DSV41_L2_SP_PREFILL=1, see _sp_prefill_hook_specs)
+  Why: the Layout-2 prefill repeats every row's work on all eight ranks; core's
+       layer loop has no seam to run its encoder layers sequence-parallel (rows
+       split across the attention-TP ranks between layers).
+  How: AFTER DefaultModelLoader.postprocess_weights checks the boot gate and
+       copies every rank's wq_b / wo_a / wo_b shard onto each rank (after the TP8
+       FP8 wo_a requantization); AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev
+       marks a 2048-row pure extend as SP; AROUND
+       NonCudaDecoderMixin.forward_hc_pre_from_prev narrows an encoder layer's
+       mHC state to this rank's rows and gathers it back before the layers the
+       loop reads at full rows (Engram, DSpark capture, late_layer_start);
+       AROUND MQALayer.forward and NonCudaDecoderMixin._run_moe_ffn_dp_sync run
+       those layers' attention and MoE on the local rows. Every other call keeps
+       the original. Bodies in sglang_tpu.models.deepseek_v41.sp_prefill.
+  Upstream PR or issue: not filed (TPU-only layout).
+  Remove when: the decoder loop exposes a sequence-parallel layer seam, or the
+       SP prefill is dropped.
 """
 
 from __future__ import annotations
@@ -1775,10 +1795,24 @@ def _l2_verify_mk_hook_specs():
     return hook_specs()
 
 
+def _sp_prefill_hook_specs():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # Flag off: the module is not even imported.
+    if not tpu_envs.SGLANG_TPU_DSV41_L2_SP_PREFILL.get():
+        return []
+    from sglang_tpu.models.deepseek_v41.sp_prefill import hook_specs
+
+    return hook_specs()
+
+
 def _l2_draft_mk_hook_specs():
     from sglang_tpu.models.deepseek_v41.l2_draft_mk import hook_specs
 
     return hook_specs()
+
+
+
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -2358,6 +2392,8 @@ def hook_specs():
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
         *_embed_replicated_hook_specs(),
+        # After the TP8 FP8 wo_a requantization: its prepare copies that wo_a.
+        *_sp_prefill_hook_specs(),
         # Last: AFTER hooks run in registration order, and its prepare copies
         # weights (router bias, sink rows, scales) that the hooks above rewrite
         # after postprocess_weights (the expert-layout router permutation).
