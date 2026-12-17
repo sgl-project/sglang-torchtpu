@@ -1104,6 +1104,11 @@ class TpuSRTPlatform(SRTPlatform):
         # weights have loaded (its binder runs post-load).
         _pin_moe_gather_permute_for_static_fp8(static_fp8_parts())
         check_dsv41_fused_ep_env()
+        from sglang_tpu.models.deepseek_v41.draft_default_paths import (
+            check_env as check_draft_default_paths_env,
+        )
+
+        check_draft_default_paths_env()
         cfg = resolving_view(server_args)
         if cfg.enable_page_major_kv_layout:
             raise ValueError(

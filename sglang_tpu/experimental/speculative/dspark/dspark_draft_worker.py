@@ -68,6 +68,9 @@ class TpuDsparkDraftWorker(TpuBlockDraftWorker):
         )
 
         check_draft_fused_ep_engaged(draft_model)
+        from sglang_tpu.models.deepseek_v41.draft_default_paths import check_engaged
+
+        check_engaged(draft_model)
         _attach_target_vocab(
             draft_model=draft_model,
             target_model=cast(nn.Module, target_runner.model),

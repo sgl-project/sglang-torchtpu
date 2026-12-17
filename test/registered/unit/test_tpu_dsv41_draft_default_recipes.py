@@ -69,15 +69,25 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                 env = _mod(f"deepseek_v41_flash_draft_default_{point}").CONFIG[
                     "runtime_env"
                 ]
+                # Set off explicitly, so an inherited value cannot turn them on.
                 for off in (
                     "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
                     "SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER",
                     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ",
                     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP",
                     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
-                    "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE",
                 ):
-                    self.assertFalse(_on(env.get(off)), off)
+                    self.assertIn(env.get(off), ("0",), off)
+                # Cleared (None: the launcher drops the key, inherited or not):
+                # the prohibited flag, the draft expert format, and the mHC
+                # dispatch threshold back to the image default.
+                for cleared in (
+                    "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE",
+                    "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT",
+                    "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS",
+                ):
+                    self.assertIn(cleared, env, cleared)
+                    self.assertIsNone(env[cleared], cleared)
                 self.assertEqual(env["SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS"], "1")
                 if _on(base_env.get("SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE")):
                     self.assertEqual(env["SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE"], "1")
@@ -86,12 +96,59 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                         env["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"], "1"
                     )
 
+    def test_a_contaminated_parent_environment_does_not_leak(self):
+        """The launcher's child environment (launch_server.child_env) with every
+        draft-relevant key set badly in the parent."""
+        from benchmark.tpu.launch_server import child_env
+
+        parent = {
+            "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE": "1",
+            "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT": "k32z",
+            "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS": "1",
+            "SGLANG_SHARED_EXPERT_TP1": "1",
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "1",
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "1",
+            "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD": "1",
+            "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16": "1",
+            "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS": "0",
+        }
+        for point, base_name in POINTS.items():
+            with self.subTest(point=point):
+                runtime = _mod(f"deepseek_v41_flash_draft_default_{point}").CONFIG[
+                    "runtime_env"
+                ]
+                env = child_env(parent, runtime)
+                for key in (
+                    "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE",
+                    "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT",
+                    "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS",
+                ):
+                    self.assertNotIn(key, env, key)
+                for key in (
+                    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP",
+                    "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ",
+                    "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD",
+                    "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16",
+                ):
+                    self.assertEqual(env[key], "0", key)
+                self.assertEqual(env["SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS"], "1")
+                if point in LAYOUT2:
+                    self.assertNotIn("SGLANG_SHARED_EXPERT_TP1", env)
+                else:
+                    # The target keeps it for fused EP; the draft switch is set.
+                    self.assertEqual(env["SGLANG_SHARED_EXPERT_TP1"], "1")
+                    self.assertEqual(
+                        env["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"], "1"
+                    )
+
     def test_the_keys_are_known_switches(self):
         from sglang_tpu.envs import envs as tpu_envs
 
         common = _mod("deepseek_v41_flash_draft_default_common")
+        from sglang.srt.environ import envs as core_envs
+
         for key in {**common.LAYOUT2_DRAFT_DEFAULT_ENV, **common.DP8_DRAFT_DEFAULT_ENV}:
-            self.assertTrue(hasattr(tpu_envs, key), key)
+            self.assertTrue(hasattr(tpu_envs, key) or hasattr(core_envs, key), key)
 
 
 if __name__ == "__main__":

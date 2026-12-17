@@ -10,21 +10,34 @@ the checkpoint's draft at the image's default handling:
 - c32-c352 (DP8): the draft's wo_a stays the BF16 einsum, its routed MoE takes
   gmm_v2 instead of fused EP, and its shared experts are TP-sharded although the
   target's stay replicated for fused EP.
+
+A ``None`` value clears the key in the launched server's environment (the
+launcher drops it, so neither the base recipe nor an inherited value applies):
+the prohibited SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE, a draft expert format override,
+and SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS, so the mHC seams (the draft's rows
+included) take the image's default kernel dispatch (96 rows). Layout 2 also clears
+the replicated shared experts and sets the draft fusion switches off.
 """
 
 from copy import deepcopy
 
-DRAFT_DEFAULT_ENV: dict[str, str] = {
+DRAFT_DEFAULT_ENV: dict[str, str | None] = {
+    "SGLANG_NVFP4_CKPT_FP8_NEXTN_MOE": None,
+    "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT": None,
+    "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS": None,
     "SGLANG_TPU_DSV41_MARKOV_FP8_HEAD": "0",
     "SGLANG_TPU_DSV41_MARKOV_FP8_PRE_GATHER": "0",
     "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS": "1",
     "SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16": "0",
 }
-LAYOUT2_DRAFT_DEFAULT_ENV: dict[str, str] = {
+LAYOUT2_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     **DRAFT_DEFAULT_ENV,
+    "SGLANG_SHARED_EXPERT_TP1": None,
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "0",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0",
     "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE": "1",
 }
-DP8_DRAFT_DEFAULT_ENV: dict[str, str] = {
+DP8_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     **DRAFT_DEFAULT_ENV,
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "0",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0",
@@ -32,7 +45,7 @@ DP8_DRAFT_DEFAULT_ENV: dict[str, str] = {
 }
 
 
-def with_default_draft(base: dict, env: dict[str, str]) -> dict:
+def with_default_draft(base: dict, env: dict[str, str | None]) -> dict:
     """A copy of the served ``base`` CONFIG with the draft keys ``env`` set."""
     config = deepcopy(base)
     config["runtime_env"].update(env)

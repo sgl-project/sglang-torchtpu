@@ -75,7 +75,16 @@ class TestDraftSharedExpertTp(CustomTestCase):
             tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.override(True),
         ):
             with self.assertRaisesRegex(ValueError, "DRAFT_FUSED_EP"):
-                ddp.hook_specs()
+                ddp.check_env()
+            # The refusal runs in the platform's startup checks, not at plugin
+            # load (where the loader would swallow it and drop the TPU hooks).
+            self.assertEqual(len(ddp.hook_specs()), 1)
+
+    def test_platform_startup_runs_the_check(self):
+        import sglang_tpu.tpu_platform as tp
+
+        src = inspect.getsource(tp)
+        self.assertIn("check_draft_default_paths_env()", src)
 
 
 class TestDraftDefaultMoe(CustomTestCase):
@@ -117,6 +126,58 @@ class TestDraftDefaultMoe(CustomTestCase):
         prepared = [c.args[0] for c in prepare.call_args_list]
         self.assertEqual(prepared, [target.experts])
         self.assertFalse(getattr(draft.experts, local_expert_moe.READY_ATTR, False))
+
+
+class _Draft(torch.nn.Module):
+    def __init__(self, *layers):
+        super().__init__()
+        self.layers = torch.nn.ModuleList(layers)
+
+
+class TestCheckEngaged(CustomTestCase):
+    def test_passes_when_every_draft_layer_took_the_default_paths(self):
+        with (
+            envs.SGLANG_SHARED_EXPERT_TP1.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(True),
+        ):
+            ddp.check_engaged(_Draft(_build(True), _build(True)))
+
+    def test_catches_a_missing_hook_and_each_wrong_path(self):
+        from sglang_tpu.models.deepseek_v41 import fused_ep_op, local_expert_moe
+
+        def unhooked():
+            moe = _Moe()
+            _core_init(moe, is_nextn=True)
+            return moe
+
+        with (
+            envs.SGLANG_SHARED_EXPERT_TP1.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(True),
+        ):
+            for why, make in (
+                ("not marked", unhooked),
+                ("local expert loop", lambda: _build(True)),
+                ("fused EP", lambda: _build(True)),
+            ):
+                moe = make()
+                if why == "local expert loop":
+                    setattr(moe.experts, local_expert_moe.READY_ATTR, True)
+                if why == "fused EP":
+                    setattr(moe, fused_ep_op.READY_ATTR, True)
+                with self.subTest(why=why):
+                    with self.assertRaisesRegex(RuntimeError, why):
+                        ddp.check_engaged(_Draft(moe))
+            with self.assertRaisesRegex(RuntimeError, "no NextN MoE layer"):
+                ddp.check_engaged(_Draft(_build(False)))
+
+    def test_no_check_when_both_switches_are_off(self):
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(False),
+        ):
+            ddp.check_engaged(_Draft())
 
 
 class TestHookRegistration(CustomTestCase):

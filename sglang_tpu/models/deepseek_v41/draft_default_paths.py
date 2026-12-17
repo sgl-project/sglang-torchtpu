@@ -42,7 +42,9 @@ def shared_expert_tp_enabled() -> bool:
 
 
 def check_env() -> None:
-    """Startup check: the draft's fused EP needs the replicated shared expert."""
+    """Startup check (TPU platform server-args validation, so a refusal stops the
+    server rather than the plugin load): the draft's fused EP needs the replicated
+    shared expert."""
     if shared_expert_tp_enabled() and tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get():
         raise ValueError(
             "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1 builds the draft's shared "
@@ -93,13 +95,58 @@ def init_draft_moe(original, moe, *args, **kwargs) -> None:
         setattr(moe.experts, DRAFT_EXPERTS_ATTR, True)
 
 
+def check_engaged(draft_model: torch.nn.Module) -> None:
+    """After the draft's weights are prepared: fail the drafter's startup unless every
+    draft MoE layer took the default paths the switches ask for. A hook that was not
+    installed (the registry logs and skips a failed install) leaves no draft layer
+    marked, which this catches."""
+    want_moe, want_tp = default_moe_enabled(), shared_expert_tp_enabled()
+    if not (want_moe or want_tp):
+        return
+    from sglang_tpu.models.deepseek_v41 import fused_ep_op, local_expert_moe
+
+    layers = [
+        m
+        for m in draft_model.modules()
+        if getattr(m, "is_nextn", False) and getattr(m, "experts", None) is not None
+    ]
+    problems = []
+    if not layers:
+        problems.append("the draft model has no NextN MoE layer")
+    for moe in layers:
+        lid = getattr(moe, "layer_id", "?")
+        if not is_draft_experts(moe.experts):
+            problems.append(f"layer {lid}: experts not marked (hook not installed?)")
+        if want_moe and getattr(moe.experts, local_expert_moe.READY_ATTR, False):
+            problems.append(f"layer {lid}: runs the local expert loop")
+        if want_moe and getattr(moe, fused_ep_op.READY_ATTR, False):
+            problems.append(f"layer {lid}: runs fused EP")
+        if (
+            want_tp
+            and getattr(moe, "shared_experts", None) is not None
+            and moe._shared_expert_tp1
+        ):
+            problems.append(f"layer {lid}: shared experts replicated")
+    if problems:
+        raise RuntimeError(
+            "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE / DRAFT_SHARED_EXPERT_TP: the DSpark "
+            "draft did not take the default paths: " + "; ".join(problems)
+        )
+    logger.info(
+        "[dsv41] site=draft_default_paths_engaged layers=%d default_moe=%s "
+        "shared_expert_tp=%s",
+        len(layers),
+        want_moe,
+        want_tp,
+    )
+
+
 def hook_specs():
     """Registered when either switch is on; checks the combination at startup."""
     from sglang.srt.plugins.hook_registry import HookType
 
     if not (default_moe_enabled() or shared_expert_tp_enabled()):
         return []
-    check_env()
     return [
         (
             "sglang.srt.models.deepseek_v2.DeepseekV2MoE.__init__",
