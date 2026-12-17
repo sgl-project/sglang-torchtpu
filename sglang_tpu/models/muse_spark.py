@@ -6882,7 +6882,8 @@ def _select_kn_fused_lm_head_tn(
       at K=62);
     - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
       or non-shared ``0 < pps <= 5`` (``tn=512``, covering 1K W4A8 & BF16);
-    - TP=8 B=32: ``tn=512`` across all non-shared (``pps > 0``) & shared regimes (-173..-183.5KB IMEM).
+    - TP=8 B=32: ``tn=1024`` for non-shared ``8 < pps_ful <= 32`` (6K..16K, ``-384..-483us``,
+      ``0-ULP``), ``tn=512`` across ``<= 4K``, ``>= 20K``, and shared regimes (-173..-183.5KB IMEM).
     All 3-scope regimes (``B>=256``, TP=8 B=128 non-shared ``pps<=24``, TP=16 B=128 ``pps>=8``)
     and TP=16 stay unfused (return None).
     """
@@ -6899,6 +6900,8 @@ def _select_kn_fused_lm_head_tn(
             return 512
         return None
     if tp == 8 and n_tok == 32:
+        if (not is_shared_ful) and (8 < pps_ful <= 32):
+            return 1024
         if is_shared_ful or pps_ful > 0:
             return 512
         return None

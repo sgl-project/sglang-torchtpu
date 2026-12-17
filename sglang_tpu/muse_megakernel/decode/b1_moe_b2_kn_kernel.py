@@ -4056,7 +4056,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         or (
                             rows == 256
                             and bool(getattr(base_cfg, "lhs_fp8", False))
-                            and (world_size == 16 or pps_chk_nc > 5)
                         )
                         or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                         or (
@@ -4161,7 +4160,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and int(getattr(base_cfg, "tile_m", 0)) == 128
         ):
             # Wave-114: TP=8 B=256 W4A8 pps>5 (8K/128K/256K) saves -1.24..-1.26 ms & -54 KB IMEM
-            # with 3-bucket (16, 64, 128) + u4g2; pps<=5 (1K) keeps 4 buckets & u4g2=False (VMEM fit).
+            # with 3-bucket (16, 64, 128) + u4g2; pps<=5 (<=4K) keeps 4 buckets & enables u4g2 (w152).
             kn_kw["m_buckets"] = (16, 64, 128)
         elif (
             world_size in (8, 16)
