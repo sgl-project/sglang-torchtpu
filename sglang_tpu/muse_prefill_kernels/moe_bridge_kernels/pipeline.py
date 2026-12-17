@@ -3002,25 +3002,52 @@ def fused_moe_full_bridge_and_ffn(
             )
             else _pipe_chunks_raw
         )
-        _b2_deq_pipe_ok = bool(
+        _b2_deq_pipe_base = bool(
             not _use_pq_lhs_fp8
             and not _b2_direct_fp8_1pass
             and not ep_tp2_mode
             and b2_pack_bf16_sc
             and not dequant_1pass
+            and eff_b2_two_half
+            and fused_b1_b2_mode in (3, 4)
+            and _pipe_chunks_env is not None
+        )
+        _b2_deq_pipe_ok = bool(
+            _b2_deq_pipe_base
             and _pipe_chunks_spec not in ("", "auto", "legacy", "pow2", "fused")
+        )
+        _b2_deq_auto_768 = (
+            (768, 768, 768, 768)
+            if (
+                _b2_deq_pipe_base
+                and _pipe_chunks_spec == ""
+                and ep_size == 8
+                and t_local == 3072
+            )
+            else None
         )
         _pipe_chunks = (
             None
             if _use_fused_b2_ag
             else (
-                _resolve_b2_pipe_chunks(_eff_pipe_spec, t_local, ep_size=ep_size)
-                if (
-                    (_b2_deq_pipe_ok or (_use_pq_lhs_fp8 and _pq_lhs_mode >= 5 and not _b2_direct_fp8_1pass))
-                    and fused_b1_b2_mode in (3, 4)
-                    and _pipe_chunks_env is not None
+                _b2_deq_auto_768
+                if _b2_deq_auto_768 is not None
+                else (
+                    _resolve_b2_pipe_chunks(_eff_pipe_spec, t_local, ep_size=ep_size)
+                    if (
+                        (
+                            _b2_deq_pipe_ok
+                            or (
+                                _use_pq_lhs_fp8
+                                and _pq_lhs_mode >= 5
+                                and not _b2_direct_fp8_1pass
+                                and fused_b1_b2_mode in (3, 4)
+                                and _pipe_chunks_env is not None
+                            )
+                        )
+                    )
+                    else None
                 )
-                else None
             )
         )
         _overlap_eligible_common = bool(
