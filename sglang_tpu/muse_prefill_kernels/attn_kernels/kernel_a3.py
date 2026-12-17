@@ -2385,6 +2385,10 @@ def pallas_option3d_zero_copy9_persrc_async_a2a_wo_3d_static_fp8(
             pad_to = 3072
         elif 3200 <= t_shard <= 3968:
             pad_to = 4096
+        elif 4224 <= t_shard <= 4480:
+            pad_to = 4608
+        elif 4608 <= t_shard <= 4992:
+            pad_to = 5120
         else:
             pad_to = 0
         pad_len = (pad_to - (t_shard % pad_to)) % pad_to if pad_to else 0
