@@ -164,6 +164,22 @@ class TestMatchedRef(CustomTestCase):
         )
         np.testing.assert_allclose(float(jnp.sum(w)), 1.0, rtol=1e-6)
 
+    def test_router_keeps_bf16_through_exp_and_log1p(self):
+        """torch_tpu's BF16 softplus rounds after exp as well: logits 0.7421875
+        (bias 1e-3) and 0.75 (bias 0) for the last slot pick the first (1.0635
+        vs 1.0625); exp kept in f32 until after log1p would pick the second
+        (1.0635 vs 1.0703125)."""
+        logits = jnp.asarray([[4.0, 3.0, 0.7421875, 0.75]], jnp.bfloat16)
+        bias = jnp.asarray([0.0, 0.0, 0.001, 0.0], jnp.float32)
+        _, ids = ref.fallback_route(logits, bias, topk=3)
+        self.assertEqual(sorted(np.asarray(ids)[0].tolist()), [0, 1, 2])
+        x = logits.astype(jnp.float32)
+        f32_exp = jnp.log1p(jnp.exp(x)).astype(jnp.bfloat16).astype(jnp.float32)
+        f32_exp = jnp.sqrt(f32_exp).astype(jnp.bfloat16).astype(jnp.float32) + bias
+        self.assertEqual(
+            sorted(np.asarray(jax.lax.top_k(f32_exp, 3)[1])[0].tolist()), [0, 1, 3]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

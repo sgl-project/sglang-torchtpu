@@ -608,18 +608,18 @@ def _combine_arrivals_fs(
 
 def bq_router_scores(logits, scoring_fn):
     """FP4_BQ's routing scores (f32 holding BF16 values), as the default path's
-    TPU router (topk.biased_topk_impl on BF16 gate logits) forms them: softplus
-    rounded to BF16 (torch's form, x above 20 passes through), its square root
-    rounded to BF16. The f32 correction bias is added to these for selection, and
+    TPU router (topk.biased_topk_impl on BF16 gate logits) forms them:
+    torch_tpu lowers softplus on a BF16 input as BF16 exp then BF16 log1p (no
+    f32 promotion; x above torch's threshold 20 passes through), and the square
+    root in BF16. The f32 correction bias is added to these for selection, and
     the selected experts' weights are these, renormalized in f32."""
     if scoring_fn != "sqrtsoftplus":
         raise NotImplementedError(
             f"FP4_BQ routes with sqrtsoftplus, not {scoring_fn!r}"
         )
-    x = logits.astype(jnp.float32)
-    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
-    root = jnp.sqrt(softplus.astype(jnp.float32)).astype(jnp.bfloat16)
-    return root.astype(jnp.float32)
+    x = logits.astype(jnp.bfloat16)
+    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x)))
+    return jnp.sqrt(softplus).astype(jnp.float32)
 
 
 def _fold(combined, keep, addend, scale):

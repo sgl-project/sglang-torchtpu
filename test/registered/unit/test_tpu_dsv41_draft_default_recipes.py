@@ -186,6 +186,9 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                 self.assertIsNone(m["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"])
                 self.assertIn("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", m)
                 self.assertIsNone(m["SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K"])
+                # The served GMM2 tiling the matched op's k tiles resolve from
+                # (test_tile_k_under_the_recipe_gmm2_tiling: (5120, 2560)).
+                self.assertEqual(m.get("SGLANG_TPU_FP4_GMM2_CALC_TILING"), "1")
 
     def test_the_keys_are_known_switches(self):
         from sglang_tpu.envs import envs as tpu_envs

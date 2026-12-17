@@ -245,15 +245,16 @@ def shared_expert_tp_equivalent(
 def fallback_route(
     logits: jax.Array, bias: jax.Array, *, topk: int, renormalize: bool = True
 ):
-    """topk.biased_topk_impl (sqrtsoftplus) on BF16 gate logits [m, e]: softplus
-    and its square root each rounded to BF16 (torch's softplus passes x > 20
-    through), the f32 correction bias added for selection, the selected
-    unbiased scores renormalized in f32 by (sum + 1e-20). Returns (unscaled f32
-    weights [m, k], ids [m, k]); the routed scale is applied to the output
-    (routed_partial)."""
-    x = logits.astype(jnp.bfloat16).astype(jnp.float32)
-    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
-    scores = jnp.sqrt(softplus.astype(jnp.float32)).astype(jnp.bfloat16)
+    """topk.biased_topk_impl (sqrtsoftplus) on BF16 gate logits [m, e], as
+    torch_tpu lowers it: softplus as BF16 exp then BF16 log1p (x > 20 passes
+    through), the square root in BF16, the f32 correction bias added for
+    selection, the selected unbiased scores renormalized in f32 by
+    (sum + 1e-20). Returns (unscaled f32 weights [m, k], ids [m, k]); the routed
+    scale is applied to the output (routed_partial)."""
+    x = logits.astype(jnp.bfloat16)
+    e = jnp.exp(x)  # BF16
+    softplus = jnp.where(x > 20.0, x, jnp.log1p(e))  # BF16
+    scores = jnp.sqrt(softplus)  # BF16
     choice = scores.astype(jnp.float32) + bias.astype(jnp.float32)[None, :]
     _, ids = lax.top_k(choice, topk)
     weights = jnp.take_along_axis(scores, ids, axis=-1).astype(jnp.float32)

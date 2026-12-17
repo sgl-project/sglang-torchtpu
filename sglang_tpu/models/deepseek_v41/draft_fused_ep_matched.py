@@ -9,8 +9,9 @@ A matched draft layer keeps the fused EP op's routing, push dispatch and combine
 (padding rows route nowhere as on the fused path), with the default draft path's
 arithmetic at every step (the reference is ``draft_moe_matched_ref``):
 
-- router: topk.biased_topk_impl's precision: softplus and its square root each
-  rounded to BF16, the f32 correction bias added for selection, the selected
+- router: topk.biased_topk_impl's precision as torch_tpu lowers it: BF16 exp,
+  BF16 log1p (x > 20 passes through) and BF16 sqrt, then the f32 correction bias
+  added for selection, the selected
   unbiased scores renormalized in f32 by (sum + 1e-20) and rounded to BF16
   (layer_k512.bq_router_scores); no routed scale in the weights;
 - weights: the K512 form (block-512 FP4, f32 block scales), also under
@@ -37,8 +38,9 @@ owner rank's scaled routed partial (its local experts only) to that rank's
 shared shard partial in BF16 and all-reduces the per-rank sums; the matched op
 sums a row's k expert outputs in f32 with one BF16 rounding, scales once and
 adds the summed shared output once. Every per-expert output, the routing, each
-single-owner routed partial and each shared shard partial match bitwise; the
-final output differs by a few BF16 ULP of its largest intermediate (measured in
+owner's scaled routed partial and each shared shard partial match bitwise; the
+final output differs within an analytic bound of (7 EP + 11) / 4 BF16 ULP of
+the largest intermediate, owner sums included (measured and asserted in
 test_dsv41_draft_fused_ep_matched_op.py).
 """
 

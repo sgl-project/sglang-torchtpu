@@ -155,9 +155,19 @@ def test_tile_k_resolves_without_the_override(monkeypatch):
     """gmm_v2's own tiling for the V4.1 draft's GEMMs (hidden 5120, padded
     intermediate 2560), resolved with no TPU context set up yet, as at load."""
     _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.delenv("SGLANG_TPU_FP4_GMM2_CALC_TILING", raising=False)
     for n_local in (16, 32):
         assert mm.tile_k(5120, 2560, n_local) == (5120, 512)
     assert mm.tile_k(H, IP, 2) == TILES
+
+
+def test_tile_k_under_the_recipe_gmm2_tiling(monkeypatch):
+    """The matched recipes set SGLANG_TPU_FP4_GMM2_CALC_TILING=1: gmm_v2's GEMM2
+    then takes calculate_tiling, one 2560 k tile, and so does the matched op."""
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv("SGLANG_TPU_FP4_GMM2_CALC_TILING", "1")
+    for n_local in (16, 32):
+        assert mm.tile_k(5120, 2560, n_local) == (5120, 2560)
 
 
 def test_tile_k_override_must_be_the_resolved_tiling(monkeypatch):
@@ -471,29 +481,97 @@ def test_shared_activation_rounds_after_the_silu():
     assert float(mref.shared_swiglu(g, u)[0, 0]) == 1.546875
 
 
-def test_router_scores_round_to_bf16_before_the_bias():
-    """layer_k512.bq_router_scores equals the default path's BF16 softplus and
-    sqrt (reference fallback_route) bitwise, and the near tie for the last slot
-    (logits 0 with bias 5e-4 vs 2^-8) selects the first, as the default path
-    does; f32 scores would select the second."""
+def _bf16(a):
+    """Round f32 numpy values to BF16 and back (ml_dtypes, round to nearest even)."""
+    import ml_dtypes
+
+    return np.asarray(a, np.float32).astype(ml_dtypes.bfloat16).astype(np.float32)
+
+
+def _router_oracle(logits, bias, topk):
+    """The default path's router (topk.biased_topk_impl on BF16 logits as the
+    torch_tpu lowering runs it), written step by step in numpy, each BF16 op
+    computed in f32 and rounded: exp, log1p (x > 20 passes through), sqrt; then
+    the f32 bias added, top-k selected (lowest index first among exact ties),
+    the unbiased scores gathered and renormalized by sum + 1e-20 in f32."""
+    x = _bf16(logits)
+    with np.errstate(over="ignore"):
+        e = _bf16(np.exp(x))
+        sp = np.where(x > 20.0, x, _bf16(np.log1p(e)))
+    scores = _bf16(np.sqrt(sp))
+    choice = scores + np.asarray(bias, np.float32)[None, :]
+    ids = np.argsort(-choice, axis=-1, kind="stable")[:, :topk]
+    w = np.take_along_axis(scores, ids, axis=-1)
+    w = w / (w.sum(axis=-1, keepdims=True, dtype=np.float32) + np.float32(1e-20))
+    return scores, w.astype(np.float32), ids
+
+
+def _select(scores, bias, topk):
+    """The production selector (router_ops.pallas_select, interpret mode) on
+    bias-added scores, reading the unbiased weights."""
+    from sglang_tpu.moe.pallas.fused_moe_v2.router_ops import pallas_select
+
+    w, ids = pallas_select(
+        scores + bias[None, :],
+        topk=topk,
+        block_rows=scores.shape[0],
+        weight_scores=scores,
+        interpret=True,
+    )
+    return np.asarray(w), np.asarray(ids)
+
+
+def test_router_matches_the_bf16_oracle():
+    """layer_k512.bq_router_scores and the reference's fallback_route equal the
+    independent numpy oracle bitwise (scores, ids, renormalized weights), over
+    random logits with a > 20 passthrough and padding (-inf) rows; selection runs
+    through the production pallas_select."""
     rng = np.random.default_rng(4)
-    logits = jnp.asarray(rng.normal(0, 4, (64, E)), jnp.bfloat16).astype(jnp.float32)
-    logits = logits.at[0, 0].set(25.0).at[1].set(-jnp.inf)
-    scores = layer_k512.bq_router_scores(logits, "sqrtsoftplus")
-    x = logits.astype(jnp.bfloat16).astype(jnp.float32)
-    sp = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
-    want = jnp.sqrt(sp.astype(jnp.float32)).astype(jnp.bfloat16).astype(jnp.float32)
-    np.testing.assert_array_equal(np.asarray(scores), np.asarray(want))
-    tie = jnp.asarray([[4.0, 3.0, 0.0, 0.00390625]], jnp.float32)
-    bias = jnp.asarray([0.0, 0.0, 0.0005, 0.0], jnp.float32)
-    picked = jax.lax.top_k(layer_k512.bq_router_scores(tie, "sqrtsoftplus") + bias, 3)[
-        1
-    ]
-    assert sorted(np.asarray(picked)[0].tolist()) == [0, 1, 2]
-    _, ref_ids = mref.fallback_route(tie, bias, topk=3)
-    assert sorted(np.asarray(ref_ids)[0].tolist()) == [0, 1, 2]
-    f32 = layer_k512._apply_scoring_fn(tie, "sqrtsoftplus") + bias
-    assert sorted(np.asarray(jax.lax.top_k(f32, 3)[1])[0].tolist()) == [0, 1, 3]
+    logits = _bf16(rng.normal(0, 3, (64, E)))
+    logits[0, 0] = 25.0
+    logits[1] = -np.inf
+    bias = rng.normal(0, 0.05, E).astype(np.float32)
+    o_scores, o_w, o_ids = _router_oracle(logits, bias, TOPK)
+    scores = layer_k512.bq_router_scores(jnp.asarray(logits), "sqrtsoftplus")
+    np.testing.assert_array_equal(np.asarray(scores), o_scores)
+    w, ids = _select(scores, jnp.asarray(bias), TOPK)
+    live = np.isfinite(logits).any(axis=-1)
+    np.testing.assert_array_equal(np.sort(ids[live], -1), np.sort(o_ids[live], -1))
+    np.testing.assert_array_equal(ids[live], o_ids[live])
+    w = w / (w.sum(axis=-1, keepdims=True) + np.float32(1e-20))
+    np.testing.assert_array_equal(w[live], o_w[live])
+    r_w, r_ids = mref.fallback_route(jnp.asarray(logits), jnp.asarray(bias), topk=TOPK)
+    np.testing.assert_array_equal(np.asarray(r_ids)[live], o_ids[live])
+    # XLA on CPU divides by a broadcast denominator as a reciprocal multiply (one
+    # f32 ULP off IEEE here); the BF16 weights the combine reads agree.
+    np.testing.assert_allclose(np.asarray(r_w)[live], o_w[live], rtol=2.0**-22, atol=0)
+    np.testing.assert_array_equal(_bf16(np.asarray(r_w)[live]), _bf16(o_w[live]))
+
+
+@pytest.mark.parametrize(
+    "a,bias_a,b,f32_pick",
+    [
+        # exp rounded to BF16 decides it: f32 exp until after log1p picks B.
+        (0.7421875, 0.001, 0.75, [0, 1, 3]),
+        # The first review's tie (decided by BF16 softplus and sqrt).
+        (0.0, 0.0005, 0.00390625, None),
+    ],
+)
+def test_router_near_tie_for_the_last_slot(a, bias_a, b, f32_pick):
+    """Two higher experts, then A (logit a, bias bias_a) vs B (logit b, bias 0)
+    for the last slot: the default path (oracle) and bq_router_scores +
+    pallas_select pick A; where given, exp kept in f32 picks f32_pick."""
+    logits = np.tile(np.asarray([[4.0, 3.0, a, b]], np.float32), (8, 1))
+    bias = np.asarray([0.0, 0.0, bias_a, 0.0], np.float32)
+    _, _, o_ids = _router_oracle(logits, bias, 3)
+    assert sorted(o_ids[0].tolist()) == [0, 1, 2]
+    scores = layer_k512.bq_router_scores(jnp.asarray(logits), "sqrtsoftplus")
+    _, ids = _select(scores, jnp.asarray(bias), 3)
+    assert sorted(ids[0].tolist()) == [0, 1, 2]
+    if f32_pick is not None:
+        f32 = _bf16(np.sqrt(_bf16(np.log1p(np.exp(logits)))))
+        _, f32_ids = _select(jnp.asarray(f32), jnp.asarray(bias), 3)
+        assert sorted(f32_ids[0].tolist()) == f32_pick
 
 
 def test_routed_scale_is_a_bf16_multiply_of_the_combined_output(
@@ -604,8 +682,8 @@ class MatchedStandIn:
         ip = n1 // 2
         logical = kw["logical_intermediate_size"]
         scores = layer_k512.bq_router_scores(gating, kw["scoring_fn"])
-        _, ids = jax.lax.top_k(scores + kw["score_bias"], kw["topk"])
-        weights = jnp.take_along_axis(scores, ids, axis=-1)
+        weights, ids = _select(scores, kw["score_bias"], kw["topk"])
+        weights, ids = jnp.asarray(weights), jnp.asarray(ids)
         weights = weights / (weights.sum(axis=-1, keepdims=True) + jnp.float32(1e-20))
         weights = weights.astype(jnp.bfloat16).astype(jnp.float32)
         valid = jnp.isfinite(gating).any(axis=-1, keepdims=True)
@@ -635,6 +713,8 @@ class MatchedStandIn:
         self.expert_out = out_rows
         t_local = t // ep
         outs, routed_only, shared_all = [], [], []
+        owner = np.asarray(ids) // (e_total // ep)
+        owner_scaled = [[] for _ in range(ep)]
         for r in range(ep):
             lo, hi = r * t_local, (r + 1) * t_local
             arrivals = jnp.asarray(
@@ -661,6 +741,21 @@ class MatchedStandIn:
                 )
             )
             shared_all.append(shared_out)
+            # Each owner's scaled routed partial: the same combine, the weights
+            # of the row's experts on other owners masked to zero.
+            for o in range(ep):
+                w_o = jnp.where(jnp.asarray(owner[lo:hi] == o), weights[lo:hi], 0.0)
+                owner_scaled[o].append(
+                    layer_k512._combine_arrivals_fs(
+                        *args[:4],
+                        w_o,
+                        jnp.bfloat16,
+                        fold=(routes, jnp.zeros_like(shared_out), scale),
+                    )
+                )
+        self.owner_scaled = np.stack(
+            [np.asarray(jnp.concatenate(p), np.float32) for p in owner_scaled]
+        )
         self.routed_scaled = np.asarray(jnp.concatenate(routed_only), np.float32)
         self.shared = np.asarray(jnp.concatenate(shared_all), np.float32)
         return jnp.concatenate(outs)
@@ -703,16 +798,18 @@ def test_matched_op_against_the_default_path_reference(
     output (routed_partial: combine, BF16, times 1.5 in BF16) and the shared
     expert (shared_partials_from_codes on the loaded codes, summed in f32).
 
+    Each owner's scaled routed partial is checked too: the op's combine run with
+    the weights of the row's experts on other owners masked to zero equals
+    routed_partial on independently masked weights, bitwise, with rows whose
+    experts span three owners and rows with two experts on one owner.
+
     The final output is precision-matched but reduced in a different order, so
-    it is reported, not bitwise: the default path adds each owner rank's scaled
-    routed partial to its own shared shard partial in BF16 and all-reduces the
-    per-owner sums in f32 (emulated below, shard r with owner r); the op sums a
-    row's k outputs in f32 (one BF16 rounding), scales, and adds the summed
-    shared output once. Every rounding either side makes is half a BF16 ULP of
-    its operand: at most EP + 2 on the default path and 3 on the op, all of
-    magnitude <= M = the largest intermediate of the row element, so the
-    difference is bounded by (EP + 5) / 2 ULP of M. Padding and idle-rank rows
-    return the shared expert alone on both."""
+    it is reported against an error bound, not bitwise: the default path adds
+    each owner rank's scaled routed partial to its own shared shard partial in
+    BF16 and all-reduces the per-owner sums in f32 (emulated below, shard r with
+    owner r); the op sums a row's k outputs in f32 (one BF16 rounding), scales,
+    and adds the summed shared output once (_reduction_bound_ulps). Padding and
+    idle-rank rows return the shared expert alone on both."""
     _set_env(monkeypatch, MATCHED_ENV)
     to_jax = base._to_jax
     monkeypatch.setattr(
@@ -807,8 +904,7 @@ def test_matched_op_against_the_default_path_reference(
             np.float32,
         )  # fmt: skip
     np.testing.assert_array_equal(kernel.expert_out, expert_out)
-    # Each row's scaled routed output (one owner's partial when all its k
-    # experts live there): bitwise.
+    # Each row's scaled routed output: bitwise.
     w_live = jnp.where(jnp.asarray(live)[:, None], w_ref, 0.0)
     routed = np.asarray(
         mref.routed_partial(jnp.asarray(expert_out, jnp.bfloat16), w_live, base.SCALE),
@@ -836,36 +932,104 @@ def test_matched_op_against_the_default_path_reference(
         ]
     )
     np.testing.assert_array_equal(kernel.shared, shared)
-    # Final output: the default path's per-owner sums, all-reduced (reported).
+    # Each owner's scaled routed partial, from the op's combine with masked
+    # weights, against routed_partial on independently masked weights: bitwise.
     owner = ids_ref // (E // EP)
-    owner_sums, magnitudes = [], [np.abs(routed), np.abs(shared)]
+    owner_partials = []
     for o in range(EP):
         w_o = jnp.where(jnp.asarray(owner == o), w_live, 0.0)
         r_o = mref.routed_partial(
             jnp.asarray(expert_out, jnp.bfloat16), w_o, base.SCALE
         )
-        sh_o = jnp.concatenate([p[o] for p in shard_partials])
-        owner_sums.append(r_o + sh_o)
-        magnitudes += [
-            np.abs(np.asarray(r_o, np.float32)),
-            np.abs(np.asarray(sh_o, np.float32)),
-        ]
-    want = np.asarray(mref.fallback_reduce(jnp.stack(owner_sums)), np.float32)
-    got32 = np.asarray(got, np.float32)
-    m = np.maximum.reduce(magnitudes + [np.abs(want), np.abs(got32)])
-    ulps = np.abs(got32 - want) / _ulp(m)
-    print(
-        f"matched op vs default-path reduction: max abs {np.abs(got32 - want).max():.3g}, "
-        f"max {ulps.max():.2f} BF16 ULP of the largest intermediate, "
-        f"{np.mean(got32 != want):.4f} of elements differ"
+        np.testing.assert_array_equal(
+            kernel.owner_scaled[o], np.asarray(r_o, np.float32)
+        )
+        owner_partials.append(r_o)
+    spans = [len(set(o)) for o in owner[live]]
+    assert 3 in spans and any(n < TOPK for n in spans)
+    # Final output: the default path's per-owner sums, all-reduced (reported).
+    shared_by_owner = [
+        jnp.concatenate([p[o] for p in shard_partials]) for o in range(EP)
+    ]
+    ulps, n_diff = _reduction_bound_ulps(
+        np.asarray(got, np.float32), routed, shared, owner_partials, shared_by_owner
     )
-    assert ulps.max() <= (EP + 5) / 2
+    print(
+        f"matched op vs default-path reduction: max {ulps.max():.2f} BF16 ULP of "
+        f"the largest intermediate, {n_diff:.4f} of elements differ, bound "
+        f"{_bound(EP):.2f}"
+    )
+    assert ulps.max() <= _bound(EP)
+    got32 = np.asarray(got, np.float32)
     # Masked rows: padding and the idle rank carry the shared expert only.
     for r in range(EP):
         rows = slice(r * t_local + real[r], (r + 1) * t_local)
         np.testing.assert_array_equal(got32[rows], shared[rows])
-    # Routing: several rows put 2+ of their experts on one owner.
-    assert any(len(set(o)) < TOPK for o in owner[live])
+
+
+def _bound(ep):
+    """The reduction-order bound in BF16 ULP of M (_reduction_bound_ulps).
+    Default path, per owner: the combine's BF16 rounding (1/2), scaled by 1.5
+    (3/4), the scale's rounding (1/2), the BF16 owner sum (1/2): 7/4 per owner;
+    the all-reduce's BF16 rounding (1/2). Op: the combine's rounding scaled
+    (3/4), the scale's rounding (1/2), the summed shared output's rounding (1/2),
+    the BF16 add (1/2). Every rounded value is at most M in magnitude, so each
+    half ULP is at most half an ULP of M; the f32 sums add < 2^-16 ULP of M."""
+    return 7 * ep / 4 + 1 / 2 + 9 / 4 + 1 / 64
+
+
+def _reduction_bound_ulps(got, routed, shared, owner_partials, shared_by_owner):
+    """|op - default path| in BF16 ULP of M, the largest magnitude of every
+    intermediate the two orders round (the scaled routed sum, the shared sum,
+    each owner's scaled partial, shared shard partial and BF16 owner sum, and
+    both outputs), per element. Returns (ulps, fraction of elements differing)."""
+    owner_sums = [r + s for r, s in zip(owner_partials, shared_by_owner)]
+    want = np.asarray(mref.fallback_reduce(jnp.stack(owner_sums)), np.float32)
+    mags = [np.abs(np.asarray(a, np.float32)) for a in [routed, shared, want, got]]
+    for group in (owner_partials, shared_by_owner, owner_sums):
+        mags += [np.abs(np.asarray(a, np.float32)) for a in group]
+    m = np.maximum.reduce(mags)
+    return np.abs(got - want) / _ulp(m), float(np.mean(got != want))
+
+
+def test_reduction_order_example_within_the_bound(_interpret_decode_combine):
+    """The review's case: three equal weights, one expert on each of three
+    owners (outputs 2.046875, 3.34375, -3.3125), shared shard partials
+    1.703125, 1.8046875, -1.859375, -1.7265625: the op gives 0.96875 and the
+    default path 0.9296875, 5 ULP of the output but within the bound in ULP of
+    the largest intermediate (an owner sum)."""
+    t, k = 16, 3
+    outs = np.zeros((t, k, H), np.float32)
+    outs[..., :] = np.asarray([2.046875, 3.34375, -3.3125], np.float32)[None, :, None]
+    w = jnp.full((t, k), 1.0 / 3.0, jnp.float32)
+    w_bf16 = w.astype(jnp.bfloat16).astype(jnp.float32)
+    shard = np.asarray([1.703125, 1.8046875, -1.859375, -1.7265625], np.float32)
+    shared_by_owner = [jnp.full((t, H), v, jnp.bfloat16) for v in shard]
+    shared = mref.fallback_reduce(jnp.stack(shared_by_owner))
+    arrivals = jnp.asarray(outs.reshape(t * k, H // 128, 128), jnp.bfloat16)
+    pos = jnp.arange(t * k, dtype=jnp.int32).reshape(t, k)
+    args = (arrivals, jnp.ones((8, 128), jnp.float32), pos, jnp.zeros_like(pos))
+    routes = jnp.ones((t,), bool)
+    got = layer_k512._combine_arrivals_fs(
+        *args, w_bf16, jnp.bfloat16, fold=(routes, shared, base.SCALE)
+    )
+    owners = np.arange(k)  # expert slot j on owner j; owner 3 has none
+    expert_out = jnp.asarray(outs, jnp.bfloat16)
+    owner_partials = [
+        mref.routed_partial(
+            expert_out, jnp.where(jnp.asarray(owners == o)[None], w, 0.0), base.SCALE
+        )
+        for o in range(EP)
+    ]
+    routed = mref.routed_partial(expert_out, w, base.SCALE)
+    got = np.asarray(got, np.float32)
+    assert got[0, 0] == 0.96875
+    owner_sums = [r + s for r, s in zip(owner_partials, shared_by_owner)]
+    assert float(mref.fallback_reduce(jnp.stack(owner_sums))[0, 0]) == 0.9296875
+    ulps, _ = _reduction_bound_ulps(
+        got, routed, shared, owner_partials, shared_by_owner
+    )
+    assert 0 < ulps.max() <= _bound(EP)
 
 
 def _k_shard_shared(mlp, x):
