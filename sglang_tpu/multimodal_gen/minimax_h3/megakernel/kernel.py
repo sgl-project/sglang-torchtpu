@@ -479,16 +479,20 @@ def _kernel(
         ]
         for one in copies:
             one.start()
-        if table_rows < TABLE_LANES:
+        buf_rows = buffer.shape[1]
+        if table_rows < buf_rows:
             for slot in range(len(picks)):
-                buffer[slot, pl.ds(table_rows, TABLE_LANES - table_rows), :] = (
-                    jnp.zeros((TABLE_LANES - table_rows, hidden), _BF16)
+                buffer[slot, pl.ds(table_rows, buf_rows - table_rows), :] = jnp.zeros(
+                    (buf_rows - table_rows, hidden), _BF16
                 )
         return copies
 
     def lookup(onehot, buffer, slot, rs, cols=slice(None)):
         """``[chunk, cols]`` f32 AdaLN parameters of rows ``rs``."""
         table = buffer.at[slot][:, cols]
+        if table.shape[0] < TABLE_LANES:
+            pad = jnp.zeros((TABLE_LANES - table.shape[0], table.shape[1]), _BF16)
+            table = jnp.concatenate([table, pad], axis=0)
         return jnp.dot(onehot[rs, :], table, preferred_element_type=_F32)
 
     def shared_rows(onehot, buffer, rows):
@@ -581,6 +585,40 @@ def _kernel(
     # (``with_step_tables``): per step its row tile, its (rotated and raw) head
     # group and its staging slot; per head its owner and local index there.
     tables_at: dict[str, Any] = {}
+
+    def _rslice(base, off, length, align=16):
+        """``pl.ds(base + off, length)`` with ``multiple_of`` when traced."""
+        start = base + off
+        if not isinstance(start, numbers.Integral):
+            start = pl.multiple_of(start, align)
+        return pl.ds(start, length)
+
+    def await_kv(parity: jax.Array) -> None:
+        """Waits for peers' phase A Q/K/V writes (under ``bulk_exchange``, only
+        the first head of this device's order; the rest arrive in phase B)."""
+        with scope("A.await"):
+            peers = rows * (devices - 1)
+            if bulk_exchange:
+                await_all(
+                    kv_ref.at[parity, 0, :, pl.ds(0, peers)],
+                    kv_send.at[0],
+                    kv_recv.at[parity, orders[me, 0]],
+                )
+            else:
+                await_all(
+                    kv_ref.at[parity, :, :, pl.ds(0, peers)],
+                    kv_send.at[0],
+                    kv_recv.at[parity],
+                )
+
+    def await_attn(parity: jax.Array) -> None:
+        """Waits for every peer's phase B attention output tiles."""
+        with scope("B.await"):
+            await_all(
+                attn_ref.at[parity, :, pl.ds(0, local_heads * (devices - 1) * dim)],
+                attn_send.at[0],
+                attn_recv.at[parity],
+            )
 
     def with_step_tables(body):
         """``body()`` with phase A's step tables in SMEM (step_tables), else
@@ -721,7 +759,7 @@ def _kernel(
                     copy(onehot_ref.at[rs], onehot, sems.at[4]),
                 ]
 
-            def prologue():
+            def start_prologue():
                 picks = (_SHIFT_MSA, _SCALE_MSA)
                 table_sems = sems.at[pl.ds(5 + slots * group, 2)]
                 table_copies = load_tables(layer, picks, tables, table_sems)
@@ -730,8 +768,7 @@ def _kernel(
                 x_copy(0).start()
                 for one in side_copies(0, 0):
                     one.start()
-                for one in table_copies:
-                    one.wait()
+                return table_copies
 
             def prefetch_rows(step):
                 """At a row tile's first step, after the epilogue of the step
@@ -921,15 +958,21 @@ def _kernel(
             def pipelined_stream():
                 """The weight-tile ring, each step's matmul with the previous step's
                 epilogue in its basic block."""
+                # Launch tables, row tile 0, and wqkv[0] before resetting peaks
+                # and filling bulk_exchange's head-order table, then modulate
+                # row tile 0 while wqkv[0] finishes arriving.
+                table_copies = start_prologue()
                 for one in fetch(0, 0):
                     one.start()
-                prologue()
+                prepare_layer_state(layer)
+                for one in table_copies:
+                    one.wait()
+                rows_when(0)
                 for one in fetch(0, 0):
                     one.wait()
                 if steps > 1:
                     for one in fetch(1, 1):
                         one.start()
-                rows_when(0)
                 with_ahead(
                     0, lambda: matmul(h.at[0], w.at[0], acc.at[0], tile, sub_rows(tile))
                 )
@@ -975,23 +1018,8 @@ def _kernel(
                 for step in range(max(steps - slots, 0), steps):
                     for j in range(group):
                         kv_transfer(step, j)[1]()
-            # Every other device sends each of my heads its row tiles
-            # (bulk_exchange: only the first head of my order; the rest come in
-            # phase B).
-            with scope("A.await"):
-                peers = rows * (devices - 1)  # the rows a head gets from peers
-                if bulk_exchange:
-                    await_all(
-                        kv_ref.at[parity, 0, :, pl.ds(0, peers)],
-                        kv_send.at[0],
-                        kv_recv.at[parity, orders[me, 0]],
-                    )
-                else:
-                    await_all(
-                        kv_ref.at[parity, :, :, pl.ds(0, peers)],
-                        kv_send.at[0],
-                        kv_recv.at[parity],
-                    )
+            # Incoming peer Q/K/V writes are awaited in phase B (``await_kv``)
+            # after head_order compaction so that setup overlaps the wait.
 
         pl.run_scoped(
             scoped,
@@ -1019,10 +1047,13 @@ def _kernel(
         fixed: bool,
         item_lo: jax.Array,
         item_hi: jax.Array,
-        final: bool,
     ) -> None:
-        """Items ``[item_lo, item_hi)`` (in ``head_order``) at one softmax; the
-        ``final`` call also waits for every peer's output tiles."""
+        """Items ``[item_lo, item_hi)`` (in ``head_order``) at one softmax.
+
+        The call starting at ``item_lo == 0`` awaits phase A's incoming Q/K/V
+        writes before priming item 0; peer output tiles are awaited in phase C
+        after launching independent prologue loads.
+        """
         # sum_bounds: the norm weights bound this layer (no sums recorded).
         proven = (meta_ref[1 + layer] & 32) != 0
         # kv_group (the dense walk only; fixed-max, online): each DMA and key
@@ -1744,19 +1775,16 @@ def _kernel(
                 return 1 - (base + last) % 2
 
             with scope("B.items", 2):
-                if bulk_exchange:
 
-                    def prime_first():
+                def prime_first():
+                    pl.when(item_lo == 0)(lambda: await_kv(parity))
+                    if bulk_exchange:
                         await_at(item_lo)
-                        prime(item_of(item_lo), 0, item_lo)
+                    prime(item_of(item_lo), 0, item_lo)
+                    if zero_ahead and static_used:
+                        zero_state(item_of(item_lo))
 
-                    pl.when(item_lo < item_hi)(prime_first)
-                else:
-                    pl.when(item_lo < item_hi)(
-                        lambda: prime(item_of(item_lo), 0, item_lo)
-                    )
-                if zero_ahead and static_used:
-                    zero_state(item_of(item_lo))
+                pl.when(item_lo < item_hi)(prime_first)
                 if split:
                     # The last full-width item primes the first tail item.
                     base = lax.fori_loop(
@@ -1786,15 +1814,6 @@ def _kernel(
                     )
                     if bulk_exchange:
                         pl.when(last >= item_lo)(sends(last)[1])
-            if not final:
-                return
-            # Every other device sends each of its heads for my query tiles.
-            with scope("B.await"):
-                await_all(
-                    attn_ref.at[parity, :, pl.ds(0, local_heads * (devices - 1) * dim)],
-                    attn_send.at[0],
-                    attn_recv.at[parity],
-                )
 
         pl.run_scoped(
             scoped,
@@ -1834,7 +1853,6 @@ def _kernel(
             gate_msa, shift_mlp, scale_mlp, gate_mlp. ``uniform``: uniform_adaln's
             traced flag, every row of the tile reads one AdaLN row; else None."""
             rs_tile = pl.ds(index * tile, tile)
-            loads = []
             ptables, mtables = tables.at[pl.ds(0, 1)], tables.at[pl.ds(1, 3)]
 
             # uniform_adaln: run_scoped's scratch for the MLP's shift and scale
@@ -1898,12 +1916,22 @@ def _kernel(
 
             def projection(attn, w, acc, p_sems, gates):
                 tables = ptables
-                loads.append(copy(attn_ref.at[parity, rs_tile], attn, p_sems.at[0]))
-                loads[-1].start()
+
+                def start_attn():
+                    copy(attn_ref.at[parity, rs_tile], attn, p_sems.at[0]).start()
+
+                # On row tile 0, defer awaiting peer attention outputs until
+                # tables, x[0], onehot[0], wo[0], and gate lookup 0 are already
+                # in flight or done; later row tiles start attn immediately.
+                pl.when(index > 0)(start_attn)
 
                 def prologue():
-                    for one in loads:
-                        one.wait()
+                    @pl.when(index == 0)
+                    def _await_and_start():
+                        await_attn(parity)
+                        start_attn()
+
+                    copy(attn_ref.at[parity, rs_tile], attn, p_sems.at[0]).wait()
 
                 def fetch(column, slot):
                     return [
@@ -2096,8 +2124,7 @@ def _kernel(
             double buffered (the next tile's load and this tile's store overlap
             compute)."""
             picks = (_GATE_MSA, _SHIFT_MLP, _SCALE_MLP, _GATE_MLP)
-            for one in load_tables(layer, picks, tables, sems.at[pl.ds(6, 4)]):
-                one.wait()
+            table_copies = load_tables(layer, picks, tables, sems.at[pl.ds(6, 4)])
 
             def loads(index):
                 rs, slot = pl.ds(index * tile, tile), index % 2
@@ -2110,8 +2137,12 @@ def _kernel(
                 rs, slot = pl.ds(index * tile, tile), index % 2
                 return copy(xs.at[slot], x_ref.at[rs], sems.at[4 + slot])
 
+            # Overlap row tile 0's x and one-hot loads with the table loads
+            # (disjoint semaphores 0/2 vs 6..9).
             for one in loads(0):
                 one.start()
+            for one in table_copies:
+                one.wait()
 
             def row_tile(index: jax.Array, carry: None) -> None:
                 slot = index % 2
@@ -2164,6 +2195,24 @@ def _kernel(
         """``layer``'s peaks, VMEM -> ``peaks_ref``."""
         return copy(peaks, peaks_ref.at[layer], peaks_sem.at[0])
 
+    def prepare_layer_state(layer: jax.Array) -> None:
+        """Waits for the previous layer's peaks DMA, clears ``peaks``, and
+        populates ``orders`` (under ``bulk_exchange``). Called inside phase A
+        once prologue DMAs are in flight and before any epilogue or send."""
+        with scope("L.peaks"):
+            pl.when(layer > 0)(peaks_write(layer - 1).wait)
+        peaks[...] = jnp.zeros(peaks.shape, _F32)
+        if bulk_exchange:
+            at = 1 + layers + 2 * layer
+            for owner in range(devices):
+                count = jnp.int32(0)
+                for fixed_pass in (True, False):
+                    for head in range(local_heads):
+                        index = owner * local_heads + head
+                        bit = (meta_ref[at + index // 32] >> (index % 32)) & 1
+                        orders[owner, count] = head
+                        count = count + (bit if fixed_pass else 1 - bit)
+
     for one in norm_copies(0, 0):  # layer 0's norms start before the barrier
         one.start()
     if devices > 1:
@@ -2187,25 +2236,7 @@ def _kernel(
                 for one in norm_copies(layer + 1, 1 - parity):
                     one.start()
 
-        with scope("L.peaks"):
-            # The last layer's peaks went out during its phases B and C; the
-            # buffer is zeroed only once they are out.
-            pl.when(layer > 0)(peaks_write(layer - 1).wait)
-        peaks[...] = jnp.zeros(peaks.shape, _F32)
         proven_layer = (meta_ref[1 + layer] & 32) != 0
-        if bulk_exchange:
-            # Every device's head order this layer (as head_order below builds
-            # mine): phase A sends each owner only its first head, phase B the
-            # rest in this order.
-            at = 1 + layers + 2 * layer
-            for owner in range(devices):
-                count = jnp.int32(0)
-                for fixed_pass in (True, False):
-                    for head in range(local_heads):
-                        index = owner * local_heads + head
-                        bit = (meta_ref[at + index // 32] >> (index % 32)) & 1
-                        orders[owner, count] = head
-                        count = count + (bit if fixed_pass else 1 - bit)
         with scope("A"):
             if sum_bounds:  # the softmax sums certify, not the q/k peaks
                 phase_a(layer, parity, False)
@@ -2239,8 +2270,8 @@ def _kernel(
         items = local_heads * q_tiles
         attend = functools.partial(phase_b, layer, parity)
         with scope("B"):
-            attend(True, jnp.int32(0), split * q_tiles, False)
-            attend(False, split * q_tiles, jnp.int32(items), True)
+            attend(True, jnp.int32(0), split * q_tiles)
+            attend(False, split * q_tiles, jnp.int32(items))
         if sum_bounds:  # phase B wrote them
             write_peaks()
         with scope("C"):
@@ -2329,7 +2360,13 @@ def row_tile_modes(onehot: jax.Array, tile: int) -> jax.Array:
       tile: Rows a phase A row tile holds (``tl.Tiling.fit``'s
         ``qkv_rows``).
     """
-    bits = lax.bitcast_convert_type(jnp.asarray(onehot, _BF16), jnp.uint16)
+    # Reduce across the tile's rows as int32 min/max before comparing: bit-exact
+    # with comparing every row to row 0 (unsigned bit patterns have no NaN), and
+    # avoids XLA TPU's FusionEmitter failing to find a window for the fused
+    # 1-D pred[T_l] reduce_and when T_l >= 9600 and tile is not a multiple of 128.
+    bits = lax.bitcast_convert_type(jnp.asarray(onehot, _BF16), jnp.uint16).astype(
+        jnp.int32
+    )
     bits = bits.reshape(-1, tile, bits.shape[-1])
     first = bits[:, 0]
     shared = _equal_rows(bits)
@@ -2347,6 +2384,8 @@ def uniform_row_tiles(onehot: jax.Array, tile: int) -> jax.Array:
     row), else 0: ``stack``'s ``uniform_adaln`` tiles."""
     width = onehot.dtype.itemsize * 8
     bits = lax.bitcast_convert_type(onehot, jnp.dtype(f"uint{width}"))
+    if width < 32:
+        bits = bits.astype(jnp.int32)
     bits = bits.reshape(-1, tile, onehot.shape[-1])
     return _equal_rows(bits).astype(jnp.int32)
 
