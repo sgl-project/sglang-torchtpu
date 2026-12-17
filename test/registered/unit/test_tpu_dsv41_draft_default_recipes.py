@@ -166,13 +166,36 @@ class TestDraftDefaultRecipes(unittest.TestCase):
                     if value is None and key != "SGLANG_TPU_DSV41_SHIFTED_MHC_MIN_ROWS":
                         self.assertIsNone(base_env.get(key), key)
 
+    def test_matched_recipes_are_the_default_ones_with_the_matched_fused_ep(self):
+        for point in ("c32", "c64", "c128", "c192", "c256", "c320", "c352"):
+            with self.subTest(point=point):
+                default = _mod(f"deepseek_v41_flash_draft_default_{point}").CONFIG
+                matched = _mod(f"deepseek_v41_flash_draft_matched_{point}").CONFIG
+                self.assertEqual(matched["server_args"], default["server_args"])
+                d, m = default["runtime_env"], matched["runtime_env"]
+                changed = {k for k in set(d) | set(m) if d.get(k) != m.get(k)}
+                self.assertEqual(
+                    changed,
+                    {
+                        "SGLANG_TPU_DSV41_DRAFT_FUSED_EP",
+                        "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED",
+                        "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP",
+                    },
+                )
+                self.assertEqual(m["SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED"], "1")
+                self.assertIsNone(m["SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"])
+
     def test_the_keys_are_known_switches(self):
         from sglang_tpu.envs import envs as tpu_envs
 
         common = _mod("deepseek_v41_flash_draft_default_common")
         from sglang.srt.environ import envs as core_envs
 
-        for key in {**common.LAYOUT2_DRAFT_DEFAULT_ENV, **common.DP8_DRAFT_DEFAULT_ENV}:
+        for key in {
+            **common.LAYOUT2_DRAFT_DEFAULT_ENV,
+            **common.DP8_DRAFT_DEFAULT_ENV,
+            **common.DP8_DRAFT_MATCHED_ENV,
+        }:
             self.assertTrue(hasattr(tpu_envs, key) or hasattr(core_envs, key), key)
 
 

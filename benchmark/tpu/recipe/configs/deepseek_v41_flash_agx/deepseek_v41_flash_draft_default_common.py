@@ -56,3 +56,16 @@ def with_default_draft(base: dict, env: dict[str, str | None]) -> dict:
     config = deepcopy(base)
     config["runtime_env"].update(env)
     return config
+
+
+# DP8 with the draft's routed MoE on the precision-matched fused EP
+# (SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED): fused routing, dispatch and combine with
+# the default path's K512 weights, per-512-column FP8 activations and BF16
+# accumulation, BF16 transport, and the shared experts in the op with the default
+# TP placement's per-K-shard quantization (so no TP-sharded copy is built).
+DP8_DRAFT_MATCHED_ENV: dict[str, str | None] = {
+    **DP8_DRAFT_DEFAULT_ENV,
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "1",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED": "1",
+    "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP": None,
+}
