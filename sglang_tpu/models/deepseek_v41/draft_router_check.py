@@ -4,41 +4,45 @@
 ``SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK=<N>`` (dev / parity runs;
 0 = off, needs SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1). The matched op is a
 JAX module exported and run through torch_tpu, whose XLA flags this repo does not
-control (e.g. excess precision between BF16 ops). This compares, inside the
-served draft forward, the routing the matched op actually ran with the default
-path's router run on the same device logits:
+control. This compares, inside the served draft forward, the routing the matched
+op actually ran with the default path's router on the same device logits:
 
 - the matched op of each draft layer also returns its top-k ids and combine
-  weights (op key field (tile_k1, tile_k2, shards, 1), op name ``_rc``);
+  weights for every op row, push padding included (op key field (tile_k1,
+  tile_k2, shards, 1), op name ``_rc``, a three-tensor custom-op schema);
 - the forward runs ``sglang.srt.layers.moe.topk.biased_topk_impl`` (the module
-  attribute, so TPU hooks on it apply, exactly as the DRAFT_FUSED_EP=0 draft
-  runs it) on the BF16 logits, rounds its weights to BF16 as
-  fp8_moe.apply_tpu_fp8_moe does, and per live row compares the id sets and
-  the BF16 weights matched by id; padding rows must route nowhere;
-- a row that differs is a true tie when the default router's k-th and
-  (k + 1)-th biased scores (its own dtype) are equal, else a mismatch;
-- per layer, the first N calls accumulate [calls, rows, exact, ties, mismatch]
-  in an int32 device buffer, in the compiled graph. direct_compile copies back
-  only KV-pool state, so the buffers are extra state slots of the V4.1 KV pool
-  (memory_pool.DSV41TPUTokenToKVPool._state_slots).
+  attribute, so TPU hooks on it apply, as the DRAFT_FUSED_EP=0 draft runs it) on
+  the layer's unmasked BF16 logits; live rows come from the forward's device
+  ``num_real`` count, not from the masked logits;
+- a live row is EXACT when its id set equals the default router's and its BF16
+  weights, matched by id, are the default router's BF16 weights;
+- else a TIE only under the strict rule: k unique valid ids, every expert scored
+  strictly above the default router's k-th biased score selected, the others
+  exactly at that score, and the BF16 weights equal the default formula
+  recomputed for that set; anything else is a MISMATCH;
+- a non-live row (padding, push padding) must carry the sentinel id E and zero
+  weights, else it is a MISMATCH;
+- one int32 [layers, 5] tensor accumulates [calls, rows, exact, ties, mismatch]
+  per layer for its first N calls, in the compiled graph. direct_compile copies
+  back only KV-pool state, so the tensor is a state slot of the DRAFT's V4.1 KV
+  pool only (bind_pool; a target + draft program must not donate it twice).
 
-Compiles: everything is part of the draft forward's own graph (the op's two
-extra outputs, the torch router and the comparison), so the draft warmup that
-compiles each draft bucket compiles it; nothing compiles at serving time. The
-buffers are attached at preparation, before the KV pool lists its state and
-before any compile (attach refuses otherwise).
+Compiles: all of it is part of the draft forward's own graph, so the draft
+warmups compile it. The warmups also run it, so the counters are re-armed
+(replaced by a fresh zero tensor, a host-to-device copy) after every
+WarmupQueue.wait: only served forwards count.
 
 Host side (AFTER ModelRunner.forward of the draft model's runner only): each
-read is one small device-to-host copy of the stacked [layers, 5] buffers, a
-sync, at most N reads per rank; after N reads or once every layer has N calls
-it logs the summary and never reads again. Lines, one per layer whose count
-changed, then one summary:
+read is one device-to-host copy of the [layers, 5] tensor (a sync), at most N
+reads per rank; after N reads or once every layer has N calls it logs the
+summary and stops reading. Lines, one per layer whose count changed, then one
+summary:
 
     [moe] site=dsv41_draft_router_check layer=L rank=R calls=n rows=r exact=e ties=t mismatch=m
     [moe] site=dsv41_draft_router_check_summary rank=R layers=n calls=c rows=r exact=e ties=t mismatch=m
 
-Off (the default), nothing here is imported by the forward, no buffer exists and
-the op keys are today's.
+Off (the default), no buffer exists, no pool lists it, the op keys and outputs
+are today's, and no draft module is scanned.
 """
 
 from __future__ import annotations
@@ -54,11 +58,19 @@ from sglang_tpu.envs import envs as tpu_envs
 logger = logging.getLogger(__name__)
 
 INDEX_ATTR = "_dsv41_draft_router_check_index"
+POOL_ATTR = "_dsv41_draft_router_check_pool"
 FIELDS = ("calls", "rows", "exact", "ties", "mismatch")
-# One int32 [len(FIELDS)] buffer per checked layer; KV-pool state slots point here.
-HOLDER = SimpleNamespace(stats=[])
-_LAYERS: list = []  # (layer_id, index into HOLDER.stats)
-_STATE = {"rank": 0, "reads": 0, "done": False, "listed": False, "last": {}}
+# stats: int32 [layers, len(FIELDS)] on the device; the draft pool's state slot.
+HOLDER = SimpleNamespace(stats=None)
+_LAYERS: list = []  # layer_id of each row of HOLDER.stats
+_STATE = {
+    "rank": 0,
+    "reads": 0,
+    "done": False,
+    "listed": False,
+    "last": {},
+    "device": None,
+}
 _DRAFT_MODELS: set = set()  # id() of models whose runner the host reads after
 
 LINE_RE = re.compile(
@@ -88,20 +100,25 @@ def check_env() -> None:
         )
 
 
+def _zeros():
+    rows = max(1, len(_LAYERS))
+    return torch.zeros(rows, len(FIELDS), dtype=torch.int32).to(_STATE["device"])
+
+
 def attach(moe: torch.nn.Module, ep_rank: int, device) -> None:
-    """Give a prepared matched draft layer its stats buffer (preparation time,
-    before the KV pool lists its state and before any compile)."""
+    """Give a prepared matched draft layer its stats row (preparation time,
+    before the draft pool lists its state and before any compile)."""
     if _STATE["listed"]:
         raise RuntimeError(
             "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: a draft layer was "
-            "prepared after the KV pool listed its state; the compiled graphs "
-            "would not carry its buffer"
+            "prepared after the draft KV pool listed its state; the compiled graphs "
+            "would not carry its counters"
         )
-    index = len(HOLDER.stats)
-    HOLDER.stats.append(torch.zeros(len(FIELDS), dtype=torch.int32).to(device))
-    setattr(moe, INDEX_ATTR, index)
-    _LAYERS.append((getattr(moe, "layer_id", index), index))
+    setattr(moe, INDEX_ATTR, len(_LAYERS))
+    _LAYERS.append(getattr(moe, "layer_id", len(_LAYERS)))
     _STATE["rank"] = int(ep_rank)
+    _STATE["device"] = device
+    HOLDER.stats = _zeros()
 
 
 def register_model(model: torch.nn.Module) -> None:
@@ -110,55 +127,98 @@ def register_model(model: torch.nn.Module) -> None:
         _DRAFT_MODELS.add(id(model))
 
 
-def state_slots() -> list:
-    """Extra (owner, attribute, index) KV-pool state slots: the stats buffers."""
+def bind_pool(pool) -> None:
+    """Make ``pool`` (the draft model runner's KV pool) carry the counters as a
+    state slot. Only this pool lists them, so a program joining the target's
+    and the draft's pools donates them once."""
+    if limit() and _LAYERS:
+        setattr(pool, POOL_ATTR, True)
+
+
+def state_slots(pool) -> list:
+    """Extra (owner, attribute, index) KV-pool state slots of ``pool``: the
+    counters, for the bound draft pool only."""
+    if not getattr(pool, POOL_ATTR, False) or HOLDER.stats is None:
+        return []
     _STATE["listed"] = True
-    return [(HOLDER, "stats", i) for i in range(len(HOLDER.stats))]
+    return [(HOLDER, "stats", None)]
+
+
+def arm(*_args, **_kwargs) -> None:
+    """After warmups ran the compiled draft forwards: start counting from zero
+    (a fresh tensor; the pool reads the slot on every forward)."""
+    if HOLDER.stats is None:
+        return
+    HOLDER.stats = _zeros()
+    _STATE.update(reads=0, done=False, last={})
 
 
 def compare(
-    gating: torch.Tensor,
+    logits: torch.Tensor,
     correction_bias: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
+    live: torch.Tensor,
     *,
     topk: int,
     renormalize: bool,
 ) -> torch.Tensor:
-    """int32 [calls=1, rows, exact, ties, mismatch] of one call. gating f32
-    [T, E] (BF16 logits upcast; padding rows all -inf), ids / weights [T, k]
-    the matched op's routing (E and 0 where a row routes nowhere)."""
+    """int32 [calls=1, rows, exact, ties, mismatch] of one call. logits f32 [T, E]
+    (the layer's unmasked BF16 logits upcast; rows past the forward's rows -inf),
+    ids / weights [T, k] the matched op's routing for every op row, live [T] bool
+    from the device row count."""
     from sglang.srt.layers.moe import topk as topk_module
 
-    n_experts = gating.shape[-1]
-    live = torch.isfinite(gating).any(dim=-1)
-    logits = gating.to(torch.bfloat16)
+    n_experts = logits.shape[-1]
+    bf16_logits = logits.to(torch.bfloat16)
     fb_w, fb_ids = topk_module.biased_topk_impl(
-        logits,
-        logits,
+        bf16_logits,
+        bf16_logits,
         correction_bias,
         topk,
         renormalize,
         scoring_func="sqrtsoftplus",
     )
     fb_w = fb_w.to(torch.bfloat16).float()
+    ids = ids.to(torch.int64)
+    weights = weights.float()
+    # The default router's scores and selection scores, in its own dtypes.
+    scores = torch.nn.functional.softplus(bf16_logits).sqrt()
+    choice = scores + correction_bias
+    kth = torch.topk(choice, topk, dim=-1).values[:, topk - 1 : topk]
+    # EXACT: the default router's id set and BF16 weights.
     fb_sid, fb_order = torch.sort(fb_ids.to(torch.int64), dim=-1)
-    m_sid, m_order = torch.sort(ids.to(torch.int64), dim=-1)
-    fb_sw = torch.gather(fb_w, 1, fb_order)
-    m_sw = torch.gather(weights.float(), 1, m_order)
-    same = (fb_sid == m_sid).all(dim=-1) & (fb_sw == m_sw).all(dim=-1)
-    exact = live & same
-    # The default router's selection scores, in its own dtypes.
-    choice = torch.nn.functional.softplus(logits).sqrt() + correction_bias
-    top = torch.topk(choice, min(topk + 1, n_experts), dim=-1).values
-    if top.shape[-1] > topk:
-        tie = top[:, topk - 1] == top[:, topk]
-    else:
-        tie = torch.zeros_like(live)
-    nowhere = ((ids.to(torch.int64) == n_experts) & (weights == 0)).all(dim=-1)
-    ties = live & ~exact & tie
-    mismatch = (live & ~exact & ~tie) | (~live & ~nowhere)
-    one = torch.ones((), dtype=torch.int32, device=gating.device)
+    m_sid, m_order = torch.sort(ids, dim=-1)
+    same_set = (fb_sid == m_sid).all(dim=-1)
+    same_w = (torch.gather(fb_w, 1, fb_order) == torch.gather(weights, 1, m_order)).all(
+        dim=-1
+    )
+    exact = live & same_set & same_w
+    # TIE (strict): a valid boundary swap with the recomputed BF16 weights.
+    valid = ((ids >= 0) & (ids < n_experts)).all(dim=-1)
+    unique = (m_sid[:, 1:] != m_sid[:, :-1]).all(dim=-1)
+    safe = ids.clamp(0, n_experts - 1)
+    picked = torch.gather(choice, 1, safe)
+    at_or_above = (picked >= kth).all(dim=-1)
+    keeps_higher = (picked > kth).sum(dim=-1) == (choice > kth).sum(dim=-1)
+    gathered = torch.gather(scores, 1, safe)
+    total = gathered.sum(dim=-1, keepdim=True, dtype=torch.float32)
+    recomputed = (gathered / (total + 1e-20)).to(torch.bfloat16).float()
+    same_recomputed = (recomputed == weights).all(dim=-1)
+    ties = (
+        live
+        & ~exact
+        & ~same_set
+        & valid
+        & unique
+        & at_or_above
+        & keeps_higher
+        & same_recomputed
+    )
+    # Non-live rows (padding, push padding): the sentinel id and zero weights.
+    nowhere = ((ids == n_experts) & (weights == 0)).all(dim=-1)
+    mismatch = (live & ~exact & ~ties) | (~live & ~nowhere)
+    one = torch.ones((), dtype=torch.int32, device=logits.device)
     return torch.stack(
         [
             one,
@@ -170,23 +230,39 @@ def compare(
     )
 
 
-def record(moe, gating, ids, weights) -> None:
-    """In the draft forward: accumulate this call's stats while the layer has
-    fewer than N calls (the buffer stops at N)."""
+def record(moe, logits, ids, weights, num_real) -> None:
+    """In the draft forward: accumulate this call's stats into the layer's row
+    while it has fewer than N calls. ``logits`` [t, E] are the layer's unmasked
+    logits for the forward's rows; ``ids`` / ``weights`` cover every op row (t or
+    more with push padding); ``num_real`` the device live-row count."""
     index = getattr(moe, INDEX_ATTR, None)
     if index is None:
         return
-    buf = HOLDER.stats[index]
+    rows = ids.shape[0]
+    if logits.shape[0] < rows:
+        logits = torch.nn.functional.pad(
+            logits, (0, 0, 0, rows - logits.shape[0]), value=float("-inf")
+        )
+    arange = torch.arange(rows, device=ids.device)
+    if num_real is None:
+        live = arange < logits.shape[0]
+    else:
+        live = arange < num_real.reshape(()).to(arange.dtype)
     stats = compare(
-        gating,
+        logits,
         moe.gate.e_score_correction_bias,
         ids,
         weights,
+        live,
         topk=int(moe.config.num_experts_per_tok),
         renormalize=bool(moe.config.norm_topk_prob),
     )
-    active = (buf[0] < limit()).to(torch.int32)
-    buf.copy_(buf + stats * active)
+    buf = HOLDER.stats
+    layer = (torch.arange(buf.shape[0], device=buf.device) == index).to(torch.int32)[
+        :, None
+    ]
+    active = (buf[index, 0] < limit()).to(torch.int32)
+    buf.copy_(buf + layer * (stats * active)[None, :])
 
 
 def _line(layer, rank, values) -> str:
@@ -204,15 +280,15 @@ def _summary(rank, table) -> str:
 
 
 def read_and_log() -> None:
-    """One small device-to-host read of every layer's stats (a sync); logs the
+    """One device-to-host copy of the [layers, 5] counters (a sync); logs the
     layers whose call count moved and, at the end, the summary."""
-    if _STATE["done"] or not _LAYERS:
+    if _STATE["done"] or not _LAYERS or HOLDER.stats is None:
         return
     n = limit()
     _STATE["reads"] += 1
-    table = torch.stack([HOLDER.stats[i] for _, i in _LAYERS]).cpu().tolist()
+    table = HOLDER.stats.cpu().tolist()[: len(_LAYERS)]
     rank = _STATE["rank"]
-    for (layer, _), values in zip(_LAYERS, table):
+    for layer, values in zip(_LAYERS, table):
         if _STATE["last"].get(layer) != values[0]:
             _STATE["last"][layer] = values[0]
             logger.info(_line(layer, rank, values))
@@ -231,6 +307,12 @@ def after_model_forward(result, runner=None, *args, **kwargs):
     return result
 
 
+def after_warmup_wait(result, *args, **kwargs):
+    """AFTER WarmupQueue.wait: the warmups ran the compiled draft forwards."""
+    arm()
+    return result
+
+
 def hook_specs():
     if not limit():
         return []
@@ -241,5 +323,10 @@ def hook_specs():
             "sglang.srt.model_executor.model_runner.ModelRunner.forward",
             after_model_forward,
             HookType.AFTER,
-        )
+        ),
+        (
+            "sglang_tpu.compilation.warmup_queue.WarmupQueue.wait",
+            after_warmup_wait,
+            HookType.AFTER,
+        ),
     ]

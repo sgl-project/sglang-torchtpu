@@ -775,10 +775,11 @@ class DSV41TPUTokenToKVPool(DeepSeekV4TokenToKVPool):
             if pool is not None:
                 slots.append((pool.kv_score_buffer, "kv_score", None))
         if tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK.get():
-            # The matched draft router check's stats buffers (draft_router_check).
+            # The matched draft router check's counters (draft_router_check), on
+            # the draft's pool only.
             from sglang_tpu.models.deepseek_v41 import draft_router_check
 
-            slots.extend(draft_router_check.state_slots())
+            slots.extend(draft_router_check.state_slots(self))
         return slots
 
     # direct_compile's KV swap (kv_handback.py): get_state builds a fresh list

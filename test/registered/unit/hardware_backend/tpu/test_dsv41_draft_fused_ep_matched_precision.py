@@ -9,14 +9,14 @@ path relies on outside Pallas (router scores, BF16 router weights, the XLA
 combine fold with the routed scale, the shared expert's activation and partials)
 goes through lax.reduce_precision. Each function is jitted (so XLA may fuse) and
 compared bitwise with an independent numpy oracle (each BF16 op computed in f32
-and rounded with ml_dtypes). This file runs as is (default flags) and once more
-in a subprocess with --xla_allow_excess_precision=false; both must hold.
+and rounded with ml_dtypes). test_dsv41_draft_fused_ep_matched_flags.py runs
+this file in fresh processes with the default flags (the excess-precision flag
+absent) and with --xla_allow_excess_precision=false; both must hold.
 
     PYTHONPATH=<tree>/python:<tree> python -m pytest -q <this file>
 """
 
 import os
-import subprocess
 import sys
 import types
 
@@ -62,7 +62,6 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (  # noqa: E402
     layer_k512,
 )
 
-STRICT = "--xla_allow_excess_precision=false"
 E = 8
 # The two router fixtures: (logit A, logit B, bias A) for the last of three slots
 # behind two higher experts; the default path picks A (expert 2).
@@ -257,22 +256,3 @@ def test_shared_k_shards_match_the_reference():
     np.testing.assert_array_equal(
         np.asarray(got, np.float32), np.asarray(parts, np.float32)
     )
-
-
-def test_again_without_excess_precision():
-    """The same tests with XLA's excess precision off (a subprocess: the flag
-    is read when JAX initializes)."""
-    if STRICT in os.environ.get("XLA_FLAGS", ""):
-        pytest.skip("this run already has excess precision off")
-    env = dict(os.environ)
-    env["XLA_FLAGS"] = (env.get("XLA_FLAGS", "") + " " + STRICT).strip()
-    env["JAX_PLATFORMS"] = "cpu"
-    run = subprocess.run(
-        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", __file__,
-         "-k", "not test_again_without_excess_precision"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=900,
-    )  # fmt: skip
-    assert run.returncode == 0, run.stdout[-4000:] + run.stderr[-2000:]

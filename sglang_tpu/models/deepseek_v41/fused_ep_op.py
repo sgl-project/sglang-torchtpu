@@ -500,6 +500,27 @@ def _make_jax_fn(
             x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank, shared=shared
         )
 
+    # The router-checked matched op (draft_router_check): its three outputs are
+    # in the annotation, which TorchTPU turns into the custom op's schema.
+    def dsv41_fused_ep_shared_routing(
+        x: jax.Array,
+        gating: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        score_bias: jax.Array,
+        rank: jax.Array,
+        shared_w13: jax.Array,
+        shared_s13: jax.Array,
+        shared_w2: jax.Array,
+        shared_s2: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        shared = (shared_w13, shared_s13, shared_w2, shared_s2)
+        return moe(
+            x, gating, w1, w2, w1_scale, w2_scale, score_bias, rank, shared=shared
+        )
+
     def dsv41_fused_ep_placed_shared(
         x: jax.Array,
         gating: jax.Array,
@@ -535,9 +556,14 @@ def _make_jax_fn(
         if with_load:
             raise NotImplementedError("the in-op shared expert has no load output")
         if not placed:
-            # A router-checked matched op also returns its ids and weights.
-            outs = (rows,) * (3 if key_checks_router(matched) else 1)
-            return dsv41_fused_ep_shared, in_specs + (P(),) * 4, outs
+            if key_checks_router(matched):
+                # It also returns its ids and weights.
+                return (
+                    dsv41_fused_ep_shared_routing,
+                    in_specs + (P(),) * 4,
+                    (rows,) * 3,
+                )
+            return dsv41_fused_ep_shared, in_specs + (P(),) * 4, (rows,)
         return dsv41_fused_ep_placed_shared, in_specs + (P(),) * 5, (rows,)
     if not placed:
         return dsv41_fused_ep, in_specs, (rows,)
@@ -1392,9 +1418,9 @@ def prepare_model_for_dsv41_fused_ep(model: torch.nn.Module) -> int:
             ep_rank,
             len(layers) - len(prepared),
         )
-    if dspark_draft:
-        from sglang_tpu.models.deepseek_v41 import draft_router_check
+    from sglang_tpu.models.deepseek_v41 import draft_router_check
 
+    if dspark_draft and draft_router_check.limit():
         draft_router_check.register_model(model)
     # K32Z selected: whatever else still holds deferred checkpoint experts
     # keeps gmm_v2 and needs its block-512 layout.
@@ -1841,12 +1867,16 @@ def forward_fused_ep_moe(
     else:
         result = apply_fused_ep(moe, hidden_states, gating, key=key)
     if isinstance(result, tuple):
-        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: the op's routing,
-        # compared in this graph with the default router's on the same logits.
-        out, ids, weights = (r[:t_local] for r in result)
+        # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK: the op's whole
+        # routing (push padding rows included), compared in this graph with the
+        # default router's on the unmasked logits, live rows from num_real.
+        out, ids, weights = result
+        out = out[:t_local] if rows > t_local else out
         from sglang_tpu.models.deepseek_v41 import draft_router_check
 
-        draft_router_check.record(moe, gating, ids, weights)
+        draft_router_check.record(
+            moe, moe.gate(hidden_states).float(), ids, weights, num_real
+        )
     elif rows > t_local:
         out = result[:t_local]
     else:
