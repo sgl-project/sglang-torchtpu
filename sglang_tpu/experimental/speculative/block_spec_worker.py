@@ -2242,6 +2242,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         else:
             result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
         # Sampling ran at the batch bucket; the scheduler takes live rows.
+        extend_tail = synced if self._relay_pad else result.next_token_ids
         result.next_token_ids = result.next_token_ids[: batch.seq_lens.shape[0]]
         logits_output = result.logits_output
         target_hidden = logits_output.hidden_states
@@ -2252,7 +2253,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # index (hooks.drop_tpu_dsv41_folded_rows), forwarded only when set.
         row_index = getattr(logits_output, "hidden_states_row_index", None)
         extra = {} if row_index is None else {"row_index": row_index}
-        kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden, **extra)
+        kv_fence_tail = self._maybe_skip_extend_draft_kv(batch, extend_tail)
+        if kv_fence_tail is None:
+            kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden, **extra)
         logits_output.hidden_states = None
         if row_index is not None:
             logits_output.hidden_states_row_index = None
@@ -2419,6 +2422,71 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         next_draft_input.kv_fence_tail = kv_fence_tail
         result.next_draft_input = next_draft_input
         return result
+
+    def _maybe_skip_extend_draft_kv(
+        self,
+        batch: ScheduleBatch,
+        extend_tail: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD: skip launching the draft
+        KV writer when every extend row is outside the per-request draft SWA
+        ring window (``scheduled_decoder_plan`` keeps 0 rows, or an idle extend
+        has no requests). Every record would be ``-1`` or ``0 < page_size``, so
+        the writer writes zero bytes to the draft ring. Preserves host
+        ``swa_valid_from`` resets for newly placed requests and returns a small
+        base tensor produced after the target forward as ``kv_fence_tail``."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if (
+            not tpu_envs.SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD.get()
+            or self.ships_pd_hidden
+            or extend_tail is None
+            or batch.forward_mode != ForwardMode.EXTEND
+            or getattr(self, "_dp_attention", False)
+        ):
+            return None
+        # Audit Fix 4: guard against Attention DP > 1 so DP ranks with differing
+        # batch.reqs / plan.num_rows can never diverge across any draft-KV collective.
+        try:
+            if get_parallel().attn_dp_size != 1:
+                return None
+        except (ValueError, RuntimeError):
+            pass
+        ring_pool = self._block_draft_worker.swa_ring_pool
+        if ring_pool is None:
+            return None
+        if batch.reqs:
+            backend = self.target_worker.model_runner.attn_backend
+            if not getattr(backend, "decoder_replay", False):
+                return None
+            from sglang_tpu.models.deepseek_v41.decoder_replay import (
+                DECODER_REPLAY_WINDOW,
+                scheduled_decoder_plan,
+            )
+
+            draft_swa_window = getattr(ring_pool, "sliding_window_size", None)
+            if draft_swa_window is None:
+                draft_runner = getattr(self, "_draft_runner", None)
+                draft_backend = getattr(draft_runner, "attn_backend", None)
+                draft_swa_window = getattr(draft_backend, "sliding_window_size", None)
+            if draft_swa_window is not None:
+                assert DECODER_REPLAY_WINDOW >= int(draft_swa_window), (
+                    f"DECODER_REPLAY_WINDOW ({DECODER_REPLAY_WINDOW}) < "
+                    f"draft_swa_window ({draft_swa_window})"
+                )
+
+            plan = scheduled_decoder_plan(batch, folds=False)
+            if plan.num_rows != 0:
+                return None
+            _apply_encoder_swa_reset(ring_pool, batch)
+        extend_host_cuts.drop_extend_positions()
+        tail = extend_tail
+        if tail._base is not None and tail._base.numel() <= 64:
+            tail = tail._base
+        if not _DRAFT_EXTEND_KV_SKIP_LOGGED:
+            _DRAFT_EXTEND_KV_SKIP_LOGGED.add(True)
+            logger.info("[dsv41] site=draft_extend_kv_skip_old used=True")
+        return tail
 
     def _try_skip_all_extend_ring_rows(
         self, batch: ScheduleBatch, positions: torch.Tensor, *, ring_pool=None
@@ -2963,6 +3031,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
 _RING_ROWS_LOGGED: set = set()
 _STEP_START_ROWS_LOGGED: set = set()
+_DRAFT_EXTEND_KV_SKIP_LOGGED: set = set()
 
 
 def _step_start_rows_decision(worker) -> bool:

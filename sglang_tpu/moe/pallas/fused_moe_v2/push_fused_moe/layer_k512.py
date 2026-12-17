@@ -338,11 +338,33 @@ def decode_chunked_combine() -> bool:
     return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.get())
 
 
-def _nowhere_slots_read_a_routed_row(pos, mirror_pos, topk_idx, e_total):
+def nowhere_no_gather_on() -> bool:
+    """SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER: replace the per-row
+    ``jnp.take_along_axis`` gather + ``jnp.argmax`` in
+    ``_nowhere_slots_read_a_routed_row`` with a pure-VPU backwards select chain
+    (0 ``stablehlo.gather``, 0 ``stablehlo.reduce``; bit-exact)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER.get())
+
+
+def _nowhere_slots_read_a_routed_row(
+    pos, mirror_pos, topk_idx, e_total, *, no_gather: bool = False
+):
     """[t, topk] arrival rows with each nowhere slot (id e_total) of a routed
     row pointed at the row's first routed slot. Its weight is zero, and a
     written row times zero is zero, where an unwritten one may be NaN."""
     routed = topk_idx < e_total
+    if no_gather:
+        k = topk_idx.shape[1]
+
+        def fill(table):
+            acc = table[:, 0]
+            for c in range(k - 1, -1, -1):
+                acc = jnp.where(routed[:, c], table[:, c], acc)
+            return jnp.where(routed, table, acc[:, None])
+
+        return fill(pos), fill(mirror_pos)
     first = jnp.argmax(routed, axis=1)[:, None]
 
     def fill(table):
@@ -1117,6 +1139,7 @@ def fused_ep_moe_push(
     # top-k ran over all experts): used as given, no scoring, renormalisation or
     # routed scaling here. A pair routed nowhere (id e_total) carries nothing.
     has_hash_weights = hash_topk_weights is not None
+    nowhere_no_gather = has_hash_weights and nowhere_no_gather_on()
     if has_hash_weights and (
         not has_hash_ids
         or hash_topk_weights.shape != (x.shape[0], topk)
@@ -1807,8 +1830,14 @@ def fused_ep_moe_push(
                 (t_local, topk),
             )
         if has_hash_weights:
+            if nowhere_no_gather:
+                _log_path(t_local, "nowhere_no_gather", True)
             pos, mirror_pos = _nowhere_slots_read_a_routed_row(
-                pos, mirror_pos, local_blocks.reshape(t_local, topk), e_total
+                pos,
+                mirror_pos,
+                local_blocks.reshape(t_local, topk),
+                e_total,
+                no_gather=nowhere_no_gather,
             )
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not: such rows are zeroed.
@@ -2203,6 +2232,8 @@ def fused_ep_moe_push(
         key += (("weight_offset", e_weights),)
     if has_x_scale:
         key += (("x_scale", jnp.dtype(resolved_out_dtype)),)
+    if nowhere_no_gather:
+        key += (("nowhere_no_gather", True),)
     # The large schedule changes the kernel's arguments (early ship, deferred
     # push, run semaphores), so a cached closure must not cross it.
     large = large_schedule_options(t_local, large_schedule_min_rows, ep)

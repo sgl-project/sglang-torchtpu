@@ -1993,6 +1993,14 @@ class TpuEnvs:
     # fold in its epilogue, rounded where the served XLA program rounds (the sum kept
     # f32, the scaled product rounded, then the add). Bitwise vs that program.
     SGLANG_TPU_FUSED_EP_COMBINE_DECODE_VMEM_FOLD = EnvBool(False)
+    # Push fused EP MoE (K512) with precomputed hash_topk_weights (e.g., Layout-2
+    # local_expert_moe): replace the per-row jnp.take_along_axis gather +
+    # jnp.argmax in _nowhere_slots_read_a_routed_row (2 kCustom gather_fusion ops
+    # per layer = 40 calls / ~440 us on 20-layer 2048-row prefill) with a pure-VPU
+    # backwards select chain (0 stablehlo.gather, 0 stablehlo.reduce). Bit-exact
+    # across all 2^k routing masks and int32 arrival rows; excluded from
+    # MEGA_V4_BITWISE_BUNDLE; default off.
+    SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER = EnvBool(False)
     # SparseCore ragged_gather_reduce (the TP fused_moe_op combine, e.g. the DSpark
     # draft MoE): inputs with size(x)*bytes*2 below this many bytes take the
     # TensorCore XLA fallback, the rest the SparseCore kernel. Unset keeps the
@@ -2240,6 +2248,17 @@ class TpuEnvs:
     # matching DP8's FUSED_OPROJ=1); decode/verify untouched; excluded from
     # MEGA_V4_BITWISE_BUNDLE; default off.
     SGLANG_TPU_DSV41_L2_SP_PREFILL_FUSED_OPROJ = EnvBool(False)
+    # DeepSeek-V4.1 DSpark with per-request draft SWA ring and decoder SWA bounded
+    # replay: skip launching _write_deepseek_v4_draft_kv on extend chunks where
+    # every token falls outside the draft SWA window (scheduled_decoder_plan has
+    # num_rows == 0, or an idle extend with no requests), where every row is
+    # already masked to -1 / < page_size and writes zero bytes to the draft ring.
+    # Preserves host swa_valid_from resets for newly placed requests, drops any
+    # offered extend positions record, and returns a base target-step tensor as
+    # kv_fence_tail. Bit-exact on draft KV across multi-turn prefix reuse, Radix,
+    # HiCache, mixed-request chunks, and retraction; excluded from
+    # MEGA_V4_BITWISE_BUNDLE; default off.
+    SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD = EnvBool(False)
     # DeepSeek-V4.1 Layout 2: single-call whole-draft megakernel (models/deepseek_v41/
     # l2_draft_mk.py, kernels/l2_mk_draft.py): fuses entry embedding expand, all 3
     # DSpark MoE stages (ratio-0 non-causal SWA-128 attention, BF16 wo_a in 2 halves,
