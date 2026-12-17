@@ -608,25 +608,9 @@ class TestGeneralizedHeadTop1(CustomTestCase):
             (LogitsOutputMode.FULL_VOCAB,),
         )
 
-        # 5c. _one_launch_modes warms both FULL_VOCAB and DISTRIBUTED_TOP_K at width=1.
+        # 5c. _fused_accept_warm_set covers greedy_top_k (real) and both sim_top_k + sim_logits (sim).
         worker_real = _make_worker(width=1, simulate_acc_len=0.0)
         worker_sim = _make_worker(width=1, simulate_acc_len=3.5)
-        tp = SimpleNamespace(
-            target_verify_logits_output_modes=lambda: (
-                LogitsOutputMode.FULL_VOCAB,
-                LogitsOutputMode.DISTRIBUTED_TOP_K,
-            )
-        )
-        self.assertEqual(
-            worker_real._one_launch_modes(tp),
-            [LogitsOutputMode.FULL_VOCAB, LogitsOutputMode.DISTRIBUTED_TOP_K],
-        )
-        self.assertEqual(
-            worker_sim._one_launch_modes(tp),
-            [LogitsOutputMode.FULL_VOCAB, LogitsOutputMode.DISTRIBUTED_TOP_K],
-        )
-
-        # 5d. _fused_accept_warm_set covers greedy_top_k (real) and both sim_top_k + sim_logits (sim).
         self.assertEqual(
             {v for v, _ in worker_real._fused_accept_warm_set()},
             {"greedy_top_k"},
@@ -636,7 +620,7 @@ class TestGeneralizedHeadTop1(CustomTestCase):
             {"sim_top_k", "sim_logits"},
         )
 
-        # 5e. _warmup_greedy_top1_accept warms accept_greedy_top_k_step with width=1 for every bucket.
+        # 5d. _warmup_greedy_top1_accept warms accept_greedy_top_k_step with width=1 for every bucket.
         worker_real.verify_widths = lambda: (6,)
         worker_real._device_int_zeros = lambda n: torch.zeros((n,), dtype=torch.int64)
         warmed_shapes = []

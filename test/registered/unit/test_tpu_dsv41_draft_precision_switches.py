@@ -60,6 +60,11 @@ DRAFT_EXACT_KEYS = {
     "SGLANG_TPU_DSV41_MARKOV_REPLICATED_ROWS",
     # Carried in the layout-2 c32 trial env; no code reads it.
     "SGLANG_TPU_DSV41_DRAFT_QA_EPILOGUE",
+    # AgentX v3 layout-2 draft keys (whole-draft MK with BF16 head, lean host replay,
+    # and SWA-bounded extend KV write skip).
+    "SGLANG_TPU_DSV41_L2_DRAFT_MK",
+    "SGLANG_TPU_DSV41_LEAN_DRAFT",
+    "SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD",
 }
 DRAFT_MARKERS = ("DRAFT", "MARKOV")
 # Keys without a draft marker whose code the draft also runs, and that change its

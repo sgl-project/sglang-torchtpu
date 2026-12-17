@@ -23,7 +23,7 @@ from benchmark.tpu.recipe.configs.deepseek_v41_flash_agx.deepseek_v41_flash_dspa
 
 SOURCE = {
     "reference_runs": ["R-267", "T-662", "R-281", "R-282"],
-    "tree": "v14-clean-consolidated",
+    "tree": "v14-clean-final",
     "base_recipe": "deepseek_v41_flash_dspark_c4",
     "concurrency": 4,
     "draft_head_precision": "bf16",

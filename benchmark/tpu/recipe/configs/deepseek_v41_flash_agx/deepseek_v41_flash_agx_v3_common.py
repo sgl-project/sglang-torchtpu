@@ -1,13 +1,18 @@
 """AgentX v3 (2026-12-17): clean, composable Layout-2 recipes for DeepSeek-V4.1-Flash + DSpark.
 
 Replaces flat env-var overrides with self-documenting, layered dictionaries covering the
-verified Wave 4b + R4 + BF16 whole-draft megakernel stack on ``v14-clean-consolidated``:
+verified Wave 4b + R4 + BF16 whole-draft megakernel + generalized production greedy top-1
+verify head stack on ``v14-clean-final``:
 
 - ``BF16_DRAFT_HEAD_ENV`` (mandatory on EVERY concurrency): enforces strict BF16 draft head
   (``SGLANG_TPU_DSV41_MARKOV_FP8_HEAD="0"``, ``SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16="0"``).
 - ``V15_VERIFY_DRAFT_MK_ENV``: Layout-2 verify megakernel (L0+L1 fusion, L14 Engram exit,
-  V-619/V-631 knobs), whole-draft megakernel (auto-BF16 head), FP8-word HBM Engram, and
-  clean ``MEGA_V4_BITWISE_BUNDLE`` (verified bitwise kernels only; zero dead regressions).
+  V-619/V-631 knobs), whole-draft megakernel (auto-BF16 head), FP8-word HBM Engram, generalized
+  production greedy top-1 verify head (``SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS="1"`` with
+  ``HEAD_TOP1_PALLAS`` off/unset; active in both ``CONFIG`` and ``PRODUCTION_CONFIG`` for greedy
+  ``temp == 0`` batches and always falling back to full-vocab FP8 logits on ``temp > 0`` or
+  logprobs/penalties/grammar/bias), and clean ``MEGA_V4_BITWISE_BUNDLE`` (verified bitwise
+  kernels only; zero dead regressions).
 - ``V15_HOST_FAST_ENV``: verified bitwise steady-decode and extend host fast paths
   (``STREAM_BEFORE_RETIRE``, ``COMMIT_IN_VERIFY``, ``LEAN_VERIFY``, ``LEAN_DRAFT``,
   ``C4_HOST_TAIL_BUNDLE``, ``HOST_CEILING_CUT`` with ``INGEST_STRIDE`` kept at default ``1``,
@@ -85,6 +90,10 @@ V15_VERIFY_DRAFT_MK_ENV: dict[str, str] = {
     ),
     # Single-call whole-draft megakernel (auto-selects BF16 LM head via MARKOV_FP8_HEAD=0).
     "SGLANG_TPU_DSV41_L2_DRAFT_MK": "1",
+    # Generalized production greedy top-1 verify head (enabled in CONFIG & PRODUCTION_CONFIG;
+    # never bypasses full-vocab FP8 logits on temp > 0 / logprobs / penalties / grammar / bias;
+    # HEAD_TOP1_PALLAS intentionally left off/unset).
+    "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS": "1",
     # Verified bitwise verify/seam/indexer/Engram kernel bundle (zero dead regressions,
     # does NOT enable HOST_CEILING_CUT or INGEST_STRIDE).
     "SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE": "1",
