@@ -158,6 +158,7 @@ _H4096_I4096_FP4_SMALL = (128, 4096, 4096, 4096, 4096, 1, 1)
 _H4096_I4096_FP4_LARGE = (128, 4096, 2048, 4096, 2048, 2, 2)
 _H4096_I4096_FP4_Q512_CACHED = (128, 4096, 4096, 4096, 4096, 2, 1)
 _H4096_I4096_FP4_Q512_W4A8_SMALL = (64, 4096, 2048, 4096, 2048, 2, 2)
+_H4096_I4096_FP4_Q512_DECODE = (32, 4096, 2048, 4096, 2048, 2, 2)
 _H4096_I4096_FP8_Q512_SMALL = (64, 4096, 2048, 4096, 2048, 2, 2)
 _H4096_I4096_FP8_Q512_FULL_112 = (112, 4096, 4096, 4096, 4096, 1, 1)
 _H4096_I4096_FP8_Q512_FULL_128 = (128, 4096, 4096, 4096, 4096, 1, 1)
@@ -237,13 +238,17 @@ def _h4096_i4096_fp4_q512_size_dependent():
     """H4096-I4096 fp4 rhs_bs=512.
 
     rhs_bs=512 matches the fused-rs LHS online-quant block, so the kernel uses
-    W4A8. Half-N cached tm64 wins through M=8192; at M>=16384 the full-N
-    W1-cached tile wins.
+    W4A8. Decode M<=3072 (B=16..384) uses tile_m=32 half-N double-buffered
+    (-4.3%..-7.3% vs tm=128 and faster than tm=64 across EP=8/16, 0-ULP);
+    M=4096..8192 keeps half-N cached tm64; at M>=16384 the full-N W1-cached
+    tile wins.
     """
-    out = {}
+    out = {"3072_silu": _H4096_I4096_FP4_Q512_DECODE}
     for m_key in _ALL_M_KEYS:
         m_val = int(m_key.split("_")[0])
-        if m_val <= 8192:
+        if m_val <= 2048:
+            out[m_key] = _H4096_I4096_FP4_Q512_DECODE
+        elif m_val <= 8192:
             out[m_key] = _H4096_I4096_FP4_Q512_W4A8_SMALL
         else:
             out[m_key] = _H4096_I4096_FP4_Q512_CACHED
