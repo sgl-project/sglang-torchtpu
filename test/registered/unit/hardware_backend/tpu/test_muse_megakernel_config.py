@@ -314,6 +314,31 @@ class TestMuseMegakernelUnifiedKV(CustomTestCase):
                 object.__new__(ops.TpuUnifiedSWAKVPool),
             )
 
+    def test_decode_wo_is_kept_except_on_a_pd_prefill_engine(self):
+        for mode, kept in (("null", True), ("decode", True), ("prefill", False)):
+            bag = SimpleNamespace(disaggregation_mode=mode)
+            with patch("sglang.srt.runtime_context.get_disagg", return_value=bag):
+                self.assertEqual(ops._runs_decode_programs(), kept, mode)
+
+    def test_decode_step_without_the_decode_wo_raises(self):
+        from sglang.srt.model_executor.forward_mode import ForwardMode
+
+        for mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            with (
+                patch(
+                    "sglang.srt.model_executor.forward_context.get_attn_backend",
+                    return_value=SimpleNamespace(forward_metadata=None),
+                ),
+                self.assertRaisesRegex(RuntimeError, "P/D prefill engine"),
+            ):
+                ops.MuseMegakernel.forward(
+                    SimpleNamespace(w_wo=None, prefill=True),
+                    embeds=None,
+                    positions=None,
+                    forward_batch=SimpleNamespace(forward_mode=mode),
+                    capture=(),
+                )
+
 
 def _q4_config(
     q: int,

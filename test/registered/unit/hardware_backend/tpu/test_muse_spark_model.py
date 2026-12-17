@@ -1,6 +1,7 @@
 """CPU tests for the Muse Spark TPU model's checkpoint mapping, config, and PP."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
@@ -25,6 +26,7 @@ from sglang_tpu.models.muse_spark import (
     _param_name,
     _to_interleaved_rope,
     _uses_quantized_experts,
+    free_native_weights_replaced_by_ep_megakernel,
 )
 from sglang_tpu.quantization.modelopt_fp4 import TpuModelOptCompatibleFp4Config
 
@@ -730,6 +732,157 @@ class TestMuseSparkHostFp8ExpertLoad(CustomTestCase):
             )
         )
         self.assertTrue(torch.equal(w13_scale_param.data, torch.stack(ref_s)))
+
+
+class _FakeDecoderLayer(torch.nn.Module):
+    """The attributes of a decoder layer an EP megakernel's weight release walks."""
+
+    def __init__(self, hidden: int, pooled: int, experts: int):
+        super().__init__()
+
+        def linear(n_in, n_out, dtype=torch.bfloat16):
+            return torch.nn.Linear(n_in, n_out, bias=False, dtype=dtype)
+
+        self.input_layernorm = MuseSparkRMSNorm(hidden, eps=1e-5, gain_center=1.0)
+        self.self_attn = torch.nn.Module()
+        self.self_attn.qkv_proj = linear(hidden, 12)
+        self.self_attn.gate_proj = linear(hidden, 8)
+        self.self_attn.o_proj = linear(8, hidden)
+        self.mlp = torch.nn.Module()
+        self.mlp.gate = linear(hidden, experts, torch.float32)
+        self.mlp.pre_expert_proj = linear(hidden, pooled)
+        self.mlp.post_expert_proj = linear(pooled, hidden)
+        self.mlp.e_score_correction_bias = torch.nn.Parameter(torch.zeros(experts))
+        self.mlp.pre_expert_norm = MuseSparkRMSNorm(pooled, eps=1e-5, gain_center=1.0)
+
+
+def _fake_megakernel_model(n_layers: int = 3):
+    hidden, pooled, experts, vocab = 16, 8, 4, 32
+    decoder = torch.nn.Module()
+    decoder.layers = torch.nn.ModuleList(
+        _FakeDecoderLayer(hidden, pooled, experts) for _ in range(n_layers)
+    )
+    decoder.rotary_emb = MuseSparkInterleavedRope(8, max_position=64, base=10000.0)
+    decoder.embed_tokens = torch.nn.Embedding(vocab, hidden, dtype=torch.bfloat16)
+    decoder.norm = MuseSparkRMSNorm(hidden, eps=1e-5)
+    model = torch.nn.Module()
+    model.model = decoder
+    model.lm_head = torch.nn.Linear(hidden, vocab, bias=False, dtype=torch.bfloat16)
+    model._megakernel_enabled = True
+    model._megakernel = None
+    return model
+
+
+_FREED_BY_EP_MEGAKERNEL = (
+    "self_attn.qkv_proj.weight",
+    "self_attn.gate_proj.weight",
+    "self_attn.o_proj.weight",
+    "mlp.gate.weight",
+    "mlp.pre_expert_proj.weight",
+    "mlp.post_expert_proj.weight",
+)
+
+
+class TestMuseSparkEpMegakernelWeightRelease(CustomTestCase):
+    def _precompile(self, model, moe_mode: str) -> list:
+        import sglang_tpu.models.muse_spark as muse_mod
+        from sglang_tpu.megakernels.muse_megakernel.ops import MuseMegakernel
+
+        with (
+            patch.object(
+                MuseMegakernel,
+                "from_model",
+                return_value=SimpleNamespace(moe_mode=moe_mode),
+            ),
+            patch("sglang_tpu.fp8_lm_head.TpuFp8LmHeadMethod"),
+            patch.object(
+                muse_mod, "get_parallel", return_value=SimpleNamespace(tp_rank=0)
+            ),
+            patch.object(torch.accelerator, "synchronize"),
+            self.assertLogs(muse_mod.logger, level="INFO") as logs,
+        ):
+            muse_mod.logger.info("precompile")
+            MuseSparkForConditionalGeneration.precompile_kernels_after_loading(model)
+        return logs.output[1:]
+
+    def test_ep_frees_exactly_the_dense_weights_and_rope_tables(self):
+        model = _fake_megakernel_model()
+        decoder = model.model
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        storages = {
+            n: p.data.untyped_storage() for n, p in model.named_parameters()
+        } | {
+            f"model.rotary_emb.{n}": b.untyped_storage()
+            for n, b in decoder.rotary_emb.named_buffers()
+        }
+        intended = {
+            f"model.layers.{i}.{name}"
+            for i in range(len(decoder.layers))
+            for name in _FREED_BY_EP_MEGAKERNEL
+        } | {"model.rotary_emb.cos", "model.rotary_emb.sin"}
+        expected_bytes = sum(storages[n].nbytes() for n in intended)
+
+        logs = self._precompile(model, "ep")
+
+        emptied = {n for n, storage in storages.items() if storage.nbytes() == 0}
+        self.assertEqual(emptied, intended)
+        after = dict(model.named_parameters())
+        # the freed weights leave the module (no zero-size graph input); the rest is intact
+        self.assertEqual(set(before) - set(after), intended & set(before))
+        for name, param in after.items():
+            self.assertTrue(torch.equal(param, before[name]), name)
+        self.assertEqual(dict(decoder.rotary_emb.named_buffers()), {})
+        self.assertTrue(decoder.native_weights_freed)
+        self.assertEqual(len(logs), 1)
+        self.assertIn(f"freed {expected_bytes} bytes", logs[0])
+        # a second pass finds nothing left
+        self.assertEqual(free_native_weights_replaced_by_ep_megakernel(decoder), 0)
+
+    def test_ep_keeps_lm_head_embedding_and_small_parameters(self):
+        model = _fake_megakernel_model()
+        decoder = model.model
+        head, embed = model.lm_head.weight, decoder.embed_tokens.weight
+        head_before, embed_before = head.detach().clone(), embed.detach().clone()
+        self._precompile(model, "ep")
+        self.assertIs(model.lm_head.weight, head)
+        self.assertIs(decoder.embed_tokens.weight, embed)
+        self.assertTrue(torch.equal(head, head_before))
+        self.assertTrue(torch.equal(embed, embed_before))
+        kept = dict(model.named_parameters())
+        for i in range(len(decoder.layers)):
+            for name in (
+                "input_layernorm.weight",
+                "mlp.e_score_correction_bias",
+                "mlp.pre_expert_norm.weight",
+            ):
+                self.assertGreater(kept[f"model.layers.{i}.{name}"].numel(), 0)
+        self.assertGreater(kept["model.norm.weight"].numel(), 0)
+        # device / dtype queries over the parameters still resolve
+        self.assertEqual(next(model.parameters()).device.type, "cpu")
+
+    def test_tp_megakernel_frees_nothing(self):
+        model = _fake_megakernel_model()
+        decoder = model.model
+        before = {n: p.detach().clone() for n, p in model.named_parameters()}
+        tables = {n: b.clone() for n, b in decoder.rotary_emb.named_buffers()}
+        logs = self._precompile(model, "tp")
+        after = dict(model.named_parameters())
+        self.assertEqual(set(after), set(before))
+        for name, param in after.items():
+            self.assertTrue(torch.equal(param, before[name]), name)
+        for name, table in decoder.rotary_emb.named_buffers():
+            self.assertTrue(torch.equal(table, tables[name]), name)
+        self.assertEqual(set(tables), {"cos", "sin"})
+        self.assertFalse(getattr(decoder, "native_weights_freed", False))
+        self.assertEqual(logs, [])
+
+    def test_native_decoder_refuses_to_run_once_freed(self):
+        from sglang_tpu.models.muse_spark import MuseSparkTextModel
+
+        with self.assertRaisesRegex(RuntimeError, "native decoder's dense weights"):
+            MuseSparkTextModel.forward(
+                SimpleNamespace(native_weights_freed=True), None, None, None
+            )
 
 
 class TestMuseSparkCoreApi(CustomTestCase):

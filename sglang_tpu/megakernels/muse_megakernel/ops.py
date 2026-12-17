@@ -244,6 +244,14 @@ def _ep_wo(
     return whole, whole[rank * qd : (rank + 1) * qd].contiguous(), scale
 
 
+def _runs_decode_programs() -> bool:
+    """Whether this engine runs decode or verify steps: all but a P/D prefill engine (the
+    compile policies build no decode or verify program there either)."""
+    from sglang.srt.runtime_context import get_disagg
+
+    return get_disagg().disaggregation_mode != "prefill"
+
+
 def _kperm_index(n: int, device: torch.device) -> torch.Tensor:
     return torch.as_tensor(kperm(n), dtype=torch.int32, device=device)
 
@@ -439,6 +447,7 @@ class MuseMegakernel(torch.nn.Module):
         for name in WEIGHT_NAMES:
             self.register_buffer(f"w_{name}", weights[name], persistent=False)
         # EP: prefill/spep's o-proj reads the whole wo; decode keeps this rank's row block
+        # (w_wo, None on an engine that runs no decode or verify program)
         self.prefill_whole_wo = "wo_full" in weights
         if self.prefill_whole_wo:
             self.register_buffer("w_wo_full", weights["wo_full"], persistent=False)
@@ -501,6 +510,10 @@ class MuseMegakernel(torch.nn.Module):
             )
         if prefill:
             _check_prefill_setup(ROW_ALIGN)
+        # EP extend reads the whole wo (prefill/spep), so the decode-layout row block has a
+        # reader only where decode or verify programs run: never on a P/D prefill engine,
+        # whose scheduler builds extend batches only and whose compile policies skip them.
+        keep_decode_wo = not ep or _runs_decode_programs()
         geo = _ModelSpec(model, ep_ranks=parallel.moe_ep_size if ep else 1)
         decoder = model.model
         L, H = geo.n_layers, geo.hidden
@@ -537,7 +550,8 @@ class MuseMegakernel(torch.nn.Module):
                     attn.o_proj.weight, rank=parallel.tp_rank
                 )
                 wo_full.append(whole)
-                wo.append(mine)
+                if keep_decode_wo:
+                    wo.append(mine)
             else:
                 wo.append(_k_major(attn.o_proj.weight))
             wpool.append(_pool_weight(moe.pre_expert_proj.weight, ep=ep))
@@ -620,7 +634,7 @@ class MuseMegakernel(torch.nn.Module):
             "final_norm": final,
             "smalls": _stack(smalls),
             "wqkvg": _stack(qkvg),
-            "wo": _stack(wo),
+            "wo": _stack(wo) if keep_decode_wo else None,
             "wpool": _stack(wpool),
             "wrouter": _stack(wrouter),
             "wunpool": _stack(wunpool),
@@ -629,7 +643,9 @@ class MuseMegakernel(torch.nn.Module):
             weights["wo_full"] = _stack(wo_full)
         if prefill and not ep:
             weights.update({f"sptp_{n}": _stack(ts) for n, ts in sptp_w.items()})
-        extra = sum(t.numel() * t.element_size() for t in weights.values())
+        extra = sum(
+            t.numel() * t.element_size() for t in weights.values() if t is not None
+        )
         logger.info(
             "Muse megakernel prepared: %d layers, experts %s, %.2f GiB of K-major copies per device",
             L,
@@ -1250,6 +1266,11 @@ class MuseMegakernel(torch.nn.Module):
                 raise ValueError(f"the Muse megakernel does not run {mode} steps")
             return self._forward_prefill(
                 embeds=embeds, positions=positions, backend=backend, capture=capture
+            )
+        if self.w_wo is None:
+            raise RuntimeError(
+                f"Muse EP megakernel: a {mode.name} step reached a P/D prefill engine, "
+                "which keeps no decode-layout o_proj weights (it runs extend only)"
             )
         page_indices = md.page_indices
         swa_page_indices = _swa_tables(md)
