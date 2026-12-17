@@ -332,6 +332,7 @@ def _kn_chip_sharded_impl(
     rpa_short_meta_off: int,
     cfg,
     has_spec_slot_arg: bool,
+    has_rep_lid_arg: bool = False,
     has_free_params_arg: bool,
     interpret_mode: bool,
     alias_mate_recv: bool,
@@ -479,6 +480,7 @@ def _kn_chip_sharded_impl(
     rank_ref = next(it)
     layer_meta_smem = next(it)  # (K, 4) i32: [is_full, kv_lid, full_ord, has_rope]
     rep_meta_stack = next(it) if num_replicas > 0 else None  # (K, 4, tp * n_rep)
+    rep_lid_stack = next(it) if (num_replicas > 0 and has_rep_lid_arg) else None  # (K,)
     spec_slot_stack = next(it) if has_spec_slot_arg else None  # (K, 1)
     free_params_stack = next(it) if has_free_params_arg else None  # (K, 4)
     use_swa_compact = swa_compact_w_pg is not None
@@ -892,12 +894,22 @@ def _kn_chip_sharded_impl(
         w1_u32 = w1_l if w1_l.dtype == jnp.uint32 else w1_l.bitcast(jnp.uint32)
         w2_u32 = w2_l if w2_l.dtype == jnp.uint32 else w2_l.bitcast(jnp.uint32)
         if num_replicas > 0:
-            rw1_l = rep_w1_stack.at[post_li]
-            rw2_l = rep_w2_stack.at[post_li]
+            if rep_lid_stack is not None:
+                # Non-replicated layers (rep_lid < 0) already have all -1 in rep_meta_stack[post_li, :4, :],
+                # so clamping to 0 keeps HBM refs valid while replica planning/routing cleanly no-op.
+                safe_rep_li = jnp.clip(
+                    rep_lid_stack[post_li],
+                    jnp.int32(0),
+                    jnp.int32(int(rep_w1_stack.shape[0]) - 1),
+                )
+            else:
+                safe_rep_li = post_li
+            rw1_l = rep_w1_stack.at[safe_rep_li]
+            rw2_l = rep_w2_stack.at[safe_rep_li]
             rw1_u32 = rw1_l if rw1_l.dtype == jnp.uint32 else rw1_l.bitcast(jnp.uint32)
             rw2_u32 = rw2_l if rw2_l.dtype == jnp.uint32 else rw2_l.bitcast(jnp.uint32)
-            rs1_l = rep_s1_stack.at[post_li]
-            rs2_l = rep_s2_stack.at[post_li]
+            rs1_l = rep_s1_stack.at[safe_rep_li]
+            rs2_l = rep_s2_stack.at[safe_rep_li]
             rm_l = rep_meta_stack.at[post_li]
         else:
             rw1_u32 = rs1_l = rw2_u32 = rs2_l = rm_l = None
@@ -4448,7 +4460,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         rep_s1_stack[0] if rep_s1_stack is not None else None,
         rep_w2_stack[0] if rep_w2_stack is not None else None,
         rep_s2_stack[0] if rep_s2_stack is not None else None,
-        replica_meta_stack[0] if replica_meta_stack is not None else None,
+        replica_meta_stack[0, :4, :] if replica_meta_stack is not None else None,
         spec_home_slot_stack[0] if spec_home_slot_stack is not None else None,
         free_params_stack[0] if free_params_stack is not None else None,
         world_size=world_size, fuse_qkv_epi=True, config=eff_cfg, interpret=interpret,
@@ -5284,15 +5296,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 (not use_3scope)
                 and rows == 64
                 and sh_grp_ful == 64
-                and _is_shfp8_122
+                and (_is_shfp8_122 or _is_bf16_122)
                 and _cf_sh122.chunk_sz == 8192
                 and _cf_sh122.sh_sub_chunk == 2048
                 and _pg_cur_127 == 2
                 and _pbp_cur_127 == 16
                 and _cf_sh122.num_slots >= 5
             ):
-                # Wave-128 (STRICT 0-ULP): TP=8 2-scope B=64 SH64 c=8192 s=5->4 (20M->16M unlocks outer_2s_l2:
-                # -126.5us, -10KB).
+                # Wave-128/149 (STRICT 0-ULP): TP=8 2-scope B=64 BF64/SH64 c=8192 s=5->4 (20M->16M
+                # unlocks outer_2s_l2: -0.64%..-0.99% BF64, -126.5us SH64).
                 _sh_upd_122 = (8192, 2048, _pg_cur_127, _pbp_cur_127, 4)
         if _sh_upd_122 is not None:
             _c_sh, _sub_sh, _pg_sh, _pbp_sh, _s_sh = _sh_upd_122
@@ -6302,6 +6314,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 vmem((_rp_rs, _q_rs), jnp.bfloat16),
             )
     num_rep = st["num_replicas"]
+    has_rep_lid = bool(
+        num_rep > 0 and replica_meta_stack is not None and int(replica_meta_stack.shape[1]) >= 5
+    )
     has_spec = spec_home_slot_stack is not None
     has_fp = free_params_stack is not None
     scalar_args = [
@@ -6309,7 +6324,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         layer_meta_smem_cast(layer_meta_i32),
     ]
     if num_rep > 0:
-        scalar_args.append(replica_meta_stack)
+        # Keep rep_meta_stack 4-row in PrefetchScalarGridSpec and pass row 4 as 1D (K,)
+        # to avoid TPU7x SMEM/IMEM bloat (+526..+734 KB) on B=128 256K.
+        scalar_args.append(replica_meta_stack[:, :4, :])
+    if has_rep_lid:
+        scalar_args.append(replica_meta_stack[:, 4, 0])
     if has_spec:
         # Keep (K, 1) so spec_slot_stack.at[post_li] stays a 1D (1,) ref for spec_slot_ref[0].
         scalar_args.append(spec_home_slot_stack.reshape(-1, 1).astype(jnp.int32))
@@ -6687,6 +6706,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         rpa_short_meta_off=max_smem,
         cfg=st["config"],
         has_spec_slot_arg=has_spec,
+        has_rep_lid_arg=has_rep_lid,
         has_free_params_arg=has_fp,
         interpret_mode=interpret,
         alias_mate_recv=bool(st["alias_mate_recv"]),

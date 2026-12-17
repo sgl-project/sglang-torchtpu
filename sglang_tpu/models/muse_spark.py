@@ -11086,15 +11086,19 @@ class MuseSparkForConditionalGeneration(nn.Module):
 
         mlp0 = kn_layers[0].mlp
         bf16_router = resolve_kn_weight(mlp0, "_w7_wrouter_km").dtype == torch.bfloat16
-        num_rep = int(mlp0.__dict__.get("_fused_decode_num_replicas", 0))
+        layer_reps = [
+            int(lyr.mlp.__dict__.get("_fused_decode_num_replicas", 0))
+            for lyr in kn_layers
+        ]
+        num_rep = max(layer_reps, default=0)
         has_spec = bool(mlp0.__dict__.get("_fused_decode_has_spec_slot", False))
         cost_mode = str(mlp0.__dict__.get("_fused_decode_replica_cost_mode", "tiles"))
         has_fp = any(mlp0._free_params_for_batch(b) is not None for b in (32, 64, 128, 256, 384, 512))
-        for lyr in kn_layers:
+        for lyr, r_l in zip(kn_layers, layer_reps):
             m = lyr.mlp
             if (
                 (resolve_kn_weight(m, "_w7_wrouter_km").dtype == torch.bfloat16) != bf16_router
-                or int(m.__dict__.get("_fused_decode_num_replicas", 0)) != num_rep
+                or r_l not in (0, num_rep)
                 or bool(m.__dict__.get("_fused_decode_has_spec_slot", False)) != has_spec
                 or str(m.__dict__.get("_fused_decode_replica_cost_mode", "tiles")) != cost_mode
                 or ("_w9_step_c_vecs_f32_chip" not in lyr._buffers)
@@ -11350,15 +11354,26 @@ class MuseSparkForConditionalGeneration(nn.Module):
         attn_items_src = [l0_attn, *next_attns] if l0_first_armed else next_attns
         wqkv_items = [(na, "_w7_wqkv_w8k", resolve_kn_weight(na, "_w7_wqkv_w8k"), False) for na in attn_items_src]
         wgate_items = [(na, "_w7_wgate_w8k", resolve_kn_weight(na, "_w7_wgate_w8k"), False) for na in attn_items_src]
+        rep_layers = [l for l, r_l in zip(kn_layers, layer_reps) if r_l > 0]
+        full_rep_layers = num_rep > 0 and len(rep_layers) == len(kn_layers)
         rep_groups = (
             [
-                ("rep_w1", [(l.mlp, "_fused_decode_rep_w1", resolve_kn_weight(l.mlp, "_fused_decode_rep_w1"), False) for l in kn_layers], True),
-                ("rep_s1", [(l.mlp, "_fused_decode_rep_s1", resolve_kn_weight(l.mlp, "_fused_decode_rep_s1"), False) for l in kn_layers], False),
-                ("rep_w2", [(l.mlp, "_fused_decode_rep_w2", resolve_kn_weight(l.mlp, "_fused_decode_rep_w2"), False) for l in kn_layers], True),
-                ("rep_s2", [(l.mlp, "_fused_decode_rep_s2", resolve_kn_weight(l.mlp, "_fused_decode_rep_s2"), False) for l in kn_layers], False),
-                ("rep_meta", [(l.mlp, "_fused_decode_replica_meta", resolve_kn_weight(l.mlp, "_fused_decode_replica_meta"), False) for l in kn_layers], False),
+                ("rep_w1", [(l.mlp, "_fused_decode_rep_w1", resolve_kn_weight(l.mlp, "_fused_decode_rep_w1"), False) for l in rep_layers], True),
+                ("rep_s1", [(l.mlp, "_fused_decode_rep_s1", resolve_kn_weight(l.mlp, "_fused_decode_rep_s1"), False) for l in rep_layers], False),
+                ("rep_w2", [(l.mlp, "_fused_decode_rep_w2", resolve_kn_weight(l.mlp, "_fused_decode_rep_w2"), False) for l in rep_layers], True),
+                ("rep_s2", [(l.mlp, "_fused_decode_rep_s2", resolve_kn_weight(l.mlp, "_fused_decode_rep_s2"), False) for l in rep_layers], False),
+                *(
+                    [("rep_meta", [(l.mlp, "_fused_decode_replica_meta", resolve_kn_weight(l.mlp, "_fused_decode_replica_meta"), False) for l in rep_layers], False)]
+                    if full_rep_layers
+                    else []
+                ),
             ]
             if num_rep > 0
+            else []
+        )
+        rep_meta_items = (
+            [(l.mlp, "_fused_decode_replica_meta", resolve_kn_weight(l.mlp, "_fused_decode_replica_meta"), False) for l in rep_layers]
+            if (num_rep > 0 and not full_rep_layers)
             else []
         )
         spec_items = (
@@ -11372,6 +11387,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
             wo_items, wpre_items, wrtr_items, w1_items, s1_items, w2_items, s2_items,
             wpost_items, wqkv_items, wgate_items,
             *(grp for _, grp, _ in rep_groups),
+            *([rep_meta_items] if rep_meta_items else []),
             *([spec_items] if has_spec else []),
         ]
         for grp in required_groups:
@@ -11412,6 +11428,24 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 _stack_buf(nm, grp, sync_after=do_sync)
                 for nm, grp, do_sync in rep_groups
             )
+            if not full_rep_layers:
+                meta_cols = int(rep_meta_items[0][2].shape[1])
+                rep_meta_cpu = torch.full(
+                    (kn_k, 5, meta_cols), -1, dtype=torch.int32
+                )
+                next_rep_lid = 0
+                for idx_l, (lyr, r_l) in enumerate(zip(kn_layers, layer_reps)):
+                    if r_l <= 0:
+                        continue
+                    old_meta = resolve_kn_weight(lyr.mlp, "_fused_decode_replica_meta")
+                    rep_meta_cpu[idx_l, :4, :].copy_(old_meta.detach().cpu().to(torch.int32))
+                    rep_meta_cpu[idx_l, 4, :].fill_(next_rep_lid)
+                    next_rep_lid += 1
+                rep_meta_stack = rep_meta_cpu.to(device=v0.device, copy=True)
+                self.model.register_buffer(
+                    "_w76_kn_rep_meta", rep_meta_stack, persistent=False
+                )
+                rep_tail = (*rep_tail, rep_meta_stack)
 
         spec_slot_stack = (
             _stack_buf("spec_slot_stack", spec_items) if has_spec else None
@@ -12482,8 +12516,15 @@ class MuseSparkForConditionalGeneration(nn.Module):
             or _env_get("SGLANG_TPU_MUSE_KERNEL_DECODE_SPARSE_FP8", False)
             or int(_env_get("SGLANG_TPU_MUSE_QUANT_BOUNDARY_MOE_FP4", 0)) != 0
         )
-        plans = {}
-        spec_hot_slots = {}
+        top_k_layers = int(
+            tpu_envs.SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_TOP_K_LAYERS.get() or 0
+        )
+        if top_k_layers < 0:
+            raise ValueError(
+                "SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_TOP_K_LAYERS must be >= 0, "
+                f"got {top_k_layers}"
+            )
+        candidates: list[tuple[int, object, object]] = []
         for layer_idx in range(self.start_layer, self.end_layer):
             mlp = self.model.layers[layer_idx].mlp
             if not getattr(mlp, "quantized_experts", False) and not allow_boundary_rep:
@@ -12496,8 +12537,25 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 self.text_config.num_local_experts,
             )
             placement = None if order is None else order.cpu().numpy()
+            candidates.append((layer_idx, counts, placement))
+        keep_rep_layers: Optional[set[int]] = None
+        if num_replicas > 0 and 0 < top_k_layers < len(candidates):
+            scored: list[tuple[float, int]] = []
+            for layer_idx, counts, placement in candidates:
+                placed = counts[placement] if placement is not None else counts
+                owner_totals = placed.reshape(num_owners, -1).sum(axis=1)
+                mean_o = float(owner_totals.mean())
+                imb = float(owner_totals.max() / mean_o) if mean_o > 0.0 else 0.0
+                scored.append((-imb, layer_idx))
+            scored.sort()
+            keep_rep_layers = {lid for _, lid in scored[:top_k_layers]}
+        plans = {}
+        spec_hot_slots = {}
+        for layer_idx, counts, placement in candidates:
             plan = None
-            if num_replicas > 0:
+            if num_replicas > 0 and (
+                keep_rep_layers is None or layer_idx in keep_rep_layers
+            ):
                 plan = build_preloaded_replica_plan(
                     counts,
                     num_owners=num_owners,

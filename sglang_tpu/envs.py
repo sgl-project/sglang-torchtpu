@@ -485,6 +485,10 @@ class TpuEnvs:
     # Muse decode §4.5b cross-chip preloaded hot-expert replica slots per owner
     # (0 = off; 1, 2, or 4). Composes with DECODE_FUSE_ALL and DECODE_EP_TP2.
     SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_SLOTS = EnvInt(0)
+    # Optional top-K most imbalanced layers to preload §4.5b replicas (0 = all layers;
+    # >0 restricts replica allocation/planning to the top-K imbalanced layers, freeing
+    # HBM on balanced layers).
+    SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_TOP_K_LAYERS = EnvInt(0)
     # Optional [num_layers, 256] calibration counts file (.json/.npy/.pt/.jsonl) for
     # selecting preloaded hot-expert replicas when DECODE_REPLICA_SLOTS > 0.
     SGLANG_TPU_MUSE_KERNEL_DECODE_REPLICA_STATS_PATH = EnvStr("")
