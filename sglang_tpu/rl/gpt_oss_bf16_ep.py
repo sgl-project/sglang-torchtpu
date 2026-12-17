@@ -1,18 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""EP dim-0 slicing for BF16 GPT-OSS expert weights and biases on TPU.
+"""Load BF16 GPT-OSS experts on the owning EP rank.
 
-Why: GptOssForCausalLM._load_normal_weights passes full (num_experts, ...) BF16
-     expert weights and biases directly into FusedMoE.weight_loader_fused without
-     slicing dim 0 for moe_ep_size > 1 (unlike _load_mxfp4_experts_weights), and
-     mutates down_proj_bias in place with .zero_() on moe_tp_rank != 0.
-How: AROUND sglang.srt.models.gpt_oss.GptOssForCausalLM._load_normal_weights:
-     slice full (num_experts, ...) expert tensors to this rank's EP shard while
-     passing already-EP-local reload slices (e.g. from tpu-sync / ICI) through
-     unchanged, and pass a fresh zeros_like buffer for down_proj_bias when
-     moe_tp_rank != 0.
-Upstream PR or issue: not filed.
-Remove when: GptOssForCausalLM._load_normal_weights handles EP dim-0 slicing and
-     non-mutating w2_weight_bias zeroing upstream.
+Why: The loader expects local experts and may zero `down_proj_bias` in place.
+How: Wrap GptOssForCausalLM._load_normal_weights (AROUND) to slice full tensors,
+     pass through local shards and give nonzero MoE TP ranks a private zero bias.
+Upstream PR or issue: None in sgl-project/sglang yet.
+Remove when: The loader handles EP sharding without mutating checkpoint tensors.
 """
 
 from __future__ import annotations

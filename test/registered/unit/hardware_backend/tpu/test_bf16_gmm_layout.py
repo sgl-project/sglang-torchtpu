@@ -197,7 +197,6 @@ class TestBf16GmmLayout(CustomTestCase):
             torch.testing.assert_close(got, want, rtol=0, atol=0, msg=name)
 
     def test_other_moe_layers_keep_cores_layout(self):
-        """Only gpt-oss's swigluoai experts take bf16_gmm_layout; stubs without activation do not."""
         self.assertFalse(
             bf16_gmm_layout.uses_bf16_gmm_layout(
                 types.SimpleNamespace(
@@ -269,7 +268,6 @@ class TestBf16GmmLayout(CustomTestCase):
             captured["model.layers.0.mlp.experts.down_proj_bias"],
             torch.zeros(2, 4, dtype=torch.bfloat16),
         )
-        # Caller's down_bias must not be mutated in place
         torch.testing.assert_close(down_bias, torch.ones(8, 4, dtype=torch.bfloat16))
 
 

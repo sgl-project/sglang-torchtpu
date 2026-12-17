@@ -185,7 +185,6 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
     def test_gpt_oss_fused_moe_ep_receive_specs(
         self, _name: str, ep_size: int, ep_rank: int, expected_local: int
     ) -> None:
-        # 3D weights and 2D biases are EP-sharded on dim 0 without per-expert unrolling.
         spec_gu = tpu_sync_receiver.build_receive_spec(
             "model.layers.0.mlp.experts.gate_up_proj",
             [32, 2880, 5760],
@@ -223,7 +222,6 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
         self.assertTrue(tpu_sync_receiver._accepts_grouped_expert_keys(model))
 
     def test_inkling_fused_parameters_receive_per_expert_updates(self) -> None:
-        # Exercise the real loader with only the two local experts on EP rank 1.
         model = InklingForConditionalGeneration.__new__(InklingForConditionalGeneration)
         torch.nn.Module.__init__(model)
         model.text_config = SimpleNamespace(

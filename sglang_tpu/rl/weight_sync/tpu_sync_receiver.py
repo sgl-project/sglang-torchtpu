@@ -4,10 +4,8 @@
 Design highlights:
   - Preserves exact per-tensor wire dtypes (e.g. float32 for Qwen3.5 GDN A_log /
     dt_bias alongside bfloat16 projection weights).
-  - Supports 3D grouped MoE expert tensors (`.experts.gate_up_proj` /
-    `.experts.down_proj`) with EP dim-0 sharding: each EP rank receives only its
-    own `E // ep_size` experts. GPT-OSS loads grouped HF keys directly. Other
-    loaders receive per-expert names (`experts.{id}.{gate,up,down}_proj.weight`).
+  - Each EP rank receives its share of grouped expert weights and biases.
+    GPT-OSS loads grouped weights directly. Other loaders get per-expert keys.
   - Zero resident HBM staging overhead during rollout generation: staging
     tensors are bound only during the active weight-sync window (so tpu-sync's
     ON_ARRIVAL / PRE_TILED tree broadcast has valid device layouts; see
@@ -41,8 +39,7 @@ _GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_b
 
 
 def _accepts_grouped_expert_keys(model: torch.nn.Module) -> bool:
-    # Inkling also uses weight_loader_fused internally, but its load_weights
-    # requires per-expert HF names for online updates.
+    # Inkling uses fused storage but requires per-expert keys for online updates.
     from sglang.srt.models.gpt_oss import GptOssForCausalLM
 
     return isinstance(model, GptOssForCausalLM)
