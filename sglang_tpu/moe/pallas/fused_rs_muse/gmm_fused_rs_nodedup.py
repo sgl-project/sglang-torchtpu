@@ -6188,6 +6188,28 @@ def gmm_v2_fused_rs(
         and not enable_chipmate
         and num_w1_bufs * tile_n1 <= 4096
     )
+    _w1_vmem_bytes = (
+        num_w1_bufs
+        * tile_k1
+        * (tile_n1 * 2 if act_fn else tile_n1)
+        * jax.dtypes.itemsize_bits(w1.dtype)
+        // 8
+    )
+    _w2_vmem_bytes = (
+        num_w2_bufs
+        * tile_k2
+        * tile_n2
+        * jax.dtypes.itemsize_bits(w2.dtype)
+        // 8
+    )
+    _stg8_vmem_safe = (
+        _stg_vmem_safe
+        and num_w2_bufs * tile_n2 <= 8192
+        and (_w1_vmem_bytes + _w2_vmem_bytes) <= 32 * 1024 * 1024
+        and not use_dedicated_w2_fp8_cache
+        and not use_rhs_fp8_strip_buf
+        and not use_w2_prequant_cache
+    )
     _eff_stg_slots = (
         _raw_stg_slots
         if (
@@ -6196,7 +6218,10 @@ def gmm_v2_fused_rs(
         )
         else (
             8
-            if (eff_static_fp8_rs > 0.0 and _stg_base_ok and not enable_chipmate)
+            if (
+                (eff_static_fp8_rs > 0.0 and _stg_base_ok and not enable_chipmate)
+                or (_raw_stg_slots == 0 and _stg8_vmem_safe and ep_size == 8)
+            )
             else (
                 6
                 if (
@@ -6250,8 +6275,9 @@ def gmm_v2_fused_rs(
             out_dtype,
         ),
         # scatter_staging_3x_ref — 4D: 8-slot staging under static FP8 RS (1 MiB/slot, reuses
-        # existing 8-slot sems & tiled_out_1x VMEM headroom to absorb ICI RS jitter); 6-slot
-        # default under VMEM-safe BF16 RS (4D weights / no chipmate, tile_m<=256, ep_size==8); 4 otherwise.
+        # existing 8-slot sems & tiled_out_1x VMEM headroom to absorb ICI RS jitter) or
+        # VMEM-safe BF16 RS (4D weights / no chipmate, tile_m<=256, num_w1_bufs*tile_n1<=4096,
+        # num_w2_bufs*tile_n2<=8192, w1+w2 VMEM <= 32 MiB, ep_size==8); 6-slot when W2 VMEM budget is wider; 4 otherwise.
         pltpu.VMEM(
             (_eff_stg_slots, tile_m, n2_cols, num_lanes),
             stg_payload_dtype,
