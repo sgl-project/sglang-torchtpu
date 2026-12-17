@@ -5118,8 +5118,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_121,
                     scope2_shapes=tuple(_s2_121),
                 )
-    # Wave-122/125/127 (mk-decode-w122/w125/w127): shared64/128/256 promotions in K=N
-    # (100% STRICT 0-ULP for w127 B in (128, 256, 384), preserving private-tail (pg, pbp) and all opt-outs):
+    # Wave-122/125/127/151 (mk-decode-w122/w125/w127, dec-rpa-w151): shared32/64/128/256 promotions in K=N
+    # (100% STRICT 0-ULP for w127 B in (128, 256, 384) and w151 shared32 B in (32..384), preserving
+    # private-tail (pg, pbp) and all opt-outs):
+    # - shared32 (w151, 0-ULP): TP=8 explicit c=4096 BF32/SH32 pps>32 (B=32,64,128,384; B=256 when
+    #   lhs_fp8=True) -> c=4096 sub=2048 s=4 (-1.79%..-5.42% across K=62 vs c=4096 s=3, preserving
+    #   default c=8192 s=3 strictly untouched for #16701 0-ULP).
     # - B=512 (w122/w125): TP=16 SH64/128/256 & BF64/128/256; TP=8 SH64/BF64 c4k s=3, SH128/256 & BF128/256 c16k s=3.
     # - B=256 (w127, 0-ULP): TP=16 SH256 -> c=8192 sub=4096 s=3 (-852..-908us P544/MIX544, -238us 64K);
     #   TP=8 SH64/BF64 -> s=4 (spl=(0,1) hoist_split_b2: -434..-535us), BF128/SH128/BF256 -> c=16384 s=4 (-376..-637us),
@@ -5127,8 +5131,23 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     # - B=384 (w127, 0-ULP): TP=8 BF128/SH128 -> c=16384 s=3 (-181..-307us, 0 extra VMEM, idempotent w/ w119).
     # - B=128 (w127, 0-ULP, 2-scope): TP=8 BF128/SH128 -> c=16384 s=4 (20M->16M unlocks outer_2s_l2: -104..-262us, -77KB).
     if (
-        ((use_3scope and rows in (128, 256, 384, 512)) or ((not use_3scope) and rows in (64, 128)))
-        and sh_grp_ful in (64, 128, 256)
+        (
+            (
+                sh_grp_ful in (64, 128, 256)
+                and (
+                    (use_3scope and rows in (128, 256, 384, 512))
+                    or ((not use_3scope) and rows in (64, 128))
+                )
+            )
+            or (
+                sh_grp_ful == 32
+                and world_size == 8
+                and kv_pack_dense2
+                and rows in (32, 64, 128, 256, 384)
+                and pps_ful > 32
+                and (rows != 256 or bool(getattr(st["config"], "lhs_fp8", False)))
+            )
+        )
         and ("batchfull" in _ful_toks_121)
         and (not plan_ful["has_quest"])
         and (not _has_slot_override(rpa_mode_str_ful))
@@ -5363,6 +5382,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 # Wave-128/149 (STRICT 0-ULP): TP=8 2-scope B=64 BF64/SH64 c=8192 s=5->4 (20M->16M
                 # unlocks outer_2s_l2: -0.64%..-0.99% BF64, -126.5us SH64).
                 _sh_upd_122 = (8192, 2048, _pg_cur_127, _pbp_cur_127, 4)
+            elif (
+                sh_grp_ful == 32
+                and _pg_cur_127 <= 1
+                and _cf_sh122.chunk_sz == 4096
+                and _cf_sh122.sh_sub_chunk == 2048
+                and _cf_sh122.num_slots == 3
+            ):
+                # Wave-151 (STRICT 0-ULP): TP=8 D2 explicit c=4096 shared32 BF32/SH32 (pps>32,
+                # B=32..384; B=256 gated on lhs_fp8=True, excluding SHARED32_PG1=1) promotes
+                # s=3 -> s=4 while keeping default c=8192 s=3 untouched (-1.79%..-5.42% K=62).
+                _sh_upd_122 = (4096, 2048, _pg_cur_127, _pbp_cur_127, 4)
         if _sh_upd_122 is not None:
             _c_sh, _sub_sh, _pg_sh, _pbp_sh, _s_sh = _sh_upd_122
             _ps_sh = phys_ful * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
