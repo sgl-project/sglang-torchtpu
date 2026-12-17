@@ -49,6 +49,8 @@ __all__ = [
 _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
 # Atomic kill switch for W9=0 SWA-2048 fused query-epilogue (`sw2048_fuse`).
 _ENABLE_W9_OFF_SW2048_FUSE = True
+# Atomic kill switch for W9=0 TP=8 dense2 <=32K Full-Attn K/V 2x-reuse (`nomk_k2`).
+_ENABLE_W9_OFF_FULL_NOMK_K2 = True
 
 
 def _import_v3_kernel():
@@ -900,6 +902,7 @@ def _invoke_v3_kernel(
             "mrb4",
             "f32_exp",
             "staged_qo",
+            "nomk_k2",
         ):
             if w7_opt in all_prefill_toks:
                 prefill_opts.add(w7_opt)
@@ -990,6 +993,21 @@ def _invoke_v3_kernel(
             )
         ):
             prefill_opts.add("sw2048_fuse")
+        if (
+            _ENABLE_W9_OFF_FULL_NOMK_K2
+            and not use_w9_preset
+            and sliding_window is None
+            and not is_lc_full
+            and prefill_mode in _STATIONARY_Q_V2_MODES
+            and is_tp8_sq_shape
+            and use_dense2
+            and not use_bd4
+            and "mk128" not in prefill_opts
+            and "staged_qo" not in prefill_opts
+            and "nonomk_k2" not in raw_all_toks
+            and "nofull_nomk_k2" not in raw_all_toks
+        ):
+            prefill_opts.add("nomk_k2")
         raw_ptk = (
             int(topk_slices_override)
             if topk_slices_override is not None
