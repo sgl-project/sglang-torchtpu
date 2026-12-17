@@ -53,6 +53,8 @@ _ENABLE_W9_OFF_SW2048_FUSE = True
 _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 # Atomic kill switch for W9=0 TP=8 dense2 16K Full-Attn bkv=4096.
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
+# Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
+_ENABLE_W9_OFF_TP16_LC_BQ8192 = True
 
 
 def _import_v3_kernel():
@@ -691,6 +693,29 @@ def _invoke_v3_kernel(
             and "full_bq1024" not in all_prefill_toks
         ):
             eff_lc_toks.add("bq4096")
+            if (
+                num_q_tokens >= 1024
+                and "nostaged_qo" not in eff_lc_toks
+                and "nostaged_qo" not in raw_all_toks
+            ):
+                eff_lc_toks.add("staged_qo")
+        if (
+            _ENABLE_W9_OFF_TP16_LC_BQ8192
+            and not use_w9_preset
+            and is_lc_full
+            and is_dense_lc_tp16
+            and "nobq8192" not in raw_all_toks
+            and "nobq8192" not in eff_lc_toks
+            and "nobq4096" not in raw_all_toks
+            and "nobq4096" not in eff_lc_toks
+            and not (
+                eff_lc_toks
+                & {"bq256", "bq512", "bq1024", "bq2048", "bq4096", "bq8192"}
+            )
+            and "full_bq512" not in all_prefill_toks
+            and "full_bq1024" not in all_prefill_toks
+        ):
+            eff_lc_toks.add("bq8192")
             if (
                 num_q_tokens >= 1024
                 and "nostaged_qo" not in eff_lc_toks
