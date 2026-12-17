@@ -1159,6 +1159,10 @@ class TpuEnvs:
     # Unlock shared-prefix decode batches down to bs=8 (group_size=8 -> 128-row
     # MXU tile) for Long-Context c=8 workloads.
     SGLANG_TPU_RPA_SHARED_BS8 = EnvBool(True)
+    # Opt-in repacked 1-sequence (pg=2, pbp=16, sub_pg=8) paged-ring1 private tail for
+    # BF32 shared32 dense2 decode (B<=128, -21%..-52% latency at <=1-ULP mad0<=6.1e-5;
+    # default False keeps strict 0-ULP intact).
+    SGLANG_TPU_RPA_V3_DECODE_SHARED32_PG1 = EnvBool(False)
     # Optional RPAd_fast / RPAm diagnostic probe mode ("", "dense_kv", "nodma", "nocompute", "nokvwrite").
     SGLANG_TPU_RPA_V3_DECODE_PROBE = EnvStr("")
     # Wave-7 RPAm Stationary-Q prefill options (comma/underscore tokens: fp8_kv, fp8_qk,

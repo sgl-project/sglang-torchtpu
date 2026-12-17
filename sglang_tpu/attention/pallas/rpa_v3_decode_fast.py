@@ -301,6 +301,13 @@ def _parse_duo_tokens(toks: set[str]) -> tuple[int, int]:
     return sink, win
 
 
+def _is_shared32_pg1_enabled() -> bool:
+    from sglang_tpu.envs import envs
+
+    env = getattr(envs, "SGLANG_TPU_RPA_V3_DECODE_SHARED32_PG1", None)
+    return bool(env is not None and env.get())
+
+
 def _is_w8_enabled(mode_str: str) -> bool:
     from sglang_tpu.envs import envs
 
@@ -1292,6 +1299,16 @@ def parse_decode_fast_config(
                 if q_val >= 8:
                     quest_top_k = q_val
                 break
+    sh32_bf_pg1 = (
+        _is_shared32_pg1_enabled()
+        and use_priv_grp
+        and (not kv_pack_bd4)
+        and kv_pack_dense2
+        and (eff_shared_group == 32)
+        and (not (shared_fp8_qkpv or shared_fp8_pv_only))
+        and (b_tokens is None or b_tokens <= 128)
+        and not (toks_cfg & {"privg4", "pbp4"})
+    )
     return DecodeFastConfig(
         num_slots=num_slots,
         chunk_sz=chunk_sz,
@@ -1322,13 +1339,20 @@ def parse_decode_fast_config(
         ring_group_size=eff_ring_grp,
         priv_group_size=(
             2
-            if (use_priv_grp and kv_pack_bd4 and eff_shared_group == 64 and shared_fp8_qkpv)
+            if (
+                sh32_bf_pg1
+                or (use_priv_grp and kv_pack_bd4 and eff_shared_group == 64 and shared_fp8_qkpv)
+            )
             else (4 if use_priv_grp else 1)
         ),
         priv_blk_pages=(
-            min(8 if (kv_pack_bd4 and (eff_shared_group >= 64 or max_ring_pages >= 32)) else 4, max_ring_pages)
-            if use_priv_grp
-            else 0
+            16
+            if sh32_bf_pg1
+            else (
+                min(8 if (kv_pack_bd4 and (eff_shared_group >= 64 or max_ring_pages >= 32)) else 4, max_ring_pages)
+                if use_priv_grp
+                else 0
+            )
         ),
         sh_sub_chunk=sh_sub_chunk,
         no_tail_san=(
@@ -6847,6 +6871,18 @@ def _run_rpad_vmem_core(
                 or (bool(_ENABLE_W136_B64_PG1_LC) and (max_num_tokens == 64))
             )
         )
+        _use_sh32_bf_pg1 = bool(
+            _is_shared32_pg1_enabled()
+            and (not init_from_hoist)
+            and (not kv_pack_bd4)
+            and kv_pack_dense2
+            and (not cfg.shared_fp8_qkpv)
+            and (not cfg.shared_fp8_pv_only)
+            and (cfg.shared_group_size == 32)
+            and (grp_sz == 2)
+            and (blk_pg == 16)
+            and (max_num_tokens <= 128)
+        )
         _use_pg1_always = (
             _use_pg1_repack
             and (
@@ -6863,6 +6899,9 @@ def _run_rpad_vmem_core(
                                     and (grp_sz == 2)
                                     and (blk_pg == 32)
                                     and (max_num_tokens in (64, 128, 256, 384))
+                                )
+                                or (
+                                    _use_sh32_bf_pg1
                                 )
                                 or (
                                     kv_pack_dense2
@@ -8776,6 +8815,7 @@ def _run_rpad_vmem_core(
                                 or kv_pack_bd4
                                 or (max_num_tokens >= 128)
                                 or (bool(_ENABLE_W137_D2_PG1) and kv_pack_dense2 and (max_num_tokens == 64))
+                                or _use_sh32_bf_pg1
                             )
                         )
                         if _pg1_tail_pipe:
@@ -8996,7 +9036,7 @@ def _run_rpad_vmem_core(
             )
 
         if _use_pg1_always:
-            _run_repacked_pg1(grp_sz * blk_pg, blk_pg)
+            _run_repacked_pg1(grp_sz * blk_pg, 8 if _use_sh32_bf_pg1 else blk_pg)
         elif _use_pg1_repack:
             @pl.when(~_batch_has_dead)
             def _pipe_uniform():

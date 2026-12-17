@@ -5625,6 +5625,17 @@ def resolve_step_c_rpa_plan(
             bkv_slot_pages = need_pg4_slot
         else:
             cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=2, priv_blk_pages=8)
+    elif (
+        priv_grp > 1
+        and kv_pack_dense2
+        and sh_grp == 32
+        and eff_b <= 128
+        and (not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
+        and priv_grp == 2
+        and priv_blk_pg == 16
+        and bool(getattr(_rpa_mod, "_is_shared32_pg1_enabled", lambda: False)())
+    ):
+        bkv_slot_pages = max(bkv_slot_pages, 32)
     elif priv_grp > 1:
         cfg_rpa = dataclasses.replace(cfg_rpa, priv_group_size=1, priv_blk_pages=0)
     if (
