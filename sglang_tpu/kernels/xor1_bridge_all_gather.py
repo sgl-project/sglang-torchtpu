@@ -2071,8 +2071,12 @@ def pallas_ulysses_xor_a2a_gate_wo(
     n_recv_slots = 1 if m_passes == 1 else 2
 
     bn = n_dim
-    bm = 128
-    sub_n = 512 if (bn >= 512 and bn % 512 == 0) else bn
+    bm = 512 if (use_tp8_ks1024 and vmem_limit_mb >= 63 and c_k >= 3072) else 128
+    sub_n = (
+        1024
+        if (use_tp8_ks1024 and vmem_limit_mb >= 63 and c_k >= 1024 and bn >= 1024 and bn % 1024 == 0)
+        else (512 if (bn >= 512 and bn % 512 == 0) else bn)
+    )
     out_bm = (
         256
         if (
