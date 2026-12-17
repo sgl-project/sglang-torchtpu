@@ -3329,6 +3329,62 @@ def _stationary_q_v2_process(
                     acc_ref[g1 : g1 + 1, :, t_sl] = acc_ref[g1 : g1 + 1, :, t_sl] + vp1
                 ready_p = None
 
+            if "nomk_k2" in prefill_opts:
+                for kv_h in range(sq_kv_heads):
+                    for gp2 in range(2):
+                        g_base = kv_h * 8 + 4 * gp2
+                        qts4 = [
+                            q_t_ref[g_base + j : g_base + j + 1, :, t_sl]
+                            for j in range(4)
+                        ]
+                        qscs4 = [
+                            (
+                                jnp.tile(
+                                    q_sc_ref[g_base + j : g_base + j + 1, :, t_sl],
+                                    (1, 32, 1),
+                                )
+                                if use_fp8_qk_dyn
+                                else None
+                            )
+                            for j in range(4)
+                        ]
+                        for loc_s in range(n_slices):
+                            s_ring = (
+                                (s_start + loc_s) & ring_s_mask
+                                if ring_covers_all
+                                else (s_start + loc_s)
+                            )
+                            ks = k_sub_ref[kv_h, s_ring][:, :64][None, :, :]
+                            vts = vt_sub_ref[kv_h : kv_h + 1, s_ring]
+                            for p_i in range(2):
+                                g0 = g_base + 2 * p_i
+                                g1 = g0 + 1
+                                qk0 = _kq_dot(ks, qts4[2 * p_i])
+                                qk1 = _kq_dot(ks, qts4[2 * p_i + 1])
+                                if ready_p is not None:
+                                    _fl2()
+                                mrb_q.append(
+                                    (
+                                        qk0,
+                                        qk1,
+                                        g0,
+                                        g1,
+                                        loc_s,
+                                        vts,
+                                        qscs4[2 * p_i],
+                                        qscs4[2 * p_i + 1],
+                                    )
+                                )
+                                if len(mrb_q) >= mrb_depth:
+                                    _adv2()
+                while mrb_q:
+                    if ready_p is not None:
+                        _fl2()
+                    _adv2()
+                if ready_p is not None:
+                    _fl2()
+                return
+
             for kv_h in range(sq_kv_heads):
                 for gp in range(4):
                     g0 = kv_h * 8 + 2 * gp
