@@ -62,6 +62,7 @@ _ENABLE_W138_BD4_PG1 = True
 _ENABLE_W139_BD4_WIN = True
 _ENABLE_W140_BD4_B64_RG_QK_ST4 = True
 _ENABLE_W143_D2_SEQ_PIPE = True
+_ENABLE_W148_KN_META_HOIST = True
 
 
 @dataclass(frozen=True)
@@ -2587,6 +2588,7 @@ def _start_swabatch_group_dmas(
     pg_off_base: int | jax.Array = 0,
     pg_slot_off: int | jax.Array = 0,
     swa_compact_w_pg: int | None = None,
+    swa_hoist_smem=None,
 ):
     """Starts fixed-byte (group_sz * w_pg) HBM->VMEM page DMAs for one swabatch group."""
     sem = bkv_sems.at[slot]
@@ -2651,7 +2653,27 @@ def _start_swabatch_group_dmas(
 
     # 0cap: precompute sequence metadata once outside lax.cond; branch once per group on alt_source.
     seq_meta = []
-    if _ENABLE_SWA_LEAN_W121 and (kv_lens_ref.shape[0] >= 128):
+    _use_swa_hoist_dma = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (swa_hoist_smem is not None)
+        and (alt_source is None)
+        and (sliding_window is not None)
+        and (duo_sink_tokens == 0)
+        and _swa_hoist_bounds_ok(sliding_window, page_size, kv_lens_ref.shape[0], 1)
+    )
+    if _use_swa_hoist_dma:
+        base_seq = group_sz * g_idx
+        max_s_idx = jnp.maximum(n_active - 1, 0)
+        for sub in range(group_sz):
+            seq = base_seq + sub
+            seq_c = jnp.clip(seq, 0, max_s_idx)
+            b_h = 2 + 3 * seq_c
+            pb = swa_hoist_smem[b_h + 1]
+            w2 = swa_hoist_smem[b_h + 2]
+            act = (w2 & jnp.int32(1 << 12)) != 0
+            npg = w2 & jnp.int32(0xFFF)
+            seq_meta.append(((seq < n_active) & act, npg, pb))
+    elif _ENABLE_SWA_LEAN_W121 and (kv_lens_ref.shape[0] >= 128):
         base_seq = group_sz * g_idx
         q_prev = cu_q_lens_ref[base_seq]
         for sub in range(group_sz):
@@ -2772,6 +2794,8 @@ def prepare_and_start_rpad_dmas(
     alt_source=None,
     swabatch_thresh: tuple[int, ...] | None = None,
     swa_compact_w_pg: int | None = None,
+    swa_hoist_smem=None,
+    ful_hoist_smem=None,
 ) -> tuple[jax.Array, ...] | None:
     """Optionally pre-zeroes ``bkv_vmem_ref`` and fires initial RPAd page DMAs.
 
@@ -2832,7 +2856,42 @@ def prepare_and_start_rpad_dmas(
     if alt_source is not None and eff_sw is not None:
         eff_sw = jnp.where(alt_source[0], jnp.int32(1 << 29), jnp.int32(eff_sw))
 
+    _use_swa_hoist_pre = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (swa_hoist_smem is not None)
+        and (alt_source is None)
+        and (eff_sw is not None)
+        and (duo_sink_tok == 0)
+        and (probe is None)
+        and _swa_hoist_bounds_ok(eff_sw, page_size, max_num_seqs, 1)
+    )
+    _use_ful_hoist_pre = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (ful_hoist_smem is not None)
+        and (alt_source is None)
+        and (eff_sw is None)
+        and (duo_sink_tok == 0)
+        and (probe is None)
+        and (decode_query_size == 1)
+    )
+    if _use_ful_hoist_pre:
+        @pl.when(ful_hoist_smem[0] == 0)
+        def _lazy_pop_ful_pre():
+            populate_ful_hoist_smem(
+                kv_lens_ref=kv_lens_ref,
+                cu_q_lens_ref=cu_q_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                distribution_ref=distribution_ref,
+                ful_hoist_smem=ful_hoist_smem,
+                page_size=page_size,
+                dq=1,
+            )
+
     def _seq_info(seq):
+        if _use_swa_hoist_pre:
+            return _unpack_swa_hoist_seq(swa_hoist_smem, seq, n_active)
+        if _use_ful_hoist_pre:
+            return _unpack_ful_hoist_seq(ful_hoist_smem, seq, n_active)
         return _rpad_seq_info(
             seq,
             kv_lens_ref=kv_lens_ref,
@@ -2896,7 +2955,12 @@ def prepare_and_start_rpad_dmas(
             and (duo_sink_tok == 0)
             and (probe != "dense_kv")
         )
-        if _pre_early_scan:
+        if _use_swa_hoist_pre:
+            max_re_b = swa_hoist_smem[0]
+            _swa_pk1 = swa_hoist_smem[1]
+            min_pg_b = jnp.minimum(_swa_pk1 & jnp.int32(0xFFFF), jnp.int32(cfg.max_ring_pages))
+            all_act_b = (_swa_pk1 & jnp.int32(1 << 16)) != 0
+        elif _pre_early_scan:
             _pre_gears = _swabatch_gears(
                 max_ring_pages=cfg.max_ring_pages,
                 page_size=page_size,
@@ -3012,6 +3076,7 @@ def prepare_and_start_rpad_dmas(
                         duo_sink_tokens=duo_sink_tok,
                         alt_source=alt_source,
                         swa_compact_w_pg=swa_compact_w_pg,
+                        swa_hoist_smem=swa_hoist_smem,
                     )
 
                 if _ENABLE_SWA_LEAN_W121:
@@ -3191,6 +3256,159 @@ def compact_swa_page_indices_smem(
     _wait_slot(1)
 
 
+def _swa_hoist_bounds_ok(eff_sw: int | None, page_size: int, max_num_seqs: int, dq: int = 1) -> bool:
+    """Return True when unpacked SWA hoist metadata fits cleanly in 3-word packed SMEM."""
+    return (
+        eff_sw is not None
+        and eff_sw >= 0
+        and (eff_sw + page_size) <= 65535
+        and cdiv(eff_sw + page_size, page_size) <= 4095
+        and (max_num_seqs * dq) <= 131071
+    )
+
+
+def _unpack_swa_hoist_seq(
+    swa_hoist_smem,
+    seq,
+    n_active,
+    *,
+    kv_lens_ref=None,
+    need_kvl: bool = False,
+):
+    """Unpack per-sequence SWA metadata cached in ``swa_hoist_smem``."""
+    seq_c = jnp.clip(seq, 0, jnp.maximum(n_active - 1, 0))
+    b = 2 + 3 * seq_c
+    w0 = swa_hoist_smem[b + 0]
+    w1 = swa_hoist_smem[b + 1]
+    w2 = swa_hoist_smem[b + 2]
+    act = (seq >= 0) & (seq < n_active) & ((w2 & jnp.int32(1 << 12)) != 0)
+    q_r = w2 >> 13
+    kvl = kv_lens_ref[seq_c] if (need_kvl and (kv_lens_ref is not None)) else jnp.int32(0)
+    rf = jnp.where(act, w0 & jnp.int32(0xFFFF), jnp.int32(0))
+    re = jnp.where(act, (w0 >> 16) & jnp.int32(0xFFFF), jnp.int32(0))
+    npg = jnp.where(act, w2 & jnp.int32(0xFFF), jnp.int32(0))
+    return q_r, act, kvl, rf, re, npg, w1
+
+
+def _unpack_ful_hoist_seq(ful_hoist_smem, seq, n_active):
+    """Unpack per-sequence FULL metadata cached in ``ful_hoist_smem``."""
+    seq_c = jnp.clip(seq, 0, jnp.maximum(n_active - 1, 0))
+    b = 2 + 4 * seq_c
+    w0 = ful_hoist_smem[b + 0]
+    w1 = ful_hoist_smem[b + 1]
+    w2 = ful_hoist_smem[b + 2]
+    w3 = ful_hoist_smem[b + 3]
+    act = (seq >= 0) & (seq < n_active) & ((w3 & jnp.int32(1)) != 0)
+    q_r = w3 >> 1
+    rel_end = jnp.where(act, jnp.maximum(w1 - 1, 0), jnp.int32(0))
+    tpg = jnp.where(act, w2, jnp.int32(0))
+    return q_r, act, w1, jnp.int32(0), rel_end, tpg, w0
+
+
+def populate_swa_hoist_smem(
+    *,
+    kv_lens_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    distribution_ref,
+    swa_hoist_smem,
+    page_size: int,
+    sliding_window: int,
+    swa_compact_w_pg: int | None = None,
+    dq: int = 1,
+) -> None:
+    """Populate hoisted SWA batch header + per-sequence metadata once before K-layer loop."""
+    max_num_seqs = kv_lens_ref.shape[0]
+    if swa_hoist_smem.shape[0] < 2 + 3 * max_num_seqs:
+        raise ValueError(
+            f"swa_hoist_smem len {swa_hoist_smem.shape[0]} < {2 + 3 * max_num_seqs}"
+        )
+    if not _swa_hoist_bounds_ok(sliding_window, page_size, max_num_seqs, dq):
+        raise ValueError(
+            f"SWA hoist bounds exceeded: sw={sliding_window}, ps={page_size}, B={max_num_seqs}, dq={dq}"
+        )
+    n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+
+    def _scan_and_pack(s_i, acc):
+        mx_re, mn_pg, all_a = acc
+        q_r, act, _, rf, re, npg, pb = _rpad_seq_info(
+            s_i,
+            kv_lens_ref=kv_lens_ref,
+            page_indices_ref=None,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            num_page_indices=0,
+            page_size=page_size,
+            sliding_window=sliding_window,
+            dq=dq,
+            probe=None,
+            swa_compact_w_pg=swa_compact_w_pg,
+        )
+        b = 2 + 3 * s_i
+        swa_hoist_smem[b + 0] = (rf & jnp.int32(0xFFFF)) | ((re & jnp.int32(0xFFFF)) << 16)
+        swa_hoist_smem[b + 1] = pb
+        swa_hoist_smem[b + 2] = (
+            (npg & jnp.int32(0xFFF))
+            | jnp.where(act, jnp.int32(1 << 12), jnp.int32(0))
+            | (q_r << 13)
+        )
+        return (
+            jnp.where(act, jnp.maximum(mx_re, re), mx_re),
+            jnp.where(act, jnp.minimum(mn_pg, npg), mn_pg),
+            all_a & act,
+        )
+
+    max_re_b, min_pg_b, all_act_b = lax.fori_loop(
+        0, n_active, _scan_and_pack, (jnp.int32(0), jnp.int32(0x7FFF), jnp.bool_(True))
+    )
+    swa_hoist_smem[0] = max_re_b
+    swa_hoist_smem[1] = (min_pg_b & jnp.int32(0xFFFF)) | jnp.where(
+        all_act_b, jnp.int32(1 << 16), jnp.int32(0)
+    )
+
+
+def populate_ful_hoist_smem(
+    *,
+    kv_lens_ref,
+    cu_q_lens_ref,
+    cu_kv_lens_ref,
+    distribution_ref,
+    ful_hoist_smem,
+    page_size: int,
+    dq: int = 1,
+) -> None:
+    """Populate hoisted FULL per-sequence metadata once before K-layer loop."""
+    max_num_seqs = kv_lens_ref.shape[0]
+    if ful_hoist_smem.shape[0] < 2 + 4 * max_num_seqs:
+        raise ValueError(
+            f"ful_hoist_smem len {ful_hoist_smem.shape[0]} < {2 + 4 * max_num_seqs}"
+        )
+    n_active = jnp.clip(distribution_ref[0], 0, max_num_seqs)
+    ful_hoist_smem[0] = jnp.int32(1)
+    ful_hoist_smem[1] = jnp.int32(0)
+
+    @pl.loop(0, n_active)
+    def _pack_ful(s_i):
+        q_r, act, kvl, _, _, total_pgs, pb = _rpad_seq_info(
+            s_i,
+            kv_lens_ref=kv_lens_ref,
+            page_indices_ref=None,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            num_page_indices=0,
+            page_size=page_size,
+            sliding_window=None,
+            dq=dq,
+            probe=None,
+            swa_compact_w_pg=None,
+        )
+        b = 2 + 4 * s_i
+        ful_hoist_smem[b + 0] = pb
+        ful_hoist_smem[b + 1] = kvl
+        ful_hoist_smem[b + 2] = total_pgs
+        ful_hoist_smem[b + 3] = (q_r << 1) | jnp.where(act, jnp.int32(1), jnp.int32(0))
+
+
 def _run_rpad_vmem_core(
     *,
     # Scalar prefetches
@@ -3246,6 +3464,11 @@ def _run_rpad_vmem_core(
     pg_hbm_meta=None,
     pg_hbm_sem=None,
     swa_compact_w_pg: int | None = None,
+    swa_hoist_smem=None,
+    ful_hoist_smem=None,
+    reset_pg_hbm_meta: bool = True,
+    cache_ful_sched: bool = False,
+    ful_sched_meta_off: int | None = None,
 ):
     """Executes VMEM-resident decode RPA core (reusable in fused superkernels)."""
     max_num_tokens = q_vmem_ref.shape[0]
@@ -3370,7 +3593,64 @@ def _run_rpad_vmem_core(
                 f"compacted page_indices_ref len {num_page_indices} < {max_num_seqs * swa_compact_w_pg}"
             )
 
+    _use_swa_hoist = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (swa_hoist_smem is not None)
+        and (alt_source is None)
+        and (eff_sw is not None)
+        and (duo_sink_tok == 0)
+        and (probe is None)
+        and (not has_quest)
+        and (dq == 1)
+        and _swa_hoist_bounds_ok(eff_sw, page_size, max_num_seqs, dq)
+    )
+    _use_ful_hoist = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (ful_hoist_smem is not None)
+        and (alt_source is None)
+        and (eff_sw is None)
+        and (duo_sink_tok == 0)
+        and (probe is None)
+        and (not has_quest)
+        and (dq == 1)
+    )
+    _can_cache_ful_sched = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and _use_ful_hoist
+        and cache_ful_sched
+        and (max_num_tokens < 512)
+    )
+    _eff_ful_meta_base = (
+        max(2 + num_slots, int(ful_sched_meta_off))
+        if (_can_cache_ful_sched and ful_sched_meta_off is not None)
+        else (2 + num_slots)
+    )
+    if _use_ful_hoist:
+        @pl.when(ful_hoist_smem[0] == 0)
+        def _lazy_pop_ful_core():
+            populate_ful_hoist_smem(
+                kv_lens_ref=kv_lens_ref,
+                cu_q_lens_ref=cu_q_lens_ref,
+                cu_kv_lens_ref=cu_kv_lens_ref,
+                distribution_ref=distribution_ref,
+                ful_hoist_smem=ful_hoist_smem,
+                page_size=page_size,
+                dq=dq,
+            )
+
+    _swa_need_kvl = bool((not skip_kv_write) and (probe != "nokvwrite"))
+
     def seq_info(seq):
+        if _use_swa_hoist:
+            return _unpack_swa_hoist_seq(
+                swa_hoist_smem,
+                seq,
+                n_active,
+                kv_lens_ref=kv_lens_ref,
+                need_kvl=_swa_need_kvl,
+            )
+        if _use_ful_hoist:
+            return _unpack_ful_hoist_seq(ful_hoist_smem, seq, n_active)
         return _rpad_seq_info(
             seq,
             kv_lens_ref=kv_lens_ref,
@@ -3386,10 +3666,11 @@ def _run_rpad_vmem_core(
         )
 
     if pg_hbm_buf is not None:
-        pg_hbm_meta[0] = 0
-        pg_hbm_meta[1] = 0
-        pg_hbm_meta[2] = -1
-        pg_hbm_meta[3] = -1
+        if reset_pg_hbm_meta:
+            pg_hbm_meta[0] = 0
+            pg_hbm_meta[1] = 0
+            pg_hbm_meta[2] = -1
+            pg_hbm_meta[3] = -1
         pg_stride = pg_hbm_buf.shape[0] // 2
         if num_page_indices < pg_stride:
             raise ValueError(
@@ -6541,7 +6822,12 @@ def _run_rpad_vmem_core(
         ahead_rg = num_slots - 1
         q_grp_out_rows = q_out_head_rows * dq
         n_grp = cdiv(n_seqs, grp_sz)
-        written_cnt_smem_ref[1] = 0
+        _can_cache_rg_sched = bool(
+            _can_cache_ful_sched
+            and (init_from_hoist or (max_num_seqs <= (cfg.shared_group_size or 16)))
+        )
+        if not _can_cache_rg_sched:
+            written_cnt_smem_ref[1] = 0
         use_quest_rg = has_quest and init_from_hoist and shared_pgs == 0
 
         if use_quest_rg:
@@ -7044,7 +7330,7 @@ def _run_rpad_vmem_core(
                 for sub in range(grp_sz):
                     idx_g = grp_sz * g_i + sub
                     seq = base_seq + idx_g
-                    if _dead_meta_lean:
+                    if _dead_meta_lean and (not _use_ful_hoist):
                         seq_c = jnp.minimum(seq, base_seq + n_seqs - 1)
                         q_len = cu_q_lens_ref[seq_c + 1] - cu_q_lens_ref[seq_c]
                         kvl_r = kv_lens_ref[seq_c]
@@ -7066,10 +7352,39 @@ def _run_rpad_vmem_core(
                 n_b_chk = cdiv(mx_pg, blk_pg)
                 return dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
 
-            _batch_has_dead = lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False))
+            if _can_cache_rg_sched:
+                _batch_has_dead = lax.cond(
+                    (ful_hoist_smem[1] & jnp.int32(1)) != 0,
+                    lambda _: (ful_hoist_smem[1] & jnp.int32(2)) != 0,
+                    lambda _: lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False)),
+                    None,
+                )
+            else:
+                _batch_has_dead = lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False))
             total_grp_steps = jnp.int32(0)
         else:
-            _batch_has_dead = lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
+            if _can_cache_rg_sched:
+                def _build_rg_init():
+                    written_cnt_smem_ref[1] = 0
+                    d_b = lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
+                    if _use_pg1_repack:
+                        @pl.when(~d_b)
+                        def _cache_u_rg_init():
+                            ful_hoist_smem[1] = jnp.int32(1)
+                    else:
+                        ful_hoist_smem[1] = jnp.int32(1) | jnp.where(
+                            d_b, jnp.int32(2), jnp.int32(0)
+                        )
+                    return d_b
+
+                _batch_has_dead = lax.cond(
+                    (ful_hoist_smem[1] & jnp.int32(1)) != 0,
+                    lambda _: (ful_hoist_smem[1] & jnp.int32(2)) != 0,
+                    lambda _: _build_rg_init(),
+                    None,
+                )
+            else:
+                _batch_has_dead = lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
             total_grp_steps = written_cnt_smem_ref[1]
 
         _rg_meta_lean = (
@@ -7081,7 +7396,7 @@ def _run_rpad_vmem_core(
         )
 
         def _grp_window(g_v):
-            if _ENABLE_W123_DMA_BD4_LEAN and _rg_meta_lean:
+            if _ENABLE_W123_DMA_BD4_LEAN and _rg_meta_lean and (not _use_ful_hoist):
                 pb0_g = _pow2_cdiv(cu_kv_lens_ref[base_seq + grp_sz * g_v], page_size)
                 last_g = jnp.minimum(base_seq + grp_sz * g_v + grp_sz - 1, base_seq + n_seqs - 1)
                 pb_lg = _pow2_cdiv(cu_kv_lens_ref[last_g], page_size)
@@ -7176,7 +7491,11 @@ def _run_rpad_vmem_core(
                     def _grp_dma_full():
                         for sub in range(grp_sz):
                             seq_f = base_seq + grp_sz * g_idx + sub
-                            pb_f = _pow2_cdiv(cu_kv_lens_ref[seq_f], page_size)
+                            pb_f = (
+                                ful_hoist_smem[2 + 4 * jnp.clip(seq_f, 0, jnp.maximum(n_active - 1, 0))]
+                                if _use_ful_hoist
+                                else _pow2_cdiv(cu_kv_lens_ref[seq_f], page_size)
+                            )
                             pb_blk_f = jnp.clip(
                                 pb_f + shared_pgs + blk_off_g, 0, num_page_indices - 1
                             )
@@ -8228,35 +8547,66 @@ def _run_rpad_vmem_core(
             n_phys_1 = kv_cache_hbm_ref.shape[0]
             l0_1 = jnp.full((q_grp_out_rows, 128), 1.0 / 128.0, jnp.float32)
 
-            written_cnt_smem_ref[1] = 0
+            _pg1_max_s = max_num_seqs if init_from_hoist else (cfg.shared_group_size or 16)
+            _pg1_smem_cap = written_cnt_smem_ref.shape[0] - meta_base_off
+            _pg1_safe_steps = _pg1_max_s + (num_page_indices // max(pg1_blk_pg, 1))
+            _pg1_use_4w = bool(
+                _ENABLE_W148_KN_META_HOIST
+                and (not use_quest_rg)
+                and (blk_tok_1 <= (1 << 22))
+                and (_pg1_smem_cap >= 4 * _pg1_safe_steps)
+            )
+            _pg1_step_stride = 4 if _pg1_use_4w else 2
 
-            @pl.loop(0, n_seqs)
-            def _build_p1_seq(s_i):
-                seq = base_seq + s_i
-                _, act_r, _, _, re_r, tpg_r, _ = seq_info(seq)
-                e_pg_s, e_tok_s = _rg_eff_pg_tok(tpg_r, re_r)
-                eff_pg = jnp.where(act_r, e_pg_s, jnp.int32(0))
-                eff_tok = jnp.where(act_r, e_tok_s, jnp.int32(0))
+            def _build_p1_all():
+                written_cnt_smem_ref[1] = 0
 
-                @pl.when(eff_pg > 0)
-                def _emit_s1():
-                    n_b1 = cdiv(eff_pg, pg1_blk_pg)
+                @pl.loop(0, n_seqs)
+                def _build_p1_seq(s_i):
+                    seq = base_seq + s_i
+                    _, act_r, _, _, re_r, tpg_r, pb_r = seq_info(seq)
+                    e_pg_s, e_tok_s = _rg_eff_pg_tok(tpg_r, re_r)
+                    eff_pg = jnp.where(act_r, e_pg_s, jnp.int32(0))
+                    eff_tok = jnp.where(act_r, e_tok_s, jnp.int32(0))
 
-                    @pl.loop(0, n_b1)
-                    def _push_s1(b_i):
-                        ci = written_cnt_smem_ref[1]
-                        written_cnt_smem_ref[1] = ci + 1
-                        om = meta_base_off + 2 * ci
-                        fl = jnp.where(b_i == 0, jnp.int32(1 << 0), jnp.int32(0))
-                        fl = fl | jnp.where(
-                            eff_tok >= (b_i + 1) * blk_tok_1, jnp.int32(1 << 1), jnp.int32(0)
-                        )
-                        if _pg1_lean_sh:
+                    @pl.when(eff_pg > 0)
+                    def _emit_s1():
+                        n_b1 = cdiv(eff_pg, pg1_blk_pg)
+
+                        @pl.loop(0, n_b1)
+                        def _push_s1(b_i):
+                            ci = written_cnt_smem_ref[1]
+                            written_cnt_smem_ref[1] = ci + 1
+                            om = meta_base_off + _pg1_step_stride * ci
+                            fl = jnp.where(b_i == 0, jnp.int32(1 << 0), jnp.int32(0))
                             fl = fl | jnp.where(
-                                b_i + 1 == n_b1, jnp.int32(1 << 2), jnp.int32(0)
+                                eff_tok >= (b_i + 1) * blk_tok_1, jnp.int32(1 << 1), jnp.int32(0)
                             )
-                        written_cnt_smem_ref[om + 0] = (s_i << 16) | b_i
-                        written_cnt_smem_ref[om + 1] = fl
+                            if _pg1_lean_sh or _pg1_use_4w:
+                                fl = fl | jnp.where(
+                                    b_i + 1 == n_b1, jnp.int32(1 << 2), jnp.int32(0)
+                                )
+                            written_cnt_smem_ref[om + 0] = (s_i << 16) | b_i
+                            if _pg1_use_4w:
+                                cur_pg_b = jnp.clip(eff_pg - b_i * pg1_blk_pg, 0, pg1_blk_pg)
+                                loc_end_b = jnp.clip(eff_tok - b_i * blk_tok_1, 0, blk_tok_1)
+                                written_cnt_smem_ref[om + 1] = jnp.clip(
+                                    pb_r + shared_pgs + b_i * pg1_blk_pg,
+                                    0,
+                                    num_page_indices - 1,
+                                )
+                                written_cnt_smem_ref[om + 2] = cur_pg_b
+                                written_cnt_smem_ref[om + 3] = fl | (loc_end_b << 8)
+                            else:
+                                written_cnt_smem_ref[om + 1] = fl
+
+            if _can_cache_rg_sched:
+                @pl.when((ful_hoist_smem[1] & jnp.int32(1)) == 0)
+                def _build_p1_cached():
+                    _build_p1_all()
+                    ful_hoist_smem[1] = jnp.int32(3)
+            else:
+                _build_p1_all()
 
             tot_steps_1 = written_cnt_smem_ref[1]
 
@@ -8270,7 +8620,7 @@ def _run_rpad_vmem_core(
             )
 
             def _seq_pg_win(s_v):
-                if _ENABLE_W123_DMA_BD4_LEAN and _pg1_meta_lean:
+                if _ENABLE_W123_DMA_BD4_LEAN and _pg1_meta_lean and (not _use_ful_hoist):
                     seq_v = base_seq + s_v
                     kvl_v = kv_lens_ref[seq_v]
                     tpg_v = _pow2_cdiv(jnp.maximum(kvl_v - dq, 0), page_size)
@@ -8295,31 +8645,35 @@ def _run_rpad_vmem_core(
             def _pg1_issue_fast(st_idx, sl):
                 if probe == "nodma":
                     return
-                om = meta_base_off + 2 * st_idx
+                om = meta_base_off + _pg1_step_stride * st_idx
                 gb = written_cnt_smem_ref[om + 0]
                 s_i = gb >> 16
-                b_i = gb & jnp.int32(0xFFFF)
-                seq = base_seq + s_i
-                blk_off_pg = b_i * pg1_blk_pg
-                if _pg1_meta_lean:
-                    kvl_i = kv_lens_ref[seq]
-                    tpg_i = _pow2_cdiv(jnp.maximum(kvl_i - dq, 0), page_size)
-                    eff_pg = (
-                        tpg_i
-                        if init_from_hoist
-                        else jnp.where(tpg_i > shared_pgs, tpg_i - shared_pgs, jnp.int32(0))
-                    )
-                    pb = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+                if _pg1_use_4w:
+                    pb_blk = written_cnt_smem_ref[om + 1]
+                    cur_pg = written_cnt_smem_ref[om + 2]
                 else:
-                    _, act_r, _, _, re_r, tpg_r, pb = seq_info(seq)
-                    e_pg_s, _ = _rg_eff_pg_tok(tpg_r, re_r)
-                    eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
-                cur_pg = jnp.clip(eff_pg - blk_off_pg, 0, pg1_blk_pg)
-                pb_blk = jnp.clip(pb + shared_pgs + blk_off_pg, 0, num_page_indices - 1)
+                    b_i = gb & jnp.int32(0xFFFF)
+                    seq = base_seq + s_i
+                    blk_off_pg = b_i * pg1_blk_pg
+                    if _pg1_meta_lean:
+                        kvl_i = kv_lens_ref[seq]
+                        tpg_i = _pow2_cdiv(jnp.maximum(kvl_i - dq, 0), page_size)
+                        eff_pg = (
+                            tpg_i
+                            if init_from_hoist
+                            else jnp.where(tpg_i > shared_pgs, tpg_i - shared_pgs, jnp.int32(0))
+                        )
+                        pb = _pow2_cdiv(cu_kv_lens_ref[seq], page_size)
+                    else:
+                        _, act_r, _, _, re_r, tpg_r, pb = seq_info(seq)
+                        e_pg_s, _ = _rg_eff_pg_tok(tpg_r, re_r)
+                        eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
+                    cur_pg = jnp.clip(eff_pg - blk_off_pg, 0, pg1_blk_pg)
+                    pb_blk = jnp.clip(pb + shared_pgs + blk_off_pg, 0, num_page_indices - 1)
                 sem = bkv_sems.at[sl]
                 bkv_sl = bkv_vmem_ref.at[sl]
                 if pg_hbm_buf is not None:
-                    if _ENABLE_W122_LEAN_CORE:
+                    if _ENABLE_W122_LEAN_CORE and (not _pg1_use_4w):
                         pb0_s = jnp.clip(pb + shared_pgs, 0, num_page_indices - 1)
                         span_s = jnp.clip(eff_pg, 1, pg_stride)
                     else:
@@ -8446,18 +8800,20 @@ def _run_rpad_vmem_core(
 
                 if pg_hbm_buf is not None:
                     nxt_st = st_idx + 1
-                    if _ENABLE_W123_DMA_BD4_LEAN and _pg1_lean_sh:
-                        is_last_i = (written_cnt_smem_ref[om + 1] & jnp.int32(1 << 2)) != 0
+                    if (_ENABLE_W123_DMA_BD4_LEAN and _pg1_lean_sh) or _pg1_use_4w:
+                        is_last_i = (
+                            written_cnt_smem_ref[om + (3 if _pg1_use_4w else 1)] & jnp.int32(1 << 2)
+                        ) != 0
 
                         @pl.when(is_last_i & (nxt_st < tot_steps_1))
                         def _pf_p1_nxt_l():
-                            s_nxt = written_cnt_smem_ref[meta_base_off + 2 * nxt_st] >> 16
+                            s_nxt = written_cnt_smem_ref[meta_base_off + _pg1_step_stride * nxt_st] >> 16
                             pb0_n, span_n = _seq_pg_win(s_nxt)
                             _prefetch_pg_window(s_nxt & 1, pb0_n, span_n)
                     else:
                         @pl.when(nxt_st < tot_steps_1)
                         def _pf_p1_nxt():
-                            s_nxt = written_cnt_smem_ref[meta_base_off + 2 * nxt_st] >> 16
+                            s_nxt = written_cnt_smem_ref[meta_base_off + _pg1_step_stride * nxt_st] >> 16
 
                             @pl.when(s_nxt != s_i)
                             def _pf_s():
@@ -8596,16 +8952,17 @@ def _run_rpad_vmem_core(
                 def _pf_step1():
                     _pg1_issue_fast(fut_st, fut_sl)
 
-                om = meta_base_off + 2 * st_i
+                om = meta_base_off + _pg1_step_stride * st_i
                 gb = written_cnt_smem_ref[om + 0]
                 s_i = gb >> 16
                 b_i = gb & jnp.int32(0xFFFF)
-                fl_val = written_cnt_smem_ref[om + 1]
+                fl_val = written_cnt_smem_ref[om + (3 if _pg1_use_4w else 1)]
+                loc_end_4w = (fl_val >> 8) if _pg1_use_4w else None
                 is_first = (fl_val & jnp.int32(1 << 0)) != 0
                 is_full = (fl_val & jnp.int32(1 << 1)) != 0
                 is_last_f = (fl_val & jnp.int32(1 << 2)) != 0
                 seq = base_seq + s_i
-                if not _pg1_lean_sh:
+                if (not _pg1_lean_sh) and (not _pg1_use_4w):
                     q_r, act_r, kvl, _, re_r, tpg_r, _ = seq_info(seq)
                     e_pg_s, e_re_s = _rg_eff_pg_tok(tpg_r, re_r)
                     eff_pg = jnp.where((s_i < n_seqs) & act_r, e_pg_s, jnp.int32(0))
@@ -8764,7 +9121,10 @@ def _run_rpad_vmem_core(
                     return m_w, cl_w * al_w + l_w, ca_w * al_w + pv_w
 
                 def _do_tail(_):
-                    if _pg1_lean_sh:
+                    if _pg1_use_4w:
+                        cur_pg_u = written_cnt_smem_ref[om + 2]
+                        loc_end_u = loc_end_4w
+                    elif _pg1_lean_sh:
                         _, act_t, _, _, re_t, tpg_t, _ = seq_info(seq)
                         e_pg_t, e_re_t = _rg_eff_pg_tok(tpg_t, re_t)
                         eff_pg_t = jnp.where((s_i < n_seqs) & act_t, e_pg_t, jnp.int32(0))
@@ -8994,7 +9354,17 @@ def _run_rpad_vmem_core(
                     return lax.fori_loop(0, n_act_sub, _tail_sub, (m_c, l_c, a_c))
 
                 m_n, l_n, a_n = lax.cond(is_full, _do_full, _do_tail, None)
-                if _pg1_lean_sh:
+                if _pg1_use_4w:
+
+                    @pl.when(is_last_f)
+                    def _fin_p1():
+                        q_rf, _, kvl_f, _, _, _, _ = seq_info(seq)
+                        o_vmem_ref[q_rf] = finalize_out(l_n, a_n)
+                        enqueue_kv_write(
+                            seq, q_rf, jnp.bool_(True), kvl_f, sl, loc_end_4w - 1,
+                            slot_pg_off=0, slot_pg_cap=pg1_blk_pg,
+                        )
+                elif _pg1_lean_sh:
 
                     @pl.when(is_last_f)
                     def _fin_p1():
@@ -9040,7 +9410,14 @@ def _run_rpad_vmem_core(
         elif _use_pg1_repack:
             @pl.when(~_batch_has_dead)
             def _pipe_uniform():
-                if _fast_dead_scan:
+                if _can_cache_rg_sched:
+                    @pl.when((ful_hoist_smem[1] & jnp.int32(1)) == 0)
+                    def _build_u_cached():
+                        if _fast_dead_scan:
+                            written_cnt_smem_ref[1] = 0
+                            lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
+                        ful_hoist_smem[1] = jnp.int32(1)
+                elif _fast_dead_scan:
                     written_cnt_smem_ref[1] = 0
                     lax.fori_loop(0, n_grp, _build_one_grp, jnp.bool_(False))
                 _run_ring_pipeline(False)
@@ -9062,7 +9439,7 @@ def _run_rpad_vmem_core(
     if cfg.shared_group_size > 0 or cfg.loop_kind == "shared16":
         group = cfg.shared_group_size or 16
         ahead_sh = num_slots - 1
-        meta_base_sh = 2 + num_slots
+        meta_base_sh = _eff_ful_meta_base
         priv_smem_cap = written_cnt_smem_ref.shape[0] - meta_base_sh
         pps_in_kern = num_page_indices // max_num_seqs
         use_flat_priv = (
@@ -13069,73 +13446,100 @@ def _run_rpad_vmem_core(
             base_q_row=0,
             shared_pgs=0,
             init_from_hoist=True,
-            meta_base_off=2 + num_slots,
+            meta_base_off=_eff_ful_meta_base,
         )
     elif cfg.loop_kind == "ring4k":
-        meta_base = 2 + num_slots
-        written_cnt_smem_ref[1] = 0
+        meta_base = _eff_ful_meta_base
+        _can_cache_4k = bool(_can_cache_ful_sched and (not has_quest))
 
-        @pl.loop(0, n_active)
-        def _build_ring4k_steps(seq):
-            q_r, act, kvl, _, rel_end, total_pgs, seq_pg_base = seq_info(seq)
-
-            @pl.when(act)
-            def _():
-                @pl.when(total_pgs <= 0)
-                def _only_new_tok():
-                    enqueue_kv_write(seq, q_r, act, kvl)
-                    _, l0, a0 = init_new_token_state(q_vmem_ref[q_r], q_r)
-                    o_vmem_ref[q_r] = finalize_out(l0, a0)
-
-                @pl.when(total_pgs > 0)
-                def _emit_blks():
-                    if has_quest:
-                        @pl.when(total_pgs > cfg.quest_top_k)
-                        def _run_q_s():
-                            _quest_select_pages(seq_pg_base, total_pgs, q_r, 1, 1, seq * cfg.quest_top_k * q_sub_mult)
-                        q_act = total_pgs > cfg.quest_top_k
-                        eff_pgs = jnp.where(q_act, jnp.int32(cfg.quest_top_k), total_pgs)
-                        eff_rel_end = jnp.where(
-                            q_act,
-                            (cfg.quest_top_k - 1) * page_size + ((jnp.maximum(rel_end, 1) - 1) % page_size + 1),
-                            rel_end,
-                        )
-                    else:
-                        q_act = jnp.bool_(False)
-                        eff_pgs = total_pgs
-                        eff_rel_end = rel_end
-                    n_b = cdiv(eff_pgs, max_ring_pages)
-
-                    @pl.loop(0, n_b)
-                    def _push_b(b_i):
-                        cur_idx = written_cnt_smem_ref[1]
-                        written_cnt_smem_ref[1] = cur_idx + 1
-                        off_m = meta_base + 4 * cur_idx
-                        cur_pg = jnp.minimum(
-                            eff_pgs - b_i * max_ring_pages, max_ring_pages
-                        )
-                        loc_end = jnp.clip(
-                            eff_rel_end - b_i * max_ring_rows, 0, max_ring_rows
-                        )
-                        fl = jnp.where(b_i == 0, jnp.int32(1 << 16), jnp.int32(0)) | jnp.where(
-                            b_i + 1 == n_b, jnp.int32(1 << 17), jnp.int32(0)
-                        )
-                        written_cnt_smem_ref[off_m + 0] = (seq << 16) | q_r
-                        written_cnt_smem_ref[off_m + 1] = (
-                            jnp.where(
-                                q_act,
-                                -(1 + quest_smem_base + (seq * cfg.quest_top_k + b_i * max_ring_pages) * q_sub_mult),
-                                seq_pg_base + b_i * max_ring_pages,
-                            )
-                            if has_quest
-                            else (seq_pg_base + b_i * max_ring_pages)
-                        )
-                        written_cnt_smem_ref[off_m + 2] = cur_pg
-                        written_cnt_smem_ref[off_m + 3] = loc_end | fl
+        def _handle_4k_trivial(seq, q_r, act, kvl, total_pgs):
+            @pl.when(act & (total_pgs <= 0))
+            def _only_new_tok():
+                enqueue_kv_write(seq, q_r, act, kvl)
+                _, l0, a0 = init_new_token_state(q_vmem_ref[q_r], q_r)
+                o_vmem_ref[q_r] = finalize_out(l0, a0)
 
             @pl.when(~act)
             def _():
                 o_vmem_ref[q_r] = jnp.zeros((q_out_rows, 128), jnp.bfloat16)
+
+        def _build_4k_step_fn(seq, has_triv):
+            q_r, act, kvl, _, rel_end, total_pgs, seq_pg_base = seq_info(seq)
+            _handle_4k_trivial(seq, q_r, act, kvl, total_pgs)
+
+            @pl.when(act & (total_pgs > 0))
+            def _emit_blks():
+                if has_quest:
+                    @pl.when(total_pgs > cfg.quest_top_k)
+                    def _run_q_s():
+                        _quest_select_pages(seq_pg_base, total_pgs, q_r, 1, 1, seq * cfg.quest_top_k * q_sub_mult)
+                    q_act = total_pgs > cfg.quest_top_k
+                    eff_pgs = jnp.where(q_act, jnp.int32(cfg.quest_top_k), total_pgs)
+                    eff_rel_end = jnp.where(
+                        q_act,
+                        (cfg.quest_top_k - 1) * page_size + ((jnp.maximum(rel_end, 1) - 1) % page_size + 1),
+                        rel_end,
+                    )
+                else:
+                    q_act = jnp.bool_(False)
+                    eff_pgs = total_pgs
+                    eff_rel_end = rel_end
+                n_b = cdiv(eff_pgs, max_ring_pages)
+
+                @pl.loop(0, n_b)
+                def _push_b(b_i):
+                    cur_idx = written_cnt_smem_ref[1]
+                    written_cnt_smem_ref[1] = cur_idx + 1
+                    off_m = meta_base + 4 * cur_idx
+                    cur_pg = jnp.minimum(
+                        eff_pgs - b_i * max_ring_pages, max_ring_pages
+                    )
+                    loc_end = jnp.clip(
+                        eff_rel_end - b_i * max_ring_rows, 0, max_ring_rows
+                    )
+                    fl = jnp.where(b_i == 0, jnp.int32(1 << 16), jnp.int32(0)) | jnp.where(
+                        b_i + 1 == n_b, jnp.int32(1 << 17), jnp.int32(0)
+                    )
+                    written_cnt_smem_ref[off_m + 0] = (seq << 16) | q_r
+                    written_cnt_smem_ref[off_m + 1] = (
+                        jnp.where(
+                            q_act,
+                            -(1 + quest_smem_base + (seq * cfg.quest_top_k + b_i * max_ring_pages) * q_sub_mult),
+                            seq_pg_base + b_i * max_ring_pages,
+                        )
+                        if has_quest
+                        else (seq_pg_base + b_i * max_ring_pages)
+                    )
+                    written_cnt_smem_ref[off_m + 2] = cur_pg
+                    written_cnt_smem_ref[off_m + 3] = loc_end | fl
+
+            return has_triv | (~act) | (total_pgs <= 0)
+
+        if _can_cache_4k:
+            def _reuse_4k_triv(_):
+                @pl.when((ful_hoist_smem[1] & jnp.int32(4)) != 0)
+                def _run_4k_triv_only():
+                    @pl.loop(0, n_active)
+                    def _triv_lp(seq):
+                        q_r, act, kvl, _, _, total_pgs, _ = seq_info(seq)
+                        _handle_4k_trivial(seq, q_r, act, kvl, total_pgs)
+
+            def _build_4k_first(_):
+                written_cnt_smem_ref[1] = 0
+                has_triv = lax.fori_loop(0, n_active, _build_4k_step_fn, jnp.bool_(False))
+                ful_hoist_smem[1] = jnp.int32(1) | jnp.where(
+                    has_triv, jnp.int32(4), jnp.int32(0)
+                )
+
+            lax.cond(
+                (ful_hoist_smem[1] & jnp.int32(1)) != 0,
+                _reuse_4k_triv,
+                _build_4k_first,
+                None,
+            )
+        else:
+            written_cnt_smem_ref[1] = 0
+            lax.fori_loop(0, n_active, _build_4k_step_fn, jnp.bool_(False))
 
         total_4k_steps = written_cnt_smem_ref[1]
         ahead_4k = num_slots - 1
@@ -13362,7 +13766,12 @@ def _run_rpad_vmem_core(
                 and (duo_sink_tok == 0)
                 and (probe != "dense_kv")
             )
-            if _core_early_scan:
+            if _use_swa_hoist:
+                max_re_b = swa_hoist_smem[0]
+                _swa_pk1 = swa_hoist_smem[1]
+                min_pg_b = jnp.minimum(_swa_pk1 & jnp.int32(0xFFFF), jnp.int32(max_ring_pages))
+                all_act_b = (_swa_pk1 & jnp.int32(1 << 16)) != 0
+            elif _core_early_scan:
                 _core_gears = _swabatch_gears(
                     max_ring_pages=max_ring_pages,
                     page_size=page_size,
@@ -13718,6 +14127,7 @@ def _run_rpad_vmem_core(
                         pg_off_base=pg_off_swa,
                         pg_slot_off=pg_slot_off_swa,
                         swa_compact_w_pg=swa_compact_w_pg,
+                        swa_hoist_smem=swa_hoist_smem,
                     )
                     if pg_hbm_buf is not None:
                         nxt_g = g_idx + 1
@@ -13841,7 +14251,24 @@ def _run_rpad_vmem_core(
                         and (duo_sink_tok == 0)
                         and (probe != "dense_kv")
                     )
-                    if _grp_lean_meta:
+                    if (
+                        _use_swa_hoist
+                        and skip_kv_write
+                        and cfg.lazy_slot_zero
+                        and (duo_sink_tok == 0)
+                        and (probe != "dense_kv")
+                    ):
+                        _grp_lean_meta = True
+                        base_seq_g = grp_sz * g_i
+                        for sub in range(grp_sz):
+                            seq = base_seq_g + sub
+                            _, act, _, rf_raw, re_raw, _, _ = _unpack_swa_hoist_seq(
+                                swa_hoist_smem, seq, n_active
+                            )
+                            rf_list.append(rf_raw)
+                            re_list.append(re_raw)
+                            act_list.append(act)
+                    elif _grp_lean_meta:
                         base_seq_g = grp_sz * g_i
                         q_prev_g = cu_q_lens_ref[base_seq_g]
                         for sub in range(grp_sz):

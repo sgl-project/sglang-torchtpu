@@ -713,6 +713,8 @@ def _prepare_rpad_dmas_maybe_short(
     short_meta_smem=None,
     skip_kv_write: bool = True,
     swa_compact_w_pg: int | None = None,
+    swa_hoist_smem=None,
+    ful_hoist_smem=None,
 ):
     """Pre-start RPAd DMAs, branching in-kernel to ``short_cfg`` when active full-attn KV fits."""
     from jax import lax
@@ -742,6 +744,8 @@ def _prepare_rpad_dmas_maybe_short(
             use_grp_vec=use_grp_vec,
             kv_pack_bd4=kv_pack_bd4,
             swa_compact_w_pg=swa_compact_w_pg,
+            swa_hoist_smem=swa_hoist_smem,
+            ful_hoist_smem=ful_hoist_smem,
         )
 
     max_num_seqs = kv_lens_ref.shape[0]
@@ -784,6 +788,7 @@ def _prepare_rpad_dmas_maybe_short(
             init_sv_vmem_ref=init_sv_vmem_ref,
             use_grp_vec=True,
             kv_pack_bd4=kv_pack_bd4,
+            ful_hoist_smem=ful_hoist_smem,
         )
         short_meta_smem[1] = pre_s[0].astype(jnp.int32)
         short_meta_smem[2] = pre_s[1].astype(jnp.int32)
@@ -812,6 +817,8 @@ def _prepare_rpad_dmas_maybe_short(
                 use_grp_vec=use_grp_vec,
                 kv_pack_bd4=kv_pack_bd4,
                 swa_compact_w_pg=swa_compact_w_pg,
+                swa_hoist_smem=swa_hoist_smem,
+                ful_hoist_smem=ful_hoist_smem,
             )
 
         return ()
@@ -864,6 +871,11 @@ def _run_rpad_vmem_maybe_short(
     pg_hbm_meta=None,
     pg_hbm_sem=None,
     swa_compact_w_pg: int | None = None,
+    swa_hoist_smem=None,
+    ful_hoist_smem=None,
+    reset_pg_hbm_meta: bool = True,
+    cache_ful_sched: bool = False,
+    ful_sched_meta_off: int | None = None,
 ) -> None:
     """Execute VMEM RPAd core, dispatching in-kernel to ``short_cfg`` when active KV fits."""
     from jax.experimental import pallas as pl
@@ -933,6 +945,11 @@ def _run_rpad_vmem_maybe_short(
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
             swa_compact_w_pg=swa_compact_w_pg,
+            swa_hoist_smem=swa_hoist_smem,
+            ful_hoist_smem=ful_hoist_smem,
+            reset_pg_hbm_meta=reset_pg_hbm_meta,
+            cache_ful_sched=cache_ful_sched,
+            ful_sched_meta_off=ful_sched_meta_off,
             **quest_kw,
             **pg_hbm_kw,
         )
@@ -959,6 +976,7 @@ def _run_rpad_vmem_maybe_short(
             one_block_per_seq=True,
             prestarted_bkv_state=pre_s,
             use_grp_vec=True,
+            ful_hoist_smem=ful_hoist_smem,
         )
 
     @pl.when(~is_short)
@@ -971,6 +989,11 @@ def _run_rpad_vmem_maybe_short(
             prestarted_bkv_state=prestarted_bkv_state,
             use_grp_vec=use_grp_vec,
             swa_compact_w_pg=swa_compact_w_pg,
+            swa_hoist_smem=swa_hoist_smem,
+            ful_hoist_smem=ful_hoist_smem,
+            reset_pg_hbm_meta=reset_pg_hbm_meta,
+            cache_ful_sched=cache_ful_sched,
+            ful_sched_meta_off=ful_sched_meta_off,
             **quest_kw,
             **pg_hbm_kw,
         )
