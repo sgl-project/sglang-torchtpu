@@ -118,6 +118,12 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
     wide_pair_tables_apply,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing import prepare_routing
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing_meta import (
+    pallas_routing_meta_packed,
+    pallas_routing_meta_slots_weights,
+    routing_meta_pallas_applies,
+    routing_meta_pallas_enabled,
+)
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.sc_dispatch import (
     sc_dispatch_chunk_2core,
 )
@@ -1364,6 +1370,22 @@ def fused_ep_moe_push(
         select_rows = MAX_ROUTING_BLOCK
         while t_local % select_rows:
             select_rows //= 2
+        use_routing_meta_pallas = routing_meta_pallas_applies(
+            t_local=t_local,
+            topk=topk,
+            e_total=e_total,
+            block=block,
+            has_hash_weights=hash_w_l is not None,
+            expert_slot_shape=(
+                None if expert_slot_l is None else tuple(expert_slot_l.shape)
+            ),
+            mesh_ep_ranks=mesh_ep_ranks,
+            ep=ep,
+            wide_pairs=wide_pairs,
+            has_row_scale=row_scale_l is not None,
+        )
+        if routing_meta_pallas_enabled():
+            _log_path(t_local, "moe_routing_meta_pallas", use_routing_meta_pallas)
         slot_nowhere = None
         if hash_l is not None:
             topk_idx = hash_l.astype(jnp.int32)
@@ -1377,7 +1399,7 @@ def fused_ep_moe_push(
                 )
             else:
                 topk_weights = jnp.take_along_axis(scores, topk_idx, axis=-1)
-            if expert_slot_l is not None:
+            if expert_slot_l is not None and not use_routing_meta_pallas:
                 topk_idx = _to_slots(
                     topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
                 )
@@ -1392,6 +1414,57 @@ def fused_ep_moe_push(
                 block_rows=select_rows,
                 weight_scores=scores,
             )
+        if use_routing_meta_pallas:
+            row_routes = _row_routes(scores, gate_l)
+            scale_bits_l = (
+                None
+                if row_scale_l is None
+                else lax.bitcast_convert_type(
+                    row_scale_l[:, 0].astype(jnp.float32), jnp.int32
+                )
+            )
+            if not wide_pairs:
+                topk_weights, packed, local_blocks, block_hist = (
+                    pallas_routing_meta_packed(
+                        topk_idx,
+                        topk_weights,
+                        row_routes,
+                        expert_slot_l,
+                        scale_bits_l,
+                        e_total=e_total,
+                        block=block,
+                        layout=layout,
+                        renormalize=renormalize,
+                        routed_scaling_factor=routed_scaling_factor,
+                    )
+                )
+                return topk_weights, packed, local_blocks, block_hist, row_routes, None
+            topk_weights, pairs = pallas_routing_meta_slots_weights(
+                topk_idx,
+                topk_weights,
+                row_routes,
+                expert_slot_l,
+                e_total=e_total,
+                renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            local_blocks = pairs.reshape(t_local * topk // block, block)
+            local_ranks = build_local_ranks(
+                (
+                    pairs
+                    if wide_n == pairs.size
+                    else jnp.pad(
+                        pairs, (0, wide_n - pairs.size), constant_values=e_total
+                    )
+                ),
+                e_total=e_total,
+                topk=topk,
+                block=wide_block,
+                **({} if wide_n == pairs.size else {"t_local": t_local}),
+            )
+            block_hist, counts, pairs = None, local_ranks[0], local_ranks[3]
+            packed = _pack_routing_exchange(pairs, scale_bits_l, counts, layout)
+            return topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks
         if expert_slot_l is not None and hash_l is None:
             topk_idx = _to_slots(
                 topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots

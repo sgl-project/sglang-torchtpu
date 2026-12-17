@@ -2010,6 +2010,14 @@ class TpuEnvs:
     # across all 2^k routing masks and int32 arrival rows; excluded from
     # MEGA_V4_BITWISE_BUNDLE; default off.
     SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER = EnvBool(False)
+    # Push fused EP MoE (K512) routing metadata prologue (V-874): fuse
+    # _to_slots (128-lane VPERM), topk_weights renormalization, per-block
+    # histogram / counts[E], and exchange payload packing into one VMEM Pallas
+    # call when per-rank rows >= SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS_MIN_ROWS
+    # (default 192). Bit-exact on int32 pairs/counts/block_hist/packed; <=2 ULP
+    # on f32 topk_weights. Default off.
+    SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS = EnvBool(False)
+    SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS_MIN_ROWS = EnvInt(192)
     # SparseCore ragged_gather_reduce (the TP fused_moe_op combine, e.g. the DSpark
     # draft MoE): inputs with size(x)*bytes*2 below this many bytes take the
     # TensorCore XLA fallback, the rest the SparseCore kernel. Unset keeps the
