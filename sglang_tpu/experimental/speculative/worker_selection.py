@@ -18,18 +18,24 @@ def select_spec_worker_cls(algorithm: str) -> type[BaseSpecWorker] | None:
 
     With the experimental worker enabled, MTP (NEXTN) and EAGLE3 get
     TpuChainSpecWorker and DFLASH/DSPARK get TpuBlockSpecWorker; a PP stage
-    before the last gets the draftless TpuPipelineStageWorker instead.
+    before the last gets the draftless TpuPipelineStageWorker instead, with the
+    last stage's request capabilities.
     """
     spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
     chain = is_experimental_chain(spec_algorithm)
     if not chain and not is_experimental_spec_worker(spec_algorithm):
         return None
+    last_stage_cls = _last_stage_worker_cls(chain=chain)
     if not _runs_last_pp_stage():
         from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
-            TpuPipelineStageWorker,
+            pipeline_stage_worker_cls,
         )
 
-        return TpuPipelineStageWorker
+        return pipeline_stage_worker_cls(last_stage_cls)
+    return last_stage_cls
+
+
+def _last_stage_worker_cls(*, chain: bool) -> type[BaseSpecWorker]:
     if chain:
         from sglang_tpu.experimental.speculative.chain_spec_worker import (
             TpuChainSpecWorker,

@@ -58,6 +58,9 @@ from sglang_tpu.experimental.speculative.draft_forward import forward_draft_rows
 from sglang_tpu.experimental.speculative.dspark.dspark_draft_worker import (
     TpuDsparkDraftWorker,
 )
+from sglang_tpu.experimental.speculative.request_features import (
+    BUILT_IN_REQUEST_FEATURES,
+)
 from sglang_tpu.experimental.speculative.spec_ops import (
     TARGET_CANDIDATES,
     build_draft_block_inputs,
@@ -97,6 +100,10 @@ def committed_verify_ids(
 
 
 class TpuBlockSpecWorker(TpuSpecWorker):
+    request_features = BUILT_IN_REQUEST_FEATURES
+    supports_additive_penalties = supports_scaling_penalties = True
+    supports_custom_logit_processor = supports_grammar = supports_logprobs = True
+
     def __init__(
         self,
         server_args: ServerArgs,

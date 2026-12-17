@@ -7,6 +7,7 @@ on the same host-padded batches.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable
 
 import torch
@@ -26,12 +27,29 @@ from sglang_tpu.compilation.recompilation_checker import (
     snapshot_recompilation_baseline,
 )
 from sglang_tpu.experimental import register_host_batch_padder
+from sglang_tpu.experimental.speculative.request_features import REQUEST_CAPABILITIES
+
+
+@functools.cache
+def pipeline_stage_worker_cls(last_stage_cls: type) -> type[TpuPipelineStageWorker]:
+    """TpuPipelineStageWorker answering every request capability as last_stage_cls.
+
+    Each PP rank's scheduler admits a request by asking its own worker class (the
+    intake gate in sglang_tpu/patches.py), so a stage answering otherwise would
+    queue a request the other stages abort, and their micro-batches would diverge.
+    """
+    return type(
+        f"TpuPipelineStageWorkerFor{last_stage_cls.__name__}",
+        (TpuPipelineStageWorker,),
+        {
+            "__module__": __name__,
+            **{name: getattr(last_stage_cls, name) for name in REQUEST_CAPABILITIES},
+        },
+    )
 
 
 class TpuPipelineStageWorker(BaseSpecWorker):
-    # Same answer as the last stage's TpuSpecWorker, so the scheduler intake
-    # gate (sglang_tpu/patches.py) rejects a logprob request on every PP rank.
-    supports_logprobs = False
+    """Served as pipeline_stage_worker_cls(last stage's worker), never bare."""
 
     def __init__(
         self,
