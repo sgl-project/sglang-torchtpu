@@ -62,11 +62,14 @@ DRAFT_EXACT_KEYS = {
     "SGLANG_TPU_DSV41_DRAFT_QA_EPILOGUE",
 }
 # Draft keys that put the draft back on the default path (switches of the target
-# settings above: the FP8 vocab copy, and SHARED_DRAFT_NUMERICS).
+# settings above: the FP8 vocab copy, and SHARED_DRAFT_NUMERICS). DRAFT_FUSED_EP_MATCHED
+# keeps the draft on fused EP with the default path's MoE arithmetic (and its k tiles).
 DRAFT_DEFAULT_PATH_KEYS = {
     "SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS",
     "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE",
     "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K",
 }
 DRAFT_MARKERS = ("DRAFT", "MARKOV")
 # Keys without a draft marker whose code the draft also runs, and that change its
@@ -141,6 +144,14 @@ BEHAVIOUR_TESTS = {
         "test/registered/unit/hardware_backend/tpu/test_dsv41_verify_top1.py",
         ("test_gate", "test_width_is_one_only_with_the_op"),
     ),
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED": (
+        "test/registered/unit/hardware_backend/tpu/test_dsv41_draft_fused_ep_matched_op.py",
+        (
+            "test_switch_off_keeps_every_op_key_and_name",
+            "test_target_layer_never_takes_the_matched_op",
+            "test_matched_op_against_the_default_path_reference",
+        ),
+    ),
 }
 
 
@@ -205,11 +216,32 @@ class TestDraftPrecisionSwitches(unittest.TestCase):
                     env.get("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", ""), ("k512",)
                 )
 
+    def test_matched_draft_moe_recipes_are_consistent(self):
+        """A recipe with the matched draft MoE runs the draft's push fused EP on
+        K512 experts, with the shared experts replicated (in the op)."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        self.assertFalse(tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED.get())
+        for name, config in _recipes():
+            env = config.get("runtime_env", {})
+            if not _on(env.get("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED")):
+                continue
+            with self.subTest(recipe=name):
+                self.assertTrue(_on(env.get("SGLANG_TPU_DSV41_DRAFT_FUSED_EP")))
+                self.assertEqual(env.get("SGLANG_TPU_DSV41_FUSED_EP_DISPATCH"), "push")
+                self.assertFalse(
+                    _on(env.get("SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP"))
+                )
+                self.assertNotEqual(
+                    env.get("SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT", ""), "k32z"
+                )
+
     def test_every_switch_has_its_behaviour_tests(self):
         switches = {sw for sw, _ in DRAFT_PRECISION_SWITCHES.values()}
         switches |= {
             "SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT",
             "SGLANG_TPU_DSV41_VERIFY_TOP1",
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED",
         }
         switches |= {sw for sw, _ in SHARED_DRAFT_NUMERICS.values()}
         for switch in sorted(switches):

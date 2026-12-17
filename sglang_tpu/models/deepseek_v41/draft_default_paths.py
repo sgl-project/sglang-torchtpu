@@ -16,6 +16,13 @@ DeepseekV2MoE class (``is_nextn=True``):
 
 Both switches default off (the draft follows the target as before) and log one
 ``site=`` line per draft layer when they apply.
+
+``SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1`` (draft_fused_ep_matched) keeps the
+draft on fused EP with the default paths' arithmetic instead: its shared experts
+stay replicated (in the op), with the down projection quantized per K shard as
+the TP-sharded layer quantizes it, which the hook below arranges before the
+weights load. With it, :func:`check_engaged` requires every draft MoE layer on
+the matched op.
 """
 
 from __future__ import annotations
@@ -41,10 +48,20 @@ def shared_expert_tp_enabled() -> bool:
     return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.get())
 
 
+def matched_enabled() -> bool:
+    return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED.get())
+
+
 def check_env() -> None:
     """Startup check (TPU platform server-args validation, so a refusal stops the
     server rather than the plugin load): the draft's fused EP needs the replicated
     shared expert."""
+    if shared_expert_tp_enabled() and matched_enabled():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1 runs the draft's shared "
+            "experts replicated inside the fused op, with the TP-sharded layer's "
+            "quantization; unset SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP."
+        )
     if shared_expert_tp_enabled() and tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get():
         raise ValueError(
             "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1 builds the draft's shared "
@@ -71,7 +88,9 @@ def skips_local_expert_moe(layer: torch.nn.Module) -> bool:
 
 def init_draft_moe(original, moe, *args, **kwargs) -> None:
     """AROUND DeepseekV2MoE.__init__: mark a draft (NextN) layer's experts and, with
-    SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1, build its shared experts TP-sharded."""
+    SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1, build its shared experts TP-sharded;
+    with SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1, have its replicated shared down
+    projection keep its weight quantized per K shard too."""
     from sglang.srt.environ import envs
 
     is_nextn = bool(kwargs.get("is_nextn", False))
@@ -93,6 +112,10 @@ def init_draft_moe(original, moe, *args, **kwargs) -> None:
         original(moe, *args, **kwargs)
     if is_nextn and getattr(moe, "experts", None) is not None:
         setattr(moe.experts, DRAFT_EXPERTS_ATTR, True)
+    if is_nextn and matched_enabled():
+        from sglang_tpu.models.deepseek_v41 import draft_fused_ep_matched
+
+        draft_fused_ep_matched.mark_shared_down(moe)
 
 
 def check_engaged(draft_model: torch.nn.Module) -> None:
@@ -101,7 +124,8 @@ def check_engaged(draft_model: torch.nn.Module) -> None:
     installed (the registry logs and skips a failed install) leaves no draft layer
     marked, which this catches."""
     want_moe, want_tp = default_moe_enabled(), shared_expert_tp_enabled()
-    if not (want_moe or want_tp):
+    want_matched = matched_enabled()
+    if not (want_moe or want_tp or want_matched):
         return
     from sglang_tpu import dsv4_mxfp4_k32z as k32z
     from sglang_tpu.models.deepseek_v41 import fused_ep_op, local_expert_moe
@@ -120,9 +144,16 @@ def check_engaged(draft_model: torch.nn.Module) -> None:
             problems.append(f"layer {lid}: experts not marked (hook not installed?)")
         if want_moe and getattr(moe.experts, local_expert_moe.READY_ATTR, False):
             problems.append(f"layer {lid}: runs the local expert loop")
+        if want_matched:
+            # The matched fused op instead of gmm_v2 (draft_fused_ep_matched).
+            key = getattr(moe, fused_ep_op._KEY_ATTR, None)
+            if not getattr(moe, fused_ep_op.READY_ATTR, False) or key is None:
+                problems.append(f"layer {lid}: does not run fused EP")
+            elif not fused_ep_op.key_matched(key):
+                problems.append(f"layer {lid}: runs fused EP without the matched op")
         # Every requested default draft layer runs gmm_v2: not fused EP, and its
         # experts converted to the gmm layout (a K32Z deferral finished as K512).
-        if getattr(moe, fused_ep_op.READY_ATTR, False) or (
+        elif getattr(moe, fused_ep_op.READY_ATTR, False) or (
             getattr(moe, "dp_local_forward", None) is not None
         ):
             problems.append(f"layer {lid}: runs fused EP")
@@ -136,23 +167,25 @@ def check_engaged(draft_model: torch.nn.Module) -> None:
             problems.append(f"layer {lid}: shared experts replicated")
     if problems:
         raise RuntimeError(
-            "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE / DRAFT_SHARED_EXPERT_TP: the DSpark "
-            "draft did not take the default paths: " + "; ".join(problems)
+            "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE / DRAFT_SHARED_EXPERT_TP / "
+            "DRAFT_FUSED_EP_MATCHED: the DSpark draft did not take the default "
+            "paths: " + "; ".join(problems)
         )
     logger.info(
         "[dsv41] site=draft_default_paths_engaged layers=%d default_moe=%s "
-        "shared_expert_tp=%s",
+        "shared_expert_tp=%s matched_fused_ep=%s",
         len(layers),
         want_moe,
         want_tp,
+        want_matched,
     )
 
 
 def hook_specs():
-    """Registered when either switch is on; checks the combination at startup."""
+    """Registered when any switch is on; checks the combination at startup."""
     from sglang.srt.plugins.hook_registry import HookType
 
-    if not (default_moe_enabled() or shared_expert_tp_enabled()):
+    if not (default_moe_enabled() or shared_expert_tp_enabled() or matched_enabled()):
         return []
     return [
         (

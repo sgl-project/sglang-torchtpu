@@ -85,6 +85,10 @@ PUSH_MAX_ROWS = 1024
 # preparation, or K32Z, whose kernel runs 256-row tiles.
 EXPERT_FORMAT_K512 = "k512"
 EXPERT_FORMAT_K32Z = "k32z"
+# The K512 operands run with the default (gmm_v2) path's activation arithmetic
+# (fused_moe_v2's WeightFormat.FP4_BQ, push only): the precision-matched DSpark
+# draft MoE (draft_fused_ep_matched).
+EXPERT_FORMAT_K512_BQ = "k512_bq"
 K32Z_CAPACITY = 256
 
 # host.U32_SUBLANE_TILE; repeated so the relayout needs no JAX import.
@@ -274,6 +278,8 @@ def make_fused_ep_moe(
     push_max_rows: int = PUSH_MAX_ROWS,
     shared_limit: float | None = None,
     axis_name: str | None = None,
+    bq_tile_k: tuple[int, int] | None = None,
+    shared_k_shards: int = 0,
 ):
     """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank]) -> out``.
 
@@ -309,6 +315,12 @@ def make_fused_ep_moe(
     ``weight_offset`` (i32 [1], push only): w1 / w2 and their scales are a
     stack of several layers' tables and this layer's local expert e is read
     in place at row weight_offset + e.
+
+    ``expert_format`` "k512_bq" (push only) takes the K512 operands and runs
+    the default gmm_v2 path's activation arithmetic at ``bq_tile_k`` = gmm_v2's
+    (GEMM1, GEMM2) k tiles (fused_moe_v2.WeightFormat.FP4_BQ). ``shared_k_shards``
+    (with ``shared_limit``): the shared down weight's scale is [shards, H], its
+    K quantized per shard as a TP-sharded shared expert quantizes it.
     """
     import jax
     import jax.numpy as jnp
@@ -350,6 +362,13 @@ def make_fused_ep_moe(
     elif expert_format == EXPERT_FORMAT_K32Z:
         weight_format = package.WeightFormat.K32Z
         capacity = K32Z_CAPACITY if capacity is None else capacity
+    elif expert_format == EXPERT_FORMAT_K512_BQ:
+        if dispatch != DISPATCH_PUSH or bq_tile_k is None:
+            raise ValueError(
+                "expert_format k512_bq needs dispatch='push' and bq_tile_k"
+            )
+        weight_format = package.WeightFormat.FP4_BQ
+        capacity = CAPACITY if capacity is None else capacity
     else:
         raise ValueError(
             f"expert_format must be {EXPERT_FORMAT_K512!r} or "
@@ -362,6 +381,15 @@ def make_fused_ep_moe(
     # inside the kernel, so the fold's scale is 1.0 (an exact multiply).
     if shared_limit is not None and dispatch != DISPATCH_PUSH:
         raise ValueError("the in-op shared expert needs dispatch='push'")
+    if (bq_tile_k is not None) != (expert_format == EXPERT_FORMAT_K512_BQ):
+        raise ValueError("bq_tile_k is set exactly for expert_format k512_bq")
+    if shared_k_shards and shared_limit is None:
+        raise ValueError("shared_k_shards needs the in-op shared expert")
+    matched = {}
+    if bq_tile_k is not None:
+        matched["bq_tile_k"] = tuple(int(t) for t in bq_tile_k)
+    if shared_k_shards:
+        matched["shared_k_shards"] = int(shared_k_shards)
     # The push knobs (K512's, for either format) are read once, here, so every
     # shape this builder traces uses the same options (they are not in the
     # op's key).
@@ -442,6 +470,7 @@ def make_fused_ep_moe(
             **placement,
             **push,
             **axis_kw,
+            **matched,
         )
 
     return jax.jit(moe) if jit else moe

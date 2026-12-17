@@ -2198,6 +2198,20 @@ class TpuEnvs:
     # default, while SGLANG_SHARED_EXPERT_TP1=1 keeps the target's replicated for the
     # fused EP kernel. Refused with SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1.
     SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP = EnvBool(False)
+    # Precision-matched fused EP for the DSpark draft's MoE layers: with
+    # SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 (push dispatch), each draft layer keeps the
+    # fused routing, dispatch and combine but computes every (row, expert) as the
+    # default gmm_v2 path does: K512 experts (also under a K32Z target), BF16 rows
+    # on the dispatch quantized to FP8 per row and per 512 columns at the expert,
+    # BF16 block sums, BF16 expert outputs on the combine, BF16-rounded router
+    # weights; its in-op shared expert quantizes the down projection per K shard
+    # as the default TP-sharded layer does. Target layers are unchanged
+    # (models/deepseek_v41/draft_fused_ep_matched.py).
+    SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED = EnvBool(False)
+    # gmm_v2's (GEMM1, GEMM2) k tiles the matched draft MoE groups its block sums
+    # by, as "k1,k2" (e.g. "5120,512"). Empty: resolved at load from gmm_v2's own
+    # tiling for the draft's shapes (needs the TPU).
+    SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K = EnvStr("")
     # Static expert placement for fused EP, or for the TP8 layout's local MoE
     # (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE: a permutation with "gate" routing only): path
     # of a per-layer permutation JSON (models/deepseek_v41/expert_layout.py).

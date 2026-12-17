@@ -104,6 +104,12 @@ and live-row masking. A draft layer then runs the same op on the draft block's
 rows (padded bs x draft width per rank), routing only the live requests' rows
 (:func:`draft_live_rows`); with push dispatch, forwards above
 ``fused_ep.PUSH_MAX_ROWS`` rows take the all-gather op instead.
+
+With ``SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1`` (push dispatch) a draft layer
+runs the matched op instead (``draft_fused_ep_matched``): K512 operands (a K32Z
+deferral is finished as K512 first), expert format ``k512_bq`` with gmm_v2's k
+tiles and the in-op shared expert with its down projection per K shard, in a
+14-field key; it pushes every size. Target layers never take it.
 """
 
 import contextlib
@@ -115,6 +121,7 @@ from typing import Callable, Optional
 import torch
 
 from sglang_tpu import dsv4_mxfp4_k32z as k32z
+from sglang_tpu.models.deepseek_v41 import draft_fused_ep_matched as matched_mod
 from sglang_tpu.models.deepseek_v41 import fused_ep as fe
 
 logger = logging.getLogger(__name__)
@@ -191,6 +198,7 @@ def check_dsv41_fused_ep_env() -> None:
                 "route only the live requests' rows)."
             )
     check_expert_format_env()
+    matched_mod.check_env()
     dispatch = selected_dispatch()
     if dispatch != fe.DISPATCH and not is_dsv41_fused_ep_enabled():
         raise ValueError(
@@ -264,6 +272,7 @@ def _op_name(
     placed: bool = False,
     with_load: bool = False,
     shared_limit: float = 0.0,
+    matched: tuple = (),
 ) -> str:
     """One torch custom-op name per closure configuration (the kernel's other
     settings are module constants of fused_ep and part of the name too)."""
@@ -283,6 +292,8 @@ def _op_name(
         + ("_placed" if placed else "")
         + ("_load" if with_load else "")
         + (f"_sh{_tag(shared_limit)}" if shared_limit else "")
+        # Matched draft MoE (k512_bq): gmm_v2's k tiles and the shared K shards.
+        + ("_mt{}x{}_tp{}".format(*matched) if matched else "")
     )
 
 
@@ -300,10 +311,19 @@ def _op_key(
     placed: bool = False,
     with_load: bool = False,
     shared_limit: float = 0.0,
+    matched: tuple = (),
 ) -> tuple:
     """``_build_op``'s arguments, normalized: one key per op (and op name)."""
     if dispatch not in fe.DISPATCHES:
         raise ValueError(f"dispatch must be one of {fe.DISPATCHES}, got {dispatch!r}")
+    if bool(matched) != (expert_format == fe.EXPERT_FORMAT_K512_BQ) or (
+        matched
+        and (len(matched) != 3 or not shared_limit or dispatch != fe.DISPATCH_PUSH)
+    ):
+        raise ValueError(
+            "a matched op (k512_bq) is push with the in-op shared expert and "
+            f"(tile_k1, tile_k2, shared shards); got {expert_format}, {matched}"
+        )
     key = (
         int(ep),
         int(topk),
@@ -316,12 +336,13 @@ def _op_key(
     # and width; a push or auto key adds both (width 0 for K512) and its
     # dispatch with auto's bound (0 for push, which has none). A placed key
     # (expert_layout) spells all ten out and adds (True, with_load).
-    if expert_format == fe.EXPERT_FORMAT_K512:
+    if expert_format != fe.EXPERT_FORMAT_K32Z:
         gate_up_bits = 0
     bound = int(push_max_rows) if dispatch == fe.DISPATCH_AUTO else 0
     if shared_limit:
-        # The in-op shared expert (push): all twelve fields plus its limit.
-        return key + (
+        # The in-op shared expert (push): all twelve fields plus its limit; a
+        # matched op adds (tile_k1, tile_k2, shared shards).
+        key += (
             str(expert_format),
             int(gate_up_bits),
             str(dispatch),
@@ -330,6 +351,7 @@ def _op_key(
             bool(with_load),
             float(shared_limit),
         )
+        return key + ((tuple(int(v) for v in matched),) if matched else ())
     if placed:
         return key + (
             str(expert_format),
@@ -361,6 +383,7 @@ def _make_jax_fn(
     placed: bool = False,
     with_load: bool = False,
     shared_limit: float = 0.0,
+    matched: tuple = (),
 ):
     """The exported JAX body, its input and its output partition specs.
 
@@ -388,6 +411,11 @@ def _make_jax_fn(
         dispatch=dispatch,
         push_max_rows=push_max_rows,
         shared_limit=shared_limit or None,
+        **(
+            {"bq_tile_k": tuple(matched[:2]), "shared_k_shards": matched[2]}
+            if matched
+            else {}
+        ),
     )
 
     def dsv41_fused_ep(
@@ -531,6 +559,7 @@ def _build_op(
     placed: bool = False,
     with_load: bool = False,
     shared_limit: float = 0.0,
+    matched: tuple = (),
 ) -> Callable:
     mesh = _get_mesh(ep, axis_name)
     if dispatch != fe.DISPATCH:  # push peers are addressed by Mosaic MESH position
@@ -553,6 +582,7 @@ def _build_op(
         placed,
         with_load,
         shared_limit,
+        matched,
     )
     op = _export_op(
         _op_name(
@@ -569,6 +599,7 @@ def _build_op(
             placed,
             with_load,
             shared_limit,
+            matched,
         ),
         fn,
         mesh=mesh,
@@ -594,6 +625,7 @@ def _get_op(
     placed: bool = False,
     with_load: bool = False,
     shared_limit: float = 0.0,
+    matched: tuple = (),
 ) -> Callable:
     key = _op_key(
         ep,
@@ -609,6 +641,7 @@ def _get_op(
         placed,
         with_load,
         shared_limit,
+        matched,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -1036,13 +1069,34 @@ def prepare_moe_layer_for_fused_ep(
         placed = False
     with_load = False  # the kernel's expert_load output is diagnostic-only
     experts = moe.experts
+    # SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED: a draft layer runs the matched op
+    # (draft_fused_ep_matched) on the K512 operands, whatever the target's format.
+    matched = bool(moe.is_nextn) and matched_mod.enabled()
+    if matched:
+        k32z.finish_deferred_as_k512(experts)
     # SGLANG_TPU_DSV41_EXPERT_FORMAT=k32z left the checkpoint experts for this
     # step: the layer takes the K32Z operands and the K32Z op.
     to_k32z = k32z.is_deferred(experts)
     gate_up_bits = k32z.SERVING_GATE_UP_BITS if to_k32z else 0
     dispatch, push_max_rows = selected_dispatch(), fe.PUSH_MAX_ROWS
     shared_limit, shared_note = 0.0, ""
-    if dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
+    matched_key: tuple = ()
+    if matched:
+        problems = matched_mod.shared_problems(moe)
+        limit, _ = _shared_inop_check(moe)
+        if dispatch != fe.DISPATCH_PUSH or problems:
+            raise ValueError(
+                "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED: draft MoE layer "
+                f"{moe.layer_id} cannot run the matched op: "
+                + "; ".join(problems or [f"dispatch {dispatch} is not push"])
+            )
+        shared_limit = float(limit)
+        matched_key = matched_mod.tile_k(
+            int(experts.w13_weight.shape[1]) * 2,
+            int(experts.w2_weight.shape[1]) * 2,
+            int(experts.num_local_experts),
+        ) + (matched_mod.shared_k_shards(moe),)
+    elif dispatch == fe.DISPATCH_PUSH and shared_inop_enabled():
         if moe.is_nextn:
             # A draft layer whose loaded shared expert is not the in-op FP8
             # SwiGLU keeps its replicated shared expert outside the op.
@@ -1060,16 +1114,26 @@ def prepare_moe_layer_for_fused_ep(
         moe.routed_scaling_factor,
         config.moe_intermediate_size,
         _DEFAULT_MESH_AXIS,
-        fe.EXPERT_FORMAT_K32Z if to_k32z else fe.EXPERT_FORMAT_K512,
+        (
+            fe.EXPERT_FORMAT_K512_BQ
+            if matched
+            else fe.EXPERT_FORMAT_K32Z
+            if to_k32z
+            else fe.EXPERT_FORMAT_K512
+        ),
         gate_up_bits,
         dispatch,
         push_max_rows,
         placed,
         with_load,
         shared_limit,
+        matched_key,
     )
+    # A matched draft layer pushes every size (its arithmetic exists on push only).
     large_key = (
-        _all_gather_key(key) if moe.is_nextn and dispatch == fe.DISPATCH_PUSH else None
+        _all_gather_key(key)
+        if moe.is_nextn and dispatch == fe.DISPATCH_PUSH and not matched
+        else None
     )
     # Build the ops first (outside Dynamo): a failure leaves the weights as loaded.
     _get_op(*key)
@@ -1513,14 +1577,31 @@ def apply_fused_ep(
         args.append(getattr(experts, EXPERT_SLOT))
     if with_load:
         raise NotImplementedError("expert_load needs the routed-count diagnostic")
-    if key_has_shared(key):
+    if key_matched(key):
+        args.extend(matched_mod.shared_operands(moe))
+    elif key_has_shared(key):
         args.extend(shared_inop_operands(moe))
     return op(*args)
 
 
 def key_has_shared(key: tuple) -> bool:
-    """Whether the op of ``key`` runs the shared expert inside (13 fields)."""
-    return len(key) == 13 and bool(key[12])
+    """Whether the op of ``key`` runs the shared expert inside (13 fields, 14 for
+    a matched op)."""
+    return len(key) >= 13 and bool(key[12])
+
+
+def key_matched(key: tuple) -> bool:
+    """Whether ``key`` is a matched draft op (draft_fused_ep_matched): 14 fields,
+    the last (tile_k1, tile_k2, shared shards)."""
+    return len(key) == 14
+
+
+def _route_reason(key: tuple) -> str:
+    if key_matched(key):
+        return matched_mod.reason(key[13][:2], key[13][2])
+    if len(key) < 10 or key[8] == fe.DISPATCH:
+        return "all_gather"
+    return str(key[8]) + ("+shared_inop" if key_has_shared(key) else "")
 
 
 def shared_inop_enabled() -> bool:
@@ -1606,12 +1687,6 @@ def push_pad_rows(t_local: int, key: tuple, *, log: bool = True) -> int:
 _PAD_LOGGED: set = set()
 # (layer, t_local) pairs whose draft engagement line was logged (eager forwards).
 _DRAFT_LOGGED: set = set()
-
-
-def _route_reason(key: tuple) -> str:
-    if len(key) < 10 or key[8] == fe.DISPATCH:
-        return "all_gather"
-    return str(key[8]) + ("+shared_inop" if key_has_shared(key) else "")
 
 
 def _log_draft_engagement(

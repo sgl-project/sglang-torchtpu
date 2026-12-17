@@ -1,0 +1,932 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU checks of the precision-matched DSpark draft MoE on fused EP
+(SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED, draft_fused_ep_matched):
+
+- startup checks and the switch's gating: target layers and the switch off keep
+  today's op keys; a draft layer takes the matched (k512_bq) push op, also under
+  a K32Z target, and pushes every size;
+- the shared expert's per-K-shard down weight is built at load from the
+  dequantized block-FP8 checkpoint weight (fp8_linear), and its shard partials
+  equal the reference's bitwise;
+- the whole op over a 4-rank CPU EP mesh (uneven and idle ranks, padding rows,
+  several of a row's experts on one rank) against the default path's reference
+  (draft_moe_matched_ref: expert_ffn + combine + shared_expert_tp_equivalent).
+
+What runs for real here: the layer preparation (K512 operands, the matched op
+key, the shared operands), the op body's call into make_fused_ep_moe, the FP4_BQ
+expert body (kernel.expert_ffn_blockquant), the push combine on a BF16 wire
+(layer_k512._combine_arrivals_fs, its decode kernel in Pallas interpret mode)
+with the folded shared add, and fp8_swiglu_mlp_k_shards. The push kernel's
+dispatch and tile pipeline need a TPU: the stand-in kernel below routes with
+the reference router, sends each routed BF16 row to its expert and lays the
+expert outputs out as the arrival buffer the combine reads.
+
+    PYTHONPATH=<tree>/python:<tree> python -m pytest -q <this file>
+"""
+
+import functools
+import os
+import sys
+import types
+from types import SimpleNamespace
+
+if "jax" not in sys.modules:
+    os.environ["JAX_PLATFORMS"] = "cpu"
+    if "device_count" not in os.environ.get("XLA_FLAGS", ""):
+        os.environ["XLA_FLAGS"] = (
+            os.environ.get("XLA_FLAGS", "")
+            + " --xla_force_host_platform_device_count=8"
+        ).strip()
+
+import numpy as np
+import pytest
+
+try:
+    from sglang.test.ci.ci_register import register_tpu_ci
+except ImportError:  # minimal env without SGLang's runtime dependencies
+
+    def register_tpu_ci(*_args, **_kwargs):
+        return None
+
+
+register_tpu_ci(est_time=60, suite="stage-a-test-tpu-unit", chips=1)
+
+jax = pytest.importorskip("jax")
+pytest.importorskip("ml_dtypes")
+torch = pytest.importorskip("torch")
+
+
+def _stub_torch_tpu():
+    try:
+        import torch_tpu._internal.pallas  # noqa: F401
+
+        return
+    except ImportError:
+        pass
+    for name in ("torch_tpu", "torch_tpu._internal", "torch_tpu._internal.pallas"):
+        sys.modules.setdefault(name, types.ModuleType(name))
+    sys.modules["torch_tpu._internal.pallas"].jax_op = None
+
+
+_stub_torch_tpu()
+
+import dsv41_fused_ep_reference as fref  # noqa: E402
+import jax.numpy as jnp  # noqa: E402
+import test_dsv41_fused_ep_op as base  # noqa: E402
+from test_dsv41_fused_ep_op import cpu_op  # noqa: E402,F401 (fixture)
+
+from sglang_tpu import fp8_linear  # noqa: E402
+from sglang_tpu.fp8_swiglu_mlp import fp8_swiglu_mlp_k_shards  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import draft_default_paths as ddp  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import draft_fused_ep_matched as mm  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import draft_moe_matched_ref as mref  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import fused_ep as fe  # noqa: E402
+from sglang_tpu.models.deepseek_v41 import fused_ep_op as op_mod  # noqa: E402
+from sglang_tpu.moe.pallas.fused_moe_v2 import host  # noqa: E402
+from sglang_tpu.moe.pallas.fused_moe_v2 import kernel as fkernel  # noqa: E402
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import (  # noqa: E402
+    kernel as push_kernel,
+)
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import layer_k512  # noqa: E402
+
+# Draft-like geometry, reduced: 8 routed experts over 4 ranks (2 local), top-3;
+# hidden 1024 (two 512 blocks), logical intermediate 768 padded to 1024; a
+# shared expert of 512 split 4 ways (128-wide K shards, block-FP8 128 x 128).
+EP, E, TOPK, H, I, IP = 4, 8, 3, 1024, 768, 1024
+SH_I, TP, BLOCK = 512, 4, 128
+TILES = (1024, 512)
+LIMIT = 10.0
+MATCHED_ENV = {
+    "SGLANG_TPU_DSV41_FUSED_EP": "1",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS": "1",
+    "SGLANG_TPU_DSV41_FUSED_EP_DISPATCH": "push",
+    "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED": "1",
+    "SGLANG_SHARED_EXPERT_TP1": "1",
+}
+
+
+def _set_env(monkeypatch, env):
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+
+# --------------------------------------------------------------------------- #
+# Startup checks and gating.
+# --------------------------------------------------------------------------- #
+@pytest.mark.parametrize(
+    "change,needle",
+    [
+        (
+            {"SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0"},
+            "needs SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1",
+        ),
+        ({"SGLANG_TPU_DSV41_FUSED_EP_DISPATCH": "all_gather"}, "DISPATCH=push"),
+        ({"SGLANG_TPU_DSV41_FUSED_EP_DISPATCH": "auto"}, "DISPATCH=push"),
+        ({"SGLANG_TPU_DSV41_DRAFT_EXPERT_FORMAT": "k32z"}, "K512"),
+        ({"SGLANG_TPU_FP8_MOE_FP32_SCALES": "1"}, "FP32_SCALES"),
+        ({"SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K": "5120"}, "k1,k2"),
+        ({"SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K": "5120,300"}, "multiples"),
+    ],
+)
+def test_startup_refuses_unsupported_combinations(monkeypatch, change, needle):
+    _set_env(monkeypatch, {**MATCHED_ENV, **change})
+    with pytest.raises(ValueError, match=needle):
+        mm.check_env()
+
+
+def test_startup_accepts_the_matched_recipe(monkeypatch):
+    _set_env(monkeypatch, MATCHED_ENV)
+    mm.check_env()
+    op_mod.check_dsv41_fused_ep_env()
+    ddp.check_env()
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "5120,512")
+    assert mm.tile_k_override() == (5120, 512)
+    assert mm.tile_k(5120, 2560, 16) == (5120, 512)
+
+
+def test_matched_refuses_draft_shared_expert_tp(monkeypatch):
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP", "1")
+    with pytest.raises(ValueError, match="DRAFT_FUSED_EP_MATCHED"):
+        ddp.check_env()
+
+
+def test_switch_off_keeps_every_op_key_and_name(monkeypatch):
+    """The keys and names of the ops the switch does not touch, as before it."""
+    push = op_mod._op_key(
+        8, 6, True, 1.5, 2304, dispatch=fe.DISPATCH_PUSH, shared_limit=10.0
+    )
+    assert push == (
+        8,
+        6,
+        True,
+        1.5,
+        2304,
+        "ep",
+        "k512",
+        0,
+        "push",
+        0,
+        False,
+        False,
+        10.0,
+    )
+    assert op_mod.key_has_shared(push) and not op_mod.key_matched(push)
+    assert op_mod._op_name(*push) == (
+        "sglang_tpu_pallas::dsv41_fused_ep_ep8_k6_r1_s1_5_i2304_c128_q512_push_ep_sh10"
+    )
+    assert op_mod._op_key(8, 6, True, 1.5, 2304) == (8, 6, True, 1.5, 2304, "ep")
+    k32z = op_mod._op_key(
+        8, 6, True, 1.5, 2304, expert_format=fe.EXPERT_FORMAT_K32Z, gate_up_bits=4
+    )
+    assert k32z == (8, 6, True, 1.5, 2304, "ep", "k32z", 4)
+    assert op_mod._route_reason(push) == "push+shared_inop"
+
+
+def test_matched_key_and_name():
+    key = op_mod._op_key(
+        8,
+        3,
+        True,
+        1.5,
+        2304,
+        expert_format=fe.EXPERT_FORMAT_K512_BQ,
+        dispatch=fe.DISPATCH_PUSH,
+        shared_limit=10.0,
+        matched=(5120, 512, 8),
+    )
+    assert len(key) == 14 and key[6] == "k512_bq" and key[13] == (5120, 512, 8)
+    assert op_mod.key_matched(key) and op_mod.key_has_shared(key)
+    assert op_mod._op_name(*key).endswith("_push_ep_sh10_mt5120x512_tp8")
+    assert op_mod._route_reason(key) == (
+        "matched act=block512 wire=bf16 weights=k512 shared=tp8eq tile_k=5120,512"
+    )
+    for bad in (
+        dict(expert_format=fe.EXPERT_FORMAT_K512_BQ, dispatch=fe.DISPATCH_PUSH),
+        dict(dispatch=fe.DISPATCH_PUSH, shared_limit=10.0, matched=(5120, 512, 8)),
+        dict(
+            expert_format=fe.EXPERT_FORMAT_K512_BQ, shared_limit=10.0, matched=(1, 2, 3)
+        ),
+    ):
+        with pytest.raises(ValueError, match="matched op"):
+            op_mod._op_key(8, 3, True, 1.5, 2304, **bad)
+
+
+def test_kernel_refuses_fp4_bq_off_push():
+    """FP4_BQ is a push format: fused_ep_moe_v2's all-gather refuses it, and
+    make_fused_ep_moe needs push + the k tiles."""
+    from sglang_tpu.moe.pallas.fused_moe_v2 import fused_ep_moe_v2
+
+    with pytest.raises(ValueError, match="need dispatch"):
+        fused_ep_moe_v2(
+            None, None, None, None, None, None,
+            topk=3, renormalize=True, mesh=None, capacity=128,
+            weight_format=host.WeightFormat.FP4_BQ,
+        )  # fmt: skip
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:1]), ("ep",))
+    with pytest.raises(ValueError, match="k512_bq"):
+        fe.make_fused_ep_moe(mesh, expert_format=fe.EXPERT_FORMAT_K512_BQ)
+    with pytest.raises(ValueError, match="bq_tile_k"):
+        fe.make_fused_ep_moe(mesh, bq_tile_k=(512, 512))
+    assert host.weight_format_of_dtype(jnp.float4_e2m1fn) == host.WeightFormat.FP4
+    form = host.weight_form(host.WeightFormat.FP4_BQ)
+    assert (form.act_dtype, form.wire_dtype, form.act_max) == (
+        host.BF16,
+        host.BF16,
+        None,
+    )
+
+
+def test_push_kernel_build_checks_fp4_bq_settings():
+    kw = dict(
+        g_local=2, capacity=128, hidden=H, inter=IP, ep=EP, push_tokens=16,
+        sc_prepush=1, act_fn="silu_and_mul_with_clamp", rhs_qb=512,
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="bq_tile_k"):
+        push_kernel._build_push_moe_kernel(weight_format=host.WeightFormat.FP4_BQ, **kw)
+    with pytest.raises(ValueError, match="bq_tile_k"):
+        push_kernel._build_push_moe_kernel(
+            weight_format=host.WeightFormat.FP4, bq_tile_k=TILES, **kw
+        )
+    with pytest.raises(ValueError, match="clamped SwiGLU"):
+        push_kernel._build_push_moe_kernel(
+            weight_format=host.WeightFormat.FP4_BQ,
+            bq_tile_k=TILES,
+            **{**kw, "act_fn": "silu"},
+        )
+
+
+def test_vmem_accounts_bf16_rows_and_wire():
+    """FP4_BQ stages BF16 rows and a BF16 wire tile (twice FP4's bytes there),
+    the same weight slabs and scale tables, and no activation scale window."""
+
+    def arrays(fmt):
+        return {
+            name: (shape, jnp.dtype(dtype))
+            for name, shape, dtype in host.vmem_scratch_arrays(
+                16, 128, 5120, 2560, nbuf=2, weight_format=fmt
+            )
+        }
+
+    fp4, bq = arrays(host.WeightFormat.FP4), arrays(host.WeightFormat.FP4_BQ)
+    assert bq["lhs_vm"] == (fp4["lhs_vm"][0], jnp.dtype(host.BF16))
+    assert bq["out_vm"] == (fp4["out_vm"][0], jnp.dtype(host.BF16))
+    assert "ls_vm" in fp4 and "ls_vm" not in bq
+    for name in ("w1_vm", "w2_vm", "w1s_vm", "w2s_vm"):
+        assert bq[name] == fp4[name]
+
+
+# --------------------------------------------------------------------------- #
+# Shared expert: per-K-shard down weight from the block-FP8 checkpoint.
+# --------------------------------------------------------------------------- #
+def _block_fp8(rng, n, k):
+    """A block-FP8 checkpoint weight [n, k] fp8 and its [n/128, k/128] scales,
+    one hot K block so the shard scales differ from the whole-K one."""
+    w = torch.from_numpy(rng.normal(0, 1, (n, k)).astype(np.float32))
+    w[:, :BLOCK] *= 40
+    codes = (w / w.abs().max() * 448).to(torch.float8_e4m3fn)
+    scale = torch.from_numpy(
+        rng.uniform(0.0005, 0.002, (n // BLOCK, k // BLOCK)).astype(np.float32)
+    )
+    return codes, scale
+
+
+def _dequant(codes, scale):
+    s = scale.repeat_interleave(BLOCK, 0).repeat_interleave(BLOCK, 1)
+    return codes.to(torch.float32) * s
+
+
+def _linear(codes, scale, k_shards=0):
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(codes.clone(), requires_grad=False)
+    layer.weight_scale_inv = torch.nn.Parameter(scale.clone(), requires_grad=False)
+    if k_shards:
+        setattr(layer, fp8_linear.K_SHARDS_ATTR, k_shards)
+    fp8_linear._requantize_tpu_block_fp8_to_channelwise(layer, [BLOCK, BLOCK])
+    return layer
+
+
+def _jx(t):
+    if t.dtype == torch.float8_e4m3fn:
+        return jnp.asarray(t.view(torch.uint8).numpy()).view(jnp.float8_e4m3fn)
+    if t.dtype == torch.bfloat16:
+        return jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)
+    return jnp.asarray(t.numpy())
+
+
+def test_k_shard_down_weight_from_block_fp8():
+    rng = np.random.default_rng(5)
+    codes, scale = _block_fp8(rng, H, SH_I)
+    plain, sharded = _linear(codes, scale), _linear(codes, scale, TP)
+    # The replicated weight is unchanged by the extra copy.
+    assert torch.equal(plain.weight.view(torch.uint8), sharded.weight.view(torch.uint8))
+    assert torch.equal(plain.weight_scale, sharded.weight_scale)
+    assert sharded.weight_k_shards.shape == (SH_I, H)
+    assert sharded.weight_k_shard_scale.shape == (TP, H)
+    # Each shard as a TP-sharded rank quantizes its own K shard: the
+    # sub-block TP shard path (_requantize_tpu_block_fp8_to_channelwise with
+    # the rank's input offset), on the same checkpoint weight.
+    shard = SH_I // TP
+    for r in range(TP):
+        rank = torch.nn.Module()
+        rank.weight = torch.nn.Parameter(
+            codes[:, r * shard : (r + 1) * shard].clone(), requires_grad=False
+        )
+        k0, k1 = (r * shard) // BLOCK, -(-((r + 1) * shard) // BLOCK)
+        rank.weight_scale_inv = torch.nn.Parameter(
+            scale[:, k0:k1].clone(), requires_grad=False
+        )
+        rank.input_size = SH_I
+        rank.tpu_fp8_input_offset = r * shard
+        fp8_linear._requantize_tpu_block_fp8_to_channelwise(rank, [BLOCK, BLOCK])
+        got_q = sharded.weight_k_shards[r * shard : (r + 1) * shard]
+        assert torch.equal(got_q.view(torch.uint8), rank.weight.view(torch.uint8))
+        assert torch.equal(
+            sharded.weight_k_shard_scale[r], rank.weight_scale.reshape(-1)
+        )
+    # Per-shard scales are not the whole-K scale (the hot first block).
+    assert not torch.equal(
+        sharded.weight_k_shard_scale[1], plain.weight_scale.reshape(-1)
+    )
+
+
+def _shared_mlp(rng, k_shards=TP):
+    gu_codes, gu_scale = _block_fp8(rng, 2 * SH_I, H)
+    d_codes, d_scale = _block_fp8(rng, H, SH_I)
+    mlp = torch.nn.Module()
+    mlp.gate_up_proj = _linear(gu_codes, gu_scale)
+    mlp.down_proj = _linear(d_codes, d_scale, k_shards)
+    mlp.swiglu_limit = LIMIT
+    deq = (_dequant(gu_codes, gu_scale), _dequant(d_codes, d_scale))
+    return mlp, deq
+
+
+def test_shared_shard_partials_match_the_reference():
+    """Given the same BF16 intermediate, each down shard's BF16 partial is the
+    reference fp8_linear's bit for bit, and the f32 sum of the partials (shard
+    order) is the reference's reduce."""
+    rng = np.random.default_rng(6)
+    mlp, _ = _shared_mlp(rng)
+    h = jnp.asarray(rng.normal(0, 2, (24, SH_I)), jnp.bfloat16)
+    h = h.at[3].set(0)
+    shard = SH_I // TP
+    w2, s2 = _jx(mlp.down_proj.weight_k_shards), _jx(mlp.down_proj.weight_k_shard_scale)
+    partials = []
+    for r in range(TP):
+        # The shard's codes and scales are fp8_linear's (checked above).
+        q, s = w2[r * shard : (r + 1) * shard], s2[r]
+        want = mref.fp8_linear(h[:, r * shard : (r + 1) * shard], q, s).astype(
+            jnp.bfloat16
+        )
+        from sglang_tpu.fp8_swiglu_mlp import xla_quantized_matmul
+
+        got = xla_quantized_matmul(
+            h[:, r * shard : (r + 1) * shard],
+            w2[r * shard : (r + 1) * shard],
+            s2[r],
+            scale_floor=1e-12,
+        )
+        np.testing.assert_array_equal(
+            np.asarray(got, np.float32), np.asarray(want, np.float32)
+        )
+        partials.append(want)
+    total = mref.fallback_reduce(jnp.stack(partials))
+    seq = partials[0].astype(jnp.float32)
+    for p in partials[1:]:
+        seq = seq + p.astype(jnp.float32)
+    np.testing.assert_array_equal(
+        np.asarray(seq.astype(jnp.bfloat16), np.float32), np.asarray(total, np.float32)
+    )
+
+
+def test_shared_expert_against_the_reference():
+    """fp8_swiglu_mlp_k_shards vs shared_expert_tp_equivalent on the dequantized
+    checkpoint weights: the same quantization structure (per-row gate_up, four
+    per-shard down scales), so they agree to FP8 rounding noise, not bitwise:
+    the in-op clamped SwiGLU is the shared MLP's TPU op order in BF16
+    (deepseek_v2.DeepseekV2MLP: clamp, then SiluAndMul on BF16;
+    fp8_swiglu_mlp.silu_and_mul_with_clamp), where the reference takes the SiLU
+    in f32 (most of the difference: about 5x the rest), and on CPU XLA
+    divides the reference's x / scale by a reciprocal multiply, unlike torch's
+    load-time quantizer (fp8_linear), so a few FP8 codes differ by one step.
+    The shard partials themselves are bitwise (test above). A whole-K down
+    scale is clearly worse here (one hot K block)."""
+    rng = np.random.default_rng(7)
+    mlp, (wgu, wd) = _shared_mlp(rng)
+    x = jnp.asarray(rng.normal(0, 1, (16, H)), jnp.bfloat16)
+    ops = [_jx(t) for t in mm.shared_operands(SimpleNamespace(shared_experts=mlp))]
+    got = fp8_swiglu_mlp_k_shards(x, *ops, limit=LIMIT, scale_floor=1e-12)
+    want = mref.shared_expert_tp_equivalent(
+        x, jnp.asarray(wgu.numpy()), jnp.asarray(wd.numpy()), tp=TP
+    )
+    whole_k = mref.shared_expert_tp_equivalent(
+        x, jnp.asarray(wgu.numpy()), jnp.asarray(wd.numpy()), tp=1
+    )
+    got, want, whole_k = (np.asarray(a, np.float32) for a in (got, want, whole_k))
+    norm = np.abs(want).max(axis=1, keepdims=True)
+    err = np.abs(got - want) / norm
+    print(f"shared vs reference: max {err.max():.4f}, mean {err.mean():.5f} of row max")
+    assert err.max() < 0.06 and err.mean() < 4e-3
+    assert np.abs(whole_k - want).mean() > 2 * np.abs(got - want).mean()
+
+
+# --------------------------------------------------------------------------- #
+# The whole op over a 4-rank CPU EP mesh.
+# --------------------------------------------------------------------------- #
+def _ulp(a):
+    """One BF16 ULP at |a| (normal range)."""
+    a = np.maximum(np.abs(np.asarray(a, np.float32)), np.float32(2.0**-126))
+    return np.exp2(np.floor(np.log2(a)) - 7).astype(np.float32)
+
+
+def _max_ulp(got, want, scale_of):
+    got, want = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    return float(
+        np.max(
+            np.abs(got - want)
+            / _ulp(np.abs(np.asarray(scale_of, np.float32)) + np.abs(want))
+        )
+    )
+
+
+@functools.partial(jax.jit, static_argnames=("tiles", "limit", "logical"))
+def _body(x, w1, w2, s1, s2, *, tiles, limit, logical):
+    """kernel.expert_ffn_blockquant over the kernel's block-reader contract."""
+
+    def w1_block(b, n0, n1):
+        return w1[b * 512 : (b + 1) * 512, n0:n1]
+
+    def w2_block(b, n0, n1, *, block_rows=None):
+        return w2[b * 512 : b * 512 + (block_rows or 512), n0:n1]
+
+    out, _ = fkernel.expert_ffn_blockquant(
+        x, w1_block, w2_block, s1, s2, qb=512, tile_k1=tiles[0], tile_k2=tiles[1],
+        act_limit=limit, logical_intermediate_size=logical,
+    )  # fmt: skip
+    return out
+
+
+_ref_expert_ffn = jax.jit(
+    mref.expert_ffn, static_argnames=("inter_padded", "tile_k1", "tile_k2")
+)
+
+
+def _one_device(a):
+    return jax.device_put(a, jax.devices()[0])
+
+
+class MatchedStandIn:
+    """fused_ep_moe_v2's push contract for FP4_BQ on global arrays, with the
+    kernel's arithmetic pieces: route (reference router), BF16-round the
+    weights as layer_k512.select_local does for FP4_BQ, run
+    kernel.expert_ffn_blockquant per expert on the BF16 rows routed to it (the
+    owner's slab), lay each rank's results out as the BF16 arrival buffer
+    (scale mirror of ones, as kernel.wire_row_and_scale ships a BF16 wire) and
+    combine them with layer_k512._combine_arrivals_fs, the shared expert folded."""
+
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, x, w1, w2, w1_scale, w2_scale, gating, **kw):
+        self.calls.append(kw)
+        # One device: the stand-in is the computation, not its sharding.
+        x, w1, w2, w1_scale, w2_scale, gating = (
+            _one_device(a) for a in (x, w1, w2, w1_scale, w2_scale, gating)
+        )
+        kw = dict(kw, score_bias=_one_device(kw["score_bias"]))
+        kw["shared_expert"] = tuple(_one_device(a) for a in kw["shared_expert"])
+        assert kw["weight_format"] == host.WeightFormat.FP4_BQ
+        assert kw["dispatch"] == "push" and kw["shared_output_scale"] == 1.0
+        tk1, tk2 = kw["bq_tile_k"]
+        shards = kw["shared_k_shards"]
+        shared = kw["shared_expert"]
+        assert shared[3].shape == (shards, x.shape[1])
+        t, hidden = x.shape
+        ep = len(kw["mesh_ep_ranks"])
+        e_total, _, n1 = w1.shape
+        ip = n1 // 2
+        logical = kw["logical_intermediate_size"]
+        weights, ids, valid = fref.route(
+            gating, kw["score_bias"], topk=kw["topk"],
+            routed_scaling_factor=kw["routed_scaling_factor"],
+        )  # fmt: skip
+        weights = weights.astype(jnp.bfloat16).astype(jnp.float32)
+        self.routing = (np.asarray(ids), np.asarray(weights), np.asarray(valid))
+        nb1, nb2 = hidden // 512, ip // 512
+        rows1, rows2 = (
+            fe.fp4_scale_rows(hidden, padded=True),
+            fe.fp4_scale_rows(ip, padded=True),
+        )
+        out_rows = np.zeros((t, kw["topk"], hidden), np.float32)
+        for e in range(e_total):
+            sel = np.argwhere((np.asarray(ids) == e) & np.asarray(valid))
+            if not len(sel):
+                continue  # an expert with no rows is never visited
+            got = _body(
+                x[sel[:, 0]].astype(jnp.bfloat16),
+                w1[e].astype(jnp.float8_e4m3fn),
+                w2[e].astype(jnp.float8_e4m3fn),
+                w1_scale[e * rows1 : e * rows1 + nb1],
+                w2_scale[e * rows2 : e * rows2 + nb2],
+                tiles=(tk1, tk2),
+                limit=kw["shared_limit"],
+                logical=logical,
+            )
+            out_rows[sel[:, 0], sel[:, 1]] = np.asarray(got, np.float32)
+        self.expert_out = out_rows
+        t_local = t // ep
+        outs = []
+        for r in range(ep):
+            lo, hi = r * t_local, (r + 1) * t_local
+            arrivals = jnp.asarray(
+                out_rows[lo:hi].reshape(t_local * kw["topk"], hidden // 128, 128),
+                jnp.bfloat16,
+            )
+            pos = jnp.arange(t_local * kw["topk"], dtype=jnp.int32).reshape(t_local, -1)
+            mirror = jnp.ones((8, 128), jnp.float32)
+            routes = jnp.asarray(np.asarray(valid)[lo:hi, 0])
+            shared_out = fp8_swiglu_mlp_k_shards(
+                x[lo:hi], *shared, limit=kw["shared_limit"], scale_floor=1e-12
+            )
+            combined = layer_k512._combine_arrivals_fs(
+                arrivals, mirror, pos, jnp.zeros_like(pos), weights[lo:hi],
+                jnp.bfloat16, fold=(routes, shared_out, 1.0),
+            )  # fmt: skip
+            outs.append(combined)
+        return jnp.concatenate(outs)
+
+
+def _draft_moe(gmm, gate, mlp, first, count):
+    config = base._config(
+        n_routed_experts=E, num_experts_per_tok=TOPK, hidden_size=H,
+        moe_intermediate_size=I,
+    )  # fmt: skip
+    moe = base.FakeMoE(
+        config, gate, base.FakeExperts(gmm, first, count), mlp, layer_id=1
+    )
+    moe.is_nextn = True
+    return moe
+
+
+@pytest.fixture
+def _interpret_decode_combine(monkeypatch):
+    def build(**kw):
+        return push_kernel._build_combine_decode_kernel(interpret=True, **kw)
+
+    monkeypatch.setattr(layer_k512, "build_combine_decode_kernel", build)
+
+
+def test_matched_op_against_the_default_path_reference(
+    cpu_op,
+    monkeypatch,
+    caplog,
+    _interpret_decode_combine,  # noqa: F811
+):
+    """EP4: rank 0 has 13 real rows of 16 (3 padding), rank 1 all 16, rank 2 none
+    (idle), rank 3 5; the gate leans on ranks 0-1's experts, so the routed rows
+    land unevenly and many rows send two or three of their experts to one rank.
+
+    Per (row, expert) the stand-in's FP4_BQ body equals draft_moe_matched_ref.
+    expert_ffn bitwise (asserted on every routed pair); the routed sum and the
+    shared add differ from the reference only in association: the reference
+    sums a row's BF16 expert outputs with jnp.sum and adds the shared expert's
+    BF16 output in f32 before one BF16 rounding, the op sums the k outputs in
+    slot order in f32, rounds to BF16, then adds the shared output in BF16. Each
+    of those roundings is half a BF16 ULP of its own operand, so the bound is
+    2 ULP of max(|routed|, |shared|, |out|) per element (cancellation between
+    routed and shared is why the operands' magnitude, not the output's, sets
+    it). Padding and idle-rank rows return the shared expert alone."""
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv(
+        "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", f"{TILES[0]},{TILES[1]}"
+    )
+    to_jax = base._to_jax
+    monkeypatch.setattr(
+        base,
+        "_to_jax",
+        lambda t: _jx(t) if t.dtype == torch.float8_e4m3fn else to_jax(t),
+    )
+    rng = np.random.default_rng(9)
+    gmm = base._gmm_prepared(E, H, I)
+    g = torch.Generator().manual_seed(3)
+    lean = torch.tensor([1.5, 1.5, 1.0, 1.0, 0.0, 0.0, -0.5, -0.5])
+    gate = base.FakeGate(
+        (torch.randn(E, H, generator=g) * 0.08).to(torch.bfloat16),
+        lean * 0.3,
+        torch.zeros(E),
+    )
+    mlp, _ = _shared_mlp(rng)
+    t_local, real = 16, [13, 16, 0, 5]
+    xs = [
+        torch.from_numpy(rng.normal(0, 1, (t_local, H)).astype(np.float32)).to(
+            torch.bfloat16
+        )
+        for _ in range(EP)
+    ]
+    kernel = MatchedStandIn()
+    caplog.set_level("INFO", op_mod.logger.name)
+    with op_mod.kernel_override(kernel):
+        for rank in range(EP):
+            moe = _draft_moe(gmm, gate, mlp, first=2 * rank, count=2)
+            assert op_mod.prepare_moe_layer_for_fused_ep(
+                moe, ep=EP, ep_rank=rank, multimodal_enabled=False, dspark_draft=True
+            )
+            key = getattr(moe, op_mod._KEY_ATTR)
+            assert op_mod.key_matched(key) and key[13] == (*TILES, TP)
+            assert getattr(moe, op_mod._LARGE_KEY_ATTR) is None  # pushes every size
+            num = torch.tensor(real[rank], dtype=torch.int32)
+            gating = op_mod.local_gating_logits(moe, xs[rank], num)
+            op_mod.apply_fused_ep(moe, xs[rank], gating)
+        (exported,) = cpu_op
+        got = exported.fn(
+            *base._global_args(exported.calls, exported.in_specs, exported.mesh)
+        )
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if "site=dsv41_draft_fused_ep" in r.message
+    ]
+    assert lines and all(
+        "used=True reason=matched act=block512 wire=bf16 weights=k512 shared=tp4eq "
+        "tile_k=1024,512" in line
+        for line in lines
+    )
+    # The reference: the default path's arithmetic on the same K512 values.
+    x = jnp.concatenate([base._to_jax(t) for t in xs])
+    ids, w_bf16, valid = kernel.routing
+    w1 = jnp.asarray(
+        base._gmm_layout_dequant(
+            gmm["w13_weight"], np.ones_like(gmm["w13_weight_scale"])
+        )
+    )
+    w2 = jnp.asarray(
+        base._gmm_layout_dequant(gmm["w2_weight"], np.ones_like(gmm["w2_weight_scale"]))
+    )
+    s1, s2 = gmm["w13_weight_scale"][:, :, 0], gmm["w2_weight_scale"][:, :, 0]
+    expert_out = np.zeros((EP * t_local, TOPK, H), np.float32)
+    for e in range(E):
+        sel = np.argwhere((ids == e) & valid)
+        if not len(sel):
+            continue
+        expert_out[sel[:, 0], sel[:, 1]] = np.asarray(
+            _ref_expert_ffn(
+                x[sel[:, 0]], w1[e].astype(mref.FP8), jnp.asarray(s1[e]),
+                w2[e].astype(mref.FP8), jnp.asarray(s2[e]),
+                inter_padded=IP, tile_k1=TILES[0], tile_k2=TILES[1],
+            ),
+            np.float32,
+        )  # fmt: skip
+    # Per (row, expert): bitwise (unrouted slots stay zero on both sides).
+    np.testing.assert_array_equal(kernel.expert_out, expert_out)
+    routed = mref.combine(jnp.asarray(expert_out, jnp.bfloat16), jnp.asarray(w_bf16))
+    routed = jnp.where(jnp.asarray(valid), routed, 0)
+    # The shared expert's own arithmetic is checked against the reference
+    # above (FP8 noise: the reference's f32 SiLU); here it is the in-op one, so
+    # the comparison isolates the routed sum, the combine and the add.
+    shared = jnp.concatenate(
+        [_k_shard_shared(mlp, x[r * t_local : (r + 1) * t_local]) for r in range(EP)]
+    )
+    want = (routed.astype(jnp.float32) + shared.astype(jnp.float32)).astype(
+        jnp.bfloat16
+    )
+    got32, want32 = np.asarray(got, np.float32), np.asarray(want, np.float32)
+    scale = np.maximum(
+        np.maximum(
+            np.abs(np.asarray(routed, np.float32)),
+            np.abs(np.asarray(shared, np.float32)),
+        ),
+        np.abs(want32),
+    )
+    ulps = np.abs(got32 - want32) / _ulp(scale)
+    print(
+        f"matched op vs reference: max abs {np.abs(got32 - want32).max():.3g}, "
+        f"max {ulps.max():.2f} BF16 ULP, {np.mean(ulps > 0):.4f} of elements differ"
+    )
+    assert ulps.max() <= 2
+    # Masked rows: padding and the idle rank carry the shared expert only.
+    for r in range(EP):
+        rows = slice(r * t_local + real[r], (r + 1) * t_local)
+        np.testing.assert_array_equal(
+            got32[rows], np.asarray(_k_shard_shared(mlp, x[rows]), np.float32)
+        )
+    # Routing: padding rows route nowhere; several rows put 2+ experts on one rank.
+    assert not valid[2 * t_local : 3 * t_local].any()
+    owners = ids[valid[:, 0]] // 2
+    assert any(len(set(o)) < TOPK for o in owners)
+
+
+def _k_shard_shared(mlp, x):
+    ops = [_jx(t) for t in mm.shared_operands(SimpleNamespace(shared_experts=mlp))]
+    return fp8_swiglu_mlp_k_shards(x, *ops, limit=LIMIT, scale_floor=1e-12)
+
+
+def test_target_layer_never_takes_the_matched_op(cpu_op, monkeypatch):  # noqa: F811
+    """With the switch on, a target (non-NextN) push layer builds today's key."""
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_FUSED_EP_PUSH_SHARED_INOP", "1")
+    gmm = base._gmm_prepared(E, H, I)
+    gate = base.FakeGate(
+        torch.zeros(E, H, dtype=torch.bfloat16), torch.zeros(E), torch.zeros(E)
+    )
+    mlp, _ = _shared_mlp(np.random.default_rng(1))
+    moe = _draft_moe(gmm, gate, mlp, first=0, count=2)
+    moe.is_nextn = False
+    with op_mod.kernel_override(MatchedStandIn()):
+        assert op_mod.prepare_moe_layer_for_fused_ep(
+            moe, ep=EP, ep_rank=0, multimodal_enabled=False
+        )
+    key = getattr(moe, op_mod._KEY_ATTR)
+    assert not op_mod.key_matched(key)
+    assert key == (
+        EP,
+        TOPK,
+        True,
+        base.SCALE,
+        I,
+        "ep",
+        "k512",
+        0,
+        "push",
+        0,
+        False,
+        False,
+        10.0,
+    )
+
+
+def test_draft_layer_without_k_shards_is_refused(cpu_op, monkeypatch):  # noqa: F811
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "1024,512")
+    gmm = base._gmm_prepared(E, H, I)
+    gate = base.FakeGate(
+        torch.zeros(E, H, dtype=torch.bfloat16), torch.zeros(E), torch.zeros(E)
+    )
+    mlp, _ = _shared_mlp(np.random.default_rng(1), k_shards=0)
+    moe = _draft_moe(gmm, gate, mlp, first=0, count=2)
+    with op_mod.kernel_override(MatchedStandIn()):
+        with pytest.raises(ValueError, match="per-K-shard"):
+            op_mod.prepare_moe_layer_for_fused_ep(
+                moe, ep=EP, ep_rank=0, multimodal_enabled=False, dspark_draft=True
+            )
+
+
+def test_k32z_target_draft_takes_k512(cpu_op, monkeypatch):  # noqa: F811
+    """A deferred (K32Z-target) draft layer is finished as K512 before the
+    matched op converts it."""
+    _set_env(monkeypatch, MATCHED_ENV)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_TILE_K", "1024,512")
+    gmm = base._gmm_prepared(E, H, I)
+    gate = base.FakeGate(
+        torch.zeros(E, H, dtype=torch.bfloat16), torch.zeros(E), torch.zeros(E)
+    )
+    mlp, _ = _shared_mlp(np.random.default_rng(1))
+    moe = _draft_moe(gmm, gate, mlp, first=0, count=2)
+    finished = []
+    from sglang_tpu import dsv4_mxfp4_k32z as k32z
+
+    monkeypatch.setattr(k32z, "finish_deferred_as_k512", lambda m: finished.append(m))
+    with op_mod.kernel_override(MatchedStandIn()):
+        assert op_mod.prepare_moe_layer_for_fused_ep(
+            moe, ep=EP, ep_rank=0, multimodal_enabled=False, dspark_draft=True
+        )
+    assert finished == [moe.experts]
+    assert getattr(moe, op_mod._KEY_ATTR)[6] == "k512_bq"
+
+
+# --------------------------------------------------------------------------- #
+# draft_default_paths: the hook marks the shared down projection; check_engaged.
+# --------------------------------------------------------------------------- #
+def _core_init(moe, config=None, *, is_nextn=False, layer_id=0, **_):
+    moe.layer_id = layer_id
+    moe.is_nextn = is_nextn
+    moe.tp_size = 8
+    moe.experts = torch.nn.Module()
+    moe.shared_experts = torch.nn.Module()
+    moe.shared_experts.down_proj = torch.nn.Module()
+    moe._shared_expert_tp1 = True
+
+
+def test_hook_marks_the_draft_shared_down_projection(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "1")
+    assert ddp.hook_specs()  # registered by the matched switch alone
+    draft, target = torch.nn.Module(), torch.nn.Module()
+    ddp.init_draft_moe(_core_init, draft, None, is_nextn=True, layer_id=7)
+    ddp.init_draft_moe(_core_init, target, None, is_nextn=False, layer_id=3)
+    assert getattr(draft.shared_experts.down_proj, fp8_linear.K_SHARDS_ATTR) == 8
+    assert not hasattr(target.shared_experts.down_proj, fp8_linear.K_SHARDS_ATTR)
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "0")
+    assert ddp.hook_specs() == []
+
+
+def test_check_engaged_requires_the_matched_op(monkeypatch):
+    monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED", "1")
+    matched_key = (
+        8,
+        3,
+        True,
+        1.5,
+        2304,
+        "ep",
+        "k512_bq",
+        0,
+        "push",
+        0,
+        False,
+        False,
+        10.0,
+        (5120, 512, 8),
+    )
+
+    def draft(key, ready=True):
+        moe = torch.nn.Module()
+        moe.is_nextn, moe.layer_id = True, 1
+        moe.experts = torch.nn.Module()
+        setattr(moe.experts, ddp.DRAFT_EXPERTS_ATTR, True)
+        moe.shared_experts = None
+        setattr(moe, op_mod.READY_ATTR, ready)
+        setattr(moe, op_mod._KEY_ATTR, key)
+        model = torch.nn.Module()
+        model.moe = moe
+        return model
+
+    ddp.check_engaged(draft(matched_key))
+    with pytest.raises(RuntimeError, match="without the matched op"):
+        ddp.check_engaged(draft(matched_key[:13]))
+    with pytest.raises(RuntimeError, match="does not run fused EP"):
+        ddp.check_engaged(draft(None, ready=False))
+
+
+# --------------------------------------------------------------------------- #
+# The real push op at the drafter's geometry, traced (not run) as on a v7x.
+# --------------------------------------------------------------------------- #
+def test_real_push_op_traces_fp4_bq_with_k_shard_shared(monkeypatch):
+    """make_fused_ep_moe("k512_bq", push, in-op shared expert with 8 K shards)
+    traced at V4.1 drafter geometry (16 local experts, top-3, hidden 5120,
+    intermediate 2560 / 2304) with the push recipe's envs, as on a v7x: the
+    push kernel builds the FP4_BQ body (its name carries the k tiles), BF16
+    staging and wire fit the VMEM budget (the build would refuse otherwise),
+    and the layer key carries both options."""
+    import test_push_w1_trim as w1t
+
+    ep, g, hid, ip, sh_i, rows = 8, 16, 5120, 2560, 2304, 16
+    if len(jax.devices()) < ep:
+        pytest.skip(f"needs {ep} host devices (XLA_FLAGS set before jax import)")
+    builds = []
+    real = layer_k512.build_push_moe_kernel
+    monkeypatch.setattr(
+        layer_k512,
+        "build_push_moe_kernel",
+        lambda **kw: builds.append(kw) or real(**kw),
+    )
+    mesh = jax.sharding.Mesh(np.asarray(jax.devices()[:ep]), ("ep",))
+    shard = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec("ep"))
+    rep = jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())
+    e, t = ep * g, ep * rows
+    r1, r2 = fe.fp4_scale_rows(hid, padded=True), fe.fp4_scale_rows(ip, padded=True)
+    sds = jax.ShapeDtypeStruct
+    args = (
+        sds((t, hid), jnp.bfloat16, sharding=shard),
+        sds((t, e), jnp.float32, sharding=shard),
+        sds((e, hid, 2 * ip), jnp.float4_e2m1fn, sharding=shard),
+        sds((e, ip, hid), jnp.float4_e2m1fn, sharding=shard),
+        sds((e * r1, 2 * ip), jnp.float32, sharding=shard),
+        sds((e * r2, hid), jnp.float32, sharding=shard),
+        sds((e,), jnp.float32, sharding=rep),
+    )
+    shared = (
+        sds((hid, 2 * sh_i), jnp.float8_e4m3fn, sharding=rep),
+        sds((2 * sh_i,), jnp.float32, sharding=rep),
+        sds((sh_i, hid), jnp.float8_e4m3fn, sharding=rep),
+        sds((8, hid), jnp.float32, sharding=rep),
+    )
+    import contextlib
+
+    from sglang_tpu.envs import envs as tpu_envs
+
+    with contextlib.ExitStack() as stack:
+        for name, value in w1t.RECIPE.items():
+            stack.enter_context(getattr(tpu_envs, name).override(value))
+        stack.enter_context(w1t._tpu7x())
+        layer_k512._LAYER_SM_CACHE.clear()
+        op = fe.make_fused_ep_moe(
+            mesh,
+            topk=3,
+            expert_format=fe.EXPERT_FORMAT_K512_BQ,
+            dispatch=fe.DISPATCH_PUSH,
+            jit=False,
+            shared_limit=10.0,
+            bq_tile_k=(5120, 512),
+            shared_k_shards=8,
+        )
+        jx = str(jax.make_jaxpr(lambda *a, w: op(*a, shared=w))(*args, w=shared))
+        keys = list(layer_k512._LAYER_SM_CACHE)
+        layer_k512._LAYER_SM_CACHE.clear()
+    assert builds and all(
+        kw["weight_format"] == host.WeightFormat.FP4_BQ for kw in builds
+    )
+    assert all(kw["bq_tile_k"] == (5120, 512) for kw in builds)
+    assert "push_fused_moe_fp4bqw_k5120_512" in jx
+    assert keys and all(
+        ("bq_tile_k", (5120, 512)) in k and ("shared_k_shards", 8) in k for k in keys
+    )

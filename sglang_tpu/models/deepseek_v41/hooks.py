@@ -523,15 +523,18 @@ prepare_tpu_dsv41_engram_columns
   Remove when: core grows a column-parallel seam for replicated linears.
 
 draft_default_paths.init_draft_moe
-  (registered only with SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE=1 or
-  SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1, see draft_default_paths.hook_specs)
+  (registered only with SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE=1,
+  SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1 or
+  SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1, see draft_default_paths.hook_specs)
   Why: the target's local expert loop (LOCAL_EXPERT_MOE) and replicated shared
        experts (SGLANG_SHARED_EXPERT_TP1) also reach the DSpark draft, whose MoE
        layers are the same DeepseekV2MoE class; both quantize the draft more
        coarsely than the default gmm_v2 path and TP-sharded shared experts.
   How: AROUND DeepseekV2MoE.__init__ marks a draft (is_nextn) layer's experts, so
        the TPU MoE preparation keeps them on gmm_v2, and builds its shared experts
-       with SGLANG_SHARED_EXPERT_TP1 overridden off. Bodies in
+       with SGLANG_SHARED_EXPERT_TP1 overridden off; with the matched draft MoE,
+       has its replicated shared down projection also keep its weight quantized
+       per K shard (fp8_linear.K_SHARDS_ATTR). Bodies in
        sglang_tpu.models.deepseek_v41.draft_default_paths.
   Upstream PR or issue: not filed.
   Remove when: the target settings stop applying to NextN layers.
