@@ -5629,7 +5629,7 @@ def resolve_step_c_rpa_plan(
         priv_grp > 1
         and kv_pack_dense2
         and sh_grp == 32
-        and eff_b <= 128
+        and eff_b <= 384
         and (not (cfg_rpa.shared_fp8_qkpv or cfg_rpa.shared_fp8_pv_only))
         and priv_grp == 2
         and priv_blk_pg == 16

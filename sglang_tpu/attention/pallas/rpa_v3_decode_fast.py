@@ -1306,7 +1306,7 @@ def parse_decode_fast_config(
         and kv_pack_dense2
         and (eff_shared_group == 32)
         and (not (shared_fp8_qkpv or shared_fp8_pv_only))
-        and (b_tokens is None or b_tokens <= 128)
+        and (b_tokens is None or b_tokens <= 384)
         and not (toks_cfg & {"privg4", "pbp4"})
     )
     return DecodeFastConfig(
@@ -6881,7 +6881,7 @@ def _run_rpad_vmem_core(
             and (cfg.shared_group_size == 32)
             and (grp_sz == 2)
             and (blk_pg == 16)
-            and (max_num_tokens <= 128)
+            and (max_num_tokens <= 384)
         )
         _use_pg1_always = (
             _use_pg1_repack
@@ -8492,7 +8492,7 @@ def _run_rpad_vmem_core(
                                 bool(_ENABLE_W137_D2_PG1)
                                 and kv_pack_dense2
                                 and (not cfg.shared_fp8_qkpv)
-                                and (max_num_tokens <= 128)
+                                and (max_num_tokens <= 384)
                             )
                         )
                     )
