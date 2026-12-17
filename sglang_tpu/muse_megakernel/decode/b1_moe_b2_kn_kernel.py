@@ -4762,7 +4762,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and (
                 (rows == 256 and pps_ful >= 100)
                 or (rows == 384 and pps_ful >= 400)
-                or (rows == 512 and _is_w4a8_swa and 100 <= pps_ful < 400)
+                or (rows == 512 and 100 <= pps_ful < 400)
             )
             and _cf_121.chunk_sz in (8192, 16384)
         ):
@@ -4948,7 +4948,9 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if world_size == 16 and kv_pack_bd4:
                 if _is_shfp8_122 and sh_grp_ful == 64:
                     _sh_upd_122 = (4096, 0, 2, 32, 4)
-                elif _is_shfp8_122 and sh_grp_ful in (128, 256):
+                elif _is_shfp8_122 and sh_grp_ful == 128:
+                    _sh_upd_122 = (4096, 0, 2, 32, 3)
+                elif _is_shfp8_122 and sh_grp_ful == 256:
                     _sh_upd_122 = (_cf_sh122.chunk_sz, _cf_sh122.sh_sub_chunk, 2, 32, 3)
                 elif _is_bf16_122:
                     if sh_grp_ful in (128, 256) and _cf_sh122.pv_bf16 and _allow_sh_c16k_125:

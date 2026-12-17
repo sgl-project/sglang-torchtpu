@@ -243,15 +243,15 @@ def test_w127_kn_oom_rescue_scqkv_shared_and_c32s4_contracts_and_aot():
     kw_opt_shc8, _ = _run_kn(8, 256, 544, 544, rm_s=rm_swa8, rm_f=f"{rm_bf8.replace('shared64', 'shared128')},c8192", sh_grp=128, lhs_fp8=True)
     assert kw_opt_shc8["rpa_cfg_ful"].chunk_sz == 8192
 
-    # 5. Part 7 (STRICT 0-ULP): TP=16 BD4 64K/128K c32768 s=4 g=2 (B=256 W4/BF & B=512 W4 ONLY; B=512 BF stays s=3).
+    # 5. Part 7 (STRICT 0-ULP): TP=16 BD4 64K/128K c32768 s=4 g=2 (W4A8 + BF16 in w141).
     for B_i, pps_i, fp8_v, want_s, do_aot in (
         (256, 130, True,  4, False),
         (256, 258, True,  4, True),
         (256, 258, False, 4, False),
         (512, 130, True,  4, True),
         (512, 258, True,  4, True),
-        (512, 130, False, 3, False),
-        (512, 258, False, 3, False),
+        (512, 130, False, 4, False),
+        (512, 258, False, 4, False),
     ):
         kw, _ = _run_kn(16, B_i, 68, pps_i, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
