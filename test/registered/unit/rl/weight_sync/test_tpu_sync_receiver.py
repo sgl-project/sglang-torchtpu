@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.managers.io_struct import PluginWeightUpdateReqInput
 from sglang.srt.managers.scheduler_components.weight_updater import (
@@ -19,6 +20,8 @@ from sglang.srt.managers.scheduler_components.weight_updater import (
     SchedulerWeightUpdaterManager,
     _WeightUpdateSession,
 )
+from sglang.srt.models.gpt_oss import GptOssForCausalLM
+from sglang.srt.models.inkling import InklingForConditionalGeneration
 from sglang.srt.runtime_context import get_parallel
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -172,6 +175,110 @@ class TestTpuSyncReceiverAndHandlers(CustomTestCase):
                 ep_size=3,
                 ep_rank=0,
             )
+
+    @parameterized.expand(
+        [
+            ("ep1", 1, 0, 32),
+            ("ep4", 4, 2, 8),
+        ]
+    )
+    def test_gpt_oss_fused_moe_ep_receive_specs(
+        self, _name: str, ep_size: int, ep_rank: int, expected_local: int
+    ) -> None:
+        spec_gu = tpu_sync_receiver.build_receive_spec(
+            "model.layers.0.mlp.experts.gate_up_proj",
+            [32, 2880, 5760],
+            "bfloat16",
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            unroll_grouped_experts=False,
+        )
+        self.assertEqual(spec_gu.local_shape, [expected_local, 2880, 5760])
+        self.assertIsNone(spec_gu.first_expert)
+        self.assertEqual(
+            spec_gu.mesh_shape, [ep_size, 1, 1] if ep_size > 1 else [1, 1, 1]
+        )
+        self.assertEqual(
+            spec_gu.sharding_spec, ["tp", "", ""] if ep_size > 1 else ["", "", ""]
+        )
+
+        spec_bias = tpu_sync_receiver.build_receive_spec(
+            "model.layers.0.mlp.experts.gate_up_proj_bias",
+            [32, 5760],
+            "bfloat16",
+            ep_size=ep_size,
+            ep_rank=ep_rank,
+            unroll_grouped_experts=False,
+        )
+        self.assertEqual(spec_bias.local_shape, [expected_local, 5760])
+        self.assertIsNone(spec_bias.first_expert)
+        self.assertEqual(spec_bias.mesh_shape, [ep_size, 1] if ep_size > 1 else [1, 1])
+        self.assertEqual(
+            spec_bias.sharding_spec, ["tp", ""] if ep_size > 1 else ["", ""]
+        )
+
+    def test_gpt_oss_accepts_grouped_expert_keys(self) -> None:
+        model = MagicMock(spec=GptOssForCausalLM)
+        self.assertTrue(tpu_sync_receiver._accepts_grouped_expert_keys(model))
+
+    def test_inkling_fused_parameters_receive_per_expert_updates(self) -> None:
+        model = InklingForConditionalGeneration.__new__(InklingForConditionalGeneration)
+        torch.nn.Module.__init__(model)
+        model.text_config = SimpleNamespace(
+            n_routed_experts=4, inference_moe_w13_interleaved=False
+        )
+        model.llm = torch.nn.Module()
+        model.llm.mlp = torch.nn.Module()
+        experts = model.llm.mlp.experts = torch.nn.Module()
+        experts.moe_ep_size = 2
+        experts.moe_ep_rank = 1
+        experts.moe_tp_rank = 0
+        experts.w13_weight = torch.nn.Parameter(torch.zeros(2, 4, 3))
+        experts.w2_weight = torch.nn.Parameter(torch.zeros(2, 3, 2))
+
+        def weight_loader_fused(*args, **kwargs):
+            self.fail("Inkling loads online updates by expert id")
+
+        experts.w13_weight.weight_loader = weight_loader_fused
+        prefix = "model.llm.mlp.experts"
+        shapes = {f"{prefix}.down_proj": [4, 3, 2], f"{prefix}.gate_up_proj": [4, 4, 3]}
+        with (
+            patch.object(
+                tpu_sync_receiver, "_new_weight_synchronizer", _FakeSynchronizer
+            ),
+            patch.object(tpu_sync_receiver, "_controller_client"),
+            patch.object(tpu_sync_receiver, "_unit_id"),
+            patch.object(tpu_sync_receiver, "_variable_metadata"),
+        ):
+            receiver = tpu_sync_receiver.TpuSyncReceiver(
+                model=model,
+                controller_address="localhost:50000",
+                job_name="engine",
+                weight_shapes=shapes,
+                weight_dtypes={name: "float32" for name in shapes},
+                parallelism=1,
+                tp_size=2,
+                tp_rank=1,
+                ep_size=2,
+                ep_rank=1,
+                bind_ip="127.0.0.1",
+            )
+        self.addCleanup(receiver.shutdown)
+        down = torch.arange(12.0).reshape(2, 3, 2)
+        gate_up = torch.arange(24.0).reshape(2, 4, 3)
+        receiver._staging[0].copy_(down)
+        receiver._staging[1].copy_(gate_up)
+        weights = receiver.receive_weights(sync_uuid=1)
+        with patch(
+            "sglang.srt.models.inkling.lora_compatible_layout_enabled",
+            return_value=False,
+        ):
+            loaded = model.load_weights(weights)
+        self.assertEqual(
+            loaded, {"llm.mlp.experts.w13_weight", "llm.mlp.experts.w2_weight"}
+        )
+        torch.testing.assert_close(experts.w13_weight, gate_up)
+        torch.testing.assert_close(experts.w2_weight, down)
 
     def test_missing_weight_dtype_fails_loudly(self) -> None:
         model = torch.nn.Linear(4, 4, bias=False, dtype=torch.bfloat16)
