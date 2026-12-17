@@ -522,6 +522,20 @@ prepare_tpu_dsv41_engram_columns
   Upstream PR or issue: not filed.
   Remove when: core grows a column-parallel seam for replicated linears.
 
+draft_default_paths.init_draft_moe
+  (registered only with SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE=1 or
+  SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1, see draft_default_paths.hook_specs)
+  Why: the target's local expert loop (LOCAL_EXPERT_MOE) and replicated shared
+       experts (SGLANG_SHARED_EXPERT_TP1) also reach the DSpark draft, whose MoE
+       layers are the same DeepseekV2MoE class; both quantize the draft more
+       coarsely than the default gmm_v2 path and TP-sharded shared experts.
+  How: AROUND DeepseekV2MoE.__init__ marks a draft (is_nextn) layer's experts, so
+       the TPU MoE preparation keeps them on gmm_v2, and builds its shared experts
+       with SGLANG_SHARED_EXPERT_TP1 overridden off. Bodies in
+       sglang_tpu.models.deepseek_v41.draft_default_paths.
+  Upstream PR or issue: not filed.
+  Remove when: the target settings stop applying to NextN layers.
+
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
   SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
@@ -1807,6 +1821,12 @@ def tpu_dsv41_tp8_wo_a(original, attn, o, **kwargs):
     return project_wo_a(original, attn, o, **kwargs)
 
 
+def _draft_default_paths_hook_specs():
+    from sglang_tpu.models.deepseek_v41.draft_default_paths import hook_specs
+
+    return hook_specs()
+
+
 def tp8_wo_a_hook_specs():
     """The TP8 FP8 wo_a, only when SGLANG_TPU_DSV41_TP8_WO_A_FP8=1."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2289,6 +2309,7 @@ def hook_specs():
         *decoder_replay_sync.hook_specs(),
         *fused_oproj_hook_specs(),
         *tp8_wo_a_hook_specs(),
+        *_draft_default_paths_hook_specs(),
         *_engram_release_hook_specs(),
         *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),

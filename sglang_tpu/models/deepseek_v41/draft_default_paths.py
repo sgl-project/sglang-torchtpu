@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Keep the DeepSeek-V4.1 DSpark draft's MoE on the default paths while the target
+uses its TPU-specific ones.
+
+Two target settings also reach the draft, whose MoE layers are built by the same
+DeepseekV2MoE class (``is_nextn=True``):
+
+- ``SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE`` converts every FP4 MoE layer to the
+  layout-2 local expert loop, which quantizes each whole row (and the expert
+  intermediate) to FP8 instead of gmm_v2's one scale per 512 columns.
+  ``SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE=1`` leaves the draft's layers on gmm_v2.
+- ``SGLANG_SHARED_EXPERT_TP1`` replicates every shared expert (the fused EP kernel
+  needs that for the target), so the FP8 scales of the shared down projection span
+  all of K instead of K / TP. ``SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1`` builds the
+  draft's shared experts TP-sharded, as core does by default.
+
+Both switches default off (the draft follows the target as before) and log one
+``site=`` line per draft layer when they apply.
+"""
+
+from __future__ import annotations
+
+import logging
+
+import torch
+
+from sglang_tpu.envs import envs as tpu_envs
+
+logger = logging.getLogger(__name__)
+
+# Set on a DSpark draft MoE layer's experts module (FusedMoE), which does not know
+# it belongs to the draft.
+DRAFT_EXPERTS_ATTR = "_tpu_dsv41_draft_experts"
+
+
+def default_moe_enabled() -> bool:
+    return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.get())
+
+
+def shared_expert_tp_enabled() -> bool:
+    return bool(tpu_envs.SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP.get())
+
+
+def check_env() -> None:
+    """Startup check: the draft's fused EP needs the replicated shared expert."""
+    if shared_expert_tp_enabled() and tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP.get():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1 builds the draft's shared "
+            "experts TP-sharded, which SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1 cannot run "
+            "(it needs SGLANG_SHARED_EXPERT_TP1): unset one of them."
+        )
+
+
+def is_draft_experts(layer: torch.nn.Module) -> bool:
+    return bool(getattr(layer, DRAFT_EXPERTS_ATTR, False))
+
+
+def skips_local_expert_moe(layer: torch.nn.Module) -> bool:
+    """Whether this FusedMoE layer keeps gmm_v2 although the local expert loop is on."""
+    if not (default_moe_enabled() and is_draft_experts(layer)):
+        return False
+    logger.info(
+        "[dsv41] site=draft_default_moe used=True layer=%s path=gmm_v2 "
+        "(local expert loop skipped for the DSpark draft)",
+        getattr(layer, "layer_id", "?"),
+    )
+    return True
+
+
+def init_draft_moe(original, moe, *args, **kwargs) -> None:
+    """AROUND DeepseekV2MoE.__init__: mark a draft (NextN) layer's experts and, with
+    SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1, build its shared experts TP-sharded."""
+    from sglang.srt.environ import envs
+
+    is_nextn = bool(kwargs.get("is_nextn", False))
+    if is_nextn and shared_expert_tp_enabled():
+        with envs.SGLANG_SHARED_EXPERT_TP1.override(False):
+            original(moe, *args, **kwargs)
+        if getattr(moe, "shared_experts", None) is not None:
+            if moe._shared_expert_tp1:
+                raise RuntimeError(
+                    "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP=1: the draft's shared "
+                    "experts were still built replicated (an MoE backend forces it)"
+                )
+            logger.info(
+                "[dsv41] site=draft_shared_expert_tp used=True layer=%s "
+                "parallel_group=tp",
+                getattr(moe, "layer_id", "?"),
+            )
+    else:
+        original(moe, *args, **kwargs)
+    if is_nextn and getattr(moe, "experts", None) is not None:
+        setattr(moe.experts, DRAFT_EXPERTS_ATTR, True)
+
+
+def hook_specs():
+    """Registered when either switch is on; checks the combination at startup."""
+    from sglang.srt.plugins.hook_registry import HookType
+
+    if not (default_moe_enabled() or shared_expert_tp_enabled()):
+        return []
+    check_env()
+    return [
+        (
+            "sglang.srt.models.deepseek_v2.DeepseekV2MoE.__init__",
+            init_draft_moe,
+            HookType.AROUND,
+        )
+    ]

@@ -61,6 +61,12 @@ DRAFT_EXACT_KEYS = {
     # Carried in the layout-2 c32 trial env; no code reads it.
     "SGLANG_TPU_DSV41_DRAFT_QA_EPILOGUE",
 }
+# Draft keys that put the draft back on the default path (the switches of the
+# target settings in SHARED_DRAFT_NUMERICS).
+DRAFT_DEFAULT_PATH_KEYS = {
+    "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE",
+    "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP",
+}
 DRAFT_MARKERS = ("DRAFT", "MARKOV")
 # Keys without a draft marker whose code the draft also runs, and that change its
 # numerics (the mHC stream collapse of every draft stage) -> (switch, default path).
@@ -70,6 +76,12 @@ SHARED_DRAFT_NUMERICS = {
         "SGLANG_TPU_DSV41_MHC_FLAT_COLLAPSE_BF16",
         "0",
     ),
+    # The layout-2 local expert loop also converts the draft's routed MoE (whole-row
+    # FP8 activations); the draft switch keeps it on gmm_v2.
+    "SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE": ("SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE", "1"),
+    # A core key: replicated shared experts (FP8 scales over all of K) for the draft
+    # too; the draft switch builds the draft's TP-sharded.
+    "SGLANG_SHARED_EXPERT_TP1": ("SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP", "1"),
 }
 # Switch -> the tests that run its off and on paths.
 BEHAVIOUR_TESTS = {
@@ -110,6 +122,20 @@ BEHAVIOUR_TESTS = {
         "test/registered/unit/models/test_dsv41_mhc_dispatch.py",
         ("test_flat_collapse_bf16_rounds_each_product",),
     ),
+    "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE": (
+        "test/registered/unit/hardware_backend/tpu/test_dsv41_draft_default_paths.py",
+        (
+            "test_only_marked_draft_experts_skip_the_local_loop",
+            "test_moe_preparation_keeps_the_draft_on_gmm_v2",
+        ),
+    ),
+    "SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP": (
+        "test/registered/unit/hardware_backend/tpu/test_dsv41_draft_default_paths.py",
+        (
+            "test_draft_shared_experts_tp_sharded_target_replicated",
+            "test_off_leaves_the_draft_replicated",
+        ),
+    ),
     "SGLANG_TPU_DSV41_VERIFY_TOP1": (
         "test/registered/unit/hardware_backend/tpu/test_dsv41_verify_top1.py",
         ("test_gate", "test_width_is_one_only_with_the_op"),
@@ -131,12 +157,13 @@ def _on(value) -> bool:
 
 class TestDraftPrecisionSwitches(unittest.TestCase):
     def test_switches_exist_with_the_default_path_off(self):
+        from sglang.srt.environ import envs as core_envs
         from sglang_tpu.envs import envs as tpu_envs
 
         table = {**DRAFT_PRECISION_SWITCHES, **SHARED_DRAFT_NUMERICS}
         for key, (switch, default_path) in table.items():
             with self.subTest(key=key):
-                self.assertTrue(hasattr(tpu_envs, key), key)
+                self.assertTrue(hasattr(tpu_envs, key) or hasattr(core_envs, key), key)
                 self.assertTrue(hasattr(tpu_envs, switch), switch)
                 default = str(int(bool(getattr(tpu_envs, switch).get())))
                 if switch == key:
@@ -159,7 +186,9 @@ class TestDraftPrecisionSwitches(unittest.TestCase):
                     continue
                 with self.subTest(recipe=name, key=key):
                     self.assertTrue(
-                        key in DRAFT_PRECISION_SWITCHES or key in DRAFT_EXACT_KEYS,
+                        key in DRAFT_PRECISION_SWITCHES
+                        or key in DRAFT_EXACT_KEYS
+                        or key in DRAFT_DEFAULT_PATH_KEYS,
                         f"{name}: {key} changes the draft without a listed switch",
                     )
 

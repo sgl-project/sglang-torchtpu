@@ -286,9 +286,11 @@ def prepare_tpu_fp8_moe_weights(
         if defer_to_fused_ep(layer):
             return
         prepare_tpu_dsv4_mxfp4_moe_weights(layer)
-        from sglang_tpu.models.deepseek_v41 import local_expert_moe
+        from sglang_tpu.models.deepseek_v41 import draft_default_paths, local_expert_moe
 
-        if local_expert_moe.is_enabled():
+        if local_expert_moe.is_enabled() and not (
+            draft_default_paths.skips_local_expert_moe(layer)
+        ):
             parallel = get_parallel()
             local_expert_moe.prepare_layer(
                 layer,

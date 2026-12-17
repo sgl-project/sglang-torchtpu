@@ -2189,6 +2189,15 @@ class TpuEnvs:
     # all-reduce. Needs SGLANG_TPU_DSV41_FUSED_EP=1 and
     # SGLANG_TPU_DSV41_FUSED_EP_LIVE_ROWS=1 (checked at startup).
     SGLANG_TPU_DSV41_DRAFT_FUSED_EP = EnvBool(False)
+    # The DSpark draft's routed MoE keeps the default gmm_v2 path (K512 experts, FP8
+    # activations with one scale per 512 columns) when SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE
+    # converts the target's layers to the local expert loop, which quantizes whole
+    # rows. Target layers are unchanged (models/deepseek_v41/draft_default_paths.py).
+    SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE = EnvBool(False)
+    # The DSpark draft's shared experts are built TP-sharded, as core does by
+    # default, while SGLANG_SHARED_EXPERT_TP1=1 keeps the target's replicated for the
+    # fused EP kernel. Refused with SGLANG_TPU_DSV41_DRAFT_FUSED_EP=1.
+    SGLANG_TPU_DSV41_DRAFT_SHARED_EXPERT_TP = EnvBool(False)
     # Static expert placement for fused EP, or for the TP8 layout's local MoE
     # (SGLANG_TPU_DSV41_LOCAL_EXPERT_MOE: a permutation with "gate" routing only): path
     # of a per-layer permutation JSON (models/deepseek_v41/expert_layout.py).
