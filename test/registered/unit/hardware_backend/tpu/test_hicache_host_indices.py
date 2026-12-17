@@ -46,6 +46,7 @@ def _controller(allocator):
     controller = object.__new__(TpuDMAHybridCacheController)
     controller.mem_pool_device_allocator = allocator
     controller.device = allocator.device
+    controller.io_backend = "raiden"
     controller.kv_storage = None
     controller.load_queue = []
     return controller

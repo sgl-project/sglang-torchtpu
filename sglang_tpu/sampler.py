@@ -529,6 +529,16 @@ def supports_padded_sampling(info: SamplingBatchInfo) -> bool:
     )
 
 
+def only_sampled_token_logprob(top_logprobs_nums, token_ids_logprobs) -> bool:
+    """Whether a logprob request reads only each row's sampled token (RL rollouts).
+
+    A None list means no row asked for that kind of logprob.
+    """
+    return not any(x > 0 for x in top_logprobs_nums or ()) and all(
+        x is None for x in token_ids_logprobs or ()
+    )
+
+
 def sampling_params_to_device(
     info: SamplingBatchInfo, *, padded_size: int | None = None
 ) -> SamplingBatchInfo:
@@ -681,9 +691,14 @@ class TpuSampler(Sampler):
                 else logits_output.next_token_logits
             )
             physical_rows = logits.shape[0]
-            if physical_rows != live_rows and (
-                return_logprob or not supports_padded_sampling(sampling_info)
-            ):
+            padded_rows = physical_rows != live_rows
+            logprobs_fit_padding = not return_logprob or only_sampled_token_logprob(
+                top_logprobs_nums, token_ids_logprobs
+            )
+            can_use_padded = (
+                supports_padded_sampling(sampling_info) and logprobs_fit_padding
+            )
+            if padded_rows and not can_use_padded:
                 raise ValueError("This sampling mode requires live-row logits")
             if (
                 sampling_info.sampling_seed is not None
