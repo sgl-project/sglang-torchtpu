@@ -6883,8 +6883,7 @@ def _select_kn_fused_lm_head_tn(
     - TP=8 B=128: shared prefix (``tn=512`` when ``hoist_2s_en=True``, ``tn=1024`` otherwise)
       or non-shared ``5 < pps <= 8`` (3K..4K: ``tn=1024``) / ``pps > 8`` (5K..256K: ``tn=512``);
       non-shared ``pps <= 5`` (1K..2K) uses 3-scope;
-    - TP=8 B=64: shared prefix or non-shared ``pps > 5`` (``tn=1024``, covering 8K..256K),
-      or non-shared ``0 < pps <= 5`` (``tn=256``, covering 1K W4A8 & BF16);
+    - TP=8 B=64: shared prefix or non-shared ``pps > 0`` (``tn=1024``, covering 1K..256K);
     - TP=8 B=32: ``tn=1024`` for non-shared ``8 < pps_ful <= 32`` (6K..16K, ``-384..-483us``,
       ``0-ULP``) or shared ``sh_grp_ful >= 64`` (SH64..256: ``-494..-648us`` with ``m_buckets=(16,)``),
       ``tn=256`` for non-shared ``0 < pps_ful <= 5`` (1K..2K), and ``tn=512`` across
@@ -6901,10 +6900,8 @@ def _select_kn_fused_lm_head_tn(
             return 512
         return None
     if tp == 8 and n_tok == 64:
-        if is_shared_ful or pps_ful > 5:
+        if is_shared_ful or pps_ful > 0:
             return 1024
-        if pps_ful > 0:
-            return 256
         return None
     if tp == 8 and n_tok == 32:
         if (not is_shared_ful) and (8 < pps_ful <= 32):
