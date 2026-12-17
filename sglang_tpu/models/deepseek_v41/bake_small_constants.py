@@ -81,6 +81,12 @@ def explain(names: Sequence[str], tensor: torch.Tensor) -> tuple[str | None, str
     )
     if rule is None:
         return None, "not allow-listed"
+    if rule == "shared_expert_scale" and _draft_shared_experts_sharded():
+        # The DSpark draft's shared experts are TP-sharded (each rank holds other
+        # scales) and a target program can run them (the tail writer runs the draft
+        # stages), so a baked value would differ across the ranks sharing a
+        # compile. The target's replicated ones stay inputs too: same numbers.
+        return None, "shared-expert scale (draft shared experts TP-sharded)"
     if tensor.device.type != DEVICE_TYPE:
         return None, f"on {tensor.device.type}"
     if tensor.numel() == 0:
@@ -100,6 +106,14 @@ def explain(names: Sequence[str], tensor: torch.Tensor) -> tuple[str | None, str
         # A prefix view of a larger buffer (base[:k]) or a padded storage.
         return None, f"view of {storage} storage bytes"
     return rule, "baked"
+
+
+def _draft_shared_experts_sharded() -> bool:
+    from sglang_tpu.models.deepseek_v41.draft_default_paths import (
+        shared_expert_tp_enabled,
+    )
+
+    return shared_expert_tp_enabled()
 
 
 def select(names: Sequence[str], tensor: torch.Tensor) -> str | None:
