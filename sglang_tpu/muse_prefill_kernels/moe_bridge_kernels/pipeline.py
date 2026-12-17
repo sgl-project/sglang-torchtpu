@@ -2416,6 +2416,51 @@ def _pack_topk_keep_for_ag(
     )
 
 
+def _ag_topk_u8_unpruned(
+    tk_u8_all: jax.Array,
+    *,
+    axis_name: str,
+    ep_size: int,
+    t_local: int,
+    topk: int,
+    collective_id: int = 29,
+) -> jax.Array:
+    """All-gather unpruned ``uint8[t_local, topk]`` via padded ``xor1`` on EP8/16."""
+    if (
+        ep_size in (8, 16)
+        and topk == 8
+        and jnp.dtype(tk_u8_all.dtype) == jnp.uint8
+        and (t_local * topk) % 128 == 0
+    ):
+        tk_p = tk_u8_all.reshape(-1, 128)
+        rows_p = int(tk_p.shape[0])
+        if rows_p >= 16:
+            from sglang_tpu.kernels.xor1_bridge_all_gather import (
+                xor1_bridge_all_gather,
+            )
+
+            pad_to = ((rows_p + 31) // 32) * 32
+            if pad_to == rows_p:
+                return xor1_bridge_all_gather(
+                    tk_p,
+                    axis_name=axis_name,
+                    tiled=False,
+                    xy_torus=(ep_size != 16),
+                    collective_id=collective_id,
+                ).reshape(ep_size * t_local, topk)
+            tk_pad = jnp.pad(tk_p, ((0, pad_to - rows_p), (0, 0)))
+            return xor1_bridge_all_gather(
+                tk_pad,
+                axis_name=axis_name,
+                tiled=False,
+                xy_torus=(ep_size != 16) and (pad_to >= 64),
+                collective_id=collective_id,
+            )[:, :rows_p, :].reshape(ep_size * t_local, topk)
+    return jax.lax.all_gather(
+        tk_u8_all, axis_name=axis_name, axis=0, tiled=True
+    )
+
+
 def _finalize_topk_prune_and_ag(
     tk_u8_all: jax.Array,
     tk_w_all: jax.Array,
@@ -2430,41 +2475,14 @@ def _finalize_topk_prune_and_ag(
     """Optionally apply Dynamic-K pruning + bitmask packing before ``all_gather``."""
     if cfg_5 is None:
         ep_sz_ag = int(jax.lax.axis_size(axis_name))
-        if topk == 8 and (t_local * topk) % 128 == 0:
-            tk_p = tk_u8_all.reshape(-1, 128)
-            rows_p = int(tk_p.shape[0])
-            if (ep_sz_ag in (8, 16) and rows_p >= 32 and rows_p % 32 == 0) or (
-                ep_sz_ag == 8 and rows_p == 16
-            ):
-                from sglang_tpu.kernels.xor1_bridge_all_gather import (
-                    xor1_bridge_all_gather,
-                )
-
-                if rows_p == 16:
-                    tk_pad = jnp.pad(tk_p, ((0, 16), (0, 0)))
-                    global_topk_u8 = xor1_bridge_all_gather(
-                        tk_pad,
-                        axis_name=axis_name,
-                        tiled=False,
-                        xy_torus=False,
-                        collective_id=29,
-                    )[:, :16, :].reshape(ep_sz_ag * t_local, topk)
-                else:
-                    global_topk_u8 = xor1_bridge_all_gather(
-                        tk_p,
-                        axis_name=axis_name,
-                        tiled=False,
-                        xy_torus=(ep_sz_ag != 16),
-                        collective_id=29,
-                    ).reshape(ep_sz_ag * t_local, topk)
-            else:
-                global_topk_u8 = jax.lax.all_gather(
-                    tk_p, axis_name=axis_name, axis=0, tiled=True
-                ).reshape(ep_sz_ag * t_local, topk)
-        else:
-            global_topk_u8 = jax.lax.all_gather(
-                tk_u8_all, axis_name=axis_name, axis=0, tiled=True
-            )
+        global_topk_u8 = _ag_topk_u8_unpruned(
+            tk_u8_all,
+            axis_name=axis_name,
+            ep_size=ep_sz_ag,
+            t_local=t_local,
+            topk=topk,
+            collective_id=29,
+        )
         return tk_u8_all, global_topk_u8, tk_w_all
     if int(cfg_5.shape[0]) == 10:
         ep_sz = int(jax.lax.axis_size(axis_name))
@@ -3781,26 +3799,13 @@ def fused_moe_full_bridge_and_ffn(
                     # launch SparseCore AG(i8) before XOR1 xy_torus uint8 AG, and pipeline
                     # AG_2 inside GMM_1 for 3-chunk c128k (2048, 3072, 3072).
                     def _ag_tk_u8(tk_u8_arr, *, cid: int):
-                        _c_rows = int(tk_u8_arr.shape[0])
-                        if (
-                            topk == 8
-                            and tk_u8_arr.dtype == jnp.uint8
-                            and (_c_rows % 512) == 0
-                            and ep_size in (8, 16)
-                        ):
-                            from sglang_tpu.kernels.xor1_bridge_all_gather import (
-                                xor1_bridge_all_gather,
-                            )
-
-                            return xor1_bridge_all_gather(
-                                tk_u8_arr.reshape(_c_rows // 16, 128),
-                                axis_name=expert_axis,
-                                tiled=False,
-                                xy_torus=(ep_size != 16),
-                                collective_id=cid,
-                            ).reshape(ep_size * _c_rows, topk)
-                        return jax.lax.all_gather(
-                            tk_u8_arr, axis_name=expert_axis, axis=0, tiled=True
+                        return _ag_topk_u8_unpruned(
+                            tk_u8_arr,
+                            axis_name=expert_axis,
+                            ep_size=ep_size,
+                            t_local=int(tk_u8_arr.shape[0]),
+                            topk=topk,
+                            collective_id=cid,
                         )
 
                     def _b2_and_ag_half(
@@ -3987,29 +3992,15 @@ def fused_moe_full_bridge_and_ffn(
                                     t_local=t_local,
                                     topk=topk,
                                 )
-                            if (
-                                tkp_cfg is None
-                                and topk == 8
-                                and (t_local * topk) % 128 == 0
-                                and (
-                                    (ep_size == 8 and t_local in (512, 1024, 2048, 4096))
-                                    or (
-                                        ep_size == 16
-                                        and t_local in (512, 1024, 2048, 3072, 4096)
-                                    )
-                                )
-                            ):
-                                from sglang_tpu.kernels.xor1_bridge_all_gather import (
-                                    xor1_bridge_all_gather,
-                                )
-
-                                global_topk_u8 = xor1_bridge_all_gather(
-                                    local_topk_ids_u8.reshape(-1, 128),
+                            if tkp_cfg is None:
+                                global_topk_u8 = _ag_topk_u8_unpruned(
+                                    local_topk_ids_u8,
                                     axis_name=expert_axis,
-                                    tiled=False,
-                                    xy_torus=(ep_size == 8 and t_local != 2048),
+                                    ep_size=ep_size,
+                                    t_local=t_local,
+                                    topk=topk,
                                     collective_id=29,
-                                ).reshape(ep_size * t_local, topk)
+                                )
                             else:
                                 global_topk_u8 = jax.lax.all_gather(
                                     local_topk_ids_u8,
