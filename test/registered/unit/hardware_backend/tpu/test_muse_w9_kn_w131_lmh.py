@@ -51,8 +51,8 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=512, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 256
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 256
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=36, is_shared_ful=False) == 1024
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 

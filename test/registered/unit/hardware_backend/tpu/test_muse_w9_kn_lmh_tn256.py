@@ -3,7 +3,7 @@
 
 Covers:
   1. Default-ON ``SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK=1`` (with ``LM_HEAD_FP8_ACT=0``).
-  2. ``_select_kn_fused_lm_head_tn=256`` for TP=8 ``B<=64`` non-shared ``0 < pps_ful <= 5``.
+  2. ``_select_kn_fused_lm_head_tn=256`` for TP=8 ``B=32`` non-shared ``0 < pps_ful <= 5`` (``B=64`` uses ``1024``).
   3. Race-checked NaN CPU Interpret strict 0-ULP bit-exact parity for ``tn=256`` at ``B=32/64``.
   4. TPU7x K=62 AOT compilation with ``0`` spills (``temp_size_in_bytes == 0``) for ``tn=256``.
 """
@@ -33,10 +33,10 @@ class TestMuseW9KnLmhTn256(unittest.TestCase):
         self.assertTrue(tpu_envs.SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK.default)
         self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT.default)
 
-        # B=32 & B=64 non-shared pps<=5 -> 256; B=32 5<pps<=8 or >=20K or shared -> 512; B=32 8<pps<=32 -> 1024
+        # B=32 non-shared pps<=5 -> 256; B=32 5<pps<=8 or >=20K or shared -> 512; B=32 8<pps<=32 -> 1024; B=64 pps>0 or shared -> 1024
         for pps_v in (1, 4, 5):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 256)
-            self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False), 256)
+            self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False), 1024)
         for pps_v in (6, 8, 36, 544):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 512)
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False), 1024)

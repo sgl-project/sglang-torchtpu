@@ -76,9 +76,9 @@ def test_w142_muse_spark_routing_and_prewarm():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # TP=8 B=64: <=5pps -> 256, >5pps (8K..256K) & shared -> 1024
+    # TP=8 B=64: pps>0 (1K..256K) & shared -> 1024
     for pps_1k in (1, 4, 5):
-        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_1k, is_shared_ful=False) == 256
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_1k, is_shared_ful=False) == 1024
     for pps_hi in (6, 8, 18, 24, 36, 68, 132, 260, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_hi, is_shared_ful=False) == 1024
     for pps_sh in (4, 68, 544):
@@ -275,7 +275,7 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
 
     # Newly unlocked w142 2-scope _fnlmh_ K=62 TPU7x AOT contracts
     for tp_i, b_i, ps_i, pf_i, sg_i, fp8_i, exp_tn, cap_kb in (
-        (8, 64, 4, 4, 0, True, 256, 5100.0),
+        (8, 64, 4, 4, 0, True, 1024, 5100.0),
         (8, 64, 68, 68, 0, True, 1024, 5100.0),
         (8, 64, 544, 544, 0, False, 1024, 6100.0),
         (8, 64, 34, 544, 64, True, 1024, 7100.0),
