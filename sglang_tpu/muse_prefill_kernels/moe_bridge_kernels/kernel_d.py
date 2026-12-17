@@ -551,11 +551,19 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
         return _scrub_vals(vals_raw)
 
     def _combine_mxu_phase1(
-        buf_2x_ref, slot, w_vmem_ref, u_scratch_ref, *, track_amax: bool
+        buf_2x_ref,
+        slot,
+        w_vmem_ref,
+        u_scratch_ref,
+        *,
+        track_amax: bool,
+        u_fp8_ref=None,
     ):
         """Combine top-k expert outputs via MXU dot at 4096-col strips (c_grp=32)."""
         c_grp = 32 if n2_cols % 32 == 0 else (16 if n2_cols % 16 == 0 else 8)
+        direct_fp8 = u_fp8_ref is not None and c_grp == n2_cols
         amax_groups = []
+        usc_groups = []
         if use_wpack:
             w_all_f32 = w_vmem_ref[...]
             if inv_abs_sfp8_py != 1.0:
@@ -593,18 +601,44 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                     vals_tile,
                     preferred_element_type=jnp.float32,
                 ).astype(jnp.bfloat16)
-                u_scratch_ref[r0:r1, u0:u1] = u_sub_bf16
-                if track_amax:
+                if direct_fp8:
                     cur_amax = vpu_tree_max_128(
                         jnp.abs(u_sub_bf16.astype(jnp.float32))
                     )
-                    amax_b = (
-                        cur_amax
-                        if amax_b is None
-                        else jnp.maximum(amax_b, cur_amax)
+                    row_amax_b = jnp.max(cur_amax, axis=1, keepdims=True)
+                    u_sc_b = jnp.where(
+                        row_amax_b == 0,
+                        jnp.zeros_like(row_amax_b),
+                        row_amax_b * jnp.float32(1.0 / 448.0),
                     )
-            if track_amax:
+                    inv_u_sc_b = jnp.where(
+                        row_amax_b == 0,
+                        jnp.zeros_like(row_amax_b),
+                        jnp.float32(448.0) / jnp.maximum(row_amax_b, jnp.float32(1e-30)),
+                    )
+                    for _cb in range(4):
+                        _u0, _u1 = _cb * 1024, (_cb + 1) * 1024
+                        u_fp8_ref[r0:r1, _u0:_u1] = jnp.clip(
+                            u_sub_bf16[:, _u0:_u1].astype(jnp.float32) * inv_u_sc_b,
+                            -448.0,
+                            448.0,
+                        ).astype(jnp.float8_e4m3fn)
+                    usc_groups.append(u_sc_b)
+                else:
+                    u_scratch_ref[r0:r1, u0:u1] = u_sub_bf16
+                    if track_amax:
+                        cur_amax = vpu_tree_max_128(
+                            jnp.abs(u_sub_bf16.astype(jnp.float32))
+                        )
+                        amax_b = (
+                            cur_amax
+                            if amax_b is None
+                            else jnp.maximum(amax_b, cur_amax)
+                        )
+            if track_amax and not direct_fp8:
                 amax_groups.append(amax_b)
+        if direct_fp8:
+            return jnp.concatenate(usc_groups, axis=0)
         return jnp.concatenate(amax_groups, axis=0) if track_amax else None
 
     def _combine_mxu_quant_q4k_phase1(
@@ -916,15 +950,25 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 if fp8_unpool:
                     amax_u_128 = amax_fp8
             elif eff_mxu_combine:
-                amax_mxu = _combine_mxu_phase1(
-                    buf_2x_ref,
-                    slot,
-                    w_vmem_ref,
-                    u_scratch_ref,
-                    track_amax=fp8_unpool,
-                )
-                if fp8_unpool:
-                    amax_u_128 = amax_mxu
+                if direct_fp8_mxu_zs:
+                    u_sc_direct = _combine_mxu_phase1(
+                        buf_2x_ref,
+                        slot,
+                        w_vmem_ref,
+                        u_scratch_ref,
+                        track_amax=True,
+                        u_fp8_ref=u_fp8_scratch_ref,
+                    )
+                else:
+                    amax_mxu = _combine_mxu_phase1(
+                        buf_2x_ref,
+                        slot,
+                        w_vmem_ref,
+                        u_scratch_ref,
+                        track_amax=fp8_unpool,
+                    )
+                    if fp8_unpool:
+                        amax_u_128 = amax_mxu
             else:
                 amax_parts_zs = []
                 for tb in range(tok_tile_eff // t_sub):
@@ -987,7 +1031,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 if fp8_unpool:
                     amax_u_128 = jnp.concatenate(amax_parts_zs, axis=0)
 
-            if fp8_unpool:
+            if direct_fp8_mxu_zs:
+                u_sc = u_sc_direct
+            elif fp8_unpool:
                 row_amax_u = jnp.max(amax_u_128, axis=1, keepdims=True)
                 u_sc = jnp.where(
                     row_amax_u == 0,
@@ -1105,8 +1151,10 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 + jnp.float32(post_norm_eps)
             )
 
-            # Phase 3: Prefetched 4-slab stream_mid gated residual + next_in variance
-            sq_acc_p3 = _Tree2048Acc(tok_tile_eff, p34_col_step)
+            # Phase 3: Prefetched 4-slab stream_mid gated residual + next_in variance (64x512 sub-blocks)
+            p34_rb_zs = 64 if tok_tile_eff >= 128 else tok_tile_eff
+            p34_cs_zs = 512 if tok_tile_eff >= 128 else p34_col_step
+            sq_accs_p3 = [_Tree2048Acc(p34_rb_zs, p34_cs_zs) for _ in range(tok_tile_eff // p34_rb_zs)]
             for s in range(num_slabs):
                 pltpu.make_async_copy(
                     src_ref=smid_2x_ref.at[s],
@@ -1136,23 +1184,27 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                                 sem=ns_sem_ref.at[s % 2],
                             ).wait()
 
-                for sub in range(slab_w // p34_col_step):
-                    cn0, cn1 = sub * p34_col_step, (sub + 1) * p34_col_step
-                    fw_s = fw_buf_ref[s, :, cn0:cn1]
-                    branch_s = (
-                        (fw_s * inv_rms_ffn).astype(jnp.bfloat16).astype(jnp.float32)
-                    )
-                    smid_s = smid_2x_ref[s, :, cn0:cn1]
-                    if smid_is_bf16:
-                        smid_s = smid_s.astype(jnp.float32)
-                    new_s = (
-                        vecs_3d_ref[s, 2:3, cn0:cn1] * smid_s
-                        + vecs_3d_ref[s, 3:4, cn0:cn1] * branch_s
-                    )
-                    fw_buf_ref[s, :, cn0:cn1] = new_s
-                    if stream_bf16_out:
-                        ns_2x_ref[s % 2, :, cn0:cn1] = new_s.astype(jnp.bfloat16)
-                    sq_acc_p3.add(new_s * new_s)
+                for _rbi, _rb0 in enumerate(range(0, tok_tile_eff, p34_rb_zs)):
+                    _rb1 = _rb0 + p34_rb_zs
+                    _ir = inv_rms_ffn[_rb0:_rb1, :]
+                    _acc = sq_accs_p3[_rbi]
+                    for sub in range(slab_w // p34_cs_zs):
+                        cn0, cn1 = sub * p34_cs_zs, (sub + 1) * p34_cs_zs
+                        fw_s = fw_buf_ref[s, _rb0:_rb1, cn0:cn1]
+                        branch_s = (
+                            (fw_s * _ir).astype(jnp.bfloat16).astype(jnp.float32)
+                        )
+                        smid_s = smid_2x_ref[s, _rb0:_rb1, cn0:cn1]
+                        if smid_is_bf16:
+                            smid_s = smid_s.astype(jnp.float32)
+                        new_s = (
+                            vecs_3d_ref[s, 2:3, cn0:cn1] * smid_s
+                            + vecs_3d_ref[s, 3:4, cn0:cn1] * branch_s
+                        )
+                        fw_buf_ref[s, _rb0:_rb1, cn0:cn1] = new_s
+                        if stream_bf16_out:
+                            ns_2x_ref[s % 2, _rb0:_rb1, cn0:cn1] = new_s.astype(jnp.bfloat16)
+                        _acc.add(new_s * new_s)
 
                 if stream_bf16_out:
                     pltpu.make_async_copy(
@@ -1171,7 +1223,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                         sem=ns_sem_ref.at[s],
                     ).start()
 
-            sq_next_128 = sq_acc_p3.finish()
+            sq_next_128 = sq_accs_p3[0].finish() if len(sq_accs_p3) == 1 else jnp.concatenate([a.finish() for a in sq_accs_p3], axis=0)
             inv_rms_next = jax.lax.rsqrt(
                 jnp.sum(sq_next_128, axis=1, keepdims=True) * jnp.float32(inv_h)
                 + jnp.float32(rms_eps)
@@ -1206,13 +1258,16 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             ],
                             sem=next_sem_ref.at[s_slot],
                         ).wait()
-                for sub in range(slab_w // p34_col_step):
-                    cn0, cn1 = sub * p34_col_step, (sub + 1) * p34_col_step
-                    new_s = fw_buf_ref[s, :, cn0:cn1]
-                    scaled_next = new_s * inv_rms_next_eff * vecs_3d_ref[s, 4:5, cn0:cn1]
-                    if emit_static_fp8_attn_in:
-                        scaled_next = jnp.clip(scaled_next, -448.0, 448.0)
-                    next_2x_ref[s_slot, :, cn0:cn1] = scaled_next.astype(next_in_dtype)
+                for _rb0 in range(0, tok_tile_eff, p34_rb_zs):
+                    _rb1 = _rb0 + p34_rb_zs
+                    _irn = inv_rms_next_eff[_rb0:_rb1, :]
+                    for sub in range(slab_w // p34_cs_zs):
+                        cn0, cn1 = sub * p34_cs_zs, (sub + 1) * p34_cs_zs
+                        new_s = fw_buf_ref[s, _rb0:_rb1, cn0:cn1]
+                        scaled_next = new_s * _irn * vecs_3d_ref[s, 4:5, cn0:cn1]
+                        if emit_static_fp8_attn_in:
+                            scaled_next = jnp.clip(scaled_next, -448.0, 448.0)
+                        next_2x_ref[s_slot, _rb0:_rb1, cn0:cn1] = scaled_next.astype(next_in_dtype)
                 pltpu.make_async_copy(
                     src_ref=next_2x_ref.at[s_slot],
                     dst_ref=next_in_hbm_ref.at[
@@ -1253,7 +1308,9 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                             sem=ns_sem_ref.at[s],
                         ).wait()
 
+        direct_fp8_mxu_zs = bool(eff_mxu_combine and fp8_unpool and not use_blk_fp8_unpool and not in_buf_is_fp8 and n2_cols == 32)
         u_fp8_rows = tok_tile_eff if fp8_unpool else 8
+        u_scr_rows = 8 if direct_fp8_mxu_zs else tok_tile_eff
         buf_2x_shape = (
             (2, topk, tok_tile_eff, n2_cols, lanes)
             if kmajor_buf
@@ -1324,7 +1381,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
                 scratch_shapes=[
                     pltpu.VMEM(buf_2x_shape, in_buf_dtype),
                     pltpu.SemaphoreType.DMA((2,)),
-                    pltpu.VMEM((tok_tile_eff, he_dim), jnp.bfloat16),
+                    pltpu.VMEM((u_scr_rows, he_dim), jnp.bfloat16),
                     pltpu.VMEM((u_fp8_rows, he_dim), jnp.float8_e4m3fn),
                     pltpu.VMEM((num_slabs, he_dim, slab_w), jnp.float8_e4m3fn),
                     pltpu.SemaphoreType.DMA(())
