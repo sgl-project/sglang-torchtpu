@@ -8840,7 +8840,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 1024: (512, 12, True),
                 1408: (1408, 4, True),
                 1664: (1664, 4, True),
-                2048: (512, 6, False),
+                2048: (512, 12, False),
                 2304: (768, 8, False),
                 2816: (1408, 4, True),
                 3072: (512, 8, False),

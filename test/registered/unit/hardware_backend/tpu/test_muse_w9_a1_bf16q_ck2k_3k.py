@@ -29,7 +29,7 @@ class TestMuseW9A1Bf16qCk2k3k(unittest.TestCase):
 
         expected = (
             (1024, "pallas_a1_ulysses_qkvg_async_a2a_c1024_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1_wq1"),
-            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns6_snq512_sng512_co_gco_wg1"),
+            (2048, "pallas_a1_ulysses_qkvg_async_a2a_c2048_q1024_kv256_tb512_ns12_snq512_sng512_co_gco_wg1"),
             (3072, "pallas_a1_ulysses_qkvg_async_a2a_c3072_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1"),
             (4096, "pallas_a1_ulysses_qkvg_async_a2a_c4096_q1024_kv256_tb512_ns8_snq512_sng512_co_gco_wg1_wq1"),
         )
