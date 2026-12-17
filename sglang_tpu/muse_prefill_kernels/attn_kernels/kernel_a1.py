@@ -8828,7 +8828,7 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
         elif (
             not is_fp8_q
             and tp_deg == 8
-            and c_k in (640, 896, 1408, 1664, 2304, 2816, 3840, 5376, 6400)
+            and c_k in (640, 896, 1408, 1664, 2048, 2304, 2816, 3072, 3840, 5376, 6400)
             and k_dim <= 8192
             and k_dim % 8 == 0
             and q_size % 128 == 0
@@ -8839,8 +8839,10 @@ def pallas_a1_ulysses_qkv_gate_async_a2a(
                 896: (896, 4, True),
                 1408: (1408, 4, True),
                 1664: (1664, 4, True),
+                2048: (512, 6, False),
                 2304: (768, 8, False),
                 2816: (1408, 4, True),
+                3072: (512, 8, False),
                 3840: (768, 8, False),
                 5376: (768, 8, False),
                 6400: (640, 4, True),
