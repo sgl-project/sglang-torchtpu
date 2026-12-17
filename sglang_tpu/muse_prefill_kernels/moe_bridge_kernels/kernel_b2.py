@@ -42,15 +42,16 @@ def pallas_wpool_prenorm_int8_quant_nstream(
     pre_expert_norm_w: jax.Array,
     *,
     m_pass: int = 1024,
-    bn: int = 1024,
+    bn: int | None = None,
     rms_eps: float = 1e-5,
     pack_bf16_sc: bool = False,
     half_idx: int | None = None,
 ) -> tuple[jax.Array, jax.Array | None]:
     """Layout B2-NStream: LHS-resident [m_pass, 8192], N-streamed wpool_fp8 [8192, bn].
 
-    Exposes only the first 8 MiB weight slab DMA (~6.1 us) and hides the remaining 24 MiB
-    behind MXU compute. Sub-tiles register accumulators to [128, 256] (32 VREGs, 0 spills).
+    Defaults to bn=512 (4 MiB weight slab) when B1_B2_FAST=1 and bn=1024 when B1_B2_FAST=0
+    (preserving 0-ULP accumulation order), hiding remaining slabs behind MXU compute.
+    Sub-tiles register accumulators to [128, 256] (32 VREGs, 0 spills).
     When `half_idx` is 0 or 1, reads the corresponding half of `router_in_bf16` directly via
     BlockSpec index offset without an HBM slice/copy (`%fusion.3`).
     When `pack_bf16_sc=True`, packs exact 16-bit bf16 row scales into columns `[4096:4224]`
@@ -75,6 +76,9 @@ def pallas_wpool_prenorm_int8_quant_nstream(
         f"out_rows={out_rows} must be divisible by m_tile={m_tile}"
     )
     assert m_tile % LANE == 0, f"m_tile={m_tile} must be a multiple of 128"
+    b2_fast_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST", None)
+    use_b2_fast = bool(b2_fast_env is not None and b2_fast_env.get())
+    bn = (512 if use_b2_fast else 1024) if bn is None else bn
     assert he_dim % bn == 0 and bn % 256 == 0
 
     num_m = out_rows // m_tile
@@ -85,8 +89,6 @@ def pallas_wpool_prenorm_int8_quant_nstream(
     else:
         vecs_8x4096 = prepare_b2_static_inputs(wpool_scale, pre_expert_norm_w)
         vecs_3d = vecs_8x4096.reshape(8, num_n, bn).swapaxes(0, 1)
-    b2_fast_env = getattr(envs, "SGLANG_TPU_MUSE_KERNEL_B1_B2_FAST", None)
-    use_b2_fast = bool(b2_fast_env is not None and b2_fast_env.get())
     sub_m = LANE
     sub_n = 256 if use_b2_fast else bn
     f256_sfx = "_f256" if use_b2_fast else ""
