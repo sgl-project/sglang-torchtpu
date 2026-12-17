@@ -1017,6 +1017,148 @@ class TestMuseW9DecRpaW148(unittest.TestCase):
                     flush=True,
                 )
 
+    def test_w148_cache_ful_sched_guard_for_non_swabatch_is_full0(self):
+        """Verify cache_ful_sched is guarded off when is_full=0 layers use ring4k/shared*."""
+        from sglang_tpu.attention.pallas import rpa_v3_decode_fast as rpa_mod
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_k2_kernel as mkk2
+        from sglang_tpu.muse_megakernel.decode import b1_moe_b2_kn_kernel as mkkn
+
+        tpu8 = topologies.get_topology_desc("tpu7x:2x2", platform="tpu").devices
+        mesh8 = Mesh(
+            np.array(
+                sorted(tpu8, key=lambda d: (d.coords[2], d.coords[1], d.coords[0], d.core_on_chip))
+            ),
+            ("model",),
+        )
+        s = jax.ShapeDtypeStruct
+        orig_core = rpa_mod._run_rpad_vmem_core
+        tp, b_w, r_pair, k_moe, k_vecs = 8, 64, 16, 62, 63
+        e_loc, h_dim, i_dim, n1_dim, sb, n_rep, hidden = 32, 4096, 4096, 8192, 512, 4, 8192
+        o_in, qkv_cols, gate_cols, pre_cols, phys = 1024, 1280, 1024, 4096, 256
+        vcols = (
+            (
+                sum(
+                    w
+                    for _, _, w in mkk2.step_c_vecs_f32_layout(
+                        pre_cols=pre_cols,
+                        post_cols=h_dim,
+                        qkv_cols=qkv_cols,
+                        gate_cols=gate_cols,
+                    )
+                )
+                + 127
+            )
+            // 128
+        ) * 128
+
+        def _spy_cache_flags(sw_swa: int | None, rm_swa: str) -> list[bool]:
+            _set_w148_env(tp)
+            rm_ful = "w8,noadapt,hoistkv,foldcol,batch2,batch4,swanoz,noquest"
+            pps_s = 128 if sw_swa is None else 64
+            raw_args = [
+                s((k_moe, 4), jnp.int32),
+                s((r_pair, hidden), jnp.float32),
+                s((b_w,), jnp.int32),
+                s((b_w * pps_s,), jnp.int32),
+                s((b_w * 128,), jnp.int32),
+                s((b_w + 1,), jnp.int32),
+                s((b_w + 1,), jnp.int32),
+                s((3,), jnp.int32),
+                s((3,), jnp.int32),
+                s((k_moe, o_in, hidden), jnp.float8_e4m3fn),
+                s((k_moe, hidden, pre_cols), jnp.float8_e4m3fn),
+                s((k_moe, hidden, 256), jnp.bfloat16),
+                s((k_moe, e_loc, h_dim, n1_dim), jnp.float4_e2m1fn),
+                s((k_moe, e_loc, h_dim // sb, n1_dim), jnp.bfloat16),
+                s((k_moe, e_loc, i_dim, h_dim), jnp.float4_e2m1fn),
+                s((k_moe, e_loc, i_dim // sb, h_dim), jnp.bfloat16),
+                s((k_moe, h_dim, h_dim), jnp.float8_e4m3fn),
+                s((k_moe, hidden, qkv_cols), jnp.float8_e4m3fn),
+                s((k_moe, hidden, gate_cols), jnp.float8_e4m3fn),
+                s((k_vecs, 2, vcols), jnp.float32),
+                s((46, 560, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                s((16, 76, phys, 1, 4, 128), jnp.float8_e4m3fn),
+                s((b_w, 2, 128), jnp.float32),
+                s((k_moe, n_rep, h_dim, n1_dim), jnp.float4_e2m1fn),
+                s((k_moe, n_rep, h_dim // sb, n1_dim), jnp.bfloat16),
+                s((k_moe, n_rep, i_dim, h_dim), jnp.float4_e2m1fn),
+                s((k_moe, n_rep, i_dim // sb, h_dim), jnp.bfloat16),
+                s((k_moe, 4, tp * n_rep), jnp.int32),
+            ]
+            seen_flags: list[bool] = []
+
+            def _core_spy(*pa, **pkw):
+                if pkw.get("sliding_window") is None:
+                    seen_flags.append(bool(pkw.get("cache_ful_sched", False)))
+                return orig_core(*pa, **pkw)
+
+            with mock.patch.object(rpa_mod, "_run_rpad_vmem_core", side_effect=_core_spy), jax.set_mesh(mesh8):
+                sh = tuple(s(x.shape, x.dtype, sharding=NamedSharding(mesh8, P())) for x in raw_args)
+                jax.jit(
+                    jax.shard_map(
+                        lambda *a: mkkn.b1_moe_b2_rpad_kn_chip_sharded_jax(
+                            jax.lax.axis_index("model").astype(jnp.int32),
+                            a[1],
+                            None,
+                            a[0],
+                            a[2],
+                            a[3],
+                            a[4],
+                            a[5],
+                            a[6],
+                            a[7],
+                            a[8],
+                            a[9],
+                            a[10],
+                            a[11],
+                            a[12],
+                            a[13],
+                            a[14],
+                            a[15],
+                            a[16],
+                            a[17],
+                            a[18],
+                            a[19],
+                            a[20],
+                            a[21],
+                            cos_sin_step=a[22],
+                            rep_w1_stack=a[23],
+                            rep_s1_stack=a[24],
+                            rep_w2_stack=a[25],
+                            rep_s2_stack=a[26],
+                            replica_meta_stack=a[27],
+                            world_size=tp,
+                            has_rope_any=True,
+                            swa_has_rope=True,
+                            ful_has_rope=False,
+                            rpa_sliding_window_swa=sw_swa,
+                            rpa_mode_str_swa=rm_swa,
+                            rpa_mode_str_ful=rm_ful,
+                            kv_pack_dense2=True,
+                            kv_pack_bd4=False,
+                            replica_cost_mode="weighted",
+                            ep_axis_name="model",
+                            allow_large_b=False,
+                            final_norm_only_last=True,
+                            final_eps=1e-6,
+                            final_scale_input=True,
+                            l0_attn_first=True,
+                        ),
+                        mesh=mesh8,
+                        in_specs=(P(),) * len(raw_args),
+                        out_specs=(P(), P()),
+                        check_vma=False,
+                    )
+                ).lower(*sh)
+            jax.clear_caches()
+            gc.collect()
+            return seen_flags
+
+        sw_flags = _spy_cache_flags(2047, "w8,c2048,q256,pbf16,batchfull,foldcol,batch4,swanoz,noquest")
+        self.assertTrue(sw_flags and all(sw_flags), sw_flags)
+        rg_flags = _spy_cache_flags(None, "w8,noadapt,hoistkv,foldcol,batch2,batch4,swanoz,noquest")
+        self.assertTrue(rg_flags and not any(rg_flags), rg_flags)
+
 
 if __name__ == "__main__":
     unittest.main()
