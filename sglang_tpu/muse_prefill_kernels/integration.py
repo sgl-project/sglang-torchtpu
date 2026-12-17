@@ -4680,8 +4680,10 @@ class MusePrefillKernels(torch.nn.Module):
                     perm_cm = self._cm_perm_tensor(
                         chunks, stream.device, inverse=False
                     )
-                    stream_cm = stream.index_select(0, perm_cm)
-                    stream_shard = rank_slice(stream_cm, 0, self.tp_size, self.tp_rank)
+                    perm_rank = rank_slice(
+                        perm_cm, 0, self.tp_size, self.tp_rank
+                    )
+                    stream_shard = stream.index_select(0, perm_rank)
                 inv_cm_perm = self._cm_perm_tensor(
                     chunks, stream.device, inverse=True
                 )
@@ -4700,24 +4702,7 @@ class MusePrefillKernels(torch.nn.Module):
                     rope = self._rope_own_tables(pos_own)
                     chunk_stride = 1
                 else:
-                    pos_for_rope = (
-                        positions.index_select(
-                            0,
-                            self._cm_perm_tensor(
-                                chunks, positions.device, inverse=False
-                            ),
-                        )
-                        if self.rope_op is not None
-                        else positions
-                    )
-                    rope = self._rope_tables(decoder.rotary_emb, pos_for_rope)
-                    if self.rope_op is not None:
-                        # Sharded rope returns [T] in chunk-major order; unpermute to contiguous
-                        # [T] so slicing [t0:t1] gives exact causal chunk [tp, c_k, 128].
-                        rope = (
-                            rope[0].index_select(0, inv_cm_perm),
-                            rope[1].index_select(0, inv_cm_perm),
-                        )
+                    rope = self._rope_tables(decoder.rotary_emb, positions)
                     chunk_stride = self.tp_size
                 nope = (
                     (torch.ones_like(rope[0]), torch.zeros_like(rope[1]))
