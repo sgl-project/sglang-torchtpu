@@ -3016,6 +3016,72 @@ class TestPallasRmwWriter(CustomTestCase):
                 interpret=True,
             )
 
+    def test_pallas_rmw_and_stack_writer_gate_above_64_rows(self):
+        """Guard 3(c): pallas_rmw_once (write_stack_rows) and pallas_rmw
+        (write_segment_rows) engage Pallas only for T <= 64 and fall back
+        cleanly to the bit-exact XLA scatter above T > 64 (preventing O(T^2)
+        Python trace unroll and VMEM blowup on large batches)."""
+        self.assertEqual(l2_mk_writer.PALLAS_RMW_MAX_ROWS, 64)
+        num_pages = 8
+        cap = num_pages * PAGE
+        rng = np.random.default_rng(2402)
+
+        # T == 64: Pallas kernel engages (boundary check; stubbed so CPU tests
+        # avoid interpreting the 64x63/2 Python-unrolled loop).
+        pallas_calls = []
+
+        def fake_pallas_call(*args, **kwargs):
+            pallas_calls.append(kwargs.get("name", ""))
+            return lambda *call_args: tuple(call_args[-2:])
+
+        pools_64 = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(2)]
+        recs_64 = jnp.asarray(np.arange(64, 128, dtype=np.int32))
+        vals_64 = _random_bf16(rng, (2, 64, 512))
+        with mock.patch.object(l2_mk_writer.pl, "pallas_call", side_effect=fake_pallas_call):
+            l2_mk_writer.write_stack_rows(
+                pools_64, recs_64, [vals_64[:1], vals_64[1:]], interpret=True
+            )
+            l2_mk_writer.write_segment_rows(
+                pools_64, recs_64, vals_64, impl="pallas_rmw", interpret=True
+            )
+        self.assertEqual(len(pallas_calls), 2, pallas_calls)
+        self.assertTrue(all("_t64" in name for name in pallas_calls), pallas_calls)
+
+        # T > 64 (T = 65 and T = 128): must NOT call pl.pallas_call; falls back
+        # cleanly to XLA scatter bit-for-bit across collisions, null-page, -1, OOB.
+        for t_big in (65, 128):
+            blocks = (2, 3)
+            n_layers = sum(blocks)
+            pools = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(n_layers)]
+            recs = np.arange(64, 64 + t_big, dtype=np.int32)
+            recs[0] = -1  # negative pad
+            recs[1] = 5  # null page (< 64)
+            recs[2] = cap + 3  # OOB
+            recs_j = jnp.asarray(recs)
+            vals = _random_bf16(rng, (n_layers, t_big, 512))
+            row_blocks = [vals[: blocks[0]], vals[blocks[0] :]]
+            with mock.patch.object(
+                l2_mk_writer.pl,
+                "pallas_call",
+                side_effect=AssertionError(f"pallas_call must not run at T={t_big}"),
+            ):
+                got_stack = jax.jit(
+                    lambda p, r, b: l2_mk_writer.write_stack_rows(p, r, b)
+                )(pools, recs_j, row_blocks)
+                got_seg = jax.jit(
+                    lambda p, r, v: l2_mk_writer.write_segment_rows(
+                        p, r, v, impl="pallas_rmw"
+                    )
+                )(pools, recs_j, vals)
+            want = l2_mk_writer.write_segment_rows(pools, recs_j, vals, impl="xla")
+            for layer in range(n_layers):
+                np.testing.assert_array_equal(
+                    _bits(got_stack[layer]), _bits(want[layer]), err_msg=f"stack T={t_big} L={layer}"
+                )
+                np.testing.assert_array_equal(
+                    _bits(got_seg[layer]), _bits(want[layer]), err_msg=f"seg T={t_big} L={layer}"
+                )
+
 
 # --------------------------------------------------------------------------- #
 # Export for TPU on 8 CPU devices: the stub and the segment kernel.

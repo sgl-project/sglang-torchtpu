@@ -48,6 +48,10 @@ def write_swa_rows(pages: jax.Array, records: jax.Array, rows: jax.Array) -> jax
 
 # pallas_rmw: BF16 slots per (8,128)(2,1) HBM tile of a [P, 64, 512] pool.
 RMW_TILE = 16
+# Explicit row-count cap for pallas_rmw / pallas_rmw_once: _rmw_tiles Python-unrolls
+# an O(T^2) leader loop and allocates VMEM((n_layers, T, 16, 512), bf16). Above
+# this verify-sized cap, fall back cleanly to the plain local XLA scatter.
+PALLAS_RMW_MAX_ROWS = 64
 
 
 def _rmw_kernel(n_layers, rows, page_size, capacity, recs_ref, rows_hbm, *refs):
@@ -194,12 +198,20 @@ def write_stack_rows(pools, records: jax.Array, row_blocks, *, interpret: bool =
     t, width = row_blocks[0].shape[1], row_blocks[0].shape[2]
     num_pages, page_size = pools[0].shape[0], pools[0].shape[1]
     dtype = pools[0].dtype
+    # Every read of the old pages (the segment kernels') finishes before the write.
+    pools, row_blocks = jax.lax.optimization_barrier((list(pools), row_blocks))
+    if t > PALLAS_RMW_MAX_ROWS:
+        out = []
+        idx = 0
+        for block in row_blocks:
+            for i in range(int(block.shape[0])):
+                out.append(write_swa_rows(pools[idx], records, block[i]))
+                idx += 1
+        return out
     if page_size % RMW_TILE or dtype != jnp.bfloat16:
         raise ValueError(
             f"pallas_rmw writes [P, 16k, W] bf16 pages, not {pools[0].shape} {dtype}"
         )
-    # Every read of the old pages (the segment kernels') finishes before the write.
-    pools, row_blocks = jax.lax.optimization_barrier((list(pools), row_blocks))
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     pinned = jax.ShapeDtypeStruct if interpret else pltpu.HBM
     call = pl.pallas_call(
@@ -257,7 +269,9 @@ def write_segment_rows(
     if impl == "sparsecore":
         return _write_sparsecore(pools, records, rows)
     if impl == "pallas_rmw":
-        return _write_pallas_rmw(pools, records, rows, interpret=interpret)
+        if int(rows.shape[1]) <= PALLAS_RMW_MAX_ROWS:
+            return _write_pallas_rmw(pools, records, rows, interpret=interpret)
+        return [write_swa_rows(pool, records, rows[i]) for i, pool in enumerate(pools)]
     if impl != "xla":
         raise ValueError(f"unknown SWA row writer {impl!r}")
     return [write_swa_rows(pool, records, rows[i]) for i, pool in enumerate(pools)]

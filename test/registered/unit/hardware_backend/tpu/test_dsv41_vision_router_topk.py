@@ -489,6 +489,42 @@ class TestVisionRouterTopkPrefillNoGather(CustomTestCase):
         )
         self.assertTrue((got.topk_ids[-2:] == -1).all())
 
+    def test_prefill_no_gather_non_finite_clamp_strictly_above_f32_min(self):
+        """Guard 3(a): _large_batch_pick_bit_exact clamps nan/-inf to -1e30
+        (strictly above f32::min so TPU7x XLA argmax advances past masked lanes
+        and always returns topk distinct valid expert ids)."""
+        self.assertEqual(rt._NON_FINITE_FLOOR, -1e30)
+        self.assertGreater(rt._NON_FINITE_FLOOR, torch.finfo(torch.float32).min)
+
+        tokens = 8
+        scores = torch.arange(tokens * E, dtype=torch.float32).view(tokens, E) * 1e-3
+        choice = torch.full((tokens, E), float("nan"), dtype=torch.float32)
+        choice[0] = float("nan")  # all-NaN row
+        choice[1] = float("-inf")  # all--inf row
+        choice[2] = float("nan")
+        choice[2, 10] = -100.0
+        choice[2, 20] = -5.0  # 2 finite entries + NaNs -> finite picked first
+        choice[3] = float("-inf")
+        choice[3, 7] = float("inf")
+        choice[3, 9] = 1.5  # +inf beats finite beats -inf
+        choice[4:] = torch.randn(4, E, generator=torch.Generator().manual_seed(7))
+
+        w, ids = rt._large_batch_pick_bit_exact(scores, choice, K)
+        # All-NaN and all--inf rows must yield K distinct ids [0..K-1], never duplicates.
+        self.assertEqual(ids[0].tolist(), list(range(K)))
+        self.assertEqual(ids[1].tolist(), list(range(K)))
+        # Row 2: finite entries (20, 10) first, then lowest NaN indices [0, 1, 2, 3].
+        self.assertEqual(ids[2].tolist(), [20, 10, 0, 1, 2, 3])
+        # Row 3: +inf (7), finite (9), then lowest -inf indices [0, 1, 2, 3].
+        self.assertEqual(ids[3].tolist(), [7, 9, 0, 1, 2, 3])
+        for row in range(tokens):
+            self.assertEqual(len(set(ids[row].tolist())), K, row)
+        # Finite rows match torch.topk + gather bit for bit.
+        ref_ids = choice[4:].topk(K, dim=-1).indices
+        ref_w = scores[4:].gather(-1, ref_ids)
+        self.assertTrue(torch.equal(ids[4:], ref_ids))
+        self.assertTrue(torch.equal(w[4:].view(torch.int32), ref_w.view(torch.int32)))
+
 
 if __name__ == "__main__":
     unittest.main()

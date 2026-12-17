@@ -1052,7 +1052,7 @@ def project_wo_b(original, attn, o, defer_all_reduce: bool = False):
             )
             return register_pair_masked_op_cached()(*args, ids, o.valid.to(torch.int32))
         out = register_pair_op_cached()(*args, ids)
-    elif o.valid is not None and row_mask_in_kernel_enabled():
+    elif o.valid is not None and int(tokens) > 1 and row_mask_in_kernel_enabled():
         # The kernel's epilogue stores +0 for the padded rows: the same bits as
         # the masked_fill below, without its read + write of [T, 5120].
         _log_once(

@@ -569,6 +569,25 @@ def _call(
     DECODE_TILE rows claims DECODE_VMEM_LIMIT_BYTES. ``valid`` ([T, 1] int32):
     rows with 0 store zeros (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL)."""
     total, heads, head_dim = x.shape
+    # A 4-byte [1, 1] int32 operand collides with HBM memory-space constraints
+    # on TPU7x; at T == 1 run the unmasked kernel and apply the row mask outside.
+    if valid is not None and total == 1:
+        out_unmasked = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=tokens,
+            count=count,
+            start=start,
+            headroom=headroom,
+            valid=None,
+            ob_in_y=ob_in_y,
+        )
+        keep = jnp.reshape(valid, (1,))[0] != 0
+        return jnp.where(keep, out_unmasked, jnp.zeros_like(out_unmasked))
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
     k, n = wb.shape

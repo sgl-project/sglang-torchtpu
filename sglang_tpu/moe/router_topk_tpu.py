@@ -243,6 +243,12 @@ def _prefill_sqrtsoftplus_eligible(
     )
 
 
+# Non-finite clamp strictly above f32::min (-3.4e38) so XLA argmax on TPU7x
+# advances past masked (-inf) lanes and still returns topk distinct expert ids
+# on all-NaN / all--inf padding rows.
+_NON_FINITE_FLOOR = -1e30
+
+
 def _large_batch_pick_bit_exact(
     scores: torch.Tensor, choice: torch.Tensor, topk: int
 ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -256,9 +262,11 @@ def _large_batch_pick_bit_exact(
     every IEEE-754 bit (-0.0, subnormals and NaN payloads). Matches
     ``choice.topk(k)`` + ``scores.gather(-1, ids)`` bit for bit on finite
     distinct choices; exact ties pick the lowest expert id."""
-    floor = torch.finfo(torch.float32).min
     remaining = torch.nan_to_num(
-        choice.float(), nan=floor, posinf=-floor, neginf=floor
+        choice.float(),
+        nan=_NON_FINITE_FLOOR,
+        posinf=torch.finfo(torch.float32).max,
+        neginf=_NON_FINITE_FLOOR,
     )
     score_bits = scores.float().contiguous().view(torch.int32)
     experts = torch.arange(scores.shape[1], device=scores.device, dtype=torch.int64)
