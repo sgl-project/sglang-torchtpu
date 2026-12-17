@@ -48,6 +48,16 @@ from sglang_tpu.profile_metadata import clean_req_id
 from sglang_tpu.unified_kv_pool import TpuUnifiedSWAKVPool, _DraftSwaSidecar
 
 _NULL_CONTEXT = contextlib.nullcontext()
+_PIPELINE_REQ_ID_PREFIXES = ("swa:", "state:", "ring:")
+
+
+def strip_transfer_req_id_prefix(req_id: str) -> str:
+    """Strip known Raiden transport prefixes (reshard/SWA/state/ring)."""
+    key = req_id.removeprefix("resharded_transfer_")
+    for prefix in _PIPELINE_REQ_ID_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :]
+    return key
 
 
 def is_profiler_enabled() -> bool:
@@ -111,8 +121,15 @@ def trace_transfer_span(
     num_blocks: Optional[int] = None,
     num_tokens: Optional[int] = None,
     emit_blocks: bool = True,
+    emit_room_if_derived: bool = False,
 ) -> contextlib.AbstractContextManager[Any]:
-    """Return a ``record_function`` span when profiling is active, else a no-op."""
+    """Return a ``record_function`` span when profiling is active, else a no-op.
+
+    When ``emit_room_if_derived`` is True and ``uuid != room`` (pipeline
+    stage-parts, early parts, SWA/state twins, and ring halves), includes
+    ``room=<room>`` so sub-transfer registration/submit spans correlate with
+    the room-level completion span (``uuid=<room>``).
+    """
     if not is_profiler_enabled():
         return _NULL_CONTEXT
     room_ids = getattr(manager, "_room_request_ids", None)
@@ -120,7 +137,10 @@ def trace_transfer_span(
     resolved_rid = clean_req_id(raw_rid if raw_rid is not None else req_id)
     if num_tokens is None and num_blocks is not None:
         num_tokens = _trace_num_tokens(manager, req_id, num_blocks)
-    parts = [f"uuid={uuid}", f"request_id={resolved_rid}"]
+    parts = [f"uuid={uuid}"]
+    if emit_room_if_derived and room is not None and uuid != room:
+        parts.append(f"room={room}")
+    parts.append(f"request_id={resolved_rid}")
     if num_tokens is not None:
         parts.append(f"num_tokens={num_tokens}")
     if num_blocks is not None and emit_blocks:

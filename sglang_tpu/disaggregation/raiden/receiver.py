@@ -1230,7 +1230,7 @@ class RaidenReceiverMixin:
             return None
         payload = ReshardChunkReady(room=room, index=index, uuid=uuid).to_frames()
         if not self._publish_reshard_plan(
-            room, req_id, uuid, req, payload, ready_endpoints
+            room, req_id, uuid, req, payload, ready_endpoints, num_blocks=len(dst)
         ):
             return None
         return (start, start + length)
@@ -1324,6 +1324,8 @@ class RaidenReceiverMixin:
         req,
         ready_payload: List[bytes],
         ready_endpoints: List[str],
+        *,
+        num_blocks: int,
         record_read: bool = True,
     ) -> bool:
         """Registers a receive plan and, if the room is still live, publishes
@@ -1337,7 +1339,6 @@ class RaidenReceiverMixin:
         plan registered for a cleared room is dropped again.
         """
         engine = self._ensure_engine()
-        num_blocks = len(getattr(req, "dst_block_ids", ()))
         try:
             with trace_transfer_span(
                 self,
@@ -1662,6 +1663,7 @@ class RaidenReceiverMixin:
             req,
             ready_payload,
             ready_endpoints,
+            num_blocks=len(local_blocks),
             record_read=not self.chunked_transfer,
         )
 

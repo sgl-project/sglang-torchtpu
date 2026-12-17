@@ -29,6 +29,7 @@ from sglang_tpu.disaggregation.raiden.common import (
     _NULL_CONTEXT,
     is_profiler_enabled,
     record_trace_meta,
+    strip_transfer_req_id_prefix,
     trace_transfer_span,
 )
 from sglang_tpu.disaggregation.raiden.host_pool import (
@@ -1481,6 +1482,7 @@ class RaidenPoolTransfer:
                     req_id=req_id,
                     uuid=uuid,
                     num_blocks=len(full),
+                    emit_room_if_derived=True,
                 ):
                     self.client.register_request_blocks(
                         req_id=req_id,
@@ -1732,8 +1734,15 @@ class RaidenPoolTransfer:
             ):
                 return
             entry["registered"] = True
-            record_trace_meta(mgr, str(room), room, len(entry["full"]))
-            if not self._owns_pages(full, room):
+            owns_pages = self._owns_pages(full, room)
+            # Pipeline poll() settles at room granularity under uuid=room.
+            record_trace_meta(
+                mgr,
+                str(room),
+                room,
+                len(entry["full"]) if owns_pages else 0,
+            )
+            if not owns_pages:
                 if not pool_side_engine.settle_half(self, req_id):
                     entry["done"] = True
         payload = self._source_metadata(
@@ -1965,13 +1974,14 @@ class RaidenPoolTransfer:
                 self.retired.add(room)
                 return
             item["registered"] = True
+            owns_pages = self._owns_pages(item["full"], room)
             record_trace_meta(
                 self.manager,
                 str(room),
                 room,
-                int(item.get("start", 0)) + len(item["full"]),
+                (int(item.get("start", 0)) + len(item["full"])) if owns_pages else 0,
             )
-            if not self._owns_pages(item["full"], room):
+            if not owns_pages:
                 # No engine reports a transfer this worker has no page of.
                 if not pool_side_engine.settle_half(self, str(room)):
                     self.done_send.add(room)
@@ -2398,7 +2408,7 @@ class RaidenPoolTransfer:
         if is_profiler_enabled():
             req_id = str(kwargs.get("req_id", ""))
             try:
-                room: int | None = parse_req_id(req_id.removeprefix("swa:"))[0]
+                room: int | None = parse_req_id(strip_transfer_req_id_prefix(req_id))[0]
             except ValueError:
                 room = None
             span = trace_transfer_span(
@@ -2409,6 +2419,7 @@ class RaidenPoolTransfer:
                 uuid=int(kwargs.get("uuid", 0)),
                 # dst_block_counts is per-layer; max gives the KV page count.
                 num_blocks=max(kwargs.get("dst_block_counts") or (), default=0),
+                emit_room_if_derived=True,
             )
         with span:
             return clients[address].coordinate_transfer(**kwargs)

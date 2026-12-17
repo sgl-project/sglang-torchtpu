@@ -7,6 +7,7 @@ import pkgutil
 import sys
 import threading
 import unittest
+from collections import defaultdict
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -14,12 +15,21 @@ import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.disaggregation.raiden import pool_ring_engine
 from sglang_tpu.disaggregation.raiden.common import (
     is_profiler_enabled,
     record_trace_meta,
 )
 from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
+from sglang_tpu.disaggregation.raiden.pool_spans import (
+    ring_uuid,
+    stage_uuid,
+)
 from sglang_tpu.disaggregation.raiden.pool_transfer import RaidenPoolTransfer
+from sglang_tpu.disaggregation.raiden.reshard_schedule import (
+    ReshardGeometry,
+    build_receiver_request,
+)
 from sglang_tpu.disaggregation.raiden.state import DecodeState, PrefillState
 from sglang_tpu.hooks.raiden_trace_request_ids import bind_trace_request_id, hook_specs
 
@@ -261,9 +271,10 @@ class TestRaidenKVTransferTracing(CustomTestCase):
                     room=10,
                     req_id="10",
                     uuid=10,
-                    req=SimpleNamespace(dst_block_ids=[1, 2]),
+                    req=SimpleNamespace(),
                     ready_payload=[b"ready"],
                     ready_endpoints=["tcp://127.0.0.1:31000"],
+                    num_blocks=2,
                 )
             )
             self.assertEqual(mgr._transfer_trace_meta, {})
@@ -303,8 +314,30 @@ class TestRaidenKVTransferTracing(CustomTestCase):
         swa_engine.d2h.return_value = ready_fut
         mgr._swa_engine = swa_engine
 
+        class _FakeSchedule:
+            def __init__(self):
+                self.entries = SimpleNamespace(add=lambda: SimpleNamespace())
+
+        class _FakeStartTransferRequest:
+            def __init__(self):
+                self.shard_push_schedules = defaultdict(_FakeSchedule)
+
         fake_pb2 = ModuleType("tpu_sync.rpc.raiden_service_pb2")
+        fake_pb2.StartTransferRequest = _FakeStartTransferRequest
+        fake_pb2.MEMORY_TYPE_HBM = 1
         fake_rpc = SimpleNamespace(raiden_service_pb2=fake_pb2)
+        receiver_req = build_receiver_request(
+            fake_pb2,
+            uuid=55,
+            req_id="55",
+            peer="127.0.0.1:31000",
+            decode_rank=0,
+            geom=ReshardGeometry(src_tp=2, dst_tp=1, hp_bytes=64, total_kv_heads=4),
+            sources=[(0, [10, 11]), (1, [10, 11])],
+            dst_block_ids=[0, 1],
+            live_tokens=[16, 16],
+        )
+        self.assertFalse(hasattr(receiver_req, "dst_block_ids"))
         with (
             patch.dict(
                 sys.modules,
@@ -333,9 +366,10 @@ class TestRaidenKVTransferTracing(CustomTestCase):
                     room=55,
                     req_id="55",
                     uuid=55,
-                    req=SimpleNamespace(dst_block_ids=[0, 1]),
+                    req=receiver_req,
                     ready_payload=[b"ready"],
                     ready_endpoints=["tcp://127.0.0.1:31000"],
+                    num_blocks=2,
                 )
             )
             self.assertTrue(
@@ -368,17 +402,22 @@ class TestRaidenKVTransferTracing(CustomTestCase):
             ],
         )
 
-    def test_pipeline_transfer_spans_and_non_duplicate_poll(self):
-        mgr, _ = self._make_manager(page_size=16)
-        mgr.register_trace_request_id(88, "req-pipe")
-
+    def _make_pipeline(self, mgr: RaidenKVManager, *, stage_tp: int = 1):
         pipe = object.__new__(RaidenPoolTransfer)
         pipe.manager = mgr
         pipe.lock = threading.Lock()
         pipe.rank = 0
-        pipe.stage_tp = 1
+        pipe.workers = 1
+        pipe.stage_tp = stage_tp
+        pipe.stage_group_size = 1
         pipe.stripe = None
         pipe.replies = {}
+        pipe.sent = {}
+        pipe.stage = {}
+        pipe.failed = set()
+        pipe.done_send = set()
+        pipe.done_recv = set()
+        pipe.retired = set()
         pipe.engine = MagicMock()
         pipe.ring = None
         pipe.pools, pipe.tensors = [SimpleNamespace()], {}
@@ -395,7 +434,9 @@ class TestRaidenKVTransferTracing(CustomTestCase):
             client=MagicMock(),
             unit=SimpleNamespace(),
             registered=set(),
-            book=SimpleNamespace(expect=MagicMock()),
+            ring_registered=set(),
+            ring_empty=set(),
+            book=SimpleNamespace(expect=MagicMock(), feed=MagicMock()),
         )
         pipe._dst_attn_tp = lambda _room: 1
         pipe._dst_ring = lambda _room: False
@@ -403,8 +444,18 @@ class TestRaidenKVTransferTracing(CustomTestCase):
         pipe._dst_page_stripes = lambda _room: None
         pipe._thread_clients = threading.local()
         pipe.client_type = lambda _addr: MagicMock()
+        pipe._announce = MagicMock()
+        pipe._source_metadata = MagicMock(return_value=b"{}")
         pipe.poll = MagicMock(return_value=({"88"}, {"88"}, set()))
         mgr._pipeline = pipe
+        return pipe
+
+    def test_pipeline_transfer_spans_and_non_duplicate_poll(self):
+        mgr, _ = self._make_manager(page_size=16)
+        mgr.register_trace_request_id(88, "req-pipe")
+        pipe = self._make_pipeline(mgr)
+        ring_span = SimpleNamespace(block_ids=[3], spans=[object()])
+        r_uuid = ring_uuid("88")
 
         with (
             patch(
@@ -418,12 +469,19 @@ class TestRaidenKVTransferTracing(CustomTestCase):
                     88, req_id="88", uuid=88, full=[1, 2, 3], side=[9], with_side=True
                 )
             )
+            pool_ring_engine.register(pipe, req_id="88", uuid=88, spans=[ring_span])
             record_trace_meta(mgr, "88", 88, 3)
             pipe._coordinate(
                 "127.0.0.1:31000", req_id="88", uuid=88, dst_block_counts=[3, 3, 3, 3]
             )
             pipe._coordinate(
                 "127.0.0.1:31002", req_id="swa:88", uuid=880, dst_block_counts=[1, 1]
+            )
+            pipe._coordinate(
+                "127.0.0.1:31003", req_id="state:88", uuid=881, dst_block_counts=[1]
+            )
+            pipe._coordinate(
+                "127.0.0.1:31004", req_id="ring:88", uuid=r_uuid, dst_block_counts=[1]
             )
             mgr._drain_engine()
             mgr._drain_engine()
@@ -432,12 +490,113 @@ class TestRaidenKVTransferTracing(CustomTestCase):
             labels,
             [
                 "KV_Cache_Prefill_Register_Blocks#uuid=88,request_id=req-pipe,num_tokens=48,num_blocks=3#",
-                "KV_Cache_Prefill_Register_Blocks#uuid=880,request_id=req-pipe,num_tokens=16,num_blocks=1#",
+                "KV_Cache_Prefill_Register_Blocks#uuid=880,room=88,request_id=req-pipe,num_tokens=16,num_blocks=1#",
+                f"KV_Cache_Prefill_Register_Blocks#uuid={r_uuid},room=88,request_id=req-pipe,num_tokens=16,num_blocks=1#",
                 "KV_Cache_Decode_Submit_Load#uuid=88,request_id=req-pipe,num_tokens=48,num_blocks=3#",
-                "KV_Cache_Decode_Submit_Load#uuid=880,request_id=req-pipe,num_tokens=16,num_blocks=1#",
+                "KV_Cache_Decode_Submit_Load#uuid=880,room=88,request_id=req-pipe,num_tokens=16,num_blocks=1#",
+                "KV_Cache_Decode_Submit_Load#uuid=881,room=88,request_id=req-pipe,num_tokens=0,num_blocks=1#",
+                f"KV_Cache_Decode_Submit_Load#uuid={r_uuid},room=88,request_id=req-pipe,num_tokens=16,num_blocks=1#",
                 "KV_Cache_Prefill_Send_Complete#uuid=88,request_id=req-pipe,num_tokens=48#",
                 "KV_Cache_Decode_Recv_Complete#uuid=88,request_id=req-pipe,num_tokens=48#",
             ],
+        )
+
+    def test_pipeline_stage_parts_room_correlation_and_non_owner_zero_tokens(self):
+        mgr, _ = self._make_manager(page_size=16)
+        mgr.pp_rank = 0
+        mgr.pp_size = 2
+        mgr.register_trace_request_id(91, "req-stage")
+        pipe = self._make_pipeline(mgr)
+        pipe.side = None
+        pipe.replies[91] = {"tcp://127.0.0.1:31000": {}}
+        pipe.stage[91] = {
+            "ready": True,
+            "registered": False,
+            "full": [10, 11, 12],
+            "side": [],
+            "start": 0,
+            "parts": 0,
+            "aux": None,
+            "done": False,
+        }
+        pipe.poll = MagicMock(return_value=({"91"}, set(), set()))
+        s_uuid = stage_uuid(91, 0)
+
+        with (
+            patch(
+                "sglang_tpu.disaggregation.raiden.pool_transfer.part_spans",
+                return_value=[],
+            ),
+            _capture_spans() as labels,
+        ):
+            pipe._reply_stage(91)
+            mgr._drain_engine()
+
+        self.assertEqual(
+            labels,
+            [
+                f"KV_Cache_Prefill_Register_Blocks#uuid={s_uuid},room=91,request_id=req-stage,num_tokens=48,num_blocks=3#",
+                "KV_Cache_Prefill_Send_Complete#uuid=91,request_id=req-stage,num_tokens=48#",
+            ],
+        )
+
+        # Non-owning worker (attn_tp_rank=1 under stage_tp=2) registers 0 pages
+        # and must also record 0 tokens for Send_Complete in both _reply and _reply_stage.
+        mgr2, _ = self._make_manager(page_size=16)
+        mgr2.attn_tp_rank = 1
+        mgr2.pp_rank = 0
+        mgr2.pp_size = 2
+        mgr2.register_trace_request_id(92, "req-nonowner-reply")
+        mgr2.register_trace_request_id(93, "req-nonowner-stage")
+        pipe2 = self._make_pipeline(mgr2, stage_tp=2)
+        pipe2.side = None
+        pipe2.replies[92] = {"tcp://127.0.0.1:31000": {}}
+        pipe2.sent[92] = {
+            "registered": False,
+            "full": [1, 2, 3],
+            "side": [],
+            "start": 0,
+            "parts": 0,
+            "aux": b"",
+        }
+        pipe2.replies[93] = {"tcp://127.0.0.1:31000": {}}
+        pipe2.stage[93] = {
+            "ready": True,
+            "registered": False,
+            "full": [4, 5],
+            "side": [],
+            "start": 0,
+            "parts": 0,
+            "aux": None,
+            "done": False,
+        }
+        pipe2.poll = MagicMock(return_value=({"92", "93"}, set(), set()))
+        s_uuid_93 = stage_uuid(93, 0)
+
+        with (
+            patch(
+                "sglang_tpu.disaggregation.raiden.pool_transfer.part_spans",
+                return_value=[],
+            ),
+            _capture_spans() as labels2,
+        ):
+            pipe2._reply(92)
+            pipe2._reply_stage(93)
+            mgr2._drain_engine()
+
+        self.assertEqual(
+            labels2[:2],
+            [
+                "KV_Cache_Prefill_Register_Blocks#uuid=92,request_id=req-nonowner-reply,num_tokens=0,num_blocks=0#",
+                f"KV_Cache_Prefill_Register_Blocks#uuid={s_uuid_93},room=93,request_id=req-nonowner-stage,num_tokens=0,num_blocks=0#",
+            ],
+        )
+        self.assertEqual(
+            set(labels2[2:]),
+            {
+                "KV_Cache_Prefill_Send_Complete#uuid=92,request_id=req-nonowner-reply,num_tokens=0#",
+                "KV_Cache_Prefill_Send_Complete#uuid=93,request_id=req-nonowner-stage,num_tokens=0#",
+            },
         )
 
 
