@@ -204,10 +204,10 @@ def test_w123_kn_c32k_w103_tp8_and_alias_contracts_and_aot():
         kw_16, _ = _run_kn(16, B_i, 36, 36, rm_s=rm16, rm_f=rm16, lhs_fp8=(B_i >= 256))
         assert kw_16["rpa_cfg_ful"].chunk_sz != 16384 or kw_16["rpa_cfg_ful"].ring_group_size == 4
 
-    # 3. TP=8 D2: B=512 32K..256K -> c16384 s=3 g=2; B=128 32K..256K -> w125 c16384 s=4 g=2 (split_2s); B=32/64 32K..64K -> c8192 s=4 g=2, 128K..256K -> c16384 s=4 g=2.
+    # 3. TP=8 D2: B=512 32K..256K -> w142 c16384 s=5 g=2; B=128 32K..256K -> w125 c16384 s=4 g=2 (split_2s); B=32/64 32K..64K -> c8192 s=4 g=2, 128K..256K -> c16384 s=4 g=2.
     for pps_i, fp8_v, do_aot in ((258, True, True), (514, False, True)):
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
-        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 3, 2)
+        assert (kw["rpa_cfg_ful"].chunk_sz, kw["rpa_cfg_ful"].num_slots, kw["rpa_cfg_ful"].ring_group_size) == (16384, 5, 2)
     for B_i, pps_i, fp8_v, want_cfg, do_aot in (
         (128, 68,  True,  (16384, 4, 2), False),
         (128, 130, True,  (16384, 4, 2), True),

@@ -191,24 +191,24 @@ def test_w125_kn_scoped_w1_tp8_c16s34_and_sh_c16k_contracts_and_aot():
     assert kw_opt_s2["rpa_cfg_ful"].num_slots == 2 and kw_opt_s2["scoped_b3_w1_shape"] is None
 
     # 2. TP=8 D2 B=128..512 unified c16384 s=3/4 g=2 across 32K..256K (pps>=64) + K=60 AOT + 16K / fp8_a2a guards.
-    for B_i, pps_i, fp8_v, want_s, want_s2s, want_b1w2, do_aot in (
-        (512, 68,  True,  3, True,  True,  True),
-        (512, 68,  False, 3, True,  True,  False),
-        (384, 68,  True,  3, True,  False, True),
-        (384, 130, False, 3, True,  False, False),
-        (256, 68,  True,  3, True,  False, True),
-        (256, 130, False, 3, True,  False, False),
-        (128, 68,  True,  4, True,  False, True),
-        (128, 130, False, 4, True,  False, False),
-        (128, 258, True,  4, True,  False, False),
-        (128, 514, True,  4, True,  False, True),
+    for B_i, pps_i, fp8_v, want_s, want_s2s, want_b1w2, want_scw1, do_aot in (
+        (512, 68,  True,  5, True,  True,  True,  True),
+        (512, 68,  False, 5, True,  True,  True,  False),
+        (384, 68,  True,  4, True,  False, True,  True),
+        (384, 130, False, 4, True,  False, True,  False),
+        (256, 68,  True,  4, True,  False, True,  True),
+        (256, 130, False, 4, True,  False, True,  False),
+        (128, 68,  True,  4, True,  False, False, True),
+        (128, 130, False, 4, True,  False, False, False),
+        (128, 258, True,  4, True,  False, False, False),
+        (128, 514, True,  4, True,  False, False, True),
     ):
         kw, _ = _run_kn(8, B_i, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
         assert (c.chunk_sz, c.max_ring_pages, c.num_slots, c.ring_group_size) == (16384, 32, want_s, 2), (B_i, pps_i, c)
         assert kw["split_b2_rpad_ful"] is want_s2s
         assert kw["alias_b1_tp8_in_w2"] is want_b1w2
-        assert kw["scoped_b3_w1_shape"] is None
+        assert (kw["scoped_b3_w1_shape"] is not None) is want_scw1
         if B_i == 128:
             assert kw["defer_b2_weights"] is False
     # TP=8 guards: 8K (pps=18) stays untouched; B=256 16K stays g=4; B=512 tp2_wo_fp8_a2a=True fallback preserved.
@@ -222,8 +222,8 @@ def test_w125_kn_scoped_w1_tp8_c16s34_and_sh_c16k_contracts_and_aot():
 
     # 3. B=512 shared-prefix c=16384 promotions (0 extra VMEM: slot_pg=32 on TP=8, slot_pg=64 on TP=16) + K=60 AOT + guards.
     for rm_f, shg, want, want_b1w2, do_aot in (
-        (rm_bf8, 64, (4096,  2048, 2, 16, 3), False, False),
-        (rm_sh8, 64, (4096,  2048, 2, 16, 3), False, False),
+        (rm_bf8, 64, (4096,  2048, 2, 16, 4), True,  False),
+        (rm_sh8, 64, (4096,  2048, 2, 16, 4), True,  False),
         (rm_sh8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), True, True),
         (rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), True, True),
         (rm_sh8.replace("shared64", "shared256"), 256, (16384, 2048, 2, 16, 4), True, True),

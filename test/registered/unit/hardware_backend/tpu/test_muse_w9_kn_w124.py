@@ -194,11 +194,11 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
     kw_opt16, _ = _run_kn(16, 512, 68, 514, rm_s=rm16, rm_f=f"{rm16},c32768", lhs_fp8=True)
     assert (kw_opt16["rpa_cfg_ful"].chunk_sz, kw_opt16["rpa_cfg_ful"].num_slots, kw_opt16["rpa_cfg_ful"].ring_group_size) == (16384, 2, 4)
 
-    # 2. TP=8 D2 B=512 c16384 s=3 g=2 via 0-ULP alias_b1_tp8_in_w2 (-2.0 MiB outer VMEM) + tp2_wo_fp8_a2a fallback + 16K guard.
+    # 2. TP=8 D2 B=512 c16384 s=5 g=2 via 0-ULP scoped_b3_w1 + alias_b1_tp8_in_w2 + tp2_wo_fp8_a2a fallback + 16K guard.
     for pps_i, fp8_v, do_aot in ((68, True, False), (130, True, True), (258, True, False), (514, True, True), (514, False, False)):
         kw, _ = _run_kn(8, 512, 68, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=do_aot)
         c = kw["rpa_cfg_ful"]
-        assert (c.chunk_sz, c.num_slots, c.ring_group_size) == (16384, 3, 2), (pps_i, c)
+        assert (c.chunk_sz, c.num_slots, c.ring_group_size) == (16384, 5, 2), (pps_i, c)
         assert kw["alias_b1_tp8_in_w2"] is True
     kw_fb, _ = _run_kn(8, 512, 68, 514, rm_s=rm8, rm_f=rm8, lhs_fp8=True, tp2_wo_fp8_a2a=True)
     assert (kw_fb["rpa_cfg_ful"].chunk_sz, kw_fb["rpa_cfg_ful"].num_slots, kw_fb["rpa_cfg_ful"].ring_group_size) == (16384, 2, 2)

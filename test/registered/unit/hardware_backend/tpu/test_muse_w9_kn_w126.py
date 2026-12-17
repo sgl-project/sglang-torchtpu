@@ -203,8 +203,8 @@ def test_w126_kn_hoist_b2_swa_g8s3_and_16k_contracts_and_aot():
 
     # 3. Part 3: 16K (32 <= pps_ful < 64) ring4k promotions across TP=8 (B=128/384/512) & TP=16 (B=384/512) + 8K/opt-out guards.
     for tp_i, B_i, rm_i, fp8_v, want_f, do_aot in (
-        (8,  512, rm8,  True,  (16384, 3, 2), True),
-        (8,  384, rm8,  False, (16384, 3, 2), True),
+        (8,  512, rm8,  True,  (16384, 5, 2), True),
+        (8,  384, rm8,  False, (16384, 4, 2), True),
         (8,  128, rm8,  True,  (16384, 4, 2), True),
         (16, 512, rm16, True,  (16384, 2, 4), True),
         (16, 512, rm16, False, (16384, 2, 4), True),

@@ -212,9 +212,11 @@ def test_w128_kn_batchfull_2s_hoist_shared_fp1_and_oom_rescues_and_aot():
         kw, im = _run_kn(8, B_i, pps_i, pps_i, rm_s=rm8, rm_f=rm8, lhs_fp8=fp8_v, compile_aot=True)
         assert kw["use_3scope"] is False and kw["hoist_2s_b2"] is True
         assert im <= im_cap, (B_i, pps_i, im, im_cap)
-    # Guards: 1K (pps<=5) and TP=8 B=128 BF16 SH128 do NOT enable hoist_2s_b2; Wave-141 enables TP=8 B=128 BF64 W4A8 & TP=16 B=64 >5pps.
+    # Guards: B=128 1K (pps<=5) and TP=8 B=128 BF16 SH128 stay hoist_2s_b2=False; Wave-149 enables TP=8 B=64 1K and Wave-141 enables TP=8 B=128 BF64 W4A8 & TP=16 B=64 >5pps.
     kw_g1k, _ = _run_kn(8, 64, 4, 4, rm_s=rm8, rm_f=rm8, lhs_fp8=False)
-    assert kw_g1k["hoist_2s_b2"] is False
+    assert kw_g1k["hoist_2s_b2"] is True
+    kw_g1k_128, _ = _run_kn(8, 128, 4, 4, rm_s=rm8, rm_f=rm8, lhs_fp8=False)
+    assert kw_g1k_128["hoist_2s_b2"] is False
     kw_gsh, _ = _run_kn(8, 128, 544, 544, rm_s=rm_swa8, rm_f=rm_bf8, sh_grp=64, lhs_fp8=True)
     assert kw_gsh["hoist_2s_b2"] is True
     kw_gsh128_bf, _ = _run_kn(8, 128, 544, 544, rm_s=rm_swa8, rm_f=rm_sh8.replace("shared64", "shared128"), sh_grp=128, lhs_fp8=False)
@@ -224,10 +226,10 @@ def test_w128_kn_batchfull_2s_hoist_shared_fp1_and_oom_rescues_and_aot():
 
     # 4. Parts 4/5/6 (STRICT 0-ULP): TP=8 shared B=384/512 + TP=8 B=256 fast_plan=1 + K=60 AOT.
     for B_i, rm_f, shg, want_f, want_swas, want_scw1, want_b1w2, do_aot in (
-        (384, rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), 4, False, False, True),
+        (384, rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), 4, True,  False, True),
         (384, rm_sh8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 3), 4, False, False, False),
-        (384, rm_sh8, 64, (4096, 2048, 2, 16, 4), 4, False, False, True),
-        (384, rm_bf8, 64, (4096, 2048, 2, 16, 4), 4, False, False, True),
+        (384, rm_sh8, 64, (4096, 2048, 2, 16, 5), 4, True, False, True),
+        (384, rm_bf8, 64, (4096, 2048, 2, 16, 5), 4, True, False, True),
         (512, rm_bf8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), 4, True,  True,  True),
         (512, rm_sh8.replace("shared64", "shared128"), 128, (16384, 2048, 2, 16, 4), 3, True,  True,  True),
         (512, rm_bf8.replace("shared64", "shared256"), 256, (16384, 2048, 2, 16, 4), 3, True,  True,  True),
