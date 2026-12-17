@@ -141,12 +141,21 @@ ENV_DELIVERY = frozenset({"TORCH_TPU_TIER2_NAME"})
 # covers what the packages setting selects, and the keyed env shows what the
 # unkeyed setting drops.
 ENV_STORE_SETTINGS = frozenset({ENV_SALT, ENV_UNKEYED, PACKAGES_ENV})
+# Serving-time host switches no trace reads: they choose how the host launches
+# executables the graphs already are (sglang_tpu/envs.py says why for each).
+ENV_HOST_LAUNCH = frozenset(
+    {
+        "SGLANG_TPU_DSV41_LEAN_VERIFY",
+        "SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED",
+    }
+)
 _UNKEYED_ENV_NAMES = (
     ENV_PER_LAUNCH
     | ENV_PER_SLICE
     | ENV_GKE_DISCOVERY
     | ENV_DELIVERY
     | ENV_STORE_SETTINGS
+    | ENV_HOST_LAUNCH
 )
 # ServerArgs fields that place, address or authenticate a process, or only
 # say where its logs and metrics go. Everything else is keyed: an unneeded

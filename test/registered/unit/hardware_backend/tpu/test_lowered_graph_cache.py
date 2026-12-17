@@ -237,6 +237,21 @@ def test_the_deployment_lists_unkeyed_names_and_prefixes():
         cache.keyed_environment({**environ, cache.ENV_UNKEYED: "SGLANG_RING,*"})
 
 
+def test_host_launch_switches_are_unkeyed_and_declared():
+    """Serving-time host switches no trace reads (ENV_HOST_LAUNCH) leave the key
+    unchanged, so a boot with them on reuses the lowered graphs of one with them
+    off; each is a declared TPU env (a misspelt name here would key the real
+    one)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    base = {"SGLANG_DIRECT_COMPILE_ASYNC": "1"}
+    switched = {**base, **{name: "1" for name in cache.ENV_HOST_LAUNCH}}
+    assert cache.keyed_environment(switched) == base
+    assert cache.ENV_HOST_LAUNCH
+    for name in cache.ENV_HOST_LAUNCH:
+        assert hasattr(tpu_envs, name), name
+
+
 def test_real_server_args_are_keyed_by_field_without_the_bundle_flags():
     import msgspec.structs
 

@@ -385,6 +385,9 @@ class TpuSpecWorker(BaseSpecWorker):
     _spec_int_dtype = torch.int64
     # SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo (__init__), None: off.
     _verify_fb_memo = None
+    # SGLANG_TPU_DSV41_LEAN_VERIFY's lean_verify.LeanVerify (a worker's warmup
+    # decides it), None: off.
+    _lean_verify = None
 
     def __init__(
         self,
@@ -3279,7 +3282,33 @@ class TpuSpecWorker(BaseSpecWorker):
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
         host_rows: HostVerifyRows | None = None,
+        lean_chain: bool = False,
     ) -> LogitsProcessorOutput:
+        lean = self._lean_verify
+        if lean is not None and host_rows is None and not lean_chain:
+            # SGLANG_TPU_DSV41_LEAN_VERIFY: the chain below (lean_chain), or a
+            # replay of its launch.
+            return lean.forward(
+                batch=batch,
+                bucket_state=bucket_state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=logits_output_mode,
+                rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                chain=functools.partial(
+                    self._forward_target_verify,
+                    batch=batch,
+                    bucket_state=bucket_state,
+                    verify_tokens=verify_tokens,
+                    rows=rows,
+                    verify_input=verify_input,
+                    spec_info=spec_info,
+                    logits_output_mode=logits_output_mode,
+                    lean_chain=True,
+                ),
+            )
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,

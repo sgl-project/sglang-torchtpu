@@ -401,6 +401,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     _commit_in_verify = False
     # The buckets SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS selects (its warmup).
     _commit_in_verify_buckets: frozenset = frozenset()
+    # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (decided in __init__).
+    _commit_in_verify_skip_unselected = False
+    # Standalone SGLANG_TPU_DSV41_LEAN_DRAFT=1|check (decided after warmups).
+    _lean_draft = False
 
     def __init__(
         self,
@@ -490,6 +494,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # alike on every rank); _init_step_start_ring adds the draft ring rows
         # and _warmup_commit_in_verify decides the rest.
         self._commit_in_verify = _commit_in_verify_decision(self)
+        self._commit_in_verify_skip_unselected = (
+            self._commit_in_verify and _commit_in_verify_skip_unselected_flag()
+        )
         self._step_fields_warm: set = set()
         self._step_fields_frozen = False
         # Whether the step-start op also returns commit's draft ring rows: the
@@ -828,6 +835,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if not is_pp_non_decode and self._commit_in_verify:
             # After the verify forms and the fused accept writer forms it fuses.
             self._warmup_commit_in_verify()
+        if not is_pp_non_decode:
+            # After COMMIT_IN_VERIFY decided the buckets it fuses.
+            self._lean_verify = self._lean_verify_decision()
+            self._lean_draft = self._lean_draft_decision()
         # The base snapshot ran before these block-draft warmups.
         self._snapshot_block_warmups()
         # Startup compilation (target verify + draft block) is complete: DSV4.1's
@@ -1103,6 +1114,64 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             target_hidden=target_hidden, rows=rows, accept=accept
         )
 
+    def _lean_verify_decision(self):
+        """SGLANG_TPU_DSV41_LEAN_VERIFY: the worker's lean_verify.LeanVerify, or
+        None. Fixed per process and alike on every rank: the flags, the target
+        program, the runner's optional components and all decode buckets
+        (including buckets COMMIT_IN_VERIFY fuses)."""
+        from sglang_tpu.models.deepseek_v41 import lean_verify
+
+        mode = lean_verify.mode()
+        if not mode:
+            return None
+        runner = self.target_worker.model_runner
+        program = _direct_program(self._compile_policy())
+        buckets = frozenset(self._bucket_sizes())
+        if self._verify_fb_memo is None:
+            why = "verify_fb_memo_off"
+        elif program is None:
+            why = "no_direct_program"
+        elif self._dp_attention:
+            why = "dp_attention"
+        elif not buckets:
+            why = "no_bucket"
+        else:
+            why = lean_verify.runner_refusal(runner, runner.model)
+        if why is not None:
+            lean_verify.log_decision(False, why)
+            return None
+        lean_verify.log_decision(
+            True, f"verify_fb_memo buckets={sorted(buckets)} check={mode == 'check'}"
+        )
+        return lean_verify.LeanVerify(
+            program=program,
+            memo=self._verify_fb_memo,
+            runner=runner,
+            buckets=buckets,
+            width=self.num_verify_rows,
+            check=mode == "check",
+        )
+
+    def _lean_draft_decision(self) -> bool:
+        """Whether carried draft steps enter standalone lean_draft replay
+        (SGLANG_TPU_DSV41_LEAN_DRAFT=1|check)."""
+        from sglang_tpu.models.deepseek_v41 import lean_draft
+
+        if not lean_draft.standalone_lean_mode():
+            return False
+        if not self._step_start_in_draft:
+            used, why = False, "step_start_in_draft_off"
+        elif self._draft_fb_memo is None:
+            used, why = False, "draft_fb_memo_off"
+        elif lean_draft.draft_program() is None:
+            used, why = False, "no_direct_program"
+        elif self._dp_attention:
+            used, why = False, "dp_attention"
+        else:
+            used, why = True, "draft_fb_memo"
+        lean_draft.log_standalone_lean_decision(used, why)
+        return used
+
     def _commit_in_verify_window(
         self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
     ):
@@ -1110,6 +1179,16 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         commit's writer runs the verify and that writer as one program
         (commit_in_verify.window); any other step as before."""
         if not self._commit_in_verify:
+            return super()._commit_in_verify_window(bucket, rows, draft_result)
+        if (
+            self._commit_in_verify_skip_unselected
+            and bucket.state.seq_lens.shape[0] not in self._commit_in_verify_buckets
+        ):
+            # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED: no window, only
+            # its count (commit_in_verify.window's selected=False).
+            from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+            commit_in_verify.count_unselected()
             return super()._commit_in_verify_window(bucket, rows, draft_result)
         return self._commit_in_verify_scope(bucket, rows, draft_result)
 
@@ -2461,24 +2540,41 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             else self._step_host_rows.draft_rows(width)
         )
         # Writes the block's draft KV into the same slots target verify uses next.
-        with self._block_draft_worker.draft_context():
-            logits_output = forward_draft_rows(
-                draft_runner=self._draft_runner,
-                spec_algorithm=self._spec_algorithm,
-                inputs=inputs,
-                req_pool_indices=state.req_pool_indices,
-                verify_input=verify_input,
-                offset=0,
-                width=width,
-                spec_info=self._draft_block_spec_info,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                host_rows=host_rows,
-                **(
-                    {"step_start_carry": start.carry, "fb_memo": self._draft_fb_memo}
-                    if carried
-                    else {}
-                ),
+        lean = (
+            self._lean_draft_step(
+                state=state, verify_input=verify_input, carry=start.carry, inputs=inputs
             )
+            if carried and host_rows is None and self._lean_draft
+            else None
+        )
+        if lean is not None and lean.out is not None:
+            # Standalone SGLANG_TPU_DSV41_LEAN_DRAFT: memo hit skipped the draft
+            # host chain and launched the draft executable directly.
+            logits_output = lean.out
+            logits_output.own_customized_info()
+        else:
+            with (
+                lean.capture_scope() if lean is not None else contextlib.nullcontext()
+            ), self._block_draft_worker.draft_context():
+                logits_output = forward_draft_rows(
+                    draft_runner=self._draft_runner,
+                    spec_algorithm=self._spec_algorithm,
+                    inputs=inputs,
+                    req_pool_indices=state.req_pool_indices,
+                    verify_input=verify_input,
+                    offset=0,
+                    width=width,
+                    spec_info=self._draft_block_spec_info,
+                    capture_hidden_mode=CaptureHiddenMode.NULL,
+                    host_rows=host_rows,
+                    **(
+                        {"step_start_carry": start.carry, "fb_memo": self._draft_fb_memo}
+                        if carried
+                        else {}
+                    ),
+                )
+            if lean is not None:
+                lean.record(logits_output)
         if carried:
             self._land_draft_step_start(logits_output)
         # SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN: the previous result's read, now that
@@ -2498,6 +2594,42 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             draft_tokens,
             logits_output.next_draft_lattice,
             verify_tokens,
+        )
+
+    def _lean_draft_step(self, *, state, verify_input, carry, inputs):
+        """Standalone LEAN_DRAFT: replay this carried step's draft from a
+        memo-hit record, else capture & record after the chain."""
+        from sglang_tpu.models.deepseek_v41 import lean_draft
+
+        width = self._draft_block_width
+        fb_key = (
+            state.req_pool_indices.shape[0],
+            verify_input.seq_lens_cpu.shape[0],
+            width,
+            0,
+            self._spec_algorithm,
+            CaptureHiddenMode.NULL,
+            False,
+            tuple(verify_input.req_pool_indices_cpu.tolist()),
+        )
+        relay_args, _, _, step_args = carry
+        sources = [state.req_pool_indices]
+        sources.extend(
+            t
+            for t in torch.utils._pytree.tree_leaves((relay_args, step_args))
+            if isinstance(t, torch.Tensor)
+        )
+        return lean_draft.lean_draft(
+            key=(fb_key, _carry_step_key(carry)),
+            sources=sources,
+            backend=self._draft_runner.attn_backend,
+            fb_memo=self._draft_fb_memo,
+            fb_key=fb_key,
+            inputs=inputs,
+            spec_info=self._draft_block_spec_info,
+            kv_lens_cpu=lambda: verify_input.padded_kv_lens_after_rows(width)[0],
+            policy=self._draft_runner.compile_policy,
+            label=f"bs{int(state.req_pool_indices.shape[0])}",
         )
 
     def _bucket_sizes(self) -> tuple[int, ...]:
@@ -3163,6 +3295,12 @@ def _log_step_start_rows(used: bool, why: str) -> None:
     if (used, why) not in _STEP_START_ROWS_LOGGED:
         _STEP_START_ROWS_LOGGED.add((used, why))
         logger.info("[dsv41] site=step_start_rows used=%s why=%s", used, why)
+
+
+def _commit_in_verify_skip_unselected_flag() -> bool:
+    from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+    return commit_in_verify.skip_unselected()
 
 
 def _commit_in_verify_decision(worker) -> bool:

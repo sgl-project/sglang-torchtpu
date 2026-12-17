@@ -435,6 +435,9 @@ class _World(RP._World):
         assert w._accept_in_writer
         # __init__, before the draft pool exists.
         w._commit_in_verify = bsw._commit_in_verify_decision(w)
+        w._commit_in_verify_skip_unselected = (
+            w._commit_in_verify and bsw._commit_in_verify_skip_unselected_flag()
+        )
         if self.ring_pool:
             draft.swa_ring_pool = object()
         w._init_step_start_ring()  # init_cuda_graphs' first line
@@ -567,9 +570,11 @@ def _run(
     extra=(),
     script=None,
     ring_pool=True,
+    skip_unselected=False,
 ):
     """One arm of RP's TP8 script with ACCEPT_IN_WRITER's path; ``mode`` is
-    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY, ``buckets`` its _BUCKETS."""
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY, ``buckets`` its _BUCKETS,
+    ``skip_unselected`` its _SKIP_UNSELECTED."""
     civ.reset()
     _STATE.frozen = False
     flags = dict(FLAGS)
@@ -578,6 +583,7 @@ def _run(
     flags.update(
         SGLANG_TPU_DSV41_COMMIT_IN_VERIFY=mode,
         SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS=buckets,
+        SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED=skip_unselected,
     )
     worlds = []
 
@@ -802,6 +808,46 @@ def test_unselected_buckets_keep_the_separate_programs_bitwise():
         rows = [e for e in on[0].log if e[0] == "verify_in" and e[1] == step]
         fused = len(rows[0][2]) in (12, 24)
         assert ("commit_in_verify" in names) == fused, (step, names)
+
+
+def _router_spy(seen):
+    """Records, per compiled call outside a window, whether a router was set."""
+    call = _Compiled.__call__
+
+    def spy(self, *args, **kwargs):
+        if _STATE.frozen and civ._ACTIVE[0] is None:
+            seen.append(call_router.ROUTER[0] is not None)
+        return call(self, *args, **kwargs)
+
+    return patch.object(_Compiled, "__call__", spy)
+
+
+def test_skip_unselected_keeps_programs_and_counts_and_routes_only_in_windows():
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED: bucket 1 (not selected)
+    runs no window, the same programs launch at every step (fused at 12 and 24
+    rows), outputs are bitwise those of the plain run, the engagement counts are
+    the same, and a compiled call outside a window finds no router."""
+    plain_seen, skip_seen = [], []
+    plain = _run("1", buckets="2,4", extra=(_router_spy(plain_seen),))
+    skip = _run(
+        "1", buckets="2,4", skip_unselected=True, extra=(_router_spy(skip_seen),)
+    )
+    _assert_same(plain, skip)
+    assert skip[3] == plain[3]
+    assert skip[3].get("unselected", 0) > 5 and skip[3].get("fused", 0) > 50
+    assert _compiled_launches(skip[1]) == _compiled_launches(plain[1])
+    assert plain_seen and all(plain_seen)
+    assert skip_seen and not any(skip_seen)
+    assert skip[0].router_installed is False and plain[0].router_installed is True
+
+
+def test_skip_unselected_check_mode_still_compares_fused_launches(caplog):
+    caplog.set_level("INFO", logger=civ.logger.name)
+    plain = _run("1", buckets="2,4")
+    skip = _run("check", buckets="2,4", skip_unselected=True)
+    _assert_same(plain, skip)
+    lines = [r.getMessage() for r in caplog.records if "commit_in_verify_check" in r.getMessage()]
+    assert lines and all("verify_bitwise=True writer_bitwise=True" in m for m in lines)
 
 
 def test_rank_check_steps_keep_the_separate_programs_bitwise():

@@ -1309,6 +1309,29 @@ class TpuEnvs:
     # fused programs compile at startup, e.g. "2,4"; "" compiles every bucket.
     # Each is a verify-sized compile; other buckets keep the separate launches.
     SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS = EnvStr("")
+    # With SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step in a bucket the flag did
+    # not select runs no verify-to-commit window (only its count), and the call
+    # router is installed only while a window or a warmup recorder is open, not
+    # for every compiled call. Same programs and launches. Host-side only (not in
+    # the lowered-graph key). Default off.
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED = EnvBool(False)
+    # Lean verify replay: a busy verify (standalone or inside COMMIT_IN_VERIFY's
+    # armed windows) whose ForwardBatch (SGLANG_TPU_DSV41_VERIFY_FB_MEMO) and row
+    # plan would both be reused launches the executable on a record of its bound
+    # inputs (this step's tensors where the recorded verify bound step tensors,
+    # the recorded ones elsewhere) and skips the per-forward host chain. "1" on;
+    # "check" also runs the full chain on each executable's first lean steps and
+    # raises unless it binds the same inputs and returns the same output; ""
+    # (default) off.
+    # Host-side only (not in the lowered-graph key). Logs site=lean_verify.
+    SGLANG_TPU_DSV41_LEAN_VERIFY = EnvStr("")
+    # Standalone lean draft replay: skip the carried draft's host chain on steps
+    # DRAFT_FB_MEMO and the row-plan memo would serve, launching the draft's own
+    # executable directly on recorded bound inputs.
+    # Retains the draft host cut on buckets where COMMIT_IN_VERIFY owns verify.
+    # "1" on; "check" compares the first lean steps per draft program against the
+    # full chain and raises on mismatch; "" (default) is off.
+    SGLANG_TPU_DSV41_LEAN_DRAFT = EnvStr("")
     # Copy the KV-fence draft tail to host synchronously on the result-copy thread
     # instead of non_blocking. A failed non_blocking D2H is only logged by torch_tpu
     # and does not fail the copy event, so copy_done could cover a draft KV write that

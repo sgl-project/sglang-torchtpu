@@ -2248,8 +2248,16 @@ class _CompiledArtifact:
                 )
             inputs.append(value)
 
-    def __call__(self, call: tuple[tuple[Any, ...], dict[str, Any]]) -> Any:
+    def __call__(
+        self,
+        call: tuple[tuple[Any, ...], dict[str, Any]] | None,
+        leaves: Sequence[torch.Tensor] | None = None,
+    ) -> Any:
+        """Launch on ``call``'s tensor leaves, or on ``leaves`` already bound in
+        tensor_inputs_key_paths order (SGLANG_TPU_DSV41_LEAN_VERIFY; ``call``
+        None): the same inputs list either way."""
         self.wait_for_compile()
+        given = leaves
         kv_pool_inputs = self.kv_pool.get_state() if self.kv_pool is not None else []
         # One snapshot of the model inputs per launch, as the list path takes.
         model_inputs = self.model_inputs
@@ -2257,21 +2265,25 @@ class _CompiledArtifact:
         if self.use_prefix_cache and why is None:
             # The model-input tuple is the static prefix as is; only the KV state
             # (re-read above) and the per-call leaves are new each launch.
-            _, _, planned, shared = self._launch_plan()
-            leaves = (
-                self._planned_tensor_inputs(call, planned)
-                if shared is None
-                else self._shared_tensor_inputs(call, shared)
-            )
-            if leaves is None:
-                leaves = []
-                self._append_tensor_inputs(call, leaves)
+            if given is None:
+                _, _, planned, shared = self._launch_plan()
+                leaves = (
+                    self._planned_tensor_inputs(call, planned)
+                    if shared is None
+                    else self._shared_tensor_inputs(call, shared)
+                )
+                if leaves is None:
+                    leaves = []
+                    self._append_tensor_inputs(call, leaves)
             inputs = model_inputs + tuple(kv_pool_inputs) + tuple(leaves)
             del leaves
             self._log_prefix(None, len(model_inputs), len(inputs))
         else:
             inputs = [*model_inputs, *kv_pool_inputs]
-            self._append_tensor_inputs(call, inputs)
+            if given is None:
+                self._append_tensor_inputs(call, inputs)
+            else:
+                inputs.extend(given)
             if self.use_prefix_cache:
                 self._log_prefix(why, len(model_inputs), len(inputs))
 
@@ -2338,7 +2350,12 @@ class _CompiledArtifact:
                 outputs[mutated_start : mutated_start + len(self.mutated_input_paths)],
                 strict=True,
             ):
-                _get_path(call, path).copy_(replacement)
+                target = (
+                    _get_path(call, path)
+                    if given is None
+                    else given[self.tensor_inputs_key_paths.index(path)]
+                )
+                target.copy_(replacement)
 
         callback_outputs = outputs[
             self.output_count + len(kv_pool_inputs) + len(self.mutated_input_paths) :

@@ -3918,13 +3918,28 @@ def _row_plan_stale(
     slot_tables: SlotTables,
     swa: Optional[torch.Tensor],
     slots: tuple,
+    *,
+    allow_new_tables: bool = False,
 ) -> Tuple[Optional[str], _RowPlan]:
     """(why the plan cannot serve this forward or None, the plan to keep)."""
     if plan.tables is not slot_tables:
-        # 3a gives a new object for any change of slots, page starts or gathered
-        # width (page boundary, retraction, slot reuse onto other pages).
-        return "tables", plan
-    if _slot_table_versions(slot_tables) != plan.table_versions:
+        if not allow_new_tables:
+            # 3a gives a new object for any change of slots, page starts or gathered
+            # width (page boundary, retraction, slot reuse onto other pages).
+            return "tables", plan
+        # Structural check: _row_layout_key depends only on slots, swa_pages
+        # presence, full_pages width and indexer ratios, so plan.buffers and
+        # plan.layout_str stay invariant across page crossings when the caller
+        # binds the new slot_tables' tensors per step.
+        if (
+            slot_tables is None
+            or tuple(slot_tables.req_pool_indices.tolist()) != slots
+            or (slot_tables.swa_pages is None) != (plan.tables.swa_pages is None)
+            or slot_tables.full_pages.shape != plan.tables.full_pages.shape
+            or tuple(slot_tables.index_pages) != plan.ratios
+        ):
+            return "tables", plan
+    elif _slot_table_versions(slot_tables) != plan.table_versions:
         return "written", plan
     if tuple(t._version for t in plan.buffers) != plan.buffer_versions:
         return "written", plan
@@ -3936,7 +3951,7 @@ def _row_plan_stale(
         if _swa_slot_values(swa, slots) != plan.swa_values:
             return "valid_from", plan
         plan = plan._replace(swa_version=swa._version)
-    bound = plan.tables.bound_tokens
+    bound = slot_tables.bound_tokens
     gate = plan.ring_gate_tokens
     if bound is not None or gate is not None:
         seq = forward_batch.seq_lens_cpu
@@ -3948,6 +3963,74 @@ def _row_plan_stale(
         ):
             return "kv_bound", plan
     return None, plan
+
+
+def row_plan_memo_counts() -> tuple:
+    """(hits, misses) of the device-row plan memo so far, all backends."""
+    s = _ROW_PLAN_MEMO_STATS
+    return s["hit"], s["miss"]
+
+
+def row_plan(backend, row_key: tuple) -> Optional[_RowPlan]:
+    """``backend``'s kept plan for ``row_key``, or None; read only."""
+    memo = backend.__dict__.get("_row_plan_memo")
+    return None if memo is None else memo.get(row_key)
+
+
+class _LeanRowFields(NamedTuple):
+    """The batch fields _row_plan_stale and _row_plan_servable read."""
+
+    seq_lens_cpu: torch.Tensor
+    positions: Optional[torch.Tensor]
+
+
+def lean_row_plan(
+    backend,
+    *,
+    row_key: tuple,
+    slots: tuple,
+    seq_lens_cpu: torch.Tensor,
+    positions: Optional[torch.Tensor] = None,
+    allow_new_tables: bool = False,
+) -> Tuple[Optional[str], Optional[_RowPlan]]:
+    """SGLANG_TPU_DSV41_LEAN_VERIFY: (why not, None) or (None, the plan) that a
+    verify forward's _row_plan_metadata would serve from on the slot tables
+    slot_metadata.prepare left on ``backend``: the same staleness and servable
+    checks on the batch's host KV lengths and positions; nothing is built or
+    kept."""
+    plan = row_plan(backend, row_key)
+    if plan is None:
+        return "row_plan", None
+    fields = _LeanRowFields(seq_lens_cpu, positions)
+    why, plan = _row_plan_stale(
+        plan,
+        fields,
+        backend._slot_tables,
+        backend.token_to_kv_pool.swa_valid_from,
+        slots,
+        allow_new_tables=allow_new_tables,
+    )
+    if why is None and positions is not None and not _row_plan_servable(plan, fields):
+        why = "unwarmed"
+    return (why, None) if why is not None else (None, plan)
+
+
+def lean_skip_metadata(
+    backend, *, row_key: tuple, plan: _RowPlan, dp_rows_uniform: bool
+) -> None:
+    """What a verify forward's init_forward_metadata leaves on ``backend`` after a
+    row-plan hit besides its metadata object (lean_row_plan's plan): the plan kept
+    as most recent, the prepared slot tables taken, a row-field offer dropped and
+    the per-forward fields reset."""
+    backend.dp_rows_uniform = dp_rows_uniform
+    backend.tail_source_kv_layer_id = None
+    backend.final_hc_state = None
+    backend.decoder_stop_layer = None
+    backend._slot_tables = None
+    memo = backend._row_plan_memo
+    memo[row_key] = plan
+    memo.move_to_end(row_key)
+    backend.__dict__.pop("_row_fields_offer", None)
 
 
 def _recorded_row_plan(

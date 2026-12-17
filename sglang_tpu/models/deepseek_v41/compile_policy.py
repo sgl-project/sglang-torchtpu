@@ -1602,6 +1602,14 @@ class DeepseekV4DecoderTpuCompilePolicy(DecoderTpuCompilePolicy):
             call, warmup_async = super()._direct_compile(fn)
             # The forward's one CompiledFunction (models/deepseek_v41/commit_in_verify.py).
             self.direct_program = call.direct_compiled
+            if (
+                self.is_v41
+                and self.model_runner.is_draft_worker
+                and tpu_envs.SGLANG_TPU_DSV41_LEAN_DRAFT.get()
+            ):
+                from sglang_tpu.models.deepseek_v41 import lean_draft
+
+                lean_draft.register_program(call.direct_compiled)
         if self._engram_hasher is None or not engram_host.shared_host_tables(
             self.model_runner.model
         ):

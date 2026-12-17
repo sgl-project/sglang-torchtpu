@@ -110,6 +110,9 @@ _LOGGED: set = set()
 _CHECK: list = [False]
 # Test hook: fills each stand-in once it is made (CPU tests poison them).
 _STAND_IN_FILL: list = [None]
+# SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (install_router): the router
+# is set only while a window or a recorder is open.
+_ROUTER_IN_WINDOWS: list = [False]
 
 
 def mode() -> str:
@@ -142,10 +145,22 @@ def selected_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
     return tuple(b for b in buckets if b in wanted)
 
 
+def skip_unselected() -> bool:
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (process configuration)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED.get())
+
+
 def log_decision(used: bool, why: str) -> None:
     _CHECK[0] = mode() == "check"
     logger.info(
-        "[dsv41] site=%s mode=%s used=%s why=%s", SITE, mode() or "off", used, why
+        "[dsv41] site=%s mode=%s used=%s why=%s%s",
+        SITE,
+        mode() or "off",
+        used,
+        why,
+        " skip_unselected=True" if _ROUTER_IN_WINDOWS[0] else "",
     )
 
 
@@ -162,7 +177,27 @@ def register_program(
 
 
 def install_router() -> None:
+    """The call router for windows and recorders: installed now, or (with
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED) by each window or recorder
+    while it is open, so a compiled call outside them takes no router call."""
+    if skip_unselected():
+        _ROUTER_IN_WINDOWS[0] = True
+        return
     call_router.set_router(_route)
+
+
+@contextlib.contextmanager
+def _routed():
+    """The router installed for an open window or recorder (SKIP_UNSELECTED)."""
+    if not _ROUTER_IN_WINDOWS[0]:
+        yield
+        return
+    previous = call_router.ROUTER[0]
+    call_router.set_router(_route)
+    try:
+        yield
+    finally:
+        call_router.set_router(previous)
 
 
 def programs() -> tuple[Any, Any]:
@@ -265,13 +300,14 @@ def _wires_str(paths: Sequence[tuple], wires: Sequence[tuple]) -> str:
 
 
 class _Fused:
-    """One warmed fused program: its artifact, the writer input positions (in
-    the writer executable's binding order) read from verify output fields, as
-    ((position, field), ...), and the form's name."""
+    """One warmed fused program: its cache key, artifact, the writer input
+    positions (in the writer executable's binding order) read from verify output
+    fields, as ((position, field), ...), and the form's name."""
 
-    __slots__ = ("artifact", "wires", "positions", "name", "launches")
+    __slots__ = ("key", "artifact", "wires", "positions", "name", "launches")
 
-    def __init__(self, artifact: Any, wires: tuple, name: str):
+    def __init__(self, key: tuple, artifact: Any, wires: tuple, name: str):
+        self.key = key
         self.artifact = artifact
         self.wires = wires
         self.positions = frozenset(position for position, _ in wires)
@@ -601,6 +637,12 @@ class _Window:
             return call_router.NOT_ROUTED
         call = (args, kwargs)
         out = fused.artifact(((plan.unwired, *args), kwargs))
+        return self._finish_launch(compiled, call, fused, out)
+
+    def _finish_launch(
+        self, compiled: Any, call: tuple | None, fused: _Fused, out: tuple
+    ) -> Any:
+        plan = self.plan
         plan.verify_out, plan.writer_out = out
         plan.fused = fused
         self.state = "launched"
@@ -614,9 +656,55 @@ class _Window:
                 fused.name,
                 _wires_str(plan.artifact.tensor_inputs_key_paths, fused.wires),
             )
-        if self.check and fused.launches <= CHECK_LAUNCHES:
+        if call is not None and self.check and fused.launches <= CHECK_LAUNCHES:
             _check_launch(compiled, call, plan, fused)
         return plan.verify_out
+
+    def needs_check(self, fused: _Fused) -> bool:
+        """Whether check mode still needs the full chain's separate-program check."""
+        return self.check and fused.launches < CHECK_LAUNCHES
+
+    def launch_for_capture(
+        self, compiled: Any, args: tuple, kwargs: dict
+    ) -> Optional[tuple[_Fused, list[torch.Tensor], Any]]:
+        """Launch the fused program for LeanVerify's capture, returning
+        (fused, bound inputs, verify output), or None when this verify falls back
+        to the separate target program."""
+        if self.state == "launched":
+            raise RuntimeError(
+                "COMMIT_IN_VERIFY: a target call after the fused launch, before "
+                "commit took its outputs"
+            )
+        if self.state != "armed" or self.plan is None:
+            return None
+        plan = self.plan
+        verify_key = compiled.specialization_key(*args, **kwargs)
+        fused = _FUSED.get((verify_key, plan.key))
+        if fused is None or fused.wires != plan.wires:
+            self._fallback("verify_unwarmed" if fused is None else "wiring")
+            return None
+        call = (args, kwargs)
+        fused_call = ((plan.unwired, *args), kwargs)
+        inputs = _bound_inputs(fused.artifact, fused_call)
+        out = fused.artifact(fused_call, leaves=inputs)
+        verify_out = self._finish_launch(compiled, call, fused, out)
+        return fused, inputs, verify_out
+
+    def complete_lean_launch(self, fused: _Fused, out: tuple) -> Any:
+        """Record a fused launch replayed by LeanVerify (state -> launched,
+        outputs handed to take(), counts updated); returns verify_out."""
+        if (
+            self.state != "armed"
+            or self.plan is None
+            or self.plan.key != fused.key[1]
+            or self.plan.wires != fused.wires
+            or self.needs_check(fused)
+        ):
+            raise RuntimeError(
+                "COMMIT_IN_VERIFY: lean launch on an incompatible window "
+                f"(state={self.state!r})"
+            )
+        return self._finish_launch(None, None, fused, out)
 
     def take(self, *, target_hidden: Any, rows: Any, accept: Any) -> Any:
         """commit's writer arguments after the fused launch: exactly the planned
@@ -703,13 +791,35 @@ def window(
     _ACTIVE[0] = win
     failed = True
     try:
-        yield win
+        with _routed():
+            yield win
         failed = False
     finally:
         _ACTIVE[0] = None
         win.close(failed)
         _count("windows")
     _summarize()
+
+
+def count_unselected() -> None:
+    """A busy step in a bucket not selected, with no window (SKIP_UNSELECTED):
+    what window(selected=False) counts."""
+    _count("unselected")
+    _summarize()
+
+
+def armed_window() -> Optional[_Window]:
+    """The open window armed to launch a fused program at the upcoming verify,
+    or None."""
+    win = _ACTIVE[0]
+    if isinstance(win, _Window) and win.state == "armed" and win.plan is not None:
+        return win
+    return None
+
+
+def is_active_fused(fused: _Fused) -> bool:
+    """Whether ``fused`` is still registered for its (verify_key, writer_key)."""
+    return _FUSED.get(fused.key) is fused
 
 
 def take(*, target_hidden: Any, rows: Any, accept: Any) -> Any:
@@ -1003,8 +1113,9 @@ class _Recorder:
         known = _FUSED.get((verify_key, self.writer.key))
         if known is not None and known.wires != self.wires:
             raise RuntimeError("two wirings for one (verify, writer) form")
-        _FUSED[(verify_key, self.writer.key)] = _Fused(
-            self.fused_artifact, self.wires, self.name
+        fused_key = (verify_key, self.writer.key)
+        _FUSED[fused_key] = _Fused(
+            fused_key, self.fused_artifact, self.wires, self.name
         )
         _WRITER_TEMPLATES.setdefault(
             self.writer.key, (self.writer.args, self.writer.kwargs)
@@ -1030,7 +1141,8 @@ def recorder(name: str, field: str):
     rec = _Recorder(name, field)
     _ACTIVE[0] = rec
     try:
-        yield rec
+        with _routed():
+            yield rec
     finally:
         _ACTIVE[0] = None
 
@@ -1070,4 +1182,5 @@ def reset() -> None:
     _SUMMARIZED.clear()
     _LOGGED.clear()
     _CHECK[0] = False
+    _ROUTER_IN_WINDOWS[0] = False
     call_router.set_router(None)
