@@ -23,6 +23,7 @@ from __future__ import annotations
 import functools
 import json
 import logging
+import math
 import os
 from typing import Iterable, List, Optional, Tuple
 
@@ -11692,7 +11693,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if w8k is None or scale is None:
             return None
         lp = self.logits_processor
-        if getattr(lp, "final_logit_softcapping", None):
+        softcap = getattr(lp, "final_logit_softcapping", None)
+        if softcap is not None and (
+            not math.isfinite(float(softcap)) or float(softcap) < 0.0
+        ):
             return None
         eff_scale = 1.0 if lp.logit_scale is None else float(lp.logit_scale)
         if eff_scale <= 0.0:
@@ -11929,9 +11933,13 @@ class MuseSparkForConditionalGeneration(nn.Module):
         if isinstance(hidden_states, _FusedGreedyLogits):
             from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
+            top_logits = hidden_states.top_logits.float()
+            softcap = getattr(self.logits_processor, "final_logit_softcapping", None)
+            if softcap is not None and softcap > 0:
+                top_logits = float(softcap) * torch.tanh(top_logits / float(softcap))
             return LogitsProcessorOutput(
                 next_token_logits=None,
-                next_token_global_top_k_logits=hidden_states.top_logits.float(),
+                next_token_global_top_k_logits=top_logits,
                 next_token_global_top_k_token_ids=hidden_states.top_ids.to(torch.int64),
                 mm_input_embeds=getattr(forward_batch, "mm_input_embeds", None),
             )
