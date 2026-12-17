@@ -15343,13 +15343,32 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # >32K Full (64K, 128K, 256K): bq=4096, bkv=4096 (prod bkv preserved), staged_qo ON.
+        # >32K Full (64K, 128K, 256K) with >=8K Q: bq=8192, bkv=2048, s2 (no mixed_s3), staged_qo ON.
         for pps_lc in (128, 256, 512):
             kw = _cap(8192, 8, pps_lc)
-            self.assertEqual(kw["m_block_sizes"], (4096, 4096, 256, 512))
+            self.assertEqual(kw["m_block_sizes"], (8192, 2048, 256, 512))
             self.assertIn("staged_qo", kw["_prefill_opts"])
+            self.assertNotIn("mixed_s3", kw["_prefill_opts"])
             self.assertNotIn("mk128", kw["_prefill_opts"])
             self.assertNotIn("fp8_qk", kw["_prefill_opts"])
+
+        # Opt-outs and kill switch fall back cleanly to bq=4096, bkv=4096, mixed_s3; s3 keeps (8192, 2048).
+        for kw_fb in (
+            _cap(8192, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobq8192"),
+            _cap(8192, 8, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobkv2048"),
+            _cap(8192, 8, 128, lc_opts="bkv4096"),
+            _cap(8192, 8, 128, lc_opts="bq4096"),
+        ):
+            self.assertEqual(kw_fb["m_block_sizes"], (4096, 4096, 256, 512))
+            self.assertIn("staged_qo", kw_fb["_prefill_opts"])
+            self.assertIn("mixed_s3", kw_fb["_prefill_opts"])
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_LC_BQ8192_BKV2048", False):
+            kw_k8 = _cap(8192, 8, 128)
+            self.assertEqual(kw_k8["m_block_sizes"], (4096, 4096, 256, 512))
+            self.assertIn("mixed_s3", kw_k8["_prefill_opts"])
+        kw_s3 = _cap(8192, 8, 128, lc_opts="s3")
+        self.assertEqual(kw_s3["m_block_sizes"], (8192, 2048, 256, 512))
+        self.assertIn("mixed_s3", kw_s3["_prefill_opts"])
 
         # Clamp: 1024/2048 tokens on >32K keep staged_qo (staying below 4MB IMEM); <1024 drops staged_qo.
         kw_2k = _cap(2048, 8, 128)
@@ -15423,18 +15442,20 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         interp = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
         base_opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "bkv_full_unroll"))
         new_opts = base_opts | frozenset(("staged_qo",))
+        new_s2_opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "bkv_full_unroll", "staged_qo"))
         phys_pg, page_sz = 24, 512
         q_np_4k = rng.standard_normal((4096, 1024)) * 0.25
         kv_np_4k = np.clip(rng.standard_normal((4096, 256)) * 0.25, -4.0, 4.0)
         kc_np = np.clip(rng.standard_normal((phys_pg, 256, 1, 4, 128)) * 0.25, -4.0, 4.0)
         dist = jnp.array([0, 0, 1], dtype=jnp.int32)
         interp_cases = [
-            (128, 4096, 4608, 4096, "64K_bq4096"),
-            (256, 1024, 8704, 1024, "128K_multi_bkv"),
-            (512, 1024, 8704, 1024, "256K_multi_bkv"),
-            (128, 1536, 4608, 1024, "partial_tail_1536"),
+            (128, 4096, 4608, 4096, 4096, new_opts, "64K_bq4096"),
+            (256, 1024, 8704, 1024, 4096, new_opts, "128K_multi_bkv"),
+            (512, 1024, 8704, 1024, 4096, new_opts, "256K_multi_bkv"),
+            (128, 1536, 4608, 1024, 4096, new_opts, "partial_tail_1536"),
+            (128, 512, 4608, 512, 2048, new_s2_opts, "bkv2048_s2_multi_bkv"),
         ]
-        for pps_cap, ql_i, kvl_i, bq_new, label in interp_cases:
+        for pps_cap, ql_i, kvl_i, bq_new, bkv_new, opts_new, label in interp_cases:
             q_a = jnp.asarray(q_np_4k[:ql_i], jnp.bfloat16)
             q_b = jnp.asarray(q_np_4k[:ql_i], jnp.bfloat16)
             kv_a = jnp.asarray(kv_np_4k[:ql_i], jnp.float8_e4m3fn)
@@ -15457,7 +15478,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 o_new, _ = rpa_v3_mod.ragged_paged_attention(
                     q_b, kv_b, None, kc_b, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
                     sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(bq_new, 4096, 256, 512), _prefill_opts=new_opts,
+                    m_block_sizes=(bq_new, bkv_new, 256, 512), _prefill_opts=opts_new,
                     _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
                     _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
                     _kv_pack_dense2=True, _kv_pack_bd4=False, _interpret=interp,
@@ -15466,7 +15487,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             u_new = np.asarray(lax.bitcast_convert_type(o_new, jnp.uint16))
             self.assertEqual(int(np.count_nonzero(u_old != u_new)), 0, f"{label} broke 0-ULP")
 
-        # TPU7x AOT IMEM guard: W9=0 bq=4096 + staged_qo stays <= 3950KB (~3.9MB).
+        # TPU7x AOT IMEM guard: W9=0 (8192, 2048, s2) stays <= 3100KB (below 3.3MB I-cache cliff) on 2D and 5D.
         try:
             from jax._src import tpu_info as _tpu_info  # noqa: F401
         except ImportError:
@@ -15474,33 +15495,38 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         from sglang_tpu.pallas_export import tpu_info_for_cpu_export
         t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
         sh = SingleDeviceSharding(t221)
-        avals = (
-            jax.ShapeDtypeStruct((4096, 1024), jnp.bfloat16, sharding=sh),
-            jax.ShapeDtypeStruct((4096, 256), jnp.float8_e4m3fn, sharding=sh),
-            jax.ShapeDtypeStruct((512, 256, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
-            jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((128,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
-            jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
-        )
-        with (
-            patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
-            tpu_info_for_cpu_export(),
+        for dim_lbl, q_sh, k_sh, mb_aot, opts_aot, lim_kb in (
+            ("2d_bq4k", (4096, 1024), (4096, 256), (4096, 4096, 256, 512), new_opts, 3950.0),
+            ("2d_bq8k_b2k_s2", (8192, 1024), (8192, 256), (8192, 2048, 256, 512), new_s2_opts, 3100.0),
+            ("5d_bq8k_b2k_s2", (1, 8192, 8, 2, 128), (8192, 1, 4, 128), (8192, 2048, 256, 512), new_s2_opts, 3100.0),
         ):
-            comp = jax.jit(
-                lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
-                    q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
-                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(4096, 4096, 256, 512), _prefill_opts=new_opts,
-                    _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
-                    _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
-                    _kv_pack_dense2=True, _kv_pack_bd4=False,
-                ),
-                donate_argnums=(2,),
-            ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
-            imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
-            self.assertLessEqual(imem_kb, 3950.0, f"w9_off_tp8_lc_bq4096 IMEM {imem_kb:.1f}KB > 3950KB")
+            avals = (
+                jax.ShapeDtypeStruct(q_sh, jnp.bfloat16, sharding=sh),
+                jax.ShapeDtypeStruct(k_sh, jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((512, 256, 1, 4, 128), jnp.float8_e4m3fn, sharding=sh),
+                jax.ShapeDtypeStruct((1,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((128,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((2,), jnp.int32, sharding=sh),
+                jax.ShapeDtypeStruct((3,), jnp.int32, sharding=sh),
+            )
+            with (
+                patch("sglang_tpu.pallas_export.get_torch_tpu_device_kind", return_value="TPU v7"),
+                tpu_info_for_cpu_export(),
+            ):
+                comp = jax.jit(
+                    lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d, mb=mb_aot, opts=opts_aot: rpa_v3_mod.ragged_paged_attention(
+                        q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
+                        sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                        m_block_sizes=mb, _prefill_opts=opts,
+                        _fused_out_pack=2, _prepared_inputs=True, _skip_decode=True,
+                        _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
+                        _kv_pack_dense2=True, _kv_pack_bd4=False,
+                    ),
+                    donate_argnums=(2,),
+                ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
+                imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
+                self.assertLessEqual(imem_kb, lim_kb, f"w9_off_tp8_lc_{dim_lbl} IMEM {imem_kb:.1f}KB > {lim_kb}KB")
 
     def test_w9_off_sw2048_fuse_default_on_0ulp_and_aot(self):
         """Verify W9=0 SWA-2048 enables sw2048_fuse by default (0-ULP on TP=8 & TP=16) with kill switches."""
