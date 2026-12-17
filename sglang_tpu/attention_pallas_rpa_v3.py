@@ -51,6 +51,8 @@ _ENABLE_W9_OFF_TP8_LC_BQ4096 = True
 _ENABLE_W9_OFF_SW2048_FUSE = True
 # Atomic kill switch for W9=0 TP=8 dense2 <=32K Full-Attn K/V 2x-reuse (`nomk_k2`).
 _ENABLE_W9_OFF_FULL_NOMK_K2 = True
+# Atomic kill switch for W9=0 TP=8 dense2 16K Full-Attn bkv=4096.
+_ENABLE_W9_OFF_TP8_16K_BKV4096 = True
 
 
 def _import_v3_kernel():
@@ -782,6 +784,18 @@ def _invoke_v3_kernel(
                 and (
                     num_q_tokens >= 16384
                     or per_seq_kv_capacity > 18432
+                    or (
+                        _ENABLE_W9_OFF_TP8_16K_BKV4096
+                        and not use_w9_preset
+                        and not is_lc_full
+                        and is_tp8_sq_shape
+                        and use_dense2
+                        and not use_bd4
+                        and per_seq_kv_capacity >= 16384
+                        and num_q_tokens >= 4096
+                        and "nobkv4096" not in raw_all_toks
+                        and "full_nobkv4k" not in raw_all_toks
+                    )
                     or "full_bkv4k" in all_prefill_toks
                     or use_w7_preset
                 )
