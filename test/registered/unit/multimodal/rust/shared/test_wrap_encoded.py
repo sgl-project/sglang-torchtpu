@@ -132,6 +132,28 @@ class TestWrapEncoded(CustomTestCase):
             self.assertEqual(item.padding_values(), expected.padding_values())
             self.assertEqual(len(item.padding_values()), 4)
 
+    def test_auxiliary_tensors_ride_beside_the_feature(self):
+        import torch
+
+        features = np.arange(30, dtype=np.float32)
+        mask = np.array([[1, 0]], dtype=np.int64)
+        meta = msgspec.msgpack.decode(self.meta().tobytes())
+        meta["items"][0]["auxiliary_tensor_names"] = ["feature_attention_mask"]
+        buffers = {
+            "mm.mrope": np.arange(30, dtype=np.int64).reshape(3, 10),
+            "mm.meta": np.frombuffer(msgspec.msgpack.encode(meta), dtype=np.uint8),
+            "mm.aux.0.0": mask,
+            **self.transport(features),
+        }
+        output = RustMmProcessor.wrap_encoded(self.spec, buffers)
+        first, second = output.mm_items
+        self.assertEqual(first.feature_attention_mask.dtype, torch.int64)
+        self.assertEqual(first.image_grid_thw.tolist(), [[1, 2, 2]])
+        # Zero-copy: a write to the Rust-owned buffer shows through.
+        mask[0, 0] = 0
+        self.assertEqual(first.feature_attention_mask.tolist(), [[0, 0]])
+        self.assertNotIn("feature_attention_mask", second.model_specific_data)
+
 
 class FakeShmBuffer:
     """The Rust extension's ``ShmBuffer`` contract: it owns the unlink until
