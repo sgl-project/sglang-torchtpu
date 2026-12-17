@@ -4250,6 +4250,13 @@ class MuseSparkDecoderLayer(nn.Module):
             return 0, 0
         if valid_small_rep and (
             mode not in (2, 3, 5)
+            or not (
+                (
+                    tp == 8
+                    or bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_TP16_QKV_EPI.get())
+                )
+                and bool(self.__dict__.get("_w8_bridge_qkv_epi", False))
+            )
             or not self._can_run_b1_moe_superkernel(
                 n_tok, tp=tp, is_dec_step=is_dec_step, replicated=True
             )
@@ -4302,6 +4309,17 @@ class MuseSparkDecoderLayer(nn.Module):
                 b2_kind = 3
             else:
                 b2_kind = 2
+        if valid_small_rep and (
+            b1_kind != 2
+            or (
+                b2_kind != 3
+                and not (
+                    b2_kind == 1
+                    and bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L61.get())
+                )
+            )
+        ):
+            return 0, 0
         return b1_kind, b2_kind
 
     def _can_run_b1_moe_superkernel(
@@ -5586,6 +5604,35 @@ class MuseSparkDecoderLayer(nn.Module):
                 )
         return None
 
+    def _forward_attn_with_precomputed(
+        self,
+        positions: torch.Tensor,
+        attn_input: Optional[torch.Tensor],
+        forward_batch: ForwardBatch,
+        *,
+        skip_o_proj_all_reduce: bool,
+        precomputed_gated: Optional[torch.Tensor],
+        precomputed_qkv_gate: Optional[Tuple[torch.Tensor, torch.Tensor]],
+        precomputed_prepared_qkvg: Optional[
+            Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+        ],
+        cs_kw: dict,
+    ) -> torch.Tensor:
+        if precomputed_gated is not None:
+            return self.self_attn._forward_o_proj(
+                precomputed_gated,
+                forward_batch,
+                skip_o_proj_all_reduce=skip_o_proj_all_reduce,
+            )
+        attn_kw = dict(cs_kw)
+        if skip_o_proj_all_reduce:
+            attn_kw["skip_o_proj_all_reduce"] = True
+        if precomputed_qkv_gate is not None:
+            attn_kw["precomputed_qkv_gate"] = precomputed_qkv_gate
+        if precomputed_prepared_qkvg is not None:
+            attn_kw["precomputed_prepared_qkvg"] = precomputed_prepared_qkvg
+        return self.self_attn(positions, attn_input, forward_batch, **attn_kw)
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -5630,6 +5677,63 @@ class MuseSparkDecoderLayer(nn.Module):
             next_layer_attn=next_layer_attn,
             sharded_stream=bool(tok_sharded_stream or chip_sharded_stream),
         )
+        if (
+            (b1_kind > 0 or b2_kind > 0)
+            and not (tok_sharded_stream or chip_sharded_stream)
+            and n_tok < 8
+        ):
+            if b1_kind == 2 and (
+                b2_kind == 3
+                or (
+                    b2_kind == 1
+                    and final_layernorm is not None
+                    and bool(tpu_envs.SGLANG_TPU_MUSE_DECODE_FUSE_L61.get())
+                )
+            ):
+                pre_ff_gain_s = self.pre_feedforward_layernorm.gain()
+                pre_exp_gain_s = self.mlp.pre_expert_norm.gain()
+                assert pre_ff_gain_s is not None and pre_exp_gain_s is not None
+                attn_in_small = (
+                    precomputed_attn_input
+                    if precomputed_attn_input is not None
+                    else (
+                        None
+                        if (
+                            precomputed_gated is not None
+                            or precomputed_qkv_gate is not None
+                            or precomputed_prepared_qkvg is not None
+                        )
+                        else self.input_layernorm(stream).to(torch.bfloat16)
+                    )
+                )
+                if precomputed_attn_input is None and attn_in_small is not None:
+                    precomputed_attn_input = attn_in_small
+                sk16_out = self._try_b1_moe_replicated_b16_superkernel(
+                    positions=positions,
+                    stream=stream,
+                    attn_input=attn_in_small,
+                    forward_batch=forward_batch,
+                    n_tok=n_tok,
+                    tp=_layer_tp_size(self.self_attn.o_proj),
+                    b2_kind=b2_kind,
+                    is_dec_step=is_dec_step,
+                    pa_alpha_arg=self.post_attention_residual_gate.alpha,
+                    pa_beta_arg=self.post_attention_residual_gate.beta,
+                    pre_ff_gain=pre_ff_gain_s,
+                    pre_exp_gain=pre_exp_gain_s,
+                    cos_sin_step=cos_sin_step,
+                    cs_kw=cs_kw,
+                    precomputed_qkv_gate=precomputed_qkv_gate,
+                    precomputed_prepared_qkvg=precomputed_prepared_qkvg,
+                    precomputed_gated=precomputed_gated,
+                    next_input_layernorm=next_input_layernorm,
+                    next_layer_attn=next_layer_attn,
+                    final_layernorm=final_layernorm,
+                    pending_step_c_kv_writes=pending_step_c_kv_writes,
+                )
+                if sk16_out is not None:
+                    return sk16_out
+            b1_kind, b2_kind = 0, 0
         if b1_kind > 0 or b2_kind > 0:
             from sglang_tpu.kernels.decode_collective_bridges import (
                 get_attn_to_moe_bridge_op,
@@ -6651,7 +6755,14 @@ class MuseSparkDecoderLayer(nn.Module):
                 get_muse_decode_tp_ag_res_only_op,
             )
 
-            if precomputed_attn_input is not None:
+            has_precomp_attn = (
+                precomputed_gated is not None
+                or precomputed_prepared_qkvg is not None
+                or precomputed_qkv_gate is not None
+            )
+            if has_precomp_attn:
+                attn_input = None
+            elif precomputed_attn_input is not None:
                 attn_input = precomputed_attn_input
             else:
                 in_gain = self.input_layernorm.gain()
@@ -6664,7 +6775,11 @@ class MuseSparkDecoderLayer(nn.Module):
                     bool(self.input_layernorm.scale_input),
                     True,
                 )
-            ar_mode = self._active_fused_o_proj_ar_mode(n_tok, forward_batch)
+            ar_mode = (
+                0
+                if has_precomp_attn
+                else self._active_fused_o_proj_ar_mode(n_tok, forward_batch)
+            )
             if ar_mode in (1, 3):
                 stream, router_input, ffn_hidden = self._run_fused_o_proj_ar_post_attn(
                     ar_mode, positions, attn_input, stream, forward_batch, **cs_kw
@@ -6675,19 +6790,29 @@ class MuseSparkDecoderLayer(nn.Module):
                         get_muse_decode_bridge_ar_op,
                     )
 
-                    o_part = self.self_attn(
+                    o_part = self._forward_attn_with_precomputed(
                         positions,
                         attn_input,
                         forward_batch,
                         skip_o_proj_all_reduce=True,
-                        **cs_kw,
+                        precomputed_gated=precomputed_gated,
+                        precomputed_qkv_gate=precomputed_qkv_gate,
+                        precomputed_prepared_qkvg=precomputed_prepared_qkvg,
+                        cs_kw=cs_kw,
                     )
                     attn_output = get_muse_decode_bridge_ar_op(
                         _layer_tp_size(self.self_attn.o_proj)
                     )(o_part)
                 else:
-                    attn_output = self.self_attn(
-                        positions, attn_input, forward_batch, **cs_kw
+                    attn_output = self._forward_attn_with_precomputed(
+                        positions,
+                        attn_input,
+                        forward_batch,
+                        skip_o_proj_all_reduce=False,
+                        precomputed_gated=precomputed_gated,
+                        precomputed_qkv_gate=precomputed_qkv_gate,
+                        precomputed_prepared_qkvg=precomputed_prepared_qkvg,
+                        cs_kw=cs_kw,
                     )
                 if self._decode_norm_layout >= 2:
                     pre_ff_gain = self.pre_feedforward_layernorm.gain()
@@ -6811,8 +6936,25 @@ class MuseSparkDecoderLayer(nn.Module):
             )
             return self.post_feedforward_residual_gate(stream, pf_norm)
 
-        attn_input = self.input_layernorm(stream).to(torch.bfloat16)
-        ar_mode = self._active_fused_o_proj_ar_mode(n_tok, forward_batch)
+        has_precomp_attn = (
+            precomputed_gated is not None
+            or precomputed_prepared_qkvg is not None
+            or precomputed_qkv_gate is not None
+        )
+        attn_input = (
+            None
+            if has_precomp_attn
+            else (
+                precomputed_attn_input
+                if precomputed_attn_input is not None
+                else self.input_layernorm(stream).to(torch.bfloat16)
+            )
+        )
+        ar_mode = (
+            0
+            if has_precomp_attn
+            else self._active_fused_o_proj_ar_mode(n_tok, forward_batch)
+        )
         if ar_mode in (1, 3):
             stream, router_input, ffn_hidden = self._run_fused_o_proj_ar_post_attn(
                 ar_mode, positions, attn_input, stream, forward_batch, **cs_kw
@@ -6823,19 +6965,29 @@ class MuseSparkDecoderLayer(nn.Module):
                     get_muse_decode_bridge_ar_op,
                 )
 
-                o_part = self.self_attn(
+                o_part = self._forward_attn_with_precomputed(
                     positions,
                     attn_input,
                     forward_batch,
                     skip_o_proj_all_reduce=True,
-                    **cs_kw,
+                    precomputed_gated=precomputed_gated,
+                    precomputed_qkv_gate=precomputed_qkv_gate,
+                    precomputed_prepared_qkvg=precomputed_prepared_qkvg,
+                    cs_kw=cs_kw,
                 )
                 attn_output = get_muse_decode_bridge_ar_op(
                     _layer_tp_size(self.self_attn.o_proj)
                 )(o_part)
             else:
-                attn_output = self.self_attn(
-                    positions, attn_input, forward_batch, **cs_kw
+                attn_output = self._forward_attn_with_precomputed(
+                    positions,
+                    attn_input,
+                    forward_batch,
+                    skip_o_proj_all_reduce=False,
+                    precomputed_gated=precomputed_gated,
+                    precomputed_qkv_gate=precomputed_qkv_gate,
+                    precomputed_prepared_qkvg=precomputed_prepared_qkvg,
+                    cs_kw=cs_kw,
                 )
             stream = self.post_attention_residual_gate(
                 stream, self.post_attention_layernorm(attn_output)
