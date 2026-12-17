@@ -17,13 +17,13 @@ part goes out right after the forward launch.
 """
 
 import contextlib
-import unittest
+import sys
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Set, Tuple
 from unittest.mock import MagicMock, Mock, patch
 
+import pytest
 import torch
-from parameterized import parameterized
 
 from sglang.srt.disaggregation import prefill
 from sglang.srt.disaggregation.mode import DisaggregationMode
@@ -952,10 +952,6 @@ class _ForwardingLoadBackScheduler(_LoadBackScheduler):
         return False
 
 
-def _name_by_class(func, _num, params):
-    return f"{func.__name__}_{params.args[0].__name__}"
-
-
 def _controller(cls, log):
     """A controller of ``cls`` whose consumer slot 0 holds the batch's load event."""
     controller = object.__new__(cls)
@@ -964,7 +960,7 @@ def _controller(cls, log):
     return controller
 
 
-class TestEarlySendLoadedPrefix(CustomTestCase):
+class TestEarlySendLoadedPrefix:
     """Prefix pages 0 and 1 hold 64 tokens each; the build's load-back fills page
     1, so the early send before the forward stops at token 64."""
 
@@ -1021,47 +1017,50 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
             send_loaded_prefix_after_launch(Scheduler.run_batch, scheduler, batch)
         return log
 
-    @parameterized.expand(
-        [(TpuDMAHiCacheController,), (TpuDMAHybridCacheController,)],
-        name_func=_name_by_class,
+    @pytest.mark.parametrize(
+        "controller_cls",
+        [TpuDMAHiCacheController, TpuDMAHybridCacheController],
+        ids=lambda cls: cls.__name__,
     )
     def test_loaded_prefix_goes_early_once_the_loads_land(self, controller_cls):
         """The loaded part is sent only after the forward launch and the wait on
         the build's load event, never before the copy can have landed."""
-        self.assertEqual(
-            self._run(controller_cls=controller_cls),
-            [("send", 64), ("forward",), ("loads landed",), ("send", 128)],
-        )
+        assert self._run(controller_cls=controller_cls) == [
+            ("send", 64),
+            ("forward",),
+            ("loads landed",),
+            ("send", 128),
+        ]
 
     def test_torch_tpu_controller_keeps_the_loaded_prefix_for_the_final_send(self):
         """The torch_tpu controller's load event fires before its deferred scatter
         writes the pages, so waiting on it does not make them safe to send."""
         from sglang.srt.managers.cache_controller import TpuHiCacheController
 
-        self.assertEqual(
-            self._run(controller_cls=TpuHiCacheController),
-            [("send", 64), ("forward",)],
-        )
+        assert self._run(controller_cls=TpuHiCacheController) == [
+            ("send", 64),
+            ("forward",),
+        ]
 
     def test_declined_load_back_stops_at_the_device_prefix(self):
         """A declined load-back adds nothing to prefix_len, so the send after the
         forward covers the device prefix and never reaches into the host hit."""
-        self.assertEqual(
-            self._run(prefix_len=64), [("forward",), ("loads landed",), ("send", 64)]
-        )
+        assert self._run(prefix_len=64) == [
+            ("forward",),
+            ("loads landed",),
+            ("send", 64),
+        ]
 
     def test_overlap_holds_back_pages_the_previous_forward_writes(self):
         """Under overlap the previous forward may still write a matched page; the
         send after the launch stops before it, like the send before the launch."""
-        self.assertEqual(
-            self._run(
-                enable_overlap=True,
-                inflight_page_ids=torch.tensor([1], dtype=torch.int64),
-            ),
-            [("send", 64), ("forward",), ("loads landed",)],
+        log = self._run(
+            enable_overlap=True,
+            inflight_page_ids=torch.tensor([1], dtype=torch.int64),
         )
+        assert log == [("send", 64), ("forward",), ("loads landed",)]
 
-    @parameterized.expand(["staging", "pp", "linker"])
+    @pytest.mark.parametrize("setup", ["staging", "pp", "linker"])
     def test_unsupported_setups_do_not_wait_or_send_after_the_forward(self, setup):
         """Staging sends into slots fixed at the first batch, PP stages share no
         load ordering with this send, and a cache linker numbers its own loads;
@@ -1076,15 +1075,13 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
             linker_tree.linker = Mock()
             kwargs = {"tree_cache": linker_tree}
         log = self._run(**kwargs)
-        self.assertNotIn(("loads landed",), log)
-        self.assertNotIn(("send", 128), log)
+        assert ("loads landed",) not in log
+        assert ("send", 128) not in log
 
     def test_request_awaiting_bootstrap_is_not_sent(self):
         """A request whose decode side has not bootstrapped has no transfer to
         send into yet, so it gets no send before or after the forward."""
-        self.assertEqual(
-            self._run(pending_bootstrap=True), [("forward",), ("loads landed",)]
-        )
+        assert self._run(pending_bootstrap=True) == [("forward",), ("loads landed",)]
 
     def test_hook_is_registered_on_run_batch(self):
         """The hook only takes effect while the plugin registers it on the method
@@ -1095,10 +1092,10 @@ class TestEarlySendLoadedPrefix(CustomTestCase):
         from sglang_tpu.hooks import HOOKS
 
         (spec,) = early_send_loaded_prefix_hook_specs()
-        self.assertIn(spec, HOOKS)
-        self.assertIs(spec[2], HookType.AROUND)
-        self.assertIs(pkgutil.resolve_name(spec[0]), Scheduler.run_batch)
+        assert spec in HOOKS
+        assert spec[2] is HookType.AROUND
+        assert pkgutil.resolve_name(spec[0]) is Scheduler.run_batch
 
 
 if __name__ == "__main__":
-    unittest.main()
+    sys.exit(pytest.main([__file__, "-v"]))
