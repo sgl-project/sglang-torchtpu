@@ -1149,22 +1149,45 @@ def dequant_both_halves_gmm_layout(
     )(*args)
 
 
+def _select_dequant_single_row_tile(
+    rows: int,
+    raw_cols: int,
+    hidden_sz: int,
+    max_vmem_bytes: int = 52 * 1024 * 1024,
+) -> int:
+    """Pick the largest 128-aligned row tile <= 2048 dividing rows within VMEM budget."""
+    bytes_per_row = 2 * (raw_cols + 2 * hidden_sz)
+    for cand in (2048, 1536, 1024, 768, 512, 256, 128):
+        if (
+            cand <= rows
+            and rows % cand == 0
+            and cand * bytes_per_row <= max_vmem_bytes
+        ):
+            return cand
+    return rows
+
+
 def dequant_single_gmm_layout(
     ag_i8_3d: jax.Array,
 ) -> jax.Array:
     """Single-pass packed-bf16-scale dequant of `int8[ep, t_local, 4224]` -> `bf16[ep, t_local, 32, 128]`.
 
-    Flattens `(ep_sz, t_local)` into contiguous rows and tiles by `row_tile <= 512`
-    with `c_step=1024` (when divisible, else `256`) to cut Pallas grid launch and
-    sublane-store overhead on short contexts (`1K`, `8K`) while bounding VMEM <= 12.1 MiB.
+    Flattens `(ep_sz, t_local)` into contiguous rows and selects the largest
+    128-aligned `row_tile <= 2048` fitting within VMEM (`t_step=256` for
+    `row_tile >= 1024`, `c_step=1024` when divisible, else `256`).
     """
     ep_sz, t_loc, raw_cols = ag_i8_3d.shape
     hidden_sz = raw_cols - LANE
     total_rows = ep_sz * t_loc
-    row_tile = _select_dequant_row_tile(total_rows, 512)
+    row_tile = _select_dequant_single_row_tile(total_rows, raw_cols, hidden_sz)
     num_rt = total_rows // row_tile
     c_step = 1024 if hidden_sz % 1024 == 0 else 256
-    t_step = 128 if row_tile >= 128 and row_tile % 128 == 0 else row_tile
+    t_step = (
+        256
+        if row_tile >= 1024 and row_tile % 256 == 0
+        else (128 if row_tile >= 128 and row_tile % 128 == 0 else row_tile)
+    )
+    vmem_limit = 56 * 1024 * 1024 if row_tile >= 1024 else 32 * 1024 * 1024
     ag_2d = ag_i8_3d.reshape(total_rows, raw_cols)
 
     def _k_single(i8_ref, dst_out_ref):
@@ -1196,7 +1219,7 @@ def dequant_single_gmm_layout(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
             disable_bounds_checks=True,
-            vmem_limit_bytes=32 * 1024 * 1024,
+            vmem_limit_bytes=vmem_limit,
         ),
         name="dequant_single_gmm_layout_psc",
     )(ag_2d).reshape(ep_sz, t_loc, hidden_sz // 128, 128)
