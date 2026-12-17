@@ -1720,11 +1720,109 @@ def _kernel(
             split_items its place in the two loops."""
             return split_place(at)[0] if split else at
 
+        # Fixed-max fused PV: compute QK/exp2 sub-blocks into BF16 probability
+        # buffers (disjoint VMEM refs for tuned block_kv values in
+        # {2048, 3072, 4096, 4608} so the compiler
+        # sees no aliasing across chunks and reduces Q weight pushes),
+        # accumulate the 1-row softmax denominator once per key tile (only row 0
+        # of l_run is read in fixed-max mode), and run one k-outer PV pass
+        # ending in a narrow tail group so partial sums stay MRB-resident with
+        # minimal post-matmul drain.
+        fuse_pv = (
+            fixed
+            and kv_group[0] == 1
+            and block_kv >= 1024
+            and block_kv % 512 == 0
+            and block_q % 128 == 0
+            and block_q <= 5120
+            and block_kv * block_q * 2 <= 45 * 2**20
+        )
+        p_splits = (
+            {
+                2048: (768, 768, 512),
+                3072: (768, 768, 768, 768),
+                4096: (1024, 1024, 1024, 1024),
+                4608: (2048, 2048, 512),
+            }.get(block_kv, ())
+            if fuse_pv
+            else ()
+        )
+        # Online rolled sub-blocks: stage one sub-block of bf16 probabilities in
+        # VMEM and step unmasked full tiles (and unmasked cut-tile prefixes)
+        # with a fori_loop to shrink online-softmax code size and spills.
+        use_p_onl = bool(
+            (not fixed)
+            and sub_kv >= 512
+            and sub_kv % 256 == 0
+            and block_kv >= 2 * sub_kv
+            and block_q <= 5120
+            and sub_kv * block_q * 2 <= 6 * 2**20
+        )
+
+        # Pre-transpose the next item's query tile into a single [dim, block_q]
+        # VMEM slot during the current item's fused cut-tile PV so fixed-max QK
+        # avoids per-tile RHS transpose pushes into the MXU.
+        _qt_cut = bool(static_used and static_used % block_kv != 0)
+        _qt_subs = cut_subs[0 if fixed else 1] or block_kv // sub_kv
+        _qt_full_s = block_kv // sub_kv
+        _qt_nsubs = _qt_subs if (_qt_cut and _qt_subs < _qt_full_s) else _qt_full_s
+        _qt_ff_tot = (_qt_nsubs - 1) * sub_kv + (cut_keys or sub_kv)
+        _qt_full = (q_tiles - 1) if split else q_tiles
+        qt_ov = bool(
+            fuse_pv
+            and _qt_cut
+            and zero_ahead
+            and not clear_tail
+            and (split or not tail_rows)
+            and 512 <= _qt_ff_tot <= block_kv
+            and _qt_ff_tot % 128 == 0
+            and (not bulk_exchange or chunks < _qt_full)
+        )
+
+        def _pv_groups2(width: int):
+            if width <= 2560:
+                return ((0, width),)
+            half_w = min(2560, ((width + 1) // 2 + 511) // 512 * 512)
+            return ((0, half_w), (half_w, width - half_w))
+
+        def _pv_groups(width: int):
+            # Place any odd 256-column tile in the first PV group and end with
+            # a narrow tail group (512 cols when 256-aligned, else 384) so both
+            # MXUs finish together with a small final accumulator drain.
+            if width <= 2560:
+                return ((0, width),)
+            half_w = min(2560, ((width + 1) // 2 + 511) // 512 * 512)
+            rem = width - half_w
+            if rem > 1024 and rem % 128 == 0:
+                if rem % 256 == 0 and (rem // 256) % 2 == 1 and half_w >= 512:
+                    half_w -= 256
+                    rem += 256
+                tail = 512 if rem % 256 == 0 else 384
+                return ((0, half_w), (half_w, rem - tail), (width - tail, tail))
+            return ((0, half_w), (half_w, rem))
+
         # pylint: disable-next=too-many-statements
         def scoped(q, k, m_run, l_run, o_run, stage, sems, *extra):
+            extra_i = 0
             # sum_bounds: a copy of an item's final sum and max rows.
             if sum_bounds:
-                (sums_copy,) = extra
+                sums_copy = extra[extra_i]
+                extra_i += 1
+            if p_splits:
+                p_refs = tuple(extra[extra_i : extra_i + len(p_splits)])
+                extra_i += len(p_splits)
+                p_buf = None
+            elif fuse_pv:
+                p_buf = extra[extra_i]
+                extra_i += 1
+                p_refs = ()
+            else:
+                p_buf = None
+                p_refs = ()
+            p_onl = extra[extra_i] if use_p_onl else None
+            if use_p_onl:
+                extra_i += 1
+            q_t = extra[extra_i] if qt_ov else None
 
             def kv_copy(head, index, slot):
                 """The K and V rows of key tile ``index`` in one strided copy."""
@@ -1906,6 +2004,7 @@ def _kernel(
                 first=False,
                 clear=0,
                 last_keys=0,
+                finalize=False,
             ):
                 """One key tile, as ``block_kv / sub_kv`` sub-blocks (the first
                 ``subs``), for the first ``width`` query rows of the query slot of
@@ -1924,10 +2023,24 @@ def _kernel(
                 cols = slice(0, width)
                 shape = (l_run.shape[0], width)
                 carry = not fixed
-                m = l = None
-                if carry and not first:
-                    m, l = m_run[:, cols], l_run[:, cols]
                 n_subs = subs or block_kv // sub_kv
+                roll_onl = bool(
+                    use_p_onl
+                    and not masked
+                    and not first
+                    and subs is None
+                    and not last_keys
+                )
+                roll_onl_cut = bool(
+                    use_p_onl
+                    and masked
+                    and not first
+                    and clear >= 2
+                    and (not last_keys or clear < n_subs)
+                )
+                m = l = None
+                if carry and not first and not roll_onl and not roll_onl_cut:
+                    m, l = m_run[:, cols], l_run[:, cols]
 
                 def size(start):
                     """Keys of the sub-block at ``start`` (a static start)."""
@@ -2022,6 +2135,43 @@ def _kernel(
                         if masked and not mask_scores:
                             probs = jnp.where(visible, probs, 0.0)
                         total = probs.sum(axis=0, keepdims=True)
+                        k_len = size(start)
+                        if (
+                            k_len >= 512
+                            and k_len % 256 == 0
+                            and width % 128 == 0
+                            and width <= 5120
+                        ):
+                            p_bf16 = probs.astype(_BF16)
+                            if fresh:
+                                l = jnp.broadcast_to(total, shape)
+                                alpha = None
+                            else:
+                                alpha = jnp.exp2(m_prev - m)
+                                l = alpha * l + total
+                            for c0, cw in _pv_groups2(width):
+                                cs = pl.ds(c0, cw)
+                                pv_acc = lax.dot_general(
+                                    values_of(slot, pl.ds(start, 256)),
+                                    p_bf16[0:256, c0 : c0 + cw],
+                                    _CONTRACT_FIRST,
+                                    preferred_element_type=_F32,
+                                )
+                                for k0 in range(256, k_len, 256):
+                                    pv_step = lax.dot_general(
+                                        values_of(slot, pl.ds(start + k0, 256)),
+                                        p_bf16[k0 : k0 + 256, c0 : c0 + cw],
+                                        _CONTRACT_FIRST,
+                                        preferred_element_type=_F32,
+                                    )
+                                    pv_acc = pv_step + pv_acc
+                                if fresh:
+                                    o_run[:, cs] = pv_acc
+                                else:
+                                    o_run[:, cs] = (
+                                        alpha[0:1, c0 : c0 + cw] * o_run[:, cs] + pv_acc
+                                    )
+                            return m, l
                         product = lax.dot_general(
                             values_of(slot, keys),
                             probs.astype(_BF16),
@@ -2054,6 +2204,275 @@ def _kernel(
                     )
                     m_run[:, cols] = m_next
                     return m, l
+
+                def _p_slice(k0, klen, cs):
+                    if not p_refs:
+                        return p_buf[pl.ds(k0, klen), cs]
+                    off = 0
+                    for sz, pref in zip(p_splits, p_refs):
+                        if k0 < off + sz:
+                            return pref[pl.ds(k0 - off, klen), cs]
+                        off += sz
+                    raise ValueError(f"k0={k0} out of range for {p_splits}")
+
+                def _run_pv(total_k, fin=False, v_off=0):
+                    for c0, cw in _pv_groups(width):
+                        cs = pl.ds(c0, cw)
+                        k0_len = min(256, total_k)
+                        pv_acc = lax.dot_general(
+                            values_of(slot, pl.ds(v_off, k0_len)),
+                            _p_slice(0, k0_len, cs),
+                            _CONTRACT_FIRST,
+                            preferred_element_type=_F32,
+                        )
+                        for k0 in range(256, total_k, 256):
+                            klen = min(256, total_k - k0)
+                            pv_step = lax.dot_general(
+                                values_of(slot, pl.ds(v_off + k0, klen)),
+                                _p_slice(k0, klen, cs),
+                                _CONTRACT_FIRST,
+                                preferred_element_type=_F32,
+                            )
+                            # Keep pv_step on the LHS so pv_acc folds into the
+                            # matmul accumulator in forward k order.
+                            pv_acc = pv_step + pv_acc
+                        if fin:
+                            # Overlap each group's normalize, cast, transpose,
+                            # and next-item zeroing under the next group's PV.
+                            tot_cs = pv_acc if first else o_run[:, cs] + pv_acc
+                            norm_cs = tot_cs / l_run[0:1, cs]
+                            if cast_first:
+                                stage[at % 2, cs, :] = norm_cs.astype(_BF16).T
+                            else:
+                                stage[at % 2, cs, :] = norm_cs.T.astype(_BF16)
+                            o_run[:, cs] = jnp.zeros((dim, cw), _F32)
+                        elif first:
+                            o_run[:, cs] = pv_acc
+                        else:
+                            # Keep o_run on the LHS so the VMEM load is not
+                            # hoisted ahead of k=0.
+                            o_run[:, cs] = o_run[:, cs] + pv_acc
+
+                if fuse_pv and not masked and subs is None and not last_keys:
+                    total_keys = n_subs * sub_kv
+
+                    def qk_f(start, length):
+                        if qt_ov:
+                            return lax.dot_general(
+                                keys_of(slot, pl.ds(start, length)),
+                                q_t[:, cols],
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=_F32,
+                            )
+                        return lax.dot_general(
+                            keys_of(slot, pl.ds(start, length)),
+                            q[at % 2, cols, :],
+                            _CONTRACT_LAST,
+                            preferred_element_type=_F32,
+                        )
+
+                    # Fixed-max has no row-max barrier, so compute exp2 right
+                    # after each QK sub-block to avoid buffering a second F32
+                    # score tile in VMEM.
+                    # Roll the narrow tail-width tile into two halves for
+                    # >=4608-key 3-ref tiles so the full-width and tail-width
+                    # loops fit together in instruction memory without an
+                    # overlay swap stall, while keeping 4-ref 4096-key layouts
+                    # free of register-spill pressure.
+                    if (
+                        p_refs
+                        and first is False
+                        and width < block_q
+                        and total_keys >= 4608
+                        and total_keys % 512 == 0
+                    ):
+                        half_k = total_keys // 2
+
+                        def _tail_half(hi, _):
+                            kb = pl.multiple_of(hi * half_k, 256)
+                            lt = None
+                            f_off = 0
+                            for f_len, p_ref in zip(p_splits, p_refs):
+                                if f_off < half_k:
+                                    take = min(f_len, half_k - f_off)
+                                    probs = jnp.exp2(qk_f(kb + f_off, take) - _FIXED_M)
+                                    p_ref[pl.ds(0, take), cols] = probs.astype(_BF16)
+                                    s_row = probs.sum(axis=0, keepdims=True)
+                                    lt = s_row if lt is None else lt + s_row
+                                f_off += f_len
+                            l_run[0:1, cols] = l_run[0:1, cols] + lt
+                            _run_pv(half_k, v_off=kb)
+                            return None
+
+                        lax.fori_loop(0, 2, _tail_half, None)
+                        return
+
+                    l_tile = None
+                    if p_refs:
+                        f_off = 0
+                        for f_len, p_ref in zip(p_splits, p_refs):
+                            probs = jnp.exp2(qk_f(f_off, f_len) - _FIXED_M)
+                            p_ref[:, cols] = probs.astype(_BF16)
+                            s_row = probs.sum(axis=0, keepdims=True)
+                            l_tile = s_row if l_tile is None else l_tile + s_row
+                            f_off += f_len
+                    else:
+                        for f_start in range(0, total_keys, 512):
+                            probs = jnp.exp2(qk_f(f_start, 512) - _FIXED_M)
+                            p_buf[pl.ds(f_start, 512), cols] = probs.astype(_BF16)
+                            s_row = probs.sum(axis=0, keepdims=True)
+                            l_tile = s_row if l_tile is None else l_tile + s_row
+                    l_run[0:1, cols] = l_tile if first else l_run[0:1, cols] + l_tile
+                    _run_pv(total_keys)
+                    return
+
+                if (
+                    fuse_pv
+                    and masked
+                    and real is True
+                    and static_used
+                    and isinstance(k_start, numbers.Integral)
+                ):
+                    cut_total = (n_subs - 1) * sub_kv + (last_keys or sub_kv)
+                    if 512 <= cut_total <= block_kv and cut_total % 128 == 0:
+                        in_cut_floor = ((static_used - 1) // 128) * 128 - int(k_start)
+                        c_chunks = []
+                        if p_refs:
+                            c_off = 0
+                            for rl_c, p_ref in zip(p_splits, p_refs):
+                                if c_off < cut_total:
+                                    c_chunks.append(
+                                        (
+                                            c_off,
+                                            min(rl_c, cut_total - c_off),
+                                            p_ref,
+                                        )
+                                    )
+                                c_off += rl_c
+                        else:
+                            pos = 0
+                            while pos + 512 <= cut_total:
+                                c_chunks.append((pos, 512, p_buf))
+                                pos += 512
+                            rem = cut_total - pos
+                            if rem > 0:
+                                if c_chunks and rem <= 256:
+                                    ps, pln, pr = c_chunks[-1]
+                                    c_chunks[-1] = (ps, pln + rem, pr)
+                                else:
+                                    c_chunks.append((pos, rem, p_buf))
+
+                        def qk_c(start, length):
+                            if qt_ov:
+                                return lax.dot_general(
+                                    keys_of(slot, pl.ds(start, length)),
+                                    q_t[:, cols],
+                                    (((1,), (0,)), ((), ())),
+                                    preferred_element_type=_F32,
+                                )
+                            return lax.dot_general(
+                                keys_of(slot, pl.ds(start, length)),
+                                q[at % 2, cols, :],
+                                _CONTRACT_LAST,
+                                preferred_element_type=_F32,
+                            )
+
+                        l_tile = None
+                        for c_start, c_len, p_ref in c_chunks:
+                            scores = qk_c(c_start, c_len)
+                            if c_start + c_len > in_cut_floor:
+                                key = lax.broadcasted_iota(jnp.int32, (c_len, 1), 0)
+                                vis = key + k_start + c_start < used
+                                probs = (
+                                    jnp.exp2(scores - jnp.where(vis, _FIXED_M, jnp.inf))
+                                    if mask_scores
+                                    else jnp.where(
+                                        vis, jnp.exp2(scores - _FIXED_M), 0.0
+                                    )
+                                )
+                            else:
+                                probs = jnp.exp2(scores - _FIXED_M)
+                            if p_refs:
+                                p_ref[pl.ds(0, c_len), cols] = probs.astype(_BF16)
+                            else:
+                                p_ref[pl.ds(c_start, c_len), cols] = probs.astype(_BF16)
+                            s_row = probs.sum(axis=0, keepdims=True)
+                            l_tile = s_row if l_tile is None else l_tile + s_row
+                        l_run[0:1, cols] = (
+                            l_tile if first else l_run[0:1, cols] + l_tile
+                        )
+                        if finalize:
+                            if sum_bounds:
+                                sums_copy[0:1, :] = l_run[0:1, :]
+                            if width < block_q:
+                                pad_w = block_q - width
+                                stage[at % 2, width:, :] = jnp.zeros(
+                                    (pad_w, dim), _BF16
+                                )
+                                o_run[:, width:] = jnp.zeros((dim, pad_w), _F32)
+                        if finalize and qt_ov:
+                            q_t[:, :] = q[(at + 1) % 2, :, :].T
+                        _run_pv(cut_total, finalize)
+                        if finalize:
+                            l_run[...] = jnp.zeros(l_run.shape, _F32)
+                            if tail_rows:
+                                nxt_tail = (
+                                    q_tile_of(item_of(at + 1)) == (used - 1) // block_q
+                                )
+                                pad_s = (l_run.shape[0], block_q - tail_rows)
+                                l_run[:, tail_rows:] = jnp.where(
+                                    nxt_tail,
+                                    jnp.ones(pad_s, _F32),
+                                    jnp.zeros(pad_s, _F32),
+                                )
+                        return
+
+                if roll_onl or roll_onl_cut:
+
+                    def _onl_sub(si, _):
+                        s0 = si * sub_kv
+                        sc = lax.dot_general(
+                            keys_of(slot, pl.ds(s0, sub_kv)),
+                            q[at % 2, cols, :],
+                            _CONTRACT_LAST,
+                            preferred_element_type=_F32,
+                        )
+                        mp = m_run[:, cols]
+                        mn = jnp.maximum(mp, sc.max(axis=0, keepdims=True))
+                        pr = jnp.exp2(sc - mn[0:1])
+                        p_onl[:, cols] = pr.astype(_BF16)
+                        tot = pr.sum(axis=0, keepdims=True)
+                        alpha = jnp.exp2(mp - mn)
+                        l_run[:, cols] = alpha * l_run[:, cols] + tot
+                        for c0, cw in _pv_groups2(width):
+                            cs = pl.ds(c0, cw)
+                            acc = lax.dot_general(
+                                values_of(slot, pl.ds(s0, 256)),
+                                p_onl[pl.ds(0, 256), cs],
+                                _CONTRACT_FIRST,
+                                preferred_element_type=_F32,
+                            )
+                            for k0 in range(256, sub_kv, 256):
+                                step = lax.dot_general(
+                                    values_of(slot, pl.ds(s0 + k0, 256)),
+                                    p_onl[pl.ds(k0, 256), cs],
+                                    _CONTRACT_FIRST,
+                                    preferred_element_type=_F32,
+                                )
+                                acc = step + acc
+                            o_run[:, cs] = alpha[0:1, c0 : c0 + cw] * o_run[:, cs] + acc
+                        m_run[:, cols] = mn
+                        return None
+
+                    if roll_onl:
+                        lax.fori_loop(0, n_subs, _onl_sub, None)
+                        return
+                    lax.fori_loop(0, clear, _onl_sub, None)
+                    m, l = m_run[:, cols], l_run[:, cols]
+                    for start in range(clear * sub_kv, n_subs * sub_kv, sub_kv):
+                        m, l = one(start, qk(start), True, False, m, l)
+                    m_run[:, cols], l_run[:, cols] = m, l
+                    return
 
                 # Online: the next sub-block's scores are issued before this one's
                 # max, so the MXU runs under the reductions.
@@ -2137,6 +2556,8 @@ def _kernel(
 
                     pl.when(q_tile_of(item) == (used - 1) // block_q)(pad_sums)
 
+            merge_online_split = bool(split and not fixed and use_p_onl)
+
             def zero_state(item):
                 """zero_ahead: ``zero_runs(item)`` with no branch (the tail tile's
                 padding sums by a select), so it shares the previous item's
@@ -2145,7 +2566,7 @@ def _kernel(
                     m_run[...] = jnp.full(m_run.shape, _MASK_VALUE, _F32)
                 l_run[...] = jnp.zeros(l_run.shape, _F32)
                 o_run[...] = jnp.zeros(o_run.shape, _F32)
-                if tail_rows:
+                if tail_rows and not merge_online_split:
                     tail = q_tile_of(item) == (used - 1) // block_q
                     l_run[:, tail_rows:] = jnp.where(
                         tail,
@@ -2245,6 +2666,16 @@ def _kernel(
                     stage[at % 2] = out.astype(_BF16).T
                 else:
                     stage[at % 2] = out.T.astype(_BF16)
+                if merge_online_split and not clear:
+                    # Online fallback shares one full-width loop; clear the
+                    # unused tail-tile padding rows before transfer so outputs
+                    # match the narrowed tail-width loop bit-for-bit.
+                    def _zero_tail_pad():
+                        stage[at % 2, tail_rows:, :] = jnp.zeros(
+                            (block_q - tail_rows, dim), _BF16
+                        )
+
+                    pl.when(at >= middle)(_zero_tail_pad)
                 if sum_bounds:
                     # A copy of the final sum (and max) rows in this block, before
                     # ``then`` (zero_ahead) clears them; the recording branches
@@ -2302,12 +2733,32 @@ def _kernel(
                 head = head_order[item // q_tiles]
                 if not zero_ahead:  # else the item before zeroed it (zero_state)
                     zero_runs(item)
-                q_copy(item, at).wait()
+                if qt_ov:
+
+                    def _early_q():
+                        nxt = at + 1
+                        if bulk_exchange:
+                            await_at(nxt)
+                        q_copy(item_of(nxt), nxt).start()
+
+                    pl.when(at + 1 < item_hi)(_early_q)
+                else:
+                    q_copy(item, at).wait()
                 last = (static_used + block_kv - 1) // block_kv - 1
                 cut = static_used % block_kv != 0
 
                 def prime_after(slot):
-                    if bulk_exchange:
+                    if qt_ov:
+
+                        def prime_next():
+                            nxt = at + 1
+                            it_n = item_of(nxt)
+                            hd_n, _, _, lo_n, _ = span(it_n)
+                            kv_copy(hd_n, lo_n + 0, 1 - slot).start()
+                            q_copy(it_n, nxt).wait()
+
+                        pl.when(at + 1 < item_hi)(prime_next)
+                    elif bulk_exchange:
 
                         def prime_next():
                             await_at(at + 1)
@@ -2323,6 +2774,23 @@ def _kernel(
 
                         pl.when(at + 1 < item_hi)(prime_next)
 
+                # Hoist the two-back transfer waits ahead of the peeled cut tile
+                # so per-group PV normalization and zero_ahead run under the next
+                # group's matmuls instead of behind a post-matmul DMA wait.
+                ff_narrow = cut and subs_cut < block_kv // sub_kv
+                ff_nsubs = subs_cut if ff_narrow else block_kv // sub_kv
+                ff_tot = (ff_nsubs - 1) * sub_kv + (cut_keys or sub_kv)
+                fuse_fin = bool(
+                    fuse_pv
+                    and cut
+                    and static_used
+                    and zero_ahead
+                    and not clear_tail
+                    and (width or not tail_rows)
+                    and 512 <= ff_tot <= block_kv
+                    and ff_tot % 128 == 0
+                )
+
                 def walk(width):
 
                     def body(index, slot):
@@ -2335,6 +2803,29 @@ def _kernel(
                     kv_copy(head, last, slot).wait()
                     prime_after(slot)
                     narrow = cut and subs_cut < block_kv // sub_kv
+                    tail_keys = 0
+                    if cut and fixed:
+                        tail_keys = cut_keys
+                    elif (
+                        cut
+                        and static_used
+                        and not clear_tail
+                        and cut_subs[1]
+                        and block_q % 128 == 0
+                        and block_kv % 128 == 0
+                        and sub_kv % 128 == 0
+                    ):
+                        in_cut_o = (
+                            static_used - (static_used - 1) // block_kv * block_kv
+                        )
+                        real_o = in_cut_o - (subs_cut - 1) * sub_kv
+                        tight_o = -(-real_o // 128) * 128
+                        if 0 < tight_o < sub_kv:
+                            tail_keys = tight_o
+                    if fuse_fin:
+                        pl.when(at >= item_lo + 2)(lambda: placed_transfer(at - 2)[1]())
+                        if bulk_exchange:
+                            pl.when(at >= item_lo + 2)(lambda: sends(at - 2)[1]())
                     update(
                         at,
                         slot,
@@ -2344,7 +2835,8 @@ def _kernel(
                         width,
                         subs_cut if narrow else None,
                         clear=full_cut if cut else 0,
-                        last_keys=cut_keys if cut and fixed else 0,
+                        last_keys=tail_keys,
+                        finalize=fuse_fin,
                     )
 
                 if width:
@@ -2356,14 +2848,19 @@ def _kernel(
                 else:
                     walk(block_q)
                 # zero_ahead: the next item's state, under this one's epilogue.
-                finish_item(
-                    at,
-                    functools.partial(zero_state, item_of(at + 1))
-                    if zero_ahead
-                    else None,
-                    # split_items' full-width loop has no tail item.
-                    clear=clear_tail and not (tail_rows and width == block_q),
-                )
+                if fuse_fin:
+                    placed_transfer(at)[0]()
+                    if sum_bounds:
+                        pl.when(~proven)(functools.partial(record_sums, item_of(at)))
+                else:
+                    finish_item(
+                        at,
+                        functools.partial(zero_state, item_of(at + 1))
+                        if zero_ahead
+                        else None,
+                        # split_items' full-width loop has no tail item.
+                        clear=clear_tail and not (tail_rows and width == block_q),
+                    )
                 return 1 - (base + last) % 2
 
             with scope("B.items", 2):
@@ -2373,11 +2870,14 @@ def _kernel(
                     if bulk_exchange:
                         await_at(item_lo)
                     prime(item_of(item_lo), 0, item_lo)
+                    if qt_ov:
+                        q_copy(item_of(item_lo), item_lo).wait()
+                        q_t[:, :] = q[item_lo % 2, :, :].T
                     if zero_ahead and static_used:
                         zero_state(item_of(item_lo))
 
                 pl.when(item_lo < item_hi)(prime_first)
-                if split:
+                if split and not merge_online_split:
                     # The last full-width item primes the first tail item.
                     base = lax.fori_loop(
                         item_lo,
@@ -2390,6 +2890,16 @@ def _kernel(
                         item_hi,
                         functools.partial(static_item, width=tail_rows),
                         base,
+                    )
+                elif merge_online_split:
+                    # Keep split walk order (matching sends/await and deferred
+                    # stage drain) in one full-width loop for the step-1 online
+                    # fallback, dropping the duplicate tail-width overlay.
+                    lax.fori_loop(
+                        item_lo,
+                        item_hi,
+                        functools.partial(static_item, width=block_q),
+                        jnp.int32(0),
                     )
                 else:
                     lax.fori_loop(
@@ -2422,6 +2932,13 @@ def _kernel(
             # slots (6, 7).
             pltpu.SemaphoreType.DMA((8,)),
             *((pltpu.VMEM((8, block_q), _F32),) if sum_bounds else ()),
+            *(
+                tuple(pltpu.VMEM((sz, block_q), _BF16) for sz in p_splits)
+                if p_splits
+                else ((pltpu.VMEM((block_kv, block_q), _BF16),) if fuse_pv else ())
+            ),
+            *((pltpu.VMEM((sub_kv, block_q), _BF16),) if use_p_onl else ()),
+            *((pltpu.VMEM((dim, block_q), _BF16),) if qt_ov else ()),
         )
 
     # ------------------------------------------------------------ phase C
@@ -3464,6 +3981,22 @@ def stack(
         # Of those, the ones that hold real keys only.
         cut_full = tuple(in_cut // sub for in_cut, sub in zip(first_cuts, subs))
         cut_keys = _cut_keys(in_cuts[0], subs[0], cut_kv_compute)
+        # loop_structure already buckets live lengths on 128-row boundaries when
+        # structure_rows == 1, so when block_q, walk, and sub0 are multiples of
+        # 128, tightening the last sub-block to ceil(real0 / 128) * 128 is
+        # invariant within every bucket and skips dead QK/exp2 rows without
+        # changing _cut_keys's contract.
+        if (
+            cut_kv_compute
+            and shape_last is shape_used
+            and tiling.block_q % 128 == 0
+            and walks[0] % 128 == 0
+            and subs[0] % 128 == 0
+        ):
+            real0 = in_cuts[0] - (cut_subs[0] - 1) * subs[0]
+            tight = -(-real0 // 128) * 128
+            if tight < (cut_keys or subs[0]):
+                cut_keys = tight
     else:
         cut_keys = 0
     operands = (x, onehot, cos, sin, tables, *(weights[name] for name in _WEIGHT_ORDER))

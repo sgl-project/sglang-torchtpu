@@ -15,6 +15,7 @@ unavailable; in CI (SGLANG_IS_IN_CI) a missing one fails.
 import dataclasses
 import json
 import os
+import re
 import subprocess
 import sys
 import textwrap
@@ -136,7 +137,8 @@ _RELEASED = {
 # The six served cells (the verification jobs' server environments): per
 # chip count (g4 / g2 / g1: 8, 4 and 2 devices) the base options and the
 # adopted ones; devices, rows a device, the structured calls' levers and
-# tiling bounds. Every cell runs the vouched, structured op.
+# tiling bounds (the adopted ones: benchmark/tpu/diffusion/minimax_h3.sh's).
+# Every cell runs the vouched, structured op.
 _COMMON_LEVERS = frozenset(
     {
         "lean_cut",
@@ -166,7 +168,7 @@ _CELLS = {
         8,
         4864,
         _COMMON_LEVERS | {"epilogue_chunks"} | _ADOPTED_LEVERS,
-        "block_q=4864+block_kv_compute=1024+block_kv_compute_online=512",
+        "block_q=4864+key_tile=4608+block_kv_compute=512+block_kv_compute_online=512",
     ),
     ("g2", "adopted"): (
         4,
@@ -665,6 +667,25 @@ class TestTiling(CustomTestCase):
         self.assertEqual(tl.kv_divisor(16 * 2047, 2560), 1424)
         self.assertEqual(tl.kv_divisor(256 * 292, 2560), 2336)
 
+    def test_adopted_cells_take_the_recipes_tiling(self):
+        # The adopted cells' bounds are the TILING of
+        # benchmark/tpu/diffusion/minimax_h3.sh at their device count.
+        recipe = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            "../../../../benchmark/tpu/diffusion/minimax_h3.sh",
+        )
+        with open(recipe, encoding="utf-8") as file:
+            text = file.read()
+        for chips in ("g1", "g2", "g4"):
+            devices, _, _, bounds = _CELLS[(chips, "adopted")]
+            with self.subTest(chips=chips, devices=devices):
+                (tiling,) = re.findall(
+                    rf"\b{devices}\) layout=\([^)]*?"
+                    r"SGLANG_TPU_OPT_H3_MEGAKERNEL_TILING=(\S+)",
+                    text,
+                )
+                self.assertEqual(bounds, tiling)
+
     @unittest.skipUnless(_HAS_TORCH, "needs torch (op imports pack)")
     def test_served_cells_tile_from_op_tables(self):
         # Every served cell's structured call, from op's own tables
@@ -675,16 +696,17 @@ class TestTiling(CustomTestCase):
         # cut to 2,432 at 4,864 rows, or the bounds' 3,840 (split across two
         # devices at 9,600 rows) and 4,864; key tiles the largest 256-row
         # multiple under 2,560 that divides all rows (key_tile=0 at 2 x 19,200
-        # in place of STRUCTURED_TILINGS' 2,048); the sub-blocks of each
-        # softmax, the chunk and epilogue rows. Each cell pads a 1344x768x124
-        # request (up to 37,757 live rows) to its rows.
+        # in place of STRUCTURED_TILINGS' 2,048), or the adopted g4 bounds'
+        # 4,608; the sub-blocks of each softmax, the chunk and epilogue rows.
+        # Each cell pads a 1344x768x124 request (up to 37,757 live rows) to
+        # its rows.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         want = {
             ("g4", "base"): (608, 608, 2432, 2048, (2048, 1024), 32, 32),
             ("g2", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
             ("g1", "base"): (640, 640, 3840, 2560, (1280, 640), 80, 64),
-            ("g4", "adopted"): (608, 608, 4864, 2048, (1024, 512), 32, 32),
+            ("g4", "adopted"): (608, 608, 4864, 4608, (512, 512), 32, 32),
             ("g2", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
             ("g1", "adopted"): (640, 640, 3840, 2560, (1280, 640), 80, 160),
         }
@@ -774,9 +796,12 @@ class TestTiling(CustomTestCase):
     def test_structured_tilings_keep_their_tiles(self):
         # fit cuts a bound that does not divide the rows to a smaller tile and
         # raises nothing, as the recipe's block_q=4864 does at 5,760 rows
-        # (1,920-row query tiles, 640-key sub-blocks: slower than the generic
-        # walk). Every rule row count keeps the query tiles it was timed with
-        # and whole 1,024 / 512-key sub-blocks, with and without the overrides.
+        # (1,920-row query tiles: slower than the generic walk). Every rule
+        # row count keeps the query tiles it was timed with and the rule's key
+        # tiles of whole 1,024 / 512-key sub-blocks, with and without the
+        # overrides: the recipe's 4-chip key bounds (4,608-key tiles of
+        # 512-key sub-blocks) apply at its structured 4,864 rows, and overflow
+        # scoped VMEM at some rule counts.
         from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
 
         config = ref.Config()
@@ -790,13 +815,15 @@ class TestTiling(CustomTestCase):
                 with self.subTest(rows=rows, overrides=overrides):
                     tiling = op.structured_tiling(8, rows, overrides=overrides)
                     fitted = tiling.fit(config, rows, 8)
+                    keys = (3072 if rows in wide else 2048, 1024, 512)
                     self.assertEqual(
-                        (fitted.block_q, fitted.block_kv),
-                        (rows // split.get(rows, 1), 3072 if rows in wide else 2048),
-                    )
-                    self.assertEqual(
-                        (fitted.block_kv_compute, fitted.block_kv_compute_online),
-                        (1024, 512),
+                        (
+                            fitted.block_q,
+                            fitted.block_kv,
+                            fitted.block_kv_compute,
+                            fitted.block_kv_compute_online,
+                        ),
+                        (rows // split.get(rows, 1), *keys),
                     )
         fitted = op.structured_tiling(
             8, 5760, overrides=op.parse_tiling("epilogue_rows=48")
@@ -1825,6 +1852,44 @@ class TestKernelLevers(CustomTestCase):
         self.assertEqual(
             _kernel_arguments(4000, rows=4224, tiling=tiling)["kv_group"], (1, 1)
         )
+
+    def test_fused_pv_and_tight_cut_match_reference(self):
+        # Exercises, with the race detector on, the fused fixed-max PV path
+        # (block_kv >= 1024, kv_group[0] == 1) with a masked cut tile, 1-slot
+        # pre-transposed query staging (qt_ov), rolled online sub-blocks and
+        # cut-tile prefixes (clear >= 2), the 128-row-tightened cut-tile
+        # remainder and fused cut-tile PV finalization (zero_ahead) in the
+        # dense walk (case 1), and the 3-ref 2,048-key split (768/768/512) on
+        # unmasked key tiles in the generic walk (case 2). Layer 0 is proven
+        # fixed-max; layer 1 is online with one tried fixed-max head.
+        cases = (
+            # (rows, used, block_kv, sub_kv, sub_onl): cut_total=640 (576 real)
+            (2048, 1600, 1024, 512, 512),
+            # generic walk: 3-ref split on unmasked tiles; clear=2 online
+            (4096, 3150, 2048, 1024, 512),
+        )
+        for rows, used, bkv, skv, skv_onl in cases:
+            tiling = dataclasses.replace(
+                _TILING,
+                block_q=512,
+                block_kv=bkv,
+                block_kv_compute=skv,
+                block_kv_compute_online=skv_onl,
+            )
+            case = _lever_case(256, rows=rows, used=used, tiling=tiling)
+            for mask_scores in (False, True):
+                with self.subTest(block_kv=bkv, mask_scores=mask_scores):
+                    got, want, raced = _run(
+                        races=True,
+                        split_items=True,
+                        zero_ahead=True,
+                        mask_scores=mask_scores,
+                        **case,
+                    )
+                    l2, worst = _errors(got, want)
+                    self.assertFalse(raced)
+                    self.assertLess(l2, _L2)
+                    self.assertLess(worst, _MAX)
 
     def test_wide_phase_a_db_match_reference(self):
         # Exercises the double-buffered 2x qkv_rows phase A path (use_a_db):
