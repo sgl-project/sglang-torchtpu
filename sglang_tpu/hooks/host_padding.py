@@ -106,6 +106,7 @@ def resolve_forward_inputs(original, batch, future_map):
 
 
 def relay_forward_payload(original, scheduler, batch, future_indices, result):
+    from sglang.srt.managers import overlap_utils
     from sglang_tpu.host_padding_relay import HostPaddingFutureMap
 
     padded = (
@@ -115,6 +116,28 @@ def relay_forward_payload(original, scheduler, batch, future_indices, result):
     )
     if padded:
         result._tpu_live_token_rows = len(future_indices)
+        beam_coord = getattr(scheduler, "beam_coordinator", None)
+        if (
+            batch.forward_mode.is_extend()
+            and batch.chunked_req is None
+            and batch.beam_tail is None
+            and getattr(scheduler, "uocr_runtime", None) is None
+            and not scheduler.spec_algorithm.is_ngram()
+            and getattr(beam_coord, "_num_live_groups", 0) == 0
+            and not overlap_utils._DEBUG_ASSERT
+            and batch.reqs
+            and all(
+                r.sampling_params.max_new_tokens <= 1
+                and len(r.output_ids) == 0
+                and getattr(r, "extend_end", None) == len(r.origin_input_ids)
+                for r in batch.reqs
+            )
+        ):
+            if not scheduler.enable_overlap:
+                result.next_token_ids = result.next_token_ids.cpu()[
+                    : result._tpu_live_token_rows
+                ]
+            return None
     value = original(scheduler, batch, future_indices, result)
     if padded and not scheduler.enable_overlap:
         # Synchronous scheduling already consumes the tokens on CPU next.

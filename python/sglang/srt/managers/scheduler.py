@@ -1761,12 +1761,18 @@ class Scheduler(
         target_tokens = self._tpu_pack_prefill_target_tokens()
         max_reqs = self.max_running_requests or 0
         running_bs = len(running_batch.reqs)
+        peak_bs = max(getattr(self, "_tpu_pack_peak_running_bs", 0), running_bs)
+        self._tpu_pack_peak_running_bs = peak_bs
         mem_ceiling = getattr(self, "_tpu_pack_mem_ceiling_bs", None)
         eff_max_reqs = (
             min(max_reqs, mem_ceiling)
             if (mem_ceiling is not None and mem_ceiling > 2)
             else max_reqs
         )
+        if (
+            eff_max_reqs <= 2 or running_bs < max(1, eff_max_reqs // 2)
+        ) and peak_bs > 2:
+            eff_max_reqs = peak_bs
         if (
             eff_max_reqs > 2
             and self.chunked_req is None
@@ -5324,7 +5330,7 @@ class Scheduler(
                 if (
                     current_platform.is_tpu()
                     and not running_batch.is_empty()
-                    and all(r.finished() for r in running_batch.reqs)
+                    and any(r.finished() for r in running_batch.reqs)
                 ):
                     from sglang_tpu.envs import envs as tpu_envs
 
