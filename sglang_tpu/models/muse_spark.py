@@ -161,6 +161,14 @@ def _decode_bridge_max_tokens() -> int:
     return min(max_dec, 320)
 
 
+def _step_c_kn_r0_min_tokens(tp: int) -> int:
+    """Return min decode ``n_tok`` where Step (c) K=N drops to ``R=0`` (0 = disabled)."""
+    raw = int(_env_get("SGLANG_TPU_MUSE_DECODE_KN_R0_MIN_TOKENS", -1))
+    if raw < 0:
+        return 384 if int(tp) == 16 else 0
+    return raw
+
+
 def _chip_sharded_decode_batches(
     tp: int,
     *,
@@ -8117,10 +8125,19 @@ class MuseSparkTextModel(nn.Module):
                 )
                 lmh_tail = (fused_lm_head_ctx["w8k"], fused_lm_head_ctx["scale"])
 
+        base_num_rep = int(kn_state["num_replicas"])
+        r0_min_tok = _step_c_kn_r0_min_tokens(tp)
+        eff_num_replicas = (
+            0
+            if (base_num_rep > 0 and r0_min_tok > 0 and int(n_tok) >= r0_min_tok)
+            else base_num_rep
+        )
+
         return dict(
             kn_state=kn_state,
             tp=tp,
             kn_k=kn_k,
+            num_replicas=eff_num_replicas,
             is_fn_last=is_fn_last,
             l0_first=l0_first,
             allow_lb=allow_lb,
@@ -8164,10 +8181,11 @@ class MuseSparkTextModel(nn.Module):
         lmh_tail = plan["lmh_tail"]
 
         fp4_scale = _decode_pre_exp_fp4_scale()
+        eff_num_replicas = int(plan.get("num_replicas", kn_state["num_replicas"]))
         op_kn = get_b1_moe_b2_rpad_kn_chip_sharded_op(
             plan["tp"],
             bf16_router=kn_state["bf16_router"],
-            num_replicas=kn_state["num_replicas"],
+            num_replicas=eff_num_replicas,
             has_spec_slot=kn_state["has_spec_slot"],
             replica_cost_mode=kn_state["replica_cost_mode"],
             swa_has_rope=kn_state["swa_has_rope"],
@@ -8197,7 +8215,7 @@ class MuseSparkTextModel(nn.Module):
 
         gated_head = () if l0_first else (carried_gated,)
         cs_tail = (cos_sin_step,) if bool(kn_state["has_rope_any"]) else ()
-        rep_tail = kn_state["rep_tail"]
+        rep_tail = kn_state["rep_tail"] if eff_num_replicas > 0 else ()
         spec_tail = (kn_state["spec_slot_stack"],) if kn_state["has_spec_slot"] else ()
         fp_tail = (fp_stack,) if fp_stack is not None else ()
         ksum_tail = (k_sum_bundle,) if k_sum_bundle is not None else ()
@@ -10334,6 +10352,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
                                 step_c_uni_cfgs.append((u_swa, u_ful, 1))
                             elif kn_has_l0:
                                 step_c_uni_cfgs.append((u_swa, u_ful, n_ext + 1))
+                    if step_c_kn_on and _step_c_kn_r0_min_tokens(warm_tp) > 0:
+                        super_cfgs.update(
+                            (0, has_spec, cost_mode, bf16_rtr)
+                            for num_rep, has_spec, cost_mode, bf16_rtr in list(super_cfgs)
+                            if num_rep > 0
+                        )
                     fp4_scale_pw = _decode_pre_exp_fp4_scale()
                     prewarm_b1_moe_superkernel_ops(
                         warm_tp,
