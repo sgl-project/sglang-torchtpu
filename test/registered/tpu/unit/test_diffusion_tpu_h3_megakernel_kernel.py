@@ -27,6 +27,12 @@ from unittest.mock import patch
 # otherwise select the TPU.
 os.environ.setdefault("SGLANG_DIFFUSION_PLATFORM_OVERRIDE", "cpu")
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
+# XLA:CPU runs reductions of 4,096 or more elements as YNNPACK kernels, whose
+# summation order the host CPU and the size pick. XLA's own reductions sum a
+# row in one order at every row count, as the bit-for-bit checks of programs
+# of two query widths need (a 128-row narrowed tail against 256 rows).
+_XLA_CPU_FLAGS = "--xla_cpu_experimental_ynn_fusion_type="
+os.environ["XLA_FLAGS"] = f"{os.environ.get('XLA_FLAGS', '')} {_XLA_CPU_FLAGS}"
 
 import numpy as np
 
@@ -106,6 +112,11 @@ if _HAS_JAX:
 # of 8 heads; a padding key leaked into the fixed-max layer alone gives
 # 5.2e-3, a swapped weight or a stale buffer ~10x.
 _L2, _MAX = 3.5e-3, 1e-2
+# The wide phase A test (test_wide_phase_a_db_match_reference) uses 8 heads,
+# and its 512-row, 2-layer inputs are over _L2 on main's kernel too
+# (073578b59e, which has no such path): 3.54e-3 L2 there, the wide path
+# 3.53e-3 (interpret mode on the CPU). Its max error stays under _MAX.
+_L2_WIDE = 4.5e-3
 # What the sglang hook passes besides the operands: the kernel derives the
 # fixed-max layers from the norm weights (nothing vouched), no peaks.
 _LOSSLESS = dict(fixed_heads=None, return_peaks=False)
@@ -408,7 +419,7 @@ def _in_fresh_process(devices, code, timeout):
     )
     env = dict(
         os.environ,
-        XLA_FLAGS=f"--xla_force_host_platform_device_count={devices}",
+        XLA_FLAGS=f"--xla_force_host_platform_device_count={devices} {_XLA_CPU_FLAGS}",
         JAX_PLATFORMS="cpu",
         # A compile-only libtpu client beside other processes using libtpu.
         ALLOW_MULTIPLE_LIBTPU_LOAD="1",
@@ -1814,6 +1825,101 @@ class TestKernelLevers(CustomTestCase):
         self.assertEqual(
             _kernel_arguments(4000, rows=4224, tiling=tiling)["kv_group"], (1, 1)
         )
+
+    def test_wide_phase_a_db_match_reference(self):
+        # Exercises the double-buffered 2x qkv_rows phase A path (use_a_db):
+        # SMEM step table, split tile-0 x load, per-half mixed-tile modulation,
+        # fine-grained ahead modulation on uniform tiles, and cross-tile
+        # epilogue overlap for both w_tiles=2 (rows=256) and w_tiles=4
+        # (rows=512) with stage_slots=6, 2 layers (fixed + online peaks), and
+        # uniform low-bank, uniform high-bank (row >= 8), repeated-uniform
+        # (mode == 2), and mixed tiles under the race detector.
+        pack = {"qkv_heads": 2, "out_cols": 256, "ffn_cols": 128, "down_cols": 256}
+        for rows, used in ((256, 237), (512, 491)):
+            config = ref.Config(hidden=512, heads=8, head_dim=128, ffn=1024, layers=2)
+            tiling = dataclasses.replace(
+                _TILING,
+                qkv_rows=64,
+                mlp_rows=64,
+                block_q=128,
+                block_kv=64,
+                block_kv_compute=32,
+                block_kv_compute_online=32,
+                stage_slots=6,
+            )
+            weights = dict(ref.pack_weights(_blocks(config, seed=13), config, **pack))
+            factor = np.asarray((0.05, 1.0), np.float32)[:, None, None]
+            for name in ("q_norm", "k_norm"):
+                weights[name] = (weights[name].astype(np.float32) * factor).astype(
+                    weights[name].dtype
+                )
+            rng = np.random.default_rng(19)
+            steps, time_dim = 4, 64  # 12 AdaLN rows (padded to 16), covers >= 8
+            adaln_in = rng.standard_normal((steps, time_dim)).astype(np.float32)
+            aw = rng.standard_normal((2, 18 * config.hidden, time_dim)) * 0.05
+            ab = rng.standard_normal((2, 18 * config.hidden)) * 0.05
+            tables = ref.adaln_tables(
+                jnp.asarray(adaln_in),
+                jnp.asarray(aw, jnp.float32),
+                jnp.asarray(ab, jnp.float32),
+            )
+            row_ids = rng.integers(0, 3 * steps, size=rows)
+            row_ids[:64] = 1  # tile 0 half 0: uniform low-bank
+            row_ids[64:96] = 10  # tile 0 half 1: mixed with high-bank
+            row_ids[128:256] = 9  # tile 1: both halves uniform high-bank (mode 2)
+            if rows >= 512:
+                row_ids[256:320] = 9  # tile 2 half 0: continues row 9
+                row_ids[320:384] = 2  # tile 2 half 1: different uniform row
+                row_ids[384:448] = 5  # tile 3 half 0: uniform
+                # tile 3 half 1 stays mixed random
+            onehot = ref.table_onehot(jnp.asarray(row_ids))
+            pos = np.stack(
+                (np.arange(rows) % 17, np.arange(rows) % 5, np.arange(rows) % 7),
+                axis=-1,
+            ).astype(np.float32)
+            inv_freq = 10000.0 ** (-np.arange(0, 32, 2) / 32)
+            cos, sin = ref.rope_tables(
+                jnp.asarray(pos), jnp.asarray(inv_freq, jnp.float32), config
+            )
+            x = jnp.asarray(rng.standard_normal((rows, config.hidden)), jnp.bfloat16)
+            want = np.asarray(
+                ref.reference_stack(
+                    x,
+                    weights,
+                    tables,
+                    onehot,
+                    cos,
+                    sin,
+                    used,
+                    config,
+                    fixed=_fixed_heads(weights, config),
+                ),
+                np.float32,
+            )[:used]
+            interpret = pltpu.InterpretParams(
+                detect_races=True, dma_execution_mode="eager"
+            )
+            with self.subTest(rows=rows):
+                got = np.asarray(
+                    mk.stack(
+                        x,
+                        weights,
+                        tables,
+                        onehot,
+                        cos,
+                        sin,
+                        jnp.asarray(used, jnp.int32),
+                        config=config,
+                        tiling=tiling,
+                        interpret=interpret,
+                        uniform_adaln=True,
+                        **_LOSSLESS,
+                    )
+                )
+                self.assertFalse(_races_found())
+                l2, worst = _errors(got, want)
+                self.assertLess(l2, _L2_WIDE)
+                self.assertLess(worst, _MAX)
 
     def test_key_groups_change_no_bit(self):
         # 256-key tiles of four fixed-max and eight online sub-blocks, walked
