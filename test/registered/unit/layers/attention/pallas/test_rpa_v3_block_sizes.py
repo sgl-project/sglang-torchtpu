@@ -32,6 +32,7 @@ def _block_sizes(
     sliding_window=None,
     page_size=128,
     tpu_version=7,
+    carry_dtype=None,
 ):
     """Mixed-case blocks for a 16k-token, 32k-context prefill."""
     with mock.patch.object(rpa, "get_tpu_version", return_value=tpu_version):
@@ -48,6 +49,7 @@ def _block_sizes(
             case=rpa.RpaCase.MIXED,
             vmem_limit_bytes=vmem_limit,
             sliding_window=sliding_window,
+            carry_dtype=carry_dtype,
         )
 
 
@@ -80,6 +82,28 @@ class TestTpu7xPrefillBlocks(CustomTestCase):
             4, 8, 128, 128, 2048, jnp.bfloat16, jnp.float8_e4m3fn, bkv_csz=512
         )
         self.assertLessEqual(est_128, int(TPU7X_VMEM * 0.60))
+
+    def test_f32_carries_add_their_width_to_the_estimate(self):
+        """m and l are 128 lanes and acc head_dim lanes per (KV head, query row, q head);
+        float32 carries cost 2 more bytes per lane than bf16 ones."""
+        shape = (4, 8, 128, 128, 2048, jnp.bfloat16, jnp.float8_e4m3fn)
+        grown = rpa.get_vmem_estimate_bytes(
+            *shape, bkv_csz=512, carry_dtype=jnp.float32
+        ) - rpa.get_vmem_estimate_bytes(*shape, bkv_csz=512)
+        self.assertEqual(grown, 4 * 128 * 8 * (2 * 128 + 128) * 2)
+
+    def test_f32_carries_halve_the_query_block_at_a_high_head_count(self):
+        """128 query heads over 16 KV heads: the search must size the f32 carries,
+        or the 64-row block it picks for bf16 ones overflows VMEM at compile time."""
+        shape = dict(
+            num_q_heads=128,
+            num_kv_heads=16,
+            head_dim=128,
+            kv_dtype=jnp.bfloat16,
+            vmem_limit=TPU7X_VMEM,
+        )
+        self.assertEqual(_block_sizes(**shape)["bq_sz"], 64)
+        self.assertEqual(_block_sizes(**shape, carry_dtype=jnp.float32)["bq_sz"], 32)
 
     def test_twice_the_kv_heads_in_bf16_halve_the_query_block(self):
         """gpt-oss-120b's 64 query heads over 8 KV heads keep twice as many

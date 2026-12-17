@@ -267,10 +267,11 @@ def get_vmem_estimate_bytes(
     kv_dtype,
     use_custom_mask=False,
     bkv_csz=None,
+    carry_dtype=None,
 ):
     q_packing = get_dtype_packing(q_dtype)
     kv_packing = get_dtype_packing(kv_dtype)
-    out_bits = get_dtype_bitwidth(q_dtype) if q_dtype != jnp.float32 else 32
+    carry_bits = get_dtype_bitwidth(q_dtype if carry_dtype is None else carry_dtype)
     num_q_heads_per_kv_head = align_to(actual_num_q_heads_per_kv_head, q_packing)
     bkv_stride = cdiv(actual_num_kv_heads * 2, kv_packing)
     if has_bank_conflicts(bkv_stride):
@@ -286,11 +287,11 @@ def get_vmem_estimate_bytes(
         * (2 * actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim)
         * (32 // q_packing)
         +
-        # l_ref + m_ref (out_dtype, not float32)
-        2 * (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * 128) * out_bits
+        # l_ref + m_ref
+        2 * (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * 128) * carry_bits
         +
-        # acc_ref (out_dtype)
-        (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim) * out_bits
+        # acc_ref
+        (actual_num_kv_heads * bq_sz * num_q_heads_per_kv_head * head_dim) * carry_bits
     )
 
     if use_custom_mask:
@@ -419,7 +420,7 @@ def _ragged_paged_attention_kernel_loop(
         # (speculative verification) keep the causal mask.
         use_causal_mask = False
 
-    out_dtype = acc_ref.dtype
+    carry_dtype = acc_ref.dtype
     (
         actual_num_kv_heads,
         max_num_tokens,
@@ -577,13 +578,13 @@ def _ragged_paged_attention_kernel_loop(
         s_rowmax = jnp.max(s, axis=1, keepdims=True)
         m_prev = m_ref[...].astype(jnp.float32)
         m_curr = jnp.maximum(m_prev, s_rowmax)
-        m_ref[...] = m_curr.astype(out_dtype)
+        m_ref[...] = m_curr.astype(carry_dtype)
         p = jnp.exp(s - broadcast_minor(m_curr, s.shape))
 
         p_rowsum = jnp.sum(p, axis=1, keepdims=True)
         exp_m_diff = jnp.exp(m_prev - m_curr)
         l_prev = l_ref[...].astype(jnp.float32)
-        l_ref[...] = (exp_m_diff * l_prev + p_rowsum).astype(out_dtype)
+        l_ref[...] = (exp_m_diff * l_prev + p_rowsum).astype(carry_dtype)
 
         return p, v, exp_m_diff
 
@@ -604,7 +605,7 @@ def _ragged_paged_attention_kernel_loop(
             pv *= v_scale
         o_prev = o_ref[...].astype(jnp.float32)
         o_ref[...] = (broadcast_minor(exp_m_diff, o_prev.shape) * o_prev + pv).astype(
-            out_dtype
+            carry_dtype
         )
 
     def _seq_page_bounds(seq_idx):
@@ -991,7 +992,7 @@ def _ragged_paged_attention_kernel_loop(
                     lm_size = actual_bq_sz * num_q_heads_per_kv_head
                     sink_tiled = jnp.tile(sinks, (actual_bq_sz, 1))
                     m_ref.at[kv_head_idx, pl.ds(lm_start, lm_size)][...] = (
-                        sink_tiled.astype(out_dtype)
+                        sink_tiled.astype(carry_dtype)
                     )
             elif token_sink:
                 # m is seeded from the query lanes once this bq has arrived.
@@ -1081,7 +1082,7 @@ def _ragged_paged_attention_kernel_loop(
                         for kv_head_idx in range(actual_num_kv_heads):
                             rows = load_bq(bq_sem_idx, kv_head_idx, 0, actual_bq_sz)
                             m_ref.at[kv_head_idx, pl.ds(0, lm_size)][...] = (
-                                token_sink_rows(rows[:, head_dim:]).astype(out_dtype)
+                                token_sink_rows(rows[:, head_dim:]).astype(carry_dtype)
                             )
 
                 # Wait for cur bkv
@@ -1258,11 +1259,7 @@ def _ragged_paged_attention_kernel_loop(
             # Load acc and calculate final output.
             acc = acc_ref[...]
             l = broadcast_minor(l_ref[...], acc.shape)  # noqa
-            out = (
-                acc * pltpu.reciprocal(l, approx=True)
-                if (l.dtype == jnp.float32 and out_dtype != jnp.float32)
-                else lax.div(acc, l)
-            ).astype(out_dtype)
+            out = lax.div(acc, l).astype(q_dtype)
 
             # Wait for previous bo to be fully sent before storing new bo.
             bo_sem_idx = sem_ids_ref[2]
@@ -1724,6 +1721,7 @@ def get_default_block_sizes(
     use_custom_mask: bool = False,
     sliding_window: int | None = None,
     decode_query_size: int = 1,
+    carry_dtype=None,
 ):
     """Get (bq_sz, bkv_sz, bq_csz, bkv_csz) by some heuristic formulas.
 
@@ -1851,6 +1849,7 @@ def get_default_block_sizes(
                 kv_dtype,
                 use_custom_mask=use_custom_mask,
                 bkv_csz=bkv_csz,
+                carry_dtype=carry_dtype,
             )
             if vmem_est <= eff_budget:
                 break
@@ -1938,7 +1937,7 @@ def get_vmem_limit():
         "p_block_sizes",
         "m_block_sizes",
         "vmem_limit_bytes",
-        "out_dtype",
+        "carry_dtype",
         "skip_kv_mask",
         "disable_semaphore_checks",
         "debug_mode",
@@ -1977,7 +1976,7 @@ def ragged_paged_attention(
     p_block_sizes: tuple[int, int, int, int] | None = None,
     m_block_sizes: tuple[int, int, int, int] | None = None,
     vmem_limit_bytes: int | None = None,
-    out_dtype=None,
+    carry_dtype=None,
     skip_kv_mask: bool = False,
     disable_semaphore_checks: bool = True,
     debug_mode: bool = False,
@@ -2026,6 +2025,9 @@ def ragged_paged_attention(
       p_block_sizes: block sizes for prefill.
       m_block_sizes: block sizes for mixed.
       vmem_limit_bytes: vmem limit for the pallas kernel.
+      carry_dtype: dtype of the online-softmax carries (running max, row sum and
+        output accumulator) between KV blocks. Defaults to float32 for float32
+        queries, else bfloat16; the output keeps the query dtype.
       debug_mode: if true, skip DMAs and flash attention.
 
     Returns:
@@ -2099,8 +2101,10 @@ def ragged_paged_attention(
     num_page_indices = page_indices.shape[0]
     pages_per_seq = num_page_indices // max_num_seqs
     num_q_heads_per_kv_head = num_q_heads_per_kv_head_per_q_packing * q_packing
-    if out_dtype is None:
-        out_dtype = jnp.float32 if q.dtype == jnp.float32 else jnp.bfloat16
+    # The block-size search sizes default carries by the query dtype.
+    requested_carry_dtype = carry_dtype
+    if carry_dtype is None:
+        carry_dtype = jnp.float32 if q.dtype == jnp.float32 else jnp.bfloat16
 
     # Prepare custom mask.
     if custom_mask is not None:
@@ -2211,13 +2215,13 @@ def ragged_paged_attention(
 
         l_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, 128),
-            out_dtype,
+            carry_dtype,
         )
         m_scratch = l_scratch
 
         acc_scratch = pltpu.VMEM(
             (actual_num_kv_heads, bq_sz * num_q_heads_per_kv_head, head_dim),
-            out_dtype,
+            carry_dtype,
         )
 
         scratch_shapes = [
@@ -2398,6 +2402,7 @@ def ragged_paged_attention(
                 use_custom_mask=use_custom_mask,
                 sliding_window=sliding_window,
                 decode_query_size=decode_query_size,
+                carry_dtype=requested_carry_dtype,
             )
             if rel_extent is not None:
                 sizes["bkv_sz"], sizes["bkv_csz"] = rel_block_sizes(

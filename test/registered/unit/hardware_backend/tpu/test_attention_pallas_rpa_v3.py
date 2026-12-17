@@ -16,6 +16,7 @@ from sglang_tpu.attention_pallas_rpa_base import (
 )
 from sglang_tpu.attention_pallas_rpa_v3 import (
     TpuPallasRpaV3AttnBackend,
+    _invoke_v3_kernel,
 )
 from sglang_tpu.envs import envs
 
@@ -40,6 +41,39 @@ class TestDistributionWarmup(CustomTestCase):
                 dist = backend._get_cached_rpa_distribution(decode, rows, "cpu")
                 self.assertEqual(dist.shape, (3,))
                 self.assertEqual(dist.tolist(), [rows if decode else 0, rows, rows])
+
+
+class TestF32SoftmaxFlag(CustomTestCase):
+    def test_flag_selects_float32_kernel_carries(self):
+        import jax.numpy as jnp
+
+        captured = {}
+
+        def kernel(*_args, **kwargs):
+            captured.update(kwargs)
+
+        operands = dict.fromkeys(
+            (
+                "queries",
+                "keys",
+                "values",
+                "kv_cache_fused",
+                "kv_lens",
+                "page_indices",
+                "cu_q_lens",
+                "cu_kv_lens",
+                "distribution",
+                "attention_sink",
+                "sliding_window",
+                "soft_cap",
+                "k_scale",
+                "v_scale",
+            )
+        )
+        for on, carry_dtype in ((False, None), (True, jnp.float32)):
+            with envs.SGLANG_TPU_RPA_F32_SOFTMAX.override(on):
+                _invoke_v3_kernel(kernel, sm_scale=1.0, **operands)
+            self.assertIs(captured["carry_dtype"], carry_dtype)
 
 
 class TestPageTableSmemBudget(unittest.TestCase):

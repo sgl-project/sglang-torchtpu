@@ -21,6 +21,7 @@ from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
     RpaKernelSpec,
 )
+from sglang_tpu.envs import envs
 
 __all__ = [
     "PallasForwardMetadata",
@@ -34,6 +35,15 @@ def _import_v3_kernel():
     )
 
     return ragged_paged_attention
+
+
+def _carry_dtype():
+    """The kernel's ``carry_dtype``: float32 with SGLANG_TPU_RPA_F32_SOFTMAX, else its default."""
+    if not envs.SGLANG_TPU_RPA_F32_SOFTMAX.get():
+        return None
+    import jax.numpy as jnp
+
+    return jnp.float32
 
 
 def _invoke_v3_kernel(
@@ -82,6 +92,7 @@ def _invoke_v3_kernel(
         k_scale=k_scale,
         v_scale=v_scale,
         decode_query_size=decode_query_size,
+        carry_dtype=_carry_dtype(),
     )
 
 

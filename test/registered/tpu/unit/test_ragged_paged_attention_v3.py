@@ -699,6 +699,19 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         inputs = self._build_inputs([(33, 8)])
         self._run_and_compare(inputs, distribution=(0, 0, 1))
 
+    def test_extend_with_f32_carries_holds_a_long_prefix(self):
+        """float32 carries with bf16 queries used to fail at the output packing. Over a
+        32k prefix they stay within 2.4e-4 of the reference; bf16 carries reach 1.5e-3."""
+        import jax.numpy as jnp
+
+        kv_len = 32_772
+        self.PAGES_PER_SEQ = (kv_len + self.PAGE_SIZE - 1) // self.PAGE_SIZE
+        self.TOTAL_NUM_PAGES = self.PAGES_PER_SEQ
+        inputs = self._build_inputs([(kv_len, 8)])
+        self._run_and_compare(
+            inputs, distribution=(0, 0, 1), tolerance=5e-4, carry_dtype=jnp.float32
+        )
+
     def test_extend_across_int16_boundary(self):
         """Causal spans remain valid at absolute positions >= 32,768."""
         kv_len = 32_772
