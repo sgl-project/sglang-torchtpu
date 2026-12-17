@@ -299,14 +299,23 @@ def test_warmups_are_not_counted_and_lines_parse(monkeypatch, caplog, mode):
 
 
 def test_startup_needs_skip_server_warmup(monkeypatch):
-    """The HTTP startup warmup request runs the served path, so the check
-    refuses to start without --skip-server-warmup; off, nothing is checked."""
+    """The HTTP startup and custom warmup requests run the served path, so the
+    check refuses to start without --skip-server-warmup or with --warmups; off,
+    nothing is checked."""
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "1")
     with pytest.raises(ValueError, match="needs --skip-server-warmup"):
         rc.check_server_args(SimpleNamespace(skip_server_warmup=False))
     rc.check_server_args(SimpleNamespace(skip_server_warmup=True))
+    rc.check_server_args(SimpleNamespace(skip_server_warmup=True, warmups=None))
+    rc.check_server_args(SimpleNamespace(skip_server_warmup=True, warmups=""))
+    # Custom warmups also send generate requests before ready.
+    with pytest.raises(ValueError, match="refuses --warmups=voice_chat"):
+        rc.check_server_args(
+            SimpleNamespace(skip_server_warmup=True, warmups="voice_chat")
+        )
     monkeypatch.setenv("SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK", "0")
     rc.check_server_args(SimpleNamespace(skip_server_warmup=False))
+    rc.check_server_args(SimpleNamespace(skip_server_warmup=False, warmups="a"))
 
 
 def test_attach_after_the_pool_listed_is_refused(monkeypatch):

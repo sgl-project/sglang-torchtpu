@@ -47,8 +47,9 @@ summary:
     [moe] site=dsv41_draft_router_check layer=L rank=R calls=n rows=r exact=e ties=t mismatch=m
     [moe] site=dsv41_draft_router_check_summary rank=R layers=n calls=c rows=r exact=e ties=t mismatch=m
 
-Needs --skip-server-warmup (checked when the draft worker starts): the HTTP
-server's startup warmup request runs the served path and would otherwise count.
+Needs --skip-server-warmup and no --warmups (checked when the draft worker
+starts): the HTTP server's startup and custom warmup requests run the served
+path and would otherwise count.
 
 Off (the default), no buffer exists, no pool lists it, the op keys and outputs
 are today's, and no draft module is scanned.
@@ -113,12 +114,21 @@ def check_server_args(server_args) -> None:
     """Startup check (draft worker, scheduler process): the HTTP server's startup
     warmup sends a generate request through the served speculative path before
     the server is ready, which the scheduler cannot tell from a served request,
-    so it would count toward the first N calls. The check needs
-    --skip-server-warmup."""
-    if limit() and not getattr(server_args, "skip_server_warmup", False):
+    so it would count toward the first N calls. Custom --warmups send generate
+    requests before ready too. The check needs --skip-server-warmup and no
+    --warmups."""
+    if not limit():
+        return
+    if not getattr(server_args, "skip_server_warmup", False):
         raise ValueError(
             "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK needs "
             "--skip-server-warmup: the server's startup warmup request would "
+            "count toward the checked calls."
+        )
+    if getattr(server_args, "warmups", None):
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED_ROUTER_CHECK refuses "
+            f"--warmups={server_args.warmups}: the custom warmup requests would "
             "count toward the checked calls."
         )
 
