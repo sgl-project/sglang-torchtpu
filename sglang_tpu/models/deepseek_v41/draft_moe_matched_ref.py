@@ -174,6 +174,49 @@ def fp8_linear(x: jax.Array, q_w: jax.Array, w_scale: jax.Array) -> jax.Array:
     return out * xs * w_scale[None, :]
 
 
+def shared_swiglu(gate: jax.Array, up: jax.Array, limit: float = SWIGLU_LIMIT):
+    """The shared MLP's activation on TPU (DeepseekV2MLP: BF16 clamp, then native
+    F.silu(gate) * up): torch_tpu's SiLU promotes the BF16 gate to f32, computes
+    gate / (1 + exp(-gate)) and rounds to BF16; the product with the BF16 up is
+    BF16."""
+    gate = jnp.minimum(gate, jnp.asarray(limit, gate.dtype))
+    up = jnp.clip(up, jnp.asarray(-limit, up.dtype), jnp.asarray(limit, up.dtype))
+    g32 = gate.astype(jnp.float32)
+    silu = (g32 / (1.0 + jnp.exp(-g32))).astype(gate.dtype)
+    return silu * up
+
+
+def shared_partials_from_codes(
+    x: jax.Array,
+    gu_q: jax.Array,
+    gu_scale: jax.Array,
+    down_q: jax.Array,
+    down_scale: jax.Array,
+    *,
+    tp: int,
+    limit: float = SWIGLU_LIMIT,
+) -> list:
+    """The TP ranks' BF16 shared-expert partials from quantized weights:
+    gu_q [hidden, 2 * inter] fp8 (gate | up columns) with per-column gu_scale
+    [2 * inter]; down_q [inter, hidden] fp8 whose K shard r (inter / tp rows) has
+    per-output scale down_scale[r] [hidden]. Rank r computes its gate and up
+    columns (column parallel: the replicated per-row activation scale), the
+    activation, and its down shard's partial."""
+    inter = down_q.shape[0]
+    shard = inter // tp
+    partials = []
+    for r in range(tp):
+        cols = slice(r * shard, (r + 1) * shard)
+        up_cols = slice(inter + r * shard, inter + (r + 1) * shard)
+        gate = fp8_linear(x, gu_q[:, cols], gu_scale[cols]).astype(jnp.bfloat16)
+        up = fp8_linear(x, gu_q[:, up_cols], gu_scale[up_cols]).astype(jnp.bfloat16)
+        mid = shared_swiglu(gate, up, limit)
+        partials.append(
+            fp8_linear(mid, down_q[cols], down_scale[r]).astype(jnp.bfloat16)
+        )
+    return partials
+
+
 def shared_expert_tp_equivalent(
     x: jax.Array, w_gate_up: jax.Array, w_down: jax.Array, *, tp: int
 ) -> jax.Array:
@@ -186,19 +229,45 @@ def shared_expert_tp_equivalent(
     if inter % tp:
         raise ValueError(f"intermediate {inter} does not split {tp} ways")
     shard = inter // tp
-    partials = []
-    for r in range(tp):
-        cols = jnp.concatenate(
-            [
-                w_gate_up[r * shard : (r + 1) * shard],
-                w_gate_up[inter + r * shard : inter + (r + 1) * shard],
-            ]
-        )
-        qg, sg = channelwise_quant(cols)
-        gu = fp8_linear(x, qg, sg).astype(jnp.bfloat16)
-        mid = clamped_swiglu(
-            gu[:, :shard].astype(jnp.float32), gu[:, shard:].astype(jnp.float32)
-        ).astype(jnp.bfloat16)
-        qd, sd = channelwise_quant(w_down[:, r * shard : (r + 1) * shard])
-        partials.append(fp8_linear(mid, qd, sd).astype(jnp.bfloat16))
+    gu_q, gu_scale = channelwise_quant(w_gate_up)
+    down = [
+        channelwise_quant(w_down[:, r * shard : (r + 1) * shard]) for r in range(tp)
+    ]
+    down_q = jnp.concatenate([q for q, _ in down])
+    down_scale = jnp.stack([s for _, s in down])
+    partials = shared_partials_from_codes(x, gu_q, gu_scale, down_q, down_scale, tp=tp)
     return fallback_reduce(jnp.stack(partials))
+
+
+# --------------------------------------------------------------------------- #
+# Router and routed partial of the default path.
+# --------------------------------------------------------------------------- #
+def fallback_route(
+    logits: jax.Array, bias: jax.Array, *, topk: int, renormalize: bool = True
+):
+    """topk.biased_topk_impl (sqrtsoftplus) on BF16 gate logits [m, e]: softplus
+    and its square root each rounded to BF16 (torch's softplus passes x > 20
+    through), the f32 correction bias added for selection, the selected
+    unbiased scores renormalized in f32 by (sum + 1e-20). Returns (unscaled f32
+    weights [m, k], ids [m, k]); the routed scale is applied to the output
+    (routed_partial)."""
+    x = logits.astype(jnp.bfloat16).astype(jnp.float32)
+    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
+    scores = jnp.sqrt(softplus.astype(jnp.float32)).astype(jnp.bfloat16)
+    choice = scores.astype(jnp.float32) + bias.astype(jnp.float32)[None, :]
+    _, ids = lax.top_k(choice, topk)
+    weights = jnp.take_along_axis(scores, ids, axis=-1).astype(jnp.float32)
+    if renormalize:
+        weights = weights / (weights.sum(axis=-1, keepdims=True) + 1e-20)
+    return weights, ids.astype(jnp.int32)
+
+
+def routed_partial(
+    expert_out: jax.Array, weights: jax.Array, routed_scaling_factor: float
+) -> jax.Array:
+    """One owner's routed output on the default path: combine (BF16-rounded
+    unscaled weights, f32 sum, BF16), then times the routed scale in BF16
+    (deepseek_v2 forward_normal), before its BF16 shared partial is added."""
+    return combine(expert_out, weights) * jnp.asarray(
+        routed_scaling_factor, jnp.bfloat16
+    )

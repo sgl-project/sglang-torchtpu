@@ -606,6 +606,22 @@ def _combine_arrivals_fs(
     return combined if fold is None else _fold(combined, *fold)
 
 
+def bq_router_scores(logits, scoring_fn):
+    """FP4_BQ's routing scores (f32 holding BF16 values), as the default path's
+    TPU router (topk.biased_topk_impl on BF16 gate logits) forms them: softplus
+    rounded to BF16 (torch's form, x above 20 passes through), its square root
+    rounded to BF16. The f32 correction bias is added to these for selection, and
+    the selected experts' weights are these, renormalized in f32."""
+    if scoring_fn != "sqrtsoftplus":
+        raise NotImplementedError(
+            f"FP4_BQ routes with sqrtsoftplus, not {scoring_fn!r}"
+        )
+    x = logits.astype(jnp.float32)
+    softplus = jnp.where(x > 20.0, x, jnp.log1p(jnp.exp(x))).astype(jnp.bfloat16)
+    root = jnp.sqrt(softplus.astype(jnp.float32)).astype(jnp.bfloat16)
+    return root.astype(jnp.float32)
+
+
 def _fold(combined, keep, addend, scale):
     """`_combine_arrivals_fs`'s `fold` on a combined output."""
     combined = jnp.where(keep[:, None], combined, jnp.zeros_like(combined))
@@ -1315,7 +1331,11 @@ def fused_ep_moe_push(
         me = rank_l[0, 0]
         if row_bias:
             score_bias_l = token_layout.split(score_bias_l, me)
-        scores = _apply_scoring_fn(gate_l, scoring_fn)
+        if bq_tile_k is not None:
+            # FP4_BQ: the default path's router precision (bq_router_scores).
+            scores = bq_router_scores(gate_l, scoring_fn)
+        else:
+            scores = _apply_scoring_fn(gate_l, scoring_fn)
         select_rows = MAX_ROUTING_BLOCK
         while t_local % select_rows:
             select_rows //= 2
@@ -1364,13 +1384,19 @@ def fused_ep_moe_push(
             # So does one whose every pick is nowhere, whatever its gating: it
             # has no arrival row to read.
             row_routes = row_routes & jnp.any(~slot_nowhere, axis=-1, keepdims=True)
-        if renormalize and hash_w_l is None:
+        if renormalize and hash_w_l is None and bq_tile_k is not None:
+            # The default path's denominator (topk.biased_topk_impl).
+            denom = topk_weights.sum(axis=-1, keepdims=True) + jnp.float32(1e-20)
+            topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
+        elif renormalize and hash_w_l is None:
             denom = jnp.maximum(topk_weights.sum(axis=-1, keepdims=True), 1e-20)
             topk_weights = topk_weights / jnp.where(row_routes, denom, 1.0)
         if routed_scaling_factor != 1.0 and hash_w_l is None:
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
         if bq_tile_k is not None:
-            # FP4_BQ: the default path's combine takes BF16 router weights.
+            # FP4_BQ: the default path's combine takes BF16 router weights
+            # (fp8_moe.apply_tpu_fp8_moe); its routed scale is applied to the
+            # combined output (shared_output_scale), not here.
             topk_weights = topk_weights.astype(jnp.bfloat16).astype(jnp.float32)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))

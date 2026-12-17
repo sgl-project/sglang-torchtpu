@@ -609,7 +609,8 @@ def fused_ep_moe_v2(
     FP4_BQ (weight_format=WeightFormat.FP4_BQ, push only): FP4's operands, with
     the default gmm_v2 path's activation arithmetic (kernel.expert_ffn_blockquant)
     at bq_tile_k = (GEMM1, GEMM2) k tiles, BF16 rows on the dispatch and the wire,
-    and BF16-rounded router weights in the combine. shared_k_shards (push, folded
+    the default router's precision (layer_k512.bq_router_scores, renormalized
+    by sum + 1e-20) and BF16-rounded router weights in the combine. shared_k_shards (push, folded
     in-op shared expert): its down weight s2 is [shards, H], quantized per K
     shard (fp8_swiglu_mlp.fp8_swiglu_mlp_k_shards)."""
     push_kw = _check_dispatch(

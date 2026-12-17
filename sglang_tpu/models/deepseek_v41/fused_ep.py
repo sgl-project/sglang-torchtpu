@@ -320,7 +320,10 @@ def make_fused_ep_moe(
     the default gmm_v2 path's activation arithmetic at ``bq_tile_k`` = gmm_v2's
     (GEMM1, GEMM2) k tiles (fused_moe_v2.WeightFormat.FP4_BQ). ``shared_k_shards``
     (with ``shared_limit``): the shared down weight's scale is [shards, H], its
-    K quantized per shard as a TP-sharded shared expert quantizes it.
+    K quantized per shard as a TP-sharded shared expert quantizes it. A k512_bq
+    op leaves the router weights unscaled and multiplies the combined routed
+    output by ``routed_scaling_factor`` in BF16 before the shared add (the
+    default path's order); it needs the in-op shared expert.
     """
     import jax
     import jax.numpy as jnp
@@ -443,7 +446,14 @@ def make_fused_ep_moe(
         if shared is not None:
             push["shared_expert"] = tuple(shared)
             push["shared_limit"] = float(shared_limit)
-            push["shared_output_scale"] = 1.0
+            # k512_bq: the default path's routed scale, a BF16 multiply of the
+            # combined routed output before the shared add (deepseek_v2
+            # forward_normal); the router weights stay unscaled.
+            push["shared_output_scale"] = (
+                float(routed_scaling_factor) if bq_tile_k is not None else 1.0
+            )
+        elif bq_tile_k is not None:
+            raise ValueError("expert_format k512_bq runs with the in-op shared expert")
         return kernel_fn(
             x,
             w1,
@@ -463,7 +473,9 @@ def make_fused_ep_moe(
             sharded_plan=sharded_plan,
             scoring_fn=scoring_fn,
             score_bias=score_bias.astype(jnp.float32),
-            routed_scaling_factor=routed_scaling_factor,
+            routed_scaling_factor=(
+                1.0 if bq_tile_k is not None else routed_scaling_factor
+            ),
             logical_intermediate_size=logical_intermediate_size,
             preprocess_topology=None,
             dispatch=chosen,

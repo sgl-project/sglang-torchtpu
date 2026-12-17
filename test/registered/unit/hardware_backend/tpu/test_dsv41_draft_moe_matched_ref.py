@@ -12,6 +12,7 @@ import unittest
 
 os.environ.setdefault("JAX_PLATFORMS", "cpu")
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -127,6 +128,41 @@ class TestMatchedRef(CustomTestCase):
         e8 = np.abs(np.asarray(tp8, np.float32) - exact).mean()
         e1 = np.abs(np.asarray(tp1, np.float32) - exact).mean()
         self.assertLess(e8, e1)  # per-shard scales are finer than one over all K
+
+    def test_shared_activation_rounds_after_the_silu(self):
+        """torch_tpu's SiLU rounds its f32 result to BF16 before the BF16 product
+        with up: gate 1.3125, up 1.5 gives 1.546875 (not 1.5625 rounding after
+        the sigmoid, nor 1.5546875 rounding after the product)."""
+        g = jnp.asarray([[1.3125, 20.0]], jnp.bfloat16)
+        u = jnp.asarray([[1.5, -30.0]], jnp.bfloat16)  # 20 and -30 clamp to +-10
+        out = ref.shared_swiglu(g, u)
+        self.assertEqual(out.dtype, jnp.bfloat16)
+        self.assertEqual(float(out[0, 0]), 1.546875)
+        self.assertAlmostEqual(float(out[0, 1]), -100.0, delta=0.5)
+
+    def test_routed_scale_multiplies_the_bf16_combined_output(self):
+        """Weight 0.3 (BF16 0.30078125) on a unit expert output, scale 1.5:
+        0.451171875 (folding 1.5 into the weight before BF16 gives 0.44921875)."""
+        out = ref.routed_partial(
+            jnp.ones((1, 1, 4), jnp.bfloat16), jnp.asarray([[0.3]], jnp.float32), 1.5
+        )
+        self.assertEqual(float(out[0, 0]), 0.451171875)
+        folded = ref.combine(jnp.ones((1, 1, 4), jnp.bfloat16), jnp.asarray([[0.45]]))
+        self.assertEqual(float(folded[0, 0]), 0.44921875)
+
+    def test_router_rounds_scores_to_bf16_before_the_bias(self):
+        """A near tie for the last slot: logits 0 (bias 5e-4) and 2^-8 (bias 0).
+        With BF16 softplus and sqrt the first wins (0.832531 vs 0.832031); in f32
+        the second would (0.833055 vs 0.833728)."""
+        logits = jnp.asarray([[4.0, 3.0, 0.0, 0.00390625]], jnp.bfloat16)
+        bias = jnp.asarray([0.0, 0.0, 0.0005, 0.0], jnp.float32)
+        w, ids = ref.fallback_route(logits, bias, topk=3)
+        self.assertEqual(sorted(np.asarray(ids)[0].tolist()), [0, 1, 2])
+        f32 = jnp.sqrt(jax.nn.softplus(logits.astype(jnp.float32))) + bias
+        self.assertEqual(
+            sorted(np.asarray(jax.lax.top_k(f32, 3)[1])[0].tolist()), [0, 1, 3]
+        )
+        np.testing.assert_allclose(float(jnp.sum(w)), 1.0, rtol=1e-6)
 
 
 if __name__ == "__main__":

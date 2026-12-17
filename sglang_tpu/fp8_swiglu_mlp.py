@@ -486,6 +486,18 @@ def fp8_swiglu_down(
     return xla_quantized_matmul(h, w2, s2, scale_floor=scale_floor)
 
 
+def silu_and_mul_with_clamp_torch_tpu(gate, up, limit):
+    """The TP-sharded shared MLP's activation on TPU (deepseek_v2.DeepseekV2MLP):
+    BF16 gate and up clamped in BF16, torch_tpu's SiLU of the gate (computed in
+    f32 as gate / (1 + exp(-gate)), the result rounded to BF16), times the BF16
+    up in BF16. (silu_and_mul_with_clamp above rounds after the sigmoid instead.)"""
+    gate = jnp.minimum(gate, jnp.asarray(limit, gate.dtype))
+    up = jnp.clip(up, jnp.asarray(-limit, up.dtype), jnp.asarray(limit, up.dtype))
+    g = gate.astype(jnp.float32)
+    silu = (g / (1.0 + jnp.exp(-g))).astype(gate.dtype)
+    return silu * up
+
+
 def fp8_swiglu_mlp_k_shards(
     x: jax.Array,
     w13: jax.Array,
@@ -497,17 +509,27 @@ def fp8_swiglu_mlp_k_shards(
     scale_floor: float | None = None,
     x_absmax: jax.Array | None = None,
 ) -> jax.Array:
-    """fp8_swiglu_mlp with the down projection quantized the way a TP-sharded
-    shared expert quantizes it, computed on replicated rows: w2 [I, H] fp8 holds
-    tp = s2.shape[0] K shards of I / tp rows, each quantized with its own
-    per-output-channel scale s2[r] [H]. Each shard's activation is quantized per
-    row on its own, its BF16 partial is formed as fp8_swiglu_down's, and the
-    partials are summed in f32 in shard order and cast to BF16 (the TP
-    all-reduce). The gate_up half is column parallel under TP, so its per-row
-    activation and per-output-channel weight scales are the replicated ones."""
-    h = fp8_swiglu_gate_up(
-        x, w13, s13, limit=limit, scale_floor=scale_floor, x_absmax=x_absmax
+    """The shared expert as the default TP-sharded layer computes it, on
+    replicated rows. The gate_up half is column parallel under TP, so its per-row
+    activation and per-output-channel weight scales are the replicated ones; its
+    activation is the TPU module's (silu_and_mul_with_clamp_torch_tpu). w2 [I, H]
+    fp8 holds tp = s2.shape[0] K shards of I / tp rows, each quantized with its
+    own per-output-channel scale s2[r] [H]. Each shard's activation is quantized
+    per row on its own, its BF16 partial is formed as fp8_swiglu_down's, and the
+    partials are summed in f32 in shard order and cast to BF16."""
+    if x_absmax is not None and (
+        x_absmax.shape != x.shape[:-1] + (1,) or x_absmax.dtype != x.dtype
+    ):
+        raise ValueError(
+            f"x_absmax must be {jnp.dtype(x.dtype).name}{x.shape[:-1] + (1,)}; "
+            f"got {jnp.dtype(x_absmax.dtype).name}{tuple(x_absmax.shape)}"
+        )
+    gate, up = jnp.split(
+        xla_quantized_matmul(x, w13, s13, scale_floor=scale_floor, x_absmax=x_absmax),
+        2,
+        axis=-1,
     )
+    h = silu_and_mul_with_clamp_torch_tpu(gate, up, limit)
     tp = s2.shape[0]
     shard = w2.shape[0] // tp
     total = None
