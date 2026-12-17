@@ -394,6 +394,8 @@ def _kn_chip_sharded_impl(
     scoped_b3_w1_outer_idx: int = -1,
     pg_swa_input_hbm: bool | None = None,
     swa_compact_w_pg: int | None = None,
+    use_swa_hoist: bool = False,
+    use_ful_hoist: bool = False,
     final_norm_only_last: bool = False,
     final_eps: float = 1e-5,
     final_scale_input: bool = False,
@@ -735,8 +737,19 @@ def _kn_chip_sharded_impl(
             next(it)
 
     split_b2_rpad_any = split_b2_rpad_swa or split_b2_rpad_ful
-    max_slots = max(rpa_cfg_swa.num_slots, rpa_cfg_ful.num_slots)
-    written_cnt_smem_ref = next(it)
+    max_slots = max(
+        rpa_cfg_swa.num_slots,
+        rpa_cfg_ful.num_slots,
+        rpa_short_cfg_swa.num_slots if rpa_short_cfg_swa is not None else 0,
+        rpa_short_cfg_ful.num_slots if rpa_short_cfg_ful is not None else 0,
+    )
+    _raw_wr_smem_ref = next(it)
+    _has_short_any_sm = (rpa_short_cfg_swa is not None) or (rpa_short_cfg_ful is not None)
+    written_cnt_smem_ref = (
+        _raw_wr_smem_ref.at[pl.ds(0, rpa_short_meta_off)]
+        if _has_short_any_sm
+        else _raw_wr_smem_ref
+    )
     if world_size == 16:
         rpad_bkv_sems_max = msc_outer["rs_pair_ssem"].at[pl.ds(0, max_slots)]
     else:
@@ -762,6 +775,8 @@ def _kn_chip_sharded_impl(
     else:
         pg_hbm_buf = pg_hbm_meta = pg_hbm_sem = None
     swa_compact_smem = next(it) if use_swa_compact else None
+    swa_hoist_smem = next(it) if use_swa_hoist else None
+    ful_hoist_smem = next(it) if use_ful_hoist else None
     pg_swa_ref = (
         swa_compact_smem
         if use_swa_compact
@@ -778,6 +793,18 @@ def _kn_chip_sharded_impl(
         if pg_ful_stride > 0
         else (pg_hbm_buf.shape[0] // 2 if pg_ful_in_hbm else 0)
     )
+
+    def _hoist_call_kw(is_full: bool, *, for_prepare: bool = False) -> dict:
+        if is_full:
+            kw = {"ful_hoist_smem": ful_hoist_smem} if ful_hoist_smem is not None else {}
+            if not for_prepare:
+                if pg_ful_in_hbm and (not pg_swa_in_hbm) and (ful_hoist_smem is not None):
+                    kw["reset_pg_hbm_meta"] = False
+                if ful_hoist_smem is not None and (rows < 512):
+                    kw["cache_ful_sched"] = True
+                    kw["ful_sched_meta_off"] = 2 + max_slots
+            return kw
+        return {"swa_hoist_smem": swa_hoist_smem} if swa_hoist_smem is not None else {}
     rpad_q_outer = next(it) if split_b2_rpad_any else None
     rpad_gate_outer = next(it) if split_b2_rpad_any else None
     if (not use_3scope) and outer_2s_l2:
@@ -1136,7 +1163,7 @@ def _kn_chip_sharded_impl(
                         else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                     )
                     short_meta_smem = (
-                        written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                        _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                         if rpa_short_cfg is not None
                         else None
                     )
@@ -1253,6 +1280,7 @@ def _kn_chip_sharded_impl(
                                 one_block_per_seq=rpa_one_blk, prestarted_bkv_state=pre_state,
                                 use_grp_vec=rpa_grp_vec, swabatch_thresh=(1 << 30,),
                                 swa_compact_w_pg=swa_compact_w_pg,
+                                **_hoist_call_kw(False),
                                 **_pg_hbm_call_kw(
                                     eff_pg_swa_stride,
                                     pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -1281,6 +1309,7 @@ def _kn_chip_sharded_impl(
                                 quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                                 quest_smem_base=rpa_q_smem_base,
                                 swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                **_hoist_call_kw(is_full),
                                 **_pg_hbm_call_kw(
                                     eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                                     pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -1318,6 +1347,7 @@ def _kn_chip_sharded_impl(
                                 kv_pack_bd4=rpa_kv_pack_bd4,
                                 swabatch_thresh=(1 << 30,),
                                 swa_compact_w_pg=swa_compact_w_pg,
+                                **_hoist_call_kw(False, for_prepare=True),
                             )
                         return _prepare_rpad_dmas_maybe_short(
                             kv_lens_ref=kv_lens_ref, page_indices_ref=pg_ref,
@@ -1331,6 +1361,7 @@ def _kn_chip_sharded_impl(
                             short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                             short_meta_smem=short_meta_smem, skip_kv_write=True,
                             swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                            **_hoist_call_kw(is_full, for_prepare=True),
                         )
 
                     if defer_b2_weights:
@@ -1565,7 +1596,7 @@ def _kn_chip_sharded_impl(
                             else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                         )
                         short_meta_smem = (
-                            written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                            _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                             if rpa_short_cfg is not None
                             else None
                         )
@@ -1594,6 +1625,7 @@ def _kn_chip_sharded_impl(
                                 short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                                 short_meta_smem=short_meta_smem, skip_kv_write=True,
                                 swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                **_hoist_call_kw(is_full, for_prepare=True),
                             )
                             q_for_rpa = rpad_q_outer.at[:, pl.ds(0, 8), :] if (world_size == 16 and not rpa_kv_pack_bd4) else rpad_q_outer
                             _run_rpad_vmem_maybe_short(
@@ -1618,6 +1650,7 @@ def _kn_chip_sharded_impl(
                                 quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                                 quest_smem_base=rpa_q_smem_base,
                                 swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                **_hoist_call_kw(is_full),
                                 **_pg_hbm_call_kw(
                                     eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                                     pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -1740,7 +1773,7 @@ def _kn_chip_sharded_impl(
                             else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                         )
                         short_meta_smem = (
-                            written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                            _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                             if rpa_short_cfg is not None
                             else None
                         )
@@ -1762,6 +1795,7 @@ def _kn_chip_sharded_impl(
                             short_cap_tokens=rpa_short_cap, short_meta_smem=short_meta_smem,
                             skip_kv_write=True,
                             swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                            **_hoist_call_kw(is_full, for_prepare=True),
                         )
                         if raw is None or len(raw) == 0:
                             return (jnp.int32(0), jnp.int32(0), jnp.bool_(False))
@@ -1922,7 +1956,7 @@ def _kn_chip_sharded_impl(
                                 else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                             )
                             short_meta_smem = (
-                                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                                _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                                 if rpa_short_cfg is not None
                                 else None
                             )
@@ -1985,6 +2019,7 @@ def _kn_chip_sharded_impl(
                                     quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                                     quest_smem_base=rpa_q_smem_base,
                                     swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                    **_hoist_call_kw(is_full),
                                     **_pg_hbm_call_kw(
                                         eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                                         pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -2236,7 +2271,7 @@ def _kn_chip_sharded_impl(
                 else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
             )
             short_meta_smem = (
-                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                 if rpa_short_cfg is not None
                 else None
             )
@@ -2273,6 +2308,7 @@ def _kn_chip_sharded_impl(
                     one_block_per_seq=rpa_one_blk, prestarted_bkv_state=pre_st,
                     use_grp_vec=rpa_grp_vec, swabatch_thresh=(1 << 30,),
                     swa_compact_w_pg=swa_compact_w_pg,
+                    **_hoist_call_kw(False),
                     **_pg_hbm_call_kw(
                         eff_pg_swa_stride,
                         pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -2301,6 +2337,7 @@ def _kn_chip_sharded_impl(
                     quest_words_vmem_ref=quest_refs[2], quest_dma_sem=quest_dma_sem,
                     quest_smem_base=rpa_q_smem_base,
                     swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                    **_hoist_call_kw(is_full),
                     **_pg_hbm_call_kw(
                         eff_pg_ful_stride if is_full else eff_pg_swa_stride,
                         pg_hbm_buf, pg_hbm_meta, pg_hbm_sem,
@@ -2328,7 +2365,7 @@ def _kn_chip_sharded_impl(
                 else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
             )
             short_meta_smem = (
-                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                 if rpa_short_cfg is not None
                 else None
             )
@@ -2357,6 +2394,7 @@ def _kn_chip_sharded_impl(
                     short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                     short_meta_smem=short_meta_smem, skip_kv_write=True,
                     swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                    **_hoist_call_kw(is_full, for_prepare=True),
                 )
                 _b3_rpad_tail(
                     is_full=is_full,
@@ -2928,7 +2966,7 @@ def _kn_chip_sharded_impl(
                                 else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                             )
                             short_meta_smem = (
-                                written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                                _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                                 if rpa_short_cfg is not None
                                 else None
                             )
@@ -2950,6 +2988,7 @@ def _kn_chip_sharded_impl(
                                 short_cap_tokens=rpa_short_cap, short_meta_smem=short_meta_smem,
                                 skip_kv_write=True,
                                 swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                **_hoist_call_kw(is_full, for_prepare=True),
                             )
                             if raw is None or len(raw) == 0:
                                 return (jnp.int32(0), jnp.int32(0), jnp.bool_(False))
@@ -3384,7 +3423,7 @@ def _kn_chip_sharded_impl(
                         else rpad_bkv_sems_max.at[pl.ds(0, rpa_cfg.num_slots)]
                     )
                     short_meta_smem = (
-                        written_cnt_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
+                        _raw_wr_smem_ref.at[pl.ds(rpa_short_meta_off, 4)]
                         if rpa_short_cfg is not None
                         else None
                     )
@@ -3433,6 +3472,7 @@ def _kn_chip_sharded_impl(
                                     short_cap_tokens=rpa_short_cap, short_meta_smem=short_meta_smem,
                                     skip_kv_write=True,
                                     swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                    **_hoist_call_kw(is_full, for_prepare=True),
                                 )
                             )
 
@@ -3497,6 +3537,7 @@ def _kn_chip_sharded_impl(
                                         kv_pack_bd4=rpa_kv_pack_bd4,
                                         swabatch_thresh=(1 << 30,),
                                         swa_compact_w_pg=swa_compact_w_pg,
+                                        **_hoist_call_kw(False, for_prepare=True),
                                     )
                                 else:
                                     pre_st = _prepare_rpad_dmas_maybe_short(
@@ -3511,6 +3552,7 @@ def _kn_chip_sharded_impl(
                                         short_cfg=rpa_short_cfg, short_cap_tokens=rpa_short_cap,
                                         short_meta_smem=short_meta_smem, skip_kv_write=True,
                                         swa_compact_w_pg=(None if is_full else swa_compact_w_pg),
+                                        **_hoist_call_kw(is_full, for_prepare=True),
                                     )
                                 _b3_rpad_tail(
                                     is_full=is_full,
@@ -3789,6 +3831,47 @@ def _kn_chip_sharded_impl(
             w_pg=swa_compact_w_pg,
             page_size=rpa_page_size_swa,
             sliding_window=rpa_sliding_window_swa,
+        )
+    if pg_hbm_meta is not None and pg_ful_in_hbm and (not pg_swa_in_hbm) and (ful_hoist_smem is not None):
+        pg_hbm_meta[0] = 0
+        pg_hbm_meta[1] = 0
+        pg_hbm_meta[2] = -1
+        pg_hbm_meta[3] = -1
+    if swa_hoist_smem is not None:
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            populate_swa_hoist_smem,
+        )
+
+        _ps_swa_h = int(kv_swa_bundle.shape[2]) * (
+            4 if rpa_kv_pack_bd4 else (2 if rpa_kv_pack_dense2 else 1)
+        )
+        populate_swa_hoist_smem(
+            kv_lens_ref=kv_lens_ref,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            distribution_ref=dist_swa_ref,
+            swa_hoist_smem=swa_hoist_smem,
+            page_size=_ps_swa_h,
+            sliding_window=rpa_sliding_window_swa,
+            swa_compact_w_pg=swa_compact_w_pg,
+            dq=1,
+        )
+    if ful_hoist_smem is not None:
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+            populate_ful_hoist_smem,
+        )
+
+        _ps_ful_h = int(kv_ful_bundle.shape[2]) * (
+            4 if rpa_kv_pack_bd4 else (2 if rpa_kv_pack_dense2 else 1)
+        )
+        populate_ful_hoist_smem(
+            kv_lens_ref=kv_lens_ref,
+            cu_q_lens_ref=cu_q_lens_ref,
+            cu_kv_lens_ref=cu_kv_lens_ref,
+            distribution_ref=dist_ful_ref,
+            ful_hoist_smem=ful_hoist_smem,
+            page_size=_ps_ful_h,
+            dq=1,
         )
     pltpu.make_async_copy(stream_chip_hbm, s_buf, sems["s_in_sem"].at[0]).wait()
     if not l0_attn_first:
@@ -5318,8 +5401,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
 
     vmem, hbm, smem, sem = st["vmem"], st["hbm"], pltpu.SMEM, st["sem"]
     v_sp, h_sp = st["v_sp"], st["h_sp"]
-    max_slots = max(plan_swa["cfg"].num_slots, plan_ful["cfg"].num_slots)
-    max_smem = max(plan_swa["smem_words"], plan_ful["smem_words"])
+    max_slots = max(
+        plan_swa["cfg"].num_slots,
+        plan_ful["cfg"].num_slots,
+        plan_swa["short_cfg"].num_slots if plan_swa["short_cfg"] is not None else 0,
+        plan_ful["short_cfg"].num_slots if plan_ful["short_cfg"] is not None else 0,
+    )
+    _ful_sched_slot_pad = max(0, max_slots - plan_ful["cfg"].num_slots)
+    max_smem = max(plan_swa["smem_words"], plan_ful["smem_words"] + _ful_sched_slot_pad)
     has_quest_swa = bool(plan_swa["has_quest"])
     has_quest_ful = bool(plan_ful["has_quest"])
     any_quest = has_quest_swa or has_quest_ful
@@ -5328,6 +5417,57 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         plan_ful["n_kmm_slots"] if has_quest_ful else 0,
     )
     has_short_any = (plan_swa["short_cfg"] is not None) or (plan_ful["short_cfg"] is not None)
+    _live_pg_w = (
+        (
+            max_num_seqs * swa_compact_w_pg
+            if use_swa_compact
+            else (0 if pg_swa_in_hbm else max_num_seqs * pps_swa)
+        )
+        + (0 if pg_ful_in_hbm else max_num_seqs * pps_ful)
+        + (2 * max_pg_stride + 4 if any_pg_hbm else 0)
+        + 4 * max_num_seqs
+        + 32
+    )
+    _f_cfg_h = plan_ful["cfg"]
+    if _f_cfg_h.loop_kind == "ring4k" and plan_ful["grp_vec"]:
+        _p1_s_h, _p1_blk_h = max_num_seqs, max(_f_cfg_h.ring_group_size * _f_cfg_h.max_ring_pages, 1)
+    elif sh_grp_ful > 0 and _f_cfg_h.priv_group_size > 1 and _f_cfg_h.priv_blk_pages > 0:
+        _p1_s_h, _p1_blk_h = sh_grp_ful, _f_cfg_h.priv_group_size * _f_cfg_h.priv_blk_pages
+    else:
+        _p1_s_h, _p1_blk_h = 0, 0
+    if (not has_quest_ful) and (_p1_blk_h > 0):
+        _need_p1_smem = 2 + max_slots + 4 * (_p1_s_h + (max_num_seqs * pps_ful) // _p1_blk_h)
+        if (
+            (_need_p1_smem > max_smem)
+            and ((_live_pg_w + _need_p1_smem + (4 if has_short_any else 0)) * 4 <= 960 * 1024)
+        ):
+            max_smem = _need_p1_smem
+    from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (
+        _ENABLE_W148_KN_META_HOIST,
+        _swa_hoist_bounds_ok,
+    )
+
+    _swa_hoist_w = 2 + 3 * max_num_seqs
+    _ful_hoist_w = 2 + 4 * max_num_seqs
+    _cur_smem_w = _live_pg_w + max_smem + (4 if has_short_any else 0)
+    use_ful_hoist = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (not has_quest_ful)
+        and (rows <= 384)
+        and ((sh_grp_ful == 0) or (rows <= 128) or (max_num_seqs <= sh_grp_ful))
+        and ((_cur_smem_w + _ful_hoist_w) * 4 <= 960 * 1024)
+    )
+    if use_ful_hoist:
+        _cur_smem_w += _ful_hoist_w
+    use_swa_hoist = bool(
+        _ENABLE_W148_KN_META_HOIST
+        and (eff_sw_swa is not None)
+        and (plan_swa["cfg"].duo_sink_tokens == 0)
+        and (not has_quest_swa)
+        and _swa_hoist_bounds_ok(eff_sw_swa, page_size_swa, max_num_seqs, 1)
+        and ((rows <= 128) or use_ful_hoist)
+        and ((_cur_smem_w + _swa_hoist_w) * 4 <= 960 * 1024)
+    )
     outer_rpad_meta = [
         smem((max_smem + (4 if has_short_any else 0),), jnp.int32),
         *([sem((max_slots,))] if world_size == 8 else []),
@@ -5413,6 +5553,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if use_swa_compact
         else ()
     )
+    swa_hoist_outer = (
+        (smem((2 + 3 * max_num_seqs,), jnp.int32),)
+        if use_swa_hoist
+        else ()
+    )
+    ful_hoist_outer = (
+        (smem((2 + 4 * max_num_seqs,), jnp.int32),)
+        if use_ful_hoist
+        else ()
+    )
     def _mk_kn_extra_outer(scope_kv: bool) -> tuple:
         return (
             vmem((1, int(vecs_stack.shape[2])), jnp.float32),  # vecs_vmem (1, v_cols)
@@ -5426,6 +5576,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             *cs_vmem_shape,
             *pg_hbm_outer,
             *swa_compact_outer,
+            *swa_hoist_outer,
+            *ful_hoist_outer,
         )
 
     scoped_b3_wpre_shape = None
@@ -6538,6 +6690,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         pg_swa_stride=pg_swa_stride,
         pg_ful_stride=pg_ful_stride,
         swa_compact_w_pg=swa_compact_w_pg,
+        use_swa_hoist=use_swa_hoist,
+        use_ful_hoist=use_ful_hoist,
         pre_exp_fp8_act_scale=(
             None if eff_pre_exp_fp4_scale is not None else st["pre_exp_fp8_act_scale"]
         ),
