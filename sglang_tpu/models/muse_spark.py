@@ -4055,7 +4055,7 @@ class MuseSparkDecoderLayer(nn.Module):
                 if self._decode_norm_layout >= 5:
                     get_muse_decode_tp_ag_res_norm_op()
         if self._decode_fused_o_proj_ar > 0:
-            op_tp = int(getattr(self.self_attn.o_proj, "tp_size", 1))
+            op_tp = _layer_tp_size(self.self_attn.o_proj)
             if op_tp in (8, 16) and hidden % (128 * op_tp) == 0:
                 from sglang_tpu.moe.pallas.fused_rs_muse.attn_ar_res_norm import (
                     get_muse_decode_attn_tail_ar_res_norm_op,
