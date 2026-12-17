@@ -215,16 +215,33 @@ def _large_batch_eligible(
     )
 
 
-def _prefill_sqrtsoftplus_eligible(
-    gating_output, correction_bias, topk, num_fused_shared_experts
-) -> bool:
-    """SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER: prefill-sized
-    (> MAX_TOKENS) 384-expert sqrtsoftplus router without XLA's full sort or
-    2D row gather. Decode/verify (<= MAX_TOKENS) is never matched."""
+def _no_gather_min_rows() -> int:
+    """Minimum row count at which the bit-exact no-gather argmax router engages,
+    or 0 when disabled.
+
+    ``SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS`` (> 0) sets an explicit
+    inclusive row threshold covering both verify (e.g. >= 96) and extend
+    (1024/2048). Otherwise ``SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER=1``
+    enables it for rows > ``MAX_TOKENS`` (threshold ``MAX_TOKENS + 1`` = 65).
+    """
     from sglang_tpu.envs import envs as tpu_envs
 
+    min_rows = int(tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS.get() or 0)
+    if min_rows > 0:
+        return min_rows
+    if tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get():
+        return MAX_TOKENS + 1
+    return 0
+
+
+def _no_gather_sqrtsoftplus_eligible(
+    gating_output, correction_bias, topk, num_fused_shared_experts
+) -> bool:
+    """Whether ``biased_topk_impl`` should run the bit-exact no-gather argmax
+    router on a 384-expert sqrtsoftplus forward."""
+    min_rows = _no_gather_min_rows()
     return bool(
-        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get()
+        min_rows > 0
         and num_fused_shared_experts == 0
         and correction_bias is not None
         and correction_bias.dim() == 1
@@ -237,10 +254,13 @@ def _prefill_sqrtsoftplus_eligible(
             correction_bias.dtype == torch.float32
             or gating_output.dtype == torch.float32
         )
-        and gating_output.shape[0] > MAX_TOKENS
+        and gating_output.shape[0] >= min_rows
         and gating_output.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS
         and 0 < topk <= 8
     )
+
+
+_prefill_sqrtsoftplus_eligible = _no_gather_sqrtsoftplus_eligible
 
 
 # Non-finite clamp strictly above f32::min (-3.4e38) so XLA argmax on TPU7x
@@ -337,29 +357,7 @@ def biased_topk_around(
     if (
         scoring_func == "sqrtsoftplus"
         and expert_location_dispatch_info is None
-        # The kernel scales only inside its renormalization: an unnormalized
-        # router that scales its output keeps the sort.
-        and (renormalize or not apply_routed_scaling_factor_on_output)
-        and _sqrtsoftplus_eligible(
-            gating_output, correction_bias, topk, num_fused_shared_experts
-        )
-    ):
-        # The scores exactly as biased_topk_impl computes them; the kernel takes
-        # the biased choice, k argmax rounds, the gather and the renorm.
-        scores = torch.nn.functional.softplus(gating_output).sqrt()
-        return _run(
-            scores,
-            correction_bias,
-            topk,
-            renormalize,
-            routed_scaling_factor,
-            apply_routed_scaling_factor_on_output,
-            prescored=True,
-        )
-    if (
-        scoring_func == "sqrtsoftplus"
-        and expert_location_dispatch_info is None
-        and _prefill_sqrtsoftplus_eligible(
+        and _no_gather_sqrtsoftplus_eligible(
             gating_output, correction_bias, topk, num_fused_shared_experts
         )
     ):
@@ -381,6 +379,28 @@ def biased_topk_around(
             if apply_routed_scaling_factor_on_output:
                 topk_weights = topk_weights * routed_scaling_factor
             return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+    if (
+        scoring_func == "sqrtsoftplus"
+        and expert_location_dispatch_info is None
+        # The kernel scales only inside its renormalization: an unnormalized
+        # router that scales its output keeps the sort.
+        and (renormalize or not apply_routed_scaling_factor_on_output)
+        and _sqrtsoftplus_eligible(
+            gating_output, correction_bias, topk, num_fused_shared_experts
+        )
+    ):
+        # The scores exactly as biased_topk_impl computes them; the kernel takes
+        # the biased choice, k argmax rounds, the gather and the renorm.
+        scores = torch.nn.functional.softplus(gating_output).sqrt()
+        return _run(
+            scores,
+            correction_bias,
+            topk,
+            renormalize,
+            routed_scaling_factor,
+            apply_routed_scaling_factor_on_output,
+            prescored=True,
+        )
     if (
         scoring_func == "sigmoid"
         and expert_location_dispatch_info is None
@@ -548,10 +568,8 @@ def vision_topk_around(
         )
 
     use_decode_kernel = bool(tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.get())
-    use_prefill_no_gather = bool(
-        tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.get()
-    )
-    if not use_decode_kernel and not use_prefill_no_gather:
+    no_gather_min_rows = _no_gather_min_rows()
+    if not use_decode_kernel and no_gather_min_rows <= 0:
         return keep()
     bound, dispatch_info = moe.topk.routing_inputs()
     non_padded = bound if num_token_non_padded is None else num_token_non_padded
@@ -570,14 +588,20 @@ def vision_topk_around(
         return keep("mega_moe")
     if routing_simulation_enabled():
         return keep("routing_simulation")
-    is_prefill = logits.dim() == 2 and logits.shape[0] > MAX_TOKENS
-    if is_prefill:
+    use_no_gather = (
+        no_gather_min_rows > 0
+        and logits.dim() == 2
+        and logits.shape[0] >= no_gather_min_rows
+    )
+    if use_no_gather:
         if not (
-            use_prefill_no_gather
-            and logits.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS
-            and 0 < topk_routed <= 8
+            logits.shape[1] in SQRTSOFTPLUS_NUM_EXPERTS and 0 < topk_routed <= 8
         ):
-            return keep(f"rows_over_{MAX_TOKENS}" if use_decode_kernel else None)
+            return keep(
+                "experts"
+                if logits.shape[1] not in SQRTSOFTPLUS_NUM_EXPERTS
+                else "topk"
+            )
     else:
         if not use_decode_kernel:
             return keep()
@@ -598,10 +622,10 @@ def vision_topk_around(
         )
     choice = scores + bias
     if choice.dtype != torch.float32:
-        # An f64 bias would rank in f64; the kernel and prefill path rank f32.
+        # An f64 bias would rank in f64; the kernel and no-gather path rank f32.
         return keep(f"choice_{str(choice.dtype).removeprefix('torch.')}")
-    if is_prefill:
-        _log_vision_site(True, "prefill_no_gather", int(choice.shape[0]))
+    if use_no_gather:
+        _log_vision_site(True, "no_gather_argmax", int(choice.shape[0]))
         weights, indices = _large_batch_pick_bit_exact(scores, choice, topk_routed)
     else:
         # The kernel needs finite choices (a NaN matches no maximum, a -inf one ties

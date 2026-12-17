@@ -298,6 +298,11 @@ class TpuEnvs:
     # Decode/verify (rows <= 64) is untouched. Bitwise on finite distinct
     # choices (exact ties pick the lowest expert id); default off.
     SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER = EnvBool(False)
+    # Minimum row count (>= 1) at which the bit-exact no-gather argmax router
+    # engages on sqrtsoftplus 384-expert forwards (both verify and extend) in
+    # sglang_tpu/moe/router_topk_tpu.py. 0 (default) = off unless
+    # SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER=1 (equivalent to 65).
+    SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS = EnvInt(0)
     # DSV4.1 TP8 layout: each rank's one-group wo_a as an FP8 GEMV (requantized at load,
     # BF16 copy released) instead of the BF16 einsum (models/deepseek_v41/tp8_wo_a.py).
     # Not bitwise to the einsum (FP8 activations); default off.

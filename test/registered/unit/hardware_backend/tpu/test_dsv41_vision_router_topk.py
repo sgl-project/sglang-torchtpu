@@ -525,6 +525,45 @@ class TestVisionRouterTopkPrefillNoGather(CustomTestCase):
         self.assertTrue(torch.equal(ids[4:], ref_ids))
         self.assertTrue(torch.equal(w[4:].view(torch.int32), ref_w.view(torch.int32)))
 
+    def test_no_gather_min_rows_threshold_and_bitwise_parity(self):
+        """SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS enables the bit-exact
+        no-gather argmax path at >= min_rows (covering verify & extend) while
+        leaving rows < min_rows untouched."""
+        self.assertEqual(
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS.get(), 0
+        )
+        self.assertEqual(rt._no_gather_min_rows(), 0)
+        g = torch.Generator().manual_seed(29)
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_NO_GATHER_MIN_ROWS.override(96),
+        ):
+            self.assertEqual(rt._no_gather_min_rows(), 96)
+            for below in (24, 48, 95):
+                moe = _moe(below)
+                lg = torch.randn(below, E, generator=g)
+                orig = mock.Mock(return_value="below_min_rows")
+                self.assertEqual(
+                    hook.vision_topk(orig, moe, lg, None), "below_min_rows"
+                )
+                orig.assert_called_once()
+            for at_or_above in (96, 192, 384):
+                moe = _moe(at_or_above)
+                lg = torch.randn(at_or_above, E, generator=g)
+                want = self.original(moe, lg, None, None)
+                orig_guard = mock.Mock(
+                    side_effect=AssertionError("should engage no_gather_argmax")
+                )
+                got = hook.vision_topk(orig_guard, moe, lg, None, None)
+                self.assertTrue(torch.equal(got.topk_ids, want.topk_ids))
+                self.assertTrue(
+                    torch.equal(
+                        got.topk_weights.view(torch.int32),
+                        want.topk_weights.view(torch.int32),
+                    )
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
