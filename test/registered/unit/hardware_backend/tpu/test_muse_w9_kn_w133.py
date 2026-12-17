@@ -273,9 +273,11 @@ def test_w133_kn_routing_and_k62_tpu7x_aot_and_guards():
     kw_16_128_ex, _ = _run_case(16, 128, 18, lhs_fp8=True, with_spec_slot_arg=True, compile_aot=False)
     assert kw_16_128_ex["cfg"].spec_prime_parts == 0
 
-    # Guard: BF16 B=384 keeps existing fast_plan (unchanged by w133)
+    # Wave-155 enables fast_plan=1 on TP=16 B=384 BF16 pps<=32 while 64K (pps=128) keeps fast_plan!=1
     kw_16_384_bf, _ = _run_case(16, 384, 18, lhs_fp8=False, compile_aot=False)
-    assert kw_16_384_bf["cfg"].replica_tile_m == 0 and kw_16_384_bf["cfg"].fast_plan != 1
+    assert kw_16_384_bf["cfg"].replica_tile_m == 0 and kw_16_384_bf["cfg"].fast_plan == 1
+    kw_16_384_bf_64k, _ = _run_case(16, 384, 128, lhs_fp8=False, compile_aot=False)
+    assert kw_16_384_bf_64k["cfg"].replica_tile_m == 0 and kw_16_384_bf_64k["cfg"].fast_plan != 1
 
 
 def test_w133_replica_tile_m_interpret_race_and_0ulp_parity():

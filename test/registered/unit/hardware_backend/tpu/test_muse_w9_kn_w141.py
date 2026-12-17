@@ -175,8 +175,8 @@ def test_w141_kn_contracts_and_aot():
         (16, 64, 34, 544, 64, True, True, True, True, True, 4850.0),
         (16, 64, 34, 544, 64, False, False, True, True, True, 4450.0),
         (16, 64, 34, 544, 128, True, True, True, True, True, 4350.0),
-        # TP=16 guards: B=64 1K (pps<=5) keeps hoist_2s=False & defer_b2=True; Wave-149 enables B=128 1K hoist_2s=True
-        (16, 64, 4, 4, 0, True, True, False, True, False, 0.0),
+        # Wave-155 enables TP=16 B=64 1K hoist_2s=True; Wave-149 enables B=128 1K hoist_2s=True
+        (16, 64, 4, 4, 0, True, True, True, True, False, 0.0),
         (16, 128, 4, 4, 0, True, True, True, False, False, 0.0),
         # Pillar 2: TP=8 B=64/128 shared hoist_2s_b2=True
         (8, 64, 34, 544, 64, True, True, True, True, True, 6450.0),
