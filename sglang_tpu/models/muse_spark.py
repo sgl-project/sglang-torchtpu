@@ -1478,8 +1478,10 @@ class MuseSparkAttention(nn.Module):
             if a1_var == "v10_sp":
                 c0 = pk_rank * self.q_size
                 c1 = c0 + self.q_size
+                wqkv_fp8 = getattr(pk_w, "wqkv_fp8", None)
+                wqkv_loc = wqkv_fp8 if wqkv_fp8 is not None else pk_w.wqkvg[pk_rank]
                 qkv = (
-                    torch.matmul(xf, pk_w.wqkvg[pk_rank].to(xf.dtype)).float()
+                    torch.matmul(xf, wqkv_loc.to(xf.dtype)).float()
                     * pk_w.wqkvg_scale[pk_rank]
                 ).to(xf.dtype)
                 w_g_fp8 = getattr(pk_w, "w_gate_fp8", None)

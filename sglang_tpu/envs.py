@@ -1639,6 +1639,9 @@ class TpuEnvs:
     # w_gate sharded ([H/tp, H] uint8 view of FP8) instead of replicating [H, H] across TP ranks,
     # gathering per layer for 0-ULP identity (+3.39 GiB/dev on TP=8, +3.64 GiB/dev on TP=16).
     SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_GATE = EnvBool(False)
+    # Opt-in HBM-saving mode for Ulysses attention (A1_VARIANT="v10_sp"): shard Layers 1..N
+    # wqkvg ([H, Q+2*KV] fp8) and prefetch asynchronously across MoE (+4.13 GiB/dev on TP=8).
+    SGLANG_TPU_MUSE_KERNEL_A1_V10_SHARDED_QKV = EnvBool(False)
     # Wave-8 prefill SP Entry: Pallas async remote-copy A2A + fused Pallas embed RMSNorm.
     SGLANG_TPU_MUSE_KERNEL_ENTRY_ASYNC_A2A = EnvBool(False)
     # Wave-8 prefill Kernel A3 (v16 opt_wo): unlock bn=2048 at T=16384 (num_t_half=2, 60 MiB VMEM).
