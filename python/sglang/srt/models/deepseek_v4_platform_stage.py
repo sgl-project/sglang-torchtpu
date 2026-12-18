@@ -113,7 +113,8 @@ class NonCudaDecoderMixin:
             return
         self._next_layer = None
         if isinstance(next_layer, NonCudaDecoderMixin) and next_layer.engram is None:
-            self._next_layer = next_layer
+            # The layer stack owns this module. A child alias hides its checkpoint name on reload.
+            object.__setattr__(self, "_next_layer", next_layer)
 
     def refresh_mhc_norm_weight_cache(self):
         super().refresh_mhc_norm_weight_cache()

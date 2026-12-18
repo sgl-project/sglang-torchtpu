@@ -19,7 +19,7 @@ import torch
 _OP = None
 
 
-def hc_fence(x: torch.Tensor) -> torch.Tensor:
+def register_hc_fence() -> None:
     global _OP
     if _OP is None:
         import jax
@@ -32,4 +32,9 @@ def hc_fence(x: torch.Tensor) -> torch.Tensor:
         op = cpu_export_jax_op("sglang_tpu_pallas::dsv4_hc_mix_fence", _fence)
         op.register_fake(lambda x: torch.empty_like(x))
         _OP = op
+
+
+def hc_fence(x: torch.Tensor) -> torch.Tensor:
+    if _OP is None:
+        register_hc_fence()
     return _OP(x)

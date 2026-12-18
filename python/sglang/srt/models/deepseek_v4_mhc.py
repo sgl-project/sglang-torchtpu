@@ -22,10 +22,10 @@ TODO: move dsv4 MHC into the same abstraction
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, NamedTuple, Optional, Tuple, TypeAlias, Union
 
-import msgspec
 import torch
 import torch.nn.functional as F
 
@@ -192,7 +192,8 @@ class HcPending(NamedTuple):
     comb: torch.Tensor
 
 
-class HcState(msgspec.Struct):
+@dataclass
+class HcState:
     """The mHC state of the stream between two hyper-connections.
 
     ``streams`` is the residual ``R``, or -- out of the HIP fused boundary -- the

@@ -654,9 +654,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def _register_ops():
         # Registration must precede torch.compile tracing.
         from sglang_tpu.dsv4.dsv4_attention_backend import _register_rope_op
+        from sglang_tpu.models.deepseek_v41.hc_fence import register_hc_fence
         from sglang_tpu.models.deepseek_v41.ops import csa2, indexer
 
         _register_rope_op()  # apply_rope's Pallas RoPE op
+        register_hc_fence()
         csa2.register_csa2_ops()
         indexer.register_indexer_ops()
         return csa2, indexer
