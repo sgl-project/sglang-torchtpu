@@ -187,6 +187,8 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
             ("both_succeeded", (KVPoll.Success, KVPoll.Success), {"r0": False}),
             ("success_in_flight", (KVPoll.Success, KVPoll.Transferring), {}),
             ("failure_in_flight", (KVPoll.Failed, KVPoll.Transferring), {}),
+            ("in_flight_then_success", (KVPoll.Transferring, KVPoll.Success), {}),
+            ("in_flight_then_failure", (KVPoll.Transferring, KVPoll.Failed), {}),
         ]
     )
     def test_transfers_sharing_a_rid_vote_once_all_concluded(
