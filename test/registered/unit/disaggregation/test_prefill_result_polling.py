@@ -140,6 +140,7 @@ class _Scheduler(SchedulerDisaggregationPrefillMixin):
     """Run real scheduling and result handling with controlled intake and GPU events."""
 
     chunked_req = Scheduler.chunked_req
+    _holds_chunk_slot = Scheduler._holds_chunk_slot
     launch_batch_sample_if_needed = Scheduler.launch_batch_sample_if_needed
     # The TPU KV free fence and raiden release hooks in the prefill loop;
     # none here, and no CUDA overlap streams.
