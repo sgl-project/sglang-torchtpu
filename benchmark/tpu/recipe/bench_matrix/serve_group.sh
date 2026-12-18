@@ -152,7 +152,7 @@ if [[ "$ROLE" == "prefill" ]]; then
     export KV_OFFLOAD HICACHE_RATIO HICACHE_IO_BACKEND HICACHE_MEM_LAYOUT
     export EXTRA_ARGS="$BASE_EXTRA_ARGS \
 --disaggregation-mode prefill \
---disaggregation-transfer-backend raiden \
+--disaggregation-transfer-backend tpu-sync \
 --disaggregation-bootstrap-port $PD_BOOTSTRAP_PORT"
 else
     # Decode: no hicache (spec draft KV is not offloaded; matches the
@@ -160,7 +160,7 @@ else
     export KV_OFFLOAD=0
     export EXTRA_ARGS="$BASE_EXTRA_ARGS \
 --disaggregation-mode decode \
---disaggregation-transfer-backend raiden"
+--disaggregation-transfer-backend tpu-sync"
 fi
 
 # No bring-up retry on purpose: a relaunch loop can orphan scheduler
