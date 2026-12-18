@@ -63,6 +63,10 @@ _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
 # Atomic kill switch for W9=0 TP=16 <=32K Full-Attn bkv=4096.
 _ENABLE_W9_OFF_TP16_16K_BKV4096 = True
+# Atomic kill switch for lowering W9=0 <=32K Full-Attn bkv=4096 threshold from 16K to 8K cap.
+_ENABLE_W9_OFF_FULL_8K_BKV4096 = True
+# Atomic kill switch for W9=0 <=32K Full-Attn bkv=4096 s2 (discard mixed_s3).
+_ENABLE_W9_OFF_FULL_BKV4K_S2 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
 _ENABLE_W9_OFF_TP16_LC_BQ8192 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bkv=8192 + s2.
@@ -924,9 +928,12 @@ def _invoke_v3_kernel(
                         )
                         and not use_w9_preset
                         and not is_lc_full
-                        and per_seq_kv_capacity >= 16384
+                        and per_seq_kv_capacity >= (
+                            8192 if _ENABLE_W9_OFF_FULL_8K_BKV4096 else 16384
+                        )
                         and num_q_tokens >= 4096
                         and "nobkv4096" not in raw_all_toks
+                        and "nobkv4k" not in raw_all_toks
                         and "full_nobkv4k" not in raw_all_toks
                     )
                     or "full_bkv4k" in all_prefill_toks
@@ -951,7 +958,27 @@ def _invoke_v3_kernel(
         }
         if allow_tp16_sq and is_tp16_sq_shape:
             prefill_opts.add("tp16_sq")
-        if is_lc_full and "s2" in eff_lc_toks:
+        if (
+            (is_lc_full and "s2" in eff_lc_toks)
+            or (
+                sliding_window is None
+                and not is_lc_full
+                and "full_s2" in raw_all_toks
+            )
+            or (
+                _ENABLE_W9_OFF_FULL_BKV4K_S2
+                and not use_w9_preset
+                and sliding_window is None
+                and not is_lc_full
+                and prefill_mode in _STATIONARY_Q_M0_MODES
+                and (
+                    (is_tp8_sq_shape and use_dense2 and not use_bd4)
+                    or is_tp16_sq_target
+                )
+                and extra.get("m_block_sizes", (0, 0))[1] >= 4096
+                and not (raw_all_toks & {"s3", "mixed_s3", "nos2", "full_s3"})
+            )
+        ):
             prefill_opts.discard("mixed_s3")
         if is_lc_full and "prefix_fast" in eff_lc_toks:
             prefill_opts.add("prefix_fast")
