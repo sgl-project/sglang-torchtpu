@@ -699,27 +699,44 @@ class TestTpuSchedulerExtension(CustomTestCase):
     def test_drain_polls_senders_and_takes_the_group_minimum(self):
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
-        polled = []
+        trace = []
 
         def sender(name, drained):
-            return SimpleNamespace(
-                poll=lambda: polled.append(name), drained=lambda: drained
-            )
+            def poll():
+                trace.append(("poll", name))
+
+            def is_drained():
+                trace.append(("drained", name))
+                return drained
+
+            return SimpleNamespace(poll=poll, drained=is_drained)
 
         senders = [sender("a", True), sender("b", True), sender("c", False)]
         extension = TpuSchedulerExtension()
         # No group, or a group of one rank, keeps each sender's own state.
+        # Every sender must be polled before any drain state is read.
         with patch("torch.distributed.get_world_size", return_value=1):
             self.assertEqual(
                 list(extension.poll_drained(senders, (None, object()))),
                 [True, True, False],
             )
-        self.assertEqual(polled, ["a", "b", "c"])
+        self.assertEqual(
+            trace,
+            [
+                ("poll", "a"),
+                ("poll", "b"),
+                ("poll", "c"),
+                ("drained", "a"),
+                ("drained", "b"),
+                ("drained", "c"),
+            ],
+        )
 
         def peer_still_sending(bits, op, group):
             self.assertEqual(op, torch.distributed.ReduceOp.MIN)
             bits[1] = 0
 
+        trace.clear()
         with (
             patch("torch.distributed.get_world_size", return_value=2),
             patch("torch.distributed.all_reduce", side_effect=peer_still_sending),
@@ -727,6 +744,10 @@ class TestTpuSchedulerExtension(CustomTestCase):
             self.assertEqual(
                 extension.group_drained(senders, (object(),)), [True, False, False]
             )
+        self.assertEqual(
+            trace,
+            [("drained", "a"), ("drained", "b"), ("drained", "c")],
+        )
 
     def test_hicache_load_pages_only_for_prefill_host_loads(self):
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
