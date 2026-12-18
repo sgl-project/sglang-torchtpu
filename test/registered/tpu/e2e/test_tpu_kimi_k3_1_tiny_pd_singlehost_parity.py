@@ -6,7 +6,9 @@ router, and serves them again; the decode pod runs the decode role from the
 start. Each prompt's P/D output must equal the colocated engine's token for
 token. The decode's DSA indexer reads the index keys the prefill sent, its
 sparse MLA reads the sent NoPE and RoPE pages, and its KDA layers resume from
-the sent state, so a lost or misplaced byte changes the greedy tokens.
+the sent state. The weights are dummy, so the greedy tokens barely depend on
+those contents: the job checks that the handoff registers, sends and reads
+every pool at Kimi-K3.1's shapes.
 
 The prompts: 300 tokens (under the DSA top-k of 2048), 3000 (over it), 10000
 (three prefill chunks), then the 10000-token prompt again, after the prefill's
