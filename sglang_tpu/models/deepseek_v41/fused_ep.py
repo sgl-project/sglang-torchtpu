@@ -158,7 +158,7 @@ def make_fused_ep_moe(
     kernel_fn=None,
     jit: bool = True,
 ):
-    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank, expert_slot]) -> out``.
+    """Return ``(x, gating, w1, w2, w1_scale, w2_scale, score_bias[, rank, expert_slot, expert_load]) -> out``.
 
     x bf16 [T, H] and gating f32 [T, E] raw router logits, both sharded on the
     1-D EP mesh with T % ep == 0; padding rows carry all -inf logits and come
@@ -177,7 +177,9 @@ def make_fused_ep_moe(
     rank operand itself under a plain ``jax.jit``; a torch_tpu export must pass
     it as an int32 ``[ep, 1]`` operand sharded on the mesh axis (see
     fused_ep_op.py). ``expert_slot`` is optional static expert placement
-    forwarded to ``fused_ep_moe_v2`` when provided. ``kernel_fn`` replaces
+    forwarded to ``fused_ep_moe_v2`` when provided. With ``expert_load`` (int32
+    ``[physical slots]``, replicated) the result is ``(out, expert_load + the
+    rows this call sent to each slot)``. ``kernel_fn`` replaces
     ``fused_ep_moe_v2`` (tests).
     """
     import jax
@@ -210,15 +212,18 @@ def make_fused_ep_moe(
         score_bias,
         rank=None,
         expert_slot=None,
+        expert_load=None,
     ):
         # Static per traced shape: x holds every rank's rows.
         shape_dispatch = resolve_dispatch(
             dispatch, rows_per_rank=int(x.shape[0]) // ep, push_max_rows=push_max_rows
         )
         shape_push_options = push_options if shape_dispatch == DISPATCH_PUSH else None
-        placement = {}
+        optional = {}
         if expert_slot is not None:
-            placement["expert_slot"] = expert_slot
+            optional["expert_slot"] = expert_slot
+        if expert_load is not None:
+            optional["expert_load"] = expert_load
         return kernel_fn(
             x,
             w1,
@@ -243,7 +248,7 @@ def make_fused_ep_moe(
             preprocess_topology=None,
             dispatch=shape_dispatch,
             push_options=shape_push_options,
-            **placement,
+            **optional,
         )
 
     return jax.jit(moe) if jit else moe
