@@ -182,19 +182,25 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("failed_first", (KVPoll.Failed, KVPoll.Success)),
-            ("failed_last", (KVPoll.Success, KVPoll.Failed)),
+            ("failed_first", (KVPoll.Failed, KVPoll.Success), {"r0": True}),
+            ("failed_last", (KVPoll.Success, KVPoll.Failed), {"r0": True}),
+            ("both_succeeded", (KVPoll.Success, KVPoll.Success), {"r0": False}),
+            ("success_in_flight", (KVPoll.Success, KVPoll.Transferring), {}),
+            ("failure_in_flight", (KVPoll.Failed, KVPoll.Transferring), {}),
         ]
     )
-    def test_a_failed_transfer_outvotes_a_retry_sharing_its_rid(self, name, polls):
-        """A failed transfer and a retry reusing its rid in one stage's queue vote
-        failed, in either queue order, as a failure on another stage would."""
+    def test_transfers_sharing_a_rid_vote_once_all_concluded(
+        self, name, polls, expected
+    ):
+        """A failed transfer and a retry reusing its rid in one stage's queue are
+        concluded by one vote: none while either is in flight, failed if either
+        failed, in either queue order."""
         reqs = []
         for room, poll in enumerate(polls):
             sender = Mock(group_failure_requires_drain=False)
             sender.poll.return_value = poll
             reqs.append(_req(room=room, sender=sender))
-        self.assertEqual(_Stage(reqs).vote(), {"r0": True})
+        self.assertEqual(_Stage(reqs).vote(), expected)
 
     def test_unlisted_rid_is_left_in_flight(self):
         stage = _Stage([_req()])
