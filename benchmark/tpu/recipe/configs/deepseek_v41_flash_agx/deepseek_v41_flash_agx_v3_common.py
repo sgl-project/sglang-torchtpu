@@ -221,9 +221,15 @@ def build_v3(
         config["runtime_env"].update(SIM_ACCEPTANCE_ENV)
     else:
         # None unsets the key in the launched server's environment, so a value
-        # inherited from the parent shell cannot turn simulation back on.
+        # inherited from the parent shell cannot turn simulation back on. The
+        # on-device switch is only removed from the recipe: it does nothing
+        # without SGLANG_SIMULATE_ACC_LEN, and a harness that re-binds the
+        # simulation keys for a benchmark point keeps its own value.
         for key in SIM_ACCEPTANCE_ENV:
-            config["runtime_env"][key] = None
+            if key == "SGLANG_TPU_DSV41_SIM_ACCEPT_ON_DEVICE":
+                config["runtime_env"].pop(key, None)
+            else:
+                config["runtime_env"][key] = None
     config["runtime_env"].update(env)
     # Strict BF16 draft head is mandatory on every concurrency and cannot be overridden.
     config["runtime_env"].update(BF16_DRAFT_HEAD_ENV)
