@@ -5,7 +5,7 @@ import os
 import sys
 import unittest
 from types import ModuleType
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -100,16 +100,39 @@ class TestRopePairSwap(CustomTestCase):
         self.assertEqual(rope._PAIR_SWAP_MATRICES, {})
 
     def test_install_rebinds_the_rotary_helper(self):
-        # Stub modules: the real package imports the whole rotary stack.
+        # Stub modules: the real packages import the whole rotary stack and the DiT.
         package_name = "sglang.multimodal_gen.runtime.layers.rotary_embedding"
         utils = ModuleType(f"{package_name}.utils")
         utils.apply_rotary_embedding = apply_rotary_embedding_native
         package = ModuleType(package_name)
         package.utils = utils
-        with patch.dict(sys.modules, {package_name: package, utils.__name__: utils}):
+        package.RotaryEmbedding = type("RotaryEmbedding", (), {})
+        custom_op = ModuleType("sglang.multimodal_gen.runtime.layers.custom_op")
+        custom_op.CustomOp = MagicMock()
+        zimage = ModuleType("sglang.multimodal_gen.runtime.models.dits.zimage")
+        zimage.ZImageTransformer2DModel = type(
+            "ZImageTransformer2DModel",
+            (),
+            {"_build_rope_cache": staticmethod(lambda freqs_cis: ("cache", "pos", 1j))},
+        )
+        stubs = {m.__name__: m for m in (package, utils, custom_op, zimage)}
+        with (
+            patch.dict(sys.modules, stubs),
+            patch.object(rope, "_ORIGINAL_BUILD_ROPE_CACHE", None),
+        ):
             rope.install()
+            # Z-Image's caches come without the complex table.
+            self.assertEqual(
+                zimage.ZImageTransformer2DModel._build_rope_cache(None),
+                ("cache", "pos", None),
+            )
         self.assertIs(
             utils.apply_rotary_embedding, rope.apply_rotary_embedding_pair_swap
+        )
+        custom_op.CustomOp.register_oot_forward.assert_called_once_with(
+            package.RotaryEmbedding,
+            fn=rope.rotary_embedding_forward_tpu,
+            platform_key="tpu",
         )
 
 
