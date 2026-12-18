@@ -1492,6 +1492,8 @@ class RaidenKVSender(CommonKVSender):
     # Whether the decode needs no ROOM_FAILED from this sender: one was sent,
     # or the decode released the room itself.
     _decode_told = False
+    # Whether send() was handed the last chunk and finalized the room.
+    _started = False
 
     @property
     def pages_exposed_before_result(self) -> bool:
@@ -1560,7 +1562,11 @@ class RaidenKVSender(CommonKVSender):
         state_indices: Optional[List] = None,
         num_kv_tokens: Optional[int] = None,
     ):
-        if self.kv_mgr.is_dummy_cp_rank or self.kv_mgr.is_aborted(self.bootstrap_room):
+        if self.kv_mgr.is_dummy_cp_rank:
+            # CP rank 0 moves the room; the last chunk still ends this handoff.
+            self._started = self._started or self._last_chunk
+            return
+        if self.kv_mgr.is_aborted(self.bootstrap_room):
             return
         if self._transfer_start_time is None and (
             len(kv_indices) > 0 or state_indices is not None
@@ -1691,9 +1697,21 @@ class RaidenKVSender(CommonKVSender):
         The scheduler may recycle the request's blocks as soon as this sender
         is terminal. Keep ``conclude_state`` unset until every native read /
         stage / push lease has settled; the normal poll path then publishes
-        Failed. A room that already failed keeps its reason.
+        Failed. A room that already failed keeps its reason, and a send that
+        was handed its last chunk and has succeeded stays Success: the decode
+        holds its KV and metadata.
         """
+        # Before the last chunk, a pipeline early close can have moved the KV
+        # while the first-token metadata, whose failure aborts here, has not.
+        if self._started and not self.kv_mgr.is_dummy_cp_rank:
+            self._drain_for_abort()
         with self.kv_mgr._state_lock:
+            if self._started and self._send_succeeded_locked():
+                # Conclude as poll would, so the next poll needs no drain.
+                if not self.kv_mgr.is_dummy_cp_rank:
+                    self._finalize_transfer_latency()
+                self.conclude_state = KVPoll.Success
+                return
             self.kv_mgr._mark_aborted_locked(self.bootstrap_room)
             self.kv_mgr._fail_room_unless_failed_locked(
                 self.bootstrap_room, "Aborted by AbortReq."
@@ -1706,6 +1724,34 @@ class RaidenKVSender(CommonKVSender):
             None
             if self.kv_mgr.sender_has_active_io(self.bootstrap_room)
             else KVPoll.Failed
+        )
+
+    def _drain_for_abort(self) -> None:
+        """Take settled transfers, as poll does. A failed drain is logged, and
+        the abort decides on what was already recorded."""
+        try:
+            self.kv_mgr._drain_engine()
+        except Exception:
+            logger.exception(
+                "Raiden: draining before the abort of room %s failed",
+                self.bootstrap_room,
+            )
+
+    def _send_succeeded_locked(self) -> bool:
+        """Whether the send succeeded, as poll judges it, and the room is not
+        sealed by an earlier abort; needs ``_state_lock``."""
+        room = self.bootstrap_room
+        status = self.kv_mgr.request_status.get(room)
+        if (
+            status == KVPoll.Failed
+            or room in self.kv_mgr._aborted
+            or self.kv_mgr._is_failed_locked(room)
+        ):
+            return False
+        return (
+            self.kv_mgr.is_dummy_cp_rank
+            or status == KVPoll.Success
+            or self.kv_mgr.is_send_done(room)
         )
 
     def _tell_decode_room_failed(self) -> None:
