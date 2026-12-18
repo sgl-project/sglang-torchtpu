@@ -428,5 +428,46 @@ class TestXlaOptions(_WanVAECase):
         self.assertEqual(open_scopes, [])
 
 
+class TestVaePrecision(unittest.TestCase):
+    def test_values(self):
+        with envs.SGLANG_TPU_OPT_WAN_VAE_PRECISION.override(None):
+            self.assertIsNone(wan_vae.vae_precision())
+        for value in ("highest", "high", "medium", " MEDIUM "):
+            with (
+                self.subTest(value=value),
+                envs.SGLANG_TPU_OPT_WAN_VAE_PRECISION.override(value),
+            ):
+                self.assertEqual(wan_vae.vae_precision(), value.strip().lower())
+        for bad in ("bf16", "fp16", "low"):
+            with (
+                self.subTest(value=bad),
+                envs.SGLANG_TPU_OPT_WAN_VAE_PRECISION.override(bad),
+                self.assertRaises(ValueError),
+            ):
+                wan_vae.vae_precision()
+
+    def test_precision_scopes_the_decode_only(self):
+        vae = _tiny_vae()
+        z = _latents(frames=2)
+        orig_prec = torch.get_float32_matmul_precision()
+        seen = []
+        decoder_forward = vae.decoder.forward
+
+        def forward(x):
+            seen.append(torch.get_float32_matmul_precision())
+            return decoder_forward(x)
+
+        with envs.SGLANG_TPU_OPT_WAN_VAE_PRECISION.override("medium"):
+            wan_vae.install(vae)
+        try:
+            torch.set_float32_matmul_precision("highest")
+            with patch.object(vae.decoder, "forward", forward), torch.no_grad():
+                vae.decode(z)
+            self.assertEqual(seen, ["medium"] * z.shape[2])
+            self.assertEqual(torch.get_float32_matmul_precision(), "highest")
+        finally:
+            torch.set_float32_matmul_precision(orig_prec)
+
+
 if __name__ == "__main__":
     unittest.main()
