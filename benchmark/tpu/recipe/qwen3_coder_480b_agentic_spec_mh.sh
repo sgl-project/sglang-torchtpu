@@ -18,8 +18,16 @@ export SGLANG_SIMULATE_ACC_METHOD=match-expected
 export SGLANG_SIMULATE_ACC_TOKEN_MODE=fixed
 echo "[480b-agentic-spec] simulated accept_length=2.5 (includes bonus), method=$SGLANG_SIMULATE_ACC_METHOD, token_mode=$SGLANG_SIMULATE_ACC_TOKEN_MODE"
 
+# The benchmark sends chat requests without sampling parameters, so the server
+# would fill them from the checkpoint's generation config, which sets
+# repetition_penalty 1.05. The speculative worker does not serve penalties and
+# stops the scheduler on the first such request. Output tokens are simulated
+# here, so the OpenAI defaults measure the same thing.
+EXTRA_ARGS="--sampling-defaults openai ${EXTRA_ARGS:-}"
+
 # Capacity and compile buckets come from the same config as the baseline.
 exec env \
+  EXTRA_ARGS="$EXTRA_ARGS" \
   MODEL="${MODEL:-/weights/Qwen3-Coder-480B-A35B-Instruct-FP8}" \
   DRAFT_MODEL="${DRAFT_MODEL:-/weights/SGLang-EAGLE3-Qwen3-Coder-480B-A35B-Instruct-SpecForge-EigenAI}" \
   PROFILE="$PROFILE" \
