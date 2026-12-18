@@ -1278,7 +1278,7 @@ def _log_structured(devices: int, config, options: Options) -> None:
             + ", ".join(f"{name}={value}" for name, value in options.tiling_overrides)
             + (
                 f" (ignored at {', '.join(map(str, ignored))} rows a device: other "
-                "query tiles or over VMEM)"
+                "query tiles, over VMEM or the rule's own key tiles)"
                 if ignored
                 else ""
             )

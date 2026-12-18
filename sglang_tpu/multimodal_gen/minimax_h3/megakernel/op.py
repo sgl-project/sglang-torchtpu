@@ -147,6 +147,13 @@ KV_GROUP = 2
 # Scoped VMEM (bytes) tiling overrides leave free by kernel.scoped_vmem, which
 # is an estimate.
 OVERRIDE_VMEM_MARGIN = 2**20
+# The tiling fields a rule row count keeps whatever the overrides ask:
+# kernel.scoped_vmem does not count phase B's fused-PV buffers, and 4,608-key
+# tiles of 512-key sub-blocks overflow scoped VMEM at some rule counts (4,096
+# rows a device: 67.1 of 63.9 MiB).
+RULE_KEY_FIELDS = frozenset(
+    {"key_tile", "block_kv", "block_kv_compute", "block_kv_compute_online"}
+)
 # A structured call's static structure is the first live length of the step
 # that holds the call's live length, and one program serves the step. 128 rows
 # (query tiles start on multiples of 128) at the STRUCTURED_TILINGS shapes; at
@@ -247,7 +254,8 @@ def structured_tiling(
     ``STRUCTURED_TILINGS``' or, at ``RULE_ROWS``, the rule's, with
     ``overrides`` (``parse_tiling``'s pairs) unless the call would then be
     over VMEM (``OVERRIDE_VMEM_MARGIN``) or, at the rule's rows, lose its
-    query tiles or whole key sub-blocks.
+    query tiles or whole key sub-blocks. The rule's rows keep its key tiles
+    and sub-blocks (``RULE_KEY_FIELDS``).
     """
     config = config or ref.Config()
     group = pack.tile_widths(config)["qkv_heads"]
@@ -255,6 +263,9 @@ def structured_tiling(
     ruled = own is None and rows in RULE_ROWS.get(devices, ())
     if ruled:
         own = _rule_tiling(devices, rows, tiling, config, group)
+        overrides = tuple(
+            (name, value) for name, value in overrides if name not in RULE_KEY_FIELDS
+        )
     if own is None or not overrides:
         return own
     asked = dataclasses.replace(own, **dict(overrides))
