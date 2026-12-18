@@ -563,6 +563,8 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self.session_orders_device = self.enable_session_radix_cache and not getattr(
             params, "session_coverage_host_only", False
         )
+        self.swa_backup_backed_nodes = envs.SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES.get()
+        self.swa_host_keep_chained = envs.SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED.get()
         self.eviction_strategy = get_eviction_strategy(
             params.eviction_policy.lower(), params.eviction_policy_config
         )

@@ -826,7 +826,15 @@ class SWAComponent(TreeComponent):
             and self.tree_core.is_write_back
             and self.tree_core.has_swa_host_pool
             and cd.host_value is None
-            and not x.backuped
+            # A Full host copy says nothing about the window: a loaded-back or
+            # copied-ahead node can hold a device-only window slice.
+            and (
+                not x.backuped
+                or (
+                    self.tree_core.swa_backup_backed_nodes
+                    and self._window_slice_needed(x)
+                )
+            )
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
         ):
             # Reserve the whole unbacked window, not just this victim, before
@@ -1855,10 +1863,33 @@ class SWAComponent(TreeComponent):
     ) -> None:
         """Evict SWA host resources.
         Internal nodes: private tombstone (free SWA host only).
-        Host leaves: atomic eviction via _evict_host_leaf."""
+        Host leaves: atomic eviction via _evict_host_leaf.
+        SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED: first the slices no boundary needs any
+        more, then the same walk skipping the slices a boundary still needs."""
+        if self.tree_core.swa_host_keep_chained:
+            self._walk_host_lru(
+                num_tokens, tracker, device_frees, host_frees, cache_actions, True
+            )
+        self._walk_host_lru(
+            num_tokens, tracker, device_frees, host_frees, cache_actions, False
+        )
+
+    def _walk_host_lru(
+        self,
+        num_tokens: int,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+        superseded_only: bool,
+    ) -> None:
+        """One LRU-order pass over the host windows. ``superseded_only`` frees only
+        slices of internal nodes that no boundary needs; otherwise every node is
+        taken except, under SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED, a needed slice."""
         ct = self.component_type
         host_lru = self.tree_core.host_lru_lists[ct]
         enabled = self.tree_core.enable_session_radix_cache
+        keep_needed = self.tree_core.swa_host_keep_chained
         if enabled:
             host_lru.cursor_begin()
             x = host_lru.cursor_next(host_lock=True)
@@ -1867,32 +1898,16 @@ class SWAComponent(TreeComponent):
         while tracker[ct] < num_tokens and x is not None and host_lru.in_list(x):
             if not enabled:
                 x_next = host_lru.get_prev_no_host_lock(x)
-            cd = x.component_data[ct]
-            if x in self.tree_core.evictable_host_leaves and (
-                not enabled or self._can_evict_leaf_atomically(x)
-            ):
-                self.tree_core._evict_host_leaf(
-                    x, tracker, device_frees, host_frees, cache_actions=cache_actions
+            if superseded_only:
+                take = (
+                    x not in self.tree_core.evictable_host_leaves
+                    and not self._window_slice_needed(x)
                 )
             else:
-                assert cd.host_value is not None
-                self.tree_core._evict_component_and_detach_lru(
-                    x,
-                    self,
-                    target=EvictLayer.HOST,
-                    tracker=tracker,
-                    device_frees=device_frees,
-                    host_frees=host_frees,
-                    cache_actions=cache_actions,
-                )
-                self.tree_core._cascade_evict(
-                    x,
-                    self,
-                    tracker,
-                    device_frees=device_frees,
-                    host_frees=host_frees,
-                    target=EvictLayer.HOST,
-                    cache_actions=cache_actions,
+                take = not (keep_needed and self._window_slice_needed(x))
+            if take:
+                self._evict_host_node(
+                    x, enabled, tracker, device_frees, host_frees, cache_actions
                 )
             if enabled:
                 x = host_lru.cursor_next(host_lock=True)
@@ -1900,6 +1915,108 @@ class SWAComponent(TreeComponent):
                 x = x_next
         if enabled:
             host_lru.cursor_end()
+
+    def _evict_host_node(
+        self,
+        x: UnifiedTreeNode,
+        session_enabled: bool,
+        tracker: dict[ComponentType, int],
+        device_frees: dict[ComponentType, list[torch.Tensor]],
+        host_frees: dict[ComponentType, list[torch.Tensor]],
+        cache_actions: list[CacheAction | ComponentAction],
+    ) -> None:
+        cd = x.component_data[self.component_type]
+        if x in self.tree_core.evictable_host_leaves and (
+            not session_enabled or self._can_evict_leaf_atomically(x)
+        ):
+            self.tree_core._evict_host_leaf(
+                x, tracker, device_frees, host_frees, cache_actions=cache_actions
+            )
+        else:
+            assert cd.host_value is not None
+            self.tree_core._evict_component_and_detach_lru(
+                x,
+                self,
+                target=EvictLayer.HOST,
+                tracker=tracker,
+                device_frees=device_frees,
+                host_frees=host_frees,
+                cache_actions=cache_actions,
+            )
+            self.tree_core._cascade_evict(
+                x,
+                self,
+                tracker,
+                device_frees=device_frees,
+                host_frees=host_frees,
+                target=EvictLayer.HOST,
+                cache_actions=cache_actions,
+            )
+
+    # How far below a node _window_slice_needed looks for a boundary that can end a match
+    # without the node's slice. A prefill chunk is two nodes (no window KV, then the window),
+    # so the next usable boundary is two levels down; past this depth the slice is kept.
+    _SLICE_NEEDED_MAX_DEPTH = 6
+
+    def _window_slice_needed(self, x: UnifiedTreeNode) -> bool:
+        """Whether some boundary still needs the window slice held by internal node ``x``.
+
+        A match can end at a node only if the nodes above it that hold sliding-window KV
+        add up to one window, counted from the last node without any
+        (create_match_validator). The slice of ``x`` is superseded when every path below
+        ``x`` reaches a node that can end a match without it. It is needed when a child
+        holds window KV and is shorter than a window (its window reaches into the slice),
+        or when some path below has no such node at all (``x`` is then its deepest usable
+        boundary). A host leaf is not internal: its eviction takes the whole node.
+        """
+        if x in self.tree_core.evictable_host_leaves:
+            return False
+        children = self._live_children(x)
+        if not children:
+            # Nothing with Full KV below and not evictable as a whole: it ends its path.
+            return True
+        ct = self.component_type
+        window = self.sliding_window_size
+        for child in children:
+            cd = child.component_data[ct]
+            if cd.value is not None or cd.host_value is not None:
+                if len(child.key) < window:
+                    return True
+                continue
+            if not self._boundary_below(child, 0, self._SLICE_NEEDED_MAX_DEPTH):
+                return True
+        return False
+
+    def _live_children(self, node: UnifiedTreeNode) -> list[UnifiedTreeNode]:
+        out = []
+        for child in node.children.values():
+            full = child.component_data[BASE_COMPONENT_TYPE]
+            if full.value is not None or full.host_value is not None:
+                out.append(child)
+        return out
+
+    def _boundary_below(self, node: UnifiedTreeNode, held: int, depth: int) -> bool:
+        """Every path below ``node`` reaches a node that can end a match, where ``held``
+        is the window KV length accumulated on the way down to and including ``node``."""
+        if depth <= 0:
+            return False
+        children = self._live_children(node)
+        if not children:
+            return False
+        ct = self.component_type
+        window = self.sliding_window_size
+        for child in children:
+            cd = child.component_data[ct]
+            if cd.value is None and cd.host_value is None:
+                if not self._boundary_below(child, 0, depth - 1):
+                    return False
+                continue
+            child_held = held + len(child.key)
+            if child_held >= window:
+                continue
+            if not self._boundary_below(child, child_held, depth - 1):
+                return False
+        return True
 
     def free_host_values(self, host_values: list[torch.Tensor]) -> None:
         if self._swa_kv_pool_host is None:

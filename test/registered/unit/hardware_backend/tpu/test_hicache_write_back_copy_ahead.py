@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -96,9 +97,18 @@ class _FakeHostPool:
 class _FakeRaidenController(TpuDMAHybridCacheController):
     """The controller surface the cache's backup and ack paths touch."""
 
-    def __init__(self, *, host_capacity: int, write_policy: str = "write_back"):
+    def __init__(
+        self,
+        *,
+        host_capacity: int,
+        swa_host_capacity: int = 0,
+        write_policy: str = "write_back",
+    ):
         self.write_policy = write_policy
         self.host = _FakeHostPool(host_capacity)
+        self.swa_host = (
+            _FakeHostPool(swa_host_capacity) if swa_host_capacity > 0 else None
+        )
         self.mem_pool_host = SimpleNamespace(
             anchor_entry=SimpleNamespace(
                 host_pool=SimpleNamespace(shared_allocation_domain=None),
@@ -119,6 +129,23 @@ class _FakeRaidenController(TpuDMAHybridCacheController):
         host_indices = self.host.alloc(len(device_indices))
         if host_indices is None:
             return None
+        allocated_extra = []
+        for transfer in extra_pools or ():
+            if (
+                transfer.name == PoolName.SWA
+                and transfer.host_indices is None
+                and transfer.device_indices is not None
+                and self.swa_host is not None
+            ):
+                swa_indices = self.swa_host.alloc(len(transfer.device_indices))
+                if swa_indices is None:
+                    for t, idx in allocated_extra:
+                        self.swa_host.free(idx)
+                        t.host_indices = None
+                    self.host.free(host_indices)
+                    return None
+                transfer.host_indices = swa_indices
+                allocated_extra.append((transfer, swa_indices))
         self.write_queue.append((host_indices, device_indices, node_id))
         if flush:
             self.start_writing()
@@ -228,15 +255,35 @@ def _build_swa_cache(
 
 
 def _attach_write_back(
-    cache: UnifiedRadixCache, *, host_capacity: int, copy_ahead_tokens: int
+    cache: UnifiedRadixCache,
+    *,
+    host_capacity: int,
+    copy_ahead_tokens: int,
+    swa_host_capacity: int = 0,
 ) -> _FakeRaidenController:
-    controller = _FakeRaidenController(host_capacity=host_capacity)
+    controller = _FakeRaidenController(
+        host_capacity=host_capacity, swa_host_capacity=swa_host_capacity
+    )
     cache.cache_controller = controller
     # Host frees reach the fake pool, so host eviction makes room again.
     cache.components[FULL]._full_kv_pool_host = controller.host
-    cache.host_pool_group = SimpleNamespace(
-        free=lambda indices, pool=None: controller.host.free(indices)
-    )
+    if swa_host_capacity > 0 and SWA in cache.components:
+        cache.components[SWA]._swa_kv_pool_host = controller.swa_host
+        cache.tree_core.has_swa_host_pool = True
+
+    def _free_host(indices, pool=None):
+        if pool == PoolName.SWA and controller.swa_host is not None:
+            return controller.swa_host.free(indices)
+        return controller.host.free(indices)
+
+    def _get_pool(pool):
+        if pool == PoolName.SWA:
+            return controller.swa_host
+        if pool == PoolName.KV:
+            return controller.host
+        return None
+
+    cache.host_pool_group = SimpleNamespace(free=_free_host, get_pool=_get_pool)
     cache.tree_core.set_hicache_enabled()
     cache.tree_core.is_write_back = True
     cache.is_write_back = True
@@ -254,6 +301,14 @@ def _insert(cache: UnifiedRadixCache, allocator, tokens: list[int]) -> int:
     cache.insert(InsertParams(key=RadixKey(array("q", tokens)), value=value))
     match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))
     return match.last_device_node
+
+
+def _evict_window(cache: UnifiedRadixCache, tokens: int):
+    """Evict ``tokens`` of sliding-window KV from device (the window LRU walk)."""
+    _, windows, _ = cache.token_to_kv_pool_allocator.sub_pool_roles()
+    return cache.evict(
+        EvictParams(window_num_tokens={name: tokens for name in windows})
+    )
 
 
 def _node(cache: UnifiedRadixCache, node_id: int):
@@ -773,6 +828,419 @@ class TestWriteBackCopyAhead(CustomTestCase):
         copy_ahead.refill()
         self.assertEqual(leaf.component_data[FULL].host_lock_ref, 0)
         cache.sanity_check()
+
+    def _make_backuped_full_device_only_swa_leaf(
+        self, *, copy_ahead_tokens: int = 16, swa_host_capacity: int = 64
+    ):
+        """Return (cache, controller, prefix_id) where ``prefix_id`` is an
+        8-token device leaf with Full KV already backed up on host and SWA on
+        device only."""
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache,
+            host_capacity=64,
+            swa_host_capacity=swa_host_capacity,
+            copy_ahead_tokens=copy_ahead_tokens,
+        )
+        long_seq = [1] * 8 + [2] * 4
+        value = allocator.alloc(len(long_seq))
+        assert value is not None
+        allocator.free_swa(value[:8])
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", long_seq)),
+                value=value,
+                component_evicted_seqlens={SWA: 8},
+            )
+        )
+        cache.evict(EvictParams(num_tokens=len(long_seq)))
+
+        # Revive [1]*8 on device (Full already on host, SWA device-only) under a
+        # full-window branch, then evict the branch so [1]*8 becomes a D-leaf.
+        branch_seq = [1] * 8 + [3] * 4
+        branch_val = allocator.alloc(len(branch_seq))
+        assert branch_val is not None
+        cache.insert(
+            InsertParams(key=RadixKey(array("q", branch_seq)), value=branch_val)
+        )
+        cache.evict(EvictParams(num_tokens=4))
+
+        prefix = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1] * 8)))
+        ).last_device_node
+        self.assertTrue(cache.tree_core.is_backuped(prefix))
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(prefix))
+        self.assertIsNone(_node(cache, prefix).component_data[SWA].host_value)
+        controller.waits.clear()
+        return cache, controller, prefix
+
+    def test_window_copies_ahead_device_only_swa_on_backuped_leaf(self):
+        """A device leaf in the copy-ahead window whose Full KV is already
+        backed up but whose SWA slice is device-only must have its SWA copied
+        ahead asynchronously so eviction demotes it without blocking."""
+        cache, controller, prefix = self._make_backuped_full_device_only_swa_leaf()
+        copy_ahead = cache._write_back_copy_ahead
+        full_used_before = controller.host.used
+        swa_used_before = controller.swa_host.used
+
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(copy_ahead._inflight(swa=False), 8)
+        self.assertEqual(controller.host.used, full_used_before)
+        self.assertEqual(controller.swa_host.used, swa_used_before + 8)
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+        self.assertGreater(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+
+        # Still in flight: no second backup is queued.
+        backups = copy_ahead.num_backups
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(copy_ahead.num_backups, backups)
+
+        controller.land_all()
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(copy_ahead._inflight(swa=False), 0)
+        self.assertFalse(cache.tree_core.needs_incremental_component_backup(prefix))
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        self.assertEqual(copy_ahead.num_backups, backups)
+
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertEqual(controller.waits, [])
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [1] * 8)))
+            ).host_hit_length,
+            8,
+        )
+        cache.sanity_check()
+
+    def test_window_copies_ahead_incremental_swa_on_already_pinned_leaf(self):
+        """If incremental SWA copy-ahead is skipped under temporary SWA host
+        pressure, the node keeps its Full host pin and retries the SWA copy on
+        a later refill without double-pinning host_lock_ref."""
+        cache, controller, prefix = self._make_backuped_full_device_only_swa_leaf(
+            swa_host_capacity=8
+        )
+        # The two evicted 4-token tails occupy all 8 slots of swa_host; locking
+        # both tails prevents _reserve_swa_host from reclaiming them.
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertEqual(controller.swa_host.available_size(), 0)
+        child_locks = [
+            (child.id, cache.inc_host_lock_ref(child.id).to_dec_params())
+            for child in _node(cache, prefix).children.values()
+        ]
+
+        cache.check_hicache_events()
+
+        # SWA copy failed under pressure, but Full host copy stays pinned.
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(prefix))
+
+        # Release the child host locks so _reserve_swa_host can reclaim SWA space.
+        for child_id, receipt in child_locks:
+            cache.dec_host_lock_ref(child_id, receipt)
+
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+
+        controller.land_all()
+        cache.check_hicache_events()
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertEqual(controller.waits, [])
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        cache.check_hicache_events()
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 0)
+        cache.sanity_check()
+
+    def _make_backed_parent_under_a_short_child(self, *, copy_ahead_tokens: int):
+        """(cache, controller, parent, child): an 8-token node whose Full KV is on
+        both tiers and whose window is on device only, under a 2-token device child
+        whose 4-token window reaches into it."""
+        cache, controller, parent = self._make_backuped_full_device_only_swa_leaf(
+            copy_ahead_tokens=copy_ahead_tokens
+        )
+        child = _insert(cache, cache.token_to_kv_pool_allocator, [1] * 8 + [5] * 2)
+        self.assertNotEqual(child, parent)
+        self.assertIsNotNone(_node(cache, parent).component_data[SWA].value)
+        self.assertIsNone(_node(cache, parent).component_data[SWA].host_value)
+        self.assertTrue(cache.tree_core.is_backuped(parent))
+        controller.waits.clear()
+        return cache, controller, parent, child
+
+    def _resumable_tokens(self, cache: UnifiedRadixCache) -> int:
+        """Tokens of the child's path a match may reuse once everything is on host."""
+        cache.evict(EvictParams(num_tokens=64))
+        cache.check_hicache_events()
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1] * 8 + [5] * 2)))
+        )
+        return match.device_prefix_len + match.host_hit_length
+
+    def test_window_walk_drops_a_backed_parents_device_only_window_by_default(self):
+        """The loss the switch removes: the window LRU walk meets the parent first
+        (ancestors are older than their leaf), and a node with a Full host copy is
+        tombstoned without a window backup, so no match can end at the child."""
+        cache, controller, parent, _ = self._make_backed_parent_under_a_short_child(
+            copy_ahead_tokens=0
+        )
+
+        _evict_window(cache, 8)
+
+        self.assertIsNone(_node(cache, parent).component_data[SWA].value)
+        self.assertIsNone(_node(cache, parent).component_data[SWA].host_value)
+        self.assertLess(self._resumable_tokens(cache), 10)
+
+    def test_window_walk_backs_up_a_backed_parents_device_only_window(self):
+        """SGLANG_HICACHE_SWA_BACKUP_BACKED_NODES: the walk backs the slice up
+        before it drops the device copy, and the child's path stays resumable."""
+        cache, controller, parent, _ = self._make_backed_parent_under_a_short_child(
+            copy_ahead_tokens=0
+        )
+        cache.tree_core.swa_backup_backed_nodes = True
+        full_used_before = controller.host.used
+
+        _evict_window(cache, 8)
+
+        self.assertIsNone(_node(cache, parent).component_data[SWA].value)
+        self.assertIsNotNone(_node(cache, parent).component_data[SWA].host_value)
+        # The window alone was copied: the Full host copy was already there.
+        self.assertEqual(controller.host.used, full_used_before)
+        self.assertEqual(self._resumable_tokens(cache), 10)
+        cache.sanity_check()
+
+    def test_window_order_copies_ahead_a_backed_parents_device_only_window(self):
+        """With the switch the SWA order takes the parent at its window's size and
+        copies that slice alone (the Full host copy is already there)."""
+        cache, controller, parent, _ = self._make_backed_parent_under_a_short_child(
+            copy_ahead_tokens=64
+        )
+        copy_ahead = cache._write_back_copy_ahead
+        core = cache.tree_core
+        copy_ahead._caps = {False: 0, True: 16}
+
+        # A budget of the parent's slice, so the walk stops before the leaf (whose own
+        # copy would carry the parent's slice with it).
+        # Off: a node with a Full host copy is not a candidate of the SWA order.
+        window: set = set()
+        copy_ahead._cover_swa(core=core, budget=8, window=window)
+        self.assertNotIn(parent, window)
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+
+        core.swa_backup_backed_nodes = True
+        full_used_before = controller.host.used
+        swa_used_before = controller.swa_host.used
+        copy_ahead._cover_swa(core=core, budget=8, window=window)
+
+        self.assertIn(parent, window)
+        self.assertIn(parent, copy_ahead.pending_node_ids)
+        self.assertEqual(controller.host.used, full_used_before)
+        self.assertEqual(controller.swa_host.used, swa_used_before + 8)
+
+    def _make_host_chain(self):
+        """(cache, parent, child): an 8-token node and its 2-token child on host
+        only, the parent's window slice older than the child's in the host LRU (the
+        window walk met the parent first, as it does: ancestors are older than
+        their leaf)."""
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        _attach_write_back(
+            cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=0
+        )
+        parent = _insert(cache, allocator, [1] * 8)
+        child = _insert(cache, allocator, [1] * 8 + [5] * 2)
+        _evict_window(cache, 8)
+        self.assertIsNone(_node(cache, parent).component_data[SWA].value)
+        self.assertIsNotNone(_node(cache, parent).component_data[SWA].host_value)
+        cache.evict(EvictParams(num_tokens=64))
+        cache.check_hicache_events()
+        for node_id in (parent, child):
+            self.assertTrue(_node(cache, node_id).evicted)
+            self.assertIsNotNone(_node(cache, node_id).component_data[SWA].host_value)
+        return cache, parent, child
+
+    def _host_resumable_tokens(self, cache: UnifiedRadixCache) -> int:
+        match = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1] * 8 + [5] * 2)))
+        )
+        return match.device_prefix_len + match.host_hit_length
+
+    def test_window_host_pressure_breaks_a_short_childs_chain_by_default(self):
+        """The loss the switch removes: host pressure on the window pool frees the
+        parent's slice first, and the child's slice alone is shorter than a window,
+        so nothing on the path can end a match although all Full KV is on host."""
+        cache, parent, child = self._make_host_chain()
+
+        cache.evict_host(8, SWA)
+
+        self.assertIsNone(_node(cache, parent).component_data[SWA].host_value)
+        self.assertIsNotNone(_node(cache, child).component_data[SWA].host_value)
+        self.assertIsNotNone(_node(cache, parent).component_data[FULL].host_value)
+        self.assertEqual(self._host_resumable_tokens(cache), 0)
+
+    def test_window_host_pressure_keeps_a_slice_a_short_child_reaches_into(self):
+        """SGLANG_HICACHE_SWA_HOST_KEEP_CHAINED: the parent's slice is skipped while
+        the short child holds its own, so pressure takes the child (a host leaf,
+        whole) and the path stays resumable at the parent."""
+        cache, parent, child = self._make_host_chain()
+        cache.tree_core.swa_host_keep_chained = True
+
+        cache.evict_host(8, SWA)
+
+        self.assertIsNotNone(_node(cache, parent).component_data[SWA].host_value)
+        self.assertEqual(self._host_resumable_tokens(cache), 8)
+        cache.sanity_check()
+
+    def test_window_host_pressure_takes_superseded_slices_before_a_needed_one(self):
+        """Two paths on host, the older one a chain (a 2-token leaf under its parent's
+        window), the newer one superseded (an 8-token leaf with a window of its own).
+        Off, 8 tokens of pressure follow the LRU into the chain and break it; with
+        the switch the first pass frees slices no boundary needs and both paths stay
+        resumable to their last token."""
+        chain = [1] * 8 + [5] * 2
+        superseded = [2] * 8 + [6] * 8
+        for keep in (False, True):
+            with self.subTest(keep=keep):
+                cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+                _attach_write_back(
+                    cache, host_capacity=64, swa_host_capacity=64, copy_ahead_tokens=0
+                )
+                cache.tree_core.swa_host_keep_chained = keep
+                for seq in (chain, superseded):
+                    _insert(cache, allocator, seq[:8])
+                    _insert(cache, allocator, seq)
+                    # The window walk meets the ancestors first, then all goes to host.
+                    _evict_window(cache, 8)
+                    cache.evict(EvictParams(num_tokens=64))
+                    cache.check_hicache_events()
+
+                self.assertEqual(cache.evict_host(8, SWA), 8)
+
+                reusable = []
+                for seq in (chain, superseded):
+                    match = cache.match_prefix(
+                        MatchPrefixParams(key=RadixKey(array("q", seq)))
+                    )
+                    reusable.append(match.device_prefix_len + match.host_hit_length)
+                if keep:
+                    self.assertEqual(reusable, [len(chain), len(superseded)])
+                    cache.sanity_check()
+                else:
+                    self.assertLess(reusable[0], len(chain))
+
+
+class _FakeNode:
+    """The fields SWAComponent._window_slice_needed reads of a tree node."""
+
+    def __init__(self, key_len: int, *, swa: bool, full: bool = True, children=()):
+        self.key = [0] * key_len
+        self.component_data = {
+            FULL: SimpleNamespace(value=None, host_value=object() if full else None),
+            SWA: SimpleNamespace(value=None, host_value=object() if swa else None),
+        }
+        self.children = dict(enumerate(children))
+
+
+class TestWindowSliceNeeded(CustomTestCase):
+    """Which window slices host pressure may free (window of 4 tokens)."""
+
+    def _needed(self, node: _FakeNode, *, host_leaves=()) -> bool:
+        from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+
+        comp = SimpleNamespace(
+            tree_core=SimpleNamespace(evictable_host_leaves=set(host_leaves)),
+            component_type=SWA,
+            sliding_window_size=4,
+            _SLICE_NEEDED_MAX_DEPTH=SWAComponent._SLICE_NEEDED_MAX_DEPTH,
+        )
+        comp._live_children = lambda n: SWAComponent._live_children(comp, n)
+        comp._boundary_below = lambda n, held, depth: SWAComponent._boundary_below(
+            comp, n, held, depth
+        )
+        return SWAComponent._window_slice_needed(comp, node)
+
+    def test_a_chunk_checkpoint_is_superseded_by_the_next_one(self):
+        # A prefill chunk is a node without window KV and a node holding the window.
+        next_window = _FakeNode(4, swa=True)
+        node = _FakeNode(
+            4, swa=True, children=[_FakeNode(4, swa=False, children=[next_window])]
+        )
+        self.assertFalse(self._needed(node))
+
+    def test_the_last_checkpoint_before_a_node_without_window_kv_is_needed(self):
+        node = _FakeNode(4, swa=True, children=[_FakeNode(3, swa=False)])
+        self.assertTrue(self._needed(node))
+
+    def test_a_short_child_reaches_into_the_slice(self):
+        self.assertTrue(
+            self._needed(_FakeNode(4, swa=True, children=[_FakeNode(2, swa=True)]))
+        )
+        self.assertFalse(
+            self._needed(_FakeNode(4, swa=True, children=[_FakeNode(5, swa=True)]))
+        )
+
+    def test_short_nodes_below_a_gap_count_from_the_gap(self):
+        # Two 2-token nodes add up to a window without the slice above the gap.
+        chain = _FakeNode(2, swa=True, children=[_FakeNode(2, swa=True)])
+        self.assertFalse(
+            self._needed(
+                _FakeNode(
+                    4, swa=True, children=[_FakeNode(4, swa=False, children=[chain])]
+                )
+            )
+        )
+        # One alone does not: the slice above the gap is the path's last boundary.
+        self.assertTrue(
+            self._needed(
+                _FakeNode(
+                    4,
+                    swa=True,
+                    children=[
+                        _FakeNode(4, swa=False, children=[_FakeNode(2, swa=True)])
+                    ],
+                )
+            )
+        )
+
+    def test_one_dependent_path_keeps_the_slice(self):
+        node = _FakeNode(
+            4, swa=True, children=[_FakeNode(5, swa=True), _FakeNode(2, swa=True)]
+        )
+        self.assertTrue(self._needed(node))
+
+    def test_dead_children_and_host_leaves(self):
+        # Children without Full KV cannot be matched: the node ends its path.
+        self.assertTrue(
+            self._needed(
+                _FakeNode(4, swa=True, children=[_FakeNode(5, swa=True, full=False)])
+            )
+        )
+        # A host leaf is evicted whole, never slice by slice.
+        leaf = _FakeNode(4, swa=True)
+        self.assertFalse(self._needed(leaf, host_leaves=[leaf]))
+
+    def test_the_search_is_bounded(self):
+        from sglang.srt.mem_cache.unified_cache.components.swa import SWAComponent
+
+        node = _FakeNode(4, swa=True)
+        tail = node
+        for _ in range(SWAComponent._SLICE_NEEDED_MAX_DEPTH + 2):
+            child = _FakeNode(4, swa=False)
+            tail.children[0] = child
+            tail = child
+        tail.children[0] = _FakeNode(4, swa=True)
+        # Too deep to prove superseded: kept.
+        self.assertTrue(self._needed(node))
 
 
 class TestCopyAheadSelection(CustomTestCase):
