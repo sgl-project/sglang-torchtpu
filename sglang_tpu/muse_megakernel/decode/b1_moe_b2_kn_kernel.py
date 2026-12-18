@@ -5428,6 +5428,87 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     smem_words=_smem_sh,
                     scope2_shapes=tuple(_s2_sh),
                 )
+    # Wave-152 (dec-rpa-w152, STRICT 0-ULP): TP=16 BD4 shared32 SH32 (pps_ful > 32,
+    # B in (64, 128, 256, 384), priv_group_size * priv_blk_pages <= 16) -> c=4096 s=4
+    # (sub=0 SH32), preserving softmax block reduction width for strict 0-ULP while
+    # cutting -361.0..-472.5 KB IMEM and improving K=62 latency across 64K/256K W2/W4
+    # (BF32 stays at c=8192 s=3 where _tail_path_compact uses 2048-token reduction).
+    if (
+        world_size == 16
+        and kv_pack_bd4
+        and sh_grp_ful == 32
+        and rows in (64, 128, 256, 384)
+        and pps_ful > 32
+        and ("batchfull" in _ful_toks_121)
+        and (not plan_ful["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and not (
+            _ful_toks_121
+            & {
+                "noprivgrp",
+                "privg2",
+                "privg4",
+                "privg8",
+                "privg16",
+                "c8192",
+                "c8k",
+                "c16384",
+                "c16k",
+                "shc4096",
+                "shc8192",
+                "shc1024",
+                "c2048",
+                "shsub4k",
+                "shsub2k",
+                "shsub1k",
+                "shsub512",
+                "noshsub",
+            }
+        )
+        and plan_ful["cfg"].shared_group_size == 32
+        and (2 <= plan_ful["cfg"].priv_group_size * plan_ful["cfg"].priv_blk_pages <= 16)
+        and (not plan_ful["cfg"].shared_fp8_pv_only)
+        and bool(plan_ful["cfg"].shared_fp8_qkpv)
+        and plan_ful["cfg"].chunk_sz in (4096, 8192)
+        and plan_ful["cfg"].num_slots == 3
+    ):
+        _cf_152 = plan_ful["cfg"]
+        _ps_152 = phys_ful * 4
+        _mp_152 = max(1, 4096 // max(_ps_152, 1))
+        _sp_152 = max(_mp_152, _cf_152.priv_group_size * _cf_152.priv_blk_pages)
+        _blks_152 = cdiv(max(pps_ful, 1), _mp_152)
+        _pg_smem_152 = 0 if pg_ful_stride > 0 else max_num_seqs * pps_ful
+        _sh_w_152 = 4 * max(sh_grp_ful * _blks_152, 0)
+        if (_pg_smem_152 + 2 + 4 + _sh_w_152) * 4 > 960 * 1024:
+            _sh_w_152 = 0
+        _smem_152 = 2 + 4 + _sh_w_152
+        _s2_152 = list(plan_ful["scope2_shapes"])
+        _bkv_152 = _s2_152[2]
+        if (
+            (_pg_smem_152 + _smem_152) * 4 <= 960 * 1024
+            and len(_bkv_152.shape) == 6
+            and int(_bkv_152.shape[0]) == _cf_152.num_slots
+        ):
+            _sc_152 = plan_ful["short_cfg"]
+            _s2_152[2] = pltpu.VMEM((4, _sp_152, *_bkv_152.shape[2:]), _bkv_152.dtype)
+            plan_ful = dict(
+                plan_ful,
+                cfg=dataclasses.replace(
+                    _cf_152,
+                    chunk_sz=4096,
+                    max_ring_pages=_mp_152,
+                    sh_sub_chunk=0,
+                    num_slots=4,
+                ),
+                short_cfg=(
+                    dataclasses.replace(_sc_152, num_slots=4)
+                    if _sc_152 is not None
+                    else None
+                ),
+                slot_pg=_sp_152,
+                smem_words=_smem_152,
+                scope2_shapes=tuple(_s2_152),
+            )
     pg_swa_input_hbm = pg_swa_stride > 0
     pg_swa_in_hbm = (pg_swa_stride > 0) and (not use_swa_compact)
     pg_ful_in_hbm = pg_ful_stride > 0
