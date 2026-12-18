@@ -299,8 +299,12 @@ class TestGemma4ContextLifecycle(unittest.TestCase):
         req_to_token = torch.arange(3 * 32, dtype=torch.int64).view(3, 32)
         alloc_batch = SimpleNamespace(
             device=torch.device("cpu"),
+            input_tensor_device="cpu",
             reqs=[req],
             req_to_token_pool=SimpleNamespace(req_to_token=req_to_token),
+            tree_cache=SimpleNamespace(
+                token_to_kv_pool_allocator=SimpleNamespace(index_dtype=torch.int64)
+            ),
         )
         reused = _alloc_extend_loc_with_kv_reuse(
             alloc_batch,
