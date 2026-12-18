@@ -129,9 +129,10 @@ def build_stack_op(
         )
 
     regions = f"_tr{trace}" if trace else ""
+    ql = f"_ql{tiling.block_q_last}" if tiling.block_q_last else ""
     return cpu_export_jax_op(
         f"sglang_tpu_pallas::wan_stack_cfg{cfg_ranks}_sp{sp}_L{cfg.layers}"
-        f"_q{tiling.block_q}_kv{tiling.block_kv}_s{tiling.sub_kv}_r{tiling.qkv_rows}x{tiling.mlp_rows}"
+        f"_q{tiling.block_q}{ql}_kv{tiling.block_kv}_s{tiling.sub_kv}_r{tiling.qkv_rows}x{tiling.mlp_rows}"
         f"{tiling.opt_suffix()}{regions}",
         stack,
         mesh=mesh,
