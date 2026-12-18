@@ -228,47 +228,22 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
-# Whether FREE_OUT_OF_WINDOW_SLOTS was unset when the latest TPU resolution reached
-# the Muse Spark hook; rewritten on every handle_pd_disaggregation call.
-_free_swa_slots_unset_before_muse = False
-
-
 @register_resolution_hook("handle_pd_disaggregation")
-def _record_free_swa_slots_unset(server_args, previous):
-    """Note whether FREE_OUT_OF_WINDOW_SLOTS is unset right before the Muse Spark hook.
+def _default_free_swa_slots_on_tpu(server_args, previous):
+    """Keep out-of-window SWA slot freeing on for TPU.
 
     Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False when unset;
     on TPU, long chunked prefills then hold out-of-window SWA slots until the next
     stride checkpoint and stall tight --swa-full-tokens-ratio budgets.
-    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults
-    and validate_prefill_only_disable_kv_cache_args directly after; together they
-    undo only that hook's flip, without loading the model config here.
-    Remove when: upstream stops turning slot freeing off for Muse Spark, or scopes
-    that default by platform.
+    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults,
+    which only writes unset fields; setting True here keeps the EnvBool(True)
+    default for TPU without affecting non-Muse readers or explicit overrides.
+    Remove when: upstream scopes that Muse Spark default by platform.
     """
-    global _free_swa_slots_unset_before_muse
     previous(server_args)
-    _free_swa_slots_unset_before_muse = (
-        _resolving_view(server_args).device == "tpu"
-        and not envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
-    )
-
-
-@register_resolution_hook("validate_prefill_only_disable_kv_cache_args")
-def _restore_free_swa_slots_after_muse(server_args, previous):
-    """Re-enable FREE_OUT_OF_WINDOW_SLOTS if only the Muse Spark hook turned it off."""
-    global _free_swa_slots_unset_before_muse
-    if _free_swa_slots_unset_before_muse:
-        _free_swa_slots_unset_before_muse = False
-        field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
-        # Only muse_spark_hook sets this between the two steps.
-        if field.is_set() and not field.get():
-            field.set(True)
-            logger.info(
-                "Muse Spark TPU default: "
-                "SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS=True"
-            )
-    previous(server_args)
+    field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if _resolving_view(server_args).device == "tpu" and not field.is_set():
+        field.set(True)
 
 
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.

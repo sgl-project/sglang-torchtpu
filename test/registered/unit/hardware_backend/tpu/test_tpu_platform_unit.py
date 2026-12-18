@@ -20,9 +20,6 @@ import torch
 import torch.compiler.config as compiler_config
 
 from sglang.srt.arg_groups.hicache_hook import handle_hicache
-from sglang.srt.arg_groups.kv_cache_hook import (
-    validate_prefill_only_disable_kv_cache_args,
-)
 from sglang.srt.arg_groups.model_override_base import resolving_view
 from sglang.srt.arg_groups.muse_spark_hook import apply_muse_spark_env_defaults
 from sglang.srt.arg_groups.overrides import resolution_result
@@ -216,7 +213,6 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
             ):
                 run_hook(handle_pd_disaggregation, args)
                 apply_muse_spark_env_defaults(args)
-                run_hook(validate_prefill_only_disable_kv_cache_args, args)
             return (
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set(),
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get(),
@@ -236,9 +232,9 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
         self.assertTrue(is_set)
         self.assertFalse(value)
 
-    def test_tpu_non_muse_leaves_env_unset(self):
+    def test_tpu_non_muse_sets_env_to_true(self):
         is_set, value = self._run_hooks(device="tpu", model_path=self._llama_dir)
-        self.assertFalse(is_set)
+        self.assertTrue(is_set)
         self.assertTrue(value)
 
     def test_cuda_and_amd_muse_spark_keep_upstream_default(self):
@@ -253,14 +249,17 @@ class TestMuseSparkFreeSwaSlotsHook(CustomTestCase):
                 self.assertTrue(is_set)
                 self.assertFalse(value)
 
-    def test_tpu_instance_connector_is_ignored(self):
+    def test_tpu_instance_connector_sets_env_to_true(self):
         with patch.dict(os.environ):
             os.environ.pop(self._ENV_NAME, None)
             args = ServerArgs(model_path="dummy", device="tpu")
             args.model_path = "instance://cluster"
             run_hook(handle_pd_disaggregation, args)
-            self.assertFalse(
+            self.assertTrue(
                 envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.is_set()
+            )
+            self.assertTrue(
+                envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS.get()
             )
 
     def test_full_pipeline_preserves_free_swa_slots_on_tpu(self):
