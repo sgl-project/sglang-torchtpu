@@ -44,6 +44,7 @@ from sglang.srt.runtime_context import get_context
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, published_topology
+from sglang_tpu.compilation import rank_invariance
 from sglang_tpu.dp_replicas import ReplicaSession
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kv_pool import TpuFusedMHATokenToKVPool
@@ -339,8 +340,11 @@ class TestTpuPlatformIdentity(CustomTestCase):
     def test_dispatch_key(self):
         self.assertEqual(self.platform.get_dispatch_key_name(), "tpu")
 
-    def test_compile_backend(self):
-        self.assertEqual(self.platform.get_compile_backend(), "tpu")
+    def test_compile_backend_records_graphs_for_the_cross_rank_check(self):
+        backend = self.platform.get_compile_backend()
+        self.assertIs(backend, rank_invariance.recording_backend("tpu"))
+        with tpu_envs.SGLANG_TPU_CHECK_RANK_INVARIANCE.override("off"):
+            self.assertEqual(self.platform.get_compile_backend(), "tpu")
 
     def test_distributed_backend(self):
         self.assertEqual(self.platform.get_torch_distributed_backend_str(), "tpu_dist")

@@ -5105,6 +5105,19 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
                     torch.testing.assert_close(got, want)
                 self.assertNotIn("_rank_input", embedding.state_dict())
 
+    def test_traced_org_vocab_start_matches_the_shard_constant(self):
+        for tp_rank in range(4):
+            with self.subTest(tp_rank=tp_rank):
+                embedding = self._embedding(tp_rank)
+                constant = embedding.traced_org_vocab_start()
+                self.assertIsInstance(constant, int)
+                embedding.lift_rank_to_input()
+                traced = embedding.traced_org_vocab_start()
+                self.assertIsInstance(traced, torch.Tensor)
+                self.assertEqual(
+                    int(traced), embedding.shard_indices.org_vocab_start_index
+                )
+
     def test_lifting_is_idempotent_and_skips_unsharded(self):
         embedding = self._embedding(1)
         embedding.lift_rank_to_input()

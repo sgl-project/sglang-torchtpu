@@ -1539,6 +1539,11 @@ class TpuSRTPlatform(SRTPlatform):
     def slice_tensor_for_rank(
         self, tensor: torch.Tensor, dim: int, parts: int, rank: int
     ) -> torch.Tensor:
+        from sglang_tpu.compilation import rank_invariance
+
+        chunk = rank_invariance.slice_chunk(tensor, dim=dim, parts=parts, rank=rank)
+        if chunk is not None:
+            return chunk
         return rank_slice(tensor, dim, parts, rank)
 
     # ------------------------------------------------------------------
@@ -2225,8 +2230,10 @@ class TpuSRTPlatform(SRTPlatform):
             need_sort=need_sort,
         )
 
-    def get_compile_backend(self, mode: str | None = None) -> str:
-        return "tpu"
+    def get_compile_backend(self, mode: str | None = None) -> Any:
+        from sglang_tpu.compilation import rank_invariance
+
+        return rank_invariance.recording_backend("tpu")
 
     def get_batch_input_device(self, batch) -> str | None:
         """Keep eligible prefill inputs on CPU until backend padding."""
