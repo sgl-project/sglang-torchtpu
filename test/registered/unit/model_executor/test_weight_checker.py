@@ -229,6 +229,22 @@ class TestRandomLike(CustomTestCase):
         _random_like(t)
         torch.testing.assert_close(t, before)
 
+    def test_random_draw_shapes_at_chunk_boundary(self):
+        for shape, expected in [
+            ((1, 4), [(1, 4)]),
+            ((2, 4), [(2, 4)]),
+            ((3, 4), [(8,), (4,)]),
+        ]:
+            with (
+                self.subTest(shape=shape),
+                patch("sglang.srt.model_executor.weight_checker.CHUNK_NUMEL", 8),
+                patch("torch.rand", wraps=torch.rand) as rand,
+            ):
+                out = _random_like(torch.zeros(shape, dtype=torch.bfloat16))
+                self.assertEqual(out.shape, shape)
+                draws = [call.args[0] for call in rand.call_args_list]
+                self.assertEqual(draws, expected)
+
     def test_floating_point_chunked_generation(self):
         with patch("sglang.srt.model_executor.weight_checker.CHUNK_NUMEL", 8):
             out = _random_like(torch.zeros(64, dtype=torch.bfloat16))

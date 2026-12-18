@@ -350,6 +350,9 @@ def _random_like(t: torch.Tensor):
     dtype = t.dtype
 
     if dtype.is_floating_point:
+        # A flat full-buffer write on TPU can force a reshape on every decode step.
+        if t.numel() <= CHUNK_NUMEL:
+            return torch.rand(shape, device=device, dtype=torch.float32).to(dtype)
         out = torch.empty(shape, device=device, dtype=dtype)
         for chunk in out.view(-1).split(CHUNK_NUMEL):
             chunk.copy_(
