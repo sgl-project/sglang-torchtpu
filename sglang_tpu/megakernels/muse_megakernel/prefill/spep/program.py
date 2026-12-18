@@ -20,6 +20,8 @@ scales [E/tp, K / block, 1, N]. K order / w13 columns: natural / [all gate | all
 sp_ep_layout decode/spep's (fp4 kperm / per-chunk [gate | up]).
 """
 
+import os
+
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
@@ -49,6 +51,8 @@ CHUNK_EXPERTS = (4, 8, 8, 8, 4)
 # bf16 rows (group D), 2 one Pallas pass on the u32 row tiles (no bf16 copy; -9.8 ms vs 0 on tpu7x
 # 8192 rows). Pallas sums slots in order, XLA as a tree: 1 / 2 are not bit-equal.
 WSUM_MODE = 2
+CHECKS: list = []  # dev (SPEP_V3_CHECK=1): (layer, v3 vs #2655 MoE l2 error), traced
+CHECKS_X: list = []  # dev: (layer, per-pair stats of v3's vs #2655's expert outputs)
 WSUM_PALLAS = WSUM_MODE > 0
 WSUM_ROWS = 64
 # sp_ep_layout: w13 reads the receive row tiles and w2 writes the combine's u32 row tiles
@@ -62,6 +66,46 @@ FUSED_W13_TILES_4096 = {"fp4": (256, 4096, 2048, 64)}
 def _bf(x):
     """x rounded to bf16, back in f32."""
     return x.astype(_BF16).astype(_F32)
+
+
+def _v3_config(V3Config):
+    """dev: fused_moe/v3's Config for the spep fp4 layers; V3CFG="field=int,..." overrides."""
+    kw = dict(
+        activation_block=int(os.environ.get("V3AB", "2048")),
+        token_block=0,
+        result_rows="bf16",
+    )
+    for item in filter(None, os.environ.get("V3CFG", "").split(",")):
+        k, v = item.split("=")
+        kw[k] = bool(int(v)) if k in ("sorted_rows", "bounds_checks") else int(v)
+    return V3Config(**kw)
+
+
+def _ep_to_v3(w13, s13, w2, s2, *, chunk: int):
+    """One layer's decode-EP fp4 experts (u32 words of e2m1 codes along K, nibble j of word w =
+    row 8w + j; w13 columns per-chunk [gate | up]) -> fused_moe/v3's (e2m1 [E, K, N], w13
+    [all gate | all up], f32 [E, K / block, N] scales). K rows keep their (kperm) order: x's
+    columns and w2's rows come in the same order, so the dots are unchanged."""
+    import numpy as np
+
+    from sglang_tpu.megakernels.muse_megakernel.common.ep_layout import chunk_cols
+
+    def codes(w):
+        u = jax.lax.bitcast_convert_type(w, jnp.uint32)
+        e, kw, n = u.shape
+        sh = (jnp.arange(8, dtype=jnp.uint32) * 4)[None, None, :, None]
+        c = ((u[:, :, None, :] >> sh) & 0xF).astype(jnp.uint8).reshape(e, kw * 8, n)
+        return jax.lax.bitcast_convert_type(c.astype(jnp.uint4), jnp.float4_e2m1fn)
+
+    n13 = w13.shape[-1]
+    nat = np.argsort(chunk_cols(n13, chunk))
+    e = w13.shape[0]
+    return (
+        codes(w13)[..., nat],
+        s13.reshape(e, -1, n13)[..., nat].astype(_F32),
+        codes(w2),
+        s2.reshape(e, -1, s2.shape[-1]).astype(_F32),
+    )
 
 
 def n_expert_refs(c: PFConfig) -> int:
@@ -156,6 +200,103 @@ def build_forward(c: PFConfig, axis: str = "model"):
     nc = len(chunk_experts)
     # xe8 as row tiles when the pool writes them ([Ts, He / 128, 128]): one row DMA per pair
     attn_layer = build_attention(c, axis, xe_tiles=True)
+    # dev (SPEP_V3_MOE=1): fp4 layers' MoE on vllm fused_moe/v3 (sglang_tpu/dev/fused_moe_v3),
+    # experts as fp4 [E/tp, He, 2I] ([all gate | all up]) with f32 [E/tp, He / block, 2I]
+    # scales; the fp8 layers keep the a2a path
+    v3_on = os.environ.get("SPEP_V3_MOE", "0") == "1"
+    v3_fns = {}
+    # dev bisect (SPEP_V3_LAYERS=lo:hi[,lo:hi..]): v3 only on fp4 layers in a range, #2655 elsewhere
+    _v3r = [
+        tuple(map(int, r.split(":")))
+        for r in os.environ.get("SPEP_V3_LAYERS", "0:1073741824").split(",")
+    ]
+
+    def v3_layer_on(l):
+        return any(lo <= l < hi for lo, hi in _v3r)
+
+    def v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, in_group=0):
+        """Slot-major [K * Ts, He] bf16 pair rows through fused_moe/v3."""
+        from sglang_tpu.dev.fused_moe_v3 import layer as v3_layer
+        from sglang_tpu.dev.fused_moe_v3.config import Config as V3Config
+
+        ep_chunk = 0
+        # serving's EP refs are e2m1 [E, K, N] (TorchTPU's float4_e2m1fn_x2 through the bridge):
+        # the same K-packed words in HBM, chunked w13 columns too (dev SPEP_V3_FP4EP=0: as before)
+        fp4_ep = (
+            w13.dtype == jnp.float4_e2m1fn
+            and os.environ.get("SPEP_V3_FP4EP", "1") == "1"
+        )
+        if (w13.dtype == jnp.int32 or fp4_ep) and os.environ.get("SPEP_V3_EPW") == "1":
+            # the decode EP layout read in place: u32 words, chunked w13 columns, bf16 scales
+            ep_chunk = w13.shape[-1] // (2 * tp)
+            inter = w2.shape[1] * 8 if w2.dtype == jnp.int32 else w2.shape[1]
+        elif (
+            w13.dtype == jnp.int32
+        ):  # numerics dev: decode EP layout converted per layer (slow)
+            # tied to this layer's rows: XLA may not hoist every layer's conversion (HBM)
+            w13, s13, w2, s2, xe8 = jax.lax.optimization_barrier(
+                (w13, s13, w2, s2, xe8)
+            )
+            w13, s13, w2, s2 = _ep_to_v3(
+                w13, s13, w2, s2, chunk=w13.shape[-1] // (2 * tp)
+            )
+        if not ep_chunk:
+            inter = w2.shape[1]
+        key = (inter, s13.shape[1], ep_chunk, in_group)
+        if key not in v3_fns:
+            v3_fns[key] = v3_layer.shard_moe_fn(
+                tokens_per_shard=Ts, num_shards=tp, hidden=He, inter=inter,
+                experts_per_shard=El, top_k=K, tile_rows=int(os.environ.get("V3TILE", "256")), axis=axis,
+                weight_format="fp4", weight_block=He // s13.shape[1],
+                config=_v3_config(V3Config), ep_chunk=ep_chunk, expert_offset=in_group * El,
+            )  # fmt: skip
+        x = None
+        if os.environ.get("SPEP_V3_BF16IN") == "1":
+            x = (xe8.reshape(Ts, He).astype(_F32) * xs).astype(_BF16)
+        if os.environ.get("SPEP_V3_IDS") == "shift":
+            # dev: v3 alone routes the last 64 rows' pairs to the next expert (a check control)
+            ids = ids.at[Ts - 64 :, :].set((ids[Ts - 64 :, :] + 1) % (tp * El))
+        if os.environ.get("SPEP_V3_IDS") in (
+            "oob",
+            "neg",
+        ):  # dev: a padded row's garbage ids
+            bad = -1 if os.environ["SPEP_V3_IDS"] == "neg" else tp * El + 7
+            ids = ids.at[Ts - 64 :, :].set(bad)
+        if (
+            os.environ.get("SPEP_V3_IDS") == "same"
+        ):  # dev: a warmup's identical tokens, one expert set
+            ids = (
+                jnp.broadcast_to(jnp.arange(K, dtype=jnp.int32)[None], (Ts, K))
+                + 0 * ids
+            )
+        if os.environ.get("SPEP_V3_SYNC") == "1":
+            # dev: an XLA all-reduce every shard reaches only after the previous layer's v3
+            # kernels, gating this layer's: no shard enters a v3 barrier while a peer is still
+            # one barrier behind (counting barrier semaphores let a late signal stand in)
+            tok = jax.lax.psum(xs.reshape(-1)[:1].astype(_F32), axis)
+            xe8, xs, tok = jax.lax.optimization_barrier((xe8, xs, tok))
+        if os.environ.get("SPEP_V3_SYNTH") == "1":
+            # dev: the microbench's data (uniform ids, random rows) in the model's context
+            kk = jax.random.split(jax.random.fold_in(jax.random.key(0), me), 3)
+            dep = 0.0 * xe8.reshape(Ts, He)[:1, :1].astype(_F32)
+            x = (jax.random.normal(kk[0], (Ts, He)) + dep).astype(_BF16)
+            ids = jax.random.randint(kk[1], (Ts, K), 0, tp * El).astype(jnp.int32)
+            tw = jax.random.uniform(kk[2], (Ts, K), minval=0.05, maxval=1.0) + dep
+        elif os.environ.get("SPEP_V3_BF16IN") != "1":
+            # the pool's e4m3 rows and row scales go out as they are (no bf16 round trip)
+            return v3_fns[key](
+                xe8.reshape(Ts, He),
+                ids,
+                tw.astype(_F32),
+                w13,
+                w2,
+                s13,
+                s2,
+                me.reshape(1),
+                row_scales=xs.reshape(Ts, 1).astype(_F32),
+            )
+        return v3_fns[key](x, ids, tw.astype(_F32), w13, w2, s13, s2, me.reshape(1))
+
     # few rows per expert want a small tile_m (swept on v7x, 6 layers, ctx 4096: R=64 rows 64
     # beat 256 by 4%)
     tiles_of = {k: SMALL_TILES if T <= 1024 else t for k, t in EXPERT_TILES.items()}
@@ -230,6 +371,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
         act = gmm(x, w13, s13, f"silu_chunks:{chunk}", packed=True, tiles=tiles)
         return gmm(act, w2, s2)
 
+    def _ck26():
+        return "cksum" in os.environ.get("V3DEV", "").split(
+            ","
+        ) and "ck26" in os.environ.get("V3DEV", "").split(",")
+
     def moe(l, me, xe8, xs, ids, experts):
         """Own rows' expert outputs [Ts, top_k, He] bf16: each (row, slot)'s e4m3 row (row scale
         xs) to its expert's rank and back by streamed remote-DMA all-to-alls (common/a2a.py):
@@ -247,6 +393,11 @@ def build_forward(c: PFConfig, axis: str = "model"):
             xe8.reshape(Ts, a2a.X_SUB, LANE), xs.reshape(Ts), pln.order // K
         )
         back_row = jax.ShapeDtypeStruct((a2a.Y_SUB, LANE), jnp.uint32)
+        if os.environ.get("SPEP_A2A_SYNC") == "1":
+            # dev: an XLA all-reduce every rank reaches only after its earlier ops, gating the
+            # dispatch: no peer's DMAs can land in a rank's receive buffer before it is live
+            tok = jax.lax.psum(xs8.reshape(-1)[:1].astype(jnp.float32), axis)
+            xs8, tok = jax.lax.optimization_barrier((xs8, tok))
         recv, back, xs8, *dsems = a2a.dispatch(pln, bounds, me1, xs8, cap, Ts, back_row)
         # under chunk 0's arrival
         scale = a2a.recv_scales(
@@ -288,6 +439,23 @@ def build_forward(c: PFConfig, axis: str = "model"):
             )
         cnts = jnp.stack([jnp.sum(pln.back_n), jnp.sum(pln.back_sent_n)])
         back = a2a.wait_rows(back, cnts, dsems[nc + 1 :], yw)
+        if l == 0 and _ck26():
+            from sglang_tpu.dev.fused_moe_v3 import layer as _vlm
+
+            # the receive rows that hold real pairs: every (source, expert) segment of comb_seg
+            st = pln.comb_seg[..., 0].reshape(-1)
+            en = st + pln.comb_seg[..., 2].reshape(-1)
+            edges = jnp.zeros((cap + 1,), jnp.int32).at[jnp.minimum(st, cap)].add(1)
+            edges = edges.at[jnp.minimum(en, cap)].add(-1)
+            live = jnp.cumsum(edges)[:cap] > 0
+
+            def _m(a):
+                return jnp.where(
+                    live.reshape((cap,) + (1,) * (a.ndim - 1)), a, jnp.zeros_like(a)
+                )
+
+            for a in (xs8, _m(recv), _m(yw), back):
+                _vlm.CKSUM.append(list(jax.lax.all_gather(_vlm._ck(a), axis)))
         # sorted rows back to pair order
         if WSUM_MODE == 2:
             # slot-major u32 row tiles: the wsum kernel unpacks them itself
@@ -318,6 +486,9 @@ def build_forward(c: PFConfig, axis: str = "model"):
         if Ts % R:
             raise ValueError(f"{Ts} own rows: a multiple of {R} needed")
         tw3 = tw.astype(_F32).T.reshape(K, Ts, 1)
+
+        # int32 words (v3's gather) read as they are: an XLA bitcast to u32 is an HBM copy; the
+        # high half's arithmetic >> then << 16 equals the logical one
 
         def kernel(y_ref, tw_ref, post_ref, u_ref, s_ref, q_ref):
             y2 = y_ref.reshape(K * R * NS, LANE)
@@ -462,8 +633,60 @@ def build_forward(c: PFConfig, axis: str = "model"):
         own = jax.lax.dynamic_slice_in_dim(emb, me * Ts, Ts, axis=0)
         # the native decoder streams the bf16-rounded normalized embedding
         stream = _bf(_rms(own, c.rms_eps))
+        if os.environ.get("SPEP_FWD_SYNC") == "1":
+            # dev: an all-reduce before the first layer: every rank has left the previous
+            # program before any rank's first collective kernel (a barrier, a remote DMA)
+            tok = jax.lax.psum(stream[:1, :1].astype(_F32), axis)
+            stream, tok = jax.lax.optimization_barrier((stream, tok))
+        if os.environ.get("SPEP_PADZERO") == "1":
+            live0 = (me * Ts + jnp.arange(Ts)) < meta[0]
+            stream = jnp.where(live0[:, None], stream, jnp.zeros_like(stream))
         aux = []
         swa_tables = psw.reshape(c.n_swa_groups, -1)
+        CHECKS.clear()
+        CHECKS_X.clear()
+        from sglang_tpu.dev.fused_moe_v3 import layer as _vl0
+
+        _vl0.SEMDBG.clear()
+        _vl0.CKSUM.clear()
+        a2a.A2A_SEMDBG.clear()
+        if _vl0._cksum_on() and "ckdev" in os.environ.get("V3DEV", "").split(","):
+            # dev (V3DEV=cksum,ckdev): every shard's inputs, one entry per input (8 shards)
+            for a in (own, emb, pos, kv_lens):
+                _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(a), axis)))
+            if "ckkv" in os.environ.get("V3DEV", "").split(","):
+                # the KV caches at forward start: every shard's, the first 8 arrays one by one
+                for a in kv[:8]:
+                    _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(a), axis)))
+        if _vl0._cksum_on() and "ck26" in os.environ.get("V3DEV", "").split(","):
+            # dev (V3DEV=cksum,ck26): layer 0's (fp8, #2655) expert refs, every shard
+            for a in experts[4 * unit_of[0][0] : 4 * unit_of[0][0] + 4]:
+                _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(a), axis)))
+        if _vl0._cksum_on() and "ckw" in os.environ.get("V3DEV", "").split(","):
+            # dev (V3DEV=cksum,ckw): entry #1 = weight checksums at forward start (persistent
+            # buffers: a stray write in forward n shows in forward n+1)
+            def _ckw(a):
+                try:
+                    return _vl0._ck(a)
+                except Exception:  # noqa: BLE001 - dtypes without a bitcast (packed fp4)
+                    return jnp.uint32(0xFFFFFFFF)
+
+            _vl0.CKSUM.append(
+                [
+                    _ckw(a)
+                    for a in (
+                        emb,
+                        wqkvg,
+                        wo,
+                        wpool,
+                        wrouter,
+                        wunpool,
+                        experts[0],
+                        experts[len(experts) // 2],
+                    )
+                ]
+            )
+        canary = [None]  # dev (V3DEV=ckcan)
         for l in range(L):
             sm = smalls[l]
             stream, ids, tw, xe8, xs = attn_layer(
@@ -474,21 +697,300 @@ def build_forward(c: PFConfig, axis: str = "model"):
             ids, tw, xs = ids.T, tw.T, xs.reshape(Ts, 1)
             if c.ep_stats:
                 pf_counts.append(_live_counts(ids, me, meta[0], Ts, c.n_experts))
-            u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
+            ckl = (
+                l < 2
+                and _vl0._cksum_on()
+                and "ckl" in os.environ.get("V3DEV", "").split(",")
+            )
+            ck0 = (
+                l < 3
+                and _vl0._cksum_on()
+                and "ck0" in os.environ.get("V3DEV", "").split(",")
+            )
+            live_ = (me * Ts + jnp.arange(Ts)) < meta[0]
+
+            def _nf(
+                a,
+            ):  # dev (ck0): [real rows' non-finite count (all shards), per shard 0..6] + 1
+                bad = jnp.sum(~jnp.isfinite(a.reshape(Ts, -1).astype(_F32)), axis=1)
+                nr = jax.lax.psum(jnp.sum(jnp.where(live_, bad, 0)), axis)
+                na = jax.lax.all_gather(jnp.sum(bad), axis)
+                return [(nr + 1).astype(jnp.uint32)] + [
+                    (na[i] + 1).astype(jnp.uint32) for i in range(7)
+                ]
+
+            if ck0:
+                # dev (V3DEV=cksum,ck0): layers 0-2 stage by stage: attention's stream, the MoE
+                # input (dequantized), then (below) the MoE output and the post-FFN stream
+                _vl0.CKSUM.append(_nf(stream))
+                _vl0.CKSUM.append(
+                    _nf(xe8.reshape(Ts, -1).astype(_F32) * xs.reshape(Ts, 1))
+                )
+            if ckl:
+                # dev (V3DEV=cksum,ckl): every shard's stream / MoE input / ids after the
+                # attention of layers 0, 1
+                for a in (stream, xe8, ids):
+                    _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(a), axis)))
+            if os.environ.get("SPEP_V3_ZEROROWS"):
+                # dev: the last n own rows all zero, scale 0 (a padded extend's rows); both see it
+                nz = int(os.environ["SPEP_V3_ZEROROWS"])
+                xe8 = xe8.reshape(Ts, -1).at[Ts - nz :].set(0).reshape(xe8.shape)
+                xs = xs.reshape(Ts, 1).at[Ts - nz :].set(0).reshape(xs.shape)
+            if os.environ.get("SPEP_V3_OUTLIER"):
+                # dev: 8 pooled channels SPEP_V3_OUTLIER x larger (real activations' outliers),
+                # requantized per row; both MoEs see it
+                xo = xe8.reshape(Ts, -1).astype(_F32) * xs.reshape(Ts, 1)
+                xo = xo.at[:, :8].multiply(float(os.environ["SPEP_V3_OUTLIER"]))
+                so = (
+                    jnp.maximum(jnp.max(jnp.abs(xo), axis=1, keepdims=True), 1e-30)
+                    / _FP8_MAX
+                )
+                xe8 = (xo / so).astype(xe8.dtype).reshape(xe8.shape)
+                xs = so.reshape(xs.shape).astype(xs.dtype)
+            if os.environ.get("SPEP_V3_RANDIN"):
+                # dev: random rows (row-scaled e4m3) and uniform distinct ids for both MoEs:
+                # serving's inputs out of the picture
+                kx, ki = jax.random.split(jax.random.fold_in(jax.random.PRNGKey(l), me))
+                xr = jax.random.normal(kx, (Ts, He), _F32)
+                sr_ = jnp.max(jnp.abs(xr), axis=1, keepdims=True) / _FP8_MAX
+                ri = os.environ["SPEP_V3_RANDIN"]
+                if ri != "ids":
+                    xe8 = (xr / sr_).astype(xe8.dtype).reshape(xe8.shape)
+                    xs = sr_.reshape(xs.shape).astype(xs.dtype)
+                if ri != "x":
+                    ids = jnp.argsort(jax.random.uniform(ki, (Ts, tp * El)), axis=1)[
+                        :, :K
+                    ].astype(ids.dtype)
+            if os.environ.get("SPEP_V3_SAME"):
+                # dev: every row on experts 0..k-1 (a warmup's identical tokens): T pairs per
+                # expert; both MoEs see it
+                ids = (
+                    jnp.broadcast_to(jnp.arange(K, dtype=ids.dtype)[None], ids.shape)
+                    + 0 * ids
+                )
+            if os.environ.get("SPEP_V3_SKEW"):
+                # dev: every pair on ranks 0..n-1 (both MoEs see it), a routing-skew stress
+                ids = ids % (El * int(os.environ["SPEP_V3_SKEW"]))
+            if v3_on and c.expert_kinds[l] == "fp4" and v3_layer_on(l):
+                u = 4 * unit_of[l][0]
+                w13, s13, w2, s2 = experts[u : u + 4]
+                ig = unit_of[l][1]
+                if ig is not None:  # a stacked expert group: refs [n, E, ...] flattened
+                    w13, s13, w2, s2 = (
+                        t.reshape(-1, *t.shape[2:]) for t in (w13, s13, w2, s2)
+                    )
+                y = v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, ig or 0)
+                post = small_row(sm, "post_expert_w")[0, :He]
+                # the gathered [K * Ts, 16, 128] row words as they are (a2a.Y_SUB word order)
+                u8, u_s = _wsum_tiles(y.reshape(K, Ts, *y.shape[1:]), tw, post[None])
+                if os.environ.get("SPEP_V3_CHECK") == "1":
+                    # dev: #2655's MoE on the same input; the error of v3's, then continue on
+                    # the reference so the next layer's input is the same for both
+                    # dev SPEP_V3_CHECK_VAR: noref = no #2655 MoE (the reference is v3 itself),
+                    # nostats = #2655 runs, no stats / psums (only the barrier ties them)
+                    var = os.environ.get("SPEP_V3_CHECK_VAR", "")
+                    if var == "noref":
+                        yr, r8, r_s = y, u8, u_s
+                    else:
+                        yr = moe(l, me, xe8, xs, ids, experts)
+                        r8, r_s = combine(yr, tw, sm)
+
+                    if var != "nostats":
+                        tsub = min(
+                            Ts, 128
+                        )  # the first rows of each slot: stats, not HBM
+
+                        def _pairs(
+                            w,
+                        ):  # [K * Ts, 16, 128] bf16-pair words -> f32 [K * tsub, He]
+                            w = jax.lax.bitcast_convert_type(w, jnp.uint32).reshape(
+                                K, Ts, -1
+                            )
+                            w = w[:, :tsub].reshape(K * tsub, -1)
+                            lo = jax.lax.bitcast_convert_type(w << 16, _F32)
+                            hi = jax.lax.bitcast_convert_type(
+                                w & jnp.uint32(0xFFFF0000), _F32
+                            )
+                            return jnp.concatenate([lo, hi], axis=1)
+
+                        pa, pr = _pairs(y), _pairs(yr)
+                        pe = jnp.sqrt(
+                            jnp.sum(jnp.square(pa - pr), 1)
+                            / jnp.maximum(jnp.sum(jnp.square(pr), 1), 1e-30)
+                        )
+                        n_p = jax.lax.psum(jnp.float32(K * tsub), axis)
+                        sr = jax.lax.psum(jnp.sum(jnp.square(pr)), axis)
+                        CHECKS_X.append(
+                            (
+                                l,
+                                {
+                                    "pbad": jax.lax.psum(
+                                        jnp.sum((pe > 0.2).astype(_F32)), axis
+                                    )
+                                    / n_p,
+                                    "pmean": jax.lax.psum(jnp.sum(pe), axis) / n_p,
+                                    "pmax": jax.lax.pmax(jnp.max(pe), axis),
+                                    "pratio": jax.lax.psum(
+                                        jnp.sum(jnp.square(pa)), axis
+                                    )
+                                    / sr,
+                                    "pdot": jax.lax.psum(jnp.sum(pa * pr), axis) / sr,
+                                    # |mean pair error|^2 / mean |pair error|^2: ~1 / pairs if random, ~1 if a
+                                    # shared offset
+                                    "pbias": jax.lax.pmax(
+                                        jnp.sum(jnp.square(jnp.mean(pa - pr, 0)))
+                                        / jnp.mean(jnp.sum(jnp.square(pa - pr), 1)),
+                                        axis,
+                                    ),
+                                    # the same over the error's sign agreement with the reference: > 0.5
+                                    # if v3 shrinks / grows values systematically
+                                    "psign": jax.lax.psum(
+                                        jnp.sum(((pa - pr) * pr > 0).astype(_F32)), axis
+                                    )
+                                    / jax.lax.psum(
+                                        jnp.sum((pa != pr).astype(_F32)), axis
+                                    ),
+                                },
+                            )
+                        )
+                        a = u8.astype(_F32) * u_s
+                        r = r8.astype(_F32) * r_s
+                        num = jax.lax.psum(jnp.sum(jnp.square(a - r)), axis)
+                        den = jax.lax.psum(jnp.sum(jnp.square(r)), axis)
+                        CHECKS.append((l, jnp.sqrt(num / den)))
+                    # keep v3's output live: serving never reads CHECKS, and without side
+                    # effects XLA would drop the whole v3 MoE
+                    v8, v_s, r8, r_s = jax.lax.optimization_barrier((u8, u_s, r8, r_s))
+                    # dev: the first SPEP_V3_CHECK_USE fp4 layers continue on v3's output
+                    n_use = int(os.environ.get("SPEP_V3_CHECK_USE", "0"))
+                    fp4_idx = sum(k == "fp4" for k in c.expert_kinds[:l])
+                    u8, u_s = (v8, v_s) if fp4_idx < n_use else (r8, r_s)
+            else:
+                u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
+            if ck0:
+                _vl0.CKSUM.append(
+                    _nf(u8.reshape(Ts, -1).astype(_F32) * u_s.reshape(Ts, 1))
+                )
             # bf16: the unpool output feeds the post-FFN norm
             f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
             stream = residual(
                 c, stream, sm, "ffn", f.astype(_F32) * small_row(sm, "post_ffn_w")
             )
+            if os.environ.get("SPEP_PADZERO") == "1":
+                # dev: padding rows (global row >= meta[0]) zeroed after every layer: their
+                # garbage (NaN) never reaches the KV cache or the MoE's shared buffers
+                live = (me * Ts + jnp.arange(Ts)) < meta[0]
+                stream = jnp.where(live[:, None], stream, jnp.zeros_like(stream))
+            if ck0:
+                _vl0.CKSUM.append(_nf(stream))
+            if "ckrl" in os.environ.get("V3DEV", "").split(",") and _vl0._cksum_on():
+                # dev (V3DEV=cksum,ckrl): every shard's stream after each layer, real rows only
+                # (global row < meta[0], the active token count); entry 0 holds meta[0]
+                if l == 0:
+                    _vl0.CKSUM.append(
+                        list(jax.lax.all_gather(meta[0].astype(jnp.uint32) + 1, axis))
+                    )
+                real = (me * Ts + jnp.arange(Ts)) < meta[0]
+                if "ckna" in os.environ.get("V3DEV", "").split(","):
+                    # dev (ckna): non-finite counts instead: [real rows (all shards summed),
+                    # every row of shards 0..6]
+                    bad = jnp.sum(~jnp.isfinite(stream.astype(_F32)), axis=1)
+                    nr = jax.lax.psum(jnp.sum(jnp.where(real, bad, 0)), axis)
+                    na = jax.lax.all_gather(jnp.sum(bad), axis)
+                    _vl0.CKSUM.append(
+                        [(nr + 1).astype(jnp.uint32)]
+                        + [(na[i] + 1).astype(jnp.uint32) for i in range(7)]
+                    )
+                else:
+                    sr = jnp.where(real[:, None], stream, jnp.zeros_like(stream))
+                    _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(sr), axis)))
+            if "ckcan" in os.environ.get("V3DEV", "").split(",") and _vl0._cksum_on():
+                # dev (V3DEV=cksum,ckcan): layer CAN's output stream kept alive as a canary and
+                # checksummed after every later layer, each sum pinned before the next layer:
+                # the first layer after which it changes overwrote a buffer it does not own
+                can_l = int(os.environ.get("SPEP_CAN_LAYER", "3"))
+                if l == can_l:
+                    canary[0] = stream
+                if canary[0] is not None and l >= can_l:
+                    ckv = jax.lax.all_gather(_vl0._ck(canary[0]), axis)
+                    stream, canary[0], ckv = jax.lax.optimization_barrier(
+                        (stream, canary[0], ckv)
+                    )
+                    _vl0.CKSUM.append([jnp.uint32(l + 1)] + [ckv[i] for i in range(7)])
+            if ckl:  # dev: and after the layer's MoE
+                _vl0.CKSUM.append(list(jax.lax.all_gather(_vl0._ck(stream), axis)))
             if l in c.capture_layers:
                 # gathered now (sptp's way), not all at the end
                 aux.append(ag(stream.astype(_BF16), axis))
+        if os.environ.get("SPEP_FWD_SYNC") == "1":
+            # dev: and one after the last layer: no rank leaves while a peer's DMAs may land
+            tok = jax.lax.psum(stream[:1, :1].astype(_F32), axis)
+            stream, tok = jax.lax.optimization_barrier((stream, tok))
         hidden = (_rms(stream.astype(_BF16), c.rms_eps) * final_norm[0]).astype(_BF16)
         aux_out = (
             jnp.concatenate(aux, axis=1)
             if aux
             else ag(jnp.zeros((Ts, LANE), _BF16), axis)
         )
+        if os.environ.get("SPEP_V3_CHECK") == "1" and CHECKS:
+            # dev: the per-layer check stats in the last 3 rows' first lanes of the aux output
+            # (the draft's captured hidden of a padding / last token: only speculation acceptance
+            # can change), for ops.py to log: row -3 l2 error, -2 worst pair error, -1 pairs > 20%
+            st = jnp.zeros((3, LANE), _F32)
+            for i, ((_, e), (_, d)) in enumerate(zip(CHECKS[:LANE], CHECKS_X[:LANE])):
+                st = st.at[0, i].set(e).at[1, i].set(d["pmax"]).at[2, i].set(d["pbad"])
+            aux_out = aux_out.at[-3:, :LANE].set(st.astype(aux_out.dtype))
+        from sglang_tpu.dev.fused_moe_v3 import ffn_kernel as _fk
+        from sglang_tpu.dev.fused_moe_v3 import layer as _vl
+
+        if _vl.SEMDBG and os.environ.get("SPEP_V3_CHECK") != "1":
+            # dev (V3DEV=semdbg): per v3 FFN call, sum |semaphore| at entry / at exit / the
+            # first nonzero exit semaphore (-1: none), logged as l2= / pmax= / pbad=
+            k = _fk.SEMDBG_N
+            st = jnp.zeros((3, LANE), _F32)
+            for i, v in enumerate(_vl.SEMDBG[:LANE]):
+                x = jnp.abs(v[k : 2 * k])
+                idx = jnp.where(jnp.any(x > 0), jnp.argmax(x > 0).astype(_F32), -1.0)
+                st = (
+                    st.at[0, i]
+                    .set(jnp.sum(jnp.abs(v[:k])))
+                    .at[1, i]
+                    .set(jnp.sum(x))
+                    .at[2, i]
+                    .set(idx)
+                )
+            aux_out = aux_out.at[-3:, :LANE].set(st.astype(aux_out.dtype))
+        if _vl.CKSUM and a2a.A2A_SEMDBG:
+            # dev (V3DEV=cksum,cka2a): each #2655 dispatch's semaphores at kernel entry
+            for v in a2a.A2A_SEMDBG:
+                _vl.CKSUM.append(list(v.astype(jnp.uint32)))
+        if _vl.CKSUM and "ckkv" in os.environ.get("V3DEV", "").split(","):
+            if "ckkvall" in os.environ.get("V3DEV", "").split(","):
+                # dev (ckkvall): every KV array at forward end, shard 0, 8 per entry, each entry
+                # led by nothing: entry g holds kv[8g..8g+7] (a KV array's layer = its index)
+                for g in range(0, len(kv), 8):
+                    _vl.CKSUM.append(
+                        [jax.lax.all_gather(_vl._ck(a), axis)[0] for a in kv[g : g + 8]]
+                    )
+            else:
+                # dev: the first 8 KV arrays at forward end (after every layer's KV write)
+                _vl.CKSUM.append(
+                    [jax.lax.all_gather(_vl._ck(a), axis)[0] for a in kv[:8]]
+                )
+                _vl.CKSUM.append(
+                    [jax.lax.all_gather(_vl._ck(a), axis)[2] for a in kv[:8]]
+                )
+        if _vl.CKSUM:
+            # dev (V3DEV=cksum): 8 uint32 values per v3 call as bytes (0..255, exact in bf16)
+            # in aux rows -24..-5 (the check stats keep -3..-1)
+            vals = jnp.stack(
+                [jnp.stack((c + [jnp.uint32(0)] * 8)[:8]) for c in _vl.CKSUM[:80]]
+            )
+            by = jnp.stack([(vals >> (8 * k)) & jnp.uint32(255) for k in range(4)], -1)
+            by = jnp.pad(by.reshape(-1).astype(_F32), (0, 20 * LANE))[
+                : 20 * LANE
+            ].reshape(20, LANE)
+            aux_out = aux_out.at[-24:-4, :LANE].set(by.astype(aux_out.dtype))
         if c.ep_stats:
             # one all-reduce per chunk: every rank keeps the same totals
             add = jax.lax.psum(jnp.stack(pf_counts), axis)

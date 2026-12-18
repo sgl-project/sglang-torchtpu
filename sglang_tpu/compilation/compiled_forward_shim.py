@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import os
 import time
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -59,6 +60,58 @@ if TYPE_CHECKING:
     from sglang_tpu.kv_pool_host import TpuFusedMHATokenToKVPoolHost
 
 logger = get_logger(__name__)
+
+# dev (SPEP_V3_CHECK=1): the Muse prefill's per-layer v3 vs #2655 stats (muse_megakernel.ops)
+_V3_CHECK = os.environ.get("SPEP_V3_CHECK") == "1" or bool(
+    {"semdbg", "cksum"} & set(os.environ.get("V3DEV", "").split(","))
+)  # dev: semdbg reuses the path
+_V3_SEEN = [0]
+
+
+def _log_v3_stats() -> None:
+    from sglang_tpu.megakernels.muse_megakernel import ops as _mk
+
+    if not _mk.V3_STATS and _V3_SEEN[0] == 0:
+        _V3_SEEN[0] = -1
+        logger.warning("Muse megakernel SPEP_V3_CHECK: no stats after a forward (yet)")
+    while _mk.V3_STATS:
+        t = _mk.V3_STATS.pop(0)
+        if _V3_SEEN[0] < 0:
+            _V3_SEEN[0] = 0
+        full = t.float().cpu()
+        st = full[-3:]
+        if bool((full[:20] != 0).any()):
+            # dev (V3DEV=cksum): 8 uint32 values per v3 call, from their bytes
+            by = full[:20].reshape(-1).round().long()
+            n_calls = int(by.shape[0]) // 32
+            ck = [
+                [
+                    int(sum(int(by[(c * 8 + j) * 4 + k]) << (8 * k) for k in range(4)))
+                    for j in range(8)
+                ]
+                for c in range(n_calls)
+            ]
+            while ck and not any(
+                ck[-1]
+            ):  # dev: trailing padding only; inner zeros are data
+                ck.pop()
+            logger.warning(
+                "Muse megakernel V3 CKSUM #%d %s",
+                _V3_SEEN[0] + 1,
+                ";".join(",".join("%08x" % v for v in c) for c in ck),
+            )
+        nz = (st != 0).any(dim=0).nonzero()
+        k = int(nz[-1]) + 1 if nz.numel() else 0  # dev: semdbg rows can be 0 at entry
+        _V3_SEEN[0] += 1
+        if _V3_SEEN[0] <= 40 or _V3_SEEN[0] % 50 == 0:
+            logger.warning(
+                "Muse megakernel SPEP_V3_CHECK #%d l2=%s pmax=%s pbad=%s",
+                _V3_SEEN[0],
+                [round(float(x), 4) for x in st[0, :k]],
+                [round(float(x), 4) for x in st[1, :k]],
+                [round(float(x), 4) for x in st[2, :k]],
+            )
+
 
 DEFAULT_TPU_COMPILE_MAX_BS = 64
 
@@ -1392,6 +1445,8 @@ class CompiledForwardShim:
                     out = fn(input_ids, positions, forward_batch, *args, **kwargs)
             else:
                 out = fn(input_ids, positions, forward_batch, *args, **kwargs)
+            if _V3_CHECK and not isinstance(out, PendingCall):
+                _log_v3_stats()
             if isinstance(out, PendingCall) and "logit_rows" in saved:
                 # A deferred call (direct_compile.warmup_async) reads its tensor
                 # inputs from forward_batch only when it runs, after the finally
