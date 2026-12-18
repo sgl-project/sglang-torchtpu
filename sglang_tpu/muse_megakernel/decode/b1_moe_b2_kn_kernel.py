@@ -4199,6 +4199,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         )
                     )
                 )
+                or (
+                    world_size == 8
+                    and rows == 256
+                    and scale_block_kn >= 256
+                    and bool(getattr(base_cfg, "lhs_fp8", False))
+                    and is_non_shared_kn
+                    and (16 <= pps_chk_nc <= 48)
+                )
             )
             and hasattr(base_cfg, "unroll_m16_gmm1")
         ):
@@ -4259,13 +4267,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         if hasattr(base_cfg, "unroll_strips"):
             is_w4a8_us = bool(getattr(base_cfg, "lhs_fp8", False))
-            # Wave-140/153/160:
+            # Wave-140/153/160/161:
             # - TP=8 B=128: True except W4A8 >=20K (pps>=40) & SH256 (w153).
             # - TP=16 B=128 BF16: True except 32K, SH64 (-257.6us, -234KB), SH128 (-162.9us, -234KB).
             # - TP=16 B=128 W4A8: True on <=2K (pps<=5) & SH32/SH64 (-161.9..-213.7us).
             # - TP=16 B=256: True on <=2K, >=64K, SH64/SH128, and SH32 W4A8 (-118..-262us).
             # - TP=16 B=384: True on 4K, >=16K, SH64/SH128, <=2K W4A8, and SH32 W4A8 (-109..-370us).
-            # - TP=16 B=512: True on 4K (-152..-177us) and SH64 W4A8 (-410.6us).
+            # - TP=16 B=512: True on <=4K (pps<=8), 8K W4A8 (8<pps<=24), >=32K (pps>=60), SH32 W4A8, SH64/128 (-200..-469us).
             kn_kw["unroll_strips"] = bool(
                 (
                     rows == 128
@@ -4329,8 +4337,21 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         or (
                             rows == 512
                             and (
-                                (is_non_shared_kn and pps_chk_nc == 8)
-                                or (is_w4a8_us and (not is_non_shared_kn) and (_sh_grp_cfg == 64))
+                                (
+                                    is_non_shared_kn
+                                    and (
+                                        (pps_chk_nc <= 8)
+                                        or (pps_chk_nc >= 60)
+                                        or (is_w4a8_us and (8 < pps_chk_nc <= 24))
+                                    )
+                                )
+                                or (
+                                    (not is_non_shared_kn)
+                                    and (
+                                        (_sh_grp_cfg in (64, 128))
+                                        or (is_w4a8_us and (_sh_grp_cfg == 32))
+                                    )
+                                )
                             )
                         )
                     )
