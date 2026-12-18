@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU coverage of the multimodal checkpoint and shared-slice update boundary."""
+
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import torch
+from torch import nn
+
+from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.models.muse_spark_omni import MuseSparkForConditionalGeneration
+
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
+
+
+class TestMuseSparkWeights(unittest.TestCase):
+    def setUp(self):
+        model = MuseSparkForConditionalGeneration.__new__(
+            MuseSparkForConditionalGeneration
+        )
+        nn.Module.__init__(model)
+        model.vision_enabled = True
+        model.text_config = SimpleNamespace(
+            num_hidden_layers=0, tie_word_embeddings=False
+        )
+        model.pp_group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
+        model.model = nn.Module()
+        model.model.start_layer = model.model.end_layer = 0
+        model.model.vision_tower = nn.Linear(2, 2, bias=False)
+        model.lm_head = nn.Linear(2, 2, bias=False)
+        self.model = model
+        self.text = ("lm_head.weight", torch.ones(2, 2))
+        self.vision = ("model.vision_tower.weight", torch.eye(2))
+
+    @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="1,2,localhost:1234")
+    def test_only_a_complete_initial_load_allows_incremental_updates(self):
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "Missing Muse Spark vision"):
+                self.model.load_weights([self.text])
+        self.model.load_weights([self.text, self.vision])
+        replacement = torch.zeros(2, 2)
+        self.model.load_weights([("lm_head.weight", replacement)])
+        torch.testing.assert_close(self.model.lm_head.weight, replacement)
+        torch.testing.assert_close(self.model.model.vision_tower.weight, self.vision[1])
+
+    @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="")
+    def test_full_checkpoint_reloads_still_require_vision(self):
+        self.model.load_weights([self.text, self.vision])
+        with self.assertRaisesRegex(ValueError, "Missing Muse Spark vision"):
+            self.model.load_weights([self.text])
+
+
+if __name__ == "__main__":
+    unittest.main()

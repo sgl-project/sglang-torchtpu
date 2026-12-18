@@ -1192,9 +1192,17 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        self._load_weights(
+            weights, incremental=getattr(self, "_shared_slice_loaded", False)
+        )
+        # Only a complete initial load, including any vision tower, allows partial updates.
+        self._shared_slice_loaded = bool(os.environ.get("SGLANG_TPU_SHARED_SLICE"))
+
+    def _load_weights(
+        self, weights: Iterable[Tuple[str, torch.Tensor]], *, incremental: bool
+    ) -> None:
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
-        incremental = getattr(self, "_shared_slice_loaded", False)
         loaded = set()
         skipped = 0
         for checkpoint_name, loaded_weight in weights:
@@ -1243,7 +1251,6 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 f"Muse Spark checkpoint is missing {len(missing)} tensors, "
                 f"e.g. {missing[:5]}"
             )
-        self._shared_slice_loaded = bool(os.environ.get("SGLANG_TPU_SHARED_SLICE"))
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         for layer_idx in range(self.start_layer, self.end_layer):
