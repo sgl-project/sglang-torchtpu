@@ -30,6 +30,7 @@ from sglang_tpu.attention.pallas.mla_sparse.kernel import (
     sparse_ragged_paged_attention,
 )
 from sglang_tpu.attention.pallas.mla_sparse.ragged import (
+    MAX_WIDTH,
     sparse_attention_ragged,
 )
 from sglang_tpu.attention.pallas.mla_sparse_fused import (
@@ -334,7 +335,7 @@ def sparse_mla_attention_dcp(
         )
 
     # width <= 4096 is to make sure VMEM is enough for the ragged kernel
-    if width % 128 == 0 and width <= 4096:
+    if width % pltpu.get_tpu_info().num_lanes == 0 and width <= MAX_WIDTH:
         out, lse = sparse_attention_ragged(
             jnp.concatenate([ql_nope, q_pe], axis=-1),
             cache_nope,
