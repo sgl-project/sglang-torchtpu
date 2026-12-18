@@ -1452,9 +1452,10 @@ class SchedulerDisaggregationPrefillMixin:
                 # Every stage must take the same release path below; with no
                 # optimistic prefill under PP, none is still pending bootstrap.
                 rank_consensus_checker.assert_same(
-                    "pp disagg prefill transfer concluded rid=%s failed=%s "
-                    "pending_bootstrap=%s",
+                    "pp disagg prefill transfer concluded rid=%s bootstrap_room=%s "
+                    "failed=%s pending_bootstrap=%s",
                     req.rid,
+                    req.bootstrap_room,
                     failed,
                     req.pending_bootstrap,
                 )
