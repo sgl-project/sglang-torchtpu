@@ -2,8 +2,10 @@
 """Tests for sglang_tpu's MiniMax H3 patches (sglang_tpu.multimodal_gen.minimax_h3.patches)."""
 
 import contextlib
+import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import DEFAULT, Mock, patch
 
 import torch
@@ -23,6 +25,9 @@ from sglang.multimodal_gen.runtime.distributed.parallel_state import (
 )
 from sglang.multimodal_gen.runtime.layers.attention.backends.sdpa import SDPAImpl
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLEncoder,
+)
 from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3 import (
     packed_sequence,
 )
@@ -83,6 +88,8 @@ def _installed():
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
+            (dit.MiniMaxH3DiTModel, "refine_prompt_embeds"),
+            (MiniMaxH3Qwen3VLEncoder, "encode_ids"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
@@ -90,17 +97,33 @@ def _installed():
         yield
 
 
-class TestShardEmbedding(CustomTestCase):
-    def test_full_row_embedding_unless_each_rank_embeds_its_shard(self):
-        stock = dit.MiniMaxH3DiTModel.__dict__["_embed"]
-        for shard in (False, True):
+class TestTextBucketsKnob(CustomTestCase):
+    def test_one_knob_keeps_the_stock_text_path_or_buckets_all_of_it(self):
+        path = (
+            (MiniMaxH3Qwen3VLEncoder, "encode_ids"),
+            (dit.MiniMaxH3DiTModel, "refine_prompt_embeds"),
+            (dit.MiniMaxH3DiTModel, "_embed"),
+        )
+        stock = [owner.__dict__[name] for owner, name in path]
+
+        def installed_is_stock():
+            return [
+                owner.__dict__[name] is fn for (owner, name), fn in zip(path, stock)
+            ]
+
+        knob = tpu_envs.SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS
+        for disabled in (False, True):
+            with knob.override(disabled), _installed():
+                self.assertEqual(installed_is_stock(), [disabled] * 3)
+        # The knob's former name keeps the stock path too, and says so.
+        with patch.dict(os.environ, {"SGLANG_TPU_OPT_H3_SHARD_EMBEDDING": "1"}):
+            knob.clear()
             with (
-                tpu_envs.SGLANG_TPU_OPT_H3_SHARD_EMBEDDING.override(shard),
+                self.assertWarnsRegex(FutureWarning, knob.name),
                 _installed(),
             ):
-                embed = dit.MiniMaxH3DiTModel.__dict__["_embed"]
-                self.assertEqual(embed is stock, shard)
-        self.assertIs(dit.MiniMaxH3DiTModel.__dict__["_embed"], stock)
+                self.assertEqual(installed_is_stock(), [True] * 3)
+        self.assertEqual(installed_is_stock(), [True] * 3)
 
 
 def _packed(text_len):
@@ -678,6 +701,377 @@ class TestMiniMaxH3FullLoopPlatform(CustomTestCase):
                 denoising.MiniMaxH3DenoisingStage._run_full_loop(
                     None, batch=None, server_args=None
                 )
+
+
+class TestTextPathBucketing(CustomTestCase):
+    def test_bucket_boundaries(self):
+        self.assertEqual(minimax_h3.text_encoder_bucket(1), 128)
+        self.assertEqual(minimax_h3.text_encoder_bucket(128), 128)
+        self.assertEqual(minimax_h3.text_encoder_bucket(129), 256)
+        self.assertEqual(minimax_h3.text_encoder_bucket(208), 256)
+        self.assertEqual(minimax_h3.text_encoder_bucket(256), 256)
+        self.assertEqual(minimax_h3.text_encoder_bucket(257), 512)
+        self.assertEqual(minimax_h3.text_encoder_bucket(512), 512)
+        self.assertEqual(minimax_h3.text_encoder_bucket(513), 1024)
+        self.assertEqual(minimax_h3.refiner_bucket(1), 512)
+        self.assertEqual(minimax_h3.refiner_bucket(512), 512)
+        self.assertEqual(minimax_h3.refiner_bucket(513), 1024)
+        with self.assertRaises(ValueError):
+            minimax_h3.text_encoder_bucket(0)
+        with self.assertRaises(ValueError):
+            minimax_h3.refiner_bucket(0)
+
+    def test_encode_ids_right_pads_text_only_and_releases_backing_view(self):
+        import gc
+
+        seen_shapes = []
+
+        def fake_encode(self, input_ids, **kwargs):
+            seen_shapes.append(tuple(input_ids.shape))
+            return input_ids.to(torch.bfloat16).unsqueeze(1).expand(-1, 4).clone()
+
+        wrapped = minimax_h3._bucket_encode_ids(fake_encode)
+        ids = torch.arange(1, 179, dtype=torch.long)
+        view = wrapped(object(), ids)
+        self.assertEqual(seen_shapes[-1], (256,))
+        self.assertEqual(tuple(view.shape), (178, 4))
+        self.assertTrue(torch.equal(view[:, 0], ids.to(torch.bfloat16)))
+        padded = minimax_h3._lookup_padded(view)
+        self.assertIsNotNone(padded)
+        self.assertEqual(tuple(padded.shape), (256, 4))
+        self.assertTrue(
+            torch.equal(padded[178:, 0], torch.zeros(78, dtype=torch.bfloat16))
+        )
+        key = id(view)
+        del view, padded
+        gc.collect()
+        self.assertNotIn(key, minimax_h3._PADDED_TEXT_VIEWS)
+
+        # Exact bucket length and multimodal calls pass straight through.
+        exact = wrapped(object(), torch.arange(128, dtype=torch.long))
+        self.assertEqual(seen_shapes[-1], (128,))
+        self.assertIsNone(minimax_h3._lookup_padded(exact))
+        mm = wrapped(
+            object(),
+            torch.arange(10, dtype=torch.long),
+            pixel_values=torch.zeros(1),
+            image_grid_thw=torch.ones(1, 3, dtype=torch.long),
+        )
+        self.assertEqual(seen_shapes[-1], (10,))
+        self.assertEqual(tuple(mm.shape), (10, 4))
+
+    def test_refine_prompt_embeds_buckets_with_device_live_length(self):
+        _init_parallel_state()
+        torch.manual_seed(0)
+        arch = _tiny_arch()
+        model = dit.MiniMaxH3DiTModel(
+            config=MiniMaxH3DiTConfig(arch_config=arch), hf_config={}, quant_config=None
+        )
+        for param in model.parameters():
+            param.data.normal_(0, 0.02)
+        for block in model.token_refiner.blocks:
+            block.attn._attention_impl = _DeviceLiveLengthAttention(
+                block.attn.softmax_scale
+            )
+            block.attn._attention_backend_enum = AttentionBackendEnum.TORCH_SDPA
+        model._resolved_attention_backend = AttentionBackendEnum.TORCH_SDPA
+
+        text_len = 178
+        padded_in = torch.randn(256, arch.text_dim, dtype=torch.bfloat16)
+        prompt_view = padded_in[:text_len]
+        minimax_h3._remember_padded(prompt_view, padded_in)
+        cu = torch.tensor([0, text_len, text_len], dtype=torch.int32)
+
+        # Reference: unpadded refiner using SDPAImpl on exact text_len.
+        sdpa = SDPAImpl(
+            num_heads=arch.num_attention_heads,
+            head_size=arch.attention_head_dim,
+            causal=False,
+            softmax_scale=arch.attention_head_dim**-0.5,
+        )
+        for block in model.token_refiner.blocks:
+            block.attn._attention_impl = sdpa
+        with torch.no_grad():
+            want = model.refine_prompt_embeds(
+                prompt_view, cu, device=torch.device("cpu")
+            )
+
+        for block in model.token_refiner.blocks:
+            block.attn._attention_impl = _DeviceLiveLengthAttention(
+                block.attn.softmax_scale
+            )
+        seen_shapes = []
+        orig_refiner_fwd = model.token_refiner.forward
+
+        def spy_refiner(x, **kwargs):
+            seen_shapes.append(
+                (tuple(x.shape), kwargs["cu_seqlens_host"], kwargs["max_seqlen"])
+            )
+            return orig_refiner_fwd(x, **kwargs)
+
+        with (
+            _installed(),
+            patch.object(model.token_refiner, "forward", side_effect=spy_refiner),
+            torch.no_grad(),
+        ):
+            got = model.refine_prompt_embeds(
+                prompt_view, cu, device=torch.device("cpu")
+            )
+        self.assertEqual(seen_shapes, [((512, arch.hidden_size), None, 512)])
+        self.assertEqual(tuple(got.shape), (text_len, arch.hidden_size))
+        self.assertIsNotNone(minimax_h3._lookup_padded(got))
+        self.assertEqual(
+            tuple(minimax_h3._lookup_padded(got).shape), (512, arch.hidden_size)
+        )
+        torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+
+    def test_embed_static_shard_matches_stock_with_constant_projection_shape(self):
+        from sglang.multimodal_gen.runtime.pipelines_core.stages.model_specific_stages.minimax_h3.denoise_loop import (
+            _build_local_embedding_layout,
+        )
+
+        _init_parallel_state()
+        torch.manual_seed(1)
+        arch = _tiny_arch()
+        model = dit.MiniMaxH3DiTModel(
+            config=MiniMaxH3DiTConfig(arch_config=arch), hf_config={}, quant_config=None
+        )
+        for param in model.parameters():
+            param.data.normal_(0, 0.02)
+        stock_embed = dit.MiniMaxH3DiTModel.__dict__["_embed"]
+        wrapped_embed = minimax_h3._embed_static_shard(stock_embed)
+
+        world_size = 4
+        proj_shapes = {rank: set() for rank in range(world_size)}
+        orig_vproj = model.video_patch_proj.forward
+
+        for text_len in (20, 47, 178, 208):
+            with patch.object(
+                packed_sequence,
+                "minimax_h3_padded_seq_len",
+                lambda used, alignment=4096: -(-used // 4096) * 4096,
+            ):
+                packed = packed_sequence.minimax_h3_packed_sequence(
+                    text_len=text_len,
+                    latent_t=52,
+                    latent_h=16,
+                    latent_w=16,
+                    audio_t=16,
+                    include_keyframe_cond=False,
+                )
+            seq_len = int(packed["seq_len"])
+            local_len = seq_len // world_size
+            img_pos = packed["img_pos"].view(-1).long()
+            audio_pos = packed["audio_pos"].view(-1).long()
+            text_pos = packed["text_pos"].view(-1).long()
+            x = torch.zeros(1, seq_len, MINIMAX_H3_VIDEO_ROW_WIDTH)
+            audio_x = torch.zeros(1, seq_len, MINIMAX_H3_AUDIO_ROW_WIDTH)
+            x[0].index_copy_(
+                0, img_pos, torch.randn(img_pos.numel(), MINIMAX_H3_VIDEO_ROW_WIDTH)
+            )
+            audio_x[0].index_copy_(
+                0, audio_pos, torch.randn(audio_pos.numel(), MINIMAX_H3_AUDIO_ROW_WIDTH)
+            )
+            padded_text = torch.randn(512, arch.hidden_size, dtype=torch.bfloat16)
+            text_view = padded_text[:text_len]
+            minimax_h3._remember_padded(text_view, padded_text)
+            refiner_cu = torch.tensor([0, text_len, text_len], dtype=torch.int32)
+            timesteps = torch.tensor([0.5, 0.25], dtype=torch.float32)
+
+            for rank in range(world_size):
+                row_start = rank * local_len
+                row_stop = row_start + local_len
+                local_layout = _build_local_embedding_layout(
+                    seq_len=seq_len,
+                    text_pos=text_pos,
+                    img_pos=img_pos,
+                    audio_pos=audio_pos,
+                    world_size=world_size,
+                    rank=rank,
+                    device=torch.device("cpu"),
+                )
+                kwargs = dict(
+                    x=x,
+                    audio_x=audio_x,
+                    text_embeddings_selected=text_view,
+                    unique_timesteps=timesteps,
+                    img_pos=img_pos,
+                    audio_pos=audio_pos,
+                    text_pos=text_pos,
+                    refiner_cu_seqlens=refiner_cu,
+                    refiner_max_seqlen=text_len,
+                    row_start=row_start,
+                    row_stop=row_stop,
+                    device=torch.device("cpu"),
+                    refined_prompt_embeds_length=text_len,
+                    local_embedding_layout=local_layout,
+                )
+                with torch.no_grad():
+                    want_emb, want_t = stock_embed(model, **kwargs)
+
+                    def spy_vproj(inp, _rank=rank):
+                        proj_shapes[_rank].add(tuple(inp.shape))
+                        return orig_vproj(inp)
+
+                    with patch.object(
+                        model.video_patch_proj, "forward", side_effect=spy_vproj
+                    ):
+                        got_emb, got_t = wrapped_embed(model, **kwargs)
+                torch.testing.assert_close(got_emb, want_emb, rtol=1e-2, atol=1e-2)
+                torch.testing.assert_close(got_t, want_t, rtol=0, atol=0)
+        for rank in range(world_size):
+            self.assertEqual(
+                len(proj_shapes[rank]), 1, f"rank {rank}: {proj_shapes[rank]}"
+            )
+
+    def test_embed_static_shard_falls_back_on_nonpositive_text_len(self):
+        stock = Mock(return_value=("emb", "t"))
+        wrapped = minimax_h3._embed_static_shard(stock)
+        dummy = Mock()
+        for bad_len in (0, -3):
+            out = wrapped(
+                dummy,
+                refined_prompt_embeds_length=bad_len,
+                local_embedding_layout={},
+            )
+            self.assertEqual(out, ("emb", "t"))
+        self.assertEqual(stock.call_count, 2)
+
+    def test_refine_bucketed_releases_mps_weights_on_error(self):
+        stock = Mock()
+        wrapped = minimax_h3._bucket_refine_prompt_embeds(stock)
+        model = Mock()
+        model.condition_proj.side_effect = RuntimeError("boom")
+        embeds = torch.zeros(16, 8, dtype=torch.bfloat16)
+        cu = torch.tensor([0, 16, 16], dtype=torch.int32)
+        with patch.object(minimax_h3, "_refiner_reads_live_length", return_value=True):
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                wrapped(model, embeds, cu, device=torch.device("cpu"))
+        model.materialize_mps_non_layer_weights.assert_called_once_with(
+            "condition_proj", "token_refiner.final_norm"
+        )
+        model.release_mps_non_layer_weights.assert_called_once_with(
+            "condition_proj", "token_refiner.final_norm"
+        )
+
+    def test_refiner_buckets_only_where_forward_varlen_takes_its_kernel(self):
+        # Without host bounds TpuSplashAttentionImpl.forward_varlen raises
+        # unless its live-length kernel takes the call; anything else keeps
+        # the stock refiner (host bounds, per-segment SDPA).
+        from sglang_tpu.multimodal_gen import tpu_splash_attn
+
+        def refiner(head_dim=128, causal=False):
+            impl = TpuSplashAttentionImpl(
+                num_heads=2,
+                head_size=head_dim,
+                causal=causal,
+                softmax_scale=head_dim**-0.5,
+                packed_trailing_padding=True,
+            )
+            impl.trailing_padding_on_device = True  # as on a tpu7x worker
+            attn = SimpleNamespace(num_heads=2, head_dim=head_dim, _attention_impl=impl)
+            blocks = [SimpleNamespace(attn=attn)]
+            return SimpleNamespace(token_refiner=SimpleNamespace(blocks=blocks))
+
+        h3, head_dim_64, causal = refiner(), refiner(head_dim=64), refiner(causal=True)
+        tpu = SimpleNamespace(type="tpu")
+        takes = minimax_h3._refiner_reads_live_length
+        with patch.object(
+            tpu_splash_attn, "_check_splash_available", return_value=True
+        ):
+            self.assertTrue(takes(h3, tpu))
+            self.assertFalse(takes(head_dim_64, tpu))
+            self.assertFalse(takes(causal, tpu))
+            self.assertFalse(takes(h3, torch.device("cpu")))
+            stock = Mock(return_value="stock")
+            embeds = torch.zeros(16, 8, dtype=torch.bfloat16)
+            cu = torch.tensor([0, 16, 16], dtype=torch.int32)
+            refine = minimax_h3._bucket_refine_prompt_embeds(stock)
+            self.assertEqual(refine(head_dim_64, embeds, cu, device=tpu), "stock")
+            stock.assert_called_once_with(head_dim_64, embeds, cu, device=tpu)
+        with patch.object(
+            tpu_splash_attn, "_check_splash_available", return_value=False
+        ):
+            self.assertFalse(takes(h3, tpu))
+
+    def test_encoder_live_rows_do_not_see_the_right_padding(self):
+        # encode_bucketed relies on Qwen3-VL's causal text attention: two
+        # layers of the real text stack, random weights, SDPA attention (as TPU
+        # runs prompts up to 512 tokens; longer buckets run its causal kernel).
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import (
+            Qwen3VLTextConfig,
+        )
+
+        from sglang.multimodal_gen.runtime.layers.attention.selector import (
+            global_force_attn_backend_context_manager,
+        )
+        from sglang.multimodal_gen.runtime.managers.forward_context import (
+            set_forward_context,
+        )
+        from sglang.multimodal_gen.runtime.models.encoders import minimax_h3_qwen3vl
+        from sglang.multimodal_gen.runtime.models.encoders.qwen3vl import (
+            Qwen3VLModel,
+            Qwen3VLTextModel,
+        )
+
+        _init_parallel_state()
+        config = Qwen3VLTextConfig(
+            vocab_size=64,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            rope_scaling={
+                "rope_type": "default",
+                "mrope_section": [2, 3, 3],
+                "mrope_interleaved": True,
+            },
+        )
+        torch.manual_seed(0)
+        with global_force_attn_backend_context_manager(AttentionBackendEnum.TORCH_SDPA):
+            language_model = Qwen3VLTextModel(config)
+        for param in language_model.parameters():
+            param.data.normal_(0, 0.2)
+        language_model.norm = torch.nn.Identity()  # as MiniMaxH3Qwen3VLEncoder
+        model = Qwen3VLModel.__new__(Qwen3VLModel)
+        torch.nn.Module.__init__(model)
+        model.config = SimpleNamespace(
+            vision_config=SimpleNamespace(spatial_merge_size=2),
+            image_token_id=60,
+            video_token_id=61,
+            vision_start_token_id=59,
+            output_attentions=False,
+            output_hidden_states=False,
+            use_return_dict=True,
+        )
+        model.rope_deltas, model.visual = None, None
+        model.language_model = language_model
+        encoder = MiniMaxH3Qwen3VLEncoder.__new__(MiniMaxH3Qwen3VLEncoder)
+        torch.nn.Module.__init__(encoder)
+        encoder.model, encoder.hidden_dim = model, 64
+        encoder.conditioning_projection = None
+        stock = MiniMaxH3Qwen3VLEncoder.__dict__["encode_ids"]
+        stock = getattr(stock, "__wrapped__", stock)
+        ids = torch.randint(1, 59, (178,))
+        pads = (torch.zeros(78, dtype=ids.dtype), torch.randint(1, 59, (78,)))
+        with (
+            patch.object(
+                minimax_h3_qwen3vl, "get_local_torch_device", return_value=ids.device
+            ),
+            set_forward_context(0, None),
+        ):
+            zeros, other = (stock(encoder, torch.cat((ids, pad))) for pad in pads)
+            bucketed = minimax_h3._bucket_encode_ids(stock)(encoder, ids)
+            exact = stock(encoder, ids)
+        # Other padding, the same live rows bit for bit.
+        self.assertFalse(torch.equal(zeros[178:], other[178:]))
+        self.assertTrue(torch.equal(zeros[:178], other[:178]))
+        self.assertTrue(torch.equal(bucketed, zeros[:178]))
+        self.assertEqual(tuple(minimax_h3._lookup_padded(bucketed).shape), (256, 64))
+        # The exact length runs other shapes: equal up to rounding.
+        torch.testing.assert_close(bucketed, exact, rtol=1e-2, atol=1e-2)
 
 
 if __name__ == "__main__":

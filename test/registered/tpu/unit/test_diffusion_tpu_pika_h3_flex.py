@@ -25,6 +25,9 @@ from sglang.multimodal_gen.runtime.layers.lora.linear import (
 )
 from sglang.multimodal_gen.runtime.managers.forward_context import set_forward_context
 from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+from sglang.multimodal_gen.runtime.models.encoders.minimax_h3_qwen3vl import (
+    MiniMaxH3Qwen3VLEncoder,
+)
 from sglang.multimodal_gen.runtime.models.encoders.qwen3vl_vision import (
     Qwen3VLVisionTransformer,
 )
@@ -165,6 +168,8 @@ def _tpu_compile_path():
             (dit, "_minimax_h3_attention_core_bcg"),
             (dit.MiniMaxH3DiTModel, "_compile_conditions"),
             (dit.MiniMaxH3DiTModel, "_embed"),
+            (dit.MiniMaxH3DiTModel, "refine_prompt_embeds"),
+            (MiniMaxH3Qwen3VLEncoder, "encode_ids"),
         ):
             stack.enter_context(patch.object(target, name, getattr(target, name)))
         minimax_h3.install()
@@ -228,7 +233,8 @@ class TestPikaAdaptedBlock(CustomTestCase):
 class TestPromptLengthShapes(CustomTestCase):
     def test_embed_shapes_do_not_follow_the_prompt_and_shards_match(self):
         # Each SP rank's share of video rows moves with the prompt length; the
-        # TPU embedding projects all of them, so only the text copy moves.
+        # TPU embedding projects the rank's whole fixed-length row slice, so no
+        # projection shape follows the prompt.
         _block(adapted=False)  # parallel state
         torch.manual_seed(0)
         model = dit.MiniMaxH3DiTModel(
@@ -284,8 +290,9 @@ class TestPromptLengthShapes(CustomTestCase):
                     )
                     rows_projected.clear()
                     out, t_emb = model._embed(**kwargs)
-                    self.assertEqual(sum(rows_projected), packed["img_pos"].numel())
-                    self.assertEqual(rows_projected[0], 40)
+                    local = kwargs["row_stop"] - kwargs["row_start"]
+                    self.assertEqual(sum(rows_projected), local)
+                    self.assertEqual(rows_projected[0], min(40, local))
                     self.assertEqual(out.storage_offset(), 0)
                     ref, ref_t_emb = stock(model, **kwargs)
                     torch.testing.assert_close(out, ref, rtol=0, atol=0)
