@@ -16113,29 +16113,60 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # >32K Full on TP=16 (64K, 128K, 256K): q>=8192 -> bq=8192; q=4096 -> bq=4096; bkv=4096 preserved, staged_qo ON.
+        # >32K Full on TP=16 bd4 (64K, 128K, 256K): q>=8192 -> (8192, 8192, s2); q=4096 -> (4096, 8192, s2);
+        # q=1536 -> (1024, 8192, s2); q=512 -> (512, 4096, mixed_s3) without staged_qo.
         for pps_lc in (128, 256, 512):
             kw = _cap(8192, 4, pps_lc)
-            self.assertEqual(kw["m_block_sizes"], (8192, 4096, 256, 512))
+            self.assertEqual(kw["m_block_sizes"], (8192, 8192, 256, 512))
             self.assertIn("staged_qo", kw["_prefill_opts"])
             self.assertIn("tp16_sq", kw["_prefill_opts"])
+            self.assertNotIn("mixed_s3", kw["_prefill_opts"])
             self.assertNotIn("mk128", kw["_prefill_opts"])
 
         kw_4k = _cap(4096, 4, 128)
-        self.assertEqual(kw_4k["m_block_sizes"], (4096, 4096, 256, 512))
+        self.assertEqual(kw_4k["m_block_sizes"], (4096, 8192, 256, 512))
         self.assertIn("staged_qo", kw_4k["_prefill_opts"])
+        self.assertNotIn("mixed_s3", kw_4k["_prefill_opts"])
 
         kw_1536 = _cap(1536, 4, 128)
-        self.assertEqual(kw_1536["m_block_sizes"], (1024, 4096, 256, 512))
+        self.assertEqual(kw_1536["m_block_sizes"], (1024, 8192, 256, 512))
         self.assertIn("staged_qo", kw_1536["_prefill_opts"])
+        self.assertNotIn("mixed_s3", kw_1536["_prefill_opts"])
 
         kw_512 = _cap(512, 4, 128)
         self.assertEqual(kw_512["m_block_sizes"], (512, 4096, 256, 512))
         self.assertNotIn("staged_qo", kw_512["_prefill_opts"])
+        self.assertIn("mixed_s3", kw_512["_prefill_opts"])
+
+        # Opt-outs (nobkv8192/nobkv8k/bkv4096/nos2/bd4=False/s3) and kill switch fall back cleanly.
+        for kw_fb in (
+            _cap(8192, 4, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobkv8192"),
+            _cap(8192, 4, 128, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobkv8k"),
+            _cap(8192, 4, 128, lc_opts="bkv4096"),
+        ):
+            self.assertEqual(kw_fb["m_block_sizes"], (8192, 4096, 256, 512))
+            self.assertIn("staged_qo", kw_fb["_prefill_opts"])
+            self.assertIn("mixed_s3", kw_fb["_prefill_opts"])
+        kw_nobd4 = _cap(8192, 4, 512, bd4=False)
+        self.assertEqual(kw_nobd4["m_block_sizes"], (8192, 4096, 256, 256))
+        self.assertIn("staged_qo", kw_nobd4["_prefill_opts"])
+        self.assertIn("mixed_s3", kw_nobd4["_prefill_opts"])
+        for kw_s3 in (
+            _cap(8192, 4, 128, lc_opts="s3"),
+            _cap(8192, 4, 128, lc_opts="nos2"),
+        ):
+            self.assertEqual(kw_s3["m_block_sizes"], (8192, 8192, 256, 512))
+            self.assertIn("mixed_s3", kw_s3["_prefill_opts"])
+
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP16_LC_BKV8192_S2", False):
+            kw_bkv_kill = _cap(8192, 4, 128)
+            self.assertEqual(kw_bkv_kill["m_block_sizes"], (8192, 4096, 256, 512))
+            self.assertIn("staged_qo", kw_bkv_kill["_prefill_opts"])
+            self.assertIn("mixed_s3", kw_bkv_kill["_prefill_opts"])
 
         # <=32K Full, SWA, topk_slices>0, and kill switch stay completely untouched.
         kw_32k_new = _cap(8192, 4, 64)
-        kw_32k_old = _cap(8192, 4, 64, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobq8192")
+        kw_32k_old = _cap(8192, 4, 64, w7_opts="sw_w8,nosw_unalign_fuse,nosw_tail_clamp,nobq8192,nobkv8192")
         self.assertEqual(kw_32k_new["m_block_sizes"], (256, 4096, 256, 512))
         self.assertNotIn("staged_qo", kw_32k_new["_prefill_opts"])
         self.assertEqual(kw_32k_new["m_block_sizes"], kw_32k_old["m_block_sizes"])
@@ -16149,24 +16180,27 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
         self.assertEqual(kw_topk["m_block_sizes"], (512, 4096, 256, 512))
         self.assertNotIn("staged_qo", kw_topk["_prefill_opts"])
 
-        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP16_LC_BQ8192", False):
+        with (
+            patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP16_LC_BQ8192", False),
+            patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP16_LC_BKV8192_S2", False),
+        ):
             kw_kill = _cap(8192, 4, 128)
             self.assertEqual(kw_kill["m_block_sizes"], (512, 4096, 256, 512))
             self.assertNotIn("staged_qo", kw_kill["_prefill_opts"])
 
-        # Strict 0-ULP (neq=0) Interpret parity vs bq=512 baseline on TP=16 bd4 >32K (64K, 128K, partial tail).
+        # Strict 0-ULP (neq=0) Interpret parity vs (512, 4096, s3) baseline on TP=16 bd4 >32K (64K, 128K, partial tail).
         rng = np.random.default_rng(28388)
         interp = pltpu.InterpretParams(dma_execution_mode="eager", detect_races=True, uninitialized_memory="nan")
         base_opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "mixed_s3", "bkv_full_unroll", "tp16_sq"))
-        new_opts = base_opts | frozenset(("staged_qo",))
+        new_s2_opts = frozenset(("stationary_q_m0_ring_fuse", "skip_empty_cdma", "bkv_full_unroll", "tp16_sq", "staged_qo"))
         phys_pg, page_sz = 24, 512
         q_np = rng.standard_normal((2048, 512)) * 0.25
         kv_np = np.clip(rng.standard_normal((2048, 128)) * 0.25, -4.0, 4.0)
         kc_np = np.clip(rng.standard_normal((phys_pg, 128, 1, 4, 128)) * 0.25, -4.0, 4.0)
         dist = jnp.array([0, 0, 1], dtype=jnp.int32)
         for pps_cap, ql_i, kvl_i, bq_new, label in (
-            (128, 1024, 4608, 1024, "tp16_64K_multi"),
-            (256, 1536, 8704, 1024, "tp16_128K_partial"),
+            (128, 1024, 8704, 1024, "tp16_64K_bkv8k_s2_multi"),
+            (256, 1536, 8704, 1024, "tp16_128K_bkv8k_s2_partial"),
         ):
             q_a = jnp.asarray(q_np[:ql_i], jnp.bfloat16)
             q_b = jnp.asarray(q_np[:ql_i], jnp.bfloat16)
@@ -16190,7 +16224,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 o_new, _ = rpa_v3_mod.ragged_paged_attention(
                     q_b, kv_b, None, kc_b, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
                     sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(bq_new, 4096, 256, 512), _prefill_opts=new_opts,
+                    m_block_sizes=(bq_new, 8192, 256, 512), _prefill_opts=new_s2_opts,
                     _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
                     _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
                     _kv_pack_dense2=False, _kv_pack_bd4=True, _interpret=interp,
@@ -16199,7 +16233,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
             u_new = np.asarray(lax.bitcast_convert_type(o_new, jnp.uint16))
             self.assertEqual(int(np.count_nonzero(u_old != u_new)), 0, f"{label} broke 0-ULP")
 
-        # TPU7x AOT IMEM guard: W9=0 TP=16 bd4 bq=8192 + staged_qo stays <= 2400KB.
+        # TPU7x AOT IMEM guard: W9=0 TP=16 bd4 (8192, 8192) + s2 + staged_qo stays <= 2900KB.
         try:
             from jax._src import tpu_info as _tpu_info  # noqa: F401
         except ImportError:
@@ -16225,7 +16259,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 lambda q, kv, c, kl_i, pi_i, cq_i, ckv_i, d: rpa_v3_mod.ragged_paged_attention(
                     q, kv, None, c, kl_i, pi_i, cq_i, ckv_i, d, None, None,
                     sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
-                    m_block_sizes=(8192, 4096, 256, 512), _prefill_opts=new_opts,
+                    m_block_sizes=(8192, 8192, 256, 512), _prefill_opts=new_s2_opts,
                     _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
                     _a3_out_layout=True, _a3_out_norm_eps=None, _a3_out_fp8_mult=None,
                     _kv_pack_dense2=False, _kv_pack_bd4=True,
@@ -16233,7 +16267,7 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 donate_argnums=(2,),
             ).trace(*avals).lower(lowering_platforms=("tpu",)).compile()
             imem_kb = getattr(comp.memory_analysis(), "generated_code_size_in_bytes", 0) / 1024.0
-            self.assertLessEqual(imem_kb, 2400.0, f"w9_off_tp16_lc_bq8192 IMEM {imem_kb:.1f}KB > 2400KB")
+            self.assertLessEqual(imem_kb, 2900.0, f"w9_off_tp16_lc_b8ks2 IMEM {imem_kb:.1f}KB > 2900KB")
 
     def test_w9_off_swa_nomk_sw10_0ulp_and_aot(self):
         """Verify W9=0 SWA-2048 nomk_sw10 unaligned/tail fused QE achieves 0-ULP and TPU7x IMEM < 2.7MB."""

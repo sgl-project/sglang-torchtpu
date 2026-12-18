@@ -61,6 +61,8 @@ _ENABLE_W9_OFF_FULL_NOMK_K2 = True
 _ENABLE_W9_OFF_TP8_16K_BKV4096 = True
 # Atomic kill switch for W9=0 TP=16 long-context (>32K) bq=8192/4096 + staged_qo.
 _ENABLE_W9_OFF_TP16_LC_BQ8192 = True
+# Atomic kill switch for W9=0 TP=16 long-context (>32K) bkv=8192 + s2.
+_ENABLE_W9_OFF_TP16_LC_BKV8192_S2 = True
 # Atomic kill switch for W9=0 SWA-2048 unaligned/tail fused QE (`nomk_sw10`).
 _ENABLE_W9_OFF_SWA_NOMK_SW10 = True
 
@@ -776,6 +778,40 @@ def _invoke_v3_kernel(
                 and "nostaged_qo" not in raw_all_toks
             ):
                 eff_lc_toks.add("staged_qo")
+        if (
+            _ENABLE_W9_OFF_TP16_LC_BKV8192_S2
+            and not use_w9_preset
+            and is_lc_full
+            and is_dense_lc_tp16
+            and use_bd4
+            and num_q_tokens >= 1024
+            and "nobkv8192" not in raw_all_toks
+            and "nobkv8192" not in eff_lc_toks
+            and "nobkv8k" not in raw_all_toks
+            and "nobkv8k" not in eff_lc_toks
+            and not (
+                eff_lc_toks
+                & {
+                    "bkv2048",
+                    "bkv2k",
+                    "bkv4096",
+                    "bkv8192",
+                    "bkv16384",
+                    "bkv16k",
+                    "bkv32768",
+                    "bkv32k",
+                }
+            )
+            and "full_bkv4k" not in all_prefill_toks
+            and "full_bkv2048" not in raw_all_toks
+            and "full_bq512" not in all_prefill_toks
+            and "full_bq1024" not in all_prefill_toks
+        ):
+            eff_lc_toks.add("bkv8192")
+            if not (
+                (eff_lc_toks | raw_all_toks) & {"s3", "mixed_s3", "nos2"}
+            ):
+                eff_lc_toks.add("s2")
         if stationary_q_blocks:
             bq_sz = stationary_q_blocks[0]
             extra["m_block_sizes"] = stationary_q_blocks
