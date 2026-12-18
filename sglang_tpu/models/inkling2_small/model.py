@@ -41,6 +41,8 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.inkling_common.sconv import SconvType
 from sglang.srt.runtime_context import get_parallel
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang_tpu import shared_slice
 from sglang_tpu.compilation.hybrid_linear_direct_compile import ConvStateModule
 from sglang_tpu.models.inkling2_small.attn_res import (
     attn_res_norm_tpu,
@@ -526,6 +528,7 @@ class Inkling2MoE(nn.Module):
         self, config: Inkling2ModelConfig, layer_id: int, quant_config, prefix: str
     ):
         super().__init__()
+        self.layer_id = layer_id
         self.num_experts = config.n_routed_experts
         self.top_k = config.num_experts_per_tok
         self.route_scale = config.route_scale
@@ -583,6 +586,8 @@ class Inkling2MoE(nn.Module):
                 topk_ids=topk.topk_ids.masked_fill(pad, -1),
                 router_logits=topk.router_logits,
             )
+        if (capturer := get_global_experts_capturer()) is not None:
+            capturer.capture(layer_id=self.layer_id, topk_indices=topk.topk_ids)
         return self.experts(x, topk)
 
 
@@ -807,6 +812,7 @@ class Inkling2ForConditionalGeneration(nn.Module):
     # ------------------------------------------------------------------ #
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> None:
+        incremental = isinstance(weights, shared_slice.SharedSliceBucket)
         params = dict(self.named_parameters())
         loaded: set[str] = set()
         for checkpoint_name, tensor in weights:
@@ -814,6 +820,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 continue
             name = _param_name(checkpoint_name)
             if name is None:
+                if incremental and not checkpoint_name.startswith("mtp."):
+                    raise ValueError(
+                        f"Unrecognized checkpoint tensor: {checkpoint_name}"
+                    )
                 continue
             for shard, projection in enumerate(_QKVR_PROJECTIONS):
                 if f".attn.{projection}." in name:
@@ -822,7 +832,9 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     break
             else:
                 if ".mlp.experts." in name:
-                    self._load_experts(params, name, tensor, loaded)
+                    self._load_experts(
+                        params, name, tensor, loaded, incremental=incremental
+                    )
                     continue
                 param = params.get(name)
                 if param is None:
@@ -831,6 +843,10 @@ class Inkling2ForConditionalGeneration(nn.Module):
                     )
                 getattr(param, "weight_loader", default_weight_loader)(param, tensor)
             loaded.add(name)
+        # An ICI bucket may contain just one projection. Only disk loads
+        # and rollbacks have a complete parameter manifest.
+        if incremental:
+            return
         missing = sorted(
             n for n in params if n not in loaded and not _is_derived_param(n)
         )
@@ -845,13 +861,20 @@ class Inkling2ForConditionalGeneration(nn.Module):
                 # The alignment pad shard has no checkpoint tensor; left as torch.empty it holds NaN/Inf.
                 module.qkvr.weight.data[-module.split_sizes[-1] :].zero_()
 
-    def _load_experts(self, params, name, tensor, loaded) -> None:
+    def _load_experts(
+        self, params, name, tensor, loaded, *, incremental: bool = False
+    ) -> None:
         """Stacked [E, ...] expert tensors -> this rank's FusedMoE parameters."""
         prefix = name.split(".mlp.experts.", 1)[0] + ".mlp.experts."
         leaf = name[len(prefix) :]
         precision = (
             self.quant_config.expert_precision(prefix) if self.quant_config else "bf16"
         )
+        if incremental and precision != "bf16":
+            raise ValueError(
+                f"Incremental shared-slice updates require BF16 experts, "
+                f"got {precision} for {name}"
+            )
         # Narrow to this rank's experts first: the conversions below then touch 1/EP of the stack.
         tensor = _ep_slice(tensor, self.text_config.n_routed_experts)
         if precision == "nvfp4_packed":

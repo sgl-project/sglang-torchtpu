@@ -41,6 +41,87 @@ def _model(precision, ep_rank):
 class TestInkling2ExpertLoad(CustomTestCase):
     prefix = "llm.layers.0.mlp.experts."
 
+    def test_capture_uses_dispatched_ids_and_masks_padding(self):
+        m, _, _ = _model("bf16", 0)
+        layer = types.SimpleNamespace(
+            layer_id=5,
+            num_experts=3,
+            top_k=2,
+            route_scale=8.0,
+            gate=types.SimpleNamespace(weight=torch.eye(3)),
+            selection_bias=torch.tensor([0.0, 1.0, 0.0]),
+            experts=lambda x, topk: topk,
+        )
+        layer._route = types.MethodType(m.Inkling2MoE._route, layer)
+        x = torch.tensor([[2.0, -1.0, 1.0], [0.0, 1.0, 2.0]])
+        with mock.patch.object(m, "get_global_experts_capturer") as capture:
+            result = m.Inkling2MoE.forward(layer, x, torch.tensor(1))
+        ids = torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)
+        torch.testing.assert_close(result.topk_ids, ids)
+        torch.testing.assert_close(result.topk_weights[1], torch.zeros(2))
+        scores = x[0, [1, 0]].sigmoid()
+        torch.testing.assert_close(result.topk_weights[0], scores / scores.sum() * 8)
+        capture.return_value.capture.assert_called_once_with(
+            layer_id=5, topk_indices=result.topk_ids
+        )
+
+    def test_partial_ici_update_keeps_disk_validation(self):
+        key = self.prefix + "w13_weight"
+        for ep_rank in (0, 1):
+            with self.subTest(ep_rank=ep_rank):
+                m, model, patch = _model("bf16", ep_rank)
+                param = torch.empty(E // EP, N, K, dtype=torch.bfloat16)
+                model.named_parameters = lambda: [
+                    (key, param),
+                    ("llm.norm.weight", torch.ones(K)),
+                ]
+                model.modules = lambda: []
+                weight = torch.randn_like(param)
+                update = [("model." + key, weight)]
+                load = m.Inkling2ForConditionalGeneration.load_weights
+                with patch:
+                    load(model, m.shared_slice.SharedSliceBucket(update))
+                    torch.testing.assert_close(param, m._deinterleave_gate_up(weight))
+                    with self.assertRaisesRegex(RuntimeError, "missing"):
+                        load(model, update)
+
+    def test_partial_ici_update_rejects_quantized_experts_and_unknown_keys(self):
+        key = self.prefix + "w13_weight"
+        for precision in ("mxfp8", "nvfp4_packed"):
+            with self.subTest(precision=precision):
+                m, model, patch = _model(precision, 1)
+                param = torch.empty(E // EP, N, K, dtype=torch.bfloat16)
+                model.named_parameters = lambda: [(key, param)]
+                model.modules = lambda: []
+                update = m.shared_slice.SharedSliceBucket(
+                    [("model." + key, torch.zeros_like(param))]
+                )
+                with patch, self.assertRaisesRegex(ValueError, "BF16 experts"):
+                    m.Inkling2ForConditionalGeneration.load_weights(model, update)
+                self.assertEqual(model._pending, {})
+
+        m, model, patch = _model("bf16", 0)
+        model.named_parameters = lambda: []
+        model.modules = lambda: []
+        load = m.Inkling2ForConditionalGeneration.load_weights
+        with patch:
+            with self.assertRaisesRegex(ValueError, "Unrecognized checkpoint tensor"):
+                load(
+                    model,
+                    m.shared_slice.SharedSliceBucket(
+                        [("lm_head.weight", torch.zeros(1))]
+                    ),
+                )
+            load(
+                model,
+                m.shared_slice.SharedSliceBucket(
+                    [
+                        ("mtp.head.weight", torch.zeros(1)),
+                        ("model.visual.weight", torch.zeros(1)),
+                    ]
+                ),
+            )
+
     def test_mxfp8_matches_convert_then_slice(self):
         g = torch.Generator().manual_seed(0)
         weight = (torch.randn(E, N, K, generator=g) * 3).to(torch.float8_e4m3fn)
