@@ -78,7 +78,11 @@ DP8_DRAFT_MATCHED_ENV: dict[str, str | None] = {
 # The six DP8 submission points (draft_matched_c64 ... c352) on top of
 # DP8_DRAFT_MATCHED_ENV: the target's top-1 verify for eligible greedy batches in
 # real serving as well (non-greedy or ineligible batches keep the full logits;
-# attention-DP ranks vote so every rank takes the same head form).
+# attention-DP ranks vote so every rank takes the same head form), and the
+# switches these points keep off cleared against an inherited value.
 DP8_SUBMISSION_ENV: dict[str, str | None] = {
     "SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION": "1",
+    "SGLANG_TPU_DSV41_OPROJ_TILE_384_UNLOCK": None,
+    "SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD": None,
+    "SGLANG_TPU_DSV41_DROP_GENERIC_ROPE": None,
 }

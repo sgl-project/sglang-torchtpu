@@ -185,6 +185,14 @@ HICACHE_OFF_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_HICACHE": "0",
 }
 
+# Switches these recipes keep off, cleared against an inherited value (c16 sets
+# DROP_GENERIC_ROPE in its own ENV, applied after this).
+CLEARED_SWITCHES_ENV: dict[str, None] = {
+    "SGLANG_TPU_DSV41_OPROJ_TILE_384_UNLOCK": None,
+    "SGLANG_TPU_DSV41_OPROJ_T1_ROW_MASK_GUARD": None,
+    "SGLANG_TPU_DSV41_DROP_GENERIC_ROPE": None,
+}
+
 # Quantization override matching FP8-word HBM Engram (no MXFP4 sidecar) + FP4 routed experts.
 FP8_ENGRAM_FP4_MOE_SERVER_ARGS: dict = {
     "json_model_override_args": (
@@ -231,6 +239,7 @@ def build_v3(
                 config["runtime_env"].pop(key, None)
             else:
                 config["runtime_env"][key] = None
+    config["runtime_env"].update(CLEARED_SWITCHES_ENV)
     config["runtime_env"].update(env)
     # Strict BF16 draft head is mandatory on every concurrency and cannot be overridden.
     config["runtime_env"].update(BF16_DRAFT_HEAD_ENV)
@@ -243,6 +252,7 @@ def build_v3(
 __all__ = [
     "AGENTX_R4_REPLICAS_ENV",
     "BF16_DRAFT_HEAD_ENV",
+    "CLEARED_SWITCHES_ENV",
     "EXPECT_NONE_ENV",
     "FP8_ENGRAM_FP4_MOE_SERVER_ARGS",
     "HICACHE_C16_ENV",
