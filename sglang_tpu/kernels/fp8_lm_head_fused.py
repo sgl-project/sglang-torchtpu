@@ -1185,9 +1185,19 @@ def run_fp8_lm_head_argmax_vmem_core(
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
             cur_sn = (
-                2048
-                if (tn >= 2048 and cols_w % 2048 == 0)
-                else (1024 if cols_w % 1024 == 0 else (512 if cols_w % 512 == 0 else 256))
+                512
+                if (
+                    b_pad == 256
+                    and bm_mxu == 256
+                    and x_ref.dtype == jnp.bfloat16
+                    and tn == 1024
+                    and cols_w % 512 == 0
+                )
+                else (
+                    2048
+                    if (tn >= 2048 and cols_w % 2048 == 0)
+                    else (1024 if cols_w % 1024 == 0 else (512 if cols_w % 512 == 0 else 256))
+                )
             )
             cur_subs = cols_w // cur_sn
 
@@ -1243,6 +1253,50 @@ def run_fp8_lm_head_argmax_vmem_core(
             def _do_all(do_m: bool):
                 if cur_subs == 1:
                     _run_sub(0, do_m)
+                elif n_v == 1:
+                    # Keep x_m and (best_val, best_idx) in VREG across cur_subs to cut VMEM round-trips.
+                    def _im_outer_step(im, _):
+                        r_m = pl.multiple_of(im * bm_mxu, bm_mxu)
+                        rs_m = pl.ds(r_m, bm_mxu)
+                        x_m = x_ref[rs_m, :]
+                        cur_v = best_val_buf[rs_m, :]
+                        cur_i = best_idx_buf[rs_m, :]
+
+                        def _sub_step(isub, st_vi):
+                            cv, ci = st_vi
+                            c_sub = pl.multiple_of(isub * cur_sn, cur_sn)
+                            c_base = c_tile + c_sub
+                            s_vec = scale_ref[0:1, pl.ds(c_base, cur_sn)]
+                            if logit_scale != 1.0:
+                                s_vec = s_vec * jnp.float32(logit_scale)
+                            w_sl = w_buf[slot, :, pl.ds(c_sub, cur_sn)]
+                            scaled = jnp.dot(x_m, w_sl, preferred_element_type=jnp.float32) * s_vec
+                            for q in range(cur_sn // 128):
+                                c_q = c_base + jnp.int32(q * 128) + lane_iota
+                                v_q = scaled[:, q * 128 : (q + 1) * 128]
+                                if do_m:
+                                    valid = _col_valid_mask(
+                                        c_q,
+                                        org_count=org_count,
+                                        added_count=added_count,
+                                        org_vocab_padded_count=org_vocab_padded_count,
+                                    )
+                                    v_q = jnp.where(valid, v_q, -jnp.inf)
+                                better = v_q > cv
+                                cv = jnp.where(better, v_q, cv)
+                                ci = jnp.where(better, c_q, ci)
+                            return cv, ci
+
+                        cur_v, cur_i = lax.fori_loop(0, cur_subs, _sub_step, (cur_v, cur_i))
+                        best_val_buf[rs_m, :] = cur_v
+                        best_idx_buf[rs_m, :] = cur_i
+                        return jnp.int32(0)
+
+                    if (not compact_imem) and n_m <= 4:
+                        for im in range(n_m):
+                            _im_outer_step(jnp.int32(im), jnp.int32(0))
+                    else:
+                        lax.fori_loop(0, n_m, _im_outer_step, jnp.int32(0))
                 else:
                     def _sb(isub, _):
                         _run_sub(pl.multiple_of(isub * cur_sn, cur_sn), do_m)
@@ -3234,7 +3288,7 @@ def fp8_lm_head_distributed_topk_jax(
                         and w8k.shape[1] >= 2048
                     )
                 )
-                else 1024
+                else (512 if ((not fp8_act) and x.shape[0] <= 32 and w8k.shape[1] >= 512) else 1024)
             ) if tn is None else tn
             return fp8_lm_head_argmax_jax(
                 x,
