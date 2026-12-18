@@ -21,6 +21,19 @@ def _uses_tpu_dma_hicache(enable_hierarchical_cache: bool) -> bool:
     )
 
 
+def _has_custom_future_map_factory(algorithm) -> bool:
+    """Whether a non-builtin algorithm defines its own FutureMap factory."""
+    if isinstance(algorithm, SpeculativeAlgorithm):
+        return False
+    from sglang.srt.speculative.spec_registry import CustomSpecAlgo
+
+    if getattr(algorithm, "__dict__", {}).get("create_future_map") is not None:
+        return True
+    factory = getattr(type(algorithm), "create_future_map", None)
+    base_factory = getattr(CustomSpecAlgo, "create_future_map", None)
+    return factory is not None and factory is not base_factory
+
+
 class TpuSchedulerExtension(SchedulerExtension):
     def __init__(self):
         self.result_copier = None
@@ -30,6 +43,8 @@ class TpuSchedulerExtension(SchedulerExtension):
     # ------------------------------------------------------------------
 
     def create_future_map(self, algorithm, device, req_to_token_pool, **kwargs):
+        if _has_custom_future_map_factory(algorithm):
+            return algorithm.create_future_map(device, req_to_token_pool, **kwargs)
         from sglang_tpu.experimental import experimental_spec_enabled
         from sglang_tpu.future_map import TpuFutureMap
         from sglang_tpu.host_padding_relay import HostPaddingFutureMap

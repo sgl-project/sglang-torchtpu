@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, maybe_stub_sgl_kernel
@@ -319,6 +320,128 @@ class TestSchedulerExtensionCallSites(CustomTestCase):
 
 
 class TestTpuSchedulerExtension(CustomTestCase):
+    @parameterized.expand(
+        [
+            (
+                "single_stage_pd_decode",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.DECODE,
+                    enable_hierarchical_cache=False,
+                ),
+                1,
+                "kernel",
+                True,
+                True,
+            ),
+            (
+                "pp_pd_decode",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.DECODE,
+                    enable_hierarchical_cache=False,
+                ),
+                2,
+                "kernel",
+                True,
+                False,
+            ),
+            (
+                "dma_hicache",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                    enable_hierarchical_cache=True,
+                ),
+                1,
+                "raiden",
+                True,
+                True,
+            ),
+            (
+                "ordinary_overlap",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                    enable_hierarchical_cache=False,
+                ),
+                1,
+                "kernel",
+                True,
+                False,
+            ),
+            (
+                "non_dma_hicache",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.NULL,
+                    enable_hierarchical_cache=True,
+                ),
+                1,
+                "kernel",
+                True,
+                False,
+            ),
+            (
+                "overlap_disabled",
+                dict(
+                    enable_overlap=False,
+                    forward_may_outlive_scheduling=False,
+                    disaggregation_mode=DisaggregationMode.DECODE,
+                    enable_hierarchical_cache=True,
+                ),
+                1,
+                "raiden",
+                True,
+                None,
+            ),
+            (
+                "async_copy_worker_disabled",
+                dict(
+                    enable_overlap=True,
+                    forward_may_outlive_scheduling=True,
+                    disaggregation_mode=DisaggregationMode.DECODE,
+                    enable_hierarchical_cache=False,
+                ),
+                1,
+                "kernel",
+                False,
+                None,
+            ),
+        ]
+    )
+    def test_init_result_copier_wires_copy_draft_tail(
+        self,
+        _name,
+        init_kwargs,
+        pp_size,
+        hicache_io_backend,
+        async_copy_worker_enabled,
+        expected_copy_draft_tail,
+    ):
+        from sglang.srt.runtime_context import get_context, get_parallel
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        extension = TpuSchedulerExtension()
+        with (
+            envs.SGLANG_TPU_ASYNC_COPY_WORKER.override(async_copy_worker_enabled),
+            get_parallel().override(pp_size=pp_size),
+            get_context().override_server_args(hicache_io_backend=hicache_io_backend),
+            patch("sglang_tpu.result_copy_worker.TPUAsyncCopyWorker") as worker_cls,
+        ):
+            extension.init_result_copier(**init_kwargs)
+        if expected_copy_draft_tail is None:
+            worker_cls.assert_not_called()
+            self.assertIsNone(extension.result_copier)
+        else:
+            worker_cls.assert_called_once_with(copy_draft_tail=expected_copy_draft_tail)
+            self.assertIs(extension.result_copier, worker_cls.return_value)
+
     def test_result_copier_takes_the_readback_and_closes(self):
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
@@ -395,27 +518,126 @@ class TestTpuSchedulerExtension(CustomTestCase):
         from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
-        kwargs = dict(needs_cpu_seq_lens=False, needs_confidence_relay=False)
+        flag_cases = (
+            dict(needs_cpu_seq_lens=False, needs_confidence_relay=False),
+            dict(needs_cpu_seq_lens=True, needs_confidence_relay=True),
+        )
         with (
             tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
             tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
         ):
             for algorithm in SpeculativeAlgorithm:
-                with self.subTest(algorithm=algorithm):
-                    core = algorithm.create_future_map("cpu", pool, **kwargs)
-                    tpu = TpuSchedulerExtension().create_future_map(
-                        algorithm, "cpu", pool, **kwargs
+                for kwargs in flag_cases:
+                    with self.subTest(algorithm=algorithm, **kwargs):
+                        core = algorithm.create_future_map("cpu", pool, **kwargs)
+                        tpu = TpuSchedulerExtension().create_future_map(
+                            algorithm, "cpu", pool, **kwargs
+                        )
+                        self.assertIs(type(core), FutureMap)
+                        self.assertEqual(
+                            set(vars(tpu)) ^ set(vars(core)),
+                            {
+                                "tpu_direct_handoff",
+                                "tpu_published_seq_lens",
+                                "tpu_handed_off_draft",
+                                "tpu_defer_seq_lens_store",
+                            },
+                        )
+                        for name, core_val in vars(core).items():
+                            tpu_val = getattr(tpu, name)
+                            if isinstance(core_val, torch.Tensor):
+                                self.assertIsInstance(tpu_val, torch.Tensor, msg=name)
+                                self.assertEqual(
+                                    (tpu_val.shape, tpu_val.dtype, tpu_val.device),
+                                    (core_val.shape, core_val.dtype, core_val.device),
+                                    msg=name,
+                                )
+                            else:
+                                self.assertEqual(tpu_val, core_val, msg=name)
+
+    def test_registered_custom_algorithm_future_map_factory(self):
+        """A registered CustomSpecAlgo with its own create_future_map keeps its
+        custom relay; one without a custom factory gets TpuFutureMap."""
+        from sglang.srt.managers.overlap_utils import FutureMap
+        from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+        from sglang.srt.speculative.spec_registry import _REGISTRY, CustomSpecAlgo
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.future_map import TpuFutureMap
+        from sglang_tpu.hooks import experimental_spec
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        class _CustomRelay(FutureMap):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.custom_buf = torch.zeros(
+                    (self.req_pool_size, 2), dtype=torch.int32
+                )
+
+        factory_calls = []
+
+        class _CustomRelayAlgo(CustomSpecAlgo):
+            def create_future_map(
+                self,
+                device,
+                req_to_token_pool,
+                needs_cpu_seq_lens=True,
+                needs_confidence_relay=False,
+            ):
+                factory_calls.append(
+                    (
+                        device,
+                        req_to_token_pool,
+                        needs_cpu_seq_lens,
+                        needs_confidence_relay,
                     )
-                    self.assertIs(type(core), FutureMap)
-                    self.assertEqual(
-                        set(vars(tpu)) ^ set(vars(core)),
-                        {
-                            "tpu_direct_handoff",
-                            "tpu_published_seq_lens",
-                            "tpu_handed_off_draft",
-                            "tpu_defer_seq_lens_store",
-                        },
-                    )
+                )
+                return _CustomRelay(
+                    device,
+                    self,
+                    req_to_token_pool,
+                    needs_cpu_seq_lens=needs_cpu_seq_lens,
+                    needs_confidence_relay=needs_confidence_relay,
+                )
+
+        custom_name = "TEST_TPU_CUSTOM_RELAY_SPEC"
+        plain_name = "TEST_TPU_PLAIN_CUSTOM_SPEC"
+        self.addCleanup(_REGISTRY.pop, custom_name, None)
+        self.addCleanup(_REGISTRY.pop, plain_name, None)
+        SpeculativeAlgorithm.register(custom_name, spec_class=_CustomRelayAlgo)(
+            lambda _server_args: object
+        )
+        SpeculativeAlgorithm.register(plain_name)(lambda _server_args: object)
+
+        pool = SimpleNamespace(req_to_token=torch.zeros(8, 16))
+        extension = TpuSchedulerExtension()
+        custom_algo = SpeculativeAlgorithm.from_string(custom_name)
+        plain_algo = SpeculativeAlgorithm.from_string(plain_name)
+
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True),
+            patch.object(
+                experimental_spec,
+                "materialize_future_map",
+                side_effect=lambda relay, algorithm: relay,
+            ) as materialize,
+        ):
+            custom_relay = extension.create_future_map(
+                custom_algo,
+                "cpu",
+                pool,
+                needs_cpu_seq_lens=False,
+                needs_confidence_relay=True,
+            )
+            self.assertIs(type(custom_relay), _CustomRelay)
+            self.assertEqual(custom_relay.custom_buf.shape, (8, 2))
+            self.assertEqual(factory_calls, [("cpu", pool, False, True)])
+            materialize.assert_not_called()
+
+            plain_relay = extension.create_future_map(
+                plain_algo, "cpu", pool, needs_cpu_seq_lens=False
+            )
+            self.assertIs(type(plain_relay), TpuFutureMap)
+            materialize.assert_called_once_with(plain_relay, plain_algo)
 
     def test_plugin_spec_relay_is_materialized_by_the_extension(self):
         """The extension builds the TPU relay itself, so it also starts the plugin
