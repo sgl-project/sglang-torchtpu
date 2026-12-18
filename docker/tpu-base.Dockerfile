@@ -17,9 +17,10 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # OpenSSL; storage backends and KV events JIT-build it at runtime.
 # Raiden's torch extension links libibverbs even for host KV-cache offload.
 # libtcmalloc-minimal4t64: the host allocator preloaded below.
+# ffmpeg: MiniMax-H3 video pipelines require ffmpeg and ffprobe at startup.
 RUN apt-get update && apt-get install -y --no-install-recommends \
         git curl ca-certificates build-essential libgomp1 libssl-dev libibverbs1 \
-        libtcmalloc-minimal4t64 \
+        libtcmalloc-minimal4t64 ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /sgl-workspace/sglang
