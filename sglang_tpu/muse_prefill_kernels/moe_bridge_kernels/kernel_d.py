@@ -393,7 +393,7 @@ def pallas_combine_unpool_residual_nextnorm_4slab(
     else:
         _p3_rb_top, _p3_step_top = p34_r_blk_top, p_step_top
     if use_d_w6_fast and h_dim % 2048 == 0:
-        p4_r_blk_top, _p4_step_override = 64, 512
+        p4_r_blk_top, _p4_step_override = 64, 2048
     else:
         p4_r_blk_top = 32 if (tok_tile_eff == 128 and d_fast_dma) else p34_r_blk_top
         _p4_step_override = None
