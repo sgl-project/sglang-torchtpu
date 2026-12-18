@@ -48,6 +48,8 @@ if not ModelRegistry.is_arch_supported(MuseSparkForConditionalGeneration.__name_
 
 AUDIO_SAMPLE_RATE = 24_000
 AUDIO_SAMPLES_PER_TOKEN = 1_920
+# 600 s = 7,500 tokens at 24 kHz / 1,920 samples per token (matches vLLM-TorchTPU).
+MAX_AUDIO_SECONDS = 600
 
 # Checkpoint processor_config.json video_processor key -> PreprocessConfig field.
 _VIDEO_PROCESSOR_FIELDS = {
@@ -422,13 +424,28 @@ def preprocess_video(video: Any, config: PreprocessConfig) -> VideoFeatures:
 
 
 def preprocess_audio(
-    audio: Any, samples_per_token: int = AUDIO_SAMPLES_PER_TOKEN
+    audio: Any,
+    samples_per_token: int = AUDIO_SAMPLES_PER_TOKEN,
+    *,
+    max_audio_seconds: int | None = MAX_AUDIO_SECONDS,
 ) -> tuple[torch.Tensor, int]:
     value = torch.as_tensor(audio, dtype=torch.float32)
     if value.ndim > 1:
         value = value.mean(dim=0)
     value = value.flatten()
-    return value, math.ceil(value.numel() / samples_per_token)
+    if value.numel() == 0:
+        raise ValueError("Muse Spark: empty audio input.")
+    token_count = math.ceil(value.numel() / samples_per_token)
+    if max_audio_seconds is not None:
+        max_tokens = math.ceil(
+            max_audio_seconds * AUDIO_SAMPLE_RATE / samples_per_token
+        )
+        if token_count > max_tokens:
+            raise ValueError(
+                f"Muse Spark audio input requires {token_count} tokens, "
+                f"exceeding the {max_tokens}-token ({max_audio_seconds} s) cap."
+            )
+    return value, token_count
 
 
 def _load_video_processor_config(
@@ -797,6 +814,16 @@ class MuseSpark1xOmniMultimodalProcessor(
             item.set_hash(artifact.feature_hash)
         return output
 
+    def _require_audio_supported(self) -> None:
+        if not self.audio_supported:
+            raise ValueError(
+                "This checkpoint's tokenizer does not define "
+                "<|soft_audio_start|>/<|soft_audio_end|>, so audio input is not "
+                "supported. Serve a tokenizer copy with those two delimiters "
+                "named (--tokenizer-path), or send text, image, or video "
+                "instead."
+            )
+
     async def process_mm_data_async(
         self,
         image_data=None,
@@ -806,9 +833,7 @@ class MuseSpark1xOmniMultimodalProcessor(
         **kwargs,
     ) -> MultimodalProcessorOutput | None:
         if audio_data:
-            raise ValueError(
-                "Muse Spark TPU currently supports text, image, and video inputs"
-            )
+            self._require_audio_supported()
         video_data = kwargs.get("video_data")
         if video_data is None and request_obj is not None:
             video_data = getattr(request_obj, "video_data", None)
@@ -896,14 +921,8 @@ class MuseSpark1xOmniMultimodalProcessor(
                 pieces.append("<|video|>" * video.patches_per_clip)
             pieces.append("<|vid_end|>")
             text = _replace_once(text, "<video>", "".join(pieces))
-        if audios and not self.audio_supported:
-            raise ValueError(
-                "This checkpoint's tokenizer does not define "
-                "<|soft_audio_start|>/<|soft_audio_end|>, so audio input is not "
-                "supported. Serve a tokenizer copy with those two delimiters "
-                "named (--tokenizer-path), or send text, image, or video "
-                "instead."
-            )
+        if audios:
+            self._require_audio_supported()
         for _, token_count in audios:
             replacement = (
                 "<|soft_audio_start|>"
@@ -952,14 +971,8 @@ class MuseSpark1xOmniMultimodalProcessor(
             input_ids=input_ids,
         )
         images, videos, audios = await self._preprocess_media_async(loaded)
-        if audios and not self.audio_supported:
-            raise ValueError(
-                "This checkpoint's tokenizer does not define "
-                "<|soft_audio_start|>/<|soft_audio_end|>, so audio input is not "
-                "supported. Serve a tokenizer copy with those two delimiters "
-                "named (--tokenizer-path), or send text, image, or video "
-                "instead."
-            )
+        if audios:
+            self._require_audio_supported()
         input_ids = self._expand_mm_placeholders(input_ids, images, videos, audios)
         return self._build_output(input_ids, images, videos, audios)
 
@@ -983,8 +996,8 @@ class MuseSpark1xOmniMultimodalProcessor(
                 raise ValueError("Muse encoder video clip/timestamp count mismatch")
             videos.append(VideoFeatures(None, int(grid[1] * grid[2]), times))
         audios = [(None, int(count)) for count in grids("audio_feature_lens")]
-        if audios and not self.audio_supported:
-            raise ValueError("This checkpoint's tokenizer does not support audio input")
+        if audios:
+            self._require_audio_supported()
         if isinstance(prompt, str):
             text = "".join(
                 _replace_unexpanded_hf_markers(
@@ -1213,6 +1226,7 @@ class MuseSpark1xOmniMultimodalProcessor(
 
 
 __all__ = [
+    "MAX_AUDIO_SECONDS",
     "MuseSpark1xOmniMultimodalProcessor",
     "PreprocessConfig",
     "find_resize_target",
