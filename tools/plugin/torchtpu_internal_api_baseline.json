@@ -1,0 +1,236 @@
+{
+  "TORCH_TPU_INTERNAL_ENABLE_REASSOCIATE_NORM_WEIGHTS": [
+    "sglang_tpu/compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "TORCH_TPU_INTERNAL_HANDSHAKE_PORT": [
+    "sglang_tpu/dp_replicas.py",
+    "test/registered/unit/hardware_backend/tpu/test_dp_replica_session.py"
+  ],
+  "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": [
+    "benchmark/tpu/bench_kv_offload.sh",
+    "benchmark/tpu/common_env.sh",
+    "benchmark/tpu/launch_decode.sh",
+    "benchmark/tpu/launch_prefill.sh",
+    "benchmark/tpu/launch_server.sh",
+    "benchmark/tpu/recipe/configs/base.py",
+    "benchmark/tpu/recipe/configs/deepseek_v41_flash.py",
+    "docs/src/snippets/configs/zai-org/glm-5.3-flash.jsx",
+    "sglang_tpu/compile_cache.py",
+    "sglang_tpu/tpu_platform.py",
+    "test/manual/tpu/repro_subgroup_launch_hang.py",
+    "test/registered/e2e/hardware_backend/tpu/test_collective_compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "TORCH_TPU_INTERNAL_SKINNY_SC_OFFLOAD": [
+    "sglang_tpu/compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "TORCH_TPU_INTERNAL_SPLIT_RNG_STATE_UPDATE": [
+    "sglang_tpu/compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "TORCH_TPU_INTERNAL_XLA_OPTIONS": [
+    "benchmark/tpu/recipe/qwen3_coder_480b/server.sh",
+    "sglang_tpu/compile_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "torch.tpu._clear_cache": [
+    "test/manual/tpu/test_muse_megakernel_numerics.py",
+    "test/manual/tpu/test_muse_mk_prefill_numerics.py",
+    "test/registered/tpu/unit/test_allocator_tpu.py",
+    "test/registered/unit/hardware_backend/tpu/test_direct_compile.py"
+  ],
+  "torch.tpu._get_cache_hits": [
+    "test/registered/unit/hardware_backend/tpu/test_direct_compile.py"
+  ],
+  "torch.tpu._get_cache_misses": [
+    "sglang_tpu/compilation/recompilation_checker.py",
+    "sglang_tpu/tpu_platform.py",
+    "test/registered/tpu/unit/test_allocator_tpu.py",
+    "test/registered/tpu/unit/test_gdn_prefix_cache.py",
+    "test/registered/tpu/unit/test_prefill_aux_warmup.py",
+    "test/registered/unit/hardware_backend/tpu/test_direct_compile.py"
+  ],
+  "torch.tpu._get_cache_requests": [
+    "test/registered/unit/hardware_backend/tpu/test_direct_compile.py"
+  ],
+  "torch.tpu._get_cache_stats": [
+    "sglang_tpu/compilation/recompilation_checker.py"
+  ],
+  "torch.tpu.device_count": [
+    "test/registered/tpu/unit/test_diffusion_tpu_hunyuan_image3.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_kernels_tpu.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt_tpu.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_qwen_image.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_qwen_image21.py"
+  ],
+  "torch.tpu.empty_cache": [
+    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py"
+  ],
+  "torch.tpu.set_device": [
+    "python/sglang/srt/disaggregation/encoder/server.py",
+    "sglang_tpu/patches.py"
+  ],
+  "torch_tpu._internal": [
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py",
+    "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_host_overlap.py",
+    "test/registered/unit/hardware_backend/tpu/test_glm5_next_vit_tpu_compile_runner.py",
+    "test/registered/unit/hardware_backend/tpu/test_pp_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_profiler.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "torch_tpu._internal.batch_transfer": [
+    "sglang_tpu/models/deepseek_v41/engram_host.py"
+  ],
+  "torch_tpu._internal.batch_transfer.batch_transfer_d2h": [
+    "sglang_tpu/disaggregation/tpu/transfer.py"
+  ],
+  "torch_tpu._internal.batch_transfer.batch_transfer_d2h_sync": [
+    "sglang_tpu/disaggregation/tpu/transfer.py"
+  ],
+  "torch_tpu._internal.batch_transfer.batch_transfer_h2d_sync": [
+    "sglang_tpu/disaggregation/tpu/transfer.py"
+  ],
+  "torch_tpu._internal.compile._backend": [
+    "python/sglang/srt/utils/patch_torch.py",
+    "sglang_tpu/page_cache.py"
+  ],
+  "torch_tpu._internal.compile.split_compiler": [
+    "sglang_tpu/compilation/aot_fast_runtime_wrapper.py"
+  ],
+  "torch_tpu._internal.compile.tpu_torch_compile": [
+    "sglang_tpu/compilation/direct_compile.py",
+    "sglang_tpu/compilation/spmd_compiler.py"
+  ],
+  "torch_tpu._internal.device._device_module": [
+    "sglang_tpu/patches.py"
+  ],
+  "torch_tpu._internal.distributed": [
+    "test/registered/e2e/tpu/test_pallas_tier3_cache.py",
+    "test/registered/unit/hardware_backend/tpu/test_node_normalization.py"
+  ],
+  "torch_tpu._internal.distributed.device_mesh": [
+    "sglang_tpu/compilation/spmd_compiler.py",
+    "test/registered/tpu/unit/test_diffusion_compile_cache_key.py",
+    "test/registered/unit/hardware_backend/tpu/test_collective_compile_cache.py"
+  ],
+  "torch_tpu._internal.distributed.device_mesh.get_device_assignment": [
+    "sglang_tpu/compile_cache.py",
+    "sglang_tpu/pp_stage_chips.py",
+    "sglang_tpu/rank_local.py"
+  ],
+  "torch_tpu._internal.distributed.distributed": [
+    "test/registered/unit/hardware_backend/tpu/test_node_normalization.py"
+  ],
+  "torch_tpu._internal.distributed.distributed._calculate_topological_node_rank": [
+    "sglang_tpu/node_normalization.py"
+  ],
+  "torch_tpu._internal.distributed.tpu_distributed": [
+    "sglang_tpu/node_normalization.py",
+    "sglang_tpu/pp_stage_chips.py",
+    "sglang_tpu/shared_slice.py",
+    "test/manual/tpu/test_fp8_fused_rs_kernel.py",
+    "test/manual/tpu/test_fused_moe_decode_kernel.py",
+    "test/manual/tpu/test_nvfp4_fused_rs_execute.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3.py",
+    "test/registered/tpu/unit/test_distributed_top_k_sampling.py",
+    "test/registered/tpu/unit/test_spmd_safe.py"
+  ],
+  "torch_tpu._internal.execution_mode": [
+    "sglang_tpu/compilation/direct_compile.py"
+  ],
+  "torch_tpu._internal.pallas": [
+    "python/BUILD.bazel",
+    "sglang_tpu/attention/pallas/gdn/__init__.py",
+    "sglang_tpu/attention_flywheel.py",
+    "sglang_tpu/attention_flywheel_gdn.py",
+    "sglang_tpu/attention_flywheel_mla.py",
+    "sglang_tpu/attention_gdn_pallas.py",
+    "sglang_tpu/attention_inkling_sconv_pallas.py",
+    "sglang_tpu/attention_pallas_mla.py",
+    "sglang_tpu/attention_pallas_mla_sparse.py",
+    "sglang_tpu/attention_pallas_mla_sparse_dcp.py",
+    "sglang_tpu/attention_pallas_rpa_base.py",
+    "sglang_tpu/attention_pallas_rpa_dcp.py",
+    "sglang_tpu/dsa_index_dcp.py",
+    "sglang_tpu/dsa_indexer_tpu.py",
+    "sglang_tpu/dsa_layer_kv_store_op.py",
+    "sglang_tpu/dsv4/dsv4_attention_backend.py",
+    "sglang_tpu/dsv4/dsv4_compressor.py",
+    "sglang_tpu/dsv4/dsv4_indexer.py",
+    "sglang_tpu/kv_fused_rope_write.py",
+    "sglang_tpu/kv_page_write.py",
+    "sglang_tpu/kv_row_write.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_wan_megakernel.py",
+    "test/registered/tpu/unit/test_pallas_rpa_dcp_op.py",
+    "test/registered/tpu/unit/test_tpu_kv_offload.py",
+    "test/registered/unit/hardware_backend/tpu/test_tpu_kernel_compile_cache_key.py"
+  ],
+  "torch_tpu._internal.pallas.custom_jax_kernel": [
+    "sglang_tpu/attention_gdn_pallas.py",
+    "sglang_tpu/dsv4/dsv4_attention_backend.py",
+    "sglang_tpu/dsv4/dsv4_compressor.py",
+    "sglang_tpu/dsv4/dsv4_indexer.py",
+    "test/registered/unit/hardware_backend/tpu/test_pallas_export.py"
+  ],
+  "torch_tpu._internal.pallas.pallas": [
+    "python/sglang/test/cpu_test_utils.py",
+    "sglang_tpu/attention/pallas/mla_sparse/kv_cache_utils.py",
+    "sglang_tpu/attention_pallas_rpa_pcp.py",
+    "sglang_tpu/megakernels/glm_flash_megakernel/ops.py",
+    "sglang_tpu/megakernels/k3_megakernel/ops.py",
+    "sglang_tpu/megakernels/muse_megakernel/ops.py",
+    "sglang_tpu/pallas_jax_op.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_megakernel.py",
+    "test/registered/unit/hardware_backend/tpu/test_fused_moe_rs_op.py"
+  ],
+  "torch_tpu._internal.pallas.pallas.JaxCallable": [
+    "test/registered/e2e/tpu/test_kv_pool_block_major_device.py"
+  ],
+  "torch_tpu._internal.pallas.tpu_torch_pallas": [
+    "sglang_tpu/patches.py"
+  ],
+  "torch_tpu._internal.profiler": [
+    "test/registered/unit/hardware_backend/tpu/test_profiler.py"
+  ],
+  "torch_tpu._internal.profiler._impl": [
+    "sglang_tpu/profiler.py",
+    "test/registered/unit/hardware_backend/tpu/test_profiler.py"
+  ],
+  "torch_tpu._internal.sync": [
+    "sglang_tpu/compilation/direct_compile.py",
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt.py",
+    "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_host_overlap.py",
+    "test/registered/unit/hardware_backend/tpu/test_glm5_next_vit_tpu_compile_runner.py",
+    "test/registered/unit/hardware_backend/tpu/test_pp_compile_policy.py"
+  ],
+  "torch_tpu._internal.sync.sync": [
+    "test/registered/tpu/unit/test_diffusion_tpu_minimax_h3_vae_opt.py",
+    "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_dsv41_host_overlap.py",
+    "test/registered/unit/hardware_backend/tpu/test_glm5_next_vit_tpu_compile_runner.py",
+    "test/registered/unit/hardware_backend/tpu/test_pp_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_pp_profile.py",
+    "test/registered/unit/hardware_backend/tpu/test_raiden_pipeline.py"
+  ],
+  "torch_tpu._internal.sync.sync.synchronize": [
+    "sglang_tpu/compilation/decoder_compile_policy.py",
+    "sglang_tpu/compilation/direct_compile.py",
+    "sglang_tpu/disaggregation/raiden/pool_transfer.py",
+    "sglang_tpu/expert_loading.py",
+    "sglang_tpu/fused_eager.py",
+    "sglang_tpu/graph_runner/vit_tpu_compile_runner.py",
+    "sglang_tpu/mamba_pool.py",
+    "sglang_tpu/models/deepseek_v41/engram_host.py",
+    "sglang_tpu/multimodal_gen/minimax_h3/vae_opt.py",
+    "sglang_tpu/pp_buffered.py",
+    "sglang_tpu/pp_profile.py",
+    "sglang_tpu/pp_wave.py",
+    "test/registered/unit/hardware_backend/tpu/test_decoder_tpu_compile_policy.py",
+    "test/registered/unit/hardware_backend/tpu/test_pp_compile_policy.py"
+  ]
+}
