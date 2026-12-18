@@ -11067,15 +11067,34 @@ def _run_rpad_vmem_core(
                     ).reshape(n_sq_q, 8, 128)
                     return (o_bd[:, 0] + o_odd).reshape(o_step_q, 128)
 
-                _ft_bd4_sh128_c16k = bool(
+                # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Extend 4Q lazy-state + @pl.loop(0, n_sub_cur)
+                # to TP=16 BD4 B=512 shfp8 SH256 (c=8192 mrp=16 sub=4096) via @pl.loop(0, 2) over the
+                # two 128-seq quads (-473.0KB IMEM 5558->5085KB, 5/5 undefeated silicon wins:
+                # 64K LSH -1.61% 14/15, 128K PR24 -0.79% 13/15, 64K p16k -0.36% 11/15, 128K LSH -0.24%).
+                _w161_sh256_4q = bool(
                     _ENABLE_W125_PG1_QUAD_SH_LEAN
-                    and (max_num_tokens == 384)
-                    and (cfg.chunk_sz == 16384)
-                    and (cfg.max_ring_pages == 32)
+                    and (max_num_tokens == 512)
+                    and (_n_quads_bd4 == 2)
+                    and (cfg.chunk_sz == 8192)
+                    and (cfg.max_ring_pages == 16)
                     and (sub_w_sm == 4096)
                     and (max_ring_rows > sub_w_sm)
                 )
-                if max_num_tokens == 384 and (_n_quads_bd4 == 1 or not bool(_ENABLE_W139_BD4_WIN)):
+                _ft_bd4_sh128_c16k = bool(
+                    _w161_sh256_4q
+                    or (
+                        _ENABLE_W125_PG1_QUAD_SH_LEAN
+                        and (max_num_tokens == 384)
+                        and (cfg.chunk_sz == 16384)
+                        and (cfg.max_ring_pages == 32)
+                        and (sub_w_sm == 4096)
+                        and (max_ring_rows > sub_w_sm)
+                    )
+                )
+                if (
+                    (max_num_tokens == 384 and (_n_quads_bd4 == 1 or not bool(_ENABLE_W139_BD4_WIN)))
+                    or _w161_sh256_4q
+                ):
                     # Wave-116 (dec-rpa-w116): On TP=16 BD4 shfp8 shared128 B=384, fuse all four
                     # 32-seq Q tiles per K/V unpack (4x32 lazy-state pipeline + compact fori_loop
                     # partial guard, strict 0-ULP: -0.57ms SH480P / -0.28ms SH256P over w115,
@@ -11191,19 +11210,101 @@ def _run_rpad_vmem_core(
                             n_sub_cur = jnp.int32(max_ring_rows // sub_w_sm)
 
                         def _do_4x_b():
-                            thr3_q = 3 * q_step_q
-                            if active_heads is not None:
+                            if _w161_sh256_4q:
+                                @pl.loop(0, 2)
+                                def _q2_4q_lp(qbi):
+                                    qb_q = qbi * (4 * q_step_q)
+                                    qb_o = qbi * (4 * o_step_q)
+                                    qs_b = [
+                                        pl.ds(pl.multiple_of(qb_q + k * q_step_q, q_step_q), q_step_q)
+                                        for k in range(4)
+                                    ]
+                                    os_b = [
+                                        pl.ds(pl.multiple_of(qb_o + k * o_step_q, o_step_q), o_step_q)
+                                        for k in range(4)
+                                    ]
+                                    thr3_b = qb_q + 3 * q_step_q
 
-                                @pl.when(active_heads > thr3_q)
-                                def _f4x():
-                                    _run_4q_lazy(slot, n_sub_cur)
+                                    def _run_4q_b():
+                                        @pl.loop(0, n_sub_cur)
+                                        def _sub_4qb_lp(si):
+                                            _step_4q_lazy(slot, si * sub_w_sm, qs_b, os_b)
 
-                                @pl.when((active_heads > 0) & (active_heads <= thr3_q))
-                                def _p4x():
-                                    _run_part_fori(slot, n_sub_cur)
+                                    def _run_part_b():
+                                        def _pqb_body(qi_l, _):
+                                            qh_i = qb_q + qi_l * q_step_q
+                                            oh_i = qb_o + qi_l * o_step_q
 
+                                            @pl.when(active_heads > qh_i)
+                                            def _pqb_act():
+                                                qs_i = pl.ds(pl.multiple_of(qh_i, q_step_q), q_step_q)
+                                                os_i = pl.ds(pl.multiple_of(oh_i, o_step_q), o_step_q)
+
+                                                @pl.loop(0, n_sub_cur)
+                                                def _pqb_sub_lp(si):
+                                                    sub_off = si * sub_w_sm
+                                                    k_pair = _bkv_fp8_chunk(
+                                                        slot, sub_off, sub_w_sm, kind="k", valid_tokens=None
+                                                    )
+                                                    sei, soi = _bd4_logits_split(
+                                                        _to_bd4_q(q_in_vmem_ref[qs_i, :]),
+                                                        k_pair,
+                                                        n_sq_q,
+                                                        width_s_sm,
+                                                    )
+                                                    mi, ali, bei, li, pi_d = _bd4_sm_q(
+                                                        sei,
+                                                        soi,
+                                                        (
+                                                            q_deq_vmem_ref[os_i, :]
+                                                            if _ENABLE_W122_LEAN_CORE
+                                                            else q_deq_vmem_ref[os_i, :] * exp2_sm
+                                                        ),
+                                                        state_vmem_ref[0, os_i, :],
+                                                    )
+                                                    v_pair = _bkv_fp8_chunk(
+                                                        slot, sub_off, sub_w_sm, kind="v", valid_tokens=None
+                                                    )
+                                                    pvi = _bd4_pv_q(pi_d, v_pair)
+                                                    state_vmem_ref[0, os_i, :] = mi
+                                                    state_vmem_ref[1, os_i, :] = (
+                                                        state_vmem_ref[1, os_i, :] * ali + li * bei
+                                                    )
+                                                    state_vmem_ref[2, os_i, :] = (
+                                                        state_vmem_ref[2, os_i, :] * ali
+                                                        + pvi * (bei * pv_sc_sm)
+                                                    )
+
+                                            return None
+
+                                        lax.fori_loop(0, 4, _pqb_body, None)
+
+                                    if active_heads is not None:
+
+                                        @pl.when(active_heads > thr3_b)
+                                        def _f4xb():
+                                            _run_4q_b()
+
+                                        @pl.when((active_heads > qb_q) & (active_heads <= thr3_b))
+                                        def _p4xb():
+                                            _run_part_b()
+
+                                    else:
+                                        _run_4q_b()
                             else:
-                                _run_4q_lazy(slot, n_sub_cur)
+                                thr3_q = 3 * q_step_q
+                                if active_heads is not None:
+
+                                    @pl.when(active_heads > thr3_q)
+                                    def _f4x():
+                                        _run_4q_lazy(slot, n_sub_cur)
+
+                                    @pl.when((active_heads > 0) & (active_heads <= thr3_q))
+                                    def _p4x():
+                                        _run_part_fori(slot, n_sub_cur)
+
+                                else:
+                                    _run_4q_lazy(slot, n_sub_cur)
 
                         if _ft_bd4_sh128_c16k:
                             @pl.when(n_sub_cur > 0)

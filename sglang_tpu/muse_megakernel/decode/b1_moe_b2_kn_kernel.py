@@ -4866,20 +4866,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 pg_ful_stride = cand_s
     else:
         pg_ful_stride = 0
-    # Wave-160 (dec-rpa-w160, STRICT 0-ULP): On TP=16 BD4 SH32 HBM pg_ful (B in 256/384/512),
-    # raise pg_ful_stride to 16384 (B=256, 64 KiB/slot) / 8192 (B=384/512, 32 KiB/slot) so each
-    # HBM->SMEM DMA covers an entire SH32 group (-1.30% B=256 256K, -0.92% B=384 128K, -0.44%
-    # B=512 128K, 13/15..15/15; preserves SH64 & TP=8 D2).
-    if (
-        pg_ful_stride > 0
-        and world_size == 16
-        and kv_pack_bd4
-        and sh_grp_ful == 32
-        and rows in (256, 384, 512)
-        and (not plan_ful["has_quest"])
-    ):
-        _tgt_s_160 = 16384 if rows == 256 else 8192
-        _cand_s_160 = min(_tgt_s_160, ((max_num_seqs * pps_ful) // 128) * 128)
+    # Wave-160/161 (dec-rpa-w160/w161, STRICT 0-ULP): Raise HBM pg_ful_stride so each HBM->SMEM
+    # DMA covers a full group / ring span:
+    # - w160: TP=16 BD4 SH32 (B=256 -> 16384, B=384/512 -> 8192: -1.30%/-0.92%/-0.44%).
+    # - w161: TP=16 BD4 RG (B in 256/384/512 -> 16384: W191 E2E +0.39% tot/c, +0.24% steady, -0.13ms ITL;
+    #   preserves TP=16 SH64 & TP=8 D2).
+    _w161_pg_stride_tgt = 0
+    if pg_ful_stride > 0 and (not plan_ful["has_quest"]):
+        if world_size == 16 and kv_pack_bd4 and rows in (256, 384, 512):
+            if sh_grp_ful == 32:
+                _w161_pg_stride_tgt = 16384 if rows == 256 else 8192
+            elif sh_grp_ful == 0:
+                _w161_pg_stride_tgt = 16384
+    if _w161_pg_stride_tgt > 0:
+        _cand_s_160 = min(_w161_pg_stride_tgt, ((max_num_seqs * pps_ful) // 128) * 128)
         if (
             _cand_s_160 > pg_ful_stride
             and (
@@ -5173,7 +5173,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 512
-            and 32 <= pps_ful < 100
+            and ((32 <= pps_ful < 40) or (84 < pps_ful < 100))
             and _cf_121.chunk_sz in (8192, 16384)
         ):
             _c_121, _s_121, _g_121 = 16384, 2, 4
@@ -5181,7 +5181,19 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 16
             and kv_pack_bd4
             and (
-                (use_3scope and rows == 256 and 64 <= pps_ful < 100)
+                # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Promote TP=16 BD4 RG from g=4 -> c=16384 s=4 g=2:
+                # - B=384 (64<=pps<100, 32K..48K): -302.5KB IMEM, -33% VMEM, -1.00% 32K / -0.79% 48K,
+                #   W193 E2E +7.68% steady / -0.06ms med_itl (keeps 16K 32<=pps<64 at s=3 g=4).
+                # - B=512 (40<=pps<=84, 20K..40K): -353..-989.5KB IMEM, W194/W195 silicon 20K -15.37%,
+                #   24K -9.88%, 32K -0.79% (T1536 -19.95%), 36K -20.73%, 40K -11.59% (14-15/15;
+                #   keeps 16K & 44K..48K at s=2 g=4).
+                (
+                    use_3scope
+                    and (
+                        (rows in (256, 384) and 64 <= pps_ful < 100)
+                        or (rows == 512 and 40 <= pps_ful <= 84)
+                    )
+                )
                 or (rows == 64 and pps_ful >= 64)
             )
             and _cf_121.chunk_sz in (8192, 16384)
@@ -5192,7 +5204,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and world_size == 16
             and kv_pack_bd4
             and rows == 384
-            and 32 <= pps_ful < 100
+            and 32 <= pps_ful < 64
             and _cf_121.chunk_sz == 8192
         ):
             _c_121, _s_121, _g_121 = 16384, 3, 4
@@ -5343,7 +5355,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 elif _is_shfp8_122 and sh_grp_ful == 128:
                     _sh_upd_122 = (4096, 0, 2, 32, 3)
                 elif _is_shfp8_122 and sh_grp_ful == 256:
-                    _sh_upd_122 = (_cf_sh122.chunk_sz, _cf_sh122.sh_sub_chunk, 2, 32, 3)
+                    # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Promote TP=16 BD4 B=512 shfp8 SH256
+                    # W2 (lhs_fp8=False) num_slots=3->4 (W191 E2E +0.33% tot/c, +0.25% steady,
+                    # -0.11ms ITL; stacks w/ 4Q_2quad -473KB IMEM for 5/5 silicon wins up to -1.61%).
+                    _sh_upd_122 = (
+                        _cf_sh122.chunk_sz,
+                        _cf_sh122.sh_sub_chunk,
+                        2,
+                        32,
+                        (3 if bool(getattr(st["config"], "lhs_fp8", False)) else 4),
+                    )
                 elif _is_bf16_122:
                     if sh_grp_ful in (128, 256) and _cf_sh122.pv_bf16 and _allow_sh_c16k_125:
                         # Wave-125: TP=16 BD4 B=512 BF128/BF256 (pv_bf16, slot_pg=64 unchanged -> 0 extra VMEM):
@@ -5889,9 +5910,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         _p1_s_h, _p1_blk_h = 0, 0
     if (not has_quest_ful) and (_p1_blk_h > 0):
         _need_p1_smem = 2 + max_slots + 4 * (_p1_s_h + (max_num_seqs * pps_ful) // _p1_blk_h)
+        # Wave-161 (dec-rpa-w161, STRICT 0-ULP): Cap _need_p1_smem total SMEM at <=280 KiB (instead
+        # of 960 KiB) so large B*pps/_p1_blk_h shapes cannot overflow TPU7x ~320 KiB hardware SMEM
+        # (rescues TP=16 BD4 B=512 256K SH32 SMEM spill: 832.3->51.4ms LSH -93.82%/16.2x,
+        # 9509.6->195.8ms PR24 -97.94%/48.6x, -972.0KB IMEM; 0 impact on 192K/B=384/SH64/TP=8).
         if (
             (_need_p1_smem > max_smem)
-            and ((_live_pg_w + _need_p1_smem + (4 if has_short_any else 0)) * 4 <= 960 * 1024)
+            and ((_live_pg_w + _need_p1_smem + (4 if has_short_any else 0)) * 4 <= 280 * 1024)
         ):
             max_smem = _need_p1_smem
     from sglang_tpu.attention.pallas.rpa_v3_decode_fast import (

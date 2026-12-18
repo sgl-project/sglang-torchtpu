@@ -186,8 +186,8 @@ def test_w124_kn_split_bd4_scoped_wpre_b1w2_shared_and_2s_contracts_and_aot():
         assert (kw["scoped_b3_wpre_shape"] is not None) is want_scw, (B_i, pps_i, fp8_v)
         assert kw["alias_b3_s3_moe_in_ffn"] is want_al, (B_i, pps_i, fp8_v)
 
-    # Guards: B=256 32K stays c16384 s=4 g=2 unsplit; B=512 32K promoted to c16384 s=2 g=4 unsplit in w125; opt-outs respected.
-    for B_i, want_32 in ((256, (16384, 4, 2)), (512, (16384, 2, 4))):
+    # Guards: B=256/512 32K use c16384 s=4 g=2 unsplit (B=512 24K..40K promoted in w161); opt-outs respected.
+    for B_i, want_32 in ((256, (16384, 4, 2)), (512, (16384, 4, 2))):
         kw32, _ = _run_kn(16, B_i, 68, 68, rm_s=rm16, rm_f=rm16, lhs_fp8=True)
         assert (kw32["rpa_cfg_ful"].chunk_sz, kw32["rpa_cfg_ful"].num_slots, kw32["rpa_cfg_ful"].ring_group_size) == want_32
         assert kw32["split_b2_rpad_ful"] is False and kw32["scoped_b3_wpre_shape"] is None

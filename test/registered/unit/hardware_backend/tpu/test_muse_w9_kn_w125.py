@@ -175,7 +175,7 @@ def test_w125_kn_scoped_w1_tp8_c16s34_and_sh_c16k_contracts_and_aot():
         assert kw["outer_b2_nobar"] is True and kw["scope_b3_kv_stage"] is False
         kw32, _ = _run_kn(16, 512, 68, 68, rm_s=rm16, rm_f=rm16, lhs_fp8=fp8_v, compile_aot=fp8_v)
         c32 = kw32["rpa_cfg_ful"]
-        assert (c32.chunk_sz, c32.num_slots, c32.ring_group_size) == (16384, 2, 4)
+        assert (c32.chunk_sz, c32.num_slots, c32.ring_group_size) == (16384, 4, 2)
         assert kw32["split_b2_rpad_ful"] is False and kw32["scoped_b3_w1_shape"] is None
     # Negative guards: B=384/256 256K stay s=4 (no scoped_b3_w1); B=256 32K stays c16s4g2; B=512 16K & opt-outs untouched.
     for B_g in (256, 384):
