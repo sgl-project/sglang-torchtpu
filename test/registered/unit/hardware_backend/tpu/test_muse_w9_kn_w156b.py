@@ -110,8 +110,7 @@ class TestMuseW9KnW156b(unittest.TestCase):
             for bad_b in (1, 16, 256, 512):
                 self.assertIsNone(gen._resolve_fused_kn_lm_head_ctx(fb_ok, bad_b))
 
-        # Verify _resolve_step_c_kn_plan wires hoist_2s_kn=True -> lmh_tn=512 on B=128 SH64 BF16,
-        # while B=128 SH128 BF16 stays lmh_tn=1024.
+        # Verify _resolve_step_c_kn_plan wires hoist_2s_kn=True -> lmh_tn=512 on B=128 SH64 & SH128 BF16.
         t_zero = torch.zeros((4,), dtype=torch.float32)
         kv_pool = object.__new__(TpuLayerMajorMHATokenToKVPool)
         kv_pool.start_layer = 0
@@ -124,7 +123,7 @@ class TestMuseW9KnW156b(unittest.TestCase):
         swa_pool.full_kv_pool = kv_pool
         swa_pool.layers_mapping = {0: (0, True), 1: (0, False)}
 
-        for sh_grp, exp_tn in ((64, 512), (128, 1024)):
+        for sh_grp, exp_tn in ((64, 512), (128, 512)):
             rm_f = f"tp8,d2,shared{sh_grp}"
             ctx_swa = dict(
                 kv_lens=torch.zeros((128,), dtype=torch.int32),
@@ -248,7 +247,7 @@ class TestMuseW9KnW156b(unittest.TestCase):
             s((hidden, vp), jnp.float8_e4m3fn), s((1, vp), jnp.float32),
         ]
 
-        for sh_grp, lmh_tn, exp_h2s, do_aot in ((64, 512, True, True), (128, 1024, False, False)):
+        for sh_grp, lmh_tn, exp_h2s, do_aot in ((64, 512, True, True), (128, 512, True, False)):
             _set_w156b_env(lhs_fp8=False)
             seen = []
 

@@ -5656,21 +5656,8 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     or (
                         pps_ful > 5
                         and (
-                            (
-                                rows == 64
-                                and (
-                                    (sh_grp_ful == 32)
-                                    or (sh_grp_ful in (64, 128) and bool(plan_ful["cfg"].shared_fp8_qkpv))
-                                )
-                            )
-                            or (
-                                rows == 128
-                                and sh_grp_ful in (64, 128)
-                                and (
-                                    bool(getattr(st["config"], "lhs_fp8", False))
-                                    or (sh_grp_ful == 64)
-                                )
-                            )
+                            (rows == 64 and sh_grp_ful in (32, 64))
+                            or (rows == 128 and sh_grp_ful in (64, 128))
                         )
                     )
                 )
@@ -6139,7 +6126,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             if (
                 world_size == 8
                 and rows > 256
-                and max(plan_swa["cfg"].num_slots, plan_ful["cfg"].num_slots) <= 3
+                and (
+                    max(plan_swa["cfg"].num_slots, plan_ful["cfg"].num_slots) <= 3
+                    or (
+                        rows == 384
+                        and kv_pack_dense2
+                        and sh_grp_ful == 0
+                        and pps_ful <= 8
+                        and plan_swa["cfg"].num_slots <= 3
+                        and plan_ful["cfg"].loop_kind == "swabatch"
+                    )
+                )
             )
             else (20 if (world_size == 8 and rows > 256) else 128)
         )

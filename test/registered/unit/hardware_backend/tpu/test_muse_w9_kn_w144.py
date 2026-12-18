@@ -132,8 +132,8 @@ def test_w144_b128_shared_lmh_tn_routing_and_plan():
         (64, True, False, 512),
         (64, False, True, 512),
         (128, True, True, 512),
-        (64, False, False, 1024),
-        (128, True, False, 1024),
+        (64, False, False, 512),
+        (128, True, False, 512),
     ]
     for sh_grp, shfp8, fp8, exp_tn in cases:
         _set_w144_env(8, lhs_fp8=fp8)
@@ -341,8 +341,8 @@ def test_w144_kn_contracts_and_aot():
         (64, True, False, True, 512, 7200.0),
         (64, False, True, True, 512, 7200.0),
         (128, True, True, True, 512, 7200.0),
-        (64, False, False, False, 1024, 7400.0),
-        (128, True, False, False, 1024, 7600.0),
+        (64, False, False, True, 512, 7400.0),
+        (128, True, False, True, 512, 7600.0),
     ):
         kw, nm, im_kb = _run_case(
             8, 128, 34, 544, sh_grp=sg_i, shfp8=shfp8_i, lhs_fp8=fp8_i,

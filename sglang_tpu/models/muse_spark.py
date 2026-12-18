@@ -8235,10 +8235,6 @@ class MuseSparkTextModel(nn.Module):
             )
             hoist_2s_kn = False
             if tp == 8 and n_tok == 128 and is_sh_ful_kn:
-                from sglang_tpu.moe.pallas.fused_rs_muse.fused_decode_sparse import (
-                    default_sparse_decode_config,
-                )
-
                 kv_pack_dense2_kn = bool(ctxs[0]["dense2"]) and (
                     not bool(ctxs[0]["bd4"])
                 )
@@ -8247,38 +8243,11 @@ class MuseSparkTextModel(nn.Module):
                     if int(ref_swa["distribution"].shape[0]) > 3
                     else 0
                 )
-                ful_toks_kn = set(
-                    ref_ful["rpa_mode_str"]
-                    .strip()
-                    .lower()
-                    .replace(",", "_")
-                    .replace("-", "_")
-                    .split("_")
-                )
-                sh_fp8_ful_kn = "shfp8" in ful_toks_kn
-                w1_st_kn = kn_state.get("w1_stack")
-                s1_st_kn = kn_state.get("s1_stack")
-                sb_kn = (
-                    (int(w1_st_kn.shape[2]) // max(1, int(s1_st_kn.shape[2])))
-                    if (w1_st_kn is not None and s1_st_kn is not None)
-                    else 512
-                )
-                lhs_fp8_kn = bool(
-                    getattr(
-                        default_sparse_decode_config(n_tok, tp, sb_kn),
-                        "lhs_fp8",
-                        False,
-                    )
-                )
                 hoist_2s_kn = bool(
                     kv_pack_dense2_kn
                     and sh_grp_swa_kn == 0
                     and pps_ful_kn > 5
                     and sh_grp_ful_kn in (64, 128)
-                    and (
-                        lhs_fp8_kn
-                        or (sh_grp_ful_kn == 64 and (sh_fp8_ful_kn or n_tok == 128))
-                    )
                 )
             lmh_tn = _select_kn_fused_lm_head_tn(
                 tp=tp,
