@@ -1112,7 +1112,11 @@ def run_fp8_lm_head_argmax_vmem_core(
         def _process_tile(tile_idx, slot: int, has_next_prefetch: bool, cols_w: int = tn, state=None):
             _wait_w(slot, cols_w)
             c_tile = pl.multiple_of(tile_idx * tn, tn)
-            cur_sn = 1024 if (cols_w % 1024 == 0) else (512 if (cols_w % 512 == 0) else 256)
+            cur_sn = (
+                512
+                if (bm_mxu == 64 and tn == 1024 and cols_w % 512 == 0)
+                else (1024 if (cols_w % 1024 == 0) else (512 if (cols_w % 512 == 0) else 256))
+            )
             cur_subs = cols_w // cur_sn
 
             def _run_s(st, c_sub, do_mask: bool):
