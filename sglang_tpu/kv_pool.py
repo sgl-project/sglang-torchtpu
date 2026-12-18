@@ -72,6 +72,12 @@ def _zeros_kv_buffer(shape, dtype: torch.dtype, device) -> torch.Tensor:
     return buf
 
 
+def _synchronize(device) -> None:
+    """Wait for the device's queued work; nothing to wait for on CPU."""
+    if torch.device(device).type != "cpu":
+        torch.accelerator.synchronize()
+
+
 def _seq_along_lane_head_dim(*, head_dim: int, kv_packing: int) -> int:
     """Head-dim width of the SEQ_ALONG_LANE layout, rounded to a sublane tile."""
     # Under TorchTPU, JAX is initialised CPU-only so Pallas can export
@@ -1772,11 +1778,57 @@ class TpuSplitMLATokenToKVPool(MLATokenToKVPool):
         item_lens = [buf[0].nbytes for buf in buffers]
         return data_ptrs, data_lens, item_lens
 
-    def get_cpu_copy(self, *args, **kwargs):
-        self._unsupported("get_cpu_copy")
+    def _request_pages(self, indices: torch.Tensor) -> torch.Tensor:
+        """The pages holding a request's tokens ``indices``, in token order.
 
-    def load_cpu_copy(self, *args, **kwargs):
-        self._unsupported("load_cpu_copy")
+        A P/D decode request owns its pages (the decode keeps no prefix
+        cache), and its tokens fill them from the first slot on, so whole
+        pages carry its cache: a resumed request's tokens take the same slots
+        of its new pages.
+        """
+        if self.raw_ring_pages_cnt and any(self._index_key_layers):
+            # A request slot, not a page id, addresses the raw ring.
+            self._unsupported("A host copy with a pooled indexer's raw ring")
+        indices = indices.reshape(-1).to(device="cpu", dtype=torch.long)
+        return torch.unique_consecutive(indices // self.page_size)
+
+    def get_cpu_copy(self, indices, mamba_indices=None, req_pool_index=None):
+        """Copy the pages holding ``indices`` to host, for decode retraction.
+
+        Every buffer a P/D transfer moves (transfer_page_buffers) is copied,
+        one host tensor each, in that order.
+        """
+        pages = self._request_pages(indices).to(self.device)
+        _synchronize(self.device)
+        host = [
+            buf.index_select(0, pages).to("cpu", non_blocking=True)
+            for _, buf in self.transfer_page_buffers()
+        ]
+        _synchronize(self.device)
+        return host
+
+    def load_cpu_copy(
+        self, kv_cache_cpu, indices, mamba_indices=None, req_pool_index=None
+    ):
+        """Write a get_cpu_copy payload, page by page in order, into the pages
+        now holding ``indices``."""
+        from sglang_tpu.kv_page_write import write_pages_torch
+
+        pages = self._request_pages(indices)
+        buffers = self.transfer_page_buffers()
+        if len(kv_cache_cpu) != len(buffers) or any(
+            host.shape[0] != pages.numel() for host in kv_cache_cpu
+        ):
+            raise ValueError(
+                f"The host copy holds {[host.shape[0] for host in kv_cache_cpu]} "
+                f"pages of {len(kv_cache_cpu)} buffers; the request now holds "
+                f"{pages.numel()} pages of {len(buffers)} buffers."
+            )
+        pages = pages.to(self.device)
+        _synchronize(self.device)
+        for (_, buf), host in zip(buffers, kv_cache_cpu, strict=True):
+            write_pages_torch(pages, host.to(buf.device, non_blocking=True), buf)
+        _synchronize(self.device)
 
     def get_mla_kv_buffer(self, *args, **kwargs):
         self._unsupported("get_mla_kv_buffer")
@@ -1834,6 +1886,14 @@ class TpuDcpSplitMLATokenToKVPool(TpuSplitMLATokenToKVPool):
         ):
             return dcp
         return 1
+
+    # A request's page ids address this rank's stripes of its pages, not the
+    # pages themselves, so the whole-page host copy does not apply.
+    def get_cpu_copy(self, *args, **kwargs):
+        self._unsupported("get_cpu_copy")
+
+    def load_cpu_copy(self, *args, **kwargs):
+        self._unsupported("load_cpu_copy")
 
 
 # tpu-sync (Raiden) copies whole pages by their dim-0 block id, so it serves

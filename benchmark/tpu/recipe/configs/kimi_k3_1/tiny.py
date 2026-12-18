@@ -134,7 +134,9 @@ CONFIG["server_args"].update(
         "max_total_tokens": 8 * CONTEXT_LENGTH,
         "max_running_requests": CONCURRENCY,
         "torch_compile_max_bs": CONCURRENCY,
-        "tpu_compile_bs": [1, CONCURRENCY],
+        # One decode graph: a request's tokens do not depend on how many
+        # requests share its step.
+        "tpu_compile_bs": [CONCURRENCY],
         "chunked_prefill_size": PREFILL_TOKENS,
         "max_prefill_tokens": PREFILL_TOKENS,
         "tpu_compile_tokens": [PREFILL_TOKENS],

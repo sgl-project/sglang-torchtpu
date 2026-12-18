@@ -312,6 +312,27 @@ def retraction_needs_rebootstrap(
     ) or isinstance(token_to_kv_pool_allocator.get_kvcache(), DeepSeekV4TokenToKVPool)
 
 
+def retraction_waits_for_inflight_step(
+    reqs: list[Req],
+    token_to_kv_pool_allocator: BaseTokenToKVPoolAllocator,
+    backend: str,
+) -> bool:
+    """Whether a decode retraction among ``reqs`` waits until none of them has a
+    step in flight. Their host backup copies a recurrent state, which a decode
+    step updates in place: copied under the step, it would hold the step's
+    input token, which the resumed request decodes again. The last request is
+    never retracted, so one request never waits."""
+    state = token_to_kv_pool_allocator.state
+    return (
+        len(reqs) > 1
+        and backend == "cpu_tensor"
+        and state is not None
+        and state.backs_up_state
+        and not retraction_needs_rebootstrap(token_to_kv_pool_allocator)
+        and any(req.inflight_steps > 0 for req in reqs)
+    )
+
+
 def backup_kv_cache(
     req: Req,
     tree_cache: BasePrefixCache,
@@ -333,6 +354,9 @@ def backup_kv_cache(
         torch.get_device_module(device).synchronize(device)
         return True
     if backend == "cpu_tensor":
+        if state is not None and req.inflight_steps > 0:
+            # See retraction_waits_for_inflight_step.
+            return False
         req.offload_kv_cache(
             req_to_token_pool,
             token_to_kv_pool_allocator,
