@@ -41,6 +41,48 @@ def _model(precision, ep_rank):
 class TestInkling2ExpertLoad(CustomTestCase):
     prefix = "llm.layers.0.mlp.experts."
 
+    def test_capture_uses_dispatched_ids_and_masks_padding(self):
+        m, _, _ = _model("bf16", 0)
+        layer = types.SimpleNamespace(
+            layer_id=5,
+            num_experts=3,
+            top_k=2,
+            route_scale=8.0,
+            gate=types.SimpleNamespace(weight=torch.eye(3)),
+            selection_bias=torch.tensor([0.0, 1.0, 0.0]),
+            experts=lambda x, topk: topk,
+        )
+        layer._route = types.MethodType(m.Inkling2MoE._route, layer)
+        x = torch.tensor([[2.0, -1.0, 1.0], [0.0, 1.0, 2.0]])
+        with mock.patch.object(m, "get_global_experts_capturer") as capture:
+            result = m.Inkling2MoE.forward(layer, x, torch.tensor(1))
+        ids = torch.tensor([[1, 0], [-1, -1]], dtype=torch.int32)
+        torch.testing.assert_close(result.topk_ids, ids)
+        torch.testing.assert_close(result.topk_weights[1], torch.zeros(2))
+        scores = x[0, [1, 0]].sigmoid()
+        torch.testing.assert_close(result.topk_weights[0], scores / scores.sum() * 8)
+        capture.return_value.capture.assert_called_once_with(
+            layer_id=5, topk_indices=result.topk_ids
+        )
+
+    def test_partial_ici_update_keeps_disk_validation(self):
+        m, model, patch = _model("bf16", 0)
+        key = self.prefix + "w13_weight"
+        param = torch.empty(E // EP, N, K, dtype=torch.bfloat16)
+        model.named_parameters = lambda: [
+            (key, param),
+            ("llm.norm.weight", torch.ones(K)),
+        ]
+        model.modules = lambda: []
+        weight = torch.randn_like(param)
+        update = [("model." + key, weight)]
+        load = m.Inkling2ForConditionalGeneration.load_weights
+        with patch:
+            load(model, m.shared_slice.SharedSliceBucket(update))
+            torch.testing.assert_close(param, m._deinterleave_gate_up(weight))
+            with self.assertRaisesRegex(RuntimeError, "missing"):
+                load(model, update)
+
     def test_mxfp8_matches_convert_then_slice(self):
         g = torch.Generator().manual_seed(0)
         weight = (torch.randn(E, N, K, generator=g) * 3).to(torch.float8_e4m3fn)
