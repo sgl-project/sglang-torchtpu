@@ -220,8 +220,10 @@ def build_v3(
     if simulate_acceptance:
         config["runtime_env"].update(SIM_ACCEPTANCE_ENV)
     else:
+        # None unsets the key in the launched server's environment, so a value
+        # inherited from the parent shell cannot turn simulation back on.
         for key in SIM_ACCEPTANCE_ENV:
-            config["runtime_env"].pop(key, None)
+            config["runtime_env"][key] = None
     config["runtime_env"].update(env)
     # Strict BF16 draft head is mandatory on every concurrency and cannot be overridden.
     config["runtime_env"].update(BF16_DRAFT_HEAD_ENV)
