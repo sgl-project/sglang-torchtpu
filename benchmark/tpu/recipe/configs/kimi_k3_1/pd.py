@@ -54,10 +54,9 @@ def roles(server: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         {
             # The P/D decode keeps no prefix cache.
             "disable_radix_cache": True,
-            # The split sparse-MLA pool and the KDA state pool have no host
-            # copy, so decode retraction cannot back a request up; it aborts it
-            # (503) for the client to retry.
-            "disaggregation_decode_retraction_backup": "none",
+            # A retracted request waits with its sparse-MLA pages and KDA
+            # state in host tensors, then resumes on new ones.
+            "disaggregation_decode_retraction_backup": "cpu_tensor",
         }
     )
     return prefill, decode

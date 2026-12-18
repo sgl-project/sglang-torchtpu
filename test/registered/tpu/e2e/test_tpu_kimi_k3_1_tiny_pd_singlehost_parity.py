@@ -13,6 +13,12 @@ every pool at Kimi-K3.1's shapes.
 The prompts: 300 tokens (under the DSA top-k of 2048), 3000 (over it), 10000
 (three prefill chunks), then the 10000-token prompt again, after the prefill's
 radix cache holds it.
+
+Then two requests decode together while the decode retracts one every
+SGLANG_TEST_RETRACT_INTERVAL steps: the retracted request waits with its
+sparse-MLA pages and KDA state in host tensors and resumes on new pages and a
+new state slot. Both outputs must still equal the colocated engine's;
+test_tpu_retraction_host_copy.py checks the host copies byte for byte.
 """
 
 import argparse
@@ -21,9 +27,11 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import unittest
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
 
 from sglang.test.ci.ci_register import register_tpu_ci
@@ -89,7 +97,7 @@ DISAGG_TRANSFER_BACKEND = "raiden"
 SERVED_TRANSFER_BACKEND = TPU_DISAGG_TRANSFER_BACKEND
 ATTENTION_BACKEND = "pallas_tpu_mla_sparse"
 KV_CACHE_DTYPE = "fp8_e4m3"
-RETRACTION_BACKUP = "none"
+RETRACTION_BACKUP = "cpu_tensor"
 MAX_NEW_TOKENS = 32
 GENERATE_TIMEOUT = 600
 # The colocated engine's JobSet endpoint variables describe the router.
@@ -102,6 +110,12 @@ def _prompt(length: int, seed: int) -> list[int]:
 
 PROMPTS = [_prompt(300, 1), _prompt(3000, 2), _prompt(10000, 3)]
 PROMPTS.append(PROMPTS[-1])
+
+# The second request starts once the first decodes, so each prefills alone, as
+# on the colocated engine, and the first decodes long enough to share the
+# decode with it.
+RETRACTION_PROMPTS = [_prompt(1000, 4), _prompt(2000, 5)]
+RETRACTION_NEW_TOKENS = [512, 64]
 
 
 def self_hostname(env: Mapping[str, str] | None = None) -> str:
@@ -134,24 +148,57 @@ def _get_json(url: str, timeout: int = 30) -> Any:
         return json.loads(response.read().decode("utf-8"))
 
 
-def generate(base_url: str, input_ids: list[int]) -> list[int]:
-    """One greedy request; its output token ids."""
-    request = urllib.request.Request(
+def _generate_request(
+    base_url: str, input_ids: list[int], max_new_tokens: int, stream: bool
+) -> urllib.request.Request:
+    return urllib.request.Request(
         f"{base_url}/generate",
         data=json.dumps(
             {
                 "input_ids": input_ids,
                 "sampling_params": {
                     "temperature": 0,
-                    "max_new_tokens": MAX_NEW_TOKENS,
+                    "max_new_tokens": max_new_tokens,
                     "ignore_eos": True,
                 },
+                "stream": stream,
             }
         ).encode(),
         headers={"Content-Type": "application/json"},
     )
+
+
+def generate(
+    base_url: str, input_ids: list[int], max_new_tokens: int = MAX_NEW_TOKENS
+) -> list[int]:
+    """One greedy request; its output token ids."""
+    request = _generate_request(base_url, input_ids, max_new_tokens, stream=False)
     with urllib.request.urlopen(request, timeout=GENERATE_TIMEOUT) as response:
         return list(json.loads(response.read().decode("utf-8"))["output_ids"])
+
+
+def stream_generate(
+    base_url: str,
+    input_ids: list[int],
+    max_new_tokens: int,
+    on_tokens: Callable[[int], None] = lambda count: None,
+) -> tuple[list[int], dict[str, Any]]:
+    """One streamed greedy request; its output token ids and last meta_info.
+    ``on_tokens`` receives the output length after each chunk."""
+    request = _generate_request(base_url, input_ids, max_new_tokens, stream=True)
+    output_ids: list[int] = []
+    meta_info: dict[str, Any] = {}
+    with urllib.request.urlopen(request, timeout=GENERATE_TIMEOUT) as response:
+        for line in response:
+            data = line.decode("utf-8").strip().removeprefix("data:").strip()
+            if not data or data == "[DONE]":
+                continue
+            chunk = json.loads(data)
+            # Without incremental streaming, each chunk holds every output so far.
+            output_ids = list(chunk["output_ids"])
+            meta_info = chunk["meta_info"]
+            on_tokens(len(output_ids))
+    return output_ids, meta_info
 
 
 def engine_configuration_failures(
@@ -199,10 +246,14 @@ class TestKimiK31TinyPdParityIntegration(PDSingleHostTestCase):
     tag = "pd-singlehost-kimi-k31-tiny"
     health_timeout = 2 * WAIT_SECS + 300
     health_generate_timeout = HEALTH_TIMEOUT
+    # The decode retracts a request every few steps while two run; the prefill
+    # never retracts, and the colocated engine starts without it.
+    runtime_envs = {"SGLANG_TEST_RETRACT": "1"}
     colocated_outputs: ClassVar[list[list[int]]] = []
+    colocated_retraction_outputs: ClassVar[list[list[int]]] = []
 
     @classmethod
-    def serve_colocated(cls) -> list[list[int]]:
+    def serve_colocated(cls) -> None:
         launcher = cls._start_launcher(
             COLOCATED_CONFIG_MODULE, COLOCATED_RUNTIME_ENVS, log_path=COLOCATED_LOG
         )
@@ -211,7 +262,13 @@ class TestKimiK31TinyPdParityIntegration(PDSingleHostTestCase):
             wait_for_health(
                 url, cls.health_timeout, process=launcher.process, tag=cls.tag
             )
-            return [generate(url, prompt) for prompt in PROMPTS]
+            cls.colocated_outputs = [generate(url, prompt) for prompt in PROMPTS]
+            cls.colocated_retraction_outputs = [
+                generate(url, prompt, max_new_tokens)
+                for prompt, max_new_tokens in zip(
+                    RETRACTION_PROMPTS, RETRACTION_NEW_TOKENS, strict=True
+                )
+            ]
         finally:
             # The prefill engine takes this host's TPU next.
             launcher.shutdown()
@@ -234,7 +291,7 @@ class TestKimiK31TinyPdParityIntegration(PDSingleHostTestCase):
         os.environ[tiny.MODEL_ENV] = tiny.prepare_model(model_dir())
         check_model(model_dir())
         if os.environ.get("CI_PD_ROLE") == PREFILL_ROLE:
-            cls.colocated_outputs = cls.serve_colocated()
+            cls.serve_colocated()
         super().setUpClass()
 
     def test_pd_output_equals_colocated(self) -> None:
@@ -247,6 +304,49 @@ class TestKimiK31TinyPdParityIntegration(PDSingleHostTestCase):
                 output = generate(self.base_url, prompt)
                 self.assertEqual(len(output), MAX_NEW_TOKENS)
                 self.assertEqual(output, self.colocated_outputs[index])
+
+    def test_retracted_request_resumes_with_the_colocated_tokens(self) -> None:
+        if self.role == DECODE_ROLE:
+            # test_pd_output_equals_colocated waits for the decode engine.
+            return
+        first_decodes = threading.Event()
+        first_progress = [0]
+
+        def first_tokens(count: int) -> None:
+            first_progress[0] = count
+            first_decodes.set()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(
+                stream_generate,
+                self.base_url,
+                RETRACTION_PROMPTS[0],
+                RETRACTION_NEW_TOKENS[0],
+                first_tokens,
+            )
+            self.assertTrue(first_decodes.wait(GENERATE_TIMEOUT))
+            joined_at = [None]
+
+            def second_tokens(count: int) -> None:
+                if joined_at[0] is None:
+                    joined_at[0] = first_progress[0]
+
+            second = pool.submit(
+                stream_generate,
+                self.base_url,
+                RETRACTION_PROMPTS[1],
+                RETRACTION_NEW_TOKENS[1],
+                second_tokens,
+            )
+            results = [first.result(), second.result()]
+        # The second request joined while the first still decoded.
+        self.assertIsNotNone(joined_at[0])
+        self.assertLess(joined_at[0], RETRACTION_NEW_TOKENS[0])
+        for index, (output, _) in enumerate(results):
+            with self.subTest(request=index):
+                self.assertEqual(output, self.colocated_retraction_outputs[index])
+        retractions = [meta_info["num_retractions"] for _, meta_info in results]
+        self.assertGreater(sum(retractions), 0, retractions)
 
 
 def render_jobset_yaml(
@@ -379,6 +479,19 @@ class TestKimiK31TinyPdParityConfiguration(unittest.TestCase):
         self.assertGreater(lengths[2], 2 * args["chunked_prefill_size"])
         self.assertEqual(PROMPTS[3], PROMPTS[2])
         self.assertLessEqual(max(lengths) + MAX_NEW_TOKENS, args["context_length"])
+        # Each retraction prompt prefills in one chunk.
+        for prompt, max_new_tokens in zip(
+            RETRACTION_PROMPTS, RETRACTION_NEW_TOKENS, strict=True
+        ):
+            self.assertLessEqual(len(prompt), args["chunked_prefill_size"])
+            self.assertLessEqual(len(prompt) + max_new_tokens, args["context_length"])
+        self.assertGreater(RETRACTION_NEW_TOKENS[0], RETRACTION_NEW_TOKENS[1])
+
+    def test_one_decode_graph_serves_every_batch(self) -> None:
+        # A request's tokens then do not depend on the requests sharing its
+        # step, so the retraction outputs compare to sequential colocated ones.
+        for plan in self.plans.values():
+            self.assertEqual(plan["server_args"]["tpu_compile_bs"], [tiny.CONCURRENCY])
 
     def test_peer_hostname_resolution(self) -> None:
         prefill = f"tpu-ci-{RUN_NAME}-prefill-0-0"

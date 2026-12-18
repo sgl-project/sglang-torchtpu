@@ -58,6 +58,12 @@ GB = 1024**3
 AT_SLOT = -1
 
 
+def _synchronize(device) -> None:
+    """Wait for the device's queued work; nothing to wait for on CPU."""
+    if torch.device(device).type != "cpu":
+        torch.accelerator.synchronize()
+
+
 @compiled_op()
 def committed_read_offsets(read_offsets, indices, steps):
     """read_offsets with each slot's committed checkpoint step, in one launch.
@@ -524,25 +530,56 @@ class TpuMambaPool(MambaPool):
             copy_bucket_size(max_requests),
         )
 
-    # The two below are inherited from MambaPool, which indexes the layer axis
-    # as `state[:, slots]` on a stacked tensor. This pool has no layer axis to
-    # index -- state is one tensor per layer -- so the inherited versions would
-    # silently address the *slot* axis instead. Host offload of GDN state is
-    # unsupported on TPU, so they raise rather than pretend.
+    # The host copies below replace MambaPool's, which index a stacked
+    # [num_layers, ...] tensor as `state[:, slots]`: this pool keeps one tensor
+    # per layer with the slot axis first.
+
+    def _host_copy_rows(self, indices: torch.Tensor) -> torch.Tensor:
+        """The state rows of slots ``indices``: each slot's own row."""
+        if self.checkpoint_read_offsets is not None:
+            # A slot's committed state can sit in its request's checkpoint
+            # window, which the slot ids alone do not locate.
+            raise NotImplementedError(
+                "Host copies of TPU linear-attention state are not supported "
+                "with speculative checkpoint windows."
+            )
+        if self._slot_siblings:
+            raise NotImplementedError(
+                "Host copies of TPU linear-attention state are not supported "
+                "with slot-indexed side states."
+            )
+        return indices.reshape(-1).to(device=self.device, dtype=torch.long)
 
     def get_cpu_copy(self, indices):
-        raise NotImplementedError(
-            "Host-offload of GDN state is not supported on TPU: TpuMambaPool "
-            "stores one tensor per layer, not a stacked [num_layers, ...] pool, "
-            "so MambaPool.get_cpu_copy's `[:, indices]` does not apply."
-        )
+        """Copy the conv and recurrent state of slots ``indices`` to host, for
+        P/D decode retraction: ``(conv[kind][layer], temporal[layer])``."""
+        rows = self._host_copy_rows(indices)
+        _synchronize(self.device)
+        conv = [
+            [state.index_select(0, rows).to("cpu", non_blocking=True) for state in kind]
+            for kind in self.mamba_cache.conv
+        ]
+        temporal = [
+            state.index_select(0, rows).to("cpu", non_blocking=True)
+            for state in self.mamba_cache.temporal
+        ]
+        _synchronize(self.device)
+        return conv, temporal
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
-        raise NotImplementedError(
-            "Host-offload of GDN state is not supported on TPU: TpuMambaPool "
-            "stores one tensor per layer, not a stacked [num_layers, ...] pool, "
-            "so MambaPool.load_cpu_copy's `[:, indices]` does not apply."
-        )
+        """Write a get_cpu_copy payload into the rows of slots ``indices``."""
+        from sglang_tpu.kv_page_write import write_pages_torch
+
+        rows = self._host_copy_rows(indices)
+        conv, temporal = mamba_cache_cpu
+        _synchronize(self.device)
+        # The page writer updates any slot-major tensor in place by row.
+        for kind, kind_cpu in zip(self.mamba_cache.conv, conv, strict=True):
+            for state, host in zip(kind, kind_cpu, strict=True):
+                write_pages_torch(rows, host.to(state.device, non_blocking=True), state)
+        for state, host in zip(self.mamba_cache.temporal, temporal, strict=True):
+            write_pages_torch(rows, host.to(state.device, non_blocking=True), state)
+        _synchronize(self.device)
 
     def _iter_transfer_state_entries(self):
         """One [state_slots, ...] tensor per layer, laid out as get_state.

@@ -4365,31 +4365,30 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
-        running_batch = self._process_normal_decode_prebuilt_pass(running_batch)
-        running_batch = self._process_probe_only_decode_prebuilt_pass(running_batch)
+        plan = self._process_normal_decode_prebuilt_pass(running_batch)
+        plan = self._process_probe_only_decode_prebuilt_pass(plan)
 
-        ret = running_batch if not running_batch.is_empty() else None
-
-        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(plan.batch_to_run)
         if ret:
             set_schedule_time_batch(ret)
-        return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
+        return NextBatchPlan(batch_to_run=ret, running_batch=plan.running_batch)
 
     def _process_normal_decode_prebuilt_pass(
         self: Scheduler, running_batch: ScheduleBatch
-    ) -> ScheduleBatch:
+    ) -> NextBatchPlan:
         """Admit normal traffic, process finishes, then update the running batch."""
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
         return self._process_decode_prebuilt_batch(running_batch, new_prebuilt_batch)
 
     def _process_probe_only_decode_prebuilt_pass(
-        self: Scheduler, running_batch: ScheduleBatch
-    ) -> ScheduleBatch:
+        self: Scheduler, plan: NextBatchPlan
+    ) -> NextBatchPlan:
         """Consider the fallback only after the normal pass leaves no requests."""
+        running_batch = plan.running_batch
         if not running_batch.is_empty() or not any(
             is_health_check_req(req) for req in self.waiting_queue
         ):
-            return running_batch
+            return plan
         # One-token or aborted users can all finish at prebuilt without proving
         # inference progress. Run a queued probe before admitting more such users.
         new_prebuilt_batch = self.get_new_prebuilt_batch(
@@ -4401,7 +4400,7 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler,
         running_batch: ScheduleBatch,
         new_prebuilt_batch: Optional[ScheduleBatch],
-    ) -> ScheduleBatch:
+    ) -> NextBatchPlan:
         if new_prebuilt_batch:
             assert self.chunked_req is None
             self.batch_result_processor.process_batch_result_prebuilt(
@@ -4416,9 +4415,15 @@ class SchedulerDisaggregationDecodeMixin:
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
 
+        batch_to_run = None
         if not running_batch.is_empty():
-            running_batch = self.update_running_batch(running_batch)
-        return running_batch
+            batch_to_run = self.update_running_batch(running_batch)
+            # None skips this pass's step; the requests stay running.
+            if batch_to_run is not None:
+                running_batch = batch_to_run
+        if batch_to_run is not None and batch_to_run.is_empty():
+            batch_to_run = None
+        return NextBatchPlan(batch_to_run=batch_to_run, running_batch=running_batch)
 
     def get_new_prebuilt_batch(
         self, running_batch: ScheduleBatch, *, health_check_only: bool = False
