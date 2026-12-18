@@ -337,6 +337,33 @@ class TestPrefillWait(CustomTestCase):
         self.assertEqual(original.call_count, 2)
 
 
+class TestSlotBookkeepingWarmup(CustomTestCase):
+    def test_pd_reads_every_slot_row(self):
+        """Under P/D the state payload reads one request's slot by Python int
+        (a program per row): the warmup reads every row once."""
+        mapping = torch.zeros((5, 1), dtype=torch.int32, device="meta")
+        engine = worker.K3ProgramWorker.__new__(worker.K3ProgramWorker)
+        engine.req_to_token_pool = SimpleNamespace(
+            size=2, req_index_to_mamba_index_mapping=mapping
+        )
+        for mode, rows in (("null", 0), ("prefill", 5), ("decode", 5)):
+            reads = []
+            with (
+                mock.patch(
+                    "sglang.srt.runtime_context.get_disagg",
+                    return_value=SimpleNamespace(disaggregation_mode=mode),
+                ),
+                mock.patch.object(
+                    torch.Tensor, "cpu", lambda t: reads.append(tuple(t.shape))
+                ),
+            ):
+                engine._warm_slot_bookkeeping()
+            # A mapping write per admitted-request count, each followed by a
+            # read of row 0, then under P/D every row.
+            self.assertEqual(reads.count((1, 1)), 2, mode)
+            self.assertEqual(reads.count((1,)), rows, mode)
+
+
 class TestNoSpecStateReserve(CustomTestCase):
     """The state pool is sized without sglang's speculative SSM scratch."""
 
@@ -401,13 +428,80 @@ class TestRegisteredAlgorithm(CustomTestCase):
         self.algo.handle_server_args(plain)
         self.assertEqual(plain.page_size, 8192)
         self.assertFalse(hasattr(plain, "hybrid_cache_checkpoints_level"))
-        # One engine prefills and decodes.
-        for mode in ("prefill", "decode"):
-            with self.assertRaisesRegex(ValueError, "--disaggregation-mode"):
-                self.algo.handle_server_args(
-                    SimpleNamespace(kv_cache_dtype="auto", disaggregation_mode=mode)
-                )
+        with self.assertRaisesRegex(ValueError, "--disaggregation-mode 'encode'"):
+            self.algo.handle_server_args(
+                SimpleNamespace(kv_cache_dtype="auto", disaggregation_mode="encode")
+            )
         worker.register()  # idempotent
+
+    def test_pd_roles(self):
+        # A P/D prefill keeps the colocated prefix cache and runs synchronously.
+        prefill = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            disaggregation_mode="prefill",
+            disable_radix_cache=False,
+        )
+        with tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.override(True):
+            self.algo.handle_server_args(prefill)
+        self.assertTrue(prefill.disable_overlap_schedule)
+        self.assertFalse(prefill.disable_radix_cache)
+        self.assertEqual(prefill.mamba_radix_cache_strategy, "extra_buffer")
+        self.assertEqual(prefill.chunked_prefill_size, 16384)
+        self.assertEqual(prefill.hybrid_cache_checkpoints_level, 3)
+        # A P/D decode keeps no prefix cache: the transfer delivers each
+        # request's KDA state into its slot.
+        decode = SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3",
+            disaggregation_mode="decode",
+            disable_radix_cache=False,
+        )
+        with tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.override(True):
+            self.algo.handle_server_args(decode)
+        self.assertFalse(decode.disable_overlap_schedule)
+        self.assertTrue(decode.disable_radix_cache)
+        self.assertEqual(decode.page_size, 16384)
+        self.assertEqual(decode.speculative_num_draft_tokens, 8)
+        self.assertFalse(hasattr(decode, "hybrid_cache_checkpoints_level"))
+
+    def test_pd_decode_input(self):
+        """The input of requests a P/D decode received: their last tokens, and
+        under overlap scheduling their lengths and tokens in the future map."""
+
+        class FutureMap:
+            def __init__(self):
+                self.calls = []
+
+            def publish(self, indices, seq_lens):
+                self.calls.append(("publish", indices.tolist(), seq_lens.tolist()))
+
+            def stash(self, indices, payload):
+                self.calls.append(("stash", indices.tolist(), payload))
+
+        last = torch.tensor([11, 12])
+        for overlap in (False, True):
+            batch = SimpleNamespace(
+                enable_overlap=overlap,
+                req_pool_indices=torch.tensor([3, 5]),
+                seq_lens=torch.tensor([100, 200]),
+            )
+            future_map = FutureMap()
+            spec = self.algo.build_disagg_draft_input(batch, last, future_map)
+            self.assertIsInstance(spec, worker.K3ProgramInput)
+            self.assertIs(spec.bonus_tokens, last)
+            if not overlap:
+                self.assertIsNone(spec.future_indices)
+                self.assertEqual(future_map.calls, [])
+                continue
+            self.assertEqual(spec.future_indices.tolist(), [3, 5])
+            (publish, stash) = future_map.calls
+            self.assertEqual(publish, ("publish", [3, 5], [100, 200]))
+            self.assertEqual(stash[:2], ("stash", [3, 5]))
+            self.assertIs(stash[2].bonus_tokens, last)
+            # It merges into the running batch's input like a running request's.
+            running = worker.K3ProgramInput()
+            running.future_indices = torch.tensor([1])
+            running.merge_batch(spec)
+            self.assertEqual(running.future_indices.tolist(), [1, 3, 5])
 
     def test_future_indices_follow_the_batch(self):
         spec = worker.K3ProgramInput()
@@ -429,10 +523,13 @@ class TestRegisteredAlgorithm(CustomTestCase):
 
     def test_overlap_follows_its_setting(self):
         for overlap in (True, False):
-            with tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.override(overlap):
-                args = SimpleNamespace(kv_cache_dtype="fp8_e4m3")
-                self.algo.handle_server_args(args)
-            self.assertEqual(args.disable_overlap_schedule, not overlap)
+            for mode in ("null", "decode"):
+                with tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.override(overlap):
+                    args = SimpleNamespace(
+                        kv_cache_dtype="fp8_e4m3", disaggregation_mode=mode
+                    )
+                    self.algo.handle_server_args(args)
+                self.assertEqual(args.disable_overlap_schedule, not overlap)
         self.assertTrue(self.algo.supports_overlap)
 
     def test_settings_through_sglangs_speculative_hook(self):

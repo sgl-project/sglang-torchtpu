@@ -247,5 +247,96 @@ class TestBinding(CustomTestCase):
             sglang_program.build_steps(target)
 
 
+class TestPdRoles(CustomTestCase):
+    """An engine of a P/D pair builds and binds its role's program only."""
+
+    def _disagg(self, mode):
+        return mock.patch(
+            f"{RC}.get_disagg",
+            return_value=SimpleNamespace(disaggregation_mode=mode),
+        )
+
+    def test_server_role(self):
+        for mode, role in (
+            ("null", "colocated"),
+            ("prefill", "prefill"),
+            ("decode", "decode"),
+        ):
+            with self._disagg(mode):
+                self.assertEqual(sglang_program.server_role(), role)
+        with self._disagg("encode"), self.assertRaisesRegex(ValueError, "'encode'"):
+            sglang_program.server_role()
+
+    def test_builds_the_roles_programs(self):
+        from torch_tpu._internal import execution_mode
+
+        from sglang_tpu.k3_programs import sglang_colocated
+
+        # build_from_server sets the process's eager mode.
+        self.addCleanup(
+            setattr, execution_mode, "eager_mode", execution_mode.eager_mode
+        )
+
+        class Built:
+            def __init__(self, role):
+                self.role, self.loaded = role, False
+
+            def load_weights(self):
+                self.loaded = True
+
+        for mode, roles in (
+            ("null", ("prefill", "decode")),
+            ("prefill", ("prefill",)),
+            ("decode", ("decode",)),
+        ):
+            with (
+                self.subTest(mode=mode),
+                tempfile.TemporaryDirectory() as draft,
+                _Patched(_server(draft=draft)),
+                self._disagg(mode),
+                tpu_envs.SGLANG_TPU_K3_PROGRAM_PRESHARDED.override("/presharded"),
+                mock.patch(
+                    "sglang_tpu.k3_programs.kimi_k3.kernels.dspark.DraftConfig"
+                    ".from_checkpoint",
+                    return_value=SimpleNamespace(layers=bridge.DSPARK_DRAFT_LAYERS),
+                ),
+                mock.patch(
+                    "sglang_tpu.k3_programs.kimi_k3.program.build",
+                    side_effect=lambda config, *args, **kwargs: Built(config.role),
+                ),
+                mock.patch.object(sglang_colocated, "share_experts") as experts,
+                mock.patch.object(sglang_colocated, "share_first_aux") as first_aux,
+                mock.patch.object(sglang_program, "_program", None),
+                mock.patch.object(sglang_program, "_config", None),
+            ):
+                programs = sglang_program.build_from_server()
+                self.assertEqual(tuple(programs), roles)
+                self.assertEqual(tuple(sglang_program._config), roles)
+                for role, program in programs.items():
+                    self.assertEqual(program.role, role)
+                    self.assertTrue(program.loaded)
+                # Only a colocated engine's programs share experts and the
+                # prefill's aux streams.
+                shared = mode == "null"
+                self.assertEqual(experts.called, shared)
+                self.assertEqual(first_aux.called, shared)
+
+    def test_builds_one_roles_steps(self):
+        kv = TestBinding._pool(self)
+        target = SimpleNamespace(
+            model_runner=SimpleNamespace(
+                token_to_kv_pool=SimpleNamespace(full_kv_pool=kv)
+            )
+        )
+        for role in ("prefill", "decode"):
+            built = SimpleNamespace(role=role, plan=kv.plan)
+            with (
+                mock.patch.object(sglang_program, "_program", {role: object()}),
+                mock.patch.object(sglang_program, "_config", {role: object()}),
+                mock.patch.object(sglang_program, "_role_steps", return_value=built),
+            ):
+                self.assertIs(sglang_program.build_steps(target), built)
+
+
 if __name__ == "__main__":
     unittest.main()

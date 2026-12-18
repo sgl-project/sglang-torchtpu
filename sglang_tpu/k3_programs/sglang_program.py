@@ -10,6 +10,9 @@ Two moments, as in vLLM-TorchTPU's ``MegakernelModelRunner``:
   weights leave;
 * once the pools exist (:func:`build_steps`, the K3_PROGRAM worker's
   ``alloc_memory_pool``): bind the unified pools and compile every op.
+
+An engine of a P/D pair (``--disaggregation-mode prefill`` or ``decode``)
+builds its role's program only (:func:`server_role`).
 """
 
 from __future__ import annotations
@@ -80,6 +83,22 @@ def _snapshot_revision(checkpoint: Path) -> str | None:
     return checkpoint.name if checkpoint.parent.name == "snapshots" else None
 
 
+COLOCATED = "colocated"
+
+
+def server_role() -> str:
+    """``"prefill"`` or ``"decode"`` on an engine of a P/D pair,
+    ``"colocated"`` on an engine that runs both programs."""
+    from sglang.srt.runtime_context import get_disagg
+
+    role = str(get_disagg().disaggregation_mode)
+    if role in sglang_config.ROLES:
+        return role
+    if role in ("null", "None", ""):
+        return COLOCATED
+    raise ValueError(f"K3_PROGRAM: no programs for --disaggregation-mode {role!r}")
+
+
 def server_engine_config(role: str):
     """The program configuration for ``role`` from the server's limits and
     DSpark settings."""
@@ -106,7 +125,8 @@ def server_engine_config(role: str):
 
 
 def build_from_server():
-    """Build this worker's program and load its weights."""
+    """Build this worker's programs (both, or its P/D role's) and load their
+    weights."""
     global _program, _config
     from sglang.srt.runtime_context import get_parallel, get_spec
     from sglang_tpu.envs import envs as tpu_envs
@@ -151,7 +171,9 @@ def build_from_server():
             f"K3_PROGRAM: the draft has {layers} layers; the unified pools hold "
             f"{bridge.DSPARK_DRAFT_LAYERS}"
         )
-    configs = {r: server_engine_config(r) for r in sglang_config.ROLES}
+    role = server_role()
+    roles = sglang_config.ROLES if role == COLOCATED else (role,)
+    configs = {r: server_engine_config(r) for r in roles}
     if tp_rank == 0:
         for config in configs.values():
             warning = sglang_config.simulated_acceptance_warning(config)
@@ -164,13 +186,14 @@ def build_from_server():
 
     execution_mode.eager_mode = execution_mode.EagerMode.DEFER_NEVER
     programs = {
-        r: k3.build(configs[r], Path(presharded), draft, tp_rank=tp_rank)
-        for r in sglang_config.ROLES
+        r: k3.build(configs[r], Path(presharded), draft, tp_rank=tp_rank) for r in roles
     }
-    # The decode program's experts serve the prefill program too, and a
-    # request's first decode step drafts from the aux streams its prefill kept.
-    share_experts(programs["prefill"], programs["decode"])
-    share_first_aux(programs["prefill"], programs["decode"])
+    if role == COLOCATED:
+        # The decode program's experts serve the prefill program too, and a
+        # request's first decode step drafts from the aux streams its prefill
+        # kept. A P/D decode's first step verifies placeholder drafts instead.
+        share_experts(programs["prefill"], programs["decode"])
+        share_first_aux(programs["prefill"], programs["decode"])
     for program in programs.values():
         program.load_weights()
     _program, _config = programs, configs
@@ -244,7 +267,8 @@ def _role_steps(role, program, config, pool):
 
 
 def build_steps(target_worker):
-    """Both programs' steps over the target's unified pools."""
+    """The engine's steps over the target's unified pools: both programs'
+    (``ColocatedSteps``), or its P/D role's."""
     from sglang_tpu.k3_programs.sglang_pools import K3UnifiedKVPool
 
     if _program is None or _config is None:
@@ -258,6 +282,8 @@ def build_steps(target_worker):
         role: _role_steps(role, _program[role], _config[role], pool)
         for role in _program
     }
+    if len(steps) == 1:
+        return next(iter(steps.values()))
     from sglang_tpu.k3_programs.sglang_colocated import ColocatedSteps
 
     return ColocatedSteps(steps["prefill"], steps["decode"])

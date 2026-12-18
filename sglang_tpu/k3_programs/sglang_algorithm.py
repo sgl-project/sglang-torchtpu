@@ -100,21 +100,27 @@ class K3ProgramAlgo(CustomSpecAlgo):
         )
 
     def handle_server_args(self, server_args: Any) -> None:
-        """The settings the programs serve under: one engine prefilling and
-        decoding (no P/D), a round's KV reservation for eight tokens, KV
-        pages of one logical block and overlap scheduling unless
-        SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP is off. With the radix cache the
-        hybrid cache's ``extra_buffer`` strategy, chunked a page at a time so
-        every full chunk ends on a checkpoint the cache keeps."""
+        """The settings the programs serve under: a round's KV reservation for
+        eight tokens, KV pages of one logical block and overlap scheduling
+        unless SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP is off. An engine runs both
+        programs, or one role of a P/D pair (``--disaggregation-mode``): a P/D
+        prefill runs synchronously, and a P/D decode keeps no prefix cache
+        (the transfer delivers each request's KDA state into its slot). With
+        the radix cache the hybrid cache's ``extra_buffer`` strategy, chunked
+        a page at a time so every full chunk ends on a checkpoint the cache
+        keeps."""
         from sglang_tpu.envs import envs as tpu_envs
         from sglang_tpu.k3_programs import sglang_bridge as bridge
         from sglang_tpu.k3_programs.kimi_k3.layout import cache_layout
-        from sglang_tpu.k3_programs.sglang_config import program_kv_cache_dtype
+        from sglang_tpu.k3_programs.sglang_config import (
+            ROLES,
+            program_kv_cache_dtype,
+        )
 
-        mode = getattr(server_args, "disaggregation_mode", None)
-        if mode not in (None, "null"):
+        role = getattr(server_args, "disaggregation_mode", None)
+        if role not in (None, "null", *ROLES):
             raise ValueError(
-                f"K3_PROGRAM serves without --disaggregation-mode ({mode!r})"
+                f"K3_PROGRAM: no programs for --disaggregation-mode {role!r}"
             )
         server_args.speculative_num_steps = WIDTH - 1
         server_args.speculative_eagle_topk = 1
@@ -122,8 +128,10 @@ class K3ProgramAlgo(CustomSpecAlgo):
         layout = cache_layout(program_kv_cache_dtype(server_args.kv_cache_dtype))
         server_args.page_size = bridge.TP_SIZE * layout.tokens_per_block
         server_args.disable_overlap_schedule = (
-            not tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.get()
+            role == "prefill" or not tpu_envs.SGLANG_TPU_K3_PROGRAM_OPT_OVERLAP.get()
         )
+        if role == "decode":
+            server_args.disable_radix_cache = True
         if getattr(server_args, "disable_radix_cache", False):
             return
         server_args.mamba_radix_cache_strategy = "extra_buffer"
@@ -137,6 +145,22 @@ class K3ProgramAlgo(CustomSpecAlgo):
         # decode step may be tracked into the radix cache (the interval lies
         # past any context), only the prefill's chunk checkpoints.
         server_args.mamba_track_interval = server_args.page_size * (1 << 16)
+
+    def build_disagg_draft_input(self, batch, last_tokens_tensor, future_map):
+        """A P/D decode's input for the requests the transfer delivered: the
+        program takes each one's first token from the host (the request's
+        output ids) on its first step. Under overlap scheduling the future map
+        relays the batch's lengths and last tokens, as for DSpark's P/D
+        decode (a host-bookkeeping map relays nothing)."""
+        spec = K3ProgramInput()
+        spec.bonus_tokens = last_tokens_tensor
+        if getattr(batch, "enable_overlap", False):
+            from sglang.srt.managers.overlap_utils import RelayPayload
+
+            spec.future_indices = batch.req_pool_indices
+            future_map.publish(spec.future_indices, batch.seq_lens)
+            future_map.stash(spec.future_indices, RelayPayload.from_draft_input(spec))
+        return spec
 
 
 def register() -> None:
