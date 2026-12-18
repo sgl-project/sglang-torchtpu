@@ -4213,14 +4213,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         or (
                             world_size == 16
                             and (
-                                (
-                                    rows == 256
-                                    and (
-                                        (10 <= pps_chk_nc <= 84)
-                                        if bool(getattr(base_cfg, "lhs_fp8", False))
-                                        else (16 <= pps_chk_nc <= 72)
-                                    )
-                                )
+                                (rows == 256 and (10 <= pps_chk_nc < 100))
                                 or (rows == 384 and (10 < pps_chk_nc < 32))
                             )
                         )
@@ -4656,7 +4649,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             and _sharded_pre
             and (
                 (world_size == 16 and _pps_ful_pre >= 8)
-                or (world_size == 8 and _pps_ful_pre <= 5 and int(distribution_full.shape[0]) <= 3)
+                or (
+                    world_size == 8
+                    and (_pps_ful_pre <= 5 or (8 < _pps_ful_pre <= 24))
+                    and int(distribution_full.shape[0]) <= 3
+                )
             )
         )
         else None

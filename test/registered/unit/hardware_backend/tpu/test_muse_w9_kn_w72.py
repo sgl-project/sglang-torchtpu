@@ -187,13 +187,15 @@ def test_w72_kn_b128_3scope_gates_compat_and_aot():
     kw16_sh, _ = _run_kn(16, 128, 5, 264, rm_s=rm16_1k, rm_f=rm16_sh64, shared=True, compile_aot=False)
     assert kw16_sh["use_3scope"] is True and kw16_sh["alias_b3_s1_tp16_b128"] is True
 
-    # 2. TP=8 B=128: pps<=8 non-shared -> 3-scope ON; pps>8 (8K/256K) & shared -> 3-scope OFF.
+    # 2. TP=8 B=128: pps<=5 & 8<pps<=24 non-shared -> 3-scope ON (w164); 4K (pps=8), >=16K & shared -> 3-scope OFF.
     kw8_1k, im8_1k = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_1k, compile_aot=True)
     assert kw8_1k["use_3scope"] is True and kw8_1k["alias_b3_s1_tp16_b128"] is False
     assert kw8_1k["cfg"].nc1024_small_m is False and im8_1k < 3600.0, im8_1k
 
     kw8_8k, _ = _run_kn(8, 128, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, compile_aot=False)
-    assert kw8_8k["use_3scope"] is False
+    assert kw8_8k["use_3scope"] is True
+    kw8_16k, _ = _run_kn(8, 128, 32, 32, rm_s=rm8_8k, rm_f=rm8_8k, compile_aot=False)
+    assert kw8_16k["use_3scope"] is False
     kw8_256k, _ = _run_kn(8, 128, 20, 544, rm_s=rm8_8k, rm_f=rm8_256k, compile_aot=False)
     assert kw8_256k["use_3scope"] is False
     kw8_sh, _ = _run_kn(8, 128, 5, 5, rm_s=rm8_1k, rm_f=rm8_sh64, shared=True, compile_aot=False)

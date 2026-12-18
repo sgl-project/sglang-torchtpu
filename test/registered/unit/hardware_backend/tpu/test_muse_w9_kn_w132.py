@@ -193,23 +193,27 @@ def test_w132_kn_routing_and_k62_tpu7x_aot_and_guards():
         gc.collect()
         return seen_pc[0], im_kb
 
-    # Pillar 1 + Pillar 2 (updated in w153): TP=8 B=128 non-shared 3K..12K (5 < pps <= 24) -> 2-scope,
-    # unroll_strips=True up to 16K (pps<=32) & False >=20K; W4A8 pps < 200 gets spec_prime_parts=2.
+    # Pillar 1 + Pillar 2 (updated in w164): TP=8 B=128 non-shared 6K..12K (8 < pps <= 24) -> 3-scope,
+    # while 3K..4K (5 < pps <= 8) & >=16K (pps >= 32) stay 2-scope; unroll_strips=True up to 16K & False >=20K;
+    # W4A8 pps < 200 gets spec_prime_parts=2.
     kw_8k_w4, im_8k_w4 = _run_case(8, 128, 18, lhs_fp8=True, compile_aot=True)
-    assert kw_8k_w4["use_3scope"] is False
+    assert kw_8k_w4["use_3scope"] is True
     assert kw_8k_w4["cfg"].unroll_strips is True
     assert kw_8k_w4["cfg"].spec_prime_parts == 2 and kw_8k_w4["cfg"].spec_skip_replicated is False
     assert im_8k_w4 <= 3860.0, f"TP8 B128 8K_w4 IMEM={im_8k_w4:.1f}KB"
 
     kw_8k_bf, im_8k_bf = _run_case(8, 128, 18, lhs_fp8=False, compile_aot=True)
-    assert kw_8k_bf["use_3scope"] is False
+    assert kw_8k_bf["use_3scope"] is True
     assert kw_8k_bf["cfg"].unroll_strips is True
     assert kw_8k_bf["cfg"].spec_prime_parts == 0
     assert im_8k_bf <= 3800.0, f"TP8 B128 8K_bf IMEM={im_8k_bf:.1f}KB"
 
     kw_12k_w4, _ = _run_case(8, 128, 24, lhs_fp8=True, compile_aot=False)
-    assert kw_12k_w4["use_3scope"] is False and kw_12k_w4["cfg"].unroll_strips is True
+    assert kw_12k_w4["use_3scope"] is True and kw_12k_w4["cfg"].unroll_strips is True
     assert kw_12k_w4["cfg"].spec_prime_parts == 2 and kw_12k_w4["cfg"].spec_skip_replicated is False
+
+    kw_4k_w4, _ = _run_case(8, 128, 8, lhs_fp8=True, compile_aot=False)
+    assert kw_4k_w4["use_3scope"] is False and kw_4k_w4["cfg"].unroll_strips is True
 
     # Upper-bound & negative guards on TP=8 B=128
     kw_16k_w4, _ = _run_case(8, 128, 32, lhs_fp8=True, compile_aot=False)
