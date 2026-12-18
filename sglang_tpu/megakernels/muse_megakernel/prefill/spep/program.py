@@ -25,7 +25,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from sglang_tpu.megakernels.muse_megakernel.common import a2a
+from sglang_tpu.megakernels.muse_megakernel.common import a2a, ep_place
 from sglang_tpu.megakernels.muse_megakernel.common.config import PFConfig
 from sglang_tpu.megakernels.muse_megakernel.common.consts import LANE, small_row
 from sglang_tpu.megakernels.muse_megakernel.common.numerics import _rms
@@ -425,6 +425,8 @@ def build_forward(c: PFConfig, axis: str = "model"):
             name="sp_moe_wsum",
         )(y3, tw3, post)
 
+    place = ep_place.table(L, c.n_experts, tp)
+
     def forward(
         meta,
         pos,
@@ -461,6 +463,12 @@ def build_forward(c: PFConfig, axis: str = "model"):
             )  # fmt: skip
             # lane-dense [k, Ts] / [1, Ts] kernel outputs -> per own row
             ids, tw, xs = ids.T, tw.T, xs.reshape(Ts, 1)
+            if place is not None:
+                # fixed placement (common/ep_place.py): the loader stacked every rank's experts
+                # in the table's order, so the router's ids go through the same table
+                ids = jnp.asarray(place[l], dtype=jnp.int32)[
+                    jnp.clip(ids, 0, c.n_experts - 1)
+                ].astype(ids.dtype)
             u8, u_s = combine(moe(l, me, xe8, xs, ids, experts), tw, sm)
             # bf16: the unpool output feeds the post-FFN norm
             f = dense(u8, u_s, wunpool[l], sm, "wunpool", H).astype(_BF16)
