@@ -1793,11 +1793,6 @@ class TpuSRTPlatform(SRTPlatform):
 
         return worker_selection.select_spec_worker_cls(algorithm)
 
-    def get_scheduler_extension_cls(self) -> type:
-        from sglang_tpu.pp_chunk_scheduler import TpuPipelineLapExtension
-
-        return TpuPipelineLapExtension
-
     def get_quantization_config(
         self, quantization: str
     ) -> Optional[Type[QuantizationConfig]]:

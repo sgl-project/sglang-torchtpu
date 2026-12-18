@@ -22,9 +22,6 @@ from sglang.srt.managers.mm_utils import strip_mm_features_for_pp_relay
 from sglang.srt.managers.overlap_utils import RelayPayload
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
-from sglang.srt.managers.scheduler_components.backend_extension import (
-    SchedulerExtension,
-)
 from sglang.srt.managers.scheduler_components.state_check import CheckPhase
 from sglang.srt.managers.utils import (
     GenerationBatchResult,
@@ -147,9 +144,6 @@ class SchedulerPPMixin:
     # ran init_pp_loop_state (plain TP, unit-test doubles) read False;
     # init_pp_loop_state overwrites it per instance.
     _pp_spec_relay: bool = False
-    # The platform's per-scheduler extension, set per instance by Scheduler; the
-    # in-tree no-op default serves unit-test doubles that run the PP loops.
-    scheduler_extension: SchedulerExtension = SchedulerExtension()
     # The TPU stage hand-off (the ICI wave, or the buffered hand-off);
     # init_pp_loop_state builds it on TPU only.
     _pp_wave = None
@@ -219,7 +213,6 @@ class SchedulerPPMixin:
                         self.running_batch = plan.running_batch
                         batch = plan.batch_to_run
                     self.mbs[mb_id] = batch
-                    self.scheduler_extension.on_pp_launch(mb_id=mb_id, batch=batch)
                 self.running_mbs[mb_id] = self.running_batch
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
                 self.cur_batch_for_debug = cur_batch
@@ -484,7 +477,6 @@ class SchedulerPPMixin:
                     self.running_batch = prefill_plan.running_batch
                     batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
                 self.mbs[mb_id] = batch
-                self.scheduler_extension.on_pp_launch(mb_id=mb_id, batch=batch)
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
@@ -682,7 +674,6 @@ class SchedulerPPMixin:
                     self.running_batch = plan.running_batch
                     batch = plan.batch_to_run
                 self.mbs[mb_id] = batch
-                self.scheduler_extension.on_pp_launch(mb_id=mb_id, batch=batch)
                 self.running_mbs[mb_id] = self.running_batch
 
                 cur_batch: Optional[ScheduleBatch] = self.mbs[mb_id]
@@ -860,7 +851,6 @@ class SchedulerPPMixin:
         self._retract_batches(list(zip(self.running_mbs, self.last_mbs)))
         for mb_id in range(self.pp_loop_size):
             self.last_mbs[mb_id] = None
-        self.scheduler_extension.on_pp_slots_reset(loop_size=self.pp_loop_size)
         self.last_batch = None
         self.cur_batch_for_debug = None
 
@@ -870,7 +860,6 @@ class SchedulerPPMixin:
         )
         self.mbs = [None] * self.pp_loop_size
         self.last_mbs = [None] * self.pp_loop_size
-        self.scheduler_extension.on_pp_slots_reset(loop_size=self.pp_loop_size)
         self.running_mbs = [
             ScheduleBatch(reqs=[], batch_is_full=False)
             for _ in range(self.pp_loop_size)

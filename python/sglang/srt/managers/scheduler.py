@@ -5422,8 +5422,6 @@ class Scheduler(
         else:
             new_batch.decoding_reqs = None
 
-        if self._tpu_pp_chunk_cost is not None:
-            adder.log_step(new_batch)
         return new_batch, running_batch
 
     def can_schedule_lora_req(
