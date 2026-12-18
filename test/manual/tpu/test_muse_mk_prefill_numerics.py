@@ -42,7 +42,7 @@ TP = M.TP
 # key or weight moves every row by O(10%).
 _TOL_ROW_REL = (5e-2, 5e-2)
 _TOL_MEAN_REL = (3.5e-2, 3.5e-2)
-# That stream error also moves biased router scores by more than the decode test's 2e-3.
+# That stream error also moves biased router scores by more than the decode test's window.
 _NEAR_TIE = 1e-2
 # Both programs gather the expert input and run the post-expert projection in e4m3: one more
 # e4m3 rounding (~2^-4) per layer than the reference.
