@@ -19,7 +19,7 @@ for _config in (PREFILL_CONFIG, DECODE_CONFIG):
         disable_radix_cache=False,
         enable_hierarchical_cache=True,
         hicache_ratio=2,
-        hicache_io_backend="raiden",
+        hicache_io_backend="tpu-sync",
         hicache_mem_layout="page_first_fused",
         hicache_write_policy="write_through",
         enable_cache_report=True,

@@ -125,7 +125,7 @@ def _fill(bufs, pages: list[int]) -> list[torch.Tensor]:
 def _pair(pool, host_size: float = 0.0):
     return kph.TpuDMAUnifiedHostKVPool.build_pair(
         pool,
-        io_backend="raiden",
+        io_backend="tpu-sync",
         host_to_device_ratio=2.0,
         host_size=host_size,
         page_size=4,
@@ -155,7 +155,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
             hicache_auto_size._draft_bytes,
         )
         mem = NS(
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             hicache_mem_layout="page_first",
             hicache_ratio=2.0,
             hicache_size=0.0,
@@ -167,7 +167,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
         wrap_draft_bytes = lambda t, d: dkp_hooks.price_unified_hicache_draft_bytes(
             od_fn, t, d
         )
-        host_cls = lambda *_, **__: kph.tpu_dma_host_kv_pool_cls("raiden")
+        host_cls = lambda *_, **__: kph.tpu_dma_host_kv_pool_cls("tpu-sync")
         for p in (
             patch.object(bsw.BaseSpecWorker, "_build_hicache_draft_plan", wrap_plan),
             patch.object(hpa, "build_swa_draft_pools", wrap_swa),
@@ -213,7 +213,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
         )
         ctrl = object.__new__(TpuDMAHybridCacheController)
         ctrl.mem_pool_device_allocator, ctrl.mem_pool_host = ta, grp
-        ctrl.page_size, ctrl.io_backend, ctrl.device = 4, "raiden", "cpu"
+        ctrl.page_size, ctrl.io_backend, ctrl.device = 4, "tpu-sync", "cpu"
         ctrl.write_queue, ctrl.load_queue, ctrl.ack_write_queue, ctrl.ack_load_queue = (
             [],
             [],
@@ -378,7 +378,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
             )
         with ctx(
             enable_hierarchical_cache=True,
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             max_running_requests=2,
             page_size=16,
         ):
@@ -391,7 +391,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
         kvc = _draft_ut._kvc(
             _draft_ut._mc([0, 1], [2, 3]), draft_mc=_draft_ut._mc([0], [])
         )
-        with ctx(enable_hierarchical_cache=True, hicache_io_backend="raiden"):
+        with ctx(enable_hierarchical_cache=True, hicache_io_backend="tpu-sync"):
             self.assertTrue(ukp.unified_kv_pool_enabled(kvc))
 
     def test_write_back_swa_copy_ahead_and_host_alloc_extend_no_d2h(self):
@@ -547,7 +547,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
         )
         with ctx(
             enable_hierarchical_cache=True,
-            hicache_io_backend="raiden",
+            hicache_io_backend="tpu-sync",
             enable_multi_layer_eagle=True,
             speculative_num_steps=2,
             speculative_num_draft_tokens=3,
@@ -569,7 +569,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
                 exp_spec=True,
                 speculative_algorithm=algo.name,
                 enable_hierarchical_cache=True,
-                hicache_io_backend="raiden",
+                hicache_io_backend="tpu-sync",
             ):
                 self.assertTrue(ukp.unified_kv_pool_enabled(kvc_df))
 
@@ -619,7 +619,7 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
         )
         ctrl = object.__new__(TpuDMAHybridCacheController)
         ctrl.mem_pool_device_allocator, ctrl.mem_pool_host = ta, grp
-        ctrl.page_size, ctrl.io_backend, ctrl.device = 4, "raiden", "cpu"
+        ctrl.page_size, ctrl.io_backend, ctrl.device = 4, "tpu-sync", "cpu"
         ctrl.write_queue, ctrl.load_queue, ctrl.ack_write_queue, ctrl.ack_load_queue = (
             [],
             [],

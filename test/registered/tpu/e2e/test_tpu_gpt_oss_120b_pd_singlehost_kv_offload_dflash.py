@@ -88,7 +88,7 @@ PREFILL_LOG = "/tmp/pd_offload_spec_prefill.log"
 DECODE_LOG = "/tmp/pd_offload_spec_decode.log"
 
 PAGE_SIZE = 64
-DISAGG_TRANSFER_BACKEND = "raiden"
+DISAGG_TRANSFER_BACKEND = "tpu-sync"
 RETRACTION_BACKUP = "cpu_tensor"
 # The recipe's device KV pool on each engine, in tokens.
 MAX_TOTAL_TOKENS = 8192
@@ -178,7 +178,7 @@ def engine_configuration_failures(
             "disaggregation_mode": expected_mode,
             "disaggregation_transfer_backend": DISAGG_TRANSFER_BACKEND,
             "enable_hierarchical_cache": True,
-            "hicache_io_backend": "raiden",
+            "hicache_io_backend": "tpu-sync",
             "tp_size": TP_SIZE,
             "ep_size": EP_SIZE,
         }
@@ -616,7 +616,7 @@ class TestPdSingleHostKvOffloadDflashGptOss120bConfiguration(unittest.TestCase):
             self.assertEqual(args["speculative_algorithm"], "DFLASH")
             self.assertFalse(args["disable_radix_cache"])
             self.assertTrue(args["enable_hierarchical_cache"])
-            self.assertEqual(args["hicache_io_backend"], "raiden")
+            self.assertEqual(args["hicache_io_backend"], "tpu-sync")
             self.assertEqual(args["hicache_mem_layout"], "page_first_fused")
             self.assertEqual(args["max_total_tokens"], MAX_TOTAL_TOKENS)
             self.assertIn(
@@ -628,7 +628,7 @@ class TestPdSingleHostKvOffloadDflashGptOss120bConfiguration(unittest.TestCase):
         info = {
             "disaggregation_transfer_backend": DISAGG_TRANSFER_BACKEND,
             "enable_hierarchical_cache": True,
-            "hicache_io_backend": "raiden",
+            "hicache_io_backend": "tpu-sync",
             "tp_size": TP_SIZE,
             "ep_size": EP_SIZE,
             "speculative_algorithm": "EAGLE3",
@@ -659,7 +659,7 @@ class TestPdSingleHostKvOffloadDflashGptOss120bConfiguration(unittest.TestCase):
             "disaggregation_mode": PREFILL_ROLE,
             "disaggregation_transfer_backend": DISAGG_TRANSFER_BACKEND,
             "enable_hierarchical_cache": True,
-            "hicache_io_backend": "raiden",
+            "hicache_io_backend": "tpu-sync",
             "tp_size": TP_SIZE,
             "ep_size": EP_SIZE,
             "speculative_algorithm": "DFLASH",

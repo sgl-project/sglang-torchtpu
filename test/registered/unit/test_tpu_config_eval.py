@@ -135,7 +135,7 @@ class TestMultiHostPDEngines(unittest.TestCase):
                 self.assertEqual((args["nnodes"], args["node_rank"]), (4, 2))
                 self.assertEqual(args["dist_init_addr"], "h0:10011")
                 self.assertEqual(args["disaggregation_mode"], role)
-                self.assertEqual(args["disaggregation_transfer_backend"], "raiden")
+                self.assertEqual(args["disaggregation_transfer_backend"], "tpu-sync")
                 self.assertIsNone(plan.router)
                 argv = _server_argv(plan.command)
                 parser = argparse.ArgumentParser()

@@ -961,7 +961,7 @@ def test_only_a_pipeline_transfer_decode_keeps_a_raw_ring():
     def cfg(mode):
         return SimpleNamespace(
             disaggregation_mode=mode,
-            disaggregation_transfer_backend="raiden",
+            disaggregation_transfer_backend="tpu-sync",
             enable_prefill_cp=False,
             chunked_prefill_size=4096,
         )
