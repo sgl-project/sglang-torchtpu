@@ -454,6 +454,10 @@ class TestTpuPlatformInitialization(CustomTestCase):
                 "sglang_tpu.quantization.moe.register_moe_quantization_methods",
                 side_effect=lambda: steps.append("moe_methods"),
             ),
+            patch(
+                "sglang_tpu.quantization.quark_mxfp4.register_quark_mxfp4_methods",
+                side_effect=lambda: steps.append("quark_methods"),
+            ),
         ):
             platform.init_backend()
         return steps
@@ -463,7 +467,7 @@ class TestTpuPlatformInitialization(CustomTestCase):
         from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER, TpuOOTPlatform
 
         # After the model registry has imported the core models (their subclasses).
-        expected = ["models", "moe_methods"]
+        expected = ["models", "moe_methods", "quark_methods"]
         self.assertEqual(self._init_backend_steps(TpuSRTPlatform()), expected)
         with patch.dict(os.environ, {_WORKER_BOOTSTRAP_MARKER: "dp1_dprank0_tp1"}):
             self.assertEqual(self._init_backend_steps(TpuOOTPlatform()), expected)

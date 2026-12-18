@@ -1922,6 +1922,10 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.models.inkling2_small.quant import TpuInkling2QuantConfig
 
             return TpuInkling2QuantConfig
+        if quantization == "quark":
+            from sglang_tpu.quantization.quark_mxfp4 import TpuQuarkConfig
+
+            return TpuQuarkConfig
         return None
 
     def get_mha_kv_pool_cls(self) -> type:
@@ -2509,6 +2513,11 @@ class TpuSRTPlatform(SRTPlatform):
             from sglang_tpu.quantization.moe import register_moe_quantization_methods
 
             register_moe_quantization_methods()
+            from sglang_tpu.quantization.quark_mxfp4 import (
+                register_quark_mxfp4_methods,
+            )
+
+            register_quark_mxfp4_methods()
         self._dp_replica_session = None
 
     def on_warmup_complete(self) -> None:

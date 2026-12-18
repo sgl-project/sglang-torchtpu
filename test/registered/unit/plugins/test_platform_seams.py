@@ -151,6 +151,7 @@ def _classes_deriving_from(names, root, package):
 _TPU_REPLACEMENT_REGISTRATIONS = (
     "sglang_tpu.quantization.dense_fp8:register_dense_fp8_methods",
     "sglang_tpu.quantization.moe:register_moe_quantization_methods",
+    "sglang_tpu.quantization.quark_mxfp4:register_quark_mxfp4_methods",
 )
 
 # Core classes the scan finds that need no replacement of their own: TPU never
