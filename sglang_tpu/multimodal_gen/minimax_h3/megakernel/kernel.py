@@ -3552,6 +3552,909 @@ def _kernel(
             if not run_mlp:
                 return
 
+            # ---- Pass 2: C.mlp at 4 * tile (2432 rows, attn_ref scratch) ----
+            # Both attn_ref parities are strictly private during phase C pass 2
+            # (pass 1 finished reading attn_ref[parity], and no peer enters the
+            # next layer's phase B before awaiting our next layer's phase A
+            # sends; attn_ref is discarded on return). Spilling Q0..Q2 of act to
+            # attn_ref[parity] (keeping Q3 resident in VMEM) and exact F32 acc0
+            # (bitcast along rows into BF16) to attn_ref[1 - parity] halves w13 and
+            # w2 HBM loads again with zero new HBM buffers. Matmuls are split
+            # into 128-row-aligned spans of at most 896 rows (224/256 MRB
+            # entries, leaving >=32 spare entries for inter-span overlap), e.g.
+            # (896, 768, 768) at 2432 rows.
+            mlp_tile = grp * tile
+            mlp_tiles_n = c_tiles // grp
+            _m_blocks = mlp_tile // 128
+            _n_sp = max(2, (_m_blocks + 6) // 7)
+            _sq, _sr = divmod(_m_blocks, _n_sp)
+            mm_spans = []
+            _cur = 0
+            for _i in range(_n_sp):
+                _sz = (_sq + (1 if _i < _sr else 0)) * 128
+                mm_spans.append((_cur, _sz))
+                _cur += _sz
+            mm_spans = tuple(mm_spans)
+            q_ffn = ffn // 4
+            q_tiles_ffn = q_ffn // ffn_cols
+            total_up_cols = ffn // ffn_cols
+            spill_cols = 3 * q_tiles_ffn
+            dn_pair_cols = 2 * down_cols
+            dn_n_pairs = down_col_tiles // 2
+            dn_has_tail = (down_col_tiles % 2) == 1
+            up_chunk4 = 128
+            dn_chunk4 = 64
+            dn_tail_chunk4 = tl.divisor(tile, 64, 16)
+            other_parity = 1 - parity
+
+            def pass2_mlp_4x(act_keep, mtables, t_sems, w2_0, w2_0_sems):
+                mlp_picks = (_SHIFT_MLP, _SCALE_MLP, _GATE_MLP)
+                load_tables(layer, mlp_picks, mtables, t_sems)
+
+                def _run_mlp4_rt(rt: jax.Array, carry: None) -> None:
+                    rs_tile = _rslice(rt * mlp_tile, 0, mlp_tile, 16)
+                    t_base = grp * rt
+
+                    def up_4x(h, w13, gate_up, w_sems, st_sems):
+                        def w_copy(col, sl):
+                            return copy(
+                                w13_ref.at[layer, col],
+                                w13.at[sl],
+                                w_sems.at[sl],
+                            )
+
+                        def spill_copy_at(q, qc, sl):
+                            r_off = (q >> 1) * mlp_tile
+                            c_off = (q & 1) * q_ffn + qc * ffn_cols
+                            return copy(
+                                act_keep.at[
+                                    :,
+                                    _rslice(qc * ffn_cols, 0, ffn_cols, ffn_cols),
+                                ],
+                                attn_ref.at[
+                                    parity,
+                                    _rslice(r_off, 0, mlp_tile, 16),
+                                    _rslice(c_off, 0, ffn_cols, ffn_cols),
+                                ],
+                                st_sems.at[sl],
+                            )
+
+                        def prologue():
+                            def _pbody(onehot, h_sems, *scratch):
+                                firsts = scratch[0] if uniform_adaln else None
+
+                                def _h_oh(ki):
+                                    rs_h = _rslice((t_base + ki) * tile, 0, tile, 16)
+                                    dst_h = _rslice(ki * tile, 0, tile, tile)
+                                    return (
+                                        copy(
+                                            x_ref.at[rs_h],
+                                            h.at[dst_h],
+                                            h_sems.at[ki],
+                                        ),
+                                        copy(
+                                            onehot_ref.at[rs_h],
+                                            onehot.at[ki],
+                                            h_sems.at[grp + ki],
+                                        ),
+                                    )
+
+                                # Start sub-tile 0's x/onehot ahead of w13[0]
+                                # so modulation starts without head-of-line
+                                # blocking; w13[0] hides under prologue().
+                                for one in _h_oh(0):
+                                    one.start()
+                                w_copy(0, 0).start()
+                                for ki in range(1, grp):
+                                    for one in _h_oh(ki):
+                                        one.start()
+
+                                @pl.when(rt == 0)
+                                def _wait_mtables():
+                                    # Build fresh descriptors inside the nested
+                                    # scope instead of closing over outer refs.
+                                    for slot, pick in enumerate(mlp_picks):
+                                        copy(
+                                            tables_ref.at[layer, pick],
+                                            mtables.at[slot, pl.ds(0, table_rows)],
+                                            t_sems.at[slot],
+                                        ).wait()
+
+                                def _mod_q(ki: jax.Array, _: None) -> None:
+                                    for one in _h_oh(ki):
+                                        one.wait()
+                                    off = pl.multiple_of(ki * tile, tile)
+                                    oh_q = onehot.at[ki]
+                                    mod_q = functools.partial(
+                                        modulate,
+                                        h,
+                                        h,
+                                        oh_q,
+                                        mtables,
+                                        norm_ref.at[1],
+                                        tile,
+                                        base=off,
+                                    )
+                                    if uniform_adaln:
+                                        tk = t_base + ki
+                                        u_flag = meta_ref[uniform_at + tk] != 0
+                                        need_fill = u_flag
+                                        if tiling.qkv_rows == tile:
+                                            mc = 1 + 3 * layers
+                                            mk = meta_ref[mc + tk]
+                                            mp = meta_ref[mc + jnp.maximum(tk - 1, 0)]
+                                            need_fill = u_flag & (
+                                                (ki == 0) | (mk != 2) | (mp == 0)
+                                            )
+                                        pl.when(need_fill)(
+                                            functools.partial(
+                                                fill, firsts, oh_q, mtables, (0, 1)
+                                            )
+                                        )
+                                        rows_u = (firsts.at[0], firsts.at[1])
+                                        pl.when(u_flag)(lambda: mod_q(rows_u))
+                                        pl.when(~u_flag)(mod_q)
+                                    else:
+                                        mod_q()
+                                    return None
+
+                                lax.fori_loop(0, grp, _mod_q, None)
+
+                            pl.run_scoped(
+                                _pbody,
+                                pltpu.VMEM((grp, tile, TABLE_LANES), _BF16),
+                                pltpu.SemaphoreType.DMA((2 * grp,)),
+                                *(
+                                    [pltpu.VMEM((2, 1, hidden), _F32)]
+                                    if uniform_adaln
+                                    else []
+                                ),
+                            )
+
+                        def compute_span(r0, sz, sl):
+                            rs = _rslice(r0, 0, sz, 16)
+                            gate_up[rs, :] = jnp.dot(
+                                h[rs, :],
+                                w13.at[sl][:, :],
+                                preferred_element_type=_F32,
+                            ).astype(_BF16)
+
+                        def _swiglu(rs):
+                            g = gate_up[rs, pl.ds(0, ffn_cols)].astype(_F32)
+                            u = gate_up[rs, pl.ds(ffn_cols, ffn_cols)].astype(_F32)
+                            hg = 0.5 * g
+                            return (ref.round_bf16(hg + hg * jnp.tanh(hg)) * u).astype(
+                                _BF16
+                            )
+
+                        def finish_span_keep(r0, sz, keep_col):
+                            cols = _rslice(keep_col * ffn_cols, 0, ffn_cols, ffn_cols)
+                            for at in range(0, sz, up_chunk4):
+                                rs = pl.ds(r0 + at, up_chunk4)
+                                act_keep[rs, cols] = _swiglu(rs)
+
+                        with scope("C.up.lead", 3):
+                            prologue()
+                            w_copy(0, 0).wait()
+                            w_copy(1, 1).start()
+                            # Roll the single lead column over tile-row slices
+                            # to save compile time and instruction memory; the
+                            # hot unified column loop remains unrolled.
+                            lax.fori_loop(
+                                0,
+                                grp,
+                                lambda k, _: (compute_span(k * tile, tile, 0), None)[1],
+                                None,
+                            )
+                            w_copy(2, 0).start()
+
+                        # Stage Q0..Q2 in act_keep as a q_tiles_ffn-slot ring
+                        # and spill to attn_ref[parity]; because spill_cols is
+                        # 3 * q_tiles_ffn, Q3 lands directly in its final slot
+                        # with one compiled loop body and no separate staging buffer.
+                        # Carry (q, kc) = divmod(col - 1, q_tiles_ffn) and use
+                        # bit masks/shifts to drop signed integer division.
+                        def _up_step(col: jax.Array, qkc):
+                            q, kc = qkc
+                            prev = col - 1
+                            sl = col & 1
+                            w_copy(col, sl).wait()
+
+                            @pl.when((prev >= 2) & (prev < spill_cols + 2))
+                            def _ws():
+                                kc_m2 = jnp.where(
+                                    kc >= 2, kc - 2, kc + (q_tiles_ffn - 2)
+                                )
+                                q_m2 = jnp.maximum(jnp.where(kc >= 2, q, q - 1), 0)
+                                spill_copy_at(q_m2, kc_m2, prev & 1).wait()
+
+                            r0_0, sz_0 = mm_spans[0]
+                            finish_span_keep(r0_0, sz_0, kc)
+                            compute_span(r0_0, sz_0, sl)
+                            for r0, sz in mm_spans[1:]:
+                                finish_span_keep(r0, sz, kc)
+                            for r0, sz in mm_spans[1:]:
+                                compute_span(r0, sz, sl)
+
+                            # Start next prefetches at loop tail so DMA
+                            # descriptor stores overlap the matmul drain.
+                            @pl.when(col + 2 < total_up_cols)
+                            def _nw():
+                                w_copy(col + 2, sl).start()
+
+                            @pl.when(col + 2 == total_up_cols)
+                            def _pf_w2():
+                                k_q3_pf = pl.ds(3 * q_ffn, q_ffn)
+                                copy(
+                                    w2_ref.at[layer, 0, k_q3_pf],
+                                    w2_0.at[:, pl.ds(0, down_cols)],
+                                    w2_0_sems.at[0],
+                                ).start()
+                                copy(
+                                    w2_ref.at[layer, 1, k_q3_pf],
+                                    w2_0.at[:, pl.ds(down_cols, down_cols)],
+                                    w2_0_sems.at[1],
+                                ).start()
+
+                            @pl.when(prev < spill_cols)
+                            def _ss():
+                                spill_copy_at(jnp.minimum(q, 2), kc, prev & 1).start()
+
+                            wrap = kc + 1 == q_tiles_ffn
+                            return (
+                                jnp.where(wrap, q + 1, q),
+                                jnp.where(wrap, jnp.int32(0), kc + 1),
+                            )
+
+                        lax.fori_loop(
+                            1,
+                            total_up_cols,
+                            _up_step,
+                            (jnp.int32(0), jnp.int32(0)),
+                        )
+
+                        last_cols = pl.ds((q_tiles_ffn - 1) * ffn_cols, ffn_cols)
+
+                        def _last_act(rs):
+                            act_keep[rs, last_cols] = _swiglu(rs)
+
+                        if q_tiles_ffn == 2:
+                            spill_copy_at(
+                                2, q_tiles_ffn - 1, (spill_cols - 1) & 1
+                            ).wait()
+                        _for_chunks(mlp_tile, up_chunk4, _last_act)
+
+                    with scope("C.up", 2):
+                        pl.run_scoped(
+                            up_4x,
+                            pltpu.VMEM((mlp_tile, hidden), _BF16),
+                            pltpu.VMEM((2, hidden, 2 * ffn_cols), w13_ref.dtype),
+                            pltpu.VMEM((mlp_tile, 2 * ffn_cols), _BF16),
+                            pltpu.SemaphoreType.DMA((2,)),
+                            pltpu.SemaphoreType.DMA((2,)),
+                        )
+
+                    def down_4x(
+                        act_b,
+                        w2_1,
+                        acc_hi,
+                        acc_hl,
+                        gates,
+                        onehot,
+                        d_sems,
+                        *extra,
+                    ):
+                        gate_rows = extra[0] if uniform_adaln else None
+                        w2_slots = (w2_0, w2_1)
+                        w2_sems = (
+                            (w2_0_sems.at[0], w2_0_sems.at[1]),
+                            (d_sems.at[2], d_sems.at[3]),
+                        )
+                        act_a = act_keep
+                        k_q0 = pl.ds(0, q_ffn)
+                        k_q1 = pl.ds(q_ffn, q_ffn)
+                        k_q2 = pl.ds(2 * q_ffn, q_ffn)
+                        k_q3 = pl.ds(3 * q_ffn, q_ffn)
+                        left_cols = pl.ds(0, down_cols)
+                        right_cols = pl.ds(down_cols, down_cols)
+                        cs_tail = pl.ds((down_col_tiles - 1) * down_cols, down_cols)
+                        rs_hi = pl.ds(0, mlp_tile)
+                        rs_lo = pl.ds(mlp_tile, mlp_tile)
+                        rs_acc = pl.ds(0, 2 * mlp_tile)
+
+                        def _pair_cs(pair_idx):
+                            return _rslice(
+                                pair_idx * dn_pair_cols, 0, dn_pair_cols, dn_pair_cols
+                            )
+
+                        load_q2 = copy(
+                            attn_ref.at[parity, rs_lo, k_q0],
+                            act_b,
+                            d_sems.at[5],
+                        )
+                        load_q0 = copy(
+                            attn_ref.at[parity, rs_hi, k_q0],
+                            act_a,
+                            d_sems.at[4],
+                        )
+                        load_q1 = copy(
+                            attn_ref.at[parity, rs_hi, k_q1],
+                            act_b,
+                            d_sems.at[5],
+                        )
+                        oh_copy = copy(onehot_ref.at[rs_tile], onehot, d_sems.at[12])
+
+                        def fetch_pair_q(pair_idx, k_slice, slot):
+                            c0 = 2 * pair_idx
+                            return [
+                                copy(
+                                    w2_ref.at[layer, c0, k_slice],
+                                    w2_slots[slot].at[:, left_cols],
+                                    w2_sems[slot][0],
+                                ),
+                                copy(
+                                    w2_ref.at[layer, c0 + 1, k_slice],
+                                    w2_slots[slot].at[:, right_cols],
+                                    w2_sems[slot][1],
+                                ),
+                            ]
+
+                        def fetch_tail_q(ka, kb, slot):
+                            return [
+                                copy(
+                                    w2_ref.at[layer, down_col_tiles - 1, ka],
+                                    w2_slots[slot].at[:, left_cols],
+                                    w2_sems[slot][0],
+                                ),
+                                copy(
+                                    w2_ref.at[layer, down_col_tiles - 1, kb],
+                                    w2_slots[slot].at[:, right_cols],
+                                    w2_sems[slot][1],
+                                ),
+                            ]
+
+                        def store_acc0(pair_idx):
+                            sl = pair_idx & 1
+                            cs = _pair_cs(pair_idx)
+                            return copy(
+                                acc_hl.at[sl],
+                                attn_ref.at[other_parity, rs_acc, cs],
+                                d_sems.at[6 + sl],
+                            )
+
+                        def store_acc0_tail(sl):
+                            return copy(
+                                acc_hl.at[sl, :, left_cols],
+                                attn_ref.at[other_parity, rs_acc, cs_tail],
+                                d_sems.at[6 + sl],
+                            )
+
+                        def load_acc0(pair_idx):
+                            cs = _pair_cs(pair_idx)
+                            return copy(
+                                attn_ref.at[other_parity, rs_acc, cs],
+                                acc_hl.at[0],
+                                d_sems.at[6],
+                            )
+
+                        def load_acc0_tail():
+                            return copy(
+                                attn_ref.at[other_parity, rs_acc, cs_tail],
+                                acc_hl.at[0, :, left_cols],
+                                d_sems.at[6],
+                            )
+
+                        # In pass B, acc_hl[1]'s two mlp_tile row halves act as
+                        # the 2-slot x_col ring (0 B extra VMEM).
+                        def _x_rows(sl):
+                            return _rslice(sl * mlp_tile, 0, mlp_tile, 16)
+
+                        def x_load(pair_idx):
+                            sl = pair_idx & 1
+                            return copy(
+                                x_ref.at[rs_tile, _pair_cs(pair_idx)],
+                                acc_hl.at[1, _x_rows(sl)],
+                                d_sems.at[10 + sl],
+                            )
+
+                        def x_store(pair_idx):
+                            sl = pair_idx & 1
+                            return copy(
+                                acc_hl.at[1, _x_rows(sl)],
+                                x_ref.at[rs_tile, _pair_cs(pair_idx)],
+                                d_sems.at[8 + sl],
+                            )
+
+                        def x_load_tail(sl):
+                            return copy(
+                                x_ref.at[rs_tile, cs_tail],
+                                acc_hl.at[1, _x_rows(sl), left_cols],
+                                d_sems.at[10 + sl],
+                            )
+
+                        def x_store_tail(sl):
+                            return copy(
+                                acc_hl.at[1, _x_rows(sl), left_cols],
+                                x_ref.at[rs_tile, cs_tail],
+                                d_sems.at[8 + sl],
+                            )
+
+                        def look_pair(dst_cols, cs):
+                            def _lk(k: jax.Array, _: None) -> None:
+                                rs = _rslice(k * tile, 0, tile, 16)
+
+                                def _mixed():
+                                    gates[rs, dst_cols] = lookup(
+                                        onehot, mtables, 2, rs, cs
+                                    ).astype(_BF16)
+
+                                if uniform_adaln:
+                                    pl.when(meta_ref[uniform_at + t_base + k] == 0)(
+                                        _mixed
+                                    )
+                                else:
+                                    _mixed()
+                                return None
+
+                            lax.fori_loop(0, grp, _lk, None)
+
+                        def mm_a(w_slot):
+                            for r0, sz in mm_spans:
+                                rs = pl.ds(r0, sz)
+                                acc_hi[rs, :] = jnp.dot(
+                                    act_a[rs, :],
+                                    w2_slots[w_slot][:, :],
+                                    preferred_element_type=_F32,
+                                )
+
+                        def mm_b_pack(w_slot, out_sl):
+                            for r0, sz in mm_spans:
+                                rs = pl.ds(r0, sz)
+                                s = acc_hi[rs, :] + jnp.dot(
+                                    act_b[rs, :],
+                                    w2_slots[w_slot][:, :],
+                                    preferred_element_type=_F32,
+                                )
+                                acc_hl[out_sl, pl.ds(2 * r0, 2 * sz), :] = (
+                                    pltpu.bitcast(s, _BF16)
+                                )
+
+                        def mm_b_add(w_slot):
+                            # Accumulate acc_hi + dot + a0 in place; the gated
+                            # residual runs under the next pair's mm_a before
+                            # each span of acc_hi is overwritten.
+                            for r0, sz in mm_spans:
+                                rs = pl.ds(r0, sz)
+                                rs2 = pl.ds(2 * r0, 2 * sz)
+                                s = acc_hi[rs, :] + jnp.dot(
+                                    act_b[rs, :],
+                                    w2_slots[w_slot][:, :],
+                                    preferred_element_type=_F32,
+                                )
+                                a0 = pltpu.bitcast(acc_hl[0, rs2, :], _F32)
+                                acc_hi[rs, :] = s + a0
+
+                        def finish_prev_range(r_lo, r_hi, out_sl, pair_idx):
+                            cur = r_lo
+                            while cur < r_hi:
+                                k = cur // tile
+                                seg_end = min(r_hi, (k + 1) * tile)
+                                if uniform_adaln:
+                                    is_uni = meta_ref[uniform_at + t_base + k] != 0
+                                    u_row = gate_rows.at[k][:, _pair_cs(pair_idx)]
+                                for at in range(cur, seg_end, dn_chunk4):
+                                    csz = min(dn_chunk4, seg_end - at)
+                                    rs = pl.ds(at, csz)
+                                    rs_x = _rslice(out_sl * mlp_tile, at, csz, 16)
+                                    prod = ref.round_bf16(acc_hi[rs, :])
+                                    gate = gates[rs, :].astype(_F32)
+                                    if uniform_adaln:
+                                        gate = jnp.where(is_uni, u_row, gate)
+                                    base = acc_hl[1, rs_x, :].astype(_F32)
+                                    acc_hl[1, rs_x, :] = (base + gate * prod).astype(
+                                        _BF16
+                                    )
+                                cur = seg_end
+
+                        def finish_prev_tile(k, out_sl, pair_idx, r_off=0, r_len=tile):
+                            r0 = k * tile + r_off
+                            if uniform_adaln:
+                                is_uni = meta_ref[uniform_at + t_base + k] != 0
+                                u_row = gate_rows.at[k][:, _pair_cs(pair_idx)]
+                            for off in range(0, r_len, dn_chunk4):
+                                csz = min(dn_chunk4, r_len - off)
+                                rs = _rslice(r0, off, csz, 16)
+                                rs_x = _rslice(out_sl * mlp_tile + r0, off, csz, 16)
+                                prod = ref.round_bf16(acc_hi[rs, :])
+                                gate = gates[rs, :].astype(_F32)
+                                if uniform_adaln:
+                                    gate = jnp.where(is_uni, u_row, gate)
+                                base = acc_hl[1, rs_x, :].astype(_F32)
+                                acc_hl[1, rs_x, :] = (base + gate * prod).astype(_BF16)
+
+                        def mm_a_finish_prev(w_slot, prev_idx):
+                            prev_sl = prev_idx % 2
+                            for r0, sz in mm_spans:
+                                rs = pl.ds(r0, sz)
+                                finish_prev_range(r0, r0 + sz, prev_sl, prev_idx)
+                                acc_hi[rs, :] = jnp.dot(
+                                    act_a[rs, :],
+                                    w2_slots[w_slot][:, :],
+                                    preferred_element_type=_F32,
+                                )
+
+                        # Halve the rolled span on once-per-tile cold
+                        # down-projection matmuls to shrink the MLP loop overlay
+                        # and compile time without touching the hot pair loops.
+                        dn_cold_split = 2 if (tile >= 512 and tile % 32 == 0) else 1
+                        dn_cold_sz = tile // dn_cold_split
+                        dn_cold_n = grp * dn_cold_split
+
+                        def mm_a_rolled(w_slot):
+                            def _sp(sp: jax.Array, _: None) -> None:
+                                rs = _rslice(sp * dn_cold_sz, 0, dn_cold_sz, 16)
+                                acc_hi[rs, :] = jnp.dot(
+                                    act_a[rs, :],
+                                    w2_slots[w_slot][:, :],
+                                    preferred_element_type=_F32,
+                                )
+                                return None
+
+                            lax.fori_loop(0, dn_cold_n, _sp, None)
+
+                        def mm_tail_half(act_src, col_slice, w_slot):
+                            # Pair two spans per basic block to preserve 1:1
+                            # dual-MXU balance while finishing act_a ahead of
+                            # load_q0.
+                            def _pair(p: jax.Array, _: None) -> None:
+                                rs0 = _rslice((2 * p) * dn_cold_sz, 0, dn_cold_sz, 16)
+                                rs1 = _rslice(
+                                    (2 * p + 1) * dn_cold_sz, 0, dn_cold_sz, 16
+                                )
+                                acc_hi[rs0, col_slice] = jnp.dot(
+                                    act_src[rs0, :],
+                                    w2_slots[w_slot][:, col_slice],
+                                    preferred_element_type=_F32,
+                                )
+                                acc_hi[rs1, col_slice] = jnp.dot(
+                                    act_src[rs1, :],
+                                    w2_slots[w_slot][:, col_slice],
+                                    preferred_element_type=_F32,
+                                )
+                                return None
+
+                            lax.fori_loop(0, dn_cold_n // 2, _pair, None)
+
+                        def mm_tail(w_slot):
+                            # Tail runs only twice per 4x tile; keep rolled
+                            # to save compile time and instruction memory.
+                            def _sp(sp: jax.Array, _: None) -> None:
+                                rs = _rslice(sp * dn_cold_sz, 0, dn_cold_sz, 16)
+                                acc_hi[rs, left_cols] = jnp.dot(
+                                    act_a[rs, :],
+                                    w2_slots[w_slot][:, left_cols],
+                                    preferred_element_type=_F32,
+                                )
+                                acc_hi[rs, right_cols] = jnp.dot(
+                                    act_b[rs, :],
+                                    w2_slots[w_slot][:, right_cols],
+                                    preferred_element_type=_F32,
+                                )
+                                return None
+
+                            lax.fori_loop(0, dn_cold_n, _sp, None)
+
+                        # Pass A: Q3 (resident in act_a) + Q2 (act_b) -> acc0.
+                        # Fold pair 0 into the loop so mm_a and mm_b_pack
+                        # compile only once.
+                        with scope("C.down.lead", 3):
+                            load_q2.start()
+                            for one in fetch_pair_q(0, k_q2, 1):
+                                one.start()
+
+                        def _pass_a_step(pair_idx: jax.Array, _: None) -> None:
+                            for one in fetch_pair_q(pair_idx, k_q3, 0):
+                                one.wait()
+                            mm_a(0)
+
+                            # Issue next-pair starts before the mid-step DMA
+                            # waits so descriptor setup overlaps mm_a's drain.
+                            @pl.when(pair_idx + 1 < dn_n_pairs)
+                            def _np():
+                                for one in fetch_pair_q(pair_idx + 1, k_q3, 0):
+                                    one.start()
+
+                            if dn_has_tail:
+
+                                @pl.when(pair_idx + 1 == dn_n_pairs)
+                                def _nt():
+                                    for one in fetch_tail_q(k_q3, k_q2, 0):
+                                        one.start()
+
+                            @pl.when(pair_idx == 0)
+                            def _wq2():
+                                load_q2.wait()
+
+                            for one in fetch_pair_q(pair_idx, k_q2, 1):
+                                one.wait()
+
+                            @pl.when(pair_idx >= 2)
+                            def _wp2():
+                                store_acc0(pair_idx - 2).wait()
+
+                            mm_b_pack(1, pair_idx & 1)
+                            store_acc0(pair_idx).start()
+
+                            @pl.when(pair_idx + 1 < dn_n_pairs)
+                            def _np_q2():
+                                for one in fetch_pair_q(pair_idx + 1, k_q2, 1):
+                                    one.start()
+
+                            return None
+
+                        lax.fori_loop(0, dn_n_pairs, _pass_a_step, None)
+
+                        if dn_has_tail:
+                            for one in fetch_tail_q(k_q3, k_q2, 0):
+                                one.wait()
+                            for one in fetch_pair_q(0, k_q0, 1):
+                                one.start()
+                            oh_copy.start()
+                            if grp % 2 == 0:
+                                # Drain act_a (Q3) first so load_q0 overlaps
+                                # act_b (Q2) and the tail pack.
+                                mm_tail_half(act_a, left_cols, 0)
+                                load_q0.start()
+                                mm_tail_half(act_b, right_cols, 0)
+                            else:
+                                mm_tail(0)
+                                load_q0.start()
+                            # Drain both acc_hl slots and stage the tail in
+                            # acc_hl[1] so its store overlaps Pass B pair 0's
+                            # Q0 matmul while load_acc0(0) fills acc_hl[0].
+                            if dn_n_pairs >= 2:
+                                store_acc0(dn_n_pairs - 2).wait()
+                            store_acc0(dn_n_pairs - 1).wait()
+
+                            def _pack_tail(idx: jax.Array, _: None) -> None:
+                                rs = _rslice(idx * dn_chunk4, 0, dn_chunk4, 16)
+                                rs2 = _rslice(
+                                    idx * (2 * dn_chunk4), 0, 2 * dn_chunk4, 16
+                                )
+                                acc_hl[1, rs2, left_cols] = pltpu.bitcast(
+                                    acc_hi[rs, left_cols] + acc_hi[rs, right_cols],
+                                    _BF16,
+                                )
+                                return None
+
+                            lax.fori_loop(0, mlp_tile // dn_chunk4, _pack_tail, None)
+                            store_acc0_tail(1).start()
+                            sl_a, sl_b = 1, 0
+                        else:
+                            oh_copy.start()
+                            load_q0.start()
+                            for one in fetch_pair_q(0, k_q0, 0):
+                                one.start()
+                            if dn_n_pairs >= 2:
+                                store_acc0(dn_n_pairs - 2).wait()
+                            store_acc0(dn_n_pairs - 1).wait()
+                            sl_a, sl_b = 0, 1
+
+                        # Pass B: Q0 (act_a) + Q1 (act_b) + acc0 -> x_ref.
+                        # Defer each pair's gated residual into the next pair's
+                        # mm_a so mm_b_add and mm_a_finish_prev share the VPU.
+                        load_acc0(0).start()
+                        load_q0.wait()
+                        load_q1.start()
+                        for one in fetch_pair_q(0, k_q1, sl_b):
+                            one.start()
+
+                        def _pass_b_step(pair_idx: jax.Array, _: None) -> None:
+                            @pl.when(pair_idx >= 2)
+                            def _wx2():
+                                x_store(pair_idx - 2).wait()
+
+                            for one in fetch_pair_q(pair_idx, k_q0, sl_a):
+                                one.wait()
+
+                            @pl.when(pair_idx == 0)
+                            def _mma0():
+                                mm_a_rolled(sl_a)
+
+                            @pl.when(pair_idx >= 1)
+                            def _mma_fin():
+                                prev = jnp.maximum(pair_idx - 1, 0)
+                                x_load(prev).wait()
+                                mm_a_finish_prev(sl_a, prev)
+                                x_store(prev).start()
+
+                            @pl.when(pair_idx + 1 < dn_n_pairs)
+                            def _np():
+                                for one in fetch_pair_q(pair_idx + 1, k_q0, sl_a):
+                                    one.start()
+
+                            if dn_has_tail:
+
+                                @pl.when(pair_idx + 1 == dn_n_pairs)
+                                def _nt():
+                                    for one in fetch_tail_q(k_q0, k_q1, sl_a):
+                                        one.start()
+
+                            if dn_has_tail:
+
+                                @pl.when(pair_idx > 0)
+                                def _xl_mid():
+                                    x_load(pair_idx).start()
+
+                            else:
+                                x_load(pair_idx).start()
+
+                            @pl.when(pair_idx == 0)
+                            def _woh():
+                                oh_copy.wait()
+                                if uniform_adaln:
+                                    _fill_gate_rows(
+                                        gate_rows, onehot, mtables, 2, t_base, grp
+                                    )
+
+                            look_pair(slice(None), _pair_cs(pair_idx))
+
+                            @pl.when(pair_idx == 0)
+                            def _wq1():
+                                if dn_has_tail:
+                                    store_acc0_tail(1).wait()
+                                    x_load(0).start()
+                                load_q1.wait()
+
+                            for one in fetch_pair_q(pair_idx, k_q1, sl_b):
+                                one.wait()
+                            load_acc0(pair_idx).wait()
+                            mm_b_add(sl_b)
+
+                            @pl.when(pair_idx + 1 < dn_n_pairs)
+                            def _np_q1():
+                                load_acc0(pair_idx + 1).start()
+                                for one in fetch_pair_q(pair_idx + 1, k_q1, sl_b):
+                                    one.start()
+
+                            if dn_has_tail:
+
+                                @pl.when(pair_idx + 1 == dn_n_pairs)
+                                def _lt():
+                                    load_acc0_tail().start()
+
+                            return None
+
+                        lax.fori_loop(0, dn_n_pairs, _pass_b_step, None)
+
+                        if dn_has_tail:
+                            tail_sl = dn_n_pairs % 2
+                            if dn_n_pairs >= 2:
+                                x_store(dn_n_pairs - 2).wait()
+                            x_load_tail(tail_sl).start()
+                            for one in fetch_tail_q(k_q0, k_q1, sl_a):
+                                one.wait()
+                            last_p = dn_n_pairs - 1
+                            last_sl = last_p % 2
+                            x_load(last_p).wait()
+
+                            def _tail_mm_fin(sp: jax.Array, _: None) -> None:
+                                k = sp // dn_cold_split
+                                half_off = (sp % dn_cold_split) * dn_cold_sz
+                                rs = _rslice(sp * dn_cold_sz, 0, dn_cold_sz, 16)
+                                finish_prev_tile(
+                                    k, last_sl, last_p, half_off, dn_cold_sz
+                                )
+                                acc_hi[rs, left_cols] = jnp.dot(
+                                    act_a[rs, :],
+                                    w2_slots[sl_a][:, left_cols],
+                                    preferred_element_type=_F32,
+                                )
+                                acc_hi[rs, right_cols] = jnp.dot(
+                                    act_b[rs, :],
+                                    w2_slots[sl_a][:, right_cols],
+                                    preferred_element_type=_F32,
+                                )
+                                return None
+
+                            lax.fori_loop(0, dn_cold_n, _tail_mm_fin, None)
+                            x_store(last_p).start()
+                            look_pair(left_cols, cs_tail)
+                            load_acc0_tail().wait()
+                            x_load_tail(tail_sl).wait()
+
+                            def _tail_k(k: jax.Array, _: None) -> None:
+                                r0 = k * tile
+                                is_uni = (
+                                    meta_ref[uniform_at + t_base + k] != 0
+                                    if uniform_adaln
+                                    else None
+                                )
+
+                                def _one(idx: jax.Array, _c: None) -> None:
+                                    off = idx * dn_tail_chunk4
+                                    rs = _rslice(r0, off, dn_tail_chunk4, 16)
+                                    rs2 = _rslice(
+                                        2 * r0, 2 * off, 2 * dn_tail_chunk4, 16
+                                    )
+                                    rs_x = _rslice(
+                                        tail_sl * mlp_tile + r0,
+                                        off,
+                                        dn_tail_chunk4,
+                                        16,
+                                    )
+                                    a0 = pltpu.bitcast(acc_hl[0, rs2, left_cols], _F32)
+                                    prod = ref.round_bf16(
+                                        acc_hi[rs, left_cols]
+                                        + acc_hi[rs, right_cols]
+                                        + a0
+                                    )
+                                    gate = gates[rs, left_cols].astype(_F32)
+                                    if uniform_adaln:
+                                        u_row = gate_rows.at[k][:, cs_tail]
+                                        gate = jnp.where(is_uni, u_row, gate)
+                                    base = acc_hl[1, rs_x, left_cols].astype(_F32)
+                                    acc_hl[1, rs_x, left_cols] = (
+                                        base + gate * prod
+                                    ).astype(_BF16)
+                                    return None
+
+                                lax.fori_loop(0, tile // dn_tail_chunk4, _one, None)
+                                return None
+
+                            lax.fori_loop(0, grp, _tail_k, None)
+                            x_store_tail(tail_sl).start()
+                            x_store(dn_n_pairs - 1).wait()
+                            x_store_tail(tail_sl).wait()
+                        else:
+                            last_p = dn_n_pairs - 1
+                            last_sl = last_p % 2
+                            x_load(last_p).wait()
+                            lax.fori_loop(
+                                0,
+                                grp,
+                                lambda k, _: (
+                                    finish_prev_tile(k, last_sl, last_p),
+                                    None,
+                                )[1],
+                                None,
+                            )
+                            x_store(last_p).start()
+                            if dn_n_pairs >= 2:
+                                x_store(dn_n_pairs - 2).wait()
+                            x_store(last_p).wait()
+
+                    with scope("C.down", 2):
+                        pl.run_scoped(
+                            down_4x,
+                            pltpu.VMEM((mlp_tile, q_ffn), _BF16),
+                            pltpu.VMEM((q_ffn, dn_pair_cols), w2_ref.dtype),
+                            pltpu.VMEM((mlp_tile, dn_pair_cols), _F32),
+                            pltpu.VMEM((2, 2 * mlp_tile, dn_pair_cols), _BF16),
+                            pltpu.VMEM((mlp_tile, dn_pair_cols), _BF16),
+                            pltpu.VMEM((mlp_tile, TABLE_LANES), _BF16),
+                            pltpu.SemaphoreType.DMA((13,)),
+                            *(
+                                [pltpu.VMEM((grp, 1, hidden), _F32)]
+                                if uniform_adaln
+                                else []
+                            ),
+                        )
+                    return carry
+
+                with scope("C.mlp", 2):
+                    lax.fori_loop(0, mlp_tiles_n, _run_mlp4_rt, None)
+
+            pl.run_scoped(
+                pass2_mlp_4x,
+                pltpu.VMEM((mlp_tile, q_ffn), _BF16),
+                pltpu.VMEM((3, table_rows, hidden), _BF16),
+                pltpu.SemaphoreType.DMA((3,)),
+                pltpu.VMEM((q_ffn, dn_pair_cols), w2_ref.dtype),
+                pltpu.SemaphoreType.DMA((2,)),
+            )
+            return
+
         def outer(index, x, onehot, tables, uniform):
             """Row tile ``index`` (its x and one-hot already in): the output
             projection and gated residual, then the MLP. ``tables``: this layer's
@@ -3654,19 +4557,16 @@ def _kernel(
                     lead=lambda: scope("C.proj.lead", 3),
                 )
 
-            # use_c_2x: pass1_proj_wide already ran the output projection and
-            # its gated residual into x_ref; this pass runs the MLP only.
-            if not use_c_2x:
-                with scope("C.proj", 2):
-                    pl.run_scoped(
-                        projection,
-                        pltpu.VMEM((tile, config.width), _BF16),
-                        pltpu.VMEM((2, config.width, out_cols), wo_ref.dtype),
-                        pltpu.VMEM((2, tile, out_cols), _F32),
-                        pltpu.SemaphoreType.DMA((3,)),
-                        # The gates, a step ahead.
-                        pltpu.VMEM((1, tile, out_cols), _F32),
-                    )
+            with scope("C.proj", 2):
+                pl.run_scoped(
+                    projection,
+                    pltpu.VMEM((tile, config.width), _BF16),
+                    pltpu.VMEM((2, config.width, out_cols), wo_ref.dtype),
+                    pltpu.VMEM((2, tile, out_cols), _F32),
+                    pltpu.SemaphoreType.DMA((3,)),
+                    # The gates, a step ahead.
+                    pltpu.VMEM((1, tile, out_cols), _F32),
+                )
 
             def mlp(act, *lead_scratch):
                 tables = mtables

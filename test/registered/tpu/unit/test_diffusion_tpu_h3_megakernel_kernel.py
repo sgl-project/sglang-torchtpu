@@ -268,10 +268,10 @@ def _errors(got, want):
     )
 
 
-def _weights(config, norm_scale=None):
+def _weights(config, norm_scale=None, pack=None):
     """Packed blocks; ``norm_scale``: per layer, a factor on the q and k norm
     weights (small ones put a layer's softmax at a fixed max)."""
-    weights = dict(ref.pack_weights(_blocks(config), config, **_PACK))
+    weights = dict(ref.pack_weights(_blocks(config), config, **(pack or _PACK)))
     if norm_scale is not None:
         factor = np.asarray(norm_scale, np.float32)[:, None, None]
         for name in ("q_norm", "k_norm"):
@@ -295,6 +295,8 @@ def _run(
     fixture_rows=None,
     pad_seed=None,
     weights=None,
+    config=None,
+    pack=None,
     **kwargs,
 ):
     """The kernel on ``sp`` devices of ``rows`` rows, as the hook calls it.
@@ -309,6 +311,7 @@ def _run(
       pad_seed: Replace the padding rows of ``x`` (rows ``used`` on) with
         other finite values drawn from this seed; the real rows unchanged.
       weights: Packed weights in place of ``_weights(config, norm_scale)``.
+      config, pack: In place of ``_CONFIG`` and ``_PACK``.
       kwargs: More ``stack`` arguments, over ``_LOSSLESS``.
 
     Returns:
@@ -317,9 +320,10 @@ def _run(
     """
     total = rows * sp
     used = total - 37 if used is None else used
-    config = dataclasses.replace(_CONFIG, layers=layers, heads=heads or _CONFIG.heads)
+    config = config or _CONFIG
+    config = dataclasses.replace(config, layers=layers, heads=heads or config.heads)
     if weights is None:
-        weights = _weights(config, norm_scale)
+        weights = _weights(config, norm_scale, pack)
     fixture = _request(config, max(total, fixture_rows or 0))
     operands = [fixture[name][:total] for name in ("x", "onehot", "cos", "sin")]
     if pad_seed is not None:
@@ -936,14 +940,26 @@ class TestTiling(CustomTestCase):
 
     def test_vmem_estimate(self):
         # phase_scratch is what the kernel asks run_scoped for, traced at H3's
-        # widths. scoped_vmem's verdict on tilings libtpu's compile-only tpu7x
-        # client refused (used MiB in the comments) and compiled.
+        # widths. Its phase C is the one-pass phase C: 768-row tiles (7 at
+        # 5,376 rows, which 4-tile groups do not divide) take that path. The
+        # 640-row bound's 448-row tiles (12) take the two-pass phase C
+        # (kernel _use_c_2x), which holds less here. scoped_vmem's verdict on
+        # tilings libtpu's compile-only tpu7x client refused (used MiB in the
+        # comments) and compiled.
         config = ref.Config(layers=1)
-        tiling = _whole_tiling(5376)
-        held = _scratch_held(config, tiling, 5376, used=5300)
-        want = mk.phase_scratch(config, tiling.fit(config, 5376, 1), 2)
+        one_pass = dataclasses.replace(_whole_tiling(5376), mlp_rows=768)
+        held = _scratch_held(config, one_pass, 5376, used=5300)
+        want = mk.phase_scratch(config, one_pass.fit(config, 5376, 1), 2)
         self.assertLessEqual(set(want), held)
         self.assertEqual(max(want), max(held))
+        tiling = _whole_tiling(5376)
+        held = _scratch_held(config, tiling, 5376, used=5300)
+        phase_a, phase_b, phase_c = mk.phase_scratch(
+            config, tiling.fit(config, 5376, 1), 2
+        )
+        self.assertLessEqual({phase_a, phase_b}, held)
+        self.assertEqual(max(held), phase_a)
+        self.assertLess(max(held - {phase_a}), phase_c)
         limit = tiling.vmem_limit_bytes - mk.SCOPED_VMEM_RESERVED
         self.assertEqual(limit, 67_043_328)
         for rows, changes, fits in (
@@ -1372,6 +1388,27 @@ class TestStackInterpretMultiDevice(CustomTestCase):
             print(json.dumps(out))
         """
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 4)
+
+    def test_two_devices_wide_phase_c(self):
+        # Wide phase C (grp=1: two 256-row tiles a device) on two devices,
+        # two layers, the race detector on: pass 2 spills into both attn_ref
+        # parities, which no peer writes before this device's next phase A
+        # sends; hidden 1536 gives six 256-column down-projection tiles (three
+        # pairs), so the waits on pair_idx - 2's acc0 store and x ring slot
+        # run. Six heads a device.
+        code = """
+            config = t.ref.Config(hidden=1536, heads=12, head_dim=128, ffn=1024, layers=2)
+            pack = {"qkv_heads": 2, "out_cols": 768, "ffn_cols": 128, "down_cols": 256}
+            tiling = t.dataclasses.replace(
+                t._TILING, qkv_rows=256, mlp_rows=256, block_q=256, block_kv=128,
+                block_kv_compute=64, block_kv_compute_online=64)
+            got, want, raced = t._run(2, rows=512, used=900, races=True, config=config,
+                                      pack=pack, tiling=tiling, norm_scale=(0.3, 1.0))
+            print(json.dumps([[*t._errors(got, want), not raced]]))
+        """
+        # 5.2e-3 L2 and 7.0e-3 max, as the 1x phase C path (mlp_rows=128) on
+        # the same inputs; slack as for twelve heads.
+        self.assert_runs(_in_fresh_process(2, code, timeout=3600), 1, slack=2)
 
     def test_eight_devices(self):
         # Eight devices, two heads each (the bulk exchange's 8 x 8 head
@@ -1895,12 +1932,15 @@ class TestKernelLevers(CustomTestCase):
                     self.assertLess(worst, _MAX)
 
     def test_wide_phase_c_match_reference(self):
-        # Exercises the wide phase C path's first pass (pass1_proj_wide with
-        # hoisted b_stage, wo_0 prefetch, and cross-column deferred residual,
-        # and duplicate uniform AdaLN row-fill skipping across row tiles) on
-        # both grp=1 (rows=512, p_tiles_n=1) and grp=4 (rows=2048, p_tiles_n=2,
-        # cross-tile residual drain), including uniform, mixed, and high-bank
-        # (row >= 8) AdaLN tiles under the race detector.
+        # Exercises the two-pass wide phase C path (pass1_proj_wide with
+        # hoisted b_stage, wo_0 prefetch, and cross-column deferred residual;
+        # unified up_4x act_keep ring at q_tiles_ffn=2; down_4x bitcast acc0
+        # with w2_0 prefetch, F32-accumulator deferred Pass B residual folded
+        # into mm_a and the tail matmul, and paired mm_tail_half; and duplicate
+        # uniform AdaLN row-fill skipping across row tiles) on both grp=1
+        # (rows=512, p_tiles_n=1) and grp=4 (rows=2048, p_tiles_n=2, cross-tile
+        # residual drain), including uniform, mixed, and high-bank (row >= 8)
+        # AdaLN tiles under the race detector.
         pack = {"qkv_heads": 2, "out_cols": 256, "ffn_cols": 128, "down_cols": 256}
         for rows, used, layers, bq, bkv in (
             (512, 475, 2, 256, 128),
