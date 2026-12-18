@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Qwen-Image 2.1 VAE DupUp3D shortcut on TPU workers (sglang_tpu.multimodal_gen.qwen_image21_vae).
+"""Qwen-Image 2.1 VAE DupUp3D shortcut on TPU workers (sglang_tpu.multimodal_gen.qwen_image21.vae).
 
 The TPU path only copies values, so it is checked bit for bit against
 DupUp3D.forward: on the CPU with the device gate pointed at "cpu", and on a
@@ -27,8 +27,8 @@ from sglang.multimodal_gen.runtime.models.vaes import (
 from sglang.multimodal_gen.runtime.models.vaes.resample import DupUp3D
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
-from sglang_tpu.multimodal_gen import qwen_image21_vae
 from sglang_tpu.multimodal_gen.platform import TpuOOTPlatform
+from sglang_tpu.multimodal_gen.qwen_image21 import vae as qwen_image21_vae
 
 register_tpu_ci(est_time=30, suite="stage-a-test-tpu-unit", chips=1)
 

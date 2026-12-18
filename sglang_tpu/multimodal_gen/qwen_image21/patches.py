@@ -20,10 +20,10 @@ Runtime patch, tracked debt:
       attend every key up to the image's end (the stock segment rules). Target
       queries attend [prefix keys | target keys] as two resumable kernel
       steps: this rank's heads of the prefix's real keys, then the target's.
-      Padded keys are never read. The steps are qwen_image21_lazy_attention.py's
+      Padded keys are never read. The steps are qwen_image21/kernels/lazy_attention.py's
       kernels, or tpu_splash_attn.py's ring steps with
       ``SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0``. Under Ulysses 8,
-      qwen_image21_ulysses_attention.py runs both steps and the exchange in
+      qwen_image21/kernels/ulysses_attention.py runs both steps and the exchange in
       one kernel;
   (3) rotates pairs in the pair-swap form and pads the target to a multiple
       of the SP degree (its real length is the target step's key count);
@@ -59,10 +59,12 @@ from sglang.multimodal_gen.runtime.layers.usp import (
 from sglang.multimodal_gen.runtime.models.dits import qwen_image21 as dit
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs
-from sglang_tpu.multimodal_gen import (
-    qwen_image21_lazy_attention,
-    qwen_image21_ulysses_attention,
-    tpu_splash_attn,
+from sglang_tpu.multimodal_gen import tpu_splash_attn
+from sglang_tpu.multimodal_gen.qwen_image21.kernels import (
+    lazy_attention as qwen_image21_lazy_attention,
+)
+from sglang_tpu.multimodal_gen.qwen_image21.kernels import (
+    ulysses_attention as qwen_image21_ulysses_attention,
 )
 from sglang_tpu.multimodal_gen.rope import _pair_swap_matrix
 

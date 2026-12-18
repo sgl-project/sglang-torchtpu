@@ -309,7 +309,7 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
   LTX-2's two-stage refinement runs on every CFG rank. The built-in platform
   (`SGLANG_DIFFUSION_PLATFORM_OVERRIDE=tpu`) keeps the default and still hangs
   with CFG-parallel and Ulysses on the two-stage pipeline.
-- `qwen_image21_vae.py`, installed on the loaded Qwen-Image 2.1 VAE by
+- `qwen_image21/vae.py`, installed on the loaded Qwen-Image 2.1 VAE by
   `TpuOOTPlatform.optimize_vae`: the up blocks' DupUp3D shortcut for one latent
   frame as a strided channel slice plus a nearest 2x upsample, bit-identical,
   instead of an 8-D permute whose layout conversion is slow at unaligned latent
@@ -317,13 +317,13 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
-  `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
+  `qwen_image21/patches.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the
-  target attention runs on `qwen_image21_lazy_attention.py`'s kernels, which
+  target attention runs on `qwen_image21/kernels/lazy_attention.py`'s kernels, which
   round differently from the splash backend's ring steps:
   `SGLANG_TPU_OPT_QWEN_IMAGE21_LAZY_SOFTMAX=0` goes back to those; under
-  Ulysses 8, `qwen_image21_ulysses_attention.py` runs them and the block's four
+  Ulysses 8, `qwen_image21/kernels/ulysses_attention.py` runs them and the block's four
   all-to-alls as one kernel, off with
   `SGLANG_TPU_OPT_QWEN_IMAGE21_ULYSSES_ATTENTION=0`),
   `wan_animate_2.py` (Wan-Animate-2's flex in-context attention as flash-kernel
