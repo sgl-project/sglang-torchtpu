@@ -9,9 +9,15 @@ from unittest import mock
 import numpy as np
 import torch
 
+from sglang.srt.disaggregation.base.conn import StateType
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang_tpu.disaggregation.raiden.common import (
+    _k3_program_groups,
+    get_raiden_kv_caches,
+)
+from sglang_tpu.disaggregation.raiden.conn import RaidenKVManager
 from sglang_tpu.hooks import k3_program as hooks
 from sglang_tpu.k3_programs import sglang_bridge as bridge
 from sglang_tpu.k3_programs import sglang_pools
@@ -141,6 +147,109 @@ class TestUnifiedPoolClasses(CustomTestCase):
         self.assertEqual(
             ids[len(MLA) : len(MLA) + 5], list(range(NUM_LAYERS, NUM_LAYERS + 5))
         )
+
+
+def _hybrid(state, kv):
+    return HybridLinearKVPool(
+        size=kv.size,
+        dtype=torch.bfloat16,
+        page_size=STEP,
+        head_num=1,
+        head_dim=576,
+        full_attention_layer_ids=list(MLA),
+        device="cpu",
+        mamba_pool=state,
+        use_mla=True,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        full_kv_pool=kv,
+    )
+
+
+def _state_manager(state_max_blocks, committed_state_row):
+    manager = RaidenKVManager.__new__(RaidenKVManager)
+    manager._state_engine = object()
+    manager._state_type = StateType.MAMBA
+    manager.kv_args = SimpleNamespace(state_types=[StateType.MAMBA])
+    manager._committed_state_row = committed_state_row
+    manager._state_max_blocks = state_max_blocks
+    return manager
+
+
+class TestRaidenGroups(CustomTestCase):
+    """The P/D transfer (Raiden) moves rows of root tensors by index: a KV
+    page's row is its page id, a slot's three rows are the blocks the
+    program reads its KDA state from."""
+
+    def setUp(self):
+        with _model():
+            self.state, self.kv = _build(slots=4, pages=10)
+        self.hybrid = _hybrid(self.state, self.kv)
+
+    def test_groups(self):
+        groups = get_raiden_kv_caches(self.hybrid)
+        plan = self.kv.plan
+        self.assertEqual(len(groups.full), len(MLA) + len(MLA) + 5)
+        self.assertEqual(groups.num_draft_full, 5)
+        # The draft pools trail, as Raiden's draft entries do.
+        self.assertEqual(
+            [t.data_ptr() for t in groups.full[-5:]],
+            [t.data_ptr() for t in pools.draft_raw_pools(self.kv.caches)],
+        )
+        self.assertEqual(
+            [t.data_ptr() for t in groups.full[len(MLA) : 2 * len(MLA)]],
+            [t.data_ptr() for t in self.kv.index_pools],
+        )
+        self.assertEqual(
+            groups.full_layer_ids[-5:], list(range(NUM_LAYERS, NUM_LAYERS + 5))
+        )
+        self.assertEqual(
+            sorted(groups.full_layer_ids), sorted(self.kv.get_kv_layer_ids())
+        )
+        self.assertEqual(len(groups.state), len(KDA) // 3)
+        self.assertTrue(all(not t._is_view() for t in groups.full + groups.state))
+        self.assertEqual(
+            {int(t.shape[0]) for t in groups.full + groups.state}, {plan.num_blocks}
+        )
+        self.assertEqual(groups.state_type, StateType.MAMBA)
+        self.assertEqual(groups.state_max_blocks, 3)
+        self.assertEqual(
+            (groups.swa, groups.full_kinds, groups.full_ring), ([], [], [])
+        )
+
+    def test_other_pools_are_not_program_pools(self):
+        self.assertIsNone(_k3_program_groups(object()))
+        self.assertIsNone(_k3_program_groups(SimpleNamespace(full_kv_pool=object())))
+
+    def test_slot_rows_are_the_programs_state_blocks(self):
+        groups = get_raiden_kv_caches(self.hybrid)
+        manager = _state_manager(groups.state_max_blocks, groups.committed_state_row)
+        plan = self.kv.plan
+        kv_groups = bridge.kv_groups(plan, 1 << 20, 4)
+        group_of = {
+            name: g for g, group in enumerate(kv_groups) for name in group.layer_names
+        }
+        kda = [(group_of[bridge.kda_layer_name(layer)], 1 << 20) for layer in KDA]
+        for slot in (1, 4):
+            rows = manager._state_rows_from_state_indices([[slot]])
+            self.assertEqual(rows, [plan.state_block(slot, g) for g in range(3)])
+            # KDA layer k reads its state from row state_block(slot, k % 3) of
+            # pool k // 3: one of the rows moved, in a pool the state engine
+            # registers.
+            tables = bridge.block_tables(
+                np.arange(STEP, 2 * STEP), STEP, slot, plan, table_width=4
+            )
+            blocks = pools.kda_blocks_at_length(tables, kda, 5)
+            for k, block in enumerate(blocks.tolist()):
+                self.assertIn(block, rows)
+                self.assertEqual(
+                    groups.state[k // 3].data_ptr(),
+                    self.kv.caches[bridge.kda_layer_name(KDA[k])].data_ptr(),
+                )
+
+    def test_a_gdn_slot_is_one_row(self):
+        manager = _state_manager(1, lambda slot: 10 + slot)
+        self.assertEqual(manager._state_rows_from_state_indices([[3]]), [13])
 
 
 class TestPrefixCache(CustomTestCase):

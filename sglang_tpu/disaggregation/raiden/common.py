@@ -8,6 +8,7 @@ that turns a device pool into the per-namespace tensor lists raiden registers.
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable, List, Optional, Sequence
 
@@ -155,6 +156,50 @@ def _assert_root_buffers(name: str, buffers: Sequence[torch.Tensor]) -> None:
                 f"Raiden requires root tensors (not views) for {name}[{idx}] "
                 "so PJRT buffer registration remains valid."
             )
+
+
+def _k3_program_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
+    """The Kimi-K3.1 programs' unified pools (K3_PROGRAM), or None.
+
+    KV page ``p`` is row ``p`` of every KV tensor: the 24 MLA pools, the DSA
+    index-key pools beside them, then the DSpark draft's five (the trailing
+    draft entries, sharing the target's pages). A Mamba slot's KDA state is
+    three consecutive rows (``UnifiedPoolPlan.state_row``) of the 23 MLA pools
+    that host KDA layers, which the state engine registers as well.
+    """
+    # Such a pool exists only once a K3_PROGRAM server imported its module:
+    # every other pool is told apart without importing the programs (jax).
+    k3_pools = sys.modules.get("sglang_tpu.k3_programs.sglang_pools")
+    full_pool = getattr(pool, "full_kv_pool", None)
+    if k3_pools is None or not isinstance(full_pool, k3_pools.K3UnifiedKVPool):
+        return None
+    from sglang_tpu.k3_programs import sglang_bridge as bridge
+    from sglang_tpu.k3_programs.kimi_k3.layout import KDA, MLA, NUM_LAYERS
+    from sglang_tpu.k3_programs.kimi_k3.pools import draft_raw_pools
+
+    caches, plan = full_pool.caches, full_pool.plan
+    target = [caches[bridge.mla_layer_name(layer)] for layer in MLA]
+    index = list(full_pool.index_pools)
+    draft = draft_raw_pools(caches)
+    hosts = {}
+    for layer in KDA:
+        tensor = caches[bridge.kda_layer_name(layer)]
+        hosts.setdefault(tensor.data_ptr(), tensor)
+    _assert_root_buffers("K3 unified pools", target + index + draft)
+    # The layer ids of K3UnifiedKVPool.get_kv_layer_ids: the draft band after
+    # the 93 layers, then the index-key pools.
+    draft_ids = range(NUM_LAYERS, NUM_LAYERS + len(draft))
+    index_ids = range(draft_ids.stop, draft_ids.stop + len(index))
+    return RaidenKVCacheGroups(
+        full=target + index + draft,
+        swa=[],
+        full_layer_ids=list(MLA) + list(index_ids) + list(draft_ids),
+        num_draft_full=len(draft),
+        state=list(hosts.values()),
+        state_type=StateType.MAMBA,
+        state_max_blocks=bridge.KDA_PER_POOL,
+        committed_state_row=plan.state_row,
+    )
 
 
 def kv_layout_of(tensors: Sequence[torch.Tensor]) -> str:
@@ -336,6 +381,9 @@ def get_raiden_kv_caches(
             full=buffers, swa=[], full_layer_ids=layer_ids, swa_layer_ids=[]
         )
 
+    k3 = _k3_program_groups(pool)
+    if k3 is not None:
+        return k3
     # Lazy: the experimental spec package loads after the platform.
     from sglang_tpu.experimental.speculative.pd_hidden_pool import get_pd_hidden_pool
 
