@@ -30,10 +30,12 @@ name: Release (TPU)
 run-name: "Release (TPU) ${{ github.event_name == 'schedule' && 'nightly [prod]' || format('{0} [{1}]', inputs.image_tag || format('v{0}-tpu', inputs.version), inputs.target) }}"
 
 on:
-  schedule:
-    # 06:00 UTC (22:00 PST / 23:00 PDT): between the 17:00 PT accuracy suite
-    # and the 01:00 PT nightly suite, avoiding peak TPU slice contention.
-    - cron: "0 6 * * *"
+  # Re-enable once the `tpu-nightly-release` GitHub Environment exists on `main`
+  # with `LMSYS_DOCKERHUB_USERNAME` and `LMSYS_DOCKERHUB_TOKEN` (Read/Write/Delete).
+  # schedule:
+  #   # 06:00 UTC (22:00 PST / 23:00 PDT): between the 17:00 PT accuracy suite
+  #   # and the 01:00 PT nightly suite, avoiding peak TPU slice contention.
+  #   - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -64,7 +66,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-tpu-${{ github.event_name == 'schedule' && 'nightly' || inputs.image_tag || inputs.version }}
+  group: release-tpu-${{ (github.event_name == 'schedule' || inputs.image_tag == 'dev-tpu') && 'nightly' || inputs.image_tag || inputs.version }}
   cancel-in-progress: false
 
 env:
