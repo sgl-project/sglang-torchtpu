@@ -119,6 +119,12 @@ class HiSparseTokenToKVPoolAllocator(BaseTokenToKVPoolAllocator):
             self.hisparse_attn_allocator.available_size(),
         )
 
+    def reclaim_for_prealloc(self, tree_cache, demand) -> str | None:
+        # A decode preallocation takes logical rows only (alloc_logical_only)
+        # and the budget prices only the logical pool, so reclaim there. The
+        # device side is priced separately, per request, by the queue.
+        return self.logical_attn_allocator.reclaim_for_prealloc(tree_cache, demand)
+
     def get_kvcache(self):
         return self._kvcache
 
