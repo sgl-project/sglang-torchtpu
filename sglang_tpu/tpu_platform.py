@@ -2330,14 +2330,22 @@ class TpuSRTPlatform(SRTPlatform):
             # topology discovery is therefore confined to the worker.
             _prepare_tpu_env(int(world_size), resolve_single_host_topology=True)
 
+            import torch_tpu  # noqa: F401
+
+            from sglang_tpu import pp_wire
             from sglang_tpu.compile_cache import (
                 add_tpu_kernel_inputs_to_compile_cache_key,
             )
 
-            # After _prepare_tpu_env: the key must see the final LIBTPU_INIT_ARGS.
+            # The cache key must see the final LIBTPU_INIT_ARGS (after
+            # _prepare_tpu_env and JAX's import) and the libtpu the runtime
+            # loads (after importing torch_tpu). Resolve that library and
+            # snapshot the compiler flags once here: the key, the wire table
+            # and the wire capture all read these values.
+            # This worker imports JAX anyway (rank_local); import it before
+            # the snapshot, ahead of TorchTPU's lazily created PJRT client.
+            pp_wire.snapshot_compiler_inputs(import_jax=True)
             add_tpu_kernel_inputs_to_compile_cache_key()
-
-            import torch_tpu  # noqa: F401
 
             apply_tpu_patches()
             # Resolve after worker setup, before Dynamo can trace either helper.

@@ -53,6 +53,7 @@ from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.srt.state_capturer.indexer_topk import get_global_indexer_capturer
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang.srt.utils.common import round_up
+from sglang_tpu import pp_wire
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation import aot_fast_runtime_wrapper
 from sglang_tpu.compilation.attention_rank_inputs import (
@@ -79,6 +80,7 @@ from sglang_tpu.compilation.frame_stack import (
     call_with_reserved_frame_stack,
 )
 from sglang_tpu.compilation.pending_call import PendingCall
+from sglang_tpu.compile_cache import tpu_kernel_inputs_digest
 from sglang_tpu.cp_forward import (
     install_cp_logits_forward,
     prepare_tpu_cp_forward_batch,
@@ -831,9 +833,20 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
                 compile_fn = wrap_cp_embedding_forward(
                     compile_fn, self.model_runner.model.get_input_embeddings()
                 )
+        # Before the compile: the wire capture's config digest covers the
+        # buckets (_pp_wire_capture).
+        t_bucketer, b_bucketer = forward_bucketers(
+            server_args, context_len=self.model_runner.model_config.context_len
+        )
+        self.t_bucketer = t_bucketer
+        self.b_bucketer = b_bucketer
         if self.tracer == "direct":
             compiled, warmup_async = self._direct_compile(compile_fn)
         else:
+            if pp_wire.capture_active(is_draft=is_draft_worker):
+                raise ValueError(
+                    "SGLANG_TPU_PP_WIRE_TILES_CAPTURE needs --tpu-compile-tracer direct"
+                )
             compiled = self._compile(compile_fn)
             warmup_async = None
         compiled.__signature__ = inspect.signature(compile_fn)
@@ -852,11 +865,6 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             compiled_logits.__signature__ = inspect.signature(logits_fn)
             self.owner.logits_processor.forward = compiled_logits
-        t_bucketer, b_bucketer = forward_bucketers(
-            server_args, context_len=self.model_runner.model_config.context_len
-        )
-        self.t_bucketer = t_bucketer
-        self.b_bucketer = b_bucketer
         if is_dp_attention_enabled():
             self.extend_bs = b_bucketer.max_val
         else:
@@ -1013,6 +1021,7 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             kv_pool=self.get_direct_compile_kv_pool(),
             ignored_argnames=self._ignored_argnames(),
             prune_unused_inputs=self.direct_compile_prune_unused_inputs,
+            on_lowered=self._pp_wire_capture(),
         )
 
         @functools.wraps(fn)
@@ -1039,6 +1048,68 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
 
         return call, warmup_async
+
+    def _pp_wire_capture(self) -> Callable[..., None] | None:
+        """With SGLANG_TPU_PP_WIRE_TILES_CAPTURE, the writer of this pipeline
+        stage's forward modules for derive_pp_wire_tiles (pp_wire.WireCapture)."""
+        # The env flag first: runner state is read only while capturing.
+        if not tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.get():
+            return None
+        runner = self.model_runner
+        if not pp_wire.capture_active(is_draft=runner.is_draft_worker):
+            return None
+        directory = pp_wire.capture_dir()
+        if directory is None:
+            # The hand-off build raises the conflict on every rank.
+            logger.error(
+                "%s; the hand-off build stops the server",
+                pp_wire.capture_table_conflict(),
+            )
+            return None
+        parallel = get_parallel()
+        return pp_wire.WireCapture(
+            directory,
+            config_digest=self._pp_wire_config_digest,
+            stage=parallel.pp_rank,
+            pp_size=parallel.pp_size,
+            tp_size=parallel.tp_size,
+            layers=(runner.layer_info.start_layer, runner.layer_info.end_layer),
+            width=pp_transfer_hidden_size(runner.model_config),
+            model_opts_in=pp_wire.model_hands_on_wire_tiles(runner.model),
+        )
+
+    @functools.cached_property
+    def _pp_wire_config_digest(self) -> str:
+        """The capture's config digest, computed alike on every rank of one
+        server with no collective; needs the buckets install() sets. With the
+        process's TPU compile-cache key (kernel sources and every env knob they
+        read) and the resolved settings, equal digests mean equal programs."""
+        runner = self.model_runner
+        parallel = get_parallel()
+        model_config = runner.model_config
+        return pp_wire.capture_config_digest(
+            {
+                "model": model_config.hf_config.to_dict(),
+                "pp_size": parallel.pp_size,
+                "tp_size": parallel.tp_size,
+                "hidden_size": model_config.hidden_size,
+                "width": pp_transfer_hidden_size(model_config),
+                "dtype": str(runner.dtype),
+                "kv_cache_dtype": str(getattr(runner, "kv_cache_dtype", None)),
+                "serving": pp_wire.serving_settings(runner.server_args),
+                "spec_aux": pp_wire.spec_aux_settings(
+                    getattr(runner, "spec_aux_config", None)
+                ),
+                # Every stage's layers: stages of another partition can line up
+                # into a contiguous but foreign one.
+                "layer_partition": pp_wire.layer_partition(
+                    model_config.num_hidden_layers, parallel.pp_size
+                ),
+                "token_buckets": list(self.t_bucketer.buckets),
+                "batch_buckets": list(self.b_bucketer.buckets),
+                "kernel_inputs": tpu_kernel_inputs_digest(),
+            }
+        )
 
     def get_direct_compile_kv_pool(self):
         kv_pool = self._get_direct_compile_kv_pool_state()
@@ -1190,8 +1261,14 @@ class DecoderTpuCompilePolicy(DecoderCompilePolicy):
             )
             return buffer if buffered else buffer[: shape[0]]
 
+        hidden_shape = (num_tokens, transfer_size)
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if buffered and pp_wire.model_hands_on_wire_tiles(self.model_runner.model):
+            hidden_shape = (
+                pp_wire.proxy_wire_shape(num_tokens, transfer_size) or hidden_shape
+            )
         proxy = {
-            "hidden_states": zeros((num_tokens, transfer_size), transfer_dtype),
+            "hidden_states": zeros(hidden_shape, transfer_dtype),
             "residual": zeros((num_tokens, transfer_size), transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so

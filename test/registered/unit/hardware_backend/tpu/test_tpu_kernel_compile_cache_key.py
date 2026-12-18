@@ -17,7 +17,7 @@ from sglang.srt.environ import envs
 from sglang.srt.utils.patch_torch import monkey_patch_torch_tpu_env
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase, enter_scope
-from sglang_tpu import compile_cache
+from sglang_tpu import compile_cache, pp_wire
 from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=30, suite="base-a-test-cpu")
@@ -90,9 +90,36 @@ class TestKernelInputsDigest(CustomTestCase):
         path.write_text(text)
 
     def digest(self):
+        # A fresh compiler-flag snapshot for each digest: a worker takes it once.
+        pp_wire.compiler_flag_snapshot.cache_clear()
+        self.addCleanup(pp_wire.compiler_flag_snapshot.cache_clear)
         return compile_cache.tpu_kernel_inputs_digest(
             package_root=self.root / "sglang_tpu", srt_root=self.root / "sglang/srt"
         )
+
+    def test_the_wire_table_in_force_keys_the_digest(self):
+        # One raw table compiles tiled or plain by the compiler tag: a
+        # replaced libtpu (or other flags) must not reuse the other decision's
+        # executables.
+        spec = "compiler=0123456789ab;8192:col"
+        digests = []
+        for fingerprint in ("0123456789ab", "ba9876543210"):
+            pp_wire._effective_table.cache_clear()
+            with (
+                tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(spec),
+                patch.object(
+                    pp_wire,
+                    "process_libtpu",
+                    return_value=pp_wire.ProcessLibtpu(
+                        "/lib/libtpu.so", fingerprint, fingerprint, None
+                    ),
+                ),
+            ):
+                digests.append(self.digest())
+        pp_wire._effective_table.cache_clear()
+        self.assertNotEqual(digests[0], digests[1])
+        # Turned off, it keys like no table at all.
+        self.assertEqual(digests[1], self.base)
 
     def test_kernel_source_edits_change_the_digest(self):
         for path in (
@@ -245,6 +272,8 @@ class TestTpuPciDeviceIds(CustomTestCase):
 class TestKernelInputsTag(CustomTestCase):
     def setUp(self):
         enter_scope(self, compiler_config.patch(cache_key_tag=""))
+        pp_wire.compiler_flag_snapshot.cache_clear()
+        self.addCleanup(pp_wire.compiler_flag_snapshot.cache_clear)
 
     def test_tag_keeps_other_tags_and_replaces_its_own(self):
         compiler_config.cache_key_tag = "user|tpu-rank-assignment-v1:abc"
@@ -256,7 +285,14 @@ class TestKernelInputsTag(CustomTestCase):
         compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
         self.assertEqual(compiler_config.cache_key_tag, first)
 
+        snapshot = pp_wire.compiler_flag_snapshot
         with patch.dict(os.environ, {"LIBTPU_INIT_ARGS": "--xla_changed=1"}):
+            # Within one process the key keeps the first flag snapshot.
+            compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
+            self.assertEqual(compiler_config.cache_key_tag, first)
+            # A process started with other flags keys differently.
+            snapshot.cache_clear()
+            self.addCleanup(snapshot.cache_clear)
             compile_cache.add_tpu_kernel_inputs_to_compile_cache_key()
         replaced = compiler_config.cache_key_tag
         self.assertEqual(len(_digest_tag(replaced)), 1)
@@ -341,6 +377,39 @@ class TestKernelInputsDigestAcrossProcesses(CustomTestCase):
             digests.add(result.stdout.strip().splitlines()[-1])
         digests.add(compile_cache.tpu_kernel_inputs_digest())
         self.assertEqual(len(digests), 1, digests)
+
+
+class TestCompileCacheImports(CustomTestCase):
+    def test_loading_the_module_leaves_the_pipeline_wire_out(self):
+        # Diffusion workers load compile_cache with the plugin; the wire module
+        # (and the server-argument modules it imports) loads only for a key.
+        script = (
+            "import sys\n"
+            "import sglang_tpu.compile_cache\n"
+            "print('sglang_tpu.pp_wire' in sys.modules)\n"
+        )
+        env = {
+            **os.environ,
+            "PYTHONPATH": os.pathsep.join(
+                filter(
+                    None,
+                    (
+                        str(_SGLANG_ROOT.parent),
+                        str(_PACKAGE_ROOT.parent),
+                        os.environ.get("PYTHONPATH"),
+                    ),
+                )
+            ),
+        }
+        result = subprocess.run(
+            [sys.executable, "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip().splitlines()[-1], "False")
 
 
 _KERNEL_API_NAMES = frozenset(

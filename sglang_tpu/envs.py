@@ -607,6 +607,14 @@ class TpuEnvs:
     SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF = EnvBool(False)
     # Buffered hand-off: forwards a stage may queue for sending before it blocks.
     SGLANG_TPU_PP_BUFFERED_SEND_DEPTH = EnvInt(2)
+    # Buffered hand-off: per padded row count, the tile order the activation
+    # travels in ("[compiler=<compiler tag>;]8192:col,*:row", the tag hashing
+    # libtpu, chip, torch_tpu release and flags; empty = the plain wire); see
+    # pp_wire.py.
+    SGLANG_TPU_PP_WIRE_TILES = EnvStr("")
+    # Directory each pipeline stage writes its forwards' StableHLO modules to,
+    # for python -m sglang_tpu.tools.derive_pp_wire_tiles; needs the table off.
+    SGLANG_TPU_PP_WIRE_TILES_CAPTURE = EnvStr("")
 
     # raiden KV-offload backend
     # Seconds a raiden DMA may stay pending, from each blocking wait or, when

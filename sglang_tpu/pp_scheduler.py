@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from sglang.srt.disaggregation.base.conn import KVPoll
+from sglang_tpu import pp_wire
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pp_buffered import (
     PPBufferedHandoff,
@@ -56,6 +57,43 @@ def _check_aux_capture_relay(model: nn.Module) -> None:
         )
 
 
+class WireTilesStatus(NamedTuple):
+    """This rank's view of SGLANG_TPU_PP_WIRE_TILES."""
+
+    enabled: bool
+    # Why this rank refuses the table; the hand-off raises on every rank.
+    refusal: str | None
+    # Why a well-formed table is off here (pp_wire.wire_tiles_off_reason).
+    off_reason: str | None
+
+
+def _wire_tiles_status(model: Any, hidden: int) -> WireTilesStatus:
+    """Whether the activation travels tile-ordered (SGLANG_TPU_PP_WIRE_TILES names
+    an order for this process's compiler and the model encodes and decodes it in
+    its forward, ``pp_wire_tiles``), why this rank refuses the table, or why the
+    table is off here. The buffered hand-off raises a refusal on every rank
+    together and logs why the table is off (build_pp_buffered_handoff)."""
+    try:
+        if not pp_wire.wire_tiles_configured():
+            return WireTilesStatus(False, None, None)
+        off_reason = pp_wire.wire_tiles_off_reason()
+    except ValueError as exc:
+        return WireTilesStatus(False, str(exc), None)
+    if off_reason is not None:
+        return WireTilesStatus(False, None, off_reason)
+    if not pp_wire.model_hands_on_wire_tiles(model):
+        return WireTilesStatus(
+            False,
+            f"SGLANG_TPU_PP_WIRE_TILES is set but {type(model).__name__} does not "
+            "hand on its activation in the tile-ordered wire (pp_wire_tiles)",
+            None,
+        )
+    width_refusal = pp_wire.wire_width_refusal(hidden)
+    if width_refusal is not None:
+        return WireTilesStatus(False, width_refusal, None)
+    return WireTilesStatus(True, None, None)
+
+
 def _check_buffered_supported(scheduler: Scheduler) -> None:
     """Raise for configurations whose forwards pad to a shape a stage cannot
     derive from its own batch, which the buffered hand-off's receives must know first."""
@@ -98,6 +136,7 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
     hidden = pp_transfer_hidden_size(model_runner.model_config)
     # An aux capture slot is one layer's hidden state, not every mHC stream.
     aux_hidden = model_runner.model_config.hidden_size
+    wire_tiles = _wire_tiles_status(model_runner.model, hidden)
     if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get():
         _check_buffered_supported(scheduler)
         wave = build_pp_buffered_handoff(
@@ -112,10 +151,17 @@ def build_scheduler_pp_wave(scheduler: Scheduler) -> PPWave | PPBufferedHandoff:
             device=torch.device(model_runner.device),
             depth=tpu_envs.SGLANG_TPU_PP_BUFFERED_SEND_DEPTH.get(),
             rows_of=lambda batch: pp_forward_rows(scheduler, batch),
+            wire_tiles=wire_tiles.enabled,
+            wire_tiles_error=wire_tiles.refusal,
+            wire_tiles_off_reason=wire_tiles.off_reason,
         )
         assert policy.t_bucketer is not None and policy.b_bucketer is not None
         wave.check_hbm(_zero_residual_rows(policy.t_bucketer, policy.b_bucketer))
     else:
+        if wire_tiles.enabled or wire_tiles.refusal or wire_tiles.off_reason:
+            raise ValueError(
+                "SGLANG_TPU_PP_WIRE_TILES needs SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF"
+            )
         wave = build_pp_wave(
             pp_group=scheduler.pp_group,
             stage_group=scheduler.tp_group,

@@ -7,6 +7,7 @@ import torch
 
 from sglang.srt.layers.aux_hidden_states import AUX_HIDDEN_STATES_PROXY_KEY
 from sglang.srt.model_executor.forward_batch_info import ForwardMode, PPProxyTensors
+from sglang_tpu import pp_wire
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.pp_wave import num_relayed_aux_slots, pp_transfer_hidden_size
 
@@ -123,8 +124,16 @@ def set_profile_inputs(policy, batch, args, kwargs, tokens, prefix):
                 dtype=dtype,
             ).to(device)
 
+        hidden_shape = (rows, transfer_size)
+        # A tile-ordered hand-off delivers the activation in its wire shape.
+        if tpu_envs.SGLANG_TPU_ENABLE_PP_BUFFERED_HANDOFF.get() and (
+            pp_wire.model_hands_on_wire_tiles(runner.model)
+        ):
+            hidden_shape = pp_wire.proxy_wire_shape(rows, transfer_size) or hidden_shape
         proxy = {
-            "hidden_states": randn(transfer_size, transfer_dtype),
+            "hidden_states": torch.randn(
+                hidden_shape, generator=generator, dtype=transfer_dtype
+            ).to(device),
             "residual": randn(transfer_size, transfer_dtype),
         }
         # Serving hands the aux capture slots on with the activations, so

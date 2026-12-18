@@ -94,6 +94,8 @@ _ENV_FIELDS_NOT_KEYED = frozenset(
         "SGLANG_TPU_PP_DYNAMIC_CHUNKS",
         # PP buffered hand-off: how many sends a stage queues, on the host.
         "SGLANG_TPU_PP_BUFFERED_SEND_DEPTH",
+        # Writes each stage forward's StableHLO text next to its compile.
+        "SGLANG_TPU_PP_WIRE_TILES_CAPTURE",
         # Profiler scope.
         "SGLANG_TPU_PROFILE_NUM_CHIPS",
         "SGLANG_TPU_PROFILE_NUM_SPARSE_CORES",
@@ -214,10 +216,16 @@ def tpu_kernel_inputs_digest(
     are relative to the sglang_tpu package and sglang/srt roots, and every
     collection is sorted.
     """
+    # Imported here: diffusion workers load this module without the wire.
+    from sglang_tpu import pp_wire
+
     source_digest, env_fields = _scan_kernel_sources(
         kernel_source_roots(package_root, srt_root)
     )
     inputs = {
+        # A wire table with a compiler field compiles tiled or plain by the
+        # compiler tag, which its raw env value (in env_fields) does not show.
+        "pp_wire_tiles": pp_wire.wire_tiles_cache_key(),
         "sources": source_digest,
         # Knobs such as SGLANG_TPU_FP8_MOE_FP32_SCALES change kernel bodies
         # inside the custom op, where the FX graph cannot see them.
@@ -226,8 +234,10 @@ def tpu_kernel_inputs_digest(
             for name in env_fields
             if name not in _ENV_FIELDS_NOT_KEYED
         },
+        # The flags the compiler tag covers come from its one snapshot.
         "compiler_flags": {
-            name: os.environ.get(name) for name in _COMPILER_FLAG_ENV_VARS
+            name: pp_wire.compiler_flag_snapshot().get(name, os.environ.get(name))
+            for name in _COMPILER_FLAG_ENV_VARS
         },
         "distributions": {
             name: _distribution_version(name) for name in _TPU_STACK_DISTRIBUTIONS

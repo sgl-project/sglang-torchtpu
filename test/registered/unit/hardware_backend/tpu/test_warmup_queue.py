@@ -15,6 +15,7 @@ from sglang.srt.model_executor.forward_context import (
     get_forward_context,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import pp_wire
 from sglang_tpu.compilation import warmup_queue
 from sglang_tpu.compilation.pending_call import PendingCall
 from sglang_tpu.compilation.warmup_queue import (
@@ -23,6 +24,7 @@ from sglang_tpu.compilation.warmup_queue import (
     current_warmup_queue,
     eager_warmup,
 )
+from sglang_tpu.envs import envs as tpu_envs
 
 register_cpu_ci(est_time=1, suite="base-a-test-cpu")
 
@@ -151,6 +153,23 @@ def test_only_a_bundle_flag_under_the_direct_tracer_builds_a_store(
     with collect_warmups(group="cpu") as queue:
         assert queue.lowered_graph_store is None
     assert created == []
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_a_pipeline_wire_capture_traces_every_graph_without_the_store(
+    monkeypatch, pp_size
+):
+    # A stored graph would skip the trace the capture writes its module from;
+    # one stage captures nothing, so it keeps the store.
+    created = _distributed_queue(monkeypatch, save="/bundle")
+    monkeypatch.setattr(
+        pp_wire, "get_parallel", lambda: SimpleNamespace(pp_size=pp_size)
+    )
+    with tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"):
+        with collect_warmups(group="cpu") as queue:
+            stored = queue.lowered_graph_store is not None
+    assert stored == (pp_size == 1)
+    assert created == ([("/bundle", None)] if pp_size == 1 else [])
 
 
 def test_pending_call_restores_forward_context():

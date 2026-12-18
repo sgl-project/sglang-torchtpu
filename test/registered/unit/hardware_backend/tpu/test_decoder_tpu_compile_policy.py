@@ -989,6 +989,78 @@ class TestInstallExtendCap(_PolicyTestCase):
         policy = self._install_policy(prefill_max_requests=16, dp_attention=True)
         self.assertEqual(policy.extend_bs, 64)
 
+    def test_pipeline_wire_capture_installs_from_default_bucketers(self):
+        # TpuGraphRunner builds the policy without bucketers; install() sets
+        # them before the compile, whose wire capture digests them.
+        from sglang_tpu import pp_wire
+        from sglang_tpu.compilation import decoder_compile_policy
+        from sglang_tpu.envs import envs as tpu_envs
+
+        # The sidecar's chip kind is resolved once per process.
+        pp_wire.process_chip.cache_clear()
+        self.addCleanup(pp_wire.process_chip.cache_clear)
+        model = SimpleNamespace(
+            forward=MagicMock(), prepare_forward_batch=MagicMock(), pp_wire_tiles=True
+        )
+        self.publish_config(
+            chunked_prefill_size=None, max_prefill_tokens=2048, torch_compile_max_bs=64
+        )
+        model_runner = SimpleNamespace(
+            model=model,
+            forward=MagicMock(),
+            is_draft_worker=False,
+            pp_group=SimpleNamespace(is_first_rank=True, is_last_rank=False),
+            model_config=SimpleNamespace(
+                context_len=4096,
+                hidden_size=8192,
+                num_hidden_layers=8,
+                hf_config=SimpleNamespace(to_dict=lambda: {"num_layers": 8}),
+            ),
+            server_args=SimpleNamespace(
+                prefill_max_requests=None,
+                tpu_compile_tokens=[64, 2048],
+                tpu_compile_bs=[16],
+                unsafe_save_torch_compile_bundle=None,
+                unsafe_load_torch_compile_bundle=None,
+            ),
+            dtype=torch.float32,
+            kv_cache_dtype=torch.bfloat16,
+            layer_info=SimpleNamespace(start_layer=0, end_layer=4),
+        )
+        policy = DecoderTpuCompilePolicy(
+            model_runner=model_runner, owner=model, tracer="direct"
+        )
+        policy.backend = "eager"
+        self.assertIsNone(policy.t_bucketer)
+        captures = []
+
+        def direct_compile(fn):
+            # The hook the real _direct_compile hands direct_compile.
+            captures.append(policy._pp_wire_capture())
+            return MagicMock(), None
+
+        parallel = SimpleNamespace(pp_size=2, tp_size=1, pp_rank=0)
+        with (
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES_CAPTURE.override("/tmp/capture"),
+            tpu_envs.SGLANG_TPU_PP_WIRE_TILES.override(""),
+            patch.object(pp_wire, "get_parallel", return_value=parallel),
+            patch.object(decoder_compile_policy, "get_parallel", return_value=parallel),
+            patch.object(
+                decoder_compile_policy, "pp_transfer_hidden_size", return_value=8192
+            ),
+            patch.object(pp_wire, "serving_chip_kind", return_value="TPU7x"),
+            patch.object(policy, "_direct_compile", side_effect=direct_compile),
+            patch.object(
+                decoder_compile_policy, "is_dp_attention_enabled", return_value=False
+            ),
+            patch.object(policy, "_install_dp_idle_as_decode"),
+        ):
+            self.assertTrue(policy.install())
+        (capture,) = captures
+        self.assertIsInstance(capture, pp_wire.WireCapture)
+        self.assertEqual(capture.sidecar["stage"], 0)
+        self.assertEqual(capture.sidecar["chip"], "TPU7x")
+
     def test_context_length_does_not_cap_aggregate_chunked_prefill(self):
         model = SimpleNamespace(
             forward=MagicMock(),

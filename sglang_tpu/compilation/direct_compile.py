@@ -33,6 +33,7 @@ from sglang.srt.speculative.eagle_info import (
     EagleDraftExtendInput,
     EagleDraftInput,
 )
+from sglang_tpu import pp_wire
 from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
@@ -67,6 +68,34 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 CallbackFactory = Callable[[torch.nn.Module | None], Callable[[torch.Tensor], None]]
+
+
+class LoweredTrace(NamedTuple):
+    """A traced specialization just before it compiles, as ``on_lowered`` sees it."""
+
+    # The module's arguments and results, in order.
+    graph_inputs: tuple[torch.Tensor, ...]
+    result_tensors: tuple[torch.Tensor, ...]
+    # ``tree_util.keystr`` of each explicit tensor input's path in (args,
+    # kwargs), and of each output leaf's path, to its argument or result index.
+    input_index: dict[str, int]
+    output_index: dict[str, int]
+    # How the executable compiles: each argument's physical layout ([] =
+    # default) and the arguments donated to outputs (the KV pool).
+    argument_layouts: tuple[tuple[int, ...], ...]
+    donated_inputs: tuple[int, ...]
+    # Results that are an argument itself, not donated: torch_tpu pins such a
+    # result to the argument's layout (donated results are copies, aliased by
+    # donation; fresh outputs carry no layout).
+    passthrough_results: tuple[int, ...]
+
+    def stablehlo_text(self) -> str:
+        """The StableHLO module text this specialization compiles."""
+        return tpu_torch_compile.serialize_mlir_text(
+            tpu_torch_compile.build_mlir(
+                list(self.result_tensors), list(self.graph_inputs)
+            )
+        )
 
 
 @dataclass(frozen=True)
@@ -197,6 +226,7 @@ def direct_compile(
     ignored_argnames: tuple[str, ...] = (),
     prune_unused_inputs: bool = False,
     uses_rng: bool = False,
+    on_lowered: Callable[[LoweredTrace], None] | None = None,
 ) -> CompiledFunction:
     """Compile and dispatch ``fn`` directly, without torch.compile's
     Dynamo or AOTAutograd.
@@ -272,6 +302,10 @@ def direct_compile(
     ``uses_rng`` lifts the default TPU generator state into an input/output pair.
     Tracing leaves the serving generator unchanged; execution advances it.
 
+    ``on_lowered`` is called with each specialization this rank traces, before
+    it compiles (a diagnostic hook, e.g. to save the module text). A stored or
+    shared executable that this rank does not trace is not reported.
+
     `kv_pool` exposes every KV-cache Tensor through `get_state`; all of
     them are assumed to be mutated during inference. They are donated, and
     after execution each live tensor is rebound to its output, which reuses
@@ -314,6 +348,7 @@ def direct_compile(
         ignored_argnames=ignored_argnames,
         prune_unused_inputs=prune_unused_inputs,
         uses_rng=uses_rng,
+        on_lowered=on_lowered,
     )
     return functools.update_wrapper(compiled, fn)
 
@@ -349,8 +384,10 @@ class CompiledFunction:
         ignored_argnames: tuple[str, ...] = (),
         prune_unused_inputs: bool = False,
         uses_rng: bool = False,
+        on_lowered: Callable[[LoweredTrace], None] | None = None,
     ) -> None:
         self.fn = fn
+        self._on_lowered = on_lowered
         self.specialization_key = specialization_key
         self.cache: dict[Hashable, _CompiledArtifact] = {}
         self._signature = inspect.signature(fn)
@@ -1035,6 +1072,34 @@ class CompiledFunction:
         donated_inputs = list(
             range(len(model_inputs), len(model_inputs) + len(kv_pool_inputs))
         )
+        if self._on_lowered is not None:
+            explicit_input_start = len(model_inputs) + len(kv_pool_inputs)
+            self._on_lowered(
+                LoweredTrace(
+                    graph_inputs=tuple(graph_inputs),
+                    result_tensors=tuple(result_tensors),
+                    input_index={
+                        tree_util.keystr(path): explicit_input_start + position
+                        for position, path in enumerate(tensor_inputs_key_paths)
+                    },
+                    output_index={
+                        tree_util.keystr(path): position
+                        for position, (path, _) in enumerate(
+                            tree_util.tree_flatten_with_path(outputs)[0]
+                        )
+                    },
+                    argument_layouts=tuple(
+                        tuple(layout) for layout in argument_layouts
+                    ),
+                    donated_inputs=tuple(donated_inputs),
+                    passthrough_results=pp_wire.passthrough_results(
+                        graph_inputs,
+                        result_tensors,
+                        donated_inputs=donated_inputs,
+                        rng_output=rng_output,
+                    ),
+                )
+            )
         start = time.perf_counter()
         if async_compile:
             with dynamo_timed("direct_compile_async_submit"):
