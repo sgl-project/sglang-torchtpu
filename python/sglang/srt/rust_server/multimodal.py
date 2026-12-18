@@ -434,14 +434,20 @@ class RustMmProcessor:
             )
             stubs.append(stub)
             feature = stub
-        t, h, w = item["model_specific_data"]["image_grid_thw"]
+        model_data = {}
+        if item["modality"] in ("image", "video"):
+            grid = "video_grid_thw" if item["modality"] == "video" else "image_grid_thw"
+            t, h, w = item["model_specific_data"][grid]
+            model_data[grid] = torch.tensor([[t, h, w]], dtype=torch.long)
+        # Shaped inputs besides the feature (e.g. an audio mask) ride as
+        # `mm.aux.{index}.{ordinal}`, named in the item's metadata.
+        for ordinal, name in enumerate(item.get("auxiliary_tensor_names", ())):
+            model_data[name] = torch.from_numpy(buffers[f"mm.aux.{index}.{ordinal}"])
         return MultimodalDataItem(
             modality=_MODALITIES[item["modality"]],
             feature=feature,
             hash=item["hash"],
             identity=bytes(item["identity"]),
             offsets=[tuple(span) for span in item["offsets"]],
-            model_specific_data={
-                "image_grid_thw": torch.tensor([[t, h, w]], dtype=torch.long)
-            },
+            model_specific_data=model_data,
         )

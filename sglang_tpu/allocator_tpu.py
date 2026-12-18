@@ -41,6 +41,13 @@ from sglang_tpu.kv_free_fence import HeldPages
 # last_loc + 1 directly (skips ~8 tiny host torch ops). Identical values.
 _ALLOC_DECODE_FAST_PATH = tpu_envs.SGLANG_TPU_ALLOC_DECODE_FAST_PATH.get()
 
+# Multi-page allocations (>=4 pages, including 4-5 page SWA preallocs) take
+# contiguous runs from the low end; 1-3 page allocations per call and decode
+# steps pop from the high end in O(1) so small allocations never fragment
+# low-end runs.
+_MIN_CONTIGUOUS_PAGES = 4
+_STAGED_MERGE_THRESHOLD = 64
+
 
 def alloc_extend_vectorized_cpu(
     prefix_lens: torch.Tensor,
@@ -130,6 +137,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
     # their existing device-return contract.
     defer_decode_upload: bool = False
     extend_indices_on_host = True
+    need_sort: bool = False
 
     def clear(self) -> None:
         # Slot 0 is reserved as the dummy-padding page, so page IDs start at 1.
@@ -150,9 +158,32 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         # second release would let a later allocation hand it to two owners.
         self.page_is_free = torch.ones(self.num_pages + 1, dtype=torch.bool)
         self.page_is_free[0] = False
+        # Two-ended contiguous allocation relies on need_sort=True keeping free_pages sorted.
+        self._contiguous_alloc = (
+            tpu_envs.SGLANG_TPU_CONTIGUOUS_ALLOC.get() and self.need_sort
+        )
 
     def available_size(self):
         return super().available_size() + self.held_pages.num_pages * self.page_size
+
+    def _maybe_coalesce_staged(self, num_pages: int) -> None:
+        """Merge unguarded staged pages before a multi-page allocation only when
+        enough pages are staged and the low end is not already contiguous."""
+        if (
+            not self._contiguous_alloc
+            or num_pages < _MIN_CONTIGUOUS_PAGES
+            or self._staged_guard_event is not None
+            or self.num_staged_pages
+            < max(_STAGED_MERGE_THRESHOLD, self.num_pages // 64)
+        ):
+            return
+        if (
+            len(self.free_pages) >= num_pages
+            and int(self.free_pages[num_pages - 1]) - int(self.free_pages[0])
+            == num_pages - 1
+        ):
+            return
+        self.merge_and_sort_free()
 
     def _ensure_free_pages(self, num_pages: int) -> bool:
         """Make ``free_pages`` hold at least ``num_pages``, taking held pages
@@ -182,6 +213,22 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             self.merge_and_sort_free()
         return num_pages <= len(self.free_pages)
 
+    def _select_pages(self, num_pages: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Select ``(picked, remaining)`` without mutating ``self.free_pages``.
+
+        With ``_contiguous_alloc`` on: ``>= _MIN_CONTIGUOUS_PAGES`` takes
+        contiguous runs from the low end; smaller counts take from the high end
+        in O(1). When off (``SGLANG_TPU_CONTIGUOUS_ALLOC=0`` or ``need_sort=False``),
+        slices from the front (legacy front-pop).
+        """
+        if num_pages <= 0:
+            return self.free_pages[:0], self.free_pages
+        if not self._contiguous_alloc:
+            return self.free_pages[:num_pages], self.free_pages[num_pages:]
+        if num_pages >= _MIN_CONTIGUOUS_PAGES:
+            return _try_pop_contiguous_pages(self.free_pages, num_pages)
+        return self.free_pages[-num_pages:], self.free_pages[:-num_pages]
+
     def alloc(self, need_size: int, *, return_host: bool = False):
         # DMA consumers can keep the indices on the host; forward allocations
         # retain the device-return contract. Both paths share ownership/fences.
@@ -189,11 +236,12 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             "The allocation size should be page-aligned"
         )
         num_pages = need_size // self.page_size
+        self._maybe_coalesce_staged(num_pages)
         if not self._ensure_free_pages(num_pages):
             return None
 
-        out_pages = self.free_pages[:num_pages]
-        self.free_pages = self.free_pages[num_pages:]
+        out_pages, remaining = self._select_pages(num_pages)
+        self.free_pages = remaining
         self._mark_handed_out(out_pages)
 
         # Expand to per-token indices on CPU, uploading only for device consumers.
@@ -233,6 +281,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         else:
             num_new_pages_item = num_new_pages
 
+        self._maybe_coalesce_staged(num_new_pages_item)
         if not self._ensure_free_pages(num_new_pages_item):
             return None
 
@@ -241,10 +290,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         # Python loop in ``alloc_extend_naive``. ``prefix_lens_cpu`` and
         # ``seq_lens_cpu`` are already mirrors of the device tensors, so only
         # ``last_loc`` needs a D2H copy when it is not already on the host.
-        if num_new_pages_item > 0:
-            free_pages_cpu = self.free_pages[:num_new_pages_item]
-        else:
-            free_pages_cpu = torch.empty((0,), dtype=torch.int32, device="cpu")
+        free_pages_cpu, remaining_free_pages = self._select_pages(num_new_pages_item)
 
         if out_indices_cpu is None:
             out_indices_cpu = torch.empty(
@@ -252,10 +298,18 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
                 dtype=torch.int32,
                 device="cpu",
             )
+        # A page-aligned prefix leaves no partial page to continue, so last_loc is
+        # never read; skip its D2H copy, which waits for the in-flight forward.
+        if last_loc.device.type != "cpu" and not bool(
+            (prefix_lens_cpu % self.page_size).any()
+        ):
+            last_loc_cpu = torch.zeros(prefix_lens_cpu.shape, dtype=torch.int64)
+        else:
+            last_loc_cpu = last_loc.cpu()
         alloc_extend_vectorized_cpu(
             prefix_lens_cpu,
             seq_lens_cpu,
-            last_loc.cpu(),
+            last_loc_cpu,
             free_pages_cpu,
             out_indices_cpu,
             self.page_size,
@@ -269,7 +323,7 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
         if self.debug_mode:
             assert len(torch.unique(out_indices)) == len(out_indices)
 
-        self.free_pages = self.free_pages[num_new_pages_item:]
+        self.free_pages = remaining_free_pages
         self._mark_handed_out(free_pages_cpu)
         return out_indices.int()
 
@@ -312,11 +366,15 @@ class TpuPagedTokenToKVPoolAllocator(PagedTokenToKVPoolAllocator):
             None if fast else torch.zeros(bs, dtype=torch.int32, device="cpu")
         )
         if num_new_pages > 0:
-            new_page_ids = self.free_pages[:num_new_pages]
+            if self._contiguous_alloc:
+                new_page_ids = self.free_pages[-num_new_pages:]
+                self.free_pages = self.free_pages[:-num_new_pages]
+            else:
+                new_page_ids = self.free_pages[:num_new_pages]
+                self.free_pages = self.free_pages[num_new_pages:]
             start_new_pages = torch.cumsum(need_new_pages, 0) - need_new_pages
             mask = need_new_pages.to(torch.bool)
             per_req_new_page[mask] = new_page_ids[start_new_pages[mask].long()]
-            self.free_pages = self.free_pages[num_new_pages:]
             self._mark_handed_out(new_page_ids)
 
         #   need_new_pages[i] == 1  →  out_indices[i] = new_page * page_size
@@ -442,3 +500,56 @@ def host_return_allocators(allocator) -> list[TpuPagedTokenToKVPoolAllocator]:
         ):
             return inner
     return []
+
+
+def _try_pop_contiguous_pages(
+    free_pages: torch.Tensor, num_pages: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select ``num_pages`` from strictly-increasing sorted ``free_pages``,
+    preferring a single contiguous run else longest runs first (SPMD-stable)."""
+    n = free_pages.numel()
+    assert 0 < num_pages <= n, f"num_pages={num_pages} out of range for n={n}"
+    if num_pages == 1 or num_pages == n:
+        return free_pages[:num_pages], free_pages[num_pages:]
+    if int(free_pages[num_pages - 1]) - int(free_pages[0]) == num_pages - 1:
+        return free_pages[:num_pages], free_pages[num_pages:]
+
+    breaks = (
+        torch.nonzero(free_pages[1:] != free_pages[:-1] + 1, as_tuple=False).reshape(-1)
+        + 1
+    )
+    starts = torch.cat((torch.zeros(1, dtype=torch.int64), breaks))
+    ends = torch.cat((breaks, torch.tensor([n], dtype=torch.int64)))
+    lengths = ends - starts
+
+    fits = torch.nonzero(lengths >= num_pages, as_tuple=False).reshape(-1)
+    if fits.numel() > 0:
+        s = int(starts[int(fits[0])])
+        e = s + num_pages
+        return free_pages[s:e], torch.cat((free_pages[:s], free_pages[e:]))
+
+    # No single run fits: take the minimum prefix of longest runs via
+    # cumsum/searchsorted, then slice picked & kept intervals (no boolean mask).
+    order = torch.argsort(lengths, descending=True, stable=True)
+    cum = torch.cumsum(lengths[order], 0)
+    m = int(torch.searchsorted(cum, num_pages)) + 1
+    sel = order[:m]
+    sel_starts = starts[sel].tolist()
+    sel_lens = lengths[sel].clone()
+    sel_lens[-1] -= int(cum[m - 1]) - num_pages
+    sel_lens_list = sel_lens.tolist()
+
+    picked = torch.cat(
+        [free_pages[s : s + ln] for s, ln in zip(sel_starts, sel_lens_list)]
+    )
+    taken = sorted((s, s + ln) for s, ln in zip(sel_starts, sel_lens_list))
+    kept: list[torch.Tensor] = []
+    prev = 0
+    for s, e in taken:
+        if prev < s:
+            kept.append(free_pages[prev:s])
+        prev = e
+    if prev < n:
+        kept.append(free_pages[prev:n])
+    remaining = torch.cat(kept) if kept else free_pages[:0]
+    return picked, remaining

@@ -63,12 +63,16 @@ from sglang.srt.managers.io_struct import (
     wrap_as_pickle,
 )
 from sglang.srt.managers.load_snapshot import (
+    PushedToRanks,
+    UnsentToRanks,
     create_load_snapshot_reader,
+    pushed_counts_path,
+    unsent_counts_path,
     zmq_reader_owner,
 )
 from sglang.srt.observability.cpu_monitor import start_cpu_monitor_thread
 from sglang.srt.observability.trace import process_tracing_init
-from sglang.srt.runtime_context import get_observability
+from sglang.srt.runtime_context import get_observability, get_parallel, get_serving
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.utils import (
     configure_logger,
@@ -425,6 +429,23 @@ class MultiTokenizerRouter:
         self.receive_from_worker = get_zmq_socket(
             context, zmq.PULL, port_args.tokenizer_worker_ipc_name, True
         )
+        # Every worker's generations, counted as they are relayed, in a file
+        # each worker reads for /v1/loads; created before the workers start.
+        self.pushed_to_ranks = PushedToRanks.shared(
+            pushed_counts_path(port_args.instance_id),
+            get_parallel().num_dp_ranks,
+            create=True,
+        )
+        # And the file each worker counts the requests it has not sent yet,
+        # and their input ids, in. uvicorn starts a replacement worker only
+        # once the old one is gone; the extra rows are for the workers SIGTTIN
+        # adds, and for a starting worker whose claim fails on a row another
+        # worker is briefly probing.
+        UnsentToRanks.create_shared(
+            unsent_counts_path(port_args.instance_id),
+            get_parallel().num_dp_ranks,
+            num_rows=2 * get_serving().tokenizer_worker_num,
+        )
         self._loop = asyncio.new_event_loop()
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
@@ -505,7 +526,8 @@ class MultiTokenizerRouter:
                     await async_sock_send(self.send_to_scheduler, recv_obj)
                 continue
 
-            await async_sock_send(self.send_to_scheduler, recv_obj)
+            with self.pushed_to_ranks.sending(recv_obj):
+                await async_sock_send(self.send_to_scheduler, recv_obj)
 
     async def handle_loop(self):
         """Backward path: detokenizer → route results to correct worker."""

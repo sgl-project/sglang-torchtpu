@@ -4,10 +4,8 @@
 Design highlights:
   - Preserves exact per-tensor wire dtypes (e.g. float32 for Qwen3.5 GDN A_log /
     dt_bias alongside bfloat16 projection weights).
-  - Supports 3D grouped MoE expert tensors (`.experts.gate_up_proj` /
-    `.experts.down_proj`) with EP dim-0 sharding: each EP rank receives only its
-    own `E // ep_size` local experts and unrolls them into per-expert HF names
-    (`experts.{id}.{gate,up,down}_proj.weight`) for SGLang's online loader.
+  - Each EP rank receives its share of grouped expert weights and biases.
+    GPT-OSS loads grouped weights directly. Other loaders get per-expert keys.
   - Zero resident HBM staging overhead during rollout generation: staging
     tensors are bound only during the active weight-sync window (so tpu-sync's
     ON_ARRIVAL / PRE_TILED tree broadcast has valid device layouts; see
@@ -37,6 +35,14 @@ _PER_EXPERT_PROJECTIONS: dict[str, tuple[str, ...]] = {
 # TODO(syangx39): SGLang models define `fused_expert_params_mapping` locally in
 # `load_weights()`; replace this regex once an upstream sglang seam exposes it.
 _GROUPED_EXPERT_RE = re.compile(r"\.experts\.(gate_up_proj|down_proj)$")
+_GROUPED_EXPERT_BIAS_RE = re.compile(r"\.experts\.(gate_up_proj_bias|down_proj_bias)$")
+
+
+def _accepts_grouped_expert_keys(model: torch.nn.Module) -> bool:
+    # Inkling uses fused storage but requires per-expert keys for online updates.
+    from sglang.srt.models.gpt_oss import GptOssForCausalLM
+
+    return isinstance(model, GptOssForCausalLM)
 
 
 class ReceiveSpec(msgspec.Struct, frozen=True):
@@ -68,11 +74,14 @@ def build_receive_spec(
     *,
     ep_size: int,
     ep_rank: int,
+    unroll_grouped_experts: bool = True,
 ) -> ReceiveSpec:
     """Describe the receive slice for `name` on this TP/EP rank."""
     dtype = parse_dtype(dtype_name)
     ndim = len(global_shape)
-    is_grouped_expert = ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None
+    is_grouped_weight = ndim == 3 and _GROUPED_EXPERT_RE.search(name) is not None
+    is_grouped_bias = ndim == 2 and _GROUPED_EXPERT_BIAS_RE.search(name) is not None
+    is_grouped_expert = is_grouped_weight or is_grouped_bias
     if is_grouped_expert and ep_size > 1:
         if global_shape[0] % ep_size != 0:
             raise ValueError(
@@ -85,12 +94,16 @@ def build_receive_spec(
             global_shape=list(global_shape),
             local_shape=[local_experts, *global_shape[1:]],
             dtype=dtype,
-            mesh_shape=[ep_size, 1, 1],
-            sharding_spec=["tp", "", ""],
+            mesh_shape=[ep_size, *([1] * (ndim - 1))],
+            sharding_spec=["tp", *([""] * (ndim - 1))],
             global_shard_indices=[ep_rank],
-            first_expert=ep_rank * local_experts,
+            first_expert=(
+                ep_rank * local_experts
+                if (is_grouped_weight and unroll_grouped_experts)
+                else None
+            ),
         )
-    first_expert = 0 if is_grouped_expert else None
+    first_expert = 0 if (is_grouped_weight and unroll_grouped_experts) else None
     # TODO(syangx39): Receive only this rank's TP slice for non-expert weights
     # using SGLang's param loader layouts so DCN bytes do not scale with TP.
     return ReceiveSpec(
@@ -166,6 +179,7 @@ class TpuSyncReceiver:
         self._staging: list[torch.Tensor] | None = None
 
         names = sorted(weight_shapes)
+        unroll_grouped_experts = not _accepts_grouped_expert_keys(model)
         self._specs = [
             build_receive_spec(
                 name,
@@ -173,6 +187,7 @@ class TpuSyncReceiver:
                 weight_dtypes[name],
                 ep_size=ep_size,
                 ep_rank=ep_rank,
+                unroll_grouped_experts=unroll_grouped_experts,
             )
             for name in names
         ]

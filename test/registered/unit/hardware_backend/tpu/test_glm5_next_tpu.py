@@ -82,6 +82,162 @@ class TestGlm5NextTpu(unittest.TestCase):
         partition = [int(n) for n in plan.env["SGLANG_PP_LAYER_PARTITION"].split(",")]
         self.assertEqual((len(partition), sum(partition)), (8, 45))
 
+    def test_attention_tp_recipes_use_the_direct_tracer(self):
+        # Under Dynamo every graph compiles to a different program on each rank,
+        # which returns garbage on libtpu 0.0.50 (torch_tpu#7450), so every
+        # attention-TP recipe traces with the direct tracer.
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[5])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        from benchmark.tpu.launch_server import load_recipe, plan_launch
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import (
+            accuracy,
+            mtp,
+            mtp_mk,
+            pd,
+            pd_pp8_tp8,
+            perf_mtp_mk,
+            server,
+            server_mk,
+        )
+        from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
+            agentx_1m_pd,
+        )
+
+        attention_tp = {
+            "server": server.CONFIG,
+            "mtp": mtp.CONFIG,
+            "accuracy": accuracy.CONFIG,
+            "server_mk": server_mk.CONFIG,
+            "mtp_mk": mtp_mk.CONFIG,
+            "perf_mtp_mk": perf_mtp_mk.CONFIG,
+            "pd prefill": pd.PREFILL_CONFIG,
+            "pd decode": pd.DECODE_CONFIG,
+            "pd_pp8_tp8 decode": pd_pp8_tp8.DECODE_CONFIG,
+            "agentx_1m_pd decode": agentx_1m_pd.DECODE_CONFIG,
+        }
+        for name, config in attention_tp.items():
+            with self.subTest(name):
+                self.assertEqual(config["server_args"]["tpu_compile_tracer"], "direct")
+        # Attention-DP roles keep the Dynamo whole-model fallback.
+        for name, config in zip(
+            ("prefill", "decode"), pd.roles(prefill_dp=True, decode_dp=True)
+        ):
+            with self.subTest(f"pd attention-DP {name}"):
+                self.assertEqual(config["server_args"]["tpu_compile_tracer"], "dynamo")
+
+        command = plan_launch(
+            load_recipe("recipe/configs/glm_5_3_flash/mtp.py"), inherited={}
+        ).command
+        tracer = command.index("--tpu-compile-tracer")
+        self.assertEqual(command[tracer + 1], "direct")
+
+    def test_pd_prefill_keeps_a_host_only_prefix_cache(self):
+        # pd.py's prefill caches prefixes with KDA states in the host pool only;
+        # its running requests must not be capped by the state slots, its KV pool
+        # must not outgrow the states a hit needs, and the decode and every other
+        # role built from pd.py stay without the cache.
+        import sys
+        from copy import deepcopy
+
+        repo_root = str(Path(__file__).resolve().parents[5])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+
+        from benchmark.tpu.launch_server import load_recipe, plan_launch
+        from benchmark.tpu.recipe.configs.glm_5_3_flash import (
+            accuracy,
+            pd,
+            pd_pp8_tp8,
+            server_mk,
+            server_pp8,
+        )
+        from benchmark.tpu.recipe.configs.glm_5_3_flash.experimental import (
+            agentx_1m_pd,
+        )
+        from sglang.srt import runtime_context as rc
+        from sglang.srt.mem_cache.kv_cache_configurator import KVCacheConfigurator
+
+        host_only = "SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT"
+        plan = plan_launch(
+            load_recipe("recipe/configs/glm_5_3_flash/pd.py:PREFILL_CONFIG"),
+            # Unset, the launcher resolves the machine's own hostname.
+            inherited={"SGLANG_HOST_IP": "10.0.0.1"},
+        )
+        args = plan.config.server_args
+        self.assertEqual(plan.env[host_only], "1")
+        self.assertFalse(args["disable_radix_cache"])
+        self.assertEqual(args["mamba_radix_cache_strategy"], "extra_buffer")
+        self.assertEqual(args["hybrid_cache_checkpoints_level"], 2)
+        self.assertTrue(args["enable_hierarchical_cache"])
+        self.assertEqual(args["hicache_io_backend"], "raiden")
+        host_states = round(args["max_mamba_cache_size"] * args["hicache_ratio"])
+        self.assertLessEqual(
+            args["max_total_tokens"], host_states * args["context_length"]
+        )
+        self.assertEqual(args["max_total_tokens"] % args["page_size"], 0)
+
+        # At MR 1 any slot count passes. At 34 (accuracy.py's) the 5 slots a
+        # device-snapshot request holds would cap it at 33.
+        raised = deepcopy(pd.roles()[0])
+        raised["server_args"]["max_running_requests"] = 34
+        raised = pd.with_prefix_cache(raised)
+        raised_args = raised["server_args"]
+        with (
+            envs.SGLANG_OPT_MAMBA_HOST_ONLY_CHECKPOINT.override(
+                raised["runtime_env"].get(host_only) == "1"
+            ),
+            rc.get_context().override_server_args(
+                disable_radix_cache=raised_args["disable_radix_cache"],
+                mamba_radix_cache_strategy=raised_args["mamba_radix_cache_strategy"],
+                enable_hierarchical_cache=raised_args["enable_hierarchical_cache"],
+                disable_overlap_schedule=False,
+            ),
+        ):
+            slots_per_request = KVCacheConfigurator._calculate_mamba_ratio(
+                SimpleNamespace()
+            )
+        self.assertGreaterEqual(
+            raised_args["max_mamba_cache_size"] // slots_per_request, 34
+        )
+
+        # Sized for any recipe's request slots and context, the pool stays within
+        # the largest the TP8 prefill has run with; uncapped, MR 34 alone would exceed it.
+        operating_points = {
+            "pd MR 34": raised,
+            "accuracy": accuracy.CONFIG,
+            "server_mk": server_mk.CONFIG,
+            "server_pp8": server_pp8.CONFIG,
+            "pd_pp8_tp8": pd_pp8_tp8.PREFILL_CONFIG,
+        }
+        for point in agentx_1m_pd.POINTS:
+            agentx = agentx_1m_pd.get_config(point)
+            operating_points[f"agentx prefill {point}"] = agentx["prefill"]
+            operating_points[f"agentx decode {point}"] = agentx["decode"]
+        for name, config in operating_points.items():
+            with self.subTest(name):
+                role = deepcopy(pd.roles()[0])
+                for key in ("max_running_requests", "context_length"):
+                    role["server_args"][key] = config["server_args"][key]
+                sized = pd.with_prefix_cache(role)["server_args"]
+                self.assertLessEqual(sized["max_total_tokens"], 2_977_152)
+
+        others = {
+            "pd decode": pd.DECODE_CONFIG,
+            "pd_pp8_tp8 prefill": pd_pp8_tp8.PREFILL_CONFIG,
+            "pd attention-DP prefill": pd.roles(prefill_dp=True, decode_dp=True)[0],
+        }
+        for name, config in others.items():
+            with self.subTest(name):
+                self.assertTrue(config["server_args"]["disable_radix_cache"])
+                self.assertNotIn("enable_hierarchical_cache", config["server_args"])
+                self.assertNotIn(host_only, config["runtime_env"])
+        # The AgentX P/D prefill keeps its own device-snapshot cache.
+        self.assertNotIn(host_only, agentx_1m_pd.PREFILL_CONFIG["runtime_env"])
+
     def test_mhc_envs_off_select_the_traceable_torch_path(self):
         with ExitStack() as stack:
             for env in _MHC_ENVS:

@@ -3225,6 +3225,13 @@ class Scheduler(
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
+            # The embedded Rust listener counts its generations as it drains
+            # them; the receiver counts a TokenizerManager's.
+            get_received=lambda: (
+                self.rust_server.received
+                if self.rust_server is not None
+                else self.request_receiver.received
+            ),
         )
 
     def init_kv_weight_version_tracker(self) -> None:
