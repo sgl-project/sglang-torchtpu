@@ -40,24 +40,35 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# 8K-prompt sweeps (PP16, PP8 x TP2, 8K chunks): knee dips stay at or above it;
+# light-load work stays below it (fractions of a full step per stage).
+_SPREAD_HOLD_FRACTION = 0.75
+
 
 def pending_step_limit(scheduler: Scheduler) -> int:
     """Spread outstanding prefill work over stages, rounded up to a bucket.
 
     Outstanding work is the unscheduled tokens of waiting and partial
     requests plus the chunks launched into the pipeline whose results have
-    not come back. A lone prompt splits into ``spread`` chunks per stage; under
-    load the chunks grow with the work already in flight. Every stage runs
-    every chunk, so a costly chunk already in the pipeline lengthens the
+    not been processed. A lone prompt splits into ``spread`` chunks per stage;
+    under load the chunks grow with the work already in flight. Every stage
+    runs every chunk, so a costly chunk already in the pipeline lengthens the
     pipeline's fill and drain; under the lockstep wave the slowest forward of
     each wave also holds back the other stages.
     Below a full step per stage, the work is split over ``spread`` times as
-    many steps; at or above it, every step takes the largest bucket.
+    many steps; at or above it, the limit is the largest bucket. Once the
+    work reaches a full step per stage, a dip that stays at or above
+    ``_SPREAD_HOLD_FRACTION`` of it keeps one step per stage until the work
+    falls below that or no prefill is in flight: a split step shrinks the work
+    in flight, which this count includes, so near saturation one dip would
+    otherwise keep splitting the steps by the spread. The hold is state on the
+    scheduler, updated only when the scheduler tries to admit a prefill.
     """
     cost = scheduler._tpu_pp_chunk_cost
     pp_size, top = get_parallel().pp_size, cost.buckets[-1]
     # A full step holds at most the admission cap; a compile bucket above it only pads.
     full_step = min(top, scheduler.chunked_prefill_size)
+    full_pipeline = pp_size * full_step
     requests = list(scheduler.waiting_queue)
     if scheduler.chunked_req is not None:
         requests.append(scheduler.chunked_req)
@@ -84,18 +95,32 @@ def pending_step_limit(scheduler: Scheduler) -> int:
             cached = matched_prefix_len(scheduler.tree_cache, req)
             cached_prefix[req.rid] = cached
         pending += max(len(req.origin_input_ids) + len(req.output_ids) - cached, 0)
-        if pending >= pp_size * full_step:
+        if pending >= full_pipeline:
             # The limit saturates at a full step; the rest need no match.
             break
     # A micro-batch slot holds its batch until the result is processed, when
     # the same batch is recorded as the slot's last batch.
-    for batch, done in zip(scheduler.mbs, scheduler.last_mbs):
-        if batch is not None and batch is not done:
-            pending += _prefill_tokens(batch)
-    if pending >= pp_size * full_step:
+    in_flight = sum(
+        _prefill_tokens(batch)
+        for batch, done in zip(scheduler.mbs, scheduler.last_mbs)
+        if batch is not None and batch is not done
+    )
+    if in_flight == 0:
+        scheduler._tpu_pp_chunk_held = False
+    pending += in_flight
+    if pending >= full_pipeline:
+        scheduler._tpu_pp_chunk_held = True
         return top
+    spread = scheduler._tpu_pp_chunk_spread
+    if (
+        scheduler._tpu_pp_chunk_held
+        and pending >= _SPREAD_HOLD_FRACTION * full_pipeline
+    ):
+        spread = 1.0
+    else:
+        scheduler._tpu_pp_chunk_held = False
     granule = cost.granularity
-    granules = math.ceil(pending / (pp_size * scheduler._tpu_pp_chunk_spread * granule))
+    granules = math.ceil(pending / (pp_size * spread * granule))
     return min(top, max(granule, granules * granule))
 
 
@@ -418,6 +443,9 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
         )
     scheduler._tpu_pp_chunk_cost = cost
     scheduler._tpu_pp_chunk_spread = spread
+    # Set at a full step per stage (see pending_step_limit);
+    # cleared below the hold fraction or with no prefill in flight.
+    scheduler._tpu_pp_chunk_held = False
     # Cached prefix tokens of each waiting request, matched once.
     scheduler._tpu_pp_cached_prefix = {}
     if get_parallel().pp_rank == 0 and get_parallel().tp_rank == 0:

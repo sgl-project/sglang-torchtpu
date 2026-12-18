@@ -262,8 +262,13 @@ on the value.
 `SGLANG_TPU_PP_CHUNK_SPREAD` (default `2`, finite, at least `1`) divides the
 pending share further while the pending work is under one full step per stage,
 so a lightly loaded pipeline runs more, smaller steps and each request crosses
-the stages sooner; from one full step per stage up, every step takes the
-largest bucket. `1` keeps one step per stage at every load.
+the stages sooner; from one full step per stage up, the limit is the largest
+bucket. Once the work has reached a full step per stage, it keeps one step per
+stage until the work falls below 3/4 of that or no prefill is in flight, so a
+dip near saturation does not split the steps and shrink the work in flight.
+The hold is checked only when the scheduler tries to admit a prefill: work
+that drains while nothing waits keeps it until the next admission attempt.
+`1` keeps one step per stage at every load.
 
 ## Notes
 
