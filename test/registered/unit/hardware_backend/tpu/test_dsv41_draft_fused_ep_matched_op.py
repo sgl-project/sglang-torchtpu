@@ -1289,6 +1289,11 @@ def test_real_push_op_traces_fp4_bq_with_k_shard_shared(monkeypatch):
         rc_closed = jax.make_jaxpr(lambda *a, w: checked(*a, shared=w))(*args, w=shared)
         rc_keys = list(layer_k512._LAYER_SM_CACHE)
         layer_k512._LAYER_SM_CACHE.clear()
+        # The routing-metadata prologue would replace FP4_BQ's routing: refused.
+        with tpu_envs.SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS.override(True):
+            with pytest.raises(ValueError, match="FP4_BQ"):
+                jax.make_jaxpr(lambda *a, w: op(*a, shared=w))(*args, w=shared)
+        layer_k512._LAYER_SM_CACHE.clear()
     assert len(closed.out_avals) == 1 and not any(
         "return_routing" in str(k) for k in keys
     )

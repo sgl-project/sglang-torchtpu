@@ -1119,6 +1119,14 @@ def fused_ep_moe_push(
     )
     t_local = token_layout.local_rows
     T = ep * t_local
+    if bq_tile_k is not None and routing_meta_pallas_enabled():
+        # FP4_BQ routes with the default path's precision (bq_router_scores and
+        # BF16 router weights); the Pallas routing-metadata prologue would
+        # recompute those weights.
+        raise ValueError(
+            "SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS cannot run with the FP4_BQ "
+            "format (bq_tile_k)"
+        )
     has_x_scale = x_scale is not None
     if has_x_scale:
         if not form.quantized_activations:

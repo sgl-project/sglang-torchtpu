@@ -55,7 +55,22 @@ def matched_enabled() -> bool:
 def check_env() -> None:
     """Startup check (TPU platform server-args validation, so a refusal stops the
     server rather than the plugin load): the draft's fused EP needs the replicated
-    shared expert."""
+    shared expert; the default MoE path cannot feed the whole-draft megakernel;
+    the matched op computes its own routing, which the routing-metadata prologue
+    would replace."""
+    if default_moe_enabled() and tpu_envs.SGLANG_TPU_DSV41_L2_DRAFT_MK.get():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE=1 keeps the draft's routed experts "
+            "on gmm_v2, but SGLANG_TPU_DSV41_L2_DRAFT_MK=1 needs them as local "
+            "expert tables: unset one of them."
+        )
+    if matched_enabled() and tpu_envs.SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS.get():
+        raise ValueError(
+            "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1 routes with the default "
+            "path's precision inside the fused op; "
+            "SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS=1 would replace that "
+            "routing: unset one of them."
+        )
     if shared_expert_tp_enabled() and matched_enabled():
         raise ValueError(
             "SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED=1 runs the draft's shared "

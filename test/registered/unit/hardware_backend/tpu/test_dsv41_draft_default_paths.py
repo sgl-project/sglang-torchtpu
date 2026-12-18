@@ -80,6 +80,27 @@ class TestDraftSharedExpertTp(CustomTestCase):
             # load (where the loader would swallow it and drop the TPU hooks).
             self.assertEqual(len(ddp.hook_specs()), 1)
 
+    def test_default_moe_refused_with_the_whole_draft_megakernel(self):
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_L2_DRAFT_MK.override(True),
+        ):
+            with self.assertRaisesRegex(ValueError, "L2_DRAFT_MK"):
+                ddp.check_env()
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_L2_DRAFT_MK.override(False),
+        ):
+            ddp.check_env()
+
+    def test_matched_refused_with_the_routing_metadata_prologue(self):
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_FUSED_EP_MATCHED.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_MOE_ROUTING_META_PALLAS.override(True),
+        ):
+            with self.assertRaisesRegex(ValueError, "ROUTING_META_PALLAS"):
+                ddp.check_env()
+
     def test_platform_startup_runs_the_check(self):
         import sglang_tpu.tpu_platform as tp
 

@@ -40,6 +40,9 @@ LAYOUT2_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     "SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ": "0",
     "SGLANG_TPU_DSV41_DRAFT_FUSED_EP": "0",
     "SGLANG_TPU_DSV41_DRAFT_DEFAULT_MOE": "1",
+    # The whole-draft megakernel reads the draft's local expert tables, which the
+    # default MoE path does not build (refused at startup).
+    "SGLANG_TPU_DSV41_L2_DRAFT_MK": "0",
 }
 DP8_DRAFT_DEFAULT_ENV: dict[str, str | None] = {
     **DRAFT_DEFAULT_ENV,
