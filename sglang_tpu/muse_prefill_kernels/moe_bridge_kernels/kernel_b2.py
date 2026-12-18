@@ -1205,12 +1205,13 @@ def dequant_both_halves_gmm_layout(
 ) -> jax.Array:
     """Single-pass Pallas dequant of both halves directly into `bf16[ep, 2, half_tok, hidden // 128, 128]`.
 
-    Row-tiled over `(ep_sz, 2, half_tok // row_tile)` (`row_tile <= 256`) so VMEM stays <= 12 MiB at all T.
+    Row-tiled over `(ep_sz, 2, half_tok // row_tile)` (`row_tile <= 512` for `hidden <= 4096`) so VMEM stays <= 18 MiB at all T.
     """
     ep_sz, half_tok, raw_cols = ag_i8_0.shape
     packed_sc = ag_sc_0 is None
     hidden_sz = (raw_cols - LANE) if packed_sc else raw_cols
-    row_tile = _select_dequant_row_tile(half_tok, 256)
+    max_rt = 512 if hidden_sz <= 4096 else 256
+    row_tile = _select_dequant_row_tile(half_tok, max_rt)
     num_rt = half_tok // row_tile
     t_step = (
         256
