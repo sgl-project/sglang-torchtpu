@@ -136,6 +136,44 @@ _CHILD = textwrap.dedent(
          mock.patch.object(ttc, "execute", return_value=list(OUTS) + [torch.zeros(1)]) as execute:
         a(((torch.zeros(3),), {}))
     result["rng"] = [execute.call_count, len(built)]
+    # 6. The bound-leaves entry (SGLANG_TPU_DSV41_LEAN_VERIFY): the runner gets the
+    # same inputs as from the call, prefix cache on and off, and a mutated input
+    # is written back into the given leaf.
+    seen = []
+    def recording_runner(executable, shapes, reconstruct, rng):
+        def runner(inputs):
+            seen.append(inputs)
+            return [torch.ones(1), torch.full((3,), 7.0)]
+        return runner
+    ttc.make_compiled_runner = recording_runner
+    path = (tree_util.SequenceKey(0), tree_util.SequenceKey(0))
+    model = (torch.zeros(1), torch.zeros(1))
+    leaves_result = []
+    for prefix in (True, False):
+        with tpu_envs.SGLANG_TPU_DIRECT_COMPILE_USE_FAST_RUNNER.override(True):
+            a = dc._CompiledArtifact(
+                executable=Loaded(),
+                model_inputs=model,
+                kv_pool=None,
+                tensor_inputs_key_paths=(path,),
+                tensor_inputs_traced_shapes=((3,),),
+                output_treespec=tree_util.tree_structure(0),
+                output_count=1,
+                mutated_input_paths=(path,),
+                use_prefix_cache=prefix,
+            )
+        leaf, given = torch.zeros(3), torch.zeros(3)
+        a(((leaf,), {}))
+        via_call = seen[-1]
+        out = a(None, leaves=[given])
+        via_leaves = seen[-1]
+        leaves_result.append([
+            len(via_call), len(via_leaves),
+            via_call[0] is model[0] and via_leaves[0] is model[0],
+            via_call[2] is leaf, via_leaves[2] is given,
+            float(leaf.sum()), float(given.sum()), float(out),
+        ])
+    result["leaves"] = leaves_result
     print("RESULT " + json.dumps(result))
     """
 )
@@ -200,6 +238,14 @@ class TestFastRunnerDispatch(CustomTestCase):
 
     def test_rng_graphs_keep_execute(self):
         self.assertEqual(self.result["rng"], [1, 0])
+
+    def test_bound_leaves_launch_the_inputs_the_call_binds(self):
+        """SGLANG_TPU_DSV41_LEAN_VERIFY's entry: leaves bound by the caller take the
+        place of the call's walk (prefix cache on, then off), and a mutated input
+        is copied back into the given leaf, not looked up in a call."""
+        self.assertEqual(
+            self.result["leaves"], [[3, 3, True, True, True, 21.0, 21.0, 1.0]] * 2
+        )
 
 
 if __name__ == "__main__":

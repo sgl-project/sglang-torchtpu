@@ -100,6 +100,13 @@ class _Entry(msgspec.Struct, frozen=True):
     row_slots: tuple
 
 
+class _PrepFields(msgspec.Struct, frozen=True):
+    """The batch fields DraftFbMemo.refresh_prep reads."""
+
+    req_pool_indices: Any
+    spec_info: Any
+
+
 class _Recording(msgspec.Struct):
     memo: Any
     key: tuple
@@ -253,6 +260,22 @@ class DraftFbMemo(FbMemo):
             spec_info=spec_info,
             tables=tables,
             batch=template,
+        )
+
+    def entry(self, key: tuple) -> Optional[_Entry]:
+        """The entry for ``key`` (reuse's key with the host slots), or None."""
+        return self._entries.get(key)
+
+    def served_without_batch(self, entry: _Entry, *, policy, req_pool_indices) -> None:
+        """SGLANG_TPU_DSV41_LEAN_DRAFT: a forward served from
+        ``entry`` without building its batches. What a hit does outside them:
+        the entry kept as most recent, spec_info's padding record and
+        refresh_prep."""
+        self._entries.move_to_end(entry.key)
+        entry.spec_info.record_padding(**entry.padding)
+        self.refresh_prep(
+            policy,
+            _PrepFields(req_pool_indices=req_pool_indices, spec_info=entry.spec_info),
         )
 
     def refresh_prep(self, policy, batch) -> None:

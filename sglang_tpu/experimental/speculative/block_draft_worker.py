@@ -248,9 +248,17 @@ class TpuBlockDraftWorker(TpuDraftWorker):
     ) -> torch.Tensor | tuple[torch.Tensor, ...]:
         accept = None
         if accept_variant is not None:
-            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the accept op's whole body, traced
-            # here ahead of the KV write that commits its lengths.
-            accept = FUSED_ACCEPT[accept_variant](*accept_inputs)
+            from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+            front = sc_wait_fills.active_commit_front()
+            if front is not None and front.variant == accept_variant:
+                accept = sc_wait_fills.finish_sim_accept(
+                    front, accept_inputs[0], accept_inputs[1], accept_inputs[5]
+                )
+            else:
+                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER: the accept op's whole body, traced
+                # here ahead of the KV write that commits its lengths.
+                accept = FUSED_ACCEPT[accept_variant](*accept_inputs)
             commit_lens, pack_tokens = accept.accept_lens, accept.accept_tokens
         tail = self._write_draft_kv_tail(
             target_hidden=target_hidden,
@@ -290,12 +298,20 @@ class TpuBlockDraftWorker(TpuDraftWorker):
             target_hidden = target_hidden[row_index]
         kv_pool = self.model_runner.token_to_kv_pool
         if isinstance(kv_pool, DeepSeekV4TokenToKVPool):
+            from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+            front = sc_wait_fills.active_commit_front()
+            swa_loc = (
+                front.swa_loc
+                if front is not None and front.swa_loc is not None
+                else swa_commit_records(cache_loc, cache_loc_2d, commit_lens)
+            )
             return _write_deepseek_v4_draft_kv(
                 draft_model=self.model_runner.model,
                 pool=kv_pool,
                 target_hidden=target_hidden,
                 positions=positions,
-                swa_loc=swa_commit_records(cache_loc, cache_loc_2d, commit_lens),
+                swa_loc=swa_loc,
             )
         # The fused rpa_v3 pool forbids set_kv_buffer (write_target_hidden_kv);
         # dense DFlash and DSpark drafts share one K/V layout and Pallas writer.

@@ -58,9 +58,9 @@ def mid_prompt_sample_skip_on() -> bool:
 
 
 def shared_extend_positions_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_SHARED_EXTEND_POSITIONS.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_SHARED_EXTEND_POSITIONS)
 
 
 STATS: Dict[str, int] = {

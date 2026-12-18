@@ -43,6 +43,7 @@ def _cache(*, acks, queue):
     )
     cache = _Cache()
     cache.cache_controller = cc
+    cache.transfers_in_flight = lambda: False
     cache.enable_storage = True
     cache.tp_world_size = 8
     cache.pp_size = 1
@@ -74,6 +75,26 @@ class TestDeferredReadyCounts(CustomTestCase):
         self.assertEqual(second[:3], (3, 3, (2, 0, 0, 0)))
         # The second send carries only what remains after the drained counts.
         self.assertEqual(works and mod._pending[cache][1].tolist()[:2], [0, 0])
+
+    def test_the_busy_lane_rides_the_reduce_and_is_read_back_as_a_max(self):
+        """``-busy`` is sent, so the MIN hands every rank ``max(busy)``; before any
+        reduce is consumed the answer is 'busy', so a gate reading it polls."""
+
+        def all_reduce(tensor, op, group, async_op):
+            return _Work()
+
+        cache = _cache(acks=0, queue=0)
+        with patch.object(torch.distributed, "all_reduce", all_reduce):
+            self.assertTrue(mod.agreed_busy(cache))  # nothing consumed yet
+            mod.deferred_ready_counts(cache)
+            self.assertEqual(mod._pending[cache][1].tolist()[-3], 0)  # -busy, idle
+            cache.transfers_in_flight = lambda: True
+            mod.deferred_ready_counts(cache)
+            # The idle reduce was consumed: the gate may skip.
+            self.assertFalse(mod.agreed_busy(cache))
+            self.assertEqual(mod._pending[cache][1].tolist()[-3], -1)  # -busy, busy
+            mod.deferred_ready_counts(cache)
+            self.assertTrue(mod.agreed_busy(cache))
 
     def test_a_blocking_drain_clamps_the_previous_result_to_the_live_queues(self):
         def all_reduce(tensor, op, group, async_op):

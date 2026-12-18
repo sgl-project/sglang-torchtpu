@@ -124,6 +124,7 @@ class TestPublishSite(CustomTestCase):
         for flag in (
             tpu_envs.SGLANG_TPU_DSV41_PUBLISH_TOPK_SLICE,
             tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_TOPK_FILL,
+            tpu_envs.SGLANG_TPU_SCTOPK_SINGLE_CORE,
         ):
             self.assertFalse(flag.default, flag.name)
             self.assertIn(flag.name, fields)
@@ -160,6 +161,54 @@ class TestPublishSite(CustomTestCase):
                     *avals,
                 )
             self.assertEqual(seen.pop(), want, (on, rows))
+
+
+class TestSingleCoreTopk(CustomTestCase):
+    def test_single_core_export_tpu7x(self):
+        """SGLANG_TPU_SCTOPK_SINGLE_CORE=1 lowers b=6/12 p=1 short slice to
+        num_cores=1 (16 subcores, 32768-element output) while keeping long p=4
+        and b=24 on num_cores=2 (identical to flag off)."""
+        import os
+        import re
+
+        from jax import export as jexport
+
+        from sglang_tpu import pallas_export
+        from sglang_tpu.dsv4 import sparsecore_topk as m
+        from sglang_tpu.envs import envs as tpu_envs
+
+        def export_mlir(rows, single_core):
+            scores = jax.ShapeDtypeStruct((rows, N), jnp.float32)
+            lengths = jax.ShapeDtypeStruct((rows,), jnp.int32)
+            with (
+                mock.patch.object(
+                    pallas_export, "get_pallas_tpu_device_kind", return_value="TPU7x"
+                ),
+                pallas_export.tpu_info_for_cpu_export(),
+                tpu_envs.SGLANG_TPU_SCTOPK_SHORT_ROWS.override(True),
+                tpu_envs.SGLANG_TPU_SCTOPK_ROW_GROUPS.override(0),
+                tpu_envs.SGLANG_TPU_SCTOPK_SINGLE_CORE.override(single_core),
+            ):
+                fn = jax.jit(
+                    lambda s, n: m.sparsecore_topk.__wrapped__(
+                        s, K, n, short_slice=True
+                    )
+                )
+                return jexport.export(fn, platforms=("tpu",))(
+                    scores, lengths
+                ).mlir_module()
+
+        for rows in (6, 12):
+            off = export_mlir(rows, False)
+            on = export_mlir(rows, True)
+            self.assertIn(f"sc_topk_direct_b{rows}_n32768_k2048_p1_c1", on)
+            self.assertNotIn("_c1", off)
+            self.assertIn("tensor<32768xi32>", on)
+            self.assertIn("tensor<65536xi32>", off)
+            self.assertIn(f"sc_topk_direct_b{rows}_n131072_k2048_p4", on)
+        off24 = re.sub(r"loc\([^)]*\)", "", export_mlir(24, False))
+        on24 = re.sub(r"loc\([^)]*\)", "", export_mlir(24, True))
+        self.assertEqual(off24, on24)
 
 
 if __name__ == "__main__":

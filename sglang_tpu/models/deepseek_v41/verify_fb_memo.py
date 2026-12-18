@@ -35,7 +35,7 @@ import torch
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang_tpu.experimental.speculative.idle_step import in_idle_step
-from sglang_tpu.fused_eager import _defers_now, pending, submit
+from sglang_tpu.fused_eager import _defers_now, pending, submit, submit_pending
 from sglang_tpu.models.deepseek_v41.draft_fb_memo import (
     MARK,
     FbMemo,
@@ -198,6 +198,25 @@ class VerifyFbMemo(FbMemo):
             tables=tables,
             batch=template,
         )
+
+    def entry(self, key: tuple) -> Optional[Any]:
+        """The entry for ``key``, or None; read only."""
+        return self._entries.get(key)
+
+    def served_lean(self, entry: Any, *, policy, prep_tensors: tuple) -> None:
+        """SGLANG_TPU_DSV41_LEAN_VERIFY: a verify served from ``entry`` without
+        building its batch. What a hit does here besides the batch (the caller
+        records spec_info's padding): the entry kept as most recent and
+        refresh_prep's submit of the per-step tensors still deferred
+        (``prep_tensors``: those of _UPLOADED, then spec_info's hidden states).
+        The lean caller binds only device tensors, so nothing is uploaded."""
+        self._entries.move_to_end(entry.key)
+        if policy._launch_prep_cut:
+            submit_pending(prep_tensors)
+            return
+        deferred = pending(prep_tensors)
+        if deferred and _defers_now():
+            submit(deferred)
 
     def refresh_prep(self, policy, batch) -> None:
         # Uploads nothing on serving's device rows; on host fields it repeats the

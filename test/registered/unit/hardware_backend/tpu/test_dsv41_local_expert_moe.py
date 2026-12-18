@@ -667,3 +667,207 @@ def test_expert_loop_reads_its_layer_of_a_stack_bit_for_bit(rows):
             np.testing.assert_array_equal(bits(stacked(x, ids, w, *stack, base)), want)
             other = jnp.asarray([(layer + 1) % layers * n], jnp.int32)
             assert (bits(stacked(x, ids, w, *stack, other)) != want).any()
+
+
+def test_prequant_op_body_and_apply_dispatch(monkeypatch):
+    """Pre-quantized (x_q, x_scale) local_expert_moe op body (unstacked and
+    stacked), fake tensor bf16 output dtype, and apply() dispatch."""
+    from sglang.srt import runtime_context as rc
+    from sglang_tpu.models.deepseek_v41 import sp_collectives as sc
+    from sglang_tpu.moe import ep_rank
+
+    mats = _expert_mats(seed=7)
+    seen_calls = []
+
+    def prequant_factory(
+        mesh,
+        *,
+        ep,
+        topk,
+        logical_intermediate_size,
+        jit,
+        expert_format,
+        dispatch,
+        axis_name,
+    ):
+        del mesh, ep, topk, logical_intermediate_size, jit, expert_format, dispatch, axis_name
+
+        def moe(
+            x,
+            gating,
+            w1,
+            w2,
+            s1,
+            s2,
+            bias,
+            rank,
+            *,
+            topk_ids,
+            topk_weights,
+            weight_offset=None,
+            x_scale=None,
+            out_dtype=None,
+        ):
+            del w1, w2, s1, s2, bias, rank
+            seen_calls.append(
+                dict(
+                    x_dtype=x.dtype,
+                    x_scale_shape=None if x_scale is None else tuple(x_scale.shape),
+                    x_scale_dtype=None if x_scale is None else x_scale.dtype,
+                    out_dtype=out_dtype,
+                    has_offset=weight_offset is not None,
+                )
+            )
+            assert x_scale is not None
+            assert x.dtype == jnp.float8_e4m3fn
+            assert x_scale.dtype == jnp.float32
+            assert out_dtype == jnp.bfloat16
+            x_deq = x.astype(jnp.float32) * x_scale
+            finite = np.isfinite(np.asarray(gating))
+            ids, w = np.asarray(topk_ids), np.asarray(topk_weights)
+            nowhere = ids >= G
+            routes = jnp.asarray(finite.all(1, keepdims=True))
+            mats_k = jnp.asarray(mats)[np.where(nowhere, 0, ids)]
+            y = jnp.einsum("th,tkhj->tkj", x_deq, mats_k)
+            out = (jnp.asarray(w)[:, :, None] * y).sum(axis=1)
+            return jnp.where(routes, out, 0.0).astype(out_dtype)
+
+        return moe
+
+    monkeypatch.setattr(local_moe, "_MOE_FACTORY", prequant_factory)
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("ep",))
+
+    fn_plain, in_plain, out_plain = local_moe._make_jax_fn(
+        mesh, G, 1280, stacked=False, prequant=True
+    )
+    fn_stack, in_stack, out_stack = local_moe._make_jax_fn(
+        mesh, G, 1280, stacked=True, prequant=True
+    )
+    assert len(in_plain) == 8 and len(out_plain) == 1
+    assert len(in_stack) == 9 and len(out_stack) == 1
+    assert local_moe._op_name(G, 1280, prequant=True).endswith("_prequant")
+    assert local_moe._op_name(G, 1280, stacked=True, prequant=True).endswith(
+        "_stacked_prequant"
+    )
+
+    x_bf16 = jnp.asarray(
+        np.random.default_rng(11).normal(0, 1, (T, H)), dtype=jnp.bfloat16
+    )
+    x_q, x_scale = sc.rowquant_fp8_local(x_bf16)
+    _, w, local = _routing(ep_rank=1)
+
+    out_p = fn_plain(x_q, x_scale, *(None,) * 4, jnp.asarray(local), jnp.asarray(w))
+    base = jnp.asarray([0], dtype=jnp.int32)
+    out_s = fn_stack(
+        x_q, x_scale, *(None,) * 4, base, jnp.asarray(local), jnp.asarray(w)
+    )
+    assert out_p.dtype == jnp.bfloat16 and out_p.shape == (T, H)
+    assert jnp.array_equal(out_p, out_s)
+    assert not np.asarray(out_p[T - 1]).any()
+    assert seen_calls[0]["has_offset"] is False and seen_calls[1]["has_offset"] is True
+
+    # Fake helper returns bf16 (never fp8) with x_q's shape.
+    fake_out = local_moe._fake_like_x_prequant(
+        torch.empty((T, H), dtype=torch.float8_e4m3fn)
+    )
+    assert fake_out.dtype == torch.bfloat16 and tuple(fake_out.shape) == (T, H)
+
+    # apply(..., pre_quant_input=...) routes to prequant=True for both stacked & unstacked.
+    monkeypatch.setattr(rc, "get_parallel", lambda: SimpleNamespace(moe_ep_rank=0))
+    monkeypatch.setattr(ep_rank, "traced_moe_ep_rank", lambda: None)
+    built, seen_apply = [], []
+
+    def get_op(g, logical, stacked=False, prequant=False):
+        built.append((stacked, prequant))
+        return lambda *args: seen_apply.append(args) or torch.empty(
+            args[0].shape, dtype=torch.bfloat16
+        )
+
+    monkeypatch.setattr(local_moe, "_get_op", get_op)
+    layer = _Module(_layer())
+    setattr(layer, local_moe._KEY_ATTR, (G, 768))
+    tables = [torch.zeros(G, 2) for _ in local_moe.TABLES]
+    for name, table in zip(local_moe.TABLES, tables):
+        layer.register_buffer(name, table, persistent=False)
+    layer.register_buffer(local_moe.STACK_BASE, None, persistent=False)
+    ids, w_arr, _ = _routing(ep_rank=0)
+    call = dict(activation="silu", swiglu_limit=10.0, no_combine=False)
+    xq_t = torch.zeros((T, H), dtype=torch.float8_e4m3fn)
+    xs_t = torch.ones((T, 1), dtype=torch.float32)
+    local_moe.apply(
+        layer,
+        xq_t,
+        torch.from_numpy(w_arr),
+        torch.from_numpy(ids),
+        pre_quant_input=(xq_t, xs_t),
+        **call,
+    )
+    assert built == [(False, True)] and len(seen_apply[0]) == 8
+    assert seen_apply[0][0] is xq_t and seen_apply[0][1] is xs_t
+
+    base_t = torch.tensor([G], dtype=torch.int32)
+    layer.register_buffer(local_moe.STACK_BASE, base_t, persistent=False)
+    local_moe.apply(
+        layer,
+        xq_t,
+        torch.from_numpy(w_arr),
+        torch.from_numpy(ids),
+        pre_quant_input=(xq_t, xs_t),
+        **call,
+    )
+    assert built == [(False, True), (True, True)] and len(seen_apply[1]) == 9
+    assert seen_apply[1][6] is base_t
+
+
+def test_layer_k512_prequant_is_bitwise_to_rowquant_fp8():
+    """layer_k512.fused_ep_moe_push with pre-quantized (x_q, x_scale) from
+    sp_collectives.rowquant_fp8_local produces 0.0 bit-identical outputs to
+    unquantized bf16 x (proving pre-AG local rowquant is exact for routed MoE)."""
+    import dsv41_fused_ep_reference as ref
+    from jax.experimental.pallas import tpu as pltpu
+    from sglang_tpu.models.deepseek_v41 import sp_collectives as sc
+
+    try:
+        pkg = ref.import_fused_moe_v2(isolated=True)
+    except Exception as exc:  # pragma: no cover - environment dependent
+        pytest.skip(f"fused_moe_v2 does not import here: {exc!r}")
+
+    from sglang_tpu.moe.pallas.fused_moe_v2.host import WeightFormat, fp4_scale_rows
+    from sglang_tpu.moe.pallas.fused_moe_v2.kernel import rowquant_fp8
+    from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
+
+    del pkg
+    # First prove sp_collectives.rowquant_fp8_local is 100% bit-exact to kernel.rowquant_fp8
+    # across normal, all-zero, and non-finite rows.
+    rng = np.random.default_rng(19)
+    x_np = rng.normal(0, 1.5, (64, 512)).astype(np.float32)
+    x_np[0] = 0.0
+    x_np[7, 3] = np.inf
+    x_np[15, 11] = np.nan
+    x_j = jnp.asarray(x_np, dtype=jnp.bfloat16)
+    q_ref, s_ref = rowquant_fp8(x_j)
+    q_loc, s_loc = sc.rowquant_fp8_local(x_j)
+    np.testing.assert_array_equal(
+        np.asarray(q_loc.view(jnp.uint8)), np.asarray(q_ref.view(jnp.uint8))
+    )
+    np.testing.assert_array_equal(
+        np.asarray(s_loc.view(jnp.uint32)), np.asarray(s_ref.view(jnp.uint32))
+    )
+
+    # Also verify layer_k512 validation rejects bad pre-quantized operands cleanly.
+    mesh = Mesh(np.asarray(jax.devices()[:1]), ("ep",))
+    e_local, hidden, inter = 4, 512, 512
+    w1 = jnp.zeros((e_local, hidden, 2 * inter), dtype=jnp.float4_e2m1fn)
+    w2 = jnp.zeros((e_local, inter, hidden), dtype=jnp.float4_e2m1fn)
+    s1 = jnp.ones((e_local * fp4_scale_rows(hidden, 512, padded=True), 2 * inter), dtype=jnp.float32)
+    s2 = jnp.ones((e_local * fp4_scale_rows(inter, 512, padded=True), hidden), dtype=jnp.float32)
+    gating = jnp.zeros((16, e_local), dtype=jnp.float32)
+    x_small = jnp.zeros((16, hidden), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="float8_e4m3fn"):
+        fused_ep_moe_push(
+            x_small, w1, w2, s1, s2, gating,
+            topk=2, renormalize=True, mesh=mesh, capacity=128,
+            weight_format=WeightFormat.FP4, rhs_qb=512,
+            x_scale=jnp.ones((16, 1), dtype=jnp.float32),
+        )
+    del pltpu

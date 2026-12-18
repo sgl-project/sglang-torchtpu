@@ -34,6 +34,14 @@ ReadyCounts = tuple[int, int, tuple[int, ...], tuple["PoolName", ...]]
 _pending: weakref.WeakKeyDictionary[UnifiedRadixCache, tuple] = (
     weakref.WeakKeyDictionary()
 )
+# cache -> whether the last consumed reduce agreed that some rank had a transfer
+# outstanding. The reduce carries ``-busy``, so its MIN is ``-max(busy)``: every
+# rank reads one value, never its own queues, which may diverge. Read by
+# ``hicache_poll_stride`` to decide (alike on every rank) whether a step's poll
+# may be skipped; False before the first consumed reduce.
+_busy: weakref.WeakKeyDictionary[UnifiedRadixCache, bool] = (
+    weakref.WeakKeyDictionary()
+)
 
 
 def _all_reduce_attn_groups_async(cache: UnifiedRadixCache, tensor, op) -> list:
@@ -72,12 +80,22 @@ def _local_counts(cache: UnifiedRadixCache) -> tuple[list[int], tuple]:
     return [write_acks, load_acks, *storage_queue_sizes], extra_pool_names
 
 
-def _result(ready_counts: torch.Tensor, digest: int, extra_pool_names) -> ReadyCounts:
+def _local_busy(cache: UnifiedRadixCache) -> bool:
+    """Whether this rank has a transfer the poll would retire or wait on."""
+    cc = cache.cache_controller
+    return bool(cc.ack_write_queue or cc.ack_load_queue or cache.transfers_in_flight())
+
+
+def _result(
+    ready_counts: torch.Tensor, digest: int, extra_pool_names
+) -> tuple[ReadyCounts, bool]:
     values = list(map(int, ready_counts.tolist()))
     assert digest == values[-2] and digest == -values[-1], (
         "write_back duplicate-reclaim victims diverged across TP ranks"
     )
-    return values[0], values[1], tuple(values[2:-2]), extra_pool_names
+    # Lane -3 is ``-busy`` MIN-reduced, i.e. ``-max(busy)`` over the ranks.
+    busy = bool(-values[-3])
+    return (values[0], values[1], tuple(values[2:-3]), extra_pool_names), busy
 
 
 def deferred_ready_counts(cache: UnifiedRadixCache) -> ReadyCounts:
@@ -86,11 +104,14 @@ def deferred_ready_counts(cache: UnifiedRadixCache) -> ReadyCounts:
     previous = _pending.get(cache)
     if previous is None:
         drained = [0] * len(local_counts)
+        # No reduce consumed yet: unknown, so a gate reading this keeps polling.
+        _busy[cache] = True
     else:
         works, counts, prev_digest, prev_names = previous
         for work in works:
             work.wait()
-        prev = _result(counts, prev_digest, prev_names)
+        prev, was_busy = _result(counts, prev_digest, prev_names)
+        _busy[cache] = was_busy
         drained = [prev[0], prev[1], *prev[2]]
         if len(drained) != len(local_counts):
             drained = [0] * len(local_counts)
@@ -98,7 +119,9 @@ def deferred_ready_counts(cache: UnifiedRadixCache) -> ReadyCounts:
     drained = [min(done, now) for now, done in zip(local_counts, drained)]
     remaining = [now - done for now, done in zip(local_counts, drained)]
     ready_counts = torch.tensor(
-        [*remaining, digest, -digest], dtype=torch.int64, device="cpu"
+        [*remaining, -int(_local_busy(cache)), digest, -digest],
+        dtype=torch.int64,
+        device="cpu",
     )
     _pending[cache] = (
         _all_reduce_attn_groups_async(
@@ -113,9 +136,31 @@ def deferred_ready_counts(cache: UnifiedRadixCache) -> ReadyCounts:
 
 def drain_pending(cache: UnifiedRadixCache) -> None:
     pending = _pending.pop(cache, None)
+    _busy.pop(cache, None)
     if pending is not None:
         for work in pending[0]:
             work.wait()
+
+
+def agreed_busy(cache: UnifiedRadixCache) -> bool:
+    """Whether the last consumed reduce agreed some rank had a transfer in
+    flight. One agreed value on every rank, so a caller gating a collective on
+    it keeps the ranks together. True before the first reduce is consumed: a
+    cache that has not polled yet polls."""
+    return _busy.get(cache, True)
+
+
+def has_pending(cache: UnifiedRadixCache) -> bool:
+    """Whether an async ready-count reduce is currently in flight on ``cache``."""
+    return cache in _pending
+
+
+def installed(cache: UnifiedRadixCache) -> bool:
+    """Whether ``cache``'s ready-count reduce is the deferred one, which is what
+    carries the busy lane ``agreed_busy`` reads."""
+    return getattr(
+        type(cache)._sync_hicache_ready_counts, "_tpu_async_ready_counts", False
+    )
 
 
 def install(cache_cls: Optional[type] = None) -> None:

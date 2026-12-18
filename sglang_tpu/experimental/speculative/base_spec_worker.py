@@ -29,6 +29,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import itertools
+import sys
 from abc import abstractmethod
 from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -177,6 +178,7 @@ from sglang_tpu.mamba_pool import (
 from sglang_tpu.overlap_utils_tpu import flush_direct_handoff_tpu
 from sglang_tpu.sampler import (
     TpuSampler,
+    can_use_greedy_top1,
     warmup_sample_cut,
     warmup_sample_draw_rows,
 )
@@ -385,6 +387,9 @@ class TpuSpecWorker(BaseSpecWorker):
     _spec_int_dtype = torch.int64
     # SGLANG_TPU_DSV41_VERIFY_FB_MEMO's memo (__init__), None: off.
     _verify_fb_memo = None
+    # SGLANG_TPU_DSV41_LEAN_VERIFY's lean_verify.LeanVerify (a worker's warmup
+    # decides it), None: off.
+    _lean_verify = None
 
     def __init__(
         self,
@@ -443,6 +448,7 @@ class TpuSpecWorker(BaseSpecWorker):
 
         self._attn_tp_size = attn_tp_request_align(parallel.attn_tp_size)
         self._verify_top_k_width = self.verify_top_k_width()
+        self._dp_step_sampled = False
         # An idle DP rank mirrors its peers' draft syncs without knowing whether they
         # sample; greedy drafts sync one [pbs, gamma] int64 either way, and sampled
         # requests take the target-only accept, as TPU EAGLE does.
@@ -697,6 +703,11 @@ class TpuSpecWorker(BaseSpecWorker):
         self._warmup_pd_hidden()
         if not self._sampled_drafts and get_disagg().disaggregation_mode != "prefill":
             self._warmup_target_only_accept()
+        if (
+            self._verify_top_k_width == 1
+            and get_disagg().disaggregation_mode != "prefill"
+        ):
+            self._warmup_greedy_top1_accept()
         # A PD prefill server never verifies, so its mamba pool has no checkpoints.
         if (
             self._target_has_linear_attn
@@ -1125,7 +1136,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 verify_input=verify_input,
                 spec_info=spec_info,
                 logits_output_mode=self._verify_logits_output_mode(
-                    bucket, draft_result
+                    bucket, draft_result, batch
                 ),
                 host_rows=(
                     None
@@ -1148,7 +1159,9 @@ class TpuSpecWorker(BaseSpecWorker):
             # A carry committing nothing (attention DP: this rank's step does not
             # fuse to the program its peers run): its own accept and writer follow.
         if defer_accept:
-            variant = self._fused_accept_variant(bucket, draft_result, logits_output)
+            variant = self._fused_accept_variant(
+                bucket, draft_result, logits_output, batch=batch
+            )
             if variant is not None and not self._rank_check_due():
                 # Not a rank-check step: the check only counts this verify.
                 self._count_unchecked_verify()
@@ -1179,6 +1192,7 @@ class TpuSpecWorker(BaseSpecWorker):
         bucket: BucketState,
         draft_result: DraftResult,
         logits_output: LogitsProcessorOutput,
+        batch: ScheduleBatch | None = None,
     ) -> str | None:
         """The fused accept variant serving's step runs for this verify, or None
         (the standalone accept op); _fused_accept_variant_of on this step.
@@ -1200,7 +1214,7 @@ class TpuSpecWorker(BaseSpecWorker):
             and self._rank_check_runs()
             and has_top_k
             != (
-                self._verify_logits_output_mode(bucket, draft_result)
+                self._verify_logits_output_mode(bucket, draft_result, batch)
                 is LogitsOutputMode.DISTRIBUTED_TOP_K
             )
         ):
@@ -1398,7 +1412,7 @@ class TpuSpecWorker(BaseSpecWorker):
             )
 
     def _top_k_ids_width(self) -> int:
-        """Columns of the verify's top-k ids: 1 for the simulated top-1 verify
+        """Columns of the verify's top-k ids: 1 for the top-1 greedy verify
         (negotiated width 1), else TARGET_CANDIDATES."""
         # getattr: accept-only test doubles never negotiate a width.
         return (
@@ -1406,27 +1420,57 @@ class TpuSpecWorker(BaseSpecWorker):
         )
 
     def _verify_logits_output_mode(
-        self, bucket: BucketState, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ) -> LogitsOutputMode:
-        """DISTRIBUTED_TOP_K when the accept reads only the target's top-k (greedy or candidates)."""
+        """DISTRIBUTED_TOP_K when the accept reads only the target's top-k (eligible greedy or candidates)."""
+        if (
+            self._verify_top_k_width == 1
+            and getattr(self, "_dp_attention", False)
+            and (
+                batch is None
+                or getattr(batch, "is_tpu_sampled_in_batch", True)
+                or getattr(self, "_dp_step_sampled", False)
+            )
+        ):
+            # Under attention DP the vocab-parallel head's collectives pair across
+            # all DP ranks: every rank must agree via the MLP-synced vote.
+            return LogitsOutputMode.FULL_VOCAB
+        batch_allows = True
+        if batch is not None:
+            if getattr(batch, "sampling_info", None) is not None:
+                batch_allows = can_use_greedy_top1(batch)
+            else:
+                batch_allows = not (
+                    getattr(batch, "return_logprob", False)
+                    or getattr(batch, "has_grammar", False)
+                )
+        greedy_eligible = (
+            bucket.temperatures is None
+            and getattr(bucket, "top_ks", None) is None
+            and getattr(bucket, "greedy_top1_eligible", True)
+            and batch_allows
+        )
         if self._verify_reads_top_k(
-            greedy=bucket.temperatures is None,
+            greedy=greedy_eligible,
             candidates=draft_result.draft_candidates is not None,
         ):
             return LogitsOutputMode.DISTRIBUTED_TOP_K
         return LogitsOutputMode.FULL_VOCAB
 
     def _verify_reads_top_k(self, *, greedy: bool, candidates: bool) -> bool:
-        """_verify_logits_output_mode's rule: a negotiated top-k width and a greedy
-        batch or draft candidates; any batch for the simulated top-1 verify
-        (width 1, simulated real-draft-token acceptance: the accept reads only the
-        top-1, whatever the batch samples)."""
+        """_verify_logits_output_mode's rule: a negotiated top-k width and an
+        eligible greedy batch (or draft candidates at width TARGET_CANDIDATES).
+
+        At width 1 (DSV4.1 top-1 FP8 verify head), ONLY eligible greedy batches
+        use DISTRIBUTED_TOP_K — both in real serving and under simulation.
+        Non-greedy (temp > 0) or candidate batches always keep FULL_VOCAB."""
         if self._verify_top_k_width is None:
             return False
         if self._verify_top_k_width == 1:
-            return True
-        # Otherwise a simulated accept (fixed tokens: no logits; real-draft-token: their
-        # argmax) keeps serving's mode, so the benchmark pays production's logits traffic.
+            return greedy
         return greedy or candidates
 
     def _accept(
@@ -1493,7 +1537,7 @@ class TpuSpecWorker(BaseSpecWorker):
         if logits_output.has_next_token_global_top_k:
             top_logits = logits_output.next_token_global_top_k_logits
             top_ids = logits_output.next_token_global_top_k_token_ids
-            assert top_ids.shape == (num_rows, TARGET_CANDIDATES), top_ids.shape
+            assert top_ids.shape == (num_rows, self._top_k_ids_width()), top_ids.shape
             if bucket.temperatures is None or bucket.top_ks is None:
                 return accept_greedy_top_k_step(
                     top_ids,
@@ -1502,6 +1546,7 @@ class TpuSpecWorker(BaseSpecWorker):
                     state.seq_lens,
                     bucket.live_mask,
                 )
+            assert top_ids.shape == (num_rows, TARGET_CANDIDATES), top_ids.shape
             assert draft_result.draft_candidates is not None
             assert bucket.target_candidates
             draft_ids, draft_logits = draft_result.draft_candidates
@@ -1708,44 +1753,104 @@ class TpuSpecWorker(BaseSpecWorker):
             self._step_host_rows = self._new_step_host_rows(
                 seq_lens=bucket.state.seq_lens, verify_input=verify_input
             )
-            with contextlib.ExitStack() as commit_window:
+            from sglang_tpu.envs import host3_fast_enabled
+
+            if host3_fast_enabled():
+                commit_cm = None
+                commit_entered = False
+                exc_info: tuple = (None, None, None)
                 try:
-                    with host_input_memo.step_scope(verify_input):
-                        draft_result = self.draft(batch, bucket, rows, verify_input)
-                        if rows is None:
-                            # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
-                            # ran the step-start op and returned the rows; the verify
-                            # builds its row fields in its own program.
-                            rows = self._step_start.rows
-                            self._rows_in_trace_step = True
-                        commit_window.enter_context(
-                            self._commit_in_verify_window(bucket, rows, draft_result)
+                    try:
+                        with host_input_memo.step_scope(verify_input):
+                            draft_result = self.draft(batch, bucket, rows, verify_input)
+                            if rows is None:
+                                rows = self._step_start.rows
+                                self._rows_in_trace_step = True
+                            commit_cm = self._commit_in_verify_window(
+                                bucket, rows, draft_result, batch=batch
+                            )
+                            if commit_cm is not _NO_WINDOW:
+                                commit_cm.__enter__()
+                                commit_entered = True
+                            if self._accept_in_writer:
+                                logits_output, accept = self.verify(
+                                    batch,
+                                    bucket,
+                                    rows,
+                                    draft_result,
+                                    verify_input,
+                                    grammar_barrier=grammar_barrier,
+                                    defer_accept=True,
+                                )
+                            else:
+                                logits_output, accept = self.verify(
+                                    batch,
+                                    bucket,
+                                    rows,
+                                    draft_result,
+                                    verify_input,
+                                    grammar_barrier=grammar_barrier,
+                                )
+                    finally:
+                        self._step_host_rows = None
+                        self._rows_in_trace_step = False
+                    if self._target_has_linear_attn:
+                        self._commit_linear_attn_states(
+                            batch=batch,
+                            accept=accept,
+                            pre_verify_lens=bucket.state.seq_lens,
+                            verify_input=verify_input,
                         )
-                        logits_output, accept = self.verify(
-                            batch,
-                            bucket,
-                            rows,
-                            draft_result,
-                            verify_input,
-                            grammar_barrier=grammar_barrier,
-                            # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
-                            **(
-                                {"defer_accept": True} if self._accept_in_writer else {}
-                            ),
-                        )
-                finally:
-                    self._step_host_rows = None
-                    self._rows_in_trace_step = False
-                if self._target_has_linear_attn:
-                    self._commit_linear_attn_states(
-                        batch=batch,
-                        accept=accept,
-                        pre_verify_lens=bucket.state.seq_lens,
-                        verify_input=verify_input,
+                    committed = self.commit(
+                        batch, bucket.state, rows, verify_input, logits_output, accept
                     )
-                committed = self.commit(
-                    batch, bucket.state, rows, verify_input, logits_output, accept
-                )
+                except BaseException:
+                    exc_info = sys.exc_info()
+                    raise
+                finally:
+                    if commit_entered:
+                        commit_cm.__exit__(*exc_info)
+            else:
+                with contextlib.ExitStack() as commit_window:
+                    try:
+                        with host_input_memo.step_scope(verify_input):
+                            draft_result = self.draft(batch, bucket, rows, verify_input)
+                            if rows is None:
+                                # SGLANG_TPU_DSV41_STEP_START_IN_DRAFT: the draft program
+                                # ran the step-start op and returned the rows; the verify
+                                # builds its row fields in its own program.
+                                rows = self._step_start.rows
+                                self._rows_in_trace_step = True
+                            commit_window.enter_context(
+                                self._commit_in_verify_window(
+                                    bucket, rows, draft_result, batch=batch
+                                )
+                            )
+                            logits_output, accept = self.verify(
+                                batch,
+                                bucket,
+                                rows,
+                                draft_result,
+                                verify_input,
+                                grammar_barrier=grammar_barrier,
+                                # SGLANG_TPU_DSV41_ACCEPT_IN_WRITER only: off, the call is as before.
+                                **(
+                                    {"defer_accept": True} if self._accept_in_writer else {}
+                                ),
+                            )
+                    finally:
+                        self._step_host_rows = None
+                        self._rows_in_trace_step = False
+                    if self._target_has_linear_attn:
+                        self._commit_linear_attn_states(
+                            batch=batch,
+                            accept=accept,
+                            pre_verify_lens=bucket.state.seq_lens,
+                            verify_input=verify_input,
+                        )
+                    committed = self.commit(
+                        batch, bucket.state, rows, verify_input, logits_output, accept
+                    )
             if isinstance(accept, PendingAccept) or _is_tail_writer_accept(accept):
                 # Realised by commit's draft KV writer (or, WRITER_IN_TAIL, by the
                 # verify program's): the step's AcceptResult.
@@ -1756,12 +1861,16 @@ class TpuSpecWorker(BaseSpecWorker):
         return committed, logits_output, accept
 
     def _commit_in_verify_window(
-        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ) -> contextlib.AbstractContextManager:
         """The span from step()'s verify to its commit, in which a worker may run
         the verify and commit's writer as one program
         (SGLANG_TPU_DSV41_COMMIT_IN_VERIFY); none by default."""
-        del bucket, rows, draft_result
+        del bucket, rows, draft_result, batch
         return _NO_WINDOW
 
     def _select_step_start_rows(
@@ -1968,9 +2077,18 @@ class TpuSpecWorker(BaseSpecWorker):
             window_dtype=self._spec_int_dtype,
         )
         bucket = self._bucket_state(batch, padded_bs, verify_input)
-        committed, logits_output, accept = self.step(
-            batch, bucket, verify_input, grammar_barrier=grammar_barrier
+        prev_dp_sampled = getattr(self, "_dp_step_sampled", False)
+        self._dp_step_sampled = (
+            bool(getattr(batch, "is_tpu_sampled_in_batch", True))
+            if getattr(self, "_dp_attention", False)
+            else False
         )
+        try:
+            committed, logits_output, accept = self.step(
+                batch, bucket, verify_input, grammar_barrier=grammar_barrier
+            )
+        finally:
+            self._dp_step_sampled = prev_dp_sampled
         next_state = committed.state
         # The scheduler stores this key as the next spec_info.future_indices.
         self._bucket = bucket._replace(key=batch.req_pool_indices, state=next_state)
@@ -2069,6 +2187,9 @@ class TpuSpecWorker(BaseSpecWorker):
         sampling_info = batch.sampling_info
         assert is_host_padded(sampling_info)
         sampled = not sampling_info.is_all_greedy
+        greedy_top1_eligible = (
+            False if sampled else can_use_greedy_top1(batch, sampling_info)
+        )
         # Host rows padded to the local bucket; DP attention may run a larger one.
         params = sampling_info.host_params_at(padded_bs) if sampled else {}
         if self._relay_pad:
@@ -2115,6 +2236,7 @@ class TpuSpecWorker(BaseSpecWorker):
                 if sampled
                 else {}
             ),
+            greedy_top1_eligible=greedy_top1_eligible,
         )
 
     def _forward_idle_decode(self, batch: ScheduleBatch) -> None:
@@ -2330,10 +2452,13 @@ class TpuSpecWorker(BaseSpecWorker):
     ) -> LogitsProcessorOutput:
         """verify()'s collectives on idle rows: the target forward (accept broadcasts nothing)."""
         # The head's collectives pair across ranks: an idle rank asks for the logits
-        # form the verifying ranks do. DP attention negotiates no top-k width, except
-        # the simulated top-1 verify (every simulated verify reads top-1).
+        # form the verifying ranks do. Under DP attention, top-1 verify is only used
+        # when the synced batch confirms every DP rank is greedy (defaulting to
+        # FULL_VOCAB when unsynced or when any rank samples).
         assert self._verify_top_k_width in (None, 1), self._verify_top_k_width
-        top1 = self._verify_top_k_width == 1
+        top1 = self._verify_top_k_width == 1 and not getattr(
+            batch, "is_tpu_sampled_in_batch", True
+        )
         return self._forward_target_verify(
             batch=batch,
             bucket_state=state,
@@ -2354,6 +2479,35 @@ class TpuSpecWorker(BaseSpecWorker):
                 else self._step_host_rows.verify_rows()
             ),
         )
+
+    def _warmup_greedy_top1_accept(self) -> None:
+        """Warm accept_greedy_top_k_step at width 1 for real greedy top-1 verifies.
+
+        precompile_spec_v2_ops warms accept_greedy_top_k_step at TARGET_CANDIDATES;
+        when _verify_top_k_width == 1, real greedy verify steps (and rank-check
+        steps that bypass ACCEPT_IN_WRITER) pass [pbs * width, 1] int32 top-1 ids.
+        """
+        if self._verify_top_k_width != 1:
+            return
+        int_dtype = spec_int_dtype()
+        with torch.no_grad():
+            for width, padded_bs in itertools.product(
+                self.verify_widths(), self._b_bucketer().buckets
+            ):
+                warmup_compiled_op(
+                    accept_greedy_top_k_step,
+                    torch.zeros(
+                        (padded_bs * width, 1), dtype=torch.int32, device=self.device
+                    ),
+                    torch.zeros(
+                        (padded_bs, width - 1), dtype=int_dtype, device=self.device
+                    ),
+                    torch.full(
+                        (padded_bs,), width - 1, dtype=torch.int32, device=self.device
+                    ),
+                    self._device_int_zeros(padded_bs),
+                    torch.ones((padded_bs,), dtype=torch.bool, device=self.device),
+                )
 
     def _warmup_target_only_accept(self) -> None:
         """Target-only acceptance, target filter included, per batch bucket."""
@@ -2799,7 +2953,7 @@ class TpuSpecWorker(BaseSpecWorker):
         """verify's candidates acceptance at padded_bs, for drafts sending a q on candidates."""
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
         temperatures, top_ks, _, _ = self._sampling_param_warmup_args(padded_bs)
-        if self._verify_top_k_width is not None:
+        if self._verify_top_k_width == TARGET_CANDIDATES:
             rows = padded_bs * self.num_verify_rows
             warmup_compiled_op(
                 accept_top_k_candidates_step,
@@ -3279,7 +3433,48 @@ class TpuSpecWorker(BaseSpecWorker):
         spec_info: SpecInput,
         logits_output_mode: LogitsOutputMode,
         host_rows: HostVerifyRows | None = None,
+        lean_chain: bool = False,
     ) -> LogitsProcessorOutput:
+        lean = self._lean_verify
+        if lean is not None and host_rows is None and not lean_chain:
+            # SGLANG_TPU_DSV41_LEAN_VERIFY: the chain below (lean_chain), or a
+            # replay of its launch.
+            from sglang_tpu.envs import host3_fast_enabled
+
+            if host3_fast_enabled():
+                return lean.forward(
+                    batch=batch,
+                    bucket_state=bucket_state,
+                    verify_tokens=verify_tokens,
+                    rows=rows,
+                    verify_input=verify_input,
+                    spec_info=spec_info,
+                    logits_output_mode=logits_output_mode,
+                    rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                    chain=None,
+                    chain_target=self._forward_target_verify,
+                )
+            return lean.forward(
+                batch=batch,
+                bucket_state=bucket_state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=logits_output_mode,
+                rows_in_trace=getattr(self, "_rows_in_trace_step", False),
+                chain=functools.partial(
+                    self._forward_target_verify,
+                    batch=batch,
+                    bucket_state=bucket_state,
+                    verify_tokens=verify_tokens,
+                    rows=rows,
+                    verify_input=verify_input,
+                    spec_info=spec_info,
+                    logits_output_mode=logits_output_mode,
+                    lean_chain=True,
+                ),
+            )
         verify_forward_batch = self._build_verify_batch(
             batch=batch,
             bucket_state=bucket_state,
@@ -3342,16 +3537,57 @@ class TpuSpecWorker(BaseSpecWorker):
         logits_output: LogitsProcessorOutput,
         accept: AcceptResult,
     ) -> GenerationBatchResult:
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+        fast_pack = host_ceiling_cut_flag(
+            tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK
+        ) or (
+            host3_fast_enabled()
+            and not tpu_envs.SGLANG_TPU_DSV41_HOST_CEILING_CUT.is_set()
+            and not tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK.is_set()
+        )
         # The scheduler relays and accounts per live request, so cut the bucket rows here.
         if self._fresh_relay_rows:
             next_token_ids, accept_lens, bonus_tokens, new_seq_lens = (
                 self._live_relay_rows(accept, next_state, bs)
             )
+        elif fast_pack:
+            next_token_ids, accept_lens = self._live_result_rows(accept, bs)
+            bonus_tokens = (
+                next_state.bonus_tokens
+                if next_state.bonus_tokens.shape[0] == bs
+                else next_state.bonus_tokens[:bs]
+            )
+            new_seq_lens = (
+                next_state.seq_lens
+                if next_state.seq_lens.shape[0] == bs
+                else next_state.seq_lens[:bs]
+            )
         else:
             next_token_ids, accept_lens = self._live_result_rows(accept, bs)
             bonus_tokens = next_state.bonus_tokens[:bs]
             new_seq_lens = next_state.seq_lens[:bs]
-        logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
+        if (
+            not fast_pack
+            or logits_output.next_token_logits is not None
+            or logits_output.has_next_token_global_top_k
+        ):
+            logits_output.trim_next_token_outputs(bs * self.num_verify_rows)
+        if fast_pack:
+            req_pool = (
+                next_state.req_pool_indices
+                if next_state.req_pool_indices.shape[0] == bs
+                else next_state.req_pool_indices[:bs]
+            )
+            carry = next_state.draft_carry
+            if carry is not None:
+                carry = map_carry(
+                    carry, lambda t: t if t.shape[0] == bs else t[:bs]
+                )
+        else:
+            req_pool = next_state.req_pool_indices[:bs]
+            carry = map_carry(next_state.draft_carry, lambda t: t[:bs])
         return GenerationBatchResult(
             logits_output=logits_output,
             next_token_ids=next_token_ids,
@@ -3361,8 +3597,8 @@ class TpuSpecWorker(BaseSpecWorker):
                 SpecState(
                     bonus_tokens=bonus_tokens,
                     seq_lens=new_seq_lens,
-                    req_pool_indices=next_state.req_pool_indices[:bs],
-                    draft_carry=map_carry(next_state.draft_carry, lambda t: t[:bs]),
+                    req_pool_indices=req_pool,
+                    draft_carry=carry,
                 )
             ),
             can_run_cuda_graph=False,
@@ -3433,16 +3669,19 @@ class TpuSpecWorker(BaseSpecWorker):
             )
         # The sort-based target filter keeps different boundary ties than the
         # verify filter, so filtered sampling needs the sort-free path on both.
-        filters = host_input_memo.sampled_row_filters(
-            sampling_info, _sampled_row_filters
-        )
-        if not self._bsearch_filtering and (
-            filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
-        ):
-            raise NotImplementedError(
-                "TpuSpecWorker needs SGLANG_TPU_ENABLE_BSEARCH_SAMPLING for "
-                "top-k/top-p/min-p sampling."
+        from sglang_tpu.envs import host3_fast_enabled
+
+        if not self._bsearch_filtering or not host3_fast_enabled():
+            filters = host_input_memo.sampled_row_filters(
+                sampling_info, _sampled_row_filters
             )
+            if not self._bsearch_filtering and (
+                filters["need_top_k"] or filters["need_top_p"] or filters["need_min_p"]
+            ):
+                raise NotImplementedError(
+                    "TpuSpecWorker needs SGLANG_TPU_ENABLE_BSEARCH_SAMPLING for "
+                    "top-k/top-p/min-p sampling."
+                )
         # Processors expect len(sampling_info) live rows, not bucket rows.
         if sampling_info.has_custom_logit_processor:
             raise NotImplementedError(

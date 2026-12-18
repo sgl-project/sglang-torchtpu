@@ -419,6 +419,8 @@ def make_fused_ep_moe(
         topk_ids=None,
         topk_weights=None,
         weight_offset=None,
+        x_scale=None,
+        out_dtype=None,
     ):
         # Static placement (expert_slot) and load accounting (expert_load) only
         # when given, so the default call is unchanged.
@@ -437,6 +439,10 @@ def make_fused_ep_moe(
         # are the gating's columns, not the tables' rows.
         if weight_offset is not None:
             placement["weight_offset"] = weight_offset
+        if x_scale is not None:
+            placement["x_scale"] = x_scale
+        if out_dtype is not None:
+            placement["out_dtype"] = out_dtype
         routed = w1.shape[0] if weight_offset is None else gating.shape[1]
         # Static per traced shape: x holds every rank's rows.
         chosen = resolve_dispatch(

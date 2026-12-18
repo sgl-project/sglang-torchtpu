@@ -1798,11 +1798,22 @@ class HiRadixCache(RadixCache):
 
         key = params.key
         key, _ = key.maybe_to_bigram_view(self.is_eagle)
-        key = key.page_aligned(self.page_size)
+        from sglang_tpu.envs import extend_host_fast_enabled
+
+        no_copy = extend_host_fast_enabled()
+        key = (
+            key.page_aligned_view(self.page_size)
+            if no_copy
+            else key.page_aligned(self.page_size)
+        )
         if len(key) == 0:
             return self._empty_match_result
 
-        value, last_node = self._match_prefix_helper(self.root_node, key)
+        value, last_node = (
+            self._match_prefix_helper_offset(self.root_node, key)
+            if no_copy
+            else self._match_prefix_helper(self.root_node, key)
+        )
 
         host_hit_length = 0
         last_host_node = last_node
@@ -1916,6 +1927,38 @@ class HiRadixCache(RadixCache):
             self.kv_events.record_store(new_node, medium=StorageMedium.CPU)
 
         return matched_length
+
+    def _match_prefix_helper_offset(self, node: TreeNode, key: RadixKey):
+        """Zero-copy offset walk equivalent to ``_match_prefix_helper``: avoids
+        O(depth * len(key)) ``key = key[prefix_len:]`` array copies on long
+        prompts under ``SGLANG_TPU_DSV41_EXTEND_HOST_FAST``."""
+        now = time.monotonic()
+        node.last_access_time = now
+        key_len = len(key)
+        offset = 0
+        child_key = key.child_key_at(offset, self.page_size)
+        value = []
+
+        while offset < key_len and child_key in node.children:
+            child = node.children[child_key]
+            child.last_access_time = now
+            prefix_len = child.key.match_at(key, offset, page_size=self.page_size)
+            if prefix_len < len(child.key):
+                new_node = self._split_node(child.key, child, prefix_len)
+                if not new_node.evicted:
+                    value.append(new_node.value)
+                node = new_node
+                break
+            else:
+                if not child.evicted:
+                    value.append(child.value)
+                node = child
+                offset += prefix_len
+
+                if offset < key_len:
+                    child_key = key.child_key_at(offset, self.page_size)
+
+        return value, node
 
     def _match_prefix_helper(self, node: TreeNode, key: RadixKey):
         node.last_access_time = time.monotonic()

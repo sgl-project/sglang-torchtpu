@@ -425,9 +425,11 @@ class DPSharedVariantTest(CustomTestCase):
         w._fused_accept_variant_of = bind(variant_of)
         w._simulated_accept = bind(simulated_accept)
         w._rank_check_due = lambda: rank_check
-        w._verify_logits_output_mode = lambda b, d: (
+        w._verify_logits_output_mode = lambda b, d, batch=None: (
             H.bsw.LogitsOutputMode.DISTRIBUTED_TOP_K
             if top_k_width == 1
+            and b.temperatures is None
+            and not getattr(batch, "is_tpu_sampled_in_batch", False)
             else H.bsw.LogitsOutputMode.FULL_VOCAB
         )
         for name in (
@@ -486,13 +488,28 @@ class DPSharedVariantTest(CustomTestCase):
         self.assertEqual(draws, [])
 
     def test_sim_step_commits_and_draws_once(self):
+        # Greedy across all DP ranks: sim_top_k engages and draws once.
         w, bucket, draft, draws, _ = self._worker(sim=True, top_k_width=1)
         carry, accept = self._run(
-            "_tail_writer_carry", w, bucket, draft, sampled_anywhere=True
+            "_tail_writer_carry", w, bucket, draft, sampled_anywhere=False
         )
         self.assertEqual(carry.variant, "sim_top_k")
         self.assertIsNotNone(accept)
         self.assertEqual(draws, [self.PBS])
+
+        # Any rank sampling under simulation: DP shared variant falls back to
+        # sim_logits (FULL_VOCAB) both for non-greedy local rank and greedy local
+        # rank paired with a sampling peer, never greedy top-1 on temp > 0.
+        for own_greedy in (False, True):
+            w2, bucket2, draft2, draws2, _ = self._worker(
+                sim=True, top_k_width=1, own_greedy=own_greedy
+            )
+            carry2, accept2 = self._run(
+                "_tail_writer_carry", w2, bucket2, draft2, sampled_anywhere=True
+            )
+            self.assertEqual(carry2.variant, "sim_logits", own_greedy)
+            self.assertIsNotNone(accept2, own_greedy)
+            self.assertEqual(draws2, [self.PBS], own_greedy)
 
     def test_idle_rank_carries_the_shared_variant_without_a_draw(self):
         for width, want in ((1, "sim_top_k"), (None, "sim_logits")):

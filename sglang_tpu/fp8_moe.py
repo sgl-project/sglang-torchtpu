@@ -386,8 +386,11 @@ def apply_tpu_fp8_moe(
     block_quant = block_quant and getattr(layer, "weight_block_size", None) is not None
 
     x = dispatch_output.hidden_states
+    pre_quant = getattr(dispatch_output, "hidden_states_pre_quant", None)
     topk_weights, topk_ids, _ = dispatch_output.topk_output
-    topk_weights = topk_weights.to(x.dtype)
+    topk_weights = topk_weights.to(
+        torch.bfloat16 if pre_quant is not None else x.dtype
+    )
     # Padded tokens carry expert id -1, which the kernel drops.
     topk_ids = topk_ids.to(torch.int32)
     if layer.num_fused_shared_experts:
@@ -406,6 +409,7 @@ def apply_tpu_fp8_moe(
             activation=activation,
             swiglu_limit=swiglu_limit,
             no_combine=no_combine,
+            pre_quant_input=pre_quant,
         )
         return StandardCombineInput(hidden_states=output)
 

@@ -926,6 +926,7 @@ def _pre_gates(
 # draft seams of the T48 decode bucket (shifted and qa seams). Every other count
 # keeps the padded path until it is validated too.
 SIX_ROWS_VALIDATED = frozenset({6, 12, 18, 24})
+SIX_ROWS_10 = 10
 SIX_ROWS_40 = 40
 _SIX_ROWS_LOGGED: set = set()
 
@@ -940,8 +941,10 @@ def six_rows_mode(rows: int, path: str = "shifted") -> bool:
     if not tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS.get():
         return False
     padded = -(-rows // 16) * 16
-    admitted = rows in SIX_ROWS_VALIDATED or (
-        rows == SIX_ROWS_40 and tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.get()
+    admitted = (
+        rows in SIX_ROWS_VALIDATED
+        or (rows == SIX_ROWS_10 and tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_10.get())
+        or (rows == SIX_ROWS_40 and tpu_envs.SGLANG_TPU_DSV41_MHC_SIX_ROWS_40.get())
     )
     used = (
         admitted

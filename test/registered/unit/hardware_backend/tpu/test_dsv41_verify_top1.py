@@ -219,11 +219,15 @@ class TestVerifyTop1Head(CustomTestCase):
         self.assertTrue(tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.get())  # default on
         cases = [
             # (fp8 head, switch, acc_len, token mode) -> wanted
+            # Generalized: top-1 op is built whenever VOCAB_PARALLEL_FP8 and
+            # VERIFY_TOP1 are enabled — in real serving AND under simulation.
             ((True, True, 3.5, "real-draft-token"), True),
             ((True, False, 3.5, "real-draft-token"), False),  # switched off
             ((False, True, 3.5, "real-draft-token"), False),  # BF16 head
-            ((True, True, -1.0, "real-draft-token"), False),  # real serving
-            ((True, True, 3.5, "fixed"), False),
+            ((True, True, -1.0, "real-draft-token"), True),  # real serving
+            ((True, True, 0.0, "real-draft-token"), True),  # real serving (0)
+            ((True, True, 3.5, "fixed"), True),
+            ((True, False, -1.0, "real-draft-token"), False),  # switched off in real
         ]
         for (fp8, on, acc_len, mode), want in cases:
             with (
@@ -439,7 +443,7 @@ class TestVerifyTop1Hook(CustomTestCase):
 
 
 class TestVerifyTop1Worker(CustomTestCase):
-    def _worker(self, width):
+    def _worker(self, width, *, dp_attention=False, simulate_acc_len=0.0):
         # The DSpark / DFlash worker the DSV4.1 recipes serve with (its verify
         # rules are TpuSpecWorker's).
         from sglang_tpu.experimental.speculative.block_spec_worker import (
@@ -448,39 +452,199 @@ class TestVerifyTop1Worker(CustomTestCase):
 
         worker = TpuBlockSpecWorker.__new__(TpuBlockSpecWorker)
         worker._verify_top_k_width = width
+        worker._dp_attention = dp_attention
+        worker._simulate_acc_len = simulate_acc_len
+        worker._simulate_real_tokens = simulate_acc_len > 0
         return worker
 
     def test_verify_modes(self):
         from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 
         sampled = SimpleNamespace(temperatures=torch.ones(2, 1))
-        greedy = SimpleNamespace(temperatures=None)
+        greedy = SimpleNamespace(temperatures=None, greedy_top1_eligible=True)
+        ineligible_greedy = SimpleNamespace(
+            temperatures=None, greedy_top1_eligible=False
+        )
         no_cands = SimpleNamespace(draft_candidates=None)
+        with_cands = SimpleNamespace(draft_candidates=(object(), object()))
+        # Width 1: ONLY eligible greedy batches use DISTRIBUTED_TOP_K; sampled,
+        # ineligible greedy, and candidate batches keep FULL_VOCAB.
+        self.assertIs(
+            self._worker(1)._verify_logits_output_mode(greedy, no_cands),
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
+        self.assertIs(
+            self._worker(1)._verify_logits_output_mode(sampled, no_cands),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+        self.assertIs(
+            self._worker(1)._verify_logits_output_mode(sampled, with_cands),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+        self.assertIs(
+            self._worker(1)._verify_logits_output_mode(ineligible_greedy, no_cands),
+            LogitsOutputMode.FULL_VOCAB,
+        )
         for bucket in (sampled, greedy):
-            self.assertIs(
-                self._worker(1)._verify_logits_output_mode(bucket, no_cands),
-                LogitsOutputMode.DISTRIBUTED_TOP_K,
-            )
             self.assertIs(
                 self._worker(None)._verify_logits_output_mode(bucket, no_cands),
                 LogitsOutputMode.FULL_VOCAB,
             )
-        # The 64-wide rule is unchanged: greedy or candidates only.
+        # The 64-wide rule is unchanged: eligible greedy or candidates only.
         self.assertIs(
             self._worker(64)._verify_logits_output_mode(sampled, no_cands),
             LogitsOutputMode.FULL_VOCAB,
+        )
+        self.assertIs(
+            self._worker(64)._verify_logits_output_mode(sampled, with_cands),
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
         )
         self.assertIs(
             self._worker(64)._verify_logits_output_mode(greedy, no_cands),
             LogitsOutputMode.DISTRIBUTED_TOP_K,
         )
 
+    def test_verify_top1_refuses_logprobs_grammar_penalties_and_logit_processors(self):
+        from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+
+        worker = self._worker(1)
+        greedy = SimpleNamespace(temperatures=None, top_ks=None)
+        no_cands = SimpleNamespace(draft_candidates=None)
+
+        def clean_info(**overrides):
+            fields = dict(
+                is_all_greedy=True,
+                has_custom_logit_processor=False,
+                logit_bias=None,
+                grammars=None,
+                sampling_mask_batch_indices=None,
+                acc_additive_penalties=None,
+                acc_scaling_penalties=None,
+                penalizer_orchestrator=SimpleNamespace(is_required=False),
+            )
+            fields.update(overrides)
+            return SimpleNamespace(**fields)
+
+        clean_batch = SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            sampling_info=clean_info(),
+        )
+        self.assertIs(
+            worker._verify_logits_output_mode(greedy, no_cands, clean_batch),
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
+        blocked_batches = {
+            "return_logprob": SimpleNamespace(
+                return_logprob=True, has_grammar=False, sampling_info=clean_info()
+            ),
+            "has_grammar": SimpleNamespace(
+                return_logprob=False, has_grammar=True, sampling_info=clean_info()
+            ),
+            "not_all_greedy": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(is_all_greedy=False),
+            ),
+            "custom_logit_processor": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(has_custom_logit_processor=True),
+            ),
+            "logit_bias": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(logit_bias=object()),
+            ),
+            "grammars": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(grammars=[object()]),
+            ),
+            "sampling_mask": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(sampling_mask_batch_indices=object()),
+            ),
+            "additive_penalties": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(acc_additive_penalties=object()),
+            ),
+            "scaling_penalties": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(acc_scaling_penalties=object()),
+            ),
+            "penalizer_orchestrator": SimpleNamespace(
+                return_logprob=False,
+                has_grammar=False,
+                sampling_info=clean_info(
+                    penalizer_orchestrator=SimpleNamespace(is_required=True)
+                ),
+            ),
+        }
+        for name, batch in blocked_batches.items():
+            self.assertIs(
+                worker._verify_logits_output_mode(greedy, no_cands, batch),
+                LogitsOutputMode.FULL_VOCAB,
+                name,
+            )
+
+    def test_dp_attention_cross_rank_agreement(self):
+        from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+
+        worker = self._worker(1, dp_attention=True)
+        greedy = SimpleNamespace(temperatures=None, top_ks=None)
+        no_cands = SimpleNamespace(draft_candidates=None)
+        # All DP ranks greedy -> DISTRIBUTED_TOP_K.
+        all_greedy_batch = SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            sampling_info=SimpleNamespace(is_all_greedy=True),
+            is_tpu_sampled_in_batch=False,
+        )
+        self.assertIs(
+            worker._verify_logits_output_mode(greedy, no_cands, all_greedy_batch),
+            LogitsOutputMode.DISTRIBUTED_TOP_K,
+        )
+        # Any peer DP rank sampling -> FULL_VOCAB (prevents collective mismatch).
+        peer_sampled_batch = SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            sampling_info=SimpleNamespace(is_all_greedy=True),
+            is_tpu_sampled_in_batch=True,
+        )
+        self.assertIs(
+            worker._verify_logits_output_mode(greedy, no_cands, peer_sampled_batch),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+        # Missing DP vote -> fail safe to FULL_VOCAB.
+        unsynced_batch = SimpleNamespace(
+            return_logprob=False,
+            has_grammar=False,
+            sampling_info=SimpleNamespace(is_all_greedy=True),
+        )
+        self.assertIs(
+            worker._verify_logits_output_mode(greedy, no_cands, unsynced_batch),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+        self.assertIs(
+            worker._verify_logits_output_mode(greedy, no_cands, None),
+            LogitsOutputMode.FULL_VOCAB,
+        )
+
     def test_idle_rank_asks_for_the_busy_ranks_form(self):
         from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
 
-        for width, want in (
-            (1, LogitsOutputMode.DISTRIBUTED_TOP_K),
-            (None, LogitsOutputMode.FULL_VOCAB),
+        all_greedy_batch = SimpleNamespace(is_tpu_sampled_in_batch=False)
+        sampled_batch = SimpleNamespace(is_tpu_sampled_in_batch=True)
+        unsynced_batch = SimpleNamespace()
+        for width, batch, want in (
+            (1, all_greedy_batch, LogitsOutputMode.DISTRIBUTED_TOP_K),
+            (1, sampled_batch, LogitsOutputMode.FULL_VOCAB),
+            (1, unsynced_batch, LogitsOutputMode.FULL_VOCAB),
+            (None, all_greedy_batch, LogitsOutputMode.FULL_VOCAB),
         ):
             worker = self._worker(width)
             seen = {}
@@ -488,14 +652,199 @@ class TestVerifyTop1Worker(CustomTestCase):
             worker.make_verify_input = lambda **kw: "spec_info"
             worker._step_host_rows = None
             out = worker._forward_idle_verify(
-                batch="b", state="s", rows="r", verify_input="v", verify_tokens="t"
+                batch=batch, state="s", rows="r", verify_input="v", verify_tokens="t"
             )
             self.assertEqual(out, "out")
-            self.assertIs(seen["logits_output_mode"], want, width)
+            self.assertIs(seen["logits_output_mode"], want, (width, batch))
         with self.assertRaises(AssertionError):
             self._worker(64)._forward_idle_verify(
-                batch="b", state="s", rows="r", verify_input="v", verify_tokens="t"
+                batch=all_greedy_batch,
+                state="s",
+                rows="r",
+                verify_input="v",
+                verify_tokens="t",
             )
+
+    def test_real_greedy_accept_width_one_bit_exact_parity(self):
+        """Real greedy serving (SGLANG_SIMULATE_ACC_LEN=0) with width=1 top_ids
+        is bit-exact with FULL_VOCAB accept_greedy_step across all AcceptResult fields."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang_tpu.experimental.speculative import spec_ops
+        from sglang_tpu.experimental.speculative.spec_types import (
+            BucketState,
+            DraftResult,
+            SpecState,
+        )
+
+        bs, n, vocab = 4, 5, 256
+        rows = bs * (n + 1)
+        g = torch.Generator().manual_seed(42)
+        target_logits = torch.randn((rows, vocab), generator=g, dtype=torch.bfloat16).float()
+        # Inject ties: lowest index must win on both paths.
+        target_logits[0, 17] = target_logits[0, 99] = 10.0
+        target_logits[7, 3] = target_logits[7, 200] = 10.0
+        argmax = torch.argmax(target_logits, dim=-1).to(torch.int32)
+        top_vals = target_logits.max(dim=-1, keepdim=True).values
+        top1_ids = argmax[:, None]
+
+        # Build draft tokens with varied acceptance lengths (0, partial, full, padded).
+        int_dtype = spec_ops.spec_int_dtype()
+        drafts = argmax.view(bs, n + 1)[:, :n].to(int_dtype).clone()
+        drafts[0, 0] = (drafts[0, 0] + 1) % vocab  # reject at 0
+        drafts[1, 2] = (drafts[1, 2] + 1) % vocab  # accept 2
+        # row 2: accept all capped by num_verify_drafts=3
+        # row 3: padded row (live_mask=False)
+        num_verify = torch.tensor([n, n, 3, n], dtype=torch.int32)
+        seq_lens = torch.tensor([10, 25, 40, 0], dtype=int_dtype)
+        live_mask = torch.tensor([True, True, True, False], dtype=torch.bool)
+        bucket = BucketState(
+            key=torch.arange(bs),
+            state=SpecState(
+                bonus_tokens=torch.zeros(bs, dtype=int_dtype),
+                seq_lens=seq_lens,
+                req_pool_indices=torch.tensor([1, 2, 3, 0], dtype=torch.int64),
+            ),
+            live_mask=live_mask,
+            temperatures=None,
+            top_ks=None,
+        )
+        draft = DraftResult(
+            draft_tokens=drafts, draft_logits=None, num_verify_drafts=num_verify
+        )
+
+        w_top1 = self._worker(1, simulate_acc_len=0.0)
+        w_top1.num_verify_rows = n + 1
+        out_top1 = LogitsProcessorOutput(
+            next_token_logits=None,
+            next_token_global_top_k_logits=top_vals,
+            next_token_global_top_k_token_ids=top1_ids,
+        )
+        acc_top1 = w_top1._accept(bucket, draft, out_top1)
+
+        w_full = self._worker(None, simulate_acc_len=0.0)
+        w_full.num_verify_rows = n + 1
+        out_full = LogitsProcessorOutput(next_token_logits=target_logits)
+        acc_full = w_full._accept(bucket, draft, out_full)
+
+        self.assertEqual(acc_top1.num_correct_drafts.tolist(), [0, 2, 3, 5])
+        self.assertEqual(acc_top1.accept_lens.tolist(), [1, 3, 4, 0])
+        self.assertEqual(acc_top1.bonus_tokens[0].item(), 17)  # lowest tie id
+        for field in acc_top1._fields:
+            a, b = getattr(acc_top1, field), getattr(acc_full, field)
+            self.assertTrue(torch.equal(a, b), f"mismatch on AcceptResult.{field}")
+
+    def test_lean_verify_greedy_non_greedy_switching(self):
+        """LeanVerify keys on logits_output_mode, so alternating greedy (DISTRIBUTED_TOP_K)
+        and non-greedy (FULL_VOCAB) verify steps on identical slots/rids never collide."""
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+        from sglang.srt.model_executor.forward_batch_info import LogitsOutputMode
+        from sglang_tpu.models.deepseek_v41 import lean_verify as lv
+
+        class _FakeExec:
+            def __init__(self, tag):
+                self.tag = tag
+                self.calls = 0
+
+            def __call__(self, *inputs):
+                self.calls += 1
+                if self.tag == "top1":
+                    return LogitsProcessorOutput(
+                        next_token_logits=None,
+                        next_token_global_top_k_logits=torch.full(
+                            (6, 1), 9.0, dtype=torch.float32
+                        ),
+                        next_token_global_top_k_token_ids=torch.full(
+                            (6, 1), 77, dtype=torch.int32
+                        ),
+                    )
+                return LogitsProcessorOutput(
+                    next_token_logits=torch.full((6, 32), 1.5, dtype=torch.float32)
+                )
+
+        execs = {
+            LogitsOutputMode.DISTRIBUTED_TOP_K: _FakeExec("top1"),
+            LogitsOutputMode.FULL_VOCAB: _FakeExec("full"),
+        }
+        runner = SimpleNamespace(
+            attn_backend=SimpleNamespace(_slot_tables=None),
+            compile_policy=SimpleNamespace(
+                compiled_forward_shim=None, _engram_hasher=None
+            ),
+            model=SimpleNamespace(model=None),
+            device=torch.device("cpu"),
+        )
+        lean = lv.LeanVerify(
+            program=object(),
+            memo=SimpleNamespace(),
+            runner=runner,
+            buckets=frozenset({1}),
+            width=6,
+            check=False,
+            table_sources=False,
+        )
+
+        # Exercise LeanVerify.forward's real key derivation (memo_key, logits_output_mode)
+        # while stubbing the backend-specific _full/_lean/_servable plumbing.
+        def fake_full(key, memo_key, roots, chain, **kw):
+            out = chain()
+            mode = key[1]
+            lean.records[key] = SimpleNamespace(
+                confirmed=lv.CONFIRMATIONS,
+                artifact=SimpleNamespace(executable=execs[mode]),
+                bind=lambda r: (verify_tokens,),
+            )
+            return out
+
+        def fake_lean(key, record, plan, inputs, *a, **kw):
+            lean._count("lean")
+            return record.artifact.executable(*inputs)
+
+        lean._full = fake_full
+        lean._lean = fake_lean
+        lean._servable = lambda record, *a, **kw: (
+            ("first", None) if record is None else (None, None)
+        )
+        seq_lens = torch.tensor([10], dtype=torch.int32)
+        verify_tokens = torch.arange(6, dtype=torch.int32)
+        bucket_state = SimpleNamespace(seq_lens=seq_lens)
+        rows = SimpleNamespace(
+            flat_positions=torch.arange(6), flat_cache_locs=torch.arange(6)
+        )
+        verify_input = SimpleNamespace(
+            req_pool_indices_cpu=torch.tensor([1], dtype=torch.int64),
+            seq_lens_cpu=torch.tensor([10], dtype=torch.int64),
+        )
+        batch = SimpleNamespace(reqs=[SimpleNamespace(rid="req-1")])
+        spec_info = SimpleNamespace()
+
+        def step(mode):
+            return lean.forward(
+                batch=batch,
+                bucket_state=bucket_state,
+                verify_tokens=verify_tokens,
+                rows=rows,
+                verify_input=verify_input,
+                spec_info=spec_info,
+                logits_output_mode=mode,
+                rows_in_trace=False,
+                chain=lambda: execs[mode](verify_tokens),
+            )
+
+        # Interleave greedy top-1 and non-greedy full-vocab steps on the exact same
+        # req_slots/rids/bucket: both capture cleanly and replay without collision.
+        for _ in range(4):
+            out_g = step(LogitsOutputMode.DISTRIBUTED_TOP_K)
+            self.assertTrue(out_g.has_next_token_global_top_k)
+            self.assertIsNone(out_g.next_token_logits)
+            self.assertEqual(
+                tuple(out_g.next_token_global_top_k_token_ids.shape), (6, 1)
+            )
+            out_s = step(LogitsOutputMode.FULL_VOCAB)
+            self.assertFalse(out_s.has_next_token_global_top_k)
+            self.assertIsNotNone(out_s.next_token_logits)
+            self.assertEqual(tuple(out_s.next_token_logits.shape), (6, 32))
+        self.assertEqual(len(lean.records), 2)
+        self.assertEqual(lean.counts.get("lean", 0), 6)
 
     def test_sim_top_k_accept_reads_column_zero(self):
         from sglang_tpu.experimental.speculative import spec_ops

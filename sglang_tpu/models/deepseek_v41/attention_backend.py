@@ -159,7 +159,10 @@ def _backend_rope(backend, x, positions, freqs, rows=None) -> torch.Tensor:
     """``apply_rope(x, positions, freqs)``. SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: on the
     forward's shared rows (``rows``, or the backend's own when ``positions`` is
     ``metadata.positions``), the Pallas RoPE op on them instead (bitwise)."""
-    if rows is None and getattr(backend, "_shared_rope_rows_on", False):
+    if rows is None and (
+        getattr(backend, "_shared_rope_rows_on", False)
+        or getattr(backend, "_verify_rope_dedup_on", False)
+    ):
         metadata = getattr(backend, "forward_metadata", None)
         if (
             x.device.type == "tpu"
@@ -302,6 +305,12 @@ class DSV41TPUForwardMetadata:
     # SGLANG_TPU_DSV41_SHARED_ROPE_ROWS: the [T, 64] FP32 cos/sin rows at this
     # forward's positions per lane-packed RoPE table, gathered once per forward.
     rope_rows: Dict[int, torch.Tensor] = field(default_factory=dict)
+    # SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP: per-table derived RoPE views from the
+    # single gather (even-position rows for ratio-2 compressor, [g, 64] padded
+    # rows for MK prepare_step, and [g, 2, 128] padded inverse rotations).
+    rope_rows_even: Dict[int, torch.Tensor] = field(default_factory=dict)
+    rope_rows_padded: Dict[int, torch.Tensor] = field(default_factory=dict)
+    inverse_rope_padded: Dict[int, torch.Tensor] = field(default_factory=dict)
     # Gather group's first layer -> its gathered main KV (csa2_ops.attention with
     # keep_gathered), read by the group's later layers and dropped at its last.
     gathered_main: Dict[int, tuple] = field(default_factory=dict)
@@ -354,6 +363,20 @@ def _shared_rope_rows_enabled() -> bool:
     from sglang_tpu.envs import envs as tpu_envs
 
     return bool(tpu_envs.SGLANG_TPU_DSV41_SHARED_ROPE_ROWS.get())
+
+
+def _verify_rope_dedup_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    return mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP)
+
+
+def _verify_meta_prep_fused_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    return mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED)
 
 
 def _writer_in_tail_env() -> bool:
@@ -1037,6 +1060,126 @@ class _SlotTableEntry(NamedTuple):
     # uploaded on its own (not a view of a pack): (slots, table columns, device,
     # int32 host table, its upload, the upload's _version). None otherwise.
     ring: Optional[tuple] = None
+    # Cut #2 (page_write_gen): (req_to_token.data_ptr(), page_write_gen) when
+    # ``starts`` was last verified against ``req_to_token``, or None.
+    page_gen: Optional[tuple[int, int]] = None
+
+
+class _PageWriteTracker:
+    """Monotonic page-start write generation tracker for one host req_to_token.
+
+    Coupled with ``req_to_token._version`` so EVERY PyTorch write is observed:
+    non-page-crossing decode slot writes reported via ``note_req_to_token_write``
+    advance ``version`` without bumping ``page_write_gen``; any page-crossing
+    write or any untracked write (extend, eviction, HiCache load-back, direct
+    tensor mutation) bumps ``page_write_gen`` and forces full revalidation.
+    """
+
+    __slots__ = ("data_ptr", "shape", "stride", "dtype", "version", "page_write_gen")
+
+    def __init__(
+        self,
+        data_ptr: int,
+        shape: tuple,
+        stride: tuple,
+        dtype: torch.dtype,
+        version: int,
+        page_write_gen: int,
+    ):
+        self.data_ptr = data_ptr
+        self.shape = shape
+        self.stride = stride
+        self.dtype = dtype
+        self.version = version
+        self.page_write_gen = page_write_gen
+
+
+_PAGE_WRITE_TRACKERS: Dict[int, _PageWriteTracker] = {}
+_PAGE_WRITE_GEN_SEQ: list[int] = [0]
+_PAGE_WRITE_TRACKERS_MAX = 16
+
+
+def _slot_carry_cut_enabled() -> bool:
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host_ceiling_cut_flag
+
+    return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+
+
+def _next_page_write_gen() -> int:
+    _PAGE_WRITE_GEN_SEQ[0] += 1
+    return _PAGE_WRITE_GEN_SEQ[0]
+
+
+def note_req_to_token_write(
+    req_to_token: torch.Tensor,
+    v_before: int,
+    v_after: int,
+    *,
+    crosses_page_start: bool,
+) -> None:
+    """Record a host ``req_to_token`` write transitioning ``v_before -> v_after``.
+
+    Only a contiguous non-page-start write whose ``v_before`` matches the
+    tracker's last observed ``version`` keeps ``page_write_gen`` unchanged; any
+    page-start write or unobserved intervening write bumps ``page_write_gen``.
+    """
+    if req_to_token.device.type != "cpu" or req_to_token.is_inference():
+        return
+    tid = id(req_to_token)
+    data_ptr = req_to_token.data_ptr()
+    shape = tuple(req_to_token.shape)
+    stride = req_to_token.stride()
+    dtype = req_to_token.dtype
+    tracker = _PAGE_WRITE_TRACKERS.get(tid)
+    if (
+        tracker is not None
+        and tracker.data_ptr == data_ptr
+        and tracker.shape == shape
+        and tracker.stride == stride
+        and tracker.dtype == dtype
+        and tracker.version == v_before
+        and not crosses_page_start
+    ):
+        tracker.version = v_after
+        return
+    gen = _next_page_write_gen()
+    if tracker is None and len(_PAGE_WRITE_TRACKERS) >= _PAGE_WRITE_TRACKERS_MAX:
+        _PAGE_WRITE_TRACKERS.clear()
+    _PAGE_WRITE_TRACKERS[tid] = _PageWriteTracker(
+        data_ptr, shape, stride, dtype, v_after, gen
+    )
+
+
+def _current_page_write_gen(req_to_token: torch.Tensor) -> Optional[tuple[int, int]]:
+    """Return ``(data_ptr, page_write_gen)`` for ``req_to_token``, bumping
+    ``page_write_gen`` if ``req_to_token._version`` moved via any untracked
+    write. Returns None for tensors without version tracking."""
+    if req_to_token.device.type != "cpu" or req_to_token.is_inference():
+        return None
+    cur_ver = req_to_token._version
+    tid = id(req_to_token)
+    data_ptr = req_to_token.data_ptr()
+    shape = tuple(req_to_token.shape)
+    stride = req_to_token.stride()
+    dtype = req_to_token.dtype
+    tracker = _PAGE_WRITE_TRACKERS.get(tid)
+    if (
+        tracker is not None
+        and tracker.data_ptr == data_ptr
+        and tracker.shape == shape
+        and tracker.stride == stride
+        and tracker.dtype == dtype
+        and tracker.version == cur_ver
+    ):
+        return (data_ptr, tracker.page_write_gen)
+    gen = _next_page_write_gen()
+    if tracker is None and len(_PAGE_WRITE_TRACKERS) >= _PAGE_WRITE_TRACKERS_MAX:
+        _PAGE_WRITE_TRACKERS.clear()
+    _PAGE_WRITE_TRACKERS[tid] = _PageWriteTracker(
+        data_ptr, shape, stride, dtype, cur_ver, gen
+    )
+    return (data_ptr, gen)
 
 
 def _host_starts_equal(
@@ -1113,6 +1256,8 @@ _SLOT_TABLE_CACHE_STATS: Dict[str, int] = {
     # handed to the torch gather check.
     "host_checked": 0,
     "host_fallback": 0,
+    # Lookups decided in O(1) by page_write_gen (Cut #2).
+    "gen_hit": 0,
 }
 
 
@@ -1199,6 +1344,20 @@ def _cached_slot_tables(
     )
     starts = None
     entry = cache.get(key)
+    use_page_gen = _slot_carry_cut_enabled()
+    cur_page_gen = _current_page_write_gen(req_to_token) if use_page_gen else None
+    if (
+        use_page_gen
+        and entry is not None
+        and cur_page_gen is not None
+        and entry.page_gen == cur_page_gen
+        and _slot_table_versions(entry.tables) == entry.versions
+    ):
+        cache.move_to_end(key)
+        _SLOT_TABLE_CACHE_STATS["hit"] += 1
+        _SLOT_TABLE_CACHE_STATS["gen_hit"] += 1
+        _log_slot_table_cache()
+        return entry.tables
     # SLOT_TABLE_REVALIDATE_MEMO: the page starts this step's earlier prepare
     # read for the same slots and width (nothing wrote req_to_token since).
     memo = slot_metadata.validation_scope()
@@ -1258,6 +1417,8 @@ def _cached_slot_tables(
                 "place; rebuilt"
             )
         else:
+            if use_page_gen and cur_page_gen is not None and entry.page_gen != cur_page_gen:
+                cache[key] = entry._replace(page_gen=cur_page_gen)
             cache.move_to_end(key)
             _SLOT_TABLE_CACHE_STATS["hit"] += 1
             if memo is not None:
@@ -1308,6 +1469,7 @@ def _cached_slot_tables(
         _slot_table_versions(tables),
         _starts_rows(starts),
         ring,
+        cur_page_gen if use_page_gen else None,
     )
     cache[key] = entry
     if memo is not None:
@@ -2792,11 +2954,13 @@ def _attach_tail_metadata(
         full_to_swa_index_mapping=full_to_swa_index_mapping,
         device=device,
     )
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
     # _tail_slot_tables already took the main index pages; TAIL_TABLES_ONE_REPLACE
     # skips this second, equal replacement.
-    if reuse and not tpu_envs.SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE.get():
+    if reuse and not extend_host_fast_flag(
+        tpu_envs.SGLANG_TPU_DSV41_TAIL_TABLES_ONE_REPLACE
+    ):
         # The same full pages and ratio give the main tables' index pages (read-only forward inputs, as full_pages).
         tail_tables = msgspec.structs.replace(
             tail_tables,
@@ -2872,6 +3036,17 @@ def _tail_slot_tables(
     tables (the main tables' when they may be shared). With the slot-row cache's
     host indexer tables at hand, copies of them are uploaded instead of a
     rebuild (the same values: one function of the same full pages)."""
+    if reuse and request_window is not None:
+        from sglang_tpu.envs import extend_host_fast_enabled
+
+        if extend_host_fast_enabled():
+            return SlotTables(
+                req_pool_indices=tables.req_pool_indices,
+                full_pages=tables.full_pages,
+                full_pages_device=tables.full_pages_device,
+                swa_pages=None,
+                index_pages={r: tables.index_pages[r] for r in decoder_low_ratios},
+            )
     index_host = None
     if (
         not reuse
@@ -3889,21 +4064,56 @@ def _swa_slot_values(swa: Optional[torch.Tensor], slots: tuple) -> Optional[tupl
     return tuple(values[s] for s in slots)
 
 
+def _slot_table_versions_match(tables: SlotTables, expected: tuple) -> bool:
+    tensors = _slot_table_tensors(tables)
+    if len(tensors) != len(expected):
+        return False
+    for t, v in zip(tensors, expected):
+        if t._version != v:
+            return False
+    return True
+
+
+def _buffer_versions_match(buffers: tuple, expected: tuple) -> bool:
+    if len(buffers) != len(expected):
+        return False
+    for t, v in zip(buffers, expected):
+        if t._version != v:
+            return False
+    return True
+
+
 def _row_plan_stale(
     plan: _RowPlan,
     forward_batch: ForwardBatch,
     slot_tables: SlotTables,
     swa: Optional[torch.Tensor],
     slots: tuple,
+    *,
+    allow_new_tables: bool = False,
+    longest_kv: Optional[int] = None,
 ) -> Tuple[Optional[str], _RowPlan]:
     """(why the plan cannot serve this forward or None, the plan to keep)."""
     if plan.tables is not slot_tables:
-        # 3a gives a new object for any change of slots, page starts or gathered
-        # width (page boundary, retraction, slot reuse onto other pages).
-        return "tables", plan
-    if _slot_table_versions(slot_tables) != plan.table_versions:
+        if not allow_new_tables:
+            # 3a gives a new object for any change of slots, page starts or gathered
+            # width (page boundary, retraction, slot reuse onto other pages).
+            return "tables", plan
+        # Structural check: _row_layout_key depends only on slots, swa_pages
+        # presence, full_pages width and indexer ratios, so plan.buffers and
+        # plan.layout_str stay invariant across page crossings when the caller
+        # binds the new slot_tables' tensors per step.
+        if (
+            slot_tables is None
+            or tuple(slot_tables.req_pool_indices.tolist()) != slots
+            or (slot_tables.swa_pages is None) != (plan.tables.swa_pages is None)
+            or slot_tables.full_pages.shape != plan.tables.full_pages.shape
+            or tuple(slot_tables.index_pages) != plan.ratios
+        ):
+            return "tables", plan
+    elif not _slot_table_versions_match(slot_tables, plan.table_versions):
         return "written", plan
-    if tuple(t._version for t in plan.buffers) != plan.buffer_versions:
+    if not _buffer_versions_match(plan.buffers, plan.buffer_versions):
         return "written", plan
     if swa is not plan.swa:
         return "valid_from", plan
@@ -3913,18 +4123,91 @@ def _row_plan_stale(
         if _swa_slot_values(swa, slots) != plan.swa_values:
             return "valid_from", plan
         plan = plan._replace(swa_version=swa._version)
-    bound = plan.tables.bound_tokens
+    bound = slot_tables.bound_tokens
     gate = plan.ring_gate_tokens
     if bound is not None or gate is not None:
-        seq = forward_batch.seq_lens_cpu
-        if not isinstance(seq, torch.Tensor) or seq.numel() == 0 or seq.dim() != 1:
-            return "kv_bound", plan
-        longest = max(seq.tolist())
+        if longest_kv is not None:
+            longest = longest_kv
+        else:
+            seq = forward_batch.seq_lens_cpu
+            if not isinstance(seq, torch.Tensor) or seq.numel() == 0 or seq.dim() != 1:
+                return "kv_bound", plan
+            longest = max(seq.tolist())
         if (bound is not None and longest > bound) or (
             gate is not None and longest > gate
         ):
             return "kv_bound", plan
     return None, plan
+
+
+def row_plan_memo_counts() -> tuple:
+    """(hits, misses) of the device-row plan memo so far, all backends."""
+    s = _ROW_PLAN_MEMO_STATS
+    return s["hit"], s["miss"]
+
+
+def row_plan(backend, row_key: tuple) -> Optional[_RowPlan]:
+    """``backend``'s kept plan for ``row_key``, or None; read only."""
+    memo = backend.__dict__.get("_row_plan_memo")
+    return None if memo is None else memo.get(row_key)
+
+
+class _LeanRowFields(NamedTuple):
+    """The batch fields _row_plan_stale and _row_plan_servable read."""
+
+    seq_lens_cpu: Optional[torch.Tensor]
+    positions: Optional[torch.Tensor]
+
+
+def lean_row_plan(
+    backend,
+    *,
+    row_key: tuple,
+    slots: tuple,
+    seq_lens_cpu: Optional[torch.Tensor] = None,
+    positions: Optional[torch.Tensor] = None,
+    allow_new_tables: bool = False,
+    longest_kv: Optional[int] = None,
+) -> Tuple[Optional[str], Optional[_RowPlan]]:
+    """SGLANG_TPU_DSV41_LEAN_VERIFY: (why not, None) or (None, the plan) that a
+    verify forward's _row_plan_metadata would serve from on the slot tables
+    slot_metadata.prepare left on ``backend``: the same staleness and servable
+    checks on the batch's host KV lengths and positions; nothing is built or
+    kept."""
+    plan = row_plan(backend, row_key)
+    if plan is None:
+        return "row_plan", None
+    fields = _LeanRowFields(seq_lens_cpu, positions)
+    why, plan = _row_plan_stale(
+        plan,
+        fields,
+        backend._slot_tables,
+        backend.token_to_kv_pool.swa_valid_from,
+        slots,
+        allow_new_tables=allow_new_tables,
+        longest_kv=longest_kv,
+    )
+    if why is None and positions is not None and not _row_plan_servable(plan, fields):
+        why = "unwarmed"
+    return (why, None) if why is not None else (None, plan)
+
+
+def lean_skip_metadata(
+    backend, *, row_key: tuple, plan: _RowPlan, dp_rows_uniform: bool
+) -> None:
+    """What a verify forward's init_forward_metadata leaves on ``backend`` after a
+    row-plan hit besides its metadata object (lean_row_plan's plan): the plan kept
+    as most recent, the prepared slot tables taken, a row-field offer dropped and
+    the per-forward fields reset."""
+    backend.dp_rows_uniform = dp_rows_uniform
+    backend.tail_source_kv_layer_id = None
+    backend.final_hc_state = None
+    backend.decoder_stop_layer = None
+    backend._slot_tables = None
+    memo = backend._row_plan_memo
+    memo[row_key] = plan
+    memo.move_to_end(row_key)
+    backend.__dict__.pop("_row_fields_offer", None)
 
 
 def _recorded_row_plan(
@@ -4257,9 +4540,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
             decoder_replay=self.decoder_replay,
         )
         from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import mega_v4_bitwise_flag
 
         self.gather_groups_per_forward = bool(
-            tpu_envs.SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD.get()
+            mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_GATHER_GROUPS_PER_FORWARD)
         )
         # layer_id -> fp32 [cos | sin] table; forward only sees the RadixAttention.
         # Attention layer id -> the module owning that layer's freqs_cis buffer.
@@ -4269,7 +4553,11 @@ class DSV41TPUAttnBackend(AttentionBackend):
         # SGLANG_TPU_DSV41_SHARED_ROPE_ROWS, read once; its ops register here, before
         # any trace.
         self._shared_rope_rows_on = _shared_rope_rows_enabled()
-        self.csa2_ops, self.indexer_ops = self._register_ops(self._shared_rope_rows_on)
+        self._verify_rope_dedup_on = _verify_rope_dedup_enabled()
+        self._verify_meta_prep_fused_on = _verify_meta_prep_fused_enabled()
+        self.csa2_ops, self.indexer_ops = self._register_ops(
+            self._shared_rope_rows_on or self._verify_rope_dedup_on
+        )
         # The TP8 layout (SGLANG_TPU_DSV41_TP8_LAYOUT), read once: the per-call
         # local-heads checks stay plain attributes.
         from sglang_tpu.attn_tp_runtime import dsv41_tp8_layout_enabled
@@ -4437,7 +4725,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 )
 
                 _log_traced_step_start("verify", False, rows.layout)
-                fill_row_fields(metadata, rows.expand(_row_fields_tensors))
+                fused_done = (
+                    self._try_fused_verify_prel01(metadata, rows)
+                    if getattr(self, "_verify_meta_prep_fused_on", False)
+                    else False
+                )
+                if not fused_done:
+                    fill_row_fields(metadata, rows.expand(_row_fields_tensors))
                 metadata.rows_in_trace = None
             if getattr(metadata, "engram", None) is None:
                 yield
@@ -4448,6 +4742,119 @@ class DSV41TPUAttnBackend(AttentionBackend):
 
             with expand_carried_stage(metadata):
                 yield
+
+    def _try_fused_verify_prel01(self, metadata, rows) -> bool:
+        """SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED: fuse verify row fields,
+        closed-form ring SWA metadata, and (when ``_verify_rope_dedup_on`` and
+        two unique lane-packed RoPE tables are bound) both RoPE tables' HBM
+        gathers + inverse rotations into one TensorCore Pallas prologue call.
+
+        Returns ``True`` when the fused prologue populated ``metadata``.
+        Never skips any SWA write; sets exact ``swa_meta`` and ``swa_write_records``.
+        """
+        from sglang_tpu.dsv4.verify_prel01_prep import (
+            can_use_meta_pallas,
+            can_use_rope_pallas,
+            torch_verify_meta_and_rope_prep,
+            torch_verify_meta_prep,
+        )
+
+        ring_columns, ratios, specs = _parse_layout(rows.layout)
+        if ring_columns <= 0 or len(ratios) != len(metadata.low_ratio):
+            return False
+        dev = {
+            name: rows.buffers[bi].reshape(-1)[offset : offset + numel].view(shape)
+            for name, bi, offset, numel, shape in specs
+        }
+        if not {
+            "host_rows",
+            "req_pool_indices",
+            "query_start_loc",
+            "swa_minimum",
+        } <= set(dev):
+            return False
+        positions = rows.positions.to(torch.int32, copy=True)
+        out_cache_loc = rows.out_cache_loc.to(torch.int32, copy=True)
+        tokens = int(positions.shape[0])
+        requests = int(dev["req_pool_indices"].shape[0])
+        if not can_use_meta_pallas(tokens, requests, ring_columns, ratios):
+            return False
+
+        tables = (
+            self._unique_lane_rope_tables()
+            if getattr(self, "_verify_rope_dedup_on", False)
+            else []
+        )
+        query_start_loc = dev["query_start_loc"].clone()
+        swa_minimum = dev["swa_minimum"].clone()
+        if (
+            len(tables) == 2
+            and can_use_rope_pallas(tables[0], tokens)
+            and can_use_rope_pallas(tables[1], tokens)
+        ):
+            meta_out, r0, rc = torch_verify_meta_and_rope_prep(
+                positions,
+                out_cache_loc,
+                dev["host_rows"],
+                dev["req_pool_indices"],
+                query_start_loc,
+                swa_minimum,
+                tables[0],
+                tables[1],
+                ring_columns=ring_columns,
+                ratios=ratios,
+                non_causal=self.is_dspark_draft,
+            )
+            (
+                token_rows,
+                token_req_pool,
+                valid,
+                low,
+                swa_meta,
+                swa_bounds,
+                swa_recs,
+            ) = meta_out
+            self._store_rope_bundle(metadata, tables[0], r0)
+            self._store_rope_bundle(metadata, tables[1], rc)
+        else:
+            (
+                token_rows,
+                token_req_pool,
+                valid,
+                low,
+                swa_meta,
+                swa_bounds,
+                swa_recs,
+            ) = torch_verify_meta_prep(
+                positions,
+                out_cache_loc,
+                dev["host_rows"],
+                dev["req_pool_indices"],
+                query_start_loc,
+                swa_minimum,
+                ring_columns=ring_columns,
+                ratios=ratios,
+                non_causal=self.is_dspark_draft,
+            )
+        fill_row_fields(
+            metadata,
+            (
+                positions,
+                token_rows,
+                token_req_pool,
+                valid,
+                valid.clone(),
+                out_cache_loc,
+                None,
+                low,
+                query_start_loc,
+                swa_minimum,
+            ),
+        )
+        metadata.swa_meta = swa_meta
+        metadata.swa_bounds = swa_bounds if self.is_dspark_draft else None
+        metadata.swa_write_records = swa_recs
+        return True
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         self._init_forward_metadata(forward_batch)
@@ -5022,10 +5429,22 @@ class DSV41TPUAttnBackend(AttentionBackend):
         assert x.shape[0] == metadata.positions.shape[0], (
             f"{x.shape[0]} rows, metadata for {metadata.positions.shape[0]}"
         )
+        early_publish = None
         if run_compressor and layer.compressor is not None:
-            self._compress_and_publish(layer=layer, x=x, metadata=metadata)
+            early_publish = self._compress_and_publish(
+                layer=layer,
+                x=x,
+                metadata=metadata,
+                defer_scale_copy=bool(run_indexer and layer.indexer is not None),
+            )
         if run_indexer and layer.indexer is not None:
-            self._select(layer=layer, x=x, q_lora=q_lora, metadata=metadata)
+            self._select(
+                layer=layer,
+                x=x,
+                q_lora=q_lora,
+                metadata=metadata,
+                early_publish=early_publish,
+            )
 
     def write_tail_source_kv(
         self, *, layer, x, positions, forward_batch: ForwardBatch
@@ -5046,9 +5465,13 @@ class DSV41TPUAttnBackend(AttentionBackend):
             )
         self.tail_source_kv_layer_id = layer.layer_id
 
-    def _compress_and_publish(self, *, layer, x, metadata) -> None:
+    def _compress_and_publish(
+        self, *, layer, x, metadata, defer_scale_copy: bool = False
+    ):
         """Core _low_ratio_compress_torch + _low_ratio_write_group, publishing
         through the CSA2 and indexer ops."""
+        from sglang_tpu.models.deepseek_v41 import early_csa2_publish
+
         pool = self.token_to_kv_pool
         ratio = layer.compress_ratio
         compressor = layer.compressor
@@ -5067,11 +5490,35 @@ class DSV41TPUAttnBackend(AttentionBackend):
         # and round once afterwards, like vllm-torchtpu save_compress_norm.
         latent = compressor.norm(pooled.float()).to(torch.bfloat16)
 
+        comp_rope_rows = (
+            self._shared_rope_rows_even(rope_table(layer.freqs_cis), metadata)
+            if ratio == 2 and getattr(self, "_verify_rope_dedup_on", False)
+            else None
+        )
+        early = defer_scale_copy and early_csa2_publish.applies(
+            layer, int(x.shape[0])
+        )
+        early_publish = None
+        if early:
+            latent_roped = _backend_rope(
+                self, latent, group_pos, layer.freqs_cis, comp_rope_rows
+            )
+            words, scales = pool.get_main_kv(layer.layer_id)
+            new_words, new_scales = self.csa2_ops.publish_main(
+                words, scales, records, latent_roped
+            )
+            words.copy_(new_words)
+            early_publish = (scales, new_scales)
+
         # Index keys come from the pre-RoPE latent.
         indexer = layer.indexer
         if indexer is not None and indexer.owns_k:
             keys = _backend_rope(
-                self, indexer.k_norm(indexer.wk(latent)), group_pos, layer.freqs_cis
+                self,
+                indexer.k_norm(indexer.wk(latent)),
+                group_pos,
+                layer.freqs_cis,
+                comp_rope_rows,
             )
             index_k = pool.get_index_k(layer.layer_id)
             index_k.copy_(
@@ -5082,13 +5529,17 @@ class DSV41TPUAttnBackend(AttentionBackend):
             # Candidate K gathered before this write is stale.
             metadata.prepared_candidates.pop(pool.index_source(layer.layer_id), None)
 
-        latent = _backend_rope(self, latent, group_pos, layer.freqs_cis)
+        if early:
+            return early_publish
+
+        latent = _backend_rope(self, latent, group_pos, layer.freqs_cis, comp_rope_rows)
         words, scales = pool.get_main_kv(layer.layer_id)
         new_words, new_scales = self.csa2_ops.publish_main(
             words, scales, records, latent
         )
         words.copy_(new_words)
         scales.copy_(new_scales)
+        return None
 
     def _pool_pairs(self, *, layer, kv, score, metadata):
         """Each odd token pools with its even partner, read from this batch or from
@@ -5146,7 +5597,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
         buffer.copy_(self.csa2_ops.write_rows(buffer, slots, values, carried.kv_score))
         return partner_kv, partner_score
 
-    def _select(self, *, layer, x, q_lora, metadata) -> None:
+    def _select(
+        self, *, layer, x, q_lora, metadata, early_publish=None
+    ) -> None:
         """Indexer query (core wq_b, head weights; RoPE on the last 64 dims), then
         the FP8 top-k over the layer's source index keys."""
         pool = self.token_to_kv_pool
@@ -5158,6 +5611,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
         q = q.view(num_tokens, indexer.n_heads, indexer.index_head_dim)
         q = _backend_rope(self, q, metadata.positions, layer.freqs_cis)
         weights = indexer.head_weights_raw(x).float() * indexer.head_weight_scale
+        if early_publish is not None:
+            from sglang_tpu.models.deepseek_v41 import early_csa2_publish
+
+            scales, new_scales = early_publish
+            q, new_scales = early_csa2_publish.fence(q, new_scales)
+            scales.copy_(new_scales)
         has_candidates = indexer.candidate_topk_blocks > 0
         publish = has_candidates and indexer.is_candidate_source
         consume = has_candidates and indexer.uses_candidates
@@ -5293,9 +5752,12 @@ class DSV41TPUAttnBackend(AttentionBackend):
                 block_size=block_size,
             )
             metadata.prepared_candidates[key] = prepared
+        from sglang_tpu.envs import envs as tpu_envs
+
         fill = topk_fill.take()
         if (
             fill is not None
+            and not tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL.get()
             and self.indexer_ops.fused_topk_reason(
                 rows=q.shape[0],
                 count=prepared[1].shape[1],
@@ -5376,6 +5838,100 @@ class DSV41TPUAttnBackend(AttentionBackend):
     def forward_decode(self, q, k, v, layer, forward_batch, save_kv_cache=True, **kw):
         return self._attention(q=q, k=k, layer=layer, forward_batch=forward_batch, **kw)
 
+    def _unique_lane_rope_tables(self) -> list[torch.Tensor]:
+        """Distinct lane-packed FP32 RoPE tables owned by this backend, in layer-id order."""
+        from sglang_tpu.dsv4.dsv4_memory_pool import ROPE_LANES
+
+        seen: set[int] = set()
+        tables: list[torch.Tensor] = []
+        owners = getattr(self, "rope_owners", None) or {}
+        for lid in sorted(owners):
+            mod = owners[lid]
+            freqs = getattr(mod, "freqs_cis", None)
+            if freqs is None:
+                continue
+            tbl = rope_table(freqs)
+            if tbl.dim() == 2 and tbl.shape[-1] == ROPE_LANES and id(tbl) not in seen:
+                seen.add(id(tbl))
+                tables.append(tbl)
+        return tables
+
+    @staticmethod
+    def _store_rope_bundle(
+        metadata: DSV41TPUForwardMetadata, table: torch.Tensor, bundle: tuple
+    ) -> None:
+        key = id(table)
+        r_rows, r_even, r_pad, inv, inv_pad = bundle
+        metadata.rope_rows[key] = r_rows
+        metadata.rope_rows_even[key] = r_even
+        metadata.rope_rows_padded[key] = r_pad
+        metadata.inverse_rope[key] = inv
+        metadata.inverse_rope_padded[key] = inv_pad
+
+    def _ensure_verify_rope_bundle(
+        self, table: torch.Tensor, metadata: Optional[DSV41TPUForwardMetadata]
+    ) -> bool:
+        """SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP: gather ``table`` (or both unique
+        model RoPE tables together) once per verify forward into all 5 views."""
+        from sglang_tpu.dsv4.dsv4_memory_pool import ROPE_LANES
+        from sglang_tpu.dsv4.verify_prel01_prep import (
+            VERIFY_PREP_MAX_TOKENS,
+            torch_verify_rope_prep,
+            torch_verify_rope_prep_pair,
+        )
+
+        if (
+            not getattr(self, "_verify_rope_dedup_on", False)
+            or metadata is None
+            or table.dim() != 2
+            or table.shape[-1] != ROPE_LANES
+            or metadata.positions.shape[0] == 0
+            or metadata.positions.shape[0] > VERIFY_PREP_MAX_TOKENS
+        ):
+            return False
+        key = id(table)
+        if key in metadata.rope_rows_padded:
+            return True
+        tables = self._unique_lane_rope_tables()
+        if len(tables) == 2 and any(id(t) == key for t in tables):
+            t0, tc = tables
+            if id(t0) not in metadata.rope_rows_padded and id(tc) not in metadata.rope_rows_padded:
+                b0, bc = torch_verify_rope_prep_pair(t0, tc, metadata.positions)
+                self._store_rope_bundle(metadata, t0, b0)
+                self._store_rope_bundle(metadata, tc, bc)
+                return True
+        bundle = torch_verify_rope_prep(table, metadata.positions)
+        self._store_rope_bundle(metadata, table, bundle)
+        return True
+
+    def _shared_rope_rows_even(
+        self, table: torch.Tensor, metadata: Optional[DSV41TPUForwardMetadata]
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP: ``cos_sin_rows(table, group_pos)``
+        for ratio-2 ``group_pos = pos - (pos & 1)`` from the already-gathered
+        lane-packed rows (zero extra HBM reads)."""
+        if not self._ensure_verify_rope_bundle(table, metadata):
+            return None
+        return metadata.rope_rows_even.get(id(table))
+
+    def _shared_rope_rows_padded(
+        self, table: torch.Tensor, metadata: Optional[DSV41TPUForwardMetadata]
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP: ``[g, 64]`` FP32 cos/sin rows
+        (rows >= T filled with position 0) for segment MK ``prepare_step``."""
+        if not self._ensure_verify_rope_bundle(table, metadata):
+            return None
+        return metadata.rope_rows_padded.get(id(table))
+
+    def _attention_cos_sin_padded(
+        self, table: torch.Tensor, metadata: Optional[DSV41TPUForwardMetadata]
+    ) -> Optional[torch.Tensor]:
+        """SGLANG_TPU_DSV41_VERIFY_ROPE_DEDUP: ``[g, 2, 128]`` FP32 zero-padded
+        inverse-RoPE rotation for segment MK ``prepare_step``."""
+        if not self._ensure_verify_rope_bundle(table, metadata):
+            return None
+        return metadata.inverse_rope_padded.get(id(table))
+
     def _attention_cos_sin(
         self, table: torch.Tensor, metadata: DSV41TPUForwardMetadata
     ) -> torch.Tensor:
@@ -5385,6 +5941,8 @@ class DSV41TPUAttnBackend(AttentionBackend):
         key = id(table)
         rows = metadata.inverse_rope.get(key)
         if rows is None:
+            if getattr(self, "_verify_rope_dedup_on", False) and self._ensure_verify_rope_bundle(table, metadata):
+                return metadata.inverse_rope[key]
             shared = (
                 self._shared_rope_rows(table, metadata)
                 if getattr(self, "_shared_rope_rows_on", False)
@@ -5410,7 +5968,10 @@ class DSV41TPUAttnBackend(AttentionBackend):
         from sglang_tpu.dsv4.dsv4_memory_pool import ROPE_LANES
 
         if (
-            not getattr(self, "_shared_rope_rows_on", False)
+            not (
+                getattr(self, "_shared_rope_rows_on", False)
+                or getattr(self, "_verify_rope_dedup_on", False)
+            )
             or metadata is None
             or table.dim() != 2
             or table.shape[-1] != ROPE_LANES
@@ -5421,6 +5982,9 @@ class DSV41TPUAttnBackend(AttentionBackend):
         key = id(table)
         rows = metadata.rope_rows.get(key)
         if rows is None:
+            if getattr(self, "_verify_rope_dedup_on", False) and self._ensure_verify_rope_bundle(table, metadata):
+                _log_shared_rope_rows(int(metadata.positions.shape[0]), tuple(table.shape))
+                return metadata.rope_rows[key]
             rows = self.csa2_ops.rope_rows(table, metadata.positions)
             metadata.rope_rows[key] = rows
             _log_shared_rope_rows(int(metadata.positions.shape[0]), tuple(table.shape))

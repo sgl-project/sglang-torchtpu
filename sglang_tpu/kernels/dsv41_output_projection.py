@@ -569,6 +569,25 @@ def _call(
     DECODE_TILE rows claims DECODE_VMEM_LIMIT_BYTES. ``valid`` ([T, 1] int32):
     rows with 0 store zeros (SGLANG_TPU_DSV41_OPROJ_ROW_MASK_IN_KERNEL)."""
     total, heads, head_dim = x.shape
+    # A 4-byte [1, 1] int32 operand collides with HBM memory-space constraints
+    # on TPU7x; at T == 1 run the unmasked kernel and apply the row mask outside.
+    if valid is not None and total == 1:
+        out_unmasked = _call(
+            x,
+            wa,
+            sa,
+            wb,
+            sb,
+            out,
+            tokens=tokens,
+            count=count,
+            start=start,
+            headroom=headroom,
+            valid=None,
+            ob_in_y=ob_in_y,
+        )
+        keep = jnp.reshape(valid, (1,))[0] != 0
+        return jnp.where(keep, out_unmasked, jnp.zeros_like(out_unmasked))
     reduction, features = wa.shape
     width = features // (heads // HEADS_PER_GROUP)
     k, n = wb.shape
@@ -710,10 +729,10 @@ def _extend_tile_352(total: int) -> bool:
 
 
 def _tile_384(total: int) -> bool:
-    """SGLANG_TPU_DSV41_OPROJ_TILE_384, for the fused range past the chain
-    (total >= TWO_TILE_MIN): output windows in y and a 384-row tile cap. Read
-    at trace time; the env is fixed per process."""
-    if total < TWO_TILE_MIN:
+    """SGLANG_TPU_DSV41_OPROJ_TILE_384, for inputs above MAX_TILE: output
+    windows in y and a 384-row tile cap. Read at trace time; the env is fixed
+    per process."""
+    if total <= MAX_TILE:
         return False
     from sglang_tpu.envs import envs as tpu_envs
 

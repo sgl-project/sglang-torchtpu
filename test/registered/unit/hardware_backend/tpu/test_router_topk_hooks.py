@@ -200,6 +200,77 @@ class TestRouterTopkHooks(CustomTestCase):
             self.assertFalse(rt._OP_READY)
         build.assert_not_called()
 
+    def test_dsv41_prefill_sqrtsoftplus_no_gather_matches_bitwise(self):
+        """SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER on biased_topk_impl:
+        prefill rows (> MAX_TOKENS) match eager biased_topk_impl bit for bit,
+        while decode rows (<= MAX_TOKENS) stay on original."""
+        from sglang.srt.layers.moe.topk import biased_topk_impl
+
+        eager = getattr(
+            biased_topk_impl, "_torchdynamo_orig_callable", biased_topk_impl
+        )
+        g = torch.Generator().manual_seed(5)
+        bias = (torch.randn(384, generator=g) * 0.05).bfloat16()
+        logits_dec = torch.randn(24, 384, generator=g) * 2.0
+        logits_pre = torch.randn(256, 384, generator=g) * 2.0
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_384.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_ROUTER_TOPK_PREFILL_NO_GATHER.override(True),
+        ):
+            # Decode stays on original.
+            self.assertEqual(
+                rt.biased_topk_around(
+                    self.original,
+                    logits_dec,
+                    logits_dec,
+                    bias,
+                    6,
+                    True,
+                    scoring_func="sqrtsoftplus",
+                    routed_scaling_factor=2.5,
+                    apply_routed_scaling_factor_on_output=True,
+                ),
+                ("sort_w", "sort_ids"),
+            )
+            # Prefill takes _large_batch_pick_bit_exact and matches eager bit for bit.
+            self.original.reset_mock()
+            got_w, got_ids = rt.biased_topk_around(
+                self.original,
+                logits_pre,
+                logits_pre,
+                bias,
+                6,
+                True,
+                scoring_func="sqrtsoftplus",
+                routed_scaling_factor=2.5,
+                apply_routed_scaling_factor_on_output=True,
+            )
+            self.original.assert_not_called()
+            ref_w, ref_ids = eager(
+                logits_pre,
+                logits_pre,
+                bias,
+                6,
+                True,
+                "sqrtsoftplus",
+                0,
+                2.5,
+                None,
+                None,
+                True,
+            )
+            order = got_ids.argsort(dim=-1)
+            ref_order = ref_ids.argsort(dim=-1)
+            self.assertTrue(
+                torch.equal(got_ids.gather(1, order), ref_ids.gather(1, ref_order))
+            )
+            self.assertTrue(
+                torch.equal(
+                    got_w.gather(1, order).view(torch.int32),
+                    ref_w.gather(1, ref_order).view(torch.int32),
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

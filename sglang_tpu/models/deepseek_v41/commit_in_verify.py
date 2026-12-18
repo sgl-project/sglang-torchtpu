@@ -110,6 +110,21 @@ _LOGGED: set = set()
 _CHECK: list = [False]
 # Test hook: fills each stand-in once it is made (CPU tests poison them).
 _STAND_IN_FILL: list = [None]
+# SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (install_router): the router
+# is set only while a window or a recorder is open.
+_ROUTER_IN_WINDOWS: list = [False]
+# Lean CIV plan memo (SGLANG_TPU_DSV41_HOST_CUT_CIV_MEMO / HOST_CEILING_CUT):
+# (variant, padded_bs, n_sources, stand_ins_key) -> _PlanMemoEntry.
+_PLAN_MEMO: dict[tuple, "_PlanMemoEntry"] = {}
+_PLAN_MEMO_CAPACITY = 32
+
+
+def plan_memo_enabled() -> bool:
+    """Whether Lean CIV plan memoization is enabled (default off)."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import host_ceiling_cut_flag
+
+    return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_CIV_MEMO)
 
 
 def mode() -> str:
@@ -142,10 +157,22 @@ def selected_buckets(buckets: Sequence[int]) -> tuple[int, ...]:
     return tuple(b for b in buckets if b in wanted)
 
 
+def skip_unselected() -> bool:
+    """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (process configuration)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED.get())
+
+
 def log_decision(used: bool, why: str) -> None:
     _CHECK[0] = mode() == "check"
     logger.info(
-        "[dsv41] site=%s mode=%s used=%s why=%s", SITE, mode() or "off", used, why
+        "[dsv41] site=%s mode=%s used=%s why=%s%s",
+        SITE,
+        mode() or "off",
+        used,
+        why,
+        " skip_unselected=True" if _ROUTER_IN_WINDOWS[0] else "",
     )
 
 
@@ -157,12 +184,34 @@ def register_program(
     if role not in ("target", "writer"):
         raise ValueError(role)
     _ROLES[id(compiled)] = (role, compiled)
-    if role == "writer" and scope is not None:
-        _WRITER_SCOPE[0] = scope
+    if role == "writer":
+        _PLAN_MEMO.clear()
+        if scope is not None:
+            _WRITER_SCOPE[0] = scope
 
 
 def install_router() -> None:
+    """The call router for windows and recorders: installed now, or (with
+    SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED) by each window or recorder
+    while it is open, so a compiled call outside them takes no router call."""
+    if skip_unselected():
+        _ROUTER_IN_WINDOWS[0] = True
+        return
     call_router.set_router(_route)
+
+
+@contextlib.contextmanager
+def _routed():
+    """The router installed for an open window or recorder (SKIP_UNSELECTED)."""
+    if not _ROUTER_IN_WINDOWS[0]:
+        yield
+        return
+    previous = call_router.ROUTER[0]
+    call_router.set_router(_route)
+    try:
+        yield
+    finally:
+        call_router.set_router(previous)
 
 
 def programs() -> tuple[Any, Any]:
@@ -265,13 +314,14 @@ def _wires_str(paths: Sequence[tuple], wires: Sequence[tuple]) -> str:
 
 
 class _Fused:
-    """One warmed fused program: its artifact, the writer input positions (in
-    the writer executable's binding order) read from verify output fields, as
-    ((position, field), ...), and the form's name."""
+    """One warmed fused program: its cache key, artifact, the writer input
+    positions (in the writer executable's binding order) read from verify output
+    fields, as ((position, field), ...), and the form's name."""
 
-    __slots__ = ("artifact", "wires", "positions", "name", "launches")
+    __slots__ = ("key", "artifact", "wires", "positions", "name", "launches")
 
-    def __init__(self, artifact: Any, wires: tuple, name: str):
+    def __init__(self, key: tuple, artifact: Any, wires: tuple, name: str):
+        self.key = key
         self.artifact = artifact
         self.wires = wires
         self.positions = frozenset(position for position, _ in wires)
@@ -288,15 +338,37 @@ class _TraceRecord:
     are put back into), the paths of its unwired inputs, the wired paths with
     the verify output field each reads, and the writer's forward context."""
 
-    __slots__ = ("target_fn", "writer_fn", "template", "paths", "wired", "writer_ctx")
+    __slots__ = (
+        "target_fn",
+        "writer_fn",
+        "template",
+        "paths",
+        "wired",
+        "writer_ctx",
+        "writer_model",
+        "writer_kv_pool",
+    )
 
-    def __init__(self, *, target_fn, writer_fn, template, paths, wired, writer_ctx):
+    def __init__(
+        self,
+        *,
+        target_fn,
+        writer_fn,
+        template,
+        paths,
+        wired,
+        writer_ctx,
+        writer_model=None,
+        writer_kv_pool=None,
+    ):
         self.target_fn = target_fn
         self.writer_fn = writer_fn
         self.template = template
         self.paths = tuple(paths)
         self.wired = tuple(wired)
         self.writer_ctx = writer_ctx
+        self.writer_model = writer_model
+        self.writer_kv_pool = writer_kv_pool
 
 
 def _fused_forward(commit_in_verify_writer: tuple, *args: Any, **kwargs: Any) -> Any:
@@ -310,14 +382,19 @@ def _fused_forward(commit_in_verify_writer: tuple, *args: Any, **kwargs: Any) ->
         raise RuntimeError(
             "COMMIT_IN_VERIFY: the fused program traced outside its warmup"
         )
-    verify_out = record.target_fn(*args, **kwargs)
-    replacements = dict(zip(record.paths, commit_in_verify_writer, strict=True))
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+    with sc_wait_fills.armed_commit_front(
+        record, commit_in_verify_writer, _WRITER_SCOPE[0]
+    ) as cf:
+        verify_out = record.target_fn(*args, **kwargs)
+    replacements = dict(zip(record.paths, cf.fenced_unwired, strict=True))
     for path, field in record.wired:
         replacements[path] = getattr(verify_out, field)
     writer_call = _with_leaves(record.template, replacements)
     previous = set_forward_context(record.writer_ctx)
     try:
-        with _WRITER_SCOPE[0]():
+        with _WRITER_SCOPE[0](), sc_wait_fills.use_commit_front(cf.result):
             writer_out = record.writer_fn(*writer_call[0], **writer_call[1])
     finally:
         set_forward_context(previous)
@@ -521,6 +598,127 @@ def _plan_of(
     return _Plan(compiled, key, artifact, unwired, wires)
 
 
+def _plan_sources(rows: Any, accept: Any) -> Optional[tuple[torch.Tensor, ...]]:
+    """Dynamic step tensors passed to the fused-accept draft KV writer (excluding
+    the two verify-output stand-ins, which are wired)."""
+    if rows is None or accept is None:
+        return None
+    flat_positions = getattr(rows, "flat_positions", None)
+    flat_cache_locs = getattr(rows, "flat_cache_locs", None)
+    cache_locs = getattr(rows, "cache_locs", None)
+    accept_inputs = getattr(accept, "inputs", None)
+    if (
+        not isinstance(flat_positions, torch.Tensor)
+        or not isinstance(flat_cache_locs, torch.Tensor)
+        or not isinstance(cache_locs, torch.Tensor)
+        or not accept_inputs
+        or len(accept_inputs) < 2
+    ):
+        return None
+    tail = accept_inputs[1:]
+    if not all(isinstance(t, torch.Tensor) for t in tail):
+        return None
+    return (flat_positions, flat_cache_locs, cache_locs, *tail)
+
+
+def _plan_source_sig(sources: Sequence[torch.Tensor]) -> tuple:
+    return tuple((tuple(t.shape), t.dtype, t.device) for t in sources)
+
+
+def _plan_aliases(sources: Sequence[torch.Tensor]) -> tuple[int, ...]:
+    first: dict[int, int] = {}
+    return tuple(first.setdefault(id(t), i) for i, t in enumerate(sources))
+
+
+class _PlanMemoEntry:
+    """Memoized mapping from a step's dynamic (ring, accept) sources + immutable
+    writer constants to ``_Plan.unwired`` (record -> confirm -> replay)."""
+
+    __slots__ = (
+        "writer",
+        "key",
+        "artifact",
+        "wires",
+        "slots",
+        "per_step",
+        "constants",
+        "versions",
+        "aliases",
+        "distinct_only",
+        "source_sig",
+        "confirmed",
+    )
+
+    def __init__(
+        self,
+        plan: _Plan,
+        sources: tuple[torch.Tensor, ...],
+        slots: tuple[int, ...],
+        aliases: tuple[int, ...],
+        source_sig: tuple,
+    ):
+        self.writer = plan.writer
+        self.key = plan.key
+        self.artifact = plan.artifact
+        self.wires = plan.wires
+        self.slots = slots
+        self.per_step = tuple((pos, s) for pos, s in enumerate(slots) if s >= 0)
+        self.constants = tuple(
+            None if s >= 0 else t for t, s in zip(plan.unwired, slots)
+        )
+        self.versions = tuple(
+            None if t is None else t._version for t in self.constants
+        )
+        self.aliases = aliases
+        self.distinct_only = aliases == tuple(range(len(sources)))
+        self.source_sig = source_sig
+        self.confirmed = 0
+
+    def matches_plan(
+        self,
+        plan: _Plan,
+        slots: tuple[int, ...],
+        aliases: tuple[int, ...],
+        source_sig: tuple,
+    ) -> bool:
+        if (
+            plan.writer is not self.writer
+            or plan.key != self.key
+            or plan.artifact is not self.artifact
+            or plan.wires != self.wires
+            or slots != self.slots
+            or aliases != self.aliases
+            or source_sig != self.source_sig
+        ):
+            return False
+        for t, kept, ver in zip(plan.unwired, self.constants, self.versions):
+            if kept is None:
+                continue
+            if t is not kept or kept._version != ver:
+                return False
+        return True
+
+    def bind(self, sources: tuple[torch.Tensor, ...]) -> Optional[list[torch.Tensor]]:
+        if self.writer.cache.get(self.key) is not self.artifact:
+            return None
+        if self.key not in _WRITER_TEMPLATES:
+            return None
+        if _plan_source_sig(sources) != self.source_sig:
+            return None
+        if self.distinct_only:
+            if len({id(t) for t in sources}) != len(sources):
+                return None
+        elif _plan_aliases(sources) != self.aliases:
+            return None
+        for kept, ver in zip(self.constants, self.versions):
+            if kept is not None and kept._version != ver:
+                return None
+        unwired = list(self.constants)
+        for pos, slot in self.per_step:
+            unwired[pos] = sources[slot]
+        return unwired
+
+
 class _Window:
     """One busy step's verify-to-commit span (block_spec_worker opens it)."""
 
@@ -529,6 +727,7 @@ class _Window:
         self.check = check
         hidden, target, field = stand_ins
         self.stand_ins = {id(hidden): HIDDEN_FIELD, id(target): field}
+        self._stand_ins_key = tuple(sorted(self.stand_ins.items()))
         self.state = "planning"
         self.plan: Optional[_Plan] = None
         # The planning pass's writer arguments (begin_plan).
@@ -538,6 +737,83 @@ class _Window:
         """The draft ring rows and PendingAccept (its target a stand-in) the
         planning pass calls the writer path with."""
         self._planned_args = (rows, accept)
+
+    def try_memo_plan(self, variant: str, padded_bs: int) -> bool:
+        """Bind a confirmed memoized writer plan directly from ``(rows, accept)``
+        without entering ``draft_context`` / ``write_draft_kv`` / ``raise Planned``.
+        Returns True when armed, False to run the full planning pass."""
+        if self.check or self.state != "planning":
+            return False
+        rows, accept = self._planned_args
+        sources = _plan_sources(rows, accept)
+        if sources is None:
+            return False
+        memo_key = (
+            variant,
+            padded_bs,
+            len(sources),
+            self._stand_ins_key,
+        )
+        entry = _PLAN_MEMO.get(memo_key)
+        if entry is None or entry.confirmed < 1:
+            return False
+        unwired = entry.bind(sources)
+        if unwired is None:
+            _count("plan_memo_miss")
+            return False
+        plan = _Plan(entry.writer, entry.key, entry.artifact, unwired, entry.wires)
+        plan.rows, plan.accept = rows, accept
+        self.plan = plan
+        self.state = "armed"
+        _count("plan_memo_hit")
+        _log_once(
+            ("plan_memo", variant, padded_bs),
+            "[dsv41] site=commit_in_verify_plan_memo used=True bucket=%s variant=%s "
+            "unwired=%d per_step=%d",
+            self.label,
+            variant,
+            len(unwired),
+            len(entry.per_step),
+        )
+        return True
+
+    def record_plan_memo(self, variant: str, padded_bs: int) -> None:
+        """Record or confirm this window's full-pass writer plan for memo reuse."""
+        if self.check or self.state != "armed" or self.plan is None:
+            return
+        rows, accept = self._planned_args
+        sources = _plan_sources(rows, accept)
+        if sources is None:
+            return
+        plan = self.plan
+        first: dict[int, int] = {}
+        for idx, t in enumerate(sources):
+            first.setdefault(id(t), idx)
+        slots = tuple(first.get(id(t), -1) for t in plan.unwired)
+        # Every constant (non-source) input must support _version tracking so
+        # in-place mutations are always detected.
+        for t, s in zip(plan.unwired, slots):
+            if s < 0 and (not isinstance(t, torch.Tensor) or t.is_inference()):
+                return
+        aliases = tuple(first[id(t)] for t in sources)
+        source_sig = _plan_source_sig(sources)
+        memo_key = (
+            variant,
+            padded_bs,
+            len(sources),
+            self._stand_ins_key,
+        )
+        existing = _PLAN_MEMO.get(memo_key)
+        if existing is not None and existing.matches_plan(
+            plan, slots, aliases, source_sig
+        ):
+            existing.confirmed += 1
+            _count("plan_memo_confirm")
+            return
+        if len(_PLAN_MEMO) >= _PLAN_MEMO_CAPACITY:
+            _PLAN_MEMO.pop(next(iter(_PLAN_MEMO)))
+        _PLAN_MEMO[memo_key] = _PlanMemoEntry(plan, sources, slots, aliases, source_sig)
+        _count("plan_memo_record")
 
     def route(self, compiled: Any, kind: str, args: tuple, kwargs: dict) -> Any:
         if kind != "call":
@@ -574,6 +850,12 @@ class _Window:
             return call_router.NOT_ROUTED
         call = (args, kwargs)
         out = fused.artifact(((plan.unwired, *args), kwargs))
+        return self._finish_launch(compiled, call, fused, out)
+
+    def _finish_launch(
+        self, compiled: Any, call: tuple | None, fused: _Fused, out: tuple
+    ) -> Any:
+        plan = self.plan
         plan.verify_out, plan.writer_out = out
         plan.fused = fused
         self.state = "launched"
@@ -587,9 +869,55 @@ class _Window:
                 fused.name,
                 _wires_str(plan.artifact.tensor_inputs_key_paths, fused.wires),
             )
-        if self.check and fused.launches <= CHECK_LAUNCHES:
+        if call is not None and self.check and fused.launches <= CHECK_LAUNCHES:
             _check_launch(compiled, call, plan, fused)
         return plan.verify_out
+
+    def needs_check(self, fused: _Fused) -> bool:
+        """Whether check mode still needs the full chain's separate-program check."""
+        return self.check and fused.launches < CHECK_LAUNCHES
+
+    def launch_for_capture(
+        self, compiled: Any, args: tuple, kwargs: dict
+    ) -> Optional[tuple[_Fused, list[torch.Tensor], Any]]:
+        """Launch the fused program for LeanVerify's capture, returning
+        (fused, bound inputs, verify output), or None when this verify falls back
+        to the separate target program."""
+        if self.state == "launched":
+            raise RuntimeError(
+                "COMMIT_IN_VERIFY: a target call after the fused launch, before "
+                "commit took its outputs"
+            )
+        if self.state != "armed" or self.plan is None:
+            return None
+        plan = self.plan
+        verify_key = compiled.specialization_key(*args, **kwargs)
+        fused = _FUSED.get((verify_key, plan.key))
+        if fused is None or fused.wires != plan.wires:
+            self._fallback("verify_unwarmed" if fused is None else "wiring")
+            return None
+        call = (args, kwargs)
+        fused_call = ((plan.unwired, *args), kwargs)
+        inputs = _bound_inputs(fused.artifact, fused_call)
+        out = fused.artifact(fused_call, leaves=inputs)
+        verify_out = self._finish_launch(compiled, call, fused, out)
+        return fused, inputs, verify_out
+
+    def complete_lean_launch(self, fused: _Fused, out: tuple) -> Any:
+        """Record a fused launch replayed by LeanVerify (state -> launched,
+        outputs handed to take(), counts updated); returns verify_out."""
+        if (
+            self.state != "armed"
+            or self.plan is None
+            or self.plan.key != fused.key[1]
+            or self.plan.wires != fused.wires
+            or self.needs_check(fused)
+        ):
+            raise RuntimeError(
+                "COMMIT_IN_VERIFY: lean launch on an incompatible window "
+                f"(state={self.state!r})"
+            )
+        return self._finish_launch(None, None, fused, out)
 
     def take(self, *, target_hidden: Any, rows: Any, accept: Any) -> Any:
         """commit's writer arguments after the fused launch: exactly the planned
@@ -676,13 +1004,35 @@ def window(
     _ACTIVE[0] = win
     failed = True
     try:
-        yield win
+        with _routed():
+            yield win
         failed = False
     finally:
         _ACTIVE[0] = None
         win.close(failed)
         _count("windows")
     _summarize()
+
+
+def count_unselected() -> None:
+    """A busy step in a bucket not selected, with no window (SKIP_UNSELECTED):
+    what window(selected=False) counts."""
+    _count("unselected")
+    _summarize()
+
+
+def armed_window() -> Optional[_Window]:
+    """The open window armed to launch a fused program at the upcoming verify,
+    or None."""
+    win = _ACTIVE[0]
+    if isinstance(win, _Window) and win.state == "armed" and win.plan is not None:
+        return win
+    return None
+
+
+def is_active_fused(fused: _Fused) -> bool:
+    """Whether ``fused`` is still registered for its (verify_key, writer_key)."""
+    return _FUSED.get(fused.key) is fused
 
 
 def take(*, target_hidden: Any, rows: Any, accept: Any) -> Any:
@@ -940,6 +1290,8 @@ class _Recorder:
             paths=[tuple(p) for i, p in enumerate(paths) if i not in wired_positions],
             wired=[(tuple(paths[position]), field) for position, field in self.wires],
             writer_ctx=writer.ctx,
+            writer_model=getattr(writer.compiled, "_model", None),
+            writer_kv_pool=getattr(writer.compiled, "_kv_pool", None),
         )
         verify_key = target.specialization_key(*args, **kwargs)
         _TRACE_KEY[0] = ("commit_in_verify", verify_key, writer.key, self.wires)
@@ -974,8 +1326,9 @@ class _Recorder:
         known = _FUSED.get((verify_key, self.writer.key))
         if known is not None and known.wires != self.wires:
             raise RuntimeError("two wirings for one (verify, writer) form")
-        _FUSED[(verify_key, self.writer.key)] = _Fused(
-            self.fused_artifact, self.wires, self.name
+        fused_key = (verify_key, self.writer.key)
+        _FUSED[fused_key] = _Fused(
+            fused_key, self.fused_artifact, self.wires, self.name
         )
         _WRITER_TEMPLATES.setdefault(
             self.writer.key, (self.writer.args, self.writer.kwargs)
@@ -1001,7 +1354,8 @@ def recorder(name: str, field: str):
     rec = _Recorder(name, field)
     _ACTIVE[0] = rec
     try:
-        yield rec
+        with _routed():
+            yield rec
     finally:
         _ACTIVE[0] = None
 
@@ -1015,6 +1369,7 @@ def forget(names: set[str]) -> None:
     for variant, padded_bs in list(_STAND_INS):
         if f"bs{padded_bs}/{variant}" in names:
             del _STAND_INS[(variant, padded_bs)]
+    _PLAN_MEMO.clear()
 
 
 def warmed_names() -> set[str]:
@@ -1041,4 +1396,6 @@ def reset() -> None:
     _SUMMARIZED.clear()
     _LOGGED.clear()
     _CHECK[0] = False
+    _ROUTER_IN_WINDOWS[0] = False
+    _PLAN_MEMO.clear()
     call_router.set_router(None)

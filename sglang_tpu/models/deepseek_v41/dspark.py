@@ -103,7 +103,10 @@ def tpu_compute_base_logits(
             )
         from sglang_tpu.envs import envs as tpu_envs
 
-        bf16 = tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get()
+        bf16 = (
+            not tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.get()
+            or tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.get()
+        )
         return vocab_parallel_logits(lm_head, x, bf16=bf16), x_post_hc
     weight = lm_head.weight
     # As core _logits_from_x_post_hc: SGLANG_DSPARK_FP32_LM_HEAD projects in fp32.
@@ -208,6 +211,32 @@ def dspark_forward(original, model, input_ids, positions, forward_batch, *args, 
     TpuBlockSpecWorker reads from ``next_draft_tokens``; with
     SGLANG_TPU_DSV41_DRAFT_EMITS_VERIFY_TOKENS (the worker marks the model) a
     traced block draft also returns the verify tokens (draft_verify_tokens)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if tpu_envs.SGLANG_TPU_DSV41_L2_DRAFT_MK.get():
+        from sglang_tpu.models.deepseek_v41 import l2_draft_mk
+
+        input_embeds = args[0] if args else kw.get("input_embeds")
+        fused = l2_draft_mk.try_draft_forward(
+            model,
+            input_ids,
+            positions,
+            forward_batch,
+            input_embeds=input_embeds,
+        )
+        if fused is not None:
+            if getattr(model, EMITS_VERIFY_TOKENS_ATTR, False):
+                from sglang_tpu.models.deepseek_v41 import draft_verify_tokens
+
+                width = int(forward_batch.spec_info.draft_token_num)
+                fused = draft_verify_tokens.attach(
+                    fused,
+                    input_ids,
+                    fused.next_draft_tokens,
+                    width=width,
+                    forward_batch=forward_batch,
+                )
+            return fused
     out = original(model, input_ids, positions, forward_batch, *args, **kw)
     hidden = out.hidden_states
     if hidden is not None and hidden.numel():
@@ -243,7 +272,10 @@ def write_target_hidden_kv(
     positions = positions.to(torch.int32)
     records = swa_loc.to(torch.int32)
     planned = _draft_kv_swa_plan(records)
-    plans: dict = {}
+    from sglang_tpu.models.deepseek_v41 import sc_wait_fills
+
+    front = sc_wait_fills.active_commit_front()
+    plans: dict = dict(front.swa_plans) if front is not None and front.swa_plans else {}
     for stage in model.stages:
         attn = stage.self_attn
         kv, _ = attn.wkv(main_x)

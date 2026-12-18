@@ -10,14 +10,20 @@ from typing import ClassVar
 import torch
 
 from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.mem_cache.allocation import alloc_paged_token_slots_extend
 from sglang.srt.mem_cache.allocation_sizing import page_aligned_decode_alloc_lens
+from sglang.srt.mem_cache.static_kv_storage import StaticKVStorage, kv_storage_of
 from sglang.srt.runtime_context import (
     get_server_args,
     get_spec,
     max_speculative_num_draft_tokens,
 )
 from sglang.srt.speculative.spec_info import SpecInput, SpecInputType
-from sglang.srt.speculative.spec_utils import allocate_and_assign_decode_cache
+from sglang.srt.speculative.spec_utils import (
+    allocate_and_assign_decode_cache,
+    assign_req_to_token_pool_func,
+    get_last_loc,
+)
 from sglang_tpu.dflash_utils_tpu import gather_dflash_candidate_window
 from sglang_tpu.envs import envs as tpu_envs
 
@@ -51,6 +57,139 @@ def _lean_verify_window() -> bool:
         _LEAN_VERIFY_WINDOW = bool(tpu_envs.SGLANG_TPU_DSV41_LEAN_VERIFY_WINDOW.get())
         logger.info("[dsv41] site=lean_verify_window used=%s", _LEAN_VERIFY_WINDOW)
     return _LEAN_VERIFY_WINDOW
+
+
+_alloc_host_only_logged: set = set()
+
+
+def _decode_alloc_host_only() -> bool:
+    """SGLANG_TPU_DSV41_DECODE_ALLOC_HOST_ONLY, logged once per outcome."""
+    from sglang_tpu.envs import c4_host_tail_flag
+
+    used = c4_host_tail_flag(tpu_envs.SGLANG_TPU_DSV41_DECODE_ALLOC_HOST_ONLY)
+    if used not in _alloc_host_only_logged:
+        with _log_lock:
+            if used not in _alloc_host_only_logged:
+                _alloc_host_only_logged.add(used)
+                logger.info(
+                    "[dsv41] site=decode_alloc_host_only used=%s why=%s",
+                    used,
+                    "return_host_and_row_slices" if used else "env_off",
+                )
+    return used
+
+
+def _allocate_and_assign_decode_cache_host_only(
+    *,
+    tree_cache,
+    req_to_token_pool,
+    host_req_pool_indices: torch.Tensor,
+    cur_kv_lens: list[int],
+    nxt_kv_lens: list[int],
+    cur_kv_lens_cpu: torch.Tensor,
+    nxt_kv_lens_cpu: torch.Tensor,
+    num_needed_tokens: int,
+    batch_size: int,
+) -> bool:
+    """Host-only paged decode KV reservation for a host-resident req_to_token pool.
+
+    Avoids the unused H2D upload of newly allocated token slots (return_host=True)
+    and assigns contiguous CPU row slices directly into req_to_token. Returns True
+    when handled, or False so the caller falls back to allocate_and_assign_decode_cache.
+    """
+    if (
+        tree_cache is None
+        or host_req_pool_indices is None
+        or not req_to_token_pool.host_resident
+    ):
+        return False
+    req_to_token = req_to_token_pool.req_to_token
+    if req_to_token.device.type != "cpu":
+        return False
+    allocator = getattr(tree_cache, "token_to_kv_pool_allocator", None)
+    tree_req_pool = getattr(tree_cache, "req_to_token_pool", None)
+    if allocator is None or tree_req_pool is None or allocator.page_size <= 1:
+        return False
+    storage = kv_storage_of(tree_req_pool, allocator)
+    if not isinstance(storage, StaticKVStorage):
+        return False
+
+    rows = host_req_pool_indices[:batch_size]
+    if rows.device.type != "cpu":
+        return False
+    out_cache_loc_host = torch.empty(
+        num_needed_tokens, dtype=torch.int32, device="cpu"
+    )
+    last_loc = get_last_loc(req_to_token, rows, cur_kv_lens_cpu)
+    alloc_paged_token_slots_extend(
+        tree_cache,
+        cur_kv_lens_cpu,
+        cur_kv_lens_cpu,
+        nxt_kv_lens_cpu,
+        nxt_kv_lens_cpu,
+        last_loc,
+        num_needed_tokens,
+        out_cache_loc_host=out_cache_loc_host,
+        return_host=True,
+    )
+
+    row_list = rows.tolist()
+    num_rows, num_cols = req_to_token.shape
+    total_assign = 0
+    can_slice = (
+        len(row_list) == batch_size
+        and len(cur_kv_lens) == batch_size
+        and len(nxt_kv_lens) == batch_size
+    )
+    if can_slice:
+        for row, start, end in zip(row_list, cur_kv_lens, nxt_kv_lens):
+            if not (0 <= row < num_rows and 0 <= start <= end <= num_cols):
+                can_slice = False
+                break
+            total_assign += end - start
+        if total_assign > out_cache_loc_host.numel():
+            can_slice = False
+
+    if can_slice:
+        src = (
+            out_cache_loc_host
+            if out_cache_loc_host.dtype == req_to_token.dtype
+            else out_cache_loc_host.to(req_to_token.dtype)
+        )
+        from sglang_tpu.envs import host_ceiling_cut_flag
+
+        track_gen = (not req_to_token.is_inference()) and host_ceiling_cut_flag(
+            tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY
+        )
+        v_before = req_to_token._version if track_gen else -1
+        crosses_page_start = False
+        offset = 0
+        for row, start, end in zip(row_list, cur_kv_lens, nxt_kv_lens):
+            length = end - start
+            if length > 0:
+                if (start & 255) == 0 or (start >> 8) != ((end - 1) >> 8):
+                    crosses_page_start = True
+                req_to_token[row, start:end] = src[offset : offset + length]
+                offset += length
+        if track_gen:
+            from sglang_tpu.models.deepseek_v41 import attention_backend as _dsv41_ab
+
+            _dsv41_ab.note_req_to_token_write(
+                req_to_token,
+                v_before,
+                req_to_token._version,
+                crosses_page_start=crosses_page_start,
+            )
+    else:
+        assign_req_to_token_pool_func(
+            rows,
+            req_to_token,
+            cur_kv_lens_cpu,
+            nxt_kv_lens_cpu,
+            out_cache_loc_host,
+            batch_size,
+        )
+    return True
 
 
 # Row slices + stack cost grows per request on the host; the advanced-index
@@ -148,17 +287,33 @@ class HostPaddedDraftInput(SpecInput):
         # Reservations are page-aligned, so most steps need no new slot; then
         # the lookup, allocation and table write would all be empty.
         if num_needed_tokens > 0:
-            allocate_and_assign_decode_cache(
-                tree_cache=batch.tree_cache,
-                req_to_token_pool=batch.req_to_token_pool,
-                req_pool_indices=batch.req_pool_indices,
-                cur_kv_lens_cpu=torch.tensor(cur_kv_lens, dtype=torch.int32),
-                nxt_kv_lens_cpu=nxt_kv_lens_cpu,
-                num_needed_tokens=num_needed_tokens,
-                batch_size=bs,
-                device=batch.device,
-                host_req_pool_indices=batch.req_pool_indices_cpu,
+            cur_kv_lens_cpu = torch.tensor(cur_kv_lens, dtype=torch.int32)
+            handled_host_only = (
+                _decode_alloc_host_only()
+                and _allocate_and_assign_decode_cache_host_only(
+                    tree_cache=batch.tree_cache,
+                    req_to_token_pool=batch.req_to_token_pool,
+                    host_req_pool_indices=batch.req_pool_indices_cpu,
+                    cur_kv_lens=cur_kv_lens,
+                    nxt_kv_lens=nxt_kv_lens,
+                    cur_kv_lens_cpu=cur_kv_lens_cpu,
+                    nxt_kv_lens_cpu=nxt_kv_lens_cpu,
+                    num_needed_tokens=num_needed_tokens,
+                    batch_size=bs,
+                )
             )
+            if not handled_host_only:
+                allocate_and_assign_decode_cache(
+                    tree_cache=batch.tree_cache,
+                    req_to_token_pool=batch.req_to_token_pool,
+                    req_pool_indices=batch.req_pool_indices,
+                    cur_kv_lens_cpu=cur_kv_lens_cpu,
+                    nxt_kv_lens_cpu=nxt_kv_lens_cpu,
+                    num_needed_tokens=num_needed_tokens,
+                    batch_size=bs,
+                    device=batch.device,
+                    host_req_pool_indices=batch.req_pool_indices_cpu,
+                )
         for req, nxt in zip(batch.reqs, nxt_kv_lens):
             req.kv.kv_allocated_len = max(req.kv.kv_allocated_len, nxt)
             req.decode_batch_idx += 1

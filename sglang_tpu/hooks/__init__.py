@@ -634,6 +634,13 @@ def register() -> None:
     register_tpu_dsv4_resolution_hooks()
     register_unified_hicache_strategy()
     register_rust_tpu_tree_cores()
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # Off: not even imported, so nothing registers or changes.
+    if tpu_envs.SGLANG_TPU_DSV41_HICACHE.get():
+        from sglang_tpu.models.deepseek_v41.hicache import install
+
+        install()
 
     from sglang.srt.plugins.hook_registry import HookRegistry
 

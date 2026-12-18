@@ -443,7 +443,7 @@ def _tpu_ops(
 
     image = "none" if image_token_id is None else image_token_id
     suffix = f"p{pad_row}_pad{pad_id}_img{image}"
-    return {
+    ops = {
         name: cpu_export_jax_op(
             f"sglang_tpu_pallas::dsv41_engram_dh_{name}_{suffix}", fn
         )
@@ -455,6 +455,8 @@ def _tpu_ops(
             ("write", _write),
         )
     }
+    ops["verify"]._hash_static = (pad_id, image_token_id, _MM_PAD_SHIFT_VALUE)
+    return ops
 
 
 # SGLANG_TPU_DSV41_ENGRAM_EXTEND_SLICED_WINDOWS: the extend op in place of
@@ -553,7 +555,7 @@ def _cpu_ops(*, pad_row: int, pad_id: int, image_token_id: int | None):
     hash_static = dict(
         pad_id=pad_id, image_token_id=image_token_id, mm_pad_shift=_MM_PAD_SHIFT_VALUE
     )
-    return {
+    ops = {
         "decode": _cpu_op(
             functools.partial(decode_hash_ids, pad_row=pad_row, **hash_static)
         ),
@@ -568,6 +570,8 @@ def _cpu_ops(*, pad_row: int, pad_id: int, image_token_id: int | None):
         ),
         "write": _cpu_op(write_history_rows),
     }
+    ops["verify"]._hash_static = (pad_id, image_token_id, _MM_PAD_SHIFT_VALUE)
+    return ops
 
 
 def _device_key(device) -> tuple[str, int]:
@@ -1180,6 +1184,9 @@ class _VerifyStageProgram:
         # The op's qualified custom-op name (cpu_export_jax_op; None for the CPU
         # stand-ins): unique per process and config, the same on every rank.
         self._identity = getattr(verify_op, "name", None)
+        # Static hash parameters (pad_id, image_token_id, mm_pad_shift) for
+        # SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED's fused Pallas prologue.
+        self.hash_static = getattr(verify_op, "_hash_static", None)
         # SGLANG_TPU_DSV41_ENGRAM_STAGE_PER_LAYER, fixed per program (part of
         # _verify_stage_program's key): the separate program returns one output
         # per layer.
@@ -1312,7 +1319,47 @@ def expand_carried_stage(metadata):
     if carried is None or not isinstance(carried[1], VerifyStageInputs):
         yield
         return
-    metadata.engram = (carried[0], carried[1].words())
+    stage = carried[1]
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    words = None
+    if mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_VERIFY_META_PREP_FUSED):
+        hash_static = getattr(stage.program, "hash_static", None)
+        if hash_static is not None:
+            from sglang_tpu.dsv4.verify_prel01_prep import (
+                can_use_engram_hash_pallas,
+                torch_verify_engram_hash,
+            )
+
+            pad_id, image_token_id, mm_pad_shift = hash_static
+            num_layers, ngram, _ = stage.limbs.shape
+            heads = stage.primes.shape[2]
+            if can_use_engram_hash_pallas(
+                int(stage.input_ids.shape[0]),
+                int(stage.req_pool_indices.shape[0]),
+                int(num_layers),
+                int(ngram),
+                int(heads),
+            ):
+                joint = torch_verify_engram_hash(
+                    stage.token_map,
+                    stage.limbs,
+                    stage.primes,
+                    stage.offsets,
+                    stage.history,
+                    stage.req_pool_indices.to(torch.int32),
+                    stage.input_ids.clamp_max(mm_pad_shift).to(torch.int32),
+                    stage.positions.to(torch.int32),
+                    stage.starts,
+                    stage.lens,
+                    pad_id=pad_id,
+                    image_token_id=image_token_id,
+                    mm_pad_shift=mm_pad_shift,
+                )
+                words = tuple(joint.unbind(0))
+    if words is None:
+        words = stage.words()
+    metadata.engram = (carried[0], words)
     try:
         yield
     finally:

@@ -803,6 +803,83 @@ def test_row_mask_in_kernel_without_validity_keeps_the_plain_op(monkeypatch, rou
     assert calls == [] and routed == [16]
 
 
+def test_row_mask_in_kernel_guards_single_token(monkeypatch, routed):
+    """Guard 3(b): at T == 1, OPROJ_ROW_MASK_IN_KERNEL falls back cleanly to the
+    unmasked op + masked_fill (avoiding the 4-byte [1, 1] HBM constraint failure
+    on TPU7x) while preserving exact masked output for valid=[False] and [True]."""
+    calls = _masked_route(monkeypatch, routed)
+    for keep in (False, True):
+        valid = torch.tensor([keep])
+        attn = _row_mask_layer(monkeypatch, routed, valid)
+        x = torch.randn(1, H, HD).to(torch.bfloat16)
+        if not keep:
+            x[:] = float("nan")
+        got = _project(attn, x, _fb())
+        assert calls == [], "T == 1 must not invoke the in-kernel masked op"
+        if keep:
+            want = oproj.reference_output_projection(
+                x,
+                attn.dsv41_oproj_wa,
+                attn.dsv41_oproj_sa,
+                attn.wo_b.weight,
+                attn.dsv41_oproj_sb,
+            )
+            assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+        else:
+            assert torch.equal(got, torch.zeros_like(got))
+    assert routed == [1, 1]
+
+
+def test_row_mask_in_kernel_t1_lowers_unmasked_for_tpu(monkeypatch):
+    """Guard 3(b): fused_any_tokens(..., valid) at T == 1 bypasses the [1, 1]
+    HBM memory-space constraint and lowers cleanly for TPU with an unmasked
+    pallas_call + outer row zero-mask, while T > 1 keeps the in-kernel mask."""
+    jax = pytest.importorskip("jax")
+    from jax.experimental.pallas import tpu as pltpu
+
+    try:
+        from jax._src import tpu_info  # noqa: F401
+    except ImportError:
+        tpu_info = None
+    if not hasattr(pltpu, "matmul_push_rhs") or tpu_info is None:
+        pytest.skip(f"jax {jax.__version__}: the kernel targets jax 0.11.2")
+    import jax.numpy as jnp
+
+    import sglang_tpu.pallas_export as pallas_export
+    from sglang_tpu.kernels import dsv41_output_projection as kernel
+    from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+    monkeypatch.setattr(kernel, "get_tpu_version", lambda: 7)
+    monkeypatch.setattr(pallas_export, "get_torch_tpu_device_kind", lambda: "TPU7x")
+
+    constrained_shapes = []
+    orig_constraint = pltpu.with_memory_space_constraint
+
+    def track_constraint(arr, space):
+        constrained_shapes.append(tuple(arr.shape))
+        return orig_constraint(arr, space)
+
+    monkeypatch.setattr(pltpu, "with_memory_space_constraint", track_constraint)
+
+    args_t1 = _oproj_args(jax, 1) + (jax.ShapeDtypeStruct((1,), jnp.int32),)
+    with tpu_info_for_cpu_export():
+        exported_t1 = jax.export.export(
+            jax.jit(oproj.fused_any_tokens), platforms=("tpu",)
+        )(*args_t1)
+    assert exported_t1.out_avals[0].shape == (1, N)
+    assert "fused_output_projection" in exported_t1.mlir_module()
+    assert (1, 1) not in constrained_shapes, constrained_shapes
+
+    constrained_shapes.clear()
+    args_t6 = _oproj_args(jax, 6) + (jax.ShapeDtypeStruct((6,), jnp.int32),)
+    with tpu_info_for_cpu_export():
+        exported_t6 = jax.export.export(
+            jax.jit(oproj.fused_any_tokens), platforms=("tpu",)
+        )(*args_t6)
+    assert exported_t6.out_avals[0].shape == (6, N)
+    assert (6, 1) in constrained_shapes, constrained_shapes
+
+
 def test_row_mask_in_kernel_lowers_for_tpu(monkeypatch):
     """The masked kernel lowers at single-tile, full + remainder, and grid token
     counts, with the validity input."""

@@ -164,6 +164,84 @@ EXIT_WEIGHTS = ("attn_mix", "qa_w")
 # rank), or with kv_world W > 1 this rank's engram_tp8_split slice [T, 5 * 5120 / W] (slice
 # r of each 5120 block), which the program gathers into whole rows before the kernel.
 EXIT_ENGRAM = ("engram_kv", "engram_w")
+# With SegmentStatic.l01 (SGLANG_TPU_DSV41_L2_VERIFY_MK_L01: layers 0 + 1 in one call, layer 1's
+# Engram applied in the kernel), after the layers' weights (operands "x.<name>"): layer 1's packed
+# MXFP4 lookup rows [T * 816] i32, its gate weight q * k [4, 5120] f32, this rank's wkv split
+# column scales [3200] (or [3200, 1]) f32 and its split slice in the kernel's K' layout
+# [5 * 6144, 640] fp8 (l2_verify_mk builds it at load).
+L01_ENGRAM = ("eg_rows", "eg_w", "eg_s", "eg_k")
+L01_LAYERS = (0, 1)
+# The call's kernel knobs: K-25 v24 OPT-101 V-534 as measured (V-434's set, mk_rec_bufs 1, the
+# Engram GEMV under layer 0's o-proj reduce-scatter round). Not the knob strings: those keep
+# setting the plain segments.
+L01_KNOBS = (
+    ("expert_loop_depth", 3),
+    ("mk_att_pipe", 1),
+    ("mk_combine1", 1),
+    ("mk_dedup_vec", 1),
+    ("mk_gates_late", 3),
+    ("mk_l01", 1),
+    ("mk_l01_eg_at", 1),
+    ("mk_layer_loop", 0),
+    ("mk_no_bounds", 1),
+    ("mk_prefetch", 2),
+    ("mk_rec_bufs", 1),
+    ("mk_router_dots", 1),
+    ("mk_shared_after_dedup", 1),
+    ("mk_stage_par", 1),
+)
+L01_KNOBS_FP8 = tuple((k, 2 if k == "mk_l01" else v) for k, v in L01_KNOBS)
+# Bitwise V-619 + V-631 parity for the L0 + L1 call (SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY):
+# sets mk_att_pipe=0 (L0/L1 are ratio-0 SWA-only and never use dec2), freeing VMEM so
+# mk_stage_par=1 stays active at 12 rows alongside layer 2's exit seam (exit_mode="index_pre").
+L01_KNOBS_PARITY = tuple(
+    sorted(
+        {
+            **dict(L01_KNOBS),
+            "mk_att_pipe": 0,
+            "mk_slab_split": 1,
+            "mk_ar1_topo": 1,
+            "mk_c1_bf16": 1,
+            "mk_trow_out": 1,
+            "mk_drop_shw13t": 1,
+            "mk_hide_cmeta": 1,
+            "mk_hoist_cs": 1,
+            "mk_att_flat_u32": 1,
+        }.items()
+    )
+)
+L01_KNOBS_PARITY_FP8 = tuple(
+    (k, 2 if k == "mk_l01" else v) for k, v in L01_KNOBS_PARITY
+)
+
+
+def exit_engram_mode(exit_engram: Optional[tuple]) -> int:
+    """In-kernel exit-Engram mode from SegmentStatic.exit_engram: 0 for None or
+    legacy XLA eg_kv (kv_world int), 1 for fused MXFP4, 2 for fused FP8."""
+    if exit_engram is None or len(exit_engram) < 3 or isinstance(exit_engram[2], int):
+        return 0
+    if exit_engram[2] == "mxfp4":
+        return 1
+    if exit_engram[2] == "fp8":
+        return 2
+    raise ValueError(f"unknown exit_engram descriptor {exit_engram!r}")
+
+
+def l01_is_fp8(l01: Optional[tuple]) -> bool:
+    """Whether a SegmentStatic.l01 descriptor selects FP8 Engram rows (mk_l01=2)."""
+    return l01 is not None and len(l01) >= 3 and l01[2] == "fp8"
+
+
+def l01_knobs(
+    l01: Optional[tuple], *, parity: bool = False, trow: bool = False
+) -> tuple:
+    """The L0 + L1 call's kernel knobs for ``SegmentStatic.l01`` (MXFP4 or FP8)."""
+    if not parity:
+        return L01_KNOBS_FP8 if l01_is_fp8(l01) else L01_KNOBS
+    base = L01_KNOBS_PARITY_FP8 if l01_is_fp8(l01) else L01_KNOBS_PARITY
+    if trow:
+        return tuple(sorted({**dict(base), "mk_trow_in": 1}.items()))
+    return base
 
 # Step operands, in op order. (residual, post, comb, pre) is the entry state
 # (ENTRY_OPERANDS add the rest); ``swa_records`` [T] i32 are the rows' SWA slots
@@ -237,6 +315,10 @@ class SegmentStatic(NamedTuple):
     # inside the exit seam (kernels/l2_mk_segment's exit_engram); kv_world: the ranks
     # its kv operand is split over (EXIT_ENGRAM). None: the exit layer has none.
     exit_engram: Optional[tuple] = None
+    # (eps, clamp_value) of layer 1's Engram when the call is the L0 + L1 call
+    # (L01_LAYERS, L01_KNOBS: entry from the embedding rows, the Engram applied in
+    # the kernel, L01_ENGRAM operands). None: a plain-layer call.
+    l01: Optional[tuple] = None
 
     @property
     def tag(self) -> str:
@@ -245,8 +327,16 @@ class SegmentStatic(NamedTuple):
         captures = "".join(f"_cap{i}" for i in self.captures)
         exit_pre = "" if self.exit_layer is None else f"_pre{self.exit_layer}"
         if self.exit_engram is not None:
-            kv_world = self.exit_engram[2]
-            exit_pre += "_eg" if kv_world == 1 else f"_eg{kv_world}"
+            eg_mode = exit_engram_mode(self.exit_engram)
+            if eg_mode == 1:
+                exit_pre += "_eg_mxfp4"
+            elif eg_mode == 2:
+                exit_pre += "_eg_fp8"
+            else:
+                kv_world = self.exit_engram[2]
+                exit_pre += "_eg" if kv_world == 1 else f"_eg{kv_world}"
+        if self.l01 is not None:
+            exit_pre += "_l01eg_fp8" if l01_is_fp8(self.l01) else "_l01eg"
         return (
             f"l{self.layers[0]}-{self.layers[-1]}_r{''.join(map(str, self.kinds))}"
             f"_{self.kernel}_{self.writer}_{_ENTRY_TAGS[self.enter]}"
@@ -257,6 +347,11 @@ class SegmentStatic(NamedTuple):
     def replicas(self) -> bool:
         """The call takes REPLICA_OPERANDS (mk_replicas in its knobs)."""
         return bool(dict(self.knobs).get("mk_replicas", 0))
+
+    @property
+    def stack_96r(self) -> bool:
+        """Replica rows interleaved in (96 + R) expert tables (mk_att_stack_96r with mk_replicas)."""
+        return bool(dict(self.knobs).get("mk_att_stack_96r", 0)) and self.replicas
 
     @property
     def deferred(self) -> bool:
@@ -377,6 +472,18 @@ KNOBS = (
     "mk_trow_in",
     "mk_replicas",
     "mk_rep_probe",
+    "mk_slab_split",
+    "mk_att_entry_order",
+    "mk_ar1_topo",
+    "mk_c1_bf16",
+    "mk_trow_out",
+    "mk_drop_shw13t",
+    "mk_hide_cmeta",
+    "mk_hoist_cs",
+    "mk_att_vreg_opt",
+    "mk_att_flat_u32",
+    "mk_att_stack_96r",
+    "mk_exit_engram",
 )
 
 
@@ -505,13 +612,20 @@ def weight_names(
     exit_pre: bool = False,
     exit_engram: bool = False,
     replicas: bool = False,
+    l01: bool = False,
+    stack_96r: bool = False,
+    exit_engram_fused: bool = False,
 ) -> tuple:
-    """Per layer its large weights, the exit layer's (and its Engram operands), then
-    the call's slab and expert tables (and its REPLICA_OPERANDS)."""
+    """Per layer its large weights, the exit layer's (and its Engram operands) or the
+    L0 + L1 call's L01_ENGRAM, then the call's slab and expert tables (and its
+    REPLICA_OPERANDS, or rflex only when stack_96r)."""
     names = [f"l{layer}.{n}" for layer in range(n_layers) for n in BIG_WEIGHTS]
     names += [f"x.{n}" for n in EXIT_WEIGHTS] if exit_pre else []
-    names += [f"x.{n}" for n in EXIT_ENGRAM] if exit_engram else []
-    tail = EXPERT_TABLES + (REPLICA_OPERANDS if replicas else ())
+    if exit_engram:
+        names += [f"x.{n}" for n in (L01_ENGRAM if exit_engram_fused else EXIT_ENGRAM)]
+    names += [f"x.{n}" for n in L01_ENGRAM] if l01 else []
+    rep_tail = (("rflex",) if stack_96r else REPLICA_OPERANDS) if replicas else ()
+    tail = EXPERT_TABLES + rep_tail
     return tuple(names) + ("slab",) + tail
 
 
@@ -521,11 +635,16 @@ def operand_names(
     exit_pre: bool = False,
     exit_engram: bool = False,
     replicas: bool = False,
+    l01: bool = False,
+    stack_96r: bool = False,
+    exit_engram_fused: bool = False,
 ) -> tuple:
     """Flat op operand names: step, weights, then the per-layer SWA pools
     (donated)."""
     pools = tuple(f"l{layer}.swa" for layer in range(n_layers))
-    weights = weight_names(n_layers, exit_pre, exit_engram, replicas)
+    weights = weight_names(
+        n_layers, exit_pre, exit_engram, replicas, l01, stack_96r, exit_engram_fused
+    )
     return step_names(enter) + weights + pools
 
 
@@ -535,8 +654,22 @@ def pool_argnums(
     exit_pre: bool = False,
     exit_engram: bool = False,
     replicas: bool = False,
+    l01: bool = False,
+    stack_96r: bool = False,
+    exit_engram_fused: bool = False,
 ) -> tuple:
-    n = len(operand_names(n_layers, enter, exit_pre, exit_engram, replicas))
+    n = len(
+        operand_names(
+            n_layers,
+            enter,
+            exit_pre,
+            exit_engram,
+            replicas,
+            l01,
+            stack_96r,
+            exit_engram_fused,
+        )
+    )
     return tuple(range(n - n_layers, n))
 
 
@@ -610,9 +743,45 @@ def build_body(static: SegmentStatic):
     n_layers = len(static.layers)
     exit_pre = static.exit_layer is not None
     exit_engram = static.exit_engram is not None
-    names = operand_names(n_layers, static.enter, exit_pre, exit_engram, static.replicas)
+    exit_eg_mode = exit_engram_mode(static.exit_engram)
+    exit_engram_fused = exit_eg_mode > 0
+    l01 = static.l01 is not None
+    names = operand_names(
+        n_layers,
+        static.enter,
+        exit_pre,
+        exit_engram,
+        static.replicas,
+        l01,
+        static.stack_96r,
+        exit_engram_fused,
+    )
     if static.replicas and stub:
         raise ValueError("mk_replicas runs in the segment kernel only, not the stub")
+    if exit_engram_fused and (
+        stub
+        or not exit_pre
+        or l01
+        or dict(static.knobs).get("mk_exit_engram") != exit_eg_mode
+    ):
+        raise ValueError(
+            "fused exit Engram runs in the segment kernel with exit_layer, no l01, "
+            "and matching mk_exit_engram knob"
+        )
+    if l01 and (
+        stub
+        or static.layers != L01_LAYERS
+        or static.enter != "pending_y"
+        or exit_engram
+        or static.captures
+        or static.replicas
+        or dict(static.knobs).get("mk_l01") != (2 if l01_is_fp8(static.l01) else 1)
+    ):
+        raise ValueError(
+            "the L0 + L1 call runs layers 0 and 1 in the segment kernel, entered "
+            "pending_y from the embedding rows, with mk_l01 and no exit_engram, "
+            "captures or replicas"
+        )
 
     def body(*xs):
         ops = dict(zip(names, xs, strict=True))
@@ -648,13 +817,19 @@ def build_body(static: SegmentStatic):
         if exit_pre:
             first["exit_layer"] = {n: ops[f"x.{n}"] for n in EXIT_WEIGHTS}
         if exit_engram:
-            eps, clamp, kv_world = static.exit_engram
-            kv = ops["x.engram_kv"]
-            if kv_world > 1:
-                kv = gather_engram_kv(kv, kv_world)
-            first["exit_engram"] = dict(
-                kv=kv, weight=ops["x.engram_w"], eps=eps, clamp=clamp
-            )
+            if exit_engram_fused:
+                first["exit_engram"] = l01_engram_operands(
+                    ops["x.eg_rows"], ops["x.eg_w"], ops["x.eg_s"], ops["x.eg_k"],
+                    rows=ops["residual"].shape[0], eps_clamp=static.exit_engram,
+                )  # fmt: skip
+            else:
+                eps, clamp, kv_world = static.exit_engram
+                kv = ops["x.engram_kv"]
+                if kv_world > 1:
+                    kv = gather_engram_kv(kv, kv_world)
+                first["exit_engram"] = dict(
+                    kv=kv, weight=ops["x.engram_w"], eps=eps, clamp=clamp
+                )
         if stub:
             extra = dict(
                 n_live=n_live,
@@ -666,14 +841,61 @@ def build_body(static: SegmentStatic):
             )
         else:
             from sglang_tpu.models.deepseek_v41.kernels.l2_mk_segment import (
+                EXPERTS,
+                LANE,
+                MAX_SELECTED,
+                StepOperands,
                 prepare_step,
             )
 
             positions, rope_table, inv_rope, starts, swa_meta, _, scales, counts = (
                 step_inputs
             )
-            extra = dict(
-                step=prepare_step(
+            trow = bool(dict(static.knobs).get("mk_trow_in", 0))
+            t = positions.shape[0]
+            g = -(-t // 16) * 16
+            if rope_table.ndim == 2 and rope_table.shape == (g, 64):
+                import jax.numpy as jnp
+
+                i32 = jnp.int32
+                pad = ((0, g - t),)
+                live = (
+                    starts[-1:]
+                    if n_live is None
+                    else jnp.asarray(n_live, i32).reshape(1)
+                )
+                scal = jnp.concatenate([
+                    positions.astype(i32),
+                    starts.astype(i32),
+                    swa_meta.astype(i32).reshape(-1),
+                    jnp.zeros((t,), i32) if counts is None else counts.astype(i32),
+                    live.astype(i32),
+                ])
+                inv_padded = (
+                    inv_rope.astype(jnp.float32)
+                    if inv_rope.shape[0] == g
+                    else jnp.pad(
+                        inv_rope.astype(jnp.float32), (*pad, (0, 0), (0, 0))
+                    )
+                )
+                mscale = (
+                    scales.astype(jnp.float32).reshape(
+                        t * (MAX_SELECTED // LANE), LANE
+                    )
+                    if trow
+                    else jnp.pad(scales.astype(jnp.float32), (*pad, (0, 0)))
+                )
+                step = StepOperands(
+                    scal=scal,
+                    cos_sin=rope_table.astype(jnp.float32),
+                    inv_rope=inv_padded,
+                    mscale=mscale,
+                    rbias=jnp.zeros((t, EXPERTS), jnp.float32),
+                    counts_given=counts is not None,
+                    swa_cols=swa_meta.shape[1] - 2,
+                )
+            else:
+                step = prepare_step(
                     positions,
                     rope_table,
                     inv_rope,
@@ -682,12 +904,21 @@ def build_body(static: SegmentStatic):
                     scales,
                     counts,
                     n_live=n_live,
-                    trow=bool(dict(static.knobs).get("mk_trow_in", 0)),
-                ),
+                    trow=trow,
+                )
+            extra = dict(
+                step=step,
                 cfg=dict(static.knobs),
             )
-            if static.replicas:
+            if static.stack_96r:
+                extra["replicas"] = (ops["rflex"],)
+            elif static.replicas:
                 extra["replicas"] = tuple(ops[n] for n in REPLICA_OPERANDS)
+            if l01:
+                extra["engram_l01"] = l01_engram_operands(
+                    ops["x.eg_rows"], ops["x.eg_w"], ops["x.eg_s"], ops["x.eg_k"],
+                    rows=ops["residual"].shape[0], eps_clamp=static.l01,
+                )  # fmt: skip
         out = segment_call(
             y,
             ops["residual"],
@@ -727,6 +958,32 @@ def build_body(static: SegmentStatic):
     return body
 
 
+def l01_engram_operands(eg_rows, eg_w, eg_s, eg_k, *, rows: int, eps_clamp: tuple) -> dict:
+    """The kernel's ``engram_l01`` from the L01_ENGRAM operands (inside the shard_map):
+    the packed rows ([T * 816] MXFP4 or [T * 1584] FP8) padded to whole [16, 128] tiles
+    ([g, 896] or [g, 1664]: zero words after each row's words, zero rows from T), the
+    column scales as one [1, 3200] row."""
+    import jax.numpy as jnp
+
+    from sglang_tpu.models.deepseek_v41.kernels import l2_mk_segment as mk
+
+    g = -(-rows // 16) * 16
+    fp8 = l01_is_fp8(eps_clamp)
+    row_words = mk.EG_ROW_WORDS_FP8 if fp8 else mk.EG_ROW_WORDS
+    payload = mk.EG_PAYLOAD_FP8 if fp8 else mk.EG_PAYLOAD
+    packed = eg_rows.reshape(rows, row_words).astype(jnp.int32)
+    egr = jnp.pad(packed, ((0, g - rows), (0, payload + mk.LANE - row_words)))
+    eps, clamp = eps_clamp[0], eps_clamp[1]
+    return dict(
+        egr=egr,
+        egw=eg_w.astype(jnp.float32),
+        egs=eg_s.reshape(1, -1).astype(jnp.float32),
+        egk=eg_k,
+        eps=float(eps),
+        clamp=float(clamp),
+    )
+
+
 def build_program(static: SegmentStatic, mesh):
     """``(jit_fn, n_args, donate_argnums, out_shardings)``: ``build_body`` under
     ``shard_map`` over ``mesh`` (axis "model"), jitted with the pools donated
@@ -734,7 +991,16 @@ def build_program(static: SegmentStatic, mesh):
     n_layers = len(static.layers)
     exit_pre = static.exit_layer is not None
     exit_engram = static.exit_engram is not None
-    layout = (n_layers, static.enter, exit_pre, exit_engram, static.replicas)
+    layout = (
+        n_layers,
+        static.enter,
+        exit_pre,
+        exit_engram,
+        static.replicas,
+        static.l01 is not None,
+        static.stack_96r,
+        exit_engram_mode(static.exit_engram) > 0,
+    )  # fmt: skip
     n_args = len(operand_names(*layout))
     n_out = len(static.outputs) + (0 if static.deferred else n_layers)
     donate = () if static.deferred else pool_argnums(*layout)

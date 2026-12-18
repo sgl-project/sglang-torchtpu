@@ -238,11 +238,20 @@ def main_records_call(xs, *, page_size):
     return call
 
 
-def main_records_masked_call(xs, *, page_size, compress_ratio, interpret=False):
+def main_records_masked_call(
+    xs, *, page_size, compress_ratio, interpret=False, pipelined=False
+):
     """``main_records_call`` over (selected, positions, pages, starts) that first
     drops the ids at or past each token's compressed length, as the CSA2 gather
     callers do before ``prepare_main_records``: one Pallas call for the mask,
     the page lookup, the records and the valid counts."""
+    if pipelined:
+        return main_records_masked_pipelined_call(
+            xs,
+            page_size=page_size,
+            compress_ratio=compress_ratio,
+            interpret=interpret,
+        )
     selected, positions, pages, starts = xs
     t, k = selected.shape
     records_of = _main_records_body(t, pages.shape, page_size)
@@ -261,6 +270,185 @@ def main_records_masked_call(xs, *, page_size, compress_ratio, interpret=False):
         return records, counts.reshape(t)
 
     return call
+
+
+# Right-sized scoped VMEM budget for the pipelined main-records kernel (~0.5 MiB
+# actual working set vs 32 MiB _half_vmem()), keeping XLA MSA buffers resident.
+_MAIN_RECORDS_PIPE_VMEM_BYTES = 2 << 20
+
+
+def main_records_masked_pipelined_call(
+    xs,
+    *,
+    page_size: int,
+    compress_ratio: int,
+    hbm_pages: bool = True,
+    early_stop_chunks: int = 8,
+    interpret: bool = False,
+):
+    """Pipelined low-VMEM ``dsv41_main_records_masked`` (100% bit-exact).
+
+    Eliminates XLA memory-space-assignment (MSA) serialized copy-done stalls
+    and 32 MiB ``_half_vmem()`` VMEM evictions:
+    - Pins the ``[requests, pps]`` page table in HBM (when ``hbm_pages=True``)
+      and launches a single aligned async HBM->VMEM DMA at kernel entry,
+      overlapping it with the mask/index preamble and early ``counts`` write.
+    - Right-sizes ``vmem_limit_bytes`` from 32 MiB down to 2 MiB and sets
+      ``disable_bounds_checks=True``.
+    - Replaces the 4 byte-limb MXU matmuls and ``[T, pps]`` window allocation
+      with precomputed ``req_masks`` VPU row selects.
+    - Precomputes ``page_hi = page >> 7`` and ``page_lo = page & 127`` once,
+      removing per-chunk ``sub``/``clip``/``>=``/``<``/``&`` VPU ops, and uses
+      power-of-2 bitshifts for ``compress_ratio`` and ``page_size``.
+    - Uses a static 2-block early stop (``max(page_hi) >= early_stop_chunks``)
+      to skip chunks 8..31 on contexts <= 1024 pages without dynamic ``fori_loop``
+      scheduling overhead.
+    """
+    from sglang_tpu.pallas_hbm_pin import with_hbm_pins
+
+    selected, positions, pages, starts = xs
+    t, k = selected.shape
+    requests, pps = pages.shape
+    padded_pps = -(-pps // 128) * 128
+    n_chunks = padded_pps // 128
+
+    pow2_page = page_size > 0 and (page_size & (page_size - 1)) == 0
+    pshift = page_size.bit_length() - 1 if pow2_page else 0
+    pmask = page_size - 1
+    pow2_cr = compress_ratio > 0 and (compress_ratio & (compress_ratio - 1)) == 0
+    cr_shift = compress_ratio.bit_length() - 1 if pow2_cr else 0
+
+    def _preamble(sel, pos, boundaries):
+        lengths = (pos + 1) >> cr_shift if pow2_cr else (pos + 1) // compress_ratio
+        sel = jnp.where(sel < lengths[:, None], sel, -1)
+        token = jnp.arange(t, dtype=jnp.int32)
+        req = jnp.sum(token[:, None] >= boundaries[None, 1:], axis=1)
+        req = jnp.minimum(req, requests - 1)
+        valid = (sel >= 0) & (token[:, None] < boundaries[-1])
+        logical = jnp.maximum(sel, 0)
+        if pow2_page:
+            page = jnp.clip(logical >> pshift, 0, pps - 1)
+            offset = logical & pmask
+        else:
+            page = jnp.clip(logical // page_size, 0, pps - 1)
+            offset = logical % page_size
+        counts = jnp.sum(valid, axis=1, keepdims=True, dtype=jnp.int32).T
+        return req, valid, page >> 7, page & 127, offset, counts
+
+    def _finish(valid, physical, offset):
+        if pow2_page:
+            return jnp.where(valid, (physical << pshift) | offset, -1)
+        return jnp.where(valid, physical * page_size + offset, -1)
+
+    def _lookup(tab, req, page_hi, page_lo):
+        req_masks = [req[:, None] == r for r in range(1, requests)]
+
+        def _row_sel(chunk_r):
+            out = jnp.broadcast_to(chunk_r[0:1, :], (t, 128))
+            for r, m in enumerate(req_masks, start=1):
+                out = jnp.where(m, chunk_r[r : r + 1, :], out)
+            return out
+
+        def _run_range(c_lo, c_hi, physical):
+            for c in range(c_lo, c_hi):
+                chunk_t = _row_sel(tab[:, c * 128 : (c + 1) * 128])
+                val = take_along(chunk_t, page_lo, axis=1)
+                physical = jnp.where(page_hi == c, val, physical)
+            return physical
+
+        chunk0 = _row_sel(tab[:, 0:128])
+        physical = take_along(chunk0, page_lo, axis=1)
+        split = int(early_stop_chunks)
+        if split <= 0 or n_chunks <= split:
+            return _run_range(1, n_chunks, physical)
+
+        physical = _run_range(1, split, physical)
+        max_hi = jnp.max(page_hi)
+        return lax.cond(
+            max_hi >= split,
+            lambda p: _run_range(split, n_chunks, p),
+            lambda p: p,
+            physical,
+        )
+
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    cparams = (
+        None
+        if interpret
+        else pltpu.CompilerParams(
+            vmem_limit_bytes=_MAIN_RECORDS_PIPE_VMEM_BYTES,
+            disable_bounds_checks=True,
+        )
+    )
+
+    if hbm_pages:
+
+        def kernel(
+            sel_ref, pos_ref, tab_hbm, bnd_ref, rec_ref, cnt_ref, tab_v, sem_tab
+        ):
+            c_tab = pltpu.make_async_copy(tab_hbm, tab_v, sem_tab.at[0])
+            c_tab.start()
+            req, valid, page_hi, page_lo, offset, counts = _preamble(
+                sel_ref[...], pos_ref[...], bnd_ref[...]
+            )
+            cnt_ref[...] = counts
+            c_tab.wait()
+            physical = _lookup(tab_v[...], req, page_hi, page_lo)
+            rec_ref[...] = _finish(valid, physical, offset)
+
+        call = pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((t, k), jnp.int32),
+                jax.ShapeDtypeStruct((1, t), jnp.int32),
+            ),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                grid=(),
+                in_specs=[vmem, vmem, hbm, vmem],
+                out_specs=(vmem, vmem),
+                scratch_shapes=[
+                    pltpu.VMEM((requests, padded_pps), jnp.int32),
+                    pltpu.SemaphoreType.DMA((1,)),
+                ],
+            ),
+            compiler_params=cparams,
+            interpret=interpret,
+            name="dsv41_main_records_masked_pipe_hbm",
+        )
+        if not interpret:
+            call = with_hbm_pins(call, (2,))
+    else:
+
+        def kernel(sel_ref, pos_ref, tab_ref, bnd_ref, rec_ref, cnt_ref):
+            req, valid, page_hi, page_lo, offset, counts = _preamble(
+                sel_ref[...], pos_ref[...], bnd_ref[...]
+            )
+            physical = _lookup(tab_ref[...], req, page_hi, page_lo)
+            rec_ref[...] = _finish(valid, physical, offset)
+            cnt_ref[...] = counts
+
+        call = pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((t, k), jnp.int32),
+                jax.ShapeDtypeStruct((1, t), jnp.int32),
+            ),
+            in_specs=[vmem, vmem, vmem, vmem],
+            out_specs=(vmem, vmem),
+            compiler_params=cparams,
+            interpret=interpret,
+            name="dsv41_main_records_masked_pipe_vmem",
+        )
+
+    def call_fn(sel, pos, tab, bounds):
+        if padded_pps != pps:
+            tab = jnp.pad(tab, ((0, 0), (0, padded_pps - pps)))
+        records, counts = call(sel, pos, tab, bounds)
+        return records, counts.reshape(t)
+
+    return call_fn
 
 
 def _main_records_body(t, pages_shape, page_size):

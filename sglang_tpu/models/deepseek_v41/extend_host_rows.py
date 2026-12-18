@@ -72,21 +72,21 @@ PAGE_MOVES = 3
 
 
 def slot_row_cache_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_EXTEND_SLOT_ROW_CACHE.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_EXTEND_SLOT_ROW_CACHE)
 
 
 def host_rows_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_EXTEND_HOST_ROWS.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_EXTEND_HOST_ROWS)
 
 
 def zero_tail_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_ZERO_TAIL_LEAVES.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_ZERO_TAIL_LEAVES)
 
 
 def idle_leaves_on() -> bool:
@@ -102,9 +102,9 @@ def slot_mirror_on() -> bool:
 
 
 def extend_slot_mirror_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_EXTEND_SLOT_MIRROR.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_EXTEND_SLOT_MIRROR)
 
 
 def slot_draft_lean_on() -> bool:
@@ -114,9 +114,15 @@ def slot_draft_lean_on() -> bool:
 
 
 def idle_extend_on() -> bool:
-    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import envs as tpu_envs, extend_host_fast_flag
 
-    return bool(tpu_envs.SGLANG_TPU_DSV41_IDLE_EXTEND_METADATA.get())
+    return extend_host_fast_flag(tpu_envs.SGLANG_TPU_DSV41_IDLE_EXTEND_METADATA)
+
+
+def _fast_on() -> bool:
+    from sglang_tpu.envs import extend_host_fast_enabled
+
+    return extend_host_fast_enabled()
 
 
 STATS: Dict[str, int] = {
@@ -193,7 +199,9 @@ def reset_for_tests() -> None:
 
 
 def _t(a: np.ndarray) -> torch.Tensor:
-    t = torch.from_numpy(np.ascontiguousarray(a))
+    if not a.flags.c_contiguous:
+        a = np.ascontiguousarray(a)
+    t = torch.from_numpy(a)
     if t.numel() == 0:
         # NumPy gives empty arrays zero strides; torch builds them contiguous.
         return t.new_empty(t.shape)
@@ -373,7 +381,15 @@ def _slot_row(table, key0, slot, stop, blocks) -> _SlotRow:
 # -----------------------------------------------------------------------------
 
 
+_LANE_WINDOW = np.arange(WINDOW_TOKENS, dtype=np.int64)[None, :]
+_LANE_WINDOW.flags.writeable = False
+_LANE_MOVES = np.arange(PAGE_MOVES, dtype=np.int64)[None, :]
+_LANE_MOVES.flags.writeable = False
+
+
 def _np(t: torch.Tensor) -> np.ndarray:
+    if t.device.type == "cpu" and not t.requires_grad:
+        return t.numpy()
     return t.detach().cpu().numpy()
 
 
@@ -417,8 +433,20 @@ def low_ratio_rows(
     # positions + 1 keeps the positions' dtype (torch and NumPy alike), as do
     # the lengths; out_loc is int64 (the core casts the slots first).
     seq = _np(positions) + 1
-    loc = _np(out_cache_loc).astype(np.int64)
+    loc = _np(out_cache_loc)
+    if loc.dtype != np.int64:
+        loc = loc.astype(np.int64)
     n = loc.shape[0]
+    if _fast_on():
+        if ratio == 1:
+            mask = _np(compress_valid)
+            out_loc = np.where(mask, loc, np.int64(-1))
+            lengths = np.where(_np(valid), seq, np.zeros((), dtype=seq.dtype))
+        else:
+            mask = _np(compress_valid) & ((seq[:n] % ratio) == 0)
+            out_loc = np.where(mask, loc // ratio, np.int64(-1))
+            lengths = np.where(_np(valid), seq // ratio, np.zeros((), dtype=seq.dtype))
+        return _t(out_loc), _t(lengths)
     completes = seq[:n] % ratio == 0
     out_loc = np.where(completes, loc // ratio, np.int64(-1))
     out_loc = np.where(_np(compress_valid), out_loc, np.int64(-1))
@@ -459,6 +487,33 @@ def _ring_rows(slots, positions):
     return page * SWA_PAGE_TOKENS + positions % SWA_PAGE_TOKENS
 
 
+def _live_plan_rows_np(
+    live: np.ndarray, requests: Optional[int], rw
+) -> Optional[np.ndarray]:
+    """Pure-NumPy twin of ``request_window.live_plan_rows`` (exact same stable
+    (live, rest) partition and engagement log, zero torch round-trip)."""
+    bs = live.shape[0]
+    if requests is None or requests >= bs:
+        return None
+    if bs not in rw._LOGGED_TRIM:
+        rw._LOGGED_TRIM.add(bs)
+        rw.logger.info(
+            "DSV4.1 SWA plan trim: on, %d -> %d request rows, %d -> %d window "
+            "records per layer publish",
+            bs,
+            requests,
+            2 * bs * WINDOW_TOKENS,
+            2 * requests * WINDOW_TOKENS,
+        )
+    live_idx = np.flatnonzero(live)
+    if live_idx.shape[0] >= requests:
+        return live_idx[:requests].astype(np.int64, copy=False)
+    rest_idx = np.flatnonzero(~live)
+    return np.concatenate([live_idx, rest_idx[: requests - live_idx.shape[0]]]).astype(
+        np.int64, copy=False
+    )
+
+
 def extend_window_pages(
     *,
     slots: torch.Tensor,
@@ -474,27 +529,45 @@ def extend_window_pages(
     """request_window.extend_window_pages (WindowPageMoves under page moves)."""
     from sglang_tpu.models.deepseek_v41 import request_window as rw
 
-    s = _np(slots).astype(np.int64)
-    mn = _np(minimum).astype(np.int64)
-    first = np.asarray(first).astype(np.int64)
-    counts = np.asarray(counts).astype(np.int64)
+    s = _np(slots)
+    if s.dtype != np.int64:
+        s = s.astype(np.int64)
+    mn = _np(minimum)
+    if mn.dtype != np.int64:
+        mn = mn.astype(np.int64)
+    first = np.asarray(first, dtype=np.int64)
+    counts = np.asarray(counts, dtype=np.int64)
     pages = _assign_workspace_pages(first, counts, columns, base_page, capacity_pages)
     bs = s.shape[0]
-    first_of_slot = np.ones(bs, dtype=bool)
-    if bs > 1:
-        order = np.argsort(s, kind="stable")
-        sorted_slots = s[order]
-        repeat = np.zeros(bs, dtype=bool)
-        repeat[1:] = sorted_slots[1:] == sorted_slots[:-1]
-        first_of_slot[order] = ~repeat
+    fast = _fast_on()
+    if fast and bs <= 8:
+        first_of_slot = np.ones(bs, dtype=bool)
+        if bs > 1:
+            seen_slots: set = set()
+            for idx_b, sv in enumerate(s.tolist()):
+                if sv in seen_slots:
+                    first_of_slot[idx_b] = False
+                else:
+                    seen_slots.add(sv)
+    else:
+        first_of_slot = np.ones(bs, dtype=bool)
+        if bs > 1:
+            order = np.argsort(s, kind="stable")
+            sorted_slots = s[order]
+            repeat = np.zeros(bs, dtype=bool)
+            repeat[1:] = sorted_slots[1:] == sorted_slots[:-1]
+            first_of_slot[order] = ~repeat
     live = (counts > 0) & (s != 0) & first_of_slot
-    # The plan trim keeps its own engagement line and int32 partition: call it.
-    keep_t = rw.live_plan_rows(torch.from_numpy(live), requests)
-    keep = None if keep_t is None else keep_t.numpy().astype(np.int64)
+    if fast:
+        keep = _live_plan_rows_np(live, requests, rw)
+    else:
+        # The plan trim keeps its own engagement line and int32 partition: call it.
+        keep_t = rw.live_plan_rows(torch.from_numpy(live), requests)
+        keep = None if keep_t is None else keep_t.numpy().astype(np.int64)
     if page_moves:
         moves = _window_page_moves(pages, s, first, counts, live, keep)
         return _t(pages), rw.WindowPageMoves(*(_t(m) for m in moves))
-    lane = np.arange(WINDOW_TOKENS, dtype=np.int64)[None, :]
+    lane = _LANE_WINDOW
     live2 = live[:, None]
     slot = s[:, None]
     history = first[:, None] - WINDOW_TOKENS + lane
@@ -530,7 +603,7 @@ def extend_window_pages(
 def _window_page_moves(pages, slots, first, counts, live, keep):
     """request_window.window_page_moves."""
     columns = pages.shape[1]
-    lane = np.arange(PAGE_MOVES, dtype=np.int64)[None, :]
+    lane = _LANE_MOVES
     live2 = live[:, None]
 
     def ring_page(column):
@@ -943,13 +1016,39 @@ def _validate(mirror, table, slots, gathered, starts) -> None:
     first = {}
     for i, slot in enumerate(slots):
         first.setdefault(slot, i)
+    use_starts = (
+        starts is not None
+        and starts.ndim == 2
+        and starts.shape[0] == len(slots)
+        and starts.dtype == mirror.dtype
+    )
+    if _fast_on() and len(first) <= 8:
+        # Small-batch fast path (e.g. extend bs=4 with 1-4 distinct slots):
+        # compare each slot directly against its mirrored starts with C-level
+        # np.array_equal, avoiding a 2D np.stack copy and np.unique/concatenate.
+        for s, idx_i in first.items():
+            cur_row = starts[idx_i] if use_starts else table[s, :stop:FULL_PAGE_TOKENS]
+            new_n = int(cur_row.shape[0])
+            if not mirror.seen[s]:
+                mirror.update(s, cur_row)
+                continue
+            old_n = int(mirror.n[s])
+            m = min(old_n, new_n)
+            if m == 0 or np.array_equal(mirror.starts[s, :m], cur_row[:m]):
+                if old_n == new_n:
+                    STATS["mirror_rows_hit"] += 1
+                else:
+                    mirror.move_width(
+                        np.array([s], dtype=np.intp),
+                        cur_row[None, :],
+                        old_n,
+                        new_n,
+                    )
+            else:
+                mirror.update(s, cur_row)
+        return
     uniq = np.fromiter(first.keys(), dtype=np.intp, count=len(first))
-    if (
-        starts is None
-        or starts.ndim != 2
-        or starts.shape[0] != len(slots)
-        or starts.dtype != mirror.dtype
-    ):
+    if not use_starts:
         cur = np.stack([table[s, :stop:FULL_PAGE_TOKENS] for s in first])
     else:
         cur = starts[np.fromiter(first.values(), dtype=np.intp, count=len(first))]

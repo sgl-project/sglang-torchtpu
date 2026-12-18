@@ -539,6 +539,15 @@ draft_default_paths.init_draft_moe
   Upstream PR or issue: not filed.
   Remove when: the target settings stop applying to NextN layers.
 
+hicache.no_draft_host_copy (hicache.py; registered only with
+  SGLANG_TPU_DSV41_HICACHE=1, see hicache_hook_specs)
+  Why: with --enable-hierarchical-cache, BaseSpecWorker._build_hicache_draft_plan
+       makes the DSpark draft pool a host sidecar, but that pool is a per-request
+       ring with no kv_source page, rebuilt on any prefix hit like an HBM hit.
+  How: AROUND it returns the empty plan (no draft offload) for a V4.1 target.
+  Upstream PR or issue: not filed.
+  Remove when: the spec worker asks the draft pool whether it holds prefix pages.
+
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
   SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
@@ -581,6 +590,26 @@ mark_weights_loaded, refuse_direct_load, refuse_weight_reset
   Upstream PR or issue: not filed (DSV4.1 TPU launch-arity work, L2).
   Remove when: ModelRunner exposes a weights-loaded state and both writers
        check _unsupported_derived_weight_cache_error.
+
+sp_prefill.prepare, sp_prefill.forward_layers, sp_prefill.forward_layer,
+sp_prefill.attention_forward, sp_prefill.moe_forward
+  (registered only with SGLANG_TPU_DSV41_L2_SP_PREFILL=1, see _sp_prefill_hook_specs)
+  Why: the Layout-2 prefill repeats every row's work on all eight ranks; core's
+       layer loop has no seam to run its encoder layers sequence-parallel (rows
+       split across the attention-TP ranks between layers).
+  How: AFTER DefaultModelLoader.postprocess_weights checks the boot gate and
+       copies every rank's wq_b / wo_a / wo_b shard onto each rank (after the TP8
+       FP8 wo_a requantization); AROUND DeepseekV4Model._forward_layers_hc_pre_from_prev
+       marks a 2048-row pure extend as SP; AROUND
+       NonCudaDecoderMixin.forward_hc_pre_from_prev narrows an encoder layer's
+       mHC state to this rank's rows and gathers it back before the layers the
+       loop reads at full rows (Engram, DSpark capture, late_layer_start);
+       AROUND MQALayer.forward and NonCudaDecoderMixin._run_moe_ffn_dp_sync run
+       those layers' attention and MoE on the local rows. Every other call keeps
+       the original. Bodies in sglang_tpu.models.deepseek_v41.sp_prefill.
+  Upstream PR or issue: not filed (TPU-only layout).
+  Remove when: the decoder loop exposes a sequence-parallel layer seam, or the
+       SP prefill is dropped.
 """
 
 from __future__ import annotations
@@ -1561,7 +1590,7 @@ def tpu_dsv41_vocab_parallel_lm_head(
 def tpu_dsv41_vocab_parallel_top1(original, processor, hidden_states, lm_head, top_k):
     """AROUND LogitsProcessor._get_distributed_top_k: a split head's top-1.
 
-    Only the simulated top-1 verify negotiates a width for the split head (1);
+    Greedy target verify negotiates width 1 for the split FP8 head;
     the head reduces each row before its last all-to-all (vocab_parallel_top1).
     """
     from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
@@ -1783,6 +1812,24 @@ def _l2_verify_mk_hook_specs():
     return hook_specs()
 
 
+def _sp_prefill_hook_specs():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    # Flag off: the module is not even imported.
+    if not tpu_envs.SGLANG_TPU_DSV41_L2_SP_PREFILL.get():
+        return []
+    from sglang_tpu.models.deepseek_v41.sp_prefill import hook_specs
+
+    return hook_specs()
+
+
+def _l2_draft_mk_hook_specs():
+    from sglang_tpu.models.deepseek_v41.l2_draft_mk import hook_specs
+
+    return hook_specs()
+
+
+
 def fused_oproj_hook_specs():
     """The fused output projection, only when SGLANG_TPU_DSV41_FUSED_OPROJ=1 (target)
     or SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 (DSpark draft, prepared at load and
@@ -1884,6 +1931,33 @@ def engram_tp8_split_hook_specs():
         (
             "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
             prepare_tpu_dsv41_engram_tp8_split,
+            HookType.AFTER,
+        ),
+    ]
+
+
+def prepare_tpu_dsv41_dspark_main_proj_tp8(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: column-shard DSpark
+    stage-0 main_proj across the TP8 layout and build its gather op."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.dspark_main_proj_tp8 import prepare_model
+
+        prepare_model(model)
+    return result
+
+
+def dspark_main_proj_tp8_hook_specs():
+    """The TP8 layout's DSpark main_proj split, only with
+    SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_DSPARK_MAIN_PROJ_TP8.get():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            prepare_tpu_dsv41_dspark_main_proj_tp8,
             HookType.AFTER,
         ),
     ]
@@ -2079,6 +2153,17 @@ def engram_seam_hook_specs():
 
     _ENGRAM_SEAM[0] = True
     return mhc_engram_seam.hook_specs()
+
+
+def hicache_hook_specs():
+    """The host KV tier's draft plan, only with SGLANG_TPU_DSV41_HICACHE."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    if not tpu_envs.SGLANG_TPU_DSV41_HICACHE.get():
+        return []
+    from sglang_tpu.models.deepseek_v41 import hicache
+
+    return hicache.hook_specs()
 
 
 def engram_hbm_hook_specs():
@@ -2324,11 +2409,13 @@ def hook_specs():
         *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),
         *engram_tp8_split_hook_specs(),
+        *dspark_main_proj_tp8_hook_specs(),
         *engram_prefill_gate_hook_specs(),
         *qb_rope_pair_hook_specs(),
         *qb_rope_head_hook_specs(),
         *dspark_markov_shard_hook_specs(),
         *engram_hbm_hook_specs(),
+        *hicache_hook_specs(),
         *exact_post_hook_specs(),
         *engram_seam_hook_specs(),
         *bake_small_constants_hook_specs(),
@@ -2336,8 +2423,11 @@ def hook_specs():
         *fused_ep_hook_specs(),
         *local_expert_layout_hook_specs(),
         *_embed_replicated_hook_specs(),
+        # After the TP8 FP8 wo_a requantization: its prepare copies that wo_a.
+        *_sp_prefill_hook_specs(),
         # Last: AFTER hooks run in registration order, and its prepare copies
         # weights (router bias, sink rows, scales) that the hooks above rewrite
         # after postprocess_weights (the expert-layout router permutation).
         *_l2_verify_mk_hook_specs(),
+        *_l2_draft_mk_hook_specs(),
     ]

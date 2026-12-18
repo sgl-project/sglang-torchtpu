@@ -279,9 +279,69 @@ def install(
     return held
 
 
+def install_stacked(
+    layers, layer_ids, hot: HotSet, me: int, gather, upload
+) -> int:
+    """Build the call's replicas interleaved into its layers' expert tables
+    ([L * (96 + R), ...], mk_att_stack_96r) and set only rflex on the first
+    layer. Updates STACK_BASE to i * (96 + R) on every layer so prefill /
+    unfused local_expert_moe.apply keeps reading primary slots 0..95 in place.
+    Frees the old primary stack buffers before uploading each merged table.
+    Returns the added replica + rflex bytes on the device."""
+    from sglang_tpu.models.deepseek_v41 import local_expert_moe as lem
+
+    first = layers[0]
+    experts_list = [layer.mlp.experts for layer in layers]
+    tables = [getattr(experts_list[0], name) for name in lem.TABLES]
+    n_layers = len(layer_ids)
+    n_local = tables[0].shape[0] // n_layers
+    rep_r = hot.slots // EP
+    stride = n_local + rep_r
+    key = getattr(experts_list[0], lem._KEY_ATTR, None)
+    if key is not None and getattr(experts_list[0], lem.STACK_BASE, None) is None:
+        # Build the stacked op before replacing tables (handles 1-layer calls too).
+        lem._get_op(*key, stacked=True)
+        if lem._prequant_enabled():
+            lem._get_op(*key, stacked=True, prequant=True)
+    rep_rows = replica_rows(tables, layer_ids, hot, me, gather)
+    held = 0
+    for name, table, rep_u8 in zip(lem.TABLES, tables, rep_rows):
+        raw = table.dtype == torch.float4_e2m1fn_x2
+        per = table.shape[0] // (n_layers * n_local)
+        pri_u8 = (table.view(torch.uint8) if raw else table).detach().to("cpu").clone()
+        tail = pri_u8.shape[1:]
+        lem._free(table)
+        pri_l = pri_u8.reshape(n_layers, n_local * per, *tail)
+        rep_t = rep_u8 if raw else rep_u8.view(table.dtype)
+        rep_l = rep_t.reshape(n_layers, rep_r * per, *tail)
+        merged = torch.cat([pri_l, rep_l], dim=1).reshape(
+            n_layers * stride * per, *tail
+        ).contiguous()
+        del pri_u8, pri_l, rep_t, rep_l
+        dev_merged = upload(
+            merged.view(torch.float4_e2m1fn_x2) if raw else merged
+        )
+        del merged
+        for module in experts_list:
+            setattr(module, name, dev_merged)
+        held += rep_u8.numel()
+    for i, module in enumerate(experts_list):
+        base = upload(torch.tensor([i * stride], dtype=torch.int32))
+        setattr(module, lem.STACK_BASE, base)
+    rflex = flex_table(hot, layer_ids)
+    setattr(first, ATTRS[-1], upload(rflex))
+    held += rflex.numel() * rflex.element_size()
+    return held
+
+
 def operands(first_layer) -> list:
     """The call's replica operands as install left them, ATTRS order (None where missing)."""
     return [getattr(first_layer, name, None) for name in ATTRS]
+
+
+def flex_operand(first_layer):
+    """Only the call's rflex SMEM operand (used when mk_att_stack_96r merges tables)."""
+    return getattr(first_layer, ATTRS[-1], None)
 
 
 def _tables() -> tuple:

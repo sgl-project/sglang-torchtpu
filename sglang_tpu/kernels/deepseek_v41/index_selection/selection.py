@@ -1160,6 +1160,60 @@ def _select_fp8_indexer_jax(
         )
         if folded_select:
             scores, maxima = scores
+            from sglang_tpu.kernels.deepseek_v41.index_selection import dual_sc_topk
+
+            from sglang_tpu.envs import mega_v4_bitwise_flag
+
+            if (
+                not defer
+                and mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_L20_DUAL_SC_TOPK)
+                and dual_sc_topk.is_supported(
+                    chunk_rows,
+                    capacity,
+                    topk,
+                    block_size=2 * select_block,
+                    maxima_block=select_block,
+                    publish=candidates.shape[1],
+                    maxima_width=maxima.shape[1],
+                )
+            ):
+                def _long_publish(raw_maxima, clipped_lengths):
+                    cand_count = candidates.shape[1]
+                    blocks_8 = raw_maxima.shape[1]
+                    cand_k = min(cand_count, blocks_8)
+                    b_scores = publication.newest_block_forced(
+                        raw_maxima, clipped_lengths, block_size=block_size
+                    )
+                    b_lens = jnp.minimum(
+                        (clipped_lengths + block_size - 1) // block_size, blocks_8
+                    )
+                    from sglang_tpu.dsv4 import sparsecore_topk as _sct
+
+                    p_long = _sct._pick_partition(b_scores.shape[0], blocks_8, cand_k)
+                    out = _sct._sc_topk_direct(
+                        b_scores,
+                        cand_k,
+                        b_lens,
+                        p=p_long,
+                        write_empty=True,
+                        return_scores=False,
+                        scheduling_group_id=group,
+                    ).astype(jnp.int32)
+                    return jnp.pad(
+                        out, ((0, 0), (0, cand_count - cand_k)), constant_values=-1
+                    )
+
+                return dual_sc_topk.dual_sc_l20_select(
+                    scores,
+                    maxima,
+                    row_lengths,
+                    k=topk,
+                    publish=candidates.shape[1],
+                    block_size=2 * select_block,
+                    maxima_block=select_block,
+                    long_publish_fn=_long_publish,
+                    scheduling_group_id=group,
+                )
             selected = block_topk_maxima.block_topk(
                 scores,
                 row_lengths,

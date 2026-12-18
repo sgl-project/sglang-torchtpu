@@ -935,6 +935,17 @@ def _patch_hicache_async_ready_counts() -> None:
     hicache_async_ready_counts.install()
 
 
+def _patch_hicache_poll_stride() -> None:
+    """Skip the per-step HiCache ready-count poll while nothing is in flight.
+
+    See ``hicache_poll_stride``. Default off
+    (SGLANG_TPU_DSV41_HICACHE_POLL_STRIDE=1).
+    """
+    from sglang_tpu import hicache_poll_stride
+
+    hicache_poll_stride.install()
+
+
 def _patch_pd_decode_async_prefill_info() -> None:
     """Fetch PD prefill parallel info off the decode scheduler thread.
 
@@ -982,6 +993,17 @@ def _patch_env_freeze() -> None:
     from sglang_tpu import env_freeze
 
     env_freeze.install()
+
+
+def _patch_defer_decode_gc() -> None:
+    """Defer automatic CPython cyclic GC out of decode critical path after warmup,
+    under SGLANG_TPU_DEFER_DECODE_GC.
+
+    See ``defer_decode_gc``.
+    """
+    from sglang_tpu import defer_decode_gc
+
+    defer_decode_gc.install()
 
 
 def _patch_profile_auto() -> None:
@@ -1085,6 +1107,7 @@ def apply_tpu_patches() -> None:
     _install_hybrid_linear_hicache()
     _patch_hicache_write_back_copy_ahead()
     _patch_hicache_async_ready_counts()
+    _patch_hicache_poll_stride()
     _patch_pd_decode_async_prefill_info()
     _patch_prefill_kv_offload_to_decode_dram()
     from sglang_tpu.benchmark_batch_gate import install as install_benchmark_batch_gate
@@ -1092,5 +1115,6 @@ def apply_tpu_patches() -> None:
     install_benchmark_batch_gate()
     _patch_host_heap_trim()
     _patch_env_freeze()
+    _patch_defer_decode_gc()
     _patch_profile_auto()
     _patch_scheduler_reject_unservable_requests()

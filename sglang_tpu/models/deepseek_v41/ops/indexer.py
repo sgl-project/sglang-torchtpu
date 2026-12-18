@@ -894,12 +894,16 @@ def select_prepared_fenced(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``select_prepared``'s SparseCore path, with ``fence`` and the raw top-k IDs
     through one barrier (`_select_prepared_fenced`): ``(selected, fence)``."""
+    from sglang_tpu.envs import envs as tpu_envs
+
     rows, count = q.shape[0], prepared[1].shape[1]
     why = fused_topk_reason(
         rows=rows, count=count, block_size=block_size, width=width, topk=topk
     )
-    if why is None:
+    if why is None and not tpu_envs.SGLANG_TPU_DSV41_IDX_FUSED_TOPK_YIELD_TO_FILL.get():
         raise ValueError("the fused TensorCore top-k has no SparseCore wait to fence")
+    if why is None:
+        why = "yield_to_fill"
     if why != "off":
         _log_fused_topk(rows, why)
     return _op("select_prepared_fenced")(

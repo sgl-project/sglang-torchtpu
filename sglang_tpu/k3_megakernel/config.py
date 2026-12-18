@@ -21,7 +21,8 @@ import msgspec
 # (kernels/chip_pair.py), 19 the DSV4.1 Layout-2 megakernel rung 1a
 # (models/deepseek_v41/kernels/l2_mk_rung1a.py), 20 the DSv4.1 Layout-2 MoE + seam megakernel (rung 1b,
 # models/deepseek_v41/kernels/l2_mk_rung1b.py), 21 the DSv4.1 Layout-2 layer / segment megakernel (rungs 1 and 2,
-# models/deepseek_v41/kernels/l2_mk_segment.py).
+# models/deepseek_v41/kernels/l2_mk_segment.py), 24 the DSv4.1 Rung-1 Markov walk kernel, 25 the DSv4.1 Layout-2
+# whole-draft megakernel (models/deepseek_v41/kernels/l2_mk_draft.py).
 K3MK_COLLECTIVE_ID = 4
 
 

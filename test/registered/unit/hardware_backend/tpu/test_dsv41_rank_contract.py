@@ -944,6 +944,22 @@ ALLOW = {
         "boot check that this rank sits at its TP-group position; the int is "
         "dropped (the traced rank is twoshot_all_reduce._rank_tensor, lifted)",
     ),
+    (D41 + "l2_draft_mk.py", "_boot_reason", "attn_tp_rank"): Entry(
+        "load",
+        2,
+        "boot engage/refusal check (comparison + refusal message): runs from "
+        "prepare, the postprocess_weights hook, before any trace; the traced "
+        "rank is the lifted tensor in try_draft_forward",
+    ),
+    (D41 + "l2_draft_mk.py", "_boot_reason", "moe_ep_rank"): Entry(
+        "load", 2, "the same boot check's other side"
+    ),
+    (D41 + "l2_draft_mk.py", "prepare", "_mesh_rank"): Entry(
+        "load",
+        1,
+        "boot check that this rank sits at its TP-group position; the int is "
+        "dropped (the traced rank is twoshot_all_reduce._rank_tensor, lifted)",
+    ),
     # The layout-2 verify megakernel recipes' paths (classified with the merge;
     # they were unclassified on their own tree too).
     (D41 + "commit_in_verify.py", "check_pair", "_lift_rank"): Entry(
@@ -971,11 +987,35 @@ ALLOW = {
     (D41 + "l2_verify_mk.py", "_install_replicas", "_mesh_rank"): Entry(
         "load", 1, "replica tables built at load for this rank's mesh position"
     ),
+    (D41 + "sp_prefill.py", "_Forward.__init__", "rank"): Entry(
+        "lifted", 1, "the row offset from the lifted attention-TP rank tensor"
+    ),
+    (D41 + "sp_prefill.py", "_Forward.rows_of", "rank"): Entry(
+        "lifted", 1, "index_select of this rank's rows by the lifted rank tensor"
+    ),
+    (D41 + "sp_prefill.py", "_Forward.reduce_scatter", "rank"): Entry(
+        "lifted", 1, "the ring reduce-scatter's rank input (the lifted tensor)"
+    ),
+    (D41 + "sp_prefill.py", "prepare", "_mesh_rank"): Entry(
+        "load",
+        1,
+        "boot check that this rank sits at its TP-group position; the int is "
+        "dropped (the traced rank is dp_attention's lifted attn_tp tensor)",
+    ),
     (D41 + "output_projection.py", "_prepare_pair", "get_rank"): Entry(
         "load", 1, "chip-pair id row built at load into a device tensor"
     ),
     (D41 + "qb_rope_pair.py", "prepare_model", "get_rank"): Entry(
         "load", 1, "chip-pair id row built at load into a device tensor"
+    ),
+    (D41 + "dspark_main_proj_tp8.py", "split_reason", "attn_tp_rank"): Entry(
+        "load", 2, "boot gate checks attention-TP rank matches global rank"
+    ),
+    (D41 + "dspark_main_proj_tp8.py", "split_reason", "get_rank"): Entry(
+        "load", 2, "boot gate checks attention-TP rank matches global rank"
+    ),
+    (D41 + "dspark_main_proj_tp8.py", "prepare_model", "get_rank"): Entry(
+        "load", 1, "column-shard slice chosen once at load"
     ),
 }
 

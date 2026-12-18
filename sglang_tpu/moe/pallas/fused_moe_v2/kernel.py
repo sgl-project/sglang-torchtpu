@@ -440,10 +440,15 @@ def expert_ffn_blockscale(
     act_fn="silu",
     w1b=None,
     logical_intermediate_size=None,
+    before_w2=None,
 ):
     """One expert's FFN on block-scaled weights: the same body as
     expert_ffn_fp8 with each matmul summed over contraction blocks carrying
     their own scales, w1s_blocks [nb1, 2*inter] and w2s_blocks [nb2, hidden].
+
+    before_w2, if given, is called between the intermediate requantization
+    and the down matmul (a caller that streams w2 / its scales separately
+    waits for them there); it adds no op to the FFN itself.
 
     Each contraction block carries its own scale, on blocks already widened
     to fp8: w1_block(b, n_start, n_end) and w2_block(b, n_start, n_end) return columns
@@ -504,6 +509,8 @@ def expert_ffn_blockscale(
         w1b=w1b,
         logical_intermediate_size=logical_intermediate_size,
     )
+    if before_w2 is not None:
+        before_w2()
     acc2 = contract(mid_q, w2_block, w2s_blocks, n_blocks2, hidden, down=True)
     return acc2, mid_scale
 

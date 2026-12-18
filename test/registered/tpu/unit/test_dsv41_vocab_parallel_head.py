@@ -449,14 +449,34 @@ class TestShardAndRoute(CustomTestCase):
         )
         hidden = torch.randn(4, WIDTH, dtype=torch.bfloat16)
         bf16_before = len(op.calls)
-        with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(False):
+        # MARKOV_FP8_HEAD=False forces BF16 even when DRAFT_BF16_LOGITS=False.
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.override(False),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(False),
+        ):
+            logits, _ = tpu_compute_base_logits(draft, hidden)
+        self.assertEqual(len(fp8_calls), 0)
+        self.assertEqual(len(op.calls), bf16_before + 1)
+        self.assertIs(op.calls[-1][1], head.weight)
+        self.assertEqual(tuple(logits.shape), (4, VOCAB))
+
+        # FP8 copy is only taken when MARKOV_FP8_HEAD=True and DRAFT_BF16_LOGITS=False.
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(False),
+        ):
             tpu_compute_base_logits(draft, hidden)
-        self.assertEqual(len(fp8_calls), 1)  # default: the FP8 copy
-        self.assertEqual(len(op.calls), bf16_before)
-        with tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(True):
+        self.assertEqual(len(fp8_calls), 1)
+        self.assertEqual(len(op.calls), bf16_before + 1)
+
+        # DRAFT_BF16_LOGITS=True overrides MARKOV_FP8_HEAD=True back to BF16.
+        with (
+            tpu_envs.SGLANG_TPU_DSV41_MARKOV_FP8_HEAD.override(True),
+            tpu_envs.SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS.override(True),
+        ):
             logits, _ = tpu_compute_base_logits(draft, hidden)
         self.assertEqual(len(fp8_calls), 1)  # never reached
-        self.assertEqual(len(op.calls), bf16_before + 1)
+        self.assertEqual(len(op.calls), bf16_before + 2)
         self.assertIs(op.calls[-1][1], head.weight)
         self.assertEqual(tuple(logits.shape), (4, VOCAB))
 
@@ -662,6 +682,9 @@ class TestTp8LayoutHead(CustomTestCase):
                     mock.patch.object(
                         vph, "_build_head_op_fp8", return_value=_FakeOp()
                     ) as build_fp8,
+                    mock.patch.object(
+                        vph, "_build_head_op_fp8_top1", return_value=_FakeOp()
+                    ),
                 ):
                     self.assertTrue(vph.shard_lm_head(model))
                     self.assertTrue(markov_shard._fp8_head(model))

@@ -140,17 +140,23 @@ def _unheld(tensor: torch.Tensor, update: torch.Tensor) -> bool:
     )
 
 
+_STORAGE_USE_COUNT = torch._C._storage_Use_Count
+_GETREFCOUNT = sys.getrefcount
+
+
 def _unheld_installed(tensor: torch.Tensor, update: torch.Tensor) -> bool:
     """``_unheld`` for a tensor a handback on this pool installed last, given
     that this handback's own outputs already passed the full check for the
     slot: every installed tensor and this executable's outputs then have the
     pool's form, so only the holders are checked: the reference count (same
     call shape as ``_unheld``) and the storage use count (views)."""
-    return (
-        sys.getrefcount(tensor) == _OWN_REFS
-        and update._base is None
-        and _storage_unshared(tensor)
-    )
+    if _GETREFCOUNT(tensor) != _OWN_REFS or update._base is not None:
+        return False
+    try:
+        storage = tensor.untyped_storage()
+    except (RuntimeError, NotImplementedError):
+        return False
+    return _STORAGE_USE_COUNT(storage._cdata) <= 2
 
 
 # Pools whose after_first_kv_swap hook already ran (weakly held).
@@ -338,17 +344,23 @@ class KVHandback:
         whole loop and plain weak references to the installed outputs."""
         swap = False
         installed = self._installed
+        installed_get = installed.get
         form_ok = self._form_ok
         ref = weakref.ref
+        fast_checks = 0
+        swapped = 0
+        copied = 0
+        unheld_installed = _unheld_installed
+        unheld = _unheld
         start = time.perf_counter_ns()
         for index, update in enumerate(updates):
             tensor = state[index]
-            known = installed.get(index)
+            known = installed_get(index)
             if index in form_ok and known is not None and known() is tensor:
-                self.fast_checks += 1
-                ok = _unheld_installed(tensor, update)
+                fast_checks += 1
+                ok = unheld_installed(tensor, update)
             else:
-                ok = _unheld(tensor, update)
+                ok = unheld(tensor, update)
                 if ok:
                     form_ok.add(index)
             if ok:
@@ -357,12 +369,15 @@ class KVHandback:
                 state[index] = update
                 installed[index] = ref(update)
                 swap = True
-                self.swapped += 1
+                swapped += 1
             else:
                 installed.pop(index, None)
                 tensor.copy_(update)
-                self.copied += 1
+                copied += 1
             del tensor, known
+        self.fast_checks += fast_checks
+        self.swapped += swapped
+        self.copied += copied
         middle = time.perf_counter_ns()
         self.guard_ns += middle - start
         if swap:

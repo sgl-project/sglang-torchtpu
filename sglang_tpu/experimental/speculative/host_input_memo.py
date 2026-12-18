@@ -170,6 +170,23 @@ def slot_kv_len_bound(verify_input: Any, window: int) -> int | None:
     return max(memo.values, default=0) + window
 
 
+def max_kv_len_after_rows(
+    verify_input: Any, num_rows: int, padded_rows: int | None = None
+) -> int | None:
+    """Maximum padded KV length after ``num_rows`` as a Python int directly from
+    the memo (zero CPU ``torch.tensor`` allocation for ``lean_row_plan``)."""
+    memo = _memo(verify_input)
+    if memo is None:
+        return None
+    lens, _ = memo.kv_lens(num_rows)
+    if not lens:
+        return 0 if padded_rows else None
+    mx = max(lens)
+    if padded_rows is not None and padded_rows > len(lens) and mx < 0:
+        return 0
+    return mx
+
+
 def prefix_lens(verify_input: Any, offset: int) -> list[int] | None:
     """(verify_input.seq_lens_cpu + offset).tolist() from the memo; None without one."""
     memo = _memo(verify_input)

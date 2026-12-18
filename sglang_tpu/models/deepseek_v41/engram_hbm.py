@@ -65,12 +65,24 @@ _UPLOAD_CHUNK_BYTES = 256 << 20
 _PACKED_LANES = 128
 
 
-def packed_shape(rows: int, words: int) -> tuple[int, int]:
+def engram_hbm_gather_v1_enabled() -> bool:
+    """True when SGLANG_TPU_DSV41_ENGRAM_HBM_GATHER_V1 is enabled (default off;
+    enabled by SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE, V-847)."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    return mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_GATHER_V1)
+
+
+def packed_shape(rows: int, words: int, *, row_align: int = 1) -> tuple[int, int]:
     """Device shape of a packed shard of ``rows`` rows of ``words`` int32 words."""
     if words <= 0 or _PACKED_LANES % words:
         raise ValueError(f"{words}-word rows do not pack into {_PACKED_LANES} lanes")
     per = _PACKED_LANES // words
-    return (rows + per - 1) // per, _PACKED_LANES
+    packed_rows = (rows + per - 1) // per
+    if row_align > 1:
+        packed_rows = ((packed_rows + row_align - 1) // row_align) * row_align
+    return packed_rows, _PACKED_LANES
 
 
 class EngramShardPlan(msgspec.Struct, frozen=True):
@@ -143,6 +155,7 @@ def upload_shard(
     packed: bool = False,
     fp8_words: bool = False,
     host_assemble: bool = False,
+    row_align: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rank's rows of the full host table (FP8 [N, dim] or MXFP4 [N, dim / 2],
     E8M0 [N, dim / block]), copied in bounded chunks: FP8 as device uint8
@@ -166,6 +179,7 @@ def upload_shard(
             chunk_bytes=chunk_bytes,
             packed=packed,
             fp8_words=fp8_words,
+            row_align=row_align,
         )
         return table.to(device), scales.to(device)
     words = mxfp4 or fp8_words
@@ -185,7 +199,9 @@ def upload_shard(
     row_bytes = (src.shape[1] + src_scale.shape[1]) * src.element_size()
     step = max(1, chunk_bytes // row_bytes)
     if packed:
-        return _upload_packed(src, src_scale, start, end, plan.rows, step, device)
+        return _upload_packed(
+            src, src_scale, start, end, plan.rows, step, device, row_align=row_align
+        )
     table = torch.zeros((plan.rows, src.shape[1]), dtype=dtype, device=device)
     scales = torch.full(
         (plan.rows, src_scale.shape[1]), invalid, dtype=dtype, device=device
@@ -197,14 +213,19 @@ def upload_shard(
     return table, scales
 
 
-def _upload_packed(src, src_scale, start, end, rows, step, device):
+def _upload_packed(src, src_scale, start, end, rows, step, device, *, row_align: int = 1):
     """upload_shard's packed MXFP4 copy: host rows [start, end) of int32 words
     into ``packed_shape`` device arrays, in chunks of whole packed rows (a
     chunk's tail is padded on the host: zero payload, -1 scale words)."""
     words, scale_words = src.shape[1], src_scale.shape[1]
-    table = torch.zeros(packed_shape(rows, words), dtype=torch.int32, device=device)
+    table = torch.zeros(
+        packed_shape(rows, words, row_align=row_align), dtype=torch.int32, device=device
+    )
     scales = torch.full(
-        packed_shape(rows, scale_words), -1, dtype=torch.int32, device=device
+        packed_shape(rows, scale_words, row_align=row_align),
+        -1,
+        dtype=torch.int32,
+        device=device,
     )
     # Chunks start on a row that begins a packed row of both arrays.
     align = (_PACKED_LANES // words) * (_PACKED_LANES // scale_words)
@@ -255,6 +276,7 @@ def make_lookup(
     glue_fuse: bool = False,
     fp8_words: bool = False,
     tp8_dedup: bool = False,
+    pallas_gather: bool = False,
 ) -> Callable:
     """The SPMD lookup over ``mesh``: (hash ids [W*T, C] int32, tables, scales,
     ranks [W, 1] int32), all sharded on axis 0, -> packed rows
@@ -297,6 +319,7 @@ def make_lookup(
             spread_pad=spread_pad,
             glue_fuse=glue_fuse,
             tp8_dedup=tp8_dedup,
+            pallas_gather=pallas_gather,
         )
     return _byte_lookup(
         mesh,
@@ -322,6 +345,7 @@ def _word_lookup(
     spread_pad: bool = False,
     glue_fuse: bool = False,
     tp8_dedup: bool = False,
+    pallas_gather: bool = False,
 ) -> Callable:
     """make_lookup over int32 word shards (MXFP4, or FP8 words): tables
     [W*rows, row bytes / 4] int32, scales [W*rows, dim / block / 4] int32."""
@@ -352,6 +376,7 @@ def _word_lookup(
     # spread of this stride gives each pad slot a distinct lane row of both.
     spread_stride = max(1, _PACKED_LANES // min(raw_words, scale_words))
     spread_traced = set()
+    pallas_traced = set()
     # column_tables: when every owner holds exactly P columns in order, both column tables
     # are the identity and their gathers are reshapes (XLA does not prove a
     # constant index table is an iota).
@@ -435,6 +460,37 @@ def _word_lookup(
         else:
             row = jnp.clip(ids - start, 0, plan.rows - 1).reshape(-1)
         if packed:
+            if pallas_gather and not sc_here:
+                from sglang_tpu.models.deepseek_v41.kernels import (
+                    engram_hbm_gather as ehg,
+                )
+                from sglang_tpu.pallas_export import get_tpu_info_or_none
+
+                if get_tpu_info_or_none() is not None and ehg.can_use_pallas_gather(
+                    tokens=int(ids.shape[1]),
+                    n_slots=int(row.shape[0]),
+                    raw_words=raw_words,
+                    scale_words=scale_words,
+                    table_rows=int(table.shape[0]),
+                    scale_rows=int(scales.shape[0]),
+                ):
+                    if ids.shape[1] not in pallas_traced:
+                        pallas_traced.add(ids.shape[1])
+                        logger.info(
+                            "[dsv41] site=engram_hbm_gather_v1 tokens=%d slots=%d used=True",
+                            ids.shape[1],
+                            row.shape[0],
+                        )
+                    gathered = ehg.engram_hbm_gather_owned_words(
+                        row,
+                        valid[..., 0].reshape(-1),
+                        table,
+                        scales,
+                        raw_words=raw_words,
+                        scale_words=scale_words,
+                        interpret=False,
+                    )
+                    return gathered.reshape(*ids.shape[:2], -1)
             raw = gather_packed(table, row, raw_words, sc_here).reshape(
                 *ids.shape, raw_words
             )
@@ -659,6 +715,7 @@ def build_lookup_op(
     glue_fuse: bool = False,
     fp8_words: bool = False,
     tp8_dedup: bool = False,
+    pallas_gather: bool = False,
 ) -> Callable:
     """Torch op of ``make_lookup`` (``padded_tokens`` = the hash rows, padded
     with -1); builds the mesh, so call it at load. ``glue_fuse``: the fourth
@@ -687,6 +744,7 @@ def build_lookup_op(
         glue_fuse=glue_fuse,
         fp8_words=fp8_words,
         tp8_dedup=tp8_dedup,
+        pallas_gather=pallas_gather,
     )
     row_words = packed_row_words(plan.num_cols, dim, 1, mxfp4=mxfp4)
     # Every argument that changes the program is in the op name.
@@ -696,6 +754,7 @@ def build_lookup_op(
         + ("s" if spread_pad else "")
         + ("g" if glue_fuse else "")
         + ("d" if tp8_dedup else "")
+        + ("v1" if pallas_gather else "")
         if mxfp4 or fp8_words
         else "fp8"
     )
@@ -931,6 +990,7 @@ def attach_shard(
             tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_MAX_TOKENS.get(),
             sc_min_tokens,
         )
+    pallas_gather = packed and engram_hbm_gather_v1_enabled()
     table, scales = upload_shard(
         embedding.weight,
         embedding.scale,
@@ -941,6 +1001,7 @@ def attach_shard(
         packed=packed,
         fp8_words=fp8_words,
         host_assemble=bool(tpu_envs.SGLANG_TPU_DSV41_ENGRAM_HBM_HOST_ASSEMBLE.get()),
+        row_align=8 if pallas_gather else 1,
     )
     embedding.register_buffer("tpu_hbm_table", table, persistent=False)
     embedding.register_buffer("tpu_hbm_scales", scales, persistent=False)
@@ -971,6 +1032,21 @@ def attach_shard(
     extra = (fp8_words, True) if tp8_dedup else (True,) if fp8_words else ()
     embedding.tpu_hbm_op = (
         build_op(
+            hash_index,
+            plan,
+            embedding.dim,
+            mxfp4,
+            packed,
+            sparse_core,
+            sc_min_tokens if sparse_core else 0,
+            spread_pad,
+            glue_fuse,
+            fp8_words,
+            tp8_dedup,
+            True,
+        )
+        if pallas_gather
+        else build_op(
             hash_index,
             plan,
             embedding.dim,

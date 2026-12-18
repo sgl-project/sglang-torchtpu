@@ -564,6 +564,8 @@ def fused_ep_moe_v2(
     bq_tile_k=None,
     shared_k_shards=0,
     return_routing=False,
+    x_scale=None,
+    out_dtype=None,
 ):
     """Run fused EP MoE with all-gather or push dispatch.
 
@@ -640,6 +642,8 @@ def fused_ep_moe_v2(
         or WeightFormat(weight_format) == WeightFormat.FP4_BQ
     ):
         raise ValueError('FP4_BQ and shared_k_shards need dispatch="push"')
+    if push_kw is None and (x_scale is not None or out_dtype is not None):
+        raise ValueError('x_scale and out_dtype need dispatch="push"')
     if push_kw is not None:
         from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe import fused_ep_moe_push
 
@@ -686,6 +690,8 @@ def fused_ep_moe_v2(
             **({} if bq_tile_k is None else {"bq_tile_k": bq_tile_k}),
             **({"shared_k_shards": shared_k_shards} if shared_k_shards else {}),
             **({"return_routing": True} if return_routing else {}),
+            **({} if x_scale is None else {"x_scale": x_scale}),
+            **({} if out_dtype is None else {"out_dtype": out_dtype}),
             **push_kw,
         )
     form = weight_form(weight_format)

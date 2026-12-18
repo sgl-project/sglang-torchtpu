@@ -19,9 +19,6 @@ recipes at those points.
 `deepseek_v41_flash_agx_v2_c<N>*.py` reproduce the AgentX v2 points (the best measured c4-c32 Perf Lab
 trials, with the kit's benchmark settings); see `agentx-v2.md`.
 
-`deepseek_v41_flash_agx_v3_c<N>*.py` reproduce the AgentX v3 points (FP8 Engram at c4-c16 on the v14 base, plus
-opt-in variants); see `agentx-v3.md`.
-
     python3 -m benchmark.tpu.launch_server \
         --config recipe/configs/deepseek_v41_flash_agx/deepseek_v41_flash_dspark_c64.py
 

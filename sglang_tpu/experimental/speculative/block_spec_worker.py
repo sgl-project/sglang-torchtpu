@@ -401,6 +401,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
     _commit_in_verify = False
     # The buckets SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_BUCKETS selects (its warmup).
     _commit_in_verify_buckets: frozenset = frozenset()
+    # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED (decided in __init__).
+    _commit_in_verify_skip_unselected = False
+    # Standalone SGLANG_TPU_DSV41_LEAN_DRAFT=1|check (decided after warmups).
+    _lean_draft = False
 
     def __init__(
         self,
@@ -490,6 +494,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # alike on every rank); _init_step_start_ring adds the draft ring rows
         # and _warmup_commit_in_verify decides the rest.
         self._commit_in_verify = _commit_in_verify_decision(self)
+        self._commit_in_verify_skip_unselected = (
+            self._commit_in_verify and _commit_in_verify_skip_unselected_flag()
+        )
         self._step_fields_warm: set = set()
         self._step_fields_frozen = False
         # Whether the step-start op also returns commit's draft ring rows: the
@@ -527,7 +534,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         own = self._fused_accept_variant_of(
             padded_bs=pbs,
             has_top_k=(
-                self._verify_logits_output_mode(bucket, draft_result)
+                self._verify_logits_output_mode(bucket, draft_result, batch)
                 is LogitsOutputMode.DISTRIBUTED_TOP_K
             ),
             greedy=bucket.temperatures is None or bucket.top_ks is None,
@@ -569,12 +576,13 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         simulated accept, and the MLP sync's gathered is_tpu_sampled_in_batch (a
         served step fuses only when no rank samples; a rank missing the column
         reads True, never assuming its peers greedy)."""
-        if self._simulate_acc_len <= 0 and getattr(
-            batch, "is_tpu_sampled_in_batch", True
-        ):
+        sampled_anywhere = bool(getattr(batch, "is_tpu_sampled_in_batch", True))
+        if self._simulate_acc_len <= 0 and sampled_anywhere:
             return None
         return self._fused_accept_variant_of(
-            padded_bs=pbs, has_top_k=self._verify_top_k_width == 1, greedy=True
+            padded_bs=pbs,
+            has_top_k=self._verify_top_k_width == 1 and not sampled_anywhere,
+            greedy=True,
         )
 
     def _build_tail_writer_carry(
@@ -828,6 +836,10 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         if not is_pp_non_decode and self._commit_in_verify:
             # After the verify forms and the fused accept writer forms it fuses.
             self._warmup_commit_in_verify()
+        if not is_pp_non_decode:
+            # After COMMIT_IN_VERIFY decided the buckets it fuses.
+            self._lean_verify = self._lean_verify_decision()
+            self._lean_draft = self._lean_draft_decision()
         # The base snapshot ran before these block-draft warmups.
         self._snapshot_block_warmups()
         # Startup compilation (target verify + draft block) is complete: DSV4.1's
@@ -1103,19 +1115,103 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             target_hidden=target_hidden, rows=rows, accept=accept
         )
 
+    def _lean_verify_decision(self):
+        """SGLANG_TPU_DSV41_LEAN_VERIFY: the worker's lean_verify.LeanVerify, or
+        None. Fixed per process and alike on every rank: the flags, the target
+        program, the runner's optional components and all decode buckets
+        (including buckets COMMIT_IN_VERIFY fuses)."""
+        from sglang_tpu.models.deepseek_v41 import lean_verify
+
+        mode = lean_verify.mode()
+        if not mode:
+            return None
+        runner = self.target_worker.model_runner
+        program = _direct_program(self._compile_policy())
+        buckets = frozenset(self._bucket_sizes())
+        if self._verify_fb_memo is None:
+            why = "verify_fb_memo_off"
+        elif program is None:
+            why = "no_direct_program"
+        elif self._dp_attention:
+            why = "dp_attention"
+        elif not buckets:
+            why = "no_bucket"
+        else:
+            why = lean_verify.runner_refusal(runner, runner.model)
+        if why is not None:
+            lean_verify.log_decision(False, why)
+            return None
+        table_sources = lean_verify.table_sources_enabled()
+        suffix = " table_sources=True" if table_sources else ""
+        lean_verify.log_decision(
+            True,
+            f"verify_fb_memo buckets={sorted(buckets)} check={mode == 'check'}{suffix}",
+        )
+        return lean_verify.LeanVerify(
+            program=program,
+            memo=self._verify_fb_memo,
+            runner=runner,
+            buckets=buckets,
+            width=self.num_verify_rows,
+            check=mode == "check",
+            table_sources=table_sources,
+        )
+
+    def _lean_draft_decision(self) -> bool:
+        """Whether carried draft steps enter standalone lean_draft replay
+        (SGLANG_TPU_DSV41_LEAN_DRAFT=1|check)."""
+        from sglang_tpu.models.deepseek_v41 import lean_draft
+
+        if not lean_draft.standalone_lean_mode():
+            return False
+        if not self._step_start_in_draft:
+            used, why = False, "step_start_in_draft_off"
+        elif self._draft_fb_memo is None:
+            used, why = False, "draft_fb_memo_off"
+        elif lean_draft.draft_program() is None:
+            used, why = False, "no_direct_program"
+        elif self._dp_attention:
+            used, why = False, "dp_attention"
+        else:
+            used, why = True, "draft_fb_memo"
+        lean_draft.log_standalone_lean_decision(used, why)
+        return used
+
     def _commit_in_verify_window(
-        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ):
         """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: a busy step whose accept fuses into
         commit's writer runs the verify and that writer as one program
         (commit_in_verify.window); any other step as before."""
         if not self._commit_in_verify:
-            return super()._commit_in_verify_window(bucket, rows, draft_result)
-        return self._commit_in_verify_scope(bucket, rows, draft_result)
+            return super()._commit_in_verify_window(
+                bucket, rows, draft_result, batch=batch
+            )
+        if (
+            self._commit_in_verify_skip_unselected
+            and bucket.state.seq_lens.shape[0] not in self._commit_in_verify_buckets
+        ):
+            # SGLANG_TPU_DSV41_COMMIT_IN_VERIFY_SKIP_UNSELECTED: no window, only
+            # its count (commit_in_verify.window's selected=False).
+            from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+            commit_in_verify.count_unselected()
+            return super()._commit_in_verify_window(
+                bucket, rows, draft_result, batch=batch
+            )
+        return self._commit_in_verify_scope(bucket, rows, draft_result, batch=batch)
 
     @contextlib.contextmanager
     def _commit_in_verify_scope(
-        self, bucket: BucketState, rows: VerifyRows, draft_result: DraftResult
+        self,
+        bucket: BucketState,
+        rows: VerifyRows,
+        draft_result: DraftResult,
+        batch: ScheduleBatch | None = None,
     ):
         from sglang_tpu.models.deepseek_v41 import commit_in_verify
 
@@ -1127,7 +1223,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             return
         variant = self._fused_accept_variant_of(
             padded_bs=padded_bs,
-            has_top_k=self._verify_logits_output_mode(bucket, draft_result)
+            has_top_k=self._verify_logits_output_mode(bucket, draft_result, batch)
             is LogitsOutputMode.DISTRIBUTED_TOP_K,
             greedy=bucket.temperatures is None or bucket.top_ks is None,
         )
@@ -1164,13 +1260,18 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         hidden, target, _ = stand_ins
         accept = self._pending_accept_on(variant, bucket, draft_result, target)
         win.begin_plan(rows=ring, accept=accept)
+        use_memo = commit_in_verify.plan_memo_enabled()
+        padded_bs = int(bucket.state.seq_lens.shape[0])
+        if use_memo and win.try_memo_plan(variant, padded_bs):
+            return
         try:
             with self._block_draft_worker.draft_context():
                 self._write_fused_accept_draft_kv(
                     target_hidden=hidden, rows=ring, accept=accept
                 )
         except commit_in_verify.Planned:
-            pass
+            if use_memo:
+                win.record_plan_memo(variant, padded_bs)
 
     def _warmup_commit_in_verify(self) -> None:
         """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY: per selected bucket and fused accept
@@ -1587,22 +1688,38 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             live_mask=live_mask,
             req_pool_indices=req_pool_indices,
         )
-        _require_device(
-            self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+
+        slot_carry_cut = host3_fast_enabled() or host_ceiling_cut_flag(
+            tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY
         )
+        use_step_carry = self._carry_memo or slot_carry_cut
         carry = _carry_tuple
-        if self._carry_memo:
-            # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO: the same tuple, split once.
+        if use_step_carry:
+            # SGLANG_TPU_DSV41_STEP_START_CARRY_MEMO / Cut #2: the same tuple, split once.
             from sglang_tpu.models.deepseek_v41 import draft_step_start
 
             carry = draft_step_start.step_carry
+        if not slot_carry_cut:
+            _require_device(
+                self.device, [t for t in step_args if isinstance(t, torch.Tensor)]
+            )
         relay = relay_pad.served_map() if self._relay_at_step_start else None
         held = None if relay is None else relay.held()
         if held is None:
-            return DeferredStepStart(carry(None, None, "", step_args), relay=None)
+            built = carry(None, None, "", step_args)
+            if slot_carry_cut:
+                _require_device(self.device, built.base.step_tensors)
+            return DeferredStepStart(built, relay=None)
         relay_args, shares, commit, mm_pad_shift = _share_held_relay(
             relay, held, step_args
         )
+        if slot_carry_cut:
+            built = carry(relay_args, (commit, mm_pad_shift), shares, step_args)
+            _require_device(self.device, built.base.step_tensors)
+            relay.require_device(*built.base.relay_tensors)
+            return DeferredStepStart(built, relay=relay)
         relay.require_device(
             *(
                 t
@@ -2138,6 +2255,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         else:
             result.next_token_ids = self.sync_target_tokens(result.next_token_ids)
         # Sampling ran at the batch bucket; the scheduler takes live rows.
+        extend_tail = synced if self._relay_pad else result.next_token_ids
         result.next_token_ids = result.next_token_ids[: batch.seq_lens.shape[0]]
         logits_output = result.logits_output
         target_hidden = logits_output.hidden_states
@@ -2148,7 +2266,9 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         # index (hooks.drop_tpu_dsv41_folded_rows), forwarded only when set.
         row_index = getattr(logits_output, "hidden_states_row_index", None)
         extra = {} if row_index is None else {"row_index": row_index}
-        kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden, **extra)
+        kv_fence_tail = self._maybe_skip_extend_draft_kv(batch, extend_tail)
+        if kv_fence_tail is None:
+            kv_fence_tail = self._write_extend_draft_kv(batch, target_hidden, **extra)
         logits_output.hidden_states = None
         if row_index is not None:
             logits_output.hidden_states_row_index = None
@@ -2251,12 +2371,22 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             full_to_swa = self._block_draft_worker.full_to_swa
             if ring_pool is not None:
                 assert not self.ships_pd_hidden, "PD does not serve a draft SWA ring"
-                cache_loc_cpu = _extend_ring_rows(
-                    ring_pool=ring_pool, batch=batch, positions=positions_cpu
-                )
-                cache_loc_cpu = self._skip_rows_below_decoder_replay(
-                    batch, positions_cpu, cache_loc_cpu
-                ).to(batch.out_cache_loc.dtype)
+                from sglang_tpu.envs import extend_host_fast_enabled
+
+                fast_skip = None
+                if extend_host_fast_enabled():
+                    fast_skip = self._try_skip_all_extend_ring_rows(
+                        batch, positions_cpu, ring_pool=ring_pool
+                    )
+                if fast_skip is not None:
+                    cache_loc_cpu = fast_skip
+                else:
+                    cache_loc_cpu = _extend_ring_rows(
+                        ring_pool=ring_pool, batch=batch, positions=positions_cpu
+                    )
+                    cache_loc_cpu = self._skip_rows_below_decoder_replay(
+                        batch, positions_cpu, cache_loc_cpu
+                    ).to(batch.out_cache_loc.dtype)
             elif full_to_swa is not None and not self.ships_pd_hidden:
                 cache_loc_cpu = full_to_swa[cache_loc_cpu].to(cache_loc_cpu.dtype)
         # The forward's padded host positions when shared: pad_rows of the
@@ -2306,6 +2436,99 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         result.next_draft_input = next_draft_input
         return result
 
+    def _maybe_skip_extend_draft_kv(
+        self,
+        batch: ScheduleBatch,
+        extend_tail: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD: skip launching the draft
+        KV writer when every extend row is outside the per-request draft SWA
+        ring window (``scheduled_decoder_plan`` keeps 0 rows, or an idle extend
+        has no requests). Every record would be ``-1`` or ``0 < page_size``, so
+        the writer writes zero bytes to the draft ring. Preserves host
+        ``swa_valid_from`` resets for newly placed requests and returns a small
+        base tensor produced after the target forward as ``kv_fence_tail``."""
+        from sglang_tpu.envs import envs as tpu_envs
+
+        if (
+            not tpu_envs.SGLANG_TPU_DSV41_DRAFT_EXTEND_KV_SKIP_OLD.get()
+            or self.ships_pd_hidden
+            or extend_tail is None
+            or batch.forward_mode != ForwardMode.EXTEND
+            or getattr(self, "_dp_attention", False)
+        ):
+            return None
+        # Audit Fix 4: guard against Attention DP > 1 so DP ranks with differing
+        # batch.reqs / plan.num_rows can never diverge across any draft-KV collective.
+        try:
+            if get_parallel().attn_dp_size != 1:
+                return None
+        except (ValueError, RuntimeError):
+            pass
+        ring_pool = self._block_draft_worker.swa_ring_pool
+        if ring_pool is None:
+            return None
+        if batch.reqs:
+            backend = self.target_worker.model_runner.attn_backend
+            if not getattr(backend, "decoder_replay", False):
+                return None
+            from sglang_tpu.models.deepseek_v41.decoder_replay import (
+                DECODER_REPLAY_WINDOW,
+                scheduled_decoder_plan,
+            )
+
+            draft_swa_window = getattr(ring_pool, "sliding_window_size", None)
+            if draft_swa_window is None:
+                draft_runner = getattr(self, "_draft_runner", None)
+                draft_backend = getattr(draft_runner, "attn_backend", None)
+                draft_swa_window = getattr(draft_backend, "sliding_window_size", None)
+            if draft_swa_window is not None:
+                assert DECODER_REPLAY_WINDOW >= int(draft_swa_window), (
+                    f"DECODER_REPLAY_WINDOW ({DECODER_REPLAY_WINDOW}) < "
+                    f"draft_swa_window ({draft_swa_window})"
+                )
+
+            plan = scheduled_decoder_plan(batch, folds=False)
+            if plan.num_rows != 0:
+                return None
+            _apply_encoder_swa_reset(ring_pool, batch)
+        extend_host_cuts.drop_extend_positions()
+        tail = extend_tail
+        if tail._base is not None and tail._base.numel() <= 64:
+            tail = tail._base
+        if not _DRAFT_EXTEND_KV_SKIP_LOGGED:
+            _DRAFT_EXTEND_KV_SKIP_LOGGED.add(True)
+            logger.info("[dsv41] site=draft_extend_kv_skip_old used=True")
+        return tail
+
+    def _try_skip_all_extend_ring_rows(
+        self, batch: ScheduleBatch, positions: torch.Tensor, *, ring_pool=None
+    ) -> torch.Tensor | None:
+        """Fast path under SGLANG_TPU_DSV41_EXTEND_HOST_FAST: when every extend
+        row falls below its decoder replay start (mid-prompt chunk under prompt
+        rule), apply any ``encoder_swa_reset`` on ``ring_pool``, skip
+        ``_extend_ring_rows`` and return ``-1`` directly (bitwise)."""
+        backend = self.target_worker.model_runner.attn_backend
+        if (
+            not getattr(backend, "decoder_replay", False)
+            or batch.forward_mode != ForwardMode.EXTEND
+        ):
+            return None
+        from sglang_tpu.models.deepseek_v41.decoder_replay import (
+            scheduled_decoder_plan,
+        )
+
+        plan = scheduled_decoder_plan(batch, folds=False)
+        if plan.num_rows == 0:
+            if ring_pool is None:
+                draft_worker = getattr(self, "_block_draft_worker", None)
+                ring_pool = getattr(draft_worker, "swa_ring_pool", None)
+            _apply_encoder_swa_reset(ring_pool, batch)
+            return torch.full(
+                (positions.shape[0],), -1, dtype=batch.out_cache_loc.dtype
+            )
+        return None
+
     def _skip_rows_below_decoder_replay(
         self, batch: ScheduleBatch, positions: torch.Tensor, ring_rows: torch.Tensor
     ) -> torch.Tensor:
@@ -2318,12 +2541,15 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             or batch.forward_mode != ForwardMode.EXTEND
         ):
             return ring_rows
+        from sglang_tpu.envs import extend_host_fast_enabled
         from sglang_tpu.models.deepseek_v41.decoder_replay import (
             scheduled_decoder_plan,
         )
 
         # The plan of the unfolded batch: its rows are the ones the draft sees.
         plan = scheduled_decoder_plan(batch, folds=False)
+        if extend_host_fast_enabled() and len(plan.replay_starts) == 1:
+            return torch.where(positions >= plan.replay_starts[0], ring_rows, -1)
         starts = torch.repeat_interleave(
             torch.tensor(plan.replay_starts, dtype=torch.int64),
             torch.tensor(batch.extend_lens, dtype=torch.int64),
@@ -2336,7 +2562,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             self._target_worker.model_runner.model
         )
         if width == 1:
-            # The vocab-parallel head's top-1, under simulation only.
+            # The vocab-parallel FP8 head's top-1 for eligible greedy verifies.
             return width
         if width is not None and width != TARGET_CANDIDATES:
             raise ValueError(
@@ -2384,7 +2610,14 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         )
 
     def state_to_spec_info(self, state: SpecState) -> HostPaddedBlockDraftInput:
-        if eager_int32():
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host_ceiling_cut_flag
+
+        if (
+            host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK)
+            and getattr(self, "_spec_int_dtype", None) == torch.int32
+            and state.bonus_tokens.dtype == torch.int32
+        ) or eager_int32():
             # The carried int32 rows as they are: a cast here would be an eager
             # program at the live request count. The FutureMap's stores cast to
             # its buffers' dtype; the relay pad's buffers are int32 too.
@@ -2415,7 +2648,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         live_mask: torch.Tensor,
         rows: VerifyRows,
         verify_input: TpuSpecVerifyInput,
-    ) -> tuple[torch.Tensor, torch.Tensor, DraftLattice | None, torch.Tensor | None]:
+    ) -> tuple[
+        torch.Tensor | None,
+        torch.Tensor,
+        DraftLattice | None,
+        torch.Tensor | None,
+    ]:
         """The block's [pbs, width, H] draft hidden, greedy [pbs, gamma] drafts,
         lattice and the verify tokens the draft program returned (or None)."""
         padded_bs = state.seq_lens.shape[0]
@@ -2456,24 +2694,41 @@ class TpuBlockSpecWorker(TpuSpecWorker):
             else self._step_host_rows.draft_rows(width)
         )
         # Writes the block's draft KV into the same slots target verify uses next.
-        with self._block_draft_worker.draft_context():
-            logits_output = forward_draft_rows(
-                draft_runner=self._draft_runner,
-                spec_algorithm=self._spec_algorithm,
-                inputs=inputs,
-                req_pool_indices=state.req_pool_indices,
-                verify_input=verify_input,
-                offset=0,
-                width=width,
-                spec_info=self._draft_block_spec_info,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                host_rows=host_rows,
-                **(
-                    {"step_start_carry": start.carry, "fb_memo": self._draft_fb_memo}
-                    if carried
-                    else {}
-                ),
+        lean = (
+            self._lean_draft_step(
+                state=state, verify_input=verify_input, carry=start.carry, inputs=inputs
             )
+            if carried and host_rows is None and self._lean_draft
+            else None
+        )
+        if lean is not None and lean.out is not None:
+            # Standalone SGLANG_TPU_DSV41_LEAN_DRAFT: memo hit skipped the draft
+            # host chain and launched the draft executable directly.
+            logits_output = lean.out
+            logits_output.own_customized_info()
+        else:
+            with (
+                lean.capture_scope() if lean is not None else contextlib.nullcontext()
+            ), self._block_draft_worker.draft_context():
+                logits_output = forward_draft_rows(
+                    draft_runner=self._draft_runner,
+                    spec_algorithm=self._spec_algorithm,
+                    inputs=inputs,
+                    req_pool_indices=state.req_pool_indices,
+                    verify_input=verify_input,
+                    offset=0,
+                    width=width,
+                    spec_info=self._draft_block_spec_info,
+                    capture_hidden_mode=CaptureHiddenMode.NULL,
+                    host_rows=host_rows,
+                    **(
+                        {"step_start_carry": start.carry, "fb_memo": self._draft_fb_memo}
+                        if carried
+                        else {}
+                    ),
+                )
+            if lean is not None:
+                lean.record(logits_output)
         if carried:
             self._land_draft_step_start(logits_output)
         # SGLANG_TPU_DSV41_RESULT_READ_ON_MAIN: the previous result's read, now that
@@ -2481,7 +2736,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         packed_result.issue_pending_reads()
         hidden = logits_output.hidden_states
         draft_tokens = logits_output.next_draft_tokens
-        if hidden is None or draft_tokens is None:
+        if draft_tokens is None or (hidden is None and self._sampled_drafts):
             raise RuntimeError("Draft forward returned no hidden or draft tokens.")
         verify_tokens = None
         if self._emits_verify_tokens():
@@ -2489,10 +2744,71 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
             verify_tokens = draft_verify_tokens.emitted(logits_output)
         return (
-            hidden.view(padded_bs, width, -1),
+            None if hidden is None else hidden.view(padded_bs, width, -1),
             draft_tokens,
             logits_output.next_draft_lattice,
             verify_tokens,
+        )
+
+    def _lean_draft_step(self, *, state, verify_input, carry, inputs):
+        """Standalone LEAN_DRAFT: replay this carried step's draft from a
+        memo-hit record, else capture & record after the chain."""
+        from sglang_tpu.models.deepseek_v41 import lean_draft
+
+        width = self._draft_block_width
+        fb_key = (
+            state.req_pool_indices.shape[0],
+            verify_input.seq_lens_cpu.shape[0],
+            width,
+            0,
+            self._spec_algorithm,
+            CaptureHiddenMode.NULL,
+            False,
+            tuple(verify_input.req_pool_indices_cpu.tolist()),
+        )
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
+        from sglang_tpu.experimental.speculative import host_input_memo
+        from sglang_tpu.models.deepseek_v41 import draft_step_start
+
+        host3 = host3_fast_enabled()
+        if (
+            host3
+            or host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+        ) and isinstance(carry, draft_step_start.StepCarry):
+            base = carry.base
+            sources = [
+                state.req_pool_indices,
+                *base.relay_tensors,
+                *base.step_tensors,
+            ]
+        else:
+            relay_args, _, _, step_args = carry
+            sources = [state.req_pool_indices]
+            sources.extend(
+                t
+                for t in torch.utils._pytree.tree_leaves((relay_args, step_args))
+                if isinstance(t, torch.Tensor)
+            )
+        longest_kv = (
+            host_input_memo.max_kv_len_after_rows(
+                verify_input, width, int(verify_input.req_pool_indices_cpu.shape[0])
+            )
+            if host3
+            else None
+        )
+        return lean_draft.lean_draft(
+            key=(fb_key, _carry_step_key(carry)),
+            sources=sources,
+            backend=self._draft_runner.attn_backend,
+            fb_memo=self._draft_fb_memo,
+            fb_key=fb_key,
+            inputs=inputs,
+            spec_info=self._draft_block_spec_info,
+            kv_lens_cpu=lambda: verify_input.padded_kv_lens_after_rows(width)[0],
+            longest_kv=longest_kv,
+            policy=self._draft_runner.compile_policy,
+            label=f"bs{int(state.req_pool_indices.shape[0])}",
         )
 
     def _bucket_sizes(self) -> tuple[int, ...]:
@@ -2728,6 +3044,7 @@ class TpuBlockSpecWorker(TpuSpecWorker):
 
 _RING_ROWS_LOGGED: set = set()
 _STEP_START_ROWS_LOGGED: set = set()
+_DRAFT_EXTEND_KV_SKIP_LOGGED: set = set()
 
 
 def _step_start_rows_decision(worker) -> bool:
@@ -3160,6 +3477,12 @@ def _log_step_start_rows(used: bool, why: str) -> None:
         logger.info("[dsv41] site=step_start_rows used=%s why=%s", used, why)
 
 
+def _commit_in_verify_skip_unselected_flag() -> bool:
+    from sglang_tpu.models.deepseek_v41 import commit_in_verify
+
+    return commit_in_verify.skip_unselected()
+
+
 def _commit_in_verify_decision(worker) -> bool:
     """SGLANG_TPU_DSV41_COMMIT_IN_VERIFY's static conditions for this worker at
     __init__, fixed per process and rank-identical: the flag (read first; off
@@ -3256,17 +3579,25 @@ def _device_ring_rows(rows: VerifyRows, req_pool_indices: torch.Tensor) -> Verif
     return draft_ring_rows(rows, req_pool_indices, *_ring_constants())
 
 
+def _apply_encoder_swa_reset(ring_pool, batch: ScheduleBatch) -> None:
+    """Restart the draft SWA ring of each newly placed request at its cached
+    prefix: replayed rows' hidden states never reach the draft, so the ring
+    holds nothing below ``prefix_lens[i]``."""
+    if ring_pool is None or batch.encoder_swa_reset is None:
+        return
+    placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
+    if placed:
+        ring_pool.set_swa_valid_from(
+            batch.req_pool_indices_cpu[placed],
+            torch.tensor([batch.prefix_lens[i] for i in placed], dtype=torch.int64),
+        )
+
+
 def _extend_ring_rows(*, ring_pool, batch: ScheduleBatch, positions: torch.Tensor):
     """[T] int64 draft ring rows of an extend's tokens. Restarts the ring of each
     newly placed request at its cached prefix: the replayed rows' hidden states
     never reach the draft, so the ring holds nothing below it."""
-    if batch.encoder_swa_reset is not None:
-        placed = [i for i, reset in enumerate(batch.encoder_swa_reset) if reset]
-        if placed:
-            ring_pool.set_swa_valid_from(
-                batch.req_pool_indices_cpu[placed],
-                torch.tensor([batch.prefix_lens[i] for i in placed], dtype=torch.int64),
-            )
+    _apply_encoder_swa_reset(ring_pool, batch)
     lens = torch.tensor(batch.extend_lens, dtype=torch.int64)
     slots = torch.repeat_interleave(batch.req_pool_indices_cpu.to(torch.int64), lens)
     ends = torch.repeat_interleave(

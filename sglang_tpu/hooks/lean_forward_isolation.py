@@ -35,7 +35,9 @@ import hashlib
 import inspect
 import logging
 from contextlib import contextmanager
-from operator import attrgetter
+from operator import attrgetter, itemgetter
+
+from sglang_tpu.envs import host3_fast_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -45,9 +47,10 @@ PINNED_SOURCE = {
     "record_batch_in_overlap": "e10cfd7e08f2e29ef0504c32a7b0bd717d3193589731b6ecfcc1555a8284a716",
 }
 
-_GETTERS: dict[type, tuple[tuple[str, ...], attrgetter, int]] = {}
+_GETTERS: dict[type, tuple[tuple[str, ...], attrgetter, itemgetter, int]] = {}
 _CHECKED: dict[int, bool] = {}  # id(original _forward_isolation) -> lean allowed
 _state = {"upstream_record": None, "record_checked": False, "logged": False}
+_MISSING = object()
 
 
 def source_digest(fn) -> str:
@@ -100,7 +103,12 @@ def _getter(cls):
     entry = _GETTERS.get(cls)
     if entry is None:
         names = tuple(f.name for f in dataclasses.fields(cls))
-        entry = (names, attrgetter(*names), names.index("sampling_info"))
+        entry = (
+            names,
+            attrgetter(*names),
+            itemgetter(*names),
+            names.index("sampling_info"),
+        )
         _GETTERS[cls] = entry
     return entry
 
@@ -130,7 +138,7 @@ def _record(scheduler, batch, values, si_index, upstream_record):
 
 @contextmanager
 def _lean(self, batch, overlap, upstream_record):
-    names, get, si_index = _getter(type(batch))
+    names, get, _, si_index = _getter(type(batch))
     values = get(batch)
     sched_sampling_info = values[si_index]
     if sched_sampling_info is not None:
@@ -151,6 +159,82 @@ def _lean(self, batch, overlap, upstream_record):
                     setattr(batch, name, old)
 
 
+class _FastLeanIsolation:
+    """Zero-generator, dict-snapshot Scheduler._forward_isolation under HOST3_FAST=1.
+
+    Uses ``itemgetter(*names)(batch.__dict__)`` (single C call on the instance
+    dict) instead of ``attrgetter`` + generator frame setup, preserving exact
+    snapshot order, overlap record contents, and deleted-field restoration.
+    """
+
+    __slots__ = (
+        "_sched",
+        "_batch",
+        "_overlap",
+        "_upstream_record",
+        "_names",
+        "_values",
+        "_dict",
+    )
+
+    def __init__(self, sched, batch, overlap: bool, upstream_record) -> None:
+        self._sched = sched
+        self._batch = batch
+        self._overlap = overlap
+        self._upstream_record = upstream_record
+        self._names = None
+        self._values = None
+        self._dict = None
+
+    def __enter__(self) -> None:
+        batch = self._batch
+        names, get, dget, si_index = _getter(type(batch))
+        bdict = getattr(batch, "__dict__", None)
+        if bdict is not None:
+            try:
+                values = dget(bdict)
+            except KeyError:
+                values = get(batch)
+                bdict = None
+        else:
+            values = get(batch)
+        self._names = names
+        self._values = values
+        self._dict = bdict
+        sched_sampling_info = values[si_index]
+        if sched_sampling_info is not None:
+            batch.sampling_info = sched_sampling_info.copy_for_forward()
+        if self._overlap:
+            _record(self._sched, batch, values, si_index, self._upstream_record)
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        batch = self._batch
+        names = self._names
+        values = self._values
+        bdict = self._dict
+        if bdict is not None:
+            dget = bdict.get
+            for name, old in zip(names, values):
+                cur = dget(name, _MISSING)
+                if cur is not old:
+                    if cur is _MISSING:
+                        # A field was deleted during forward: restore all fields.
+                        for n, v in zip(names, values):
+                            setattr(batch, n, v)
+                        return
+                    setattr(batch, name, old)
+            return
+        try:
+            current = _getter(type(batch))[1](batch)
+        except AttributeError:
+            for name, old in zip(names, values):
+                setattr(batch, name, old)
+        else:
+            for name, old, cur in zip(names, values, current):
+                if cur is not old:
+                    setattr(batch, name, old)
+
+
 def lean_forward_isolation(original, self, batch, *, overlap: bool):
     """AROUND Scheduler._forward_isolation; ``original`` is the hooked callable."""
     if batch.spec_algorithm.is_none() or not _iso_supported(original):
@@ -158,6 +242,8 @@ def lean_forward_isolation(original, self, batch, *, overlap: bool):
     if not _state["logged"]:
         _state["logged"] = True
         logger.info("[tpu] site=lean_forward_isolation used=True")
+    if host3_fast_enabled():
+        return _FastLeanIsolation(self, batch, overlap, _upstream_record())
     return _lean(self, batch, overlap, _upstream_record())
 
 

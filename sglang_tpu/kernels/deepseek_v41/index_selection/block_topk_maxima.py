@@ -178,6 +178,46 @@ class Radix:
                 equal
             )
 
+    def emit_with_bits(self, values, chunks, selection, id_dest, bits_dest, ids=None):
+        """Emit selected (id, ordered-bit-f32) pairs without -1 padding; return count."""
+        lanes, ids = self.lanes, ids or self.positions
+        _, lower, gate, remaining, done = selection
+        zero = jnp.int32(0)
+
+        def store(i, count, bits, selected):
+            ranks = plsc.cumsum(selected.astype(jnp.int32))
+            slots = jnp.where(selected, count + ranks - 1, zero)
+            plsc.store_scatter(id_dest, [slots], ids(i), mask=selected)
+            plsc.store_scatter(
+                bits_dest, [slots], bits.view(jnp.float32), mask=selected
+            )
+            return count + plsc.all_reduce_population_count(selected)
+
+        @plsc.parallel_loop(
+            0, jnp.where(done, chunks, 0), carry=jnp.zeros(lanes, jnp.int32), unroll=8
+        )
+        def emit_whole(i, count):
+            bits = values[pl.ds(i * lanes, lanes)].view(jnp.uint32)
+            return store(i, count, bits, bits >= gate)
+
+        @plsc.parallel_loop(
+            0,
+            jnp.where(done, 0, chunks),
+            carry=(jnp.zeros(lanes, jnp.int32), jnp.zeros(lanes, jnp.int32)),
+            unroll=4,
+        )
+        def emit_ranked(i, state):
+            count, ties = state
+            bits = values[pl.ds(i * lanes, lanes)].view(jnp.uint32)
+            equal = bits == lower
+            ranks = plsc.cumsum(equal.astype(jnp.int32)) + ties
+            selected = (bits > lower) | (equal & (ranks <= remaining))
+            return store(i, count, bits, selected), (
+                ties + plsc.all_reduce_population_count(equal)
+            )
+
+        return jnp.where(done, emit_whole[0], emit_ranked[0][0])
+
 
 def _length_words(rows: int) -> int:
     """One-dimensional lengths, padded to whole lane-aligned HBM rows."""
@@ -263,6 +303,530 @@ def is_supported(
     return blocks * block_size < width and plan is not None and (plan[0] or streamable)
 
 
+def _par_enabled() -> bool:
+    """SGLANG_TPU_DSV41_IDX_BLOCK_TOPK_PAR, read at trace time."""
+    from sglang_tpu.envs import envs as tpu_envs
+    from sglang_tpu.envs import mega_v4_bitwise_flag
+
+    return mega_v4_bitwise_flag(tpu_envs.SGLANG_TPU_DSV41_IDX_BLOCK_TOPK_PAR)
+
+
+def _resolve_partitions(
+    rows: int, sc, partitions: int | None
+) -> int:
+    """Number of cooperative subcores per row (1, 2, or 4)."""
+    if partitions is None:
+        if not _par_enabled():
+            return 1
+        # Small verify batches under-utilize the 32 SparseCore subcores:
+        # <= 8 rows use p=4 (up to 32 subcores, 1 wave), 9..16 rows use p=2
+        # (up to 32 subcores, 1 wave), > 16 rows keep p=1.
+        if rows <= 8:
+            p = 4
+        elif rows <= 16:
+            p = 2
+        else:
+            p = 1
+    else:
+        p = int(partitions)
+    if p not in (1, 2, 4) or sc.num_subcores % p:
+        raise ValueError(f"Unsupported cooperative partition factor p={p}")
+    return p
+
+
+def _block_topk_coop(
+    scores: jax.Array,
+    token_lengths: jax.Array,
+    maxima_in: jax.Array,
+    *,
+    rows: int,
+    width: int,
+    k: int,
+    blocks: int,
+    block_size: int,
+    block_width: int,
+    publish: int,
+    fold: int,
+    p: int,
+    sc,
+    scheduling_group_id: int | None = None,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
+    """Compact 2-barrier cooperative p-subcore SparseCore block_topk (SC-Cut 3).
+
+    Runs all three selection phases (0: lock-free 1/p Stage-1 maxima top-s1_quota;
+    1: parallel Stage-1 merge + balanced 1/p Stage-2 block fetch & filter;
+    2: subcore-0 final Stage-2 top-k) through ONE single copy of Radix.threshold,
+    Radix.emit_with_bits, and the VMEM_SHARED gather helper inside a 3-iteration
+    fori_loop so SparseCore instruction-memory load stays near p=1 while
+    executing only 2 subcore_barrier() calls per row. Bit-exact to p=1.
+    """
+    lanes = sc.num_lanes
+    num_subcores = sc.num_subcores
+    groups_per_core = num_subcores // p
+    num_cores = min(sc.num_cores, pl.cdiv(rows, groups_per_core))
+    num_groups = num_cores * groups_per_core
+    num_waves = pl.cdiv(rows, num_groups)
+
+    stage = math.gcd(block_width // p, 2048 if fold > 1 else 4096)
+    alignment = pltpu.get_tpu_info().num_lanes
+    gran = math.gcd(block_width // p, alignment)
+    max_part_gran = pl.cdiv(block_width // gran, p)
+    max_local_blocks = pl.cdiv(max(max_part_gran * gran, lanes), stage) * stage
+
+    s1_quota = max(blocks, publish)
+    s1_merge_cap = p * s1_quota
+    local_blocks_cap = pl.cdiv(pl.cdiv(blocks, p), lanes) * lanes
+    s2_local_cap = local_blocks_cap * block_size
+    s2_merge_cap = p * s2_local_cap
+    span = lanes * block_size
+    staged_words = 2 * fold * stage if fold > 1 else lanes
+
+    sh_stride = max(s1_quota, s2_local_cap)
+    maxima_words = max(max_local_blocks, s1_merge_cap, s2_merge_cap) + lanes
+    key_ids_words = max(s1_merge_cap, s2_merge_cap) + lanes
+    local_words = sh_stride + lanes
+
+    mesh = plsc.VectorSubcoreMesh(
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+        num_cores=num_cores,
+        num_subcores=num_subcores,
+    )
+    out_types = (jax.ShapeDtypeStruct((rows, k), jnp.int32),)
+    if publish:
+        out_types += (jax.ShapeDtypeStruct((rows, publish), jnp.int32),)
+
+    @pl.kernel(
+        out_type=out_types,
+        mesh=mesh,
+        scratch_types=dict(
+            score_buffers=pltpu.VMEM((staged_words,), jnp.float32),
+            maxima=pltpu.VMEM((maxima_words,), jnp.float32),
+            histogram=pltpu.VMEM((RADIX_BUCKETS,), jnp.int32),
+            local_ids=pltpu.VMEM((local_words,), jnp.int32),
+            local_bits=pltpu.VMEM((local_words,), jnp.float32),
+            peer_counts=pltpu.VMEM((p * lanes,), jnp.int32),
+            my_block_ids=pltpu.VMEM((local_blocks_cap,), jnp.int32),
+            output=pltpu.VMEM((k + lanes,), jnp.int32),
+            published=pltpu.VMEM((max(publish, lanes) + lanes,), jnp.int32),
+            key_ids=pltpu.VMEM((key_ids_words,), jnp.int32),
+            fetched=pltpu.VMEM((s2_local_cap,), jnp.float32),
+            limits=pltpu.VMEM((_length_words(rows),), jnp.int32),
+            count_scratch=pltpu.VMEM((lanes,), jnp.int32),
+            shared_counts=pltpu.VMEM_SHARED((2 * num_subcores * lanes,), jnp.int32),
+            shared_ids=pltpu.VMEM_SHARED((2 * num_subcores * sh_stride,), jnp.int32),
+            shared_bits=pltpu.VMEM_SHARED(
+                (2 * num_subcores * sh_stride,), jnp.float32
+            ),
+            score_sems=pltpu.SemaphoreType.DMA((2,)),
+            fetch_sem=pltpu.SemaphoreType.DMA,
+            output_sem=pltpu.SemaphoreType.DMA,
+            length_sem=pltpu.SemaphoreType.DMA,
+            publish_sem=pltpu.SemaphoreType.DMA,
+        ),
+        compiler_params=pltpu.CompilerParams(needs_layout_passes=False),
+        name=f"block_topk_p{p}",
+    )
+    def kernel(
+        score_ref,
+        length_ref,
+        maxima_ref,
+        *out_refs,
+        score_buffers,
+        maxima,
+        histogram,
+        local_ids,
+        local_bits,
+        peer_counts,
+        my_block_ids,
+        output,
+        published,
+        key_ids,
+        fetched,
+        limits,
+        count_scratch,
+        shared_counts,
+        shared_ids,
+        shared_bits,
+        score_sems,
+        fetch_sem,
+        output_sem,
+        length_sem,
+        publish_sem,
+    ):
+        out_ref, *publish_refs = out_refs
+        radix = Radix(histogram, lanes)
+        zero = jnp.int32(0)
+        core = jax.lax.axis_index("core")
+        sub = jax.lax.axis_index("subcore")
+        group_in_core = sub // p
+        part = sub % p
+        group_base = group_in_core * p
+        global_group = core * groups_per_core + group_in_core
+        folded = [radix.lane_ids * fold + j for j in range(fold)]
+
+        def read_maxima_slice(row_id, b_start, b_end, live_blocks, local_vecs, reads):
+            def copy_chunk(c):
+                slot = c % 2
+                off = pl.multiple_of(c * stage, alignment)
+                if fold == 1:
+                    return pltpu.make_async_copy(
+                        maxima_ref.at[row_id, pl.ds(b_start + off, stage)],
+                        maxima.at[pl.ds(off, stage)],
+                        score_sems.at[slot],
+                    )
+                return pltpu.make_async_copy(
+                    maxima_ref.at[
+                        row_id, pl.ds(fold * (b_start + off), fold * stage)
+                    ],
+                    score_buffers.at[pl.ds(slot * fold * stage, fold * stage)],
+                    score_sems.at[slot],
+                )
+
+            pl.when(reads > 0)(lambda: copy_chunk(0).start())
+            pl.when(reads > 1)(lambda: copy_chunk(1).start())
+
+            @pl.loop(0, reads)
+            def _land(c):
+                copy_chunk(c).wait()
+                vectors = stage // lanes
+                stop = jnp.minimum((c + 1) * vectors, local_vecs)
+                if fold > 1:
+                    staging = (c % 2) * fold * stage
+                    c_vecs = stop - c * vectors
+
+                    @plsc.parallel_loop(0, c_vecs, unroll=8)
+                    def _fold(i):
+                        window = score_buffers.at[
+                            pl.ds(staging + i * lanes * fold, lanes * fold)
+                        ]
+                        vals = plsc.load_gather(window, [folded[0]])
+                        for off in folded[1:]:
+                            vals = jnp.maximum(vals, plsc.load_gather(window, [off]))
+                        maxima[pl.ds(c * stage + i * lanes, lanes)] = vals
+
+                pl.when(c + 2 < reads)(lambda: copy_chunk(c + 2).start())
+
+                @plsc.parallel_loop(c * vectors, stop, unroll=8)
+                def _prep(i):
+                    positions = b_start + i * lanes + radix.lane_ids
+                    vals = maxima[pl.ds(i * lanes, lanes)]
+                    if publish:
+                        vals = jnp.where(positions == live_blocks - 1, jnp.inf, vals)
+                    live = positions < b_end
+                    bits = _ordered_bits(jnp.where(live, vals, -jnp.inf))
+                    maxima[pl.ds(i * lanes, lanes)] = bits.view(jnp.float32)
+                    radix.add(bits)
+
+        def fetch_local_blocks(row_id, count):
+            vectors = pl.cdiv(count, lanes)
+
+            @pl.loop(0, vectors)
+            def _start(v):
+                ids = my_block_ids[pl.ds(v * lanes, lanes)]
+                columns = jnp.maximum(ids, 0) * block_size
+                for j in range(lanes):
+                    column = pl.multiple_of(columns[j], block_size)
+                    pltpu.make_async_copy(
+                        score_ref.at[row_id, pl.ds(column, block_size)],
+                        fetched.at[pl.ds((v * lanes + j) * block_size, block_size)],
+                        fetch_sem,
+                    ).start()
+
+            words = pl.ds(0, pl.multiple_of(vectors * span, span))
+
+            @pl.when(vectors > 0)
+            def _wait():
+                pltpu.make_async_copy(
+                    score_ref.at[row_id, words], fetched.at[words], fetch_sem
+                ).wait()
+
+        def gather_pairs_and_hist(slot):
+            src = pl.multiple_of((slot * num_subcores + group_base) * lanes, lanes)
+            pltpu.sync_copy(
+                shared_counts.at[pl.ds(src, p * lanes)],
+                peer_counts.at[pl.ds(0, p * lanes)],
+            )
+            radix.clear()
+
+            def _peer_step(t, offset):
+                aligned_t = pl.multiple_of(
+                    plsc.load_gather(
+                        peer_counts, [jnp.full((lanes,), t * lanes, jnp.int32)]
+                    )[0],
+                    lanes,
+                )
+                vecs_t = aligned_t // lanes
+                dst_off = pl.multiple_of(offset, lanes)
+
+                @pl.when(vecs_t > 0)
+                def _copy():
+                    peer_off = pl.multiple_of(
+                        (slot * num_subcores + group_base + t) * sh_stride, lanes
+                    )
+                    c_bits = pltpu.make_async_copy(
+                        shared_bits.at[pl.ds(peer_off, aligned_t)],
+                        maxima.at[pl.ds(dst_off, aligned_t)],
+                        score_sems.at[0],
+                    )
+                    c_ids = pltpu.make_async_copy(
+                        shared_ids.at[pl.ds(peer_off, aligned_t)],
+                        key_ids.at[pl.ds(dst_off, aligned_t)],
+                        score_sems.at[1],
+                    )
+                    c_bits.start()
+                    c_ids.start()
+                    c_bits.wait()
+
+                    @plsc.parallel_loop(0, vecs_t, unroll=8)
+                    def _hist(i):
+                        radix.add(
+                            maxima[pl.ds(dst_off + i * lanes, lanes)].view(jnp.uint32)
+                        )
+
+                    c_ids.wait()
+
+                return offset + aligned_t
+
+            total_offset = jax.lax.fori_loop(0, p, _peer_step, zero)
+            return total_offset // lanes
+
+        length_copy = pltpu.async_copy(length_ref, limits, length_sem)
+        length_copy.wait()
+
+        @pl.loop(0, num_waves)
+        def _wave(wave):
+            row_id = wave * num_groups + global_group
+            active = row_id < rows
+            safe_row = jnp.where(active, row_id, zero)
+            tokens = jnp.where(
+                active,
+                plsc.load_gather(limits, [jnp.full((lanes,), safe_row, jnp.int32)])[0],
+                zero,
+            )
+            live_blocks = pl.cdiv(tokens, block_size)
+            total_gran = pl.cdiv(live_blocks, gran)
+            g_start = (part * total_gran) // p
+            g_end = ((part + 1) * total_gran) // p
+            b_start = pl.multiple_of(g_start * gran, alignment)
+            b_end = jnp.minimum(g_end * gran, live_blocks)
+            local_blocks = jnp.maximum(b_end - b_start, zero)
+            local_vecs = pl.cdiv(local_blocks, lanes)
+            reads = pl.cdiv(local_blocks, stage)
+
+            @pl.when(active)
+            def _read_s1():
+                radix.clear()
+                read_maxima_slice(row_id, b_start, b_end, live_blocks, local_vecs, reads)
+
+            def _select_phase(phase, chunks):
+                is_p0 = phase == 0
+                is_p1 = phase == 1
+                is_p2 = phase == 2
+                run_sel = active & ((~is_p2) | (part == 0))
+                quota = jnp.where(is_p0, s1_quota, jnp.where(is_p1, blocks, k))
+
+                if publish:
+                    (publish_ref,) = publish_refs
+
+                    @pl.when(active & is_p1 & (part == 0))
+                    def _do_pub():
+                        pub_sel = radix.threshold(maxima, chunks, publish)
+                        radix.emit(
+                            maxima,
+                            chunks,
+                            publish,
+                            pub_sel,
+                            published,
+                            ids=lambda i: key_ids[pl.ds(i * lanes, lanes)],
+                        )
+                        pltpu.async_copy(
+                            published.at[pl.ds(0, publish)],
+                            publish_ref.at[row_id],
+                            publish_sem,
+                        ).wait()
+                        radix.clear()
+
+                        @plsc.parallel_loop(0, chunks, unroll=8)
+                        def _refill(i):
+                            radix.add(
+                                maxima[pl.ds(i * lanes, lanes)].view(jnp.uint32)
+                            )
+
+                eff_chunks = jnp.where(run_sel, chunks, zero)
+                sel = radix.threshold(maxima, eff_chunks, quota)
+                _, _, gate, _, _ = sel
+
+                def _ids(i):
+                    kept = key_ids[pl.ds(jnp.where(is_p0, zero, i * lanes), lanes)]
+                    return jnp.where(is_p0, b_start + i * lanes + radix.lane_ids, kept)
+
+                cnt = radix.emit_with_bits(
+                    maxima, eff_chunks, sel, local_ids, local_bits, ids=_ids
+                )
+                count_scratch[pl.ds(0, lanes)] = jnp.full((lanes,), cnt, jnp.int32)
+
+                # Phase 1: balanced 1/p Stage-2 block fetch & bits >= gate filter.
+                @pl.when(active & is_p1)
+                def _stage2_fetch():
+                    chosen_total = cnt
+                    my_start = (part * chosen_total) // p
+                    my_end = ((part + 1) * chosen_total) // p
+                    my_blocks = my_end - my_start
+                    my_bvecs = pl.cdiv(my_blocks, lanes)
+
+                    @plsc.parallel_loop(0, my_bvecs, unroll=4)
+                    def _copy_bids(i):
+                        pos = i * lanes + radix.lane_ids
+                        valid = pos < my_blocks
+                        src_idx = jnp.where(valid, my_start + pos, zero)
+                        vals = plsc.load_gather(local_ids, [src_idx])
+                        my_block_ids[pl.ds(i * lanes, lanes)] = jnp.where(
+                            valid, vals, -1
+                        )
+
+                    fetch_local_blocks(row_id, my_blocks)
+                    key_chunks = pl.cdiv(my_blocks * block_size, lanes)
+
+                    @plsc.parallel_loop(
+                        0, key_chunks, carry=jnp.zeros(lanes, jnp.int32), unroll=4
+                    )
+                    def _filt(i, kept):
+                        candidate = radix.positions(i)
+                        owner = plsc.load_gather(my_block_ids, [candidate // block_size])
+                        owned = owner * block_size + candidate % block_size
+                        valid = (owner >= 0) & (owned < tokens)
+                        vals = fetched[pl.ds(i * lanes, lanes)]
+                        bits = _ordered_bits(jnp.where(valid, vals, -jnp.inf))
+                        above = bits >= gate
+                        slots = jnp.where(
+                            above,
+                            kept + plsc.cumsum(above.astype(jnp.int32)) - 1,
+                            zero,
+                        )
+                        plsc.store_scatter(
+                            local_bits, [slots], bits.view(jnp.float32), mask=above
+                        )
+                        plsc.store_scatter(local_ids, [slots], owned, mask=above)
+                        return kept + plsc.all_reduce_population_count(above)
+
+                    count_scratch[pl.ds(0, lanes)] = jnp.full(
+                        (lanes,), _filt[0], jnp.int32
+                    )
+
+                # Phases 0 & 1: push local winners -> barrier -> gather peer slices.
+                @pl.when(phase < 2)
+                def _exchange():
+                    slot = phase & 1
+
+                    @pl.when(active)
+                    def _push():
+                        push_cnt = count_scratch[pl.ds(0, lanes)][0]
+                        aligned = pl.multiple_of(
+                            pl.cdiv(push_cnt, lanes) * lanes, lanes
+                        )
+
+                        @pl.when(push_cnt < aligned)
+                        def _pad_tail():
+                            last_base = pl.multiple_of(
+                                (push_cnt // lanes) * lanes, lanes
+                            )
+                            rem = push_cnt - last_base
+                            keep = radix.lane_ids < rem
+                            local_bits[pl.ds(last_base, lanes)] = jnp.where(
+                                keep,
+                                local_bits[pl.ds(last_base, lanes)],
+                                jnp.float32(0.0),
+                            )
+                            local_ids[pl.ds(last_base, lanes)] = jnp.where(
+                                keep,
+                                local_ids[pl.ds(last_base, lanes)],
+                                jnp.int32(-1),
+                            )
+
+                        count_scratch[pl.ds(0, lanes)] = jnp.full(
+                            (lanes,), aligned, jnp.int32
+                        )
+                        cnt_dst = pl.multiple_of(
+                            (slot * num_subcores + sub) * lanes, lanes
+                        )
+                        pltpu.sync_copy(
+                            count_scratch.at[pl.ds(0, lanes)],
+                            shared_counts.at[pl.ds(cnt_dst, lanes)],
+                        )
+
+                        @pl.when(aligned > 0)
+                        def _push_bufs():
+                            dst = pl.multiple_of(
+                                (slot * num_subcores + sub) * sh_stride, lanes
+                            )
+                            c_ids = pltpu.make_async_copy(
+                                local_ids.at[pl.ds(0, aligned)],
+                                shared_ids.at[pl.ds(dst, aligned)],
+                                score_sems.at[0],
+                            )
+                            c_bits = pltpu.make_async_copy(
+                                local_bits.at[pl.ds(0, aligned)],
+                                shared_bits.at[pl.ds(dst, aligned)],
+                                score_sems.at[1],
+                            )
+                            c_ids.start()
+                            c_bits.start()
+                            c_ids.wait()
+                            c_bits.wait()
+
+                    plsc.subcore_barrier()
+
+                    @pl.when(active & (is_p0 | (part == 0)))
+                    def _pull():
+                        next_vecs = gather_pairs_and_hist(slot)
+                        count_scratch[pl.ds(0, lanes)] = jnp.full(
+                            (lanes,), next_vecs, jnp.int32
+                        )
+
+                # Phase 2: subcore 0 writes padded ascending top-k output to HBM.
+                @pl.when(active & is_p2 & (part == 0))
+                def _write_out():
+                    @pl.when(wave > 0)
+                    def _wait_prev():
+                        pltpu.make_async_copy(
+                            output.at[pl.ds(0, k)],
+                            out_ref.at[row_id - num_groups],
+                            output_sem,
+                        ).wait()
+
+                    @plsc.parallel_loop(0, k // lanes, unroll=4)
+                    def _copy_out(i):
+                        pos = i * lanes + radix.lane_ids
+                        vals = local_ids[pl.ds(i * lanes, lanes)]
+                        output[pl.ds(i * lanes, lanes)] = jnp.where(pos < cnt, vals, -1)
+
+                    pltpu.async_copy(
+                        output.at[pl.ds(0, k)], out_ref.at[row_id], output_sem
+                    )
+
+                return count_scratch[pl.ds(0, lanes)][0]
+
+            jax.lax.fori_loop(0, 3, _select_phase, local_vecs)
+
+        @pl.when((part == 0) & (global_group < rows))
+        def _drain():
+            last_row = global_group + ((rows - 1 - global_group) // num_groups) * num_groups
+            pltpu.make_async_copy(
+                output.at[pl.ds(0, k)], out_ref.at[last_row], output_sem
+            ).wait()
+
+    result = kernel(scores, token_lengths, maxima_in)
+    if scheduling_group_id is not None:
+        result = jax.tree.map(
+            lambda x: xla_metadata.set_xla_metadata(
+                x, _scheduling_group_id=scheduling_group_id
+            ),
+            result,
+        )
+    return result if publish else result[0]
+
+
 # Not jitted: an inner jit boundary would drop the scheduling-group metadata.
 def block_topk(
     scores: jax.Array,
@@ -274,6 +838,7 @@ def block_topk(
     maxima: jax.Array | None = None,
     maxima_block: int | None = None,
     scheduling_group_id: int | None = None,
+    partitions: int | None = None,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Return ascending top-k key IDs per row, padded with -1.
 
@@ -347,6 +912,24 @@ def block_topk(
         maxima = jnp.pad(
             maxima[:, :columns], ((0, 0), (0, fold * block_width - columns))
         )
+        p = _resolve_partitions(rows, sc, partitions)
+        if p > 1 and block_width % (p * alignment) == 0:
+            return _block_topk_coop(
+                scores,
+                token_lengths,
+                maxima,
+                rows=rows,
+                width=width,
+                k=k,
+                blocks=blocks,
+                block_size=block_size,
+                block_width=block_width,
+                publish=publish,
+                fold=fold,
+                p=p,
+                sc=sc,
+                scheduling_group_id=scheduling_group_id,
+            )
         inputs += (maxima,)
     # Streamed rows read scores in two alternating chunks.
     score_words = buffers * width if resident else staged if given else 2 * chunk

@@ -120,6 +120,12 @@ from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.plan_kernel_k512 import (
     wide_pair_tables_apply,
 )
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing import prepare_routing
+from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.routing_meta import (
+    pallas_routing_meta_packed,
+    pallas_routing_meta_slots_weights,
+    routing_meta_pallas_applies,
+    routing_meta_pallas_enabled,
+)
 from sglang_tpu.moe.pallas.fused_moe_v2.push_fused_moe.sc_dispatch import (
     sc_dispatch_chunk_2core,
 )
@@ -340,11 +346,33 @@ def decode_chunked_combine() -> bool:
     return bool(tpu_envs.SGLANG_TPU_FUSED_EP_COMBINE_DECODE_CHUNKED.get())
 
 
-def _nowhere_slots_read_a_routed_row(pos, mirror_pos, topk_idx, e_total):
+def nowhere_no_gather_on() -> bool:
+    """SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER: replace the per-row
+    ``jnp.take_along_axis`` gather + ``jnp.argmax`` in
+    ``_nowhere_slots_read_a_routed_row`` with a pure-VPU backwards select chain
+    (0 ``stablehlo.gather``, 0 ``stablehlo.reduce``; bit-exact)."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_FUSED_EP_NOWHERE_NO_GATHER.get())
+
+
+def _nowhere_slots_read_a_routed_row(
+    pos, mirror_pos, topk_idx, e_total, *, no_gather: bool = False
+):
     """[t, topk] arrival rows with each nowhere slot (id e_total) of a routed
     row pointed at the row's first routed slot. Its weight is zero, and a
     written row times zero is zero, where an unwritten one may be NaN."""
     routed = topk_idx < e_total
+    if no_gather:
+        k = topk_idx.shape[1]
+
+        def fill(table):
+            acc = table[:, 0]
+            for c in range(k - 1, -1, -1):
+                acc = jnp.where(routed[:, c], table[:, c], acc)
+            return jnp.where(routed, table, acc[:, None])
+
+        return fill(pos), fill(mirror_pos)
     first = jnp.argmax(routed, axis=1)[:, None]
 
     def fill(table):
@@ -822,6 +850,8 @@ def fused_ep_moe_push(
     bq_tile_k=None,
     shared_k_shards=0,
     return_routing=False,
+    x_scale=None,
+    out_dtype=None,
 ):
     """Push implementation of fused_ep_moe_v2's fused stage.
 
@@ -873,6 +903,10 @@ def fused_ep_moe_push(
       local_expert_moe.stack_layers); local expert e is read in place at
       table row weight_offset + e. The routed experts are then gating's
       columns; no expert_slot, expert_load or biases.
+    - x_scale (f32 [T, 1], sharded on the EP axis, optional): pre-quantized
+      per-row activation scales paired with float8_e4m3fn ``x``; skips
+      ``rowquant_fp8`` inside ``quantize_local`` and emits ``out_dtype``
+      (default bf16). Requires unsplit token rows and no in-op shared expert.
 
     Routing input: the routed top-k ids of a row must be distinct (the local
     sort's count path assumes it). "Nowhere" (id e_total) fills only a whole
@@ -1085,6 +1119,32 @@ def fused_ep_moe_push(
     )
     t_local = token_layout.local_rows
     T = ep * t_local
+    has_x_scale = x_scale is not None
+    if has_x_scale:
+        if not form.quantized_activations:
+            raise ValueError("pre-quantized x_scale requires quantized activations")
+        if jnp.dtype(x.dtype) != jnp.dtype(jnp.float8_e4m3fn):
+            raise ValueError(
+                f"pre-quantized x_scale requires float8_e4m3fn x, got {x.dtype}"
+            )
+        if x_scale.shape != (x.shape[0], 1) or jnp.dtype(x_scale.dtype) != jnp.dtype(
+            jnp.float32
+        ):
+            raise ValueError(
+                f"x_scale must be float32 [{x.shape[0]}, 1]; got "
+                f"{jnp.dtype(x_scale.dtype).name}{tuple(x_scale.shape)}"
+            )
+        if len(token_layout.groups[0]) != 1:
+            raise ValueError("pre-quantized x_scale requires unsplit token rows")
+        if has_shared:
+            raise ValueError(
+                "pre-quantized x_scale cannot be combined with in-op shared_expert"
+            )
+    resolved_out_dtype = (
+        x.dtype
+        if not has_x_scale
+        else (jnp.bfloat16 if out_dtype is None else jnp.dtype(out_dtype))
+    )
     P = jax.sharding.PartitionSpec
     stride_bound = ragged_stride_bound(T, topk, e_total, capacity)
     if ragged_stride is None:
@@ -1144,6 +1204,7 @@ def fused_ep_moe_push(
     # top-k ran over all experts): used as given, no scoring, renormalisation or
     # routed scaling here. A pair routed nowhere (id e_total) carries nothing.
     has_hash_weights = hash_topk_weights is not None
+    nowhere_no_gather = has_hash_weights and nowhere_no_gather_on()
     if has_hash_weights and (
         not has_hash_ids
         or hash_topk_weights.shape != (x.shape[0], topk)
@@ -1325,10 +1386,20 @@ def fused_ep_moe_push(
             operands,
         )
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l, want_absmax=False):
+    def quantize_local(
+        x_l, rank_l, gate_l, hash_l, want_absmax=False, x_scale_l=None
+    ):
         """v2's: split this shard's rows out of a replica group, quantize.
-        `want_absmax` also returns the rows' bf16 absmax the quant reduced."""
+        `want_absmax` also returns the rows' bf16 absmax the quant reduced.
+        When `x_scale_l` is supplied, `x_l` is already per-row float8_e4m3fn
+        and `rowquant_fp8` is skipped."""
         me = rank_l[0, 0]
+        if x_scale_l is not None:
+            gate_l = token_layout.split(gate_l, me, fill_value=-jnp.inf)
+            if hash_l is not None:
+                hash_l = token_layout.split(hash_l, me)
+            q_l = x_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+            return gate_l, hash_l, q_l, x_scale_l, None
         x_l = token_layout.split(x_l, me)
         gate_l = token_layout.split(gate_l, me, fill_value=-jnp.inf)
         if hash_l is not None:
@@ -1363,6 +1434,22 @@ def fused_ep_moe_push(
         select_rows = MAX_ROUTING_BLOCK
         while t_local % select_rows:
             select_rows //= 2
+        use_routing_meta_pallas = routing_meta_pallas_applies(
+            t_local=t_local,
+            topk=topk,
+            e_total=e_total,
+            block=block,
+            has_hash_weights=hash_w_l is not None,
+            expert_slot_shape=(
+                None if expert_slot_l is None else tuple(expert_slot_l.shape)
+            ),
+            mesh_ep_ranks=mesh_ep_ranks,
+            ep=ep,
+            wide_pairs=wide_pairs,
+            has_row_scale=row_scale_l is not None,
+        )
+        if routing_meta_pallas_enabled():
+            _log_path(t_local, "moe_routing_meta_pallas", use_routing_meta_pallas)
         slot_nowhere = None
         if hash_l is not None:
             topk_idx = hash_l.astype(jnp.int32)
@@ -1376,7 +1463,7 @@ def fused_ep_moe_push(
                 )
             else:
                 topk_weights = jnp.take_along_axis(scores, topk_idx, axis=-1)
-            if expert_slot_l is not None:
+            if expert_slot_l is not None and not use_routing_meta_pallas:
                 topk_idx = _to_slots(
                     topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
                 )
@@ -1391,6 +1478,57 @@ def fused_ep_moe_push(
                 block_rows=select_rows,
                 weight_scores=scores,
             )
+        if use_routing_meta_pallas:
+            row_routes = _row_routes(scores, gate_l)
+            scale_bits_l = (
+                None
+                if row_scale_l is None
+                else lax.bitcast_convert_type(
+                    row_scale_l[:, 0].astype(jnp.float32), jnp.int32
+                )
+            )
+            if not wide_pairs:
+                topk_weights, packed, local_blocks, block_hist = (
+                    pallas_routing_meta_packed(
+                        topk_idx,
+                        topk_weights,
+                        row_routes,
+                        expert_slot_l,
+                        scale_bits_l,
+                        e_total=e_total,
+                        block=block,
+                        layout=layout,
+                        renormalize=renormalize,
+                        routed_scaling_factor=routed_scaling_factor,
+                    )
+                )
+                return topk_weights, packed, local_blocks, block_hist, row_routes, None
+            topk_weights, pairs = pallas_routing_meta_slots_weights(
+                topk_idx,
+                topk_weights,
+                row_routes,
+                expert_slot_l,
+                e_total=e_total,
+                renormalize=renormalize,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            local_blocks = pairs.reshape(t_local * topk // block, block)
+            local_ranks = build_local_ranks(
+                (
+                    pairs
+                    if wide_n == pairs.size
+                    else jnp.pad(
+                        pairs, (0, wide_n - pairs.size), constant_values=e_total
+                    )
+                ),
+                e_total=e_total,
+                topk=topk,
+                block=wide_block,
+                **({} if wide_n == pairs.size else {"t_local": t_local}),
+            )
+            block_hist, counts, pairs = None, local_ranks[0], local_ranks[3]
+            packed = _pack_routing_exchange(pairs, scale_bits_l, counts, layout)
+            return topk_weights, packed, local_blocks, block_hist, row_routes, local_ranks
         if expert_slot_l is not None and hash_l is None:
             topk_idx = _to_slots(
                 topk_idx, expert_slot_l, me * t_local, onehot=onehot_slots
@@ -1838,8 +1976,14 @@ def fused_ep_moe_push(
                 (t_local, topk),
             )
         if has_hash_weights:
+            if nowhere_no_gather:
+                _log_path(t_local, "nowhere_no_gather", True)
             pos, mirror_pos = _nowhere_slots_read_a_routed_row(
-                pos, mirror_pos, local_blocks.reshape(t_local, topk), e_total
+                pos,
+                mirror_pos,
+                local_blocks.reshape(t_local, topk),
+                e_total,
+                no_gather=nowhere_no_gather,
             )
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not: such rows are zeroed.
@@ -1896,8 +2040,11 @@ def fused_ep_moe_push(
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        x_scale_l = None
+        if has_x_scale:  # the last operand
+            *scales_gating_biases, x_scale_l = scales_gating_biases
         weight_offset_l = None
-        if has_weight_offset:  # the last operand
+        if has_weight_offset:
             *scales_gating_biases, weight_offset_l = scales_gating_biases
         (
             w1s_l,
@@ -1923,7 +2070,7 @@ def fused_ep_moe_push(
         if shared_absmax_reuse:
             _log_shared_absmax_reuse(t_local, reuse_absmax)
         gate_l, hash_l, q_l, row_scale_l, absmax_l = quantize_local(
-            x_l, rank_l, gate_l, hash_l, want_absmax=reuse_absmax
+            x_l, rank_l, gate_l, hash_l, want_absmax=reuse_absmax, x_scale_l=x_scale_l
         )
         if hash_w_l is not None:
             hash_w_l = token_layout.split(hash_w_l, rank_l[0, 0])
@@ -2099,7 +2246,7 @@ def fused_ep_moe_push(
             w1s_l,
             w2s_l,
             bias_it,
-            x_l.dtype,
+            resolved_out_dtype,
             expert_load_l,
             pre_tables,
             shared_in,
@@ -2133,8 +2280,9 @@ def fused_ep_moe_push(
     expert_load_args = (expert_load,) if has_expert_load else ()
     # Replicated: every shard holds the whole shared expert.
     shared_args = () if shared_expert is None else tuple(shared_expert)
-    # Replicated, last (local_fn takes it off the end).
+    # Replicated, last before optional x_scale (local_fn pops them off the end).
     weight_offset_args = (weight_offset,) if has_weight_offset else ()
+    x_scale_args = (x_scale,) if has_x_scale else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         # A per-token score bias rides with the gating rows.
@@ -2142,6 +2290,7 @@ def fused_ep_moe_push(
         + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
         + (P(ax),) * len(bias_args)
         + (P(),) * len(weight_offset_args)
+        + (P(ax),) * len(x_scale_args)
     )
     args = (
         (x, rank, w1, w2)
@@ -2154,6 +2303,7 @@ def fused_ep_moe_push(
         + shared_args
         + bias_args
         + weight_offset_args
+        + x_scale_args
     )
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
@@ -2249,6 +2399,10 @@ def fused_ep_moe_push(
         key += (("wide_pad", wide_n),)
     if has_weight_offset:
         key += (("weight_offset", e_weights),)
+    if has_x_scale:
+        key += (("x_scale", jnp.dtype(resolved_out_dtype)),)
+    if nowhere_no_gather:
+        key += (("nowhere_no_gather", True),)
     # The large schedule changes the kernel's arguments (early ship, deferred
     # push, run semaphores), so a cached closure must not cross it.
     large = large_schedule_options(t_local, large_schedule_min_rows, ep)

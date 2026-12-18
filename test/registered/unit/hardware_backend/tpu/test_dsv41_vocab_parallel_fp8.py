@@ -185,6 +185,9 @@ class TestVocabParallelFp8(CustomTestCase):
                 ),
                 mock.patch.object(vph, "_build_head_op", return_value=object()),
                 mock.patch.object(vph, "_build_head_op_fp8", return_value=object()),
+                mock.patch.object(
+                    vph, "_build_head_op_fp8_top1", return_value=object()
+                ),
             ):
                 self.assertTrue(vph.shard_lm_head(m))
             reason = _unsupported_derived_weight_cache_error(m)
@@ -270,6 +273,9 @@ class TestVocabParallelFp8(CustomTestCase):
                         vph, "_build_head_op", return_value=object()
                     ) as build_bf16,
                     mock.patch.object(vph, "_build_head_op_fp8", return_value=object()),
+                    mock.patch.object(
+                        vph, "_build_head_op_fp8_top1", return_value=object()
+                    ),
                     self.assertLogs(vph.logger, "INFO") as logs,
                 ):
                     self.assertTrue(vph.shard_lm_head(m))

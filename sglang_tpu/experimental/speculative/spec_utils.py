@@ -12,6 +12,7 @@ import torch
 
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.envs import host3_fast_enabled, host_ceiling_cut_flag
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -99,6 +100,93 @@ def padded_h2d(
 
 _NUMPY_DTYPES = (torch.int32, torch.int64)
 _WINDOW_NUMPY_STAGE: list[bool] = []
+# 2-slot pre-allocated pinned host staging ring keyed by
+# (rows, cols, dtype, device_str, pin_memory) -> [slot0, slot1, next_idx].
+_PINNED_STAGE_RING: dict[tuple, list] = {}
+# HOST3_FAST ring: keyed by (rows, cols, dtype, device_str) ->
+# [(buf0, np0, last_bs0), (buf1, np1, last_bs1), next_idx] with cached numpy views
+# and pre-zeroed padding tails (zero .numpy() wrapper allocs per step).
+_HOST3_STAGE_RING: dict[tuple, list] = {}
+_PIN_AVAIL_CACHE: dict[str, tuple[bool, bool]] = {}
+_PINNED_STAGE_RING_MAX = 16
+
+
+def _slot_carry_cut_enabled() -> bool:
+    return host_ceiling_cut_flag(tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SLOT_CARRY)
+
+
+def _device_pin_info(device: Any) -> tuple[str, bool, bool]:
+    """Return ``(dev_str, is_cpu, pin_memory)`` cached per device string."""
+    dev_str = device if type(device) is str else str(device)
+    cached = _PIN_AVAIL_CACHE.get(dev_str)
+    if cached is None:
+        is_cpu = torch.device(dev_str).type == "cpu"
+        pin_mem = is_pin_memory_available(device)
+        cached = (is_cpu, pin_mem)
+        _PIN_AVAIL_CACHE[dev_str] = cached
+    return dev_str, cached[0], cached[1]
+
+
+def _acquire_host3_staging(
+    rows: int, cols: int, dtype: torch.dtype, dev_str: str, pin_memory: bool
+) -> tuple[torch.Tensor, np.ndarray, list]:
+    """Return ``(buf, buf_np, slot_meta)`` from the 2-slot HOST3_FAST staging ring."""
+    key = (rows, cols, dtype, dev_str, pin_memory)
+    entry = _HOST3_STAGE_RING.get(key)
+    if entry is None:
+        if len(_HOST3_STAGE_RING) >= _PINNED_STAGE_RING_MAX:
+            _HOST3_STAGE_RING.clear()
+        buf0 = torch.zeros((rows, cols), dtype=dtype, pin_memory=pin_memory)
+        buf1 = torch.zeros((rows, cols), dtype=dtype, pin_memory=pin_memory)
+        # slot_meta = [buf, buf_np, prev_bs]
+        entry = [[buf0, buf0.numpy(), 0], [buf1, buf1.numpy(), 0], 0]
+        _HOST3_STAGE_RING[key] = entry
+    idx = entry[2]
+    entry[2] = idx ^ 1
+    slot = entry[idx]
+    return slot[0], slot[1], slot
+
+
+def _stage_window_numpy_fast(
+    out: np.ndarray, rows: np.ndarray, column: np.ndarray, prev_bs: int
+) -> int:
+    """Bit-exact equivalent of ``_stage_window_numpy`` that avoids redundant
+    padding-tail zeroing when the ring slot's tail is already zeroed."""
+    if out.dtype == np.int32:
+        if rows.dtype != np.int32 and rows.size:
+            low = int(rows.min())
+            high = int(rows.max())
+            if low < INT32_MIN or high > INT32_MAX:
+                raise ValueError(f"int32 upload out of range: [{low}, {high}]")
+        if column.dtype != np.int32 and column.size:
+            low = int(column.min())
+            high = int(column.max())
+            if low < INT32_MIN or high > INT32_MAX:
+                raise ValueError(f"int32 upload out of range: [{low}, {high}]")
+    bs = rows.shape[0]
+    out[:bs, :-1] = rows
+    out[:bs, -1] = column
+    if bs < prev_bs:
+        out[bs:prev_bs] = 0
+    return bs
+
+
+def _acquire_staging_buffer(
+    rows: int, cols: int, dtype: torch.dtype, device_str: str, pin_memory: bool
+) -> torch.Tensor:
+    """Return the next slot from a 2-slot pre-allocated host staging ring."""
+    key = (rows, cols, dtype, device_str, pin_memory)
+    entry = _PINNED_STAGE_RING.get(key)
+    if entry is None:
+        if len(_PINNED_STAGE_RING) >= _PINNED_STAGE_RING_MAX:
+            _PINNED_STAGE_RING.clear()
+        buf0 = torch.empty((rows, cols), dtype=dtype, pin_memory=pin_memory)
+        buf1 = torch.empty((rows, cols), dtype=dtype, pin_memory=pin_memory)
+        entry = [buf0, buf1, 0]
+        _PINNED_STAGE_RING[key] = entry
+    idx = entry[2]
+    entry[2] = idx ^ 1
+    return entry[idx]
 
 
 def _window_numpy_stage() -> bool:
@@ -144,12 +232,40 @@ def padded_h2d_with_column(
     )
     assert bs <= rows, (bs, rows)
     assert not rows_cpu.is_floating_point() and not column_cpu.is_floating_point()
-    if _window_numpy_stage() and dtype in _NUMPY_DTYPES:
-        padded = torch.empty(
-            (rows, rows_cpu.shape[1] + 1),
-            dtype=dtype,
-            pin_memory=is_pin_memory_available(device),
-        )
+    host3 = host3_fast_enabled()
+    use_ring = host3 or _slot_carry_cut_enabled()
+    if (use_ring or _window_numpy_stage()) and dtype in _NUMPY_DTYPES:
+        if host3:
+            dev_str, is_cpu, pin_mem = _device_pin_info(device)
+            if not is_cpu:
+                padded, out_np, slot = _acquire_host3_staging(
+                    rows, rows_cpu.shape[1] + 1, dtype, dev_str, pin_mem
+                )
+                slot[2] = _stage_window_numpy_fast(
+                    out_np, rows_cpu.numpy(), column_cpu.numpy(), slot[2]
+                )
+                return padded.to(device, non_blocking=True)
+            padded = torch.empty(
+                (rows, rows_cpu.shape[1] + 1),
+                dtype=dtype,
+                pin_memory=pin_mem,
+            )
+            _stage_window_numpy(padded.numpy(), rows_cpu.numpy(), column_cpu.numpy())
+            return padded.to(device, non_blocking=True)
+        pin_mem = is_pin_memory_available(device)
+        dev_str = str(device)
+        # On CPU, .to("cpu") aliases the staging buffer itself, so only reuse
+        # the 2-slot ring when uploading to a non-CPU accelerator device.
+        if use_ring and torch.device(device).type != "cpu":
+            padded = _acquire_staging_buffer(
+                rows, rows_cpu.shape[1] + 1, dtype, dev_str, pin_mem
+            )
+        else:
+            padded = torch.empty(
+                (rows, rows_cpu.shape[1] + 1),
+                dtype=dtype,
+                pin_memory=pin_mem,
+            )
         _stage_window_numpy(padded.numpy(), rows_cpu.numpy(), column_cpu.numpy())
         return padded.to(device, non_blocking=True)
     if dtype == torch.int32:

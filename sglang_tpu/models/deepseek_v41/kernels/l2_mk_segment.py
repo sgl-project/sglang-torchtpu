@@ -171,7 +171,10 @@ EXPERT_TABLES = ("w1", "w2", "s1", "s2")
 DEFAULT_CFG = dict(expert_loop_depth=3, mk_prefetch=2, mk_layer_loop=1, mk_strided=1, mk_vmem_mib=None, mk_ar_prefetch=0,
                    mk_k9_derep=0, mk_rec_bufs=REC_BUFS, mk_entry_prefetch=0, mk_combine1=0, mk_shared_after_dedup=0,
                    mk_router_dots=0, mk_dedup_vec=0, mk_gates_late=0, mk_att_pipe=0, mk_no_bounds=0,
-                   mk_stage_par=0, mk_trow_in=0, mk_replicas=0, mk_rep_probe=0)  # fmt: skip
+                   mk_stage_par=0, mk_trow_in=0, mk_replicas=0, mk_rep_probe=0, mk_slab_split=0,
+                   mk_att_entry_order=0, mk_ar1_topo=0, mk_c1_bf16=0,
+                   mk_trow_out=0, mk_drop_shw13t=0, mk_hide_cmeta=0, mk_hoist_cs=0,
+                   mk_att_vreg_opt=0, mk_att_flat_u32=0, mk_att_stack_96r=0, mk_exit_engram=0)  # fmt: skip
 # mk_replicas (Perf Lab K-25 pack v20 mk_replicas / mk_rep_plan, OPT-82 V-455): replicated expert slots over the 4 EP
 # ranks, R = slots / 4 per rank. EP rank h's R flexible experts of each layer (local slots listed per layer in REP_FLEX)
 # also sit on EP rank h + 1, in its replica slots N_LOCAL + k (REPLICA_TABLES: the primaries' forms, [L * R, ...]).
@@ -186,6 +189,49 @@ WOB_AR_SLOT = 3  # mk_ar_prefetch 2: the 4th ring slot (expert_loop_depth 4) tak
 # lanes 0..QA_CHUNK of ring slots 0 / 1 (its two K halves, QA_PIECES row pieces each); rank 7 owns no chunk
 QA_PIECES = 4
 QA_PIECE_ROWS = 640 // QA_PIECES  # u32 rows of a K-half piece (4 FP8 rows per u32 row)
+# mk_l01 (K-25 v24 OPT-101 V-534; SGLANG_TPU_DSV41_L2_VERIFY_MK_L01): layers 0 + 1 of the forward as one call. Layer 0
+# enters from the embedding rows (y_in; no residual stage-in): its K-9 folds them into all 4 streams (hc_broadcast)
+# and, as serving's combine with no pre yet, normalizes stream 0. Both layers run ratio-0 attention (SWA window only,
+# no record DMA or main QK / PV; this step's kv rows overlaid from VMEM). Layer 1's K-9 applies its Engram gate between
+# the y fold and the collapse (engram_tp8_split.split_gate_local in-kernel): the lookup's packed MXFP4 rows (egr, [g,
+# 896] i32: the [T, 816] pack padded to whole tiles with zero words / rows) are decoded at entry into fp8_linear's
+# per-row FP8 codes (egx, K' order below); the rank's wkv split slice (egk, [5 * 6144, 640] fp8: chunk c = kv block c's
+# 640 columns, rows in K' order, laid out at load) streams through EG_BUFS VMEM buffers into the GEMV (mk_l01_eg_at 0:
+# in layer 1's K-9; 1: in layer 0's o-proj, under its reduce-scatter round); the rank's key partials and value slice
+# are all-gathered (in-kernel remote DMA) and every rank finishes the gate for whole rows (partials summed in rank
+# order). The collapse uses the incoming pre (HcState.with_residual keeps pre across the Engram write).
+# K' order: decoded slab j (nibble j for MXFP4, byte j for FP8, of every payload word) at lanes
+# [payload * j, payload * (j + 1)), lane raw_words * c + w = value slabs * w + j of hash column c,
+# i.e. K' = payload * j + raw_words * c + w <- K = 256 c + slabs * w + j.
+# mk_l01 = 1: MXFP4 (32 payload words/col, 8 slabs, 816 words/row -> [g, 896] i32).
+# mk_l01 = 2: FP8 e4m3fn (64 payload words/col, 4 slabs, 1584 words/row -> [g, 1664] i32).
+EG_COLS = 24  # hash columns (n-gram 2..4 x 8 heads)
+EG_DIM = 256
+EG_BLOCK = 32  # MXFP4 / FP8 scale block
+EG_RAW_WORDS = EG_DIM // 8  # 32 MXFP4 payload words per column (8 E2M1 codes each)
+EG_RAW_WORDS_FP8 = EG_DIM // 4  # 64 FP8 payload words per column (4 E4M3FN bytes each)
+EG_SCALE_WORDS = EG_DIM // EG_BLOCK // 4  # 2 words of 4 E8M0 scale bytes per column
+EG_PAYLOAD = EG_COLS * EG_RAW_WORDS  # 768
+EG_PAYLOAD_FP8 = EG_COLS * EG_RAW_WORDS_FP8  # 1536
+EG_ROW_WORDS = EG_COLS * (EG_RAW_WORDS + EG_SCALE_WORDS)  # 816
+EG_ROW_WORDS_FP8 = EG_COLS * (EG_RAW_WORDS_FP8 + EG_SCALE_WORDS)  # 1584
+EG_SW = EG_COLS * EG_SCALE_WORDS  # 48
+EG_SLABS = 8  # E2M1 codes per payload word
+EG_SLABS_FP8 = 4  # E4M3FN bytes per payload word
+EG_K = EG_COLS * EG_DIM  # 6144
+EG_PART = HIDDEN // WORLD  # 640: this rank's slice of each kv block
+EG_CHUNKS = MULT + 1  # kv = [key stream 0..3 | value], one GEMV chunk per block
+EG_N = EG_CHUNKS * EG_PART  # 3200
+EG_BUFS = 2  # wkv chunk buffers ([1536, 640] u32 = 3.75 MiB each)
+EG_KP = 768  # K rows per GEMV dot piece
+L01_MODES = (0, 1, 2)  # 0 off, 1 MXFP4 packed rows, 2 FP8 packed rows
+L01_EG_AT = (0, 1)
+L01_INS = ("egr", "egw", "egs", "egk")  # mk_l01 / mk_exit_engram Engram operands (egk in HBM, the rest VMEM)
+# Piece-streamed wkv double buffer for mk_exit_engram (L14 in L8-13 exit): 4 quarters of 384 u32 rows
+# (= 2 * EG_KP = 1536 fp8 rows, 960 KiB each; 2 * 960 KiB = 1.875 MiB vs 7.50 MiB), keeping L=6 rec_bufs=12
+# stage_par=1 comfortably below VMEM_CAP with bit-identical dot summation order to V-607.
+EG_EXIT_QUARTERS = 4
+EG_EXIT_QROWS = (EG_K // 4) // EG_EXIT_QUARTERS  # 384 u32 rows
 
 
 def _small_layout():
@@ -261,11 +307,12 @@ def _ring_dims():
 def _stage_slots(d) -> int:
     """rstage slots: 2 (the ring), or with mk_stage_par one per staged stream (y + MULT residual streams) less the
     buffers borrowed for staging, which are idle at entry (before layer 0's o-proj / router) and at exit: xg (exactly
-    [t, HIDDEN] bf16; its all-gather sends and arrivals are waited inside each layer) and, when tp == t, xs. Borrowing
-    keeps r24 at one extra slot (build_call keeps the ring where even that takes the 12 MiB headroom)."""
+    [t, HIDDEN] bf16 when not flat_u32; its all-gather sends and arrivals are waited inside each layer) and, when
+    tp == t, xs. Borrowing keeps r24 at one extra slot (build_call keeps the ring where even that takes the 12 MiB
+    headroom)."""
     if not d.get("stage_par"):
         return 2
-    return MULT + 1 - 1 - (1 if d["tp"] == d["t"] else 0)
+    return MULT + 1 - (0 if d.get("flat_u32") else 1) - (1 if d["tp"] == d["t"] else 0)
 
 
 def _scratch(d):
@@ -297,11 +344,19 @@ def _scratch(d):
         ("rec", V((d["rec"], MAX_SELECTED, LANE), i32)),  # one row's gathered records per buffer (mk_rec_bufs)
         ("dec", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # the row's records unpacked (keys x dims)
         # ---- 1a (o-proj reduce-scatter / all-gather + K-10)
+    ] + ([  # mk_att_flat_u32: pack [t, 640] bf16 as contiguous [5t // 2, 128] u32 for AR #1 remote DMAs
+        ("part_g", V((g // 2, CHUNK), u32)),
+        ("send_t", V((WORLD, (CHUNK // LANE) * (t // 2), LANE), u32)),
+        ("rs_pad", V((WORLD, (CHUNK // LANE) * (t // 2), LANE), u32)),
+        ("xg", V((WORLD, (CHUNK // LANE) * (t // 2), LANE), u32)),
+        ("xpad", V((g // 2, CHUNK), u32)),
+    ] if d.get("flat_u32") else [
         ("part_g", V((g, CHUNK), bf16)),
         ("send_t", V((WORLD, t, CHUNK), bf16)),
         ("rs_pad", V((WORLD, t, CHUNK), bf16)),
         ("xg", V((t, HIDDEN), bf16)),
         ("xpad", V((g, CHUNK), bf16)),
+    ]) + [
         ("rsq_s", V((WORLD, g, LANE), f32)),
         ("vsq_s", V((WORLD, g, LANE), f32)),
         ("proj_s", V((WORLD, g, LANE), f32)),
@@ -311,29 +366,35 @@ def _scratch(d):
         ("ch_v", V((tp, EXPERTS), f32)),
         ("wk_v", V((tp, TOPK), f32)),
         ("ik_v", V((tp, TOPK), i32)),
+    ] + ([] if d.get("drop_shw13t") and d.get("dedup_vec") else [
         ("ids_v", V((tp, LANE), i32)),
         ("wts_v", V((tp, LANE), f32)),
         ("ids_s", S((tp, LANE), i32)),
         ("wts_s", S((tp, LANE), f32)),
+    ]) + [
         ("own", S((WORLD,), i32)),
         ("blk_end", S((WORLD,), i32)),
+    ] + ([] if d.get("drop_shw13t") and d.get("dedup_vec") else [
         ("seen", S((N_LOCAL,), i32)),
         ("lid", S((N_LOCAL,), i32)),
         ("wmat", S((N_LOCAL * tp,), f32)),
         ("cnt", S((1,), i32)),
+    ]) + [
         ("w1r", V((d["slots"], rd["k_rows"], 2 * rd["ring_half"]), u32)),
         ("w2r", V((d["slots"], rd["w2_rows"], HIDDEN), u32)),
         ("s1r", V((d["slots"], rd["s1_rows"], 2 * rd["ring_half"]), f32)),
         ("s2r", V((d["slots"], rd["s2_rows"], HIDDEN), f32)),
         ("mixb", V((WIDTH // 2 // MIX_CHUNKS, MIX_CHUNKS * LANE), u32)),  # K-9 then K-10 mix weight, 16 x [640, 128]
+    ] + ([] if d.get("drop_shw13t") and d["sh13"] == SH13_FORMS[1] else [
         # TP8 shared-expert w13 K halves (u32 [640, 576] each): lanes 0-511 go to ring slot 2, the rest of the stored row
         # here, because a 576-lane DMA slice of the 128-lane-tiled ring is not tile-aligned (Mosaic refuses it)
         ("shw13t", V((2, HIDDEN // 2 // 4, d["sh13"] - SH13_MAIN), u32)),
+    ]) + [
         ("acc", V((tp, HIDDEN), f32)),
         ("sh_o", V((tp, HIDDEN), f32)),
     ] + ([  # mk_combine1: the 1-level combine's buffers instead of the 2-level route's (stA .. cown)
-        ("c1_st", V((WORLD - 1, blk, LANE), f32)),  # this rank's partial of close-order block j, in flight to its owner
-        ("c1_rx", V((WORLD, blk, LANE), f32)),  # the owner's block from every rank (slot me: its own partial)
+        ("c1_st", V((WORLD - 1, blk, LANE), bf16 if d.get("c1_bf16") else f32)),  # partial of close-order block j
+        ("c1_rx", V((WORLD, blk, LANE), bf16 if d.get("c1_bf16") else f32)),  # owner's block from every rank (slot me: own)
     ] if d.get("combine1") else [
         ("stA", V((4, blk, LANE), f32)),
         ("rxA", V((CHIPS, blk, LANE), f32)),
@@ -377,15 +438,29 @@ def _scratch(d):
         ("qa_send", D((WORLD,))),  # by peer offset k (0 unused)
         ("qa_recv", D((N_QA,))),  # by chunk (= owner rank)
     ] if d.get("derep") else []) + ([  # mk_dedup_vec (only then, so the knob off keeps v10's program)
-        ("dv_meta", V((8, LANE), i32)),  # row 0: unique local experts in close order; row 1: blk_end; row 2: n_u
-        ("dv_meta_s", S((8, LANE), i32)),
+        ("dv_meta", V((2 if d.get("hide_cmeta") else 8, LANE), i32)),  # row 0: lid; row 1: blk_end (lane 7 = n_u); row 2 (8-row): n_u
+        ("dv_meta_s", S((2 if d.get("hide_cmeta") else 8, LANE), i32)),
         ("dv_w", V((tp, LANE), f32)),  # routed weight of (row, local expert on lanes)
     ] if d.get("dedup_vec") else []) + ([  # mk_gates_late bit 1: K-9's mix projection, gated in the o-proj RS round
         ("k9p_s", V((g, LANE), f32)),  # K-9's proj
         ("k9sq_s", V((g, 1), f32)),  # K-9's sum of squared residual
-    ] if int(d.get("gates_late", 0)) & 1 else []) + ([  # mk_att_pipe (only then, so the knob off keeps v11's program)
+    ] if int(d.get("gates_late", 0)) & 1 else []) + ([  # mk_att_pipe / mk_att_vreg_opt: second decode buffer
         ("dec2", V((MAX_SELECTED, HEAD_DIM), jnp.float8_e4m3fn)),  # odd rows' records unpacked (even rows: dec)
-    ] if d.get("att_pipe") else [])
+    ] if d.get("att_pipe") or d.get("att_vreg_opt") else []) + ([  # mk_hoist_cs: step-constant cos/sin lanes
+        ("cs_lanes", V((2, g, LANE), f32)),
+    ] if d.get("hoist_cs") else []) + ([  # mk_l01 / mk_exit_engram (only then, so the knob off keeps the program)
+        ("egx", V((g, EG_K), bf16)),  # the Engram rows' FP8 codes (as bf16, K' order), rows >= t zero
+        ("egxs", V((g, LANE), f32)),  # their per-row scale (every lane)
+        ("egkv", V((g, EG_N), bf16)),  # this rank's kv slice [key 0..3 | value], 640 columns each
+        ("egwb", V((EG_BUFS, EG_EXIT_QROWS if d.get("exit_eg") else EG_K // 4, EG_PART), u32)),
+        ("egv", V((g, HIDDEN), bf16)),  # every rank's value slice (rank r at columns 640 r ..)
+        ("egp", V((WORLD, g, LANE), f32)),  # every rank's key partials (lanes 0-3 sum key^2, 4-7 sum h w key)
+        ("sem_egw", D((EG_BUFS,))),
+        ("eg_send", D((WORLD,))),  # value slice all-gather by peer offset k (0 unused)
+        ("eg_recv", D((WORLD,))),
+        ("egp_send", D((WORLD,))),  # partials all-gather
+        ("egp_recv", D((WORLD,))),
+    ] if d.get("l01") or d.get("exit_eg") else [])
 
 
 def _padded_bytes(shape, itemsize) -> int:
@@ -401,41 +476,68 @@ def _padded_bytes(shape, itemsize) -> int:
 def _io_vmem(d, enter="pending_y", exit_mode="pending_y") -> dict:
     """VMEM-resident operands (inputs and outputs Pallas places in VMEM)."""
     t, g, n_layers = d["t"], d["g"], d["L"]
+    out_r = t if d.get("trow_out") else g
+    gl_c = t if d.get("trow_out") else LANE
     exit_pre = exit_mode == "index_pre"
     first = {
         "pending_y": {},
         "residual": {"qlr_in": _padded_bytes((g, Q_RANK), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)},
         "attention": {"q_in": _padded_bytes((g * HEADS_LOCAL, HEAD_DIM), 2), "kv_in": _padded_bytes((g, KV_DIM), 2)},
     }[enter]
-    last = {"qlr_out": _padded_bytes((g, Q_RANK), 2), "kvx_out": _padded_bytes((g, KV_DIM), 2)} if exit_pre else {}
+    last = {"qlr_out": _padded_bytes((out_r, Q_RANK), 2), "kvx_out": _padded_bytes((out_r, KV_DIM), 2)} if exit_pre else {}
     if d.get("engram"):
         last.update(eg_kv=_padded_bytes((g, (MULT + 1) * HIDDEN), 2), eg_w=_padded_bytes((MULT, HIDDEN), 4))
+    eg_mode = int(d.get("l01") or d.get("exit_eg") or 0)
+    if eg_mode:  # mk_l01 / mk_exit_engram: Engram rows, gate weight and wkv column scales (VMEM operands)
+        eg_payload = EG_PAYLOAD_FP8 if eg_mode == 2 else EG_PAYLOAD
+        last.update(egr=_padded_bytes((g, eg_payload + LANE), 4), egw=_padded_bytes((MULT, HIDDEN), 4),
+                    egs=_padded_bytes((1, EG_N), 4))  # fmt: skip
     return {**first, **last,
         "gin": _padded_bytes((MIXES, t), 4), "cos_sin": _padded_bytes((g, 64), 4),
         "inv_rope": _padded_bytes((g, 2, LANE), 4), "mscale": _padded_bytes((g, MAX_SELECTED), 4),
         "rbias": _padded_bytes((t, EXPERTS), 4), "slab": _padded_bytes((n_layers + exit_pre, SMALL_LANES), 4),
-        "gl_out": _padded_bytes((MIXES, LANE), 4), "kv_out": n_layers * _padded_bytes((g, KV_DIM), 2),
+        "gl_out": _padded_bytes((MIXES, gl_c), 4), "kv_out": n_layers * _padded_bytes((out_r, KV_DIM), 2),
     }  # fmt: skip
 
 
 def vmem_budget(rows: int, n_layers: int = 1, swa_cols: int = 4, enter: str = "pending_y", depth: int = 3,
                 rec_bufs: int = REC_BUFS, combine1: int = 0, dedup_vec: int = 0,
                 sh13_cols: int = SH13_FORMS[0], exit_mode: str = "pending_y", gates_late: int = 0,
-                att_pipe: int = 0, stage_par: int = 0, engram: int = 0) -> dict:  # fmt: skip
+                att_pipe: int = 0, stage_par: int = 0, engram: int = 0, l01: int = 0, c1_bf16: int = 0,
+                trow_out: int = 0, drop_shw13t: int = 0, hide_cmeta: int = 0, hoist_cs: int = 0,
+                att_vreg_opt: int = 0, flat_u32: int = 0, exit_eg: int = 0) -> dict:  # fmt: skip
     """Declared VMEM per device (tile-padded scratch + VMEM operands), SMEM bytes, and the scoped limit asked."""
     d = dims(rows, n_layers, swa_cols, depth, sh13_cols, rec_bufs)
+    if l01:
+        d["l01"] = int(l01)
+    if exit_eg:
+        d["exit_eg"] = int(exit_eg)
     if combine1:
         d["combine1"] = 1
+    if c1_bf16:
+        d["c1_bf16"] = 1
     if dedup_vec:
         d["dedup_vec"] = 1
     if gates_late:
         d["gates_late"] = int(gates_late)
     if att_pipe:
         d["att_pipe"] = 1
+    if att_vreg_opt:
+        d["att_vreg_opt"] = 1
+    if flat_u32:
+        d["flat_u32"] = 1
     if stage_par:
         d["stage_par"] = 1
     if engram:
         d["engram"] = 1
+    if trow_out:
+        d["trow_out"] = 1
+    if drop_shw13t:
+        d["drop_shw13t"] = 1
+    if hide_cmeta:
+        d["hide_cmeta"] = 1
+    if hoist_cs:
+        d["hoist_cs"] = 1
     scratch, smem = {}, 0
     for name, spec_ in _scratch(d):
         space = str(spec_.memory_space)
@@ -472,6 +574,18 @@ def _bf16r(v):
     return v.astype(jnp.bfloat16).astype(jnp.float32)
 
 
+class _SlotRows:
+    """mk_slab_split: w2's block scales [nb2, HIDDEN] of ring slot `slot` read lazily, one [1, n] load per
+    [b:b+1, n0:n1] slice expert_ffn_blockscale takes, so no s2 row is read before the down dots' wait."""
+
+    def __init__(self, ref, slot, nb2):
+        self.ref, self.slot, self.shape = ref, slot, (nb2, HIDDEN)
+
+    def __getitem__(self, idx):
+        rows, cols = idx
+        return self.ref[self.slot, pl.ds(rows.start, rows.stop - rows.start), pl.ds(cols.start, cols.stop - cols.start)]
+
+
 def _owner(me, j):
     """Owner rank of y block position j in rank `me`'s close order (rung 1b)."""
     chip, core = me // 2, me % 2
@@ -484,7 +598,7 @@ def _owner(me, j):
     return me
 
 
-def dedup_vectors(local, ok, wsel, own_v, rc):
+def dedup_vectors(local, ok, wsel, own_v, rc, *, compact=False):
     """mk_dedup_vec: the rung-1b dedup scan's result, computed on vectors. local / ok / wsel [tp, TOPK]: each row's picks
     as local expert ids, whether they route here, their weights; own_v: the 8 owner ranks in close order (_owner);
     rc: rows per y block. The scan visits blocks in close order, rows, then picks, and numbers each local expert at its
@@ -525,6 +639,11 @@ def dedup_vectors(local, ok, wsel, own_v, rc):
     lid_row = jnp.sum(jnp.where(rank_col == sq_n, sq_e, 0.0), axis=0, keepdims=True)  # [1, 128] lid[n]
     ends = (jax.lax.broadcasted_iota(i32, (1, LANE), 1).astype(f32) + 1.0) * float(rc * TOPK)
     be_row = jnp.sum(jnp.where(first_col < ends, 1.0, 0.0), axis=0, keepdims=True)  # blk_end[j], lane j
+    if compact:
+        # mk_hide_cmeta: 2-row form (row 0 = lid, row 1 = blk_end; lane WORLD-1 = n_u).
+        sub2 = jax.lax.broadcasted_iota(i32, (2, LANE), 0)
+        meta = jnp.where(sub2 == 0, lid_row, be_row).astype(i32)
+        return w, meta
     n_u_row = jnp.sum(jnp.where(first_row < DEDUP_BIG, 1.0, 0.0), axis=1, keepdims=True)  # [1, 1]
     sub8 = jax.lax.broadcasted_iota(i32, (8, LANE), 0)
     meta = jnp.where(sub8 == 0, lid_row, jnp.where(sub8 == 1, be_row, n_u_row)).astype(i32)
@@ -609,23 +728,38 @@ _TAPS = {  # debug outputs (the last layer's intermediates), CPU checks only: na
 }
 
 
+def interleave_replica_tables(experts, rep_tables, n_layers: int = 1):
+    """Merge primary (w1, w2, s1, s2) [L * 96, ...] and replica (rw1, rw2, rs1, rs2) [L * R, ...] per layer
+    into (96 + R) interleaved tables [L * (96 + R), ...] once at load time (mk_att_stack_96r)."""
+    out = []
+    for pri, rep in zip(experts, rep_tables, strict=True):
+        pri_l = pri.reshape(n_layers, pri.shape[0] // n_layers, *pri.shape[1:])
+        rep_l = rep.reshape(n_layers, rep.shape[0] // n_layers, *rep.shape[1:])
+        merged = jnp.concatenate([pri_l, rep_l], axis=1)
+        out.append(merged.reshape(n_layers * merged.shape[1], *pri.shape[1:]))
+    return tuple(out)
+
+
 def _names(n_layers: int, taps=(), enter="pending_y", n_capture=0, exit_mode="pending_y", exit_engram=False,
-           reps=False):  # fmt: skip
+           reps=False, l01=False, stack_96r=False, exit_eg=False):  # fmt: skip
     """(inputs after the two scalar-prefetch operands, outputs, which inputs / outputs live in HBM). The exit layer's
     weights are layer index L's (n_layers): ``attn_mix{L}``, ``qa_w{L}``; exit_engram adds ENGRAM_INS (VMEM); reps
-    (mk_replicas) the replica tables (HBM) and REP_FLEX (SMEM) last."""
+    (mk_replicas) adds the replica tables (HBM, omitted when stack_96r interleaves them into w1/w2/s1/s2) and REP_FLEX
+    (SMEM); l01 (mk_l01) or exit_eg (mk_exit_engram) then L01_INS (egk in HBM)."""
     first = {"pending_y": ["y_in"], "residual": ["qlr_in", "kv_in"], "attention": ["q_in", "kv_in"]}[enter]
     exit_pre = exit_mode == "index_pre"
     ins = first + ["res_in", "gin", "cos_sin", "inv_rope", "words", "mscale", "rbias", "slab"]
     ins += [f"{name}{li}" for li in range(n_layers) for name in _BIG]
     exit_big = [f"{name}{n_layers}" for name in EXIT_BIG] if exit_pre else []
     ins += exit_big + list(EXPERT_TABLES) + (list(ENGRAM_INS) if exit_engram else [])
-    ins += [*REPLICA_TABLES, REP_FLEX] if reps else []
+    ins += ([REP_FLEX] if stack_96r else [*REPLICA_TABLES, REP_FLEX]) if reps else []
+    ins += list(L01_INS) if (l01 or exit_eg) else []
     outs = ["y_out", "res_out", "gl_out", "kv_out"] + [f"tap_{n}" for n in taps] + (["capture"] if n_capture else [])
     outs += ["qlr_out", "kvx_out"] if exit_pre else []
     hbm = {"y_in", "res_in", "words", "y_out", "res_out", "capture", *EXPERT_TABLES, *exit_big}
     hbm |= {f"{name}{li}" for li in range(n_layers) for name in _BIG}
-    hbm |= set(REPLICA_TABLES) if reps else set()
+    hbm |= set(REPLICA_TABLES) if (reps and not stack_96r) else set()
+    hbm |= {"egk"} if (l01 or exit_eg) else set()
     return ins, outs, hbm
 
 
@@ -634,7 +768,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     from sglang_tpu.dsv4.rope import _cos_sin_lanes, _rotate_gptj
     from sglang_tpu.kernels.router_topk import _topk_kernel
     from sglang_tpu.models.deepseek_v41.fused_ep import ACT_FN
-    from sglang_tpu.models.deepseek_v41.kernels.qa_chain import _finish, _quantize
+    from sglang_tpu.models.deepseek_v41.kernels.qa_chain import _finish, _quantize, _rms_norm
     from sglang_tpu.moe.pallas.fused_moe_v2.host import FP4, FP8, PACK4
     from sglang_tpu.moe.pallas.fused_moe_v2.kernel import expert_ffn_blockscale, rowquant_fp8
 
@@ -688,6 +822,13 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError(f"mk_combine1 {combine1}: 0 or 1")
     if bool(combine1) != bool(d.get("combine1")):
         raise ValueError("mk_combine1: dims() must carry combine1 (build_call sets it) for the combine's buffers")
+    # mk_c1_bf16: 1 keeps c1_st and c1_rx in bf16 (pack() already rounds each partial to bf16 via _bf16r), halving
+    # MoE RS VMEM and ICI payload bytes while widening to f32 on the owner sum for bit-identical rounding to 0.
+    c1_bf16 = int(cfg.get("mk_c1_bf16", 0) or 0)
+    if c1_bf16 not in (0, 1) or (c1_bf16 and not combine1):
+        raise ValueError(f"mk_c1_bf16 {c1_bf16}: 0, or 1 with mk_combine1 1")
+    if bool(c1_bf16) != bool(d.get("c1_bf16")):
+        raise ValueError("mk_c1_bf16: dims() must carry c1_bf16 (build_call sets it) for the combine's buffers")
     # mk_shared_after_dedup (v11): 1 the TP8 shared expert runs after the dedup scan, under the first slabs' DMAs (A-552's
     # shlate probe: -1.17 / -0.76 us per layer at r6 / r12), instead of before the router. Its w13 / w2 sit in ring slot
     # SHARED_SLOT, so the scan issues slabs 0 .. SHARED_SLOT-1 on pick and slabs SHARED_SLOT .. depth-1 wait for the
@@ -766,13 +907,99 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         raise ValueError("mk_replicas needs mk_dedup_vec 1 (the vector dedup takes slots N_LOCAL.. on its 128 lanes)")
     if bool(reps) != bool(d.get("reps")):
         raise ValueError("mk_replicas: dims() must carry reps (build_call sets it) for its operands")
+    # mk_slab_split (K-25 V-490): 1 splits each expert slab's DMAs into part 0 (w1 gate/up + s1) and part 1 (w2 + s2),
+    # issuing every early slab's part 0 ahead of any part 1, waiting part 0 before gate/up dots and part 1 right before
+    # down dots (expert_ffn_blockscale's before_w2 hook). Same FFN ops in the same order: bit-identical to 0.
+    slab_split = int(cfg.get("mk_slab_split", 0) or 0)
+    if slab_split not in (0, 1) or (slab_split and not dedup_vec):
+        raise ValueError(f"mk_slab_split {slab_split}: 0, or 1 with mk_dedup_vec 1")
+    # mk_att_entry_order: 1 on enter="attention" issues Layer-0 attention DMAs and stage_in ahead of entered_order(0)'s
+    # 23 MiB weight stream (removing the Layer-0 DMA head-of-line block), and when stage_par is active (and layer 0 is
+    # not captured) defers stage_in waits to oproj(0) right before compute_rmix(). Bit-identical to 0.
+    att_entry_order = int(cfg.get("mk_att_entry_order", 0) or 0)
+    if att_entry_order not in (0, 1):
+        raise ValueError(f"mk_att_entry_order {att_entry_order}: 0 or 1")
+    # mk_ar1_topo: 1 orders AR #1 (oproj RS+AG) by tpu7x 2x2x1 hop distance under get_pallas_mesh ring chip order
+    # (chip ^ 2 diagonal = d in {4,5}, chip ^ 1 / ^ 3 adjacent = {2,3,6,7}, chip mate = 1, own = 0): RS sends
+    # diag -> adj -> mate -> own (into the same rs_pad[(dst - me) % 8] slot for bit-identical f32 sum order), AG sends
+    # diag -> adj -> mate and waits own -> mate -> adj -> diag, and defers rs/ag wait_send() to the next layer's oproj
+    # (and after the last layer before exit). Bit-identical to 0.
+    ar1_topo = int(cfg.get("mk_ar1_topo", 0) or 0)
+    if ar1_topo not in (0, 1):
+        raise ValueError(f"mk_ar1_topo {ar1_topo}: 0 or 1")
     layer_loop =bool(int(cfg["mk_layer_loop"])) and n_layers > 1
     strided = bool(int(cfg["mk_strided"]))
-    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")), bool(reps))
+    # mk_l01 (EG_* above): layers 0 / 1 of the forward, ratio-0, the Engram L1 apply in layer 1's K-9
+    l01 = int(cfg.get("mk_l01", 0) or 0)
+    eg_at = int(cfg.get("mk_l01_eg_at", 0) or 0)
+    if l01 not in L01_MODES or eg_at not in L01_EG_AT:
+        raise ValueError(f"mk_l01 {l01} / mk_l01_eg_at {eg_at}: one of {L01_MODES} / one of {L01_EG_AT}")
+    if l01 != int(d.get("l01", 0) or 0):
+        raise ValueError("mk_l01: dims() must carry l01 (build_call sets it) for the Engram buffers")
+    if l01 and (n_layers != 2 or enter != "pending_y" or layer_loop or prefetch_mode != 2 or not swa_overlay or derep
+                or reps or capture_layers or d.get("engram")):  # fmt: skip
+        raise ValueError("mk_l01: layers 0 + 1 (2 layers) entered pending_y from the embedding, mk_layer_loop 0, "
+                         "mk_prefetch 2, swa_overlay, no exit_engram, captures, mk_k9_derep or mk_replicas")
+    # mk_trow_out, mk_drop_shw13t, mk_hide_cmeta, mk_hoist_cs (T1.7)
+    # + mk_att_vreg_opt, mk_att_flat_u32, mk_att_stack_96r (T2.5a/b/c); all default off, bit-exact.
+    trow_out = int(cfg.get("mk_trow_out", 0) or 0)
+    if trow_out not in (0, 1):
+        raise ValueError(f"mk_trow_out {trow_out}: 0 or 1")
+    if bool(trow_out) != bool(d.get("trow_out")):
+        raise ValueError("mk_trow_out: dims() must carry trow_out (build_call sets it)")
+    drop_shw13t = int(cfg.get("mk_drop_shw13t", 0) or 0)
+    if drop_shw13t not in (0, 1):
+        raise ValueError(f"mk_drop_shw13t {drop_shw13t}: 0 or 1")
+    if bool(drop_shw13t) != bool(d.get("drop_shw13t")):
+        raise ValueError("mk_drop_shw13t: dims() must carry drop_shw13t (build_call sets it)")
+    no_shw13t = bool(drop_shw13t) and d["sh13"] == SH13_FORMS[1]
+    hide_cmeta = int(cfg.get("mk_hide_cmeta", 0) or 0)
+    if hide_cmeta not in (0, 1):
+        raise ValueError(f"mk_hide_cmeta {hide_cmeta}: 0 or 1")
+    if hide_cmeta and not dedup_vec:
+        raise ValueError("mk_hide_cmeta: requires mk_dedup_vec 1")
+    if bool(hide_cmeta) != bool(d.get("hide_cmeta")):
+        raise ValueError("mk_hide_cmeta: dims() must carry hide_cmeta (build_call sets it)")
+    hoist_cs = int(cfg.get("mk_hoist_cs", 0) or 0)
+    if hoist_cs not in (0, 1):
+        raise ValueError(f"mk_hoist_cs {hoist_cs}: 0 or 1")
+    if bool(hoist_cs) != bool(d.get("hoist_cs")):
+        raise ValueError("mk_hoist_cs: dims() must carry hoist_cs (build_call sets it)")
+    att_vreg_opt = int(cfg.get("mk_att_vreg_opt", 0) or 0)
+    if att_vreg_opt not in (0, 1):
+        raise ValueError(f"mk_att_vreg_opt {att_vreg_opt}: 0 or 1")
+    if att_vreg_opt and l01:
+        raise ValueError("mk_att_vreg_opt: not with mk_l01")
+    if bool(att_vreg_opt) != bool(d.get("att_vreg_opt")):
+        raise ValueError("mk_att_vreg_opt: dims() must carry att_vreg_opt (build_call sets it) for dec2")
+    flat_u32 = int(cfg.get("mk_att_flat_u32", 0) or 0)
+    if flat_u32 not in (0, 1):
+        raise ValueError(f"mk_att_flat_u32 {flat_u32}: 0 or 1")
+    if bool(flat_u32) != bool(d.get("flat_u32")):
+        raise ValueError("mk_att_flat_u32: dims() must carry flat_u32 (build_call sets it) for flat AR #1 buffers")
+    stack_96r_cfg = int(cfg.get("mk_att_stack_96r", 0) or 0)
+    if stack_96r_cfg not in (0, 1):
+        raise ValueError(f"mk_att_stack_96r {stack_96r_cfg}: 0 or 1")
+    stack_96r = bool(stack_96r_cfg) and bool(reps)
+    if stack_96r != bool(d.get("stack_96r")):
+        raise ValueError("mk_att_stack_96r: dims() must carry stack_96r (build_call sets it) for merged tables")
+    # mk_exit_engram: in-kernel 4-slab FP8 (2) or 8-slab MXFP4 (1) Engram apply inside the exit K-9 (e.g. L14 in 8-13)
+    exit_eg = int(cfg.get("mk_exit_engram", 0) or 0)
+    if exit_eg not in L01_MODES:
+        raise ValueError(f"mk_exit_engram {exit_eg}: one of {L01_MODES}")
+    if exit_eg != int(d.get("exit_eg", 0) or 0):
+        raise ValueError("mk_exit_engram: dims() must carry exit_eg (build_call sets it) for the Engram buffers")
+    if exit_eg and (exit_mode != "index_pre" or l01 or d.get("engram") or layer_loop or prefetch_mode != 2 or derep):
+        raise ValueError("mk_exit_engram: requires exit_mode 'index_pre', mk_layer_loop 0, mk_prefetch 2, "
+                         "and no mk_l01, exit_engram (eg_kv) or mk_k9_derep")
+    ins, outs, _ = _names(n_layers, taps, enter, len(capture_layers), exit_mode, bool(d.get("engram")), bool(reps),
+                          bool(l01), stack_96r, bool(exit_eg))  # fmt: skip
     names = ins + outs + [n for n, _ in _scratch(d)]
     enter_residual = enter == "residual"
     enter_attention = enter == "attention"  # layer 0's K-9 and qb ran outside: q and kv are inputs
     entered = enter != "pending_y"  # layer 0 runs no K-9
+    att_order = bool(att_entry_order) and enter_attention
+    defer_stage_in = att_order and bool(stage_par) and (0 not in capture_layers)
     # The exit layer (index n_layers of the weights and the slab) runs only its K-9 + qa epilogue, after the last layer.
     exit_pre = exit_mode == "index_pre"
     # exit_engram: the exit layer has Engram; its gate runs on the folded residual inside the exit K-9 (engram_fold),
@@ -780,7 +1007,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
     exit_engram = bool(d.get("engram"))
     if exit_engram and not exit_pre:
         raise ValueError("exit_engram needs exit_mode 'index_pre' (the exit layer's K-9 runs in the call)")
-    eg_eps, eg_clamp = (float(eps[k]) for k in ("eg_eps", "eg_clamp")) if exit_engram else (None, None)
+    eg_eps, eg_clamp = (float(eps[k]) for k in ("eg_eps", "eg_clamp")) if exit_engram or l01 or exit_eg else (None, None)
     sl = _scalar_layout(d)
     f32, bf16, i32, u32, fp8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint32, jnp.float8_e4m3fn
     mesh_id = pl.DeviceIdType.MESH
@@ -803,6 +1030,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def peer(k):
             return jax.lax.rem(me + k, WORLD)
+
+        def xpeer(d):
+            return jnp.bitwise_xor(me, d)
+
+        def dyn_cols(c):
+            return pl.ds(pl.multiple_of(c * CHUNK, LANE), CHUNK)
 
         def u32v(ref):
             return ref if ref.dtype == u32 else ref.bitcast(u32)
@@ -910,8 +1143,14 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                                          R["sem_sh"].at[0])  # fmt: skip
 
         def cp_shw13(li, h):
-            """K half h: its first SH13_MAIN lanes into ring slot 2 at lane h * 640, the tail into shw13t[h]."""
+            """K half h: its first SH13_MAIN lanes into ring slot 2 at lane h * 640, the tail into shw13t[h]
+            (or with mk_drop_shw13t on 640-col sh_w13, one 640-lane DMA straight into ring slot 2)."""
             src = u32v(big("sh_w13", li)).at[pl.ds(h * 640, 640)]
+            if no_shw13t:
+                return [
+                    pltpu.make_async_copy(src.at[:, pl.ds(0, SH13_FORMS[1])],
+                                          w1r.at[2, :, pl.ds(h * 640, SH13_FORMS[1])], R["sem_sh"].at[1 + h]),
+                ]  # fmt: skip
             # The rest of the stored row: 64 lanes that end a [., 576] row, or a whole tile of the padded [., 640] one.
             # Mosaic refuses a 64-lane HBM slice that ends mid-tile.
             tail = d["sh13"] - SH13_MAIN
@@ -926,11 +1165,16 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             dst = w1r.at[0, pl.ds((k % 5) * LANE, LANE), pl.ds((k // 5) * O_RANK, O_RANK)]
             return pltpu.make_async_copy(src, dst, R["sem_woa"].at[k])
 
-        wob_order = list(range(1, WORLD)) + [0]  # owner me + k: peers first, own chunk last
+        AR1_TOPO_SEND = (4, 5, 2, 3, 6, 7, 1)  # diag (chip^2) -> adj (chip^1, ^3) -> mate (me^1)
+        AR1_TOPO_WAIT = (0, 1, 2, 3, 6, 7, 4, 5)  # own -> mate -> adj -> diag
+        wob_order = list(AR1_TOPO_SEND) + [0] if ar1_topo else list(range(1, WORLD)) + [0]
+
+        def wob_owner(k):
+            return xpeer(k) if ar1_topo else peer(k)
 
         def cp_wob(li, j, slot=1):
             k = wob_order[j]
-            src = u32v(big("wo_b", li)).at[:, pl.ds(pl.multiple_of(peer(k) * CHUNK, LANE), CHUNK)]
+            src = u32v(big("wo_b", li)).at[:, pl.ds(pl.multiple_of(wob_owner(k) * CHUNK, LANE), CHUNK)]
             dst = w1r.at[slot, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)]
             return pltpu.make_async_copy(src, dst, R["sem_wob"].at[j])
 
@@ -1018,6 +1262,11 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
         def cp_rec(row, buf):
             return pltpu.make_async_copy(R["words"].at[row], R["rec"].at[buf], R["sem_rec"].at[buf])
+
+        def start_attention_dmas(lx):
+            issue(lx, lambda li: [cp for k in range(min(2, nt)) for cp in cp_pages(li, k, k)])
+            for r in range(0 if l01 else rec_bufs):  # mk_l01: ratio-0 layers read no records
+                cp_rec(r, r).start()
 
         # ---------------------------------------------------------------- shared math
         def gate_cols():
@@ -1110,12 +1359,213 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 return blocks_load(src, pl.ds(h, g, stride=HEADS_LOCAL))
             return jnp.concatenate([blocks_load(src, pl.ds(r * HEADS_LOCAL + h, 1)) for r in range(g)], axis=0)
 
+        # ---------------------------------------------------------------- mk_l01: the Engram L1 apply
+        def eg_decode():
+            """engram_host.unpack_rows (MXFP4 when l01 == 1, FP8 e4m3fn when l01 == 2 -> bf16) then fp8_linear's
+            per-row FP8 activation, into egx (K' order) and egxs. Slab j holds nibble j (MXFP4: 8 slabs of 768) or
+            byte j (FP8: 4 slabs of 1536) of every payload word; a lane's E8M0 scale is byte
+            8 c + w // (raw_words // 8) of the column scales (spread to the lanes by one-hot dots: exact, <= 255)."""
+            egx = R["egx"]
+            fp8_rows_mode = (l01 == 2) or (exit_eg == 2)
+            raw_words = EG_RAW_WORDS_FP8 if fp8_rows_mode else EG_RAW_WORDS
+            payload = EG_PAYLOAD_FP8 if fp8_rows_mode else EG_PAYLOAD
+            slabs = EG_SLABS_FP8 if fp8_rows_mode else EG_SLABS
+            words = R["egr"][:, pl.ds(0, payload)]  # [g, payload] i32 (rows >= t zero: codes 0)
+            sw = R["egr"][:, pl.ds(payload, LANE)]  # [g, 128] i32: the 48 scale words, then zero words
+            row = jax.lax.broadcasted_iota(i32, (LANE, payload), 0)
+            lane = jax.lax.broadcasted_iota(i32, (LANE, payload), 1)
+            q = 8 * (lane // raw_words) + (lane % raw_words) // (raw_words // 8)  # the lane's scale byte
+            expo = None
+            for k in range(4):  # scale word i byte k is scale byte 4 i + k
+                bk = jnp.bitwise_and(jax.lax.shift_right_logical(sw, 8 * k), 0xFF).astype(f32).astype(bf16)
+                sel = jnp.where((row < EG_SW) & (4 * row + k == q), 1.0, 0.0).astype(bf16)
+                part = jnp.dot(bk, sel, preferred_element_type=f32)
+                expo = part if expo is None else expo + part
+            e = expo.astype(i32)
+            power = jax.lax.bitcast_convert_type(jax.lax.shift_left(e, 23), f32)
+            if not fp8_rows_mode:
+                power = jnp.where(e == 0, 2.0**-127, power)
+            invalid = e == 255
+            amax = jnp.zeros((g, 1), f32)
+            for j in range(slabs):
+                if fp8_rows_mode:
+                    # Exact bit-for-bit IEEE f32 decode of float8_e4m3fn (bias 7 -> 127, delta 120 = 960 >> 3):
+                    # normals (mag 8..126): ((mag + 960) << 20); subnormals (0..7): mag * 2^-9; NaN (127): nan.
+                    byte = jnp.bitwise_and(jax.lax.shift_right_logical(words, 8 * j), 0xFF)
+                    mag = jnp.bitwise_and(byte, 0x7F)
+                    norm = jax.lax.bitcast_convert_type(jax.lax.shift_left(mag + 960, 20), f32)
+                    val = jnp.where(mag >= 8, norm, mag.astype(f32) * (2.0**-9))
+                    val = jnp.where(mag == 0x7F, jnp.nan, val)
+                    val = jnp.where(jnp.bitwise_and(byte, 0x80) != 0, -val, val)
+                    xj = jnp.where(invalid, 0.0, val * power).astype(bf16)
+                else:
+                    nib = jnp.bitwise_and(jax.lax.shift_right_logical(words, 4 * j), 0xF)
+                    mag = jnp.bitwise_and(nib, 7)  # E2M1 magnitude code: 0, 0.5, 1, 1.5, 2, 3, 4, 6
+                    bits = jnp.where(mag >= 2, jax.lax.shift_left(mag + 252, 22), jnp.where(mag == 1, 252 << 22, 0))
+                    bits = jnp.bitwise_or(bits, jax.lax.shift_left(jnp.bitwise_and(nib, 8), 28))
+                    xj = jnp.where(invalid, 0.0, jax.lax.bitcast_convert_type(bits, f32) * power).astype(bf16)
+                egx[:, pl.ds(j * payload, payload)] = xj
+                amax = jnp.maximum(amax, jnp.max(jnp.abs(xj.astype(f32)), axis=1, keepdims=True))
+            xs = jnp.maximum(amax / FP8_MAX, 1e-12)
+            for j in range(slabs):
+                cs = pl.ds(j * payload, payload)
+                egx[:, cs] = (egx[:, cs].astype(f32) / xs).astype(fp8).astype(bf16)
+            R["egxs"][...] = jnp.broadcast_to(xs, (g, LANE))
+
+        def eg_w_copy(c, b):
+            """wkv chunk c (kv block c's 640 columns of this rank, rows in K' order) into buffer b."""
+            src = u32v(R["egk"]).at[pl.ds(c * (EG_K // 4), EG_K // 4), :]
+            return pltpu.make_async_copy(src, R["egwb"].at[b], R["sem_egw"].at[b])
+
+        def eg_w_copy_q(idx, b):
+            """exit_eg: wkv quarter idx (0..19, 384 u32 rows = 2 * EG_KP fp8 rows) into buffer b."""
+            src = u32v(R["egk"]).at[pl.ds(idx * EG_EXIT_QROWS, EG_EXIT_QROWS), :]
+            return pltpu.make_async_copy(src, R["egwb"].at[b], R["sem_egw"].at[b])
+
+        def eg_issue():
+            if exit_eg:
+                for idx in range(EG_BUFS):
+                    eg_w_copy_q(idx, idx % EG_BUFS).start()
+            else:
+                for c in range(min(EG_BUFS, EG_CHUNKS)):
+                    eg_w_copy(c, c % EG_BUFS).start()
+
+        def eg_gemv():
+            """fp8_linear(rows, wkv slice) -> egkv: per chunk, the full-K dot of the codes (bf16(fp8) x fp8, exact
+            products, F-0135) in EG_KP-row pieces, times the row and column scales, bf16. Each freed buffer takes the
+            chunk (or quarter for exit_eg) EG_BUFS ahead."""
+            xs = R["egxs"][:, pl.ds(0, 1)]
+            if exit_eg:
+                pieces_per_q = EG_EXIT_QROWS // (EG_KP // 4)
+                total_q = EG_CHUNKS * EG_EXIT_QUARTERS
+                for c in range(EG_CHUNKS):
+                    acc = None
+                    for q in range(EG_EXIT_QUARTERS):
+                        idx = c * EG_EXIT_QUARTERS + q
+                        b = idx % EG_BUFS
+                        eg_w_copy_q(idx, b).wait()
+                        for p in range(pieces_per_q):
+                            w = pltpu.bitcast(R["egwb"][b, pl.ds(p * (EG_KP // 4), EG_KP // 4), :], fp8)
+                            k0 = (q * pieces_per_q + p) * EG_KP
+                            part = jnp.dot(R["egx"][:, pl.ds(k0, EG_KP)], w, preferred_element_type=f32)
+                            acc = part if acc is None else acc + part
+                        if idx + EG_BUFS < total_q:
+                            eg_w_copy_q(idx + EG_BUFS, b).start()
+                    s = R["egs"][:, pl.ds(c * EG_PART, EG_PART)]
+                    R["egkv"][:, pl.ds(c * EG_PART, EG_PART)] = (acc * xs * s).astype(bf16)
+                return
+            for c in range(EG_CHUNKS):
+                b = c % EG_BUFS
+                eg_w_copy(c, b).wait()
+                acc = None
+                for p in range(EG_K // EG_KP):
+                    w = pltpu.bitcast(R["egwb"][b, pl.ds(p * (EG_KP // 4), EG_KP // 4), :], fp8)  # [768, 640]
+                    part = jnp.dot(R["egx"][:, pl.ds(p * EG_KP, EG_KP)], w, preferred_element_type=f32)
+                    acc = part if acc is None else acc + part
+                if c + EG_BUFS < EG_CHUNKS:
+                    eg_w_copy(c + EG_BUFS, b).start()
+                s = R["egs"][:, pl.ds(c * EG_PART, EG_PART)]
+                R["egkv"][:, pl.ds(c * EG_PART, EG_PART)] = (acc * xs * s).astype(bf16)
+
+        def eg_own():
+            return pl.ds(pl.multiple_of(me * EG_PART, LANE), EG_PART)
+
+        def eg_copies(owner, k):
+            """This rank's value slice / key partials (owner's) to the rank k places after the owner."""
+            dev = (jax.lax.rem(owner + k, WORLD),)
+            cs = pl.ds(pl.multiple_of(owner * EG_PART, LANE), EG_PART)
+            return (pltpu.make_async_remote_copy(R["egv"].at[:, cs], R["egv"].at[:, cs], R["eg_send"].at[k],
+                                                 R["eg_recv"].at[k], device_id=dev, device_id_type=mesh_id),
+                    pltpu.make_async_remote_copy(R["egp"].at[owner], R["egp"].at[owner], R["egp_send"].at[k],
+                                                 R["egp_recv"].at[k], device_id=dev, device_id_type=mesh_id))  # fmt: skip
+
+        def engram_seam(post_c, pre_c):
+            """Layer 1's K-9 with the Engram write (engram_tp8_split.split_gate_local): fold y into the residual (bf16),
+            the gate's rank-local sums over this rank's 640 columns of each stream, one all-gather of (value slice,
+            partials), the gate for whole rows, residual += gate * value (bf16), then the collapse with the incoming pre.
+            Returns the [g, 128] partial square sums of the new residual and of the collapsed value."""
+            hsq = [None] * MULT
+            for ec in range(HIDDEN // NORM_COLS):
+                cs = pl.ds(ec * NORM_COLS, NORM_COLS)
+                yv = ynat[:, cs]
+                for j in range(MULT):
+                    nbf = (post_c[j] * yv + rmix[j, :, cs]).astype(bf16)
+                    res[:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)] = nbf
+                    nf = nbf.astype(f32)
+                    for k in range(NORM_COLS // LANE):
+                        qq = nf[:, k * LANE : (k + 1) * LANE]
+                        hsq[j] = qq * qq if hsq[j] is None else hsq[j] + qq * qq
+            if l01 and eg_at == 0:
+                eg_gemv()
+            own = eg_own()
+            lane_g = jax.lax.broadcasted_iota(i32, (g, LANE), 1)
+            part = jnp.zeros((g, LANE), f32)
+            for j in range(MULT):
+                key = R["egkv"][:, pl.ds(j * EG_PART, EG_PART)].astype(f32)
+                hs = res[:, pl.ds(pl.multiple_of(j * HIDDEN + me * EG_PART, LANE), EG_PART)].astype(f32)
+                ws = R["egw"][pl.ds(j, 1), own]
+                part = jnp.where(lane_g == j, jnp.sum(key * key, axis=1, keepdims=True), part)
+                part = jnp.where(lane_g == MULT + j, jnp.sum(hs * ws * key, axis=1, keepdims=True), part)
+            R["egp"][me] = part
+            R["egv"][:, own] = R["egkv"][:, pl.ds(MULT * EG_PART, EG_PART)]
+            for k in range(1, WORLD):
+                for cp in eg_copies(me, k):
+                    cp.start()
+            for k in range(1, WORLD):
+                for cp in eg_copies(jax.lax.rem(me - k + WORLD, WORLD), k):
+                    cp.wait_recv()
+            sums = R["egp"][0]
+            for r in range(1, WORLD):  # rank order on every rank: the gate is identical everywhere
+                sums = sums + R["egp"][r]
+
+            def lane_of(v, j):  # [g, 1] = v[:, j] (a masked lane sum: no unaligned lane slice)
+                return jnp.sum(jnp.where(lane_g == j, v, 0.0), axis=1, keepdims=True)
+
+            gate = []
+            for j in range(MULT):
+                hm = jnp.sum(hsq[j], axis=1, keepdims=True) / HIDDEN
+                rstd = jax.lax.rsqrt(hm + eg_eps) * jax.lax.rsqrt(lane_of(sums, j) / HIDDEN + eg_eps)
+                dot = lane_of(sums, MULT + j) * rstd * HIDDEN**-0.5
+                mag = jnp.sqrt(jnp.maximum(jnp.abs(dot), eg_clamp))
+                # engram_host.signed_sqrt: the sign bit decides, so -0.0 stays negative
+                neg = pltpu.bitcast(dot, i32) < 0
+                gate.append(jax.nn.sigmoid(jnp.where(neg, -mag, mag)))
+            rsq = jnp.zeros((g, LANE), f32)
+            vsq = jnp.zeros((g, LANE), f32)
+            for ec in range(HIDDEN // NORM_COLS):
+                cs = pl.ds(ec * NORM_COLS, NORM_COLS)
+                vv = R["egv"][:, cs].astype(f32)
+                news = []
+                for j in range(MULT):
+                    rs = pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)
+                    nbf = (res[:, rs].astype(f32) + gate[j] * vv).astype(bf16)
+                    res[:, rs] = nbf
+                    nf = nbf.astype(f32)
+                    for k in range(NORM_COLS // LANE):
+                        qq = nf[:, k * LANE : (k + 1) * LANE]
+                        rsq = rsq + qq * qq
+                    news.append(nf)
+                v = functools.reduce(jnp.add, [pre_c[j] * news[j] for j in range(MULT)]).astype(bf16)
+                val[:, cs] = v
+                vf = v.astype(f32)
+                for k in range(NORM_COLS // LANE):
+                    qq = vf[:, k * LANE : (k + 1) * LANE]
+                    vsq = vsq + qq * qq
+            for k in range(1, WORLD):
+                for cp in eg_copies(me, k):
+                    cp.wait_send()
+            return rsq, vsq
+
         # ================================================================ entry
         for k in range(1, WORLD):
             pl.semaphore_signal(barrier, 1, device_id=(peer(k),), device_id_type=mesh_id)
         rstage, sem_st = R["rstage"], R["sem_st"]
-        if stage_par:  # a buffer per staged stream: rstage's slots, then xg and (tp == t) xs (_stage_slots)
-            stage_bufs = [rstage.at[k] for k in range(rstage.shape[0])] + [R["xg"]] + ([R["xs"]] if tp == t else [])
+        if stage_par:  # a buffer per staged stream: rstage's slots, then (when not flat_u32) xg and (tp == t) xs
+            stage_bufs = (
+                [rstage.at[k] for k in range(rstage.shape[0])]
+                + ([] if flat_u32 else [R["xg"]])
+                + ([R["xs"]] if tp == t else [])
+            )
             if len(stage_bufs) != MULT + 1:
                 raise ValueError(f"mk_stage_par: {len(stage_bufs)} staging buffers for {MULT + 1} streams")
             stage_sems = [sem_st.at[k] for k in range(MULT + 1)]
@@ -1133,9 +1583,29 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 issue(0, lambda li: need_order(li, True))
 
         n_first = 0 if entered else 1  # the pending y goes through the staging buffers first
-        stage_in = ([] if entered else [cp_stage(R["y_in"], 0)]) + [
-            cp_stage(R["res_in"].at[:, pl.ds(i * HIDDEN, HIDDEN)], i + n_first) for i in range(MULT)]  # fmt: skip
-        if stage_par:  # every stream's copy first, so its bytes land ahead of the entry column's weights
+        stage_in = ([] if entered else [cp_stage(R["y_in"], 0)]) + ([] if l01 else [  # mk_l01: no residual yet
+            cp_stage(R["res_in"].at[:, pl.ds(i * HIDDEN, HIDDEN)], i + n_first) for i in range(MULT)])  # fmt: skip
+
+        def finish_stage_in():
+            for i, cp in enumerate(stage_in):
+                cp.wait()
+                if i < n_first:
+                    ynat[pl.ds(0, t), :] = stage_bufs[0][...].astype(f32)
+                else:
+                    res[pl.ds(0, t), pl.ds((i - n_first) * HIDDEN, HIDDEN)] = stage_bufs[i][...]
+                if not stage_par and i + 2 < len(stage_in):
+                    stage_in[i + 2].start()
+
+        if att_order:  # mk_att_entry_order: att_dmas -> stage_in -> entered_order (no 23 MiB HoL block before attn)
+            start_attention_dmas(0)
+            if stage_par:
+                for cp in stage_in:
+                    cp.start()
+                issue(0, entered_order)
+            else:
+                stage_in[0].start()
+                stage_in[1].start()
+        elif stage_par:  # every stream's copy first, so its bytes land ahead of the entry column's weights
             for cp in stage_in:
                 cp.start()
             if entry_prefetch:  # layer 0's first column behind the stage-in (layer(0) then issues nothing)
@@ -1143,8 +1613,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         else:
             if entry_prefetch:  # layer 0's first column now, under the stage-in and rmix (layer(0) then issues nothing)
                 entry_column()
-            stage_in[0].start()
-            stage_in[1].start()
+            for cp in stage_in[:2]:
+                cp.start()
         if g > t:
             res[pl.ds(t, g - t), :] = jnp.zeros((g - t, WIDTH), bf16)
             ynat[pl.ds(t, g - t), :] = jnp.zeros((g - t, HIDDEN), f32)
@@ -1154,14 +1624,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             for name in ("q3",):
                 blocks_store(R[name], pl.ds(t * HEADS_LOCAL, (g - t) * HEADS_LOCAL),
                              jnp.zeros(((g - t) * HEADS_LOCAL, HEAD_DIM), f32))  # fmt: skip
-        for i, cp in enumerate(stage_in):
-            cp.wait()
-            if i < n_first:
-                ynat[pl.ds(0, t), :] = stage_bufs[0][...].astype(f32)
-            else:
-                res[pl.ds(0, t), pl.ds((i - n_first) * HIDDEN, HIDDEN)] = stage_bufs[i][...]
-            if not stage_par and i + 2 < len(stage_in):
-                stage_in[i + 2].start()
+        if not defer_stage_in:
+            finish_stage_in()
+            if att_order and not stage_par:
+                issue(0, entered_order)
         if enter_residual:  # the first layer's K-9 ran outside: its q_lora / kv rows are inputs (rows >= t zero)
             entry_rows(R["qlr"], R["qlr_in"])
             entry_rows(R["kvr"], R["kv_in"])
@@ -1170,8 +1636,16 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             for j in range(HEAD_DIM // LANE):
                 R["q3"][j, q_rows, :] = R["q_in"][:, pl.ds(j * LANE, LANE)].astype(f32)
             entry_rows(R["kvr"], R["kv_in"])
+        elif l01:  # layer 0's K-9 broadcasts the embedding rows (no residual to mix); the Engram rows' FP8 codes
+            eg_decode()
         else:
             compute_rmix()  # layer 0's K-9
+        if hoist_cs:  # mk_hoist_cs: expand step-constant cos/sin once into cs_lanes [2, g, 128] VMEM
+            cos0, sin0 = _cos_sin_lanes(R["cos_sin"][...], rotary_dim=R["cos_sin"].shape[-1], inverse=False)
+            R["cs_lanes"][0] = cos0
+            R["cs_lanes"][1] = sin0
+        if exit_eg and n_layers == 1 and entered:  # single-layer entered call skips k9(0): issue wkv quarters here
+            eg_issue()
 
         # DSpark capture (capture_layers): the stream mean of a listed layer's attention-input residual (after its
         # K-9, or the entered residual when K-9 ran outside), what serving's hook takes before the layer runs
@@ -1247,15 +1721,24 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             wqkv_a W8A8 + q/kv RMSNorm + kv RoPE, mix projection + gates (rung 1b's _seam). exit_layer: the exit
             layer's (nothing of it runs after: no second column; q_lora / kv to the exit outputs)."""
             post_c, _, pre_c = gate_cols()
-            rsq = jnp.zeros((g, LANE), f32)
-            vsq = jnp.zeros((g, LANE), f32)
+            # mk_l01: layer 0 broadcasts the embedding rows into the 4 streams and, with no pre yet, its attention input
+            # is the norm of stream 0 (deepseek_v4_mhc._combine); layer 1 applies the Engram write in between
+            embed = bool(l01) and lx == 0 and not exit_layer
+            eg_seam = (bool(l01) and lx == 1 and not exit_layer) or (bool(exit_eg) and exit_layer)
+            if eg_seam:
+                rsq, vsq = engram_seam(post_c, pre_c)
+            else:
+                rsq = jnp.zeros((g, LANE), f32)
+                vsq = jnp.zeros((g, LANE), f32)
             eg_gate = engram_fold(post_c) if exit_layer and exit_engram else None
-            for ec in range(HIDDEN // NORM_COLS):
+            for ec in range(0 if eg_seam else HIDDEN // NORM_COLS):
                 cs = pl.ds(ec * NORM_COLS, NORM_COLS)
                 yv = ynat[:, cs]
                 news = []
                 for j in range(MULT):
-                    if eg_gate is None:
+                    if embed:
+                        nbf = yv.astype(bf16)
+                    elif eg_gate is None:
                         nbf = (post_c[j] * yv + rmix[j, :, cs]).astype(bf16)
                     else:  # engram_gate's h + gate * value on the folded residual engram_fold stored
                         h = res[:, pl.ds(j * HIDDEN + ec * NORM_COLS, NORM_COLS)].astype(f32)
@@ -1267,7 +1750,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                         q = nf[:, k * LANE : (k + 1) * LANE]
                         rsq = rsq + q * q
                     news.append(nf)
-                v = functools.reduce(jnp.add, [pre_c[j] * news[j] for j in range(MULT)]).astype(bf16)
+                if embed:
+                    v = news[0].astype(bf16)
+                else:
+                    v = functools.reduce(jnp.add, [pre_c[j] * news[j] for j in range(MULT)]).astype(bf16)
                 val[:, cs] = v
                 vf = v.astype(f32)
                 for k in range(NORM_COLS // LANE):
@@ -1331,15 +1817,35 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 _when(lx == 0, lambda: issue(lx, lambda li: [cp_wob(li, j) for j in range(WORLD)]))
             elif not exit_layer:
                 issue(lx, lambda li: [cp_woa(li, k) for k in range(KA // QB)] + [cp_wob(li, j) for j in range(WORLD)])
+            if (l01 and eg_at == 1 and lx == 0 and not exit_layer) or (
+                exit_eg and lx == n_layers - 1 and not exit_layer
+            ):  # the wkv chunks behind o-proj weights
+                eg_issue()
 
             def qa_epilogue():
-                _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
-                        q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
-                if exit_layer:
-                    R["qlr_out"][...] = R["qlr"][...]
-                    R["kvx_out"][...] = R["kvr"][...]
+                if hoist_cs:
+                    y_vmem = R["qy"]
+                    R["qlr"][...] = _rms_norm(
+                        y_vmem[:, :Q_RANK].astype(f32), small(lx, "q_norm")[...], qa_eps
+                    ).astype(R["qlr"].dtype)
+                    kv = _rms_norm(y_vmem[:, Q_RANK:].astype(f32), small(lx, "kv_norm")[...], qa_eps)
+                    R["kvr"][:, : KV_DIM - LANE] = kv[:, : KV_DIM - LANE].astype(R["kvr"].dtype)
+                    tail = kv[:, KV_DIM - LANE :].astype(f32)
+                    R["kvr"][:, KV_DIM - LANE :] = (
+                        tail * R["cs_lanes"][0] + _rotate_gptj(tail) * R["cs_lanes"][1]
+                    ).astype(R["kvr"].dtype)
                 else:
-                    R["kv_out"][lx] = R["kvr"][...]
+                    _finish(R["qy"], small(lx, "q_norm"), small(lx, "kv_norm"), R["cos_sin"], R["qlr"], R["kvr"],
+                            q_rank=Q_RANK, eps=qa_eps)  # fmt: skip
+                if exit_layer:
+                    if trow_out:
+                        R["qlr_out"][...] = R["qlr"][pl.ds(0, t), :]
+                        R["kvx_out"][...] = R["kvr"][pl.ds(0, t), :]
+                    else:
+                        R["qlr_out"][...] = R["qlr"][...]
+                        R["kvx_out"][...] = R["kvr"][...]
+                else:
+                    R["kv_out"][lx] = R["kvr"][pl.ds(0, t), :] if trow_out else R["kvr"][...]
 
             if not derep:
                 qa_epilogue()
@@ -1373,7 +1879,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             """TP8 wq_b (fp8_linear's per-row FP8 activations) + V4 RoPE on each head's last 64 lanes -> q3."""
             xq, xsc = fp8_rows(R["qlr"][...].astype(f32))
             wait([cp_wqb(0, h) for h in range(2)])
-            cos, sin = _cos_sin_lanes(R["cos_sin"][...], rotary_dim=R["cos_sin"].shape[-1], inverse=False)
+            if hoist_cs:
+                cos, sin = R["cs_lanes"][0], R["cs_lanes"][1]
+            else:
+                cos, sin = _cos_sin_lanes(R["cos_sin"][...], rotary_dim=R["cos_sin"].shape[-1], inverse=False)
             off, _ = SMALL_LAYOUT["wq_b_s"]
             for h in range(HEADS_LOCAL):
                 w = pltpu.bitcast(w1r[2, pl.ds((h // 4) * 320, 320), pl.ds((h % 4) * HEAD_DIM, HEAD_DIM)], fp8)
@@ -1406,6 +1915,134 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             """csa2 (uniform 6-row tiles) on the high-level MXU API: one tile (request) per loop step."""
             scale2 = sm_scale * LOG2E
 
+            def tile_vreg_opt(k, carry):
+                is_static = isinstance(k, int)
+                sink = small_col(lx, "sink", HEADS_LOCAL) * LOG2E  # [8, 1]
+                bank = (k % 2) if is_static else jax.lax.rem(k, 2)
+                pos0, left, right, anchor, uniform = tile_scalars(k)
+                wait_pages(bank)
+                win = R["swin"][bank].reshape(SWA_KEYS, HEAD_DIM)
+                key_col = anchor + jax.lax.broadcasted_iota(i32, (SWA_KEYS, 1), 0)
+                win = jnp.where((key_col >= left) & (key_col < right), win, jnp.zeros_like(win))
+                if swa_overlay:  # this step's kv rows of request k at window rows pos - anchor (one-hot: exact)
+                    tok = jax.lax.broadcasted_iota(i32, (1, g), 1)
+                    tpos = jnp.zeros((1, g), i32)
+                    for r in range(t):
+                        tpos = jnp.where(tok == r, sc("pos", r), tpos)
+                    own = (tok // ROWS_PER_REQUEST == k) & (tok < t)
+                    hit = own & (tpos == key_col)  # [256, g]: token t's kv row at window row pos_t - anchor
+                    over = jnp.dot(hit.astype(bf16), R["kvr"][...], preferred_element_type=f32).astype(bf16)
+                    win = jnp.where(jnp.any(hit, axis=1, keepdims=True), over, win)
+                # Write masked+overlaid win back to swin[bank] (idle until cp_pages after pv_swa) so 256 KiB win
+                # is never held live in Vregs across the 6-row main-record loop.
+                for p in range(SWA_PAGES):
+                    R["swin"][bank, p] = win[p * SWA_PAGE : (p + 1) * SWA_PAGE]
+                rows8 = ROWS_PER_REQUEST * HEADS_LOCAL
+                qoff = k * rows8 if is_static else pl.multiple_of(k * rows8, 8)
+                qblk = blocks_load(R["q3"], pl.ds(qoff, rows8)).astype(bf16)
+                s_swa = jax.lax.dot_general(qblk, win, (((1,), (1,)), ((), ())), preferred_element_type=f32)
+                key_lane = anchor + jax.lax.broadcasted_iota(i32, (1, SWA_KEYS), 1)
+                key512 = jax.lax.broadcasted_iota(i32, (1, MAX_SELECTED), 1)
+                q_pad = jnp.zeros((HEADS_LOCAL, HEAD_DIM), bf16)
+                p_pad = jnp.zeros((HEADS_LOCAL, MAX_SELECTED), bf16)
+                inv, swa_p = [], []
+                if rec_hoist:
+                    for i in range(ROWS_PER_REQUEST):
+                        row = k * ROWS_PER_REQUEST + i
+                        buf = (row % rec_bufs) if is_static else jax.lax.rem(row, rec_bufs)
+                        cp_rec(row, buf).wait()
+
+                def _row_off(row):
+                    return row * HEADS_LOCAL if is_static else pl.multiple_of(row * HEADS_LOCAL, 8)
+
+                def _softmax_row(i, row, s_m):
+                    pos_i = pos0 + i
+                    lo = jnp.maximum(left, pos_i - (SWA_WINDOW - 1))
+                    hi = jnp.minimum(right, pos_i + 1)
+                    s_i = s_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]
+                    s_i = jnp.where((key_lane >= lo) & (key_lane < hi), s_i * scale2, -jnp.inf)
+                    kv_scales = main_scales(row)
+                    if have_counts:
+                        count = sc("cnt", row)
+                    else:
+                        count = jnp.minimum((sc("pos", row) + 1) // kinds_ref[lx], MAX_SELECTED)
+                    m_i = jnp.where(key512 < count, s_m * (kv_scales * scale2), -jnp.inf)
+                    logits = jnp.concatenate([m_i, s_i], axis=1)
+                    mx = jnp.maximum(sink, jnp.max(logits, axis=1, keepdims=True))
+                    e = jnp.exp2(logits - mx)
+                    den = jnp.exp2(sink - mx) + jnp.sum(e, axis=1, keepdims=True)
+                    p_m = (e[:, :MAX_SELECTED] * kv_scales).astype(bf16)
+                    p_m = jnp.concatenate([p_m, p_pad], axis=0)
+                    return p_m, e[:, MAX_SELECTED:].astype(bf16), 1.0 / den
+
+                dec0, dec1 = R["dec"], R["dec2"]
+                for p in range(ROWS_PER_REQUEST // 2):
+                    i0, i1 = 2 * p, 2 * p + 1
+                    row0, row1 = k * ROWS_PER_REQUEST + i0, k * ROWS_PER_REQUEST + i1
+                    buf0 = (row0 % rec_bufs) if is_static else jax.lax.rem(row0, rec_bufs)
+                    buf1 = (row1 % rec_bufs) if is_static else jax.lax.rem(row1, rec_bufs)
+
+                    if not rec_hoist:
+                        cp_rec(row0, buf0).wait()
+                    unpack_records(buf0, dec0)
+                    if not rec_hoist:
+                        _when(row0 + rec_bufs < t, lambda row0=row0, buf0=buf0: cp_rec(row0 + rec_bufs, buf0).start())
+                    q0 = jnp.concatenate([qblk[i0 * HEADS_LOCAL : (i0 + 1) * HEADS_LOCAL], q_pad], axis=0)
+                    s_m0 = jax.lax.dot_general(q0, dec0[...], (((1,), (1,)), ((), ())), preferred_element_type=f32)[
+                        :HEADS_LOCAL
+                    ]
+
+                    if not rec_hoist:
+                        cp_rec(row1, buf1).wait()
+                    unpack_records(buf1, dec1)
+                    if not rec_hoist:
+                        _when(row1 + rec_bufs < t, lambda row1=row1, buf1=buf1: cp_rec(row1 + rec_bufs, buf1).start())
+                    q1 = jnp.concatenate([qblk[i1 * HEADS_LOCAL : (i1 + 1) * HEADS_LOCAL], q_pad], axis=0)
+                    s_m1 = jax.lax.dot_general(q1, dec1[...], (((1,), (1,)), ((), ())), preferred_element_type=f32)[
+                        :HEADS_LOCAL
+                    ]
+
+                    p_m0, swa_p0, inv0 = _softmax_row(i0, row0, s_m0)
+                    inv.append(inv0)
+                    swa_p.append(swa_p0)
+                    pv0 = jnp.dot(p_m0, dec0[...], preferred_element_type=f32)[:HEADS_LOCAL]
+                    blocks_store(R["q3"], pl.ds(_row_off(row0), HEADS_LOCAL), pv0)
+
+                    p_m1, swa_p1, inv1 = _softmax_row(i1, row1, s_m1)
+                    inv.append(inv1)
+                    swa_p.append(swa_p1)
+                    pv1 = jnp.dot(p_m1, dec1[...], preferred_element_type=f32)[:HEADS_LOCAL]
+                    blocks_store(R["q3"], pl.ds(_row_off(row1), HEADS_LOCAL), pv1)
+
+                pv_swa = jnp.dot(
+                    jnp.concatenate(swa_p, axis=0), R["swin"][bank].reshape(SWA_KEYS, HEAD_DIM),
+                    preferred_element_type=f32,
+                )
+                _when(k + 2 < nt, lambda: issue(lx, lambda li: cp_pages(li, k + 2, bank)))
+
+                for i in range(ROWS_PER_REQUEST):
+                    row = k * ROWS_PER_REQUEST + i
+                    pv_m = blocks_load(R["q3"], pl.ds(_row_off(row), HEADS_LOCAL))
+                    out = (pv_m + pv_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]) * inv[i]
+                    rot = R["inv_rope"][row]  # [2, 128]
+                    tail = out[:, HEAD_DIM - LANE :]
+                    partner = jnp.take_along_axis(
+                        tail, jnp.broadcast_to((jnp.arange(LANE) ^ 1)[None, :], tail.shape), axis=1,
+                        mode="promise_in_bounds")  # fmt: skip
+                    rotated = tail * rot[0:1, :] + partner * rot[1:2, :]
+                    out = jnp.concatenate([out[:, : HEAD_DIM - LANE], rotated], axis=1)
+                    valid = uniform & (row < sc("st", nt))
+                    out = jnp.where(valid, _bf16r(out), 0.0)
+                    blocks_store(R["q3"], pl.ds(_row_off(row), HEADS_LOCAL), out)
+                return carry
+
+            if att_vreg_opt:
+                if nt == 1:
+                    tile_vreg_opt(0, 0)
+                else:
+                    jax.lax.fori_loop(0, nt, tile_vreg_opt, 0)
+                return
+
             def tile(k, carry):
                 sink = small_col(lx, "sink", HEADS_LOCAL) * LOG2E  # [8, 1]
                 bank = jax.lax.rem(k, 2)
@@ -1429,11 +2066,23 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 key_lane = anchor + jax.lax.broadcasted_iota(i32, (1, SWA_KEYS), 1)
                 key512 = jax.lax.broadcasted_iota(i32, (1, MAX_SELECTED), 1)
                 pv_main, inv, swa_p = [], [], []
-                if rec_hoist:  # mk_att_pipe: every row's DMA started at the attention start; no wait between rows
+                if rec_hoist and not l01:  # mk_att_pipe: every row's DMA started at the attention start; no wait between rows
                     for i in range(ROWS_PER_REQUEST):
                         row = k * ROWS_PER_REQUEST + i
                         cp_rec(row, jax.lax.rem(row, rec_bufs)).wait()
                 for i in range(ROWS_PER_REQUEST):
+                    if l01:  # ratio-0 (ops/csa2._attend_swa): the SWA window only, no records
+                        pos_i = pos0 + i
+                        lo = jnp.maximum(left, pos_i - (SWA_WINDOW - 1))
+                        hi = jnp.minimum(right, pos_i + 1)
+                        s_i = s_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]
+                        s_i = jnp.where((key_lane >= lo) & (key_lane < hi), s_i * scale2, -jnp.inf)
+                        mx = jnp.maximum(sink, jnp.max(s_i, axis=1, keepdims=True))
+                        e = jnp.exp2(s_i - mx)
+                        den = jnp.exp2(sink - mx) + jnp.sum(e, axis=1, keepdims=True)
+                        inv.append(1.0 / den)
+                        swa_p.append(_bf16r(e))
+                        continue
                     row = k * ROWS_PER_REQUEST + i
                     buf = jax.lax.rem(row, rec_bufs)
                     dec_ref = R["dec2"] if att_pipe and i % 2 else R["dec"]  # mk_att_pipe: alternate decode buffers
@@ -1480,7 +2129,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
                 for i in range(ROWS_PER_REQUEST):
                     row = k * ROWS_PER_REQUEST + i
-                    out = (pv_main[i] + pv_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]) * inv[i]
+                    if l01:
+                        out = pv_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL] * inv[i]
+                    else:
+                        out = (pv_main[i] + pv_swa[i * HEADS_LOCAL : (i + 1) * HEADS_LOCAL]) * inv[i]
                     rot = R["inv_rope"][row]  # [2, 128]
                     tail = out[:, HEAD_DIM - LANE :]
                     partner = jnp.take_along_axis(
@@ -1495,18 +2147,44 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
 
             jax.lax.fori_loop(0, nt, tile, 0)
 
-        def start_attention_dmas(lx):
-            issue(lx, lambda li: [cp for k in range(min(2, nt)) for cp in cp_pages(li, k, k)])
-            for r in range(rec_bufs):
-                cp_rec(r, r).start()
+        if ar1_topo:  # AR #1 topology-ordered copies (kernel scope so post-loop exit waits the last layer's sends)
+            def ar1_rs_send(d):
+                dst = xpeer(d)
+                kr = jax.lax.rem(dst - me + WORLD, WORLD)
+                return pltpu.make_async_remote_copy(R["send_t"].at[d], R["rs_pad"].at[kr], R["rs_send"].at[d],
+                                                    R["rs_recv"].at[kr], device_id=(dst,), device_id_type=mesh_id)  # fmt: skip
+
+            def ar1_rs_recv(k):
+                return pltpu.make_async_remote_copy(R["send_t"].at[0], R["rs_pad"].at[k], R["rs_send"].at[0],
+                                                    R["rs_recv"].at[k], device_id=(mate,), device_id_type=mesh_id)  # fmt: skip
+
+            def ar1_ag_send(d):
+                if flat_u32:
+                    return pltpu.make_async_remote_copy(R["xg"].at[me], R["xg"].at[me], R["ag_send"].at[d],
+                                                        R["ag_recv"].at[me], device_id=(xpeer(d),),
+                                                        device_id_type=mesh_id)  # fmt: skip
+                cs = dyn_cols(me)
+                return pltpu.make_async_remote_copy(R["xg"].at[:, cs], R["xg"].at[:, cs], R["ag_send"].at[d],
+                                                    R["ag_recv"].at[me], device_id=(xpeer(d),), device_id_type=mesh_id)  # fmt: skip
+
+            def ar1_ag_recv(owner):
+                if flat_u32:
+                    return pltpu.make_async_remote_copy(R["xg"].at[owner], R["xg"].at[owner], R["ag_send"].at[0],
+                                                        R["ag_recv"].at[owner], device_id=(mate,),
+                                                        device_id_type=mesh_id)  # fmt: skip
+                cs = dyn_cols(owner)
+                return pltpu.make_async_remote_copy(R["xg"].at[:, cs], R["xg"].at[:, cs], R["ag_send"].at[0],
+                                                    R["ag_recv"].at[owner], device_id=(mate,), device_id_type=mesh_id)  # fmt: skip
+
+            def ar1_wait_sends():
+                for d in AR1_TOPO_SEND:
+                    ar1_rs_send(d).wait_send()
+                    ar1_ag_send(d).wait_send()
 
         def oproj(lx, first_layer, skip_k9=False):
             """Rung 1a: wo_a -> wo_b streamed by owner chunk (reduce-scatter as each partial is ready) -> all-gather
             folded into the K-10 seam (+ gates, value norm) -> val = the MoE input x."""
             send_t, rs_pad, xg, part_g = R["send_t"], R["rs_pad"], R["xg"], R["part_g"]
-
-            def dyn_cols(c):
-                return pl.ds(pl.multiple_of(c * CHUNK, LANE), CHUNK)
 
             amax = None
             for h in range(HEADS_LOCAL):
@@ -1527,56 +2205,122 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 return pltpu.make_async_remote_copy(send_t.at[k], rs_pad.at[k], R["rs_send"].at[k],
                                                     R["rs_recv"].at[k], device_id=(peer(k),), device_id_type=mesh_id)  # fmt: skip
 
+            if ar1_topo:  # previous layer's RS + AG sends complete before send_t / xg are next written
+                _when(_not(first_layer), ar1_wait_sends)
             wob_off, _ = SMALL_LAYOUT["wo_b_s"]
             wob_slot = 1
             if ar_prefetch == 2:
                 wob_slot = (1 if first_layer else WOB_AR_SLOT) if isinstance(first_layer, bool) else jnp.where(
                     first_layer, 1, WOB_AR_SLOT).astype(i32)  # fmt: skip
+            ht = t // 2
+            n_blk = CHUNK // LANE
             for j, k in enumerate(wob_order):
                 cp_wob(0, j).wait()
                 w = pltpu.bitcast(w1r[wob_slot, pl.ds((j % 2) * 256, 256), pl.ds((j // 2) * CHUNK, CHUNK)], fp8)
                 p = jnp.dot(oaq, w, preferred_element_type=f32)
-                ws = slab_row(lx, pl.ds(pl.multiple_of(wob_off + peer(k) * CHUNK, LANE), CHUNK))
-                part_g[...] = (p * xs2 * ws).astype(bf16)
-                if k == 0:
-                    rs_pad[0] = part_g[pl.ds(0, t), :]
+                ws = slab_row(lx, pl.ds(pl.multiple_of(wob_off + wob_owner(k) * CHUNK, LANE), CHUNK))
+                if flat_u32:
+                    # Bitcast full g-row (16/32 bf16 <-> 8/16 u32) tile-aligned partial, then pack 1-row [1, 128] u32
+                    # into contiguous [5t // 2, 128] u32 (row-major: u32-row r, lane-block b at r * 5 + b).
+                    part_g[...] = pltpu.bitcast((p * xs2 * ws).astype(bf16), u32)
+                    dst = rs_pad.at[0] if k == 0 else send_t.at[k]
+                    for r in range(ht):
+                        row_u = part_g[pl.ds(r, 1), :]
+                        for b in range(n_blk):
+                            dst[pl.ds(r * n_blk + b, 1), :] = row_u[:, b * LANE : (b + 1) * LANE]
+                    if k != 0:
+                        if j == 0:
+                            if not barrier_in_k9:  # mk_k9_derep took the entry barrier at layer 0's qy gather
+                                _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
+                        (ar1_rs_send(k) if ar1_topo else rs_copy(k)).start()
                 else:
-                    send_t[k] = part_g[pl.ds(0, t), :]
-                    if k == 1:
-                        if not barrier_in_k9:  # mk_k9_derep took the entry barrier at layer 0's qy gather
-                            _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
-                    rs_copy(k).start()
+                    part_g[...] = (p * xs2 * ws).astype(bf16)
+                    if k == 0:
+                        rs_pad[0] = part_g[pl.ds(0, t), :]
+                    else:
+                        send_t[k] = part_g[pl.ds(0, t), :]
+                        if j == 0:
+                            if not barrier_in_k9:  # mk_k9_derep took the entry barrier at layer 0's qy gather
+                                _when(first_layer, lambda: pl.semaphore_wait(barrier, WORLD - 1))
+                        (ar1_rs_send(k) if ar1_topo else rs_copy(k)).start()
             if gl_k9:  # mk_gates_late: this layer's K-9 gates, under the RS round (none when no K-9 ran)
                 _when(_not(skip_k9),
                       lambda: write_gates(R["k9p_s"][...], R["k9sq_s"][...], lx, "attn_scale", "attn_base"))  # fmt: skip
             # under the reduce-scatter round: K-10's rmix from this layer's residual and K-9's gates
+            if defer_stage_in:
+                _when(first_layer, finish_stage_in)
             post_c, _, pre_c = gate_cols()
             compute_rmix()
+            if l01 and eg_at == 1 and lx == 0:  # layer 1's Engram GEMV under layer 0's reduce-scatter round
+                eg_gemv()
+            if exit_eg:
+                if n_layers >= 2 and lx == n_layers - 2:  # decode exit Engram rows under penultimate layer's RS round
+                    eg_decode()
+                if lx == n_layers - 1:  # exit Engram wkv GEMV under last layer's RS round
+                    if n_layers == 1:
+                        eg_decode()
+                    eg_gemv()
             for k in range(1, WORLD):
-                rs_copy(k).wait_recv()
-            total = rs_pad[0].astype(f32)
-            for k in range(1, WORLD):
-                total = total + rs_pad[k].astype(f32)
-            xg[:, dyn_cols(me)] = total.astype(bf16)
+                (ar1_rs_recv(k) if ar1_topo else rs_copy(k)).wait_recv()
+            if flat_u32:
+                # Elementwise f32 sum of packed bf16 pairs in fixed k=0..7 order (invariant to sublane pair endianness).
+                def _unpack_bf16_pair(u):
+                    lo = jax.lax.bitcast_convert_type(jnp.left_shift(u, jnp.uint32(16)), f32)
+                    hi = jax.lax.bitcast_convert_type(jnp.bitwise_and(u, jnp.uint32(0xFFFF0000)), f32)
+                    return lo, hi
 
-            def ag_copy(owner, k):
-                cs = dyn_cols(owner)
-                return pltpu.make_async_remote_copy(xg.at[:, cs], xg.at[:, cs], R["ag_send"].at[k], R["ag_recv"].at[k],
-                                                    device_id=(jax.lax.rem(owner + k, WORLD),), device_id_type=mesh_id)  # fmt: skip
+                tot_lo, tot_hi = _unpack_bf16_pair(rs_pad[0])
+                for k in range(1, WORLD):
+                    lo_k, hi_k = _unpack_bf16_pair(rs_pad[k])
+                    tot_lo = tot_lo + lo_k
+                    tot_hi = tot_hi + hi_k
+                lo_u = jax.lax.shift_right_logical(jax.lax.bitcast_convert_type(_bf16r(tot_lo), u32), jnp.uint32(16))
+                hi_u = jax.lax.bitcast_convert_type(_bf16r(tot_hi), u32)
+                xg[me] = jnp.bitwise_or(hi_u, lo_u)
 
-            for k in range(1, WORLD):
-                ag_copy(me, k).start()
+                def ag_copy(owner, k):
+                    return pltpu.make_async_remote_copy(
+                        xg.at[owner], xg.at[owner], R["ag_send"].at[k], R["ag_recv"].at[k],
+                        device_id=(jax.lax.rem(owner + k, WORLD),), device_id_type=mesh_id,
+                    )
+            else:
+                total = rs_pad[0].astype(f32)
+                for k in range(1, WORLD):
+                    total = total + rs_pad[k].astype(f32)
+                xg[:, dyn_cols(me)] = total.astype(bf16)
+
+                def ag_copy(owner, k):
+                    cs = dyn_cols(owner)
+                    return pltpu.make_async_remote_copy(xg.at[:, cs], xg.at[:, cs], R["ag_send"].at[k], R["ag_recv"].at[k],
+                                                        device_id=(jax.lax.rem(owner + k, WORLD),), device_id_type=mesh_id)  # fmt: skip
+
+            if ar1_topo:
+                for d in AR1_TOPO_SEND:
+                    ar1_ag_send(d).start()
+            else:
+                for k in range(1, WORLD):
+                    ag_copy(me, k).start()
             wait([cp_mix(0, "ffn_mix", k) for k in range(MIX_CHUNKS)])
             xpad = R["xpad"]
-            if g > t:
+            if flat_u32:
+                for r in range(ht, g // 2):
+                    xpad[pl.ds(r, 1), :] = jnp.zeros((1, CHUNK), u32)
+            elif g > t:
                 xpad[pl.ds(t, g - t), :] = jnp.zeros((g - t, CHUNK), bf16)
-            for k in range(WORLD):
-                c = jax.lax.rem(me - k + WORLD, WORLD)
+            for k in (AR1_TOPO_WAIT if ar1_topo else range(WORLD)):
+                c = xpeer(k) if ar1_topo else jax.lax.rem(me - k + WORLD, WORLD)
                 if k:
-                    ag_copy(c, k).wait_recv()
+                    (ar1_ag_recv(c) if ar1_topo else ag_copy(c, k)).wait_recv()
                 cs = dyn_cols(c)
-                xpad[pl.ds(0, t), :] = xg[:, cs]
-                x = xpad[...].astype(f32)
+                if flat_u32:
+                    for r in range(ht):
+                        xpad[pl.ds(r, 1), :] = jnp.concatenate(
+                            [xg[c, pl.ds(r * n_blk + b, 1), :] for b in range(n_blk)], axis=1
+                        )
+                    x = pltpu.bitcast(xpad[...], bf16).astype(f32)
+                else:
+                    xpad[pl.ds(0, t), :] = xg[:, cs]
+                    x = xpad[...].astype(f32)
                 terms, rsq, proj = [], None, None
                 for j in range(MULT):
                     y = (post_c[j] * x + rmix[j, :, cs]).astype(bf16)
@@ -1613,9 +2357,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     proj = R["proj_s"][c] if proj is None else proj + R["proj_s"][c]
                 write_gates(proj, jnp.sum(rsq, axis=1, keepdims=True), lx, "ffn_scale", "ffn_base")
             value_norm(jnp.sum(vsq, axis=1, keepdims=True), lx, "ffn_norm")
-            for k in range(1, WORLD):
-                rs_copy(k).wait_send()
-                ag_copy(me, k).wait_send()
+            if not ar1_topo:
+                for k in range(1, WORLD):
+                    rs_copy(k).wait_send()
+                    ag_copy(me, k).wait_send()
 
         if combine1:  # the 1-level combine's copies (kernel scope: the last layer's sends are waited at exit)
             c1_st, c1_rx, c1_ss, c1_rs, c1_sg, c1_rg = (R[k] for k in ("c1_st", "c1_rx", "c1_ss", "c1_rs", "c1_sg", "c1_rg"))
@@ -1664,9 +2409,12 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 xq, xsc = fp8_rows(xf)
                 gu = None
                 for h in range(2):
-                    w13t = R["shw13t"][h, :, pl.ds(0, 2 * SHARED_LOCAL - SH13_MAIN)]  # zero columns 576-639 dropped
-                    w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], w13t], axis=1)  # [640, 576]
-                    w = pltpu.bitcast(w, fp8)
+                    if no_shw13t:
+                        w = pltpu.bitcast(w1r[2, :, pl.ds(h * 640, SH13_FORMS[1])], fp8)[:, : 2 * SHARED_LOCAL]
+                    else:
+                        w13t = R["shw13t"][h, :, pl.ds(0, 2 * SHARED_LOCAL - SH13_MAIN)]  # zero columns 576-639 dropped
+                        w = jnp.concatenate([w1r[2, :, pl.ds(h * 640, SH13_MAIN)], w13t], axis=1)  # [640, 576]
+                        w = pltpu.bitcast(w, fp8)
                     part = jnp.dot(xq[:, h * 2560 : (h + 1) * 2560], w, preferred_element_type=f32)
                     gu = part if gu is None else gu + part
                 gu = _bf16r(gu * xsc * small(lx, "sh_s13")[...])
@@ -1737,32 +2485,54 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 c_wts.wait()
             else:  # ---- mk_dedup_vec: the scan's result as vectors, local experts on lanes
                 own_v = [_owner(me, j) for j in range(WORLD)]
-                wv, meta = dedup_vectors(local, ok, wsel, own_v, rc)
+                wv, meta = dedup_vectors(local, ok, wsel, own_v, rc, compact=bool(hide_cmeta))
                 R["dv_w"][...] = wv
                 R["dv_meta"][...] = meta
                 c_meta = pltpu.make_async_copy(R["dv_meta"], R["dv_meta_s"], R["lsem"].at[0])
                 c_meta.start()
                 for j in range(WORLD):
                     own[j] = own_v[j]
+                if hide_cmeta:  # mk_hide_cmeta: hide VMEM->SMEM c_meta under acc=0 + rowquant_fp8(xs)
+                    R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
+                    act_q, act_scale = rowquant_fp8(xs[...])
                 c_meta.wait()
             # ---- dedup in owner-block order; the first `depth` slabs start on pick
             w1u, w2u, s1h, s2h = u32v(R["w1"]), u32v(R["w2"]), R["s1"], R["s2"]
-            ids_s, wts_s, seen, lid, wmat, cnt, rsem = (R[k] for k in ("ids_s", "wts_s", "seen", "lid", "wmat", "cnt", "rsem"))  # fmt: skip
+            rsem = R["rsem"]
+            if not dedup_vec:
+                ids_s, wts_s, seen, lid, wmat, cnt = (R[k] for k in ("ids_s", "wts_s", "seen", "lid", "wmat", "cnt"))
             ebase = lx * expert_stride
             ring_half, w2_rows, s1_rows, s2_rows = (rd[k] for k in ("ring_half", "w2_rows", "s1_rows", "s2_rows"))
             lid_of = (lambda j: R["dv_meta_s"][0, j]) if dedup_vec else (lambda j: lid[j])
 
-            def copies(j, slot, src="pri"):
-                """Slab j's DMAs into ring slot `slot`. mk_replicas: src "rep" reads replica slot j (lid >= N_LOCAL)
-                from the replica tables (start_copies picks); "pri" clamps the expert to the primary tables, the form
-                every wait uses (same destination slot, bytes and semaphores either way)."""
-                if not reps:
+            def copies(j, slot, src="pri", part=None):
+                """Slab j's DMAs into ring slot `slot`. mk_replicas: with mk_att_stack_96r, replica rows sit at slots
+                96..96+R-1 in the merged (96 + R) stack so lid_of(j) + ebase indexes one table branchlessly; otherwise
+                src "rep" reads replica slot j (lid >= N_LOCAL) from the replica tables and "pri" clamps. mk_slab_split:
+                part 0 builds only w1 gate/up + s1 gate/up, part 1 only w2 + s2, None all 6 copies."""
+                if not reps or stack_96r:
                     e, tw1, tw2, ts1, ts2 = lid_of(j) + ebase, w1u, w2u, s1h, s2h
                 elif src == "rep":  # the call's replica tables, layer lx's R slots at rows lx * R ..
                     e = lid_of(j) - N_LOCAL + lx * rep_r
                     tw1, tw2, ts1, ts2 = u32v(R["rw1"]), u32v(R["rw2"]), R["rs1"], R["rs2"]
                 else:
                     e, tw1, tw2, ts1, ts2 = jnp.minimum(lid_of(j), N_LOCAL - 1) + ebase, w1u, w2u, s1h, s2h
+                if part == 0:
+                    return (
+                        pltpu.make_async_copy(tw1.at[e, :, pl.ds(0, INTER_HALF)], w1r.at[slot, :, pl.ds(0, INTER_HALF)],
+                                              rsem.at[slot, 0]),
+                        pltpu.make_async_copy(tw1.at[e, :, pl.ds(INTER_PAD, INTER_HALF)],
+                                              w1r.at[slot, :, pl.ds(ring_half, INTER_HALF)], rsem.at[slot, 0]),
+                        pltpu.make_async_copy(ts1.at[pl.ds(e * s1_rows, s1_rows), pl.ds(0, INTER_HALF)],
+                                              s1r.at[slot, :, pl.ds(0, INTER_HALF)], rsem.at[slot, 2]),
+                        pltpu.make_async_copy(ts1.at[pl.ds(e * s1_rows, s1_rows), pl.ds(INTER_PAD, INTER_HALF)],
+                                              s1r.at[slot, :, pl.ds(ring_half, INTER_HALF)], rsem.at[slot, 2]),
+                    )  # fmt: skip
+                if part == 1:
+                    return (
+                        pltpu.make_async_copy(tw2.at[e, pl.ds(0, w2_rows), :], w2r.at[slot], rsem.at[slot, 1]),
+                        pltpu.make_async_copy(ts2.at[pl.ds(e * s2_rows, s2_rows), :], s2r.at[slot], rsem.at[slot, 3]),
+                    )  # fmt: skip
                 return (
                     pltpu.make_async_copy(tw1.at[e, :, pl.ds(0, INTER_HALF)], w1r.at[slot, :, pl.ds(0, INTER_HALF)],
                                           rsem.at[slot, 0]),
@@ -1776,22 +2546,27 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     pltpu.make_async_copy(ts2.at[pl.ds(e * s2_rows, s2_rows), :], s2r.at[slot], rsem.at[slot, 3]),
                 )  # fmt: skip
 
-            def start_copies(j, slot):
-                if not reps:
-                    for c3 in copies(j, slot):
+            def start_copies(j, slot, part=None):
+                if not reps or stack_96r:
+                    for c3 in copies(j, slot, part=part):
                         c3.start()
                     return
                 is_rep = lid_of(j) >= N_LOCAL  # a replica slot's slab comes from the replica tables
 
                 def go(src):
-                    for c3 in copies(j, slot, src):
+                    for c3 in copies(j, slot, src, part=part):
                         c3.start()
 
                 pl.when(jnp.logical_not(is_rep))(lambda: go("pri"))
                 pl.when(is_rep)(lambda: go("rep"))
 
-            def issue_slab(s):
-                pl.when(s < n_u)(lambda: start_copies(s, s))
+            def issue_slab(s, part=None):
+                pl.when(s < n_u)(lambda: start_copies(s, s, part))
+
+            def issue_slabs(lo, hi):
+                for part in (0, 1) if slab_split else (None,):
+                    for s in range(lo, hi):
+                        issue_slab(s, part)
 
             if not dedup_vec:
 
@@ -1841,19 +2616,18 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 jax.lax.fori_loop(0, WORLD, scan_block, 0)
                 n_u = cnt[0]
             else:  # every expert is known: the first slabs start now, then the block ends go to blk_end
-                n_u = R["dv_meta_s"][2, 0]
-                for s in range(early_slabs):
-                    issue_slab(s)
+                n_u = R["dv_meta_s"][1, WORLD - 1] if hide_cmeta else R["dv_meta_s"][2, 0]
+                issue_slabs(0, early_slabs)
                 for j in range(WORLD):
                     blk_end[j] = R["dv_meta_s"][1, j]
             if shared_late:  # under the first slabs' DMAs; then the slabs whose ring slots held its weights
                 shared_expert()
-                for s in range(early_slabs, depth):
-                    issue_slab(s)
+                issue_slabs(early_slabs, depth)
             if prefetch_mode == 1:
                 for s in range(slots):  # slots no expert of this layer uses: the next layer's weights now
                     _when(has_next, lambda s=s: pl.when(n_u <= s)(lambda: issue_slot(next_layer, s)))
-            R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
+            if not hide_cmeta:
+                R["acc"][...] = jnp.zeros((tp, HIDDEN), f32)
             if gl_k10:  # mk_gates_late: K-10's gates (oproj's chunk-order sums), every layer (the exit reads gl too)
                 rsq = proj = None
                 for c in range(WORLD):  # chunk order on every rank: replicated outputs bit-identical
@@ -1872,6 +2646,15 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 return o * rc < t
 
             def pack(o, dst):
+                if dst.dtype == bf16:
+                    rows_b = []
+                    for r in range(rc):
+                        rr = o * rc + r
+                        p = (_bf16r(acc[pl.ds(rr, 1), :]) + sh_o[pl.ds(rr, 1), :]).astype(bf16)
+                        for c in range(CH):
+                            rows_b.append(p[:, c * LANE : (c + 1) * LANE])
+                    dst[...] = jnp.concatenate(rows_b, axis=0)
+                    return
                 for r in range(rc):
                     rr = o * rc + r
                     p = _bf16r(_bf16r(acc[pl.ds(rr, 1), :]) + sh_o[pl.ds(rr, 1), :])
@@ -1934,7 +2717,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                         for ch in range(CHIPS):
                             for s in (2 * ch, 2 * ch + 1):
                                 pl.when(s != me)(lambda s=s: c1_recv(s).wait_recv())
-                            total = total + (c1_rx[2 * ch] + c1_rx[2 * ch + 1])
+                            if c1_bf16:
+                                total = total + (c1_rx[2 * ch].astype(f32) + c1_rx[2 * ch + 1].astype(f32))
+                            else:
+                                total = total + (c1_rx[2 * ch] + c1_rx[2 * ch + 1])
                         agb[me] = total.astype(bf16)
                         for k in range(1, WORLD):
                             c1_gather(k).start()
@@ -1957,14 +2743,19 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 _when(lx > 0, c1_wait_sends)
             nb0 = jax.lax.while_loop(lambda nb: (nb < WORLD - 1) & (blk_end[nb] <= 0), close, jnp.int32(0))
             # ---- the expert loop (production body)
-            act_q, act_scale = rowquant_fp8(xs[...])
+            if not hide_cmeta:
+                act_q, act_scale = rowquant_fp8(xs[...])
             row_id = jax.lax.broadcasted_iota(i32, (tp, 1), 0)
             nb1, nb2 = rd["nb1"], rd["nb2"]
 
             def body(i, nb):
                 slot = jax.lax.rem(i, slots)
-                for cp in copies(i, slot):
+                for cp in copies(i, slot, part=0 if slab_split else None):
                     cp.wait()
+
+                def wait_w2():
+                    for cp in copies(i, slot, part=1):
+                        cp.wait()
 
                 def w1_block(b, n0, n1):
                     return pltpu.bitcast(w1r[slot, pl.ds(b * (QB // PACK4), QB // PACK4), pl.ds(n0, n1 - n0)],
@@ -1975,14 +2766,18 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     return pltpu.bitcast(w2r[slot, pl.ds(b * (QB // PACK4), active // PACK4), pl.ds(n0, n1 - n0)],
                                          FP4).astype(FP8)  # fmt: skip
 
+                s1_blocks = s1r[slot, pl.ds(0, nb1), :]
+                s2_blocks = _SlotRows(s2r, slot, nb2) if slab_split else s2r[slot, pl.ds(0, nb2), :]
                 acc2, mid_scale = expert_ffn_blockscale(
-                    act_q, act_scale, w1_block, w2_block, s1r[slot, pl.ds(0, nb1), :], s2r[slot, pl.ds(0, nb2), :],
+                    act_q, act_scale, w1_block, w2_block, s1_blocks, s2_blocks,
                     qb=QB, act_fn=ACT_FN, logical_intermediate_size=INTER_HALF,
+                    before_w2=wait_w2 if slab_split else None,
                 )  # fmt: skip
 
                 @pl.when(i + depth < n_u)
                 def _():
-                    start_copies(i + depth, jax.lax.rem(i + depth, slots))
+                    for part in (0, 1) if slab_split else (None,):
+                        start_copies(i + depth, jax.lax.rem(i + depth, slots), part)
 
                 if prefetch_mode == 1:  # no later expert lands in this slot: the next layer's first weights may
                     _when(has_next, lambda: pl.when(i + slots >= n_u)(lambda: issue_slot_traced(next_layer, slot)))
@@ -2002,6 +2797,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             if prefetch_mode == 2:  # every slot is free: the next layer's first column, in need order, no loop code
                 if ar_prefetch:  # its attention data first (small; its banks and record buffers are free since attention)
                     _when(has_next, lambda: start_attention_dmas(next_layer))
+                if l01 and eg_at == 0 and lx == 0:  # layer 1's K-9 needs the Engram GEMV's wkv chunks first
+                    eg_issue()
                 _when(has_next, lambda: issue(next_layer, lambda li: need_order(li, True)))
                 _when(has_exit, lambda: issue(n_layers, exit_order))
                 if ar_prefetch == 2:  # then its wo_b, into the 4th ring slot (every expert slab of this layer is waited)
@@ -2101,7 +2898,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 issue(lx, entered_order)
 
             if entered:
-                if not entry_prefetch:
+                if not entry_prefetch and not att_order:
                     _when(skip_k9, issue_entered)
                 _when(jnp.logical_not(skip_k9) & cold if not isinstance(skip_k9, bool) else (not skip_k9 and cold),
                       issue_cold)  # fmt: skip
@@ -2115,7 +2912,10 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                     else:
                         R[f"tap_{name}"][...] = src[...]
 
-            if ar_prefetch:  # later layers' attention DMAs were issued at the previous layer's MoE AR
+            if att_order:  # layer 0's attention DMAs were issued at entry ahead of stage_in and entered_order(0)
+                if not ar_prefetch:
+                    _when(_not(first), lambda: start_attention_dmas(lx))
+            elif ar_prefetch:  # later layers' attention DMAs were issued at the previous layer's MoE AR
                 _when(first, lambda: start_attention_dmas(lx))
             else:
                 start_attention_dmas(lx)
@@ -2123,7 +2923,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
                 _when(_not(skip_k9), lambda: k9(lx))
 
                 def _store_kv():
-                    R["kv_out"][lx] = R["kvr"][...]
+                    R["kv_out"][lx] = R["kvr"][pl.ds(0, t), :] if trow_out else R["kvr"][...]
 
                 _when(skip_k9, _store_kv)
             else:
@@ -2152,6 +2952,8 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
         else:
             for li in range(n_layers):
                 layer(li)
+        if ar1_topo:  # the last layer's AR #1 sends (before exit reuses xg as a stage_par buffer)
+            ar1_wait_sends()
         if combine1:  # the last layer's combine sends (each earlier layer's were waited in the next layer's MoE)
             c1_wait_sends()
         if exit_pre:  # the exit layer's K-9 seam + qa epilogue (its weights: issued after the last expert loop)
@@ -2160,7 +2962,7 @@ def _make_kernel(d, *, cfg, eps, sm_scale, swa_overlay, have_counts, expert_stri
             k9(n_layers, exit_layer=True)
 
         # ================================================================ exit
-        R["gl_out"][...] = gl[...]
+        R["gl_out"][...] = gl[:, pl.ds(0, t)] if trow_out else gl[...]
         out_cps = [pltpu.make_async_copy(stage_bufs[0], R["y_out"], stage_sems[0])] + [
             pltpu.make_async_copy(stage_bufs[i + 1], R["res_out"].at[:, pl.ds(i * HIDDEN, HIDDEN)],
                                   stage_sems[i + 1]) for i in range(MULT)]  # fmt: skip
@@ -2207,6 +3009,11 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     combine1 = int(cfg.get("mk_combine1", 0) or 0)
     if combine1:
         d["combine1"] = 1  # _scratch swaps the 2-level route's buffers and semaphores for the 1-level combine's
+    c1_bf16 = int(cfg.get("mk_c1_bf16", 0) or 0)
+    if c1_bf16:
+        if not combine1:
+            raise ValueError("mk_c1_bf16: requires mk_combine1 1")
+        d["c1_bf16"] = 1  # _scratch allocates c1_st / c1_rx in bf16 instead of f32
     dedup_vec = int(cfg.get("mk_dedup_vec", 0) or 0)
     if dedup_vec:
         d["dedup_vec"] = 1  # _scratch adds the vector dedup's result buffers
@@ -2216,6 +3023,36 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
     att_pipe = int(cfg.get("mk_att_pipe", 0) or 0)
     if att_pipe:
         d["att_pipe"] = 1  # _scratch adds the second decode buffer (dec2)
+    att_vreg_opt = int(cfg.get("mk_att_vreg_opt", 0) or 0)
+    if att_vreg_opt not in (0, 1):
+        raise ValueError(f"mk_att_vreg_opt {att_vreg_opt}: 0 or 1")
+    if att_vreg_opt:
+        d["att_vreg_opt"] = 1  # _scratch ensures dec2 for pair-interleaved attention
+    flat_u32 = int(cfg.get("mk_att_flat_u32", 0) or 0)
+    if flat_u32 not in (0, 1):
+        raise ValueError(f"mk_att_flat_u32 {flat_u32}: 0 or 1")
+    if flat_u32:
+        d["flat_u32"] = 1  # _scratch uses contiguous [5t // 2, 128] u32 AR #1 buffers
+    trow_out = int(cfg.get("mk_trow_out", 0) or 0)
+    if trow_out not in (0, 1):
+        raise ValueError(f"mk_trow_out {trow_out}: 0 or 1")
+    if trow_out:
+        d["trow_out"] = 1
+    drop_shw13t = int(cfg.get("mk_drop_shw13t", 0) or 0)
+    if drop_shw13t not in (0, 1):
+        raise ValueError(f"mk_drop_shw13t {drop_shw13t}: 0 or 1")
+    if drop_shw13t:
+        d["drop_shw13t"] = 1
+    hide_cmeta = int(cfg.get("mk_hide_cmeta", 0) or 0)
+    if hide_cmeta not in (0, 1):
+        raise ValueError(f"mk_hide_cmeta {hide_cmeta}: 0 or 1")
+    if hide_cmeta:
+        d["hide_cmeta"] = 1
+    hoist_cs = int(cfg.get("mk_hoist_cs", 0) or 0)
+    if hoist_cs not in (0, 1):
+        raise ValueError(f"mk_hoist_cs {hoist_cs}: 0 or 1")
+    if hoist_cs:
+        d["hoist_cs"] = 1
     stage_par = int(cfg.get("mk_stage_par", 0) or 0)
     if stage_par not in (0, 1):
         raise ValueError(f"mk_stage_par {stage_par}: 0 or 1")
@@ -2223,10 +3060,28 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         raise ValueError(f"enter {enter!r}: one of {ENTER_MODES}")
     if exit_mode not in EXIT_MODES:
         raise ValueError(f"exit_mode {exit_mode!r}: one of {EXIT_MODES}")
+    l01 = int(cfg.get("mk_l01", 0) or 0)
+    if l01 not in L01_MODES:
+        raise ValueError(f"mk_l01 {l01}: one of {L01_MODES}")
+    if l01:
+        if not {"eg_eps", "eg_clamp"} <= set(eps):
+            raise ValueError("mk_l01: the Engram gate's eg_eps / eg_clamp")
+        d["l01"] = l01  # _scratch adds the Engram buffers, _io_vmem / _names the Engram operands
+    exit_eg = int(cfg.get("mk_exit_engram", 0) or 0)
+    if exit_eg not in L01_MODES:
+        raise ValueError(f"mk_exit_engram {exit_eg}: one of {L01_MODES}")
+    if exit_eg:
+        if exit_mode != "index_pre" or exit_engram or l01 or rows > ENGRAM_MAX_ROWS or not {"eg_eps", "eg_clamp"} <= set(eps):
+            raise ValueError(f"mk_exit_engram: exit_mode 'index_pre', at most {ENGRAM_MAX_ROWS} rows, eg_eps / eg_clamp, "
+                             "and no mk_l01 or legacy exit_engram")
+        d["exit_eg"] = exit_eg
+    v29_kw = dict(trow_out=trow_out, drop_shw13t=drop_shw13t, hide_cmeta=hide_cmeta, hoist_cs=hoist_cs,
+                  att_vreg_opt=att_vreg_opt, flat_u32=flat_u32, exit_eg=exit_eg)  # fmt: skip
     if stage_par:  # only where its buffers leave the kernel's 12 MiB headroom under the cap; else the 2-slot ring
         # (r18 / r24 with mk_rec_bufs 12 and the gates_late / att_pipe buffers), and the name has no _sp
         fit = [vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
-                           gates_late, att_pipe, sp, int(exit_engram))["declared"] + (12 << 20) for sp in (0, 1)]  # fmt: skip
+                           gates_late, att_pipe, sp, int(exit_engram), l01, c1_bf16, **v29_kw)["declared"] + (12 << 20)
+               for sp in (0, 1)]  # fmt: skip
         stage_par = int(fit[1] <= max(VMEM_CAP, fit[0]))
         cfg["mk_stage_par"] = stage_par
     if exit_engram:
@@ -2237,30 +3092,35 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
         d["stage_par"] = 1  # _scratch gives each staged stream its own rstage buffer and semaphore
     reps = int(cfg.get("mk_replicas", 0) or 0)
     if reps:
-        d["reps"] = reps  # _names adds the replica tables and REP_FLEX
-    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode, exit_engram, bool(reps))
+        d["reps"] = reps  # _names adds the replica tables (unless stack_96r) and REP_FLEX
+    stack_96r = bool(int(cfg.get("mk_att_stack_96r", 0) or 0)) and bool(reps)
+    if stack_96r:
+        d["stack_96r"] = 1
+    ins, outs, hbm = _names(n_layers, taps, enter, len(capture_layers), exit_mode, exit_engram, bool(reps), bool(l01),
+                            stack_96r, bool(exit_eg))  # fmt: skip
     kernel = _make_kernel(d, cfg=cfg, eps=eps, sm_scale=sm_scale, swa_overlay=swa_overlay, have_counts=have_counts,
                           expert_stride=expert_stride, gate_t=gate_t, enter=enter, slab_offset=slab_offset,
                           taps=taps, capture_layers=capture_layers, exit_mode=exit_mode)  # fmt: skip
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     t, g = d["t"], d["g"]
+    out_r = t if trow_out else g
     out_shapes = {
         "y_out": ((t, HIDDEN), jnp.bfloat16),
         "res_out": ((t, WIDTH), jnp.bfloat16),
-        "gl_out": ((MIXES, LANE), jnp.float32),
-        "kv_out": ((n_layers, g, KV_DIM), jnp.bfloat16),
+        "gl_out": ((MIXES, t if trow_out else LANE), jnp.float32),
+        "kv_out": ((n_layers, out_r, KV_DIM), jnp.bfloat16),
         **{f"tap_{n}": (_TAPS[n][0](d), _TAPS[n][1]) for n in taps},
         "capture": ((t, len(capture_layers) * HIDDEN), jnp.bfloat16),
-        "qlr_out": ((g, Q_RANK), jnp.bfloat16),
-        "kvx_out": ((g, KV_DIM), jnp.bfloat16),
+        "qlr_out": ((out_r, Q_RANK), jnp.bfloat16),
+        "kvx_out": ((out_r, KV_DIM), jnp.bfloat16),
     }
     budget = vmem_budget(rows, n_layers, swa_cols, enter, depth, rec_bufs, combine1, dedup_vec, sh13_cols, exit_mode,
-                         gates_late, att_pipe, stage_par, int(exit_engram))  # fmt: skip
+                         gates_late, att_pipe, stage_par, int(exit_engram), l01, c1_bf16, **v29_kw)  # fmt: skip
     if d["rec"] > REC_BUFS:  # mk_rec_bufs must not take the kernel's own 12 MiB headroom under the cap
         base = vmem_budget(rows, n_layers, swa_cols, enter, depth, combine1=combine1, dedup_vec=dedup_vec,
                            sh13_cols=sh13_cols, exit_mode=exit_mode, gates_late=gates_late,
-                           stage_par=stage_par, engram=int(exit_engram))  # fmt: skip
+                           stage_par=stage_par, engram=int(exit_engram), l01=l01, c1_bf16=c1_bf16, **v29_kw)  # fmt: skip
         if budget["declared"] + (12 << 20) > max(VMEM_CAP, base["declared"] + (12 << 20)):
             raise ValueError(f"mk_rec_bufs {rec_bufs}: {budget['declared'] / 2**20:.1f} MiB declared VMEM + 12 MiB "
                              f"headroom exceeds the {VMEM_CAP >> 20} MiB cap at {rows} rows, {n_layers} layers")
@@ -2298,7 +3158,20 @@ def build_call(rows: int, n_layers: int, swa_cols: int, *, swa_overlay: bool, ha
               + ("_gl" if gates_late else "") + ("_ap" if att_pipe else "") + ("_nb" if no_bounds else "")
               + ("_sp" if stage_par else "") + ("_eg" if exit_engram else "")
               + ("_tr" if int(cfg.get("mk_trow_in", 0) or 0) else "")
-              + (f"_rep{reps}" + ("p" if int(cfg.get("mk_rep_probe", 0) or 0) else "v") if reps else "")),
+              + (f"_rep{reps}" + ("p" if int(cfg.get("mk_rep_probe", 0) or 0) else "v") if reps else "")
+              + (f"_l01{'f' if l01 == 2 else ''}e{int(cfg.get('mk_l01_eg_at', 0) or 0)}" if l01 else "")
+              + ("_ss" if int(cfg.get("mk_slab_split", 0) or 0) else "")
+              + ("_aeo" if enter == "attention" and int(cfg.get("mk_att_entry_order", 0) or 0) else "")
+              + ("_art" if int(cfg.get("mk_ar1_topo", 0) or 0) else "")
+              + ("_c1b" if c1_bf16 else "")
+              + ("_tro" if trow_out else "")
+              + ("_nsh" if drop_shw13t else "")
+              + ("_hcm" if hide_cmeta else "")
+              + ("_hcs" if hoist_cs else "")
+              + ("_av" if att_vreg_opt else "")
+              + ("_fu" if flat_u32 else "")
+              + ("_s96" if stack_96r else "")
+              + (f"_xeg{'f' if exit_eg == 2 else 'm'}" if exit_eg else "")),
         **extra,
     )
     return call, ins, outs, d
@@ -2411,6 +3284,7 @@ def segment_call(
     taps_out: dict | None = None,
     capture_layers: Sequence[int] = (),
     replicas: Sequence[jax.Array] | None = None,
+    engram_l01: Mapping | None = None,
 ) -> SegmentOut:
     """Run L = len(layers) consecutive plain DSv4.1 layers as ONE pallas_call on this device.
 
@@ -2519,6 +3393,12 @@ def segment_call(
                    replica slots in the expert tables' forms, call layer l's R slots at rows l * R .. (slot k: EP rank
                    h - 1's k-th flexible expert of that layer, this rank's moe-TP half); rflex [L * 4 * R] i32 each EP
                    rank's flexible local slots per layer (REP_FLEX).
+      engram_l01   cfg mk_l01 1 only (layers 0 + 1; y = the embedding rows [T, 5120] bf16; residual / main_words /
+                   the gates unread, any HBM array / shapes; gl_in fills gl until layer 0's K-9 writes it): {"egr":
+                   [g, 896] i32 layer 1's packed MXFP4 lookup rows (816 words, then zero words; rows >= T zero), "egw":
+                   [4, 5120] f32 q_weight * k_weight, "egs": [1, 3200] f32 this rank's wkv split column scales, "egk":
+                   [5 * 6144, 640] fp8 this rank's wkv split slice (chunk c = kv block c's 640 columns, rows in the K'
+                   order of EG_* above, laid out at load), "eps", "clamp"}.
 
     Returns SegmentOut(y, residual, post, comb, pre, kv), kv [L, T, 512] bf16: the SWA row of every layer of the
     segment (kv_norm + RoPE, what ops/csa2.publish_swa writes), for a local writer that aliases the pools AFTER the
@@ -2556,17 +3436,51 @@ def segment_call(
         raise ValueError(f"sh_w13: {SH13_FORMS} columns, one form per call, got {[w['sh_w13'].shape for w in layers]}")
     cfg = {**DEFAULT_CFG, **(cfg or {})}
     reps = int(cfg["mk_replicas"] or 0)
+    stack_96r = bool(int(cfg["mk_att_stack_96r"] or 0)) and bool(reps)
     if bool(reps) != (replicas is not None):
-        raise ValueError("mk_replicas: pass replicas (rw1, rw2, rs1, rs2, rflex) exactly when it is on")
+        raise ValueError("mk_replicas: pass replicas (rw1, rw2, rs1, rs2, rflex) [or (rflex,) with mk_att_stack_96r] "
+                         "exactly when it is on")
     if reps:
-        rep_rows = n_layers * (reps // CHIPS)
-        if len(replicas) != len(REPLICA_TABLES) + 1 or replicas[0].shape[0] != rep_rows or (
+        rep_r = reps // CHIPS
+        rep_rows = n_layers * rep_r
+        if stack_96r:
+            exp_rows = (n_layers if experts_stacked else 1) * (N_LOCAL + rep_r)
+            if experts[0].shape[0] != exp_rows:
+                raise ValueError(f"mk_att_stack_96r: expected merged experts with {exp_rows} rows "
+                                 f"((96 + {rep_r}) per layer), got {experts[0].shape[0]}")
+            if len(replicas) != 1 or replicas[0].shape != (rep_rows * CHIPS,):
+                raise ValueError(f"mk_att_stack_96r: expected replicas=(rflex,) with shape ({rep_rows * CHIPS},), "
+                                 f"got {[tuple(x.shape) for x in replicas]}")
+        elif len(replicas) != len(REPLICA_TABLES) + 1 or replicas[0].shape[0] != rep_rows or (
                 replicas[-1].shape != (rep_rows * CHIPS,)):  # fmt: skip
             raise ValueError(f"replicas: {len(REPLICA_TABLES)} tables of {rep_rows} expert rows and a "
                              f"[{rep_rows * CHIPS}] slot table, got {[tuple(x.shape) for x in replicas]}")  # fmt: skip
     eps = dict(rms_eps=rms_eps, hc_eps=hc_eps, sinkhorn=sinkhorn, norm_eps=norm_eps, qa_eps=qa_eps)
+    exit_eg = int(cfg.get("mk_exit_engram", 0) or 0)
+    if exit_eg and exit_engram is None:
+        raise ValueError("mk_exit_engram: pass exit_engram with L01_INS operands when it is on")
     if exit_engram is not None:
+        if exit_eg:
+            eg_u32 = exit_engram["egk"].dtype == jnp.uint32
+            eg_payload = EG_PAYLOAD_FP8 if exit_eg == 2 else EG_PAYLOAD
+            eg_shapes = dict(egr=(-(-t // 16) * 16, eg_payload + LANE), egw=(MULT, HIDDEN), egs=(1, EG_N),
+                             egk=(EG_CHUNKS * EG_K // (4 if eg_u32 else 1), EG_PART))  # fmt: skip
+            got = {k: tuple(exit_engram[k].shape) for k in L01_INS}
+            if got != eg_shapes:
+                raise ValueError(f"mk_exit_engram: exit_engram shapes {eg_shapes}, got {got}")
         eps.update(eg_eps=float(exit_engram["eps"]), eg_clamp=float(exit_engram["clamp"]))
+    l01 = int(cfg.get("mk_l01", 0) or 0)
+    if bool(l01) != (engram_l01 is not None):
+        raise ValueError("mk_l01: pass engram_l01 exactly when it is on")
+    if l01:
+        eg_u32 = engram_l01["egk"].dtype == jnp.uint32  # its u32 view (interpret mode cannot bitcast a DMA'd ref)
+        eg_payload = EG_PAYLOAD_FP8 if l01 == 2 else EG_PAYLOAD
+        eg_shapes = dict(egr=(-(-t // 16) * 16, eg_payload + LANE), egw=(MULT, HIDDEN), egs=(1, EG_N),
+                         egk=(EG_CHUNKS * EG_K // (4 if eg_u32 else 1), EG_PART))  # fmt: skip
+        got = {k: tuple(engram_l01[k].shape) for k in L01_INS}
+        if got != eg_shapes:
+            raise ValueError(f"mk_l01: engram_l01 shapes {eg_shapes}, got {got}")
+        eps.update(eg_eps=float(engram_l01["eps"]), eg_clamp=float(engram_l01["clamp"]))
     kinds = tuple(layer_kinds) if layer_kinds is not None else (2,) * n_layers
     n_cols = step.swa_cols
     call, ins, outs, d = build_call(
@@ -2575,7 +3489,7 @@ def segment_call(
         cfg_items=tuple(sorted(cfg.items())), eps_items=tuple(sorted(eps.items())),
         gate_t=gate_forms == {HIDDEN}, enter=enter, slab_offset=int(slab_offset), interpret=bool(interpret),
         taps=tuple(taps), sh13_cols=int(sh13_forms.pop()), capture_layers=tuple(int(li) for li in capture_layers),
-        exit_mode=exit_mode, exit_engram=exit_engram is not None,
+        exit_mode=exit_mode, exit_engram=(exit_engram is not None and not exit_eg),
     )  # fmt: skip
     assert step.scal.shape[0] == _scalar_layout(d)["size"], (step.scal.shape, _scalar_layout(d))
     g = d["g"]
@@ -2594,7 +3508,7 @@ def segment_call(
         "attention": lambda: dict(q_in=entry(q.reshape(t * HEADS_LOCAL, HEAD_DIM), g * HEADS_LOCAL), kv_in=entry(kv)),
     }[enter]()
     last = {} if exit_layer is None else {f"{name}{n_layers}": exit_layer[name] for name in EXIT_BIG}
-    if exit_engram is not None:
+    if exit_engram is not None and not exit_eg:
         last.update(eg_kv=padded(exit_engram["kv"]), eg_w=jnp.asarray(exit_engram["weight"], jnp.float32))
     args = dict(
         **first, res_in=residual.reshape(t, WIDTH), gin=gates_raw(post, comb, pre) if gl_in is None else gl_in,
@@ -2602,7 +3516,10 @@ def segment_call(
         slab=small_slab(list(layers) + ([] if exit_layer is None else [exit_layer])) if slab is None else slab,
         **{f"{name}{li}": w[name] for li, w in enumerate(layers) for name in _BIG}, **last,
         **dict(zip(EXPERT_TABLES, experts, strict=True)),
-        **(dict(zip((*REPLICA_TABLES, REP_FLEX), replicas, strict=True)) if reps else {}),
+        **(({REP_FLEX: replicas[0]} if stack_96r else dict(zip((*REPLICA_TABLES, REP_FLEX), replicas, strict=True)))
+           if reps else {}),
+        **({k: engram_l01[k] for k in L01_INS} if l01 else {}),
+        **({k: exit_engram[k] for k in L01_INS} if exit_eg else {}),
     )  # fmt: skip
     if reps:
         args[REP_FLEX] = jnp.asarray(args[REP_FLEX], i32)
@@ -2610,16 +3527,19 @@ def segment_call(
         # The HBM BlockSpecs set only the Mosaic memref; unpinned, XLA may prefetch an operand into VMEM while the
         # kernel DMAs from it as HBM (core halt: BoundsCheck on dma.hbm_to_vmem).
         # Pinned inside one jit with the call (pallas_hbm_pin): jax refuses a pinned value under any other op.
-        hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode, reps=bool(reps))[2]
+        hbm = _names(n_layers, tuple(taps), enter, exit_mode=exit_mode, reps=bool(reps), l01=bool(l01),
+                     stack_96r=stack_96r, exit_eg=bool(exit_eg))[2]  # fmt: skip
         if int(cfg.get("mk_no_bounds", 0) or 0):  # bounds checks off: every HBM-spec input must be pinned
-            spec_hbm = _names(n_layers, tuple(taps), enter, len(capture_layers), exit_mode, reps=bool(reps))[2]
+            spec_hbm = _names(n_layers, tuple(taps), enter, len(capture_layers), exit_mode, reps=bool(reps),
+                              l01=bool(l01), stack_96r=stack_96r, exit_eg=bool(exit_eg))[2]  # fmt: skip
             assert {n for n in ins if n in hbm} == {n for n in ins if n in spec_hbm}, (hbm, spec_hbm)
         call = with_hbm_pins(call, [3 + i for i, n in enumerate(ins) if n in hbm])
     kinds_op = jnp.asarray(kinds, i32)
     res = dict(zip(outs, call(rank.reshape(1).astype(i32), step.scal, kinds_op, *[args[n] for n in ins]), strict=True))
+    trow_out = bool(int(cfg["mk_trow_out"] or 0))
     if raw_out is not None:
-        raw_out["gl"] = res["gl_out"]  # [24, 128]: lanes >= T hold padding tokens' gates (their rows stay zero)
-    gl = res["gl_out"][:, :t]
+        raw_out["gl"] = res["gl_out"]  # [24, 128] or [24, T] (trow_out)
+    gl = res["gl_out"] if trow_out else res["gl_out"][:, :t]
     if taps:  # debug (CPU checks): the last layer's intermediates into the caller's dict, same trace
         taps_out.update({n: res[f"tap_{n}"] for n in taps})
     return SegmentOut(
@@ -2628,8 +3548,8 @@ def segment_call(
         post=gl[0:MULT].T,
         comb=gl[MULT : MULT + MULT * MULT].reshape(MULT, MULT, t).transpose(2, 0, 1),
         pre=gl[20:24].T,
-        kv=res["kv_out"][:, :t],
+        kv=res["kv_out"] if trow_out else res["kv_out"][:, :t],
         capture=res.get("capture"),
-        exit_q_lora=res["qlr_out"][:t] if exit_layer is not None else None,
-        exit_kv=res["kvx_out"][:t] if exit_layer is not None else None,
+        exit_q_lora=(res["qlr_out"] if trow_out else res["qlr_out"][:t]) if exit_layer is not None else None,
+        exit_kv=(res["kvx_out"] if trow_out else res["kvx_out"][:t]) if exit_layer is not None else None,
     )

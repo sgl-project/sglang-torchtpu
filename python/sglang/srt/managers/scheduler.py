@@ -2463,8 +2463,10 @@ class Scheduler(
                 break
             self.increment_scheduler_iterations()
 
-            # Receive requests
-            self.ingest_requests()
+            # Receive requests (with optional rank-identical steady-decode stride
+            # under SGLANG_TPU_DSV41_HOST_CEILING_CUT / INGEST_STRIDE).
+            if not self._should_skip_steady_decode_ingest():
+                self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2508,8 +2510,10 @@ class Scheduler(
                 break
             self.increment_scheduler_iterations()
 
-            # Receive requests
-            self.ingest_requests()
+            # Receive requests (with optional rank-identical steady-decode stride
+            # under SGLANG_TPU_DSV41_HOST_CEILING_CUT / INGEST_STRIDE).
+            if not self._should_skip_steady_decode_ingest():
+                self.ingest_requests()
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
@@ -2570,6 +2574,75 @@ class Scheduler(
             self.last_batch = batch
 
             self.invariant_checker.run(CheckPhase.BUSY, batch)
+
+    def _tpu_sched_pack_cut_enabled(self) -> bool:
+        """Whether Cut #3a (steady-decode rb_pre/sd_post/rb_post fast path) is on."""
+        if not current_platform.is_tpu():
+            return False
+        fn = getattr(self, "_tpu_sched_pack_cut_fn", None)
+        if fn is None:
+            from sglang_tpu.envs import envs as tpu_envs
+            from sglang_tpu.envs import host_ceiling_cut_flag
+
+            field = tpu_envs.SGLANG_TPU_DSV41_HOST_CUT_SCHED_PACK
+            fn = (host_ceiling_cut_flag, field)
+            self._tpu_sched_pack_cut_fn = fn
+        return fn[0](fn[1])
+
+    def _should_skip_steady_decode_ingest(self) -> bool:
+        """Rank-identical steady-decode ingest_requests() stride guard (Cut #3b).
+
+        Skips ``K - 1`` of every ``K`` steady-decode polls ONLY when every TP
+        rank observes identical steady decode state (empty waiting queue, active
+        pure-decode batch with unchanged live request count, no request
+        finishing, not paused, no UOCR release, TP-only ``pp_size == 1`` and
+        ``not attn_dp_enabled``). Always returns False on idle, prefill/extend,
+        arrival, finish, or when stride < 2 so TP ranks stay strictly in
+        lockstep. Intentionally does NOT branch on ``health_monitor._pending``,
+        whose TTL expires using rank-local ``time.monotonic()`` (a cross-rank
+        wall-clock straddle would otherwise cause TP deadlock).
+        """
+        if not current_platform.is_tpu():
+            return False
+        stride_fn = getattr(self, "_tpu_ingest_stride_fn", None)
+        if stride_fn is None:
+            from sglang_tpu.envs import host_ceiling_ingest_stride
+
+            stride_fn = host_ceiling_ingest_stride
+            self._tpu_ingest_stride_fn = stride_fn
+
+        stride = stride_fn()
+        if stride < 2:
+            self._steady_decode_ingest_streak = 0
+            return False
+        last = self.last_batch
+        running = self.running_batch
+        uocr = getattr(self, "uocr_runtime", None)
+        steady = (
+            not self.attn_dp_enabled
+            and get_parallel().pp_size == 1
+            and not self.pause_state.paused
+            and not self.pause_state.holds_inputs()
+            and not self.waiting_queue
+            and last is not None
+            and not last.is_empty()
+            and last.forward_mode.is_decode()
+            and not last.is_extend_in_batch
+            and getattr(last, "mixed_verify", None) is None
+            and running is not None
+            and not running.is_empty()
+            and running.batch_size() == last.batch_size()
+            and not self.should_process_last_batch_early(last)
+            and (uocr is None or not uocr.released)
+        )
+        if not steady:
+            self._steady_decode_ingest_streak = 0
+            return False
+        streak = getattr(self, "_steady_decode_ingest_streak", 0)
+        self._steady_decode_ingest_streak = streak + 1
+        # Ingest immediately on streak 0 (first decode step after extend/idle/change),
+        # then skip on 1..stride-1 and ingest on stride, 2*stride, ...
+        return (streak % stride) != 0
 
     def should_process_last_batch_early(
         self, last_batch: Optional[ScheduleBatch]
@@ -5696,10 +5769,13 @@ class Scheduler(
         """The bookkeeping of every step launch, before its forward is issued.
         Returns the unified pool's launch record, which the step's result
         carries to `_on_step_processed`."""
-        self.metrics_reporter.record_scheduler_active(time.monotonic_ns())
+        now_ns = time.monotonic_ns()
+        self.metrics_reporter.record_scheduler_active(now_ns)
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
-        batch.launch_ts = time.monotonic()
+        batch.launch_ts = (
+            now_ns * 1e-9 if self._tpu_sched_pack_cut_enabled() else time.monotonic()
+        )
         batch.after_idle_gap = self._sched_idled
         self._sched_idled = False
 
@@ -6040,11 +6116,33 @@ class Scheduler(
                         # Spec_v2 fires on_publish mid-worker (between verify and
                         # draft_extend) so schedule prep can overlap with draft_extend.
                         # Non-spec has no later work — scheduler publishes after return.
+                        fast_sched = self._tpu_sched_pack_cut_enabled()
                         fwd_kwargs = {}
                         if not batch.spec_algorithm.is_none():
-                            fwd_kwargs["on_publish"] = partial(
-                                self.future_map.publish, future_indices
-                            )
+                            if fast_sched:
+                                cached_pub = getattr(
+                                    self, "_cached_on_publish", None
+                                )
+                                if (
+                                    cached_pub is not None
+                                    and cached_pub[0] is future_indices
+                                    and cached_pub[1] is self.future_map
+                                ):
+                                    on_pub = cached_pub[2]
+                                else:
+                                    on_pub = partial(
+                                        self.future_map.publish, future_indices
+                                    )
+                                    self._cached_on_publish = (
+                                        future_indices,
+                                        self.future_map,
+                                        on_pub,
+                                    )
+                                fwd_kwargs["on_publish"] = on_pub
+                            else:
+                                fwd_kwargs["on_publish"] = partial(
+                                    self.future_map.publish, future_indices
+                                )
                             # Grammar-overlap-capable workers advance the grammar FSM
                             # inside verify() before building the bitmask; hand them the
                             # barrier that resolves the previous batch's committed
@@ -6086,7 +6184,18 @@ class Scheduler(
                                 )
                             )
                         # FIXME(lsyin): maybe move this to forward_batch_generation
-                        batch_result.copy_done = self.device_module.Event()
+                        if (
+                            fast_sched
+                            and self.tpu_async_copy_worker is not None
+                            and self.tpu_async_copy_worker.read_on_main == "sync"
+                            and getattr(batch_result, "_tpu_packed_result", None)
+                            is not None
+                        ):
+                            from sglang_tpu.tpu_dma_hicache import NOOP_EVENT
+
+                            batch_result.copy_done = NOOP_EVENT
+                        else:
+                            batch_result.copy_done = self.device_module.Event()
                         if batch_result.delay_sample_func is None:
                             self._relay_forward_payload(
                                 batch, future_indices, batch_result

@@ -294,7 +294,7 @@ def _quantize_activation_per_row(
 
 
 def apply_tpu_fp8_linear(
-    x: torch.Tensor,
+    x: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     weight: torch.Tensor,
     weight_scale: torch.Tensor,
     bias: torch.Tensor | None = None,
@@ -303,6 +303,9 @@ def apply_tpu_fp8_linear(
 
     ``weight`` follows SGLang's post-load dense-linear layout ``[K, N]``.
     ``weight_scale`` may be scalar or per-output-channel ``[N]``.
+    ``x`` may be an unquantized activation tensor or a pre-quantized
+    ``(x_q, x_scale)`` pair (``x_q`` matching ``weight.dtype``, ``x_scale``
+    per-row f32 ``[M, 1]`` or ``[M]``; emits bf16).
     """
 
     if weight_scale.ndim == 2 and weight_scale.shape[1] == 1:
@@ -312,37 +315,72 @@ def apply_tpu_fp8_linear(
             "TPU dense FP8 linear only supports per-tensor or per-output-channel "
             f"weight scales; got {tuple(weight_scale.shape)}."
         )
-    if x.shape[-1] != weight.shape[0]:
-        raise ValueError(
-            f"Input hidden dim {x.shape[-1]} must match weight hidden dim "
-            f"{weight.shape[0]}."
-        )
     if weight.shape[0] % 16 != 0 or weight.shape[1] % 16 != 0:
         raise ValueError(
             "torch_tpu torch._scaled_mm requires K and N to be multiples of 16; "
             f"got weight shape {tuple(weight.shape)}."
         )
 
-    out_shape = (*x.shape[:-1], weight.shape[1])
-    x_2d = x.reshape(-1, x.shape[-1])
-    num_tokens = x_2d.shape[0]
-    if (
-        tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get()
-        and bias is None
-        and _small_m_supports(num_tokens, weight.shape[0], weight.shape[1])
-    ):
-        out = _get_fp8_linear_small_m_op()(x_2d, weight, weight_scale)
-        return out.reshape(out_shape)
-    x_2d, pad = _pad_rows_to_scaled_mm_alignment(x_2d)
-    x_q = None
-    # Import behind the env: rowquant_op pulls in jax, which a jax-less CPU env lacks.
-    if tpu_envs.SGLANG_TPU_DSV41_ROWQUANT_PALLAS.get():
-        from sglang_tpu import rowquant_op
+    if isinstance(x, tuple):
+        if len(x) != 2:
+            raise ValueError(
+                "Pre-quantized TPU FP8 linear expects (x_q, x_scale), "
+                f"got tuple of length {len(x)}."
+            )
+        x_q_in, x_scale_in = x
+        if x_q_in.dtype != weight.dtype:
+            raise ValueError(
+                f"Pre-quantized input dtype {x_q_in.dtype} must match weight "
+                f"dtype {weight.dtype}."
+            )
+        if x_q_in.shape[-1] != weight.shape[0]:
+            raise ValueError(
+                f"Input hidden dim {x_q_in.shape[-1]} must match weight hidden dim "
+                f"{weight.shape[0]}."
+            )
+        out_shape = (*x_q_in.shape[:-1], weight.shape[1])
+        x_q_2d = x_q_in.reshape(-1, x_q_in.shape[-1])
+        x_scale_2d = x_scale_in.reshape(-1, 1).float()
+        num_tokens = x_q_2d.shape[0]
+        if x_scale_2d.shape[0] != num_tokens:
+            raise ValueError(
+                f"Pre-quantized scale rows {x_scale_2d.shape[0]} != input rows "
+                f"{num_tokens}."
+            )
+        x_q, pad = _pad_rows_to_scaled_mm_alignment(x_q_2d)
+        x_scale = (
+            torch.nn.functional.pad(x_scale_2d, (0, 0, 0, pad)) if pad else x_scale_2d
+        )
+        out_dtype = torch.bfloat16
+        device = x_q.device
+    else:
+        if x.shape[-1] != weight.shape[0]:
+            raise ValueError(
+                f"Input hidden dim {x.shape[-1]} must match weight hidden dim "
+                f"{weight.shape[0]}."
+            )
+        out_shape = (*x.shape[:-1], weight.shape[1])
+        x_2d = x.reshape(-1, x.shape[-1])
+        num_tokens = x_2d.shape[0]
+        if (
+            tpu_envs.SGLANG_TPU_ENABLE_FP8_LINEAR_SMALL_M_KERNEL.get()
+            and bias is None
+            and _small_m_supports(num_tokens, weight.shape[0], weight.shape[1])
+        ):
+            out = _get_fp8_linear_small_m_op()(x_2d, weight, weight_scale)
+            return out.reshape(out_shape)
+        x_2d, pad = _pad_rows_to_scaled_mm_alignment(x_2d)
+        x_q = None
+        # Import behind the env: rowquant_op pulls in jax, which a jax-less CPU env lacks.
+        if tpu_envs.SGLANG_TPU_DSV41_ROWQUANT_PALLAS.get():
+            from sglang_tpu import rowquant_op
 
-        if rowquant_op.applies(x_2d, weight.dtype):
-            x_q, x_scale = rowquant_op.quantize(x_2d)
-    if x_q is None:
-        x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
+            if rowquant_op.applies(x_2d, weight.dtype):
+                x_q, x_scale = rowquant_op.quantize(x_2d)
+        if x_q is None:
+            x_q, x_scale = _quantize_activation_per_row(x_2d, weight.dtype)
+        out_dtype = x.dtype
+        device = x.device
 
     # TODO(torch_tpu#1820): pass rowwise x_scale and channelwise weight_scale
     # directly to torch._scaled_mm once torch_tpu supports those scale shapes.
@@ -350,7 +388,7 @@ def apply_tpu_fp8_linear(
     # supports ragged-M scaled_mm for decode. For now, use upstream SGLang's
     # unfused-DQ fallback: compute the raw FP8 dot in f32, then apply
     # row/column scales outside the matmul.
-    one = torch.ones(1, dtype=torch.float32, device=x.device)
+    one = torch.ones(1, dtype=torch.float32, device=device)
     out = torch._scaled_mm(
         x_q,
         weight,
@@ -361,7 +399,7 @@ def apply_tpu_fp8_linear(
     out = out * x_scale * weight_scale.reshape(1, -1).float()
     if pad:
         out = torch.narrow(out, 0, 0, num_tokens)
-    out = out.to(x.dtype).reshape(out_shape)
+    out = out.to(out_dtype).reshape(out_shape)
     if bias is not None:
         out = out + bias
     return out

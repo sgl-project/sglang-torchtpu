@@ -170,6 +170,21 @@ def residual_fields(
 ) -> list[str]:
     """Fields copy_to_cpu would copy beyond the packed ones (conservatively:
     anything set, whether or not a gate such as auxiliary_host_output skips it)."""
+    if not return_logprob and not return_hidden_states:
+        if (
+            getattr(result, "cap_lens", None) is None
+            and getattr(result, "routed_experts_output", None) is None
+            and getattr(result, "indexer_topk_output", None) is None
+            and getattr(result, "kv_weight_version_record", None) is None
+            and getattr(result, "expert_distribution_metrics", None) is None
+            and getattr(result, "forward_auxiliary_output", None) is None
+        ):
+            logits = getattr(result, "logits_output", None)
+            if logits is None or (
+                getattr(logits, "sampling_mask_output", None) is None
+                and getattr(logits, "auxiliary_device_output", None) is None
+            ):
+                return []
     names = ["logprobs"] if return_logprob else []
     for name in RESULT_FIELDS:
         if getattr(result, name, None) is not None:

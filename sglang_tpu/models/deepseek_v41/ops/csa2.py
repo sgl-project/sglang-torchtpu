@@ -167,7 +167,21 @@ def _publish_swa_planned(
 def _publish_main(
     words: jax.Array, scales: jax.Array, records: jax.Array, latent: jax.Array
 ) -> tuple[jax.Array, jax.Array]:
+    from sglang_tpu.envs import envs as tpu_envs
+
     encoded, encoded_scales = encode_csa2_kv(latent)
+    if tpu_envs.SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA.get():
+        return publish_csa2_kv(
+            words,
+            scales,
+            records,
+            encoded,
+            encoded_scales,
+            tc_dma=True,
+            tc_dma_max_rows=int(
+                tpu_envs.SGLANG_TPU_DSV41_CSA2_PUBLISH_TC_DMA_MAX_ROWS.get()
+            ),
+        )
     return publish_csa2_kv(words, scales, records, encoded, encoded_scales)
 
 
@@ -349,12 +363,18 @@ def _main_records(
     length; one fused call under SGLANG_TPU_DSV41_MAIN_RECORDS_SMALL_FUSED at its
     buckets, else the length mask and ``prepare_main_records``."""
     if _small_records_fused(selected.shape[0], main_pages.shape):
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.envs import mega_v4_bitwise_flag
         from sglang_tpu.models.deepseek_v41.kernels import decode_preparation as prep
 
+        pipelined = mega_v4_bitwise_flag(
+            tpu_envs.SGLANG_TPU_DSV41_MAIN_RECORDS_PIPELINED
+        )
         call = prep.main_records_masked_call(
             (selected, positions, main_pages, starts),
             page_size=main_page_records,
             compress_ratio=compress_ratio,
+            pipelined=pipelined,
         )
         return call(selected, positions, main_pages, starts)
     lengths = (positions + 1) // compress_ratio
@@ -482,6 +502,7 @@ def _gather_main(
         deep=True,
         exact_rows=tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_EXACT_ROWS.get(),
         live_rows=True,
+        dual_sc=tpu_envs.SGLANG_TPU_DSV41_CSA2_GATHER_DUAL_SC.get(),
     )
     return gathered_words, gathered_scales, counts
 

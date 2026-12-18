@@ -34,6 +34,7 @@ from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.compilation import trace_notes
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.models.deepseek_v41 import l2_mk_l01, l2_mk_replicas
 from sglang_tpu.models.deepseek_v41 import l2_mk_program as prog
 from sglang_tpu.models.deepseek_v41 import l2_verify_mk as l2
 from sglang_tpu.models.deepseek_v41.kernels import l2_mk_writer, paged_swa
@@ -131,6 +132,7 @@ class _Isolated(CustomTestCase):
         l2._FLUSHED.clear()
         l2._HASH_IDS.clear()
         l2._ENGRAM_DONE.clear()
+        l2._L01_SEEN.clear()
 
 
 # --------------------------------------------------------------------------- #
@@ -1598,8 +1600,10 @@ def _step(call) -> dict:
 
 
 def _fake_static(
-    plan, model, layer_ids, enter, captures=(), exit_layer=None, exit_engram=None
+    plan, model, layer_ids, enter, captures=(), exit_layer=None, exit_engram=None, l01=None
 ):
+    # Which calls take replica operands is the real knobs' decision.
+    assert not plan.replicas, "a replica plan drives the real l2._static"
     exits = prog.EXIT_OUTPUTS if exit_layer is not None else ()
     deferred = plan.writer in prog.DEFERRED_WRITERS
     return SimpleNamespace(
@@ -1608,6 +1612,7 @@ def _fake_static(
         + exits
         + ((prog.KV_ROWS,) if deferred else ()),
         deferred=deferred,
+        replicas=False,
     )
 
 
@@ -1617,15 +1622,16 @@ class TestHookFlow(_Isolated):
     def _drive(
         self, mode, start, end, state=None, captured=None, before=None, plan=None,
         setup=None, backend=None, flush=None, forward_batch=None, engram_block=None,
-        head_done=False,
+        static=_fake_static, head_done=False,
     ):  # fmt: skip
         """forward_layer over layers start..end-1 as the model loop runs them;
         ``before(i, state)`` runs first at each layer (the loop's DSpark read);
         ``engram_block(i, state) -> state`` then (the loop's Engram block);
         ``setup(layers)`` before the loop; ``backend`` the attention backend;
         ``flush`` the deferred writer's flush op, the loop then runs inside
-        flush_after_layers; ``head_done``: the loop ends as a split head's does
-        (layer_split.SplitHeadDone), which must leave flush_after_layers."""
+        flush_after_layers; ``static`` stands for l2._static; ``head_done``: the
+        loop ends as a split head's does (layer_split.SplitHeadDone), which must
+        leave flush_after_layers."""
         layers = [SimpleNamespace(layer_id=i, engram=None) for i in range(40)]
         for layer in layers:
             layer._init_boundaries = mock.Mock()
@@ -1668,7 +1674,7 @@ class TestHookFlow(_Isolated):
         with (
             mock.patch.object(l2, "_call_reason", return_value=None),
             mock.patch.object(l2, "_step_inputs", return_value=(shared, pool)),
-            mock.patch.object(l2, "_static", side_effect=_fake_static),
+            mock.patch.object(l2, "_static", side_effect=static),
             mock.patch.object(l2, "big_weights", side_effect=lambda layer: [torch.ones(1) * layer.layer_id]),
             mock.patch.object(l2, "call_buffers", side_effect=lambda model, ids: [torch.full((1,), -ids[0])]),
             mock.patch.object(l2, "_op", return_value=fake_op),
@@ -2346,6 +2352,128 @@ class TestHookFlow(_Isolated):
         original.assert_called_once_with(layer, None, state, None, "fb", None)
 
 
+    def _l01_drive(self, l01: bool, rows: int = 6, engram_block=None, replicas: int = 0):
+        """forward_layer over layers 0..2 as the model loop runs them (layer 1 has
+        Engram, whose model-loop forward adds 1000); the plain segments stay off.
+        ``replicas``: the plan's slots as prepare sets them from
+        SGLANG_TPU_DSV41_L2_MK_REPLICAS; segment 3-7 then runs too (layers 0..7),
+        with build_replicas' tables on its first layer and the real l2._static."""
+        self.T = rows
+        allowed, end, static = frozenset(), 3, _fake_static
+        if replicas:
+            allowed, end, static = frozenset({(3, 7)}), 8, l2._static
+        plan = msgspec.structs.replace(
+            _plan(allowed=allowed), kernel=l2._KERNEL, writer="pallas_rmw_once", l01=l01,
+            replicas=replicas,
+        )  # fmt: skip
+        engram = SimpleNamespace(eps=1e-6, clamp_value=1e-6, image_token_id=None)
+        loop_engram = mock.Mock(side_effect=lambda e, x, *a, **k: x + 1000)
+        rows_words = torch.full((rows * 816,), 5, dtype=torch.int32)
+        operands = l2_mk_l01.Operands(
+            (1e-6, 1e-6),
+            (rows_words, torch.full((4, 5120), 6.0), torch.full((3200,), 7.0), torch.full((30720, 640), 8.0)),
+        )
+
+        def block(i, state):  # deepseek_v4's Engram block before layer i
+            if i != 1:
+                return state
+            if engram_block is not None:
+                return engram_block(state)
+            return state.with_residual(l2.skip_applied_engram(loop_engram, engram, state.residual))
+
+        def setup(layers):
+            layers[1].engram = engram
+            for layer in layers:  # what the real l2._static reads besides _constants
+                layer.self_attn = SimpleNamespace(compress_ratio=0 if layer.layer_id < 2 else 2)
+                layer.mlp.routed_scaling_factor = 1.5
+            if replicas:  # build_replicas: a built segment call's first layer only
+                for k, name in enumerate(l2_mk_replicas.ATTRS):
+                    setattr(layers[3], name, torch.full((1,), 300.0 + k))
+
+        shared = {n: torch.full((1,), i) for i, n in enumerate(prog.STEP_OPERANDS)}
+        pool = SimpleNamespace(get_swa_pages=lambda i: torch.zeros(2, 64, 512))
+        streams = self._residual()  # hc_broadcast's [T, 4, H] (stream 0: the embedding rows)
+        state = mhc.HcState(streams)
+        constants = (512**-0.5, 1e-6, 1e-6, 20, 1e-6, 1e-6, 3072)
+        with (
+            mock.patch.object(l2, "_l01_reason", return_value=None),
+            mock.patch.object(l2, "_l01_step_inputs", return_value=(shared, pool)),
+            mock.patch.object(l2_mk_l01, "forward_operands", return_value=(operands, None)),
+            mock.patch.object(l2, "_engram_gate_weight", return_value=torch.ones(4, 5120)),
+            mock.patch.object(l2, "_constants", return_value=constants),
+        ):  # fmt: skip
+            run = self._drive(
+                None, 0, end, state=state, plan=plan, setup=setup, engram_block=block,
+                flush=mock.Mock(side_effect=lambda records, rows_, pages: [p + 1 for p in pages]),
+                static=static,
+            )  # fmt: skip
+        return SimpleNamespace(run=run, loop_engram=loop_engram, operands=operands, streams=streams)
+
+    def test_flag_on_runs_layers_0_and_1_as_one_call(self):
+        """At layer 0 one op over (0, 1) from the embedding rows, with layer 1's
+        Engram operands after both layers' weights; the loop's Engram on layer 1
+        passes the stand-in through, layer 1 closes with its serving boundary into
+        layer 2, which runs unfused on the closed state; the call's SWA rows go to
+        the deferred flush."""
+        for rows in (6, 12, 24):
+            with self.subTest(rows=rows):
+                l2._STAND_INS.clear()
+                l2._ENGRAM_DONE.clear()
+                e = self._l01_drive(True, rows)
+                self.assertEqual(len(e.run.op.calls), 1)
+                step_, layers, enter, weights, exit_layer = e.run.op.calls[0]
+                self.assertEqual((layers, enter, exit_layer), ([0, 1], "pending_y", l2._NO_EXIT))
+                self.assertEqual([int(w[0]) for w in weights[:2]], [0, 1])
+                self.assertEqual(list(weights[2:6]), list(e.operands.engram))
+                self.assertEqual(int(weights[6][0]), 0)  # the call's buffers last
+                step = _step(e.run.op.calls[0])
+                self.assertTrue(torch.equal(step["y"], e.streams[:, 0]))
+                self.assertTrue(torch.equal(step["residual"], e.streams.flatten(1)))
+                e.loop_engram.assert_not_called()
+                e.run.closed.assert_called_once()
+                args, kw = e.run.closed.call_args
+                self.assertEqual(args[0], "ffn_hc1")
+                self.assertEqual(kw["next"], "boundary2")
+                self.assertTrue(torch.equal(args[1], step["y"] + 1))  # the call's y
+                # layer 2 alone ran the original, on the closed state
+                self.assertEqual([c.args[0].layer_id for c in e.run.original.call_args_list], [2])
+                self.assertEqual(l2._ENGRAM_DONE, [])
+                self.assertIsNone(l2._L01_SEEN[rows])  # the engagement note: used
+
+    def test_flag_off_keeps_layers_0_and_1_unfused(self):
+        """The mutant check: without the flag no call runs, the loop's Engram
+        applies on layer 1, and layers 0..2 all run the original."""
+        e = self._l01_drive(False)
+        self.assertEqual(e.run.op.calls, [])
+        e.loop_engram.assert_called_once()
+        self.assertEqual([c.args[0].layer_id for c in e.run.original.call_args_list], [0, 1, 2])
+
+    def test_loop_engram_rewrite_fails_loudly(self):
+        """The loop's Engram on layer 1 must hand the stand-in through: a new
+        residual means it ran on top of the call's."""
+        with self.assertRaisesRegex(RuntimeError, "Engram ran in the call"):
+            self._l01_drive(True, engram_block=lambda state: state.with_residual(state.residual + 0))
+
+    def test_replica_plan_hands_the_l01_call_no_replica_operands(self):
+        """With SGLANG_TPU_DSV41_L2_MK_REPLICAS and L01 both on, the L0 + L1 call
+        (L01_KNOBS: no mk_replicas; layer 0 holds no replica tables) gets only
+        tensors and no replica operands, else the op's dispatch fails at the first
+        verify trace; the plain call 3-7 still takes its first layer's five."""
+        for rows in (6, 12, 24):
+            with self.subTest(rows=rows):
+                l2._STAND_INS.clear()
+                l2._ENGRAM_DONE.clear()
+                e = self._l01_drive(True, rows, replicas=16)
+                weights = {tuple(call[1]): call[3] for call in e.run.op.calls}
+                self.assertEqual(sorted(weights), [(0, 1), (3, 4, 5, 6, 7)])
+                l01 = weights[(0, 1)]
+                self.assertTrue(all(isinstance(w, torch.Tensor) for w in l01), l01)
+                # both layers' weights, layer 1's Engram, the call's buffers
+                self.assertEqual(len(l01), 2 + len(prog.L01_ENGRAM) + 1)
+                tail = weights[(3, 4, 5, 6, 7)][-len(prog.REPLICA_OPERANDS) :]
+                self.assertEqual([float(w[0]) for w in tail], [300.0, 301.0, 302.0, 303.0, 304.0])
+
+
 class TestRatioOneSegments(_Isolated):
     """T-191 refused segments 21-23, 25-27, 29-31 and 33-35 in every verify
     (why=gather_groups): decoder replay's split of the gather groups at the tail
@@ -2920,6 +3048,72 @@ class TestPallasRmwWriter(CustomTestCase):
                 interpret=True,
             )
 
+    def test_pallas_rmw_and_stack_writer_gate_above_64_rows(self):
+        """Guard 3(c): pallas_rmw_once (write_stack_rows) and pallas_rmw
+        (write_segment_rows) engage Pallas only for T <= 64 and fall back
+        cleanly to the bit-exact XLA scatter above T > 64 (preventing O(T^2)
+        Python trace unroll and VMEM blowup on large batches)."""
+        self.assertEqual(l2_mk_writer.PALLAS_RMW_MAX_ROWS, 64)
+        num_pages = 8
+        cap = num_pages * PAGE
+        rng = np.random.default_rng(2402)
+
+        # T == 64: Pallas kernel engages (boundary check; stubbed so CPU tests
+        # avoid interpreting the 64x63/2 Python-unrolled loop).
+        pallas_calls = []
+
+        def fake_pallas_call(*args, **kwargs):
+            pallas_calls.append(kwargs.get("name", ""))
+            return lambda *call_args: tuple(call_args[-2:])
+
+        pools_64 = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(2)]
+        recs_64 = jnp.asarray(np.arange(64, 128, dtype=np.int32))
+        vals_64 = _random_bf16(rng, (2, 64, 512))
+        with mock.patch.object(l2_mk_writer.pl, "pallas_call", side_effect=fake_pallas_call):
+            l2_mk_writer.write_stack_rows(
+                pools_64, recs_64, [vals_64[:1], vals_64[1:]], interpret=True
+            )
+            l2_mk_writer.write_segment_rows(
+                pools_64, recs_64, vals_64, impl="pallas_rmw", interpret=True
+            )
+        self.assertEqual(len(pallas_calls), 2, pallas_calls)
+        self.assertTrue(all("_t64" in name for name in pallas_calls), pallas_calls)
+
+        # T > 64 (T = 65 and T = 128): must NOT call pl.pallas_call; falls back
+        # cleanly to XLA scatter bit-for-bit across collisions, null-page, -1, OOB.
+        for t_big in (65, 128):
+            blocks = (2, 3)
+            n_layers = sum(blocks)
+            pools = [_random_bf16(rng, (num_pages, PAGE, 512)) for _ in range(n_layers)]
+            recs = np.arange(64, 64 + t_big, dtype=np.int32)
+            recs[0] = -1  # negative pad
+            recs[1] = 5  # null page (< 64)
+            recs[2] = cap + 3  # OOB
+            recs_j = jnp.asarray(recs)
+            vals = _random_bf16(rng, (n_layers, t_big, 512))
+            row_blocks = [vals[: blocks[0]], vals[blocks[0] :]]
+            with mock.patch.object(
+                l2_mk_writer.pl,
+                "pallas_call",
+                side_effect=AssertionError(f"pallas_call must not run at T={t_big}"),
+            ):
+                got_stack = jax.jit(
+                    lambda p, r, b: l2_mk_writer.write_stack_rows(p, r, b)
+                )(pools, recs_j, row_blocks)
+                got_seg = jax.jit(
+                    lambda p, r, v: l2_mk_writer.write_segment_rows(
+                        p, r, v, impl="pallas_rmw"
+                    )
+                )(pools, recs_j, vals)
+            want = l2_mk_writer.write_segment_rows(pools, recs_j, vals, impl="xla")
+            for layer in range(n_layers):
+                np.testing.assert_array_equal(
+                    _bits(got_stack[layer]), _bits(want[layer]), err_msg=f"stack T={t_big} L={layer}"
+                )
+                np.testing.assert_array_equal(
+                    _bits(got_seg[layer]), _bits(want[layer]), err_msg=f"seg T={t_big} L={layer}"
+                )
+
 
 # --------------------------------------------------------------------------- #
 # Export for TPU on 8 CPU devices: the stub and the segment kernel.
@@ -3062,9 +3256,24 @@ _EXPORT = textwrap.dedent(
             captures=tuple(extra.get("captures", ())), exit_layer=extra.get("exit_layer"),
             exit_engram=tuple(extra["exit_engram"]) if extra.get("exit_engram") else None,
         )
+        if extra.get("l01"):  # the L0 + L1 call: V-534's knobs (or FP8 mk_l01=2), layer 1's Engram operands
+            l01_desc = tuple(extra["l01"])
+            static = static._replace(
+                knobs=prog.l01_knobs(
+                    l01_desc,
+                    parity=bool(extra.get("l01_parity")),
+                    trow=bool(extra.get("l01_trow")),
+                ),
+                l01=l01_desc,
+            )
+            step["main_words"] = ((1, 8, 128), I32)
         avals = []
         reps = dict(static.knobs).get("mk_replicas", 0)
-        names = prog.operand_names(n_layers, enter, exit_pre, static.exit_engram is not None, static.replicas)
+        eg_fused = prog.exit_engram_mode(static.exit_engram) > 0
+        names = prog.operand_names(
+            n_layers, enter, exit_pre, static.exit_engram is not None, static.replicas,
+            static.l01 is not None, static.stack_96r, eg_fused,
+        )
         for name in names:
             if name in REPLICA_FORMS:  # R = reps / 4 expert rows per layer
                 (rows, *rest), dt = TABLES[REPLICA_FORMS[name]]
@@ -3075,13 +3284,26 @@ _EXPORT = textwrap.dedent(
                 shape, dt = (t, 25600 // static.exit_engram[2]), BF
             elif name == "x.engram_w":
                 shape, dt = (4, 5120), F32
+            elif name in ("x.eg_rows", "x.eg_w", "x.eg_s", "x.eg_k"):
+                fp8_eg = (
+                    prog.exit_engram_mode(static.exit_engram) == 2
+                    if eg_fused
+                    else prog.l01_is_fp8(static.l01)
+                )
+                row_words = 1584 if fp8_eg else 816
+                shape, dt = {"x.eg_rows": ((t * row_words,), I32), "x.eg_w": ((4, 5120), F32),
+                             "x.eg_s": ((3200,), F32), "x.eg_k": ((30720, 640), FP8)}[name]
             elif name.endswith(".swa"):
                 shape, dt = (pages, 64, 512), BF
             elif "." in name:
                 shape, dt = BIG[name.split(".", 1)[1]]
             elif name in TABLES:
                 shape, dt = TABLES[name]
-                shape = (n_layers * shape[0],) + shape[1:]  # stacked per call
+                if static.stack_96r:
+                    stride = 96 + reps // 4
+                    shape = (n_layers * stride * (shape[0] // 96),) + shape[1:]
+                else:
+                    shape = (n_layers * shape[0],) + shape[1:]  # stacked per call
             else:
                 shape, dt = step[name]
             avals.append(jax.ShapeDtypeStruct((8 * shape[0],) + shape[1:], dt,
@@ -3105,7 +3327,8 @@ _EXPORT = textwrap.dedent(
             budget = mk.vmem_budget(t, n_layers, cols, enter, int(cfg["expert_loop_depth"]),
                                     int(cfg.get("mk_rec_bufs", mk.REC_BUFS)), int(cfg.get("mk_combine1", 0)),
                                     int(cfg.get("mk_dedup_vec", 0)), 640,
-                                    "index_pre" if exit_pre else "pending_y")
+                                    "index_pre" if exit_pre else "pending_y",
+                                    l01=int(cfg.get("mk_l01", 0)))
             results[-1].update(collective_id=mk.COLLECTIVE_ID,
                                limit_mib=round(budget["limit"] / 2**20, 1),
                                declared_mib=round(budget["declared"] / 2**20, 2),
@@ -4001,6 +4224,245 @@ class TestSegmentNumerics(CustomTestCase):
         self.assertGreater(skew["rep"]["y"]["max_abs"], 0.0)  # experts moved
         wrong = self._run(6, runs[:2], route="skew", replica_shift=2, **common)
         self.assertGreater(wrong["rep"]["y"]["rel_l2"], 2 * NUMERICS_REL_L2["y"])
+
+
+# --------------------------------------------------------------------------- #
+# SGLANG_TPU_DSV41_L2_VERIFY_MK_L01: layers 0 + 1 as one call (l2_mk_l01).
+# --------------------------------------------------------------------------- #
+class TestL01(_Isolated):
+    def test_flag_is_off_by_default_and_keyed(self):
+        """Default off; read through envs in l2_verify_mk, so the compile cache keys
+        it (F-0086); the plan carries it."""
+        from sglang_tpu import compile_cache
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01
+        self.assertFalse(flag.default)
+        _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+        self.assertIn(flag.name, fields)
+        self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
+        self.assertFalse(_plan().l01)
+
+    def test_static_tag_and_operands(self):
+        """The L0 + L1 call's program is its own (tag _l01eg, V-534's knobs), with the
+        four Engram operands after the layers' weights; a plain call's are unchanged."""
+        common = dict(
+            kinds=(0, 0), sm_scale=0.04, rms_eps=1e-6, hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6,
+            qa_eps=1e-6, logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2,
+            kernel="l2_mk_segment", writer="pallas_rmw_once", enter="pending_y", stacked=True,
+        )  # fmt: skip
+        plain = prog.SegmentStatic(layers=(0, 1), **common)
+        l01 = prog.SegmentStatic(layers=(0, 1), knobs=prog.L01_KNOBS, l01=(1e-6, 1e-6), **common)
+        self.assertFalse(plain.tag.endswith("_l01eg"))
+        self.assertTrue(l01.tag.endswith("_l01eg"))
+        self.assertIn("_mk_l011_mk_l01_eg_at1_", l01.tag)
+        self.assertEqual(dict(prog.L01_KNOBS)["mk_rec_bufs"], 1)
+        names = prog.operand_names(2, "pending_y", False, False, False, True)
+        weights = prog.weight_names(2, l01=True)
+        self.assertEqual(weights[18:22], ("x.eg_rows", "x.eg_w", "x.eg_s", "x.eg_k"))
+        self.assertEqual(weights[22:], ("slab",) + prog.EXPERT_TABLES)
+        self.assertEqual(len(names), len(prog.operand_names(2, "pending_y")) + 4)
+        with self.assertRaisesRegex(ValueError, "L0 \\+ L1 call"):
+            prog.build_body(l01._replace(layers=(2, 3)))
+
+    def test_wkv_layout_is_the_kernels_k_order(self):
+        """Chunk c of the laid-out slice holds block c's 640 columns, row K' the
+        wkv row 256 c' + 8 w + j of K' = 768 j + 32 c' + w (exact byte copies)."""
+        from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+        order = l2_mk_l01.k_order()
+        self.assertEqual(sorted(order.tolist()), list(range(6144)))
+        self.assertEqual(int(order[768 * 3 + 32 * 5 + 7]), 256 * 5 + 8 * 7 + 3)
+        raw = torch.randint(0, 255, (6144, 3200), dtype=torch.uint8)
+        out = l2_mk_l01.wkv_layout(raw.view(torch.float8_e4m3fn)).view(torch.uint8)
+        self.assertEqual(tuple(out.shape), (5 * 6144, 640))
+        for c in (0, 4):
+            self.assertTrue(torch.equal(out[c * 6144 : (c + 1) * 6144], raw[order, c * 640 : (c + 1) * 640]))
+
+    def test_engagement_lines(self):
+        """One line per rows bucket and reason, replayed for store hits; the
+        after-warmup line lists each bucket."""
+        l2._PLAN[:] = [msgspec.structs.replace(_plan(), l01=True)]
+        with self.assertLogs(l2.logger, logging.INFO) as logs:
+            l2._note_l01(6, None)
+            l2._note_l01(6, None)
+            l2._log_l01(24, "rows=24>expert_loop_max_rows=16")
+            l2._check_l01()
+        self.assertEqual(len(logs.output), 3)
+        self.assertIn("site=l2_mk_l01 rows=6 used=True", logs.output[0])
+        self.assertIn("site=l2_mk_l01 rows=24 used=False why=rows=24", logs.output[1])
+        self.assertIn("site=l2_mk_l01 warm rows=6:used,24:rows=24", logs.output[2])
+
+    def test_program_exports_the_l01_kernel_at_the_c4_buckets(self):
+        """The L0 + L1 program for TPU at 6 / 12 / 24 rows: one Mosaic call, the
+        segment kernel with mk_l01 (name _l01e1 for MXFP4, _l01fe1 for FP8), no
+        misaligned lane slices, the shifted state and [2, T, 512] SWA rows out,
+        nothing donated."""
+        for l01_desc, suffix in (([1e-6, 1e-6], "_l01e1"), ([1e-6, 1e-6, "fp8"], "_l01fe1")):
+            cases = [[t, [0, 1], "pallas_rmw_once", "l2_mk_segment", "pending_y",
+                      {"kinds": [0, 0], "l01": l01_desc}] for t in (6, 12, 24)]  # fmt: skip
+            for result in _run_export(cases):
+                t = result["case"][0]
+                self.assertEqual(result["donated"], 0)
+                self.assertEqual(result["outs"][-1], [2, t, 512, "bfloat16"])
+                [(name, cid, limit)] = result["mosaic"]
+                self.assertTrue(name.startswith(f"dsv41_l2_mk_segment_L2_t{t}_") and name.endswith(suffix), name)
+                self.assertEqual(cid, 21)
+                self.assertLessEqual(limit, 62.0)
+                self.assertEqual(result["misaligned"], [], result["case"])
+
+    def test_fp8_engram_tag_k_order_and_reason(self):
+        """FP8 Engram L01 uses mk_l01=2, tag _l01eg_fp8, 4-slab K' order, and passes engram_reason."""
+        from types import SimpleNamespace
+        from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+        common = dict(
+            kinds=(0, 0), sm_scale=0.04, rms_eps=1e-6, hc_eps=1e-6, sinkhorn=20, norm_eps=1e-6,
+            qa_eps=1e-6, logical_inter=1152, topk=6, routed_scale=1.5, moe_tp=2,
+            kernel="l2_mk_segment", writer="pallas_rmw_once", enter="pending_y", stacked=True,
+        )  # fmt: skip
+        fp8 = prog.SegmentStatic(layers=(0, 1), knobs=prog.L01_KNOBS_FP8, l01=(1e-6, 1e-6, "fp8"), **common)
+        self.assertTrue(fp8.tag.endswith("_l01eg_fp8"))
+        self.assertIn("_mk_l012_mk_l01_eg_at1_", fp8.tag)
+        self.assertEqual(prog.l01_knobs((1e-6, 1e-6, "fp8")), prog.L01_KNOBS_FP8)
+        self.assertEqual(prog.l01_knobs((1e-6, 1e-6)), prog.L01_KNOBS)
+
+        order = l2_mk_l01.k_order(False)
+        self.assertEqual(sorted(order.tolist()), list(range(6144)))
+        self.assertEqual(int(order[1536 * 3 + 64 * 5 + 7]), 256 * 5 + 4 * 7 + 3)
+        raw = torch.randint(0, 255, (6144, 3200), dtype=torch.uint8)
+        out = l2_mk_l01.wkv_layout(raw.view(torch.float8_e4m3fn), mxfp4=False).view(torch.uint8)
+        self.assertEqual(tuple(out.shape), (5 * 6144, 640))
+        for c in (0, 4):
+            self.assertTrue(torch.equal(out[c * 6144 : (c + 1) * 6144], raw[order, c * 640 : (c + 1) * 640]))
+
+        def _fake_engram(mxfp4=False, dim=256, has_hbm=True):
+            return SimpleNamespace(
+                wkv=SimpleNamespace(
+                    split_weight=torch.zeros((6144, 3200), dtype=torch.float8_e4m3fn),
+                    split_scale=torch.ones((3200,), dtype=torch.float32),
+                ),
+                q_weight=torch.ones((4, 5120), dtype=torch.float32),
+                embed=SimpleNamespace(mxfp4=mxfp4, dim=dim, tpu_hbm_op=(object() if has_hbm else None)),
+                image_token_id=None,
+            )
+
+        self.assertIsNone(l2_mk_l01.engram_reason(_fake_engram(mxfp4=False), False))
+        self.assertIsNone(l2_mk_l01.engram_reason(_fake_engram(mxfp4=True), False))
+        self.assertEqual(l2_mk_l01.engram_reason(_fake_engram(dim=128), False), "engram_dim=128")
+        self.assertEqual(l2_mk_l01.engram_reason(_fake_engram(has_hbm=False), False), "engram_not_hbm")
+
+    def test_l01_parity_flag_knobs_and_l2_exit_export(self):
+        """L01_PARITY is default-off, keyed in compile_cache, drops dead dec2
+        (mk_att_pipe=0) to keep stage_par=1 at r12, and exports with L2 _xpre
+        within <= 62 MiB VMEM and zero misaligned lanes."""
+        from sglang_tpu import compile_cache
+        from sglang_tpu.envs import envs as tpu_envs
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_L01_PARITY
+        self.assertFalse(flag.default)
+        _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+        self.assertIn(flag.name, fields)
+        self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
+        self.assertFalse(_plan().l01_parity)
+
+        knobs_fp8 = dict(prog.l01_knobs((1e-6, 1e-6, "fp8"), parity=True, trow=True))
+        self.assertEqual(knobs_fp8["mk_l01"], 2)
+        self.assertEqual(knobs_fp8["mk_att_pipe"], 0)
+        for k in (
+            "mk_slab_split", "mk_ar1_topo", "mk_c1_bf16", "mk_trow_out",
+            "mk_drop_shw13t", "mk_hide_cmeta", "mk_hoist_cs", "mk_att_flat_u32",
+            "mk_trow_in", "mk_stage_par",
+        ):
+            self.assertEqual(knobs_fp8[k], 1, k)
+
+        weights = prog.weight_names(2, exit_pre=True, l01=True)
+        self.assertEqual(weights[18:20], ("x.attn_mix", "x.qa_w"))
+        self.assertEqual(weights[20:24], ("x.eg_rows", "x.eg_w", "x.eg_s", "x.eg_k"))
+        self.assertEqual(weights[24:], ("slab",) + prog.EXPERT_TABLES)
+
+        cases = [
+            [
+                t, [0, 1], "pallas_rmw_once", "l2_mk_segment", "pending_y",
+                {"kinds": [0, 0], "l01": [1e-6, 1e-6, "fp8"], "exit_layer": 2,
+                 "l01_parity": True, "l01_trow": True},
+            ]
+            for t in (6, 12)
+        ]
+        for result in _run_export(cases):
+            t = result["case"][0]
+            self.assertEqual(result["donated"], 0)
+            [(name, cid, limit)] = result["mosaic"]
+            self.assertIn("_xpre", name)
+            self.assertIn("_sp", name)
+            self.assertIn("_l01fe1", name)
+            self.assertNotIn("_ap", name)
+            self.assertEqual(cid, 21)
+            self.assertLessEqual(limit, 62.0)
+            self.assertEqual(result["misaligned"], [], result["case"])
+
+    def test_fused_engram_exit_flag_operands_and_l8_13_export(self):
+        """SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED is default-off, keyed
+        in compile_cache, independent of ENGRAM_EXIT=0, and exports L8-13>14 with
+        piece-streamed FP8 Engram decode + RS-hidden wkv GEMV + TP8 AG under 62 MiB."""
+        from types import SimpleNamespace
+        from sglang_tpu import compile_cache
+        from sglang_tpu.envs import envs as tpu_envs
+        from sglang_tpu.models.deepseek_v41 import l2_mk_l01
+
+        flag = tpu_envs.SGLANG_TPU_DSV41_L2_VERIFY_MK_ENGRAM_EXIT_FUSED
+        self.assertFalse(flag.default)
+        _, fields = compile_cache._scan_kernel_sources(compile_cache.kernel_source_roots())
+        self.assertIn(flag.name, fields)
+        self.assertNotIn(flag.name, compile_cache._ENV_FIELDS_NOT_KEYED)
+        self.assertFalse(_plan().engram_exit_fused)
+
+        self.assertEqual(prog.exit_engram_mode(None), 0)
+        self.assertEqual(prog.exit_engram_mode((1e-6, 1e-6, 8)), 0)
+        self.assertEqual(prog.exit_engram_mode((1e-6, 1e-6, "mxfp4")), 1)
+        self.assertEqual(prog.exit_engram_mode((1e-6, 1e-6, "fp8")), 2)
+
+        weights = prog.weight_names(
+            6, exit_pre=True, exit_engram=True, replicas=True, stack_96r=True, exit_engram_fused=True
+        )
+        self.assertEqual(weights[54:56], ("x.attn_mix", "x.qa_w"))
+        self.assertEqual(weights[56:60], ("x.eg_rows", "x.eg_w", "x.eg_s", "x.eg_k"))
+        self.assertEqual(weights[60:], ("slab",) + prog.EXPERT_TABLES + ("rflex",))
+
+        host_engram = SimpleNamespace(
+            wkv=SimpleNamespace(
+                split_weight=torch.zeros((6144, 3200), dtype=torch.float8_e4m3fn),
+                split_scale=torch.ones((3200,), dtype=torch.float32),
+            ),
+            q_weight=torch.ones((4, 5120), dtype=torch.float32),
+            embed=SimpleNamespace(mxfp4=False, dim=256, tpu_hbm_op=None),
+            image_token_id=None,
+        )
+        self.assertIsNone(l2_mk_l01.engram_reason(host_engram, False, require_hbm=False))
+
+        knobs = (
+            "mk_layer_loop=0,mk_rec_bufs=12,mk_shared_after_dedup=1,mk_router_dots=1,"
+            "mk_dedup_vec=1,mk_combine1=1,mk_gates_late=3,mk_att_pipe=1,mk_no_bounds=1,"
+            "mk_stage_par=1,mk_trow_in=1,mk_slab_split=1,mk_att_entry_order=1,"
+            "mk_ar1_topo=1,mk_c1_bf16=1,mk_trow_out=1,mk_drop_shw13t=1,mk_hide_cmeta=1,"
+            "mk_hoist_cs=1,mk_att_vreg_opt=1,mk_att_flat_u32=1,mk_replicas=16,"
+            "mk_att_stack_96r=1,mk_exit_engram=2"
+        )
+        cases = [
+            [
+                t, [8, 9, 10, 11, 12, 13], "pallas_rmw_once", "l2_mk_segment", "attention",
+                {"kinds": [2] * 6, "exit_layer": 14, "exit_engram": [1e-6, 1e-6, "fp8"], "knobs": knobs},
+            ]
+            for t in (6, 12)
+        ]
+        for result in _run_export(cases):
+            [(name, cid, limit)] = result["mosaic"]
+            self.assertIn("_xpre", name)
+            self.assertIn("_sp", name)
+            self.assertIn("_s96", name)
+            self.assertIn("_xegf", name)
+            self.assertEqual(cid, 21)
+            self.assertLessEqual(limit, 62.0)
+            self.assertEqual(result["misaligned"], [], result["case"])
 
 
 if __name__ == "__main__":
