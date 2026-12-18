@@ -1005,7 +1005,7 @@ class TestMuseW9DecRpaW148(unittest.TestCase):
         for tp, bw, pf, sg, aot, cap_kb in aot_cases:
             kw, im_kb = _compile_case(tp, bw, pf, sg, aot=aot)
             want_ful = (bw <= 384) and ((sg == 0) or (bw <= 128) or (bw <= sg))
-            want_swa = (bw <= 128) or want_ful
+            want_swa = (bw <= 384) or want_ful
             self.assertEqual(bool(kw["use_swa_hoist"]), want_swa, (tp, bw, pf, sg))
             self.assertEqual(bool(kw["use_ful_hoist"]), want_ful, (tp, bw, pf, sg))
             if aot:

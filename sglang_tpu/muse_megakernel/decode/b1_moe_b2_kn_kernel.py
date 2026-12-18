@@ -4678,19 +4678,30 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if (eff_sw_swa is not None and page_size_swa > 0)
         else 0
     )
-    # Wave-157 (STRICT 0-ULP): Compact SWA page tables when >=8192 entries (>=32 KiB) on
-    # TP=16 BD4 B=256 (all ctx: -0.17%/-28.5KB at 64K) and B=128 when pg_ful > 260 KiB,
-    # and cap compact staging stride to O(1) align_to(w_pg + 128, 128) (2 KiB vs 11..40 KiB
-    # when pps_swa == pps_ful on SGLang), freeing ~30..55 KiB SMEM so B=256 128K..136K
-    # (P273, -6.18%) and B=128 272K..288K (P577, -5.94%) stay in SMEM with zero spill.
+    # Wave-157/158 (STRICT 0-ULP): Compact SWA page tables when >=8192 entries (>=32 KiB) on
+    # TP=16 BD4 B=256 (all ctx), B=128 (pg_ful > 260 KiB), B=384 (pg_ful > 252 KiB), and
+    # TP=8 D2 B in (256, 384, 512) (pg_ful > 260 KiB), and cap compact staging stride to
+    # O(1) align_to(w_pg + 128, 128) = 256 (2 KiB vs 11..40 KiB under real SGLang
+    # pps_swa == pps_ful), rescuing all real-E2E +1-page SMEM spills.
     if (
         pg_swa_stride == 0
         and cand_pg_hbm_swa
-        and world_size == 16
-        and kv_pack_bd4
         and (
-            rows == 256
-            or (rows == 128 and (max_num_seqs * pps_ful * 4 > 260 * 1024))
+            (
+                world_size == 16
+                and kv_pack_bd4
+                and (
+                    rows == 256
+                    or (rows == 128 and (max_num_seqs * pps_ful * 4 > 260 * 1024))
+                    or (rows == 384 and (max_num_seqs * pps_ful * 4 > 252 * 1024))
+                )
+            )
+            or (
+                world_size == 8
+                and kv_pack_dense2
+                and rows in (256, 384, 512)
+                and (max_num_seqs * pps_ful * 4 > 260 * 1024)
+            )
         )
         and (eff_sw_swa is not None)
         and plan_swa["cfg"].loop_kind == "swabatch"
@@ -4722,22 +4733,55 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         rows == 128
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
+    # Wave-146/158 (STRICT 0-ULP): Keep TP=8 D2 non-Quest page tables in SMEM with O(1)
+    # stride=256 SWA compaction up to 306 KiB at B=256 (152K P305 SH64=344 KiB: -1.74% 15/15;
+    # 156K P313 guarded), 314 KiB at B=384 shared (104K P209 SH32=320.5 KiB: -1.97% 15/15 w/
+    # hoist; 108K P217 & SH64 & RG guarded), and 290 KiB at B=512 SH32 (72K P145 SH32=295 KiB:
+    # -3.32% 15/15, +2.70% E2E; 68K..72K SH64 & 74K P149 & RG guarded).
+    _d2_swa_small_w158 = use_swa_compact or (max_num_seqs * pps_swa * 4 <= 24 * 1024)
+    _d2_pg_cap_w158 = (
+        (306 if _d2_swa_small_w158 else 260)
+        if rows == 256
+        else (
+            (314 if (_d2_swa_small_w158 and sh_grp_ful > 0) else 260)
+            if rows == 384
+            else (290 if (_d2_swa_small_w158 and sh_grp_ful == 32) else 260)
+        )
+    )
+    _d2_smem_tot_w158 = (
+        (346 if sh_grp_ful > 0 else 312)
+        if rows == 256
+        else (326 if rows == 384 else 296)
+    )
     _d2_keep_pg_smem_w146 = (
         rows in (256, 384, 512)
-        and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
+        and (max_num_seqs * pps_ful * 4 <= _d2_pg_cap_w158 * 1024)
+        and (
+            (max_num_seqs * pps_ful * 4 <= 260 * 1024)
+            or ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= _d2_smem_tot_w158 * 1024)
+        )
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
-    # Wave-154/156/157 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
-    # 289 KiB (compacted, covers SGLang +1 page 288K P577=288.5 KiB: -5.94%) / 260 KiB at
-    # B=128, 274 KiB (compacted, covers 136K P273=273 KiB: -6.18%; 140K P281 guarded in HBM)
-    # / 232 KiB at B=256, and 252 KiB at B=384 (80K..84K -5.11%..-5.72%), with combined
-    # (pg_ful + plan SMEM) <= 320 KiB when B in (128, 256) uses SWA compaction (else <= 295 KiB).
+    # Wave-154/156/157/158 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
+    # 297 KiB (compacted, covers 296K P593=296.5 KiB: SH32 -5.81%, SH64 -1.50%; 304K P609
+    # guarded) / 260 KiB at B=128, 274 KiB (compacted, covers 136K P273=273 KiB: -6.18%;
+    # 140K P281 guarded) / 232 KiB at B=256, and 254 KiB (compacted, covers 84K P169=253.5 KiB:
+    # -5.78%; 88K P177 guarded) / 252 KiB at B=384, with combined (pg_ful + plan SMEM)
+    # <= 376 KiB at B=128 compacted, <= 320 KiB at B=256 compacted, else <= 295 KiB.
     _bd4_pg_cap_w156 = (
-        (289 if use_swa_compact else 260)
+        (297 if use_swa_compact else 260)
         if rows == 128
-        else ((274 if use_swa_compact else 232) if rows == 256 else 252)
+        else (
+            (274 if use_swa_compact else 232)
+            if rows == 256
+            else (254 if use_swa_compact else 252)
+        )
     )
-    _bd4_smem_tot_w157 = 320 if (rows in (128, 256) and use_swa_compact) else 295
+    _bd4_smem_tot_w157 = (
+        376
+        if (rows == 128 and use_swa_compact)
+        else (320 if (rows == 256 and use_swa_compact) else 295)
+    )
     _bd4_keep_pg_smem_w154 = (
         world_size == 16
         and kv_pack_bd4
@@ -4849,8 +4893,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             False, mode_override=(f"{eff_mode_ful},s3" if eff_mode_ful else "s3")
         )
     elif world_size == 16 and 32 <= rows <= 64 and kv_pack_bd4:
+        # Wave-158 (STRICT 0-ULP): Skip w98 nobatch8,s3 downgrade on TP=16 BD4 B=64 W2
+        # (lhs_fp8=False, Policy #27838) so SWA keeps g=8,s=4 (5/5 wins 8K..256K: -1.29%
+        # 128K SH32 14/15, -0.88%/-0.70% 256K SH64, -0.28% 16K RG; B=32 & W4 stay g=4,s=3).
         if (
             eff_sw_swa is not None
+            and not (rows == 64 and (not bool(getattr(st["config"], "lhs_fp8", False))))
             and (not _has_slot_override(rpa_mode_str_swa))
             and not (swa_toks & {"batch8", "b8", "nobatch8"})
             and plan_swa["one_blk"]
@@ -5723,7 +5771,20 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (plan_swa["cfg"].duo_sink_tokens == 0)
         and (not has_quest_swa)
         and _swa_hoist_bounds_ok(eff_sw_swa, page_size_swa, max_num_seqs, 1)
-        and ((rows <= 128) or use_ful_hoist)
+        and (
+            (
+                (rows <= 384)
+                and not (
+                    world_size == 8
+                    and kv_pack_dense2
+                    and rows == 384
+                    and (not use_swa_compact)
+                    and (not pg_ful_in_hbm)
+                    and (max_num_seqs * pps_ful * 4 > 288 * 1024)
+                )
+            )
+            or use_ful_hoist
+        )
         and ((_cur_smem_w + _swa_hoist_w) * 4 <= 960 * 1024)
     )
     outer_rpad_meta = [
