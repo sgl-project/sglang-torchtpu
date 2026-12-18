@@ -41,6 +41,26 @@ class RankLockstep:
         dist.all_reduce(values, op=op, group=self._group)
         return values.tolist()
 
+    def reduce_parts(
+        self, parts: Sequence[Optional[List[List[int]]]], op: Any
+    ) -> List[Optional[List[List[int]]]]:
+        """``reduce`` of each part, in one collective. A part is None, and
+        comes back None, on every rank or on none."""
+        flat = [v for rows in parts if rows is not None for row in rows for v in row]
+        if flat:
+            flat = self.reduce([flat], op)[0]
+        agreed, start = [], 0
+        for rows in parts:
+            if rows is None:
+                agreed.append(None)
+                continue
+            part = []
+            for row in rows:
+                part.append(flat[start : start + len(row)])
+                start += len(row)
+            agreed.append(part)
+        return agreed
+
     def all(self, flag: Any) -> bool:
         return bool(self.reduce([[int(bool(flag))]], dist.ReduceOp.MIN)[0][0])
 
