@@ -315,6 +315,15 @@ class SRTPlatform(DeviceMixin):
         pool from the device pool's buffer info."""
         return None
 
+    def get_hicache_controller_cls(
+        self, io_backend: str, *, default: type
+    ) -> Optional[type]:
+        """Return the HiCache controller class for ``io_backend``, or None for
+        ``default``, the class ``create_for_backend`` was called on. A backend
+        that needs its own controller (e.g. one with no device streams)
+        returns a subclass of ``HiCacheController``."""
+        return None
+
     def get_hybrid_cache_controller_cls(self, io_backend: str) -> Optional[type]:
         """Return the hybrid HiCache controller class for ``io_backend`` when
         it needs its own (e.g. a backend with no device streams); None uses the
