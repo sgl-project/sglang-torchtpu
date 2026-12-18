@@ -118,6 +118,7 @@ from sglang.srt.disaggregation.utils import (
     TransferBackend,
     decode_offloads_kvcache,
     get_dsa_seed_metadata_dim,
+    pp_drain_vote_key,
     prepare_abort,
 )
 from sglang.srt.distributed import bootstrap
@@ -3017,6 +3018,7 @@ class Scheduler(
             req_to_token_pool=self.req_to_token_pool,
             pool_stats_observer=self.pool_stats_observer,
             get_request_lists=self.request_lists,
+            get_held_kv_owners=lambda: self._deferred_chunked_sender_aborts,
             get_chunked_req=lambda: self.chunked_req,
             get_running_batches=lambda: (
                 self.running_batch,
@@ -4460,7 +4462,7 @@ class Scheduler(
         every stage reported drained in the release consensus ``rids``."""
         still_held = []
         for req in self._deferred_chunked_sender_aborts:
-            if req.rid not in rids:
+            if pp_drain_vote_key(req) not in rids:
                 still_held.append(req)
                 continue
             req.disagg_kv_sender.clear()

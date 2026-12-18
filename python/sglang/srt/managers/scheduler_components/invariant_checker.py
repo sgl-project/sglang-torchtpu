@@ -76,6 +76,8 @@ class SchedulerInvariantChecker:
     get_request_lists: Callable[[], Dict[ListKind, Iterable[Req]]] = field(
         default=lambda: {}
     )
+    # Retired requests whose KV rows stay held until their senders drain.
+    get_held_kv_owners: Callable[[], Iterable[Req]] = field(default=lambda: ())
     get_chunked_req: Callable = field(default=lambda: None)
     get_running_batches: Callable = field(default=lambda: ())
     # Under PP, the micro-batches' launched steps.
@@ -391,6 +393,7 @@ class SchedulerInvariantChecker:
 
     def _requests_owning_rows(self) -> List[Req]:
         reqs = [req for reqs in self.get_request_lists().values() for req in reqs]
+        reqs += self.get_held_kv_owners()
 
         # A request running on a session's record does not own that row.
         session_kvs = {id(kv) for kv in self.tree_cache.session_records().values()}
