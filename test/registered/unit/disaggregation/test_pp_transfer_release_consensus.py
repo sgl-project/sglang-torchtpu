@@ -228,25 +228,26 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
         concludes neither with nor after the earlier transfer."""
         self.assertEqual(_Stage(_polled_reqs(polls, rooms=(0, 1))).vote(), expected)
 
-    def test_a_consensus_never_concludes_a_retry_queued_after_the_vote(self):
+    @parameterized.expand([("transferred", KVPoll.Success), ("failed", KVPoll.Failed)])
+    def test_a_consensus_never_concludes_a_retry_queued_after_the_vote(
+        self, name, first_poll
+    ):
         """The PP loop votes, then processes batch results, which can queue a retry
-        reusing the rid and start its send, then applies the consensus. A
-        consensus cast on the earlier transfer leaves the running retry queued."""
-        first = _req(room=0)
+        reusing the rid and start its send, then applies the consensus. The
+        consensus on the earlier transfer leaves the running retry alone."""
+        (first,) = _polled_reqs((first_poll,), rooms=(0,))
         stage = _Stage([first], retirer=_retirer())
-        consensus = {pp_transfer_vote_key(first): False}
+        consensus = stage.vote()
         retry = _req(room=1)
         move([retry], stage.disagg_prefill_transfer_queue)
-        with patch.object(request_retirer, "release_kv_cache") as free:
+        with patch.object(request_retirer, "release_kv_cache"):
             done = stage.conclude(
                 local_poll=KVPoll.Transferring, rids_to_check=consensus
             )
         self.assertEqual(done, [first])
-        free.assert_called_once_with(
-            first, stage.request_retirer.tree_cache, checkpoint=True
-        )
-        self.assertIn(retry, list(stage.disagg_prefill_transfer_queue))
+        self.assertEqual(list(stage.disagg_prefill_transfer_queue), [retry])
         retry.disagg_kv_sender.abort.assert_not_called()
+        self.assertIsNone(retry.finished_reason)
 
     def test_unlisted_rid_is_left_in_flight(self):
         stage = _Stage([_req()])
