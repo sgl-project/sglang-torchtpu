@@ -8,8 +8,9 @@ verify head stack on ``v14-clean-final``:
   (``SGLANG_TPU_DSV41_MARKOV_FP8_HEAD="0"``, ``SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16="0"``).
 - ``V15_VERIFY_DRAFT_MK_ENV``: Layout-2 verify megakernel (L0+L1 fusion, L14 Engram exit,
   V-619/V-631 knobs), whole-draft megakernel (auto-BF16 head), FP8-word HBM Engram, generalized
-  production greedy top-1 verify head (``SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS="1"`` with
-  ``HEAD_TOP1_PALLAS`` off/unset; active in both ``CONFIG`` and ``PRODUCTION_CONFIG`` for greedy
+  production greedy top-1 verify head (``SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS="1"``; the
+  unset ``HEAD_TOP1_PALLAS`` is turned on by ``MEGA_V4_BITWISE_BUNDLE``, so eligible rows take the
+  Pallas top-1 kernel; active in both ``CONFIG`` and ``PRODUCTION_CONFIG`` for greedy
   ``temp == 0`` batches and always falling back to full-vocab FP8 logits on ``temp > 0`` or
   logprobs/penalties/grammar/bias), and clean ``MEGA_V4_BITWISE_BUNDLE`` (verified bitwise
   kernels only; zero dead regressions).
@@ -92,7 +93,7 @@ V15_VERIFY_DRAFT_MK_ENV: dict[str, str] = {
     "SGLANG_TPU_DSV41_L2_DRAFT_MK": "1",
     # Generalized production greedy top-1 verify head (enabled in CONFIG & PRODUCTION_CONFIG;
     # never bypasses full-vocab FP8 logits on temp > 0 / logprobs / penalties / grammar / bias;
-    # HEAD_TOP1_PALLAS intentionally left off/unset).
+    # HEAD_TOP1_PALLAS is unset here, and MEGA_V4_BITWISE_BUNDLE below turns it on).
     "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS": "1",
     # The top-1 verify for eligible greedy batches in real serving too (above).
     "SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION": "1",
