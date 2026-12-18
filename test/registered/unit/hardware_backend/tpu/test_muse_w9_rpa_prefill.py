@@ -15956,16 +15956,22 @@ class TestMuseW9RpaPrefill(unittest.TestCase):
                 )
             return captured
 
-        # 16K (pps=32 -> 16384) with q_tok=8192 promotes to bkv=4096 while 8K (pps=16) stays bkv=2048.
+        # 16K (pps=32 -> 16384) with q_tok>=4096 promotes to bkv=4096 on both TP=8 dense2 and TP=16 bd4.
         self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(4096, 8, 32)["m_block_sizes"], (256, 4096, 256, 512))
         self.assertEqual(_cap(8192, 8, 16)["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, sw=2048)["m_block_sizes"], (256, 2048, 256, 512))
-        self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(4096, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
+        self.assertEqual(_cap(8192, 4, 16, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
+        self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True, w7_opts="sw_w8,nobkv4096")["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,nobkv4096")["m_block_sizes"], (256, 2048, 256, 512))
         self.assertEqual(_cap(8192, 8, 32, w7_opts="sw_w8,full_nobkv4k")["m_block_sizes"], (256, 2048, 256, 512))
         with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP8_16K_BKV4096", False):
             self.assertEqual(_cap(8192, 8, 32)["m_block_sizes"], (256, 2048, 256, 512))
+            self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 4096, 256, 512))
+        with patch.object(rpa_wrap_mod, "_ENABLE_W9_OFF_TP16_16K_BKV4096", False):
+            self.assertEqual(_cap(8192, 4, 32, d2=False, bd4=True)["m_block_sizes"], (256, 2048, 256, 512))
 
         # Strict 0-ULP eager race-detected Interpret parity (bkv=4096 vs bkv=2048 at >4K KV with nomk_k2).
         rng = np.random.default_rng(28652)
