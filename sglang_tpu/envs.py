@@ -149,6 +149,16 @@ class TpuEnvs:
     # "xla_tpu_enable_offloading_copy_to_sparsecore=false": the relayout copies
     # around each convolution on the TensorCores (bitwise, faster). Unset: none.
     SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS = EnvStr(None)
+    # Wan VAE decode (multimodal_gen/wan_vae.py): on non-first spatial-parallel
+    # FP32 TPU chunks, run shared torch.compile ops for norm+silu+halo-prep,
+    # halo+conv3d(+res) with 1x2 width-packed 96-ch Conv3d, shift-add conv_out,
+    # and sharded math SDPA (~1e-7 fp32 rounding diff). False keeps eager decode.
+    SGLANG_TPU_ENABLE_WAN_VAE_FUSED_DECODE = EnvBool(False)
+    # Wan VAE decode (multimodal_gen/wan_vae.py): scoped
+    # torch.set_float32_matmul_precision(...) for vae.decode() only ("highest",
+    # "high", or "medium"); restores previous precision on exit so DiT and text
+    # encoders are unaffected. Unset inherits process precision.
+    SGLANG_TPU_OPT_WAN_VAE_PRECISION = EnvStr(None)
     # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
     # embeds only its own video and audio rows on each DiT forward, the stock
     # _embed, instead of projecting every row into one padded-length buffer.
