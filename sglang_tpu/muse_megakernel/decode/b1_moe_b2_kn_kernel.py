@@ -4259,23 +4259,79 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         if hasattr(base_cfg, "unroll_strips"):
             is_w4a8_us = bool(getattr(base_cfg, "lhs_fp8", False))
-            # Wave-140/153: enable unroll_strips=True on TP=16 B=128 1K BF16/W4A8, disable on TP=8
-            # B=128 W4A8 >=20K (pps>=40) & SH256 (Wave-153: -236..-353us, -229..-238KB IMEM).
+            # Wave-140/153/160:
+            # - TP=8 B=128: True except W4A8 >=20K (pps>=40) & SH256 (w153).
+            # - TP=16 B=128 BF16: True except 32K, SH64 (-257.6us, -234KB), SH128 (-162.9us, -234KB).
+            # - TP=16 B=128 W4A8: True on <=2K (pps<=5) & SH32/SH64 (-161.9..-213.7us).
+            # - TP=16 B=256: True on <=2K, >=64K, SH64/SH128, and SH32 W4A8 (-118..-262us).
+            # - TP=16 B=384: True on 4K, >=16K, SH64/SH128, <=2K W4A8, and SH32 W4A8 (-109..-370us).
+            # - TP=16 B=512: True on 4K (-152..-177us) and SH64 W4A8 (-410.6us).
             kn_kw["unroll_strips"] = bool(
-                rows == 128
-                and (
-                    (
-                        world_size == 8
-                        and (
-                            (not is_w4a8_us)
-                            or (not ((is_non_shared_kn and pps_chk_nc >= 40) or (_sh_grp_cfg >= 256)))
+                (
+                    rows == 128
+                    and (
+                        (
+                            world_size == 8
+                            and (
+                                (not is_w4a8_us)
+                                or (not ((is_non_shared_kn and pps_chk_nc >= 40) or (_sh_grp_cfg >= 256)))
+                            )
+                        )
+                        or (
+                            world_size == 16
+                            and (
+                                (
+                                    (not is_w4a8_us)
+                                    and (not _tp16_b128_32k_or_sh128)
+                                    and (is_non_shared_kn or (_sh_grp_cfg < 64))
+                                )
+                                or (
+                                    is_w4a8_us
+                                    and (
+                                        pps_chk_nc <= 5
+                                        or ((not is_non_shared_kn) and (_sh_grp_cfg in (32, 64)))
+                                    )
+                                )
+                            )
                         )
                     )
-                    or (
-                        world_size == 16
-                        and (
-                            ((not is_w4a8_us) and (not _tp16_b128_32k_or_sh128))
-                            or (is_w4a8_us and pps_chk_nc <= 5)
+                )
+                or (
+                    world_size == 16
+                    and (
+                        (
+                            rows == 256
+                            and (
+                                (is_non_shared_kn and (pps_chk_nc <= 5 or pps_chk_nc >= 100))
+                                or (
+                                    (not is_non_shared_kn)
+                                    and ((_sh_grp_cfg >= 64) or (is_w4a8_us and _sh_grp_cfg >= 32))
+                                )
+                            )
+                        )
+                        or (
+                            rows == 384
+                            and (
+                                (
+                                    is_non_shared_kn
+                                    and (
+                                        (pps_chk_nc == 8)
+                                        or (pps_chk_nc >= 32)
+                                        or (is_w4a8_us and pps_chk_nc <= 5)
+                                    )
+                                )
+                                or (
+                                    (not is_non_shared_kn)
+                                    and ((_sh_grp_cfg >= 64) or (is_w4a8_us and _sh_grp_cfg >= 32))
+                                )
+                            )
+                        )
+                        or (
+                            rows == 512
+                            and (
+                                (is_non_shared_kn and pps_chk_nc == 8)
+                                or (is_w4a8_us and (not is_non_shared_kn) and (_sh_grp_cfg == 64))
+                            )
                         )
                     )
                 )
@@ -4398,7 +4454,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                     is_non_shared_kn
                                     and (
                                         (is_w4a8_fp and pps_chk_nc >= 60)
-                                        or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))
+                                        or ((not is_w4a8_fp) and ((pps_chk_nc == 8) or (60 <= pps_chk_nc < 100)))
                                     )
                                 )
                                 or ((not is_w4a8_fp) and (_sh_grp_cfg >= 128))
@@ -4415,7 +4471,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         or (
                             rows == 256
                             and pps_chk_nc > 5
-                            and ((is_w4a8_fp and (not is_moe_fp8_su2)) or ((not is_w4a8_fp) and is_non_shared_kn))
+                            and (
+                                (is_w4a8_fp and (not is_moe_fp8_su2))
+                                or ((not is_w4a8_fp) and (is_non_shared_kn or (_sh_grp_cfg >= 128)))
+                            )
                         )
                         or (
                             rows == 384

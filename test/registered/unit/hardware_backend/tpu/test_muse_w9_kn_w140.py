@@ -177,24 +177,24 @@ def test_w140_kn_contracts_and_aot():
         (8, 128, 68, 544, 0, True, True, True, False, False, 0.0),
         (8, 128, 68, 260, 0, True, False, False, True, False, 0.0),
         (8, 128, 34, 544, 128, False, False, False, True, False, 0.0),
-        # Pillar 2: TP=16 B=128 1K BF16 enables unroll_strips=True; 4K/8K/16K/64K/256K/SH64 keep True
+        # Pillar 2: TP=16 B=128 1K BF16 enables unroll_strips=True; 4K/8K/16K/64K/256K keep True; SH64/SH128 flip False (w160)
         (16, 128, 4, 4, 0, True, False, True, True, True, 4300.0),
         (16, 128, 8, 8, 0, True, False, True, True, False, 0.0),
         (16, 128, 68, 544, 0, True, False, True, True, False, 0.0),
-        (16, 128, 34, 544, 64, True, False, True, True, False, 0.0),
-        (16, 128, 34, 544, 128, False, False, True, True, False, 0.0),
+        (16, 128, 34, 544, 64, True, False, True, False, False, 0.0),
+        (16, 128, 34, 544, 128, False, False, True, False, False, 0.0),
         # Pillar 3: TP=16 B=128 BF16 disables unroll_strips=False on 32K & SH128 shfp8
         (16, 128, 68, 68, 0, True, False, True, False, True, 5050.0),
         (16, 128, 34, 544, 128, True, False, True, False, True, 4950.0),
         (16, 128, 34, 260, 128, True, False, True, False, False, 0.0),
-        # Pillar 4: TP=16 B=128 W4A8 disables strip_unroll_2x=False on 32K & SH128 shfp8; keeps others True
+        # Pillar 4: TP=16 B=128 W4A8 disables strip_unroll_2x=False on 32K & SH128 shfp8; keeps others True; SH64 gets us1 (w160)
         (16, 128, 68, 68, 0, True, True, False, False, True, 5150.0),
         (16, 128, 34, 544, 128, True, True, False, False, True, 5100.0),
         (16, 128, 34, 260, 128, True, True, False, False, False, 0.0),
         (16, 128, 4, 4, 0, True, True, True, True, False, 0.0),
         (16, 128, 18, 18, 0, True, True, True, False, False, 0.0),
         (16, 128, 68, 544, 0, True, True, True, False, False, 0.0),
-        (16, 128, 34, 544, 64, True, True, True, False, False, 0.0),
+        (16, 128, 34, 544, 64, True, True, True, True, False, 0.0),
         # B=64/256 negative guards unchanged
         (8, 64, 18, 18, 0, True, True, False, False, False, 0.0),
         (16, 64, 18, 18, 0, True, False, False, False, False, 0.0),
