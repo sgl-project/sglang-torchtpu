@@ -189,23 +189,18 @@ class TestRaidenGroups(CustomTestCase):
     def test_groups(self):
         groups = get_raiden_kv_caches(self.hybrid)
         plan = self.kv.plan
-        self.assertEqual(len(groups.full), len(MLA) + len(MLA) + 5)
-        self.assertEqual(groups.num_draft_full, 5)
-        # The draft pools trail, as Raiden's draft entries do.
+        target = [self.kv.caches[bridge.mla_layer_name(layer)] for layer in MLA]
+        # The MLA pools, then the index-key pools; not the draft layers' pools,
+        # which no program reads.
         self.assertEqual(
-            [t.data_ptr() for t in groups.full[-5:]],
-            [t.data_ptr() for t in pools.draft_raw_pools(self.kv.caches)],
+            [t.data_ptr() for t in groups.full],
+            [t.data_ptr() for t in target + self.kv.index_pools],
         )
-        self.assertEqual(
-            [t.data_ptr() for t in groups.full[len(MLA) : 2 * len(MLA)]],
-            [t.data_ptr() for t in self.kv.index_pools],
-        )
-        self.assertEqual(
-            groups.full_layer_ids[-5:], list(range(NUM_LAYERS, NUM_LAYERS + 5))
-        )
-        self.assertEqual(
-            sorted(groups.full_layer_ids), sorted(self.kv.get_kv_layer_ids())
-        )
+        self.assertEqual(groups.num_draft_full, 0)
+        drafts = {t.data_ptr() for t in pools.draft_raw_pools(self.kv.caches)}
+        self.assertFalse(drafts & {t.data_ptr() for t in groups.full})
+        ids = self.kv.get_kv_layer_ids()
+        self.assertEqual(groups.full_layer_ids, ids[: len(MLA)] + ids[len(MLA) + 5 :])
         self.assertEqual(len(groups.state), len(KDA) // 3)
         self.assertTrue(all(not t._is_view() for t in groups.full + groups.state))
         self.assertEqual(

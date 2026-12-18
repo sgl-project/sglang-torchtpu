@@ -161,11 +161,11 @@ def _assert_root_buffers(name: str, buffers: Sequence[torch.Tensor]) -> None:
 def _k3_program_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
     """The Kimi-K3.1 programs' unified pools (K3_PROGRAM), or None.
 
-    KV page ``p`` is row ``p`` of every KV tensor: the 24 MLA pools, the DSA
-    index-key pools beside them, then the DSpark draft's five (the trailing
-    draft entries, sharing the target's pages). A Mamba slot's KDA state is
-    three consecutive rows (``UnifiedPoolPlan.state_row``) of the 23 MLA pools
-    that host KDA layers, which the state engine registers as well.
+    KV page ``p`` is row ``p`` of the 24 MLA pools and of the DSA index-key
+    pools beside them. A Mamba slot's KDA state, the DSpark draft's ring
+    included, is three consecutive rows (``UnifiedPoolPlan.state_row``) of
+    the 23 MLA pools that host KDA layers, which the state engine registers
+    as well. No program reads the draft layers' pools, so they stay home.
     """
     # Such a pool exists only once a K3_PROGRAM server imported its module:
     # every other pool is told apart without importing the programs (jax).
@@ -175,26 +175,22 @@ def _k3_program_groups(pool: KVCache) -> Optional[RaidenKVCacheGroups]:
         return None
     from sglang_tpu.k3_programs import sglang_bridge as bridge
     from sglang_tpu.k3_programs.kimi_k3.layout import KDA, MLA, NUM_LAYERS
-    from sglang_tpu.k3_programs.kimi_k3.pools import draft_raw_pools
 
     caches, plan = full_pool.caches, full_pool.plan
     target = [caches[bridge.mla_layer_name(layer)] for layer in MLA]
     index = list(full_pool.index_pools)
-    draft = draft_raw_pools(caches)
     hosts = {}
     for layer in KDA:
         tensor = caches[bridge.kda_layer_name(layer)]
         hosts.setdefault(tensor.data_ptr(), tensor)
-    _assert_root_buffers("K3 unified pools", target + index + draft)
-    # The layer ids of K3UnifiedKVPool.get_kv_layer_ids: the draft band after
-    # the 93 layers, then the index-key pools.
-    draft_ids = range(NUM_LAYERS, NUM_LAYERS + len(draft))
-    index_ids = range(draft_ids.stop, draft_ids.stop + len(index))
+    _assert_root_buffers("K3 unified pools", target + index)
+    # K3UnifiedKVPool.get_kv_layer_ids numbers the index-key pools after the
+    # draft layers' band, which follows the 93 layers.
+    first_index = NUM_LAYERS + bridge.DSPARK_DRAFT_LAYERS
     return RaidenKVCacheGroups(
-        full=target + index + draft,
+        full=target + index,
         swa=[],
-        full_layer_ids=list(MLA) + list(index_ids) + list(draft_ids),
-        num_draft_full=len(draft),
+        full_layer_ids=list(MLA) + list(range(first_index, first_index + len(index))),
         state=list(hosts.values()),
         state_type=StateType.MAMBA,
         state_max_blocks=bridge.KDA_PER_POOL,
