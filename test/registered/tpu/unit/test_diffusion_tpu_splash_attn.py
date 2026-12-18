@@ -877,10 +877,18 @@ class TestTpuSplashDispatch(CustomTestCase):
     Lives in the TPU lane because importing sglang_tpu needs the TPU stack.
     """
 
+    def setUp(self):
+        from jax.experimental.pallas import tpu as pltpu
+
+        self.tpu_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+        patcher = patch.object(pltpu, "get_tpu_info", lambda: self.tpu_info)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_autotune_block_sizes_fit_the_vmem_budget(self):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        budget = int(tsa._V7X_VMEM_CAPACITY_BYTES * tsa._VMEM_BUDGET_FRACTION)
+        budget = int(self.tpu_info.vmem_capacity_bytes * tsa._VMEM_BUDGET_FRACTION)
         for q_seq, kv_seq in [
             (880, 3520),
             (4128, 4128),
@@ -928,7 +936,7 @@ class TestTpuSplashDispatch(CustomTestCase):
     def test_autotune_mxu_lockstep_prefers_odd_block_q(self):
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        budget = int(tsa._V7X_VMEM_CAPACITY_BYTES * tsa._VMEM_BUDGET_FRACTION)
+        budget = int(self.tpu_info.vmem_capacity_bytes * tsa._VMEM_BUDGET_FRACTION)
         for seq, odd_bq, even_bq in (
             (4096, 2304, 2048),
             (16384, 3328, 4096),
@@ -956,10 +964,11 @@ class TestTpuSplashDispatch(CustomTestCase):
 
         from sglang_tpu.multimodal_gen import tpu_splash_attn as tsa
 
-        # (chip, mxus_per_core, mxu_lockstep_penalty): only v7x is penalized.
+        # (chip, mxus_per_core, mxu_lockstep_penalty): num_mxus comes from
+        # TpuInfo (2 on both v7x and v6e); only v7x is penalized.
         for chip, mxus_per_core, mxu_lockstep_penalty in (
             (pltpu.ChipVersion.TPU_7X, 2, 0.185),
-            (pltpu.ChipVersion.TPU_V6E, 1, 0.0),
+            (pltpu.ChipVersion.TPU_V6E, 2, 0.0),
         ):
             info = pltpu.get_tpu_info_for_chip(chip, 1)
             with (
