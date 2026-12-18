@@ -505,22 +505,23 @@ def handle_rerun_failed_ci(
         if run.status != "completed":
             # A newer attempt is still in flight - nothing to recover.
             continue
+        if run.conclusion not in ("failure", "skipped", "cancelled", "timed_out"):
+            # action_required (fork PR awaiting approval) is deliberately left
+            # out: it needs an approval, not a rerun.
+            continue
         if (
             is_fork
+            and run.conclusion == "failure"
             and _workflow_file(run) == TPU_PR_WORKFLOW
-            and run.conclusion != "success"
         ):
             # pr-test-tpu fails closed on fork PRs (no WIF credentials), so
-            # skip the doomed rerun and notify once after the loop.
+            # skip the doomed rerun and notify once after the loop. Transient
+            # cancellations/timeouts still rerun so non-TPU forks can recover.
             print(
                 f"Skipping {run.name} (ID: {run.id}) on fork PR "
                 f"(conclusion={run.conclusion})."
             )
             fork_tpu_blocked = True
-            continue
-        if run.conclusion not in ("failure", "skipped", "cancelled", "timed_out"):
-            # action_required (fork PR awaiting approval) is deliberately left
-            # out: it needs an approval, not a rerun.
             continue
 
         print(f"Processing {run.conclusion} workflow: {run.name} (ID: {run.id})")

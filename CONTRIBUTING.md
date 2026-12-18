@@ -69,14 +69,15 @@ Labels are required and come from `scripts/ci/tpu/support_matrix_vocab.json`; ad
 6. Lint and CPU tests run automatically on every PR, from forks included, with no secrets involved.
 7. **TPU tests run on request**, because TPU capacity is limited. An authorized user adds the `run-ci` label after reading the diff and comments `/tag-and-rerun-ci` on the PR; that runs the TPU suite once for the current commit. A new push needs a new comment. `/rerun-failed-ci` reruns what failed. Only users listed in `.github/CI_PERMISSIONS.json` can run CI commands. A PR author can also rerun failed CI on their own PR with `/rerun-failed-ci`. Ask for the run in a PR comment once the CPU checks are green.
 
-   <a id="tpu-ci-for-fork-prs"></a>**Fork PRs cannot run TPU CI.** TPU jobs need credentials that GitHub withholds from fork branches, so on a fork PR that touches TPU code `PR Test (TPU)` fails instead of passing, and the PR cannot merge from that state. A collaborator with push access mirrors it:
+   <a id="tpu-ci-for-fork-prs"></a>**Fork PRs cannot run TPU CI.** TPU jobs need credentials that GitHub withholds from fork branches, so on a fork PR that touches TPU code `PR Test (TPU)` fails instead of passing, and the PR cannot merge from that state. After reviewing the full PR diff (especially `.github/workflows/`, `docker/`, and CI/test scripts), a collaborator with push access pins and mirrors the exact reviewed commit SHA:
 
    ```bash
-   git fetch https://github.com/<author>/sglang-torchtpu.git <branch>
-   git push origin FETCH_HEAD:refs/heads/mirror/pr-<number>
+   git fetch origin pull/<number>/head
+   git rev-parse FETCH_HEAD  # verify this matches the exact commit SHA you reviewed
+   git push origin <reviewed-sha>:refs/heads/mirror/pr-<number>
    ```
 
-   then opens a **draft** PR from `mirror/pr-<number>` titled `[DO NOT MERGE] <original title>` that links the original, and runs `/tag-and-rerun-ci` there. The original PR is the one that merges once the mirror's TPU checks are green. Re-mirror after each new push to the fork, and close the mirror and delete its branch when done.
+   then opens a **draft** PR from `mirror/pr-<number>` titled `[DO NOT MERGE] <original title>` that links the original, and runs `/tag-and-rerun-ci` there. Before merging the original PR, confirm its head SHA still matches the exact SHA that passed on the mirror. Re-review and re-mirror after each new push to the fork, and close the mirror and delete its branch when done.
 8. CODEOWNERS assigns reviewers for TPU paths. One approval plus code-owner review, all threads resolved, then a maintainer squash-merges.
 
 A new kernel ships with a correctness test against a reference. A new feature ships with a registered e2e test. Disabling a test is a registration change, `disabled="<reason, with an issue link>"`, and the test stays visible in the matrix as Disabled.

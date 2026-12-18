@@ -209,11 +209,13 @@ jobs:
       # /tag-and-rerun-ci re-runs. Only that re-run (attempt > 1) claims a slice.
       - name: Gate on an explicit trigger and TPU relevance
         id: gate
+        env:
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
         run: |
           if [[ "${{ steps.paths.outputs.tpu }}" != "true" && \
                 "${{ contains(fromJson(steps.pr.outputs.labels), 'tpu') }}" != "true" ]]; then
             echo "run=false" >> "$GITHUB_OUTPUT"
-          elif [[ "${{ github.event.pull_request.head.repo.full_name }}" != "${{ github.repository }}" ]]; then
+          elif [[ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]]; then
             echo "run=fork" >> "$GITHUB_OUTPUT"
           elif [[ "${{ github.run_attempt }}" == "1" ]]; then
             echo "run=needs-trigger" >> "$GITHUB_OUTPUT"
