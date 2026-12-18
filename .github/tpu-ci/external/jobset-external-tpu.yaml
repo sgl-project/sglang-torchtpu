@@ -169,10 +169,17 @@ spec:
                       # the files BEFORE anything can fail so a bring-up death is still attributed
                       # to the test, not the job.
                       echo "== test files: ${TEST_FILES} =="
+                      # tee reads the server output from a FIFO as a child of this shell.
+                      # Under a process substitution it is a child of the server, which
+                      # kills its children when a launch fails, before Python prints the
+                      # traceback, so the reason for the failure never reaches the log.
+                      rm -f /tmp/server.pipe
+                      mkfifo /tmp/server.pipe
+                      tee /tmp/server.log < /tmp/server.pipe &
                       # Normalization may move serving to another pod; the input
                       # leader forwards this port to that pod's reachable listener.
                       ( HOST=0.0.0.0 PORT=30000 ENABLE_PROFILER_ENDPOINT=0 ENABLE_COMPILE_CACHE=0 \
-                          bash "benchmark/tpu/${LAUNCH_SCRIPT}" ) > >(tee /tmp/server.log) 2>&1 &
+                          bash "benchmark/tpu/${LAUNCH_SCRIPT}" ) > /tmp/server.pipe 2>&1 &
                       spid=$!
                       if [ "$RANK" = "0" ]; then
                         ok=0
