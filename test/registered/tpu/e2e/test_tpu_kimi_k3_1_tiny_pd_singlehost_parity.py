@@ -17,7 +17,8 @@ radix cache holds it.
 Then two requests decode together while the decode retracts one every
 SGLANG_TEST_RETRACT_INTERVAL steps: the retracted request waits with its
 sparse-MLA pages and KDA state in host tensors and resumes on new pages and a
-new state slot. Both outputs must still equal the colocated engine's.
+new state slot. Both outputs must still equal the colocated engine's;
+test_tpu_retraction_host_copy.py checks the host copies byte for byte.
 """
 
 import argparse
