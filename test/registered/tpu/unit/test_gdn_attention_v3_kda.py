@@ -89,6 +89,25 @@ def _recurrence(q, k, v, gate, beta, state, scale):
     return output, running
 
 
+def _on_host(reference):
+    """Run an eager-JAX reference on the host CPU backend.
+
+    Dispatched op by op to the TPU, the conv half of these references was most
+    of their cost; on the host each op costs microseconds.
+    """
+
+    def run(**kwargs):
+        cpu = jax.devices("cpu")[0]
+        kwargs = {
+            name: jax.device_put(value, cpu) if isinstance(value, jax.Array) else value
+            for name, value in kwargs.items()
+        }
+        with jax.default_device(cpu):
+            return reference(**kwargs)
+
+    return run
+
+
 def _conv1d(x_full, conv_weight, conv_bias, query_len, kernel_size):
     acc = jnp.zeros((query_len, x_full.shape[-1]), dtype=jnp.float32)
     for k_idx in range(kernel_size):
@@ -113,6 +132,7 @@ def _split_qkv(qkv_seq, query_len, n_kq, n_v, d_k, d_v):
     return q_seq, k_seq, v_seq
 
 
+@_on_host
 def _kda_attention_ref(
     qkv,
     b,
@@ -208,6 +228,7 @@ def _kda_attention_ref(
     return (new_conv_state, new_recurrent_state), output
 
 
+@_on_host
 def _kda_attention_spec_ref(
     qkv,
     b,
