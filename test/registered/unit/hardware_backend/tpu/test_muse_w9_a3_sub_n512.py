@@ -29,6 +29,8 @@ class TestMuseW9A3SubN512(unittest.TestCase):
         rng = np.random.default_rng(20261217)
         for tp_i, ck_i, q_loc_i, n_dim_i in (
             (8, 512, 1024, 2048),
+            (8, 1024, 1024, 2048),
+            (8, 3072, 1024, 1024),
             (16, 1024, 512, 2048),
         ):
             mesh_cpu = Mesh(np.array(devs[:tp_i]), ("model",))
