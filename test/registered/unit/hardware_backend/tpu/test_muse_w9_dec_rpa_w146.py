@@ -301,11 +301,11 @@ class TestMuseW9DecRpaW146(unittest.TestCase):
             (8, 384, 168, 0, False, True, 7500.0),
             (8, 512, 128, 0, False, True, 7500.0),
             (8, 128, 514, 0, False, False, None),
-            (8, 256, 272, 0, True, False, None),
+            (8, 256, 272, 0, False, False, None),  # w159 enables B=256 136K RG <=306/390KiB
             (8, 256, 514, 0, True, False, None),
             (8, 384, 192, 0, True, False, None),
             (8, 512, 256, 0, True, False, None),
-            (16, 256, 281, 0, True, False, None),  # >274 KiB TP=16 compacted HBM guard (w157 enables <=274 KiB)
+            (16, 256, 337, 0, True, False, None),  # >322 KiB TP=16 RG compacted HBM guard (w159 enables <=322 KiB)
         )
         for tp, bw, pf, sg, want_hbm, comp, cap_kb in cases:
             kw, im_kb = _run_case(tp, bw, pf, sh_grp=sg, compile_aot=comp)

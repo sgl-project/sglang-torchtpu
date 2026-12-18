@@ -715,7 +715,7 @@ class TestMuseW9DecRpaW158(unittest.TestCase):
             ("GUARD_TP16_B64_W4_64K_RG_G4S3", 16, 64, 128, 128, 0, rm_rg16, "1", False, True, (4, 3)),
             ("GUARD_TP16_B64_W2_1K_P4_RG_G8S3", 16, 64, 4, 4, 0, rm_rg16, "0", False, True, (8, 3)),
             ("GUARD_TP8_B256_156K_P313_SH64_HBM", 8, 256, 313, 313, 64, rm64_8, "0", True, True, (4, 4)),
-            ("GUARD_TP8_B256_152K_P304_RG_HBM", 8, 256, 304, 304, 0, rm_rg8, "0", True, True, (4, 4)),
+            ("GUARD_TP8_B256_156K_P313_RG_HBM", 8, 256, 313, 313, 0, rm_rg8, "0", True, True, (4, 4)),
             ("GUARD_TP8_B384_108K_P217_SH32_HBM", 8, 384, 217, 217, 32, rm32_8, "0", True, True, (4, 4)),
             ("GUARD_TP8_B384_104K_P208_RG_HBM", 8, 384, 208, 208, 0, rm_rg8, "0", True, True, (4, 4)),
             ("GUARD_TP8_B384_104K_UNCOMP_NO_HOIST", 8, 384, 208, 5, 32, rm32_8, "0", False, False, (4, 4)),

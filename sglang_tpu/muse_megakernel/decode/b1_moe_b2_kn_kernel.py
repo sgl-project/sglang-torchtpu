@@ -4694,6 +4694,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     rows == 256
                     or (rows == 128 and (max_num_seqs * pps_ful * 4 > 260 * 1024))
                     or (rows == 384 and (max_num_seqs * pps_ful * 4 > 252 * 1024))
+                    or (rows == 512 and sh_grp_ful in (0, 32, 64))
                 )
             )
             or (
@@ -4733,14 +4734,15 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         rows == 128
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
-    # Wave-146/158 (STRICT 0-ULP): Keep TP=8 D2 non-Quest page tables in SMEM with O(1)
-    # stride=256 SWA compaction up to 306 KiB at B=256 (152K P305 SH64=344 KiB: -1.74% 15/15;
-    # 156K P313 guarded), 314 KiB at B=384 shared (104K P209 SH32=320.5 KiB: -1.97% 15/15 w/
-    # hoist; 108K P217 & SH64 & RG guarded), and 290 KiB at B=512 SH32 (72K P145 SH32=295 KiB:
-    # -3.32% 15/15, +2.70% E2E; 68K..72K SH64 & 74K P149 & RG guarded).
+    # Wave-146/158/159 (STRICT 0-ULP): Keep TP=8 D2 non-Quest page tables in SMEM with O(1)
+    # stride=256 SWA compaction up to 322 KiB at B=256 SH32 (144K..160K P321: -2.04%..-2.47%
+    # 15/15) / 306 KiB at B=256 SH64 & RG (152K P305 SH64=344 KiB -1.74%..-1.90%, 152K RG
+    # -0.39% 14/15; 156K P313 guarded), 314 KiB at B=384 shared (104K P209 SH32=320.5 KiB:
+    # -1.97% 15/15 w/ hoist; 108K P217 & SH64 & RG guarded), and 290 KiB at B=512 SH32
+    # (72K P145 SH32=295 KiB: -3.32% 15/15, +2.70% E2E; 68K..72K SH64 & 74K P149 & RG guarded).
     _d2_swa_small_w158 = use_swa_compact or (max_num_seqs * pps_swa * 4 <= 24 * 1024)
     _d2_pg_cap_w158 = (
-        (306 if _d2_swa_small_w158 else 260)
+        ((322 if sh_grp_ful == 32 else 306) if _d2_swa_small_w158 else 260)
         if rows == 256
         else (
             (314 if (_d2_swa_small_w158 and sh_grp_ful > 0) else 260)
@@ -4749,7 +4751,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
     )
     _d2_smem_tot_w158 = (
-        (346 if sh_grp_ful > 0 else 312)
+        (346 if sh_grp_ful > 0 else 390)
         if rows == 256
         else (326 if rows == 384 else 296)
     )
@@ -4762,30 +4764,61 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         )
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
-    # Wave-154/156/157/158 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
-    # 297 KiB (compacted, covers 296K P593=296.5 KiB: SH32 -5.81%, SH64 -1.50%; 304K P609
-    # guarded) / 260 KiB at B=128, 274 KiB (compacted, covers 136K P273=273 KiB: -6.18%;
-    # 140K P281 guarded) / 232 KiB at B=256, and 254 KiB (compacted, covers 84K P169=253.5 KiB:
-    # -5.78%; 88K P177 guarded) / 252 KiB at B=384, with combined (pg_ful + plan SMEM)
-    # <= 376 KiB at B=128 compacted, <= 320 KiB at B=256 compacted, else <= 295 KiB.
-    _bd4_pg_cap_w156 = (
-        (297 if use_swa_compact else 260)
-        if rows == 128
-        else (
-            (274 if use_swa_compact else 232)
-            if rows == 256
-            else (254 if use_swa_compact else 252)
+    # Wave-154/156/157/158/159 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM
+    # with O(1) stride=256 SWA compaction up to W179/W181/W182 silicon-verified +1-page caps:
+    # - B=128: <=322 KiB RG (304K..320K -0.51%..-0.68%), <=297 KiB SH32/SH64 (296K -5.81%/-1.50%),
+    #   <=260 KiB uncompacted/SH>=128.
+    # - B=256: <=322 KiB RG (144K..160K -0.34%..-0.92%, 168K guarded), <=306 KiB SH64 (144K..152K
+    #   -1.19%..-1.31% 15/15, 156K guarded), <=274 KiB SH32 (136K -6.18%, 140K guarded) / <=232 uncomp.
+    # - B=384: <=290 KiB RG/SH64 (88K..96K -0.56%..-1.36% 15/15, 100K guarded), <=254 KiB SH32
+    #   (84K -5.78%, 88K guarded) / <=252 uncomp.
+    # - B=512 (w159): <=266 KiB RG (32K..66K -2.20%..-3.48% 15/15, 68K guarded), <=226 KiB SH32
+    #   (48K..56K -5.14%..-5.46% 15/15, 60K guarded), <=274 KiB SH64 (64K..68K -0.60%..-3.08% 15/15,
+    #   72K guarded); SH128/SH256 stay in HBM.
+    if rows == 128:
+        _bd4_pg_cap_w156 = (
+            (322 if sh_grp_ful == 0 else (297 if sh_grp_ful in (32, 64) else 260))
+            if use_swa_compact
+            else 260
         )
-    )
-    _bd4_smem_tot_w157 = (
-        376
-        if (rows == 128 and use_swa_compact)
-        else (320 if (rows == 256 and use_swa_compact) else 295)
-    )
+        _bd4_smem_tot_w157 = (
+            (406 if sh_grp_ful == 0 else (376 if sh_grp_ful in (32, 64) else 295))
+            if use_swa_compact
+            else 295
+        )
+    elif rows == 256:
+        _bd4_pg_cap_w156 = (
+            (322 if sh_grp_ful == 0 else (306 if sh_grp_ful == 64 else 274))
+            if use_swa_compact
+            else 232
+        )
+        _bd4_smem_tot_w157 = (
+            (410 if sh_grp_ful == 0 else (346 if sh_grp_ful == 64 else (320 if sh_grp_ful == 32 else 295)))
+            if use_swa_compact
+            else 295
+        )
+    elif rows == 384:
+        _bd4_pg_cap_w156 = (
+            (290 if sh_grp_ful in (0, 64) else (254 if sh_grp_ful == 32 else 252))
+            if use_swa_compact
+            else 252
+        )
+        _bd4_smem_tot_w157 = (
+            (372 if sh_grp_ful == 0 else (320 if sh_grp_ful == 64 else 295))
+            if use_swa_compact
+            else 295
+        )
+    else:
+        _bd4_pg_cap_w156 = (
+            (266 if sh_grp_ful == 0 else (226 if sh_grp_ful == 32 else (274 if sh_grp_ful == 64 else 0)))
+            if (rows == 512 and use_swa_compact)
+            else 0
+        )
+        _bd4_smem_tot_w157 = 342 if (rows == 512 and sh_grp_ful == 0) else 295
     _bd4_keep_pg_smem_w154 = (
         world_size == 16
         and kv_pack_bd4
-        and rows in (128, 256, 384)
+        and rows in (128, 256, 384, 512)
         and (max_num_seqs * pps_ful * 4 <= _bd4_pg_cap_w156 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= _bd4_smem_tot_w157 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
@@ -5591,6 +5624,86 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 smem_words=2 + 3,
                 scope2_shapes=tuple(_s2_s157),
             )
+    # Wave-159 (dec-rpa-w159, STRICT 0-ULP): Extend w152 TP=16 BD4 SH32 c=4096 s=4 (sub=0) to
+    # rows == 512 (pps_ful > 32, priv_group_size * priv_blk_pages <= 16: -1.96%/-348KB at 64K
+    # and -1.12%/-347KB at 128K 15/15, stacking cleanly w/ B=512 keep_pg_smem to -5.42%..-5.46%
+    # at 52K..56K; placed below w157 to remain 100% disjoint from folded w152).
+    if (
+        world_size == 16
+        and kv_pack_bd4
+        and sh_grp_ful == 32
+        and rows == 512
+        and pps_ful > 32
+        and ("batchfull" in _ful_toks_121)
+        and (not plan_ful["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_ful))
+        and not (
+            _ful_toks_121
+            & {
+                "noprivgrp",
+                "privg2",
+                "privg4",
+                "privg8",
+                "privg16",
+                "c8192",
+                "c8k",
+                "c16384",
+                "c16k",
+                "shc4096",
+                "shc8192",
+                "shc1024",
+                "c2048",
+                "shsub4k",
+                "shsub2k",
+                "shsub1k",
+                "shsub512",
+                "noshsub",
+            }
+        )
+        and plan_ful["cfg"].shared_group_size == 32
+        and (2 <= plan_ful["cfg"].priv_group_size * plan_ful["cfg"].priv_blk_pages <= 16)
+        and (not plan_ful["cfg"].shared_fp8_pv_only)
+        and bool(plan_ful["cfg"].shared_fp8_qkpv)
+        and plan_ful["cfg"].chunk_sz in (4096, 8192)
+        and plan_ful["cfg"].num_slots == 3
+    ):
+        _cf_159 = plan_ful["cfg"]
+        _ps_159 = phys_ful * 4
+        _mp_159 = max(1, 4096 // max(_ps_159, 1))
+        _sp_159 = max(_mp_159, _cf_159.priv_group_size * _cf_159.priv_blk_pages)
+        _blks_159 = cdiv(max(pps_ful, 1), _mp_159)
+        _pg_smem_159 = 0 if pg_ful_in_hbm else max_num_seqs * pps_ful
+        _sh_w_159 = 4 * max(sh_grp_ful * _blks_159, 0)
+        if (_pg_smem_159 + 2 + 4 + _sh_w_159) * 4 > 960 * 1024:
+            _sh_w_159 = 0
+        _smem_159 = 2 + 4 + _sh_w_159
+        _s2_159 = list(plan_ful["scope2_shapes"])
+        _bkv_159 = _s2_159[2]
+        if (
+            (_pg_smem_159 + _smem_159) * 4 <= 960 * 1024
+            and len(_bkv_159.shape) == 6
+            and int(_bkv_159.shape[0]) == _cf_159.num_slots
+        ):
+            _sc_159 = plan_ful["short_cfg"]
+            _s2_159[2] = pltpu.VMEM((4, _sp_159, *_bkv_159.shape[2:]), _bkv_159.dtype)
+            plan_ful = dict(
+                plan_ful,
+                cfg=dataclasses.replace(
+                    _cf_159,
+                    chunk_sz=4096,
+                    max_ring_pages=_mp_159,
+                    sh_sub_chunk=0,
+                    num_slots=4,
+                ),
+                short_cfg=(
+                    dataclasses.replace(_sc_159, num_slots=4)
+                    if _sc_159 is not None
+                    else None
+                ),
+                slot_pg=_sp_159,
+                smem_words=_smem_159,
+                scope2_shapes=tuple(_s2_159),
+            )
     # Wave-126 (mk-decode-w126, STRICT 0-ULP): TP=8 D2 B in (384, 512) non-shared SWA swabatch g=8,s=3
     # (15.0 MiB split SWA -> existing hoist_split_b2): wins 8K..256K across W4A8/BF16 (-322..-453us B=512,
     # -627..-880us B=384; preserves shared pbf16, 1K/8K B=384, and explicit nobatch8/batch4/slot opt-outs).
@@ -5954,13 +6067,18 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 8
             and kv_pack_dense2
             and rows == 256
-            and sh_grp_ful == 256
+            and (
+                sh_grp_ful == 256
+                or (sh_grp_ful in (32, 64, 128) and plan_ful["cfg"].chunk_sz >= 4096)
+            )
             and bool(plan_ful["cfg"].shared_fp8_qkpv)
             and (st["config"].tile_m < 128)
         ):
-            # Wave-137 (STRICT 0-ULP): demote promote_tp8_b3_hoist -> promote_tp8_b3_scoped on TP=8
-            # B=256 SH256 (s=3 has 12 MiB bkv <= 15 MiB) so 32 MiB w_pre+w_qkv+w_gate is scoped to
-            # Scope-3 instead of colliding with Scope-2 SH256 RPAd (rescues 78.90M > 63.94M VMEM OOM).
+            # Wave-137/159 (STRICT 0-ULP): demote promote_tp8_b3_hoist -> promote_tp8_b3_scoped on
+            # TP=8 B=256 SH32/64/128/256 shfp8 (c>=4096 s=3 has 10..12 MiB bkv <= 12 MiB + 10.3..10.9
+            # MiB spills) so 18 MiB w_pre+w_qkv+w_gate is scoped to Scope-3 instead of colliding with
+            # Scope-2 RPAd (rescues 69.08M SH32, 72.67..72.70M SH64, 78.90M SH256 > 63.94M VMEM OOM;
+            # zero effect when s>=4 already sets split_b2_rpad_ful=True).
             split_b2_rpad_ful = True
         if (
             world_size == 8

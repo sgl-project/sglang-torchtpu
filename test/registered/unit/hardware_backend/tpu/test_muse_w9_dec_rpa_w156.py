@@ -647,7 +647,7 @@ class TestMuseW9DecRpaW156(unittest.TestCase):
             ("GUARD_B256_120K_SH32_PGSMEM_SWAC", 256, 240, 32, rm32_sh, "0", False),
             ("GUARD_B256_140K_SH32_PG_HBM", 256, 280, 32, rm32_sh, "1", True),
             ("GUARD_B384_88K_SH32_PG_HBM", 384, 176, 32, rm32_sh, "1", True),
-            ("GUARD_B384_W4_80K_RG_PG_HBM", 384, 160, 0, rm_rg, "1", True),
+            ("GUARD_B384_W4_100K_RG_PG_HBM", 384, 201, 0, rm_rg, "1", True),
             ("GUARD_B256_116K_SH256_C4K_PG_HBM", 256, 232, 256, f"{rm256_bf},shc4096", "0", True),
             ("GUARD_B512_64K_SH32_PG_HBM", 512, 128, 32, rm32_sh, "1", True),
             ("GUARD_B128_256K_SH32_PGSMEM", 128, 512, 32, rm32_sh, "0", False),
