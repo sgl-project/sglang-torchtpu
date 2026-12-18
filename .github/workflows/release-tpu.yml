@@ -1,7 +1,13 @@
 # Release the TPU image and wheels.
 #
-#   build -> smoke (TPU) -> scan -> wheels ─┬─> publish-image (approval) ─> release
-#                                           └─> release (draft, target=none)
+# Manual release (workflow_dispatch):
+#   build -> smoke (TPU) + scan + wheels ─┬─> publish-image (tpu-release approval) ─> release
+#                                         └─> release (draft, target=none)
+#
+# Nightly release (schedule, or workflow_dispatch with image_tag=dev-tpu):
+#   build -> smoke (TPU) + scan ─> publish-image (tpu-nightly-release, unattended)
+#   Pushes dev-tpu + nightly-dev-tpu-YYYYMMDD-<short_sha> and keeps the 14 most recent
+#   dated tags. Skips wheels and GitHub Release.
 #
 # The image that passed smoke and scan is the one published: publish-image copies
 # that digest from the private CI registry to Docker Hub instead of rebuilding.
@@ -10,6 +16,7 @@
 # dev-<name>-tpu instead of v<version>-tpu, e.g. to build a feature branch while
 # its CI runs. A dev tag can be republished (it moves, like the CUDA dev tags);
 # v<version>-tpu never is. Such a run only ever makes a draft GitHub Release.
+# Setting `image_tag=dev-tpu` runs the nightly flow manually (e.g. target=staging).
 #
 # `target` picks how far a run goes:
 #   none     build, smoke, scan, wheels; draft GitHub Release. Nothing leaves the
@@ -20,9 +27,13 @@
 # Wheels go to the GitHub Release, not PyPI: the fork's sglang cannot take the
 # `sglang` name there, and sglang-tpu alone would pull upstream sglang from PyPI.
 name: Release (TPU)
-run-name: "Release (TPU) ${{ inputs.image_tag || format('v{0}-tpu', inputs.version) }} [${{ inputs.target }}]"
+run-name: "Release (TPU) ${{ github.event_name == 'schedule' && 'nightly [prod]' || format('{0} [{1}]', inputs.image_tag || format('v{0}-tpu', inputs.version), inputs.target) }}"
 
 on:
+  schedule:
+    # 06:00 UTC (22:00 PST / 23:00 PDT): between the 17:00 PT accuracy suite
+    # and the 01:00 PT nightly suite, avoiding peak TPU slice contention.
+    - cron: "0 6 * * *"
   workflow_dispatch:
     inputs:
       ref:
@@ -30,8 +41,9 @@ on:
         required: true
         default: main
       version:
-        description: "TPU release version, e.g. 0.1.0 (sglang-tpu wheel; image tag v0.1.0-tpu)"
-        required: true
+        description: "TPU release version, e.g. 0.1.0 (required unless image_tag=dev-tpu)"
+        required: false
+        default: ""
       target:
         description: "none = dry run (private only), staging = lmsysorg/sglang-staging, prod = lmsysorg/sglang"
         required: true
@@ -39,11 +51,11 @@ on:
         type: choice
         options: [none, staging, prod]
       image_tag:
-        description: "Optional pre-release image tag, dev-<name>-tpu (e.g. dev-myfeature-tpu). Empty = v<version>-tpu"
+        description: "Optional pre-release tag: dev-tpu (nightly) or dev-<name>-tpu. Empty = v<version>-tpu"
         required: false
         default: ""
       allow_vulnerabilities:
-        description: "Publish even if the scan finds fixable CRITICAL vulnerabilities"
+        description: "Publish even if the scan finds fixable CRITICAL vulnerabilities (manual runs only)"
         required: false
         default: false
         type: boolean
@@ -52,7 +64,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-tpu-${{ inputs.image_tag || inputs.version }}
+  group: release-tpu-${{ (github.event_name == 'schedule' || inputs.image_tag == 'dev-tpu') && 'nightly' || inputs.image_tag || inputs.version }}
   cancel-in-progress: false
 
 env:
@@ -66,6 +78,8 @@ env:
   # Trivy removes old releases (0.56.2 is gone); bump both together.
   TRIVY_VERSION: 0.75.0
   TRIVY_SHA256: c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
+  # Number of most recent dated nightly-dev-tpu-* tags to retain per repo.
+  KEEP_NIGHTLY_COUNT: "14"
 
 jobs:
   resolve:
@@ -76,16 +90,20 @@ jobs:
       version: ${{ steps.r.outputs.version }}
       sglang_version: ${{ steps.r.outputs.sglang_version }}
       image_tag: ${{ steps.r.outputs.image_tag }}
+      dated_tag: ${{ steps.r.outputs.dated_tag }}
       dev: ${{ steps.r.outputs.dev }}
+      nightly: ${{ steps.r.outputs.nightly }}
       image_repo: ${{ steps.r.outputs.image_repo }}
       release_tag: ${{ steps.r.outputs.release_tag }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.ref }}
+          ref: ${{ inputs.ref || 'main' }}
           persist-credentials: false
       - id: r
         env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_REF: ${{ inputs.ref }}
           IN_VERSION: ${{ inputs.version }}
           IN_TARGET: ${{ inputs.target }}
           # Via env so a crafted input cannot break out of the script.
@@ -93,57 +111,94 @@ jobs:
           RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
-          version="${IN_VERSION#v}"
+          sha="$(git rev-parse HEAD)"
           sglang_version="${FORK_SGLANG_VERSION}"
-          # X.Y.Z or X.Y.Z.postN, the forms upstream release tags use.
-          for v in "$version" "$sglang_version"; do
-            if ! [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
-              echo "::error::versions must look like 0.1.0 or 0.1.0.post1, got '$v'"
+          if ! [[ "$sglang_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
+            echo "::error::FORK_SGLANG_VERSION must look like 0.5.22 or 0.5.22.post1, got '$sglang_version'"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$IN_IMAGE_TAG" = "dev-tpu" ]; then
+            nightly=true
+            dev=true
+            if [ "$EVENT_NAME" = "schedule" ]; then
+              target="prod"
+              ref="main"
+            else
+              target="${IN_TARGET:-none}"
+              ref="${IN_REF:-main}"
+            fi
+            # Only main may advance lmsysorg/sglang:dev-tpu.
+            if [ "$target" = "prod" ] && [ "$ref" != "main" ]; then
+              echo "::error::refusing to publish prod nightly tags from non-main ref '${ref}' (use staging, or image_tag=dev-<name>-tpu)"
               exit 1
             fi
-          done
-          case "$IN_TARGET" in
-            prod)    image_repo=lmsysorg/sglang ;;
-            staging) image_repo=lmsysorg/sglang-staging ;;
-            *)       image_repo="" ;;
-          esac
-          # Whole-string checks (a '^...$' regex anchors per line): dev-<name>-tpu,
-          # lowercase alphanumerics, '.' and '-' only.
-          dev=false
-          image_tag="v${version}-tpu"
-          if [ -n "$IN_IMAGE_TAG" ]; then
-            case "$IN_IMAGE_TAG" in
-              *[!a-z0-9.-]*|dev--tpu|dev-.*|*.-tpu|*--tpu)
-                echo "::error::image_tag must look like dev-<name>-tpu, got '$IN_IMAGE_TAG'"
-                exit 1
-                ;;
-              dev-?*-tpu) ;;
-              *)
-                echo "::error::image_tag must look like dev-<name>-tpu, got '$IN_IMAGE_TAG'"
-                exit 1
-                ;;
+            case "$target" in
+              prod)    image_repo=lmsysorg/sglang ;;
+              staging) image_repo=lmsysorg/sglang-staging ;;
+              *)       image_repo="" ;;
             esac
-            dev=true
-            image_tag="$IN_IMAGE_TAG"
-          fi
-          # `tpu-` keeps the git tag clear of the upstream v* tags synced into this repo.
-          if [ "$dev" = true ]; then
-            release_tag="tpu-${image_tag}.${RUN_ID}"
-          elif [ "$IN_TARGET" = prod ]; then
-            release_tag="tpu-v${version}"
+            date_tag="$(date -u +%Y%m%d)"
+            version="0.0.0.dev${date_tag}"
+            image_tag="dev-tpu"
+            dated_tag="nightly-dev-tpu-${date_tag}-${sha:0:7}"
+            release_tag=""
           else
-            release_tag="tpu-v${version}-${IN_TARGET}.${RUN_ID}"
+            nightly=false
+            dated_tag=""
+            target="${IN_TARGET}"
+            version="${IN_VERSION#v}"
+            # X.Y.Z or X.Y.Z.postN, the forms upstream release tags use.
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?$ ]]; then
+              echo "::error::version must look like 0.1.0 or 0.1.0.post1, got '$version'"
+              exit 1
+            fi
+            case "$target" in
+              prod)    image_repo=lmsysorg/sglang ;;
+              staging) image_repo=lmsysorg/sglang-staging ;;
+              *)       image_repo="" ;;
+            esac
+            # Whole-string checks (a '^...$' regex anchors per line): dev-<name>-tpu,
+            # lowercase alphanumerics, '.' and '-' only.
+            dev=false
+            image_tag="v${version}-tpu"
+            if [ -n "$IN_IMAGE_TAG" ]; then
+              case "$IN_IMAGE_TAG" in
+                *[!a-z0-9.-]*|dev--tpu|dev-.*|*.-tpu|*--tpu)
+                  echo "::error::image_tag must look like dev-<name>-tpu, got '$IN_IMAGE_TAG'"
+                  exit 1
+                  ;;
+                dev-?*-tpu) ;;
+                *)
+                  echo "::error::image_tag must look like dev-<name>-tpu, got '$IN_IMAGE_TAG'"
+                  exit 1
+                  ;;
+              esac
+              dev=true
+              image_tag="$IN_IMAGE_TAG"
+            fi
+            # `tpu-` keeps the git tag clear of the upstream v* tags synced into this repo.
+            if [ "$dev" = true ]; then
+              release_tag="tpu-${image_tag}.${RUN_ID}"
+            elif [ "$target" = prod ]; then
+              release_tag="tpu-v${version}"
+            else
+              release_tag="tpu-v${version}-${target}.${RUN_ID}"
+            fi
           fi
+
           {
-            echo "sha=$(git rev-parse HEAD)"
+            echo "sha=${sha}"
             echo "version=${version}"
             echo "sglang_version=${sglang_version}"
             echo "image_tag=${image_tag}"
+            echo "dated_tag=${dated_tag}"
             echo "dev=${dev}"
+            echo "nightly=${nightly}"
             echo "image_repo=${image_repo}"
             echo "release_tag=${release_tag}"
           } >> "$GITHUB_OUTPUT"
-          echo "Releasing $(git rev-parse HEAD) as ${image_tag}, sglang ${sglang_version} (target: ${IN_TARGET})"
+          echo "Releasing ${sha} as ${image_tag}${dated_tag:+ (+ ${dated_tag})}, sglang ${sglang_version} (target: ${target}, nightly: ${nightly})"
 
   build:
     needs: resolve
@@ -168,14 +223,14 @@ jobs:
       test_file: test/registered/tpu/e2e/test_tpu_qwen3_0_6b_singlehost_smoke.py
       platform: tpu_oot
       weights_pvc: model-weights
-      run_name: release-smoke
-      display_name: release-smoke
+      run_name: ${{ needs.resolve.outputs.nightly == 'true' && 'nightly-release-smoke' || 'release-smoke' }}
+      display_name: ${{ needs.resolve.outputs.nightly == 'true' && 'nightly-release-smoke' || 'release-smoke' }}
     permissions:
       contents: read
       id-token: write
 
   scan:
-    needs: build
+    needs: [resolve, build]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -201,7 +256,8 @@ jobs:
           IMAGE: ${{ needs.build.outputs.digest }}
           TRIVY_USERNAME: oauth2accesstoken
           TRIVY_PASSWORD: ${{ steps.auth.outputs.access_token }}
-          ALLOW: ${{ inputs.allow_vulnerabilities }}
+          ALLOW: ${{ github.event_name == 'workflow_dispatch' && inputs.allow_vulnerabilities }}
+          NIGHTLY: ${{ needs.resolve.outputs.nightly }}
         run: |
           set -euo pipefail
           # Full report for the record; the gate below only counts what a fix exists for.
@@ -210,7 +266,9 @@ jobs:
           { echo '### Trivy (HIGH, CRITICAL)'; echo '```'; head -c 60000 trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           if ! trivy image --quiet --scanners vuln --severity CRITICAL --ignore-unfixed \
                  --exit-code 1 --format table "$IMAGE"; then
-            if [ "$ALLOW" = true ]; then
+            if [ "$NIGHTLY" = true ]; then
+              echo "::warning::fixable CRITICAL vulnerabilities found; continuing (nightly scan is warn-only)"
+            elif [ "$ALLOW" = true ]; then
               echo "::warning::fixable CRITICAL vulnerabilities found; continuing (allow_vulnerabilities)"
             else
               echo "::error::fixable CRITICAL vulnerabilities found; see the summary"
@@ -226,6 +284,7 @@ jobs:
 
   wheels:
     needs: resolve
+    if: needs.resolve.outputs.nightly != 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -305,11 +364,11 @@ jobs:
     # the GitHub Release (their dependency check cannot reach every index the
     # image installs from).
     needs: [resolve, build, smoke, scan]
-    if: inputs.target != 'none'
+    if: needs.resolve.outputs.image_repo != ''
     runs-on: ubuntu-latest
-    # Required reviewers on this environment are the approval step. It also holds
-    # the Docker Hub credential, so no other job can read it.
-    environment: tpu-release
+    # Manual releases use `tpu-release` (required reviewers approval gate).
+    # Nightly runs use `tpu-nightly-release` (no required reviewers, restricted to `main`).
+    environment: ${{ needs.resolve.outputs.nightly == 'true' && 'tpu-nightly-release' || 'tpu-release' }}
     permissions:
       contents: read
       id-token: write
@@ -326,46 +385,160 @@ jobs:
           SRC: ${{ needs.build.outputs.digest }}
           REPO: ${{ needs.resolve.outputs.image_repo }}
           TAG: ${{ needs.resolve.outputs.image_tag }}
+          DATED_TAG: ${{ needs.resolve.outputs.dated_tag }}
           DEV: ${{ needs.resolve.outputs.dev }}
+          NIGHTLY: ${{ needs.resolve.outputs.nightly }}
           GAR_TOKEN: ${{ steps.auth.outputs.access_token }}
           DOCKERHUB_USERNAME: ${{ secrets.LMSYS_DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.LMSYS_DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
           # lmsysorg/sglang also carries the CUDA tags (latest, vX.Y.Z, dev-*); only
-          # ever write a -tpu tag there: v<version>-tpu, or dev-<name>-tpu checked
-          # in resolve.
-          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?-tpu$ ]] \
-            && ! { [ "$DEV" = true ] && [[ "$TAG" =~ ^dev-[a-z0-9.-]+-tpu$ ]]; }; then
-            echo "::error::refusing to push non-TPU tag '$TAG'"
-            exit 1
+          # ever write TPU tags there: v<version>-tpu, dev-<name>-tpu, or nightly
+          # dev-tpu + nightly-dev-tpu-YYYYMMDD-<sha>.
+          tags=()
+          if [ "$NIGHTLY" = true ]; then
+            if [ "$TAG" != "dev-tpu" ]; then
+              echo "::error::refusing to push unexpected nightly rolling tag '$TAG'"
+              exit 1
+            fi
+            if ! [[ "$DATED_TAG" =~ ^nightly-dev-tpu-[0-9]{8}-[0-9a-f]{7}$ ]]; then
+              echo "::error::refusing to push unexpected nightly dated tag '$DATED_TAG'"
+              exit 1
+            fi
+            tags=("$DATED_TAG" "$TAG")
+          else
+            if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.post[0-9]+)?-tpu$ ]] \
+              && ! { [ "$DEV" = true ] && [[ "$TAG" =~ ^dev-[a-z0-9.-]+-tpu$ ]]; }; then
+              echo "::error::refusing to push non-TPU tag '$TAG'"
+              exit 1
+            fi
+            tags=("$TAG")
           fi
           curl -sSfL "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" \
             | tar -xz crane
           ./crane auth login "${SRC%%/*}" -u oauth2accesstoken --password-stdin <<< "$GAR_TOKEN"
           ./crane auth login index.docker.io -u "$DOCKERHUB_USERNAME" --password-stdin <<< "$DOCKERHUB_TOKEN"
-          dst="docker.io/${REPO}:${TAG}"
-          # v<version>-tpu is immutable once published. A dev-<name>-tpu tag moves
-          # like the CUDA dev tags: overwrite it, recording the digest it replaced.
-          if old="$(./crane digest "$dst" 2>/dev/null)"; then
-            if [ "$DEV" != true ]; then
-              echo "::error::$dst already exists; bump the version (e.g. .post1) instead of overwriting"
+          want="${SRC#*@}"
+          for t in "${tags[@]}"; do
+            dst="docker.io/${REPO}:${t}"
+            # v<version>-tpu is immutable once published. Dev and nightly tags move
+            # like the CUDA dev tags: overwrite them, recording the digest replaced.
+            if old="$(./crane digest "$dst" 2>/dev/null)"; then
+              if [ "$DEV" != true ]; then
+                echo "::error::$dst already exists; bump the version (e.g. .post1) instead of overwriting"
+                exit 1
+              fi
+              echo "overwriting $dst (was $old)" | tee -a "$GITHUB_STEP_SUMMARY"
+            fi
+            # A copy, not a rebuild: the bytes that passed smoke and scan.
+            ./crane copy "$SRC" "$dst"
+            got="$(./crane digest "$dst")"
+            [ "$got" = "$want" ] || { echo "::error::digest mismatch for $dst: pushed $got, tested $want"; exit 1; }
+            echo "published $dst ($got)" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - name: Prune old nightly-dev-tpu tags
+        if: needs.resolve.outputs.nightly == 'true'
+        env:
+          REPO: ${{ needs.resolve.outputs.image_repo }}
+          CURRENT_DATED_TAG: ${{ needs.resolve.outputs.dated_tag }}
+          DOCKERHUB_USERNAME: ${{ secrets.LMSYS_DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.LMSYS_DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          login_resp="$(
+            jq -n --arg username "$DOCKERHUB_USERNAME" --arg password "$DOCKERHUB_TOKEN" \
+              '{username: $username, password: $password}' \
+              | curl -sS -H "Content-Type: application/json" \
+                  -X POST --data-binary @- \
+                  https://hub.docker.com/v2/users/login/
+          )"
+          token="$(printf '%s' "$login_resp" | jq -r '.token // empty')"
+          if [ -z "$token" ]; then
+            echo "::error::Docker Hub login failed; check LMSYS_DOCKERHUB_USERNAME / LMSYS_DOCKERHUB_TOKEN"
+            exit 1
+          fi
+
+          auth_cfg="${RUNNER_TEMP}/dockerhub.curl"
+          ( umask 077 && printf 'header = "Authorization: JWT %s"\n' "$token" > "$auth_cfg" )
+          trap 'rm -f "$auth_cfg"' EXIT
+
+          # Filter server-side by name prefix so unrelated tags in lmsysorg/sglang
+          # cannot crowd out the 100-item page.
+          url="https://hub.docker.com/v2/repositories/${REPO}/tags/?name=nightly-dev-tpu-&page_size=100"
+          raw_tags=()
+          page=0
+          while [ -n "$url" ] && (( page < 10 )); do
+            page=$((page + 1))
+            resp="$(curl -sSf -K "$auth_cfg" "$url")"
+            page_tags="$(
+              printf '%s' "$resp" | jq -r '
+                .results[]?
+                | select(.name | test("^nightly-dev-tpu-[0-9]{8}-[0-9a-f]{7}$"))
+                | "\(.last_updated // "")|\(.name)"'
+            )"
+            while IFS= read -r entry; do
+              if [ -n "$entry" ]; then
+                raw_tags+=("$entry")
+              fi
+            done <<< "$page_tags"
+            url="$(printf '%s' "$resp" | jq -r '.next // empty')"
+          done
+
+          if (( ${#raw_tags[@]} <= KEEP_NIGHTLY_COUNT )); then
+            echo "Found ${#raw_tags[@]} nightly-dev-tpu-* tags (limit ${KEEP_NIGHTLY_COUNT}); nothing to delete."
+            exit 0
+          fi
+
+          mapfile -t sorted_tags < <(
+            printf '%s\n' "${raw_tags[@]}" | sort -r | cut -d'|' -f2 | awk '!seen[$0]++'
+          )
+          if (( ${#sorted_tags[@]} <= KEEP_NIGHTLY_COUNT )); then
+            echo "Found ${#sorted_tags[@]} unique nightly-dev-tpu-* tags (limit ${KEEP_NIGHTLY_COUNT}); nothing to delete."
+            exit 0
+          fi
+
+          echo "Found ${#sorted_tags[@]} nightly-dev-tpu-* tags; keeping the ${KEEP_NIGHTLY_COUNT} most recent."
+          deleted=0
+          for (( i = KEEP_NIGHTLY_COUNT; i < ${#sorted_tags[@]}; i++ )); do
+            tag="${sorted_tags[i]}"
+            # Never touch dev-tpu, v*-tpu, or non-TPU tags.
+            if ! [[ "$tag" =~ ^nightly-dev-tpu-[0-9]{8}-[0-9a-f]{7}$ ]]; then
+              echo "::error::refusing to delete unexpected tag '${tag}'"
               exit 1
             fi
-            echo "overwriting $dst (was $old)" | tee -a "$GITHUB_STEP_SUMMARY"
-          fi
-          # A copy, not a rebuild: the bytes that passed smoke and scan.
-          ./crane copy "$SRC" "$dst"
-          want="${SRC#*@}"
-          got="$(./crane digest "$dst")"
-          [ "$got" = "$want" ] || { echo "::error::digest mismatch: pushed $got, tested $want"; exit 1; }
-          echo "published $dst ($got)" | tee -a "$GITHUB_STEP_SUMMARY"
+            if [ "$tag" = "$CURRENT_DATED_TAG" ]; then
+              echo "skipping just-published tag ${tag}"
+              continue
+            fi
+            http_code="$(
+              curl -sS -o /dev/null -w '%{http_code}' -X DELETE -K "$auth_cfg" \
+                "https://hub.docker.com/v2/repositories/${REPO}/tags/${tag}/"
+            )"
+            case "$http_code" in
+              200|204|404)
+                echo "deleted ${REPO}:${tag} (HTTP ${http_code})"
+                deleted=$((deleted + 1))
+                ;;
+              401|403)
+                echo "::error::failed to delete ${REPO}:${tag} (HTTP ${http_code}); ensure LMSYS_DOCKERHUB_TOKEN has Read/Write/Delete permission"
+                exit 1
+                ;;
+              *)
+                echo "::error::failed to delete ${REPO}:${tag} (HTTP ${http_code})"
+                exit 1
+                ;;
+            esac
+          done
+          echo "Pruned ${deleted} old nightly-dev-tpu-* tag(s) from ${REPO}." | tee -a "$GITHUB_STEP_SUMMARY"
 
   release:
     needs: [resolve, build, smoke, scan, wheels, publish-image]
-    # Runs when every gate passed; publish-image is skipped (not failed) on a dry run.
+    # Runs when every gate passed; skipped on nightly runs, and publish-image is
+    # skipped (not failed) on a dry run.
     if: >-
       !cancelled()
+      && needs.resolve.outputs.nightly != 'true'
       && needs.smoke.result == 'success'
       && needs.scan.result == 'success'
       && needs.wheels.result == 'success'
