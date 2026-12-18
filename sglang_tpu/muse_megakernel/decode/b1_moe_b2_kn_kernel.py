@@ -4355,6 +4355,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             kn_kw["m_buckets"] = (16,)
         elif (
             world_size == 8
+            and rows == 64
+            and _sh_grp_cfg == 32
+            and ("shfp8" in _ful_toks_cfg)
+            and scale_block_kn >= 256
+        ):
+            # Wave-158: TP=8 B=64 SH32 shfp8 tile_m=16 + 1-bucket (16,) wins -294.2us (-1.27%, -222.5KB IMEM, 0-ULP).
+            kn_kw["tile_m"] = 16
+            kn_kw["m_buckets"] = (16,)
+        elif (
+            world_size == 8
             and rows == 256
             and (not bool(getattr(base_cfg, "lhs_fp8", False)))
             and scale_block_kn >= 256
@@ -4383,8 +4393,16 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         )
                         or (
                             rows == 256
-                            and is_non_shared_kn
-                            and ((is_w4a8_fp and pps_chk_nc >= 60) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100)))
+                            and (
+                                (
+                                    is_non_shared_kn
+                                    and (
+                                        (is_w4a8_fp and pps_chk_nc >= 60)
+                                        or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))
+                                    )
+                                )
+                                or ((not is_w4a8_fp) and (_sh_grp_cfg >= 128))
+                            )
                         )
                         or (rows == 384 and (not is_w4a8_fp) and pps_chk_nc <= 5)
                         or (rows == 512 and pps_chk_nc > 5)
