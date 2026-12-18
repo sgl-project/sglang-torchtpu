@@ -1123,7 +1123,7 @@ def dequant_chunk_gmm_layout(
     col_step = (
         256
         if zero_spill_256
-        else (4096 if hidden_sz % 4096 == 0 else (1024 if hidden_sz % 1024 == 0 else hidden_sz))
+        else (1024 if hidden_sz % 1024 == 0 else hidden_sz)
     )
     blocks_per_step = col_step // 128
     align_rows = math.gcd(ck_tok, row_offset) if row_offset else ck_tok
@@ -1138,7 +1138,7 @@ def dequant_chunk_gmm_layout(
     rt_offset = row_offset // row_tile
     t_step = (
         256
-        if (row_tile >= 1024 and row_tile % 256 == 0)
+        if (row_tile >= 768 and row_tile % 256 == 0)
         else (128 if (row_tile >= 128 and row_tile % 128 == 0) else row_tile)
     )
 
@@ -1201,6 +1201,17 @@ def dequant_both_halves_gmm_layout(
     hidden_sz = (raw_cols - LANE) if packed_sc else raw_cols
     row_tile = _select_dequant_row_tile(half_tok, 256)
     num_rt = half_tok // row_tile
+    t_step = (
+        256
+        if (row_tile >= 256 and row_tile % 256 == 0)
+        else (128 if (row_tile >= 128 and row_tile % 128 == 0) else row_tile)
+    )
+    col_step = (
+        1024
+        if hidden_sz % 1024 == 0
+        else (256 if hidden_sz % 256 == 0 else hidden_sz)
+    )
+    blocks_per_step = col_step // 128
 
     def _k_both(*refs):
         h = pl.program_id(1)
@@ -1211,32 +1222,32 @@ def dequant_both_halves_gmm_layout(
         else:
             i8_0_ref, sc_0_ref, i8_1_ref, sc_1_ref, dst_out_ref = refs
             r = pl.program_id(0)
-            mask_r = jax.lax.broadcasted_iota(jnp.int32, (ep_sz, 128), 0) == r
+            mask_r = jax.lax.broadcasted_iota(jnp.int32, (ep_sz, t_step), 0) == r
 
         def _deq_half(i8_ref, sc_ref):
-            for t_blk in range(row_tile // 128):
-                r0, r1 = t_blk * 128, (t_blk + 1) * 128
+            for t_blk in range(row_tile // t_step):
+                r0, r1 = t_blk * t_step, (t_blk + 1) * t_step
                 if packed_sc:
                     ps = i8_ref[0, r0:r1, hidden_sz : hidden_sz + LANE]
                     lo_u16 = ps[:, 0:1].astype(jnp.int32) & jnp.int32(0xFF)
                     hi_u16 = (ps[:, 64:65].astype(jnp.int32) & jnp.int32(0xFF)) << 8
-                    sc_128x1 = jax.lax.bitcast_convert_type(
+                    sc_t = jax.lax.bitcast_convert_type(
                         (lo_u16 | hi_u16).astype(jnp.uint16), jnp.bfloat16
                     )
                 else:
-                    sc_1x128 = jnp.sum(
+                    sc_1x_t = jnp.sum(
                         jnp.where(mask_r, sc_ref[:, r0:r1].astype(jnp.float32), 0.0),
                         axis=0,
                         keepdims=True,
                     ).astype(jnp.bfloat16)
-                    sc_128x1 = jnp.swapaxes(
-                        jnp.broadcast_to(sc_1x128, (128, 128)), 0, 1
+                    sc_t = jnp.swapaxes(
+                        jnp.broadcast_to(sc_1x_t, (128, t_step)), 0, 1
                     )[:, :1]
-                for c_blk in range(hidden_sz // 256):
-                    c0, c1 = c_blk * 256, (c_blk + 1) * 256
-                    val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_128x1
+                for c_blk in range(hidden_sz // col_step):
+                    c0, c1 = c_blk * col_step, (c_blk + 1) * col_step
+                    val = i8_ref[0, r0:r1, c0:c1].astype(jnp.bfloat16) * sc_t
                     dst_out_ref[0, 0, r0:r1, c0 // 128 : c1 // 128, :] = (
-                        val.reshape(128, 2, 128)
+                        val.reshape(t_step, blocks_per_step, 128)
                     )
 
         @pl.when(h == 0)
