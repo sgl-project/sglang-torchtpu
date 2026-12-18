@@ -23,7 +23,6 @@ from sglang.kernels.ops.speculative.verify_sampling import (
     chain_speculative_sampling_triton,
     tree_speculative_sampling_target_only,
 )
-from sglang.srt.compilation.compiled_op import compiled_op
 from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.dsv4.dsv4_common_hooks import (
     maybe_build_dsv4_verify_bundle,
@@ -49,7 +48,6 @@ from sglang.srt.utils import (
     is_cpu,
     is_cuda,
     is_hip,
-    is_tpu,
     is_xpu,
 )
 from sglang.srt.utils.async_probe import maybe_detect_nan, maybe_detect_oob
@@ -68,7 +66,6 @@ if TYPE_CHECKING:
 _is_cuda = is_cuda()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
-_is_tpu = is_tpu()
 _is_cpu = is_cpu()
 _COMPACT_VERIFY_SAMPLING = envs.SGLANG_OPT_SPEC_COMPACT_VERIFY_SAMPLING.get()
 _PACKED_VERIFY_BCAST = envs.SGLANG_OPT_SPEC_PACKED_VERIFY_BCAST.get()
@@ -81,15 +78,6 @@ LocalKeysFn = Callable[[Any], Optional[torch.Tensor]]
 _provider_spec = import_module("sglang.kernels.plugin_kernels.nvidia.spec")
 _ShardedLogitsView = getattr(_provider_spec, "ShardedLogitsView", None)
 _VocabShardView = getattr(_provider_spec, "VocabShardView", None)
-
-if _is_tpu:
-    from sglang_tpu.eagle_utils_tpu import (
-        build_topk1_verify_tree_tpu,
-        prepare_device_accept_tpu,
-        prepare_verify_cache_locs_tpu,
-        top_k_renorm_prob_tpu,
-        top_p_renorm_prob_tpu,
-    )
 
 logger = logging.getLogger(__name__)
 
@@ -212,35 +200,6 @@ def default_tree_mask_mode() -> TreeMaskMode:
     return TreeMaskMode.QLEN_ONLY if _is_cpu else TreeMaskMode.FULL_MASK
 
 
-def _build_tree_kernel_efficient_torch(
-    topk: int,
-    tree_mask_mode: TreeMaskMode,
-    num_verify_tokens: int,
-    bs: int,
-    device: torch.device,
-    seq_lens: torch.Tensor,
-    positions: torch.Tensor,
-    retrieve_index: torch.Tensor,
-    retrieve_next_token: torch.Tensor,
-):
-    """TPU-specific tree construction for EAGLE (topk=1 only)."""
-    assert topk == 1, (
-        f"TPU EAGLE tree construction currently supports topk=1, got {topk=}."
-    )
-    assert tree_mask_mode == TreeMaskMode.FULL_MASK
-    token_offsets = torch.arange(num_verify_tokens, device=device, dtype=torch.long)
-    positions.copy_((seq_lens[:, None] + token_offsets[None, :]).flatten())
-    retrieve_index.copy_(
-        torch.arange(bs * num_verify_tokens, device=device, dtype=torch.long).view(
-            bs, num_verify_tokens
-        )
-    )
-    if num_verify_tokens > 1:
-        retrieve_next_token[:, :-1] = torch.arange(
-            1, num_verify_tokens, device=device, dtype=torch.long
-        )
-
-
 def build_tree_kernel_efficient(
     bonus_tokens: torch.Tensor,
     parent_list: List[torch.Tensor],
@@ -255,16 +214,6 @@ def build_tree_kernel_efficient(
     tree_mask_buf: Optional[torch.Tensor] = None,
     fill_prefix_mask: bool = True,
 ):
-    if (
-        _is_tpu
-        and topk == 1
-        and tree_mask_mode == TreeMaskMode.FULL_MASK
-        and tree_mask_buf is None
-    ):
-        return build_topk1_verify_tree_tpu(
-            bonus_tokens=bonus_tokens, draft_tokens=draft_tokens, seq_lens=seq_lens
-        )
-
     draft_tokens = torch.cat((bonus_tokens.unsqueeze(1), draft_tokens), dim=1).flatten()
 
     # seq_lens_sum == sum(seq_lens); seq_lens: sequence length without draft tokens
@@ -302,9 +251,6 @@ def build_tree_kernel_efficient(
             dtype=packed_dtypes[packed_dtype_idx],
             device=device,
         )
-    elif tree_mask_mode == TreeMaskMode.FULL_MASK and _is_tpu:
-        # TPU causal attention does not use the dense mask.
-        tree_mask = torch.empty((0,), dtype=torch.bool, device=device)
     elif tree_mask_mode == TreeMaskMode.FULL_MASK:
         mask_shape = (
             seq_lens_sum * num_verify_tokens
@@ -329,33 +275,20 @@ def build_tree_kernel_efficient(
     # then, positions = [7, 8, 8, 9]
     positions = torch.empty((bs * num_verify_tokens,), device=device, dtype=torch.long)
 
-    if _is_tpu:
-        _build_tree_kernel_efficient_torch(
-            topk,
-            tree_mask_mode,
-            num_verify_tokens,
-            bs,
-            device,
-            seq_lens,
-            positions,
-            retrieve_index,
-            retrieve_next_token,
-        )
-    else:
-        build_tree_kernel_efficient_func(
-            parent_list,
-            top_scores_index,
-            seq_lens,
-            tree_mask,
-            positions,
-            retrieve_index,
-            retrieve_next_token,
-            retrieve_next_sibling,
-            topk,
-            spec_steps,
-            num_verify_tokens,
-            tree_mask_mode,
-        )
+    build_tree_kernel_efficient_func(
+        parent_list,
+        top_scores_index,
+        seq_lens,
+        tree_mask,
+        positions,
+        retrieve_index,
+        retrieve_next_token,
+        retrieve_next_sibling,
+        topk,
+        spec_steps,
+        num_verify_tokens,
+        tree_mask_mode,
+    )
     return (
         tree_mask,
         positions,
@@ -364,108 +297,6 @@ def build_tree_kernel_efficient(
         retrieve_next_sibling,
         draft_tokens,
     )
-
-
-def _verify_tree_greedy_torch_inplace(
-    predicts: torch.Tensor,
-    accept_index: torch.Tensor,
-    accept_token_num: torch.Tensor,
-    candidates: torch.Tensor,
-    retrieve_index: torch.Tensor,
-    target_predict: torch.Tensor,
-    topk: int,
-):
-    """TPU-specific greedy tree verification for EAGLE (topk=1 only)."""
-    assert topk == 1, (
-        f"TPU EAGLE greedy verification currently supports topk=1, got {topk=}."
-    )
-
-    bs, num_verify_tokens = candidates.shape
-    predicts[: bs * num_verify_tokens] = target_predict.flatten().to(predicts.dtype)
-
-    if num_verify_tokens > 1:
-        matches = target_predict[:, :-1] == candidates[:, 1:]
-    else:
-        matches = torch.empty((bs, 0), dtype=torch.bool, device=candidates.device)
-
-    # Vectorized accept-length computation (no Python loop, no .item()).
-    # Step 1: find first mismatch per row.
-    all_match = matches.all(dim=1)  # (bs,)
-    # argmax on int32 of ~matches finds the first True (= first mismatch).
-    # If all match, argmax returns 0 but all_match guards that case.
-    first_mismatch = (~matches).to(torch.int32).argmax(dim=1)  # (bs,)
-    num_correct = torch.where(all_match, num_verify_tokens - 1, first_mismatch)  # (bs,)
-    accept_len = num_correct + 1  # (bs,)
-
-    # Step 2: clamp at first invalid (-1) retrieve_index entry.
-    # retrieve_index: (bs, num_verify_tokens).  Build a mask of valid
-    # positions (not -1) and find the first invalid one per row.
-    ri_valid = retrieve_index != -1  # (bs, num_verify_tokens)
-    # For each row, check if any position up to accept_len is invalid.
-    col_idx = torch.arange(
-        num_verify_tokens, device=candidates.device, dtype=torch.long
-    )  # (num_verify_tokens,)
-    within_accept = col_idx.unsqueeze(0) < accept_len.unsqueeze(1)  # (bs, N)
-    invalid_within = within_accept & ~ri_valid  # (bs, N)
-    has_invalid = invalid_within.any(dim=1)  # (bs,)
-    first_invalid = invalid_within.to(torch.int32).argmax(dim=1)  # (bs,)
-    accept_len = torch.where(has_invalid, first_invalid, accept_len)  # (bs,)
-    num_correct = accept_len - 1  # (bs,)
-
-    # Step 3: build accept_index and accept_token_num.
-    # Copy retrieve_index values where col < accept_len.
-    copy_mask = col_idx.unsqueeze(0) < accept_len.unsqueeze(1)  # (bs, N)
-    accept_index[:bs] = torch.where(
-        copy_mask,
-        retrieve_index.to(accept_index.dtype),
-        torch.tensor(-1, dtype=accept_index.dtype, device=candidates.device),
-    )
-    accept_token_num[:bs] = num_correct.to(accept_token_num.dtype)
-
-
-def _make_verify_tree_greedy_args(context):
-    # Imported on first call so this module loads without sglang_tpu installed.
-    from sglang_tpu.spec_op_warmup import make_verify_tree_greedy_args
-
-    return make_verify_tree_greedy_args(context)
-
-
-def _make_verify_bookkeeping_args(context):
-    from sglang_tpu.spec_op_warmup import make_verify_bookkeeping_args
-
-    return make_verify_bookkeeping_args(context)
-
-
-@compiled_op(warmup=_make_verify_tree_greedy_args)
-def _verify_tree_greedy_torch(
-    next_token_logits: torch.Tensor,
-    candidates: torch.Tensor,
-    retrieve_index: torch.Tensor,
-):
-    bs, num_verify_tokens = candidates.shape
-    target_predict = torch.argmax(next_token_logits, dim=-1).reshape(
-        bs, num_verify_tokens
-    )
-    predicts = target_predict.flatten().to(torch.int32)
-    if num_verify_tokens > 1:
-        matches = target_predict[:, :-1] == candidates[:, 1:]
-        all_match = matches.all(dim=1)
-        first_mismatch = (~matches).to(torch.int32).argmax(dim=1)
-        num_correct = torch.where(all_match, num_verify_tokens - 1, first_mismatch)
-    else:
-        num_correct = torch.zeros((bs,), dtype=torch.long, device=candidates.device)
-    accept_len = num_correct + 1
-    columns = torch.arange(num_verify_tokens, device=candidates.device)
-    invalid = (columns.unsqueeze(0) < accept_len.unsqueeze(1)) & (retrieve_index == -1)
-    has_invalid = invalid.any(dim=1)
-    first_invalid = invalid.to(torch.int32).argmax(dim=1)
-    accept_len = torch.where(has_invalid, first_invalid, accept_len)
-    accept_index = torch.where(
-        columns.unsqueeze(0) < accept_len.unsqueeze(1),
-        retrieve_index.to(torch.int32),
-        -1,
-    )
-    return predicts, accept_index, accept_len.to(torch.int32)
 
 
 def verify_tree_greedy_func(
@@ -479,18 +310,7 @@ def verify_tree_greedy_func(
     target_predict: Optional[torch.Tensor],
     next_token_logits: Optional[torch.Tensor] = None,
 ):
-    """TPU argmaxes and verifies in one compiled op; other platforms dispatch
-    through the kernel-side wrapper."""
-    if _is_tpu:
-        assert next_token_logits is not None
-        out_predicts, out_accept_index, out_accept_token_num = (
-            _verify_tree_greedy_torch(next_token_logits, candidates, retrieve_index)
-        )
-        bs, num_verify_tokens = candidates.shape
-        predicts[: bs * num_verify_tokens] = out_predicts.to(predicts.dtype)
-        accept_index[:bs] = out_accept_index.to(accept_index.dtype)
-        accept_token_num[:bs] = (out_accept_token_num - 1).to(accept_token_num.dtype)
-        return predicts, accept_index, accept_token_num
+    """Dispatch through the kernel-side wrapper."""
     return _verify_tree_greedy_func(
         predicts=predicts,
         accept_index=accept_index,
@@ -503,30 +323,11 @@ def verify_tree_greedy_func(
     )
 
 
-@compiled_op(warmup=_make_verify_bookkeeping_args)
-def fused_verify_bookkeeping(
-    seq_lens: torch.Tensor,
-    accept_lens: torch.Tensor,
-    predict: torch.Tensor,
-    accept_index: torch.Tensor,
-):
-    """Compute updated sequence lengths and bonus tokens in one dispatch."""
-    new_seq_lens = seq_lens + accept_lens
-    accept_tokens = predict[accept_index]
-    bs = accept_lens.shape[0]
-    accept_width = accept_index.shape[1]
-    idx = accept_width * torch.arange(bs, device=accept_lens.device) + accept_lens - 1
-    bonus_tokens = accept_tokens.reshape(-1)[idx].to(torch.int64)
-    return new_seq_lens, bonus_tokens
-
-
 def verify_bookkeeping_func(seq_lens, accept_lens, predict, accept_index):
     if seq_lens.numel() == 0:
         return seq_lens + accept_lens, torch.empty(
             (0,), device=seq_lens.device, dtype=torch.int64
         )
-    if _is_tpu:
-        return fused_verify_bookkeeping(seq_lens, accept_lens, predict, accept_index)
     new_seq_lens = seq_lens + accept_lens
     accept_tokens = predict[accept_index]
     bonus_tokens = torch.empty_like(accept_lens, dtype=torch.int32)
@@ -650,11 +451,7 @@ def eagle_prepare_for_verify(
             "v2 prepare_for_verify input_ids",
         )
         device = batch.device
-        if _is_tpu:
-            batch.out_cache_loc = prepare_verify_cache_locs_tpu(
-                verify_input, req_to_token_pool, batch
-            )
-        elif verify_input.prepared_out_cache_loc is not None:
+        if verify_input.prepared_out_cache_loc is not None:
             batch.out_cache_loc = verify_input.prepared_out_cache_loc
         else:
             # Uniform variant: end offsets (= start + draft_token_num) are computed
@@ -1199,13 +996,12 @@ def eagle_sample(
     target_predict = None
     accept_lens = None
     if greedy:
-        if not _is_tpu:
-            target_predict = (
-                sampling_argmax(next_token_logits)
-                if sharded_predict is None
-                else sharded_predict
-            )
-            target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
+        target_predict = (
+            sampling_argmax(next_token_logits)
+            if sharded_predict is None
+            else sharded_predict
+        )
+        target_predict = target_predict.reshape(bs, verify_input.draft_token_num)
         if fused_verify:
             accept_lens, accept_index = _chain_accept(
                 predict=predict,
@@ -1326,11 +1122,7 @@ def eagle_sample(
     else:
         renorm_top_k = top_k_renorm_prob
         renorm_top_p = top_p_renorm_prob
-        if _is_tpu:
-            renorm_top_k = top_k_renorm_prob_func
-            renorm_top_p = top_p_renorm_prob_func
-            sampling_fn = tree_speculative_sampling_target_only_func
-        elif use_rejection_sampling:
+        if use_rejection_sampling:
             sampling_fn = chain_speculative_sampling_triton
             if get_spec().speculative_use_block_verification:
                 sampling_fn = partial(sampling_fn, block_verification=True)
@@ -1701,173 +1493,3 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
                 num_needed_tokens=num_needed_tokens,
                 batch=batch,
             )
-
-    if _is_tpu:
-        prepare_device_accept_tpu(batch, bs=bs, double_alloc=double_alloc)
-
-
-def top_k_renorm_prob_func(
-    probs: torch.Tensor,
-    top_ks: torch.Tensor,
-    need_top_k_sampling: bool = True,
-) -> torch.Tensor:
-    if _is_tpu:
-        if not need_top_k_sampling:
-            return probs
-        return top_k_renorm_prob_tpu(probs, top_ks)
-    from sgl_kernel import top_k_renorm_prob
-
-    return top_k_renorm_prob(probs, top_ks)
-
-
-def top_p_renorm_prob_func(probs: torch.Tensor, top_ps: torch.Tensor) -> torch.Tensor:
-    if _is_tpu:
-        return top_p_renorm_prob_tpu(probs, top_ps)
-    from sgl_kernel import top_p_renorm_prob
-
-    return top_p_renorm_prob(probs, top_ps)
-
-
-def _tree_speculative_sampling_target_only_torch(
-    predicts: torch.Tensor,  # mutable, flat [bs * num_draft_tokens]
-    accept_index: torch.Tensor,  # mutable, [bs, num_draft_tokens]
-    accept_token_num: torch.Tensor,  # mutable, [bs]
-    candidates: torch.Tensor,  # [bs, num_draft_tokens]
-    retrive_index: torch.Tensor,  # [bs, num_draft_tokens] (global flat positions)
-    uniform_samples: torch.Tensor,  # [bs, num_draft_tokens]
-    uniform_samples_for_final_sampling: torch.Tensor,  # [bs]
-    target_probs: torch.Tensor,  # [bs, num_draft_tokens, vocab]
-    draft_probs: torch.Tensor,  # mutable, [bs, num_draft_tokens, vocab]
-    threshold_single: float,
-    threshold_acc: float,
-    topk: int,
-):
-    """TPU torch port of ``tree_speculative_sampling_target_only`` for topk=1.
-
-    For topk=1 the draft tree is a chain, so this is sequential rejection
-    sampling along the chain, followed by an inverse-CDF sample of the bonus/corrected
-    token from the renormalized residual.
-    """
-    assert topk == 1, (
-        "TPU tree speculative sampling currently supports topk=1 only, "
-        f"got topk={topk}."
-    )
-    threshold_acc = max(float(threshold_acc), 1e-9)
-    bs, num_draft = candidates.shape
-    device = candidates.device
-    ar = torch.arange(bs, device=device)
-    cand = candidates.to(torch.long)
-
-    coin = uniform_samples[:, 0].to(target_probs.dtype).clone()
-    num_acc = torch.zeros(bs, dtype=torch.long, device=device)
-    active = torch.ones(bs, dtype=torch.bool, device=device)
-    has_rejected = torch.zeros(bs, dtype=torch.bool, device=device)
-    rejected_token = torch.zeros(bs, dtype=torch.long, device=device)
-    out_tokens = torch.zeros(bs, num_draft, dtype=predicts.dtype, device=device)
-
-    for j in range(1, num_draft):
-        cur_pos = num_acc  # parent position whose target row gates candidate j
-        tok_j = cand[:, j]
-        tp = target_probs[ar, cur_pos, tok_j]
-        accept_cond = (coin <= tp / threshold_acc) | (tp >= threshold_single)
-        accept_now = active & accept_cond
-        reject_now = active & ~accept_cond
-
-        # Write the accepted draft token at column num_acc (pre-increment).
-        write_col = torch.where(accept_now, num_acc, torch.zeros_like(num_acc))
-        out_tokens[ar, write_col] = torch.where(
-            accept_now, tok_j.to(predicts.dtype), out_tokens[ar, write_col]
-        )
-        rejected_token = torch.where(reject_now, tok_j, rejected_token)
-        has_rejected = has_rejected | reject_now
-
-        num_acc = num_acc + accept_now.long()
-        coin = torch.where(accept_now, uniform_samples[ar, j].to(coin.dtype), coin)
-        active = active & ~reject_now
-
-    # Bonus / corrected token: sample from the renormalized residual of the
-    # last accepted position's target row.
-    cur_pos = num_acc
-    target_row = target_probs[ar, cur_pos].to(torch.float32)
-    vocab_idx = torch.arange(target_row.shape[-1], device=device).view(1, -1)
-    rejected_mask = has_rejected.view(bs, 1) & (vocab_idx == rejected_token.view(bs, 1))
-    resid = torch.where(rejected_mask, torch.zeros_like(target_row), target_row)
-    resid_sum = resid.sum(dim=-1, keepdim=True).clamp_min(1e-12)
-    u = uniform_samples_for_final_sampling.to(torch.float32) * resid_sum.squeeze(-1)
-    cdf = torch.cumsum(resid, dim=-1)
-    bonus_id = (cdf < u.unsqueeze(-1)).sum(dim=-1).clamp_(max=resid.shape[-1] - 1)
-    out_tokens[ar, num_acc] = bonus_id.to(predicts.dtype)
-
-    # Scatter results: predicts[retrive_index[bx, k]] = out_tokens[bx, k] for
-    # the num_acc+1 valid columns; accept_index marks them, rest = -1.
-    col = torch.arange(num_draft, device=device)
-    valid = col.unsqueeze(0) <= num_acc.unsqueeze(1)  # [bs, num_draft]
-    idx = retrive_index.to(torch.long)
-    # Static-shape scatter: boolean-mask indexing (predicts[idx[valid]] = ...)
-    # lowers to nonzero() on TPU (data-dependent shape -> D2H sync/OOM), so scatter
-    # all positions with an index tensor and keep the prior value where not accepted.
-    # Safe for topk=1, whose retrieve chain has no -1 padding or duplicate targets.
-    flat_idx = idx.reshape(-1)
-    flat_valid = valid.reshape(-1)
-    flat_val = out_tokens.reshape(-1).to(predicts.dtype)
-    predicts[flat_idx] = torch.where(flat_valid, flat_val, predicts[flat_idx])
-    accept_index[:bs] = torch.where(
-        valid,
-        retrive_index.to(accept_index.dtype),
-        torch.tensor(-1, dtype=accept_index.dtype, device=device),
-    )
-    accept_token_num[:bs] = num_acc.to(accept_token_num.dtype)
-
-
-def tree_speculative_sampling_target_only_func(
-    predicts: torch.Tensor,
-    accept_index: torch.Tensor,
-    accept_token_num: torch.Tensor,
-    candidates: torch.Tensor,
-    retrive_index: torch.Tensor,
-    retrive_next_token: torch.Tensor,
-    retrive_next_sibling: torch.Tensor,
-    uniform_samples: torch.Tensor,
-    uniform_samples_for_final_sampling: torch.Tensor,
-    target_probs: torch.Tensor,
-    draft_probs: torch.Tensor,
-    threshold_single: float = 1.0,
-    threshold_acc: float = 1.0,
-    deterministic: bool = True,
-    topk: int = 1,
-):
-    """Dispatch to the torch port (TPU, topk=1) or the sgl_kernel op."""
-    if _is_tpu:
-        _tree_speculative_sampling_target_only_torch(
-            predicts=predicts,
-            accept_index=accept_index,
-            accept_token_num=accept_token_num,
-            candidates=candidates,
-            retrive_index=retrive_index,
-            uniform_samples=uniform_samples,
-            uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
-            target_probs=target_probs,
-            draft_probs=draft_probs,
-            threshold_single=threshold_single,
-            threshold_acc=threshold_acc,
-            topk=topk,
-        )
-        return
-    from sgl_kernel import tree_speculative_sampling_target_only
-
-    tree_speculative_sampling_target_only(
-        predicts=predicts,
-        accept_index=accept_index,
-        accept_token_num=accept_token_num,
-        candidates=candidates,
-        retrive_index=retrive_index,
-        retrive_next_token=retrive_next_token,
-        retrive_next_sibling=retrive_next_sibling,
-        uniform_samples=uniform_samples,
-        uniform_samples_for_final_sampling=uniform_samples_for_final_sampling,
-        target_probs=target_probs,
-        draft_probs=draft_probs,
-        threshold_single=threshold_single,
-        threshold_acc=threshold_acc,
-        deterministic=deterministic,
-    )

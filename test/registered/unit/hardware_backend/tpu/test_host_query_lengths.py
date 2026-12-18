@@ -87,12 +87,11 @@ def test_eagle_refresh_requires_complete_host_query_shape_without_readback(
     assert metadata.active_num_tokens.item() == sum(lengths[:2])
 
 
-@pytest.mark.parametrize("padding", ["general", "eagle"])
 @pytest.mark.parametrize("physical_bs", [2, 4])
 @pytest.mark.parametrize("mirror_kind", ["missing", "partial", "list"])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_query_mirror_survives_padding_before_metadata(
-    padding, physical_bs, mirror_kind, enabled
+    physical_bs, mirror_kind, enabled
 ):
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -100,9 +99,6 @@ def test_query_mirror_survives_padding_before_metadata(
     from sglang_tpu.compilation.compiled_forward_shim import (
         _pad_forward_batch_inputs,
         _restore_forward_batch_inputs,
-    )
-    from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
-        Eagle3SpecDecodeCompilePolicyMixin,
     )
 
     mirror = {
@@ -142,25 +138,12 @@ def test_query_mirror_survives_padding_before_metadata(
             "sglang.srt.layers.dp_attention.is_dp_attention_enabled", return_value=False
         ),
     ):
-        if padding == "general":
-            _pad_forward_batch_inputs(
-                batch,
-                Bucketer(name="Token", buckets=[16]),
-                Bucketer(name="Batch", buckets=[physical_bs]),
-                extend_bs=physical_bs,
-            )
-        else:
-            policy = object.__new__(Eagle3SpecDecodeCompilePolicyMixin)
-            policy.b_bucketer = Bucketer(name="Batch", buckets=[physical_bs])
-            policy.draft_token_num = 4
-            policy._dp_peer_draft_extend_rows = lambda _: 0
-            policy.model_runner = SimpleNamespace(
-                attn_backend=SimpleNamespace(
-                    get_cpu_graph_seq_len_fill_value=lambda: 0,
-                    get_cuda_graph_seq_len_fill_value=lambda: 0,
-                )
-            )
-            policy._pad_draft_extend(batch)
+        _pad_forward_batch_inputs(
+            batch,
+            Bucketer(name="Token", buckets=[16]),
+            Bucketer(name="Batch", buckets=[physical_bs]),
+            extend_bs=physical_bs,
+        )
 
         def build_metadata():
             return backend._build_metadata_host(

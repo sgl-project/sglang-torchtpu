@@ -21,10 +21,6 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_executor.forward_context import ForwardContext, forward_context
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_context
-from sglang.srt.speculative.eagle_info import (
-    EagleDraftExtendInput,
-    EagleDraftInput,
-)
 from sglang.srt.state_capturer.base import BaseDeviceCache
 from sglang.test.ci.ci_register import register_tpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -789,7 +785,7 @@ class TestDirectCompile(CustomTestCase):
                         args = registered.make_warmup_args(context)
                         warmup_compiled_op(registered.op, *args)
                         cases.append((registered.op, args))
-            self.assertEqual(len(cases), 12)
+            self.assertEqual(len(cases), 2)
             with torch.compiler.set_stance("fail_on_recompile"):
                 for op, args in cases:
                     cpu_args = tree_util.tree_map(
@@ -1142,31 +1138,6 @@ class TestDirectCompile(CustomTestCase):
         runtime_inputs = execute.call_args.args[1]
         self.assertIs(runtime_inputs[0], model.weight)
         self.assertEqual(len(runtime_inputs), 2)
-
-    def test_eagle_draft_pytrees_only_expose_hidden_states(self):
-        draft_hidden_states = torch.ones((1, 2))
-        draft_extend_hidden_states = torch.ones((1, 3))
-        inputs = (
-            EagleDraftInput(
-                topk_p=torch.ones((1, 1)),
-                hidden_states=draft_hidden_states,
-            ),
-            EagleDraftExtendInput(
-                hidden_states=draft_extend_hidden_states,
-                input_ids=torch.ones(1, dtype=torch.long),
-            ),
-        )
-
-        leaves, treespec = tree_util.tree_flatten(inputs)
-        rebuilt = tree_util.tree_unflatten(treespec, leaves)
-
-        self.assertEqual(len(leaves), 2)
-        self.assertIs(leaves[0], draft_hidden_states)
-        self.assertIs(leaves[1], draft_extend_hidden_states)
-        self.assertIs(rebuilt[0].hidden_states, draft_hidden_states)
-        self.assertIsNone(rebuilt[0].topk_p)
-        self.assertIs(rebuilt[1].hidden_states, draft_extend_hidden_states)
-        self.assertIsNone(rebuilt[1].input_ids)
 
     def test_model_input_pruning_preserves_runtime_state(self):
         self._check_model_input_pruning(prune_unused_inputs=True)

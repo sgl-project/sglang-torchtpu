@@ -17,8 +17,8 @@ from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 logger = logging.getLogger(__name__)
 
-# What the TPU nightly lanes test. DSPARK is in flight and deliberately absent.
-_SUPPORTED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "DFLASH"})
+# Builtin speculative algorithms served by TpuSpecWorker.
+_SUPPORTED_SPEC_ALGORITHMS = frozenset({"EAGLE", "EAGLE3", "DFLASH", "DSPARK"})
 
 # The draft backends speculative/draft_utils.py and DRAFT_ATTENTION_BACKEND_CHOICES
 # support on TPU.
@@ -59,13 +59,7 @@ class TpuOOTPlatform(TpuSRTPlatform):
         return None
 
     def supports_speculative_algorithm(self, algorithm: str) -> bool:
-        name = str(algorithm).upper()
-        if name == "DSPARK":
-            # Served by sglang_tpu.experimental.TpuBlockSpecWorker.
-            from sglang_tpu.experimental import experimental_spec_enabled
-
-            return experimental_spec_enabled()
-        return name in _SUPPORTED_SPEC_ALGORITHMS
+        return str(algorithm).upper() in _SUPPORTED_SPEC_ALGORITHMS
 
     def supports_speculative_draft_attention_backend(
         self, algorithm: str, backend: str

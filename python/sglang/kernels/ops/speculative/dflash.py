@@ -446,16 +446,6 @@ def compute_dflash_correct_drafts_and_bonus(
         )
         return num_correct_drafts, bonus_tokens
 
-    from sglang.srt.utils.device import is_tpu
-
-    if is_tpu():
-        from sglang_tpu.dflash_utils_tpu import correct_drafts_and_bonus_tpu
-
-        correct_len, bonus = correct_drafts_and_bonus_tpu(
-            candidates=candidates, target_predict=target_predict
-        )
-        return correct_len.to(torch.int32), bonus.to(torch.int64)
-
     matches = candidates[:, 1:] == target_predict[:, :-1]
     correct_len = matches.to(torch.int32).cumprod(dim=1).sum(dim=1)
     bonus = target_predict[torch.arange(bs, device=target_predict.device), correct_len]

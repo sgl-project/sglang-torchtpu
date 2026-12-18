@@ -23,8 +23,6 @@ if TYPE_CHECKING:
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.model_executor.model_runner import ModelRunner
 
-from sglang.srt.utils import is_tpu
-
 logger = logging.getLogger(__name__)
 
 
@@ -47,11 +45,7 @@ def resolve_draft_worker_attention_backend(*, algo_label: Optional[str] = None) 
     """
     # FlashInfer is CUDA-only; fall back to triton on XPU and ROCm.
     platform_fallback = (
-        "pallas_tpu_rpa_v3"
-        if is_tpu()
-        else (
-            "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
-        )
+        "triton" if (get_platform().is_xpu or torch.version.hip) else "flashinfer"
     )
     draft_backend = get_spec().speculative_draft_attention_backend
     if draft_backend is None:

@@ -9,9 +9,9 @@ Why: the TPU DFlash and DSpark workers read the draft's tokens (and DFlash2's
 How: AFTER DFlashDraftModel.forward, which every DFlash-family draft inherits
      or calls (Inkling2 MTP), attach_draft_tokens samples from the returned
      hidden states when there are any. The model's class picks the sampler:
-     under the experimental spec worker DSpark walks its markov chain and
-     DFlash2 its candidate lattice; otherwise every draft takes the argmax
-     over the target lm_head (dflash_utils_tpu.argmax_draft_tokens_tpu).
+     DSpark walks its markov chain, DFlash2 walks its candidate lattice, and
+     plain DFlash takes the argmax over the target lm_head
+     (dflash_utils_tpu.argmax_draft_tokens_tpu).
 Upstream PR or issue: none (next_draft_tokens / next_draft_lattice are
      fork-only LogitsProcessorOutput fields; the target exists upstream).
 Remove when: the TPU DFlash-family workers sample draft tokens from the hidden
@@ -53,22 +53,15 @@ def sample_draft_tokens(
     """
     from sglang.srt.models.dflash import DFlash2DraftModel
     from sglang.srt.models.dspark import DSparkDraftModel
-    from sglang_tpu.experimental import experimental_spec_enabled
 
     if isinstance(model, DSparkDraftModel):
-        if experimental_spec_enabled():
-            from sglang_tpu.experimental.models.dspark import (
-                sample_draft_tokens as sample,
-            )
+        from sglang_tpu.experimental.models.dspark import sample_draft_tokens as sample
 
-            return sample(model, hidden_states, input_ids)
-    elif isinstance(model, DFlash2DraftModel):
-        if experimental_spec_enabled():
-            from sglang_tpu.experimental.models.dflash2 import (
-                sample_draft_tokens as sample,
-            )
+        return sample(model, hidden_states, input_ids)
+    if isinstance(model, DFlash2DraftModel):
+        from sglang_tpu.experimental.models.dflash2 import sample_draft_tokens as sample
 
-            return sample(model, hidden_states, input_ids)
+        return sample(model, hidden_states, input_ids)
     return sample_greedy_draft_tokens(model, hidden_states, input_ids)
 
 

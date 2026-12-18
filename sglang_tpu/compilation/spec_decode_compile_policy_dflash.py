@@ -2,16 +2,12 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from typing import Any
 
-import msgspec
 import torch
-import torch.nn.functional as F
 
 from sglang.srt.configs.model_config import ModelConfig
-from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.linear import LinearBase
 from sglang.srt.model_executor.forward_batch_info import (
     CaptureHiddenMode,
@@ -19,53 +15,21 @@ from sglang.srt.model_executor.forward_batch_info import (
     ForwardMode,
 )
 from sglang.srt.platforms import current_platform
-from sglang.srt.runtime_context import get_disagg, get_spec
+from sglang.srt.runtime_context import get_spec
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
 from sglang.srt.speculative.dflash_utils import parse_dflash_draft_config
-from sglang.srt.speculative.dflash_worker_v2 import DFlashWorkerV2
-from sglang.srt.speculative.spec_info import SpecInput, SpecPaddingState
 from sglang_tpu._logging import get_logger
 from sglang_tpu.compilation.compiled_forward_shim import (
     _REAL_B_KEY,
     _REAL_Q_KEY,
     _restore_forward_batch_inputs,
 )
-from sglang_tpu.compilation.decoder_compile_policy import (
-    DecoderTpuCompilePolicy,
-)
-from sglang_tpu.compilation.recompilation_checker import (
-    install_recompilation_checker,
-)
 from sglang_tpu.compilation.spec_decode_compile_policy import (
     BaseSpecDecodeCompilePolicyMixin,
 )
-from sglang_tpu.dflash_utils_tpu import build_dflash_draft_block
 from sglang_tpu.envs import envs as tpu_envs
 
 logger = get_logger(__name__)
-
-# Neutral values for the padded sampling rows; their outputs are discarded.
-_TEMPERATURE_FILL = 1.0
-_TOP_K_FILL = 1
-_TOP_P_FILL = 1.0
-
-
-class _DFlashVerifyPadding(msgspec.Struct, frozen=True):
-    """Logical tensors saved while a verify batch runs on padded rows."""
-
-    state: SpecPaddingState
-    batch: Any
-    verify_input: SpecInput
-    seq_lens: torch.Tensor
-    temperatures: torch.Tensor | None
-    top_ks: torch.Tensor | None
-    top_ps: torch.Tensor | None
-
-
-def _pad_rows(tensor: torch.Tensor, pad_rows: int, fill: float) -> torch.Tensor:
-    """Append filler requests to a per-request tensor."""
-    pad_spec = [0, 0] * (tensor.dim() - 1) + [0, pad_rows]
-    return F.pad(tensor, pad_spec, value=fill)
 
 
 def _kv_appender_specialization_key(
@@ -83,20 +47,8 @@ def _kv_appender_specialization_key(
     )
 
 
-def _block_embedder_specialization_key(
-    *, block_ids: torch.Tensor
-) -> tuple[object, ...]:
-    """Key block-embedder artifacts on the padded [bs, block_size] input shape."""
-    return (tuple(block_ids.shape), block_ids.dtype)
-
-
-def _draft_block_specialization_key(**tensors: torch.Tensor) -> tuple[object, ...]:
-    """Key fused draft-block artifacts on every input's shape and dtype."""
-    return tuple((name, tuple(t.shape), t.dtype) for name, t in sorted(tensors.items()))
-
-
 class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
-    """DFlash speculative decoding compile policy mixin."""
+    """Shared TPU compile policy mixin for speculative decoding."""
 
     # Prefixes the draft precompile progress labels; DSpark reuses these stages.
     algo_label = "DFLASH"
@@ -107,10 +59,7 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             self.draft_token_num = self._infer_dflash_block_size()
         self.dflash_hidden_size = self._infer_dflash_hidden_size()
         self.dflash_target_hidden_size = self._infer_dflash_target_hidden_size()
-        self._dflash_worker: DFlashWorkerV2 | None = None
         self._compiled_kv_appender: Callable[..., torch.Tensor | None] | None = None
-        self._compiled_block_embedder: Callable[..., torch.Tensor] | None = None
-        self._compiled_draft_block: Callable[..., tuple] | None = None
 
     def _infer_dflash_block_size(self) -> int:
         """Infer DFlash block size from the spec config or the draft config."""
@@ -209,19 +158,6 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             ),
         )
 
-    def _ensure_kv_appender(self, dflash_worker: DFlashWorkerV2 | None = None) -> None:
-        """Initialize, compile and install the draft KV appender on the worker."""
-        if dflash_worker is None:
-            raise ValueError("DFlash worker cannot be None")
-        self._dflash_worker = dflash_worker
-        if self._compiled_kv_appender is None:
-            self._compiled_kv_appender = self._compile_kv_appender(
-                dflash_worker.append_target_hidden_to_draft_kv_by_loc_tpu
-            )
-        dflash_worker.append_target_hidden_to_draft_kv_by_loc_tpu = (
-            self.append_target_hidden_to_draft_kv_by_loc_tpu
-        )
-
     def _compile_kv_appender(
         self, fn: Callable[..., torch.Tensor | None]
     ) -> Callable[..., torch.Tensor | None]:
@@ -249,90 +185,6 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             dynamic=self.dynamic,
         )
 
-    def should_defer_verify_output_unpadding(
-        self, batch: Any, verify_input: Any
-    ) -> bool:
-        """Keep target verify outputs padded so accept runs on bucket shapes."""
-        # IDLE never reaches verify: DFlashWorkerV2.forward_batch_generation
-        # short-circuits it, so there is no DP-peer case to cover here.
-        return not batch.forward_mode.is_idle()
-
-    def prepare_spec_verify(
-        self, batch: Any, verify_input: Any, next_token_logits: torch.Tensor
-    ) -> _DFlashVerifyPadding | None:
-        """Widen the per-request verify inputs to match the padded logits."""
-        state = verify_input.padding_state
-        if state is None or not verify_input.keep_outputs_padded:
-            return None
-        if state.physical_num_tokens == state.logical_num_tokens:
-            return None
-        rows = int(next_token_logits.shape[0])
-        if rows == state.logical_num_tokens:
-            # Something already restored the outputs before we got here.
-            verify_input.keep_outputs_padded = False
-            return None
-        if rows != state.physical_num_tokens:
-            raise ValueError(
-                "Deferred DFLASH verify logits do not match the recorded padding: "
-                f"state={state}, logits rows={rows}."
-            )
-
-        sampling_info = batch.sampling_info
-        padding = _DFlashVerifyPadding(
-            state=state,
-            batch=batch,
-            verify_input=verify_input,
-            seq_lens=batch.seq_lens,
-            temperatures=None if sampling_info is None else sampling_info.temperatures,
-            top_ks=None if sampling_info is None else sampling_info.top_ks,
-            top_ps=None if sampling_info is None else sampling_info.top_ps,
-        )
-        pad_rows = state.physical_batch_size - state.logical_batch_size
-        # draft_token is not read after the forward, so it stays logical.
-        batch.seq_lens = _pad_rows(batch.seq_lens, pad_rows, 0)
-        if sampling_info is not None:
-            sampling_info.temperatures = _pad_rows(
-                sampling_info.temperatures, pad_rows, _TEMPERATURE_FILL
-            )
-            sampling_info.top_ks = _pad_rows(
-                sampling_info.top_ks, pad_rows, _TOP_K_FILL
-            )
-            sampling_info.top_ps = _pad_rows(
-                sampling_info.top_ps, pad_rows, _TOP_P_FILL
-            )
-        return padding
-
-    def finalize_dflash_verify(
-        self,
-        padding: _DFlashVerifyPadding,
-        results: tuple[Any, ...],
-        logits_output: Any,
-    ) -> tuple[Any, ...]:
-        """Restore the logical verify inputs and trim every deferred output.
-
-        The token-dim trim is done here off padding_state rather than left to
-        finalize_forward_batch: that path keys off the _tpu_real_q stamp, which
-        only exists when prepare_forward_batch ran, and the padded rows are fatal
-        downstream (a later view folds them into the feature dim).
-        """
-        batch = padding.batch
-        batch.seq_lens = padding.seq_lens
-        sampling_info = batch.sampling_info
-        if sampling_info is not None:
-            sampling_info.temperatures = padding.temperatures
-            sampling_info.top_ks = padding.top_ks
-            sampling_info.top_ps = padding.top_ps
-        padding.verify_input.keep_outputs_padded = False
-
-        num_tokens = padding.state.logical_num_tokens
-        for field in ("next_token_logits", "hidden_states"):
-            value = getattr(logits_output, field, None)
-            if isinstance(value, torch.Tensor) and value.shape[0] > num_tokens:
-                setattr(logits_output, field, value[:num_tokens])
-
-        logical_bs = padding.state.logical_batch_size
-        return tuple(t[:logical_bs] if t is not None else None for t in results)
-
     def finalize_forward_batch(self, outputs: Any, forward_batch: ForwardBatch) -> Any:
         """Skip the output trim while a deferred verify still needs padded rows."""
         spec_info = forward_batch.spec_info
@@ -349,137 +201,6 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
                 _restore_forward_batch_inputs(forward_batch, real_q, real_b)
             return outputs
         return super().finalize_forward_batch(outputs, forward_batch)
-
-    def _ensure_block_embedder(
-        self, dflash_worker: DFlashWorkerV2 | None = None
-    ) -> None:
-        """Compile and install the drafted-block embedder on the worker.
-
-        Run eager, the vocab-parallel mask fans out into a dozen separately
-        dispatched kernels plus a standalone all-reduce; compiling collapses them
-        into one launch. The seam is an attribute on the worker, never on the
-        embedding module itself -- the target's own forward traces that module
-        inline, and a CompiledFunction there would launch mid-trace.
-        """
-        if dflash_worker is None:
-            raise ValueError("DFlash worker cannot be None")
-        self._dflash_worker = dflash_worker
-        if self._compiled_block_embedder is None:
-            self._compiled_block_embedder = self._compile_block_embedder(
-                dflash_worker.embed_draft_block_ids,
-                embed_module=dflash_worker.ensure_embed_module(),
-            )
-        dflash_worker.embed_draft_block_ids = self._compiled_block_embedder
-
-    def _ensure_fused_draft_block(self, dflash_worker: DFlashWorkerV2) -> bool:
-        """Compile and install the one-program draft-block prep when enabled.
-
-        Built on the class's own embed method, not the compiled embedder installed on
-        the worker, so the lookup is traced into the same program.
-        """
-        if dflash_worker._full_embed_gpu is not None:
-            return False
-        if self._compiled_draft_block is None:
-            embed = type(dflash_worker).embed_draft_block_ids.__get__(dflash_worker)
-            mask_token_id = int(dflash_worker._mask_token_id)
-            block_size = int(self.draft_token_num)
-
-            def prepare(
-                *,
-                bonus_tokens,
-                prefix_lens,
-                candidates,
-                committed_lens,
-                block_pos_offsets,
-            ):
-                return build_dflash_draft_block(
-                    embed=embed,
-                    bonus_tokens=bonus_tokens,
-                    prefix_lens=prefix_lens,
-                    candidates=candidates,
-                    committed_lens=committed_lens,
-                    block_pos_offsets=block_pos_offsets,
-                    mask_token_id=mask_token_id,
-                    block_size=block_size,
-                )
-
-            self._compiled_draft_block = self._compile_draft_block(
-                prepare, embed_module=dflash_worker.ensure_embed_module()
-            )
-        dflash_worker.prepare_draft_block_fused = self._prepare_draft_block_fused
-        return True
-
-    def _compile_draft_block(
-        self,
-        fn: Callable[..., tuple[torch.Tensor, ...]],
-        *,
-        embed_module: torch.nn.Module,
-    ) -> Callable[..., tuple[torch.Tensor, ...]]:
-        fn = torch.no_grad()(fn)
-        if self.tracer == "direct":
-            from sglang_tpu.compilation.direct_compile import (
-                direct_compile,
-            )
-
-            return direct_compile(
-                fn,
-                specialization_key=_draft_block_specialization_key,
-                model=embed_module,
-            )
-        return torch.compile(
-            fn,
-            backend=self.backend or current_platform.get_compile_backend(),
-            dynamic=self.dynamic,
-        )
-
-    def _prepare_draft_block_fused(
-        self,
-        *,
-        bonus_tokens: torch.Tensor,
-        prefix_lens: torch.Tensor,
-        candidates: torch.Tensor,
-        committed_lens: torch.Tensor,
-        block_pos_offsets: torch.Tensor,
-        bs: int,
-    ) -> tuple[torch.Tensor, ...] | None:
-        """Run the fused prep when the live batch fills its bucket; else defer."""
-        if self.b_bucketer is None or int(self.b_bucketer.next_bucket(bs)) != bs:
-            return None
-        # Fixed dtypes: warmup compiled exactly these, and guard skipping after warmup
-        # would not catch a dtype change.
-        return self._compiled_draft_block(
-            bonus_tokens=bonus_tokens.to(torch.long),
-            prefix_lens=prefix_lens.to(torch.long),
-            candidates=candidates.to(torch.long),
-            committed_lens=committed_lens.to(torch.long),
-            block_pos_offsets=block_pos_offsets,
-        )
-
-    def _compile_block_embedder(
-        self, fn: Callable[..., torch.Tensor], *, embed_module: torch.nn.Module
-    ) -> Callable[..., torch.Tensor]:
-        """Compile the block embedder against the embedding module's own weight."""
-        if not isinstance(embed_module.weight, torch.nn.Parameter):
-            raise TypeError(
-                "DFLASH block embedder requires embed_module.weight to be a Parameter "
-                f"so direct_compile can lift it; got {type(embed_module.weight)}."
-            )
-        fn = torch.no_grad()(fn)
-        if self.tracer == "direct":
-            from sglang_tpu.compilation.direct_compile import (
-                direct_compile,
-            )
-
-            return direct_compile(
-                fn,
-                specialization_key=_block_embedder_specialization_key,
-                model=embed_module,
-            )
-        return torch.compile(
-            fn,
-            backend=self.backend or current_platform.get_compile_backend(),
-            dynamic=self.dynamic,
-        )
 
     def pad_append_target_hidden_tpu(
         self,
@@ -691,103 +412,6 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
             batch.global_num_token_non_padded = None
         return batch
 
-    def precompile_draft(
-        self,
-        draft_attn_backend: AttentionBackend | None = None,
-        draft_extend_attn_backend: AttentionBackend | None = None,
-        fused_draft_forward: Callable[[ForwardBatch], object] | None = None,
-        dflash_worker: DFlashWorkerV2 | None = None,
-    ) -> None:
-        """Compile draft-model forward passes during server warmup."""
-        del draft_extend_attn_backend, fused_draft_forward
-        if not self.is_draft_worker or self.b_bucketer is None:
-            return
-        if dflash_worker is None:
-            raise ValueError("DFlash worker cannot be None")
-        overall = time.perf_counter()
-        if get_disagg().disaggregation_mode != "prefill":
-            self._precompile_draft_verify(draft_attn_backend)
-            # A prefill-only engine never builds a draft block.
-            self._precompile_fused_draft_block(dflash_worker)
-        self._precompile_append_target_hidden_to_draft_kv_by_loc_tpu(dflash_worker)
-        self._precompile_embed_draft_block_ids(dflash_worker)
-        logger.info(
-            "[spec compile policy] DFLASH DRAFT precompile done in %.1fs.",
-            time.perf_counter() - overall,
-        )
-        # Include draft warmup in the shared target/draft baseline. Later TPU
-        # speculative-op and KV-offload warmup refresh it when they finish.
-        install_recompilation_checker(
-            policies=(self,),
-            model_label=f"draft {type(self.model_runner.model).__name__}",
-        )
-
-    def _precompile_append_target_hidden_to_draft_kv_by_loc_tpu(
-        self, dflash_worker: DFlashWorkerV2
-    ) -> None:
-        """Warm up DFlash draft KV append across token buckets and batch size buckets."""
-        self._ensure_kv_appender(dflash_worker)
-        disagg_mode = get_disagg().disaggregation_mode
-        if disagg_mode != "prefill":
-            self._precompile_draft_append_kv_verify()
-        if disagg_mode != "decode":
-            self._precompile_draft_append_kv_extend()
-
-    @torch.no_grad()
-    def _precompile_embed_draft_block_ids(self, dflash_worker: DFlashWorkerV2) -> None:
-        """Compile the drafted-block embedder across batch size buckets."""
-        # Dynamo guards the caller's grad mode before entering the compiled
-        # no_grad wrapper, so warmup must match the scheduler's no_grad context.
-        self._ensure_block_embedder(dflash_worker)
-        if self.b_bucketer is None:
-            raise ValueError(
-                "b_bucketer must be initialized before precompiling block embed."
-            )
-        bs_buckets = list(self.b_bucketer.buckets)
-        draft_token_num = self.draft_token_num
-        device = self.model_runner.device
-        logger.info(
-            "[spec compile policy] DFLASH DRAFT BLOCK EMBED: %d shapes (bs=%s, draft_token_num=%d)",
-            len(bs_buckets),
-            bs_buckets,
-            draft_token_num,
-        )
-
-        def run(bs: int) -> str:
-            # direct_compile does not normalize call structure, so this must match
-            # the serving call exactly: keyword arg, long dtype, [bs, block_size].
-            block_ids = torch.zeros(
-                (bs, draft_token_num), dtype=torch.long, device=device
-            )
-            dflash_worker.embed_draft_block_ids(block_ids=block_ids)
-            return f"bs={bs}"
-
-        self._precompile_shapes("DFLASH DRAFT BLOCK EMBED", bs_buckets, run)
-
-    @torch.no_grad()
-    def _precompile_fused_draft_block(self, dflash_worker: DFlashWorkerV2) -> None:
-        """Compile the fused draft-block prep across batch size buckets."""
-        if not self._ensure_fused_draft_block(dflash_worker):
-            return
-        block_size = int(self.draft_token_num)
-        device = self.model_runner.device
-
-        def run(bs: int) -> str:
-            # Must match the serving call exactly: keyword args, long dtypes.
-            long = dict(dtype=torch.long, device=device)
-            self._compiled_draft_block(
-                bonus_tokens=torch.zeros((bs,), **long),
-                prefix_lens=torch.full((bs,), block_size, **long),
-                candidates=torch.zeros((bs, 2 * block_size), **long),
-                committed_lens=torch.zeros((bs,), **long),
-                block_pos_offsets=dflash_worker._block_pos_offsets,
-            )
-            return f"bs={bs}"
-
-        self._precompile_shapes(
-            "DFLASH FUSED DRAFT BLOCK", list(self.b_bucketer.buckets), run
-        )
-
     def _precompile_draft_append_kv_verify(self) -> None:
         """Compile DFLASH draft KV append across batch size buckets (verify/decode)."""
         if self.b_bucketer is None:
@@ -867,41 +491,3 @@ class DFlashSpecDecodeCompilePolicyMixin(BaseSpecDecodeCompilePolicyMixin):
         self._precompile_shapes(
             f"{self.algo_label} DRAFT APPEND KV (EXTEND)", token_buckets, run
         )
-
-    def _precompile_draft_verify(
-        self, draft_attn_backend: AttentionBackend | None = None
-    ) -> None:
-        """Compile DFLASH draft model forward across batch size buckets."""
-        if self.b_bucketer is None:
-            raise ValueError(
-                "b_bucketer must be initialized before precompiling draft verify."
-            )
-        bs_buckets = list(self.b_bucketer.buckets)
-        draft_token_num = self.draft_token_num
-        shapes = [(bs, bs * draft_token_num) for bs in bs_buckets]
-        logger.info(
-            "[spec compile policy] DFLASH DRAFT VERIFY: %d shapes (bs=%s, draft_token_num=%d)",
-            len(shapes),
-            bs_buckets,
-            draft_token_num,
-        )
-
-        def run(shape: tuple[int, int]) -> str:
-            bs, num_tokens = shape
-            self._run_one(
-                num_tokens=num_tokens,
-                bs=bs,
-                mode=ForwardMode.TARGET_VERIFY,
-                capture_hidden_mode=CaptureHiddenMode.NULL,
-                spec_info=self.make_null_spec_info(),
-                attn_backend=draft_attn_backend,
-            )
-            return f"bs={bs}, tokens={num_tokens}"
-
-        self._precompile_shapes("DFLASH DRAFT VERIFY", shapes, run)
-
-
-class DFlashSpecDecoderTpuCompilePolicy(
-    DFlashSpecDecodeCompilePolicyMixin, DecoderTpuCompilePolicy
-):
-    """DFlash speculative-decoding policy over base decoder policy."""
