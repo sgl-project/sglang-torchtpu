@@ -64,7 +64,13 @@ def pallas_wpool_prenorm_int8_quant_nstream(
     w_k, he_dim = wpool_fp8.shape
     assert h_dim == w_k == 8192 and he_dim == 4096
     out_rows = (t_rows // 2) if half_idx is not None else t_rows
-    m_tile = min(m_pass, out_rows)
+    eff_m_pass = min(m_pass, 512) if out_rows >= 2048 else m_pass
+    m_tile = min(eff_m_pass, out_rows)
+    if out_rows >= 2048 and out_rows % m_tile != 0:
+        for cand in (512, 256, 128):
+            if cand <= eff_m_pass and out_rows % cand == 0:
+                m_tile = cand
+                break
     assert out_rows % m_tile == 0, (
         f"out_rows={out_rows} must be divisible by m_tile={m_tile}"
     )
@@ -236,7 +242,7 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                         )
                         w_sc = vecs_ref[n_idx, 0:1, cn0:cn1]
                         u_bf16 = (acc * w_sc).astype(jnp.bfloat16)
-                        u_scratch_ref[n_idx, r0:r1, cn0:cn1] = u_bf16
+                        u_scratch_ref[r0:r1, n_idx * bn + cn0 : n_idx * bn + cn1] = u_bf16
                         u_f32 = u_bf16.astype(jnp.float32)
                         sq_acc = sq_acc + vpu_tree_sum_128(u_f32 * u_f32)
                     sq_scratch_ref[r0:r1, :] = sq_acc
@@ -248,6 +254,12 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                         sem=w_sem_ref.at[slot],
                     ).start()
 
+            ep_col_step = 2048 if he_dim % 2048 == 0 else he_dim
+            gain_all = (
+                vecs_ref[0, 1:2, :]
+                if num_n == 1
+                else jnp.concatenate([vecs_ref[s, 1:2, :] for s in range(num_n)], axis=1)
+            )
             for rb in range(m_tile // sub_m):
                 r0, r1 = rb * sub_m, (rb + 1) * sub_m
                 sq_row = jnp.sum(sq_scratch_ref[r0:r1, :], axis=1, keepdims=True)
@@ -255,17 +267,17 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                     sq_row * jnp.float32(inv_he) + jnp.float32(rms_eps)
                 )
                 amax_128 = jnp.zeros((sub_m, LANE), dtype=jnp.float32)
-                for s in range(num_n):
-                    for ns in range(bn // sub_n):
-                        cn0, cn1 = ns * sub_n, (ns + 1) * sub_n
-                        u_f32 = u_scratch_ref[s, r0:r1, cn0:cn1].astype(jnp.float32)
-                        gain_s = vecs_ref[s, 1:2, cn0:cn1]
-                        x_norm_bf16 = (u_f32 * inv_rms * gain_s).astype(jnp.bfloat16)
-                        u_scratch_ref[s, r0:r1, cn0:cn1] = x_norm_bf16
-                        amax_128 = jnp.maximum(
-                            amax_128,
-                            vpu_tree_max_128(jnp.abs(x_norm_bf16.astype(jnp.float32))),
-                        )
+                for c0 in range(0, he_dim, ep_col_step):
+                    c1 = c0 + ep_col_step
+                    u_f32 = u_scratch_ref[r0:r1, c0:c1].astype(jnp.float32)
+                    x_norm_bf16 = (u_f32 * inv_rms * gain_all[:, c0:c1]).astype(
+                        jnp.bfloat16
+                    )
+                    u_scratch_ref[r0:r1, c0:c1] = x_norm_bf16
+                    amax_128 = jnp.maximum(
+                        amax_128,
+                        vpu_tree_max_128(jnp.abs(x_norm_bf16.astype(jnp.float32))),
+                    )
                 row_amax = jnp.max(amax_128, axis=1, keepdims=True)
                 row_sc = (row_amax * jnp.float32(1.0 / 127.0)).astype(jnp.bfloat16)
                 row_sc = jnp.where(row_amax == 0, jnp.zeros_like(row_sc), row_sc)
@@ -288,13 +300,11 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                     )
                 else:
                     out_sc_ref[r0:r1, :] = jnp.broadcast_to(row_sc, (sub_m, LANE))
-                for s in range(num_n):
-                    s_col0 = s * bn
-                    for ns in range(bn // sub_n):
-                        cn0, cn1 = ns * sub_n, (ns + 1) * sub_n
-                        out_i8_ref[r0:r1, s_col0 + cn0 : s_col0 + cn1] = jnp.rint(
-                            u_scratch_ref[s, r0:r1, cn0:cn1] * inv_sc
-                        ).astype(jnp.int8)
+                for c0 in range(0, he_dim, ep_col_step):
+                    c1 = c0 + ep_col_step
+                    out_i8_ref[r0:r1, c0:c1] = jnp.rint(
+                        u_scratch_ref[r0:r1, c0:c1] * inv_sc
+                    ).astype(jnp.int8)
 
         common_in_specs = [
             pl.BlockSpec((m_tile, h_dim), lambda m, m_off=m_offset: (m + m_off, 0)),
@@ -302,7 +312,7 @@ def pallas_wpool_prenorm_int8_quant_nstream(
             pl.BlockSpec((num_n, 8, bn), lambda m: (0, 0, 0)),
         ]
         common_scratch = [
-            pltpu.VMEM((num_n, m_tile, bn), jnp.bfloat16),
+            pltpu.VMEM((m_tile, he_dim), jnp.bfloat16),
             pltpu.VMEM((m_tile, LANE), jnp.float32),
             pltpu.VMEM((2, h_dim, bn), jnp.float8_e4m3fn),
             pltpu.SemaphoreType.DMA((2,)),
