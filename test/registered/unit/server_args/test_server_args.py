@@ -3930,6 +3930,81 @@ class TestAdaptiveSpecArgs(CustomTestCase):
         self.assertEqual(resolution_result(args, "speculative_num_steps"), 3)
         self.assertEqual(resolution_result(args, "speculative_num_draft_tokens"), 4)
 
+    def test_disabled_adaptive_resolves_complete_static_chain_params(self):
+        cases = (
+            ({"speculative_eagle_topk": 1}, None, 3),
+            ({}, None, 3),
+            ({"speculative_num_steps": 5}, None, 5),
+            ({"speculative_num_steps": 0}, None, 3),
+            ({"speculative_eagle_topk": 1}, {"1": {"candidate_steps": [1, 2, 4]}}, 2),
+            ({"speculative_eagle_topk": 1}, {"1": {"candidate_steps": [0]}}, 3),
+        )
+        for extra, cfg_data, expected_steps in cases:
+            with self.subTest(extra=extra, cfg_data=cfg_data):
+                cfg_file = None
+                try:
+                    if cfg_data is not None:
+                        cfg_file = tempfile.NamedTemporaryFile(
+                            "w", suffix=".json", delete=False
+                        )
+                        json.dump(cfg_data, cfg_file)
+                        cfg_file.close()
+                    args = ServerArgs(
+                        model_path="dummy",
+                        device="tpu",
+                        speculative_algorithm="EAGLE3",
+                        speculative_adaptive=True,
+                        speculative_adaptive_config=(
+                            cfg_file.name if cfg_file is not None else None
+                        ),
+                        enable_multi_layer_eagle=True,
+                        **extra,
+                    )
+                    args._model_config = SimpleNamespace(
+                        hf_config=SimpleNamespace(
+                            architectures=["LlamaForCausalLM"],
+                            get_text_config=lambda: SimpleNamespace(),
+                        )
+                    )
+                    handle_speculative_decoding(args)
+                    self.assertFalse(resolution_result(args, "speculative_adaptive"))
+                    self.assertEqual(
+                        resolution_result(args, "speculative_eagle_topk"), 1
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_num_steps"),
+                        expected_steps,
+                    )
+                    self.assertEqual(
+                        resolution_result(args, "speculative_num_draft_tokens"),
+                        expected_steps + 1,
+                    )
+                    self.assertEqual(
+                        max_speculative_num_draft_tokens(args), expected_steps + 1
+                    )
+                finally:
+                    if cfg_file is not None:
+                        os.unlink(cfg_file.name)
+
+    def test_disabled_adaptive_preserves_explicit_non_unit_topk_rejection_on_tpu(self):
+        args = ServerArgs(
+            model_path="dummy",
+            device="tpu",
+            speculative_algorithm="EAGLE3",
+            speculative_adaptive=True,
+            speculative_eagle_topk=4,
+            speculative_num_steps=3,
+            speculative_num_draft_tokens=8,
+        )
+        args._model_config = SimpleNamespace(
+            hf_config=SimpleNamespace(
+                architectures=["LlamaForCausalLM"],
+                get_text_config=lambda: SimpleNamespace(),
+            )
+        )
+        with self.assertRaisesRegex(ValueError, "speculative-eagle-topk=1"):
+            handle_speculative_decoding(args)
+
 
 class TestAscendOpsArgs(CustomTestCase):
     def test_ascend_ops_rejected_by_waterfill_without_config(self):
