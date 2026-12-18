@@ -382,6 +382,109 @@ class TestHostStagedPrefillInputs(CustomTestCase):
                         batch.prepare_for_decode()
                     self.assertEqual(batch.out_cache_loc.device.type, "meta")
 
+    def test_dllm_extend_positions_follow_the_host_input_device(self):
+        """A dLLM denoise pass builds its block positions (and, with literal
+        mask IDs, the prompt mask) where the other extend metadata goes: on the
+        host when the platform stages inputs there, padded and uploaded later."""
+
+        class HostInputPlatform(SRTPlatform):
+            def get_batch_input_device(self, batch):
+                return "cpu"
+
+        runner = SimpleNamespace(
+            device="meta",
+            is_draft_worker=False,
+            runner_ids=SimpleNamespace(
+                own_plan=lambda _: SimpleNamespace(bind=lambda *_, **__: None)
+            ),
+            ngram_embedding_manager=SimpleNamespace(enabled=False),
+            model_config=SimpleNamespace(
+                model_is_mrope=False, requires_mm_token_modalities=False
+            ),
+            lora_manager=None,
+            prefill_attention_backend_str="torch_native",
+        )
+        block_size, prefix = 4, 3
+        with (
+            get_context().override_server_args(),
+            get_parallel().override(attn_dcp_size=1),
+            patch(
+                "sglang.srt.managers.schedule_batch.SamplingBatchInfo.from_schedule_batch",
+                return_value=None,
+            ),
+        ):
+            for literal_mask in (False, True):
+                with self.subTest(literal_mask=literal_mask):
+                    req = Req(
+                        "0",
+                        "",
+                        array("q", range(prefix + block_size)),
+                        SamplingParams(),
+                        False,
+                    )
+                    req.refresh_fill_ids()
+                    req.prefix_len = prefix
+                    req.extend_end = prefix + block_size
+                    batch = ScheduleBatch(
+                        reqs=[req],
+                        device="meta",
+                        model_config=SimpleNamespace(
+                            is_encoder_decoder=False, vocab_size=32
+                        ),
+                        spec_algorithm=SpeculativeAlgorithm.NONE,
+                    )
+                    with (
+                        patch(
+                            "sglang.srt.managers.schedule_batch.current_platform",
+                            HostInputPlatform(),
+                        ),
+                        patch(
+                            "sglang.srt.managers.schedule_batch.alloc_for_extend",
+                            return_value=(
+                                torch.arange(block_size, dtype=torch.int32),
+                                torch.empty(1, dtype=torch.int64, device="meta"),
+                                torch.tensor([0]),
+                            ),
+                        ),
+                    ):
+                        batch.prepare_for_extend()
+                    resolve_forward_inputs(batch, None)
+                    # The denoise pass over the block after the prompt's first
+                    # three tokens; the prompt is two tokens longer than that.
+                    batch.forward_mode = ForwardMode.DLLM_EXTEND
+                    batch.dllm_config = SimpleNamespace(block_size=block_size)
+                    req.dllm_block_offset = prefix
+                    req.dllm_has_literal_mask = literal_mask
+                    req.origin_input_ids = list(range(prefix + 2))
+                    req.output_ids = []
+
+                    fb = ForwardBatch.init_new(
+                        batch,
+                        runner,
+                        capture_hidden_mode=CaptureHiddenMode.NULL,
+                        return_hidden_states_before_norm=False,
+                    )
+                    self.assertEqual(fb.positions.device.type, "cpu")
+                    self.assertEqual(
+                        fb.positions.tolist(), list(range(prefix, prefix + block_size))
+                    )
+                    if literal_mask:
+                        self.assertEqual(fb.dllm_prompt_mask.device.type, "cpu")
+                        self.assertEqual(
+                            fb.dllm_prompt_mask.tolist(), [[True, True, False, False]]
+                        )
+                    else:
+                        self.assertIsNone(fb.dllm_prompt_mask)
+
+                    policy = DecoderTpuCompilePolicy()
+                    policy.model_runner = runner
+                    policy.t_bucketer = _bucketer("Token", [8, 16])
+                    policy.b_bucketer = _bucketer("Bs", [1, 4])
+                    policy.extend_bs = 4
+                    policy.prepare_forward_batch(fb)
+                    self.assertEqual(fb.positions.device.type, "meta")
+                    self.assertEqual(fb.positions.shape, (8,))
+
     def test_extend_allocator_can_retain_host_output_without_changing_default(self):
         with get_context().override_server_args():
             for output_device in (None, "cpu"):
