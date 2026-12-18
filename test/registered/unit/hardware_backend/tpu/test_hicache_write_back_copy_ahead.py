@@ -28,6 +28,7 @@ from sglang.srt.mem_cache.base_prefix_cache import (
     MatchPrefixParams,
 )
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hybrid_cache.hybrid_cache_controller import (
     HybridCacheController,
 )
@@ -96,9 +97,18 @@ class _FakeHostPool:
 class _FakeRaidenController(TpuDMAHybridCacheController):
     """The controller surface the cache's backup and ack paths touch."""
 
-    def __init__(self, *, host_capacity: int, write_policy: str = "write_back"):
+    def __init__(
+        self,
+        *,
+        host_capacity: int,
+        swa_host_capacity: int = 0,
+        write_policy: str = "write_back",
+    ):
         self.write_policy = write_policy
         self.host = _FakeHostPool(host_capacity)
+        self.swa_host = (
+            _FakeHostPool(swa_host_capacity) if swa_host_capacity > 0 else None
+        )
         self.mem_pool_host = SimpleNamespace(
             anchor_entry=SimpleNamespace(
                 host_pool=SimpleNamespace(shared_allocation_domain=None),
@@ -119,6 +129,23 @@ class _FakeRaidenController(TpuDMAHybridCacheController):
         host_indices = self.host.alloc(len(device_indices))
         if host_indices is None:
             return None
+        allocated_extra = []
+        for transfer in extra_pools or ():
+            if (
+                transfer.name == PoolName.SWA
+                and transfer.host_indices is None
+                and transfer.device_indices is not None
+                and self.swa_host is not None
+            ):
+                swa_indices = self.swa_host.alloc(len(transfer.device_indices))
+                if swa_indices is None:
+                    for t, idx in allocated_extra:
+                        self.swa_host.free(idx)
+                        t.host_indices = None
+                    self.host.free(host_indices)
+                    return None
+                transfer.host_indices = swa_indices
+                allocated_extra.append((transfer, swa_indices))
         self.write_queue.append((host_indices, device_indices, node_id))
         if flush:
             self.start_writing()
@@ -228,15 +255,35 @@ def _build_swa_cache(
 
 
 def _attach_write_back(
-    cache: UnifiedRadixCache, *, host_capacity: int, copy_ahead_tokens: int
+    cache: UnifiedRadixCache,
+    *,
+    host_capacity: int,
+    copy_ahead_tokens: int,
+    swa_host_capacity: int = 0,
 ) -> _FakeRaidenController:
-    controller = _FakeRaidenController(host_capacity=host_capacity)
+    controller = _FakeRaidenController(
+        host_capacity=host_capacity, swa_host_capacity=swa_host_capacity
+    )
     cache.cache_controller = controller
     # Host frees reach the fake pool, so host eviction makes room again.
     cache.components[FULL]._full_kv_pool_host = controller.host
-    cache.host_pool_group = SimpleNamespace(
-        free=lambda indices, pool=None: controller.host.free(indices)
-    )
+    if swa_host_capacity > 0 and SWA in cache.components:
+        cache.components[SWA]._swa_kv_pool_host = controller.swa_host
+        cache.tree_core.has_swa_host_pool = True
+
+    def _free_host(indices, pool=None):
+        if pool == PoolName.SWA and controller.swa_host is not None:
+            return controller.swa_host.free(indices)
+        return controller.host.free(indices)
+
+    def _get_pool(pool):
+        if pool == PoolName.SWA:
+            return controller.swa_host
+        if pool == PoolName.KV:
+            return controller.host
+        return None
+
+    cache.host_pool_group = SimpleNamespace(free=_free_host, get_pool=_get_pool)
     cache.tree_core.set_hicache_enabled()
     cache.tree_core.is_write_back = True
     cache.is_write_back = True
@@ -772,6 +819,141 @@ class TestWriteBackCopyAhead(CustomTestCase):
         copy_ahead.copy_ahead_tokens = 0
         copy_ahead.refill()
         self.assertEqual(leaf.component_data[FULL].host_lock_ref, 0)
+        cache.sanity_check()
+
+    def _make_backuped_full_device_only_swa_leaf(
+        self, *, copy_ahead_tokens: int = 16, swa_host_capacity: int = 64
+    ):
+        """Return (cache, controller, prefix_id) where ``prefix_id`` is an
+        8-token device leaf with Full KV already backed up on host and SWA on
+        device only."""
+        cache, allocator = _build_swa_cache(kv_size=64, sliding_window_size=4)
+        controller = _attach_write_back(
+            cache,
+            host_capacity=64,
+            swa_host_capacity=swa_host_capacity,
+            copy_ahead_tokens=copy_ahead_tokens,
+        )
+        long_seq = [1] * 8 + [2] * 4
+        value = allocator.alloc(len(long_seq))
+        assert value is not None
+        allocator.free_swa(value[:8])
+        cache.insert(
+            InsertParams(
+                key=RadixKey(array("q", long_seq)),
+                value=value,
+                component_evicted_seqlens={SWA: 8},
+            )
+        )
+        cache.evict(EvictParams(num_tokens=len(long_seq)))
+
+        # Revive [1]*8 on device (Full already on host, SWA device-only) under a
+        # full-window branch, then evict the branch so [1]*8 becomes a D-leaf.
+        branch_seq = [1] * 8 + [3] * 4
+        branch_val = allocator.alloc(len(branch_seq))
+        assert branch_val is not None
+        cache.insert(
+            InsertParams(key=RadixKey(array("q", branch_seq)), value=branch_val)
+        )
+        cache.evict(EvictParams(num_tokens=4))
+
+        prefix = cache.match_prefix(
+            MatchPrefixParams(key=RadixKey(array("q", [1] * 8)))
+        ).last_device_node
+        self.assertTrue(cache.tree_core.is_backuped(prefix))
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(prefix))
+        self.assertIsNone(_node(cache, prefix).component_data[SWA].host_value)
+        controller.waits.clear()
+        return cache, controller, prefix
+
+    def test_window_copies_ahead_device_only_swa_on_backuped_leaf(self):
+        """A device leaf in the copy-ahead window whose Full KV is already
+        backed up but whose SWA slice is device-only must have its SWA copied
+        ahead asynchronously so eviction demotes it without blocking."""
+        cache, controller, prefix = self._make_backuped_full_device_only_swa_leaf()
+        copy_ahead = cache._write_back_copy_ahead
+        full_used_before = controller.host.used
+        swa_used_before = controller.swa_host.used
+
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(copy_ahead._inflight(swa=False), 8)
+        self.assertEqual(controller.host.used, full_used_before)
+        self.assertEqual(controller.swa_host.used, swa_used_before + 8)
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+        self.assertGreater(_node(cache, prefix).component_data[FULL].lock_ref, 0)
+
+        # Still in flight: no second backup is queued.
+        backups = copy_ahead.num_backups
+        cache.check_hicache_events()
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(copy_ahead.num_backups, backups)
+
+        controller.land_all()
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(copy_ahead._inflight(swa=False), 0)
+        self.assertFalse(cache.tree_core.needs_incremental_component_backup(prefix))
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        self.assertEqual(copy_ahead.num_backups, backups)
+
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertEqual(controller.waits, [])
+        self.assertTrue(_node(cache, prefix).evicted)
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        self.assertEqual(
+            cache.match_prefix(
+                MatchPrefixParams(key=RadixKey(array("q", [1] * 8)))
+            ).host_hit_length,
+            8,
+        )
+        cache.sanity_check()
+
+    def test_window_copies_ahead_incremental_swa_on_already_pinned_leaf(self):
+        """If incremental SWA copy-ahead is skipped under temporary SWA host
+        pressure, the node keeps its Full host pin and retries the SWA copy on
+        a later refill without double-pinning host_lock_ref."""
+        cache, controller, prefix = self._make_backuped_full_device_only_swa_leaf(
+            swa_host_capacity=8
+        )
+        # The two evicted 4-token tails occupy all 8 slots of swa_host; locking
+        # both tails prevents _reserve_swa_host from reclaiming them.
+        copy_ahead = cache._write_back_copy_ahead
+        self.assertEqual(controller.swa_host.available_size(), 0)
+        child_locks = [
+            (child.id, cache.inc_host_lock_ref(child.id).to_dec_params())
+            for child in _node(cache, prefix).children.values()
+        ]
+
+        cache.check_hicache_events()
+
+        # SWA copy failed under pressure, but Full host copy stays pinned.
+        self.assertEqual(copy_ahead.pending_node_ids, set())
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+        self.assertTrue(cache.tree_core.needs_incremental_component_backup(prefix))
+
+        # Release the child host locks so _reserve_swa_host can reclaim SWA space.
+        for child_id, receipt in child_locks:
+            cache.dec_host_lock_ref(child_id, receipt)
+
+        cache.check_hicache_events()
+
+        self.assertEqual(copy_ahead.pending_node_ids, {prefix})
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 1)
+
+        controller.land_all()
+        cache.check_hicache_events()
+        result = cache.evict(EvictParams(num_tokens=8))
+
+        self.assertEqual(result.num_tokens_evicted, 8)
+        self.assertEqual(controller.waits, [])
+        self.assertIsNotNone(_node(cache, prefix).component_data[SWA].host_value)
+        cache.check_hicache_events()
+        self.assertEqual(_node(cache, prefix).component_data[FULL].host_lock_ref, 0)
         cache.sanity_check()
 
 

@@ -312,41 +312,67 @@ class WriteBackCopyAhead:
             node = lru.get_prev_no_lock(node)
 
     def _keep_copied(self, node: UnifiedTreeNode, *, swa: bool) -> None:
-        """Pin ``node``'s host copy, copying it first if it has none and the
-        order's copies in flight stay within its cap."""
-        if node.id in self._host_locks or node.write_through_pending_id is not None:
+        """Pin ``node``'s host copy, copying it first if its Full KV or any auxiliary
+        component state is missing from host and the order's copies in flight stay
+        within its cap."""
+        if node.write_through_pending_id is not None:
             return
         cache = self._cache
-        if not node.backuped:
+        needs_full = not node.backuped
+        # A backed-up victim whose SWA slice is on device only: its eviction would
+        # otherwise run that backup synchronously.
+        needs_incremental = (
+            not needs_full
+            and cache.tree_core.needs_incremental_component_backup(node.id)
+        )
+        if node.id in self._host_locks and not needs_incremental:
+            return
+        if needs_full or needs_incremental:
             # A stale window's Full copy would carry no SWA, and once a match revives
             # it, its eviction skips backuped nodes; the eviction backs it up instead.
             if (
-                cache.is_swa_enabled
+                needs_full
+                and cache.is_swa_enabled
                 and cache.tree_core.has_swa_host_pool
                 and cache.tree_core.lru_lists[ComponentType.SWA].skips_host_backup(node)
             ):
                 return
             full_tokens = len(node.component_data[BASE_COMPONENT_TYPE].value)
             if self._inflight(swa=swa) + full_tokens > self._caps[swa]:
+                if node.backuped and node.id not in self._host_locks:
+                    self._host_locks[node.id] = self._pin_full_host(node)
                 return
+            swa_tokens = 0
             if cache.is_swa_enabled and cache.tree_core.has_swa_host_pool:
-                self._reserve_swa_host(node)
+                swa_tokens = self._reserve_swa_host(node)
             # Locked until the ack, like a write-through backup, so no eviction
             # frees pages the DMA still reads; the ack releases the lock.
             written = cache._execute_and_commit_kv_backup(
                 BackupKV(node_ids=[node.id]), write_back=False
             )
-            if written is None:
+            if written is None or node.id not in cache.ongoing_write_through:
+                # Nothing queued (no host room, or nothing left to copy): keep the
+                # Full pin so the copy is retried on a later refill.
+                if node.backuped and node.id not in self._host_locks:
+                    self._host_locks[node.id] = self._pin_full_host(node)
                 return
-            self._pending[node.id] = written
-            self._inflight_tokens[swa] += written
+            # An incremental backup writes 0 Full tokens, but its pending ack locks
+            # the node's Full device slots until it lands: count them against the cap.
+            inflight_tokens = written if written > 0 else full_tokens
+            self._pending[node.id] = inflight_tokens
+            self._inflight_tokens[swa] += inflight_tokens
             if swa:
                 self._swa_pending.add(node.id)
             self.num_backups += 1
-            self.num_tokens += written
+            self.num_tokens += (
+                written
+                if written > 0
+                else (swa_tokens if isinstance(swa_tokens, int) else 0)
+            )
         # Pinned while in the window: host pressure must not reclaim a copy the
         # next eviction is about to need.
-        self._host_locks[node.id] = self._pin_full_host(node)
+        if node.id not in self._host_locks:
+            self._host_locks[node.id] = self._pin_full_host(node)
 
     def _pin_full_host(self, node: UnifiedTreeNode) -> DecLockRefParams:
         # Full only: an SWA host lock would hold a window of ancestors off the
@@ -365,7 +391,8 @@ class WriteBackCopyAhead:
             node=node, result=result, lock_host=True
         ).to_dec_params()
 
-    def _reserve_swa_host(self, node: UnifiedTreeNode) -> None:
+    def _reserve_swa_host(self, node: UnifiedTreeNode) -> int:
+        """Make host room for the SWA slices ``node``'s backup copies; their tokens."""
         cache = self._cache
         swa = cache.components[ComponentType.SWA]
         needed = sum(
@@ -373,8 +400,9 @@ class WriteBackCopyAhead:
             for n in swa._collect_unbacked_swa_nodes(node)
         )
         pool = cache.host_pool_group.get_pool(PoolName.SWA)
-        if needed and pool.available_size() < needed:
+        if needed and pool is not None and pool.available_size() < needed:
             cache.evict_host(num_tokens=needed, component_type=ComponentType.SWA)
+        return needed
 
 
 def attach_copy_ahead(
