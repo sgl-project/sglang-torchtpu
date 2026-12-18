@@ -730,8 +730,9 @@ _future_map_direct_handoff_patched = False
 
 def _patch_future_map_direct_handoff() -> None:
     """Route FutureMap.stash/publish through the TPU direct handoff, so an
-    unchanged EAGLE3 top-k-1 or chain decode batch skips the store/gather round
-    trip (the chain also defers its seq_lens store).
+    unchanged EAGLE3 top-k-1 or experimental spec (chain/block) decode batch
+    skips the store/gather round trip (experimental spec workers also defer
+    their seq_lens store).
     The resolve side is already hooked via resolve_device_accept_seq_lens_tpu.
     stash also keeps the chain drafter's DSA top-k seeds out of FutureMap."""
     global _future_map_direct_handoff_patched
