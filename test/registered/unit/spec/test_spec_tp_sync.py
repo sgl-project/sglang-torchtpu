@@ -25,6 +25,22 @@ class TestParseSpecTpSync(CustomTestCase):
         self.assertNotIn(DRAFT, parse_spec_tp_sync("rng"))
         self.assertIn(DRAFT, parse_spec_tp_sync("dspark-draft"))
 
+    def test_every_site_has_its_own_number_and_slug(self):
+        # A repeated number turns the later member into an alias: it drops out of
+        # iteration and its slug stops parsing.
+        self.assertEqual(
+            sorted(SpecTpSyncSite.__members__), sorted(s.name for s in SpecTpSyncSite)
+        )
+        for site in SpecTpSyncSite:
+            with self.subTest(site=site.name):
+                self.assertEqual(parse_spec_tp_sync(site.slug), frozenset({site}))
+                self.assertEqual(parse_spec_tp_sync(str(int(site))), frozenset({site}))
+
+    def test_spec_accept_greedy_is_not_the_dspark_draft_site(self):
+        sites = parse_spec_tp_sync("rng,spec-accept-greedy")
+        self.assertIn(SpecTpSyncSite.SPEC_ACCEPT_GREEDY, sites)
+        self.assertNotIn(DRAFT, sites)
+
 
 if __name__ == "__main__":
     unittest.main()
