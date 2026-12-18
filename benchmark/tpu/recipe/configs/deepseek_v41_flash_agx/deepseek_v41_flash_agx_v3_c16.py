@@ -37,6 +37,9 @@ KIT_SETTINGS = {"CPU_PIN": "main-isolate", "DURATION": 3600}
 ENV = {
     **HICACHE_C16_ENV,
     **EXPECT_NONE_ENV,
+    # Free the unused generic RoPE tables (about 0.5 GiB per rank) before the KV
+    # pool is sized; the BF16 draft vocab slice stays (strict BF16 draft head).
+    "SGLANG_TPU_DSV41_DROP_GENERIC_ROPE": "1",
 }
 SERVER_ARGS = {
     "max_running_requests": 16,
