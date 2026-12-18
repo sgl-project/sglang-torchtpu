@@ -1698,7 +1698,12 @@ def _ops(
         + (
             f"_rb{tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get()}"
             if tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get()
-            else ""
+            else (
+                "_rb0"
+                if tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.is_set()
+                and tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() == 0
+                else ""
+            )
         )
         + (
             f"_psf{tpu_envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get()}"
@@ -7137,7 +7142,12 @@ class MusePrefillKernels(torch.nn.Module):
             + (
                 f"_rb{tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get()}"
                 if tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get()
-                else ""
+                else (
+                    "_rb0"
+                    if tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.is_set()
+                    and tpu_envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() == 0
+                    else ""
+                )
             )
             + (
                 f"_psf{tpu_envs.SGLANG_TPU_MUSE_KERNEL_PALLAS_SORTFREE_ROUTING.get()}"

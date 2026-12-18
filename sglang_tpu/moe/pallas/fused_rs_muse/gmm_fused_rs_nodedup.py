@@ -1206,6 +1206,53 @@ def _precompute_block_scatter_meta(
     return jnp.concatenate([body, trailer], axis=0).astype(jnp.int32)
 
 
+def _resolve_prefill_row_buckets_mode(
+    *,
+    size_m: int,
+    tile_m: int,
+    block_scatter: bool,
+    k256_tiles: bool,
+    lhs_quant_dtype: jnp.dtype | None,
+    rhs_quant_dtype: jnp.dtype | None,
+    rhs_quant_block_size: int | None,
+    static_fp8_lhs: bool,
+    static_fp8_rs_scale: float,
+    has_fp4_lhs: bool,
+    fp8_direct_write: bool,
+    out_dtype: jnp.dtype,
+    gmm1_out_dtype: jnp.dtype,
+    act_fn: str,
+    has_bias: bool,
+) -> int:
+    """Resolve effective PREFILL_ROW_BUCKETS mode, defaulting to 4 on 16K..65K exact-LHS FP4 prefill."""
+    if envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.is_set():
+        return int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0)
+    if (
+        16384 <= size_m <= 65536
+        and tile_m in (128, 256)
+        and block_scatter
+        and not k256_tiles
+        and lhs_quant_dtype == jnp.float8_e4m3fn
+        and not static_fp8_lhs
+        and static_fp8_rs_scale == 0.0
+        and not has_fp4_lhs
+        and not fp8_direct_write
+        and jnp.dtype(out_dtype) == jnp.bfloat16
+        and jnp.dtype(gmm1_out_dtype) != jnp.float8_e4m3fn
+        and rhs_quant_dtype == jnp.float4_e2m1fn
+        and rhs_quant_block_size is not None
+        and rhs_quant_block_size >= 512
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_FAST_LHS_QUANT.get() or 0) >= 1
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_FP4_LHS_QBS.get() or 0) >= 4096
+        and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+        and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0) == 0
+        and act_fn == "silu"
+        and not has_bias
+    ):
+        return 4
+    return 0
+
+
 def kernel_main_fused_rs(
     # Scalar prefetch (10) — `output_indices` was dropped (== lhs_indices for EP).
     # `topk_indices_ref` is included but conditionally used:
@@ -3043,7 +3090,23 @@ def kernel_main_fused_rs(
     # Cost: extra loop body + scratch + metadata partitioning; a tail re-streams
     # its expert's weights once. Marginal vs the ~8% weight-streaming ceiling.
     _sls_b = dims.size_lhs_sublane
-    _prefill_rb_mode = int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0)
+    _prefill_rb_mode = _resolve_prefill_row_buckets_mode(
+        size_m=dims.size_m,
+        tile_m=tile_m,
+        block_scatter=block_scatter,
+        k256_tiles=k256_tiles,
+        lhs_quant_dtype=cfgs1.lhs_cfgs.quant_dtype,
+        rhs_quant_dtype=cfgs1.rhs_cfgs.quant_dtype,
+        rhs_quant_block_size=cfgs1.rhs_cfgs.quant_block_size,
+        static_fp8_lhs=static_fp8_lhs,
+        static_fp8_rs_scale=static_fp8_rs_scale,
+        has_fp4_lhs=has_fp4_lhs,
+        fp8_direct_write=fp8_direct_write,
+        out_dtype=out_dtype,
+        gmm1_out_dtype=gmm1_out_ref.dtype,
+        act_fn=act_fn,
+        has_bias=has_bias,
+    )
     if decode_dual_k256 == 6 and k256_tiles and tile_m > 32:
         M_BUCKETS = [b for b in (16, 32) if _sls_b <= b <= tile_m]
     elif dims.size_m >= 16384 and _prefill_rb_mode == 2 and tile_m <= 128:
@@ -6923,7 +6986,23 @@ def gmm_v2_fused_rs(
         if size_m > _BLOCKDIAG_MAX_SIZE_M
         else 0
     )
-    _rb_env = int(envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_ROW_BUCKETS.get() or 0)
+    _rb_env = _resolve_prefill_row_buckets_mode(
+        size_m=size_m,
+        tile_m=tile_m,
+        block_scatter=block_scatter,
+        k256_tiles=k256_tiles,
+        lhs_quant_dtype=cfgs1.lhs_cfgs.quant_dtype,
+        rhs_quant_dtype=cfgs1.rhs_cfgs.quant_dtype,
+        rhs_quant_block_size=cfgs1.rhs_cfgs.quant_block_size,
+        static_fp8_lhs=has_static_fp8_lhs,
+        static_fp8_rs_scale=eff_static_fp8_rs,
+        has_fp4_lhs=has_fp4_lhs,
+        fp8_direct_write=fp8_direct_write,
+        out_dtype=out_dtype,
+        gmm1_out_dtype=gmm1_out_buf_dtype,
+        act_fn=act_fn,
+        has_bias=has_bias,
+    )
     _rb_8k = (
         size_m == 8192
         and tile_m == 64
