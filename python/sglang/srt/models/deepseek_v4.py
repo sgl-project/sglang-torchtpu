@@ -5955,7 +5955,7 @@ class DeepseekV4ForCausalLM(
         self.lm_head.weight = head
         # Hot weight reload (RL workflows). Use the device-agnostic module
         # accessor so this works on both CUDA/HIP and NPU.
-        torch.get_device_module().empty_cache()
+        torch.accelerator.empty_cache()
         torch.get_device_module().synchronize()
 
     @classmethod
