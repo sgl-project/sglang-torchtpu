@@ -292,10 +292,7 @@ def _dflash_unsupported_reason(kvc, draft_mc) -> Optional[str]:
     spec_algo = kvc.spec_algorithm
     if not spec_algo.is_dflash_family():
         return None
-    from sglang_tpu.experimental import (
-        is_experimental_spec_worker,
-        pd_decode_draft_prefill,
-    )
+    from sglang_tpu.experimental import pd_decode_draft_prefill
 
     spec_ctx = get_spec()
     if getattr(spec_ctx, "speculative_draft_window_size", None) is not None:
@@ -305,17 +302,8 @@ def _dflash_unsupported_reason(kvc, draft_mc) -> Optional[str]:
         )
     if pd_decode_draft_prefill():
         return "does not support SGLANG_TPU_PD_DECODE_DRAFT_PREFILL."
-    exp_worker = is_experimental_spec_worker(spec_algo)
-    if spec_algo.is_dspark() and not exp_worker:
-        return "with DSPARK requires SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1."
     if draft_mc is None:
         return None
-    is_swa_draft = draft_mc.is_hybrid_swa and bool(draft_mc.swa_attention_layer_ids)
-    if is_swa_draft and not exp_worker:
-        return (
-            f"with hybrid-SWA {spec_algo.name} drafts requires "
-            "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=1."
-        )
     _, draft_pool_cls, draft_dtype_str, _ = _resolve_draft_attention_info(kvc, draft_mc)
     if draft_pool_cls is not TpuFusedMHATokenToKVPool or draft_dtype_str == "mxint8":
         return (

@@ -27,7 +27,6 @@ from sglang.srt.model_executor.forward_batch_info import (
     PPProxyTensors,
 )
 from sglang.srt.runtime_context import get_exec, get_parallel, get_schedule
-from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
 from sglang.srt.utils.common import ceil_align
 from sglang.srt.utils.log_utils import print_warning_once
 from sglang.srt.utils.triton_utils import next_power_of_2
@@ -1281,22 +1280,6 @@ class CompiledForwardShim:
         **kwargs: Any,
     ) -> Any:
         keep_padded = self.policy.keep_outputs_padded(forward_batch)
-        # EAGLE3 draft extend: EagleDraftExtendInput also rides DRAFT_EXTEND_V2,
-        # which is_extend() excludes.
-        if (
-            forward_batch.mm_input_embeds is not None
-            and isinstance(forward_batch.spec_info, EagleDraftExtendInput)
-            and forward_batch.forward_mode.is_extend()
-        ):
-            # Local import: the eagle3 policy imports this module.
-            from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
-                fold_last_token_embeds,
-            )
-
-            forward_batch.input_embeds = fold_last_token_embeds(
-                forward_batch=forward_batch,
-                embed_tokens=self.policy.model_runner.model.get_input_embeddings(),
-            )
         if forward_batch.input_embeds is not None:
             if args and isinstance(args[0], torch.Tensor):
                 args = (forward_batch.input_embeds,) + args[1:]

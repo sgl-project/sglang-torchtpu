@@ -143,6 +143,7 @@ _is_musa = is_musa()
 _is_hip = is_hip()
 _is_xpu = is_xpu()
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -333,11 +334,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.draft_runner.compile_policy.precompile_draft(
                 self.draft_attn_backend,
                 self.draft_extend_attn_backend,
-                (
-                    self._fused_draft_forward
-                    if self._should_fuse_draft_steps()
-                    else None
-                ),
             )
             if check_cuda_graph_backend(Phase.PREFILL, Backend.BREAKABLE):
                 self.draft_runner.init_prefill_cuda_graph(force_for_draft_worker=True)
@@ -756,7 +752,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             else contextlib.nullcontext()
         )
 
-        use_fused_draft = False
         with canary_outside_ctx:
             # Run draft
             if can_run_decode_cuda_graph:
@@ -771,29 +766,16 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     # eagle_sample sees -inf. Copy out at the boundary.
                     draft_probs = draft_probs.clone()
             else:
-                use_fused_draft = (
-                    self._should_fuse_draft_steps()
-                    and not forward_batch.forward_mode.is_idle()
-                )
                 if self.speculative_num_steps > 1:
-                    self._prepare_draft_forward_batch(
-                        forward_batch, refresh_dp_metadata=use_fused_draft
-                    )
-                draft_outputs = (
-                    self._fused_draft_forward(forward_batch)
-                    if use_fused_draft
-                    else self.draft_forward(forward_batch)
-                )
+                    self._prepare_draft_forward_batch(forward_batch)
+                draft_outputs = self.draft_forward(forward_batch)
                 draft_outputs = (
                     self.draft_runner.compile_policy.finalize_spec_forward_batch(
                         outputs=draft_outputs, forward_batch=forward_batch
                     )
                 )
 
-        prebuilt_tree = draft_outputs if use_fused_draft else None
-        if use_fused_draft:
-            parent_list = top_scores_index = draft_tokens = draft_probs = None
-        elif not can_run_decode_cuda_graph:
+        if not can_run_decode_cuda_graph:
             parent_list, top_scores_index, draft_tokens, draft_probs = draft_outputs
 
         # Tree construction consumes scheduler-logical rows.
@@ -809,18 +791,11 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     return tensor[:real_bs]
                 return tensor
 
-            if prebuilt_tree is not None:
-                # Trim rows before flattening so verify pads each request once.
-                prebuilt_tree = (
-                    prebuilt_tree[0],
-                    *(tensor[:real_bs] for tensor in prebuilt_tree[1:]),
-                )
-            else:
-                parent_list = _unpad_rows(parent_list)
-                top_scores_index = _unpad_rows(top_scores_index)
-                draft_tokens = _unpad_rows(draft_tokens)
-                draft_probs = _unpad_rows(draft_probs)
-                draft_input.bonus_tokens = _unpad_rows(draft_input.bonus_tokens)
+            parent_list = _unpad_rows(parent_list)
+            top_scores_index = _unpad_rows(top_scores_index)
+            draft_tokens = _unpad_rows(draft_tokens)
+            draft_probs = _unpad_rows(draft_probs)
+            draft_input.bonus_tokens = _unpad_rows(draft_input.bonus_tokens)
 
         verify_input = build_eagle_verify_input(
             batch,
@@ -835,7 +810,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             num_draft_tokens=self.speculative_num_draft_tokens,
             tree_mask_mode=self.tree_mask_mode,
             device=self.device,
-            prebuilt_tree=prebuilt_tree,
         )
         if iteration_ids is not None:
             # Verify and draft extend write the window the draft planned.
@@ -848,37 +822,12 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             return verify_input, parent_list, top_scores_index
         return verify_input
 
-    def _prepare_draft_forward_batch(
-        self, forward_batch: ForwardBatch, *, refresh_dp_metadata: bool
-    ) -> None:
+    def _prepare_draft_forward_batch(self, forward_batch: ForwardBatch) -> None:
         self.draft_runner.compile_policy.prepare_spec_forward_batch(forward_batch)
         if forward_batch.forward_mode.is_idle():
             return
-        if refresh_dp_metadata:
-            # The fused loop calls the model directly, bypassing ModelRunner's
-            # normal prepare hook. Publish the final DP bucket metadata after
-            # speculative padding without rebuilding already-consumed inputs.
-            self.draft_runner.compile_policy.refresh_fused_draft_dp_metadata(
-                forward_batch
-            )
         self.draft_attn_backend.init_forward_metadata(forward_batch)
         forward_batch.mark_forward_metadata_ready()
-
-    def _should_fuse_draft_steps(self) -> bool:
-        """Whether ``_fused_draft_forward`` runs every draft step in one call.
-
-        A platform draft worker that overrides it also returns the topk=1 verify
-        tree from that call, which ``draft`` passes on as ``prebuilt_tree``.
-        """
-        return False
-
-    def _fused_draft_forward(self, forward_batch: ForwardBatch):
-        """Run all draft steps in one call; only reached when the above is true."""
-        raise NotImplementedError
-
-    def _prepare_step_cache_loc(self, cache_loc: torch.Tensor) -> torch.Tensor:
-        """The out_cache_loc one eager draft step writes; a platform may copy it."""
-        return cache_loc
 
     def draft_forward(self, forward_batch: ForwardBatch):
         # Parse args
@@ -983,9 +932,7 @@ class EagleDraftWorker(EagleDraftWorkerBase):
                     break
 
                 forward_batch.input_ids = input_ids
-                forward_batch.out_cache_loc = self._prepare_step_cache_loc(
-                    out_cache_loc[i]
-                )
+                forward_batch.out_cache_loc = out_cache_loc[i]
                 spec_info.hidden_states = hidden_states
 
                 canary_index_ctx = (
@@ -1301,87 +1248,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             self.dsa_extend_topk_buf = buf
         return buf[:num_tokens]
 
-    def _draft_extend_select_index(
-        self, batch: ScheduleBatch, accept_lens: torch.Tensor
-    ) -> Optional[torch.Tensor]:
-        """Each request's last accepted row in the flat draft-extend output.
-
-        Read by ``_select_draft_extend_tokens`` and the DSA seed gather.
-        """
-        return (
-            torch.arange(
-                0,
-                len(batch.seq_lens) * self.speculative_num_draft_tokens,
-                self.speculative_num_draft_tokens,
-                device=self.device,
-            )
-            + accept_lens
-            - 1
-        )
-
-    def _select_draft_extend_tokens(
-        self,
-        draft_logits_output,
-        *,
-        batch: ScheduleBatch,
-        batch_result: GenerationBatchResult,
-        forward_batch: ForwardBatch,
-        select_index: Optional[torch.Tensor],
-        can_run_decode_cuda_graph: bool,
-    ):
-        """Keep each request's last accepted row and draft the next round from it.
-
-        Narrows ``draft_logits_output`` to those rows in place and returns
-        ``(draft_probs, topk_p, topk_index)``.
-        """
-        # CUDA graphs return the selected rows directly; the eager path selects here.
-        if not can_run_decode_cuda_graph:
-            draft_logits_output.next_token_logits = (
-                draft_logits_output.next_token_logits[select_index]
-            )
-            if draft_logits_output.hidden_states is not None:
-                draft_logits_output.hidden_states = draft_logits_output.hidden_states[
-                    select_index
-                ]
-
-        # The always-present strategy returns captured top-1 or invokes this
-        # unchanged selected-row stock sampler.
-        def stock_extend_tokens():
-            if get_spec().speculative_use_rejection_sampling:
-                return sample_draft_proposal(
-                    draft_logits_output.next_token_logits,
-                    batch.sampling_info.temperatures,
-                    batch.sampling_info.top_ks,
-                    sampling_seed=batch.sampling_info.sampling_seed,
-                    positions=batch_result.new_seq_lens,
-                )
-            if self.topk == 1 and _is_hip:
-                ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
-                    draft_logits_output.next_token_logits
-                )
-            elif self.topk == 1:
-                # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
-                # MTP draft selection on FP8 logits.
-                ret_topk_index = torch.argmax(
-                    draft_logits_output.next_token_logits, dim=-1, keepdim=True
-                )
-                ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
-            else:
-                probs = renorm_draft_probs(
-                    draft_logits_output.next_token_logits,
-                    batch.sampling_info,
-                    get_spec().speculative_use_rejection_sampling,
-                )
-                ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
-            return None, ret_topk_p, ret_topk_index
-
-        return self.draft_runtime.extend_tokens(
-            runner=self.cuda_graph_runner_for_draft_extend,
-            batch=batch,
-            stock=stock_extend_tokens,
-            active=can_run_decode_cuda_graph,
-        )
-
     def _draft_extend_for_decode(
         self,
         batch: ScheduleBatch,
@@ -1408,8 +1274,15 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             )
         else:
             num_correct_drafts = batch_result.accept_lens - 1
-            select_index = self._draft_extend_select_index(
-                batch, batch_result.accept_lens
+            select_index = (
+                torch.arange(
+                    0,
+                    len(batch.seq_lens) * self.speculative_num_draft_tokens,
+                    self.speculative_num_draft_tokens,
+                    device=self.device,
+                )
+                + batch_result.accept_lens
+                - 1
             )
 
             next_token_ids = batch_result.next_token_ids.to(torch.int64)
@@ -1497,13 +1370,57 @@ class EagleDraftWorker(EagleDraftWorkerBase):
             # Fancy indexing returns a fresh tensor (detached from the buffer).
             dsa_seed_topk_indices = dsa_extend_topk_capture[select_index]
 
-        ret_draft_probs, ret_topk_p, ret_topk_index = self._select_draft_extend_tokens(
-            draft_logits_output,
+        # CUDA graphs now return selected rows directly. The eager path still
+        # needs to apply the selection here.
+        if not can_run_decode_cuda_graph:
+            draft_logits_output.next_token_logits = (
+                draft_logits_output.next_token_logits[select_index]
+            )
+            if draft_logits_output.hidden_states is not None:
+                draft_logits_output.hidden_states = draft_logits_output.hidden_states[
+                    select_index
+                ]
+
+        # The always-present strategy returns captured top-1 or invokes this
+        # unchanged selected-row stock sampler.
+        def stock_extend_tokens():
+            if get_spec().speculative_use_rejection_sampling:
+                return sample_draft_proposal(
+                    draft_logits_output.next_token_logits,
+                    batch.sampling_info.temperatures,
+                    batch.sampling_info.top_ks,
+                    sampling_seed=batch.sampling_info.sampling_seed,
+                    positions=batch_result.new_seq_lens,
+                )
+            if self.topk == 1 and _is_hip:
+                ret_topk_p, ret_topk_index = draft_topk1_argmax_only(
+                    draft_logits_output.next_token_logits
+                )
+            elif self.topk == 1:
+                # Gated to CUDA: see #26358 — ROCm's argmax tie-break corrupts
+                # MTP draft selection on FP8 logits.
+                ret_topk_index = torch.argmax(
+                    draft_logits_output.next_token_logits, dim=-1, keepdim=True
+                )
+                ret_topk_p = torch.ones_like(ret_topk_index, dtype=torch.float32)
+            else:
+                probs = renorm_draft_probs(
+                    draft_logits_output.next_token_logits,
+                    batch.sampling_info,
+                    get_spec().speculative_use_rejection_sampling,
+                )
+                ret_topk_p, ret_topk_index = fast_topk(probs, self.topk, dim=-1)
+            return None, ret_topk_p, ret_topk_index
+
+        (
+            ret_draft_probs,
+            ret_topk_p,
+            ret_topk_index,
+        ) = self.draft_runtime.extend_tokens(
+            runner=self.cuda_graph_runner_for_draft_extend,
             batch=batch,
-            batch_result=batch_result,
-            forward_batch=forward_batch,
-            select_index=select_index,
-            can_run_decode_cuda_graph=can_run_decode_cuda_graph,
+            stock=stock_extend_tokens,
+            active=can_run_decode_cuda_graph,
         )
         ret_hidden_states = draft_logits_output.hidden_states
 
@@ -1528,8 +1445,6 @@ class EagleDraftWorker(EagleDraftWorkerBase):
 
 
 class EAGLEWorkerV2(BaseSpecWorker):
-    # A platform's subclass may build its own draft worker (a subclass).
-    draft_worker_cls: type[EagleDraftWorker] = EagleDraftWorker
     # Initialized with the post-verify graphs; class defaults let unit-test
     # harnesses construct workers without __init__.
     _post_verify_graphs: Optional[EaglePostVerifyGraphs] = None
@@ -1574,7 +1489,7 @@ class EAGLEWorkerV2(BaseSpecWorker):
         # return proxies so scheduler dispatch remains rank-uniform.
         self._hosts_draft = get_parallel().pp_group.is_last_rank
         self._draft_worker = (
-            self.draft_worker_cls(
+            EagleDraftWorker(
                 server_args,
                 gpu_id,
                 nccl_port,

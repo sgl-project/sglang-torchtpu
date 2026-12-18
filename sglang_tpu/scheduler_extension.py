@@ -57,8 +57,8 @@ class TpuSchedulerExtension(SchedulerExtension):
     def create_future_map(self, algorithm, device, req_to_token_pool, **kwargs):
         if _has_custom_future_map_factory(algorithm):
             return algorithm.create_future_map(device, req_to_token_pool, **kwargs)
-        from sglang_tpu.experimental import experimental_spec_enabled
         from sglang_tpu.future_map import TpuFutureMap
+        from sglang_tpu.hooks.experimental_spec import materialize_future_map
         from sglang_tpu.host_padding_relay import HostPaddingFutureMap
 
         map_cls = TpuFutureMap
@@ -68,11 +68,7 @@ class TpuSchedulerExtension(SchedulerExtension):
         ):
             map_cls = HostPaddingFutureMap
         future_map = map_cls(device, algorithm, req_to_token_pool, **kwargs)
-        if experimental_spec_enabled():
-            from sglang_tpu.hooks.experimental_spec import materialize_future_map
-
-            future_map = materialize_future_map(future_map, algorithm)
-        return future_map
+        return materialize_future_map(future_map, algorithm)
 
     def init_result_copier(
         self,

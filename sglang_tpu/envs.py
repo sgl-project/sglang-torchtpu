@@ -443,13 +443,14 @@ class TpuEnvs:
     # A/B comparisons; the default lets the kernel own the decoder weights.
     SGLANG_TPU_K3_MEGAKERNEL_KEEP_SGLANG_WEIGHTS = EnvBool(False)
 
-    # Host padding is unconditional; this routes speculative batches to the
-    # experimental spec worker, which keeps their metadata on the host as well.
+    # Host padding is unconditional on TPU. Kept as a tolerated compatibility flag
+    # for existing benchmark recipes.
     SGLANG_TPU_HOST_PADDING_NO_D2H = EnvBool(True)
 
     # Speculative decoding
-    # Route DFLASH/DSPARK to sglang_tpu.experimental.TpuBlockSpecWorker and MTP
-    # and EAGLE3 to TpuChainSpecWorker; SGLANG_TPU_HOST_PADDING_NO_D2H also does.
+    # TpuSpecWorker is unconditional on TPU (DFLASH/DSPARK -> TpuBlockSpecWorker,
+    # MTP/EAGLE3 -> TpuChainSpecWorker). Setting this to 0 raises at startup;
+    # keeping True/1 tolerated for existing recipes.
     SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER = EnvBool(True)
     # Every N verify steps, TP ranks compare a digest of their committed tokens and
     # raise on mismatch: hash_uniforms replaces the accept broadcast. 0 disables.

@@ -560,7 +560,6 @@ class TestUnifiedSpecHiCacheSidecars(unittest.TestCase):
                 t_mc, algo=algo, draft_mc=_draft_ut._mc([], [0, 1], window=64)
             )
             with ctx(
-                exp_spec=True,
                 speculative_algorithm=algo.name,
                 enable_hierarchical_cache=True,
                 hicache_io_backend="raiden",

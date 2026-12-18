@@ -11,7 +11,7 @@ import types
 from collections.abc import Callable, Hashable, Sequence
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass, replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Iterator, NamedTuple, Protocol
 
@@ -28,11 +28,6 @@ from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.speculative.dflash_info import DFlashVerifyInput
-from sglang.srt.speculative.dflash_info_v2 import DFlashDraftInputV2
-from sglang.srt.speculative.eagle_info import (
-    EagleDraftExtendInput,
-    EagleDraftInput,
-)
 from sglang_tpu.attention_flywheel import FlywheelForwardMetadata
 from sglang_tpu.attention_pallas_rpa_base import (
     PallasForwardMetadata,
@@ -1778,21 +1773,4 @@ def _is_tpu_tensor(value: Any) -> bool:
     return isinstance(value, torch.Tensor) and value.device.type == "tpu"
 
 
-def _register_hidden_states_pytree(cls: type) -> None:
-    """Only expose hidden_states for draft model compilation.
-
-    All other fields are unused by the compiled draft model forward.
-    """
-    field_names = tuple(field.name for field in fields(cls))
-    tree_util.register_dataclass(
-        cls,
-        data_fields=("hidden_states",),
-        meta_fields=(),
-        drop_fields=tuple(name for name in field_names if name != "hidden_states"),
-    )
-
-
-_register_hidden_states_pytree(EagleDraftInput)
-_register_hidden_states_pytree(EagleDraftExtendInput)
-_register_hidden_states_pytree(DFlashDraftInputV2)
 tree_util.register_dataclass(DFlashVerifyInput)
