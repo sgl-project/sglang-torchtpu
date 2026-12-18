@@ -4377,6 +4377,17 @@ class Scheduler(
         """The request between two chunks of its prefill, or None."""
         return next(iter(self.chunked_reqs), None)
 
+    def _holds_chunk_slot(self, req: Req) -> bool:
+        """Whether ``req`` keeps its place between two chunks of its prefill,
+        so the disaggregated prefill result path continues it on a result of
+        its chunk rather than ending a yield. A scheduler extension that sets a
+        request aside from the chunked slot between chunks, keeping its KV,
+        extends this to cover it. Such an extension also retires the request's
+        aborts (its list's ``abort`` callback) and covers any other chunked-slot
+        check its paths reach, such as ``still_in_batch`` and non-disaggregated
+        retraction."""
+        return self.chunked_req is req
+
     def stash_chunked_request(self, req: Req, *, mid_prefill: bool = False):
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
