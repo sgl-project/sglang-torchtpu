@@ -43,6 +43,7 @@ on:
           - feature-validation
           - perf
           - mh
+          - pd-sh-kimi-k31-tiny
           - pd-sh-qwen3-vl-30b
           - sh
       test_filter:
