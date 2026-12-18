@@ -106,6 +106,7 @@ class DecodeFastConfig:
 
 
 _ENABLE_W150_FLAT_PRIV_PIPE = True
+_ENABLE_W153_BD4_SH32_REPACK = True
 
 
 def _uses_swabatch_group(
@@ -6809,7 +6810,18 @@ def _run_rpad_vmem_core(
             0
             if (
                 (init_from_hoist and _is_lc_32k and (blk_pg >= 16 or (kv_pack_dense2 and blk_pg >= 8)))
-                or (not init_from_hoist and blk_pg >= 8)
+                or (
+                    not init_from_hoist
+                    and (
+                        blk_pg >= 8
+                        or (
+                            _ENABLE_W153_BD4_SH32_REPACK
+                            and kv_pack_bd4
+                            and (max_num_tokens <= 384)
+                            and blk_pg >= 4
+                        )
+                    )
+                )
             )
             else (2 if (blk_pg > 2 and page_size == 512) else 0)
         )
@@ -7129,7 +7141,17 @@ def _run_rpad_vmem_core(
             and (not use_quest_rg)
             and (short_pg == 0)
             and (grp_sz >= 2)
-            and (blk_pg >= 16 or (kv_pack_dense2 and blk_pg >= 8))
+            and (
+                blk_pg >= 16
+                or (kv_pack_dense2 and blk_pg >= 8)
+                or (
+                    _ENABLE_W153_BD4_SH32_REPACK
+                    and (not init_from_hoist)
+                    and kv_pack_bd4
+                    and (max_num_tokens <= 384)
+                    and blk_pg >= 4
+                )
+            )
         )
         # Wave-117 (dec-rpa-w117): Repacked-slot 1-seq (pg=1, pbp=grp_sz*blk_pg) ring pipeline
         # (STRICT 0-ULP, 0 extra VMEM, B<=384 preserving B=512). Replaces w110's grouped _sd_mode
@@ -7327,43 +7349,63 @@ def _run_rpad_vmem_core(
                 and (dq == 1)
             )
 
-            def _check_dead_only(g_i, dead_acc):
-                mx_pg = jnp.int32(0)
-                mn_pg = jnp.int32(0x7FFFFFFF)
-                for sub in range(grp_sz):
-                    idx_g = grp_sz * g_i + sub
-                    seq = base_seq + idx_g
-                    if _dead_meta_lean and (not _use_ful_hoist):
-                        seq_c = jnp.minimum(seq, base_seq + n_seqs - 1)
-                        q_len = cu_q_lens_ref[seq_c + 1] - cu_q_lens_ref[seq_c]
-                        kvl_r = kv_lens_ref[seq_c]
-                        act_raw = (q_len > 0) & (kvl_r > 0)
-                        tpg_raw = _pow2_cdiv(jnp.maximum(kvl_r - 1, 0), page_size)
-                        e_pg_s = (
-                            tpg_raw
-                            if init_from_hoist
-                            else jnp.where(
-                                tpg_raw > shared_pgs, tpg_raw - shared_pgs, jnp.int32(0)
+            _use_act70_guard = bool(
+                _ENABLE_W153_BD4_SH32_REPACK
+                and (not init_from_hoist)
+                and kv_pack_bd4
+                and (blk_pg < 8)
+            )
+
+            def _scan_dead_only():
+                def _step(g_i, acc):
+                    dead_acc, tot_act, tot_grp = acc
+                    mx_pg = jnp.int32(0)
+                    mn_pg = jnp.int32(0x7FFFFFFF)
+                    sum_pg = jnp.int32(0)
+                    for sub in range(grp_sz):
+                        idx_g = grp_sz * g_i + sub
+                        seq = base_seq + idx_g
+                        if _dead_meta_lean and (not _use_ful_hoist):
+                            seq_c = jnp.minimum(seq, base_seq + n_seqs - 1)
+                            q_len = cu_q_lens_ref[seq_c + 1] - cu_q_lens_ref[seq_c]
+                            kvl_r = kv_lens_ref[seq_c]
+                            act_raw = (q_len > 0) & (kvl_r > 0)
+                            tpg_raw = _pow2_cdiv(jnp.maximum(kvl_r - 1, 0), page_size)
+                            e_pg_s = (
+                                tpg_raw
+                                if init_from_hoist
+                                else jnp.where(
+                                    tpg_raw > shared_pgs, tpg_raw - shared_pgs, jnp.int32(0)
+                                )
                             )
-                        )
-                    else:
-                        _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
-                        e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
-                    eff_pg = jnp.where((idx_g < n_seqs) & act_raw, e_pg_s, jnp.int32(0))
-                    mx_pg = jnp.maximum(mx_pg, eff_pg)
-                    mn_pg = jnp.minimum(mn_pg, eff_pg)
-                n_b_chk = cdiv(mx_pg, blk_pg)
-                return dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
+                        else:
+                            _, act_raw, _, _, re_raw, tpg_raw, _ = seq_info(seq)
+                            e_pg_s, _ = _rg_eff_pg_tok(tpg_raw, re_raw)
+                        eff_pg = jnp.where((idx_g < n_seqs) & act_raw, e_pg_s, jnp.int32(0))
+                        mx_pg = jnp.maximum(mx_pg, eff_pg)
+                        mn_pg = jnp.minimum(mn_pg, eff_pg)
+                        if _use_act70_guard:
+                            sum_pg = sum_pg + eff_pg
+                    n_b_chk = cdiv(mx_pg, blk_pg)
+                    d_nxt = dead_acc | ((mx_pg > 0) & (mn_pg <= (n_b_chk - 1) * blk_pg))
+                    if _use_act70_guard:
+                        return d_nxt, tot_act + sum_pg, tot_grp + mx_pg * grp_sz
+                    return d_nxt, tot_act, tot_grp
+
+                d_f, a_f, g_f = lax.fori_loop(
+                    0, n_grp, _step, (jnp.bool_(False), jnp.int32(0), jnp.int32(0))
+                )
+                return (d_f & ((a_f * 10) < (g_f * 7))) if _use_act70_guard else d_f
 
             if _can_cache_rg_sched:
                 _batch_has_dead = lax.cond(
                     (ful_hoist_smem[1] & jnp.int32(1)) != 0,
                     lambda _: (ful_hoist_smem[1] & jnp.int32(2)) != 0,
-                    lambda _: lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False)),
+                    lambda _: _scan_dead_only(),
                     None,
                 )
             else:
-                _batch_has_dead = lax.fori_loop(0, n_grp, _check_dead_only, jnp.bool_(False))
+                _batch_has_dead = _scan_dead_only()
             total_grp_steps = jnp.int32(0)
         else:
             if _can_cache_rg_sched:
