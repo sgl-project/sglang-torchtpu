@@ -92,6 +92,16 @@ def pallas_wpool_prenorm_int8_quant_nstream(
     sub_m = LANE
     sub_n = 256 if use_b2_fast else bn
     f256_sfx = "_f256" if use_b2_fast else ""
+    ep_col_step = (
+        1024
+        if (
+            use_b2_fast
+            and (out_rows >= 2048 or out_rows <= 512)
+            and he_dim % 1024 == 0
+        )
+        else (2048 if he_dim % 2048 == 0 else he_dim)
+    )
+    ep_sfx = "_e1k" if (ep_col_step == 1024 and he_dim % 2048 == 0) else ""
     inv_he = 1.0 / float(he_dim)
     out_cols = (he_dim + LANE) if pack_bf16_sc else he_dim
 
@@ -256,7 +266,6 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                         sem=w_sem_ref.at[slot],
                     ).start()
 
-            ep_col_step = 2048 if he_dim % 2048 == 0 else he_dim
             gain_all = (
                 vecs_ref[0, 1:2, :]
                 if num_n == 1
@@ -335,7 +344,7 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                     disable_bounds_checks=True,
                     vmem_limit_bytes=60 * 1024 * 1024,
                 ),
-                name=f"pallas_b2_wpool_nstream_1w_psc_m{m_tile}_bn{bn}{f256_sfx}",
+                name=f"pallas_b2_wpool_nstream_1w_psc_m{m_tile}_bn{bn}{f256_sfx}{ep_sfx}",
             )(router_in_bf16, wpool_fp8, vecs_3d)
             return x_moe_i8, None
 
@@ -360,7 +369,7 @@ def pallas_wpool_prenorm_int8_quant_nstream(
                 disable_bounds_checks=True,
                 vmem_limit_bytes=60 * 1024 * 1024,
             ),
-            name=f"pallas_b2_wpool_nstream_1w_m{m_tile}_bn{bn}{f256_sfx}",
+            name=f"pallas_b2_wpool_nstream_1w_m{m_tile}_bn{bn}{f256_sfx}{ep_sfx}",
         )(router_in_bf16, wpool_fp8, vecs_3d)
         return x_moe_i8, x_moe_sc_pad[:, 0]
 
