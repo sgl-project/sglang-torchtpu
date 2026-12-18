@@ -4645,14 +4645,26 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         True
         if (
             _b2_has_f3s
-            and _rows_pre == 128
             and _sharded_pre
             and (
-                (world_size == 16 and _pps_ful_pre >= 8)
+                (
+                    _rows_pre == 128
+                    and (
+                        (world_size == 16 and _pps_ful_pre >= 8)
+                        or (
+                            world_size == 8
+                            and (_pps_ful_pre <= 5 or (8 < _pps_ful_pre <= 24))
+                            and int(distribution_full.shape[0]) <= 3
+                        )
+                    )
+                )
                 or (
-                    world_size == 8
-                    and (_pps_ful_pre <= 5 or (8 < _pps_ful_pre <= 24))
-                    and int(distribution_full.shape[0]) <= 3
+                    _rows_pre == 64
+                    and world_size == 8
+                    and kv_pack_dense2
+                    and (not kv_pack_bd4)
+                    and int(distribution_full.shape[0]) > 3
+                    and get_shared_group_size(rpa_mode_str_ful) == 32
                 )
             )
         )
