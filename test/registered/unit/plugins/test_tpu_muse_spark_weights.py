@@ -36,6 +36,23 @@ class TestMuseSparkWeights(unittest.TestCase):
         self.vision = ("model.vision_tower.weight", torch.eye(2))
 
     @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="1,2,localhost:1234")
+    @patch.object(muse_spark, "get_parallel")
+    def test_bf16_shared_experts_require_compatible_decoder(self, parallel):
+        pp = parallel.return_value.pp_group
+        pp.world_size = 1
+        flag = muse_spark.tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL
+        with patch.object(flag, "get", return_value=True):
+            with self.assertRaisesRegex(
+                ValueError, "SGLANG_TPU_SHARED_SLICE.*SGLANG_TPU_MUSE_MEGAKERNEL=0"
+            ):
+                muse_spark._experts_quant_config(None, "experts")
+            pp.world_size = 2
+            self.assertIsNone(muse_spark._experts_quant_config(None, "experts"))
+        pp.world_size = 1
+        with patch.object(flag, "get", return_value=False):
+            self.assertIsNone(muse_spark._experts_quant_config(None, "experts"))
+
+    @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="1,2,localhost:1234")
     def test_a_shared_slice_bucket_can_update_just_text(self):
         self.model.load_weights([self.text, self.vision])
         replacement = torch.zeros(2, 2)

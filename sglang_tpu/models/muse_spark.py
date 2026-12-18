@@ -479,6 +479,13 @@ class MuseTpuBf16MoEMethod(TpuUnquantizedFusedMoEMethod):
         )
 
 
+def _use_megakernel() -> bool:
+    return (
+        tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get()
+        and get_parallel().pp_group.world_size == 1
+    )
+
+
 def _experts_quant_config(
     quant_config: Optional[QuantizationConfig], experts_prefix: str
 ) -> Optional[QuantizationConfig]:
@@ -487,6 +494,11 @@ def _experts_quant_config(
     Muse NVFP4 excludes only the first and last layers.
     """
     if quant_config is None and shared_slice.spec() is not None:
+        if _use_megakernel():
+            raise ValueError(
+                "BF16 experts on SGLANG_TPU_SHARED_SLICE require "
+                "SGLANG_TPU_MUSE_MEGAKERNEL=0. The megakernel reads only FP4 or FP8."
+            )
         return None
     if _uses_quantized_experts(quant_config, experts_prefix):
         return quant_config
@@ -952,9 +964,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
         # The checkpoint's output GEMM accumulates in fp32.
         self.logits_processor.use_fp32_lm_head = True
         self.capture_aux_hidden_states = False
-        self._megakernel_enabled = (
-            tpu_envs.SGLANG_TPU_MUSE_MEGAKERNEL.get() and self.pp_group.world_size == 1
-        )
+        self._megakernel_enabled = _use_megakernel()
         self._megakernel = None
 
     @property
