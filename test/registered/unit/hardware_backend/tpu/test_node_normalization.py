@@ -90,14 +90,14 @@ class TestNodeNormalization(unittest.TestCase):
             normalization._print_local_device_coords()
         self.assertEqual(
             stdout.getvalue(),
-            "TORCH_TPU_LOCAL_DEVICE_COORDS=[0, 0, 1]\n",
+            "TPU_LOCAL_DEVICE_COORDS=[0, 0, 1]\n",
         )
         jax.local_devices.assert_called_once_with(backend="tpu")
 
         completed = subprocess.CompletedProcess(
             args=[],
             returncode=0,
-            stdout="noisy log line\nTORCH_TPU_LOCAL_DEVICE_COORDS=[0, 0, 1]\ntrailing line\n",
+            stdout="noisy log line\nTPU_LOCAL_DEVICE_COORDS=[0, 0, 1]\ntrailing line\n",
             stderr="",
         )
         with (
@@ -173,7 +173,7 @@ class TestNodeNormalization(unittest.TestCase):
                     return_value=subprocess.CompletedProcess(
                         args=[],
                         returncode=0,
-                        stdout=f"TORCH_TPU_LOCAL_DEVICE_COORDS={invalid_payload}\n",
+                        stdout=f"TPU_LOCAL_DEVICE_COORDS={invalid_payload}\n",
                         stderr="",
                     ),
                 ),
