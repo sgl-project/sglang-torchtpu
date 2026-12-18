@@ -636,8 +636,27 @@ def dispatch(pl_: A2APlan, bounds, me, xs8, cap: int, max_seg: int, back_row):
     bits = max_seg.bit_length()
     n_pairs = xs8.shape[0]
 
+    import os as _os
+
+    semdbg = "cka2a" in _os.environ.get("V3DEV", "").split(",")  # DEV
+
     def kernel(seg_ref, me_ref, x_hbm, out_hbm, back_hbm, x_alias, *sems):
         del back_hbm, x_alias
+        if semdbg:
+            # DEV (V3DEV=cksum,cka2a): every semaphore's value at entry, before any signal
+            *sems, dbg_hbm = sems
+            vals = [pl.semaphore_read(r) for r in sems]
+
+            def dump(buf, sem):
+                for i, v in enumerate(vals):
+                    buf[pl.ds(i, 1), :] = jnp.full((1, 128), v, jnp.int32)
+                cp = pltpu.make_async_copy(buf, dbg_hbm.at[pl.ds(0, len(vals))], sem)
+                cp.start()
+                cp.wait()
+
+            pl.run_scoped(
+                dump, pltpu.VMEM((len(vals), 128), jnp.int32), pltpu.SemaphoreType.DMA
+            )
         recvs, sent = sems[:nc], sems[nc]
         me_ = me_ref[0]
         _barrier(tp)
@@ -652,25 +671,39 @@ def dispatch(pl_: A2APlan, bounds, me, xs8, cap: int, max_seg: int, back_row):
 
                 jax.lax.fori_loop(bounds[c], bounds[c + 1], seg, 0)
 
-    return pl.pallas_call(
+    outs = pl.pallas_call(
         kernel,
         out_shape=(
             _in_hbm(jax.ShapeDtypeStruct((cap,) + xs8.shape[1:], xs8.dtype)),
             _in_hbm(jax.ShapeDtypeStruct((n_pairs,) + back_row.shape, back_row.dtype)),
             _in_hbm(jax.ShapeDtypeStruct(xs8.shape, xs8.dtype)),
         )
-        + (pltpu.SemaphoreType.DMA(()),) * (nc + 3),
+        + (pltpu.SemaphoreType.DMA(()),) * (nc + 3)
+        + (
+            (_in_hbm(jax.ShapeDtypeStruct((8 * (-(-(nc + 3) // 8)), 128), jnp.int32)),)
+            if semdbg
+            else ()
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[_HBM],
-            out_specs=(_HBM, _HBM, _HBM) + (_SEM,) * (nc + 3),
+            out_specs=(_HBM, _HBM, _HBM)
+            + (_SEM,) * (nc + 3)
+            + ((_HBM,) if semdbg else ()),
         ),
         # the DMAs read xs8 after the kernel returns: carry the very buffer they read to the
         # last wait (an unaliased operand may be a copy XLA frees, e.g. out of VMEM, 4096 rows)
         input_output_aliases={2: 2},
         compiler_params=pltpu.CompilerParams(collective_id=SP_DISPATCH_COLLECTIVE_ID),
-        name="sp_moe_dispatch",
+        name="sp_moe_dispatch" + ("_cka2a" if semdbg else ""),
     )(pl_.send_seg, me, xs8)
+    if semdbg:
+        A2A_SEMDBG.append(outs[-1][: nc + 3, 0])
+        outs = outs[:-1]
+    return outs
+
+
+A2A_SEMDBG: list = []  # DEV (V3DEV=cka2a): per dispatch, its semaphores' entry values (traced)
 
 
 def combine(pl_: A2APlan, bounds, j: int, me, yw, max_seg: int, back, recv, sent):

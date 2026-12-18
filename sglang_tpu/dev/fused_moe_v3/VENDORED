@@ -1,0 +1,1 @@
+vendored from vllm-torchtpu 6055553101abf63339058a577f559e60be36089f src/vllm_torchtpu/kernels/fused_moe/v3 (dev only, not for PRs)

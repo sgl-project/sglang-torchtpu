@@ -15,6 +15,7 @@ place). Steps of more than BASE_STEP_MAX_ROWS rows run the megakernel's row-tile
 
 import logging
 import math
+import os
 from types import SimpleNamespace
 
 import jax
@@ -238,7 +239,9 @@ def _ep_wo(
     mine = _k_major(weight)
     # K-major first, then the rank blocks stacked along dim 0 (rank order)
     gathered = tensor_model_parallel_all_gather(mine, dim=0)
-    if not torch.equal(gathered[rank * qd : (rank + 1) * qd], mine):
+    # dev: an anvil deviceless compile cannot read back a dummy init's rng values
+    skip = os.environ.get("MUSE_EP_SKIP_WO_CHECK") == "1"
+    if not skip and not torch.equal(gathered[rank * qd : (rank + 1) * qd], mine):
         raise RuntimeError(
             f"Muse EP: rank {rank}'s block of the gathered wo is not its own"
         )
@@ -411,6 +414,13 @@ def _expert_units(n_layers: int, groups: tuple) -> tuple:
     return tuple(units)
 
 
+# dev (SPEP_V3_CHECK=1): (tokens, [3, 128] per-layer v3 vs #2655 stats) of rank 0's prefills
+_V3_CHECK = os.environ.get("SPEP_V3_CHECK") == "1" or bool(
+    {"semdbg", "cksum"} & set(os.environ.get("V3DEV", "").split(","))
+)  # dev: semdbg reuses the path
+V3_STATS: list = []
+
+
 class MuseMegakernel(torch.nn.Module):
     """Holds the kernels' weights and one compiled op per step shape (decode / verify: rows,
     rows per request, capture; prefill: rows, capture)."""
@@ -480,6 +490,7 @@ class MuseMegakernel(torch.nn.Module):
             persistent=False,
         )
         self._ops: dict = {}
+        self._tp_rank = int(tp_rank)  # dev: SPEP_V3_CHECK logging
 
     # ------------------------------------------------------------------ preparation
     @classmethod
@@ -548,6 +559,9 @@ class MuseMegakernel(torch.nn.Module):
         eplb = ep and tpu_envs.SGLANG_TPU_MUSE_MK_EPLB.get()
         # replica slots per rank after its own experts, filled by the online EPLB
         slots = tpu_envs.SGLANG_TPU_MUSE_MK_EP_REPLICA_SLOTS.get() if eplb else 0
+        if eplb and os.environ.get("SPEP_V3_MOE") == "1":
+            # v3 + online EPLB scored GSM8K 0.055 (v3 alone 0.950) on 12/18; not supported yet.
+            raise NotImplementedError("SPEP_V3_MOE=1 with SGLANG_TPU_MUSE_MK_EPLB=1")
         for layer in decoder.layers:
             attn, moe = layer.self_attn, layer.mlp
             if layer.post_attention_layernorm.weight is not None:
@@ -1416,6 +1430,9 @@ class MuseMegakernel(torch.nn.Module):
             kv,
             list(capture),
         )
+        if _V3_CHECK and self._tp_rank == 0:
+            # dev: compiled_forward_shim logs these after the (dynamo-compiled) forward
+            V3_STATS.append(aux[-24:, :128])
         return hidden, (aux if capture else None)
 
     def _kv_operands(self, pool) -> list[torch.Tensor]:
