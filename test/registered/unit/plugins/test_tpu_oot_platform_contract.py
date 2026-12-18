@@ -211,11 +211,14 @@ class TestTpuOOTPlatformContract(CustomTestCase):
                 self.platform.init_backend()
             in_tree_init.assert_called_once()
 
-    def test_worker_bootstrap_marker_is_set_by_patch_torch(self):
-        """The marker is only meaningful while patch_torch sets it."""
+    def test_worker_bootstrap_marker_is_set_by_the_worker_env(self):
+        """The marker is only meaningful while the worker bootstrap sets it."""
+        import inspect
+
+        from sglang_tpu import worker_env
         from sglang_tpu.platform import _WORKER_BOOTSTRAP_MARKER
 
-        source = self._read_core("utils/patch_torch.py")
+        source = inspect.getsource(worker_env.monkey_patch_torch_tpu_env)
         self.assertIn(f'os.environ["{_WORKER_BOOTSTRAP_MARKER}"] = ', source)
 
     # -- DSA / sparse attention -------------------------------------------
