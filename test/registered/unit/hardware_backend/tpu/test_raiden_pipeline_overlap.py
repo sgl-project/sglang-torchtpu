@@ -178,6 +178,7 @@ def make(mode, pp_rank, pp_size, controller, bus, name, heads, stage_parts=False
     t.producer = mode == DisaggregationMode.PREFILL
     t.lock = threading.RLock()
     t.pools = pl.pool_manifest(groups)
+    t.pipeline_pool_count = len(t.pools)
     t.tensors = list(groups.full) + list(groups.swa)
     t.rank = pp_rank
     t.workers = pp_size
@@ -888,6 +889,183 @@ def test_early_close_of_an_aborted_room_registers_nothing(world):
     assert 1 not in world.controller.registered[str(ROOM)]
     poll(last)
     assert not last.active(ROOM)
+
+
+def pull_until_landed(world, rounds=4):
+    """Let the decode start what was announced and every worker land it."""
+    for _ in range(rounds):
+        world.decode.maybe_start_pull(ROOM)
+        for actor in (*world.stages, world.decode):
+            poll(actor)
+        world.pump()
+
+
+def assert_closed_once(world, req_ids):
+    """Every transfer completed once on each stage, nothing was cancelled, no
+    staging stays admitted, and no stage still holds the room."""
+    for req_id in req_ids:
+        assert world.controller.completed.count(req_id) == len(world.stages), req_id
+    assert sorted(world.controller.registered) == sorted(req_ids)
+    assert world.controller.cancelled == []
+    assert len(world.decode.admission) == 0
+    assert str(ROOM) in world.decode.manager._completed_recv
+    assert not world.decode.manager._failed
+    for s in world.stages:
+        assert str(ROOM) in s.manager._completed_send and not s.active(ROOM)
+
+
+def cap_from_decode(world, monkeypatch, pages):
+    """Make the per-transfer page cap the decode's replies give ``pages``."""
+    copies_per_page = len(world.decode.pools) * world.decode.manager.attn_tp_size
+    monkeypatch.setattr(pl, "_TPU_SYNC_MAX_TRANSFER_COPIES", pages * copies_per_page)
+    for s in world.stages:
+        s.early_close = True
+
+
+def test_early_close_within_the_page_cap_still_closes_early(world, monkeypatch):
+    """A share the per-transfer page cap allows closes early as before."""
+    cap_from_decode(world, monkeypatch, pages=5)
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        s.close_early(ROOM, list(range(10, 15)), [30])
+        assert s.sent[ROOM]["full"] == list(range(10, 15))
+        assert s.sent[ROOM]["registered"]
+    assert set(world.controller.registered[str(ROOM)]) == {0, 1}
+
+
+def test_early_close_over_the_page_cap_closes_at_the_result_point(world, monkeypatch):
+    """With the decode's request in, a share over the per-transfer page cap
+    does not close early: parts cut at launch could be pulled while forwards
+    still write them. The result point closes it with the cap."""
+    cap_from_decode(world, monkeypatch, pages=2)
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        s.close_early(ROOM, list(range(10, 15)), [30])
+        assert ROOM not in s.sent
+    assert str(ROOM) not in world.controller.registered
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 15)), swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert [part["start"] for part in s.early[ROOM]["parts"]] == [0, 2]
+        assert s.sent[ROOM]["full"] == [14]
+    world.pump()
+    pull_until_landed(world)
+    assert_closed_once(world, [f"{ROOM}.p0", f"{ROOM}.p1", str(ROOM)])
+
+
+def test_request_after_early_close_over_the_cap_closes_at_the_result_point(
+    world, monkeypatch
+):
+    """A share closed early before the decode's request, found over the page
+    cap once the request arrives, is dropped unregistered and closed at the
+    result point; its pages are not re-cut from the chunks sent so far."""
+    cap_from_decode(world, monkeypatch, pages=2)
+    for s in world.stages:
+        prefill_pages(s, list(range(10, 13)))  # chunks sent before the last
+        s.close_early(ROOM, list(range(10, 15)), [30])
+        assert ROOM in s.sent and not s.sent[ROOM]["registered"]
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        assert ROOM not in s.sent and ROOM not in s.early
+    assert str(ROOM) not in world.controller.registered
+    for s in world.stages:
+        prefill_pages(s, [13, 14], swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert s.sent[ROOM]["full"] == [14]
+    world.pump()
+    pull_until_landed(world)
+    assert_closed_once(world, [f"{ROOM}.p0", f"{ROOM}.p1", str(ROOM)])
+
+
+def test_stages_cut_the_same_parts_whenever_the_request_arrives(world, monkeypatch):
+    """A stage takes no early part after its last chunk launched, even when its
+    over-cap share waits for the result point. Otherwise a stage whose earlier
+    chunk's result lands after the decode's request would cut other parts than
+    one where it landed before, and the decode would fail the room."""
+    cap_from_decode(world, monkeypatch, pages=2)
+    first, last = list(range(10, 16)), list(range(16, 22))
+    for s in world.stages:
+        s.close_early(ROOM, first + last, [30])
+    late, early = world.stages
+    late.offer_part(ROOM, prefill_pages(late, first), first)  # before the request
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    early.offer_part(ROOM, prefill_pages(early, first), first)  # after the request
+    for s in world.stages:
+        prefill_pages(s, last, swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert [part["start"] for part in s.early[ROOM]["parts"]] == [0, 2, 4, 6, 8]
+        assert s.sent[ROOM]["full"] == [20, 21]
+    world.pump()
+    pull_until_landed(world, rounds=8)
+    assert_closed_once(world, [*(f"{ROOM}.p{i}" for i in range(5)), str(ROOM)])
+
+
+def test_last_stage_takes_no_part_after_its_last_chunk_launched(world, monkeypatch):
+    """The last stage closes its share only at the token copy, but stops taking
+    early parts at its last chunk's launch like the other stages; an earlier
+    chunk's result landing in between must not give it parts they lack."""
+    cap_from_decode(world, monkeypatch, pages=5)
+    first, last = list(range(10, 14)), list(range(14, 20))
+    stage, last_stage = world.stages
+    stage.close_early(ROOM, first + last, [30])
+    last_stage.last_chunk_launched(ROOM)
+    for s in world.stages:
+        s.offer_part(ROOM, prefill_pages(s, first), first)  # earlier chunk's result
+    last_stage.close_early(ROOM, first + last, [30])  # the token copy
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    for s in world.stages:
+        prefill_pages(s, last, swa=[30])
+        assert s.finalize_send(ROOM, None)
+        assert [part["start"] for part in s.early[ROOM]["parts"]] == [0]
+        assert s.sent[ROOM]["full"] == list(range(15, 20))
+    world.pump()
+    pull_until_landed(world)
+    assert_closed_once(world, [f"{ROOM}.p0", str(ROOM)])
+
+
+def test_request_after_the_result_point_keeps_the_early_parts(world, monkeypatch):
+    """A stage that sees the decode's request only after its result point
+    re-closes from the early parts it offered, like a stage that saw the
+    request first, so both cut the same parts."""
+    cap_from_decode(world, monkeypatch, pages=5)
+    first, last = list(range(10, 14)), list(range(14, 20))
+    for s in world.stages:
+        s.offer_part(ROOM, prefill_pages(s, first), first)  # one 4-page part
+        s.close_early(ROOM, first + last, [30])
+    slow, fast = world.stages
+    prefill_pages(slow, last, swa=[30])
+    assert slow.finalize_send(ROOM, None)  # before the request
+    world.decode.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    prefill_pages(fast, last, swa=[30])
+    assert fast.finalize_send(ROOM, None)  # after the request
+    for s in world.stages:
+        assert [part["start"] for part in s.early[ROOM]["parts"]] == [0, 4]
+        assert s.sent[ROOM]["full"] == [19]
+    world.pump()
+    pull_until_landed(world)
+    assert_closed_once(world, [f"{ROOM}.p0", f"{ROOM}.p1", str(ROOM)])
+
+
+def test_decode_stages_report_the_pipelines_pool_count(world, monkeypatch):
+    """Decode stages holding different pools report the whole pipeline's pool
+    count, so every prefill stage sizes the per-transfer page cap alike."""
+    d = world.decode
+    group = SimpleNamespace(all_gather_object=lambda count: [count, 3])
+    monkeypatch.setattr(pl, "get_parallel", lambda: SimpleNamespace(pp_group=group))
+    d.manager.pp_size = 2
+    d.pipeline_pool_count = d._pipeline_pool_count()
+    d.manager.pp_size = 1
+    assert d.pipeline_pool_count == len(d.pools) + 3
+    d.register_decode(ROOM, list(range(100, 112)), [200], None, world.infos)
+    world.pump()
+    caps = {s._transfer_page_cap(ROOM) for s in world.stages}
+    assert caps == {pl._TPU_SYNC_MAX_TRANSFER_COPIES // (len(d.pools) + 3)}
 
 
 def test_early_close_after_early_parts_closes_only_the_rest(world):

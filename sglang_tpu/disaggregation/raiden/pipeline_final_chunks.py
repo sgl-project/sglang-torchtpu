@@ -91,6 +91,7 @@ class FinalChunks:
             elif not last_stage:
                 transfer.close_early(room, full, swa)
             else:
+                transfer.last_chunk_launched(room)
                 write_row, aux_index = _first_token_row(scheduler, req)
                 held.append(_HeldShare(room, index, full, swa, write_row, aux_index))
         if held:

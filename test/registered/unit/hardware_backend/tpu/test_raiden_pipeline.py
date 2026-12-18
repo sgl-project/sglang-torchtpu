@@ -177,6 +177,7 @@ def transfer(producer=False, pp_size=1, pp_rank=0, attn_tp_size=1, attn_tp_rank=
     pipe.engine = SimpleNamespace(poll_stats_with_details=Mock(return_value=_polled()))
     layers = groups(full=(6,), swa=(7,), buffer=Bf16Buffer)
     pipe.pools = pool_manifest(layers)
+    pipe.pipeline_pool_count = len(pipe.pools)
     pipe.tensors = list(layers.full) + list(layers.swa)
     pipe.client = Mock()
     pipe.clients = {}
