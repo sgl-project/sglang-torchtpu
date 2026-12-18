@@ -47,13 +47,11 @@ def test_w131_ops_routing_guards_and_muse_spark_wiring():
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=128, pps_ful=128, is_shared_ful=False) == 512
 
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=544, is_shared_ful=True) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=8, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=18, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=128, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=512, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=4, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=5, is_shared_ful=False) == 1024
-    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=36, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=544, is_shared_ful=True, sh_grp_ful=32) is None
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=1, is_shared_ful=False) == 1024
+    assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=2, is_shared_ful=False) == 1024
+    for pps_hi in (4, 5, 8, 18, 36, 128, 512):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_hi, is_shared_ful=False) is None
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
     assert _select_kn_fused_lm_head_tn(tp=16, n_tok=128, pps_ful=4, is_shared_ful=False) is None

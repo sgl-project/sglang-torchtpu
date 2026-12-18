@@ -76,13 +76,16 @@ def test_w142_muse_spark_routing_and_prewarm():
     )
     from sglang_tpu.muse_megakernel.decode import b1_moe_ops
 
-    # TP=8 B=64: pps>0 (1K..256K) & shared -> 1024
-    for pps_1k in (1, 4, 5):
+    # TP=8 B=64 (updated in PR #8): non-shared 0<pps<=2 & shared(sh_grp!=32) -> 1024;
+    # non-shared pps>2 & sh_grp==32 -> None
+    for pps_1k in (1, 2):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_1k, is_shared_ful=False) == 1024
-    for pps_hi in (6, 8, 18, 24, 36, 68, 132, 260, 544):
-        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_hi, is_shared_ful=False) == 1024
+    for pps_hi in (3, 4, 5, 6, 8, 18, 24, 36, 68, 132, 260, 544):
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_hi, is_shared_ful=False) is None
     for pps_sh in (4, 68, 544):
         assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_sh, is_shared_ful=True) == 1024
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_sh, is_shared_ful=True, sh_grp_ful=64) == 1024
+        assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_sh, is_shared_ful=True, sh_grp_ful=32) is None
     assert _select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=0, is_shared_ful=False) is None
 
     # TP=8 B=128 (updated in w153): <=5pps non-shared -> None (3-scope), 5<pps<=8 -> 1024, >8pps -> 512, shared -> 1024
@@ -285,7 +288,13 @@ def test_w142_kn_lmh_k62_tpu7x_aot_contracts():
         (8, 128, 544, 544, 0, False, 512, 5700.0),
         (8, 128, 34, 544, 64, True, 1024, 7300.0),
     ):
-        assert _select_kn_fused_lm_head_tn(tp=tp_i, n_tok=b_i, pps_ful=pf_i, is_shared_ful=(sg_i > 0)) == exp_tn
+        sel_tn = _select_kn_fused_lm_head_tn(
+            tp=tp_i, n_tok=b_i, pps_ful=pf_i, is_shared_ful=(sg_i > 0), sh_grp_ful=sg_i
+        )
+        if tp_i == 8 and b_i == 64 and sg_i == 0 and pf_i > 2:
+            assert sel_tn is None
+        else:
+            assert sel_tn == exp_tn
         kw, nm, im_kb = _run_case(
             tp_i, b_i, ps_i, pf_i, sh_grp=sg_i, lhs_fp8=fp8_i, with_lmh=True, lmh_tn=exp_tn, compile_aot=True
         )

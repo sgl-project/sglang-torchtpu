@@ -33,18 +33,23 @@ class TestMuseW9KnLmhTn256(unittest.TestCase):
         self.assertTrue(tpu_envs.SGLANG_TPU_MUSE_FUSED_FP8_LM_HEAD_TOPK.default)
         self.assertFalse(tpu_envs.SGLANG_TPU_MUSE_LM_HEAD_FP8_ACT.default)
 
-        # B=32 non-shared pps<=5 -> 256; B=32 5<pps<=8 or >=20K or shared -> 512; B=32 8<pps<=32 -> 1024; B=64 pps>0 or shared -> 1024
-        for pps_v in (1, 4, 5):
+        # B=32 non-shared pps<=5 -> 256; B=32 5<pps<=8 or >=20K or shared -> 512; B=32 8<pps<=32 -> 1024;
+        # B=64 non-shared 0<pps<=2 or shared(sh_grp!=32) -> 1024; B=64 non-shared pps>2 or sh_grp==32 -> None
+        for pps_v in (1, 2):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 256)
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False), 1024)
+        for pps_v in (4, 5):
+            self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 256)
+            self.assertIsNone(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False))
         for pps_v in (6, 8, 36, 544):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 512)
-            self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False), 1024)
+            self.assertIsNone(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=False))
         for pps_v in (9, 16, 32):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=False), 1024)
         for pps_v in (4, 68, 544):
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=32, pps_ful=pps_v, is_shared_ful=True), 512)
             self.assertEqual(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=True), 1024)
+            self.assertIsNone(_select_kn_fused_lm_head_tn(tp=8, n_tok=64, pps_ful=pps_v, is_shared_ful=True, sh_grp_ful=32))
 
         # b1_moe_ops accepts 256 and keeps 128 rejected
         lmh_256 = (25256, 202048, 202048, 25256, 0.5, 256, True)

@@ -105,12 +105,14 @@ def test_w153_lmh_routing():
     for b_tok, pps_f, sh_grp, exp_lmh_tn in (
         (32, 4, 0, 256),
         (32, 16, 0, 1024),
-        (64, 4, 0, 1024),
-        (64, 16, 0, 1024),
+        (64, 2, 0, 1024),
+        (64, 4, 0, None),
+        (64, 16, 0, None),
         (128, 8, 0, 1024),
         (128, 16, 0, 512),
         (32, 544, 32, 512),
-        (64, 544, 32, 1024),
+        (64, 544, 32, None),
+        (64, 544, 64, 1024),
     ):
         rm_f = f"tp8,d2,shared{sh_grp}" if sh_grp else "tp8,d2"
         dist_f = torch.zeros((3 + (b_tok // sh_grp) if sh_grp else 3,), dtype=torch.int32)
@@ -194,7 +196,11 @@ def test_w153_lmh_routing():
                 fused_lm_head_ctx=lmh_ctx,
                 require_l0_first=True,
             )
-        assert plan is not None and plan["lmh_cfg"] is not None and plan["lmh_cfg"][5] == exp_lmh_tn, (b_tok, pps_f, sh_grp, plan)
+        assert plan is not None, (b_tok, pps_f, sh_grp, plan)
+        if exp_lmh_tn is None:
+            assert plan["lmh_cfg"] is None, (b_tok, pps_f, sh_grp, plan)
+        else:
+            assert plan["lmh_cfg"] is not None and plan["lmh_cfg"][5] == exp_lmh_tn, (b_tok, pps_f, sh_grp, plan)
     print("W153_LMH_ROUTING_OK")
 
 
