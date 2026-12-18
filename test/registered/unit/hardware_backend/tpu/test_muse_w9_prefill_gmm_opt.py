@@ -3235,10 +3235,7 @@ def test_w16_b2_bm256_hbm_and_kd_smid4_interpret_and_aot() -> None:
                         ).lower(lowering_platforms=("tpu",))
                         hlo_d = low_d.as_text("stablehlo")
                         if qbs_aot == 4096:
-                            if ob_dt == jnp.bfloat16:
-                                assert "_sm4" in hlo_d and "_p256_" in hlo_d
-                            else:
-                                assert "pallas_d_combine_unpool_4slab_t128" in hlo_d
+                            assert "pallas_d_combine_unpool_4slab_t128" in hlo_d
                         comp_d = low_d.compile()
                         imem_d = getattr(comp_d.memory_analysis(), "generated_code_size_in_bytes", -1)
                         assert 0 < imem_d <= 3_385_344, f"{topo_name} q={qbs_aot} d imem={imem_d}"
@@ -6029,8 +6026,12 @@ def test_w35_kernel_d_4slab_qbs4096_and_gmm_stg8() -> None:
             assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
                 o3d_f8, invp, tw, smid, row_start=0, num_rows=256
             )
-            assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
+            assert "pallas_d_combine_unpool_4slab_t128" in _trace_kd_name(
                 o3d_f8.astype(jnp.bfloat16), invp, tw, smid
+            )
+            assert "pallas_d_combine_4slab_v3_t128" in _trace_kd_name(
+                o3d_f8.astype(jnp.bfloat16), invp, tw, smid.astype(jnp.bfloat16),
+                stream_bf16=True,
             )
 
             # 3. kernel_d TPU7x AOT compile for live cs=1536 qbs=4096.
@@ -8540,13 +8541,23 @@ def test_w58_kernel_d_fused_p1_q512_vmem_and_multi_b2_chunks():
             assert "pallas_d_combine_unpool_4slab_t64" in hlo_q512_64
             assert "_fp1q512" not in hlo_q512_64
 
-            hlo_zs_bf16 = _lower_d(
+            hlo_w6_bf16 = _lower_d(
                 chunk_size=1024,
                 num_rows=512,
                 out_buf_dtype=jnp.bfloat16,
                 tok_tile=128,
                 fp8_qbs="4096",
                 d_opt="3",
+            )
+            assert "pallas_d_combine_unpool_4slab_t128" in hlo_w6_bf16
+
+            hlo_zs_bf16 = _lower_d(
+                chunk_size=1024,
+                num_rows=512,
+                out_buf_dtype=jnp.bfloat16,
+                tok_tile=128,
+                fp8_qbs="4096",
+                d_opt="2",
             )
             assert "pallas_d_combine_4slab_v3_t128" in hlo_zs_bf16
     finally:

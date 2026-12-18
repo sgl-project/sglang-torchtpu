@@ -612,7 +612,8 @@ class TestMuseA1AgUnderD(CustomTestCase):
                         _assert_bits_equal(self, out_p1[0], out_ref[0])
                         _assert_bits_equal(self, out_p1[1], out_ref[1])
 
-                # Guard checks: bf16 out_buf, blk512 unpool, and emit_fp8_attn_in stay unchanged.
+                # Guard checks: bf16 out_buf + d_fast_dma + stream_bf16=False uses w6_fast;
+                # stream_bf16=True (VMEM guard), blk512 unpool, and emit_fp8_attn_in stay unchanged.
                 with mock.patch.dict(os.environ, env_on):
                     seen_names.clear()
                     kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
@@ -630,6 +631,26 @@ class TestMuseA1AgUnderD(CustomTestCase):
                         fp8_unpool=True,
                         emit_static_fp8_attn_in=False,
                         scrub_mxu_nan=False,
+                    )
+                    self.assertIn("pallas_d_combine_unpool_4slab_t128", seen_names[-1])
+
+                    seen_names.clear()
+                    kernel_d.pallas_combine_unpool_residual_nextnorm_4slab(
+                        out_bf16,
+                        inv_p,
+                        tw,
+                        smid_bf16,
+                        wu,
+                        wusc,
+                        pf,
+                        af,
+                        bf,
+                        ni,
+                        tok_tile=128,
+                        fp8_unpool=True,
+                        emit_static_fp8_attn_in=False,
+                        scrub_mxu_nan=False,
+                        stream_bf16=True,
                     )
                     self.assertIn("pallas_d_combine_4slab_v3_t128", seen_names[-1])
 

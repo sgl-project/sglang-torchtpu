@@ -211,7 +211,7 @@ class TestMuseW9KdZsOpt(unittest.TestCase):
                                 bf,
                                 ni,
                                 tok_tile=64,
-                                zero_spill=False,
+                                zero_spill=(not sbf16),
                                 fp8_unpool=True,
                                 emit_static_fp8_attn_in=emit_sfp8,
                                 scrub_mxu_nan=False,
@@ -289,6 +289,7 @@ class TestMuseW9KdZsOpt(unittest.TestCase):
                                 i,
                                 j,
                                 tok_tile=128,
+                                zero_spill=True,
                                 fp8_unpool=True,
                                 emit_static_fp8_attn_in=False,
                                 scrub_mxu_nan=False,
@@ -310,6 +311,7 @@ class TestMuseW9KdZsOpt(unittest.TestCase):
                     )
                     .lower(lowering_platforms=("tpu",))
                 )
+                self.assertIn("pallas_d_combine_4slab_v3_t128", low.as_text("stablehlo"))
                 imem = int(
                     getattr(
                         low.compile().memory_analysis(),
