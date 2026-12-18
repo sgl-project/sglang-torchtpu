@@ -1635,6 +1635,44 @@ def _kernel(
             return block_q // rows
         return 2
 
+    def walk_shift(block_q: int) -> Any:
+        """phase_b's ``shift``: the query tile each head's walk starts from."""
+        q_tiles = rows * devices // block_q
+        if out_pieces(block_q) == 1:
+            return (me + 1) * (rows // block_q) % q_tiles
+        # the tile after the one that holds my last row
+        return (((me + 1) * rows - 1) // block_q + 1) % q_tiles
+
+    def split_walk(block_q: int, item_lo, item_hi, shift) -> Any:
+        """split_items: phase_b's walk of items ``[item_lo, item_hi)`` in two
+        loops (None if one): the walk position the tail loop starts at, and
+        ``place(at)``: walk position ``at``'s item, its head's place in
+        head_order, the item's rank among that head's full-width items, and
+        whether ``at`` is in the full-width loop."""
+        q_tiles = rows * devices // block_q
+        if not (split_items and static_used and tail_rows and q_tiles > 1):
+            return None
+        full = q_tiles - 1  # full-width items a head
+        middle = item_lo + (item_hi - item_lo) // q_tiles * full
+        # The tail query tile's place in a head's walk (``shift``).
+        tail_at = ((static_used - 1) // block_q + q_tiles - shift) % q_tiles
+
+        def place(at):
+            j = at - item_lo
+            in_full = at < middle
+            rank = j % full
+            head = jnp.where(
+                in_full,
+                item_lo // q_tiles + j // full,
+                item_lo // q_tiles + (at - middle),
+            )
+            tile_at = jnp.where(
+                in_full, rank + (rank >= tail_at).astype(jnp.int32), tail_at
+            )
+            return head * q_tiles + tile_at, head, rank, in_full
+
+        return middle, place
+
     # pylint: disable-next=too-many-statements
     # pylint: disable-next=too-many-arguments
     def phase_b(
@@ -1674,10 +1712,7 @@ def _kernel(
         real_tiles = (used + block_kv - 1) // block_kv
         # Each head walks the query tiles from just past my own rows, so its
         # last outputs (and the layer's, waited on last) stay on this device.
-        if pieces == 1:
-            shift = (me + 1) * (rows // block_q) % q_tiles
-        else:  # the tile after the one that holds my last row
-            shift = (((me + 1) * rows - 1) // block_q + 1) % q_tiles
+        shift = walk_shift(block_q)
 
         def q_tile_of(item):
             return (item % q_tiles + shift) % q_tiles
@@ -1699,29 +1734,10 @@ def _kernel(
         # tail item. Walk position ``at`` runs item ``item_of(at)``: the query,
         # stage and output slots, the waits and the primes go by position, the
         # head and the query tile by item.
-        split = bool(split_items and static_used and tail_rows and q_tiles > 1)
+        walk = split_walk(block_q, item_lo, item_hi, shift)
+        split = walk is not None
         if split:
-            full = q_tiles - 1  # full-width items a head
-            middle = item_lo + (item_hi - item_lo) // q_tiles * full
-            # The tail query tile's place in a head's walk (``shift``).
-            tail_at = ((static_used - 1) // block_q + q_tiles - shift) % q_tiles
-
-        def split_place(at):
-            """split_items: walk position ``at``'s item, its head's place in
-            head_order, the item's rank among that head's full-width items, and
-            whether ``at`` is in the full-width loop."""
-            j = at - item_lo
-            in_full = at < middle
-            rank = j % full
-            head = jnp.where(
-                in_full,
-                item_lo // q_tiles + j // full,
-                item_lo // q_tiles + (at - middle),
-            )
-            tile_at = jnp.where(
-                in_full, rank + (rank >= tail_at).astype(jnp.int32), tail_at
-            )
-            return head * q_tiles + tile_at, head, rank, in_full
+            middle, split_place = walk
 
         def item_of(at):
             """The item walk position ``at`` runs: ``at`` itself, or under
@@ -3028,15 +3044,9 @@ def _kernel(
         final_lo = jnp.where(
             split_heads == local_heads, jnp.int32(0), split_heads * q_tiles
         )
-        if pieces == 1:
-            shift = (me + 1) * (rows // block_q) % q_tiles
-        else:
-            shift = (((me + 1) * rows - 1) // block_q + 1) % q_tiles
-        split_b = bool(split_items and static_used and tail_rows and q_tiles > 1)
-        if split_b:
-            full = q_tiles - 1
-            middle = final_lo + (total_items - final_lo) // q_tiles * full
-            tail_at = ((static_used - 1) // block_q + q_tiles - shift) % q_tiles
+        # phase_b's walk of its last call (items final_lo on).
+        shift = walk_shift(block_q)
+        walk = split_walk(block_q, final_lo, total_items, shift)
         for back in (2, 1):
             at = total_items - back
             if at < 0:
@@ -3044,23 +3054,7 @@ def _kernel(
             slot = at % 2
 
             def _wait_one(at=at, slot=slot):
-                if split_b:
-                    j = at - final_lo
-                    in_full = at < middle
-                    rank = j % full
-                    h_idx = jnp.where(
-                        in_full,
-                        final_lo // q_tiles + j // full,
-                        final_lo // q_tiles + (at - middle),
-                    )
-                    tile_at = jnp.where(
-                        in_full,
-                        rank + (rank >= tail_at).astype(jnp.int32),
-                        tail_at,
-                    )
-                    item = h_idx * q_tiles + tile_at
-                else:
-                    item = jnp.int32(at)
+                item = jnp.int32(at) if walk is None else walk[1](at)[0]
                 head = head_order[item // q_tiles]
                 start = ((item % q_tiles + shift) % q_tiles) * block_q
                 for piece in range(pieces):
