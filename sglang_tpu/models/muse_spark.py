@@ -58,6 +58,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel, process_model_config
 from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
+from sglang_tpu import shared_slice
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -485,7 +486,7 @@ def _experts_quant_config(
 
     Muse NVFP4 excludes only the first and last layers.
     """
-    if quant_config is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
+    if quant_config is None and shared_slice.spec() is not None:
         return None
     if _uses_quantized_experts(quant_config, experts_prefix):
         return quant_config
@@ -1198,11 +1199,10 @@ class MuseSparkForConditionalGeneration(nn.Module):
         return None
 
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
+        # Disk reloads and rollback still require complete, global expert stacks.
         self._load_weights(
-            weights, incremental=getattr(self, "_shared_slice_loaded", False)
+            weights, incremental=isinstance(weights, shared_slice.SharedSliceBucket)
         )
-        # Only a complete initial load, including any vision tower, allows partial updates.
-        self._shared_slice_loaded = bool(os.environ.get("SGLANG_TPU_SHARED_SLICE"))
 
     def _load_weights(
         self, weights: Iterable[Tuple[str, torch.Tensor]], *, incremental: bool

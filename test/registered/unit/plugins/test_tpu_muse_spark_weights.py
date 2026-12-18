@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu import shared_slice
 from sglang_tpu.models import muse_spark
 from sglang_tpu.models.muse_spark_omni import MuseSparkForConditionalGeneration
 
@@ -35,13 +36,12 @@ class TestMuseSparkWeights(unittest.TestCase):
         self.vision = ("model.vision_tower.weight", torch.eye(2))
 
     @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="1,2,localhost:1234")
-    def test_only_a_complete_initial_load_allows_incremental_updates(self):
-        for _ in range(2):
-            with self.assertRaisesRegex(ValueError, "Missing Muse Spark vision"):
-                self.model.load_weights([self.text])
+    def test_a_shared_slice_bucket_can_update_just_text(self):
         self.model.load_weights([self.text, self.vision])
         replacement = torch.zeros(2, 2)
-        self.model.load_weights([("lm_head.weight", replacement)])
+        self.model.load_weights(
+            shared_slice.SharedSliceBucket([("lm_head.weight", replacement)])
+        )
         torch.testing.assert_close(self.model.lm_head.weight, replacement)
         torch.testing.assert_close(self.model.model.vision_tower.weight, self.vision[1])
 
@@ -55,11 +55,21 @@ class TestMuseSparkWeights(unittest.TestCase):
         capturer.assert_called_once()
         kernel.forward.assert_not_called()
 
-    @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="")
+    @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="1,2,localhost:1234")
     def test_full_checkpoint_reloads_still_require_vision(self):
         self.model.load_weights([self.text, self.vision])
         with self.assertRaisesRegex(ValueError, "Missing Muse Spark vision"):
             self.model.load_weights([self.text])
+        self.model.load_weights(iter([self.text, self.vision]))
+
+    def test_receiver_marks_the_actual_bucket(self):
+        backend = Mock()
+        store = Mock()
+        store.get.return_value = b'["lm_head.weight"]'
+        receiver = shared_slice.SharedSliceReceiver(backend, store, 0, 1)
+        bucket = receiver.receive(["unused"], [torch.bfloat16], [[2, 2]], "cpu")
+        self.assertIsInstance(bucket, shared_slice.SharedSliceBucket)
+        self.assertEqual(bucket[0][0], "lm_head.weight")
 
 
 if __name__ == "__main__":
