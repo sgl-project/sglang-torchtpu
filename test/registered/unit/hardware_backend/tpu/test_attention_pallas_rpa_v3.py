@@ -1,5 +1,6 @@
 """Unit tests for the TPU Pallas RPA v3 backend."""
 
+import importlib.util
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,6 +44,7 @@ class TestDistributionWarmup(CustomTestCase):
                 self.assertEqual(dist.tolist(), [rows if decode else 0, rows, rows])
 
 
+@unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
 class TestF32SoftmaxFlag(CustomTestCase):
     def test_flag_selects_float32_kernel_carries(self):
         import jax.numpy as jnp
