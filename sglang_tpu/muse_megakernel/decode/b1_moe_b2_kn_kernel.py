@@ -4517,7 +4517,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             and pps_chk_nc > 5
                             and (
                                 (is_w4a8_fp and (not is_moe_fp8_su2))
-                                or ((not is_w4a8_fp) and (is_non_shared_kn or (_sh_grp_cfg >= 128)))
+                                or (
+                                    (not is_w4a8_fp)
+                                    and (is_non_shared_kn or (_sh_grp_cfg == 32) or (_sh_grp_cfg >= 128))
+                                )
                             )
                         )
                         or (
@@ -4653,7 +4656,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         (world_size == 16 and _pps_ful_pre >= 8)
                         or (
                             world_size == 8
-                            and (_pps_ful_pre <= 5 or (8 < _pps_ful_pre <= 24))
+                            and (
+                                _pps_ful_pre <= 5
+                                or (8 < _pps_ful_pre <= 24)
+                                or (
+                                    24 < _pps_ful_pre <= 32
+                                    and bool(getattr(eff_cfg, "lhs_fp8", False))
+                                )
+                            )
                             and int(distribution_full.shape[0]) <= 3
                         )
                     )
