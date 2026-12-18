@@ -2329,6 +2329,10 @@ class TpuEnvs:
     # T2176 / T4096-T4352). Same operations into the same output (bitwise).
     # Read at trace time; supersedes OPROJ_EXTEND_TILE_352 when both are on.
     SGLANG_TPU_DSV41_OPROJ_TILE_384 = EnvBool(False)
+    # With OPROJ_TILE_384: apply the 384-row cap to every input above MAX_TILE
+    # (320 rows) where it saves a tile, e.g. T=384 as one tile, instead of only
+    # past the chain (>= TWO_TILE_MIN rows). Read at trace time.
+    SGLANG_TPU_DSV41_OPROJ_TILE_384_UNLOCK = EnvBool(False)
     # DeepSeek-V4.1 mHC seam (shifted_post_pre_rms) calls of at least 2048 rows
     # (extend chunks) skip early gate preparation, which only pays at short inputs.
     # Same results (prep order only).
