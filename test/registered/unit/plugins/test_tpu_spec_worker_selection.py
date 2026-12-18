@@ -92,15 +92,15 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
             algo.STANDALONE: None,
             algo.FROZEN_KV_MTP: None,
         }
-        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-            for algorithm, worker_cls in expected.items():
-                self.assertIs(_select_worker(algorithm), worker_cls)
+        for algorithm, worker_cls in expected.items():
+            self.assertIs(_select_worker(algorithm), worker_cls)
         with (
             envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            self.assertRaisesRegex(
+                ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0"
+            ),
         ):
-            for algorithm in expected:
-                self.assertIsNone(_select_worker(algorithm))
+            _select_worker(algo.EAGLE3)
 
     def test_platform_answers_server_arg_resolution_before_the_groups_exist(self):
         """adaptive_unsupported_reason asks the factory in the launcher, where reading
@@ -152,17 +152,12 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
 
     def test_core_create_worker_routes_both_identities_alike(self):
         """The real TPU platforms, reached through core's create_worker."""
-        from sglang.srt.speculative.eagle_worker_v2 import EAGLEWorkerV2
-        from sglang.srt.speculative.multi_layer_eagle_worker_v2 import (
-            MultiLayerEagleWorkerV2,
-        )
-
         plain = ServerArgs(model_path="dummy", device="cpu")
         multi_layer = ServerArgs(
             model_path="dummy", device="cpu", enable_multi_layer_eagle=True
         )
         mtp = SpeculativeAlgorithm.from_string("NEXTN")
-        on = (
+        cases = (
             (mtp, plain, True, TpuChainSpecWorker),
             (SpeculativeAlgorithm.EAGLE3, plain, True, TpuChainSpecWorker),
             # The plugin worker serves multi-layer EAGLE too, as main's hook did.
@@ -172,23 +167,19 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
             (SpeculativeAlgorithm.EAGLE3, plain, False, TpuPipelineStageWorker),
             (SpeculativeAlgorithm.DFLASH, plain, False, TpuPipelineStageWorker),
         )
-        off = (
-            (SpeculativeAlgorithm.EAGLE3, plain, EAGLEWorkerV2),
-            (SpeculativeAlgorithm.EAGLE3, multi_layer, MultiLayerEagleWorkerV2),
-        )
         for name, platform in _identities():
             with self.subTest(identity=name), _identity(platform):
-                with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-                    for algorithm, args, last, worker_cls in on:
-                        with _pp_stage(last=last):
-                            self.assertIs(algorithm.create_worker(args), worker_cls)
+                for algorithm, args, last, worker_cls in cases:
+                    with _pp_stage(last=last):
+                        self.assertIs(algorithm.create_worker(args), worker_cls)
                 with (
                     envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-                    envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
                     _pp_stage(last=True),
+                    self.assertRaisesRegex(
+                        ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0"
+                    ),
                 ):
-                    for algorithm, args, worker_cls in off:
-                        self.assertIs(algorithm.create_worker(args), worker_cls)
+                    SpeculativeAlgorithm.EAGLE3.create_worker(plain)
 
     def test_plugin_chain_worker_turns_adaptive_off_at_launch(self):
         """--speculative-adaptive with a plugin chain worker falls back to static
@@ -210,23 +201,6 @@ class TestTpuSpecWorkerSelection(CustomTestCase):
                         speculative_hook._maybe_disable_adaptive(args)
                     self.assertFalse(resolving_view(args).speculative_adaptive)
                     self.assertIn("TpuChainSpecWorker", "\n".join(logs.output))
-
-    def test_core_workers_keep_adaptive(self):
-        for name, platform in _identities():
-            with self.subTest(identity=name):
-                args = ServerArgs(
-                    model_path="dummy",
-                    device="cpu",
-                    speculative_algorithm="EAGLE3",
-                    speculative_adaptive=True,
-                )
-                with (
-                    envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-                    envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-                    _identity(platform),
-                ):
-                    speculative_hook._maybe_disable_adaptive(args)
-                self.assertTrue(resolving_view(args).speculative_adaptive)
 
 
 if __name__ == "__main__":

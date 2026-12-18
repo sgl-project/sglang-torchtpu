@@ -41,17 +41,11 @@ class _AsAlgorithm:
 
 
 def check_pipeline_parallel_compat(original: Callable[[Any], None], cfg: Any) -> None:
-    from sglang_tpu.experimental import experimental_spec_enabled
-
     algorithm = cfg.speculative_algorithm
     # The rest of TPU's PP checks run in TpuSRTPlatform.apply_server_args_defaults.
     if algorithm is not None and algorithm.upper() == "EAGLE3":
         cfg = _AsAlgorithm(cfg, "EAGLE")
-    elif (
-        algorithm is not None
-        and algorithm.upper() == "DFLASH"
-        and experimental_spec_enabled()
-    ):
+    elif algorithm is not None and algorithm.upper() == "DFLASH":
         cfg = _AsAlgorithm(cfg, "DSPARK")
     original(cfg)
 

@@ -1,7 +1,7 @@
 """CPU coverage for the TPU FutureMap relay helpers in overlap_utils_tpu."""
 
 import unittest
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -104,184 +104,12 @@ def make_case():
 
 
 class TestDirectHandoff(CustomTestCase):
-    def test_exact_generation_consumes_without_store_and_pins_values(self):
-        fm, batch, indices, payload, seq_lens = make_case()
-        expected = payload.hidden_states
-        real_store = fm._store
-
-        def store_seq_lens_only(buf, indices, values):
-            # Publish still writes seq_lens; only the payload store is skipped.
-            assert buf is fm.new_seq_lens_buf, "unexpected payload store"
-            real_store(buf, indices, values)
-
-        with patch.object(fm, "_store", side_effect=store_seq_lens_only):
-            self.assertTrue(stash(fm, indices, payload, seq_lens))
-            self.assertTrue(resolve_direct_handoff_tpu(fm, batch))
-            self.assertIs(batch.spec_info.hidden_states, expected)
-            torch.testing.assert_close(
-                batch.spec_info.device_accept_selected_cache_locs,
-                torch.tensor([[0, 1, 2, 3], [9, 10, 11, 12]]),
-            )
-            self.assertIsNone(fm.tpu_direct_handoff)
-            self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
-        payload.hidden_states = torch.full((2, 3), -10.0)
-        self.assertIs(batch.spec_info.hidden_states, expected)
-        torch.testing.assert_close(batch.seq_lens, seq_lens)
-
-    def test_filter_reorder_or_generation_change_flushes_before_fallback(self):
-        for change in [
-            "filter",
-            "reorder",
-            "generation",
-            "no_candidates",
-            "no_accept_lens",
-        ]:
-            with self.subTest(change=change):
-                fm, batch, indices, payload, seq_lens = make_case()
-                self.assertTrue(stash(fm, indices, payload, seq_lens))
-                if change == "filter":
-                    batch.spec_info.future_indices = indices[:1]
-                elif change == "reorder":
-                    batch.spec_info.future_indices = indices.flip(0)
-                elif change == "generation":
-                    batch.spec_info.bonus_tokens = payload.bonus_tokens.clone()
-                elif change == "no_accept_lens":
-                    batch.spec_info.accept_lens_device = None
-                else:
-                    batch.spec_info.device_accept_candidate_locs = None
-                self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
-                torch.testing.assert_close(
-                    fm.hidden_states_buf[indices], payload.hidden_states
-                )
-                torch.testing.assert_close(
-                    fm.topk_index_buf[indices], payload.topk_index
-                )
-                torch.testing.assert_close(
-                    fm.output_tokens_buf[indices], payload.bonus_tokens
-                )
-                self.assertEqual(fm.hidden_states_buf[0].sum().item(), 0)
-                self.assertIsNone(fm.tpu_direct_handoff)
-
-    def test_unconsumed_replacement_preserves_old_rows(self):
-        fm, batch, indices, payload, seq_lens = make_case()
-        stash(fm, indices, payload, seq_lens)
-        other = RelayPayload(
-            bonus_tokens=torch.tensor([31, 32]),
-            topk_p=payload.topk_p,
-            topk_index=payload.topk_index,
-            hidden_states=payload.hidden_states + 100,
-        )
-        stash(fm, torch.tensor([3, 4]), other, seq_lens)
-        torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
-        with tpu_future_map():
-            flush_direct_handoff_tpu(fm)
-        torch.testing.assert_close(
-            fm.output_tokens_buf[torch.tensor([3, 4])], other.bonus_tokens
-        )
-
-    def test_consumed_generation_then_filtered_successor_uses_new_values(self):
-        fm, batch, indices, payload, seq_lens = make_case()
-        stash(fm, indices, payload, seq_lens)
-        self.assertTrue(resolve_direct_handoff_tpu(fm, batch))
-        successor = SimpleNamespace(**vars(batch.spec_info))
-        successor.device_accept_selected_cache_locs = None
-        batch.spec_info = successor
-        newer = RelayPayload(
-            bonus_tokens=payload.bonus_tokens + 50,
-            topk_p=payload.topk_p,
-            topk_index=payload.topk_index + 50,
-            hidden_states=payload.hidden_states + 50,
-        )
-        stash(fm, indices, newer, seq_lens)
-        successor.bonus_tokens = newer.bonus_tokens
-        successor.future_indices = indices[:1]
-        self.assertFalse(resolve_direct_handoff_tpu(fm, batch))
-        torch.testing.assert_close(
-            fm.output_tokens_buf[indices[:1]], newer.bonus_tokens[:1]
-        )
-        torch.testing.assert_close(
-            fm.hidden_states_buf[indices[:1]], newer.hidden_states[:1]
-        )
-
-    def test_unsupported_paths_do_not_defer(self):
-        for change in [
-            "no_publish",
-            "other_indices",
-            "not_eagle3",
-            "wide_topk",
-            "no_hidden",
-            "probabilities",
-        ]:
-            with self.subTest(change=change):
-                fm, batch, indices, payload, seq_lens = make_case()
-                fallback = nullcontext()
-                published = None if change == "no_publish" else indices
-                if change == "other_indices":
-                    # Beam tail slices the stash indices after publish.
-                    indices = indices[:]
-                elif change == "not_eagle3":
-                    fm.spec_algo.is_eagle3 = lambda: False
-                elif change == "wide_topk":
-                    fm.topk_p_buf = torch.zeros(8, 2)
-                    fm.topk_index_buf = torch.zeros(8, 2, dtype=torch.int64)
-                    payload.topk_p = torch.ones(2, 2)
-                    payload.topk_index = torch.tensor([[21, 23], [22, 24]])
-                elif change == "no_hidden":
-                    # The fallback store lazily asks the spec config whether
-                    # hidden states are relayed; no config is published here.
-                    fm.need_hidden_states = False
-                    payload.hidden_states = None
-                    fallback = patch(
-                        "sglang.srt.speculative.spec_utils.spec_need_hidden_states",
-                        return_value=False,
-                    )
-                else:
-                    payload.draft_probs = torch.ones(2, 5)
-                with fallback:
-                    self.assertFalse(
-                        stash(fm, indices, payload, seq_lens, published=published)
-                    )
-                torch.testing.assert_close(
-                    fm.output_tokens_buf[indices], payload.bonus_tokens
-                )
-
-    def test_mixed_batch_resolve_flushes_pending_rows_first(self):
-        # A spec mixed batch reads decode-tail tokens straight from the buffer.
-        fm, batch, indices, payload, seq_lens = make_case()
-        self.assertTrue(stash(fm, indices, payload, seq_lens))
-        seen = []
-
-        def read_tails(self, batch):
-            seen.append(self.output_tokens_buf[batch.mix_running_indices].clone())
-
-        with patch.object(FutureMap, "resolve_mixed_spec_tails", read_tails):
-            with tpu_future_map():
-                fm.resolve_mixed_spec_tails(
-                    SimpleNamespace(mix_running_indices=indices)
-                )
-        torch.testing.assert_close(seen[0], payload.bonus_tokens)
-        self.assertIsNone(fm.tpu_direct_handoff)
-
-    def test_bonus_token_stash_flushes_pending_rows_first(self):
-        fm, batch, indices, payload, seq_lens = make_case()
-        self.assertTrue(stash(fm, indices, payload, seq_lens))
-        with tpu_future_map():
-            fm.stash_bonus_tokens(indices[:1], torch.tensor([77]))
-        # The flush lands first, so the newer bonus-token write wins.
-        torch.testing.assert_close(
-            fm.output_tokens_buf[indices], torch.tensor([77, 12])
-        )
-        self.assertIsNone(fm.tpu_direct_handoff)
-
     def test_chain_stash_keeps_dsa_seeds_out_of_the_relay(self):
         # A chain PD prefill's DSA seeds sit at the extend cap (4 rows), not at
         # the 2 future rows, so the relay must not store them.
         fm, _, indices, payload, seq_lens = make_case()
         payload.dsa_topk_indices = torch.full((4, 3), 7, dtype=torch.int32)
-        with patch(
-            "sglang_tpu.experimental.experimental_spec_enabled", return_value=True
-        ):
-            stash(fm, indices, payload, seq_lens, published=None)
+        stash(fm, indices, payload, seq_lens, published=None)
         self.assertIsNone(fm.dsa_topk_indices_buf)
         torch.testing.assert_close(fm.output_tokens_buf[indices], payload.bonus_tokens)
 
@@ -311,12 +139,9 @@ def make_chain_case(spec_algo: SpeculativeAlgorithm = SpeculativeAlgorithm.EAGLE
 @contextmanager
 def chain_worker():
     # A store lazily asks the spec config whether hidden states are relayed.
-    with (
-        patch("sglang_tpu.experimental.experimental_spec_enabled", return_value=True),
-        patch(
-            "sglang.srt.speculative.spec_utils.spec_need_hidden_states",
-            return_value=False,
-        ),
+    with patch(
+        "sglang.srt.speculative.spec_utils.spec_need_hidden_states",
+        return_value=False,
     ):
         yield
 
@@ -351,6 +176,55 @@ class TestChainHandoff(CustomTestCase):
                     fm.output_tokens_buf[indices], payload.bonus_tokens
                 )
                 self.assertIsNone(fm.tpu_direct_handoff)
+
+    def test_unconsumed_replacement_preserves_old_rows(self):
+        fm, _, indices, payload, seq_lens = make_chain_case()
+        with chain_worker():
+            self.assertTrue(stash(fm, indices, payload, seq_lens))
+            other = RelayPayload(bonus_tokens=torch.tensor([31, 32]))
+            other_indices = torch.tensor([3, 4])
+            other_seq_lens = torch.tensor([301, 403])
+            stash(fm, other_indices, other, other_seq_lens)
+            torch.testing.assert_close(
+                fm.output_tokens_buf[indices], payload.bonus_tokens
+            )
+            torch.testing.assert_close(fm.new_seq_lens_buf[indices], seq_lens)
+            with tpu_future_map():
+                flush_direct_handoff_tpu(fm)
+            torch.testing.assert_close(
+                fm.output_tokens_buf[other_indices], other.bonus_tokens
+            )
+            torch.testing.assert_close(
+                fm.new_seq_lens_buf[other_indices], other_seq_lens
+            )
+
+    def test_mixed_batch_resolve_flushes_pending_rows_first(self):
+        fm, _, indices, payload, seq_lens = make_chain_case()
+        with chain_worker():
+            self.assertTrue(stash(fm, indices, payload, seq_lens))
+            seen = []
+
+            def read_tails(self, batch):
+                seen.append(self.output_tokens_buf[batch.mix_running_indices].clone())
+
+            with patch.object(FutureMap, "resolve_mixed_spec_tails", read_tails):
+                with tpu_future_map():
+                    fm.resolve_mixed_spec_tails(
+                        SimpleNamespace(mix_running_indices=indices)
+                    )
+        torch.testing.assert_close(seen[0], payload.bonus_tokens)
+        self.assertIsNone(fm.tpu_direct_handoff)
+
+    def test_bonus_token_stash_flushes_pending_rows_first(self):
+        fm, _, indices, payload, seq_lens = make_chain_case()
+        with chain_worker():
+            self.assertTrue(stash(fm, indices, payload, seq_lens))
+            with tpu_future_map():
+                fm.stash_bonus_tokens(indices[:1], torch.tensor([77]))
+        torch.testing.assert_close(
+            fm.output_tokens_buf[indices], torch.tensor([77, 12])
+        )
+        self.assertIsNone(fm.tpu_direct_handoff)
 
     def test_dflash_changed_batch_defers_future_map_gather(self):
         from sglang_tpu.experimental.speculative.block_info import (

@@ -33,7 +33,6 @@ from sglang.srt.runtime_context import get_disagg, get_spec
 from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
 from sglang_tpu._logging import get_logger
 from sglang_tpu.experimental import (
-    experimental_spec_enabled,
     get_host_batch_padder,
     is_experimental_chain,
     is_experimental_spec,
@@ -400,20 +399,14 @@ def sample_host_padded_grammar(original, model_runner, logits_output, forward_ba
 
 
 def sample_draft_tokens(original, model, hidden_states, input_ids):
-    from sglang_tpu.experimental import experimental_spec_enabled
-
-    if not experimental_spec_enabled():
-        return original(model, hidden_states, input_ids)
+    del original
     from sglang_tpu.experimental.models.dspark import sample_draft_tokens as sample
 
     return sample(model, hidden_states, input_ids)
 
 
 def sample_dflash2_draft_tokens(original, model, hidden_states, input_ids):
-    from sglang_tpu.experimental import experimental_spec_enabled
-
-    if not experimental_spec_enabled():
-        return original(model, hidden_states, input_ids)
+    del original
     from sglang_tpu.experimental.models.dflash2 import sample_draft_tokens as sample
 
     return sample(model, hidden_states, input_ids)
@@ -461,13 +454,9 @@ def spec_need_hidden_states(original):
 
 def kimi_spec_defaults(original, server_args):
     from sglang.srt.arg_groups.overrides import resolving_view
-    from sglang_tpu.experimental import experimental_spec_enabled
 
     cfg = resolving_view(server_args)
-    if (
-        cfg.speculative_algorithm in ("DSPARK", "DFLASH")
-        and experimental_spec_enabled()
-    ):
+    if cfg.speculative_algorithm in ("DSPARK", "DFLASH"):
         return None
     return original(server_args)
 
@@ -606,50 +595,45 @@ def hook_specs():
             alloc_extend,
             HookType.AROUND,
         ),
+        (
+            "sglang.srt.speculative.spec_utils.spec_prepare_for_decode",
+            prepare_spec_decode,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.speculative.spec_info.SpeculativeAlgorithm."
+            "create_future_map",
+            materialize_future_map,
+            HookType.AFTER,
+        ),
+        (
+            "sglang.srt.speculative.eagle_disaggregation."
+            "build_eagle_disagg_draft_input",
+            build_disagg_eagle_input,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.speculative.dflash_disaggregation."
+            "build_dflash_disagg_draft_input",
+            build_disagg_block_input,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.speculative.dspark_disaggregation."
+            "build_dspark_disagg_draft_input",
+            build_disagg_block_input,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.model_runner.ModelRunner.sample",
+            sample_host_padded_grammar,
+            HookType.AROUND,
+        ),
+        (
+            "sglang.srt.model_executor.forward_batch_info.ForwardBatch."
+            "post_forward_mlp_sync_batch",
+            keep_host_padded_extend_outputs,
+            HookType.AROUND,
+        ),
     ]
-    if experimental_spec_enabled():
-        # Hot paths every spec batch takes (non-spec batches return immediately);
-        # skipped when SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0 at import time.
-        hooks += [
-            (
-                "sglang.srt.speculative.spec_utils.spec_prepare_for_decode",
-                prepare_spec_decode,
-                HookType.AROUND,
-            ),
-            (
-                "sglang.srt.speculative.spec_info.SpeculativeAlgorithm."
-                "create_future_map",
-                materialize_future_map,
-                HookType.AFTER,
-            ),
-            (
-                "sglang.srt.speculative.eagle_disaggregation."
-                "build_eagle_disagg_draft_input",
-                build_disagg_eagle_input,
-                HookType.AROUND,
-            ),
-            (
-                "sglang.srt.speculative.dflash_disaggregation."
-                "build_dflash_disagg_draft_input",
-                build_disagg_block_input,
-                HookType.AROUND,
-            ),
-            (
-                "sglang.srt.speculative.dspark_disaggregation."
-                "build_dspark_disagg_draft_input",
-                build_disagg_block_input,
-                HookType.AROUND,
-            ),
-            (
-                "sglang.srt.model_executor.model_runner.ModelRunner.sample",
-                sample_host_padded_grammar,
-                HookType.AROUND,
-            ),
-            (
-                "sglang.srt.model_executor.forward_batch_info.ForwardBatch."
-                "post_forward_mlp_sync_batch",
-                keep_host_padded_extend_outputs,
-                HookType.AROUND,
-            ),
-        ]
     return hooks

@@ -58,9 +58,6 @@ from sglang_tpu.compilation.decoder_compile_policy import (
     _DummyForwardBatchFields,
 )
 from sglang_tpu.compilation.pending_call import PendingCall
-from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
-    Eagle3SpecDecodeCompilePolicyMixin,
-)
 from sglang_tpu.envs import envs
 from sglang_tpu.host_padding import ordinary_compiled_forward
 from sglang_tpu.raiden_transfer import RaidenFutureEvent
@@ -805,20 +802,6 @@ class TestPadForwardBatchInputs(CustomTestCase):
 
         _restore_forward_batch_inputs(fb, real_q, real_b)
         self.assertEqual(fb.input_embeds.shape, (4, 16))
-
-
-class TestEagle3SpecDecodeCompilePolicyPadding(CustomTestCase):
-    def test_draft_decode_pads_req_pool_indices_cpu_to_bucket(self):
-        policy = object.__new__(Eagle3SpecDecodeCompilePolicyMixin)
-        policy.b_bucketer = _bucketer("Bs", [1, 2, 4])
-        fb = _forward_batch(real_t=3, real_b=3, mode="decode")
-
-        policy._pad_draft_decode(fb)
-
-        self.assertEqual(fb.seq_lens.shape[0], 4)
-        self.assertEqual(fb.req_pool_indices.tolist(), [0, 1, 2, 0])
-        self.assertEqual(fb.req_pool_indices_cpu.tolist(), [0, 1, 2, 0])
-        self.assertEqual(fb.batch_size, 4)
 
 
 class TestDefaultKwargHelpers(CustomTestCase):

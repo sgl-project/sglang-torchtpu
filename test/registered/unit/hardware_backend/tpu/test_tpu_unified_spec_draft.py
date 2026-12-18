@@ -127,7 +127,7 @@ def _kvc(
 
 class TestDraftCoPricingAndValidation(unittest.TestCase):
     @contextmanager
-    def _ctx(self, *, exp_spec=False, **overrides):
+    def _ctx(self, **overrides):
         args = {
             "attention_backend": "pallas_tpu_rpa_v3",
             "tp_size": 1,
@@ -143,11 +143,7 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
             "speculative_algorithm": "EAGLE",
             **overrides,
         }
-        envs = (
-            (tpu_envs.SGLANG_TPU_UNIFIED_KV_POOL, True),
-            (tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER, exp_spec),
-            (tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H, exp_spec),
-        )
+        envs = ((tpu_envs.SGLANG_TPU_UNIFIED_KV_POOL, True),)
         try:
             with ExitStack() as st:
                 for ev, val in envs:
@@ -218,7 +214,6 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
         ):
             kv_arg = dt if dt == "mxint8" else "auto"
             with self._ctx(
-                exp_spec=algo.is_dflash_family(),
                 speculative_algorithm=algo.name,
                 kv_cache_dtype=kv_arg,
                 speculative_draft_kv_cache_dtype=kv_arg,
@@ -250,7 +245,6 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
 
         try:
             with self._ctx(
-                exp_spec=True,
                 speculative_algorithm="DFLASH",
                 page_size=128,
                 attention_backend="pallas_tpu_rpa_batched",
@@ -331,13 +325,10 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
                 if env is not None:
                     env.clear()
 
-        _chk(SA.DSPARK, d_fa, "EXPERIMENTAL_SPEC_WORKER", exp_spec=False)
-        _chk(SA.DFLASH, d_swa, "EXPERIMENTAL_SPEC_WORKER", exp_spec=False)
         _chk(
             SA.DFLASH,
             _mc([0], []),
             "non-MXINT8",
-            exp_spec=True,
             ps=128,
             speculative_draft_kv_cache_dtype="mxint8",
         )
@@ -345,7 +336,6 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
             SA.DFLASH,
             d_fa,
             "TpuFusedMHATokenToKVPool draft pool",
-            exp_spec=True,
             env=tpu_envs.SGLANG_TPU_USE_SEQ_ALONG_LANE_KV,
             pool_cls=TpuSeqAlongLaneKVPool,
             attention_backend="pallas_tpu_rpa_batched",
@@ -354,14 +344,12 @@ class TestDraftCoPricingAndValidation(unittest.TestCase):
             SA.DFLASH,
             d_fa,
             "--speculative-draft-window-size",
-            exp_spec=True,
             speculative_draft_window_size=64,
         )
         _chk(
             SA.DSPARK,
             d_fa,
             "SGLANG_TPU_PD_DECODE_DRAFT_PREFILL",
-            exp_spec=True,
             env=tpu_envs.SGLANG_TPU_PD_DECODE_DRAFT_PREFILL,
         )
 

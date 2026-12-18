@@ -347,28 +347,14 @@ class TestEagle3PipelineParallelCompat(CustomTestCase):
             min_free_slots_delay=None,
             disaggregation_mode="prefill",
         )
-        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
+        check_pipeline_parallel_compat(
+            core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+        )
+        with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
             check_pipeline_parallel_compat(
-                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
+                core_check_pipeline_parallel_compat,
+                _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
             )
-            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
-                check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat,
-                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
-                )
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            # Core now admits DFLASH PP prefill directly and rejects non-prefill.
-            check_pipeline_parallel_compat(
-                core_check_pipeline_parallel_compat, _compat_cfg(**cfg)
-            )
-            with self.assertRaisesRegex(AssertionError, "disaggregation-mode=prefill"):
-                check_pipeline_parallel_compat(
-                    core_check_pipeline_parallel_compat,
-                    _compat_cfg(**{**cfg, "disaggregation_mode": "null"}),
-                )
 
     def test_stage_without_draft_skips_spec_op_precompile(self):
         original = Mock()

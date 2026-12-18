@@ -6,7 +6,6 @@ from typing import Optional
 import torch
 
 from sglang.srt.managers.utils import GenerationBatchResult
-from sglang.srt.speculative.eagle_info import EagleDraftInput
 from sglang_tpu.experimental.speculative.draft_info import HostPaddedDraftInput
 from sglang_tpu.hooks.cpu_pinning import keep_off_main_core
 
@@ -49,11 +48,9 @@ def _draft_tail(result: GenerationBatchResult) -> Optional[torch.Tensor]:
     to host makes copy_done cover those writes, so the KV free fence can free pages."""
     draft_input = result.next_draft_input
     if isinstance(draft_input, HostPaddedDraftInput):
-        # The experimental worker's commit also writes KV after verify;
+        # The TPU spec worker's commit also writes KV after verify;
         # idle steps write no freeable KV and carry none.
         return draft_input.kv_fence_tail
-    if isinstance(draft_input, EagleDraftInput):
-        return draft_input.topk_index
     return None
 
 

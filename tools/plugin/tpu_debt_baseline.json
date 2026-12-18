@@ -59,20 +59,11 @@
     "python/sglang/srt/models/qwen3_5.py": 7,
     "python/sglang/srt/models/qwen3_moe.py": 3,
     "python/sglang/srt/models/qwen3_vl.py": 8,
-    "python/sglang/srt/speculative/dflash_info.py": 3,
-    "python/sglang/srt/speculative/dflash_info_v2.py": 3,
-    "python/sglang/srt/speculative/dflash_worker_v2.py": 11,
-    "python/sglang/srt/speculative/draft_worker_common.py": 1,
-    "python/sglang/srt/speculative/eagle_info.py": 7,
-    "python/sglang/srt/speculative/eagle_utils.py": 15,
-    "python/sglang/srt/speculative/eagle_worker_common.py": 7,
-    "python/sglang/srt/speculative/eagle_worker_v2.py": 8,
     "python/sglang/srt/speculative/spec_utils.py": 6,
     "python/sglang/srt/utils/custom_op.py": 1,
     "python/sglang/srt/utils/device.py": 8
   },
   "imports": {
-    "python/sglang/kernels/ops/speculative/dflash.py": 1,
     "python/sglang/multimodal_gen/runtime/platforms/tpu.py": 1,
     "python/sglang/multimodal_gen/runtime/server_args/server_args.py": 1,
     "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py": 2,
@@ -111,13 +102,7 @@
     "python/sglang/srt/models/qwen3_5.py": 1,
     "python/sglang/srt/models/qwen3_moe.py": 2,
     "python/sglang/srt/models/qwen3_vl.py": 2,
-    "python/sglang/srt/ray/engine.py": 4,
-    "python/sglang/srt/speculative/dflash_info_v2.py": 1,
-    "python/sglang/srt/speculative/dflash_worker_v2.py": 2,
-    "python/sglang/srt/speculative/eagle_info.py": 1,
-    "python/sglang/srt/speculative/eagle_utils.py": 3,
-    "python/sglang/srt/speculative/eagle_worker_common.py": 1,
-    "python/sglang/srt/speculative/eagle_worker_v2.py": 1
+    "python/sglang/srt/ray/engine.py": 4
   },
   "modules": [
     "python/sglang/multimodal_gen/runtime/platforms/tpu.py",

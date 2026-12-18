@@ -579,14 +579,6 @@ class TestExperimentalSpecHooks(CustomTestCase):
             torch.testing.assert_close(seen[1][0], torch.full((2,), 3))
             for step, (_, step_hidden) in enumerate(seen):
                 torch.testing.assert_close(step_hidden, expected[:, step])
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            sentinel = object()
-            self.assertIs(
-                sample_draft_tokens(lambda *args: sentinel, None, None, None), sentinel
-            )
 
     def test_markov_walk_matches_the_vanilla_step_rule(self):
         from sglang.srt.models.dspark import VanillaMarkov
@@ -726,25 +718,24 @@ class TestExperimentalSpecHooks(CustomTestCase):
         self.assertEqual(seed["last_rows"].tolist(), [2, 7, 0, 0, 0, 0, 0, 0])
         self.assertEqual(seed["req_pool_indices"].tolist(), [7, 2, 0, 0, 0, 0, 0, 0])
 
-    def test_either_flag_enables_the_experimental_worker(self):
+    def test_experimental_worker_is_unconditional_and_rejects_disable_flag(self):
         from sglang_tpu.experimental import (
+            experimental_spec_enabled,
             is_experimental_mtp,
             is_experimental_spec_worker,
         )
 
-        for experimental, no_d2h in ((True, False), (False, True), (False, False)):
-            with (
-                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(experimental),
-                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(no_d2h),
-            ):
-                for algo in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
-                    self.assertEqual(
-                        is_experimental_spec_worker(algo), experimental or no_d2h
-                    )
-                self.assertEqual(
-                    is_experimental_mtp(SpeculativeAlgorithm.EAGLE),
-                    experimental or no_d2h,
-                )
+        self.assertTrue(experimental_spec_enabled())
+        for algo in (SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.DSPARK):
+            self.assertTrue(is_experimental_spec_worker(algo))
+        self.assertTrue(is_experimental_mtp(SpeculativeAlgorithm.EAGLE))
+        with (
+            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            self.assertRaisesRegex(
+                ValueError, "SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER=0"
+            ),
+        ):
+            experimental_spec_enabled()
 
     def test_overlap_utils_tpu_imports_without_the_hook_package(self):
         """Core overlap_utils imports overlap_utils_tpu while the scheduler module
@@ -757,8 +748,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
         result = subprocess.run([sys.executable, "-c", code], capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr.decode()[-2000:])
 
-    def test_hot_path_hooks_register_only_with_the_flag_on(self):
-        """With both flags off the default spec path must run no extra wrappers."""
+    def test_hot_path_hooks_are_registered_unconditionally(self):
+        """TpuSpecWorker is unconditional on TPU, so all its hot-path hooks register."""
         hot = {
             "sglang.srt.speculative.spec_utils.spec_prepare_for_decode",
             "sglang.srt.speculative.eagle_disaggregation.build_eagle_disagg_draft_input",
@@ -767,14 +758,8 @@ class TestExperimentalSpecHooks(CustomTestCase):
             "sglang.srt.model_executor.forward_batch_info.ForwardBatch."
             "post_forward_mlp_sync_batch",
         }
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            off = {target for target, _, _ in hook_specs()}
-        on = {target for target, _, _ in hook_specs()}
-        self.assertFalse(hot & off)
-        self.assertEqual(hot & on, hot)
+        registered = {target for target, _, _ in hook_specs()}
+        self.assertEqual(hot & registered, hot)
 
     def test_chain_draft_prompt_reads_the_next_token_of_each_row(self):
         from sglang_tpu.experimental.speculative.chain_spec_worker import (
@@ -858,47 +843,31 @@ class TestExperimentalSpecHooks(CustomTestCase):
         core_batch = SimpleNamespace(spec_algorithm=mtp, spec_info=draft_input)
         core_prepare = lambda batch: prepared.append("core")  # noqa: E731
         core_fence = lambda algo, *, copies_draft_tail: True  # noqa: E731
-        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-            self.assertFalse(is_experimental_spec_worker(SpeculativeAlgorithm.EAGLE3))
-            self.assertIs(_select_worker(mtp), TpuChainSpecWorker)
-            self.assertIs(
-                _select_worker(SpeculativeAlgorithm.DFLASH), TpuBlockSpecWorker
-            )
-            prepare_spec_decode(core_prepare, batch)
-            # commit writes KV after the accept outputs; only the copied
-            # kv_fence_tail lets the fence cover it, for every family.
-            for algo in (mtp, SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.EAGLE3):
-                for copies_draft_tail in (True, False):
-                    self.assertEqual(
-                        supports_kv_free_fence(
-                            core_fence, algo, copies_draft_tail=copies_draft_tail
-                        ),
-                        copies_draft_tail,
-                    )
-            self.assertFalse(need_topk(lambda algo: True, mtp))
-            self.assertTrue(supports_tpu_direct_compile(lambda algo: False, mtp))
-            with patch(
-                "sglang_tpu.hooks.experimental_spec.get_spec", return_value=spec_args
-            ):
-                # The carry stays in the draft's table, so FutureMap relays no hidden.
-                self.assertFalse(spec_need_hidden_states(lambda: True))
-        self.assertEqual(prepared, [batch])
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+        self.assertFalse(is_experimental_spec_worker(SpeculativeAlgorithm.EAGLE3))
+        self.assertIs(_select_worker(mtp), TpuChainSpecWorker)
+        self.assertIs(
+            _select_worker(SpeculativeAlgorithm.DFLASH), TpuBlockSpecWorker
+        )
+        prepare_spec_decode(core_prepare, batch)
+        # Non-host-padded batches still delegate to core prepare.
+        prepare_spec_decode(core_prepare, core_batch)
+        # commit writes KV after the accept outputs; only the copied
+        # kv_fence_tail lets the fence cover it, for every family.
+        for algo in (mtp, SpeculativeAlgorithm.DFLASH, SpeculativeAlgorithm.EAGLE3):
+            for copies_draft_tail in (True, False):
+                self.assertEqual(
+                    supports_kv_free_fence(
+                        core_fence, algo, copies_draft_tail=copies_draft_tail
+                    ),
+                    copies_draft_tail,
+                )
+        self.assertFalse(need_topk(lambda algo: True, mtp))
+        self.assertTrue(supports_tpu_direct_compile(lambda algo: False, mtp))
+        with patch(
+            "sglang_tpu.hooks.experimental_spec.get_spec", return_value=spec_args
         ):
-            self.assertIsNone(_select_worker(mtp))
-            # Off the flag, init_new never sets host_pad_bs, so core prepares.
-            prepare_spec_decode(core_prepare, core_batch)
-            self.assertTrue(
-                supports_kv_free_fence(core_fence, mtp, copies_draft_tail=True)
-            )
-            self.assertTrue(need_topk(lambda algo: True, mtp))
-            self.assertFalse(supports_tpu_direct_compile(lambda algo: False, mtp))
-            with patch(
-                "sglang_tpu.hooks.experimental_spec.get_spec", return_value=spec_args
-            ):
-                self.assertTrue(spec_need_hidden_states(lambda: True))
+            # The carry stays in the draft's table, so FutureMap relays no hidden.
+            self.assertFalse(spec_need_hidden_states(lambda: True))
         self.assertEqual(prepared, [batch, "core"])
 
     def test_experimental_block_drafts_opt_into_the_pd_decode_swa_hicache(self):
@@ -908,20 +877,12 @@ class TestExperimentalSpecHooks(CustomTestCase):
         def core(algo):
             return algo.supports_pd_decode_swa_hicache()
 
-        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-            self.assertTrue(
-                supports_pd_decode_swa_hicache(core, SpeculativeAlgorithm.DSPARK)
-            )
-            self.assertTrue(
-                supports_pd_decode_swa_hicache(core, SpeculativeAlgorithm.EAGLE3)
-            )
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            self.assertFalse(
-                supports_pd_decode_swa_hicache(core, SpeculativeAlgorithm.DSPARK)
-            )
+        self.assertTrue(
+            supports_pd_decode_swa_hicache(core, SpeculativeAlgorithm.DSPARK)
+        )
+        self.assertTrue(
+            supports_pd_decode_swa_hicache(core, SpeculativeAlgorithm.EAGLE3)
+        )
 
     def test_host_relayed_draft_state_filters_with_host_indices(self):
         """A PP PD prefill keeps the relayed EAGLE draft state on host; filtering
@@ -987,18 +948,11 @@ class TestExperimentalSpecHooks(CustomTestCase):
             SpeculativeAlgorithm.DFLASH,
             SpeculativeAlgorithm.DSPARK,
         )
-        with envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(True):
-            for algorithm in algorithms:
-                self.assertIs(
-                    _select_worker(algorithm, last_pp_stage=False),
-                    TpuPipelineStageWorker,
-                )
-        with (
-            envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
-            envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
-        ):
-            for algorithm in algorithms:
-                self.assertIsNone(_select_worker(algorithm, last_pp_stage=False))
+        for algorithm in algorithms:
+            self.assertIs(
+                _select_worker(algorithm, last_pp_stage=False),
+                TpuPipelineStageWorker,
+            )
 
     def test_only_a_pd_prefill_host_pads_without_overlap(self):
         """PP runs a PD prefill without overlap; decode relays through FutureMap,
@@ -1024,18 +978,14 @@ class TestExperimentalSpecHooks(CustomTestCase):
         def original(server_args):
             raise ValueError("core refused")
 
-        for algo, experimental, passes in (
-            ("DSPARK", True, True),
-            ("DSPARK", False, False),
-            ("DFLASH", True, True),
-            ("DFLASH", False, False),
-            ("EAGLE", True, False),
+        for algo, passes in (
+            ("DSPARK", True),
+            ("DFLASH", True),
+            ("EAGLE", False),
         ):
             args = SimpleNamespace(speculative_algorithm=algo)
             with (
-                self.subTest(algo=algo, experimental=experimental),
-                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(experimental),
-                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(experimental),
+                self.subTest(algo=algo),
                 patch(
                     "sglang.srt.arg_groups.overrides.resolving_view",
                     side_effect=lambda server_args: server_args,
@@ -1349,17 +1299,10 @@ class TestExperimentalSpecHooks(CustomTestCase):
         from sglang_tpu.tpu_platform import TpuSRTPlatform
 
         platform = TpuSRTPlatform()
-        for enabled in (True, False):
-            with (
-                envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(enabled),
-                envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(enabled),
-            ):
-                for algorithm in ("DFLASH", "DSPARK", "EAGLE3", "NEXTN"):
-                    with self.subTest(algorithm=algorithm, enabled=enabled):
-                        self.assertEqual(
-                            platform.supports_speculative_dp_attention(algorithm),
-                            enabled,
-                        )
+        for algorithm in ("DFLASH", "DSPARK", "EAGLE3", "NEXTN"):
+            with self.subTest(algorithm=algorithm):
+                self.assertTrue(platform.supports_speculative_dp_attention(algorithm))
+        self.assertFalse(platform.supports_speculative_dp_attention("NGRAM"))
 
     def test_pd_seeds_reach_decode_as_host_padded_inputs(self):
         """A PD decode server's prebuilt batch must carry the experimental input

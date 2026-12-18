@@ -8,22 +8,25 @@ from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.base_spec_worker import BaseSpecWorker
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang_tpu.experimental import (
+    experimental_spec_enabled,
     is_experimental_chain,
     is_experimental_spec_worker,
 )
 
 
 def select_spec_worker_cls(algorithm: str) -> type[BaseSpecWorker] | None:
-    """The plugin worker for ``algorithm``, or None to keep core's worker.
+    """The TPU plugin worker for ``algorithm``, or None to keep core's worker.
 
-    With the experimental worker enabled, MTP (NEXTN) and EAGLE3 get
-    TpuChainSpecWorker and DFLASH/DSPARK get TpuBlockSpecWorker; a PP stage
-    before the last gets the draftless TpuPipelineStageWorker instead.
+    MTP (NEXTN) and EAGLE3 get TpuChainSpecWorker and DFLASH/DSPARK get
+    TpuBlockSpecWorker; a PP stage before the last gets the draftless
+    TpuPipelineStageWorker instead.
     """
     spec_algorithm = SpeculativeAlgorithm.from_string(algorithm)
     chain = is_experimental_chain(spec_algorithm)
     if not chain and not is_experimental_spec_worker(spec_algorithm):
         return None
+    # Fail fast if a caller explicitly requests the retired rollback flag.
+    experimental_spec_enabled()
     if not _runs_last_pp_stage():
         from sglang_tpu.experimental.speculative.pipeline_stage_worker import (
             TpuPipelineStageWorker,
