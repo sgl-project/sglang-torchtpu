@@ -188,3 +188,7 @@ CONFIG["runtime_env"]["SGLANG_TPU_DSV41_MHC_SIX_ROWS_40"] = "1"
 
 # The chip-pair o-proj op takes the in-kernel row mask too.
 CONFIG["runtime_env"]["SGLANG_TPU_DSV41_OPROJ_PAIR_ROW_MASK"] = "1"
+
+# HBM headroom for program loads after the server is ready: 0.848 instead of the
+# FP8 Engram c64 base's 0.858.
+CONFIG["server_args"]["mem_fraction_static"] = 0.848

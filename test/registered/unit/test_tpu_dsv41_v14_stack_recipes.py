@@ -228,7 +228,7 @@ STACKS["v14_c256"] = (
 )
 # Server args a stack variant sets differently from its base.
 SERVER_ARG_OVERRIDES = {
-    "v14_c64": {"enable_mixed_chunk": True},
+    "v14_c64": {"enable_mixed_chunk": True, "mem_fraction_static": 0.848},
     "v14_c128": {"chunked_prefill_size": 16384, "max_prefill_tokens": 16384},
 }
 # Keys the stack changes from a value the base already sets.
