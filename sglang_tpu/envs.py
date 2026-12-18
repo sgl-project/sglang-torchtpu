@@ -273,6 +273,10 @@ class TpuEnvs:
     # of MB.
     SGLANG_TPU_ENABLE_PROFILE_AUTO = EnvBool(False)
     SGLANG_TPU_PROFILE_AUTO_STEPS = EnvInt(5)
+    # Custom and advanced TPU profiler options as "key:value;key:value": tracer
+    # levels (e.g. "host_tracer_level:3") and libtpu experimental options (e.g.
+    # "tpu_trace_mode:TRACE_COMPUTE;tpu_perf_counters:true").
+    SGLANG_TPU_PROFILE_OPTIONS = EnvStr("")
     # MiniMax-H3 video VAE decode on TPU (multimodal_gen/minimax_h3/vae_opt.py),
     # off by default; taken by requests whose quality tier allows the VAE fast
     # path ("lossless", the default, and "high"; "exact" keeps the module
@@ -325,11 +329,11 @@ class TpuEnvs:
     # decoder_compile_policy._guard_filter_options). Assumes module state is
     # fixed after warmup.
     SGLANG_TPU_ENABLE_NN_MODULE_GUARD_FILTER = EnvBool(False)
-    # Serving-time decode forwards of a dynamo-compiled decoder run only
-    # Dynamo's differentiating guards (tensor shapes/dtypes and every guard
-    # that failed during warmup) instead of the full guard set, once warmup
-    # froze compilation with fail_on_recompile. Picks the same precompiled
-    # graph; saves ~0.1-0.3 ms of host time per decode step.
+    # Serving-time decode and target-verify forwards of a dynamo-compiled
+    # decoder run only Dynamo's differentiating guards (tensor shapes/dtypes
+    # and every guard that failed during warmup) instead of the full guard set,
+    # once warmup froze compilation with fail_on_recompile. Picks the same
+    # precompiled graph; saves ~0.1-0.3 ms of host time per forward.
     SGLANG_TPU_DECODE_SKIP_GUARD_EVAL = EnvBool(False)
     # Compiled (dynamo + AOTAutograd) inference graphs whose input mutations
     # are plain data mutations (KV / recurrent state) use a lean AOTAutograd
@@ -352,6 +356,10 @@ class TpuEnvs:
     # TpuPagedTokenToKVPoolAllocator.alloc_decode: when no request crosses a
     # page boundary, out_cache_loc = last_loc + 1 without the full host formula.
     SGLANG_TPU_ALLOC_DECODE_FAST_PATH = EnvBool(False)
+    # TpuPagedTokenToKVPoolAllocator: two-ended contiguous page allocation
+    # (>=4-page allocs prefer contiguous runs from the low end; smaller allocs
+    # and decode pop from the high end). False restores legacy front-pop.
+    SGLANG_TPU_CONTIGUOUS_ALLOC = EnvBool(True)
     # Two-level one-shot Pallas all-reduce for single-token TP decode tensors
     # (twolevel_allreduce.py): host-local exchange, then cross-host. Applies
     # when TP spans the whole world; everything else keeps XLA's all-reduce.
@@ -743,6 +751,10 @@ class TpuEnvs:
     # and the step runs more blocks than it needs. Rounded up to a page
     # multiple. Unset (None) means the wrapper's own search decides.
     SGLANG_TPU_FORCE_RPA_PREFILL_BKV = EnvInt(None)
+    # RPA v3: sum the softmax row on the MXU through a ones column in V's last
+    # padding lane instead of on the vector ALU. Only applies when head_dim is
+    # not a multiple of 128 (e.g. 64).
+    SGLANG_TPU_ENABLE_RPA_PAD_LANE_ROWSUM = EnvBool(False)
     # Hack to workaround libtpu bug in 0.0.46 and 0.0.47 causing performance
     # regression in fused MoE with reduce scatter.
     # TODO: Remove once the issue gets resolved in libtpu version > 0.0.47
@@ -907,6 +919,14 @@ class TpuEnvs:
     # sc_prepush=2, tc_exchange=True).
     SGLANG_TPU_MOE_FUSED_EP_PUSH_SC_PREPUSH = EnvInt(None)
     SGLANG_TPU_MOE_FUSED_EP_PUSH_TC_EXCHANGE = EnvBool(None)
+
+    # Diffusion ring attention
+    # Run ring attention on the Pallas paths (ICI-DMA kernel, short-shard 2D ring);
+    # off keeps the K/V all-gather ring (multimodal_gen/tpu_splash_attn.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL = EnvBool(True)
+    # Use the fixed-m softmax on heads whose logit bound allows it,
+    # the online one elsewhere (multimodal_gen/diffusion_ring_attention.py).
+    SGLANG_TPU_ENABLE_DIFFUSION_RING_FIXED_M = EnvBool(True)
 
     @classmethod
     def names(cls) -> list[str]:

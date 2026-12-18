@@ -956,6 +956,7 @@ class TestTorchCompileBundleTracer(CustomTestCase):
     def _init_all_cuda_graphs(self, tracer, *, save=None, load=None):
         from sglang.srt.compilation import torch_compile_bundle
         from sglang.srt.managers.scheduler import Scheduler
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
         scheduler = SimpleNamespace(
             server_args=SimpleNamespace(
@@ -966,6 +967,7 @@ class TestTorchCompileBundleTracer(CustomTestCase):
             tp_worker=MagicMock(),
             draft_worker=None,
             attn_dp_enabled=True,
+            scheduler_extension=TpuSchedulerExtension(),
         )
         with (
             patch.object(torch_compile_bundle, "set_fresh_compiler_cache") as fresh,

@@ -50,8 +50,9 @@ Different arm, same outcome for every configuration that runs:
   needs the fa3/fa4 prefill backend).
 - DFLASH draft backend: mode B falls back to `pallas_tpu_rpa_v3` for a backend
   `speculative/draft_utils.py` cannot build on TPU; mode A fails at construction.
-- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B also records a torch
-  `PrivateUse1` trace, mode A records none; neither reaches xprof on that path.
+- `SGLANG_PROFILE_V2=1` with the `"TPU"` activity: mode B records a torch
+  `PrivateUse1` trace (which reaches xprof through torch_tpu's Kineto plugin
+  on torch >= 2.12), while mode A records none.
 
 Unreachable today: MLA with hybrid SWA or an FP4 KV cache takes the plain OOT
 MLA builder in mode B and the generic builders in mode A; no TPU model uses
@@ -316,6 +317,9 @@ built-in platform with `PlatformEnum.OOT`, keeps `is_tpu()` true, and adds:
 - Runtime patches applied at worker init (`multimodal_gen/worker.py`), each with
   the debt header: `rope.py` (RoPE without stride-2 lane access), `noise.py`
   (bfloat16/float16 `torch.randn` on TPU devices drawn in float32 and rounded),
+  `tpu_splash_attn.py` (unmasked `USPAttention` ring calls routed to
+  `TpuSplashAttentionImpl.forward_ring` for the Pallas ring kernels, falling
+  back to K/V all-gather; off with `SGLANG_TPU_ENABLE_DIFFUSION_RING_KERNEL=0`),
   `qwen_image21.py` (Qwen-Image 2.1 prefix padded to 512 rows with its real
   length and image rows on device, prefix-then-target resumable attention,
   pair-swap RoPE, prompt tokens padded to 256, spmd-safe regional blocks; the

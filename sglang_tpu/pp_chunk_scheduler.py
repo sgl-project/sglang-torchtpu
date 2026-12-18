@@ -8,7 +8,7 @@ import math
 import os
 from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import TYPE_CHECKING, Any, Iterable, Optional
+from typing import Any, Iterable, Optional
 
 import torch
 
@@ -35,13 +35,21 @@ from sglang_tpu.pp_chunks import (
     stage_min_samples,
 )
 
-if TYPE_CHECKING:
-    from sglang.srt.managers.scheduler import Scheduler
-
 logger = logging.getLogger(__name__)
 
 
-def pending_step_limit(scheduler: Scheduler) -> int:
+def pending_step_limit(
+    *,
+    cost: StepCostModel,
+    spread: float,
+    chunked_prefill_size: int,
+    cached_prefix: dict[str, int],
+    waiting_queue,
+    chunked_req: Optional[Req],
+    mbs,
+    last_mbs,
+    tree_cache,
+) -> int:
     """Spread outstanding prefill work over stages, rounded up to a bucket.
 
     Outstanding work is the unscheduled tokens of waiting and partial
@@ -54,15 +62,13 @@ def pending_step_limit(scheduler: Scheduler) -> int:
     Below a full step per stage, the work is split over ``spread`` times as
     many steps; at or above it, every step takes the largest bucket.
     """
-    cost = scheduler._tpu_pp_chunk_cost
     pp_size, top = get_parallel().pp_size, cost.buckets[-1]
     # A full step holds at most the admission cap; a compile bucket above it only pads.
-    full_step = min(top, scheduler.chunked_prefill_size)
-    requests = list(scheduler.waiting_queue)
-    if scheduler.chunked_req is not None:
-        requests.append(scheduler.chunked_req)
-    cached_prefix = scheduler._tpu_pp_cached_prefix
-    waiting = {req.rid for req in scheduler.waiting_queue}
+    full_step = min(top, chunked_prefill_size)
+    requests = list(waiting_queue)
+    if chunked_req is not None:
+        requests.append(chunked_req)
+    waiting = {req.rid for req in waiting_queue}
     for rid in [rid for rid in cached_prefix if rid not in waiting]:
         del cached_prefix[rid]
     seen = set()
@@ -81,7 +87,7 @@ def pending_step_limit(scheduler: Scheduler) -> int:
             # Matched once per waiting request; its cached prefix is not pending work,
             # and the match refreshes that prefix's recency ahead of admission.
             matches_left -= 1
-            cached = matched_prefix_len(scheduler.tree_cache, req)
+            cached = matched_prefix_len(tree_cache, req)
             cached_prefix[req.rid] = cached
         pending += max(len(req.origin_input_ids) + len(req.output_ids) - cached, 0)
         if pending >= pp_size * full_step:
@@ -89,23 +95,22 @@ def pending_step_limit(scheduler: Scheduler) -> int:
             break
     # A micro-batch slot holds its batch until the result is processed, when
     # the same batch is recorded as the slot's last batch.
-    for batch, done in zip(scheduler.mbs, scheduler.last_mbs):
+    for batch, done in zip(mbs, last_mbs):
         if batch is not None and batch is not done:
             pending += _prefill_tokens(batch)
     if pending >= pp_size * full_step:
         return top
     granule = cost.granularity
-    granules = math.ceil(pending / (pp_size * scheduler._tpu_pp_chunk_spread * granule))
+    granules = math.ceil(pending / (pp_size * spread * granule))
     return min(top, max(granule, granules * granule))
 
 
-def inflight_max_step_ms(scheduler: Scheduler) -> float:
+def inflight_max_step_ms(*, cost: StepCostModel, mbs, last_mbs) -> float:
     """The slowest modeled prefill step among the micro-batches launched into
     the pipeline whose results have not come back (the in-flight set of
     ``pending_step_limit``); 0 with none in flight."""
-    cost = scheduler._tpu_pp_chunk_cost
     worst = 0.0
-    for batch, done in zip(scheduler.mbs, scheduler.last_mbs):
+    for batch, done in zip(mbs, last_mbs):
         if batch is None or batch is done or not batch.forward_mode.is_extend():
             continue
         worst = max(worst, modeled_ms(cost, step_shape(batch)))
@@ -146,7 +151,7 @@ def modeled_ms(cost: StepCostModel, shape: StepShape) -> float:
     return cost.step_ms(bucket, pairs, squares)
 
 
-def lap_record(scheduler: Scheduler) -> list[StepShape]:
+def lap_record(*, mbs, last_mbs) -> list[StepShape]:
     """The prefill shapes of the pipeline's launches since this slot's last one,
     the lap of TpuPipelinePrefillAdder: every micro-batch slot whose batch is not
     yet processed (the in-flight set of ``pending_step_limit``).
@@ -163,22 +168,9 @@ def lap_record(scheduler: Scheduler) -> list[StepShape]:
     batches in flight, which price as idle."""
     return [
         launch_shape(batch)
-        for batch, done in zip(scheduler.mbs, scheduler.last_mbs)
+        for batch, done in zip(mbs, last_mbs)
         if batch is not None and batch is not done
     ]
-
-
-def planner_kwargs(scheduler: Scheduler) -> dict[str, Any]:
-    """The TPU pipeline adder's planner inputs for this pass: the cost model,
-    the step limit, the slowest step in flight and the lap of earlier launches."""
-    lap_tokens, lap_ms = lap_totals(lap_record(scheduler), scheduler._tpu_pp_chunk_cost)
-    return {
-        "cost": scheduler._tpu_pp_chunk_cost,
-        "step_limit": pending_step_limit(scheduler),
-        "inflight_ms": inflight_max_step_ms(scheduler),
-        "lap_tokens": lap_tokens,
-        "lap_ms": lap_ms,
-    }
 
 
 def lap_totals(record: Iterable[StepShape], cost: StepCostModel) -> tuple[int, float]:
@@ -526,24 +518,26 @@ def _agreed_chunk_env(
     return _check_chunk_env(values, target_views)
 
 
-def profile_and_install_cost_model(scheduler: Scheduler) -> None:
-    """Profile every stage after compilation and share the slowest cost curve."""
-    runner = scheduler.tp_worker.model_runner
+def profile_cost_model(
+    *, runner, page_size: int, chunked_prefill_size: int, world_group
+) -> Optional[tuple[StepCostModel, float]]:
+    """Profile every stage after compilation and share the slowest cost curve.
+
+    Returns it with the spread every rank agreed on, or None when the pipeline
+    does not size its prefill chunks dynamically."""
     if not pipeline_prefill_is_chunked():
-        return
+        return None
     # Both gathers run on every rank. The target is checked only with dynamic
     # chunks on, and before the slack, which a fixed target ignores.
-    target_views = _target_views(world_group=scheduler.world_group)
-    agreed = _agreed_chunk_env(scheduler.world_group, target_views)
+    target_views = _target_views(world_group=world_group)
+    agreed = _agreed_chunk_env(world_group, target_views)
     if agreed is None:
-        return
+        return None
     if not get_exec().graph.enable_torch_compile:
         raise ValueError("TPU pipeline dynamic chunks require --enable-torch-compile.")
     slack, spread, target_ms = agreed
     policy = runner.compile_policy
-    granularity = chunk_granularity(
-        scheduler.page_size, scheduler.chunked_prefill_size, True
-    )
+    granularity = chunk_granularity(page_size, chunked_prefill_size, True)
     buckets = policy.t_bucketer.buckets
     if buckets[-1] > runner.model_config.context_len:
         raise ValueError(
@@ -575,11 +569,11 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
     # admit the same chunks.
     # TODO(yinlin09): all schedulers of a stage must pick identical chunks each step;
     # let the stage leader decide and broadcast, or check agreement in the stage.
-    reports = [None] * scheduler.world_group.world_size
+    reports = [None] * world_group.world_size
     torch.distributed.all_gather_object(
         reports,
         (get_parallel().pp_rank, samples, schedule),
-        group=scheduler.world_group.cpu_group,
+        group=world_group.cpu_group,
     )
     schedules = [report[2] for report in reports if report[2] is not None]
     stage_samples = stage_min_samples([(stage, timed) for stage, timed, _ in reports])
@@ -609,10 +603,6 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
             target_ms,
             cost.target_ms,
         )
-    scheduler._tpu_pp_chunk_cost = cost
-    scheduler._tpu_pp_chunk_spread = spread
-    # Cached prefix tokens of each waiting request, matched once.
-    scheduler._tpu_pp_cached_prefix = {}
     if get_parallel().pp_rank == 0 and get_parallel().tp_rank == 0:
         # Every rank installs the same model.
         logger.info(
@@ -624,3 +614,4 @@ def profile_and_install_cost_model(scheduler: Scheduler) -> None:
         logger.debug(
             "TPU pipeline chunks: (stage, samples, schedule) per rank %s", reports
         )
+    return cost, spread

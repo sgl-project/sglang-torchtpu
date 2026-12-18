@@ -17,7 +17,7 @@ import torch
 import torch.nn.functional as F
 
 from sglang.srt.layers.utils.common import copy_or_rebind_param
-from sglang_tpu.fp8_moe import _own_storage
+from sglang_tpu.fp8_moe import _free_replaced_storage, _own_storage
 
 
 class GmmExperts(msgspec.Struct, frozen=True):
@@ -121,17 +121,20 @@ def _bind(layer: torch.nn.Module, experts: GmmExperts) -> None:
     for name, value in zip(
         _EXPERT_PARAMS, msgspec.structs.astuple(experts), strict=True
     ):
+        old = getattr(layer, name).data
         copy_or_rebind_param(layer, name, value)
+        _free_replaced_storage(old, getattr(layer, name).data)
 
 
 def uses_bf16_gmm_layout(layer: torch.nn.Module) -> bool:
     """GPT-OSS's biased, interleaved experts; other bf16 MoE keeps core's TPU layout."""
-    return layer.moe_runner_config.activation == "swigluoai"
+    cfg = getattr(layer, "moe_runner_config", None)
+    return getattr(cfg, "activation", None) == "swigluoai"
 
 
 def prepare_bf16_gmm_experts(layer: torch.nn.Module) -> None:
     # a retried end_weight_update post-processes layers it already finished
-    if layer.bf16_gmm_layout_applied:
+    if getattr(layer, "bf16_gmm_layout_applied", False):
         return
     hidden, intermediate = layer.hidden_size, layer.intermediate_size_per_partition
     experts = to_gmm_layout(
@@ -145,7 +148,7 @@ def prepare_bf16_gmm_experts(layer: torch.nn.Module) -> None:
 
 def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
     # a failed reload rolls back by restoring again, onto the checkpoint layout
-    if not layer.bf16_gmm_layout_applied:
+    if not getattr(layer, "bf16_gmm_layout_applied", False):
         return
     experts = from_gmm_layout(
         _layer_experts(layer),
@@ -155,3 +158,8 @@ def restore_bf16_gmm_experts(layer: torch.nn.Module) -> None:
     )
     _bind(layer, experts)
     layer.bf16_gmm_layout_applied = False
+    if layer.w13_weight.device.type == "tpu":
+        # Release old buffers before restoring the next layer to limit peak HBM use.
+        from sglang.srt.platforms import current_platform
+
+        current_platform.synchronize()

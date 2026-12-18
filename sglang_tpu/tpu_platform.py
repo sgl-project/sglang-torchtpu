@@ -228,6 +228,24 @@ def _validate_startup_cleanup_control(server_args, previous):
         )
 
 
+@register_resolution_hook("handle_pd_disaggregation")
+def _default_free_swa_slots_on_tpu(server_args, previous):
+    """Keep out-of-window SWA slot freeing on for TPU.
+
+    Why: upstream muse_spark_hook sets FREE_OUT_OF_WINDOW_SLOTS=False when unset;
+    on TPU, long chunked prefills then hold out-of-window SWA slots until the next
+    stride checkpoint and stall tight --swa-full-tokens-ratio budgets.
+    How: handle_pd_disaggregation runs directly before apply_muse_spark_env_defaults,
+    which only writes unset fields; setting True here keeps the EnvBool(True)
+    default for TPU without affecting non-Muse readers or explicit overrides.
+    Remove when: upstream scopes that Muse Spark default by platform.
+    """
+    previous(server_args)
+    field = envs.SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS
+    if _resolving_view(server_args).device == "tpu" and not field.is_set():
+        field.set(True)
+
+
 # Default size for libtpu's premapped (pinned, DMA-mapped) host staging pool.
 _DEFAULT_TPU_PREMAPPED_BUFFER_SIZE = 4 * 1024 * 1024 * 1024  # 4 GiB
 # Flush torch_tpu's lazy host->device weight-copy graph once this much work accumulates,
@@ -1782,6 +1800,11 @@ class TpuSRTPlatform(SRTPlatform):
         # Registered by _register_attention_backends().
         return "tpu"
 
+    def get_scheduler_extension_cls(self) -> type:
+        from sglang_tpu.scheduler_extension import TpuSchedulerExtension
+
+        return TpuSchedulerExtension
+
     def get_graph_runner_cls(self) -> type:
         from sglang_tpu.graph_runner.tpu_graph_runner import TpuGraphRunner
 
@@ -2141,6 +2164,12 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        # torch_tpu copies a non-blocking upload's host bytes during the call
+        # (test_host_upload.py::test_upload_copies_host_bytes_at_call_time),
+        # while a blocking one waits for every program already queued.
+        return True
+
     def supports_async_d2h_without_pinned_memory(self) -> bool:
         # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
         # copy's source and destination alive until the copy completes.
@@ -2231,7 +2260,26 @@ class TpuSRTPlatform(SRTPlatform):
     def prepare_worker(
         self, server_args, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
     ) -> None:
+        """Bootstrap TorchTPU in this worker: its engine DP replica session, then
+        the per-rank environment PJRT reads, then the backend."""
         cfg = _resolving_view(server_args)
+        if cfg.device != "tpu":
+            return
+        from sglang_tpu.worker_env import (
+            monkey_patch_torch_tpu_env,
+            scope_aot_cache_by_dp_rank,
+        )
+
+        # The replica session drops the engine-local device binding the
+        # environment would otherwise set.
+        self._prepare_dp_replica_session(cfg, tp_rank, pp_rank, dp_rank)
+        monkey_patch_torch_tpu_env(server_args, tp_rank, pp_rank, dp_rank=dp_rank)
+        self.init_backend()
+        scope_aot_cache_by_dp_rank()
+
+    def _prepare_dp_replica_session(
+        self, cfg, tp_rank: int, pp_rank: int, dp_rank: Optional[int]
+    ) -> None:
         if cfg.dp_size <= 1:
             return
         dp_replicas.validate_dp_replicas(cfg)

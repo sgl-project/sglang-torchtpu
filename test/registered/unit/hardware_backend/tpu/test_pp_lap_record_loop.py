@@ -15,13 +15,21 @@ import pytest
 
 from sglang.srt.environ import envs
 from sglang.srt.managers.io_struct import PauseGenerationReqInput
+from sglang.srt.managers.schedule_policy import PrefillAdder
 from sglang.srt.managers.scheduler import Scheduler
 from sglang.srt.managers.scheduler_components.pause_state import PauseState
 from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.test.test_utils import published_topology
-from sglang_tpu.pp_chunk_scheduler import IDLE_STEP, lap_record, launch_shape
+from sglang_tpu.pp_chunk_scheduler import (
+    IDLE_STEP,
+    lap_record,
+    lap_totals,
+    launch_shape,
+)
+from sglang_tpu.pp_chunks import StepCostModel
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension
 
 
 class _Stop(Exception):
@@ -42,7 +50,23 @@ class _Slots(list):
 
 
 def _prefill(tokens, prefix, mode=ForwardMode.EXTEND):
-    return NS(forward_mode=mode, extend_lens=[tokens], prefix_lens=[prefix])
+    return NS(
+        forward_mode=mode,
+        extend_lens=[tokens],
+        prefix_lens=[prefix],
+        extend_num_tokens=tokens,
+        decoding_reqs=None,
+    )
+
+
+def _extension():
+    buckets = list(range(1024, 8193, 1024))
+    extension = TpuSchedulerExtension()
+    extension.chunk_cost = StepCostModel(
+        buckets, {b: b / 100.0 for b in buckets}, 8.755e-8, 100.0, 1024
+    )
+    extension.chunk_spread, extension.chunked_prefill_size = 2.0, 8192
+    return extension
 
 
 class _Stage:
@@ -57,6 +81,7 @@ class _Stage:
         self._plan = iter(plan)
         self.launches = deque()
         self.laps = []  # (derived lap, recorded lap) at each planning call
+        self.extension = _extension()
         self._send_pause = False
         self._paused_passes = 0
         self._passes = 0
@@ -93,6 +118,7 @@ class _Stage:
             setattr(s, name, mock.Mock())
         s._pp_send_reqs_to_next_stage = mock.Mock(return_value=[])
         s._pp_hands_off_after_launch = mock.Mock(return_value=False)
+        s._pp_init_wave = mock.Mock(return_value=None)
         s.ingest_requests = self._ingest
         s._pp_retract_microbatches = self._retract
         s.get_next_batch_to_run = self._schedule
@@ -145,8 +171,15 @@ class _Stage:
         return []
 
     def _schedule(self, running_batch, last_batch):
-        lap = sorted(x for x in lap_record(self.s) if x[0] > 0)
+        # The slots admission hands the extension (Scheduler._get_new_batch_prefill_raw).
+        slots = dict(mbs=self.s.mbs, last_mbs=self.s.last_mbs)
+        _, options = self.extension.prefill_adder_options(
+            PrefillAdder, waiting_queue=[], chunked_req=None, tree_cache=None, **slots
+        )
+        lap = sorted(x for x in lap_record(**slots) if x[0] > 0)
         recorded = sorted(x for x in self.launches if x[0] > 0)
+        tokens, ms = lap_totals(recorded, self.extension.chunk_cost)
+        assert (options["lap_tokens"], options["lap_ms"]) == (tokens, ms)
         self.laps.append((lap, recorded))
         action = next(self._plan, _Stop)
         if action == "pause":

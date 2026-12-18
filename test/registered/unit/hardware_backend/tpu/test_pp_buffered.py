@@ -43,6 +43,7 @@ from sglang_tpu.pp_buffered import (  # noqa: E402
     Transport,
     hbm_reserve_bytes,
 )
+from sglang_tpu.scheduler_extension import TpuSchedulerExtension  # noqa: E402
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
@@ -801,7 +802,9 @@ class TestReceiveProxy(unittest.TestCase):
         scheduler.tp_worker = SimpleNamespace(
             model_runner=SimpleNamespace(compile_policy=policy)
         )
-        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(scheduler, batch)
+        handoff.rows_of = lambda batch: pp_scheduler.pp_forward_rows(
+            scheduler.tp_worker.model_runner, batch
+        )
         batch = SimpleNamespace(
             forward_mode=ForwardMode.EXTEND,
             reqs=[object(), object()],
@@ -824,11 +827,7 @@ class TestReceiveProxy(unittest.TestCase):
     def test_decode_rows_follow_the_batch_size(self):
         policy = Mock()
         policy.forward_rows.return_value = 8
-        scheduler = SimpleNamespace(
-            tp_worker=SimpleNamespace(
-                model_runner=SimpleNamespace(compile_policy=policy)
-            ),
-        )
+        model_runner = SimpleNamespace(compile_policy=policy)
         batch = SimpleNamespace(
             forward_mode=ForwardMode.DECODE,
             reqs=[object()] * 5,
@@ -836,7 +835,7 @@ class TestReceiveProxy(unittest.TestCase):
             extend_num_tokens=None,
             spec_info=None,
         )
-        self.assertEqual(pp_scheduler.pp_forward_rows(scheduler, batch), 8)
+        self.assertEqual(pp_scheduler.pp_forward_rows(model_runner, batch), 8)
         policy.forward_rows.assert_called_once_with(ForwardMode.DECODE, 5, 5, None)
 
 
@@ -867,6 +866,8 @@ class TestBufferedHandoffWiring(unittest.TestCase):
             )
         )
         policy.model_runner = scheduler.tp_worker.model_runner
+        scheduler.scheduler_extension = TpuSchedulerExtension()
+        scheduler.pp_loop_size = 2
         return scheduler, policy
 
     def _no_cross_rank_padding(self):

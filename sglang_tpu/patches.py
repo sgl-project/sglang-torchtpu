@@ -725,79 +725,6 @@ def _patch_tpu_torch_pallas_register_positional() -> None:
     tpu_torch_pallas.call_custom_kernel = call_custom_kernel
 
 
-_future_map_direct_handoff_patched = False
-
-
-def _patch_future_map_direct_handoff() -> None:
-    """Route FutureMap.stash/publish through the TPU direct handoff, so an
-    unchanged EAGLE3 top-k-1 or chain decode batch skips the store/gather round
-    trip (the chain also defers its seq_lens store).
-    The resolve side is already hooked via resolve_device_accept_seq_lens_tpu.
-    stash also keeps the chain drafter's DSA top-k seeds out of FutureMap."""
-    global _future_map_direct_handoff_patched
-    if _future_map_direct_handoff_patched:
-        return
-    _future_map_direct_handoff_patched = True
-
-    from sglang.srt.managers.overlap_utils import FutureMap
-    from sglang_tpu.experimental import is_experimental_chain
-    from sglang_tpu.overlap_utils_tpu import (
-        defers_publish_tpu,
-        flush_direct_handoff_tpu,
-        publish_tpu,
-        stash_tpu,
-    )
-
-    orig_stash = FutureMap.stash
-    orig_publish = FutureMap.publish
-    orig_store = FutureMap._store
-    orig_stash_bonus_tokens = FutureMap.stash_bonus_tokens
-    orig_resolve_mixed_spec_tails = FutureMap.resolve_mixed_spec_tails
-    FutureMap.tpu_direct_handoff = None
-    FutureMap.tpu_published_seq_lens = None
-    FutureMap.tpu_handed_off_draft = None
-    FutureMap.tpu_defer_seq_lens_store = False
-
-    def stash(self, future_indices, payload):
-        if is_experimental_chain(self.spec_algo):
-            # The chain drafter keeps its DSA seeds in a req-pool-indexed table. A PD
-            # prefill's draft input holds them at the extend cap only for core to ship.
-            payload.dsa_topk_indices = None
-        if not stash_tpu(self, future_indices, payload):
-            orig_stash(self, future_indices, payload)
-
-    def publish(self, future_indices, new_seq_lens, confidence=None):
-        deferred = defers_publish_tpu(self, future_indices)
-        self.tpu_defer_seq_lens_store = deferred
-        try:
-            orig_publish(self, future_indices, new_seq_lens, confidence)
-        finally:
-            self.tpu_defer_seq_lens_store = False
-        publish_tpu(self, future_indices, new_seq_lens, stored=not deferred)
-
-    # A deferred publish stores its lengths at the stash or flush instead.
-    def _store(self, buf, indices, values):
-        if self.tpu_defer_seq_lens_store and buf is self.new_seq_lens_buf:
-            return
-        orig_store(self, buf, indices, values)
-
-    # Every other buffer reader or writer must see the pending rows stored first.
-    def stash_bonus_tokens(self, indices, bonus_tokens):
-        flush_direct_handoff_tpu(self)
-        orig_stash_bonus_tokens(self, indices, bonus_tokens)
-
-    def resolve_mixed_spec_tails(self, batch):
-        # The mixed input resolve reads output_tokens_buf right after this.
-        flush_direct_handoff_tpu(self)
-        orig_resolve_mixed_spec_tails(self, batch)
-
-    FutureMap.stash = stash
-    FutureMap.publish = publish
-    FutureMap._store = _store
-    FutureMap.stash_bonus_tokens = stash_bonus_tokens
-    FutureMap.resolve_mixed_spec_tails = resolve_mixed_spec_tails
-
-
 _raiden_is_load_back_event_done_patched = False
 
 
@@ -1077,7 +1004,6 @@ def apply_tpu_patches() -> None:
     _patch_torch_native_attn_backend()
     _register_aten_fallbacks()
     _patch_tpu_torch_pallas_register_positional()
-    _patch_future_map_direct_handoff()
     _patch_raiden_is_load_back_event_done()
     _patch_prefill_transfer_finish_from_raiden()
     _patch_pd_decode_swa_hicache()

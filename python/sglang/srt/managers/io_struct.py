@@ -1718,6 +1718,28 @@ class BatchTokenizedEmbeddingReqInput(BaseBatchReq, kw_only=True):
         return iter(self.batch)
 
 
+def tokenized_requests(obj: Any) -> tuple:
+    """The tokenized generation or embedding requests ``obj`` carries: itself,
+    a batch's members, or none for anything else."""
+    if isinstance(obj, (TokenizedGenerateReqInput, TokenizedEmbeddingReqInput)):
+        return (obj,)
+    if isinstance(
+        obj, (BatchTokenizedGenerateReqInput, BatchTokenizedEmbeddingReqInput)
+    ):
+        return tuple(obj)
+    return ()
+
+
+def num_input_tokens(req: Any) -> int:
+    """A tokenized request's input length: its input ids or, for a generation
+    given as embeddings, its embedding rows."""
+    if req.input_ids is not None:
+        return len(req.input_ids)
+    if isinstance(req, TokenizedGenerateReqInput) and req.input_embeds is not None:
+        return len(req.input_embeds)
+    return 0
+
+
 TokenLogprobValues = Optional[List[Optional[List[Optional[float]]]]]
 TokenLogprobIndices = Optional[List[Optional[List[Optional[int]]]]]
 TopLogprobValues = Optional[List[Optional[List[Optional[List[float]]]]]]
@@ -2639,6 +2661,9 @@ class ProfileReq(BaseReq, kw_only=True):
     profile_stages: Optional[List[str]] = None
     # Add iteration-level annotations (KV / request aggregates) for roofline-style analysis
     detailed_annotations: bool = False
+    # Extra keyword arguments for the profiler backend (e.g. custom tracer
+    # levels and hardware experimental options).
+    profiler_kwargs: Optional[Dict[str, Any]] = None
 
 
 class ProfileReqOutput(BaseReq, kw_only=True):

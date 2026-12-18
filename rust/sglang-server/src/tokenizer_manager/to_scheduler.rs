@@ -10,7 +10,7 @@ use crate::message::response::ResponseItem;
 use crate::runtime::Runnable;
 use crate::tokenizer_manager::channel::ToSchedulerTx;
 pub use crate::tokenizer_manager::to_scheduler_types::{Limits, MmDispatch};
-pub(crate) use crate::tokenizer_manager::to_scheduler_validation::fit_input;
+pub(crate) use crate::tokenizer_manager::to_scheduler_validation::input_length_error;
 use crate::tokenizer_manager::to_scheduler_validation::{
     check_total_tokens, validate, validate_input_ids,
 };
@@ -178,7 +178,9 @@ impl Intake {
         }
         // Flipped once `register_detok` succeeds; `fail` must not deregister before
         // that (see `fail`). A pool return re-enters `drive` already registered.
-        let mut registered = !matches!(req.state, RequestState::Received);
+        // A multimodal processing never registers (see `Received`).
+        let mut registered = !matches!(req.state, RequestState::Received)
+            && !matches!(req.kind, RequestKind::ProcessMultimodal { .. });
         loop {
             // One clone per pass: the hand-off arms store it as the state the
             // request leaves in.
@@ -191,9 +193,13 @@ impl Intake {
                         let _ = req.state.apply(Event::Error(e)); // → Failed
                         continue;
                     }
-                    // A tokenize request is answered by the tokenizer pool
-                    // through its own sink, never by a detok shard.
-                    if !matches!(req.kind, RequestKind::Tokenize { .. }) {
+                    // A tokenize request is answered by the tokenizer pool,
+                    // and a multimodal processing by intake, through its own
+                    // sink, never by a detok shard.
+                    if !matches!(
+                        req.kind,
+                        RequestKind::Tokenize { .. } | RequestKind::ProcessMultimodal { .. }
+                    ) {
                         if !self.register_detok(&req) {
                             let _ = req
                                 .state
@@ -215,15 +221,16 @@ impl Intake {
                             .state
                             .apply(Event::Validated(ValidationOutcome::AlreadyTokenized));
                     }
-                    RequestKind::Generate(_) => {
+                    RequestKind::Generate(_) | RequestKind::ProcessMultimodal { .. } => {
                         let _ = req.state.apply(Event::NeedsNormalize);
                     }
                 },
                 // Normalize + verify sampling params (off the scheduler loop), then
                 // pick the branch; a bad param becomes `Failed`.
                 RequestState::Normalizing => {
+                    let process_only = matches!(req.kind, RequestKind::ProcessMultimodal { .. });
                     let outcome = {
-                        let RequestKind::Generate(g) = &mut req.kind else {
+                        let Some(g) = req.kind.generate_mut() else {
                             // Unreachable (control/detokenize never reach here);
                             // reject so a bug can't leak/hang a registered request.
                             self.fail(
@@ -238,6 +245,13 @@ impl Intake {
                             .normalize(self.limits.skip_tokenizer_init, self.limits.vocab_size)
                         {
                             Err(e) => Err(e),
+                            // A multimodal processing has nothing to do
+                            // without the MM pipeline or media.
+                            Ok(()) if process_only && !(self.mm.enabled && g.has_multimodal()) => {
+                                Err(Error::Validation(
+                                    "no multimodal data to process for this request".into(),
+                                ))
+                            }
                             // The Rust MM pipeline produces the final input_ids,
                             // so it wins even over a pre-tokenized prompt (which
                             // still needs placeholder expansion) — the same
@@ -275,7 +289,7 @@ impl Intake {
                 RequestState::Encoding => {
                     let rid = req.rid.clone();
                     let mut cancellation = None;
-                    if let RequestKind::Generate(g) = &mut req.kind
+                    if let Some(g) = req.kind.generate_mut()
                         && let Some(mm) = g.mm.as_mut()
                     {
                         mm.admission.queued_at = Some(std::time::Instant::now());
@@ -310,7 +324,7 @@ impl Intake {
                 // has nothing for the pool: apply `TokenizeDone` here and keep
                 // driving, so the state walks the same fixed order without the hop.
                 RequestState::Tokenizing { .. } => {
-                    if let RequestKind::Generate(g) = &req.kind
+                    if let Some(g) = req.kind.generate()
                         && g.already_tokenized()
                     {
                         let _ = req.state.apply(Event::TokenizeDone);
@@ -329,7 +343,7 @@ impl Intake {
                 // how it was tokenized. `validate` runs too early — at `Received`
                 // a text request has no ids yet.
                 RequestState::PreSendValidating => {
-                    if let RequestKind::Generate(g) = &mut req.kind
+                    if let Some(g) = req.kind.generate_mut()
                         && let Err(e) = validate_input_ids(g, self.limits.vocab_size)
                             .and_then(|()| check_total_tokens(g, &self.limits))
                     {
@@ -349,6 +363,7 @@ impl Intake {
                         RequestKind::Control(_) => self.push_control_to_channel(req),
                         RequestKind::Detokenize { .. } => self.push_detokenize_to_shard(req),
                         RequestKind::Tokenize { .. } => self.push_tokenize_to_pool(req),
+                        RequestKind::ProcessMultimodal { .. } => self.answer_processed(req),
                     }
                     return;
                 }
@@ -385,7 +400,8 @@ impl Intake {
             ),
             RequestKind::Control(_)
             | RequestKind::Detokenize { .. }
-            | RequestKind::Tokenize { .. } => (
+            | RequestKind::Tokenize { .. }
+            | RequestKind::ProcessMultimodal { .. } => (
                 false, /* decode_logprob_text */
                 false, /* no_stop_trim */
                 true,  /* skip_special_tokens */
@@ -441,6 +457,30 @@ impl Intake {
     /// shard, so a failure here has nothing to deregister.
     fn push_tokenize_to_pool(&self, req: Request) {
         self.send_to_tokenizer_pool(req, false /* registered */);
+    }
+
+    /// Answer a `ProcessMultimodal` request through its own sink with its
+    /// expanded ids, feature buffers and acceptance count. It was never
+    /// registered with a detok shard, so a failure has nothing to deregister.
+    fn answer_processed(&self, mut req: Request) {
+        let RequestKind::ProcessMultimodal { request, .. } = &mut req.kind else {
+            self.fail(
+                &mut req,
+                Error::Internal("non-processing request reached answer_processed".into()),
+                false,
+            );
+            return;
+        };
+        let input_ids = request.input_ids.take().unwrap_or_default();
+        let buffers = std::mem::take(&mut request.mm_buffers);
+        let unpushed = request.unpushed.take();
+        // The caller may be gone: the dropped item releases the buffers and
+        // ends the count.
+        let _ = req.sink.try_send(ResponseItem::Processed {
+            input_ids,
+            buffers,
+            unpushed,
+        });
     }
 
     /// Hand a request to the tokenizer pool without waiting, as the mm hop
@@ -561,15 +601,24 @@ impl Intake {
         // buffers out; the resulting values own their data, so no borrow
         // outlives a `fail(&mut req)`.
         let serialized = match &mut req.kind {
-            RequestKind::Generate(g) if g.already_tokenized() => g
-                .encode_header()
-                .map(|header| (header, g.take_buffers(), g.dispatch_finish_time.clone())),
+            RequestKind::Generate(g) if g.already_tokenized() => {
+                let input_tokens = g.input_ids.as_ref().map_or(0, |ids| ids.len() as u64);
+                g.encode_header().map(|header| {
+                    (
+                        header,
+                        g.take_buffers(),
+                        input_tokens,
+                        g.unpushed.take(),
+                        g.dispatch_finish_time.clone(),
+                    )
+                })
+            }
             RequestKind::Generate(_) => Err(Error::Tokenize("empty input_ids".into())),
             _ => Err(Error::Internal(
                 "non-generate request reached push_to_channel".into(),
             )),
         };
-        let (header, buffers, dispatch_finish_time) = match serialized {
+        let (header, buffers, input_tokens, unpushed, dispatch_finish_time) = match serialized {
             Ok(v) => v,
             Err(e) => {
                 self.fail(&mut req, e, true); // on the push path: registered
@@ -580,10 +629,11 @@ impl Intake {
         // Stamped before the push: once the scheduler has the request, its
         // response can reach the hook that reads the stamp.
         dispatch_finish_time.set_now();
-        if !self
-            .to_scheduler_tx
-            .try_push(SchedulerRequest { header, buffers })
-        {
+        if !self.to_scheduler_tx.try_push_generation(
+            SchedulerRequest { header, buffers },
+            input_tokens,
+            unpushed,
+        ) {
             dispatch_finish_time.clear();
             self.fail(&mut req, Error::QueueFull, true); // registered
         }
