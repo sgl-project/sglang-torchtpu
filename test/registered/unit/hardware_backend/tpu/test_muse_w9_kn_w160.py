@@ -259,10 +259,10 @@ class TestMuseW9KnW160(unittest.TestCase):
             (16, 384, 34, 544, False, 32, False, False, False, 0.0),
             (16, 384, 34, 544, True, 64, True, True, True, 9200.0),
             (16, 384, 34, 544, False, 128, False, True, False, 0.0),
-            # B=512 us1 on 4K & SH64 W4A8; False on 16K
+            # B=512 us1 on 4K, 16K..24K BF16 (w163), & SH64 W4A8
             (16, 512, 8, 8, True, 0, False, True, True, 9200.0),
             (16, 512, 8, 8, False, 0, False, True, False, 0.0),
-            (16, 512, 32, 32, False, 0, False, False, False, 0.0),
+            (16, 512, 32, 32, False, 0, False, True, False, 0.0),
             (16, 512, 34, 544, True, 64, True, True, True, 9500.0),
             # TP=8 negative guards preserved
             (8, 256, 32, 32, True, 0, False, False, False, 0.0),

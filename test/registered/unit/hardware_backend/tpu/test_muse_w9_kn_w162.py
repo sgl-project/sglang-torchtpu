@@ -207,7 +207,7 @@ class TestMuseW9KnW162(unittest.TestCase):
             (68, True, 0, True, True, 7500.0),
             (8, True, 0, False, False, 0.0),
             (128, True, 0, False, False, 0.0),
-            (32, False, 0, False, False, 0.0),
+            (32, False, 0, True, False, 0.0),
             (544, True, 32, False, False, 0.0),
             (544, True, 64, False, False, 0.0),
         ):
