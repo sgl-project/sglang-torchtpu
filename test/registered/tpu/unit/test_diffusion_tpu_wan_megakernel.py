@@ -1647,7 +1647,6 @@ class TestOp(CustomTestCase):
         from jax.sharding import Mesh
         from jax.sharding import PartitionSpec as P
 
-        from sglang_tpu import pallas_jax_op
         from sglang_tpu.multimodal_gen.wan.megakernel import op
 
         meshes, exported = [], {}
@@ -1665,6 +1664,9 @@ class TestOp(CustomTestCase):
         tpu = types.SimpleNamespace(
             pallas=types.SimpleNamespace(get_pallas_mesh=get_pallas_mesh)
         )
+        # The real adapter imports torch_tpu at module scope.
+        pallas_jax_op = types.ModuleType("sglang_tpu.pallas_jax_op")
+        pallas_jax_op.cpu_export_jax_op = export
         tiling = Tiling(
             block_q=8192,
             block_kv=1024,
@@ -1675,10 +1677,13 @@ class TestOp(CustomTestCase):
         )
         with (
             unittest.mock.patch.dict(
-                sys.modules, {"torch_tpu": types.ModuleType("torch_tpu")}
+                sys.modules,
+                {
+                    "torch_tpu": types.ModuleType("torch_tpu"),
+                    "sglang_tpu.pallas_jax_op": pallas_jax_op,
+                },
             ),
             unittest.mock.patch.object(torch, "tpu", tpu, create=True),
-            unittest.mock.patch.object(pallas_jax_op, "cpu_export_jax_op", export),
             unittest.mock.patch.object(
                 op, "sharded_stack", lambda *a, **k: lambda *args: args
             ),
