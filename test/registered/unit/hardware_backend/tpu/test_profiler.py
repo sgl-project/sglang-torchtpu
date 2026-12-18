@@ -96,9 +96,11 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             ),
         )
 
-        # Normal prefixes with ':' or ';' stay untouched unless prefixed with 'opts:'.
-        colon_name, _ = resolve_tpu_profile_options("run:1")
-        self.assertEqual(colon_name, "run:1")
+        # Plain prefix without ':' or ';' stays untouched; trailing ';' is stripped.
+        name, _ = resolve_tpu_profile_options("decode_run1")
+        self.assertEqual(name, "decode_run1")
+        stripped_name, _ = resolve_tpu_profile_options("decode;")
+        self.assertEqual(stripped_name, "decode")
 
         # Narrowing keys <= 0 drop the key so libtpu traces all chips/cores.
         with (
@@ -134,9 +136,32 @@ class TestResolveTpuProfileOptions(CustomTestCase):
                 "tpu_num_sparse_core_tiles_to_trace", opts.experimental_options
             )
 
-            # Options in both opts:-prefixed profile_prefix and profiler_kwargs -> profiler_kwargs wins
+            # Combined <prefix>;key:value;... preserves filename prefix and parses options.
+            name_pref, opts_pref = resolve_tpu_profile_options(
+                "decode_run2;host_tracer_level:2;tpu_perf_counters:true"
+            )
+            self.assertEqual(name_pref, "decode_run2")
+            self.assertEqual(opts_pref.host_tracer_level, 2)
+            self.assertIs(opts_pref.experimental_options["tpu_perf_counters"], True)
+
+            # Single-option with prefix and bare/delimited options-only forms.
+            name_single, opts_single = resolve_tpu_profile_options(
+                "prefill_run;host_tracer_level:0"
+            )
+            self.assertEqual(name_single, "prefill_run")
+            self.assertEqual(opts_single.host_tracer_level, 0)
+            for opt_only in (
+                "host_tracer_level:2",
+                ";host_tracer_level:2",
+                "host_tracer_level:2;",
+            ):
+                name_none, opts_none = resolve_tpu_profile_options(opt_only)
+                self.assertIsNone(name_none)
+                self.assertEqual(opts_none.host_tracer_level, 2)
+
+            # Options in both profile_prefix and profiler_kwargs -> profiler_kwargs wins.
             name2, opts2 = resolve_tpu_profile_options(
-                "opts:host_tracer_level:2;tpu_perf_counters:true",
+                "host_tracer_level:2;tpu_perf_counters:true",
                 profiler_kwargs={
                     "host_tracer_level": 0,
                     "python_tracer_level": 1,
@@ -149,9 +174,13 @@ class TestResolveTpuProfileOptions(CustomTestCase):
 
     def test_resolve_invalid_options(self):
         with self.assertRaises(ValueError):
-            resolve_tpu_profile_options("opts:host_tracer_level-3;")
+            resolve_tpu_profile_options("my;run")
         with self.assertRaises(ValueError):
-            resolve_tpu_profile_options("opts:tpu_trace_mode:bad$val")
+            resolve_tpu_profile_options(
+                "run1;host_tracer_level-3;device_tracer_level:1"
+            )
+        with self.assertRaises(ValueError):
+            resolve_tpu_profile_options("run1;tpu_trace_mode:bad$val")
         with self.assertRaises(ValueError):
             resolve_tpu_profile_options(
                 "run1", profiler_kwargs={"tpu_trace_mode": "A,B"}
@@ -162,7 +191,7 @@ class TestResolveTpuProfileOptions(CustomTestCase):
             )
         # Reserved keys (run_dir, worker_rank) cannot be overridden by callers.
         with self.assertRaisesRegex(ValueError, "run_dir"):
-            resolve_tpu_profile_options("opts:run_dir:/tmp/other")
+            resolve_tpu_profile_options("run1;run_dir:/tmp/other")
         with self.assertRaisesRegex(ValueError, "worker_rank"):
             resolve_tpu_profile_options("run1", profiler_kwargs={"worker_rank": "0"})
         # Narrowing keys must be integers (not bool or str).
@@ -172,7 +201,7 @@ class TestResolveTpuProfileOptions(CustomTestCase):
                 profiler_kwargs={"tpu_num_chips_to_profile_per_task": True},
             )
         with self.assertRaisesRegex(ValueError, "tpu_num_sparse_cores_to_trace"):
-            resolve_tpu_profile_options("opts:tpu_num_sparse_cores_to_trace:all")
+            resolve_tpu_profile_options("run1;tpu_num_sparse_cores_to_trace:all")
         # Trailing newlines cannot bypass reserved/level keys; empty or control
         # whitespace values are rejected.
         for bad_kwargs in (
