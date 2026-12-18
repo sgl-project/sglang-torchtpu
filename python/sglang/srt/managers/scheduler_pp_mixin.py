@@ -1027,11 +1027,14 @@ class SchedulerPPMixin:
         keys = [req.rid for req in transfer_queue] + [
             pp_drain_vote_key(req) for req in held
         ]
-        curr_transferred = {
-            key: poll == KVPoll.Failed
-            for key, poll in zip(keys, polls, strict=True)
-            if poll in (KVPoll.Success, KVPoll.Failed)
-        }
+        # A failed transfer and a retry reusing its rid can share the queue;
+        # a failure among them wins, as across stages.
+        curr_transferred: dict[str, bool] = {}
+        for key, poll in zip(keys, polls, strict=True):
+            if poll in (KVPoll.Success, KVPoll.Failed):
+                curr_transferred[key] = (
+                    curr_transferred.get(key, False) or poll == KVPoll.Failed
+                )
         if self.pp_group.is_first_rank:
             return curr_transferred
         # Intersect with the previous stage's consensus; a failure anywhere wins.

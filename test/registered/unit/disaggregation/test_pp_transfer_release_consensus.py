@@ -180,6 +180,22 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
         ].disagg_kv_sender.abort.assert_not_called()
         self.assertEqual(_release_checkpoints(stage), [False])
 
+    @parameterized.expand(
+        [
+            ("failed_first", (KVPoll.Failed, KVPoll.Success)),
+            ("failed_last", (KVPoll.Success, KVPoll.Failed)),
+        ]
+    )
+    def test_a_failed_transfer_outvotes_a_retry_sharing_its_rid(self, name, polls):
+        """A failed transfer and a retry reusing its rid in one stage's queue vote
+        failed, in either queue order, as a failure on another stage would."""
+        reqs = []
+        for room, poll in enumerate(polls):
+            sender = Mock(group_failure_requires_drain=False)
+            sender.poll.return_value = poll
+            reqs.append(_req(room=room, sender=sender))
+        self.assertEqual(_Stage(reqs).vote(), {"r0": True})
+
     def test_unlisted_rid_is_left_in_flight(self):
         stage = _Stage([_req()])
         self.assertEqual(
@@ -248,19 +264,18 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             stage.conclude(local_poll=KVPoll.Failed, rids_to_check=consensus)
             free.assert_called_once()
 
-    def test_stages_whose_sender_concluded_hold_the_pages_too(self):
+    @parameterized.expand([("success", KVPoll.Success), ("failed", KVPoll.Failed)])
+    def test_stages_whose_sender_concluded_hold_the_pages_too(self, name, local_poll):
         """Every stage frees its pages in the same iteration, or their free pages
         and so their next batches differ: a stage whose own sender already
         concluded holds the pages like the stage that is still transferring."""
-        for local_poll in (KVPoll.Success, KVPoll.Failed):
-            with self.subTest(local_poll=local_poll):
-                req = _req(sender=_drain_gated_sender())
-                stage = _Stage([req], retirer=_retirer())
-                with patch.object(request_retirer, "release_kv_cache") as free:
-                    stage.conclude(local_poll=local_poll, rids_to_check={"r0": True})
-                free.assert_not_called()
-                req.disagg_kv_sender.abort.assert_not_called()
-                self.assertEqual(stage._deferred_chunked_sender_aborts, [req])
+        req = _req(sender=_drain_gated_sender())
+        stage = _Stage([req], retirer=_retirer())
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            stage.conclude(local_poll=local_poll, rids_to_check={"r0": True})
+        free.assert_not_called()
+        req.disagg_kv_sender.abort.assert_not_called()
+        self.assertEqual(stage._deferred_chunked_sender_aborts, [req])
 
     def test_stages_free_only_once_every_stage_drained(self):
         """Stage 0's sender already concluded and drained; stage 1's is still
