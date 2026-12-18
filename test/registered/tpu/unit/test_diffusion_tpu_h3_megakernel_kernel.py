@@ -268,10 +268,10 @@ def _errors(got, want):
     )
 
 
-def _weights(config, norm_scale=None):
+def _weights(config, norm_scale=None, pack=None):
     """Packed blocks; ``norm_scale``: per layer, a factor on the q and k norm
     weights (small ones put a layer's softmax at a fixed max)."""
-    weights = dict(ref.pack_weights(_blocks(config), config, **_PACK))
+    weights = dict(ref.pack_weights(_blocks(config), config, **(pack or _PACK)))
     if norm_scale is not None:
         factor = np.asarray(norm_scale, np.float32)[:, None, None]
         for name in ("q_norm", "k_norm"):
@@ -295,6 +295,8 @@ def _run(
     fixture_rows=None,
     pad_seed=None,
     weights=None,
+    config=None,
+    pack=None,
     **kwargs,
 ):
     """The kernel on ``sp`` devices of ``rows`` rows, as the hook calls it.
@@ -309,6 +311,7 @@ def _run(
       pad_seed: Replace the padding rows of ``x`` (rows ``used`` on) with
         other finite values drawn from this seed; the real rows unchanged.
       weights: Packed weights in place of ``_weights(config, norm_scale)``.
+      config, pack: In place of ``_CONFIG`` and ``_PACK``.
       kwargs: More ``stack`` arguments, over ``_LOSSLESS``.
 
     Returns:
@@ -317,9 +320,10 @@ def _run(
     """
     total = rows * sp
     used = total - 37 if used is None else used
-    config = dataclasses.replace(_CONFIG, layers=layers, heads=heads or _CONFIG.heads)
+    config = config or _CONFIG
+    config = dataclasses.replace(config, layers=layers, heads=heads or config.heads)
     if weights is None:
-        weights = _weights(config, norm_scale)
+        weights = _weights(config, norm_scale, pack)
     fixture = _request(config, max(total, fixture_rows or 0))
     operands = [fixture[name][:total] for name in ("x", "onehot", "cos", "sin")]
     if pad_seed is not None:
@@ -1384,6 +1388,27 @@ class TestStackInterpretMultiDevice(CustomTestCase):
             print(json.dumps(out))
         """
         self.assert_runs(_in_fresh_process(4, code, timeout=3600), 4)
+
+    def test_two_devices_wide_phase_c(self):
+        # Wide phase C (grp=1: two 256-row tiles a device) on two devices,
+        # two layers, the race detector on: pass 2 spills into both attn_ref
+        # parities, which no peer writes before this device's next phase A
+        # sends; hidden 1536 gives six 256-column down-projection tiles (three
+        # pairs), so the waits on pair_idx - 2's acc0 store and x ring slot
+        # run. Six heads a device.
+        code = """
+            config = t.ref.Config(hidden=1536, heads=12, head_dim=128, ffn=1024, layers=2)
+            pack = {"qkv_heads": 2, "out_cols": 768, "ffn_cols": 128, "down_cols": 256}
+            tiling = t.dataclasses.replace(
+                t._TILING, qkv_rows=256, mlp_rows=256, block_q=256, block_kv=128,
+                block_kv_compute=64, block_kv_compute_online=64)
+            got, want, raced = t._run(2, rows=512, used=900, races=True, config=config,
+                                      pack=pack, tiling=tiling, norm_scale=(0.3, 1.0))
+            print(json.dumps([[*t._errors(got, want), not raced]]))
+        """
+        # 5.2e-3 L2 and 7.0e-3 max, as the 1x phase C path (mlp_rows=128) on
+        # the same inputs; slack as for twelve heads.
+        self.assert_runs(_in_fresh_process(2, code, timeout=3600), 1, slack=2)
 
     def test_eight_devices(self):
         # Eight devices, two heads each (the bulk exchange's 8 x 8 head
