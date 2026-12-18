@@ -2210,6 +2210,7 @@ class TpuSRTPlatform(SRTPlatform):
         if not isinstance(model, KimiK3LinearForCausalLM):
             return
         from sglang_tpu.hooks.attn_residual import prepare_attn_residual_kernel
+        from sglang_tpu.kimi_k3.kda_weights import bind_packed_kda_weights
         from sglang_tpu.kimi_k3.logits_gather import (
             bind_logits_allreduce_gather,
             bind_logits_oneshot_gather,
@@ -2218,6 +2219,7 @@ class TpuSRTPlatform(SRTPlatform):
         from sglang_tpu.kimi_k3.param_layout import store_decode_params
         from sglang_tpu.kimi_k3.static_fp8 import bind_static_fp8
 
+        bind_packed_kda_weights(model)
         prepare_attn_residual_kernel(model)
         bind_static_fp8(model)
         bind_oproj_row(model)
