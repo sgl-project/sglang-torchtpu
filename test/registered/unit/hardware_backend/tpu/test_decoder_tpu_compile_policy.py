@@ -12,6 +12,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import torch
+from parameterized import parameterized
 
 from sglang.srt.compilation.support_torch_compile import (
     NoopCompilePolicy,
@@ -85,6 +86,8 @@ from sglang_tpu.compilation.spec_decode_compile_policy_eagle3 import (
 )
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.experimental.sampling.sampling_batch_info import HostPaddedSamplingInfo
+from sglang_tpu.hooks.row_select import MODEL_INPUT_ROWS, SAMPLING_PARAM_ROWS
+from sglang_tpu.host_padding import ordinary_compiled_forward
 from sglang_tpu.mamba_pool import TpuMambaPool
 from sglang_tpu.sampler import select_logits_output_mode
 from sglang_tpu.top_k import (
@@ -103,6 +106,9 @@ class _FakeAttnBackend:
         self.calls.append(
             (forward_batch.input_ids.shape[0], forward_batch.seq_lens.shape[0])
         )
+
+    def window_capacity_children(self):
+        return []
 
 
 # Config the compile policies read from the namespace bags; it reaches production
@@ -5095,6 +5101,246 @@ class TestDraftRankInputVocabBounds(CustomTestCase):
         unsharded.tp_size = 1
         unsharded.lift_rank_to_input()
         self.assertEqual(list(unsharded.buffers()), [])
+
+
+class TestDevicePaddingWarmup(_PolicyTestCase):
+    """The attention distribution of every reachable live count uploads at
+    warm-up on every server; without host padding the per-request pads of
+    every reachable count run too."""
+
+    _POLICY = "sglang_tpu.compilation.decoder_compile_policy"
+
+    def _queued(self, policy, mode):
+        with (
+            get_parallel().override(
+                tp_size=2,
+                tp_rank=1,
+                attn_tp_size=2,
+                attn_tp_rank=1,
+                moe_tp_size=2,
+                moe_tp_rank=1,
+            ),
+            get_disagg().override(disaggregation_mode=mode),
+        ):
+            pending = policy.precompile()
+        # The filter warm-up is queued with the row kinds it selects.
+        self._filter_kinds = [
+            p._wait.args[0] for p in pending if isinstance(p._wait, functools.partial)
+        ]
+        return [
+            p._wait.func if isinstance(p._wait, functools.partial) else p._wait
+            for p in pending
+        ]
+
+    @parameterized.expand([("prefill", True), ("null", True), ("decode", False)])
+    def test_queued_on_every_role_with_extend_pads_unless_decode_only(
+        self, mode, extend
+    ):
+        policy = _make_policy(token_buckets=(64,), bs_buckets=(1, 4, 8))
+        policy.model_runner.req_to_token_pool.req_to_token = torch.empty(1)
+        calls = self._queued(policy, mode)
+        self.assertIn(policy._warmup_distributions, calls)
+        self.assertEqual(policy._warmup_extend_field_pads in calls, extend)
+        self.assertEqual(policy._warmup_extend_batch_filters in calls, extend)
+
+    def _warm(self, mr, *, mixed=False, extend_bs=None, cp=False):
+        warmed, pads = [], []
+        mr.attn_backend.warmup_distributions = lambda live, device: warmed.append(live)
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4, 8))
+        if extend_bs is not None:
+            policy.extend_bs = extend_bs
+        with (
+            patch(
+                f"{self._POLICY}.get_cp_strategy",
+                return_value=object() if cp else None,
+            ),
+            patch(
+                f"{self._POLICY}.warmup_batch_field_pads",
+                side_effect=lambda device, target, counts: pads.append(
+                    (target, list(counts))
+                ),
+            ),
+            patch(
+                f"{self._POLICY}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=mixed),
+            ),
+        ):
+            policy._warmup_extend_field_pads()
+            policy._warmup_distributions()
+        return pads, warmed
+
+    @parameterized.expand(
+        [
+            # max_running_requests bounds both the pads and the distributions.
+            (6, [(8, [1, 2, 3, 4, 5, 6])], list(range(7))),
+            (64, [(8, list(range(1, 8)))], list(range(9))),
+        ]
+    )
+    def test_warms_every_reachable_live_count(self, max_live, pads_expected, dists):
+        """Extend batches pad to the cap (8); an idle DP-attention rank has
+        no live rows, so its distribution is for 0."""
+        mr = _model_runner()
+        mr.max_running_requests = max_live
+        pads, warmed = self._warm(mr)
+        self.assertEqual(pads, pads_expected)
+        self.assertEqual(warmed, dists)
+
+    @parameterized.expand(
+        [
+            # Up to the extend cap (8), or the mixed cap past a lower one,
+            # bounded by max_running_requests.
+            (6, False, None, 6),
+            (64, False, None, 8),
+            (64, False, 4, 4),
+            (64, True, 4, 8),
+        ]
+    )
+    def test_filters_warm_every_batch_size_an_extend_batch_reaches(
+        self, max_live, mixed, extend_bs, batch_rows
+    ):
+        mr = _model_runner()
+        mr.max_running_requests = max_live
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4, 8))
+        if extend_bs is not None:
+            policy.extend_bs = extend_bs
+        warmed = []
+        with (
+            patch(
+                "sglang_tpu.hooks.row_select.warmup_select_rows",
+                side_effect=lambda device, rows, kinds: warmed.append(rows),
+            ),
+            patch(
+                f"{self._POLICY}.get_schedule",
+                return_value=SimpleNamespace(enable_mixed_chunk=mixed),
+            ),
+        ):
+            policy._warmup_extend_batch_filters(MODEL_INPUT_ROWS)
+        self.assertEqual(warmed, [batch_rows])
+
+    def test_context_parallelism_warms_two_rows_per_request(self):
+        mr = _model_runner()
+        mr.max_running_requests = 3
+        _, warmed = self._warm(mr, cp=True)
+        self.assertEqual(warmed, list(range(7)))
+
+    def test_mixed_batches_past_the_extend_cap_pad_to_the_mixed_cap(self):
+        mr = _model_runner()
+        mr.max_running_requests = 64
+        pads, _ = self._warm(mr, mixed=True, extend_bs=4)
+        self.assertEqual(pads, [(4, [1, 2, 3]), (8, [5, 6, 7])])
+
+    def test_warms_each_backend_a_wrapper_runs_attention_through(self):
+        """A hybrid linear wrapper's full attention and a prefill/decode
+        wrapper's two phases each own a distribution cache; a backend reached
+        twice is warmed once."""
+        mr = _model_runner()
+        mr.max_running_requests = 1
+        warmed = []
+
+        def leaf(name):
+            return SimpleNamespace(
+                window_capacity_children=lambda: [],
+                warmup_distributions=lambda live, device: warmed.append((name, live)),
+            )
+
+        prefill, decode = leaf("prefill"), leaf("decode")
+        phases = SimpleNamespace(window_capacity_children=lambda: [prefill, decode])
+        mr.attn_backend = SimpleNamespace(
+            window_capacity_children=lambda: [phases, prefill]
+        )
+        policy = _make_policy(mr, token_buckets=(64,), bs_buckets=(1, 4, 8))
+        policy._warmup_distributions()
+        self.assertEqual(
+            sorted(warmed),
+            [("decode", 0), ("decode", 1), ("prefill", 0), ("prefill", 1)],
+        )
+
+    @parameterized.expand(
+        [
+            ("host_padded", {}, False, False),
+            ("table_on_device", {"table_device": "meta"}, True, False),
+            ("no_torch_compile", {"torch_compile": False}, True, False),
+            # The metadata hook keeps a pipeline stage's request fields on device.
+            ("pipeline_parallel", {"pp": True}, True, False),
+            # Beam-search requests, admitted only at page size 1, keep theirs there.
+            ("page_size_1", {"page_size": 1}, True, False),
+            ("hisparse", {"hisparse": True}, True, False),
+            # The sampler does not move the request fields, only its parameters.
+            ("pytorch_sampler", {"sampler": "pytorch"}, False, True),
+            # A deferring eager mode fuses the pads into the batch's program.
+            (
+                "deferred_eager",
+                {"table_device": "meta", "eager": "DEFER_AND_FUSE"},
+                False,
+                False,
+            ),
+            (
+                "launch_blocking_eager",
+                {"table_device": "meta", "eager": "DEFER_NEVER_AND_LAUNCH_BLOCKING"},
+                True,
+                False,
+            ),
+        ]
+    )
+    def test_extend_pads_skip_only_when_every_batch_is_host_padded(
+        self, _name, overrides, device_pads, device_sampling
+    ):
+        """Each reason the metadata hook leaves request fields on the device
+        keeps the device pad warm-up, and the batch filter's warm-up runs on
+        every row kind left on the device; a fusing eager mode skips both."""
+        cfg = {
+            "table_device": "cpu",
+            "page_size": 16,
+            "torch_compile": True,
+            "hisparse": False,
+            "sampler": "tpu",
+            "eager": "DEFER_NEVER",
+            "pp": False,
+            **overrides,
+        }
+        policy = _make_policy(token_buckets=(64,), bs_buckets=(1, 4, 8))
+        mr = policy.model_runner
+        mr.server_args = SimpleNamespace()
+        mr.req_to_token_pool.req_to_token = torch.empty(1, device=cfg["table_device"])
+        with (
+            patch(f"{self._POLICY}.get_exec") as exec_,
+            patch(f"{self._POLICY}.get_flags") as flags,
+            patch(
+                f"{self._POLICY}.ordinary_compiled_forward",
+                side_effect=ordinary_compiled_forward if cfg["pp"] else None,
+                return_value=True,
+            ),
+            get_parallel().override(pp_size=2 if cfg["pp"] else 1),
+            patch(
+                "sglang.srt.arg_groups.overrides.resolving_view",
+                return_value=SimpleNamespace(dllm_algorithm=None),
+            ),
+            patch(f"{self._POLICY}.get_cp_strategy", return_value=None),
+            patch(
+                f"{self._POLICY}.get_schedule",
+                return_value=SimpleNamespace(
+                    page_size=cfg["page_size"], enable_mixed_chunk=False
+                ),
+            ),
+            patch(
+                f"{self._POLICY}.get_memory",
+                return_value=SimpleNamespace(enable_hisparse=cfg["hisparse"]),
+            ),
+            # Only the warm-ups after the model graphs are under test here.
+            patch.object(policy, "_precompile_extend", return_value=[]),
+            patch.object(policy, "_precompile_decode", return_value=[]),
+            patch.object(policy, "_assert_cp_family_compiled"),
+            tpu_envs.SGLANG_TPU_EAGER_MODE.override(cfg["eager"]),
+        ):
+            exec_.return_value.kernel.sampling_backend = cfg["sampler"]
+            flags.return_value.capture.enable_torch_compile = cfg["torch_compile"]
+            calls = self._queued(policy, "prefill")
+        self.assertIn(policy._warmup_distributions, calls)
+        self.assertEqual(policy._warmup_extend_field_pads in calls, device_pads)
+        kinds = (MODEL_INPUT_ROWS if device_pads else ()) + (
+            SAMPLING_PARAM_ROWS if device_sampling else ()
+        )
+        self.assertEqual(self._filter_kinds, [kinds] if kinds else [])
 
 
 if __name__ == "__main__":
