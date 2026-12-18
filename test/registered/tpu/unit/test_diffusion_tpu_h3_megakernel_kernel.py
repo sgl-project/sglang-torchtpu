@@ -113,10 +113,13 @@ if _HAS_JAX:
 # of 8 heads; a padding key leaked into the fixed-max layer alone gives
 # 5.2e-3, a swapped weight or a stale buffer ~10x.
 _L2, _MAX = 3.5e-3, 1e-2
-# The wide phase A test (test_wide_phase_a_db_match_reference) uses 8 heads,
-# and its 512-row, 2-layer inputs are over _L2 on main's kernel too
-# (073578b59e, which has no such path): 3.54e-3 L2 there, the wide path
-# 3.53e-3 (interpret mode on the CPU). Its max error stays under _MAX.
+# The wide paths' tests (test_wide_phase_c_match_reference,
+# test_wide_phase_a_db_match_reference) use 8 heads, and their 512-row, 2-layer
+# inputs are over _L2 on main's kernel too (073578b59e, which has neither
+# path): 3.75e-3 (phase C) and 3.54e-3 (phase A) L2 there, the wide paths
+# 3.84e-3 and 3.53e-3 (interpret mode on the CPU). A padding key leaked into
+# the fixed-max heads exceeds their bound on the same inputs (6.6e-3 to
+# 7.7e-3); their max errors (6.14e-3 at most) stay under _MAX.
 _L2_WIDE = 4.5e-3
 # What the sglang hook passes besides the operands: the kernel derives the
 # fixed-max layers from the norm weights (nothing vouched), no peaks.
@@ -1938,6 +1941,109 @@ class TestKernelLevers(CustomTestCase):
                     self.assertFalse(raced)
                     self.assertLess(l2, _L2)
                     self.assertLess(worst, _MAX)
+
+    def test_wide_phase_c_match_reference(self):
+        # Exercises the wide phase C path's first pass (pass1_proj_wide with
+        # hoisted b_stage, wo_0 prefetch, and cross-column deferred residual,
+        # and duplicate uniform AdaLN row-fill skipping across row tiles) on
+        # both grp=1 (rows=512, p_tiles_n=1) and grp=4 (rows=2048, p_tiles_n=2,
+        # cross-tile residual drain), including uniform, mixed, and high-bank
+        # (row >= 8) AdaLN tiles under the race detector.
+        pack = {"qkv_heads": 2, "out_cols": 256, "ffn_cols": 128, "down_cols": 256}
+        for rows, used, layers, bq, bkv in (
+            (512, 475, 2, 256, 128),
+            (2048, 1990, 1, 512, 512),
+        ):
+            config = ref.Config(
+                hidden=768, heads=8, head_dim=128, ffn=1024, layers=layers
+            )
+            tiling = dataclasses.replace(
+                _TILING,
+                qkv_rows=256,
+                mlp_rows=256,
+                block_q=bq,
+                block_kv=bkv,
+                block_kv_compute=bkv // 2,
+                block_kv_compute_online=bkv // 2,
+            )
+            weights = dict(ref.pack_weights(_blocks(config, seed=7), config, **pack))
+            scales = (0.05, 1.0) if layers == 2 else (0.05,)
+            factor = np.asarray(scales, np.float32)[:, None, None]
+            for name in ("q_norm", "k_norm"):
+                weights[name] = (weights[name].astype(np.float32) * factor).astype(
+                    weights[name].dtype
+                )
+            rng = np.random.default_rng(11)
+            steps, time_dim = 4, 64  # 12 AdaLN rows (padded to 16), covers >= 8
+            adaln_in = rng.standard_normal((steps, time_dim)).astype(np.float32)
+            aw = rng.standard_normal((layers, 18 * config.hidden, time_dim)) * 0.05
+            ab = rng.standard_normal((layers, 18 * config.hidden)) * 0.05
+            tables = ref.adaln_tables(
+                jnp.asarray(adaln_in),
+                jnp.asarray(aw, jnp.float32),
+                jnp.asarray(ab, jnp.float32),
+            )
+            row_ids = rng.integers(0, 3 * steps, size=rows)
+            row_ids[:256] = 1  # uniform low-bank tile
+            row_ids[256:320] = 10  # mixed tile with high-bank rows
+            if rows >= 1024:
+                row_ids[512:768] = 9  # uniform high-bank tile
+                row_ids[768:1024] = 9  # repeated uniform tile (mode == 2)
+            if rows >= 2048:
+                row_ids[1024:1280] = 9  # repeated across rt=0 -> rt=1 boundary
+            onehot = ref.table_onehot(jnp.asarray(row_ids))
+            pos = np.stack(
+                (np.arange(rows) % 17, np.arange(rows) % 5, np.arange(rows) % 7),
+                axis=-1,
+            ).astype(np.float32)
+            inv_freq = 10000.0 ** (-np.arange(0, 32, 2) / 32)
+            cos, sin = ref.rope_tables(
+                jnp.asarray(pos), jnp.asarray(inv_freq, jnp.float32), config
+            )
+            x = jnp.asarray(rng.standard_normal((rows, config.hidden)), jnp.bfloat16)
+            want = np.asarray(
+                ref.reference_stack(
+                    x,
+                    weights,
+                    tables,
+                    onehot,
+                    cos,
+                    sin,
+                    used,
+                    config,
+                    fixed=_fixed_heads(weights, config),
+                ),
+                np.float32,
+            )[:used]
+            interpret = pltpu.InterpretParams(
+                detect_races=True, dma_execution_mode="eager"
+            )
+            outs = {}
+            for uni in (False, True):
+                with self.subTest(rows=rows, uniform_adaln=uni):
+                    got = np.asarray(
+                        mk.stack(
+                            x,
+                            weights,
+                            tables,
+                            onehot,
+                            cos,
+                            sin,
+                            jnp.asarray(used, jnp.int32),
+                            config=config,
+                            tiling=tiling,
+                            interpret=interpret,
+                            uniform_adaln=uni,
+                            **_LOSSLESS,
+                        )
+                    )
+                    self.assertFalse(_races_found())
+                    l2, worst = _errors(got, want)
+                    # 8 heads (_L2_WIDE); the K-split partials combine in f32.
+                    self.assertLess(l2, _L2_WIDE)
+                    self.assertLess(worst, _MAX)
+                    outs[uni] = got
+            self.assertTrue(_same_bits(outs[True][:used], outs[False][:used]))
 
     def test_wide_phase_a_db_match_reference(self):
         # Exercises the double-buffered 2x qkv_rows phase A path (use_a_db):

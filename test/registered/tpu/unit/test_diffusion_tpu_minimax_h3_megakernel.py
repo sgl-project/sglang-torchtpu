@@ -228,15 +228,14 @@ def _init_parallel():
         maybe_init_distributed_environment_and_model_parallel(tp_size=1, sp_size=1)
 
 
-def _arch(heads: int = 2) -> MiniMaxH3DiTArchConfig:
-    hidden = 256
+def _arch(heads: int = 2, hidden: int = 256, ffn: int = 512) -> MiniMaxH3DiTArchConfig:
     return MiniMaxH3DiTArchConfig(
         num_layers=2,
         token_refiner_num_layers=1,
         hidden_size=hidden,
         num_attention_heads=heads,
         attention_head_dim=128,
-        ffn_hidden_size=512,
+        ffn_hidden_size=ffn,
         text_dim=64,
         time_embed_hidden_size=64,
         time_embed_dim=64,
@@ -2327,6 +2326,25 @@ _SMALL_TILING = dict(
     epilogue_rows=32,
     stage_slots=3,
 )
+# Query tiles of all four devices' rows (span_q_tiles), at widths and rows
+# that take the wide phase C path, which waits on phase B's last two output
+# tiles: each tile's output goes out in four pieces, one a device.
+_SPAN_ARCH = dict(heads=8, hidden=1024, ffn=2048)
+_SPAN_ROWS = 512
+_SPAN_TILING = dict(
+    qkv_rows=128,
+    mlp_rows=64,
+    block_q=2048,
+    key_tile=1024,
+    block_kv_compute=512,
+    block_kv_compute_online=512,
+    sub_rows=640,
+    n_chunk=768,
+    chunk_rows=32,
+    epilogue_rows=64,
+    stage_slots=24,
+    span_q_tiles=True,
+)
 # The bf16 floor: the kernel's error against sglang's fp32 blocks may be at
 # most this much over sglang's own bf16 blocks' error on the same inputs.
 _FLOOR_RATIO = 1.25
@@ -2357,21 +2375,25 @@ def _run_op(mesh, config, tiling, args, races: bool):
     return np.asarray(jax.jit(fn)(*args), np.float32)
 
 
-def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
+def _small_stack_errors(
+    devices: int, races: bool, bugs: list[str], span: bool = False
+) -> dict:
     """Kernel vs sglang's blocks on a small model, one head a device: layer 0
     at a fixed max, layer 1 online; the live length cuts a key tile and
-    leaves a padding tile. ``bugs`` adds the error of each planted bug."""
+    leaves a padding tile. ``bugs`` adds the error of each planted bug.
+    ``span``: the _SPAN_* model, rows and tiling instead."""
     import jax
     from jax.sharding import Mesh
 
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import kernel
     from sglang_tpu.multimodal_gen.minimax_h3.megakernel import tiling as tl
 
-    arch = _arch(heads=devices)
+    arch = _arch(**_SPAN_ARCH) if span else _arch(heads=devices)
+    rows = _SPAN_ROWS if span else _SMALL_ROWS
     blocks = _blocks(arch, 2, norm_scales=(1.0, 3.0))
     config = pack.config_from_arch(arch, 2)
-    tokens = _SMALL_ROWS * devices
-    used = tokens - _SMALL_ROWS - 37
+    tokens = rows * devices
+    used = tokens - rows - 37
     request = _request(arch, tokens, used)
     truth = _eager_stack(blocks, request, arch, fp32=True)[:used].numpy()
     served = _eager_stack(blocks, request, arch, fp32=False)[:used].numpy()
@@ -2393,7 +2415,7 @@ def _small_stack_errors(devices: int, races: bool, bugs: list[str]) -> dict:
         )
     weights = {name: getattr(stack, name) for name in layout.WEIGHT_ORDER}
     mesh = Mesh(np.asarray(jax.devices()[:devices]), ("sp",))
-    tiling = tl.Tiling(**_SMALL_TILING)
+    tiling = tl.Tiling(**(_SPAN_TILING if span else _SMALL_TILING))
 
     def errors(bug=None):
         w, s = dict(weights), sin
@@ -2531,6 +2553,17 @@ class TestMegakernelStackSmall(CustomTestCase):
         self.assertEqual(errors["proven"], [0])
         self.assertTrue(errors["finite"])
         self.assertGreater(errors["update"], 0.3)
+        self.assertLess(errors["kernel"], _FLOOR_RATIO * errors["floor"])
+
+    def test_query_tiles_of_every_devices_rows(self):
+        # span_q_tiles: a query tile holds all four devices' rows, so its
+        # output goes out in four pieces, and the wide phase C path waits on
+        # the last two tiles' pieces. The race detector watches every DMA.
+        errors = _run_errors(
+            ["--small-errors", "4", "1", "", "span"], devices=4, timeout=1800
+        )
+        self.assertEqual(errors["fixed"], [True, False])
+        self.assertTrue(errors["finite"])
         self.assertLess(errors["kernel"], _FLOOR_RATIO * errors["floor"])
 
     def test_layout_bugs_fail(self):
@@ -3161,8 +3194,11 @@ class TestOneProgramForEveryPrompt(CustomTestCase):
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--small-errors"]:
         bugs = [bug for bug in sys.argv[4].split(",") if bug]
+        span = sys.argv[5:6] == ["span"]
         print(
-            json.dumps(_small_stack_errors(int(sys.argv[2]), sys.argv[3] == "1", bugs))
+            json.dumps(
+                _small_stack_errors(int(sys.argv[2]), sys.argv[3] == "1", bugs, span)
+            )
         )
     elif sys.argv[1:2] == ["--padded-heads"]:
         runs = [tuple(map(int, run.split(":"))) for run in sys.argv[3].split(",")]

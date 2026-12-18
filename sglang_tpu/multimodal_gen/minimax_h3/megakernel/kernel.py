@@ -1624,6 +1624,55 @@ def _kernel(
         )
 
     # ------------------------------------------------------------ phase B
+    def out_pieces(block_q: int) -> int:
+        """Pieces of a phase B output tile, each to the device that owns its
+        rows: one if the tile divides a device's rows; one a device if it holds
+        several devices' whole rows (span_q_tiles); else two halves (the tile
+        crosses one device boundary, at its middle: tl.Tiling.fit)."""
+        if rows % block_q == 0:
+            return 1
+        if block_q % rows == 0:
+            return block_q // rows
+        return 2
+
+    def walk_shift(block_q: int) -> Any:
+        """phase_b's ``shift``: the query tile each head's walk starts from."""
+        q_tiles = rows * devices // block_q
+        if out_pieces(block_q) == 1:
+            return (me + 1) * (rows // block_q) % q_tiles
+        # the tile after the one that holds my last row
+        return (((me + 1) * rows - 1) // block_q + 1) % q_tiles
+
+    def split_walk(block_q: int, item_lo, item_hi, shift) -> Any:
+        """split_items: phase_b's walk of items ``[item_lo, item_hi)`` in two
+        loops (None if one): the walk position the tail loop starts at, and
+        ``place(at)``: walk position ``at``'s item, its head's place in
+        head_order, the item's rank among that head's full-width items, and
+        whether ``at`` is in the full-width loop."""
+        q_tiles = rows * devices // block_q
+        if not (split_items and static_used and tail_rows and q_tiles > 1):
+            return None
+        full = q_tiles - 1  # full-width items a head
+        middle = item_lo + (item_hi - item_lo) // q_tiles * full
+        # The tail query tile's place in a head's walk (``shift``).
+        tail_at = ((static_used - 1) // block_q + q_tiles - shift) % q_tiles
+
+        def place(at):
+            j = at - item_lo
+            in_full = at < middle
+            rank = j % full
+            head = jnp.where(
+                in_full,
+                item_lo // q_tiles + j // full,
+                item_lo // q_tiles + (at - middle),
+            )
+            tile_at = jnp.where(
+                in_full, rank + (rank >= tail_at).astype(jnp.int32), tail_at
+            )
+            return head * q_tiles + tile_at, head, rank, in_full
+
+        return middle, place
+
     # pylint: disable-next=too-many-statements
     # pylint: disable-next=too-many-arguments
     def phase_b(
@@ -1632,6 +1681,10 @@ def _kernel(
         fixed: bool,
         item_lo: jax.Array,
         item_hi: jax.Array,
+        *,
+        b_stage=None,
+        b_stage_sems=None,
+        on_last_item=None,
     ) -> None:
         """Items ``[item_lo, item_hi)`` (in ``head_order``) at one softmax.
 
@@ -1652,24 +1705,14 @@ def _kernel(
             16,
         )
         q_tiles = rows * devices // block_q
-        # A tile that does not divide a device's rows crosses one boundary, at
-        # its middle (tl.Tiling.fit): its output goes out in two halves; a tile
-        # of several devices' whole rows (span_q_tiles), one piece a device.
-        if rows % block_q == 0:
-            pieces = 1
-        elif block_q % rows == 0:
-            pieces = block_q // rows
-        else:
-            pieces = 2
+        total_items = local_heads * q_tiles
+        pieces = out_pieces(block_q)
         unit = block_q // pieces
         kv_tiles = -(-rows * devices // block_kv)
         real_tiles = (used + block_kv - 1) // block_kv
         # Each head walks the query tiles from just past my own rows, so its
         # last outputs (and the layer's, waited on last) stay on this device.
-        if pieces == 1:
-            shift = (me + 1) * (rows // block_q) % q_tiles
-        else:  # the tile after the one that holds my last row
-            shift = (((me + 1) * rows - 1) // block_q + 1) % q_tiles
+        shift = walk_shift(block_q)
 
         def q_tile_of(item):
             return (item % q_tiles + shift) % q_tiles
@@ -1691,29 +1734,10 @@ def _kernel(
         # tail item. Walk position ``at`` runs item ``item_of(at)``: the query,
         # stage and output slots, the waits and the primes go by position, the
         # head and the query tile by item.
-        split = bool(split_items and static_used and tail_rows and q_tiles > 1)
+        walk = split_walk(block_q, item_lo, item_hi, shift)
+        split = walk is not None
         if split:
-            full = q_tiles - 1  # full-width items a head
-            middle = item_lo + (item_hi - item_lo) // q_tiles * full
-            # The tail query tile's place in a head's walk (``shift``).
-            tail_at = ((static_used - 1) // block_q + q_tiles - shift) % q_tiles
-
-        def split_place(at):
-            """split_items: walk position ``at``'s item, its head's place in
-            head_order, the item's rank among that head's full-width items, and
-            whether ``at`` is in the full-width loop."""
-            j = at - item_lo
-            in_full = at < middle
-            rank = j % full
-            head = jnp.where(
-                in_full,
-                item_lo // q_tiles + j // full,
-                item_lo // q_tiles + (at - middle),
-            )
-            tile_at = jnp.where(
-                in_full, rank + (rank >= tail_at).astype(jnp.int32), tail_at
-            )
-            return head * q_tiles + tile_at, head, rank, in_full
+            middle, split_place = walk
 
         def item_of(at):
             """The item walk position ``at`` runs: ``at`` itself, or under
@@ -1802,8 +1826,13 @@ def _kernel(
             return ((0, half_w), (half_w, rem))
 
         # pylint: disable-next=too-many-statements
-        def scoped(q, k, m_run, l_run, o_run, stage, sems, *extra):
+        def scoped(q, k, m_run, l_run, o_run, sems, *extra):
             extra_i = 0
+            if b_stage is None:
+                stage = extra[extra_i]
+                extra_i += 1
+            else:
+                stage = b_stage
             # sum_bounds: a copy of an item's final sum and max rows.
             if sum_bounds:
                 sums_copy = extra[extra_i]
@@ -1880,7 +1909,11 @@ def _kernel(
                         transfer(
                             stage.at[slot, pl.ds(piece * unit, unit)],
                             window,
-                            sems.at[4 + slot],
+                            (
+                                sems.at[4 + slot]
+                                if b_stage_sems is None
+                                else b_stage_sems.at[slot]
+                            ),
                             attn_send.at[slot],
                             attn_recv.at[parity],
                             owner,
@@ -2617,6 +2650,8 @@ def _kernel(
                         pl.when(item + 1 < item_hi)(prime_next)
                     else:
                         pl.when(item + 1 < item_hi)(lambda: prime(item + 1, 1 - slot))
+                    if on_last_item is not None:
+                        pl.when(item + 1 == total_items)(on_last_item)
 
                 def kv_body(index, slot, fresh=False):
                     """One key tile: the last primes the next item, and the first
@@ -2778,6 +2813,8 @@ def _kernel(
                             prime(item_of(nxt), 1 - slot, nxt)
 
                         pl.when(at + 1 < item_hi)(prime_next)
+                    if on_last_item is not None:
+                        pl.when(at + 1 == total_items)(on_last_item)
 
                 # Hoist the two-back transfer waits ahead of the peeled cut tile
                 # so per-group PV normalization and zero_ahead run under the next
@@ -2916,9 +2953,10 @@ def _kernel(
             with scope("B.drain"):
                 for back in (2, 1):
                     last = item_hi - back
-                    pl.when(last >= item_lo)(
-                        lambda last=last: placed_transfer(last)[1]()
-                    )
+                    need_out = last >= item_lo
+                    if b_stage is not None:
+                        need_out = need_out & (item_hi < total_items)
+                    pl.when(need_out)(lambda last=last: placed_transfer(last)[1]())
                     if bulk_exchange:
                         pl.when(last >= item_lo)(sends(last)[1])
 
@@ -2932,10 +2970,10 @@ def _kernel(
             pltpu.VMEM((8, block_q), _F32),
             pltpu.VMEM((8, block_q), _F32),
             pltpu.VMEM((dim, block_q), _F32),
-            pltpu.VMEM((2, block_q, dim), _BF16),
             # K and V slots (0, 1); 2 and 3 unused; staging slots (4, 5); query
             # slots (6, 7).
             pltpu.SemaphoreType.DMA((8,)),
+            *((pltpu.VMEM((2, block_q, dim), _BF16),) if b_stage is None else ()),
             *((pltpu.VMEM((8, block_q), _F32),) if sum_bounds else ()),
             *(
                 tuple(pltpu.VMEM((sz, block_q), _BF16) for sz in p_splits)
@@ -2946,8 +2984,124 @@ def _kernel(
             *((pltpu.VMEM((dim, block_q), _BF16),) if qt_ov else ()),
         )
 
+    _c_tile = tiling.mlp_rows
+    _c_tiles = rows // _c_tile
+    _proj_col_tiles = hidden // out_cols
+    _down_col_tiles = hidden // down_cols
+    if (
+        _c_tiles % 4 == 0
+        and 4 * _c_tile <= 2432
+        and (4 * _c_tile) % 128 == 0
+        and 8 * _c_tile <= rows
+    ):
+        _c_grp = 4
+    elif (
+        _c_tiles == 2 and _c_tile >= 256 and _c_tile % 128 == 0 and 2 * _c_tile <= rows
+    ):
+        _c_grp = 1
+    else:
+        _c_grp = 0
+    _use_c_2x = (
+        _c_grp > 0
+        # Pass 2 splits a group's rows into two 128-row matmul spans or more.
+        and _c_grp * _c_tile >= 256
+        and _c_tiles % 2 == 0
+        and 2 * _c_tile <= 1216
+        and hidden <= 5376
+        and hidden <= config.width
+        and ffn >= 512
+        and ffn <= 14336
+        and ffn % 512 == 0
+        and (ffn // 4) % ffn_cols == 0
+        and (ffn // 4) // ffn_cols >= 2
+        and (ffn // 4) % 256 == 0
+        and (ffn // 2) <= config.width
+        and ffn_cols <= 256
+        and _proj_col_tiles >= 2
+        and out_cols % 256 == 0
+        and out_cols <= 768
+        and config.width >= 512
+        and config.width % 512 == 0
+        and config.width <= 7168
+        and _down_col_tiles >= 2
+        and down_cols % 256 == 0
+        and down_cols <= 256
+        and table_rows % 16 == 0
+        and table_rows <= 16
+    )
+
+    def drain_b_tail(
+        parity: jax.Array,
+        split_heads: jax.Array,
+        b_stage,
+        b_stage_sems,
+        *,
+        local_only: bool,
+    ) -> None:
+        """Waits on the final two phase B output transfers deferred into
+        pass1_proj_wide (local copies before reading ``attn_ref``, remote
+        ``wait_send`` before releasing ``b_stage``)."""
+        block_q = tiling.block_q
+        q_tiles = rows * devices // block_q
+        pieces = out_pieces(block_q)
+        unit = block_q // pieces
+        total_items = local_heads * q_tiles
+        final_lo = jnp.where(
+            split_heads == local_heads, jnp.int32(0), split_heads * q_tiles
+        )
+        # phase_b's walk of its last call (items final_lo on).
+        shift = walk_shift(block_q)
+        walk = split_walk(block_q, final_lo, total_items, shift)
+        for back in (2, 1):
+            at = total_items - back
+            if at < 0:
+                continue
+            slot = at % 2
+
+            def _wait_one(at=at, slot=slot):
+                item = jnp.int32(at) if walk is None else walk[1](at)[0]
+                head = head_order[item // q_tiles]
+                start = ((item % q_tiles + shift) % q_tiles) * block_q
+                for piece in range(pieces):
+                    first = start + piece * unit
+                    owner = first // rows
+                    src_v = b_stage.at[slot, pl.ds(piece * unit, unit)]
+                    win = attn_ref.at[
+                        parity,
+                        pl.ds(first - owner * rows, unit),
+                        pl.ds(computed_head(head) * dim, dim),
+                    ]
+                    if local_only:
+                        loc = copy(src_v, win, b_stage_sems.at[slot])
+                        if devices == 1:
+                            loc.wait()
+                        else:
+                            pl.when(owner == me)(loc.wait)
+                    elif devices > 1:
+                        rem = pltpu.make_async_remote_copy(
+                            src_v,
+                            win,
+                            attn_send.at[slot],
+                            attn_recv.at[parity],
+                            device_id=device(owner),
+                        )
+                        pl.when(owner != me)(rem.wait_send)
+
+            pl.when(at >= final_lo)(_wait_one)
+
     # ------------------------------------------------------------ phase C
-    def phase_c(layer: jax.Array, parity: jax.Array) -> None:
+    def phase_c(
+        layer: jax.Array,
+        parity: jax.Array,
+        *,
+        run_proj: bool = True,
+        run_mlp: bool = True,
+        b_stage=None,
+        b_stage_sems=None,
+        split_heads=None,
+        wo_0=None,
+        wo_0_sem=None,
+    ) -> None:
         tile = tiling.mlp_rows
         sub = sub_rows(tile)
         # Each streamed tile's epilogue (gated residual, SiLU * up) runs under
@@ -2960,6 +3114,448 @@ def _kernel(
         # uniform_adaln: meta's per row tile flags, after the head words and
         # the row_tile_modes.
         uniform_at = 1 + 3 * layers + rows // tiling.qkv_rows
+
+        # Two-pass wide phase C: pass 1 runs C.proj at p_grp * tile rows (2432
+        # at 8x4864; 512 on 256-row test tilings) and pass 2 runs C.mlp at
+        # grp * tile rows (2432 at 8x4864; 256 on 256-row test tilings), cutting
+        # wo and w13/w2 HBM loads 4x (at grp=4) with no extra HBM buffers
+        # (reusing x_ref in place and both private attn_ref parities during
+        # pass 2) and compact 16-row AdaLN tables. Layouts that do not satisfy
+        # the width or tile bounds (e.g. 640-row tiles at 2/4 devices, 624-row
+        # at 8x4992, or padded width=8192 at 16 devices) stay on the 1x path
+        # below. When uniform_adaln is enabled, uniform sub-tiles cache one 1xH
+        # gate row per pass and skip the per-column MXU lookup without cloning
+        # the matmul body.
+        c_tiles = _c_tiles
+        proj_col_tiles = _proj_col_tiles
+        down_col_tiles = _down_col_tiles
+        grp = _c_grp
+        use_c_2x = _use_c_2x
+
+        if use_c_2x:
+
+            def _fill_gate_rows(
+                gate_rows,
+                onehot,
+                buf,
+                slot,
+                t_base,
+                count,
+                *,
+                carry_prev: bool = False,
+            ):
+                modes_c = 1 + 3 * layers
+                has_modes = tiling.qkv_rows == tile
+                for k in range(count):
+
+                    def _load(k=k):
+                        gate_rows[k] = ref.round_bf16(
+                            lookup(onehot, buf, slot, pl.ds(k * tile, 16))[0:1]
+                        )
+
+                    if has_modes and (k > 0 or carry_prev):
+                        tk = t_base + k
+                        mk = meta_ref[modes_c + tk]
+                        mp = meta_ref[modes_c + jnp.maximum(tk - 1, 0)]
+                        same = (mk == 2) & (mp != 0)
+                        if k == 0:
+                            same = same & (t_base > 0)
+                        prev_k = k - 1 if k > 0 else count - 1
+
+                        def _copy_prev(k=k, prev_k=prev_k):
+                            gate_rows[k] = gate_rows[prev_k]
+
+                        pl.when(same)(_copy_prev)
+                        pl.when((mk != 0) & jnp.logical_not(same))(_load)
+                    else:
+                        pl.when(meta_ref[uniform_at + t_base + k] != 0)(_load)
+
+            # ---- Pass 1: C.proj at p_grp * tile (in-place x_ref via x_col) ----
+            # Run C.proj at 4 * tile (2432 rows at 8x4864; 2 * tile when grp==1)
+            # with single out_cols-wide K-split tiles: halves wo HBM loads vs 2x,
+            # eliminates odd-tail code and staging, and pairs two tile-row spans
+            # per half-block for balanced dual-MXU execution (4 static dots).
+            p_grp = 4 if grp == 4 else 2
+            p_tile = p_grp * tile
+            p_half = 2 * tile
+            p_halves = p_grp // 2
+            p_tiles_n = c_tiles // p_grp
+            proj_half_k = config.width // 2
+            p_col_step = tl.divisor(out_cols, 256, 128)
+            p_fin_chunk = 32
+            p_drain_chunk = tl.divisor(tile, 64, 16)
+            p_lk = tl.divisor(tile, 304, 16)
+
+            def pass1_proj_wide(
+                table,
+                onehot,
+                sems,
+                attn,
+                w1,
+                acc_hi,
+                gates,
+                x_col,
+                p_sems,
+                *extra,
+            ):
+                ex_i = 0
+                if wo_0 is None:
+                    w0 = extra[ex_i]
+                    ex_i += 1
+                else:
+                    w0 = wo_0
+                gate_rows = extra[ex_i] if uniform_adaln else None
+                w_slots = (w0, w1)
+                w_sems = (
+                    wo_0_sem.at[0] if wo_0 is not None else p_sems.at[0],
+                    p_sems.at[1],
+                )
+                ks0 = pl.ds(0, proj_half_k)
+                ks1 = pl.ds(proj_half_k, proj_half_k)
+
+                def _col_cs(col):
+                    return _rslice(col * out_cols, 0, out_cols, out_cols)
+
+                def oh_load(rt):
+                    rs = _rslice(rt * p_tile, 0, p_tile, 16)
+                    return copy(onehot_ref.at[rs], onehot, sems.at[0])
+
+                def attn_k0_half(rt, hb):
+                    rs_h = _rslice(rt * p_tile, hb * p_half, p_half, 16)
+                    rs_v = _rslice(hb * p_half, 0, p_half, 16)
+                    return copy(
+                        attn_ref.at[parity, rs_h, ks0],
+                        attn.at[rs_v, ks0],
+                        p_sems.at[2 + hb],
+                    )
+
+                def attn_k1_half(rt, hb):
+                    rs_h = _rslice(rt * p_tile, hb * p_half, p_half, 16)
+                    rs_v = _rslice(hb * p_half, 0, p_half, 16)
+                    return copy(
+                        attn_ref.at[parity, rs_h, ks1],
+                        attn.at[rs_v, ks1],
+                        p_sems.at[4 + hb],
+                    )
+
+                def fetch_w(col, k_slice, slot):
+                    return copy(
+                        wo_ref.at[layer, col, k_slice],
+                        w_slots[slot],
+                        w_sems[slot],
+                    )
+
+                def x_load_rt(rt, col):
+                    rs_t = _rslice(rt * p_tile, 0, p_tile, 16)
+                    return copy(
+                        x_ref.at[rs_t, _col_cs(col)],
+                        x_col,
+                        p_sems.at[6],
+                    )
+
+                def x_store_rt(rt, col):
+                    rs_t = _rslice(rt * p_tile, 0, p_tile, 16)
+                    return copy(
+                        x_col,
+                        x_ref.at[rs_t, _col_cs(col)],
+                        p_sems.at[7],
+                    )
+
+                # Launch independent prologue DMAs before awaiting peer
+                # attention outputs; wo[0, ks0] is already in flight from
+                # phase B's last item when wo_0 is hoisted.
+                oh_load(0).start()
+                t_msa = load_tables(layer, (_GATE_MSA,), table, sems.at[pl.ds(1, 1)])[0]
+                if wo_0 is None:
+                    fetch_w(0, ks0, 0).start()
+                await_attn(parity)
+                if b_stage is not None:
+                    with scope("B.drain"):
+                        drain_b_tail(
+                            parity,
+                            split_heads,
+                            b_stage,
+                            b_stage_sems,
+                            local_only=True,
+                        )
+                for _hb in range(p_halves):
+                    attn_k0_half(0, _hb).start()
+                t_msa.wait()
+                oh_load(0).wait()
+                if uniform_adaln:
+                    _fill_gate_rows(gate_rows, onehot, table, 0, 0, p_grp)
+
+                def look_half(hb, cs, t0_arg):
+                    for s in (0, 1):
+                        k_idx = 2 * hb + s
+                        r_oh = hb * p_half + s * tile
+
+                        def _mixed(s=s, r_oh=r_oh):
+                            for at in range(0, tile, p_lk):
+                                rs_oh = _rslice(r_oh, at, p_lk, 16)
+                                rs_g = pl.ds(s * tile + at, p_lk)
+                                gates[rs_g, :] = lookup(
+                                    onehot, table, 0, rs_oh, cs
+                                ).astype(_BF16)
+
+                        if uniform_adaln:
+                            pl.when(meta_ref[uniform_at + t0_arg + k_idx] == 0)(_mixed)
+                        else:
+                            _mixed()
+
+                def finish_span(hb, s, t0_arg, col_arg):
+                    k_idx = 2 * hb + s
+                    r0 = hb * p_half + s * tile
+                    is_uni = (
+                        meta_ref[uniform_at + t0_arg + k_idx] != 0
+                        if uniform_adaln
+                        else None
+                    )
+                    for c_off in range(0, out_cols, p_col_step):
+                        cs_loc = pl.ds(c_off, p_col_step)
+                        if uniform_adaln:
+                            c_abs = col_arg * out_cols + c_off
+                            if not isinstance(c_abs, numbers.Integral):
+                                c_abs = pl.multiple_of(c_abs, p_col_step)
+                            u_row = gate_rows.at[k_idx][:, pl.ds(c_abs, p_col_step)]
+                        for at in range(0, tile, p_fin_chunk):
+                            csz = min(p_fin_chunk, tile - at)
+                            rs = _rslice(r0, at, csz, 16)
+                            rs_g = pl.ds(s * tile + at, csz)
+                            factor = gates[rs_g, cs_loc].astype(_F32)
+                            if uniform_adaln:
+                                factor = jnp.where(is_uni, u_row, factor)
+                            prod = ref.round_bf16(acc_hi[rs, cs_loc])
+                            base = x_col[rs, cs_loc].astype(_F32)
+                            x_col[rs, cs_loc] = (base + factor * prod).astype(_BF16)
+
+                def _run_proj_rt(rt: jax.Array, carry: None) -> None:
+                    t0 = p_grp * rt
+
+                    # Delay each column's gated residual into the next column's
+                    # ks0 matmul (including across the rt boundary) via a WAR
+                    # dependency on acc_hi, freeing ks1's MRB drain from VPU
+                    # and register-spill pressure with zero extra VMEM.
+                    def _col_step(col: jax.Array, _: None) -> None:
+                        has_prev = (col > 0) | (rt > 0)
+                        prev_rt = jnp.where(col > 0, rt, jnp.maximum(rt - 1, 0))
+                        prev_col = jnp.where(
+                            col > 0,
+                            col - 1,
+                            jnp.where(rt > 0, proj_col_tiles - 1, 0),
+                        )
+                        prev_t0 = p_grp * prev_rt
+                        cs_prev = _col_cs(prev_col)
+
+                        fetch_w(col, ks0, 0).wait()
+                        fetch_w(col, ks1, 1).start()
+
+                        @pl.when(col == 0)
+                        def _lead_k0():
+                            attn_k0_half(rt, 0).wait()
+                            for _hb in range(p_halves):
+                                attn_k1_half(rt, _hb).start()
+
+                        @pl.when(has_prev)
+                        def _wxl_prev():
+                            x_load_rt(prev_rt, prev_col).wait()
+
+                        def _ks0_hb(hb: jax.Array, _c: None) -> None:
+                            if p_halves > 1:
+
+                                @pl.when((col == 0) & (hb == 1))
+                                def _wk0_1():
+                                    attn_k0_half(rt, 1).wait()
+
+                            @pl.when(has_prev)
+                            def _lk_prev():
+                                look_half(hb, cs_prev, prev_t0)
+
+                            rs0 = _rslice(hb * p_half, 0, tile, 16)
+                            rs1 = _rslice(hb * p_half, tile, tile, 16)
+                            # Unconditional to keep finish_span in ks0's basic
+                            # block; at (rt=0, col=0) no x_col DMA is live, the
+                            # dummy write is never stored, and x_load_rt(0, 0)
+                            # overwrites x_col in _ks1_hb.
+                            finish_span(hb, 0, prev_t0, prev_col)
+                            acc_hi[rs0, :] = jnp.dot(
+                                attn[rs0, ks0],
+                                w_slots[0][:, :],
+                                preferred_element_type=_F32,
+                            )
+                            finish_span(hb, 1, prev_t0, prev_col)
+                            acc_hi[rs1, :] = jnp.dot(
+                                attn[rs1, ks0],
+                                w_slots[0][:, :],
+                                preferred_element_type=_F32,
+                            )
+                            return None
+
+                        if p_halves == 1:
+                            _ks0_hb(jnp.int32(0), None)
+                        else:
+                            lax.fori_loop(0, p_halves, _ks0_hb, None)
+
+                        @pl.when(has_prev)
+                        def _sxs_prev():
+                            x_store_rt(prev_rt, prev_col).start()
+
+                        if p_tiles_n > 1:
+
+                            @pl.when((col == 0) & (rt > 0))
+                            def _soh_cur():
+                                oh_load(rt).start()
+
+                        fetch_w(col, ks1, 1).wait()
+
+                        @pl.when(col + 1 < proj_col_tiles)
+                        def _pf_next_col():
+                            fetch_w(col + 1, ks0, 0).start()
+
+                        if p_tiles_n > 1:
+
+                            @pl.when((col + 1 == proj_col_tiles) & (rt + 1 < p_tiles_n))
+                            def _pf_next_rt():
+                                fetch_w(0, ks0, 0).start()
+                                for _hb in range(p_halves):
+                                    attn_k0_half(rt + 1, _hb).start()
+
+                        def _ks1_hb(hb: jax.Array, _c: None) -> None:
+                            @pl.when(col == 0)
+                            def _wk1():
+                                attn_k1_half(rt, hb).wait()
+
+                            rs0 = _rslice(hb * p_half, 0, tile, 16)
+                            rs1 = _rslice(hb * p_half, tile, tile, 16)
+                            acc_hi[rs0, :] = acc_hi[rs0, :] + jnp.dot(
+                                attn[rs0, ks1],
+                                w_slots[1][:, :],
+                                preferred_element_type=_F32,
+                            )
+                            acc_hi[rs1, :] = acc_hi[rs1, :] + jnp.dot(
+                                attn[rs1, ks1],
+                                w_slots[1][:, :],
+                                preferred_element_type=_F32,
+                            )
+
+                            @pl.when(hb == 0)
+                            def _swap_x():
+                                @pl.when(has_prev)
+                                def _wxs_prev():
+                                    x_store_rt(prev_rt, prev_col).wait()
+
+                                x_load_rt(rt, col).start()
+
+                            return None
+
+                        if p_halves == 1:
+                            _ks1_hb(jnp.int32(0), None)
+                        else:
+                            lax.fori_loop(0, p_halves, _ks1_hb, None)
+
+                        if p_tiles_n > 1:
+
+                            @pl.when((col == 0) & (rt > 0))
+                            def _woh_cur():
+                                oh_load(rt).wait()
+                                if uniform_adaln:
+                                    _fill_gate_rows(
+                                        gate_rows,
+                                        onehot,
+                                        table,
+                                        0,
+                                        t0,
+                                        p_grp,
+                                        carry_prev=True,
+                                    )
+
+                        return None
+
+                    lax.fori_loop(0, proj_col_tiles, _col_step, None)
+                    return carry
+
+                def _drain_last_col():
+                    last_rt = p_tiles_n - 1
+                    last_col = proj_col_tiles - 1
+                    last_t0 = p_grp * last_rt
+                    cs_last = _col_cs(last_col)
+                    x_load_rt(last_rt, last_col).wait()
+
+                    def _drain_hb(hb: jax.Array, _c: None) -> None:
+                        look_half(hb, cs_last, last_t0)
+                        for s in (0, 1):
+                            k_idx = 2 * hb + s
+                            r0 = hb * p_half + s * tile
+                            is_uni = (
+                                meta_ref[uniform_at + last_t0 + k_idx] != 0
+                                if uniform_adaln
+                                else None
+                            )
+
+                            def _one(idx: jax.Array, _x: None) -> None:
+                                off = idx * p_drain_chunk
+                                rs = _rslice(r0, off, p_drain_chunk, 16)
+                                rs_g = _rslice(s * tile, off, p_drain_chunk, 16)
+                                for c_off in range(0, out_cols, p_col_step):
+                                    cs_loc = pl.ds(c_off, p_col_step)
+                                    factor = gates[rs_g, cs_loc].astype(_F32)
+                                    if uniform_adaln:
+                                        c_abs = last_col * out_cols + c_off
+                                        u_row = gate_rows.at[k_idx][
+                                            :, pl.ds(c_abs, p_col_step)
+                                        ]
+                                        factor = jnp.where(is_uni, u_row, factor)
+                                    prod = ref.round_bf16(acc_hi[rs, cs_loc])
+                                    base = x_col[rs, cs_loc].astype(_F32)
+                                    x_col[rs, cs_loc] = (base + factor * prod).astype(
+                                        _BF16
+                                    )
+                                return None
+
+                            lax.fori_loop(0, tile // p_drain_chunk, _one, None)
+                        return None
+
+                    if p_halves == 1:
+                        _drain_hb(jnp.int32(0), None)
+                    else:
+                        lax.fori_loop(0, p_halves, _drain_hb, None)
+                    x_store_rt(last_rt, last_col).start()
+                    x_store_rt(last_rt, last_col).wait()
+
+                with scope("C.proj", 2):
+                    lax.fori_loop(0, p_tiles_n, _run_proj_rt, None)
+                    _drain_last_col()
+
+            if run_proj:
+                pl.run_scoped(
+                    pass1_proj_wide,
+                    pltpu.VMEM((1, table_rows, hidden), _BF16),
+                    pltpu.VMEM((p_tile, TABLE_LANES), _BF16),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.VMEM((p_tile, config.width), _BF16),
+                    pltpu.VMEM((proj_half_k, out_cols), wo_ref.dtype),
+                    pltpu.VMEM((p_tile, out_cols), _F32),
+                    pltpu.VMEM((p_half, out_cols), _BF16),
+                    pltpu.VMEM((p_tile, out_cols), _BF16),
+                    pltpu.SemaphoreType.DMA((8,)),
+                    *(
+                        [pltpu.VMEM((proj_half_k, out_cols), wo_ref.dtype)]
+                        if wo_0 is None
+                        else []
+                    ),
+                    *([pltpu.VMEM((p_grp, 1, hidden), _F32)] if uniform_adaln else []),
+                )
+                if b_stage is not None:
+                    with scope("B.drain"):
+                        drain_b_tail(
+                            parity,
+                            split_heads,
+                            b_stage,
+                            b_stage_sems,
+                            local_only=False,
+                        )
+            if not run_mlp:
+                return
 
         def outer(index, x, onehot, tables, uniform):
             """Row tile ``index`` (its x and one-hot already in): the output
@@ -3063,16 +3659,19 @@ def _kernel(
                     lead=lambda: scope("C.proj.lead", 3),
                 )
 
-            with scope("C.proj", 2):
-                pl.run_scoped(
-                    projection,
-                    pltpu.VMEM((tile, config.width), _BF16),
-                    pltpu.VMEM((2, config.width, out_cols), wo_ref.dtype),
-                    pltpu.VMEM((2, tile, out_cols), _F32),
-                    pltpu.SemaphoreType.DMA((3,)),
-                    # The gates, a step ahead.
-                    pltpu.VMEM((1, tile, out_cols), _F32),
-                )
+            # use_c_2x: pass1_proj_wide already ran the output projection and
+            # its gated residual into x_ref; this pass runs the MLP only.
+            if not use_c_2x:
+                with scope("C.proj", 2):
+                    pl.run_scoped(
+                        projection,
+                        pltpu.VMEM((tile, config.width), _BF16),
+                        pltpu.VMEM((2, config.width, out_cols), wo_ref.dtype),
+                        pltpu.VMEM((2, tile, out_cols), _F32),
+                        pltpu.SemaphoreType.DMA((3,)),
+                        # The gates, a step ahead.
+                        pltpu.VMEM((1, tile, out_cols), _F32),
+                    )
 
             def mlp(act, *lead_scratch):
                 tables = mtables
@@ -3383,13 +3982,80 @@ def _kernel(
             count = count + (1 - bit)
         items = local_heads * q_tiles
         attend = functools.partial(phase_b, layer, parity)
-        with scope("B"):
-            attend(True, jnp.int32(0), split * q_tiles)
-            attend(False, split * q_tiles, jnp.int32(items))
-        if sum_bounds:  # phase B wrote them
-            write_peaks()
-        with scope("C"):
-            phase_c(layer, parity)
+        if _use_c_2x and tiling.block_q <= 4864:
+            # Skip hoisting wo_0 (5.25 MiB) above 3,072-key tiles to preserve
+            # phase B VMEM headroom for the 4-ref BF16 probability buffer.
+            _hoist_wo0 = tiling.block_kv <= 3072
+
+            def _run_b_and_proj(b_stage, b_stage_sems, *wo_extra):
+                if _hoist_wo0:
+                    wo_0, wo_0_sem = wo_extra
+
+                    def _pf_wo0():
+                        copy(
+                            wo_ref.at[layer, 0, pl.ds(0, config.width // 2)],
+                            wo_0,
+                            wo_0_sem.at[0],
+                        ).start()
+
+                else:
+                    wo_0 = wo_0_sem = _pf_wo0 = None
+
+                with scope("B"):
+                    attend(
+                        True,
+                        jnp.int32(0),
+                        split * q_tiles,
+                        b_stage=b_stage,
+                        b_stage_sems=b_stage_sems,
+                        on_last_item=_pf_wo0,
+                    )
+                    attend(
+                        False,
+                        split * q_tiles,
+                        jnp.int32(items),
+                        b_stage=b_stage,
+                        b_stage_sems=b_stage_sems,
+                        on_last_item=_pf_wo0,
+                    )
+                if sum_bounds:  # phase B wrote them
+                    write_peaks()
+                with scope("C"):
+                    phase_c(
+                        layer,
+                        parity,
+                        run_proj=True,
+                        run_mlp=False,
+                        b_stage=b_stage,
+                        b_stage_sems=b_stage_sems,
+                        split_heads=split,
+                        wo_0=wo_0,
+                        wo_0_sem=wo_0_sem,
+                    )
+
+            pl.run_scoped(
+                _run_b_and_proj,
+                pltpu.VMEM((2, tiling.block_q, dim), _BF16),
+                pltpu.SemaphoreType.DMA((2,)),
+                *(
+                    (
+                        pltpu.VMEM((config.width // 2, out_cols), wo_ref.dtype),
+                        pltpu.SemaphoreType.DMA((1,)),
+                    )
+                    if _hoist_wo0
+                    else ()
+                ),
+            )
+            with scope("C"):
+                phase_c(layer, parity, run_proj=False, run_mlp=True)
+        else:
+            with scope("B"):
+                attend(True, jnp.int32(0), split * q_tiles)
+                attend(False, split * q_tiles, jnp.int32(items))
+            if sum_bounds:  # phase B wrote them
+                write_peaks()
+            with scope("C"):
+                phase_c(layer, parity)
         return carry
 
     with_step_tables(lambda: lax.fori_loop(0, layers, layer_body, None))
