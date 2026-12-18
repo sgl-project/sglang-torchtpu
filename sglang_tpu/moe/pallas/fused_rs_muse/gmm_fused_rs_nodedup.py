@@ -41,6 +41,7 @@ from sglang_tpu.moe.pallas.fused_rs_muse.gmm_v2_gather_scatter import (
     get_maybe_quantize_lhs,
     inner_kernel,
     prequantize_rhs_to_vmem,
+    resolve_scoped_exact_fp4_mode,
 )
 from sglang_tpu.moe.pallas.fused_rs_muse.tuned_block_sizes import (
     get_fused_rs_tuned_block_sizes,
@@ -1321,6 +1322,7 @@ def kernel_main_fused_rs(
     bs_inter32_min_kf: int = 0,
     bs_cand_groups: int = 0,
     bs_has_cf_sum_counts: bool = False,
+    scoped_exact_fp4_override: int | None = None,
 ):
     """Fused gather + GMM1 + act + GMM2 + ICI direct-write kernel.
 
@@ -2712,6 +2714,11 @@ def kernel_main_fused_rs(
     else:
         lhs_row_scales_ref = w2_fp8_cache_ref = rhs_fp8_strip_ref = None
     has_ext_pq_lhs = (lhs_row_scales_ref is not None) or static_fp8_lhs
+    _se_fp4_ov = (
+        0
+        if (fp8_direct_write or static_fp8_lhs or has_fp4_lhs)
+        else scoped_exact_fp4_override
+    )
 
     @jax.named_scope("compute_gmm1_tile")
     def compute_gmm1_tile(buf_id, n_id, k_id, gm_id, m_rows, bd_rows=0):
@@ -2870,6 +2877,7 @@ def kernel_main_fused_rs(
                 skip_lhs_scale_mul=static_fp8_lhs,
                 w4a8_k_chain_override=w4a8_k_chain,
                 ep_size=ep_size,
+                scoped_exact_fp4_override=_se_fp4_ov,
             )
 
         if hot_interleave:
@@ -3014,6 +3022,7 @@ def kernel_main_fused_rs(
             skip_lhs_scale_mul=_use_static_gmm2_lhs,
             w4a8_k_chain_override=w4a8_k_chain,
             ep_size=ep_size,
+            scoped_exact_fp4_override=_se_fp4_ov,
         )
 
     gathered_lhs_2x_ref[...] = jnp.zeros_like(gathered_lhs_2x_ref)
@@ -7010,6 +7019,33 @@ def gmm_v2_fused_rs(
         else ""
     )
     _kc_tag = f"-kc{_w4a8_kc_eff}" if _w4a8_kc_eff > 0 else ""
+    _se_fp4_val, _se_fp4_off = resolve_scoped_exact_fp4_mode(
+        size_m=size_m,
+        size_k=padded_k1,
+        tile_k=tile_k1,
+        lhs_quant_dtype=cfgs1.lhs_cfgs.quant_dtype,
+        lhs_quant_block_size=cfgs1.lhs_cfgs.quant_block_size,
+        rhs_quant_dtype=cfgs1.rhs_cfgs.quant_dtype,
+        rhs_quant_block_size=cfgs1.rhs_cfgs.quant_block_size,
+        rhs_has_scale=cfgs1.rhs_cfgs.has_scale,
+        rhs_packing=cfgs1.rhs_cfgs.packing,
+        has_prequant_rhs=False,
+        static_fp8_lhs=(has_static_fp8_lhs or eff_static_fp8_gmm2 > 0.0),
+        has_fp4_lhs=has_fp4_lhs,
+        fp8_direct_write=fp8_direct_write,
+        fp4_acc_mode=_fp4_am,
+        fast_lhs_quant=_flq_val,
+        scoped_w4a8_mode=_sw_val,
+        eo_fp8_mode=_eo_raw,
+        tlp_mode=_tlp_val,
+        w4a8_k_chain=_w4a8_kc_eff,
+        use_dedicated_w2_fp8_cache=use_dedicated_w2_fp8_cache,
+    )
+    _se_tag = (
+        f"-se{_se_fp4_val}"
+        if _se_fp4_val > 0
+        else ("-se0" if _se_fp4_off else "")
+    )
     pallas_name = (
         f"gmm_v2_fused_rs-E_{size_group}-M_{size_m}"
         f"-K1_{size_k1}-N1_{size_n1}-K2_{size_k2}-N2_{size_n2}"
@@ -7042,6 +7078,7 @@ def gmm_v2_fused_rs(
         f"{_g2s_tag}"
         f"{f'-tlp{_tlp_val}k{_tlp_kstep}' if _tlp_val > 0 else ''}"
         f"{f'-sw{_sw_val}' if _sw_val > 0 else ''}"
+        f"{_se_tag}"
         f"{f'-eo{eff_eo_mode}' if eff_eo_mode > 0 else ''}"
         f"{'-lhsc' if _short_prefill_lhsc else ''}"
         f"{_kc_tag}"
@@ -7132,6 +7169,9 @@ def gmm_v2_fused_rs(
         )(*pallas_inputs)
         payload_2d = payload.reshape(chunk_size * top_k, aligned_n2).astype(jnp.float32)
         return (payload_2d * row_scales[:, :1]).astype(out_dtype)[:, :size_n2]
+
+    if _se_fp4_val == 0:
+        kernel_kwargs["scoped_exact_fp4_override"] = 0
 
     has_w8_ext = (
         has_ext_lhs_scales or use_dedicated_w2_fp8_cache or use_rhs_fp8_strip_buf
