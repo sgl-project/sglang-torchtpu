@@ -4672,6 +4672,52 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         if cand_pg_hbm_swa
         else 0
     )
+    page_size_swa = phys_swa * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
+    swa_compact_w_pg_cand = (
+        cdiv(eff_sw_swa + page_size_swa - 1, page_size_swa)
+        if (eff_sw_swa is not None and page_size_swa > 0)
+        else 0
+    )
+    # Wave-157 (STRICT 0-ULP): Compact SWA page tables when >=8192 entries (>=32 KiB) on
+    # TP=16 BD4 B=256 (all ctx: -0.17%/-28.5KB at 64K) and B=128 when pg_ful > 260 KiB,
+    # and cap compact staging stride to O(1) align_to(w_pg + 128, 128) (2 KiB vs 11..40 KiB
+    # when pps_swa == pps_ful on SGLang), freeing ~30..55 KiB SMEM so B=256 128K..136K
+    # (P273, -6.18%) and B=128 272K..288K (P577, -5.94%) stay in SMEM with zero spill.
+    if (
+        pg_swa_stride == 0
+        and cand_pg_hbm_swa
+        and world_size == 16
+        and kv_pack_bd4
+        and (
+            rows == 256
+            or (rows == 128 and (max_num_seqs * pps_ful * 4 > 260 * 1024))
+        )
+        and (eff_sw_swa is not None)
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and plan_swa["cfg"].duo_sink_tokens == 0
+        and (plan_swa["short_cfg"] is None)
+        and (swa_compact_w_pg_cand > 0)
+        and (pps_swa > swa_compact_w_pg_cand)
+        and (max_num_seqs * pps_swa >= 8192)
+        and ((max_num_seqs * pps_swa) % 128 == 0)
+    ):
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to as _align_swa_157
+
+        _cand_s157 = _align_swa_157(swa_compact_w_pg_cand + 128, 128)
+        if max_num_seqs * pps_swa >= _cand_s157:
+            pg_swa_stride = _cand_s157
+    use_swa_compact = bool(
+        (pg_swa_stride > 0)
+        and (eff_sw_swa is not None)
+        and (plan_swa["cfg"].duo_sink_tokens == 0)
+        and (plan_swa["short_cfg"] is None)
+        and (swa_compact_w_pg_cand > 0)
+        and (pps_swa > swa_compact_w_pg_cand)
+    )
+    if use_swa_compact:
+        from sglang_tpu.attention.pallas.rpa_v3_decode_fast import align_to as _align_swa_157_c
+
+        pg_swa_stride = min(pg_swa_stride, _align_swa_157_c(swa_compact_w_pg_cand + 128, 128))
     _d2_keep_pg_smem_w142 = (
         rows == 128
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
@@ -4681,18 +4727,23 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         and (max_num_seqs * pps_ful * 4 <= 260 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
-    # Wave-154/156 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
-    # 260 KiB at B=128 (256K SH16/SH32/SH64), 232 KiB at B=256 (112K SH32 -6.61%/-7.28%,
-    # leaving headroom for uncompacted B=256 SWA pg_smem), and 252 KiB at B=384 (80K SH32
-    # -5.72%/-5.41%, 84K SH32 -5.11%), while bounding combined (page-table + plan SMEM)
-    # <= 295 KiB to avoid SMEM spill.
-    _bd4_pg_cap_w156 = 260 if rows == 128 else (232 if rows == 256 else 252)
+    # Wave-154/156/157 (STRICT 0-ULP): Keep TP=16 BD4 non-Quest page tables in SMEM up to
+    # 289 KiB (compacted, covers SGLang +1 page 288K P577=288.5 KiB: -5.94%) / 260 KiB at
+    # B=128, 274 KiB (compacted, covers 136K P273=273 KiB: -6.18%; 140K P281 guarded in HBM)
+    # / 232 KiB at B=256, and 252 KiB at B=384 (80K..84K -5.11%..-5.72%), with combined
+    # (pg_ful + plan SMEM) <= 320 KiB when B in (128, 256) uses SWA compaction (else <= 295 KiB).
+    _bd4_pg_cap_w156 = (
+        (289 if use_swa_compact else 260)
+        if rows == 128
+        else ((274 if use_swa_compact else 232) if rows == 256 else 252)
+    )
+    _bd4_smem_tot_w157 = 320 if (rows in (128, 256) and use_swa_compact) else 295
     _bd4_keep_pg_smem_w154 = (
         world_size == 16
         and kv_pack_bd4
         and rows in (128, 256, 384)
         and (max_num_seqs * pps_ful * 4 <= _bd4_pg_cap_w156 * 1024)
-        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= 295 * 1024)
+        and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"])) * 4 <= _bd4_smem_tot_w157 * 1024)
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
     _d2_b128_keep_pg_smem = bool(
@@ -4732,20 +4783,6 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 pg_ful_stride = cand_s
     else:
         pg_ful_stride = 0
-    page_size_swa = phys_swa * (4 if kv_pack_bd4 else (2 if kv_pack_dense2 else 1))
-    swa_compact_w_pg_cand = (
-        cdiv(eff_sw_swa + page_size_swa - 1, page_size_swa)
-        if (eff_sw_swa is not None and page_size_swa > 0)
-        else 0
-    )
-    use_swa_compact = bool(
-        (pg_swa_stride > 0)
-        and (eff_sw_swa is not None)
-        and (plan_swa["cfg"].duo_sink_tokens == 0)
-        and (plan_swa["short_cfg"] is None)
-        and (swa_compact_w_pg_cand > 0)
-        and (pps_swa > swa_compact_w_pg_cand)
-    )
     swa_compact_w_pg = swa_compact_w_pg_cand if use_swa_compact else None
     if cand_pg_hbm_swa and (pg_swa_stride == 0 or use_swa_compact):
         plan_swa = _resolve_swa_plan(False)
@@ -5469,6 +5506,42 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 ),
                 smem_words=_smem_154,
                 scope2_shapes=tuple(_s2_154),
+            )
+    # Wave-157 (dec-rpa-w157, STRICT 0-ULP): W2 (lhs_fp8=False, Policy #27838) I-cache SWA
+    # swabatch g=4, s=3 when IMEM > 4 MiB:
+    # - TP=16 BD4 B=256 SH32 (sh_grp_ful == 32) pps_ful >= 96 (48K..256K: -0.55%..-0.61% vs
+    #   g=8,s=4 on w_pg=5, -219..-235KB IMEM; stacks w/ swa_compact to -6.93%/-296KB at 128K
+    #   & +3.23%/+1.72%/+1.67% u222 E2E; keeps RG/SH64 & <48K at g=8,s=4).
+    # - TP=8 D2 B=512 shared (sh_grp_ful > 0) pps_ful >= 64 (64K/128K SH32: -0.39%..-0.71%, -538KB).
+    if (
+        (not bool(getattr(st["config"], "lhs_fp8", False)))
+        and (eff_sw_swa is not None)
+        and (not plan_swa["has_quest"])
+        and (not _has_slot_override(rpa_mode_str_swa))
+        and not (swa_raw_toks & {"batch8", "b8", "batch16", "b16", "nobatch4", "b1", "batch2", "b2"})
+        and (
+            (world_size == 16 and kv_pack_bd4 and rows == 256 and sh_grp_ful == 32 and pps_ful >= 96)
+            or (world_size == 8 and kv_pack_dense2 and rows == 512 and sh_grp_ful > 0 and pps_ful >= 64)
+        )
+        and plan_swa["one_blk"]
+        and plan_swa["grp_vec"]
+        and plan_swa["cfg"].loop_kind == "swabatch"
+        and plan_swa["cfg"].swabatch_group_size in (4, 8)
+        and plan_swa["cfg"].num_slots in (3, 4)
+        and ((plan_swa["cfg"].swabatch_group_size, plan_swa["cfg"].num_slots) != (4, 3))
+    ):
+        _cs_157 = plan_swa["cfg"]
+        _sp_s157 = 4 * _cs_157.max_ring_pages
+        _s2_s157 = list(plan_swa["scope2_shapes"])
+        _bkv_s157 = _s2_s157[2]
+        if len(_bkv_s157.shape) == 6 and int(_bkv_s157.shape[0]) == _cs_157.num_slots:
+            _s2_s157[2] = pltpu.VMEM((3, _sp_s157, *_bkv_s157.shape[2:]), _bkv_s157.dtype)
+            plan_swa = dict(
+                plan_swa,
+                cfg=dataclasses.replace(_cs_157, swabatch_group_size=4, num_slots=3),
+                slot_pg=_sp_s157,
+                smem_words=2 + 3,
+                scope2_shapes=tuple(_s2_s157),
             )
     # Wave-126 (mk-decode-w126, STRICT 0-ULP): TP=8 D2 B in (384, 512) non-shared SWA swabatch g=8,s=3
     # (15.0 MiB split SWA -> existing hoist_split_b2): wins 8K..256K across W4A8/BF16 (-322..-453us B=512,

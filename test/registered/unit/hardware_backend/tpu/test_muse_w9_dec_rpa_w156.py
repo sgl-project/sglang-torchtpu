@@ -632,7 +632,7 @@ class TestMuseW9DecRpaW156(unittest.TestCase):
             ("TP16_B384_W2_80K_SH32_PGSMEM", 384, 160, 32, rm32_sh, "0", False, 4750.0),
             ("TP16_B384_W4_80K_SH32_PGSMEM", 384, 160, 32, rm32_sh, "1", False, 5300.0),
             ("TP16_B384_W4_84K_SH32_PGSMEM", 384, 168, 32, rm32_sh, "1", False, 5300.0),
-            ("TP16_B256_W2_128K_SH32_PG_HBM", 256, 256, 32, rm32_sh, "0", True, 5050.0),
+            ("TP16_B256_W2_140K_SH32_PG_HBM", 256, 280, 32, rm32_sh, "0", True, 5050.0),
         ):
             kw, im_kb = _aot_case(b_a, pps_a, sh_g, rm_f, lhs_fp8=lhs_fp8, compile_aot=True)
             self.assertEqual(bool(kw["pg_ful_in_hbm"]), exp_hbm, lbl)
@@ -644,8 +644,8 @@ class TestMuseW9DecRpaW156(unittest.TestCase):
         for lbl, b_a, pps_a, sh_g, rm_f, lhs_fp8, exp_hbm in (
             ("GUARD_B256_112K_SH32_BF16_PGSMEM", 256, 224, 32, rm32_bf, "0", False),
             ("GUARD_B256_116K_SH32_PGSMEM", 256, 232, 32, rm32_sh, "0", False),
-            ("GUARD_B256_120K_SH32_PG_HBM", 256, 240, 32, rm32_sh, "0", True),
-            ("GUARD_B256_124K_SH32_PG_HBM", 256, 248, 32, rm32_sh, "1", True),
+            ("GUARD_B256_120K_SH32_PGSMEM_SWAC", 256, 240, 32, rm32_sh, "0", False),
+            ("GUARD_B256_140K_SH32_PG_HBM", 256, 280, 32, rm32_sh, "1", True),
             ("GUARD_B384_88K_SH32_PG_HBM", 384, 176, 32, rm32_sh, "1", True),
             ("GUARD_B384_W4_80K_RG_PG_HBM", 384, 160, 0, rm_rg, "1", True),
             ("GUARD_B256_116K_SH256_C4K_PG_HBM", 256, 232, 256, f"{rm256_bf},shc4096", "0", True),

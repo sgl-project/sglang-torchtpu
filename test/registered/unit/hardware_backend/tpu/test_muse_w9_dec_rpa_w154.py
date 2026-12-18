@@ -637,7 +637,7 @@ class TestMuseW9DecRpaW154(unittest.TestCase):
 
         # 2. Boundary, SMEM-spill, and opt-out guards (w151/w152-agnostic)
         for lbl, tp, b_a, pps_a, sh_g, rm_f, lhs_fp8, exp_pg_hbm, exp_c_set, exp_s_set, exp_g in (
-            ("GUARD_B256_128K_SH32_PG_HBM", 16, 256, 256, 32, rm32_bf, "0", True, (4096, 8192), (3, 4), 1),
+            ("GUARD_B256_140K_SH32_PG_HBM", 16, 256, 281, 32, rm32_bf, "0", True, (4096, 8192), (3, 4), 1),
             ("GUARD_B384_128K_SH32_PG_HBM", 16, 384, 256, 32, rm32_bf, "1", True, (4096, 8192), (3, 4), 1),
             ("GUARD_B128_384K_SH32_PG_HBM", 16, 128, 768, 32, rm32_bf, "0", True, (4096, 8192), (3, 4), 1),
             ("GUARD_B128_256K_SH64_BF16_PGSMEM", 16, 128, 512, 64, rm64_bf, "0", False, (8192,), (3, 4), 1),
