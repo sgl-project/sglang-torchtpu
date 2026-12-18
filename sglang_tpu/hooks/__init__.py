@@ -123,6 +123,9 @@ from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen3_5 import hook_specs as qwen3_5_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
+from sglang_tpu.hooks.raiden_trace_request_ids import (
+    hook_specs as raiden_trace_request_ids_hooks,
+)
 from sglang_tpu.hooks.routed_experts_capture import (
     device_cache_on_every_rank,
     skip_readback_without_host_cache,
@@ -588,6 +591,8 @@ HOOKS.extend(logprob_grid_hooks())
 
 HOOKS.extend(fp8_reload_hooks())
 
+
+HOOKS.extend(raiden_trace_request_ids_hooks())
 
 if envs.SGLANG_TPU_ENABLE_TRUE_ON_POLICY.get():
     # Imported only with the mode on: the package registers its Pallas kernels at import.
