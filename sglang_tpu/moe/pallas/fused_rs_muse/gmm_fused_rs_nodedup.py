@@ -690,7 +690,25 @@ def _select_fused_rs_block_sizes(
                 f"{prefill_tiles!r}"
             )
         tile_m, tile_k1, tile_n1, tile_k2, tile_n2, num_w1_bufs, num_w2_bufs = parsed
-        if size_m < _PREFILL_TM256_MIN_SIZE_M and tile_m > 128:
+        _tm256_min_m = _PREFILL_TM256_MIN_SIZE_M
+        if (
+            (size_k1, aligned_n1, padded_k2, aligned_n2) == (4096, 8192, 4096, 4096)
+            and quant_block_size is not None
+            and quant_block_size >= 512
+            and not envs.SGLANG_TPU_MUSE_KERNEL_K256_PREFILL_TILES.get()
+            and int(envs.SGLANG_TPU_MUSE_KERNEL_GMM_EXPERT_OUTER_FP8.get() or 0) == 0
+        ):
+            from .prefill_gmm_opts import resolve_static_fp8_lhs_scale
+
+            if (
+                resolve_static_fp8_lhs_scale(
+                    envs.SGLANG_TPU_MUSE_KERNEL_GMM_PREQUANT_LHS_FP8.get(),
+                    envs.SGLANG_TPU_MUSE_KERNEL_PREFILL_STATIC_FP8_LHS.get(),
+                )
+                == 0.0
+            ):
+                _tm256_min_m = 65536
+        if size_m < _tm256_min_m and tile_m > 128:
             # At 16K <= M < 32K (<= 96 rows/expert avg across 256 experts), tile_m=256
             # gets almost zero 256-row weight-unpack reuse while inflating <=64-row
             # experts to >=128 rows (+12.8% dynamic bundles, +35.9% gather/RS rows).
