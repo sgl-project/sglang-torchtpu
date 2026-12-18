@@ -5402,11 +5402,32 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 and _cf_sh122.sh_sub_chunk == 2048
                 and _pg_cur_127 == 2
                 and _pbp_cur_127 == 16
-                and _cf_sh122.num_slots >= 5
+                and (
+                    _cf_sh122.num_slots >= 5
+                    or (
+                        _cf_sh122.num_slots == 4
+                        and pps_ful > 160
+                        and (bool(_cf_sh122.shared_fp8_qkpv) or bool(_cf_sh122.shared_fp8_pv_only))
+                        and not (_ful_toks_121 & {"shc4096", "shc8192", "shc1024", "c2048"})
+                    )
+                )
             ):
-                # Wave-128/149 (STRICT 0-ULP): TP=8 2-scope B=64 BF64/SH64 c=8192 s=5->4 (20M->16M
-                # unlocks outer_2s_l2: -0.64%..-0.99% BF64, -126.5us SH64).
-                _sh_upd_122 = (8192, 2048, _pg_cur_127, _pbp_cur_127, 4)
+                # Wave-128/149/155 (STRICT 0-ULP): TP=8 2-scope B=64 BF64/SH64 -> s=4 (20M->16M
+                # outer_2s_l2); >=256K SH64 (pps_ful > 160, shared_fp8, no explicit chunk override)
+                # also shrinks c=8192->4096 to unlock _use_pg1_always (-593KB IMEM, -0.55%..-0.95%
+                # across 27K/64K/256K U/MX, +1.62% E2E; BF64 stays c=8192 s=4).
+                _w155_c4k = (
+                    pps_ful > 160
+                    and (bool(_cf_sh122.shared_fp8_qkpv) or bool(_cf_sh122.shared_fp8_pv_only))
+                    and not (_ful_toks_121 & {"shc4096", "shc8192", "shc1024", "c2048"})
+                )
+                _sh_upd_122 = (
+                    (4096 if _w155_c4k else 8192),
+                    2048,
+                    _pg_cur_127,
+                    _pbp_cur_127,
+                    4,
+                )
             elif (
                 sh_grp_ful == 32
                 and _pg_cur_127 <= 1

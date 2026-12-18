@@ -685,7 +685,7 @@ class TestMuseW9DecRpaW149(unittest.TestCase):
         for lbl, tp, b_a, pps_a, sh_g, shfp8, k_rep, m_rows, exp_c, exp_s, cap_kb in (
             ("TP8_B64_BF64_S4_FULL", 8, 64, 512, 64, False, 62, 4, 8192, 4, 6000.0),
             ("TP8_B64_BF64_S4_TOP16", 8, 64, 512, 64, False, 16, 5, 8192, 4, 6200.0),
-            ("TP8_B64_SH64_S4_FULL", 8, 64, 512, 64, True, 62, 4, 8192, 4, 6100.0),
+            ("TP8_B64_SH64_S4_FULL", 8, 64, 512, 64, True, 62, 4, 4096, 4, 6100.0),
             ("TP8_B128_BF64_GUARD", 8, 128, 512, 64, False, 62, 4, 4096, 4, 5500.0),
             ("TP8_B256_BF64_TOP16", 8, 256, 512, 64, False, 16, 5, 4096, 5, 6200.0),
             ("TP16_B128_NS_TOP16", 16, 128, 512, 0, False, 16, 5, 32768, 3, 6200.0),
