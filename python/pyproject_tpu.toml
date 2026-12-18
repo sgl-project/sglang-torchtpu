@@ -96,7 +96,9 @@ dependencies = [
   # 4e61045e5 + 47e9f2001 fixing PP->TP pool-reshard Chunk-out-of-bounds
   # regression from #1391; dev20261031081414 breaks PP->TP P/D).
   "tpu-sync-torch==0.1.2.dev20261207081927",
-  "libtpu==0.0.50",
+  # 0.0.52 fixes SparseCore push streams that start back to back and are
+  # waited afterwards writing wrong data to HBM (jax-ml/jax@b6fea31).
+  "libtpu==0.0.54",
   "torch==2.13.0",
   "torchvision==0.28.0",
   "torchaudio==2.11.0",

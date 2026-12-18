@@ -247,7 +247,7 @@ kiwisolver==1.5.1
     # via matplotlib
 lark==1.3.1
     # via outlines
-libtpu==0.0.50
+libtpu==0.0.54
     # via
     #   sglang (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/0/pyproject.toml)
     #   torch-tpu (bazel-out/k8-opt/bin/requirements/regenerate_lock.scratch/1/pyproject.toml)
