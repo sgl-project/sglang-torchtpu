@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import Mock, patch
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
@@ -4297,6 +4298,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with (
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
             override_platform(is_cuda=True, is_tpu=False),
+            patch.object(
+                platforms.current_platform,
+                "uses_gpu_deepseek_dsa_defaults",
+                return_value=True,
+            ),
         ):
             with override_platform(is_npu=False):
                 with override_platform(is_xpu=False):
@@ -4337,11 +4343,31 @@ class TestGoldenModelOverrides(_IsolatedPublish):
                             _deepseek_family_overrides(_args(), None),
                             {"attention_backend": "dsa", "page_size": 64},
                         )
-        # DSA off the torch.cuda GPUs (TPU here): none of the GPU defaults, the
-        # operator's page size stands
+                    # Platform without is_cuda/is_hip/is_musa (CPU-only or CUDA-backed
+                    # OOT) keeps the GPU defaults when uses_gpu_deepseek_dsa_defaults()
+                    # is True.
+                    with (
+                        override_platform(is_cuda=False, is_hip=False, is_musa=False),
+                        patch.object(
+                            platforms.current_platform,
+                            "uses_gpu_deepseek_dsa_defaults",
+                            return_value=True,
+                        ),
+                    ):
+                        self.assertEqual(
+                            _deepseek_family_overrides(_args(), None),
+                            {"attention_backend": "dsa", "page_size": 64},
+                        )
+        # DSA on a platform that opts out of GPU defaults (TPU): none of the GPU
+        # defaults apply, and the operator's page size stands
         with (
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
             override_platform(is_cuda=False, is_hip=False, is_musa=False, is_tpu=True),
+            patch.object(
+                platforms.current_platform,
+                "uses_gpu_deepseek_dsa_defaults",
+                return_value=False,
+            ),
         ):
             self.assertEqual(
                 _deepseek_family_overrides(
@@ -4353,6 +4379,11 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with (
             patch("sglang.srt.configs.model_config.is_deepseek_dsa", return_value=True),
             override_platform(is_cuda=True, is_tpu=False),
+            patch.object(
+                platforms.current_platform,
+                "uses_gpu_deepseek_dsa_defaults",
+                return_value=True,
+            ),
         ):
             with override_platform(is_npu=False):
                 with override_platform(is_xpu=False):

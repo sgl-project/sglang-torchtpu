@@ -8,6 +8,7 @@ import logging
 import os
 from typing import Any
 
+from sglang.srt import platforms
 from sglang.srt.arg_groups.model_override_base import (
     attention_backends_of,
     decode_state_free_radix_of,
@@ -253,7 +254,7 @@ def handle_model_specific_adjustments(server_args: Any):
         )
 
         apply_kimi_k3_linear_attn_defaults(server_args)
-        apply_kimi_k3_spec_backend_defaults(server_args)
+        run_hook(apply_kimi_k3_spec_backend_defaults, server_args)
 
     if model_arch == "Glm5NextForConditionalGeneration":
         from sglang.srt.arg_groups.glm5_next_hook import (
@@ -307,12 +308,12 @@ def handle_model_specific_adjustments(server_args: Any):
 
             _validate_dsa_tbo_index_sharing(server_args, hf_config)
 
-            # GPUs on the torch.cuda API: CUDA (SAIL reports as CUDA), ROCm, and
-            # MUSA through torchada; other platforms skip these GPU defaults.
+            # Platforms that resolve DSA in their own platform hook opt out via
+            # uses_gpu_deepseek_dsa_defaults().
             if (
-                get_platform().is_cuda
-                or get_platform().is_hip
-                or get_platform().is_musa
+                not get_platform().is_npu
+                and not get_platform().is_xpu
+                and platforms.current_platform.uses_gpu_deepseek_dsa_defaults()
             ):
                 if cfg.enable_prefill_cp:
                     # The DSA CP field declarations moved to the override

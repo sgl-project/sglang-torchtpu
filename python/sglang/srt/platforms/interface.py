@@ -570,6 +570,14 @@ class SRTPlatform(DeviceMixin):
         attention backend does all three inside its own forward."""
         return True
 
+    def uses_gpu_deepseek_dsa_defaults(self) -> bool:
+        """Whether DeepSeek DSA argument resolution applies CUDA/ROCm GPU defaults.
+
+        Platforms that resolve DeepSeek DSA in their own platform hook (e.g. TPU)
+        override this to False.
+        """
+        return True
+
     # TODO(yinlin09): needs an upstream seam issue; carry it as a sglang_tpu/hooks/
     # entry until the seam PR merges upstream.
     def supports_moe_dp_pipeline_stages(self) -> bool:

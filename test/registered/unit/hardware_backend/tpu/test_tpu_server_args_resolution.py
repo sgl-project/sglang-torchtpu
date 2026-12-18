@@ -1,8 +1,8 @@
 """TPU server-argument decisions made by the plugin's resolution hooks.
 
-The resolution cases run a full `resolve_once()` on the TPU platform (mode A)
-and check what the core `arg_groups` handlers resolved before these decisions
-moved into `sglang_tpu.server_args_resolution`.
+The resolution cases run a full `resolve_once()` on the TPU platform (mode A
+and mode C) and verify the decisions moved into `sglang_tpu.server_args_resolution`
+as well as plugin-free non-TPU compatibility.
 """
 
 import contextlib
@@ -17,15 +17,15 @@ from unittest.mock import patch
 
 from sglang.srt import platforms
 from sglang.srt.arg_groups import kimi_k3_hook
+from sglang.srt.arg_groups.model_overrides.deepseek_v2 import _deepseek_family_overrides
 from sglang.srt.arg_groups.overrides import resolution_result
+from sglang.srt.platforms.cpu import CpuSRTPlatform
 from sglang.srt.runtime_context import override_platform
 from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 from sglang_tpu.envs import envs as tpu_envs
-from sglang_tpu.hooks.experimental_spec import kimi_spec_defaults
 from sglang_tpu.platform import TpuOOTPlatform
-from sglang_tpu.server_args_resolution import _reject_kda_speculative_decoding
 from sglang_tpu.tpu_platform import TpuSRTPlatform
 
 register_cpu_ci(est_time=12, suite="base-a-test-cpu")
@@ -95,11 +95,12 @@ _KDA_REJECTION = r"not supported for Kimi hybrid \(KDA\) models on TPU"
 _TPU_PLATFORMS = (TpuSRTPlatform, TpuOOTPlatform)
 
 
-def _hooked_spec_defaults(original):
-    # The AROUND wrapper load_plugins() installs on a TPU host (HookRegistry).
+def _passthrough_decorator(original):
+    """A tracing/BEFORE decorator that forwards directly to original."""
+
     @functools.wraps(original)
     def wrapper(server_args):
-        return kimi_spec_defaults(original, server_args)
+        return original(server_args)
 
     return wrapper
 
@@ -116,7 +117,12 @@ class _TpuResolveCase(CustomTestCase):
         self.addCleanup(restore)
 
     def resolve(
-        self, config, *, platform=TpuSRTPlatform, plugins_loaded=True, **fields
+        self,
+        config,
+        *,
+        platform=TpuSRTPlatform,
+        wrap_kimi_defaults=None,
+        **fields,
     ):
         path = tempfile.mkdtemp(prefix="tpu_server_args_")
         self.addCleanup(shutil.rmtree, path, ignore_errors=True)
@@ -136,17 +142,24 @@ class _TpuResolveCase(CustomTestCase):
                     is_sm100=False,
                 )
             )
+            platform_instance = platform()
             stack.enter_context(
-                patch.object(platforms, "_current_platform", platform())
+                patch.object(platforms, "_current_platform", platform_instance)
+            )
+            stack.enter_context(
+                patch(
+                    "sglang.srt.arg_groups.mamba_hook.current_platform",
+                    platform_instance,
+                )
             )
             # Builds the slice environment of a real TPU worker.
             stack.enter_context(patch("sglang_tpu.patches._prepare_tpu_env"))
-            if plugins_loaded:
+            if wrap_kimi_defaults is not None:
                 stack.enter_context(
                     patch.object(
                         kimi_k3_hook,
                         "apply_kimi_k3_spec_backend_defaults",
-                        _hooked_spec_defaults(
+                        wrap_kimi_defaults(
                             kimi_k3_hook.apply_kimi_k3_spec_backend_defaults
                         ),
                     )
@@ -178,7 +191,30 @@ class TestKimiHybridSpeculativeDecoding(_TpuResolveCase):
             with self.assertRaisesRegex(ValueError, _KDA_REJECTION):
                 self.resolve(_KIMI_LINEAR, speculative_algorithm="DFLASH")
 
+    def test_passthrough_wrapper_without_tpu_around_hook_never_pins_gpu_backends(self):
+        """A tracing/BEFORE decorator on apply_kimi_k3_spec_backend_defaults
+        must never trick the TPU handler into falling through to GPU pins."""
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_EXPERIMENTAL_SPEC_WORKER.override(False),
+            tpu_envs.SGLANG_TPU_HOST_PADDING_NO_D2H.override(False),
+            self.assertRaisesRegex(ValueError, _KDA_REJECTION),
+        ):
+            self.resolve(
+                _KIMI_LINEAR,
+                speculative_algorithm="DFLASH",
+                wrap_kimi_defaults=_passthrough_decorator,
+            )
+
+        server_args = self.resolve(
+            _KIMI_LINEAR,
+            speculative_algorithm="DFLASH",
+            wrap_kimi_defaults=_passthrough_decorator,
+        )
+        self.assertIsNone(resolution_result(server_args, "linear_attn_verify_backend"))
+
     def test_experimental_worker_algorithms_resolve_without_gpu_pins(self):
+        """Both before and after load_plugins(), the unified resolution hook
+        handles DSPARK/DFLASH without pinning CUDA verify backends."""
         for platform in _TPU_PLATFORMS:
             for algorithm in ("DSPARK", "DFLASH"):
                 with self.subTest(platform=platform.__name__, algorithm=algorithm):
@@ -189,67 +225,78 @@ class TestKimiHybridSpeculativeDecoding(_TpuResolveCase):
                         resolution_result(server_args, "linear_attn_verify_backend")
                     )
 
-    def test_experimental_algorithms_rejected_before_load_plugins(self):
-        """bench_offline_throughput and bench_one_batch resolve before
-        load_plugins() installs the hook that skips the GPU verify pins; there
-        DSPARK and DFLASH are refused, not resolved with a CUDA verify backend."""
-        for platform in _TPU_PLATFORMS:
-            for algorithm in ("DSPARK", "DFLASH"):
-                with self.subTest(platform=platform.__name__, algorithm=algorithm):
-                    with self.assertRaisesRegex(ValueError, _KDA_REJECTION):
-                        self.resolve(
-                            _KIMI_LINEAR,
-                            platform=platform,
-                            plugins_loaded=False,
-                            speculative_algorithm=algorithm,
-                        )
+    def test_double_invalid_config_preserves_prior_model_validation_order(self):
+        """KimiLinear + EAGLE + --enable-dsa-cache-layer-split must still report
+        the DSA error first rather than hiding it behind the KDA spec check."""
+        with self.assertRaisesRegex(
+            ValueError, "--enable-dsa-cache-layer-split.*DeepSeek"
+        ):
+            self.resolve(
+                _KIMI_LINEAR,
+                speculative_algorithm="EAGLE",
+                enable_dsa_cache_layer_split=True,
+            )
 
     def test_without_speculative_decoding(self):
         server_args = self.resolve(_KIMI_LINEAR)
         self.assertIsNone(resolution_result(server_args, "speculative_algorithm"))
 
-    def test_rejects_every_kimi_hybrid_architecture_before_the_step(self):
-        cases = (
-            ("KimiLinearForCausalLM", True),
-            ("KimiK3ForConditionalGeneration", True),
-            ("KimiK31ForConditionalGeneration", True),
-            ("DeepseekV3ForCausalLM", False),
-        )
-        for architecture, rejected in cases:
-            server_args = ServerArgs(model_path="dummy", speculative_algorithm="EAGLE")
-            server_args._model_config = SimpleNamespace(
-                hf_config=SimpleNamespace(architectures=[architecture])
-            )
-            steps = []
-            with (
-                self.subTest(architecture=architecture),
-                override_platform(is_tpu=True),
-            ):
-                if rejected:
-                    with self.assertRaisesRegex(ValueError, _KDA_REJECTION):
-                        _reject_kda_speculative_decoding(server_args, steps.append)
-                    self.assertEqual(steps, [])
-                else:
-                    _reject_kda_speculative_decoding(server_args, steps.append)
-                    self.assertEqual(steps, [server_args])
-
 
 class TestDsaSkipsGpuDefaults(_TpuResolveCase):
     def test_gpu_dsa_passes_do_not_run(self):
-        server_args = self.resolve(
-            _DEEPSEEK_DSA, attention_backend="pallas_tpu_mla_sparse"
-        )
-        # The CUDA arm picks flashmla split backends and a bf16 KV cache.
-        self.assertIsNone(resolution_result(server_args, "dsa_prefill_backend"))
-        self.assertIsNone(resolution_result(server_args, "dsa_decode_backend"))
-        self.assertEqual(resolution_result(server_args, "kv_cache_dtype"), "fp8_e4m3")
-        self.assertEqual(resolution_result(server_args, "page_size"), 64)
+        for platform in _TPU_PLATFORMS:
+            with self.subTest(platform=platform.__name__):
+                server_args = self.resolve(
+                    _DEEPSEEK_DSA,
+                    platform=platform,
+                    attention_backend="pallas_tpu_mla_sparse",
+                )
+                # The CUDA arm picks flashmla split backends and a bf16 KV cache.
+                self.assertIsNone(resolution_result(server_args, "dsa_prefill_backend"))
+                self.assertIsNone(resolution_result(server_args, "dsa_decode_backend"))
+                self.assertEqual(
+                    resolution_result(server_args, "kv_cache_dtype"), "fp8_e4m3"
+                )
+                self.assertEqual(resolution_result(server_args, "page_size"), 64)
 
     def test_operator_page_size_stands(self):
         server_args = self.resolve(
             _DEEPSEEK_DSA, attention_backend="pallas_tpu_mla_sparse", page_size=128
         )
         self.assertEqual(resolution_result(server_args, "page_size"), 128)
+
+    def test_plugin_free_non_tpu_platform_keeps_gpu_dsa_path(self):
+        """CPU-only / CUDA-backed OOT platforms (default uses_gpu_deepseek_dsa_defaults=True)
+        keep the historical DeepSeek DSA defaults even when is_cuda/is_hip/is_musa are False."""
+        from sglang.srt.arg_groups.model_hook import handle_model_specific_adjustments
+
+        path = tempfile.mkdtemp(prefix="non_tpu_dsa_")
+        self.addCleanup(shutil.rmtree, path, ignore_errors=True)
+        with open(os.path.join(path, "config.json"), "w") as handle:
+            json.dump(_DEEPSEEK_DSA, handle)
+        hf_config = SimpleNamespace(**_DEEPSEEK_DSA)
+        server_args = ServerArgs(model_path=path, device="cpu")
+        with (
+            override_platform(
+                is_tpu=False,
+                is_cuda=False,
+                is_hip=False,
+                is_musa=False,
+                is_npu=False,
+                is_xpu=False,
+            ),
+            patch.object(platforms, "_current_platform", CpuSRTPlatform()),
+        ):
+            overrides = _deepseek_family_overrides(server_args, hf_config)
+            self.assertEqual(overrides["page_size"], 64)
+            with (
+                patch(
+                    "torch.cuda.get_device_capability",
+                    side_effect=RuntimeError("cuda_probe_reached"),
+                ),
+                self.assertRaisesRegex(RuntimeError, "cuda_probe_reached"),
+            ):
+                handle_model_specific_adjustments(server_args)
 
 
 if __name__ == "__main__":
