@@ -33,8 +33,10 @@ from sglang.srt.compilation.support_torch_compile import (
     DecoderCompilePolicy,
     get_torch_compile_policy,
 )
+from sglang.srt.distributed.parallel_state import get_tp_group
 from sglang.srt.platforms import current_platform
 from sglang_tpu._logging import get_logger
+from sglang_tpu.compilation import rank_invariance
 from sglang_tpu.compilation.core_compile_annotations import (
     annotate_core_compile_boundaries,
 )
@@ -179,6 +181,7 @@ class TpuGraphRunner:
 
         self.model_runner = model_runner
         self.model = model_runner.model
+        rank_invariance.lift_ranks(self.model)
 
         # Per-model opt-out, matching the CUDA path in
         # ModelRunner.kernel_warmup: some Transformers-backend models
@@ -384,6 +387,7 @@ class TpuGraphRunner:
                     policies=installed_policies,
                     model_label=type(self.model).__name__,
                 )
+        rank_invariance.check(get_tp_group().cpu_group)
         # PD harnesses wait for this marker before issuing requests.
         logger.info("TpuGraphRunner precompile done")
 
