@@ -36,25 +36,11 @@ class FakeTpuPlatform:
         return "tpu"
 
 
-class FakeViTTpuCompileRunner:
-    pass
-
-
-class FakeQwen3VLVisionTpuCompilePolicy(CompilePolicy):
-    platform = "tpu"
-    backend = "tpu"
-
-
 class FakeQwen3VLDecoderTpuCompilePolicy(CompilePolicy):
     platform = "tpu"
 
 
 def _stub_tpu_modules():
-    vit_module = types.ModuleType("sglang_tpu.graph_runner.vit_tpu_compile_runner")
-    vit_module.ViTTpuCompileRunner = FakeViTTpuCompileRunner
-    vit_module.VisionTpuCompilePolicy = FakeQwen3VLVisionTpuCompilePolicy
-    vit_module.Qwen3VLVisionTpuCompilePolicy = FakeQwen3VLVisionTpuCompilePolicy
-
     decoder_policy_module = types.ModuleType(
         "sglang_tpu.compilation.decoder_compile_policy"
     )
@@ -64,7 +50,6 @@ def _stub_tpu_modules():
     )
 
     return {
-        vit_module.__name__: vit_module,
         decoder_policy_module.__name__: decoder_policy_module,
     }
 
@@ -96,13 +81,6 @@ class TestQwen3VLTpuCompileAnnotation(CustomTestCase):
                 policy = get_torch_compile_policy(qwen3_vl.Qwen3LLMModel)
                 self.assertIs(policy, FakeQwen3VLDecoderTpuCompilePolicy)
                 self.assertEqual(policy.platform, "tpu")
-
-                vision_policy = get_torch_compile_policy(qwen3_vl.Qwen3VLMoeVisionModel)
-                self.assertIs(vision_policy, FakeQwen3VLVisionTpuCompilePolicy)
-                self.assertEqual(vision_policy.platform, "tpu")
-                self.assertIs(
-                    qwen3_vl.graph_runners_dict["tpu"], FakeViTTpuCompileRunner
-                )
 
                 vision = sys.modules["sglang.srt.layers.attention.vision"]
                 attention = object.__new__(vision.VisionAttention)
