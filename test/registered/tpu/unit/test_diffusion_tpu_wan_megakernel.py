@@ -1643,6 +1643,7 @@ class TestOp(CustomTestCase):
         torch_tpu, the export and the shard_map are stand-ins."""
         import inspect
 
+        import torch
         from jax.sharding import Mesh
         from jax.sharding import PartitionSpec as P
 
@@ -1659,8 +1660,11 @@ class TestOp(CustomTestCase):
             exported.update(kwargs, name=name, function=function)
             return "op"
 
-        pallas = types.ModuleType("torch_tpu._internal.pallas")
-        pallas.get_pallas_mesh = get_pallas_mesh
+        # build_stack_op reads the mesh through torch.tpu.pallas, the namespace
+        # a torch_tpu import installs on torch.
+        tpu = types.SimpleNamespace(
+            pallas=types.SimpleNamespace(get_pallas_mesh=get_pallas_mesh)
+        )
         tiling = Tiling(
             block_q=8192,
             block_kv=1024,
@@ -1671,13 +1675,9 @@ class TestOp(CustomTestCase):
         )
         with (
             unittest.mock.patch.dict(
-                sys.modules,
-                {
-                    "torch_tpu": types.ModuleType("torch_tpu"),
-                    "torch_tpu._internal": types.ModuleType("torch_tpu._internal"),
-                    "torch_tpu._internal.pallas": pallas,
-                },
+                sys.modules, {"torch_tpu": types.ModuleType("torch_tpu")}
             ),
+            unittest.mock.patch.object(torch, "tpu", tpu, create=True),
             unittest.mock.patch.object(pallas_jax_op, "cpu_export_jax_op", export),
             unittest.mock.patch.object(
                 op, "sharded_stack", lambda *a, **k: lambda *args: args
