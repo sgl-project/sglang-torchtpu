@@ -13,7 +13,7 @@ from sglang.srt.disaggregation.base import KVPoll
 from sglang.srt.disaggregation.common.conn import KVTransferError
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
 from sglang.srt.disaggregation.prefill import SchedulerDisaggregationPrefillMixin
-from sglang.srt.disaggregation.utils import pp_drain_vote_key
+from sglang.srt.disaggregation.utils import pp_drain_vote_key, pp_transfer_vote_key
 from sglang.srt.managers import scheduler_pp_mixin
 from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.scheduler import Scheduler
@@ -85,6 +85,10 @@ class _Stage(SchedulerDisaggregationPrefillMixin):
             return self._pp_pd_get_prefill_transferred_ids()
 
 
+# The transfer vote key of _req()'s default transfer.
+R0 = ("r0", 0)
+
+
 def _req(rid="r0", *, room=0, pending_bootstrap=False, sender=None):
     if sender is None:
         sender = Mock()
@@ -110,6 +114,16 @@ def _req(rid="r0", *, room=0, pending_bootstrap=False, sender=None):
     )
     req.finish_outside_step = lambda reason: setattr(req, "finished_reason", reason)
     return req
+
+
+def _polled_reqs(polls, *, rooms):
+    """Transfers of rid r0 in the given bootstrap rooms whose senders report polls."""
+    reqs = []
+    for room, poll in zip(rooms, polls, strict=True):
+        sender = Mock(group_failure_requires_drain=False)
+        sender.poll.return_value = poll
+        reqs.append(_req(room=room, sender=sender))
+    return reqs
 
 
 def _drain_gated_sender(*, drained=False, reason="decode went away"):
@@ -147,8 +161,8 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     def test_late_failure_on_one_stage_releases_like_the_others(self):
         stages = [_Stage([_req()]), _Stage([_req()])]
-        stages[0].conclude(local_poll=KVPoll.Success, rids_to_check={"r0": False})
-        done = stages[1].conclude(local_poll=KVPoll.Failed, rids_to_check={"r0": False})
+        stages[0].conclude(local_poll=KVPoll.Success, rids_to_check={R0: False})
+        done = stages[1].conclude(local_poll=KVPoll.Failed, rids_to_check={R0: False})
 
         self.assertEqual(len(done), 1)
         self.assertEqual(_release_checkpoints(stages[0]), [True])
@@ -156,17 +170,13 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     def test_transient_poll_after_success_consensus_still_releases(self):
         stage = _Stage([_req()])
-        done = stage.conclude(
-            local_poll=KVPoll.Transferring, rids_to_check={"r0": False}
-        )
+        done = stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: False})
         self.assertEqual(len(done), 1)
         self.assertEqual(_release_checkpoints(stage), [True])
 
     def test_failure_consensus_aborts_an_unfinished_local_sender(self):
         stage = _Stage([_req()])
-        done = stage.conclude(
-            local_poll=KVPoll.Transferring, rids_to_check={"r0": True}
-        )
+        done = stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
         self.assertEqual(len(done), 1)
         sender = stage.disagg_prefill_transfer_queue[0].disagg_kv_sender
         sender.abort.assert_called_once()
@@ -174,7 +184,7 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     def test_failure_consensus_overrides_a_local_success(self):
         stage = _Stage([_req()])
-        stage.conclude(local_poll=KVPoll.Success, rids_to_check={"r0": True})
+        stage.conclude(local_poll=KVPoll.Success, rids_to_check={R0: True})
         stage.disagg_prefill_transfer_queue[
             0
         ].disagg_kv_sender.abort.assert_not_called()
@@ -182,27 +192,61 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     @parameterized.expand(
         [
-            ("failed_first", (KVPoll.Failed, KVPoll.Success), {"r0": True}),
-            ("failed_last", (KVPoll.Success, KVPoll.Failed), {"r0": True}),
-            ("both_succeeded", (KVPoll.Success, KVPoll.Success), {"r0": False}),
+            ("failed_first", (KVPoll.Failed, KVPoll.Success), {R0: True}),
+            ("failed_last", (KVPoll.Success, KVPoll.Failed), {R0: True}),
+            ("both_succeeded", (KVPoll.Success, KVPoll.Success), {R0: False}),
             ("success_in_flight", (KVPoll.Success, KVPoll.Transferring), {}),
             ("failure_in_flight", (KVPoll.Failed, KVPoll.Transferring), {}),
             ("in_flight_then_success", (KVPoll.Transferring, KVPoll.Success), {}),
             ("in_flight_then_failure", (KVPoll.Transferring, KVPoll.Failed), {}),
         ]
     )
-    def test_transfers_sharing_a_rid_vote_once_all_concluded(
+    def test_transfers_sharing_a_vote_key_vote_once_all_concluded(
         self, name, polls, expected
     ):
-        """A failed transfer and a retry reusing its rid in one stage's queue are
-        concluded by one vote: none while either is in flight, failed if either
-        failed, in either queue order."""
-        reqs = []
-        for room, poll in enumerate(polls):
-            sender = Mock(group_failure_requires_drain=False)
-            sender.poll.return_value = poll
-            reqs.append(_req(room=room, sender=sender))
-        self.assertEqual(_Stage(reqs).vote(), expected)
+        """Queued transfers sharing a rid and a bootstrap room are concluded by one
+        vote: none while either is in flight, failed if either failed, in either
+        queue order."""
+        self.assertEqual(_Stage(_polled_reqs(polls, rooms=(0, 0))).vote(), expected)
+
+    @parameterized.expand(
+        [
+            (
+                "failed_and_succeeded",
+                (KVPoll.Failed, KVPoll.Success),
+                {("r0", 0): True, ("r0", 1): False},
+            ),
+            (
+                "one_in_flight",
+                (KVPoll.Success, KVPoll.Transferring),
+                {("r0", 0): False},
+            ),
+        ]
+    )
+    def test_a_retry_reusing_the_rid_votes_apart(self, name, polls, expected):
+        """A retry reusing a rid has its own bootstrap room and its own vote, so it
+        concludes neither with nor after the earlier transfer."""
+        self.assertEqual(_Stage(_polled_reqs(polls, rooms=(0, 1))).vote(), expected)
+
+    def test_a_consensus_never_concludes_a_retry_queued_after_the_vote(self):
+        """The PP loop votes, then processes batch results, which can queue a retry
+        reusing the rid and start its send, then applies the consensus. A
+        consensus cast on the earlier transfer leaves the running retry queued."""
+        first = _req(room=0)
+        stage = _Stage([first], retirer=_retirer())
+        consensus = {pp_transfer_vote_key(first): False}
+        retry = _req(room=1)
+        move([retry], stage.disagg_prefill_transfer_queue)
+        with patch.object(request_retirer, "release_kv_cache") as free:
+            done = stage.conclude(
+                local_poll=KVPoll.Transferring, rids_to_check=consensus
+            )
+        self.assertEqual(done, [first])
+        free.assert_called_once_with(
+            first, stage.request_retirer.tree_cache, checkpoint=True
+        )
+        self.assertIn(retry, list(stage.disagg_prefill_transfer_queue))
+        retry.disagg_kv_sender.abort.assert_not_called()
 
     def test_unlisted_rid_is_left_in_flight(self):
         stage = _Stage([_req()])
@@ -213,15 +257,13 @@ class TestPPTransferReleaseConsensus(CustomTestCase):
 
     def test_parked_request_keeps_the_bootstrap_failure_path(self):
         stage = _Stage([_req(pending_bootstrap=True)])
-        stage.conclude(local_poll=KVPoll.Bootstrapping, rids_to_check={"r0": True})
+        stage.conclude(local_poll=KVPoll.Bootstrapping, rids_to_check={R0: True})
         stage.handle_bootstrap_failure.assert_called_once()
 
     def test_parked_request_concluded_as_transferred_is_rejected(self):
         stage = _Stage([_req(pending_bootstrap=True)])
         with self.assertRaisesRegex(RuntimeError, "Unexpected poll state"):
-            stage.conclude(
-                local_poll=KVPoll.WaitingForInput, rids_to_check={"r0": False}
-            )
+            stage.conclude(local_poll=KVPoll.WaitingForInput, rids_to_check={R0: False})
 
 
 class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
@@ -232,9 +274,7 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
     def _conclude_failed(self, sender):
         req = _req(sender=sender)
         stage = _Stage([req], retirer=_retirer())
-        done = stage.conclude(
-            local_poll=KVPoll.Transferring, rids_to_check={"r0": True}
-        )
+        done = stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
         self.assertEqual(done, [req])
         sender.abort.assert_called_once()
         # The client still gets the failure now, whenever the pages go.
@@ -252,7 +292,7 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             self.assertEqual(stage._deferred_chunked_sender_aborts, [req])
 
             # Votes on the transfer cast before it concluded may still arrive.
-            stage.conclude(local_poll=KVPoll.Failed, rids_to_check={"r0": True})
+            stage.conclude(local_poll=KVPoll.Failed, rids_to_check={R0: True})
             free.assert_not_called()
 
             self.assertEqual(stage.vote(), {})
@@ -280,7 +320,7 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         req = _req(sender=_drain_gated_sender())
         stage = _Stage([req], retirer=_retirer())
         with patch.object(request_retirer, "release_kv_cache") as free:
-            stage.conclude(local_poll=local_poll, rids_to_check={"r0": True})
+            stage.conclude(local_poll=local_poll, rids_to_check={R0: True})
         free.assert_not_called()
         req.disagg_kv_sender.abort.assert_not_called()
         self.assertEqual(stage._deferred_chunked_sender_aborts, [req])
@@ -293,8 +333,8 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         stage0 = _Stage([reqs[0]], retirer=_retirer())
         stage1 = _Stage([reqs[1]], retirer=_retirer(), prev_stage=stage0)
         with patch.object(request_retirer, "release_kv_cache") as free:
-            stage0.conclude(local_poll=KVPoll.Failed, rids_to_check={"r0": True})
-            stage1.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            stage0.conclude(local_poll=KVPoll.Failed, rids_to_check={R0: True})
+            stage1.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
             self.assertEqual(stage0.vote(), {pp_drain_vote_key(reqs[0]): True})
 
             consensus = stage1.vote()
@@ -319,11 +359,11 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         retry = _req(room=1, sender=retry_sender)
         stage = _Stage([held], retirer=_retirer())
         with patch.object(request_retirer, "release_kv_cache") as free:
-            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
             move([retry], stage.disagg_prefill_transfer_queue)
 
             consensus = stage.vote()
-            self.assertEqual(consensus, {"r0": False})
+            self.assertEqual(consensus, {pp_transfer_vote_key(retry): False})
             self.assertEqual(
                 stage.conclude(local_poll=KVPoll.Success, rids_to_check=consensus),
                 [retry],
@@ -339,9 +379,12 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
         reqs = [_req(room=room, sender=_drain_gated_sender()) for room in (0, 1)]
         stage = _Stage([reqs[0]], retirer=_retirer())
         with patch.object(request_retirer, "release_kv_cache") as free:
-            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={R0: True})
             move([reqs[1]], stage.disagg_prefill_transfer_queue)
-            stage.conclude(local_poll=KVPoll.Transferring, rids_to_check={"r0": True})
+            stage.conclude(
+                local_poll=KVPoll.Transferring,
+                rids_to_check={pp_transfer_vote_key(reqs[1]): True},
+            )
 
             reqs[1].disagg_kv_sender.drained.return_value = True
             stage.conclude(local_poll=KVPoll.Failed, rids_to_check=stage.vote())
@@ -358,7 +401,7 @@ class TestPPConsensusFailureHoldsUndrainedPages(CustomTestCase):
             patch.object(request_retirer, "release_kv_cache"),
             self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs,
         ):
-            stage.conclude(local_poll=local_poll, rids_to_check={"r0": True})
+            stage.conclude(local_poll=local_poll, rids_to_check={R0: True})
         failures = [r for r in logs.records if "transfer failed" in r.getMessage()]
         abort_info = req.time_stats.trace_ctx.abort.call_args.kwargs["abort_info"]
         self.assertEqual(abort_info["reason"], req.finished_reason.message)
@@ -431,7 +474,7 @@ class TestPPTransferredConsensusLogging(CustomTestCase):
         with self.assertLogs(prefill_module.logger, level=logging.DEBUG) as logs:
             stage.conclude(
                 local_poll=KVPoll.Transferring,
-                rids_to_check={"rid-a": False, "rid-b": False},
+                rids_to_check={("rid-a", 0): False, ("rid-b", 0): False},
             )
         warnings = [
             r.getMessage() for r in logs.records if r.levelno >= logging.WARNING

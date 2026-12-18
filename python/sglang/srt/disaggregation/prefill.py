@@ -51,6 +51,7 @@ from sglang.srt.disaggregation.utils import (
     MetadataBuffers,
     NetworkTransferWaiter,
     PPDrainVoteKey,
+    PPTransferVoteKey,
     ReqToMetadataIdxAllocator,
     TransferBackend,
     build_kv_layer_ids,
@@ -66,6 +67,7 @@ from sglang.srt.disaggregation.utils import (
     kv_layout_signature,
     poll_and_all_reduce_attn_cp_tp_group,
     poll_and_all_reduce_prefill_pp,
+    pp_transfer_vote_key,
     prepare_abort,
     record_network_transfer,
     setup_state_kv_args,
@@ -1412,14 +1414,15 @@ class SchedulerDisaggregationPrefillMixin:
     @scheduler_stage_method(SCHEDULER_STAGE_PROCESS_QUEUE)
     def process_disagg_prefill_transfer_queue(
         self: Scheduler,
-        rids_to_check: Optional[Dict[str | PPDrainVoteKey, bool]] = None,
+        rids_to_check: Optional[Dict[PPTransferVoteKey | PPDrainVoteKey, bool]] = None,
     ) -> List[Req]:
         """
         Poll the requests in the middle of transfer. If done, return the request.
-        rids_to_check: For PP, the PP consensus of concluded transfers as {rid: failed}.
-        Only these rids are concluded, and a rid failed on any stage is concluded as
-        failed on every stage, whatever this stage's own sender reports. It also
-        carries the drain votes of held aborts (see pp_drain_vote_key).
+        rids_to_check: For PP, the PP consensus of concluded transfers as
+        {pp_transfer_vote_key(req): failed}. Only these transfers are concluded,
+        and one failed on any stage is concluded as failed on every stage, whatever
+        this stage's own sender reports. It also carries the drain votes of held
+        aborts (see pp_drain_vote_key).
         """
         if rids_to_check is not None:
             self._release_consensus_sender_aborts(rids_to_check)
@@ -1440,11 +1443,12 @@ class SchedulerDisaggregationPrefillMixin:
         for req, poll in zip(transfer_queue, polls):
             hold_pages = failed_elsewhere = False
             if rids_to_check is not None:
-                if req.rid not in rids_to_check:
+                vote_key = pp_transfer_vote_key(req)
+                if vote_key not in rids_to_check:
                     continue
-                # Every stage reported this rid terminal; release it the way the
-                # consensus says, whatever this stage's sender reports since.
-                failed = rids_to_check[req.rid]
+                # Every stage reported this transfer terminal; release it the way
+                # the consensus says, whatever this stage's sender reports since.
+                failed = rids_to_check[vote_key]
                 # Every stage must take the same release path below; with no
                 # optimistic prefill under PP, none is still pending bootstrap.
                 rank_consensus_checker.assert_same(

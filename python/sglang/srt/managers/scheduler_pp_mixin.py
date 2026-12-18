@@ -13,8 +13,10 @@ import torch.distributed
 from sglang.srt.disaggregation.base.conn import KVPoll
 from sglang.srt.disaggregation.utils import (
     PPDrainVoteKey,
+    PPTransferVoteKey,
     poll_and_all_reduce_attn_cp_tp_group,
     pp_drain_vote_key,
+    pp_transfer_vote_key,
 )
 from sglang.srt.distributed.communication_op import attn_cp_tp_broadcast_pyobj
 from sglang.srt.distributed.parallel_state import GroupCoordinator, P2PWork
@@ -418,8 +420,8 @@ class SchedulerPPMixin:
 
         # PD additional state initialization
         tmbs = [None] * self.pp_loop_size
-        transferred_rids: Dict[str, bool] = {}
-        release_rids: Optional[Dict[str, bool]] = None
+        transferred_rids: Dict[PPTransferVoteKey | PPDrainVoteKey, bool] = {}
+        release_rids: Optional[Dict[PPTransferVoteKey | PPDrainVoteKey, bool]] = None
         send_transfer_work = []
         send_release_work = []
 
@@ -1004,9 +1006,10 @@ class SchedulerPPMixin:
 
     def _pp_pd_get_prefill_transferred_ids(
         self: Scheduler,
-    ) -> Dict[str | PPDrainVoteKey, bool]:
-        """Return {rid: failed} for the transfers every stage so far has concluded,
-        and {pp_drain_vote_key(req): failed} for the held aborts every stage drained.
+    ) -> Dict[PPTransferVoteKey | PPDrainVoteKey, bool]:
+        """Return {pp_transfer_vote_key(req): failed} for the transfers every stage
+        so far has concluded, and {pp_drain_vote_key(req): failed} for the held
+        aborts every stage drained.
 
         Each stage sends the KV of its own layers, so the stages can conclude the
         same request differently: a client abort that lands after the first stage
@@ -1024,13 +1027,13 @@ class SchedulerPPMixin:
             self.attn_cp_cpu_group,
             self.attn_tp_cpu_group,
         )
-        keys = [req.rid for req in transfer_queue] + [
+        keys = [pp_transfer_vote_key(req) for req in transfer_queue] + [
             pp_drain_vote_key(req) for req in held
         ]
-        # A failed transfer and a retry reusing its rid can share the queue, and
-        # the rid's vote concludes all of them: vote once every one concluded,
-        # failed if any failed, as across stages.
-        curr_transferred: dict[str | PPDrainVoteKey, bool] = {}
+        # Queued transfers sharing a key (a retry reusing the rid and the
+        # bootstrap room) are concluded by one vote: cast it once every one
+        # concluded, failed if any failed, as across stages.
+        curr_transferred: dict[PPTransferVoteKey | PPDrainVoteKey, bool] = {}
         in_flight = set()
         for key, poll in zip(keys, polls, strict=True):
             if poll in (KVPoll.Success, KVPoll.Failed):
@@ -1046,9 +1049,9 @@ class SchedulerPPMixin:
         # Intersect with the previous stage's consensus; a failure anywhere wins.
         prev_transferred = self._pp_recv_pyobj_from_prev_stage()
         return {
-            rid: prev_transferred[rid] or rid_failed
-            for rid, rid_failed in curr_transferred.items()
-            if rid in prev_transferred
+            key: prev_transferred[key] or key_failed
+            for key, key_failed in curr_transferred.items()
+            if key in prev_transferred
         }
 
     def _pp_pd_begin_control_step(self: Scheduler, mb_id: int) -> None:
