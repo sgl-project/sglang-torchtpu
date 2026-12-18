@@ -714,7 +714,7 @@ class TestWriteBackCopyAhead(CustomTestCase):
 
         def walked(lock_copies: bool) -> list[int]:
             node_ids = []
-            walk = view.swa_window(100, swa_host=True, pinned=set())
+            walk = view.swa_window(100, swa_host=True, pinned=set(), window=set())
             with closing(walk):
                 for batch in walk:
                     node_ids += [entry.node_id for entry in batch]

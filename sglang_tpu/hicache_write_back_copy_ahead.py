@@ -152,16 +152,32 @@ WindowWalk = Generator[list[WindowEntry], None, None]
 class CopyAheadTreeView:
     """A tree core's side of the copy-ahead window: it walks the core's device
     eviction orders and hands the window over in batches, and takes the
-    Full-only host pins. The caller issues the copies."""
+    Full-only host pins. The caller issues the copies.
 
-    def full_window(self, budget: int, *, swa_host: bool) -> WindowWalk:
+    Each walk adds every victim in the window to ``window`` and yields entries
+    only for victims not in ``pinned``: an already pinned victim needs nothing
+    but its place in the window, and most of a steady window is pinned."""
+
+    def full_window(
+        self,
+        budget: int,
+        *,
+        swa_host: bool,
+        pinned: AbstractSet[NodeId],
+        window: set[NodeId],
+    ) -> WindowWalk:
         """The Full device eviction order up to ``budget`` tokens: leaves by
         eviction priority, and a parent once every child holding Full device KV
         is taken. A victim crossing the window's end stops the walk."""
         raise NotImplementedError
 
     def swa_window(
-        self, budget: int, *, swa_host: bool, pinned: AbstractSet[NodeId]
+        self,
+        budget: int,
+        *,
+        swa_host: bool,
+        pinned: AbstractSet[NodeId],
+        window: set[NodeId],
     ) -> WindowWalk:
         """The SWA device LRU from its least recently used end: a node the SWA
         eviction would back up, or one already ``pinned``, takes its Full tokens
@@ -223,7 +239,14 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             )
         return WindowEntry(node.id, full_tokens, action, unbacked)
 
-    def full_window(self, budget: int, *, swa_host: bool) -> WindowWalk:
+    def full_window(
+        self,
+        budget: int,
+        *,
+        swa_host: bool,
+        pinned: AbstractSet[NodeId],
+        window: set[NodeId],
+    ) -> WindowWalk:
         core = self._core
         # The device walk's own heap and key, which skips session coverage
         # when it is host-only.
@@ -241,15 +264,18 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             value = node.component_data[BASE_COMPONENT_TYPE].value
             if value is None:
                 continue
-            covered += len(value)
+            tokens = len(value)
+            covered += tokens
             if covered > budget:
                 # Crossing the window's end: left to the synchronous backup.
                 break
-            entry = self._entry(node, len(value), swa_host)
-            batch.append(entry)
-            if entry.action is CopyAheadAction.COPY:
-                yield batch
-                batch = []
+            window.add(node.id)
+            if node.id not in pinned:
+                entry = self._entry(node, tokens, swa_host)
+                batch.append(entry)
+                if entry.action is CopyAheadAction.COPY:
+                    yield batch
+                    batch = []
             # The parent is the next victim once its last device child is gone;
             # read after the copy, whose lock keeps it waiting.
             parent = node.parent
@@ -268,7 +294,12 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
         yield batch
 
     def swa_window(
-        self, budget: int, *, swa_host: bool, pinned: AbstractSet[NodeId]
+        self,
+        budget: int,
+        *,
+        swa_host: bool,
+        pinned: AbstractSet[NodeId],
+        window: set[NodeId],
     ) -> WindowWalk:
         # Mirrors SWAComponent._evict_device_next_node: the eviction backs up an
         # evictable Full device leaf, or an internal node only for a window it
@@ -281,19 +312,25 @@ class PythonTreeCoreCopyAheadView(CopyAheadTreeView):
             cd = node.component_data[ComponentType.SWA]
             full_value = node.component_data[BASE_COMPONENT_TYPE].value
             if cd.value is not None and full_value is not None:
-                backed_up_by_eviction = node in self._core.evictable_device_leaves or (
-                    cd.host_value is None
-                    and not node.backuped
-                    and self._swa.needs_incremental_backup(node)
-                )
-                fits = covered + len(full_value) <= budget
-                if fits and (backed_up_by_eviction or node.id in pinned):
-                    covered += len(full_value)
-                    entry = self._entry(node, len(full_value), swa_host)
-                    batch.append(entry)
-                    if entry.action is CopyAheadAction.COPY:
-                        yield batch
-                        batch = []
+                tokens = len(full_value)
+                is_pinned = node.id in pinned
+                if covered + tokens <= budget and (
+                    is_pinned
+                    or node in self._core.evictable_device_leaves
+                    or (
+                        cd.host_value is None
+                        and not node.backuped
+                        and self._swa.needs_incremental_backup(node)
+                    )
+                ):
+                    covered += tokens
+                    window.add(node.id)
+                    if not is_pinned:
+                        entry = self._entry(node, tokens, swa_host)
+                        batch.append(entry)
+                        if entry.action is CopyAheadAction.COPY:
+                            yield batch
+                            batch = []
                 else:
                     covered += len(cd.value)
             node = lru.get_prev_no_lock(node)
@@ -505,20 +542,27 @@ class WriteBackCopyAhead:
         return self._inflight_tokens[swa]
 
     def _cover_full(self, *, budget: int, window: set[int]) -> None:
-        walk = self.view.full_window(budget, swa_host=self._swa_host)
-        self._cover(walk, swa=False, window=window)
+        walk = self.view.full_window(
+            budget,
+            swa_host=self._swa_host,
+            pinned=self._host_locks.keys(),
+            window=window,
+        )
+        self._cover(walk, swa=False)
 
     def _cover_swa(self, *, budget: int, window: set[int]) -> None:
         walk = self.view.swa_window(
-            budget, swa_host=self._swa_host, pinned=self._host_locks.keys()
+            budget,
+            swa_host=self._swa_host,
+            pinned=self._host_locks.keys(),
+            window=window,
         )
-        self._cover(walk, swa=True, window=window)
+        self._cover(walk, swa=True)
 
-    def _cover(self, walk: WindowWalk, *, swa: bool, window: set[int]) -> None:
+    def _cover(self, walk: WindowWalk, *, swa: bool) -> None:
         with closing(walk):
             for batch in walk:
                 for entry in batch:
-                    window.add(entry.node_id)
                     self._keep_copied(entry, swa=swa)
         self._pin_due()
 
