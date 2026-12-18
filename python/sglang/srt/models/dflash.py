@@ -279,7 +279,7 @@ def candidate_topk(
         vals, ids = radix_topk(logits, k)
     if tp:
         return ids.long(), vals, lse
-    global_ids = ids.long() + int(lm_head.shard_indices.org_vocab_start_index)
+    global_ids = ids.long() + lm_head.traced_org_vocab_start()
     gathered = _fused_candidate_all_gather(lm_head.tp_group, vals, global_ids)
     if gathered is not None:
         gathered_vals, gathered_ids = gathered

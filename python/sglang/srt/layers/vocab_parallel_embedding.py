@@ -404,6 +404,15 @@ class VocabParallelEmbedding(torch.nn.Module):
                 persistent=False,
             )
 
+    def traced_org_vocab_start(self) -> int | torch.Tensor:
+        """This shard's first original-vocab id, as a tensor under a traced rank."""
+        rank = current_platform.get_traced_rank(self.tp_rank, group_size=self.tp_size)
+        if rank is None:
+            rank = self._buffers.get("_rank_input")
+        if rank is None:
+            return self.shard_indices.org_vocab_start_index
+        return self._traced_shard_bounds(rank)[0]
+
     def _traced_shard_bounds(self, rank: torch.Tensor):
         """``get_masked_input_and_mask`` bounds for a traced rank tensor.
 
