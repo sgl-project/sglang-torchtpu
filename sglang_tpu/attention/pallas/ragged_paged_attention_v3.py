@@ -1366,6 +1366,24 @@ def _stationary_q_v2_process(
                     _emit_bd4_slice(s_loc)
 
                 return
+            if (
+                not use_mk128
+                and ("bd4_up8" in prefill_opts or "bd4_up4" in prefill_opts)
+                and num_s >= 8
+            ):
+                bd4_uk = (
+                    8
+                    if ("bd4_up8" in prefill_opts and num_s >= 16 and num_s % 8 == 0)
+                    else (4 if num_s % 4 == 0 else 1)
+                )
+                if bd4_uk > 1:
+                    @pl.loop(0, num_s // bd4_uk, unroll=False)
+                    def _up_nomk_bd4_u(sg):
+                        s0 = bd4_uk * sg
+                        for sub in range(bd4_uk):
+                            _emit_bd4_slice(s0 + sub)
+
+                    return
             for s_loc in range(num_s):
                 _emit_bd4_slice(s_loc)
             return
@@ -18935,6 +18953,8 @@ def ragged_paged_attention(
                 "nobq1024",
                 "sw_bkv1024",
                 "nomk_sw10",
+                "bd4_up4",
+                "bd4_up8",
                 *_STATIONARY_Q_V2_OPTS,
             }
         use_stationary_q_v2 = bool(
