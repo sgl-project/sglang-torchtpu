@@ -94,6 +94,8 @@ V15_VERIFY_DRAFT_MK_ENV: dict[str, str] = {
     # never bypasses full-vocab FP8 logits on temp > 0 / logprobs / penalties / grammar / bias;
     # HEAD_TOP1_PALLAS intentionally left off/unset).
     "SGLANG_TPU_DSV41_HEAD_TOP1_LOCAL_ROWS": "1",
+    # The top-1 verify for eligible greedy batches in real serving too (above).
+    "SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION": "1",
     # Verified bitwise verify/seam/indexer/Engram kernel bundle (zero dead regressions,
     # does NOT enable HOST_CEILING_CUT or INGEST_STRIDE).
     "SGLANG_TPU_DSV41_MEGA_V4_BITWISE_BUNDLE": "1",

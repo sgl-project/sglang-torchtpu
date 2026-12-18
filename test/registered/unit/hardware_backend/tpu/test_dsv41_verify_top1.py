@@ -30,6 +30,26 @@ from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
+
+# These tests cover the production-greedy top-1 verify, which
+# SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION turns on (default off: simulated
+# acceptance only; test_dsv41_verify_top1_production covers that default).
+_PRODUCTION_TOP1 = []
+
+
+def setUpModule():
+    from sglang_tpu.envs import envs as tpu_envs
+
+    cm = tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION.override(True)
+    cm.__enter__()
+    _PRODUCTION_TOP1.append(cm)
+
+
+def tearDownModule():
+    while _PRODUCTION_TOP1:
+        _PRODUCTION_TOP1.pop().__exit__(None, None, None)
+
+
 _WORLD_CHECK = textwrap.dedent(
     """
     import os

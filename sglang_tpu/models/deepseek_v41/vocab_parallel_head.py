@@ -363,21 +363,40 @@ def _build_head_op_fp8_top1(
     )
 
 
+def production_top1() -> bool:
+    """SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION: the top-1 verify also serves real
+    (non-simulated) eligible greedy batches, under the attention-DP vote."""
+    from sglang_tpu.envs import envs as tpu_envs
+
+    return bool(tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION.get())
+
+
 def verify_top1_wanted() -> bool:
     """Whether the FP8 vocab-parallel head builds its top-1 verify op.
 
-    Enabled whenever VOCAB_PARALLEL_FP8 and VERIFY_TOP1 are both set — in real
-    production serving and under simulated acceptance alike — so eligible greedy
-    verify batches (``can_use_greedy_top1``) can run top-1 (including
+    With VERIFY_TOP1_PRODUCTION: whenever VOCAB_PARALLEL_FP8 and VERIFY_TOP1 are
+    both set, in real serving and under simulated acceptance alike, so eligible
+    greedy verify batches (``can_use_greedy_top1``) can run top-1 (including
     ``HEAD_TOP1_LOCAL_ROWS`` and ``HEAD_TOP1_PALLAS``) instead of materializing
-    full ``[T, V]`` logits. Non-greedy or otherwise ineligible verify batches
-    fall back to full logits. ``SGLANG_TPU_DSV41_VERIFY_TOP1=0`` disables the
-    top-1 op altogether."""
+    full ``[T, V]`` logits; other batches fall back to full logits. Without it:
+    only under simulated real-draft-token acceptance (SGLANG_SIMULATE_ACC_LEN
+    > 0, SGLANG_SIMULATE_ACC_TOKEN_MODE=real-draft-token), the only accept that
+    reads nothing but the target's top-1 token.
+    ``SGLANG_TPU_DSV41_VERIFY_TOP1=0`` disables the top-1 op altogether."""
     from sglang_tpu.envs import envs as tpu_envs
 
-    return bool(
+    if not (
         tpu_envs.SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8.get()
         and tpu_envs.SGLANG_TPU_DSV41_VERIFY_TOP1.get()
+    ):
+        return False
+    if production_top1():
+        return True
+    from sglang.srt.environ import envs as core_envs
+
+    return bool(
+        core_envs.SGLANG_SIMULATE_ACC_LEN.get() > 0
+        and core_envs.SGLANG_SIMULATE_ACC_TOKEN_MODE.get() == "real-draft-token"
     )
 
 

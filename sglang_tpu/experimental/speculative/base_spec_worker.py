@@ -448,6 +448,12 @@ class TpuSpecWorker(BaseSpecWorker):
 
         self._attn_tp_size = attn_tp_request_align(parallel.attn_tp_size)
         self._verify_top_k_width = self.verify_top_k_width()
+        # SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION: the width-1 verify serves only
+        # eligible greedy batches (attention DP: when no rank samples). Off: every
+        # verify of a width-1 head reads the top-1 (simulated acceptance only).
+        from sglang_tpu.models.deepseek_v41.vocab_parallel_head import production_top1
+
+        self._top1_production = production_top1()
         self._dp_step_sampled = False
         # An idle DP rank mirrors its peers' draft syncs without knowing whether they
         # sample; greedy drafts sync one [pbs, gamma] int64 either way, and sampled
@@ -705,6 +711,7 @@ class TpuSpecWorker(BaseSpecWorker):
             self._warmup_target_only_accept()
         if (
             self._verify_top_k_width == 1
+            and getattr(self, "_top1_production", True)
             and get_disagg().disaggregation_mode != "prefill"
         ):
             self._warmup_greedy_top1_accept()
@@ -1426,6 +1433,13 @@ class TpuSpecWorker(BaseSpecWorker):
         batch: ScheduleBatch | None = None,
     ) -> LogitsOutputMode:
         """DISTRIBUTED_TOP_K when the accept reads only the target's top-k (eligible greedy or candidates)."""
+        if not getattr(self, "_top1_production", True):
+            if self._verify_reads_top_k(
+                greedy=bucket.temperatures is None,
+                candidates=draft_result.draft_candidates is not None,
+            ):
+                return LogitsOutputMode.DISTRIBUTED_TOP_K
+            return LogitsOutputMode.FULL_VOCAB
         if (
             self._verify_top_k_width == 1
             and getattr(self, "_dp_attention", False)
@@ -1470,7 +1484,10 @@ class TpuSpecWorker(BaseSpecWorker):
         if self._verify_top_k_width is None:
             return False
         if self._verify_top_k_width == 1:
-            return greedy
+            # Without VERIFY_TOP1_PRODUCTION the width-1 head is negotiated only
+            # under simulated real-draft-token acceptance, whose accept reads the
+            # top-1 whatever the batch samples.
+            return greedy if getattr(self, "_top1_production", True) else True
         return greedy or candidates
 
     def _accept(
@@ -2188,7 +2205,9 @@ class TpuSpecWorker(BaseSpecWorker):
         assert is_host_padded(sampling_info)
         sampled = not sampling_info.is_all_greedy
         greedy_top1_eligible = (
-            False if sampled else can_use_greedy_top1(batch, sampling_info)
+            (False if sampled else can_use_greedy_top1(batch, sampling_info))
+            if getattr(self, "_top1_production", True)
+            else True
         )
         # Host rows padded to the local bucket; DP attention may run a larger one.
         params = sampling_info.host_params_at(padded_bs) if sampled else {}
@@ -2456,8 +2475,10 @@ class TpuSpecWorker(BaseSpecWorker):
         # when the synced batch confirms every DP rank is greedy (defaulting to
         # FULL_VOCAB when unsynced or when any rank samples).
         assert self._verify_top_k_width in (None, 1), self._verify_top_k_width
-        top1 = self._verify_top_k_width == 1 and not getattr(
-            batch, "is_tpu_sampled_in_batch", True
+        top1 = self._verify_top_k_width == 1 and (
+            not getattr(batch, "is_tpu_sampled_in_batch", True)
+            if getattr(self, "_top1_production", True)
+            else True
         )
         return self._forward_target_verify(
             batch=batch,
@@ -2953,7 +2974,10 @@ class TpuSpecWorker(BaseSpecWorker):
         """verify's candidates acceptance at padded_bs, for drafts sending a q on candidates."""
         vocab_size = self.target_worker.model_runner.model_config.vocab_size
         temperatures, top_ks, _, _ = self._sampling_param_warmup_args(padded_bs)
-        if self._verify_top_k_width == TARGET_CANDIDATES:
+        if self._verify_top_k_width == TARGET_CANDIDATES or (
+            self._verify_top_k_width is not None
+            and not getattr(self, "_top1_production", True)
+        ):
             rows = padded_bs * self.num_verify_rows
             warmup_compiled_op(
                 accept_top_k_candidates_step,

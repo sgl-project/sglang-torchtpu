@@ -383,6 +383,12 @@ class TpuEnvs:
     # top-1 token. Non-greedy or ineligible batches fall back to full logits.
     # False disables the top-1 verify op altogether.
     SGLANG_TPU_DSV41_VERIFY_TOP1 = EnvBool(True)
+    # With VERIFY_TOP1: True takes the top-1 verify in real serving as well, for
+    # eligible greedy batches only, with the attention-DP vote on whether any rank
+    # samples and the width-1 greedy accept warmup. False (default) keeps the
+    # top-1 verify to simulated real-draft-token acceptance, where every verify
+    # of the width-1 head reads only the top-1.
+    SGLANG_TPU_DSV41_VERIFY_TOP1_PRODUCTION = EnvBool(False)
     # The DSpark draft's base logits (compute_base_logits) score against the LM head's
     # BF16 vocab slice even when VOCAB_PARALLEL_FP8 gives the target the FP8 copy.
     SGLANG_TPU_DSV41_DRAFT_BF16_LOGITS = EnvBool(False)

@@ -579,9 +579,12 @@ class TpuBlockSpecWorker(TpuSpecWorker):
         sampled_anywhere = bool(getattr(batch, "is_tpu_sampled_in_batch", True))
         if self._simulate_acc_len <= 0 and sampled_anywhere:
             return None
+        # Without VERIFY_TOP1_PRODUCTION a width-1 verify reads the top-1 for any batch.
+        production = getattr(self, "_top1_production", True)
         return self._fused_accept_variant_of(
             padded_bs=pbs,
-            has_top_k=self._verify_top_k_width == 1 and not sampled_anywhere,
+            has_top_k=self._verify_top_k_width == 1
+            and (not sampled_anywhere or not production),
             greedy=True,
         )
 

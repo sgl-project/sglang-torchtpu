@@ -54,6 +54,12 @@ def _pending_sampled() -> Optional[int]:
 
 
 def _batch_samples(batch) -> bool:
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import production_top1
+
+    if not production_top1():
+        # WRITER_IN_TAIL's column: whether any request samples.
+        sampling_info = getattr(batch, "sampling_info", None)
+        return bool(sampling_info is not None and not sampling_info.is_all_greedy)
     if batch is None:
         return False
     if getattr(batch, "return_logprob", False) or getattr(batch, "has_grammar", False):
@@ -67,12 +73,17 @@ def _batch_samples(batch) -> bool:
 
 
 def _local_sampled(batch) -> Optional[int]:
-    """WRITER_IN_TAIL / VERIFY_TOP1's column value for this rank (None: neither on)."""
+    """WRITER_IN_TAIL / production VERIFY_TOP1's column value for this rank
+    (None: neither on)."""
     from sglang_tpu.envs import envs as tpu_envs
-    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import verify_top1_wanted
+    from sglang_tpu.models.deepseek_v41.vocab_parallel_head import (
+        production_top1,
+        verify_top1_wanted,
+    )
 
     if not (
-        tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL.get() or verify_top1_wanted()
+        tpu_envs.SGLANG_TPU_DSV41_WRITER_IN_TAIL.get()
+        or (production_top1() and verify_top1_wanted())
     ):
         return None
     return int(
