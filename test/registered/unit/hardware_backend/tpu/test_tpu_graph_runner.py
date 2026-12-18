@@ -149,6 +149,19 @@ class TestTpuGraphRunner(CustomTestCase):
         precompile_patcher = patch(DECODER_POLICY_PRECOMPILE)
         self.mock_precompile = precompile_patcher.start()
         self.addCleanup(precompile_patcher.stop)
+        # The cross-rank graph check needs a real nn.Module and TP group;
+        # test_rank_invariance.py covers it.
+        rank_invariance_patcher = patch(
+            "sglang_tpu.graph_runner.tpu_graph_runner.rank_invariance"
+        )
+        self.mock_rank_invariance = rank_invariance_patcher.start()
+        self.addCleanup(rank_invariance_patcher.stop)
+        tp_group_patcher = patch(
+            "sglang_tpu.graph_runner.tpu_graph_runner.get_tp_group",
+            return_value=SimpleNamespace(cpu_group="tp-cpu-group"),
+        )
+        tp_group_patcher.start()
+        self.addCleanup(tp_group_patcher.stop)
         dispatch_patcher = patch(
             "sglang_tpu.graph_runner.tpu_graph_runner._resolve_fused_op_dispatch"
         )
@@ -569,6 +582,19 @@ class TestTpuGraphRunner(CustomTestCase):
         ):
             TpuGraphRunner(self._runner_for(model))
         self.assertEqual(events, ["precompile", "snapshot", "install"])
+
+    def test_ranks_compare_graphs_after_model_precompile(self):
+        """The cross-rank comparison must see the warmup's graphs, so it runs
+        after precompile, on the TP CPU group, with the model's ranks lifted."""
+        events = []
+        self.mock_precompile.side_effect = lambda *a, **k: events.append("precompile")
+        self.mock_rank_invariance.check.side_effect = lambda group: events.append(
+            ("check", group)
+        )
+        model = self._annotate(_model_with(forward=MagicMock()))
+        TpuGraphRunner(self._runner_for(model))
+        self.mock_rank_invariance.lift_ranks.assert_called_once_with(model)
+        self.assertEqual(events, ["precompile", ("check", "tp-cpu-group")])
 
     def test_checker_is_not_armed_unless_opted_in(self):
         model = self._annotate(_model_with(forward=MagicMock()))
