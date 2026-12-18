@@ -84,6 +84,7 @@ class TestHostLayouts(CustomTestCase):
                                 "get_memory",
                                 return_value=SimpleNamespace(
                                     hicache_ratio=1.0,
+                                    hicache_state_ratio=None,
                                     hicache_size=0,
                                     hicache_mem_layout=layout,
                                 ),

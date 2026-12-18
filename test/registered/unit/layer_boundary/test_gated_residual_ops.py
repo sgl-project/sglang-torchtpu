@@ -182,7 +182,7 @@ class TestGatedResidualOps(CustomTestCase):
                 ):
                     # A MoE model type, whose layers run sparse FFNs.
                     _, ffn = _build_qwen4_exp_stages(
-                        SimpleNamespace(model_type="qwen4_exp_text"),
+                        SimpleNamespace(model_type="qwen4_exp_text", num_experts=256),
                         0,
                         state.residual_ops(),
                     )

@@ -283,16 +283,17 @@ if [[ "$WORLD_SIZE_DEVICES" == "1" ]]; then
     # process-group init (process_group_tpu.cc: "expected exactly one TPU
     # device per PyTorch process."). On a multichip host the PjRt client would
     # otherwise see all chiplets — pin to chiplet 0 with single-chip bounds.
-    export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS:-0}
+    export TPU_VISIBLE_CHIPS=${TPU_VISIBLE_CHIPS:-${TPU_VISIBLE_DEVICES:-0}}
+    export TPU_VISIBLE_DEVICES=${TPU_VISIBLE_DEVICES:-$TPU_VISIBLE_CHIPS}
     export TPU_CHIPS_PER_HOST_BOUNDS=${TPU_CHIPS_PER_HOST_BOUNDS:-1,1,1}
     export TPU_HOST_BOUNDS=${TPU_HOST_BOUNDS:-1,1,1}
 else
     # tp*pp>1: leave all chiplets visible. hardware_backend/tpu/patches.py::
     # _prepare_tpu_env(world_size=TP_SIZE*PP_SIZE) sets TORCH_TPU_TOPOLOGY and
     # TORCH_TPU_SLICEBUILDER_ADDRESSES per-worker, so do NOT pin
-    # TPU_VISIBLE_CHIPS / TPU_CHIPS_PER_HOST_BOUNDS — that would mask chiplets
-    # and break the slicebuilder handshake.
-    unset TPU_VISIBLE_CHIPS TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS 2>/dev/null || true
+    # TPU_VISIBLE_CHIPS / TPU_VISIBLE_DEVICES / TPU_CHIPS_PER_HOST_BOUNDS —
+    # that would mask chiplets and break the slicebuilder handshake.
+    unset TPU_VISIBLE_CHIPS TPU_VISIBLE_DEVICES TPU_CHIPS_PER_HOST_BOUNDS TPU_HOST_BOUNDS 2>/dev/null || true
 fi
 
 # SGLANG_PLATFORM / SGLANG_TPU_OVERLAP_PROFILE / MATERIALIZE_COLLECTIVE_TENSORS
@@ -319,11 +320,12 @@ ENABLE_COMPILE_CACHE=${ENABLE_COMPILE_CACHE:-1}
 TORCH_TPU_TIER2_NAME=${TORCH_TPU_TIER2_NAME:-torchtpu_${MODEL_SLUG}}
 TORCH_TPU_TIER3_ROOT=${TORCH_TPU_TIER3_ROOT:-$HOME/.cache/torch_tpu_compile_cache}
 if [[ "$ENABLE_COMPILE_CACHE" == "1" ]]; then
-    mkdir -p "$TORCH_TPU_TIER3_ROOT"
-    mkdir -p "/dev/shm/torch_tpu_cache/$TORCH_TPU_TIER2_NAME" 2>/dev/null || true
-    export TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE="$TORCH_TPU_TIER2_NAME"
-    export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT="$TORCH_TPU_TIER3_ROOT"
-    export TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_LOCAL_BACKUP_TASK=1
+    export TORCH_TPU_TIER2_COMPILATION_CACHE="${TORCH_TPU_TIER2_COMPILATION_CACHE:-$TORCH_TPU_TIER2_NAME}"
+    export TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT="${TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT:-$TORCH_TPU_TIER3_ROOT}"
+    mkdir -p "$TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT"
+    if [[ "$TORCH_TPU_TIER2_COMPILATION_CACHE" != "disabled" ]]; then
+        mkdir -p "/dev/shm/torch_tpu_cache/$TORCH_TPU_TIER2_COMPILATION_CACHE" 2>/dev/null || true
+    fi
 else
     # Not exporting a name is not enough: with no tier-2 name torch_tpu falls
     # back to an implicit tier-2 cache, /dev/shm/torch_tpu_cache/default,

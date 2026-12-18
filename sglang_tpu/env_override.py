@@ -15,19 +15,6 @@ logger = get_logger(__name__)
 
 _LIBTPU_INIT_ARGS = "LIBTPU_INIT_ARGS"
 
-# Mirror legacy compilation-cache env vars to their renamed counterparts.
-# TODO(wyzhang): Remove after the TorchTPU upgrade completes.
-_COMPILATION_CACHE_ENV_RENAMES = (
-    (
-        "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
-        "TORCH_TPU_TIER2_COMPILATION_CACHE",
-    ),
-    (
-        "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
-        "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
-    ),
-)
-
 # Append instead of setdefault so caller-supplied flags are preserved.
 _SPARSE_CORE_OFFLOAD_OVERRIDES = (
     # TODO(wyzhang): drop after the torchtpu fix.
@@ -91,6 +78,13 @@ _VMEM_PREFETCH_SAFE_MIN_TOKENS = 4096 * 64
 # prefetch schedule.
 _VMEM_PREFETCH_MIN_LAYERS = 35
 
+# Run all-to-alls asynchronously; by default XLA:TPU runs them synchronously.
+# Appended only for diffusion workers (multimodal_gen/worker.py).
+ASYNC_ALL_TO_ALL_FLAGS = (
+    "--xla_tpu_enable_async_all_to_all=true",
+    "--xla_tpu_force_async_all_to_all=true",
+)
+
 
 def _flag_name(flag: str) -> str:
     return flag.split("=", 1)[0]
@@ -112,24 +106,9 @@ def _override_libtpu_flags(flags: tuple[str, ...]) -> list[str]:
     return to_append
 
 
-def _set_renamed_compilation_cache_envs() -> list[str]:
-    added = []
-    for old_name, new_name in _COMPILATION_CACHE_ENV_RENAMES:
-        if old_name in os.environ and new_name not in os.environ:
-            os.environ[new_name] = os.environ[old_name]
-            added.append(new_name)
-    return added
-
-
 def apply_tpu_env_overrides() -> None:
     """Apply TPU env overrides."""
     os.environ.setdefault("TORCH_TPU_ALLOW_LEGACY_DEVICE_APIS", "1")
-    added = _set_renamed_compilation_cache_envs()
-    if added:
-        logger.info(
-            "TPU env_override set renamed compilation-cache env var(s): %s",
-            " ".join(added),
-        )
 
     appended = _override_libtpu_flags(
         _SPARSE_CORE_OFFLOAD_OVERRIDES
@@ -192,16 +171,28 @@ def apply_prefill_cp_sparse_core_override(*, attn_cp_size: int) -> None:
         )
 
 
-def apply_decode_cp_sparse_core_override(*, dcp_size: int) -> None:
+def apply_decode_cp_sparse_core_override(
+    *, dcp_size: int, use_spmd_compile: bool = False
+) -> None:
     """Turn off the SparseCore offloads that break decode context parallelism.
 
     Called with the resolved ``--dcp-size`` before workers spawn, so they
     inherit the flags; without decode context parallelism the offloads keep
-    the libtpu defaults.
+    the libtpu defaults. Under ``--use-spmd-compile``, all TP ranks share one
+    program so the SparseCore all-gather offload stays enabled.
     """
     if dcp_size <= 1:
         return
-    appended = _override_libtpu_flags(_DECODE_CP_SPARSE_CORE_OVERRIDES)
+    flags = (
+        tuple(
+            f
+            for f in _DECODE_CP_SPARSE_CORE_OVERRIDES
+            if "collective_offload_all_gather" not in f
+        )
+        if use_spmd_compile
+        else _DECODE_CP_SPARSE_CORE_OVERRIDES
+    )
+    appended = _override_libtpu_flags(flags)
     if appended:
         logger.info(
             "TPU env_override: decode context parallelism (--dcp-size %d); "

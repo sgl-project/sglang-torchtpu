@@ -964,6 +964,10 @@ class ExecMoe(msgspec.Struct):
         fn="sglang.srt.arg_groups.model_override_base.ep_scale_joiner_of",
         doc="Whether it is a scale-up joiner specifically.",
     )
+    is_ep_offset_joiner = Derived(
+        fn="sglang.srt.arg_groups.model_override_base.ep_offset_joiner_of",
+        doc="Whether it takes a specific global rank (scale, or recover at offset > 0).",
+    )
     enable_fused_moe_sum_all_reduce: A[
         bool,
         "Enable fused moe triton and sum all reduce.",

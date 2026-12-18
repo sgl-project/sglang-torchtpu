@@ -26,6 +26,7 @@ from sglang.srt.configs.ernie55 import ERNIE5_5_MOE_ARCH
 from sglang.srt.environ import envs
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import attn_dp_enabled_of, get_platform
+from sglang.srt.speculative.spec_registry import supports_pd_decode_radix_cache
 
 if TYPE_CHECKING:
     from sglang.srt.server_args import ServerArgs
@@ -190,8 +191,7 @@ def handle_speculative_decoding(server_args: ServerArgs) -> None:
     if (
         cfg.disaggregation_mode == "decode"
         and cfg.disaggregation_decode_enable_radix_cache
-        and cfg.speculative_algorithm
-        not in (None, "DFLASH", "DSPARK", "EAGLE", "EAGLE3")
+        and not supports_pd_decode_radix_cache(cfg.speculative_algorithm, cfg)
     ):
         raise ValueError(
             "--disaggregation-decode-enable-radix-cache is incompatible "

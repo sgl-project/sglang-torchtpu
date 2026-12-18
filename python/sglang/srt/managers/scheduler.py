@@ -649,6 +649,8 @@ class Scheduler(
         # so patching them afterwards is a no-op.
         maybe_revert_pr_fix()
 
+        self.init_scheduler_extension()
+
         # Launch a model worker and draft model worker if using speculative decoding
         self.init_model_worker()
 
@@ -1256,6 +1258,10 @@ class Scheduler(
             self.attn_dp_enabled or get_parallel().dp_rank in (None, 0)
         ):
             torch_compile_bundle.save(bundle_path)
+
+    def init_scheduler_extension(self):
+        """Create this scheduler's platform-owned backend collaborators."""
+        self.scheduler_extension = current_platform.get_scheduler_extension_cls()()
 
     def init_model_worker(self):
         # Load model weights.
@@ -3219,6 +3225,13 @@ class Scheduler(
             get_total_prefill_busy_us=lambda: self.total_prefill_busy_us,
             get_decode_moment_totals=lambda: self.decode_moment_totals,
             get_waiting_storage_span=self.tree_cache.waiting_storage_span,
+            # The embedded Rust listener counts its generations as it drains
+            # them; the receiver counts a TokenizerManager's.
+            get_received=lambda: (
+                self.rust_server.received
+                if self.rust_server is not None
+                else self.request_receiver.received
+            ),
         )
 
     def init_kv_weight_version_tracker(self) -> None:

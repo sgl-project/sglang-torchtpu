@@ -65,10 +65,9 @@ def build_pp_permute_op(perm: tuple[tuple[int, int], ...]) -> Any:
     import jax
     from jax.experimental.shard_map import shard_map
     from jax.sharding import PartitionSpec
-    from torch_tpu._internal.pallas import get_pallas_mesh, jax_op
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    mesh = get_pallas_mesh(("pp",), (world_size,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("pp",), (world_size,))
     spec = PartitionSpec()
 
     def shift(x: jax.Array) -> jax.Array:
@@ -83,7 +82,7 @@ def build_pp_permute_op(perm: tuple[tuple[int, int], ...]) -> Any:
             check_rep=False,
         )(x)
 
-    op = jax_op(
+    op = torch.tpu.pallas.jax_op(
         f"{_OP_NAME}_{len(_OPS)}",
         shift,
         mesh=mesh,
@@ -118,10 +117,9 @@ def build_pp_pair_permute_op(perm: tuple[tuple[int, int], ...]) -> Any:
     import jax
     from jax.experimental.shard_map import shard_map
     from jax.sharding import PartitionSpec
-    from torch_tpu._internal.pallas import get_pallas_mesh, jax_op
 
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
-    mesh = get_pallas_mesh(("pp",), (world_size,))
+    mesh = torch.tpu.pallas.get_pallas_mesh(("pp",), (world_size,))
     spec = PartitionSpec()
 
     def shift(x: jax.Array, a: jax.Array) -> tuple[jax.Array, jax.Array]:
@@ -136,7 +134,7 @@ def build_pp_pair_permute_op(perm: tuple[tuple[int, int], ...]) -> Any:
             check_rep=False,
         )(x, a)
 
-    op = jax_op(
+    op = torch.tpu.pallas.jax_op(
         f"{_PAIR_OP_NAME}_{len(_PAIR_OPS)}",
         shift,
         mesh=mesh,

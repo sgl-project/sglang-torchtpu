@@ -7,12 +7,15 @@ One device per process (no mesh). Each op is a
 ``models.deepseek_v41.kernels.index_candidates``. ``write_index_k`` donates
 the cache and returns its new value; the caller does ``index_k.copy_(result)``.
 
-Layout (``memory_pool.DSV41TPUTokenToKVPool.get_index_k``): uint8
-``[P, 33, 4, 128]`` (``fp8.pages``); the kernels view it as int32
-``[P * 33, 128]`` rows without a copy. Record ``full_loc // r``
-lives on indexer page ``record // 128``; the per-request indexer page table is
-``expand_index_page_table`` of the full page table for ratio 1 (full page p ->
-indexer pages 2p, 2p + 1) and the full page table itself for ratio 2.
+Layout (``memory_pool.DSV41TPUTokenToKVPool.get_index_k_root`` /
+``get_index_k``): tile-aligned packed FP8 int32 roots
+``[P_full, rows_per_full, 128]`` and flat views ``[P * page_stride, 128]``
+(``page_stride=36`` for ratio 1, ``40`` for ratio 2; ``fp8.pages.cache_layout``
+also accepts tight uint8 ``[P, 33, 4, 128]`` when ``page_stride=0``). Record
+``full_loc // r`` lives on indexer page ``record // 128``; the per-request
+indexer page table is ``expand_index_page_table`` of the full page table for
+ratio 1 (full page p -> indexer pages 2p, 2p + 1) and the full page table
+itself for ratio 2.
 
 Numerics follow the vllm-torchtpu epic (``indexer_fp8._quantize_query``,
 ``_produce_index_k``): Q and K are RoPE'd and rounded to BF16, then quantized
@@ -55,8 +58,14 @@ def _write_index_k(
     index_k: jax.Array,
     records: jax.Array,
     keys: jax.Array,
+    page_stride: int = 0,
 ) -> jax.Array:
-    return write_index_keys(index_k, records, keys.astype(jnp.bfloat16))
+    return write_index_keys(
+        index_k,
+        records,
+        keys.astype(jnp.bfloat16),
+        page_stride=page_stride or None,
+    )
 
 
 def _compact(ids: jax.Array) -> jax.Array:
@@ -105,6 +114,7 @@ def _select(
     topk: int,
     block_size: int,
     publish: bool,
+    page_stride: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
     page_size = index_k.shape[-1]
     tokens, count = candidates.shape
@@ -141,6 +151,7 @@ def _select(
             publish,
             True,
             width,
+            page_stride=page_stride or None,
         )
         return _compact(selected[:, :k]), published
 
@@ -159,11 +170,18 @@ def _prepare_candidates(
     candidates: jax.Array,
     requests: jax.Array,
     block_size: int,
+    page_stride: int = 0,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     page_size = index_k.shape[-1]
     width = index_pages.shape[1] * page_size
     return prepare_candidate_keys(
-        index_k, index_pages, candidates, requests, block_size, width
+        index_k,
+        index_pages,
+        candidates,
+        requests,
+        block_size,
+        width,
+        page_stride=page_stride or None,
     )
 
 
@@ -275,14 +293,18 @@ def write_index_k(
     index_k: torch.Tensor,
     records: torch.Tensor,
     keys: torch.Tensor,
+    *,
+    page_stride: int = 0,
 ) -> torch.Tensor:
     """Quantize normed, RoPE'd BF16 ``keys`` [N, 128] and write them at ``records``.
 
     ``records`` [N] i32 is ``full_loc // r`` per compressed key; -1 skips, and
-    valid records must be unique. Returns the new ``index_k``; the caller does
+    valid records must be unique. ``page_stride`` gives the word-row stride
+    between 128-record pages for tile-aligned ``int32`` caches (0 for tight
+    ``uint8`` pages). Returns the new ``index_k``; the caller does
     ``index_k.copy_(...)``.
     """
-    return _op("write_index_k")(index_k, _i32(records), keys)
+    return _op("write_index_k")(index_k, _i32(records), keys, int(page_stride))
 
 
 def select(
@@ -297,6 +319,7 @@ def select(
     topk: int = INDEX_TOPK,
     block_size: int = CANDIDATE_BLOCK_SIZE,
     publish: bool = False,
+    page_stride: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Top-``topk`` logical compressed ids per query from the packed FP8 cache.
 
@@ -326,6 +349,7 @@ def select(
         topk,
         block_size,
         publish,
+        int(page_stride),
     )
 
 
@@ -336,6 +360,7 @@ def prepare_candidates(
     requests: torch.Tensor,
     *,
     block_size: int = CANDIDATE_BLOCK_SIZE,
+    page_stride: int = 0,
 ) -> tuple[torch.Tensor, ...]:
     """Gather the packed FP8 K of every query's candidate blocks, once per batch.
 
@@ -351,6 +376,7 @@ def prepare_candidates(
         _i32(candidates),
         _i32(requests),
         block_size,
+        int(page_stride),
     )
 
 

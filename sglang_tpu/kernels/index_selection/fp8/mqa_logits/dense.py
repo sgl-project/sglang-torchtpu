@@ -24,7 +24,7 @@ from sglang_tpu.kernels.index_selection.fp8.mqa_logits.utils import (
 )
 from sglang_tpu.kernels.index_selection.fp8.pages import (
     TOKENS_PER_ROW,
-    page_rows,
+    cache_layout,
 )
 from sglang_tpu.kernels.index_selection.fp8.tuned import (
     PACKED_FP8_MQA_CONFIG,
@@ -56,19 +56,33 @@ def _pick(future, ends, values):
 class _DenseKernel:
     """Refs and static tiling of one call."""
 
-    def __init__(self, smem, inputs, refs, config, info, reuse_keys, skip_tail_padding):
+    def __init__(
+        self,
+        smem,
+        inputs,
+        refs,
+        config,
+        info,
+        reuse_keys,
+        skip_tail_padding,
+        page_stride=None,
+    ):
         self.out, scratch = refs
         self.offsets, self.lengths, query_start = smem
         self.config, self.reuse_keys = config, reuse_keys
         self.skip_tail_padding = skip_tail_padding
         self.mxu_size, self.sublanes = info.mxu_column_size, info.num_sublanes
         self.q, weights, cache, self.table = inputs
-        _, fields, _, page_size = cache.shape
-        self.page_size, self.page_rows = page_size, page_rows(cache.shape)
-        self.key_words = fields - 1
-        self.pool = cache.bitcast(jnp.int32).reshape(
-            cache.shape[0] * self.page_rows, TOKENS_PER_ROW
+        pages, fields, page_size, rows_per_page, row_stride = cache_layout(
+            cache.shape,
+            cache.dtype,
+            page_stride=page_stride,
+            head_dim=self.q.shape[-1],
         )
+        self.page_size, self.page_rows = page_size, rows_per_page
+        self.key_words = fields - 1
+        raw = cache if cache.dtype == jnp.int32 else cache.bitcast(jnp.int32)
+        self.pool = raw.reshape(pages * row_stride, TOKENS_PER_ROW)
         buffers, semaphores = scratch
         self.queries, keys, self.scores, self.counts, self.pages, self.padding = (
             buffers[:6]
@@ -422,6 +436,7 @@ def _kernel(static, offsets, lengths, query_start, inputs, *refs):
         "query_count",
         "reuse_keys",
         "skip_tail_padding",
+        "page_stride",
     )
 )
 def fp8_paged_mqa_logits(
@@ -439,6 +454,7 @@ def fp8_paged_mqa_logits(
     query_count: int | None = None,
     reuse_keys: bool = False,
     skip_tail_padding: bool = False,
+    page_stride: int | None = None,
 ) -> jax.Array:
     """Return FP32 scores for the query window (invalid positions default to -inf).
 
@@ -461,8 +477,9 @@ def fp8_paged_mqa_logits(
     """
     tokens, heads, dim = q.shape
     tokens = tokens if query_count is None else query_count
-    pages, _, _, page_size = kv_cache.shape
-    rows_per_page = page_rows(kv_cache.shape)
+    pages, _, page_size, rows_per_page, row_stride = cache_layout(
+        kv_cache.shape, kv_cache.dtype, page_stride=page_stride, head_dim=dim
+    )
     tile, config = paged_mqa_query_tile(query_size, heads), PACKED_FP8_MQA_CONFIG
     key_tile = paged_mqa_key_tile(max_model_len, page_size, config.key_tile)
     config = replace(
@@ -477,7 +494,7 @@ def fp8_paged_mqa_logits(
     page_ids = block_table[:, :page_count]
     pad = ((0, 0), (0, page_count - page_ids.shape[1]))
     page_ids = jnp.pad(page_ids, pad, constant_values=-1)
-    table = _encode_page_table(page_ids, pages, rows_per_page)
+    table = _encode_page_table(page_ids, pages, row_stride)
     page_count = pl.cdiv(tile_pages, info.num_lanes) * info.num_lanes
     table = table.reshape(page_ids.shape[0], -1, tile_pages)
     table = jnp.pad(table, ((0, 0), (0, 0), (0, page_count - tile_pages)))
@@ -496,7 +513,7 @@ def fp8_paged_mqa_logits(
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     inputs = (q, weights * q_scale, kv_cache, table)
     reuse_keys = reuse_keys and width == config.key_tile
-    kernel = partial(_kernel, (config, info, reuse_keys, skip_tail_padding))
+    kernel = partial(_kernel, (config, info, reuse_keys, skip_tail_padding, row_stride))
     out_shape = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
     result = pl.pallas_call(
         kernel,

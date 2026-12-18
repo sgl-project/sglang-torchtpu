@@ -2371,6 +2371,43 @@ def combine_step_tokens(t_local):
     return 0
 
 
+def combine_prefetch_bytes(t_local, topk, *, scale_words=None):
+    """SMEM bytes the combine kernel's scalar-prefetched tables take.
+
+    The plain build prefetches pos (int32) and coef (f32), each
+    t_local * topk long. The fused-scales build (``scale_words`` set)
+    prefetches pos, the mirror indices (int32) and the router weights (f32),
+    each t_local * topk long, plus the ``scale_words`` f32 of the
+    arrival-scale mirror.
+    """
+    word = 4  # int32 and f32 alike
+    if scale_words is None:
+        return 2 * t_local * topk * word
+    return (3 * t_local * topk + scale_words) * word
+
+
+def combine_tables_fit(t_local, topk, *, scale_words=None, info=None):
+    """Whether the combine kernel's prefetched tables fit host.smem_budget.
+
+    Where they do not, the layer keeps the fused XLA gather epilogue instead
+    of failing Mosaic's SMEM allocation.
+    """
+    need = combine_prefetch_bytes(t_local, topk, scale_words=scale_words)
+    return need <= host.smem_budget(info)
+
+
+def _require_combine_tables_fit(t_local, topk, *, scale_words, info):
+    if not combine_tables_fit(t_local, topk, scale_words=scale_words, info=info):
+        need = combine_prefetch_bytes(t_local, topk, scale_words=scale_words)
+        raise ValueError(
+            f"the combine kernel's prefetched tables for t_local={t_local}, "
+            f"topk={topk} take {need} bytes, over the "
+            f"{host.smem_budget(info)}-byte SMEM budget "
+            f"({info.smem_capacity_bytes} bytes less "
+            f"{host.SMEM_HEADROOM_BYTES} of headroom)"
+        )
+
+
 def _build_combine_kernel(
     *, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype, fuse_scales=False
 ):
@@ -2396,6 +2433,17 @@ def _build_combine_kernel(
     are shared by the two builds; the choice is static at trace time.
     """
     tb = combine_step_tokens(t_local)
+    if not tb:
+        raise ValueError(
+            f"the combine kernel needs t_local >= {COMBINE_MIN_TOKENS} with an "
+            f"aligned step count, got t_local={t_local}"
+        )
+    info = pltpu.get_tpu_info()
+    # The fused build's mirror size arrives with the call; fn_with_scales
+    # checks the whole budget then.
+    _require_combine_tables_fit(
+        t_local, topk, scale_words=0 if fuse_scales else None, info=info
+    )
     steps = t_local // tb
     gt = COMBINE_GROUP
     groups = tb // gt
@@ -2509,7 +2557,7 @@ def _build_combine_kernel(
         ),
         out_shape=jax.ShapeDtypeStruct((t_local, hidden), out_dtype),
         compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=host.vmem_limit(), disable_bounds_checks=True
+            vmem_limit_bytes=host.vmem_limit(info), disable_bounds_checks=True
         ),
         name=(
             f"moe_v2_combine_t{t_local}_k{topk}_b{tb}"
@@ -2520,6 +2568,9 @@ def _build_combine_kernel(
     if fuse_scales:
 
         def fn_with_scales(arrivals, arrival_scales, scl, topk_weights, pos):
+            _require_combine_tables_fit(
+                t_local, topk, scale_words=arrival_scales.size, info=info
+            )
             return call(
                 pos.astype(jnp.int32).reshape(-1),
                 scl.astype(jnp.int32).reshape(-1),

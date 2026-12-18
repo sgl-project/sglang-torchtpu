@@ -803,6 +803,100 @@ class TestRaggedPagedAttentionV3(unittest.TestCase):
         self._run_and_compare(inputs, distribution=(1, 1, 2))
 
     # ------------------------------------------------------------------ #
+    # Per-sequence page_indices clamp.
+    # ------------------------------------------------------------------ #
+
+    def test_kv_block_past_last_page(self):
+        """KV blocks that run past a row's last page, and past the table end
+        for the last row, still match the reference and keep the live cache."""
+        self.PAGES_PER_SEQ = 3
+        inputs = self._build_inputs(
+            [(48, 8), (40, 1), (48, 1)], noncontiguous_pages=True
+        )
+        self._run_and_compare(
+            inputs,
+            distribution=(0, 0, 3),
+            m_block_sizes=(8, 32, 8, 16),
+            check_live_cache=True,
+        )
+
+    def test_kv_len_overrun_stays_in_own_pages(self):
+        """A row whose kv_len overruns its page_indices slots must not read or
+        write the next row's pages (issue #2656)."""
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.ragged_paged_attention_v3 import (
+            ragged_paged_attention,
+            ref_ragged_paged_attention,
+        )
+
+        self.PAGES_PER_SEQ = 2
+        self.TOTAL_NUM_PAGES = 4
+        # Valid layout: row 0 owns pages [0, 1], row 1 owns pages [2, 3].
+        inputs = self._build_inputs([(24, 4), (24, 4)])
+        # Row 0 keeps kv_len 24 (2 pages) but gets only slot 0 (page 0);
+        # slots 1-2 are row 1's pages 2-3, slot 3 is unused padding.
+        page_indices = jnp.asarray([0, 2, 3, 1], dtype=jnp.int32)
+        cu_kv_lens = jnp.asarray([0, 1, 3], dtype=jnp.int32) * self.PAGE_SIZE
+        row1_pages = [2, 3]
+        sm_scale = 1.0 / float(np.sqrt(self.HEAD_DIM))
+
+        def run(kv_fused):
+            return ragged_paged_attention(
+                inputs["q"].copy(),
+                inputs["new_k"].copy(),
+                inputs["new_v"].copy(),
+                kv_fused.copy(),
+                inputs["kv_lens"],
+                page_indices,
+                inputs["cu_q_lens"],
+                cu_kv_lens,
+                jnp.asarray((0, 0, 2), dtype=jnp.int32),
+                None,  # custom_mask
+                None,  # attention_sink
+                sm_scale=sm_scale,
+            )
+
+        out, cache = run(inputs["kv_fused"])
+
+        # Write path: row 1's pages hold only their old KV plus row 1's own
+        # new tokens.
+        cache = np.asarray(cache).reshape(
+            self.TOTAL_NUM_PAGES, self.PAGE_SIZE, inputs["num_kv_heads"], 2, -1
+        )
+        for page in row1_pages:
+            for kv, ref_pages in ((0, "ref_kpages"), (1, "ref_vpages")):
+                np.testing.assert_array_equal(
+                    cache[page, :, :, kv].astype(np.float32),
+                    np.asarray(inputs[ref_pages][page]).astype(np.float32),
+                )
+
+        # Row 1's output matches the reference on its own pages.
+        ref_out = ref_ragged_paged_attention(
+            inputs["q"][4:8],
+            inputs["ref_kpages"],
+            inputs["ref_vpages"],
+            inputs["kv_lens"][1:],
+            jnp.asarray([row1_pages], dtype=jnp.int32),
+            jnp.asarray([0, 4], dtype=jnp.int32),
+            jnp.asarray([1], dtype=jnp.int32),
+            sm_scale=sm_scale,
+        )
+        diff = jnp.abs(ref_out.astype(jnp.float32) - out[4:8].astype(jnp.float32)).max()
+        self.assertLess(float(diff), self.TOLERANCE)
+
+        # Read path: row 0's output does not depend on row 1's pages.
+        kv_fused = inputs["kv_fused"]
+        perturbed = kv_fused.at[jnp.asarray(row1_pages)].set(
+            kv_fused[jnp.asarray(row1_pages)] * -2 + 1
+        )
+        out_perturbed, _ = run(perturbed)
+        np.testing.assert_array_equal(
+            np.asarray(out[:4], dtype=np.float32),
+            np.asarray(out_perturbed[:4], dtype=np.float32),
+        )
+
+    # ------------------------------------------------------------------ #
     # fp8 KV cache cases.
     #
     # The cache is stored as fp8 (e4m3 / e5m2); K/V are quantized before the

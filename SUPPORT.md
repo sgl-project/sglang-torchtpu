@@ -208,7 +208,7 @@ All kernels are tuned for TPU7x. The Pallas kernels check for TPU v4 or newer, b
 | --- | --- | --- | --- | --- |
 | Vision-language (Qwen3-VL, Qwen3.5-VL, Kimi MoonViT, Gemma 4 vision) | Nightly (Qwen3-VL, Qwen3.5) | Nightly (Qwen3-VL PD) | **Supported** | Compiled vision encoders with shape buckets; host-side embedding scatter by default. |
 | Diffusion (Wan2.2, Wan2.2-Animate-2, FLUX.2-klein, Z-Image-Turbo, LTX-2, Pika-H3-Flex, LingBot-Video-MoE, Qwen-Image, Qwen-Image-2.1, VDN-H3, JoyAI-Echo, LTX-2.3, LTX-2.5) | Nightly (ext; Wan2.2-TI2V-5B on 1 core, SDPA) | Nightly (ext, collectives) | **Experimental** | Pallas splash attention (`--attention-backend tpu_splash_attn`; the default under `--ring-degree`, SDPA otherwise), torch.compile with the `tpu` backend, Ulysses and K/V all-gather ring sequence parallelism, spatial-parallel Wan VAE decode. Launch scripts and tpu7x numbers: [benchmark/tpu/diffusion](benchmark/tpu/diffusion/README.md). |
-| Prompt and input logprobs | CI (0.6B) | — | **Supported** | Env-gated. Not under DP attention or PP. |
+| Prompt and input logprobs | CI (0.6B) | — | **Supported** | Env-gated. Not under DP attention; under PP the last stage returns them. |
 | Structured output / grammar | — | — | **Experimental** | Works through the eager sampler path; excluded from the spec-decode fast path. No TPU test yet. |
 | Function calling | — | — | **Experimental** | Same as structured output. |
 

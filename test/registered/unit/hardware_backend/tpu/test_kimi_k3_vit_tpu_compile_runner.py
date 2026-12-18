@@ -184,19 +184,20 @@ class TestKimiK3VitRunner(CustomTestCase):
 
     def test_attention_is_the_registered_tpu_backend(self):
         from sglang.srt.layers.attention import vision
+        from sglang_tpu.attention.vision import VisionTpuAttention
         from sglang_tpu.attention.vision_splash import VisionTpuSplashAttention
         from sglang_tpu.tpu_platform import _register_attention_backends
 
         # The splash switch picks the "tpu" entry; off keeps the flash op.
         flag = envs.SGLANG_TPU_ENABLE_VISION_SPLASH_ATTENTION
         for enabled, expected in (
-            (False, vision.VisionTpuAttention),
+            (False, VisionTpuAttention),
             (True, VisionTpuSplashAttention),
         ):
             with (
                 self.subTest(enabled=enabled),
                 flag.override(enabled),
-                patch.dict(vision.QKV_BACKEND_IMPL, {"tpu": vision.VisionTpuAttention}),
+                patch.dict(vision.QKV_BACKEND_IMPL, {"tpu": VisionTpuAttention}),
             ):
                 _register_attention_backends()
                 self.assertIs(vision.QKV_BACKEND_IMPL["tpu"], expected)
@@ -208,6 +209,12 @@ class TestKimiK3VitRunner(CustomTestCase):
             runner = KimiK3VitTpuCompileRunner(tower.encoder)
         self.assertEqual(len(runner.attention), len(tower.encoder.blocks))
         self.assertTrue(all(type(a) is _SegmentSdpa for a in runner.attention))
+
+        # Built before init_backend() registered "tpu": say so, not KeyError.
+        with patch.dict(vision.QKV_BACKEND_IMPL):
+            vision.QKV_BACKEND_IMPL.pop("tpu", None)
+            with self.assertRaisesRegex(RuntimeError, "not registered"):
+                KimiK3VitTpuCompileRunner(tower.encoder)
 
     def test_buckets_align_to_the_merger(self):
         with envs.SGLANG_TPU_VIT_MAX_PRECOMPILE_PATCHES.override(1024):
@@ -255,9 +262,14 @@ class TestKimiK3VitRunner(CustomTestCase):
 )
 class TestKimiK3VitRunnerOnTpu(CustomTestCase):
     def test_bf16_runner_matches_fp32_tower_and_projector(self):
+        from sglang.srt.layers.attention.vision import QKV_BACKEND_IMPL
+        from sglang_tpu.attention.vision import VisionTpuAttention
+
         tower, projector = _checkpoint_model()
         tpu_tower, tpu_projector = _checkpoint_model("tpu", torch.bfloat16)
-        runner = KimiK3VitTpuCompileRunner(tpu_tower.encoder)
+        # The "tpu" vision backend; init_backend() registers it in a server.
+        with patch.dict(QKV_BACKEND_IMPL, {"tpu": VisionTpuAttention}):
+            runner = KimiK3VitTpuCompileRunner(tpu_tower.encoder)
         runner.bind(tpu_tower, tpu_projector)
         self.assertTrue(runner.ready)
         runner._patch_buckets = [256, 576, 4900]
