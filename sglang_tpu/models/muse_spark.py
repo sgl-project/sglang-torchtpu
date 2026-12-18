@@ -688,37 +688,17 @@ class MuseSparkMoE(nn.Module):
         self, hidden_states: torch.Tensor, router_input: torch.Tensor
     ) -> torch.Tensor:
         topk_output = self._route(router_input)
+        if (cap := get_global_experts_capturer()) is not None:
+            cap.capture(layer_id=self.layer_idx, topk_indices=topk_output.topk_ids)
         expert_input, _ = self.pre_expert_proj(hidden_states)
         if self.oneshot_gather:
             expert_input = self._gather_columns(expert_input)
         output = self.experts(self.pre_expert_norm(expert_input), topk_output)
-        slots = output
         if not self.experts.handles_moe_reduction:
             output = self._combine_slots(output, topk_output.topk_weights)
-        merged = output
         output, _ = self.post_expert_proj(output)
         if self.oneshot_gather:
             output = self._gather_columns(output)
-        if (cap := get_global_experts_capturer()) is not None:
-            values = [
-                router_input,
-                topk_output.router_logits,
-                topk_output.topk_weights,
-                expert_input,
-                self.pre_expert_norm(expert_input),
-                slots.flatten(1),
-                merged,
-                output,
-            ]
-            stats = torch.stack(
-                [(~torch.isfinite(x)).any(-1).int() for x in values], dim=-1
-            )
-            errors = tensor_model_parallel_all_reduce(stats.float())
-            valid = (errors == 0).all(dim=-1, keepdim=True)
-            cap.capture(
-                layer_id=self.layer_idx,
-                topk_indices=torch.where(valid, topk_output.topk_ids, -1),
-            )
         return output
 
 

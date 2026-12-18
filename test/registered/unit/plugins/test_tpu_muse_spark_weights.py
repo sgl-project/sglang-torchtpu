@@ -62,6 +62,35 @@ class TestMuseSparkWeights(unittest.TestCase):
         torch.testing.assert_close(self.model.lm_head.weight, replacement)
         torch.testing.assert_close(self.model.model.vision_tower.weight, self.vision[1])
 
+    @patch.object(muse_spark, "tensor_model_parallel_all_reduce")
+    @patch.object(muse_spark, "get_global_experts_capturer")
+    def test_capture_preserves_routes_when_a_logit_is_masked(self, capturer, reduce):
+        ids = torch.tensor([[1, 2]])
+        x = torch.ones(1, 4)
+        routes = SimpleNamespace(
+            topk_ids=ids,
+            topk_weights=torch.tensor([[0.6, 0.4]]),
+            router_logits=torch.tensor([[-torch.inf, 2.0, 1.0]]),
+        )
+        reduce.side_effect = lambda stats: stats
+        layer = Mock(layer_idx=3, oneshot_gather=False)
+        layer._route.return_value = routes
+        layer.pre_expert_proj.return_value = (x, None)
+        layer.pre_expert_norm.return_value = x
+        layer.experts.handles_moe_reduction = True
+        layer.experts.return_value = x
+        layer.post_expert_proj.side_effect = lambda value: (value, None)
+
+        output = muse_spark.MuseSparkMoE.forward(layer, x, x)
+
+        torch.testing.assert_close(output, x)
+        capturer.return_value.capture.assert_called_once()
+        captured = capturer.return_value.capture.call_args.kwargs
+        self.assertEqual(captured["layer_id"], 3)
+        torch.testing.assert_close(captured["topk_indices"], ids)
+        layer.pre_expert_norm.assert_called_once_with(x)
+        reduce.assert_not_called()
+
     @patch.object(muse_spark, "get_global_experts_capturer")
     def test_megakernel_cannot_silently_skip_route_capture(self, capturer):
         self.model.vision_enabled = False
