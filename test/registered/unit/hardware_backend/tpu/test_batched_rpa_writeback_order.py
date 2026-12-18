@@ -128,5 +128,44 @@ class TestBatchedRpaPrefixWritebackOrdering(CustomTestCase):
                             self.assertEqual(wb_qs, [])
 
 
+@unittest.skipUnless(importlib.util.find_spec("jax"), "requires JAX")
+class TestBatchedRpaF32Softmax(CustomTestCase):
+    def test_tiles_that_score_in_bf16_are_refused(self):
+        import jax.numpy as jnp
+
+        from sglang_tpu.attention.pallas.batched_rpa import configs
+
+        def serve(**tile):
+            return configs.ServingConfigs(
+                num_seqs=1,
+                num_page_indices=4,
+                total_q_tokens=16,
+                dtype_q=jnp.bfloat16,
+                dtype_kv=jnp.bfloat16,
+                dtype_out=jnp.bfloat16,
+                page_size=256,
+                kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+                f32_softmax=True,
+                **tile,
+            )
+
+        self.assertEqual(serve().softmax_dtype, jnp.float32)
+        for tile in ("ones_v", "transposed", "exp2_softmax"):
+            with self.subTest(tile=tile), self.assertRaisesRegex(ValueError, "f32"):
+                serve(**{tile: True})
+
+    def test_flag_is_refused_with_a_tile_flag_for_every_geometry(self):
+        """The tile flags turn themselves off per geometry; the refusal must not."""
+        from sglang_tpu.attention.pallas.batched_rpa import wrapper
+        from sglang_tpu.envs import envs
+
+        self.assertFalse(wrapper._f32_softmax())
+        with envs.SGLANG_TPU_RPA_F32_SOFTMAX.override(True):
+            self.assertTrue(wrapper._f32_softmax())
+            with envs.SGLANG_TPU_RPA_ONES_V.override(True):
+                with self.assertRaisesRegex(ValueError, "SGLANG_TPU_RPA_ONES_V unset"):
+                    wrapper._f32_softmax()
+
+
 if __name__ == "__main__":
     unittest.main()
