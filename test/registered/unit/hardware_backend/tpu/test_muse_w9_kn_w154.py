@@ -300,11 +300,11 @@ def test_w154_kn_contracts_and_aot():
         assert kw["use_3scope"] is True and kw["fuse_lm_head_argmax"] is True and kw["lmh_tn"] == 512
         assert "_fnlmh_" in nm and 0.0 < im <= cap, (pps_i, sg_v, im)
 
-    # 2. TP=8 B=256 BF16 preserves w153 tile_m=64 + (16, 64) + replica_tile_m=128 + u4g2=False
-    for pps_i, sg_v in ((2, 0), (8, 0), (32, 0), (544, 64)):
+    # 2. TP=8 B=256 BF16 preserves tile_m=64 + (16, 64) + replica_tile_m=128, with Wave-157 u4g2=True (excl. SH32 VMEM OOM)
+    for pps_i, sg_v, exp_u4g2 in ((2, 0, True), (8, 0, True), (32, 0, True), (544, 32, False), (544, 64, True)):
         kw_bf, _, _ = _run_case(8, 256, (34 if sg_v else pps_i), pps_i, lhs_fp8=False, sh_grp=sg_v)
         assert (
-            kw_bf["cfg"].unroll_m16_gmm2 is False
+            kw_bf["cfg"].unroll_m16_gmm2 is exp_u4g2
             and kw_bf["cfg"].tile_m == 64
             and kw_bf["cfg"].m_buckets == (16, 64)
             and kw_bf["cfg"].replica_tile_m == 128

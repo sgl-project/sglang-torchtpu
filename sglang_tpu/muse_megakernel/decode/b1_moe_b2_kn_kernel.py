@@ -4212,7 +4212,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         rows == 128
                         or (
                             rows == 256
-                            and bool(getattr(base_cfg, "lhs_fp8", False))
+                            and (
+                                bool(getattr(base_cfg, "lhs_fp8", False))
+                                or (
+                                    world_size == 8
+                                    and (is_non_shared_kn or _sh_grp_cfg >= 64)
+                                )
+                            )
                         )
                         or (rows == 384 and bool(getattr(base_cfg, "lhs_fp8", False)))
                         or (
@@ -4231,7 +4237,12 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                             )
                         )
                     )
-                    and (world_size == 16 or bool(getattr(base_cfg, "lhs_fp8", False)) or rows == 512)
+                    and (
+                        world_size == 16
+                        or bool(getattr(base_cfg, "lhs_fp8", False))
+                        or (world_size == 8 and rows == 256)
+                        or rows == 512
+                    )
                 )
             )
             and scale_block_kn >= 256
