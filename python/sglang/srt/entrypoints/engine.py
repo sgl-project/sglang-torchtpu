@@ -1234,12 +1234,9 @@ class Engine(EngineScoreMixin, EngineBase):
         # publication; plugins may register parsers used by either path.
         resolve_auto_parsers(server_args)
 
-        if resolving_view(server_args).device == "tpu":
-            from sglang_tpu.node_normalization import (
-                prepare_tpu_environment,
-            )
-
-            prepare_tpu_environment(server_args)
+        # Before publish: the platform may declare launch-time fields (e.g. a
+        # topology-normalized node_rank) that the published config must carry.
+        current_platform.prepare_launch(server_args)
 
         # This publish replaces whatever was published before it, so the
         # rollback below restores that rather than clearing the process: a
@@ -1346,7 +1343,7 @@ class Engine(EngineScoreMixin, EngineBase):
                 envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
             )
             try:
-                # Binds the dummy health server, or the TPU leader forwarder.
+                # Binds the dummy health server, or the platform's listener.
                 with cls._worker_serving_listener(server_args):
                     _block_until_follower_schedulers_exit(
                         scheduler_init_result,
@@ -1462,21 +1459,16 @@ class Engine(EngineScoreMixin, EngineBase):
     def _worker_serving_listener(cls, server_args):
         """Keep the worker's serving endpoint available while schedulers run.
 
-        If TPU normalization displaces input rank zero, forward its HTTP and
-        applicable PD bootstrap ports to normalized rank zero instead of binding
-        a dummy health listener. The forwarder closes its listeners and active
-        connections when this context exits. Existing Rust listeners retain
-        ownership; other workers use the dummy health server.
+        A node-local Rust listener keeps ownership of the serving port. Else
+        the platform may serve it (e.g. forward it to the node that launch-time
+        normalization made rank 0) until this context exits; other workers bind
+        the dummy health server.
         """
         with ExitStack() as stack:
             owns_base_port = envs.SGLANG_RUST_SERVER.get() and node_hosts_rust_server()
-            if not owns_base_port and get_device().device == "tpu":
-                from sglang_tpu.leader_forwarding import (
-                    forward_normalized_leader,
-                )
-
+            if not owns_base_port:
                 owns_base_port = stack.enter_context(
-                    forward_normalized_leader(server_args)
+                    current_platform.get_follower_serving_context(server_args)
                 )
             if not owns_base_port:
                 launch_dummy_health_check_server(
