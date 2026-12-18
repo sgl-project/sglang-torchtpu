@@ -215,3 +215,7 @@ def test_the_slot_lap_equals_the_launch_record_at_every_planning_call(pp_size, d
     # Both stage roles read the same lap at the same planning call; real stages
     # agree because they launch the same batches into the same slots.
     assert laps[True] == laps[False]
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
