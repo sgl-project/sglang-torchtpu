@@ -26,6 +26,13 @@ Runtime patch, tracked debt:
   prompt-length shape. Each row's projection and placement are unchanged.
   ``SGLANG_TPU_OPT_H3_SHARD_EMBEDDING`` keeps the stock per-shard ``_embed``
   for deployments that compile their prompt lengths at startup.
+- (5) SP AdaLN sharding (``SGLANG_TPU_OPT_SHARD_ADALN``): each SP rank keeps
+  only its slice of the 50 ``adaln_proj`` weights. Once sharded:
+  - ``_batch_block_adaln_params`` returns the gathered ``[L, M, 18*H]`` table
+    itself as ``block_adaln_params``, not per-block tuples.
+  - Each block slices its own row by its ``_sglang_tpu_adaln_layer_index``
+    buffer inside the compiled region: all 50 blocks see identical inputs and
+    share one executable per timestep count.
 - Upstream PR or issue: https://github.com/sgl-project/sglang/pull/54700
   (``minimax_h3_padded_seq_len``, the padding function the install wraps).
 - Remove when: the H3 packed builder takes a platform-provided alignment, the
@@ -35,16 +42,25 @@ Runtime patch, tracked debt:
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 
 import torch
+from torch import nn
+from torch.distributed.tensor import DTensor
 
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs as tpu_envs
+from sglang_tpu.multimodal_gen import sp_adaln_shard
+
+logger = init_logger(__name__)
 
 # Most prompt lengths of one video size share a 512 bucket; the padding costs
 # at most 511 extra rows next to ~32k packed rows at 1344x768x4s.
 TPU_PACKED_SEQUENCE_ALIGNMENT = 512
 _EMBED_CHUNK_ROWS = 8192
+_SP_ADALN_STATE = "_sglang_tpu_sp_adaln_shard"
+_ADALN_LAYER_INDEX_BUF = "_sglang_tpu_adaln_layer_index"
 
 
 def _embed_full_rows(embed):
@@ -105,6 +121,214 @@ def _padded_to_tpu_alignment(padded_seq_len):
     return padded
 
 
+@dataclasses.dataclass(frozen=True)
+class _H3AdalnShardState:
+    shard: sp_adaln_shard.SPBlockShard
+    owned_projs: tuple[nn.Module, ...]
+    out_features: int
+    dtype: torch.dtype
+
+
+def _should_shard_h3_adaln(model) -> bool:
+    """Whether SP AdaLN sharding is active and applicable to ``model``."""
+    from sglang.multimodal_gen.runtime.distributed import (
+        get_sp_world_size,
+        get_tp_world_size,
+    )
+    from sglang.multimodal_gen.runtime.platforms import current_platform
+
+    return (
+        tpu_envs.SGLANG_TPU_OPT_SHARD_ADALN.get()
+        and not tpu_envs.SGLANG_TPU_ENABLE_H3_MEGAKERNEL.get()
+        and current_platform.is_tpu()
+        and get_sp_world_size() > 1
+        and get_tp_world_size() == 1
+        and model.adaln_cache is None
+        and not model._adaln_precomputed
+    )
+
+
+def _h3_adaln_unsupported_reason(model) -> str | None:
+    """Return why ``model`` cannot use SP AdaLN sharding, or None if supported."""
+    from sglang.multimodal_gen.runtime.layers.linear import UnquantizedLinearMethod
+    from sglang.multimodal_gen.runtime.managers.memory_managers.layerwise_offload import (
+        is_layerwise_offloaded_module,
+    )
+    from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+    from sglang.multimodal_gen.runtime.server_args import get_global_server_args
+
+    if is_layerwise_offloaded_module(model):
+        return "layerwise offload"
+    try:
+        server_args = get_global_server_args()
+    except ValueError:
+        server_args = None
+    if server_args is not None:
+        for flag in ("use_fsdp_inference", "dit_cpu_offload", "dit_layerwise_offload"):
+            if getattr(server_args, flag, False):
+                return f"--{flag.replace('_', '-')}"
+    if not model.blocks:
+        return "no blocks"
+    for block in model.blocks:
+        if type(block) is not dit.MiniMaxH3DiTBlock or block.adaln_proj is None:
+            return f"unsupported block {type(block).__name__}"
+        linear = block.adaln_proj.linear
+        weight = linear.weight
+        if (
+            isinstance(weight, DTensor)
+            or weight.device.type == "cpu"
+            or not isinstance(linear.quant_method, UnquantizedLinearMethod)
+        ):
+            return "adaln_proj weights are not plain resident device tensors"
+    return None
+
+
+def enable_sp_adaln_shard(model) -> bool:
+    """Shard ``model.blocks``' AdaLN projections across SP ranks when eligible."""
+    if _SP_ADALN_STATE in model.__dict__:
+        return model.__dict__[_SP_ADALN_STATE] is not None
+    from sglang.multimodal_gen.runtime.distributed.parallel_state import (
+        model_parallel_is_initialized,
+    )
+
+    if not model_parallel_is_initialized() or not _should_shard_h3_adaln(model):
+        model.__dict__[_SP_ADALN_STATE] = None
+        return False
+    reason = _h3_adaln_unsupported_reason(model)
+    if reason is not None:
+        logger.warning(
+            "MiniMax H3 SP AdaLN sharding skipped (%s); keeping replicated weights.",
+            reason,
+        )
+        model.__dict__[_SP_ADALN_STATE] = None
+        return False
+    projs = [block.adaln_proj for block in model.blocks]
+    out_features = projs[0].linear.weight.shape[0]
+    param_dtype = projs[0].linear.weight.dtype
+    param_device = projs[0].linear.weight.device
+    shard = sp_adaln_shard.shard_adaln_projections(projs, label="MiniMax H3 SP AdaLN")
+    # Per-block [1] int32 buffer keeps every compiled block's inputs identical
+    # (contiguous [L, M, 18*H] table + [1] index, storage_offset == 0) so all
+    # 50 blocks share one XLA executable per timestep count.
+    for block in model.blocks:
+        block.register_buffer(
+            _ADALN_LAYER_INDEX_BUF,
+            torch.tensor([block.layer_index], dtype=torch.int32, device=param_device),
+            persistent=False,
+        )
+    model.__dict__[_SP_ADALN_STATE] = _H3AdalnShardState(
+        shard=shard,
+        owned_projs=tuple(projs[shard.first : shard.end]),
+        out_features=out_features,
+        dtype=param_dtype,
+    )
+    return True
+
+
+def _wrap_post_load_weights(post_load_weights):
+    @functools.wraps(post_load_weights)
+    def wrapped(self):
+        result = post_load_weights(self)
+        enable_sp_adaln_shard(self)
+        return result
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
+def _wrap_can_batch_block_adaln(can_batch_block_adaln):
+    @functools.wraps(can_batch_block_adaln)
+    def wrapped(self) -> bool:
+        # Sharded: enable_sp_adaln_shard already rejected the setups the stock
+        # checks guard against (offload, foreign blocks); only the cache remains.
+        if self.__dict__.get(_SP_ADALN_STATE) is not None:
+            return self.adaln_cache is None
+        return can_batch_block_adaln(self)
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
+def _wrap_batch_block_adaln_params(batch_block_adaln_params):
+    """Sharded: return the gathered ``[L, M, 18*H]`` table, sliced per block by
+    :func:`_wrap_block_forward`."""
+
+    @functools.wraps(batch_block_adaln_params)
+    def wrapped(self, adaln_input: torch.Tensor):
+        state: _H3AdalnShardState | None = self.__dict__.get(_SP_ADALN_STATE)
+        if state is None:
+            return batch_block_adaln_params(self, adaln_input)
+        return sp_adaln_shard.sharded_projection(
+            state.owned_projs,
+            adaln_input,
+            shard=state.shard,
+            empty_shape=(adaln_input.shape[0], state.out_features),
+            dtype=state.dtype,
+            project_one=lambda proj, x: proj.project_local(x),
+        )
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
+def _wrap_block_forward(block_forward):
+    """Slice this block's row of the table from
+    :func:`_wrap_batch_block_adaln_params` inside the compiled region."""
+
+    @functools.wraps(block_forward)
+    def wrapped(
+        self,
+        *args,
+        adaln_params=None,
+        block_adaln_params=None,
+        **kwargs,
+    ):
+        if adaln_params is None and isinstance(block_adaln_params, torch.Tensor):
+            adaln_params = self.adaln_proj.split_output(
+                block_adaln_params.index_select(
+                    0, self._sglang_tpu_adaln_layer_index
+                ).squeeze(0)
+            )
+            block_adaln_params = None
+        return block_forward(
+            self,
+            *args,
+            adaln_params=adaln_params,
+            block_adaln_params=block_adaln_params,
+            **kwargs,
+        )
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
+def _wrap_validate_lora_layers(validate_lora_layers):
+    @functools.wraps(validate_lora_layers)
+    def wrapped(self, layer_names: list[str]) -> None:
+        validate_lora_layers(self, layer_names)
+        if self.__dict__.get(_SP_ADALN_STATE) is not None:
+            from sglang.multimodal_gen.runtime.models.dits import minimax_h3 as dit
+
+            dit._reject_adaln_lora(layer_names)
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
+def _wrap_validate_weight_update_source(validate_weight_update_source):
+    @functools.wraps(validate_weight_update_source)
+    def wrapped(self, *, weights_path: str | None) -> None:
+        validate_weight_update_source(self, weights_path=weights_path)
+        if self.__dict__.get(_SP_ADALN_STATE) is not None:
+            raise ValueError(
+                "MiniMax H3 SP AdaLN sharding freed non-owned adaln_proj weights; "
+                "set SGLANG_TPU_OPT_SHARD_ADALN=0 to support live weight updates."
+            )
+
+    wrapped.__wrapped_by_sglang_tpu__ = True
+    return wrapped
+
+
 def _is_dit_block(name: str, module: object) -> bool:
     from sglang.multimodal_gen.configs.models.fsdp import is_block
 
@@ -142,3 +366,16 @@ def install() -> None:
         model._embed, "__wrapped_by_sglang_tpu__", False
     ):
         model._embed = _embed_full_rows(model._embed)
+    block_cls = dit.MiniMaxH3DiTBlock
+    if not getattr(block_cls.forward, "__wrapped_by_sglang_tpu__", False):
+        block_cls.forward = _wrap_block_forward(block_cls.forward)
+    for attr, wrapper in (
+        ("post_load_weights", _wrap_post_load_weights),
+        ("_can_batch_block_adaln", _wrap_can_batch_block_adaln),
+        ("_batch_block_adaln_params", _wrap_batch_block_adaln_params),
+        ("validate_lora_layers", _wrap_validate_lora_layers),
+        ("validate_weight_update_source", _wrap_validate_weight_update_source),
+    ):
+        fn = getattr(model, attr)
+        if not getattr(fn, "__wrapped_by_sglang_tpu__", False):
+            setattr(model, attr, wrapper(fn))

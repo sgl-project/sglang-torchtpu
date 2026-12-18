@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 import torch
 from torch import nn
 
+from sglang_tpu.multimodal_gen import sp_adaln_shard
 from sglang_tpu.multimodal_gen.minimax_h3.megakernel import layout
 
 if TYPE_CHECKING:
@@ -232,9 +233,7 @@ def adaln_block_range(layers: int, devices: int, rank: int) -> tuple[int, int, i
     consecutive blocks in rank order (H3's 50: 25 at 2 ranks; 13, 13, 13, 11
     at 4; 7 each and 1 at 8); a rank past the last block holds none.
     """
-    per_rank = -(-layers // devices)
-    first = min(rank * per_rank, layers)
-    return first, min(first + per_rank, layers), per_rank
+    return sp_adaln_shard.block_range(layers, devices, rank)
 
 
 def adaln_share(
@@ -270,10 +269,7 @@ def adaln_share(
             dtype=torch.bfloat16,
             device=adaln_input.device,
         )
-    missing = per_rank - local.shape[0]
-    if missing:
-        local = torch.cat((local, local.new_zeros((missing, *local.shape[1:]))))
-    return local
+    return sp_adaln_shard.pad_share(local, per_rank)
 
 
 def sharded_adaln_tables(

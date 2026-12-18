@@ -201,6 +201,12 @@ class TpuEnvs:
     # fixed-max softmax inside its bound or the proven-only one. The heads are
     # kept per request only; a request's first step runs the proven layers.
     SGLANG_TPU_OPT_H3_MEGAKERNEL_VOUCH = EnvBool(False)
+    # Non-megakernel TPU DiTs under sequence parallelism (SP > 1, TP == 1):
+    # each SP rank keeps a contiguous ceil(blocks / sp_size) slice of
+    # per-block AdaLN projections, frees the other blocks' weights at load,
+    # and all-gathers the projected tables once per step over the SP group.
+    # Set 0 to keep replicated weights.
+    SGLANG_TPU_OPT_SHARD_ADALN = EnvBool(True)
     # H3 megakernel: each rank keeps the AdaLN projections (adaln_proj) of a
     # contiguous ceil(blocks / ranks) of the blocks and frees the other blocks'
     # at load. Each step a rank projects its own blocks' tables exactly as the
