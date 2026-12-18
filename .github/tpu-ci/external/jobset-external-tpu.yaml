@@ -176,6 +176,10 @@ spec:
                       rm -f /tmp/server.pipe
                       mkfifo /tmp/server.pipe
                       tee /tmp/server.log < /tmp/server.pipe &
+                      tpid=$!
+                      # tee ends once the server and its children have closed the FIFO. Give it at most
+                      # 5 s to write the last lines before /tmp/server.log is read or this script exits.
+                      drain_log() { for _ in $(seq 50); do kill -0 "$tpid" 2>/dev/null || return 0; sleep 0.1; done; }
                       # Normalization may move serving to another pod; the input
                       # leader forwards this port to that pod's reachable listener.
                       ( HOST=0.0.0.0 PORT=30000 ENABLE_PROFILER_ENDPOINT=0 ENABLE_COMPILE_CACHE=0 \
@@ -188,7 +192,7 @@ spec:
                         HEALTH_TRIES=540; HEALTH_POLL=10; HEALTH_CURL_MAX=5
                         for i in $(seq 1 "$HEALTH_TRIES"); do
                           curl -sf --max-time "$HEALTH_CURL_MAX" http://127.0.0.1:30000/health_generate >/dev/null 2>&1 && { ok=1; break; }
-                          kill -0 "$spid" 2>/dev/null || { echo "server exited early"; break; }
+                          kill -0 "$spid" 2>/dev/null || { drain_log; echo "server exited early"; break; }
                           sleep "$HEALTH_POLL"
                         done
                         echo "== server.log tail =="; tail -n 60 /tmp/server.log
@@ -216,6 +220,7 @@ spec:
                         # SIGTERM 143 / SIGKILL 137 on gloo "Connection reset|closed by peer") passes; a
                         # genuine local crash (OOM 137 without that signature, SIGSEGV 139) fails.
                         wait "$spid"; src=$?
+                        drain_log
                         if [ "$src" = 137 ] && grep -qE "Connection (reset|closed) by peer" /tmp/server.log; then
                           echo "worker rank=$RANK: leader closed (teardown); success"; exit 0
                         fi
