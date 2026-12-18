@@ -798,7 +798,7 @@ def _kn_chip_sharded_impl(
 
     _allow_cache_ful_sched = bool(
         (ful_hoist_smem is not None)
-        and (rows < 512)
+        and (rows <= 512)
         and (rpa_cfg_swa.loop_kind != "ring4k")
         and (not rpa_cfg_swa.loop_kind.startswith("shared"))
         and (not rpa_has_quest_swa)
@@ -4734,12 +4734,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         rows == 128
         and ((max_num_seqs * pps_ful + int(plan_ful["smem_words"]) + 4 * k_layers) * 4 <= 960 * 1024)
     )
-    # Wave-146/158/159 (STRICT 0-ULP): Keep TP=8 D2 non-Quest page tables in SMEM with O(1)
+    # Wave-146/158/159/160 (STRICT 0-ULP): Keep TP=8 D2 non-Quest page tables in SMEM with O(1)
     # stride=256 SWA compaction up to 322 KiB at B=256 SH32 (144K..160K P321: -2.04%..-2.47%
     # 15/15) / 306 KiB at B=256 SH64 & RG (152K P305 SH64=344 KiB -1.74%..-1.90%, 152K RG
     # -0.39% 14/15; 156K P313 guarded), 314 KiB at B=384 shared (104K P209 SH32=320.5 KiB:
     # -1.97% 15/15 w/ hoist; 108K P217 & SH64 & RG guarded), and 290 KiB at B=512 SH32
-    # (72K P145 SH32=295 KiB: -3.32% 15/15, +2.70% E2E; 68K..72K SH64 & 74K P149 & RG guarded).
+    # (72K P145 SH32=295 KiB: -3.32% 15/15, +2.70% E2E; 68K..72K SH64 & 74K P149 guarded) /
+    # 230 KiB at B=512 RG (48K..56K SMEM beats HBM -1.40%..-1.71%; 64K P129=258 KiB spilled
+    # +225% 251.1ms -> HBM rescues to 77.1ms / 74.3ms w/ PG1 = -70.40% 15/15!).
     _d2_swa_small_w158 = use_swa_compact or (max_num_seqs * pps_swa * 4 <= 24 * 1024)
     _d2_pg_cap_w158 = (
         ((322 if sh_grp_ful == 32 else 306) if _d2_swa_small_w158 else 260)
@@ -4747,7 +4749,11 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
         else (
             (314 if (_d2_swa_small_w158 and sh_grp_ful > 0) else 260)
             if rows == 384
-            else (290 if (_d2_swa_small_w158 and sh_grp_ful == 32) else 260)
+            else (
+                290
+                if (_d2_swa_small_w158 and sh_grp_ful == 32)
+                else (230 if sh_grp_ful == 0 else 260)
+            )
         )
     )
     _d2_smem_tot_w158 = (
@@ -4860,6 +4866,33 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 pg_ful_stride = cand_s
     else:
         pg_ful_stride = 0
+    # Wave-160 (dec-rpa-w160, STRICT 0-ULP): On TP=16 BD4 SH32 HBM pg_ful (B in 256/384/512),
+    # raise pg_ful_stride to 16384 (B=256, 64 KiB/slot) / 8192 (B=384/512, 32 KiB/slot) so each
+    # HBM->SMEM DMA covers an entire SH32 group (-1.30% B=256 256K, -0.92% B=384 128K, -0.44%
+    # B=512 128K, 13/15..15/15; preserves SH64 & TP=8 D2).
+    if (
+        pg_ful_stride > 0
+        and world_size == 16
+        and kv_pack_bd4
+        and sh_grp_ful == 32
+        and rows in (256, 384, 512)
+        and (not plan_ful["has_quest"])
+    ):
+        _tgt_s_160 = 16384 if rows == 256 else 8192
+        _cand_s_160 = min(_tgt_s_160, ((max_num_seqs * pps_ful) // 128) * 128)
+        if (
+            _cand_s_160 > pg_ful_stride
+            and (
+                2 * _cand_s_160
+                + int(plan_ful["smem_words"])
+                + 4 * k_layers
+                + 4 * max_num_seqs
+                + 4096
+            )
+            * 4
+            <= 960 * 1024
+        ):
+            pg_ful_stride = _cand_s_160
     swa_compact_w_pg = swa_compact_w_pg_cand if use_swa_compact else None
     if cand_pg_hbm_swa and (pg_swa_stride == 0 or use_swa_compact):
         plan_swa = _resolve_swa_plan(False)
@@ -5869,11 +5902,30 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
     _swa_hoist_w = 2 + 3 * max_num_seqs
     _ful_hoist_w = 2 + 4 * max_num_seqs
     _cur_smem_w = _live_pg_w + max_smem + (4 if has_short_any else 0)
+    # Wave-160 (dec-rpa-w160, STRICT 0-ULP): Extend use_ful_hoist + use_swa_hoist spill-safely:
+    # - TP=16 BD4 SH32 B in (256, 384) when pg_ful_in_hbm=True (-0.91%..-0.97% alone, -1.30% w/
+    #   stride=16K; keeps keep_pg_smem=True B=384 84K SH32 untouched to avoid +2703% SMEM spill).
+    # - TP=16 BD4 B=512 when pg_ful_in_hbm=True or sh_grp_ful in (0, 32) (-0.41%..-0.55% RG/SH32,
+    #   stacking w/ PG1 to -5.31% 64K RG / -6.44% 128K RG / -13.23% SH128 / -13.76% SH256;
+    #   excludes near-cliff keep_pg_smem SH64 68K and TP=8 D2 B=512).
+    _w160_ful_hoist_bd4 = bool(
+        world_size == 16
+        and kv_pack_bd4
+        and (
+            (rows in (256, 384) and sh_grp_ful == 32 and pg_ful_in_hbm)
+            or (rows == 512 and (pg_ful_in_hbm or sh_grp_ful in (0, 32)))
+        )
+    )
     use_ful_hoist = bool(
         _ENABLE_W148_KN_META_HOIST
         and (not has_quest_ful)
-        and (rows <= 384)
-        and ((sh_grp_ful == 0) or (rows <= 128) or (max_num_seqs <= sh_grp_ful))
+        and (
+            (
+                (rows <= 384)
+                and ((sh_grp_ful == 0) or (rows <= 128) or (max_num_seqs <= sh_grp_ful))
+            )
+            or _w160_ful_hoist_bd4
+        )
         and ((_cur_smem_w + _ful_hoist_w) * 4 <= 960 * 1024)
     )
     if use_ful_hoist:

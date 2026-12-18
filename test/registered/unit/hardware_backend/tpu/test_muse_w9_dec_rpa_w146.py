@@ -299,7 +299,7 @@ class TestMuseW9DecRpaW146(unittest.TestCase):
             (8, 256, 258, 0, False, True, 6500.0),
             (8, 256, 258, 128, False, False, None),
             (8, 384, 168, 0, False, True, 7500.0),
-            (8, 512, 128, 0, False, True, 7500.0),
+            (8, 512, 128, 0, True, True, 7500.0),  # w160 rescues TP=8 D2 B=512 64K RG SMEM spill (>230 KiB -> HBM, -70.40%)
             (8, 128, 514, 0, False, False, None),
             (8, 256, 272, 0, False, False, None),  # w159 enables B=256 136K RG <=306/390KiB
             (8, 256, 514, 0, True, False, None),

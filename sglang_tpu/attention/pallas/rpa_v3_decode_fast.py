@@ -3208,11 +3208,13 @@ def compact_swa_page_indices_smem(
         o0 = _win_off(_seq_pb(jnp.int32(0)))
         _start_win(jnp.int32(0), o0)
         _wait_slot(jnp.int32(0))
-        o1 = _win_off(o0 + pg_stride)
-
-        @pl.when(~_slot_hits(jnp.int32(0), o1, pg_stride))
+        @pl.when(n_active > 1)
         def _pf_init():
-            _start_win(jnp.int32(1), o1)
+            pb1 = _seq_pb(jnp.int32(1))
+
+            @pl.when(~_slot_hits(jnp.int32(0), pb1, w_pg))
+            def _do_pf1():
+                _start_win(jnp.int32(1), _win_off(pb1))
 
     def _compact_seq(seq, cur_sl):
         pb = _seq_pb(seq)
@@ -3235,16 +3237,16 @@ def compact_swa_page_indices_smem(
         coff_use = pg_hbm_meta[2 + next_sl]
         slot_off = next_sl * pg_stride
 
-        @pl.when(~hit_cur)
+        @pl.when(seq + 1 < n_active)
         def _pf_next():
-            nxt_off = _win_off(coff_use + pg_stride)
+            pb_n = _seq_pb(seq + 1)
             other_sl = 1 - next_sl
-            already = _slot_hits(next_sl, nxt_off, pg_stride) | _slot_hits(other_sl, nxt_off, pg_stride)
+            already = _slot_hits(next_sl, pb_n, w_pg) | _slot_hits(other_sl, pb_n, w_pg)
 
             @pl.when(~already)
             def _do_pf():
                 _wait_slot(other_sl)
-                _start_win(other_sl, nxt_off)
+                _start_win(other_sl, _win_off(pb_n))
 
         dst_base = seq * w_pg
         for p_i in range(w_pg):
@@ -3621,7 +3623,7 @@ def _run_rpad_vmem_core(
         _ENABLE_W148_KN_META_HOIST
         and _use_ful_hoist
         and cache_ful_sched
-        and (max_num_tokens < 512)
+        and (max_num_tokens <= 512)
     )
     _eff_ful_meta_base = (
         max(2 + num_slots, int(ful_sched_meta_off))
@@ -3778,6 +3780,10 @@ def _run_rpad_vmem_core(
 
             return dst_off, pg_hbm_meta[2 + slot_idx]
 
+    # Wave-160 (dec-rpa-w160, STRICT 0-ULP): On BD4 SH32 HBM pg_ful, allow_alt/check_alt
+    # eliminates redundant 2x HBM->SMEM page-table DMAs in shared/private start_fetch_pages.
+    _use_pg_hbm_alt_w160 = bool(kv_pack_bd4 and (cfg.shared_group_size == 32))
+
     def prefetch_fetch_pages(seq_pg_base, n_pages, *, use_quest_smem: bool | jax.Array = False, pg_slot=0):
         if pg_hbm_buf is None:
             return
@@ -3785,12 +3791,17 @@ def _run_rpad_vmem_core(
 
         @pl.when(is_raw_pg)
         def _pf_pg_win():
-            _prefetch_pg_window(pg_slot, seq_pg_base, n_pages, check_alt=False)
+            _prefetch_pg_window(pg_slot, seq_pg_base, n_pages, check_alt=_use_pg_hbm_alt_w160)
 
+    # Wave-160 (STRICT 0-ULP): Extend _w120_sh_u8_u16 to TP=8 D2 B=512 shared* (-4.74% 72K,
+    # -2.76% 32K, -7.34% 128K SH32 15/15; preserves BD4 B=512 SH32).
     _w120_sh_u8_u16 = (
         bool(_ENABLE_PG1_LEAN_W120)
         and cfg.loop_kind.startswith("shared")
-        and (max_num_tokens <= 384)
+        and (
+            (max_num_tokens <= 384)
+            or (kv_pack_dense2 and (not kv_pack_bd4) and max_num_tokens == 512)
+        )
         and (
             (cfg.max_ring_pages == 8)
             or (cfg.max_ring_pages == 16 and max_num_tokens >= 128)
@@ -3803,14 +3814,24 @@ def _run_rpad_vmem_core(
         pg_base_use = seq_pg_base
         if pg_hbm_buf is not None:
             is_raw_pg = (~jnp.asarray(use_quest_smem, dtype=jnp.bool_)) & (seq_pg_base >= 0)
+            if _use_pg_hbm_alt_w160:
+                dst_off, pg_off_al = lax.cond(
+                    is_raw_pg,
+                    lambda _: _ensure_pg_window(pg_slot, None, seq_pg_base, n_pages, allow_alt=True),
+                    lambda _: (jnp.int32(0), jnp.int32(0)),
+                    None,
+                )
+                pg_ref_use = pg_hbm_buf
+                n_pg_use = 2 * pg_stride
+                pg_base_use = jnp.where(is_raw_pg, dst_off + (seq_pg_base - pg_off_al), seq_pg_base)
+            else:
+                @pl.when(is_raw_pg)
+                def _load_pg_win():
+                    _ensure_pg_window(pg_slot, None, seq_pg_base, n_pages, allow_alt=False)
 
-            @pl.when(is_raw_pg)
-            def _load_pg_win():
-                _ensure_pg_window(pg_slot, None, seq_pg_base, n_pages, allow_alt=False)
-
-            pg_ref_use = pg_hbm_buf.at[pl.ds(pl.multiple_of(pg_slot * pg_stride, 128), pg_stride)]
-            n_pg_use = pg_stride
-            pg_base_use = jnp.where(is_raw_pg, seq_pg_base - pg_hbm_meta[2 + pg_slot], seq_pg_base)
+                pg_ref_use = pg_hbm_buf.at[pl.ds(pl.multiple_of(pg_slot * pg_stride, 128), pg_stride)]
+                n_pg_use = pg_stride
+                pg_base_use = jnp.where(is_raw_pg, seq_pg_base - pg_hbm_meta[2 + pg_slot], seq_pg_base)
 
         _start_fetch_bkv_pages(
             pg_base_use,
@@ -7138,10 +7159,22 @@ def _run_rpad_vmem_core(
         # per-seq pg_hbm_buf skipping shared_pgs, 4x-unrolled exact-pg DMA, reg_carry, and
         # 2x-pipelined blk_pg sub-chunks); on TP=8 D2 shared* B in {64, 256, 384} (pg=2, pbp=16),
         # takes the repacked pg=1 path unconditionally (-322KB IMEM, wins uniform 256K too!).
+        # Wave-160 (dec-rpa-w160, STRICT 0-ULP): Unlock pg1_repack at B=512 on:
+        # - TP=16 BD4 RG (all ctx: -4.75%..-5.31% 64K, -3.19% 96K, -6.44% 128K, -210..-259KB IMEM)
+        # - TP=8 D2 RG HBM (stacks w/ B=512 RG spill rescue: -70.40% 64K, -486.5KB IMEM)
+        # - Shared* HBM private tails (-4.64% BD4 128K SH64, -13.23% SH128, -13.76% SH256,
+        #   -2.58% D2 128K SH64, -160..-166KB IMEM; preserves keep_pg_smem 68K SH64 & 48K/56K D2 RG).
+        _w160_b512_pg1 = bool(
+            max_num_tokens == 512
+            and (
+                (init_from_hoist and kv_pack_bd4)
+                or (pg_hbm_buf is not None)
+            )
+        )
         _use_pg1_repack = (
             bool(_ENABLE_RG_PG1_REPACK)
             and _skip0_en
-            and (max_num_tokens <= 384)
+            and ((max_num_tokens <= 384) or _w160_b512_pg1)
             and (grp_sz in (2, 4))
         )
         # Wave-118 (dec-rpa-w118): Fast unrolled full-block DMA (hoisted pg_hbm_buf offset) +
@@ -7178,7 +7211,7 @@ def _run_rpad_vmem_core(
                 (
                     (not init_from_hoist)
                     and (
-                        (kv_pack_dense2 and (grp_sz == 2) and (blk_pg == 16) and (max_num_tokens in (256, 384)))
+                        (kv_pack_dense2 and (grp_sz == 2) and (blk_pg == 16) and (max_num_tokens in (256, 384, 512)))
                         or (
                             _use_pg1_w118
                             and (
@@ -7187,7 +7220,7 @@ def _run_rpad_vmem_core(
                                     and ((_pps_rg >= 64) if bool(_ENABLE_W138_BD4_PG1) else (_pps_rg > 160))
                                     and (grp_sz == 2)
                                     and (blk_pg == 32)
-                                    and (max_num_tokens in (64, 128, 256, 384))
+                                    and (max_num_tokens in (64, 128, 256, 384, 512))
                                 )
                                 or (
                                     _use_sh32_bf_pg1
