@@ -559,9 +559,6 @@ class MuseMegakernel(torch.nn.Module):
         eplb = ep and tpu_envs.SGLANG_TPU_MUSE_MK_EPLB.get()
         # replica slots per rank after its own experts, filled by the online EPLB
         slots = tpu_envs.SGLANG_TPU_MUSE_MK_EP_REPLICA_SLOTS.get() if eplb else 0
-        if eplb and os.environ.get("SPEP_V3_MOE") == "1":
-            # v3 + online EPLB scored GSM8K 0.055 (v3 alone 0.950) on 12/18; not supported yet.
-            raise NotImplementedError("SPEP_V3_MOE=1 with SGLANG_TPU_MUSE_MK_EPLB=1")
         for layer in decoder.layers:
             attn, moe = layer.self_attn, layer.mlp
             if layer.post_attention_layernorm.weight is not None:

@@ -214,7 +214,7 @@ def build_forward(c: PFConfig, axis: str = "model"):
     def v3_layer_on(l):
         return any(lo <= l < hi for lo, hi in _v3r)
 
-    def v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, in_group=0):
+    def v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, expert_offset=0):
         """Slot-major [K * Ts, He] bf16 pair rows through fused_moe/v3."""
         from sglang_tpu.dev.fused_moe_v3 import layer as v3_layer
         from sglang_tpu.dev.fused_moe_v3.config import Config as V3Config
@@ -242,13 +242,13 @@ def build_forward(c: PFConfig, axis: str = "model"):
             )
         if not ep_chunk:
             inter = w2.shape[1]
-        key = (inter, s13.shape[1], ep_chunk, in_group)
+        key = (inter, s13.shape[1], ep_chunk, expert_offset)
         if key not in v3_fns:
             v3_fns[key] = v3_layer.shard_moe_fn(
                 tokens_per_shard=Ts, num_shards=tp, hidden=He, inter=inter,
                 experts_per_shard=El, top_k=K, tile_rows=int(os.environ.get("V3TILE", "256")), axis=axis,
                 weight_format="fp4", weight_block=He // s13.shape[1],
-                config=_v3_config(V3Config), ep_chunk=ep_chunk, expert_offset=in_group * El,
+                config=_v3_config(V3Config), ep_chunk=ep_chunk, expert_offset=expert_offset,
             )  # fmt: skip
         x = None
         if os.environ.get("SPEP_V3_BF16IN") == "1":
@@ -775,11 +775,14 @@ def build_forward(c: PFConfig, axis: str = "model"):
                 u = 4 * unit_of[l][0]
                 w13, s13, w2, s2 = experts[u : u + 4]
                 ig = unit_of[l][1]
+                # a stacked layer's experts start at ig * (its per-layer slots): E / tp, plus
+                # the online EPLB's replica slots when it is on
+                off = ig * w13.shape[1] if ig is not None else 0
                 if ig is not None:  # a stacked expert group: refs [n, E, ...] flattened
                     w13, s13, w2, s2 = (
                         t.reshape(-1, *t.shape[2:]) for t in (w13, s13, w2, s2)
                     )
-                y = v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, ig or 0)
+                y = v3_moe(me, xe8, xs, ids, tw, w13, s13, w2, s2, off)
                 post = small_row(sm, "post_expert_w")[0, :He]
                 # the gathered [K * Ts, 16, 128] row words as they are (a2a.Y_SUB word order)
                 u8, u_s = _wsum_tiles(y.reshape(K, Ts, *y.shape[1:]), tw, post[None])
