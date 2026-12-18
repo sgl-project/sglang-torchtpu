@@ -58,9 +58,10 @@ for knob in SGLANG_TPU_ENABLE_H3_MEGAKERNEL=1 SGLANG_TPU_OPT_H3_MEGAKERNEL_STATI
   [[ -v "${knob%%=*}" ]] || export "${knob}"
 done
 # Enable per-entry MRB ready-cadence latency arcs and disable HLO call
-# deduplication on the 2-, 4-, and 8-core layouts (pure scheduling and
-# overlay-size accuracy, zero math change; single line so recipe parsers
-# can eval it).
-case "${NUM_GPUS:-}" in 2|4|8) export LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }--xla_tpu_mrb_entry_ready_cadence_latency=true --xla_tpu_enable_deduplicated_calls=false" ;; esac
+# deduplication on the 2-, 4-, and 8-core layouts, each flag unless
+# LIBTPU_INIT_ARGS already sets it, as launch.sh does for its own (pure
+# scheduling and overlay-size accuracy, zero math change; single line so
+# recipe parsers can eval it).
+case "${NUM_GPUS:-}" in 2|4|8) for flag in --xla_tpu_mrb_entry_ready_cadence_latency=true --xla_tpu_enable_deduplicated_calls=false; do case " ${LIBTPU_INIT_ARGS:-} " in *" ${flag%%=*}="*) ;; *) LIBTPU_INIT_ARGS="${LIBTPU_INIT_ARGS:+${LIBTPU_INIT_ARGS} }${flag}" ;; esac; done; export LIBTPU_INIT_ARGS ;; esac
 # torch.compile off (after launch.sh's --enable-torch-compile): the kernel replaces the blocks it compiles.
 exec bash "$(dirname "$0")/launch.sh" --enable-torch-compile false ${node_args[@]+"${node_args[@]}"} "$@"
