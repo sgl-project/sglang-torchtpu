@@ -353,6 +353,10 @@ class TestIndexerScCut3AndV566(unittest.TestCase):
         finally:
             pltpu.roll = orig_roll
 
+    @unittest.skipUnless(
+        hasattr(pltpu, "annotate"),
+        f"jax {jax.__version__}: the TPU7x export targets jax 0.11.2 (pltpu.annotate)",
+    )
     def test_v566_tpu7x_export_invariance_and_mosaic_ir(self):
         visit_16k = streaming_topk.unordered_visit_order(16384, 512, generation=7)
         rows, groups = 12, 6
