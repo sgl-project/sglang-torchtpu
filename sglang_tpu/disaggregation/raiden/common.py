@@ -236,6 +236,10 @@ class RaidenKVCacheGroups:
     draft_swa_sidecar: Optional[_DraftSwaSidecar] = None
     # True when any KV pool uses the 5D token-minor SEQ_ALONG_LANE layout.
     seq_along_lane: bool = False
+    # Whether the target KV pool, and the separate draft KV pool (None without
+    # one), are SEQ_ALONG_LANE; the pipeline transfer slices heads by them.
+    target_seq_along_lane: bool = False
+    draft_seq_along_lane: Optional[bool] = None
 
 
 def _is_seq_along_lane_pool(pool: Optional[KVCache]) -> bool:
@@ -480,7 +484,8 @@ def get_raiden_kv_caches(
     full_shards = list(groups.full_shards) or [1] * len(full)
     full_stripes = list(groups.full_stripes) or [1] * len(full)
     full_ring = list(groups.full_ring) or [0] * len(full)
-    seq_along_lane = _is_seq_along_lane_pool(pool)
+    target_seq_along_lane = _is_seq_along_lane_pool(pool)
+    draft_seq_along_lane: Optional[bool] = None
     num_draft_full = num_draft_swa = num_hidden_full = 0
     draft_kv_head_num: Optional[int] = None
     draft_swa_kv_head_num: Optional[int] = None
@@ -516,7 +521,7 @@ def get_raiden_kv_caches(
         swa_draft_pool = getattr(draft_pool, "swa_kv_pool", draft_pool)
         draft_kv_head_num = getattr(full_draft_pool, "head_num", None)
         draft_swa_kv_head_num = getattr(swa_draft_pool, "head_num", None)
-        seq_along_lane = seq_along_lane or _is_seq_along_lane_pool(draft_pool)
+        draft_seq_along_lane = _is_seq_along_lane_pool(draft_pool)
 
     if hidden_pool is not None:
         full.append(hidden_pool.buffer)
@@ -610,5 +615,7 @@ def get_raiden_kv_caches(
         draft=draft,
         draft_is_swa=draft_is_swa,
         draft_swa_sidecar=draft_swa_sidecar,
-        seq_along_lane=seq_along_lane,
+        seq_along_lane=target_seq_along_lane or bool(draft_seq_along_lane),
+        target_seq_along_lane=target_seq_along_lane,
+        draft_seq_along_lane=draft_seq_along_lane,
     )
