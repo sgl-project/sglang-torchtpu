@@ -41,6 +41,7 @@ from typing import Any, Callable
 import torch
 
 from sglang.srt.runtime_context import get_parallel
+from sglang_tpu.compilation.rank_invariance import lifted_attn_tp_rank
 
 
 def gather_blocks_via_all_reduce(group: Any, block: torch.Tensor) -> torch.Tensor:
@@ -57,8 +58,19 @@ def gather_blocks_via_all_reduce(group: Any, block: torch.Tensor) -> torch.Tenso
       ``all_gather_into_tensor`` writes into its output.
     """
     world_size = group.world_size
-    blocks = block.new_zeros((world_size, *block.shape))
-    blocks[group.rank_in_group] = block
+    rank_t = lifted_attn_tp_rank(
+        parts=world_size, rank=group.rank_in_group, device=block.device
+    )
+    if rank_t is not None:
+        # The slot comes from a lifted rank input, so the graph holds no rank constant.
+        slot = torch.arange(world_size, device=block.device) == rank_t
+        slot = slot.reshape((world_size,) + (1,) * block.dim())
+        blocks = torch.where(
+            slot, block.unsqueeze(0), torch.zeros_like(block).unsqueeze(0)
+        )
+    else:
+        blocks = block.new_zeros((world_size, *block.shape))
+        blocks[group.rank_in_group] = block
     blocks = group.all_reduce(blocks)
     return blocks.reshape(world_size * block.shape[0], *block.shape[1:])
 

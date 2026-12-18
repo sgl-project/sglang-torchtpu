@@ -123,6 +123,40 @@ class TestLogitsGatherHooks(CustomTestCase):
         fallback.assert_not_called()
         self.assertTrue(torch.equal(got, torch.cat(blocks, dim=-1)))
 
+    def test_tp_logits_gather_traces_the_same_graph_on_every_rank(self):
+        """A Python rank constant in the traced gather made each rank's graph,
+        and so its XLA buffer layout, differ; Pallas remote DMAs then landed at
+        the wrong peer offsets."""
+        blocks = _blocks(8, (4, 64), torch.bfloat16)
+        codes = {}
+        for rank in (0, 5):
+            torch._dynamo.reset()
+            codes[rank] = []
+            group = _SimulatedGroup(blocks, rank)
+            parallel = SimpleNamespace(
+                tp_group=group, attn_tp_group=group, attn_tp_size=8, attn_tp_rank=rank
+            )
+
+            def backend(graph_module, example_inputs, rank=rank):
+                codes[rank].append(graph_module.code)
+                return graph_module.forward
+
+            gatherer = agar.TpuLogitsGatherer(mock.Mock())
+            with (
+                mock.patch.object(agar, "get_parallel", return_value=parallel),
+                mock.patch(
+                    "sglang.srt.runtime_context.get_parallel", return_value=parallel
+                ),
+                mock.patch(
+                    "sglang.srt.layers.dp_attention._rank_tensor",
+                    return_value=torch.tensor(rank),
+                ),
+            ):
+                got = torch.compile(backend=backend)(gatherer)(blocks[rank])
+            self.assertTrue(torch.equal(got, torch.cat(blocks, dim=-1)))
+        self.assertTrue(codes[0])
+        self.assertEqual(codes[0], codes[5])
+
     def test_tp_logits_gather_outside_dynamo_uses_the_wrapped_gatherer(self):
         group = mock.Mock(world_size=8)
         fallback = mock.Mock(return_value="native")
