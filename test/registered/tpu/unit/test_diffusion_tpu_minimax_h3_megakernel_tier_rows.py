@@ -15,13 +15,17 @@ then pads to less than one query tile, the kernel's dense walk, where a single
 - compile: the recipe's op (static structure, vouched, its levers and tiling
   bounds) at 4,352 and 2,048 rows a device compiles for tpu7x (libtpu's
   compile-only client, Mosaic's scoped-VMEM check), and a tiling over VMEM
-  fails the same compile.
+  fails the same compile;
+- text warm-up: at each of the recipe's layouts, its warm-up lengths run every
+  text-encoder bucket, token-refiner bucket and megakernel bin (rows a device,
+  static structure) that a prompt of 1-434 tokens runs at the warm-up canvas.
 """
 
 import contextlib
 import dataclasses
 import os
 import re
+import subprocess
 import sys
 import unittest
 
@@ -58,6 +62,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import test_diffusion_tpu_minimax_h3_megakernel as mk  # noqa: E402
 
 from sglang_tpu.envs import envs as tpu_envs  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import patches as h3_patches  # noqa: E402
+from sglang_tpu.multimodal_gen.minimax_h3 import text_warmup  # noqa: E402
 from sglang_tpu.multimodal_gen.minimax_h3.megakernel import hook, pack  # noqa: E402
 
 _BF16 = torch.bfloat16
@@ -96,9 +102,13 @@ _TIERS = (
     ("864x480 t2va", 30, 54, 5, False, 2048),
     ("864x480 fl2va", 30, 54, 5, True, 2048),
 )
-# Prompt token counts: the shortest, the benchmark prompts' and the longest
-# the recipe's text warmup compiles.
+# Prompt token counts: the shortest, the benchmark prompts' and one that fills
+# the first text-encoder bucket (TestTextWarmupLengths takes 1-434).
 _TEXT_LENGTHS = (1, 47, 128)
+# The recipe's text warm-up runs a prompt of each listed length at startup, at
+# the warm-up canvas (1344x768, 5 s, text to video with audio); a prompt of 1 to
+# this many tokens then runs on programs compiled at startup.
+_WARM_TOKENS = 434
 
 
 def _layout(text_len, latent_h, latent_w, seconds, keyframe):
@@ -294,6 +304,107 @@ def patch_unfit_rows():
     finally:
         hook._UNFIT_ROWS.clear()
         hook._UNFIT_ROWS.update(saved)
+
+
+def _recipe_env(num_gpus: int) -> dict:
+    """The ``SGLANG_TPU_*`` settings the recipe exports at ``NUM_GPUS``: the
+    recipe itself, run with its launch replaced by a dump of its environment."""
+    with open(_RECIPE, encoding="utf-8") as file:
+        script, launches = re.subn(r"(?m)^exec bash .*$", "env -0", file.read())
+    assert launches == 1, "the recipe's launch line moved"
+    dump = subprocess.run(
+        ["bash", "-c", script, _RECIPE],
+        env={
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "NUM_GPUS": str(num_gpus),
+            "NODE_RANK": "0",
+            "DIST_INIT_ADDR": "127.0.0.1:1",
+        },
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
+    return dict(
+        item.split("=", 1)
+        for item in dump.split("\0")
+        if item.startswith("SGLANG_TPU_")
+    )
+
+
+def _unwarmed_programs(devices: int) -> tuple[list, dict]:
+    """The recipe's warm-up lengths at ``devices`` and the programs of a prompt
+    of 1 to ``_WARM_TOKENS`` tokens at the warm-up canvas that none of them
+    runs (with the first length that runs each), at the recipe's settings."""
+    from sglang_tpu.multimodal_gen.minimax_h3.megakernel import op
+
+    with mk.patch.dict(os.environ):
+        for name in [name for name in os.environ if name.startswith("SGLANG_TPU_")]:
+            del os.environ[name]
+        os.environ.update(_recipe_env(devices))
+        options = hook.read_options()
+        warm = text_warmup.parse_lengths(
+            tpu_envs.SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS.get()
+        )
+        buckets = not tpu_envs.SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS.get()
+    config = pack.config_from_arch(MiniMaxH3DiTArchConfig(), 50, devices)
+    _, *canvas, _ = _TIERS[0]  # 1344x768 t2va
+
+    def programs(text_len):
+        layout = _layout(text_len, *canvas)
+        used = int(layout["cu_seqlens"][1])
+        rows = int(layout["seq_len"]) // devices
+        structure = (
+            op.static_structure(
+                used, devices, rows, config, options.levers, options.tiling_overrides
+            )
+            if options.structured
+            else 0
+        )
+        return (
+            (
+                "text encoder",
+                h3_patches.text_encoder_bucket(text_len) if buckets else text_len,
+            ),
+            (
+                "token refiner",
+                h3_patches.refiner_bucket(text_len) if buckets else text_len,
+            ),
+            ("megakernel", rows, structure),
+        )
+
+    with mk._padding_restored():
+        hook._use_kernel_padding(devices, config, options)
+        warmed = {key for text_len in warm for key in programs(text_len)}
+        missing = {}
+        for text_len in range(1, _WARM_TOKENS + 1):
+            for key in programs(text_len):
+                if key not in warmed:
+                    missing.setdefault(key, text_len)
+    return warm, missing
+
+
+@mk._needs(mk._HAS_JAX, "JAX (tiling.padded_rows, op.static_structure)")
+class TestTextWarmupLengths(CustomTestCase):
+    def test_the_warmup_lengths_run_every_program_of_a_prompt(self):
+        # A prompt runs a text-encoder bucket, a token-refiner bucket and a
+        # megakernel bin: its rows a device and static structure, one program
+        # for every live length of the bin. At each layout the recipe serves,
+        # with the settings it exports, every program of a 1-434 token prompt
+        # at the warm-up canvas must be one a warm-up length runs; else the
+        # first request at that length compiles it.
+        with open(_RECIPE, encoding="utf-8") as file:
+            layouts = [int(n) for n in re.findall(r"(?m)^\s*(\d+)\)", file.read())]
+        self.assertEqual(layouts, [2, 4, 8, 16])
+        for devices in layouts:
+            warm, missing = _unwarmed_programs(devices)
+            with self.subTest(devices=devices):
+                self.assertEqual(
+                    missing,
+                    {},
+                    "programs (with the first prompt length that runs each) "
+                    "SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS="
+                    f"{text_warmup.format_lengths(warm)} does not run",
+                )
 
 
 def _compile_for_tpu7x(rows: int, used: int, tiling=None):

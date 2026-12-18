@@ -25,8 +25,6 @@ Runtime patch, tracked debt:
   slice and overwrites audio, bucketed text and trailing padding rows with
   device-side masks (``refiner_cu_seqlens[1]``), so every op shape is
   independent of the prompt length without projecting all ranks' rows.
-  ``SGLANG_TPU_OPT_H3_SHARD_EMBEDDING`` keeps the stock per-shard ``_embed``
-  for deployments that compile every exact prompt length at startup.
 - (5) Text-only ``MiniMaxH3Qwen3VLEncoder.encode_ids`` right-pads prompts to
   ``TEXT_ENCODER_BUCKETS`` (128, 256, 512, then multiples of 512); Qwen3-VL
   text attention is strictly causal, so the leading ``text_len`` hidden states
@@ -39,6 +37,12 @@ Runtime patch, tracked debt:
   tensor from ``encode_ids`` to ``refine_prompt_embeds`` and ``_embed`` while
   still returning ``[:text_len]`` views to upstream shape checks; entries are
   removed automatically as soon as the request's view is garbage-collected.
+  The padded rows change the shapes of the encoder's attention, the refiner
+  and ``video_patch_proj``, so a prompt whose length is not a bucket gets
+  conditioning that can round differently from the exact-length path.
+  ``SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS`` keeps the stock (4)-(6), the text
+  path at each exact prompt length, for deployments that compile every exact
+  prompt length at startup.
 - Upstream PR or issue: https://github.com/sgl-project/sglang/pull/54700
   (``minimax_h3_padded_seq_len``, the padding function the install wraps).
 - Remove when: the H3 packed builder takes a platform-provided alignment, the
@@ -54,7 +58,10 @@ import weakref
 
 import torch
 
+from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs as tpu_envs
+
+logger = init_logger(__name__)
 
 # Most prompt lengths of one video size share a 512 bucket; the padding costs
 # at most 511 extra rows next to ~32k packed rows at 1344x768x4s.
@@ -125,6 +132,14 @@ def _pad_text_rows(
     ``tensor[:text_len]``, reusing a bucketed backing tensor when available."""
     src = _lookup_padded(tensor)
     if src is None or int(src.shape[0]) < text_len or src.shape[1:] != tensor.shape[1:]:
+        # A [text_len, width] slice: ops of this prompt length's own shape.
+        logger.debug(
+            "MiniMax H3 text path: no padded tensor behind the %d-row text "
+            "input; padding %d rows to %d",
+            int(tensor.shape[0]),
+            text_len,
+            bucket,
+        )
         src = tensor[:text_len]
     rows = src.to(device=device, dtype=dtype)
     if int(rows.shape[0]) < bucket:
@@ -188,13 +203,35 @@ def _refiner_reads_live_length(model, device: torch.device) -> bool:
     if not blocks:
         return False
     for block in blocks:
-        impl = getattr(getattr(block, "attn", None), "_attention_impl", None)
+        attn = getattr(block, "attn", None)
+        impl = getattr(attn, "_attention_impl", None)
         if impl is None or not getattr(impl, "trailing_padding_on_device", False):
             return False
-        # TpuSplashAttentionImpl's live-length kernel only runs on TPU tensors.
-        if device.type != "tpu" and type(impl).__name__ == "TpuSplashAttentionImpl":
+        if type(impl).__name__ == "TpuSplashAttentionImpl" and (
+            device.type != "tpu" or not _live_length_kernel_takes(attn, impl)
+        ):
             return False
     return True
+
+
+def _live_length_kernel_takes(attn, impl) -> bool:
+    """Whether ``TpuSplashAttentionImpl.forward_varlen`` runs the refiner's
+    bucket on its live-length kernel: without host bounds it raises, with no
+    SDPA fallback, on a causal call or q, k and v the kernel cannot take."""
+    from sglang_tpu.multimodal_gen.tpu_splash_attn import (
+        _kernel_input_fallback_reason,
+    )
+
+    if impl.causal:
+        return False
+    # The refiner's q, k and v in the kernel's [B, H, S, D] terms: bf16 (its
+    # projections' dtype), the attention's heads, a 512-row bucket.
+    qkv = torch.empty(
+        (1, attn.num_heads, REFINER_BUCKET_ALIGNMENT, attn.head_dim),
+        dtype=torch.bfloat16,
+        device="meta",
+    )
+    return _kernel_input_fallback_reason(qkv, qkv, qkv) is None
 
 
 def _bucket_refine_prompt_embeds(refine):
@@ -410,18 +447,15 @@ def install() -> None:
         )
     dit.MiniMaxH3DiTModel._compile_conditions = [_is_dit_block]
     dit._minimax_h3_attention_core_bcg = dit._minimax_h3_attention_core_impl
-    model = dit.MiniMaxH3DiTModel
-    if not tpu_envs.SGLANG_TPU_OPT_H3_SHARD_EMBEDDING.get() and not getattr(
-        model._embed, "__wrapped_by_sglang_tpu__", False
+    if tpu_envs.SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS.get():
+        return
+    # (4)-(6) on or off together: the refiner and _embed read the padded
+    # tensors the stage before them leaves (_PADDED_TEXT_VIEWS).
+    for owner, name, bucketed in (
+        (dit.MiniMaxH3DiTModel, "_embed", _embed_static_shard),
+        (dit.MiniMaxH3DiTModel, "refine_prompt_embeds", _bucket_refine_prompt_embeds),
+        (MiniMaxH3Qwen3VLEncoder, "encode_ids", _bucket_encode_ids),
     ):
-        model._embed = _embed_static_shard(model._embed)
-    if not getattr(model.refine_prompt_embeds, "__wrapped_by_sglang_tpu__", False):
-        model.refine_prompt_embeds = _bucket_refine_prompt_embeds(
-            model.refine_prompt_embeds
-        )
-    if not getattr(
-        MiniMaxH3Qwen3VLEncoder.encode_ids, "__wrapped_by_sglang_tpu__", False
-    ):
-        MiniMaxH3Qwen3VLEncoder.encode_ids = _bucket_encode_ids(
-            MiniMaxH3Qwen3VLEncoder.encode_ids
-        )
+        method = getattr(owner, name)
+        if not getattr(method, "__wrapped_by_sglang_tpu__", False):
+            setattr(owner, name, bucketed(method))

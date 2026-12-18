@@ -149,13 +149,17 @@ class TpuEnvs:
     # "xla_tpu_enable_offloading_copy_to_sparsecore=false": the relayout copies
     # around each convolution on the TensorCores (bitwise, faster). Unset: none.
     SGLANG_TPU_OPT_WAN_VAE_XLA_OPTIONS = EnvStr(None)
-    # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): each sequence-parallel rank
-    # embeds only its own video and audio rows on each DiT forward, the stock
-    # _embed, instead of projecting every row into one padded-length buffer.
-    # The full-row form keeps prompt lengths on shared compiled shapes; for a
-    # deployment that compiles its prompt lengths at startup, the per-shard
-    # form runs requests faster, and the server takes longer to start.
-    SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
+    # MiniMax-H3 (multimodal_gen/minimax_h3/patches.py): 1 runs the stock text
+    # path at each prompt's exact token count: the Qwen3-VL encoder, the token
+    # refiner and the per-rank _embed, new programs for every new prompt length
+    # (SGLANG_TPU_OPT_H3_TEXT_WARMUP_LENGTHS compiles them at startup). Unset:
+    # the encoder and the refiner pad the prompt to fixed buckets and each rank
+    # embeds a fixed-shape row shard, so prompt lengths share programs; at a
+    # length that is not a bucket the conditioning can round differently.
+    # Formerly SGLANG_TPU_OPT_H3_SHARD_EMBEDDING, which now sets this.
+    SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS = EnvBoolWithAlias(
+        False, deprecated_name="SGLANG_TPU_OPT_H3_SHARD_EMBEDDING"
+    )
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).
     # Needs TPU, Ulysses over the whole world, ring 1, TP 1 and resident bf16

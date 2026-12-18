@@ -46,8 +46,10 @@ esac
 #   max; each step checks its own peaks on the device and recomputes with the proven layers if a head is out;
 # - TEXT_WARMUP_LENGTHS: with padded text-path bucketing (patches.py), startup compiles one prompt per
 #   text-encoder bucket (128, 256, 512), the 512-row token-refiner bucket, and every 128-row static_structure
-#   bin for 1-434 tokens at the 1344x768, 5 s canvas (a layout's tiling puts a one-length bin at 50 or at 178);
-#   each rank embeds only its own fixed-shape row shard (patches._embed_static_shard);
+#   bin for 1-434 tokens at the 1344x768, 5 s canvas (a layout's tiling puts a one-length bin at 50 or at 178;
+#   test_diffusion_tpu_minimax_h3_megakernel_tier_rows.py checks the list against every layout's bins);
+#   each rank embeds only its own fixed-shape row shard (patches._embed_static_shard). With
+#   SGLANG_TPU_DISABLE_H3_TEXT_BUCKETS=1 (the text path at each exact prompt length) warm 1-256 instead;
 # - the video VAE's TPU decode (multimodal_gen/minimax_h3/vae_opt.py): x_embedder and proj_out in fp32, each ViT
 #   block as five Pallas calls, each block torch.compiled;
 # - TORCH_TPU_DEVICES_PER_HOST: the TensorCores each host runs ranks on;
