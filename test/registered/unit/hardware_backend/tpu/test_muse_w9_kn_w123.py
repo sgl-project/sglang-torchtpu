@@ -155,9 +155,9 @@ def test_w123_kn_c32k_w103_tp8_and_alias_contracts_and_aot():
     rm8 = "w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
     rm16 = "tp16,w8,noadapt,hoistkv,g4k,foldcol,batch2,batch4,swanoz,noquest"
 
-    # 1. TP=16 BD4 c32768 s=3/4 g=2: w124 promotes 256K B in (256, 384, 512) to s=4 & B=512 64K/128K W4A8/BF16 to s=3.
+    # 1. TP=16 BD4 c32768 s=3/4 g=2: w124 promotes 256K B in (256, 384, 512) to s=4 & B=512 64K/128K W4A8/BF16 to s=3; w154 promotes B=384 W4A8 64K/128K to s=4.
     for B_i, pps_i, fp8_v, want_s, do_aot in (
-        (384, 130, True,  3, False),
+        (384, 130, True,  4, False),
         (384, 258, False, 3, False),
         (384, 514, True,  4, True),
         (128, 130, True,  3, False),
