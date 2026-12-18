@@ -57,6 +57,7 @@ from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTe
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.utils import WeightsMapper
 from sglang.srt.runtime_context import get_parallel, process_model_config
+from sglang.srt.state_capturer.routed_experts import get_global_experts_capturer
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.expert_loading import _wait_for
 from sglang_tpu.fp8_moe import _free_replaced_storage
@@ -484,6 +485,8 @@ def _experts_quant_config(
 
     Muse NVFP4 excludes only the first and last layers.
     """
+    if quant_config is None and os.environ.get("SGLANG_TPU_SHARED_SLICE"):
+        return None
     if _uses_quantized_experts(quant_config, experts_prefix):
         return quant_config
     # A BF16 checkpoint has no NVFP4 layers, so the flag would reach every layer.
@@ -520,6 +523,7 @@ class MuseSparkMoE(nn.Module):
         if config.post_norm_eps != _FUSED_RS_POST_EXPERT_NORM_EPS:
             raise ValueError("The fused-RS post-expert norm assumes eps=1e-8")
         self.tp_size = parallel.tp_size
+        self.layer_idx = layer_idx
         self.moe_tp_size = parallel.moe_tp_size
         self.num_experts = config.num_local_experts
         self.top_k = config.num_experts_per_tok
@@ -675,11 +679,33 @@ class MuseSparkMoE(nn.Module):
         if self.oneshot_gather:
             expert_input = self._gather_columns(expert_input)
         output = self.experts(self.pre_expert_norm(expert_input), topk_output)
+        slots = output
         if not self.experts.handles_moe_reduction:
             output = self._combine_slots(output, topk_output.topk_weights)
+        merged = output
         output, _ = self.post_expert_proj(output)
         if self.oneshot_gather:
             output = self._gather_columns(output)
+        if (cap := get_global_experts_capturer()) is not None:
+            values = [
+                router_input,
+                topk_output.router_logits,
+                topk_output.topk_weights,
+                expert_input,
+                self.pre_expert_norm(expert_input),
+                slots.flatten(1),
+                merged,
+                output,
+            ]
+            stats = torch.stack(
+                [(~torch.isfinite(x)).any(-1).int() for x in values], dim=-1
+            )
+            errors = tensor_model_parallel_all_reduce(stats.float())
+            valid = (errors == 0).all(dim=-1, keepdim=True)
+            cap.capture(
+                layer_id=self.layer_idx,
+                topk_indices=torch.where(valid, topk_output.topk_ids, -1),
+            )
         return output
 
 
@@ -1168,6 +1194,7 @@ class MuseSparkForConditionalGeneration(nn.Module):
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]) -> None:
         params = dict(self.named_parameters())
         num_layers = self.text_config.num_hidden_layers
+        incremental = getattr(self, "_shared_slice_loaded", False)
         loaded = set()
         skipped = 0
         for checkpoint_name, loaded_weight in weights:
@@ -1191,7 +1218,11 @@ class MuseSparkForConditionalGeneration(nn.Module):
                 raise ValueError(
                     f"Checkpoint tensor {checkpoint_name} has no model parameter"
                 )
-            if ".experts.w" in name:
+            if incremental and ".experts.w" in name and param.dtype == torch.bfloat16:
+                if loaded_weight.shape != param.shape:
+                    raise ValueError(f"Expected a local expert stack for {name}")
+                param.data.copy_(loaded_weight)
+            elif ".experts.w" in name:
                 scale_name = self._load_expert_stack(params, param, loaded_weight, name)
                 if scale_name is not None:
                     loaded.add(scale_name)
@@ -1207,11 +1238,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and not name.endswith(("w13_input_scale", "w2_input_scale"))
             and not self._is_online_quant_scale(name)
         )
-        if missing:
+        if missing and not incremental:
             raise RuntimeError(
                 f"Muse Spark checkpoint is missing {len(missing)} tensors, "
                 f"e.g. {missing[:5]}"
             )
+        self._shared_slice_loaded = bool(os.environ.get("SGLANG_TPU_SHARED_SLICE"))
         if skipped:
             logger.info("Skipped %d non-text or unused checkpoint tensors", skipped)
         for layer_idx in range(self.start_layer, self.end_layer):
