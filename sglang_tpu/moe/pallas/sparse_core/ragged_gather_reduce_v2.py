@@ -1,11 +1,15 @@
 # Ported from tpu-inference (https://github.com/vllm-project/tpu-inference)
 #   tpu_inference/kernels/sparse_core/ragged_gather_reduce_v2.py @ 4367dcff1 (2026-07-19).
-# Local changes: a group continuing into the next row block is written only
-# there (the race vllm-torchtpu #453 fixed by masking the earlier block's last
-# sub-chunk; tpu-inference still has it); one garbage row per subcore.
+# Local changes:
+# - A group continuing into the next row block is written only there. This is
+#   the race vllm-torchtpu #453 fixed by masking the earlier block's last
+#   sub-chunk, and tpu-inference still has it.
+# - One garbage row per subcore.
+# - A TensorCore fallback when num_row_partitions exceeds the SIMD lanes.
 
 import dataclasses
 import functools
+import logging
 from typing import Any
 
 import jax
@@ -15,6 +19,21 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
 from sglang_tpu.moe.pallas.sparse_core import core_map_helper
+
+logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _warn_narrow_hidden_fallback(
+    hidden_size: int, num_row_partitions: int, num_simd_lanes: int
+) -> None:
+    logger.warning(
+        "ragged_gather_reduce: hidden_size=%d needs %d row partitions but "
+        "SparseCore has %d SIMD lanes, using the TensorCore fallback.",
+        hidden_size,
+        num_row_partitions,
+        num_simd_lanes,
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,7 +128,7 @@ def _fallback_implementation(
     out = x[indices] * topk_weights[:, None].astype(jnp.float32)
     out = jnp.where(valid_rows_mask[:, None], out, 0)
     out = out.reshape(-1, reduce_group_size, out.shape[-1])
-    out = jnp.sum(out, axis=1).astype(jnp.bfloat16)
+    out = jnp.sum(out, axis=1).astype(x.dtype)
     return out
 
 
@@ -650,8 +669,7 @@ def ragged_gather_reduce(
         )
 
     # For a small {input + output} both likely fit in TensorCore VMEM, where a
-    # plain TC gather-reduce beats routing through SparseCore and HBM. This
-    # also keeps the kernel off configs with num_row_partitions > num_simd_lanes.
+    # plain TC gather-reduce beats routing through SparseCore and HBM.
     dtype_bytes = jax.dtypes.itemsize_bits(x.dtype) // 8
     if jnp.size(x) * dtype_bytes * 2 < pltpu.get_tpu_info().vmem_capacity_bytes * 0.6:
         return _fallback_implementation(
@@ -672,9 +690,17 @@ def ragged_gather_reduce(
     # The output's last num_cores rows are the subcores' garbage rows, which the
     # kernel indexes by core id over this grid.
     assert num_row_partitions * num_column_partitions == num_cores
-    assert num_row_partitions <= num_simd_lanes, (
-        f"{num_row_partitions=} must be <= {num_simd_lanes=}"
-    )
+    if num_row_partitions > num_simd_lanes:
+        # The column-partition search stops before splitting a partition below
+        # preferred_num_stages lane tiles, so on v7x a hidden size under 1024
+        # or not a multiple of 256 keeps more row partitions than SIMD lanes.
+        # TensorCore gather-reduce is the intended path for these (narrow,
+        # mostly dummy-model) sizes rather than an under-pipelined SparseCore
+        # tiling.
+        _warn_narrow_hidden_fallback(hidden_size, num_row_partitions, num_simd_lanes)
+        return _fallback_implementation(
+            x, indices, topk_weights, valid_rows_mask, reduce_group_size
+        )
     num_row_subchunks, row_chunk_size = _calculate_row_tiling(
         input_size, num_simd_lanes, num_row_partitions
     )
