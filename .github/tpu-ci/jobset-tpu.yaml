@@ -248,7 +248,36 @@ ${WEIGHTS_VOLUME}
                         # true per-group gating for P/D is future work (needs role-aware
                         # launch, which MULTIHOST_LAUNCH does not model yet). Teardown-
                         # induced exits (leader gone -> peer disconnect / SIGTERM 143) pass.
+                        #
+                        # A worker whose devices form an engine of their own (engine-level DP)
+                        # runs no collective across hosts, so it keeps serving after rank 0
+                        # leaves and the Job only ends at its deadline. Stop the server here
+                        # once rank 0 has answered /health and then stayed silent for a minute.
+                        leader="${TPU_WORKER_HOSTNAMES%%,*}"
+                        rm -f /tmp/leader_gone
+                        (
+                          seen=0; misses=0
+                          while kill -0 "$spid" 2>/dev/null; do
+                            if curl -sf --max-time 10 "http://$leader:30000/health" >/dev/null 2>&1; then
+                              seen=1; misses=0
+                            elif [ "$seen" = 1 ]; then
+                              misses=$((misses + 1))
+                            fi
+                            if [ "$misses" -ge 6 ]; then
+                              echo "worker rank=$RANK: rank 0 stopped answering; stopping the server"
+                              touch /tmp/leader_gone
+                              kill "$spid" 2>/dev/null
+                              for _ in $(seq 60); do kill -0 "$spid" 2>/dev/null || break; sleep 1; done
+                              kill -9 "$spid" 2>/dev/null
+                              break
+                            fi
+                            sleep 10
+                          done
+                        ) &
                         wait "$spid"; src=$?
+                        if [ -e /tmp/leader_gone ]; then
+                          echo "worker rank=$RANK: stopped after rank 0 left (server rc=$src); success"; exit 0
+                        fi
                         # 137 is also normal teardown: rank-0 exits first and this worker dies on
                         # the severed socket (gloo: "Connection reset|closed by peer"); rank-0 gates.
                         if [ "$src" = 137 ] && grep -qE "Connection (reset|closed) by peer" /tmp/server.log; then
