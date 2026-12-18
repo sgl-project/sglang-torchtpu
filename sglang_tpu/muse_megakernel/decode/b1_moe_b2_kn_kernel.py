@@ -796,13 +796,22 @@ def _kn_chip_sharded_impl(
         else (pg_hbm_buf.shape[0] // 2 if pg_ful_in_hbm else 0)
     )
 
+    _allow_cache_ful_sched = bool(
+        (ful_hoist_smem is not None)
+        and (rows < 512)
+        and (rpa_cfg_swa.loop_kind != "ring4k")
+        and (not rpa_cfg_swa.loop_kind.startswith("shared"))
+        and (not rpa_has_quest_swa)
+        and (rpa_short_cfg_swa is None)
+    )
+
     def _hoist_call_kw(is_full: bool, *, for_prepare: bool = False) -> dict:
         if is_full:
             kw = {"ful_hoist_smem": ful_hoist_smem} if ful_hoist_smem is not None else {}
             if not for_prepare:
                 if pg_ful_in_hbm and (not pg_swa_in_hbm) and (ful_hoist_smem is not None):
                     kw["reset_pg_hbm_meta"] = False
-                if ful_hoist_smem is not None and (rows < 512):
+                if _allow_cache_ful_sched:
                     kw["cache_ful_sched"] = True
                     kw["ful_sched_meta_off"] = 2 + max_slots
             return kw
