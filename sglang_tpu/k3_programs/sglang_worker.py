@@ -456,7 +456,8 @@ class K3ProgramWorker(BaseSpecWorker):
     def _warm_slot_bookkeeping(self) -> None:
         """Compile sglang's slot bookkeeping on the device before serving (the
         TPU KDA backend's warmup, which K3_PROGRAM does not build): the
-        request pool's mapping writes, once per admitted-request count."""
+        request pool's mapping writes, once per admitted-request count, and
+        under P/D the state transfer's reads of one request's slot."""
         pool = self.req_to_token_pool
         mappings = [
             getattr(pool, name, None)
@@ -480,6 +481,16 @@ class K3ProgramWorker(BaseSpecWorker):
                     zeros = torch.zeros((count, *width), dtype=torch.int64)
                     mapping[[0] * count] = zeros.to(mapping.device, mapping.dtype)
                     mapping[0:1].cpu()
+            from sglang.srt.runtime_context import get_disagg
+
+            slots = getattr(pool, "req_index_to_mamba_index_mapping", None)
+            if get_disagg().disaggregation_mode != "null" and any(
+                m is slots for m in mappings
+            ):
+                # The P/D state payload reads a request's row by Python int, a
+                # constant of each program: every row is a program of its own.
+                for row in range(slots.shape[0]):
+                    slots[row].cpu()
 
     def clear_cache_pool(self) -> None:
         if self.steps is not None:
