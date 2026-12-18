@@ -999,6 +999,12 @@ class MuseSparkForConditionalGeneration(nn.Module):
             and pp_proxy_tensors is None
             and megakernel.handles(forward_batch, input_ids.shape[0])
         ):
+            # EP weights use a megakernel-only layout, so native decode cannot take over.
+            if get_global_experts_capturer() is not None:
+                raise RuntimeError(
+                    "Muse megakernel decode cannot return routed experts. "
+                    "Disable SGLANG_TPU_MUSE_MEGAKERNEL for routing replay."
+                )
             hidden_states, aux_hidden_states = megakernel.forward(
                 embeds=self.model.embed_tokens(input_ids),
                 positions=positions,

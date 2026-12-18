@@ -3,12 +3,13 @@
 
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
 
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang_tpu.models import muse_spark
 from sglang_tpu.models.muse_spark_omni import MuseSparkForConditionalGeneration
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -43,6 +44,16 @@ class TestMuseSparkWeights(unittest.TestCase):
         self.model.load_weights([("lm_head.weight", replacement)])
         torch.testing.assert_close(self.model.lm_head.weight, replacement)
         torch.testing.assert_close(self.model.model.vision_tower.weight, self.vision[1])
+
+    @patch.object(muse_spark, "get_global_experts_capturer")
+    def test_megakernel_cannot_silently_skip_route_capture(self, capturer):
+        self.model.vision_enabled = False
+        kernel = self.model._megakernel = Mock()
+        kernel.handles.return_value = True
+        with self.assertRaisesRegex(RuntimeError, "routed experts"):
+            self.model(torch.zeros(1, dtype=torch.long), torch.zeros(1), Mock())
+        capturer.assert_called_once()
+        kernel.forward.assert_not_called()
 
     @patch.dict("os.environ", SGLANG_TPU_SHARED_SLICE="")
     def test_full_checkpoint_reloads_still_require_vision(self):
