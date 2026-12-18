@@ -408,7 +408,15 @@ def _pr_workflow_runs(gh_repo, pr):
         yield run
 
 
-def handle_rerun_failed_ci(gh_repo, pr, comment, user_perms, react_on_success=True):
+def handle_rerun_failed_ci(
+    gh_repo,
+    pr,
+    comment,
+    user_perms,
+    react_on_success=True,
+    *,
+    command_name="/rerun-failed-ci",
+):
     """
     Handles the /rerun-failed-ci command.
     Reruns workflows that ended in 'failure', 'skipped', 'cancelled' or
@@ -490,10 +498,25 @@ def handle_rerun_failed_ci(gh_repo, pr, comment, user_perms, react_on_success=Tr
     #   rerun_failed_jobs() is scoped to a single workflow run.
     runs = _latest_run_per_workflow(_pr_workflow_runs(gh_repo, pr))
 
+    is_fork = _is_fork_pr(gh_repo, pr)
+    fork_tpu_blocked = False
     rerun_count = 0
     for run in runs:
         if run.status != "completed":
             # A newer attempt is still in flight - nothing to recover.
+            continue
+        if (
+            is_fork
+            and _workflow_file(run) == TPU_PR_WORKFLOW
+            and run.conclusion != "success"
+        ):
+            # pr-test-tpu fails closed on fork PRs (no WIF credentials), so
+            # skip the doomed rerun and notify once after the loop.
+            print(
+                f"Skipping {run.name} (ID: {run.id}) on fork PR "
+                f"(conclusion={run.conclusion})."
+            )
+            fork_tpu_blocked = True
             continue
         if run.conclusion not in ("failure", "skipped", "cancelled", "timed_out"):
             # action_required (fork PR awaiting approval) is deliberately left
@@ -517,6 +540,11 @@ def handle_rerun_failed_ci(gh_repo, pr, comment, user_perms, react_on_success=Tr
             rerun_count += 1
         except Exception as e:
             print(f"Failed to rerun workflow {run.id}: {e}")
+
+    if fork_tpu_blocked:
+        _reply_fork_tpu_unavailable(
+            gh_repo, pr, command_name, reran_other=rerun_count > 0
+        )
 
     if rerun_count > 0:
         print(f"Triggered rerun for {rerun_count} workflows.")
@@ -1448,21 +1476,37 @@ def _check_rerun_test_permissions(gh_repo, pr, comment, user_perms, command_name
     return False
 
 
+TPU_PR_WORKFLOW = ".github/workflows/pr-test-tpu.yml"
+FORK_TPU_NOTICE_MARKER = "<!-- fork-tpu-ci-unavailable -->"
+
+
 def _is_fork_pr(gh_repo, pr):
     return pr.head.repo is None or pr.head.repo.full_name != gh_repo.full_name
 
 
-def _reply_fork_tpu_unavailable(gh_repo, pr, command_name):
+def _reply_fork_tpu_unavailable(gh_repo, pr, command_name, *, reran_other):
     # pr-test-tpu fails closed on fork PRs (no WIF credentials), so a rerun
-    # cannot turn TPU green here; say so instead of leaving a silent red check.
+    # cannot turn TPU green here; say so once instead of leaving a silent red check.
+    if any(FORK_TPU_NOTICE_MARKER in (c.body or "") for c in pr.get_issue_comments()):
+        return
     docs_url = (
         f"https://github.com/{gh_repo.full_name}/blob/main/CONTRIBUTING.md"
         "#tpu-ci-for-fork-prs"
     )
+    if reran_other:
+        lead = (
+            f"ℹ️ `{command_name}` reran the other failed CI, but `PR Test (TPU)` "
+            "cannot run on a fork PR."
+        )
+    else:
+        lead = (
+            f"ℹ️ `PR Test (TPU)` cannot run on a fork PR, so `{command_name}` "
+            "skipped it."
+        )
     pr.create_issue_comment(
-        f"ℹ️ `{command_name}` reran the other CI, but `PR Test (TPU)` cannot run "
-        "on a fork PR and still fails if this PR touches TPU code. Run TPU CI "
-        f"on a draft mirror PR instead; see [TPU CI for fork PRs]({docs_url})."
+        f"{FORK_TPU_NOTICE_MARKER}\n"
+        f"{lead} Run TPU CI on a draft mirror PR instead; "
+        f"see [TPU CI for fork PRs]({docs_url})."
     )
 
 
@@ -2103,9 +2147,7 @@ def main():
         handle_run_cpu_ci(repo, pr, comment, user_perms, token)
 
     elif first_line.startswith("/rerun-failed-ci"):
-        rerun = handle_rerun_failed_ci(repo, pr, comment, user_perms)
-        if rerun and _is_fork_pr(repo, pr):
-            _reply_fork_tpu_unavailable(repo, pr, "/rerun-failed-ci")
+        handle_rerun_failed_ci(repo, pr, comment, user_perms)
 
     elif is_tag_and_rerun:
         # Perform both actions, but suppress individual reactions
@@ -2126,15 +2168,18 @@ def main():
             time.sleep(5)
 
         rerun = handle_rerun_failed_ci(
-            repo, pr, comment, user_perms, react_on_success=False
+            repo,
+            pr,
+            comment,
+            user_perms,
+            react_on_success=False,
+            command_name="/tag-and-rerun-ci",
         )
 
         # If at least one action was successful, add the reaction here
         if tagged or rerun:
             comment.create_reaction("+1")
             print("Combined command processed successfully; reaction added.")
-            if _is_fork_pr(repo, pr):
-                _reply_fork_tpu_unavailable(repo, pr, "/tag-and-rerun-ci")
         else:
             print("Combined command finished, but no actions were taken.")
 
