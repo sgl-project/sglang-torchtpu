@@ -72,9 +72,6 @@
   },
   "imports": {
     "python/sglang/kernels/ops/speculative/dflash.py": 1,
-    "python/sglang/multimodal_gen/runtime/platforms/tpu.py": 1,
-    "python/sglang/multimodal_gen/runtime/server_args/server_args.py": 1,
-    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py": 2,
     "python/sglang/srt/arg_groups/hicache_hook.py": 2,
     "python/sglang/srt/arg_groups/kv_cache_hook.py": 1,
     "python/sglang/srt/arg_groups/memory_hook.py": 1,
@@ -118,9 +115,6 @@
     "python/sglang/srt/speculative/eagle_worker_v2.py": 1
   },
   "modules": [
-    "python/sglang/multimodal_gen/runtime/platforms/tpu.py",
-    "python/sglang/multimodal_gen/test/unit/test_tpu_enablement.py",
-    "python/sglang/multimodal_gen/test/unit/test_tpu_platform.py",
     "python/sglang/srt/layers/moe/tpu_moe_utils.py",
     "python/sglang/test/tpu/__init__.py",
     "python/sglang/test/tpu/evals/__init__.py",
