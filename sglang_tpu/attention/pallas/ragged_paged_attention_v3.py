@@ -3761,7 +3761,7 @@ def _stationary_q_v2_process(
 
                     s_cur = s_cur + jnp.where(has16, jnp.int32(16), jnp.int32(0))
                     rem_u = rem_u - jnp.where(has16, jnp.int32(16), jnp.int32(0))
-                if unm_blk >= 16:
+                if unm_blk >= 12:
                     has8 = rem_u >= 8
 
                     @pl.when(has8)
@@ -7549,7 +7549,10 @@ def _stationary_q_v2_process(
                 return
 
             can_fuse_nomk_tp16_4p = (
-                ("nomk_full_4p16" in prefill_opts or "nomk_full_4p24" in prefill_opts)
+                any(
+                    t in prefill_opts
+                    for t in ("nomk_full_4p12", "nomk_full_4p16", "nomk_full_4p24")
+                )
                 and use_fuse_qe
                 and sq_kv_heads == 1
                 and sliding_window is None
@@ -7580,7 +7583,11 @@ def _stationary_q_v2_process(
                     q_first_nf,
                     kv_len,
                     valid_bq_rows,
-                    unm_blk=24 if "nomk_full_4p24" in prefill_opts else 16,
+                    unm_blk=(
+                        24
+                        if "nomk_full_4p24" in prefill_opts
+                        else (12 if "nomk_full_4p12" in prefill_opts else 16)
+                    ),
                 )
 
                 @pl.when(valid_bq_rows == tq_sz)
@@ -19072,6 +19079,7 @@ def ragged_paged_attention(
                 "staged_qo",
                 "sw_unalign_fuse",
                 "sw_tail_clamp",
+                "nomk_full_4p12",
                 "nomk_full_4p16",
                 "nomk_full_4p24",
                 "nobq1024",
