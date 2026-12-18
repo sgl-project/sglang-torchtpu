@@ -548,6 +548,18 @@ hicache.no_draft_host_copy (hicache.py; registered only with
   Upstream PR or issue: not filed.
   Remove when: the spec worker asks the draft pool whether it holds prefix pages.
 
+drop_tpu_dsv41_generic_rope
+  (registered only with SGLANG_TPU_DSV41_DROP_GENERIC_ROPE=1, see generic_rope_hook_specs)
+  Why: every MQALayer builds a generic RoPE wrapper whose cos/sin tables (0.5 GiB
+       per rank at a 1M context) only the ratio-4/128 compressor and indexer and
+       the NPU path read; TPU attention reads the layer's freqs_cis.
+  How: AFTER DefaultModelLoader.postprocess_weights swaps each wrapper for a
+       stand-in that raises if called, drops the factory cache entries, and fails
+       if any wrapper or table is still referenced. Bodies in
+       sglang_tpu.models.deepseek_v41.generic_rope.
+  Upstream PR or issue: not filed.
+  Remove when: core builds the wrapper only for the layers that read it.
+
 prepare_tpu_dsv41_fused_oproj, MQALayer._project_wo_a / _project_wo_b
   (registered only with SGLANG_TPU_DSV41_FUSED_OPROJ=1, see fused_oproj_hook_specs;
   SGLANG_TPU_DSV41_DRAFT_FUSED_OPROJ=1 alone registers only the prepare hook, which
@@ -1883,6 +1895,32 @@ def _draft_router_check_hook_specs():
     return hook_specs()
 
 
+def drop_tpu_dsv41_generic_rope(result, model, target_device):
+    """AFTER DefaultModelLoader.postprocess_weights: free the target's generic RoPE
+    wrappers (SGLANG_TPU_DSV41_DROP_GENERIC_ROPE)."""
+    if target_device.type == "tpu":
+        from sglang_tpu.models.deepseek_v41.generic_rope import drop_generic_rope
+
+        drop_generic_rope(model)
+    return result
+
+
+def generic_rope_hook_specs():
+    """The generic RoPE release, only when SGLANG_TPU_DSV41_DROP_GENERIC_ROPE=1."""
+    from sglang.srt.plugins.hook_registry import HookType
+    from sglang_tpu.models.deepseek_v41.generic_rope import enabled
+
+    if not enabled():
+        return []
+    return [
+        (
+            "sglang.srt.model_loader.loader.DefaultModelLoader.postprocess_weights",
+            drop_tpu_dsv41_generic_rope,
+            HookType.AFTER,
+        )
+    ]
+
+
 def tp8_wo_a_hook_specs():
     """The TP8 FP8 wo_a, only when SGLANG_TPU_DSV41_TP8_WO_A_FP8=1."""
     from sglang.srt.plugins.hook_registry import HookType
@@ -2405,6 +2443,7 @@ def hook_specs():
         *tp8_wo_a_hook_specs(),
         *_draft_default_paths_hook_specs(),
         *_draft_router_check_hook_specs(),
+        *generic_rope_hook_specs(),
         *_engram_release_hook_specs(),
         *_layer_split_hook_specs(),
         *engram_columns_hook_specs(),

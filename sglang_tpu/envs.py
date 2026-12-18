@@ -1611,6 +1611,11 @@ class TpuEnvs:
     # With VOCAB_PARALLEL_FP8 and MARKOV_FP8_HEAD, free the LM head's BF16 vocab slice
     # (no reader left; ~165 MB per rank at V/W 16160 x 5120) before the KV pool is sized.
     SGLANG_TPU_DSV41_VOCAB_PARALLEL_FP8_DROP_BF16 = EnvBool(False)
+    # Free the generic RoPE wrappers every MQALayer builds (two shared instances,
+    # 0.5 GiB per rank at a 1M context) after load, before the KV pool is sized. No
+    # TPU reader at compress ratios 0 / 1 / 2: attention reads freqs_cis. Layers keep
+    # a stand-in that raises if called (sglang_tpu.models.deepseek_v41.generic_rope).
+    SGLANG_TPU_DSV41_DROP_GENERIC_ROPE = EnvBool(False)
     # dsv4 rope / rope_quant / qnorm_rope Pallas calls: size the scoped VMEM limit to
     # the call's double-buffered blocks (floor 16 MiB) instead of the 100 MiB default
     # (clamped to all 64 MiB of VMEM). A full-VMEM reservation blocks XLA's weight
