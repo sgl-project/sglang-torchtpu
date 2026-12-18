@@ -40,6 +40,10 @@ CONCURRENCY = 4
 
 # The text-config fields set over the Kimi-K3 0.40B config.
 TEXT_CONFIG = {
+    # The Kimi-K3.1-Pro text config's architecture. The decoder layers read
+    # the text config, and this architecture with dsa_config gives each MLA
+    # layer its DSA indexer.
+    "architectures": ["KimiLinearForCausalLM"],
     # Kimi-K3.1's MLA head dims: the sparse-MLA pool keeps a 512-byte NoPE
     # latent and a 64-dim RoPE key per token.
     "kv_lora_rank": 512,

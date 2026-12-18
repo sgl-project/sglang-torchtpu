@@ -45,6 +45,7 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 from benchmark.tpu.recipe.configs.kimi_k3_1 import tiny  # noqa: E402
+from sglang_tpu.disaggregation import TPU_DISAGG_TRANSFER_BACKEND  # noqa: E402
 
 COLOCATED_CONFIG_MODULE = "recipe/configs/kimi_k3_1/tiny.py"
 PD_CONFIG_MODULE = "recipe/configs/kimi_k3_1/pd_tiny.py"
@@ -80,7 +81,10 @@ COLOCATED_LOG = "/tmp/pd_kimi_k31_tiny_colocated.log"
 PREFILL_LOG = "/tmp/pd_kimi_k31_tiny_prefill.log"
 DECODE_LOG = "/tmp/pd_kimi_k31_tiny_decode.log"
 
+# The launch plan names the backend "raiden"; a running server reports the
+# name the alias resolves to.
 DISAGG_TRANSFER_BACKEND = "raiden"
+SERVED_TRANSFER_BACKEND = TPU_DISAGG_TRANSFER_BACKEND
 ATTENTION_BACKEND = "pallas_tpu_mla_sparse"
 KV_CACHE_DTYPE = "fp8_e4m3"
 RETRACTION_BACKUP = "none"
@@ -116,7 +120,8 @@ def check_model(path: str) -> None:
     from sglang.srt.hf_transformers.config import get_config
 
     config = get_config(path, trust_remote_code=True)
-    if not is_kimi_k31(config):
+    # The decoder layers build their DSA indexers from the text config.
+    if not (is_kimi_k31(config) and is_kimi_k31(config.text_config)):
         raise RuntimeError(f"{path} does not load as Kimi-K3.1")
     if list(config.text_config.dsa_layers) != tiny.MLA_LAYERS:
         raise RuntimeError(f"{path} has DSA layers {config.text_config.dsa_layers}")
@@ -160,7 +165,7 @@ def engine_configuration_failures(
 
     for role, info in ((PREFILL_ROLE, prefill_info), (DECODE_ROLE, decode_info)):
         expect(role, info, "disaggregation_mode", role)
-        expect(role, info, "disaggregation_transfer_backend", DISAGG_TRANSFER_BACKEND)
+        expect(role, info, "disaggregation_transfer_backend", SERVED_TRANSFER_BACKEND)
         expect(role, info, "model_path", model)
         expect(role, info, "load_format", "dummy")
         expect(role, info, "tp_size", TP_SIZE)
@@ -340,6 +345,9 @@ class TestKimiK31TinyPdParityConfiguration(unittest.TestCase):
             self.assertEqual(args["model_path"], model_dir())
 
     def test_tiny_config_is_k31(self) -> None:
+        from sglang.srt.configs.kimi_k3 import KimiK31Config
+        from sglang.srt.configs.model_config import is_kimi_k31
+
         source = {
             "architectures": ["KimiK3ForConditionalGeneration"],
             "model_type": "kimi_k3",
@@ -349,6 +357,7 @@ class TestKimiK31TinyPdParityConfiguration(unittest.TestCase):
         self.assertEqual(config["architectures"], ["KimiK31ForConditionalGeneration"])
         self.assertEqual(config["model_type"], "kimi_k31")
         text = config["text_config"]
+        self.assertEqual(text["architectures"], ["KimiLinearForCausalLM"])
         self.assertEqual(text["hidden_size"], 1024)
         self.assertEqual(text["kv_lora_rank"], 512)
         self.assertEqual(text["dsa_config"]["dsa_layers"], tiny.MLA_LAYERS)
@@ -356,6 +365,8 @@ class TestKimiK31TinyPdParityConfiguration(unittest.TestCase):
             text["linear_attn_config"]["full_attn_layers"], tiny.MLA_LAYERS
         )
         self.assertEqual(source["text_config"]["kv_lora_rank"], 128)
+        # The decoder layers build their DSA indexers from the text config.
+        self.assertTrue(is_kimi_k31(KimiK31Config(**config).text_config))
 
     def test_prompts_cover_selection_chunks_and_the_context(self) -> None:
         args = self.plans["colocated"]["server_args"]
