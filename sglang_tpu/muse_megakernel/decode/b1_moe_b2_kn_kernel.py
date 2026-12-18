@@ -4200,12 +4200,14 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     )
                 )
                 or (
-                    world_size == 8
-                    and rows == 256
+                    rows == 256
                     and scale_block_kn >= 256
                     and bool(getattr(base_cfg, "lhs_fp8", False))
                     and is_non_shared_kn
-                    and (16 <= pps_chk_nc <= 48)
+                    and (
+                        (world_size == 8 and (16 <= pps_chk_nc <= 48))
+                        or (world_size == 16 and (16 <= pps_chk_nc <= 72))
+                    )
                 )
             )
             and hasattr(base_cfg, "unroll_m16_gmm1")
@@ -4481,7 +4483,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                 or ((not is_w4a8_fp) and (_sh_grp_cfg >= 128))
                             )
                         )
-                        or (rows == 384 and (not is_w4a8_fp) and pps_chk_nc <= 5)
+                        or (
+                            rows == 384
+                            and (not is_w4a8_fp)
+                            and (
+                                pps_chk_nc <= 5
+                                or (
+                                    is_non_shared_kn
+                                    and ((12 < pps_chk_nc <= 24) or (100 <= pps_chk_nc < 200))
+                                )
+                            )
+                        )
                         or (rows == 512 and pps_chk_nc > 5)
                     )
                 )
@@ -4503,8 +4515,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                                 (is_w4a8_fp and (not is_moe_fp8_su2) and (5 < pps_chk_nc < 60))
                                 or (
                                     (not is_w4a8_fp)
-                                    and is_non_shared_kn
-                                    and (pps_chk_nc <= 32 or (60 <= pps_chk_nc < 100) or pps_chk_nc >= 200)
+                                    and (
+                                        (
+                                            is_non_shared_kn
+                                            and (pps_chk_nc <= 32 or (60 <= pps_chk_nc < 100) or pps_chk_nc >= 200)
+                                        )
+                                        or ((not is_non_shared_kn) and (32 <= _sh_grp_cfg <= 128))
+                                    )
                                 )
                             )
                         )
@@ -4580,6 +4597,17 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 kn_kw["k256_strip_mode"] = "adaptive"
             if world_size == 8 and hasattr(base_cfg, "k256_dual_mode"):
                 kn_kw["k256_dual_mode"] = "dual"
+        if (
+            world_size == 16
+            and rows == 128
+            and scale_block_kn >= 256
+            and (not bool(getattr(base_cfg, "lhs_fp8", False)))
+            and is_non_shared_kn
+            and pps_chk_nc <= 10
+            and hasattr(base_cfg, "k256_dual_mode")
+        ):
+            # Wave-162 (0-ULP): enable k256_dual_mode="dual" on TP=16 B=128 <=4K BF16 (+0.0KB IMEM).
+            kn_kw["k256_dual_mode"] = "dual"
         eff_cfg = dataclasses.replace(
             base_cfg,
             weight_mode=safe_wm,
