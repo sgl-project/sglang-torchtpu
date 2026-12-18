@@ -1350,3 +1350,7 @@ def test_lean_draft_with_w1_bs1_commit_in_verify_and_lean_verify_check_across_pa
     )
     assert srv_world.router_after is None
     
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

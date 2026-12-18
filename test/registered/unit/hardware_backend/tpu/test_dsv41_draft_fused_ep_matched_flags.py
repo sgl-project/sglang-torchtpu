@@ -63,3 +63,7 @@ def test_file_under_flags(name, config):
     summary = run.stdout.strip().splitlines()[-1]
     assert re.search(r"\d+ passed", summary), tail
     assert "skipped" not in summary and "deselected" not in summary, summary
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

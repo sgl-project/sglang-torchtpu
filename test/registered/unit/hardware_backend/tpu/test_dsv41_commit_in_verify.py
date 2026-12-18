@@ -41,6 +41,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import functools
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -1048,3 +1049,7 @@ def test_a_form_that_failed_on_another_rank_is_dropped_on_every_rank():
     assert on[3].get("fallback:form_unwarmed", 0) > 0 and on[3].get("fused", 0) > 0, on[
         3
     ]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

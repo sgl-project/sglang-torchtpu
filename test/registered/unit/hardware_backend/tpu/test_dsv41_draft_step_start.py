@@ -4,6 +4,7 @@ tells apart every carry that traces differently, and the in-trace expansion runs
 the separate step-start op's own bodies in its order on the carried values."""
 
 import logging
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -833,3 +834,7 @@ def test_every_leaf_path_resolves_on_the_carry(held):
     rows = _rows()
     for path, leaf in jtu.tree_flatten_with_path(rows)[0]:
         assert _resolve(rows, path) is leaf, jtu.keystr(path)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

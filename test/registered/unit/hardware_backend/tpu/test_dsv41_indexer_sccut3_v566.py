@@ -10,6 +10,7 @@ import numpy as np
 from jax._src.pallas.mosaic import pallas_call_registration as pcr
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kernels.deepseek_v41.index_selection import (
     block_topk_maxima,
@@ -20,6 +21,8 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import (
     sparse_logits,
 )
 from sglang_tpu.pallas_export import tpu_info_for_cpu_export
+
+register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
 
 def _sc_reference_topk(

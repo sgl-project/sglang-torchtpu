@@ -616,3 +616,11 @@ def test_audit_fix4_draft_extend_kv_skip_old_dp_guard_and_swa_boundaries():
         got = worker._maybe_skip_extend_draft_kv(mid_batch, tail)
         assert got is tail
         assert int(pool.swa_valid_from[2]) == 4096
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

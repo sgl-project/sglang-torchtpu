@@ -15,6 +15,7 @@ multi-rank run builds on.
 """
 
 import logging
+import sys
 
 import pytest
 
@@ -185,3 +186,7 @@ def test_failure_before_a_ticket_counts_toward_persistence():
     assert guard.local_flag() == g.FLAG_FAILED | g.FLAG_PERSISTENT
     assert guard.take_poisoned() == {"r": g.ABORT}  # third poisoning of r
     assert guard.stats.steps == 3 and guard.stats.failed_steps == 3
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

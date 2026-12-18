@@ -217,3 +217,7 @@ def test_dp_attention_layouts_keep_the_axis_index_kernel(monkeypatch):
             pass
     assert built == []
     assert [r for r in twoshot_all_reduce._LOGGED_FALLBACK if "does not span" in r]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -20,9 +20,11 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import torch
 from torch.utils import _pytree as pytree
 
@@ -620,3 +622,7 @@ def test_verify_fb_memo_stale_field_is_caught():
     diff = _first_difference(plain, forgot)
     # The first hit: verify 0 is the slot set's first, verify 1 has new slot tables.
     assert diff is not None and diff[0] == 2 and diff[1] == ["batch['seq_lens']"], diff
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

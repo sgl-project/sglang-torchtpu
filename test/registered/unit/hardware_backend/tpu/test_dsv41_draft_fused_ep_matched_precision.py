@@ -256,3 +256,7 @@ def test_shared_k_shards_match_the_reference():
     np.testing.assert_array_equal(
         np.asarray(got, np.float32), np.asarray(parts, np.float32)
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

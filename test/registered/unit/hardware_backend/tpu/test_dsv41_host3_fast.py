@@ -37,7 +37,7 @@ from sglang_tpu.models.deepseek_v41 import (
     lean_verify,
 )
 
-register_cpu_ci(est_time=15, suite="stage-a-test-cpu")
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _read_env_host_launch() -> set[str]:
@@ -565,3 +565,11 @@ def test_host3_cpu_microbenchmarks_report():
     assert t_si_on < t_si_off
     assert t_iso_on < t_iso_off
     assert t_rp_on < t_rp_off
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

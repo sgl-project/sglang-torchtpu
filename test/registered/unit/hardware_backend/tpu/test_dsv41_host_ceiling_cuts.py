@@ -933,3 +933,11 @@ def test_synthetic_host_loop_microbench_savings():
         f"| cut2_slot64k {slot_off_us:.2f}->{slot_on_us:.2f} "
         f"| cut3_pack {pack_off_us:.2f}->{pack_on_us:.2f}"
     )
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

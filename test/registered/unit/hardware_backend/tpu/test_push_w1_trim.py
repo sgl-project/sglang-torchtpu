@@ -734,3 +734,7 @@ def test_weight_offset_build_reads_the_stack_in_place(monkeypatch):
         for op in dmas
         if "hbm" in op[1][0] and "float4" in op[1][0]
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

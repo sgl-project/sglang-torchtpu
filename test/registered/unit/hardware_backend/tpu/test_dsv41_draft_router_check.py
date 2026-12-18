@@ -721,3 +721,7 @@ def test_draft_pool_bound_after_allocation(monkeypatch):
 
 
 _real_bind_pool = rc.bind_pool
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

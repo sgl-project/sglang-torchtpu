@@ -21,6 +21,7 @@ Scheduler side (sglang_tpu.hooks.engram_split_guard):
 """
 
 import logging
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -737,3 +738,7 @@ def test_timing_observe_exception_in_the_guarded_step_still_runs_the_tail(monkey
         {},
     )
     assert out == "OUT" and ticket.consumed == 1 and ticket.aborted == 0
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -27,6 +27,7 @@ import textwrap
 from typing import NamedTuple
 from unittest.mock import patch
 
+import pytest
 import torch
 
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -402,3 +403,7 @@ def test_shared_prefix_launch_inputs_match_on_random_calls():
         r["plain_none"] and r["fast_none"] for r in result["fail"]
     ), [r for r in result["fail"] if not (r["plain_none"] and r["fast_none"])][:3]
     assert {r["how"] for r in result["fail"]} == {"shape", "type", "missing"}
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

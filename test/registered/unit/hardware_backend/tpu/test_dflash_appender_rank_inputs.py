@@ -4,6 +4,8 @@ appender passes the attention rank tensors as explicit direct-compile inputs and
 binds them while tracing (its projection can reach the two-shot rank-input op);
 with the env off it compiles exactly as before."""
 
+import pytest
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -112,3 +114,7 @@ def test_env_on_binds_the_lifted_rank_tensors(monkeypatch):
             commit_lens=None,
         )
     assert seen[-1] == 7
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

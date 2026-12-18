@@ -825,6 +825,7 @@ def test_layer_k512_prequant_is_bitwise_to_rowquant_fp8():
     unquantized bf16 x (proving pre-AG local rowquant is exact for routed MoE)."""
     import dsv41_fused_ep_reference as ref
     from jax.experimental.pallas import tpu as pltpu
+
     from sglang_tpu.models.deepseek_v41 import sp_collectives as sc
 
     try:
@@ -871,3 +872,7 @@ def test_layer_k512_prequant_is_bitwise_to_rowquant_fp8():
             x_scale=jnp.ones((16, 1), dtype=jnp.float32),
         )
     del pltpu
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

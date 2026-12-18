@@ -17,6 +17,7 @@ the cut layer (the last Engram layer) on the host, the device history.
 import contextlib
 import mmap
 import os
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -281,3 +282,7 @@ def test_prepare_engram_hbm_refuses_dynamo_before_any_upload(monkeypatch):
         with pytest.raises(ValueError, match="direct"):
             engram_hbm.prepare_engram_hbm(SimpleNamespace())
     assert touched == []
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -3,6 +3,7 @@ interpret mode) matches the stock gate hook within tolerance on whole rows and
 keeps the sign of -0 in signed_sqrt; the hook routes only prefill-sized BF16
 forwards to it, keeps image tokens, and leaves everything else on the stock path."""
 
+import sys
 from unittest import mock
 
 import pytest
@@ -273,3 +274,7 @@ def test_prepare_builds_the_form_of_the_flag(monkeypatch, on):
     model = torch.nn.Sequential(FakeEngram(), FakeEngram())
     assert epg.prepare_model(model) == 2
     assert built == [(HC, DIM, EPS, CLAMP, on)]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

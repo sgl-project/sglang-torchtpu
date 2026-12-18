@@ -22,9 +22,11 @@ exactly-once freeing of N+1's over-allocated slots under the forward fence;
 that is checked on TPU by the scheduler's idle memory check.
 """
 
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
 import torch
 
 from sglang.srt.managers.req_types import FINISH_ABORT
@@ -208,3 +210,7 @@ def _scenario():
     assert finished["type"] == "abort"
     assert ("p", True) not in sched.releases
     assert poisoned.skip_radix_cache_insert is True
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -1310,3 +1310,7 @@ def test_real_push_op_traces_fp4_bq_with_k_shard_shared(monkeypatch):
     assert keys and all(
         ("bq_tile_k", (5120, 512)) in k and ("shared_k_shards", 8) in k for k in keys
     )
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

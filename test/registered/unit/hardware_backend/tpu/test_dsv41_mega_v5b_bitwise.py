@@ -17,6 +17,10 @@ import sys
 import textwrap
 import unittest
 
+from sglang.test.ci.ci_register import register_cpu_ci
+
+register_cpu_ci(est_time=60, suite="base-a-test-cpu")
+
 
 def _run_jax_cpu(code: str) -> str:
     env = dict(os.environ)

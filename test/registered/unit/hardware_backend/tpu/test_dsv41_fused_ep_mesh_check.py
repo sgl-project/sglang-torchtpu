@@ -311,3 +311,7 @@ def test_every_pallas_mesh_builder_runs_the_check():
     )
     assert sum(b for b, _ in counts.values()) >= 9, counts
     assert {n: c for n, c in counts.items() if c[0] != c[1]} == {}, counts
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import statistics
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -483,3 +484,7 @@ def test_microbench_draft_context():
     )
     assert on[2] == 0 and off[2] > 0
     assert on[0] < off[0]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

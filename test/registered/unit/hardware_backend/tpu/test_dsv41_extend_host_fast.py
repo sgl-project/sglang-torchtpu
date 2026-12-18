@@ -16,6 +16,7 @@ from pathlib import Path
 from sglang.srt.mem_cache import allocation as alloc
 from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu import compile_cache
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.envs import extend_host_fast_enabled, extend_host_fast_flag
@@ -31,6 +32,8 @@ from sglang_tpu.models.deepseek_v41 import (
     hicache as dsv41_hc,
     request_window as rw,
 )
+
+register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
 
 def _assert_tree_eq(a, b, path="root"):
@@ -462,3 +465,11 @@ def test_audit_fix1_extend_host_fast_applies_encoder_swa_reset_when_skipping_rin
     assert torch.equal(skipped, torch.full((2048,), -1, dtype=torch.int32))
     # Must reset ONLY slot 3 to prefix_len 4096 (not slot 5).
     assert reset_calls == [([3], [4096])], reset_calls
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

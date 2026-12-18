@@ -1776,3 +1776,6 @@ def test_an_interrupt_racing_completion_keeps_the_outcome_class(ok):
         ess._bounded(lambda: None, time.monotonic() + 30, "the H2D", staging)
     assert ess._is_unsettled(info.value) is (not ok)
     assert not abandoned  # the call finished: the worker is not abandoned
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

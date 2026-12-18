@@ -1,6 +1,8 @@
 """DSV4.1 host-cut layout guards: the host-cut layout whitelist
 (compile_policy._deployment_refusals / _attn_tp_host_cut_layout)."""
 
+import sys
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -314,3 +316,7 @@ def test_extend_sample_cut_refused_only_on_the_tp8_layout(layout, tp8_flag, refu
             assert got is not None and "precompile the cut softmax + hashed draw" in got
         else:
             assert got is None, got
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

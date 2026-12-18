@@ -5,6 +5,8 @@ boundaries pass in-trace constants for that layer's gate scale / base instead of
 its parameters: an unread parameter is dropped by lowering and direct_compile
 then retains every model input."""
 
+import sys
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
@@ -188,3 +190,7 @@ def test_decoder_running_buckets_leave_the_marker_unset():
             original, _model(STOP, 43), None, None, None, None, None, False, None
         )
     assert inside == [None]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

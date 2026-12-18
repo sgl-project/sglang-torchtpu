@@ -424,3 +424,11 @@ def test_microbench_host_us(server_args):
         f"on {scalar[True]:.2f} us (CPU upload free here)"
     )
     assert stage[True] < stage[False]
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

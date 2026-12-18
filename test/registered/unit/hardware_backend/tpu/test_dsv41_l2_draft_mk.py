@@ -1412,3 +1412,11 @@ class TestBlockSpecWorkerNoneHidden(CustomTestCase):
         self.assertEqual(tuple(hidden.shape), (2, 5, 16))
         self.assertTrue(torch.equal(hidden, hidden_in.view(2, 5, 16)))
         self.assertIs(out_drafts, drafts)
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

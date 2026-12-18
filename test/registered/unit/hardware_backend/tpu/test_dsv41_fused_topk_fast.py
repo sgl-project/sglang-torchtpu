@@ -11,6 +11,7 @@ import torch
 from jax._src.pallas.mosaic import pallas_call_registration as pcr
 from jax.experimental.pallas import tpu as pltpu
 
+from sglang.test.ci.ci_register import register_cpu_ci
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.kernels.deepseek_v41.index_selection import streaming_topk
 from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import (
@@ -18,6 +19,8 @@ from sglang_tpu.kernels.deepseek_v41.index_selection.fp8 import (
     sparse_logits,
 )
 from sglang_tpu.models.deepseek_v41.ops import indexer as indexer_ops
+
+register_cpu_ci(est_time=60, suite="base-a-test-cpu")
 
 
 def _sc_reference_topk(

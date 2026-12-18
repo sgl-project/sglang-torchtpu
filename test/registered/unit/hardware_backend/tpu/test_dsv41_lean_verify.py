@@ -2107,3 +2107,11 @@ def test_review_hardening_guards_for_refresh_capture_and_lean_launch():
     unchecked_fused.launches = 0  # needs_check() is True because check=True
     with pytest.raises(RuntimeError, match="incompatible window"):
         win2.complete_lean_launch(unchecked_fused, (object(), object()))
+
+
+if __name__ == "__main__":
+    import sys
+
+    import pytest
+
+    sys.exit(pytest.main([__file__, "-v"]))

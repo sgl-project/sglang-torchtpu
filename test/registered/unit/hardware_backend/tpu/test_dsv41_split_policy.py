@@ -11,6 +11,7 @@
   topology check), so the first serving step builds none of it.
 """
 
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -910,3 +911,7 @@ def test_timing_observe_failure_in_the_serving_call_aborts_the_ticket():
         _run_with(patches, body)
     assert log[-1] == ("abort",)
     assert not [e for e in log if e[0] == "tail"]
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

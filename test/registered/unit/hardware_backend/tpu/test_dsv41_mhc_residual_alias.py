@@ -3,6 +3,8 @@
 the incoming residual (input 1) onto the updated residual (output 0) at decode
 shapes only; off, or above VMEM_SEAM_MAX_ROWS, the call is unchanged."""
 
+import sys
+
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
@@ -78,3 +80,7 @@ def test_six_logical_rows_with_vmem_seam_inputs_alias(monkeypatch):
 @pytest.mark.parametrize("t", [128, 2048])
 def test_prefill_rows_stay_unaliased(monkeypatch, t):
     assert _mix_call_aliases(monkeypatch, t, True) == {}
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

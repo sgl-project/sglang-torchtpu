@@ -10,10 +10,12 @@ hooks change nothing for requests without replay.
 """
 
 import pkgutil
+import sys
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import pytest
 import test_prefill_adder as _adder_tests
 
 from sglang.srt.managers.schedule_policy import AddReqResult
@@ -416,3 +418,7 @@ class TestRawChunkBilling(_adder_tests.TestPrefillAdder):
 for _name in list(vars(_adder_tests.TestPrefillAdder)):
     if _name.startswith("test_") and _name not in vars(TestRawChunkBilling):
         setattr(TestRawChunkBilling, _name, None)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

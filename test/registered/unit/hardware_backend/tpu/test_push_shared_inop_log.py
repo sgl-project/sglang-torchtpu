@@ -25,7 +25,7 @@ except ImportError:  # minimal env without SGLang's runtime dependencies
         return None
 
 
-register_cpu_ci(est_time=5, suite="stage-a-test-cpu")
+register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 jax = pytest.importorskip("jax")
 

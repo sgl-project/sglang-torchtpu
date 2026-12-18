@@ -472,3 +472,7 @@ def test_released_tables_refuse_reload_and_export():
     ):
         with pytest.raises(RuntimeError, match="released"):
             engram_hbm.prepare_engram_hbm(SimpleNamespace())
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

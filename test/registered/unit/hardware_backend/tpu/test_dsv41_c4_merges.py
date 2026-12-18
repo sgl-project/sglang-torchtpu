@@ -36,6 +36,7 @@ import collections
 import contextlib
 import functools
 import logging
+import sys
 import weakref
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1797,3 +1798,7 @@ def test_step_start_in_draft_window_build(ring, draft_window, target_window, wan
     )
     with tpu_envs.SGLANG_TPU_DSV41_VERIFY_SWA_RING.override(ring):
         assert bsw._window_build(w) is want
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

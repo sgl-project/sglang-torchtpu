@@ -6,6 +6,7 @@ upload cache. Every metadata field, tail included, must equal the plain build
 
 import contextlib
 import random
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -584,3 +585,7 @@ def test_index_pages_keep_the_decoder_ratio_order():
     for r in (1, 2):
         assert got.tail.low_ratio[r].index_pages is got.low_ratio[r].index_pages
     _assert_same(ref, got)
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-v"]))

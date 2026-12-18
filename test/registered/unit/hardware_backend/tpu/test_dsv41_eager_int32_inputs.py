@@ -36,7 +36,7 @@ from sglang_tpu.experimental.speculative import (  # noqa: E402
     spec_utils,
 )
 
-register_cpu_ci(est_time=120, suite="stage-a-test-cpu")
+register_cpu_ci(est_time=120, suite="base-a-test-cpu")
 
 FLAG = "SGLANG_TPU_DSV41_EAGER_INT32_INPUTS"
 
