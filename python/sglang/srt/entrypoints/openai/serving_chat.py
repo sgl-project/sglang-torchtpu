@@ -1254,10 +1254,10 @@ class OpenAIServingChat(OpenAIServingBase):
             None,
         )
 
-    def _serves_request_media(self, request: ChatCompletionRequest) -> bool:
-        """Whether the request carries media this server serves: always with a
-        multimodal model; with a text-only one when its tokenizer manager
-        serves media anyway (it gets the media's token ids elsewhere)."""
+    def _renders_as_multimodal(self, request: ChatCompletionRequest) -> bool:
+        """Whether to render the request as for a multimodal model: always on a
+        multimodal model; on a text-only one when the request carries media its
+        tokenizer manager serves (it gets the media's token ids elsewhere)."""
         if self.tokenizer_manager.model_config.is_multimodal:
             return True
         return (
@@ -1390,7 +1390,7 @@ class OpenAIServingChat(OpenAIServingBase):
 
         # A text-only model whose manager serves media renders this request's
         # media parts as a multimodal model would.
-        is_multimodal = self._serves_request_media(request)
+        is_multimodal = self._renders_as_multimodal(request)
 
         # Process messages and apply chat template
         processed_messages = self._process_messages(request, is_multimodal)

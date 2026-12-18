@@ -189,9 +189,6 @@ def _use_chat_encoding(chat: OpenAIServingChat, spec: Optional[str]) -> None:
 class _MockTokenizerManager:
     """Minimal mock that satisfies OpenAIServingChat."""
 
-    def serves_media(self):
-        return self.model_config.is_multimodal
-
     def __init__(self):
         self.model_config = Mock(is_multimodal=False, vocab_size=32000)
         self.server_args = Mock(
@@ -249,6 +246,9 @@ class _MockTokenizerManager:
         self.generate_request = Mock(return_value=_mock_generate())
         self.create_abort_task = Mock()
         self.request_logger = Mock(log_requests=False, log_requests_level=0)
+
+    def serves_media(self) -> bool:
+        return self.model_config.is_multimodal
 
     def config_value(self, name: str):
         """The value in effect for one config field."""
@@ -963,7 +963,7 @@ class ServingChatTestCase(CustomTestCase):
         media's token ids elsewhere) takes media parts, such as an image tool
         result, and renders them as a multimodal model would."""
         self.tm.serves_media = Mock(return_value=True)
-        self.assertFalse(self.chat._serves_request_media(self.basic_req))
+        self.assertFalse(self.chat._renders_as_multimodal(self.basic_req))
         self.tm.serves_media.assert_not_called()
 
         request = ChatCompletionRequest(
@@ -989,7 +989,7 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         self.assertIsNone(self.chat._validate_request(request))
-        self.assertTrue(self.chat._serves_request_media(request))
+        self.assertTrue(self.chat._renders_as_multimodal(request))
         self.template_manager.chat_template_name = None
         self.template_manager.jinja_template_content_format = "openai"
         self.tm.tokenizer.apply_chat_template.return_value = [1, 2, 3]

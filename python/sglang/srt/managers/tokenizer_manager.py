@@ -1487,8 +1487,8 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     def serves_media(self) -> bool:
         """Whether this server serves requests with image, video or audio input.
-        A subclass whose server gets the media's token ids from elsewhere can
-        serve them with a text-only model."""
+        The OpenAI routes ask it only for a text-only model; a subclass whose
+        server gets the media's token ids from elsewhere returns True there."""
         return self.model_config.is_multimodal
 
     def _validate_one_request(

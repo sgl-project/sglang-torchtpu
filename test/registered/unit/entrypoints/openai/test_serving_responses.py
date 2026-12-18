@@ -1226,7 +1226,14 @@ class MultimodalRequestTestCase(CustomTestCase):
         serving.tokenizer_manager.generate_request.assert_not_called()
 
     def test_multimodal_create_responses_sends_text_and_media_to_engine(self):
-        serving = make_serving(is_multimodal=True)
+        self._assert_sends_text_and_media_to_engine(make_serving(is_multimodal=True))
+
+    def test_text_only_create_responses_sends_media_its_manager_serves(self):
+        serving = make_serving()
+        serving.tokenizer_manager.serves_media = Mock(return_value=True)
+        self._assert_sends_text_and_media_to_engine(serving)
+
+    def _assert_sends_text_and_media_to_engine(self, serving):
         captured = {}
 
         serving._process_messages = Mock(
