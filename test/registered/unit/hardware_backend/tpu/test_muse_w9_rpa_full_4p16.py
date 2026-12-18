@@ -68,13 +68,24 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
                 )
             return captured
 
-        # TP=16 W9=0 <=32K dense Full-Attn -> nomk_full_4p24 ON (4p16 fallback on opt-out/kill-switch)
-        for pps_short in (16, 32, 64):
-            opts_s = _cap(8192, 4, pps_short)["_prefill_opts"]
+        # TP=16 W9=0 <=32K dense Full-Attn tiers: <=8K->4p12, <=16K->4p16, <=32K->4p24
+        opts_8k = _cap(8192, 4, 16)["_prefill_opts"]
+        self.assertIn("nomk_full_4p12", opts_8k)
+        self.assertNotIn("nomk_full_4p16", opts_8k)
+        self.assertNotIn("nomk_full_4p24", opts_8k)
+
+        opts_16k = _cap(8192, 4, 32)["_prefill_opts"]
+        self.assertIn("nomk_full_4p16", opts_16k)
+        self.assertNotIn("nomk_full_4p12", opts_16k)
+        self.assertNotIn("nomk_full_4p24", opts_16k)
+
+        for pps_long in (48, 64):
+            opts_s = _cap(8192, 4, pps_long)["_prefill_opts"]
             self.assertIn("nomk_full_4p24", opts_s)
             self.assertNotIn("nomk_full_4p16", opts_s)
+            self.assertNotIn("nomk_full_4p12", opts_s)
 
-        # TP=8, SWA, >32K LC, W9=1 stay OFF for both 4p24 and 4p16
+        # TP=8, SWA, >32K LC, W9=1 stay OFF for 4p12, 4p16, and 4p24
         for kw_off in (
             dict(d2=True, bd4=False),
             dict(sw=2048),
@@ -85,18 +96,28 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
             opts_off = _cap(8192, 4 if "d2" not in kw_off else 8, pps_i, **kw_off)["_prefill_opts"]
             self.assertNotIn("nomk_full_4p24", opts_off)
             self.assertNotIn("nomk_full_4p16", opts_off)
+            self.assertNotIn("nomk_full_4p12", opts_off)
         for tok in ("nonomk_full_4p24", "nofull_nomk_4p24", "nomk_full_4p16"):
-            opts_fb = _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"]
+            opts_fb = _cap(8192, 4, 64, w7_opts=tok)["_prefill_opts"]
             self.assertNotIn("nomk_full_4p24", opts_fb)
             self.assertIn("nomk_full_4p16", opts_fb)
+        for tok in ("nonomk_full_4p12", "nofull_nomk_4p12"):
+            opts_fb12 = _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"]
+            self.assertNotIn("nomk_full_4p12", opts_fb12)
+            self.assertIn("nomk_full_4p16", opts_fb12)
+        with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P12", False):
+            self.assertIn("nomk_full_4p16", _cap(8192, 4, 16)["_prefill_opts"])
         with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P24", False):
-            opts_k24 = _cap(8192, 4, 16)["_prefill_opts"]
+            opts_k24 = _cap(8192, 4, 64)["_prefill_opts"]
             self.assertNotIn("nomk_full_4p24", opts_k24)
             self.assertIn("nomk_full_4p16", opts_k24)
             for tok in ("nonomk_full_4p16", "nofull_nomk_4p16"):
-                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16, w7_opts=tok)["_prefill_opts"])
+                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 32, w7_opts=tok)["_prefill_opts"])
             with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P16", False):
-                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 16)["_prefill_opts"])
+                self.assertNotIn("nomk_full_4p16", _cap(8192, 4, 32)["_prefill_opts"])
+                self.assertIn("nomk_full_4p12", _cap(8192, 4, 32)["_prefill_opts"])
+                with patch.object(rpa_wrap, "_ENABLE_W9_OFF_TP16_FULL_4P12", False):
+                    self.assertNotIn("nomk_full_4p12", _cap(8192, 4, 32)["_prefill_opts"])
 
     def test_w9_off_tp16_full_4p16_interpret_0ulp_and_aot(self):
         rng = np.random.default_rng(28834)
@@ -114,6 +135,7 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
             "bkv_full_unroll",
             "tp16_sq",
         )
+        opts_4p12 = (*base_opts, "nomk_full_4p12")
         opts_4p16 = (*base_opts, "nomk_full_4p16")
         opts_4p24 = (*base_opts, "nomk_full_4p24")
         interp = pltpu.InterpretParams(detect_races=True, uninitialized_memory="nan")
@@ -131,12 +153,15 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
             q_a = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
             q_b = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
             q_c = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
+            q_d = jnp.asarray(q_np[:pad_q], jnp.bfloat16)
             kv_a = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
             kv_b = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
             kv_c = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
+            kv_d = jnp.asarray(kv_np[:pad_q], jnp.float8_e4m3fn)
             kc_a = jnp.asarray(kc_np, jnp.float8_e4m3fn)
             kc_b = jnp.asarray(kc_np, jnp.float8_e4m3fn)
             kc_c = jnp.asarray(kc_np, jnp.float8_e4m3fn)
+            kc_d = jnp.asarray(kc_np, jnp.float8_e4m3fn)
             pps_i = (max(kl for kl, _ in seqs) + page_sz - 1) // page_sz
             kl_i = jnp.array([kl for kl, _ in seqs], dtype=jnp.int32)
             pi_i = jnp.arange(len(seqs) * pps_i, dtype=jnp.int32) % phys_pg
@@ -153,6 +178,15 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
                     q_a, kv_a, None, kc_a, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
                     sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
                     m_block_sizes=(256, 2048, 256, 512), _prefill_opts=base_opts,
+                    _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
+                    _a3_out_layout=True, _a3_out_norm_eps=norm_eps,
+                    _a3_out_fp8_mult=None, _kv_pack_dense2=False, _kv_pack_bd4=True,
+                    _interpret=interp,
+                )
+                o_12, _ = rpa_v3_mod.ragged_paged_attention(
+                    q_d, kv_d, None, kc_d, kl_i, pi_i, cq_i, ckv_i, dist, None, None,
+                    sm_scale=0.125, sliding_window=None, k_scale=1.0, v_scale=1.0,
+                    m_block_sizes=(256, 2048, 256, 512), _prefill_opts=opts_4p12,
                     _fused_out_pack=1, _prepared_inputs=True, _skip_decode=True,
                     _a3_out_layout=True, _a3_out_norm_eps=norm_eps,
                     _a3_out_fp8_mult=None, _kv_pack_dense2=False, _kv_pack_bd4=True,
@@ -177,8 +211,12 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
                     _interpret=interp,
                 )
             u_old = np.asarray(lax.bitcast_convert_type(o_old[:total_q], jnp.uint16))
+            u_12 = np.asarray(lax.bitcast_convert_type(o_12[:total_q], jnp.uint16))
             u_16 = np.asarray(lax.bitcast_convert_type(o_16[:total_q], jnp.uint16))
             u_24 = np.asarray(lax.bitcast_convert_type(o_24[:total_q], jnp.uint16))
+            self.assertEqual(
+                int(np.count_nonzero(u_old != u_12)), 0, f"{label} 4p12 broke 0-ULP"
+            )
             self.assertEqual(
                 int(np.count_nonzero(u_old != u_16)), 0, f"{label} 4p16 broke 0-ULP"
             )
@@ -195,6 +233,7 @@ class TestMuseW9RpaFull4p16(unittest.TestCase):
         t221 = topologies.get_topology_desc("tpu7x:2x2x1", platform="tpu").devices[0]
         sh = SingleDeviceSharding(t221)
         for is_5d, opt_set, bkv_sz, cap_kb, tag in (
+            (False, opts_4p12, 4096, 1800.0, "4p12_2d_b4k"),
             (False, opts_4p16, 2048, 2100.0, "4p16_2d_b2k"),
             (False, opts_4p24, 4096, 3100.0, "4p24_2d_b4k"),
             (True, opts_4p24, 4096, 3100.0, "4p24_5d_b4k"),
