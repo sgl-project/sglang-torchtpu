@@ -182,10 +182,10 @@ def test_w149_kn_contracts_and_aot():
         (8, 32, 2, 2, rm_e2e_8, False, True, True, True, 5800.0),
         (16, 128, 2, 2, None, True, True, False, True, 4300.0),
         (16, 128, 2, 2, None, False, True, False, True, 4450.0),
+        (16, 64, 2, 2, None, False, True, False, False, 0.0),   # Wave-155 enables TP=16 B=64 1K hoist_2s=True
         # Negative guards:
         (8, 32, 2, 2, None, False, False, False, False, 0.0),    # TP=8 B=32 1K non-e2e stays off
         (8, 128, 2, 2, None, True, False, False, False, 0.0),    # TP=8 B=128 1K stays off
-        (16, 64, 2, 2, None, False, False, False, False, 0.0),   # TP=16 B=64 1K stays off
     ):
         kw, im_kb = _run_case(
             tp_i, bw_i, ps_i, pf_i, rm_swa=rm_i, rm_ful=rm_i, lhs_fp8=fp8_i, compile_aot=do_aot,

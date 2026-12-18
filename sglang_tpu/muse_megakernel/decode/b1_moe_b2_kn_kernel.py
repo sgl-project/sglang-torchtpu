@@ -4175,6 +4175,13 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                         and is_non_shared_kn
                         and ((5 < pps_chk_nc <= 8) or (pps_chk_nc >= 200))
                     )
+                    or (
+                        rows == 256
+                        and world_size == 8
+                        and is_w4a8_nc
+                        and is_non_shared_kn
+                        and (16 <= pps_chk_nc <= 48)
+                    )
                 )
             )
             kn_kw["nc1024_small_m"] = not b128_nc_off
@@ -4347,6 +4354,10 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
             world_size == 8
             and rows == 32
             and scale_block_kn >= 256
+            and (
+                (not bool(getattr(base_cfg, "lhs_fp8", False)))
+                or int(getattr(base_cfg, "lhs_fp8_min_m", 0)) <= 16
+            )
         ):
             # Wave-153: TP=8 B=32 tile_m=16, 1-bucket (16,) saves -222..-232KB IMEM & wins -197..-550us on shared.
             # Must shrink tile_m -> 16 alongside m_buckets=(16,) so r_e > 16 splits cleanly into 2 tiles (no NaN tail).
@@ -4393,8 +4404,22 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                     world_size == 16
                     and (
                         (rows == 128 and (is_w4a8_fp or pps_chk_nc > 5))
-                        or (rows == 256 and is_w4a8_fp and (not is_moe_fp8_su2) and pps_chk_nc > 5)
-                        or (rows == 384 and ((is_w4a8_fp and (not is_moe_fp8_su2) and (5 < pps_chk_nc < 60)) or ((not is_w4a8_fp) and (60 <= pps_chk_nc < 100))))
+                        or (
+                            rows == 256
+                            and pps_chk_nc > 5
+                            and ((is_w4a8_fp and (not is_moe_fp8_su2)) or ((not is_w4a8_fp) and is_non_shared_kn))
+                        )
+                        or (
+                            rows == 384
+                            and (
+                                (is_w4a8_fp and (not is_moe_fp8_su2) and (5 < pps_chk_nc < 60))
+                                or (
+                                    (not is_w4a8_fp)
+                                    and is_non_shared_kn
+                                    and (pps_chk_nc <= 32 or (60 <= pps_chk_nc < 100) or pps_chk_nc >= 200)
+                                )
+                            )
+                        )
                         or (
                             rows == 512
                             and (
@@ -5646,7 +5671,7 @@ def b1_moe_b2_rpad_kn_chip_sharded_jax(
                 world_size == 16
                 and kv_pack_bd4
                 and (
-                    (rows == 64 and pps_ful > 5)
+                    (rows == 64 and pps_ful > 0)
                     or (rows == 128 and pps_ful > 0)
                 )
             )

@@ -240,8 +240,12 @@ def test_w115_kn_tp8_tp16_aot_contracts_and_guards():
     assert kw16_384_w4["rpa_cfg_swa"].num_slots == 3
 
     kw16_384_bf, _ = _run_kn(16, 384, 20, 20, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
-    assert kw16_384_bf["cfg"].fast_plan == 2
+    assert kw16_384_bf["cfg"].fast_plan == 1
     assert kw16_384_bf["rpa_cfg_swa"].num_slots == 4
+
+    kw16_384_bf_64k, _ = _run_kn(16, 384, 128, 128, rm_s=rm16_8k, rm_f=rm16_8k, lhs_fp8=False, compile_aot=False)
+    assert kw16_384_bf_64k["cfg"].fast_plan == 2
+    assert kw16_384_bf_64k["rpa_cfg_swa"].num_slots == 4
 
     kw8_512_w4, im8_512_w4 = _run_kn(8, 512, 20, 20, rm_s=rm8_8k, rm_f=rm8_8k, lhs_fp8=True, compile_aot=True)
     assert kw8_512_w4["cfg"].fast_plan == 1

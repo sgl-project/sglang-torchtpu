@@ -358,7 +358,9 @@ def test_w153_kn_contracts_and_aot():
     kw_512_1k, _, im_512_1k = _run_case(8, 512, 2, 2, lhs_fp8=True, compile_aot=True)
     assert kw_512_1k["cfg"].fast_plan == 2 and 0.0 < im_512_1k <= 8300.0, im_512_1k
     kw_16_384, _, _ = _run_case(16, 384, 4, 4, lhs_fp8=False)
-    assert kw_16_384["cfg"].fast_plan == 2
+    assert kw_16_384["cfg"].fast_plan == 1
+    kw_16_384_mid, _, _ = _run_case(16, 384, 128, 128, lhs_fp8=False)
+    assert kw_16_384_mid["cfg"].fast_plan == 2
     kw_16_512, _, _ = _run_case(16, 512, 4, 4, lhs_fp8=True)
     assert kw_16_512["cfg"].fast_plan == 1
     print("W153_AOT_AND_CONTRACTS_OK")
