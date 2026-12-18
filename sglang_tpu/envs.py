@@ -157,9 +157,9 @@ class TpuEnvs:
     # form runs requests faster, and the server takes longer to start.
     SGLANG_TPU_OPT_H3_SHARD_EMBEDDING = EnvBool(False)
     # MiniMax-H3 (multimodal_gen): replace the 6 per-block AdaLN index_select
-    # gathers with fused Pallas modulation ops (honoring upstream's `fused`
-    # quality gate for RMSNorm+scale/shift fusion). Set to 0 to revert to
-    # index_select for regression bisecting.
+    # gathers with fused Pallas modulation ops at quality "lossless" / "high"
+    # ("exact" keeps index_select). Set to 0 to revert to index_select for
+    # regression bisecting.
     SGLANG_TPU_OPT_H3_INDEXED_ADALN = EnvBool(True)
     # MiniMax-H3 (multimodal_gen): every DiT block of a denoise step as one
     # Pallas megakernel call over the Ulysses group (multimodal_gen/minimax_h3/megakernel/).

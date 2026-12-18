@@ -4,9 +4,9 @@
 Replaces unfused ``table.index_select(0, indices)`` gathers in multi-modality
 packed DiTs (MiniMax-H3, LTX-2, etc.) with fused Pallas ops:
 
-- ``indexed_scale_shift`` (B1): ``(x * (1 + scale[idx]) + shift[idx]).to(dtype)``
-- ``indexed_gate`` (B1): ``(x + gate[idx] * other).to(dtype)``
-- ``rmsnorm_indexed_scale_shift`` (B2): ``RMSNorm(x)`` + ``indexed_scale_shift``
+- ``indexed_scale_shift``: ``(x * (1 + scale[idx]) + shift[idx]).to(dtype)``
+- ``indexed_gate``: ``(x + gate[idx] * other).to(dtype)``
+- ``rmsnorm_indexed_scale_shift``: ``RMSNorm(x)`` + ``indexed_scale_shift``
   in one HBM pass.
 
 Each kernel precomputes per-row-tile uniformity in SMEM via
@@ -34,6 +34,10 @@ MAX_BLOCK_COLS = 1024
 MAX_TABLE_ENTRIES = 64
 MAX_SMEM_TOKENS = 131072
 VMEM_LIMIT_BYTES = 32 * 1024 * 1024
+# Pallas keeps two buffers of every block in VMEM, the constant-index tables too.
+PIPELINE_BUFFERS = 2
+# Half of VMEM_LIMIT_BYTES: Mosaic needs the rest for the f32 slab temporaries.
+VMEM_BUDGET_BYTES = VMEM_LIMIT_BYTES // 2
 
 _OPS = None
 _OPS_LOCK = threading.Lock()
@@ -55,6 +59,38 @@ def _choose_block_cols(width_pad: int) -> int:
         if width_pad % cols == 0:
             return cols
     return LANES
+
+
+def _fits_vmem(
+    rows: int,
+    width: int,
+    *,
+    row_blocks: int,
+    num_tables: int,
+    num_entries: int,
+    table_dtype: torch.dtype,
+    extra_bytes: int = 0,
+) -> bool:
+    """Whether one grid step's pipelined blocks fit ``VMEM_BUDGET_BYTES``.
+
+    Args:
+        rows: rows of ``x`` (tokens).
+        width: last dim of ``x`` (hidden size, before lane padding).
+        row_blocks: bf16 ``[block_rows, width_pad]`` blocks per step, inputs
+            and output.
+        num_tables: ``[K, 8, width_pad]`` table blocks.
+        num_entries: table rows ``K``.
+        table_dtype: dtype of the tables (bf16 or fp32).
+        extra_bytes: bytes of any other block (the RMSNorm weight).
+    """
+    width_pad = _round_up(width, LANES)
+    block_rows = _choose_block_rows(rows)
+    step_bytes = (
+        row_blocks * block_rows * width_pad * 2
+        + num_tables * num_entries * SUBLANES * width_pad * table_dtype.itemsize
+        + extra_bytes
+    )
+    return PIPELINE_BUFFERS * step_bytes <= VMEM_BUDGET_BYTES
 
 
 def _prepare_tile_indices(indices, block_rows: int, rows_pad: int):
@@ -500,7 +536,8 @@ def _rmsnorm_indexed_scale_shift_jax(
     return out[:rows, :width]
 
 
-def _ensure_ops():
+def ensure_ops():
+    """Register the custom ops; call at install time, outside torch.compile."""
     global _OPS
     if _OPS is not None:
         return _OPS
@@ -567,6 +604,15 @@ def _ensure_ops():
     return _OPS
 
 
+def _registered_ops():
+    # Registering inside a torch.compile trace breaks the compile.
+    assert _OPS is not None, (
+        "indexed_adaln ops are not registered: call indexed_adaln.ensure_ops() "
+        "at install time, outside torch.compile"
+    )
+    return _OPS
+
+
 def can_use_indexed_scale_shift(
     x: torch.Tensor,
     shift: torch.Tensor,
@@ -593,6 +639,15 @@ def can_use_indexed_scale_shift(
         and shift.dtype == scale.dtype
         and shift.dtype in (torch.bfloat16, torch.float32)
         and indices.dtype in (torch.int32, torch.int64)
+        # x and out; shift and 1 + scale
+        and _fits_vmem(
+            x.shape[0],
+            x.shape[1],
+            row_blocks=2,
+            num_tables=2,
+            num_entries=shift.shape[0],
+            table_dtype=shift.dtype,
+        )
     )
 
 
@@ -622,6 +677,15 @@ def can_use_indexed_gate(
         and dtype == torch.bfloat16
         and gate.dtype in (torch.bfloat16, torch.float32)
         and indices.dtype in (torch.int32, torch.int64)
+        # x, other and out; gate
+        and _fits_vmem(
+            x.shape[0],
+            x.shape[1],
+            row_blocks=3,
+            num_tables=1,
+            num_entries=gate.shape[0],
+            table_dtype=gate.dtype,
+        )
     )
 
 
@@ -639,20 +703,20 @@ def can_use_rmsnorm_indexed_scale_shift(
         return False
     if not can_use_indexed_scale_shift(x, shift, scale, indices, dtype=dtype):
         return False
-    # Check VMEM footprint of the full-row tile + tables stays comfortably
-    # within VMEM_LIMIT_BYTES (32 MiB) for large K or very wide H.
-    width_pad = _round_up(x.shape[1], LANES)
-    table_elem_bytes = 2 if shift.dtype == torch.bfloat16 else 4
-    est_bytes = (
-        4 * BLOCK_ROWS * width_pad * 2  # double-buffered x + out (bf16)
-        + 2 * shift.shape[0] * SUBLANES * width_pad * table_elem_bytes
-        + SUBLANES * width_pad * 4
-    )
     return (
         weight.dim() == 1
         and weight.shape[0] == x.shape[1]
         and weight.dtype in (torch.bfloat16, torch.float32)
-        and est_bytes <= VMEM_LIMIT_BYTES // 2
+        # scale/shift blocks plus the f32 [8, width_pad] weight
+        and _fits_vmem(
+            x.shape[0],
+            x.shape[1],
+            row_blocks=2,
+            num_tables=2,
+            num_entries=shift.shape[0],
+            table_dtype=shift.dtype,
+            extra_bytes=SUBLANES * _round_up(x.shape[1], LANES) * 4,
+        )
     )
 
 
@@ -662,7 +726,7 @@ def indexed_scale_shift(
     scale: torch.Tensor,
     indices: torch.Tensor,
 ) -> torch.Tensor:
-    scale_shift_op, _, _ = _ensure_ops()
+    scale_shift_op, _, _ = _registered_ops()
     return scale_shift_op(
         x.contiguous(),
         shift.contiguous(),
@@ -677,7 +741,7 @@ def indexed_gate(
     other: torch.Tensor,
     indices: torch.Tensor,
 ) -> torch.Tensor:
-    _, gate_op, _ = _ensure_ops()
+    _, gate_op, _ = _registered_ops()
     return gate_op(
         x.contiguous(),
         gate.contiguous(),
@@ -694,7 +758,7 @@ def rmsnorm_indexed_scale_shift(
     indices: torch.Tensor,
     eps: float,
 ) -> torch.Tensor:
-    _, _, rmsnorm_op = _ensure_ops()
+    _, _, rmsnorm_op = _registered_ops()
     return rmsnorm_op(
         x.contiguous(),
         weight.contiguous(),

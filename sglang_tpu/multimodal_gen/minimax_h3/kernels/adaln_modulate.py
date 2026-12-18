@@ -8,15 +8,18 @@ Runtime patch, tracked debt:
   materializes a full ``[T_local, H]`` tensor in HBM (15.7 GB/step across 50
   blocks at ~1250 GB/s).
 - How: :func:`install` rebinds ``_modulate_scale_shift``, ``_modulate_gate``,
-  and ``_modulate_rmsnorm_scale_shift`` in the H3 DiT module to dispatch
-  eligible TPU calls to :mod:`sglang_tpu.multimodal_gen.indexed_adaln`
-  (gated by ``SGLANG_TPU_OPT_H3_INDEXED_ADALN``, default ``1``):
-  - ``fused=True`` (``MINIMAX_H3_NORM_MODULATE``, default ``quality="lossless"``):
-    fused Pallas ``rmsnorm_indexed_scale_shift`` + ``indexed_gate``.
-  - ``fused=False`` (``quality="exact"``, output head, direct calls):
-    fused Pallas ``indexed_scale_shift`` + ``indexed_gate``.
-  Setting ``SGLANG_TPU_OPT_H3_INDEXED_ADALN=0`` or ineligible inputs keep the
-  original ``index_select`` functions.
+  and ``_modulate_rmsnorm_scale_shift`` in the H3 DiT module to the fused
+  indexed AdaLN ops of :mod:`sglang_tpu.multimodal_gen.indexed_adaln`, one
+  unit behind ``SGLANG_TPU_OPT_H3_INDEXED_ADALN`` (default ``1``):
+  - Only at ``quality="lossless"`` / ``"high"``: Pallas and XLA round fp32
+    differently, so the ops move the denoising trajectory. ``"exact"`` and
+    calls outside a request keep the original ``index_select`` functions.
+    The quality comes from the forward context (``request_allows_lossless``),
+    which the H3 stage sets with the request in ``_forward_dit``.
+  - Upstream's ``fused`` picks the form: the fused RMSNorm op for the DiT
+    blocks (``MINIMAX_H3_NORM_MODULATE``), the plain scale/shift op elsewhere
+    (output head, MXFP8 fallback).
+  Ineligible inputs keep the original functions.
 - Upstream PR or issue: none yet (tracked as a follow-up to expose indexed
   AdaLN modulation through a platform-dispatchable ``CustomOp`` or
   ``sglang.kernels`` seam).
@@ -28,6 +31,9 @@ from __future__ import annotations
 
 import torch
 
+from sglang.multimodal_gen.runtime.managers.forward_context import (
+    request_allows_lossless,
+)
 from sglang.multimodal_gen.runtime.utils.logging_utils import init_logger
 from sglang_tpu.envs import envs as tpu_envs
 from sglang_tpu.multimodal_gen import indexed_adaln
@@ -35,6 +41,11 @@ from sglang_tpu.multimodal_gen import indexed_adaln
 logger = init_logger(__name__)
 
 _INSTALLED = False
+
+
+def _enabled() -> bool:
+    """Whether the fused indexed AdaLN ops replace index_select."""
+    return request_allows_lossless() and tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get()
 
 
 def install() -> None:
@@ -48,7 +59,7 @@ def install() -> None:
     orig_rmsnorm_scale_shift = dit._modulate_rmsnorm_scale_shift
 
     try:
-        indexed_adaln._ensure_ops()
+        indexed_adaln.ensure_ops()
     except Exception as exc:  # noqa: BLE001 - worker startup boundary
         logger.warning(
             "MiniMax-H3 fused indexed AdaLN unavailable (%s); keeping index_select.",
@@ -64,7 +75,7 @@ def install() -> None:
         *,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        if tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get() and (
+        if _enabled() and (
             indexed_adaln.can_use_indexed_scale_shift(
                 x, shift, scale, indices, dtype=dtype
             )
@@ -81,7 +92,7 @@ def install() -> None:
         dtype: torch.dtype,
         allow_inplace: bool = True,
     ) -> torch.Tensor:
-        if tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get() and (
+        if _enabled() and (
             indexed_adaln.can_use_indexed_gate(x, gate, other, indices, dtype=dtype)
         ):
             return indexed_adaln.indexed_gate(x, gate, other, indices)
@@ -99,7 +110,7 @@ def install() -> None:
         dtype: torch.dtype,
         fused: bool = False,
     ) -> torch.Tensor:
-        if fused and tpu_envs.SGLANG_TPU_OPT_H3_INDEXED_ADALN.get():
+        if fused and _enabled():
             eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
             if indexed_adaln.can_use_rmsnorm_indexed_scale_shift(
                 x, norm.weight, shift, scale, indices, eps=eps, dtype=dtype
