@@ -2164,6 +2164,12 @@ class TpuSRTPlatform(SRTPlatform):
     def is_pin_memory_available(self, device=None) -> bool:
         return False
 
+    def supports_async_h2d_without_pinned_memory(self) -> bool:
+        # torch_tpu copies a non-blocking upload's host bytes during the call
+        # (test_host_upload.py::test_upload_copies_host_bytes_at_call_time),
+        # while a blocking one waits for every program already queued.
+        return True
+
     def supports_async_d2h_without_pinned_memory(self) -> bool:
         # torch_tpu as pinned in python/pyproject_tpu.toml keeps an async D2H
         # copy's source and destination alive until the copy completes.
